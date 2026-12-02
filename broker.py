@@ -2,15 +2,21 @@
 import argparse
 import asyncio
 import hmac
+import os
 import re
 import secrets
+import socket
 import sqlite3
+import time
 from contextlib import closing, suppress
 from pathlib import Path
 
+import aiohttp
 from aiohttp import web
 
-ACTORS = ("A", "B", "C")
+from oauth import ACTORS, Introspector
+
+EXPIRY_KEY = web.RequestKey("expiry", int)
 ACTOR_KEY = web.RequestKey("actor", str)
 TICKET_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 
@@ -34,6 +40,8 @@ def database(path):
         status TEXT NOT NULL DEFAULT 'queued', result TEXT,
         acknowledged INTEGER NOT NULL DEFAULT 0
     )""")
+    db.execute("CREATE INDEX IF NOT EXISTS worker_pending ON tickets(worker) WHERE status IN ('queued','running')")
+    db.execute("CREATE INDEX IF NOT EXISTS result_pending ON tickets(acknowledged) WHERE status IN ('done','failed')")
     return db
 
 
@@ -46,7 +54,7 @@ def valid_text(args, key, limit):
     return isinstance(value, str) and 0 < len(value.strip()) and len(value) <= limit
 
 
-def app_for(db, keys):
+def app_for(db, keys, oauth=None):
     active = {}
     changed = {actor: asyncio.Event() for actor in ACTORS}
 
@@ -55,13 +63,21 @@ def app_for(db, keys):
         auth = request.headers.get("Authorization", "")
         if not auth.isascii() or not auth.startswith("Bearer "):
             return fail(401, "Missing bearer token")
-        for actor, key in keys.items():
-            if hmac.compare_digest(auth[7:], key):
-                if request.headers.get("X-Ticket-Actor", actor) != actor:
-                    return fail(403, "Key does not match the configured watcher identity")
-                request[ACTOR_KEY] = actor
-                return await handler(request)
-        return fail(401, "Invalid bearer token")
+        token = auth[7:]
+        actor = next((name for name, key in keys.items() if hmac.compare_digest(token, key)), None)
+        if actor is None and oauth:
+            try:
+                identity = await oauth.verify(token)
+            except (aiohttp.ClientError, TimeoutError, ValueError):
+                return fail(503, "OAuth introspection unavailable")
+            if identity:
+                actor, request[EXPIRY_KEY] = identity
+        if actor is None:
+            return fail(401, "Invalid bearer token")
+        if request.headers.get("X-Ticket-Actor", actor) != actor:
+            return fail(403, "Key does not match the configured watcher identity")
+        request[ACTOR_KEY] = actor
+        return await handler(request)
 
     def lookup(ticket_id):
         return db.execute("SELECT * FROM tickets WHERE id=?", (ticket_id,)).fetchone()
@@ -126,7 +142,9 @@ def app_for(db, keys):
                 with db:
                     updated = db.execute("UPDATE tickets SET status='running' WHERE id=? AND status='queued'",
                                          (ticket_id,)).rowcount
-                return web.json_response({"claimed_now": bool(updated), "status": lookup(ticket_id)["status"]})
+                if updated:
+                    return web.json_response({"claimed_now": True, "status": "running", "body": row["body"]})
+                return web.json_response({"claimed_now": False, "status": row["status"]})
 
             status, result = args.get("status"), args.get("result")
             if status not in ("done", "failed") or not valid_text(args, "result", 12000):
@@ -177,8 +195,12 @@ def app_for(db, keys):
                         await ws.close(code=1003, message=b"Use HTTP for commands")
                         break
             tasks = [asyncio.create_task(push_pending(ws, actor)), asyncio.create_task(receive())]
+            expiry = request.get(EXPIRY_KEY)
             try:
-                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                remaining = max(0, expiry - time.time()) if expiry is not None else None
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED, timeout=remaining)
+                if not done:
+                    await ws.close(code=1008, message=b"Access token expired")
                 for task in done:
                     with suppress(ConnectionError):
                         task.result()
@@ -197,6 +219,12 @@ def app_for(db, keys):
     app.router.add_post("/v1/tools/{operation}", operate)
     app.router.add_get("/v1/events", socket)
     app.on_shutdown.append(shutdown)
+    if oauth:
+        async def oauth_session(app):
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as http:
+                oauth.http = http
+                yield
+        app.cleanup_ctx.append(oauth_session)
     return app
 
 
@@ -206,16 +234,38 @@ if __name__ == "__main__":
     init = actions.add_parser("init")
     init.add_argument("--keys", type=Path, required=True)
     serve = actions.add_parser("serve")
-    serve.add_argument("--keys", type=Path, required=True)
+    serve.add_argument("--keys", type=Path)
+    serve.add_argument("--oauth-config", type=Path)
     serve.add_argument("--db", type=Path, default=Path("tickets.sqlite3"))
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--socket", type=Path, help="Listen on a Unix domain socket instead of TCP")
     args = parser.parse_args()
     if args.action == "init":
         init_keys(args.keys)
     else:
-        keys = {actor: (args.keys / f"{actor}.token").read_text(encoding="ascii").strip() for actor in ACTORS}
-        if len(set(keys.values())) != len(ACTORS) or any(len(k) < 32 for k in keys.values()):
+        if not args.keys and not args.oauth_config:
+            parser.error("Pass --keys, --oauth-config, or both")
+        keys = {actor: (args.keys / f"{actor}.token").read_text(encoding="ascii").strip()
+                for actor in ACTORS} if args.keys else {}
+        oauth = Introspector.from_file(args.oauth_config) if args.oauth_config else None
+        if keys and (len(set(keys.values())) != len(ACTORS) or any(len(k) < 32 for k in keys.values())):
             parser.error("Each identity requires a different, nonempty key generated by init")
         with closing(database(args.db)) as db:
-            web.run_app(app_for(db, keys), host=args.host, port=args.port)
+            app = app_for(db, keys, oauth)
+            if args.socket:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as origin:
+                    previous_umask = os.umask(0o177)
+                    try:
+                        origin.bind(str(args.socket))
+                    finally:
+                        os.umask(previous_umask)
+                    identity = args.socket.stat()
+                    try:
+                        web.run_app(app, sock=origin)
+                    finally:
+                        with suppress(FileNotFoundError):
+                            if os.path.samestat(identity, args.socket.stat()):
+                                args.socket.unlink()
+            else:
+                web.run_app(app, host=args.host, port=args.port)

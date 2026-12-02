@@ -1,5 +1,7 @@
 # Ticket Channel cho Claude Code
 
+Tiếng Việt · [English](README.en.md)
+
 Một broker Python giữ ticket trong SQLite. Phiên A giao việc cho B hoặc C. Mỗi phiên Claude Code khởi chạy một MCP server cục bộ làm watcher. Watcher mở WebSocket tới broker và đẩy thông báo vào phiên qua Claude Code Channels. Khi B/C báo xong hoặc báo lỗi, A nhận thông báo qua cùng đường. Chờ socket không gọi model. Mỗi lần Claude xử lý ticket vẫn dùng phương thức đăng nhập và hạn mức của chính phiên đó.
 
 ## Chạy thử trên Linux
@@ -49,13 +51,40 @@ ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 user@may-A
 
 Watcher dùng mặc định http://127.0.0.1:8765. Nếu đã có reverse proxy HTTPS hỗ trợ WebSocket, có thể cấu hình TICKET_BROKER=https://ten-mien-cua-ban. TICKET_TOKEN_FILE cho phép đặt riêng đường dẫn tới khóa của watcher. Lưu database trên đĩa cục bộ của broker. File kết quả lớn có thể đặt trong thư mục dùng chung và gửi đường dẫn trong kết quả ticket.
 
+## OAuth 2.0 và Bearer token
+
+Xác thực áp dụng cho kết nối HTTP/WebSocket từ watcher đến broker. Claude Code vẫn kết nối watcher bằng MCP stdio. Cả token tĩnh và access token OAuth đều được gửi trong header `Authorization: Bearer`.
+
+- **Bearer tĩnh** dùng khóa riêng A/B/C do `broker.py init` sinh. Dùng `--keys` ở broker và `TICKET_TOKEN_FILE` ở watcher nếu bạn cần thay đường dẫn mặc định.
+- **OAuth 2.0** dùng grant **Client Credentials**. Nhà cung cấp cần hỗ trợ HTTP Basic cho client và introspection theo RFC 7662 qua HTTPS. Tạo một OAuth client cho mỗi vai trò, rồi cấu hình audience và scope của broker. Broker kiểm tra `active`, `client_id`, `iss`, `aud`, `scope` và `exp`. Watcher tự lấy access token, làm mới và kết nối lại khi hết hạn.
+- Khởi động broker với `--oauth-config /duong/dan/broker-oauth.json`. Có thể truyền đồng thời `--keys` để chấp nhận cả hai phương thức. Đặt `TICKET_OAUTH_CONFIG=/duong/dan/B.oauth.json` khi chạy watcher B. Cất JSON chứa secret ngoài repo và đặt quyền `600`.
+
+Broker lưu kết quả introspection hợp lệ trong 5 giây, tối đa đến lúc token hết hạn. Đặt `cache_seconds: 0` để kiểm tra mỗi request. Broker xác thực lại khi WebSocket kết nối lại và đóng kết nối khi token hết hạn.
+
+[Mẫu JSON đầy đủ cho broker và watcher](README.en.md#oauth-20-and-bearer-tokens)
+
+## Tên miền Cloudflare Tunnel và Unix domain socket
+
+Tạo một named tunnel với hostname như `tickets.example.com`, trỏ origin tới `http://127.0.0.1:8765`. Chạy `cloudflared` trên máy chủ broker. B/C đặt `TICKET_BROKER=https://tickets.example.com` khi khởi động Claude Code. Watcher dùng HTTPS và WebSocket qua cùng hostname. Giữ xác thực ở broker. Trang đăng nhập Cloudflare Access dành cho trình duyệt không dùng được làm endpoint xác thực cho watcher.
+
+Nếu muốn dùng **Unix domain socket (UDS)** ở máy chủ, chạy broker với `--socket /duong/dan/rieng/tickets.sock` và đổi origin của tunnel sang Unix socket. Broker và `cloudflared` chạy dưới cùng OS user. Thư mục cha của socket phải tồn tại và nên để riêng cho user đó.
+
+```yaml
+ingress:
+  - hostname: tickets.example.com
+    service: unix:/duong/dan/rieng/tickets.sock
+  - service: http_status:404
+```
+
+B/C ở xa vẫn kết nối qua URL HTTPS. Watcher trên máy chủ có thể đặt `TICKET_SOCKET=/duong/dan/rieng/tickets.sock` để nối trực tiếp vào socket. Nếu máy chủ dừng cưỡng bức và để lại file socket, xác minh broker đã dừng trước khi xóa file. SQLite lưu trên đĩa cục bộ của broker.
+
 ## Hợp đồng xử lý
 
 | Công cụ | Phiên | Hành vi |
 |---|---|---|
 | assign_task | A | Giao id, worker, body. Gửi lại với cùng ID và nội dung trả về ticket hiện có. |
 | get_task, list_tasks | A/B/C | A thấy mọi ticket. Mỗi worker chỉ thấy phần của mình. Danh sách hỗ trợ limit và offset. |
-| claim_task | B/C | Chuyển queued thành running. Chỉ lần đầu trả claimed_now=true. |
+| claim_task | B/C | Chuyển queued thành running. Chỉ lần đầu trả claimed_now=true và nội dung ticket, tiết kiệm một lượt get_task. |
 | finish_task | B/C | Ghi trạng thái done hoặc failed và kết quả. Gửi lại cùng kết quả được chấp nhận. |
 | ack_result | A | Đánh dấu A đã nhận kết quả, dừng nhắc khi kết nối lại. |
 

@@ -3,14 +3,17 @@ import asyncio
 import json
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import AsyncExitStack
 from pathlib import Path
 
 import aiohttp
+from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from broker import ACTORS, app_for, database, init_keys
+from oauth import Introspector, TokenSource
 
 
 class Peer:
@@ -76,6 +79,56 @@ class Peer:
 
 
 class RoundTrip(unittest.IsolatedAsyncioTestCase):
+    async def test_oauth_and_static_bearer(self):
+        expiry = int(time.time()) + 3
+        introspected = []
+        claims = {"active": True, "client_id": "worker-b", "scope": "tickets",
+                  "iss": "https://issuer.example", "aud": ["ticket-broker"], "exp": expiry}
+
+        async def issue(request):
+            self.assertEqual(request.headers["Authorization"], aiohttp.encode_basic_auth("worker-b", "secret"))
+            self.assertEqual((await request.post())["grant_type"], "client_credentials")
+            return web.json_response({"access_token": "valid", "token_type": "Bearer", "expires_in": 3})
+
+        async def inspect_token(request):
+            self.assertEqual(request.headers["Authorization"], aiohttp.encode_basic_auth("broker", "secret"))
+            token = (await request.post())["token"]
+            introspected.append(token)
+            if token == "wrong-audience":
+                return web.json_response({**claims, "aud": "other"})
+            return web.json_response(claims if token == "valid" else {"active": False})
+
+        async with AsyncExitStack() as stack:
+            identity_provider = web.Application()
+            identity_provider.router.add_post("/token", issue)
+            identity_provider.router.add_post("/introspect", inspect_token)
+            issuer = await stack.enter_async_context(TestServer(identity_provider, host="127.0.0.1"))
+            # Use loopback HTTP only in the mock. Production config requires HTTPS.
+            auth = Introspector({"introspection_url": str(issuer.make_url("/introspect")),
+                                "client_id": "broker", "client_secret": "secret",
+                                "scope": "tickets", "issuer": claims["iss"], "audience": "ticket-broker",
+                                "actors": {"A": "worker-a", "B": "worker-b", "C": "worker-c"}})
+            db = database(":memory:")
+            stack.callback(db.close)
+            server = await stack.enter_async_context(TestServer(app_for(db, {"A": "static"}, auth), host="127.0.0.1"))
+            http = await stack.enter_async_context(aiohttp.ClientSession())
+            source = TokenSource(http, {"token_url": str(issuer.make_url("/token")),
+                                "client_id": "worker-b", "client_secret": "secret", "scope": "tickets"})
+            token = await source.get()
+            self.assertEqual(token, "valid")
+            url = server.make_url("/v1/tools/assign_task")
+            for credential, actor, status in [("wrong-audience", "B", 401),
+                        (token, "A", 403), (token, "B", 403), ("static", "A", 200)]:
+                async with http.post(url, headers={"Authorization": "Bearer " + credential,
+                        "X-Ticket-Actor": actor}, json={"id": "oauth-test", "worker": "B", "body": "Read docs"}) as res:
+                    self.assertEqual(res.status, status)
+            async with http.ws_connect(server.make_url("/v1/events"),
+                                       headers={"Authorization": "Bearer " + token}) as ws:
+                self.assertEqual((await ws.receive_json(timeout=2))["id"], "oauth-test")
+                self.assertEqual((await ws.receive(timeout=5)).type, aiohttp.WSMsgType.CLOSE)
+                self.assertEqual(ws.close_code, 1008)
+            self.assertEqual(introspected.count("valid"), 1)
+
     async def test_coordinator_workers(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -109,6 +162,7 @@ class RoundTrip(unittest.IsolatedAsyncioTestCase):
                     await c.tool("get_task", id="one")
                 claims = await asyncio.gather(b.tool("claim_task", id="one"), b.tool("claim_task", id="one"))
                 self.assertEqual(sorted(x["claimed_now"] for x in claims), [False, True])
+                self.assertEqual(next(x["body"] for x in claims if x["claimed_now"]), "Review document")
                 await c.tool("claim_task", id="two")
                 await c.tool("finish_task", id="two", status="failed", result="Missing input")
                 self.assertEqual((await a.event())["ticket_id"], "two")
