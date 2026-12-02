@@ -1,0 +1,8 @@
+{
+  "name": "cc-ticket-channel",
+  "owner": {"name": "hairbui76"},
+  "plugins": [{
+    "name": "ticket-channel",
+    "source": {"source": "github", "repo": "hairbui76/cc-ticket-channel"}
+  }]
+}

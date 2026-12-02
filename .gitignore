@@ -1,0 +1,6 @@
+/target/
+/data/
+/.venv/
+__pycache__/
+*.token
+*.sqlite3*

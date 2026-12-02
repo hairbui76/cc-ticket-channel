@@ -3,17 +3,22 @@ import asyncio
 import json
 import sys
 import tempfile
-import time
+import os
+import sqlite3
+import subprocess
 import unittest
 from contextlib import AsyncExitStack
 from pathlib import Path
 
 import aiohttp
-from aiohttp import web
-from aiohttp.test_utils import TestServer
+BROKER = os.getenv("TICKET_BROKER_BIN", str(Path(__file__).resolve().parent / "target/release/ticket-broker"))
+ACTORS = ("A", "B", "C", "docs-3", "review-4")
 
-from broker import ACTORS, app_for, database, init_keys
-from oauth import Introspector, TokenSource
+
+async def stop(process):
+    if process.returncode is None:
+        process.terminate()
+        await asyncio.wait_for(process.wait(), 5)
 
 
 class Peer:
@@ -79,71 +84,33 @@ class Peer:
 
 
 class RoundTrip(unittest.IsolatedAsyncioTestCase):
-    async def test_oauth_and_static_bearer(self):
-        expiry = int(time.time()) + 3
-        introspected = []
-        claims = {"active": True, "client_id": "worker-b", "scope": "tickets",
-                  "iss": "https://issuer.example", "aud": ["ticket-broker"], "exp": expiry}
-
-        async def issue(request):
-            self.assertEqual(request.headers["Authorization"], aiohttp.encode_basic_auth("worker-b", "secret"))
-            self.assertEqual((await request.post())["grant_type"], "client_credentials")
-            return web.json_response({"access_token": "valid", "token_type": "Bearer", "expires_in": 3})
-
-        async def inspect_token(request):
-            self.assertEqual(request.headers["Authorization"], aiohttp.encode_basic_auth("broker", "secret"))
-            token = (await request.post())["token"]
-            introspected.append(token)
-            if token == "wrong-audience":
-                return web.json_response({**claims, "aud": "other"})
-            return web.json_response(claims if token == "valid" else {"active": False})
-
-        async with AsyncExitStack() as stack:
-            identity_provider = web.Application()
-            identity_provider.router.add_post("/token", issue)
-            identity_provider.router.add_post("/introspect", inspect_token)
-            issuer = await stack.enter_async_context(TestServer(identity_provider, host="127.0.0.1"))
-            # Use loopback HTTP only in the mock. Production config requires HTTPS.
-            auth = Introspector({"introspection_url": str(issuer.make_url("/introspect")),
-                                "client_id": "broker", "client_secret": "secret",
-                                "scope": "tickets", "issuer": claims["iss"], "audience": "ticket-broker",
-                                "actors": {"A": "worker-a", "B": "worker-b", "C": "worker-c"}})
-            db = database(":memory:")
-            stack.callback(db.close)
-            server = await stack.enter_async_context(TestServer(app_for(db, {"A": "static"}, auth), host="127.0.0.1"))
-            http = await stack.enter_async_context(aiohttp.ClientSession())
-            source = TokenSource(http, {"token_url": str(issuer.make_url("/token")),
-                                "client_id": "worker-b", "client_secret": "secret", "scope": "tickets"})
-            token = await source.get()
-            self.assertEqual(token, "valid")
-            url = server.make_url("/v1/tools/assign_task")
-            for credential, actor, status in [("wrong-audience", "B", 401),
-                        (token, "A", 403), (token, "B", 403), ("static", "A", 200)]:
-                async with http.post(url, headers={"Authorization": "Bearer " + credential,
-                        "X-Ticket-Actor": actor}, json={"id": "oauth-test", "worker": "B", "body": "Read docs"}) as res:
-                    self.assertEqual(res.status, status)
-            async with http.ws_connect(server.make_url("/v1/events"),
-                                       headers={"Authorization": "Bearer " + token}) as ws:
-                self.assertEqual((await ws.receive_json(timeout=2))["id"], "oauth-test")
-                self.assertEqual((await ws.receive(timeout=5)).type, aiohttp.WSMsgType.CLOSE)
-                self.assertEqual(ws.close_code, 1008)
-            self.assertEqual(introspected.count("valid"), 1)
-
     async def test_coordinator_workers(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            init_keys(root / "keys")
+            args = [BROKER, "init", "--keys", str(root / "keys")]
+            for worker in ACTORS[1:]:
+                args.extend(("--worker", worker))
+            subprocess.run(args, check=True)
             files = {actor: root / "keys" / f"{actor}.token" for actor in ACTORS}
             keys = {a: f.read_text().strip() for a, f in files.items()}
             path = root / "test.sqlite3"
 
+            # Schema and ticket from the original Python release.
+            with sqlite3.connect(path) as db:
+                db.execute("""CREATE TABLE tickets (
+                    id TEXT PRIMARY KEY, worker TEXT NOT NULL, body TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'queued', result TEXT,
+                    acknowledged INTEGER NOT NULL DEFAULT 0)""")
+                db.execute("INSERT INTO tickets(id,worker,body) VALUES ('legacy','C','Existing ticket')")
+
             async def serve(stack):
-                db = database(path)
-                stack.callback(db.close)
-                server = TestServer(app_for(db, keys), host="127.0.0.1")
-                await server.start_server()
-                stack.push_async_callback(server.close)
-                return str(server.make_url("")).rstrip("/")
+                process = await asyncio.create_subprocess_exec(
+                    BROKER, "serve", "--keys", str(root / "keys"), "--db", str(path),
+                    "--port", "0", stdout=asyncio.subprocess.PIPE)
+                stack.push_async_callback(stop, process)
+                line = (await asyncio.wait_for(process.stdout.readline(), 5)).decode().strip()
+                self.assertTrue(line.startswith("Listening on "), line)
+                return "http://" + line.removeprefix("Listening on ")
 
             async with AsyncExitStack() as stack:
                 url = await serve(stack)
@@ -157,7 +124,17 @@ class RoundTrip(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(ValueError, "409"):
                     await a.tool("assign_task", id="two", worker="B", body="Something else")
                 c = await Peer.launch("C", url, files["C"], stack)
+                self.assertEqual((await c.event())["ticket_id"], "legacy")
                 self.assertEqual((await c.event())["ticket_id"], "two")
+                workers = (await a.tool("list_workers"))["workers"]
+                self.assertEqual({w["id"] for w in workers}, set(ACTORS[1:]))
+                self.assertFalse(next(w["online"] for w in workers if w["id"] == "docs-3"))
+                with self.assertRaisesRegex(ValueError, "400"):
+                    await a.tool("assign_task", id="unknown", worker="missing", body="Unknown")
+                extra = await Peer.launch("docs-3", url, files["docs-3"], stack)
+                await a.tool("assign_task", id="three", worker="docs-3", body="Read documentation")
+                self.assertEqual((await extra.event())["ticket_id"], "three")
+                self.assertTrue((await extra.tool("claim_task", id="three"))["claimed_now"])
                 with self.assertRaisesRegex(ValueError, "404"):
                     await c.tool("get_task", id="one")
                 claims = await asyncio.gather(b.tool("claim_task", id="one"), b.tool("claim_task", id="one"))
@@ -190,8 +167,10 @@ class RoundTrip(unittest.IsolatedAsyncioTestCase):
                 await b.tool("finish_task", id="one", status="done", result="Reviewed")
                 self.assertEqual((await a.event())["ticket_id"], "one")
                 await a.tool("ack_result", id="one")
-                self.assertTrue(all(t["acknowledged"] for t in (await a.tool("list_tasks"))["tasks"]))
-                self.assertEqual(len((await a.tool("list_tasks"))["tasks"]), 2)
+                tickets = {t["id"]: t for t in (await a.tool("list_tasks"))["tasks"]}
+                self.assertTrue(tickets["one"]["acknowledged"] and tickets["two"]["acknowledged"])
+                self.assertEqual(tickets["three"]["status"], "running")
+                self.assertEqual(tickets["legacy"]["status"], "queued")
 
 
 if __name__ == "__main__":

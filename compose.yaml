@@ -1,0 +1,10 @@
+services:
+  broker:
+    build: .
+    user: "${TICKET_UID:-65532}:${TICKET_GID:-65532}"
+    command: ["serve", "--keys", "/data/keys", "--db", "/data/tickets.sqlite3", "--host", "0.0.0.0"]
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - "./data:/data"
+    restart: unless-stopped

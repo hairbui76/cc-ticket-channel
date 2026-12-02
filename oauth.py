@@ -2,14 +2,10 @@
 import asyncio
 import json
 import time
-from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import quote_plus, urlsplit
 
 import aiohttp
-
-ACTORS = ("A", "B", "C")
-
 
 def load_config(path, fields, endpoint):
     config = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -63,59 +59,3 @@ class TokenSource:
     def invalidate(self, token):
         if token == self.token:
             self.refresh_at = 0
-
-
-class Introspector:
-    def __init__(self, config):
-        self.config = config
-        self.clients = {client: actor for actor, client in config["actors"].items()}
-        self.http = None
-        self.verified = OrderedDict()
-        self.cache_seconds = config.get("cache_seconds", 5)
-
-    @classmethod
-    def from_file(cls, path):
-        config = load_config(path, ("introspection_url", "client_id", "client_secret",
-                                   "issuer", "audience", "scope"), "introspection_url")
-        ttl = config.get("cache_seconds", 5)
-        if type(ttl) is not int or not 0 <= ttl <= 30:
-            raise ValueError("OAuth cache_seconds must be an integer from 0 to 30")
-        actors = config.get("actors")
-        if (not isinstance(actors, dict) or set(actors) != set(ACTORS)
-                or any(not isinstance(client, str) or not client.strip() for client in actors.values())
-                or len(set(actors.values())) != len(ACTORS)):
-            raise ValueError("Map A, B and C to three distinct OAuth client IDs")
-        return cls(config)
-
-    async def verify(self, token):
-        cached = self.verified.get(token)
-        if cached:
-            verified_until, identity = cached
-            if verified_until > time.monotonic() and identity[1] > time.time():
-                self.verified.move_to_end(token)
-                return identity
-            del self.verified[token]
-        async with self.http.post(self.config["introspection_url"],
-                                  data={"token": token, "token_type_hint": "access_token"},
-                                  headers=basic_auth(self.config), allow_redirects=False) as response:
-            if response.status != 200:
-                raise ValueError("OAuth introspection failed")
-            data = await response.json()
-        if not isinstance(data, dict) or data.get("active") is not True:
-            return None
-        client, expiry = data.get("client_id"), data.get("exp")
-        audience, scope = data.get("aud"), data.get("scope")
-        audiences = [audience] if isinstance(audience, str) else audience
-        if (not isinstance(client, str) or client not in self.clients
-                or type(expiry) is not int or expiry <= time.time()
-                or data.get("iss") != self.config["issuer"]
-                or not isinstance(audiences, list) or self.config["audience"] not in audiences
-                or not isinstance(scope, str) or self.config["scope"] not in scope.split()):
-            return None
-        identity = self.clients[client], expiry
-        if self.cache_seconds:
-            self.verified[token] = time.monotonic() + self.cache_seconds, identity
-            self.verified.move_to_end(token)
-            if len(self.verified) > 128:
-                self.verified.popitem(last=False)
-        return identity
