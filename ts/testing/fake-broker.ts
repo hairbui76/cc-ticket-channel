@@ -1,0 +1,124 @@
+// A small stand-in for the broker's /v1 surface, used by client tests. It records every request
+// and lets a test push events to connected watchers. It does not implement the real store.
+import type { ServerWebSocket } from "bun";
+
+export type Recorded = { tool: string; body: Record<string, unknown>; headers: Record<string, string>; at: number };
+export type Connection = { headers: Record<string, string>; socket: ServerWebSocket<{ headers: Record<string, string> }> };
+type Handler = (tool: string, body: Record<string, unknown>) => { status?: number; json: unknown } | undefined;
+
+const headerNames = ["authorization", "x-ticket-actor", "x-ticket-client", "x-ticket-session"];
+
+function pick(request: Request) {
+  return Object.fromEntries(headerNames.flatMap(name => {
+    const value = request.headers.get(name);
+    return value === null ? [] : [[name, value]];
+  }));
+}
+
+export class FakeBroker {
+  readonly calls: Recorded[] = [];
+  readonly connections: Connection[] = [];
+  readonly tickets = new Map<string, { body: string; status: string }>();
+  private waiters: { test: () => boolean; resolve: () => void }[] = [];
+  private nextMessage = 1;
+  handler?: Handler;
+  server = Bun.serve<{ headers: Record<string, string> }>({
+    port: 0, hostname: "127.0.0.1",
+    fetch: async (request, server) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/events") {
+        if (server.upgrade(request, { data: { headers: pick(request) } })) return;
+        return new Response("upgrade required", { status: 426 });
+      }
+      const match = url.pathname.match(/^\/v1\/tools\/([a-z_]+)$/);
+      if (!match || request.method !== "POST") return Response.json({ error: "not found" }, { status: 404 });
+      const body = await request.json() as Record<string, unknown>;
+      this.calls.push({ tool: match[1], body, headers: pick(request), at: performance.now() });
+      this.notify();
+      const custom = this.handler?.(match[1], body);
+      if (custom) return Response.json(custom.json, { status: custom.status ?? 200 });
+      return Response.json(this.answer(match[1], body));
+    },
+    websocket: {
+      open: socket => {
+        this.connections.push({ headers: socket.data.headers, socket });
+        this.notify();
+      },
+      message() {},
+      close: socket => {
+        const index = this.connections.findIndex(connection => connection.socket === socket);
+        if (index >= 0) this.connections.splice(index, 1);
+        this.notify();
+      },
+    },
+  });
+
+  get url() { return `http://127.0.0.1:${this.server.port}`; }
+
+  private answer(tool: string, body: Record<string, unknown>) {
+    const id = String(body.id ?? "");
+    const ticket = this.tickets.get(id);
+    switch (tool) {
+      case "claim_task":
+        if (ticket?.status !== "queued") return { claimed_now: false, status: ticket?.status ?? "missing" };
+        ticket.status = "running";
+        return { claimed_now: true, status: "running", body: ticket.body };
+      case "finish_task":
+        if (ticket) ticket.status = String(body.status);
+        return { id, status: body.status };
+      case "reply":
+        return { id: this.nextMessage++, at: new Date().toISOString() };
+      default:
+        return { ok: true };
+    }
+  }
+
+  private notify() {
+    this.waiters = this.waiters.filter(waiter => {
+      if (!waiter.test()) return true;
+      waiter.resolve();
+      return false;
+    });
+  }
+
+  /** Resolves when the condition holds, checked after every request or connection change. */
+  until(test: () => boolean, milliseconds = 15000, what = "condition"): Promise<void> {
+    if (test()) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${what}`)), milliseconds);
+      this.waiters.push({ test, resolve: () => { clearTimeout(timer); resolve(); } });
+    });
+  }
+
+  call(tool: string, test: (call: Recorded) => boolean = () => true, milliseconds?: number): Promise<Recorded> {
+    const find = () => this.calls.find(call => call.tool === tool && test(call));
+    return this.until(() => Boolean(find()), milliseconds, `a ${tool} call`).then(() => find()!);
+  }
+
+  connected(milliseconds?: number) {
+    return this.until(() => this.connections.length > 0, milliseconds, "a WebSocket connection");
+  }
+
+  /** Sends an event to every connected client. */
+  push(event: Record<string, unknown>) {
+    for (const { socket } of this.connections) socket.send(JSON.stringify(event));
+  }
+
+  assign(worker: string, id: string, body: string) {
+    this.tickets.set(id, { body, status: "queued" });
+    this.push({ kind: "assigned", id, worker, status: "queued" });
+  }
+
+  message(peer: string, body: string, options: { ticket_id?: string; note?: boolean; sender?: string } = {}) {
+    const message_id = this.nextMessage++;
+    this.push({ kind: "message", message_id, peer, sender: options.sender ?? "operator", body,
+      ticket_id: options.ticket_id ?? null, note: options.note ?? false, at: new Date().toISOString() });
+    return message_id;
+  }
+
+  stopTicket(ticket_id: string) {
+    this.push({ kind: "stop", ticket_id, message_id: this.nextMessage++ });
+  }
+
+  stop() { this.server.stop(true); }
+}

@@ -154,6 +154,8 @@ for line in sys.stdin:
         result = {}
     elif method == "thread/start":
         assert params["approvalPolicy"] == "never"
+        with Path("starts").open("a") as starts:
+            starts.write(method + "\n")
         result = {"thread": {"id": "test-thread"}}
     elif method == "turn/start":
         assert params["sandboxPolicy"]["networkAccess"] is False
@@ -198,7 +200,8 @@ for line in sys.stdin:
                 worker = await asyncio.create_subprocess_exec(
                     BUN, str(Path(__file__).with_name("ts") / "codex-worker.ts"),
                     "--actor", "B", "--broker", url, "--token-file", str(keys / "B.token"),
-                    "--cwd", str(root), "--codex", str(mock), "--timeout", "10")
+                    "--cwd", str(root), "--codex", str(mock), "--timeout", "10",
+                    "--thread-file", str(root / "B.thread"))
                 stack.push_async_callback(stop, worker)
                 self.assertEqual((await claude.event())["ticket_id"], "claude-task")
                 for expected in ("codex-review", "codex-error"):
@@ -207,6 +210,9 @@ for line in sys.stdin:
                 self.assertEqual((await lead.tool("get_task", id="codex-error"))["status"], "failed")
                 self.assertEqual((await lead.tool("get_task", id="already-running"))["status"], "running")
                 self.assertEqual((root / "runs").read_text().splitlines(), ["codex-review", "codex-error"])
+                # One App Server process and one thread serve every ticket.
+                self.assertEqual((root / "starts").read_text().splitlines(), ["thread/start"])
+                self.assertEqual((root / "B.thread").read_text().strip(), "test-thread")
 
     async def test_coordinator_workers(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -245,7 +251,7 @@ for line in sys.stdin:
                 url = await serve(stack)
                 a, b = await asyncio.gather(*(Peer.launch(role, url, files[role], stack) for role in ("A", "B")))
                 self.assertEqual({x["name"] for x in (await b.rpc("tools/list", {}))["tools"]},
-                                 {"list_tasks","get_task","claim_task","finish_task"})
+                                 {"list_tasks","get_task","claim_task","finish_task","reply"})
                 await a.tool("assign_task", id="one", worker="B", body="Review document")
                 self.assertEqual((await b.event())["ticket_id"], "one")
                 await a.tool("assign_task", id="two", worker="C", body="Summarize text")
