@@ -4,6 +4,12 @@
 //   hold   - keeps the turn running until turn/steer with "finish" or turn/interrupt
 //   big    - answers and reports 90% of the context window used
 //   die    - exits while the turn runs
+//   slowstart   - answers turn/start after $FAKE_CODEX_START_DELAY ms (default 800)
+//   failstart   - turn/start returns a JSON-RPC error
+//   racecomplete - turn/interrupt completes the turn normally first, then fails as "no active turn"
+//   hangsteer   - turn/steer is never answered
+// Compaction turns complete after $FAKE_CODEX_COMPACT_DELAY ms (default 0); "compaction/completed"
+// is logged just before their turn/completed.
 // Threads it starts are remembered in $FAKE_CODEX_LOG.threads, so thread/resume works across runs.
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -16,7 +22,13 @@ if (Object.keys(process.env).some(name => name.startsWith("TICKET_"))) process.e
 const pid = process.pid;
 let turns = 0;
 let thread = "";
-let running: { id: string; ticket: string } | undefined;
+let running: { id: string; ticket: string; body: string } | undefined;
+const startDelay = Number(process.env.FAKE_CODEX_START_DELAY ?? 800);
+const compactDelay = Number(process.env.FAKE_CODEX_COMPACT_DELAY ?? 0);
+
+function note(method: string) {
+  appendFileSync(log, JSON.stringify({ pid, method, params: {} }) + "\n");
+}
 
 function send(message: Record<string, unknown>) {
   process.stdout.write(JSON.stringify(message) + "\n");
@@ -59,22 +71,27 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     const text: string = params.input[0].text;
     const ticket = text.split("\n")[0].replace("Ticket ", "");
     const body = text.split("\n\n").slice(1).join("\n\n");
-    running = { id: `turn-${++turns}-${pid}`, ticket };
-    reply({ turn: { id: running.id, status: "inProgress", items: [] } });
-    send({ method: "turn/started", params: { threadId: thread, turn: { id: running.id, status: "inProgress", items: [] } } });
-    if (body.includes("die")) process.exit(3);
-    if (body.includes("big")) {
-      send({ method: "thread/tokenUsage/updated", params: { threadId: thread, turnId: running.id, tokenUsage: {
-        last: { totalTokens: 90_000, inputTokens: 85_000, outputTokens: 5_000, cachedInputTokens: 0, reasoningOutputTokens: 0 },
-        total: { totalTokens: 90_000, inputTokens: 85_000, outputTokens: 5_000, cachedInputTokens: 0, reasoningOutputTokens: 0 },
-        modelContextWindow: 100_000 } } });
-    }
-    if (body.includes("quick") || body.includes("big")) complete("completed", `Done ${ticket}`);
+    if (body.includes("failstart")) { fail("turn/start refused: another turn is still active"); continue; }
+    const turn = { id: `turn-${++turns}-${pid}`, ticket, body };
+    const begin = () => {
+      running = turn;
+      reply({ turn: { id: turn.id, status: "inProgress", items: [] } });
+      send({ method: "turn/started", params: { threadId: thread, turn: { id: turn.id, status: "inProgress", items: [] } } });
+      after(body);
+    };
+    if (body.includes("slowstart")) setTimeout(begin, startDelay);
+    else begin();
   } else if (method === "turn/steer") {
+    if (running?.body.includes("hangsteer")) continue;
     if (!running || params.expectedTurnId !== running.id || params.threadId !== thread) { fail("no active turn"); continue; }
     reply({ turnId: running.id });
     if (params.input[0].text.includes("finish")) complete("completed", `Finished after steer: ${params.input[0].text}`);
   } else if (method === "turn/interrupt") {
+    if (running?.body.includes("racecomplete")) {
+      complete("completed", `Done ${running.ticket}`);
+      fail("no active turn to interrupt");
+      continue;
+    }
     if (!running || params.turnId !== running.id || params.threadId !== thread) { fail("no active turn"); continue; }
     reply({});
     complete("interrupted");
@@ -82,8 +99,23 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     reply({});
     const compact = `compact-${++turns}-${pid}`;
     send({ method: "turn/started", params: { threadId: thread, turn: { id: compact, status: "inProgress", items: [] } } });
-    send({ method: "turn/completed", params: { threadId: thread, turn: { id: compact, status: "completed", items: [] } } });
+    setTimeout(() => {
+      note("compaction/completed");
+      send({ method: "turn/completed", params: { threadId: thread, turn: { id: compact, status: "completed", items: [] } } });
+    }, compactDelay);
   } else {
     send({ id, error: { code: -32601, message: `unknown method ${method}` } });
   }
+}
+
+function after(body: string) {
+  if (!running) return;
+  if (body.includes("die")) process.exit(3);
+  if (body.includes("big")) {
+    send({ method: "thread/tokenUsage/updated", params: { threadId: thread, turnId: running.id, tokenUsage: {
+      last: { totalTokens: 90_000, inputTokens: 85_000, outputTokens: 5_000, cachedInputTokens: 0, reasoningOutputTokens: 0 },
+      total: { totalTokens: 90_000, inputTokens: 85_000, outputTokens: 5_000, cachedInputTokens: 0, reasoningOutputTokens: 0 },
+      modelContextWindow: 100_000 } } });
+  }
+  if (body.includes("quick") || body.includes("big")) complete("completed", `Done ${running.ticket}`);
 }

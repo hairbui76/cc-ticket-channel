@@ -4,7 +4,8 @@ import type { ServerWebSocket } from "bun";
 
 export type Recorded = { tool: string; body: Record<string, unknown>; headers: Record<string, string>; at: number };
 export type Connection = { headers: Record<string, string>; socket: ServerWebSocket<{ headers: Record<string, string> }> };
-type Handler = (tool: string, body: Record<string, unknown>) => { status?: number; json: unknown } | undefined;
+type Answer = { status?: number; json: unknown } | undefined;
+type Handler = (tool: string, body: Record<string, unknown>) => Answer | Promise<Answer>;
 
 const headerNames = ["authorization", "x-ticket-actor", "x-ticket-client", "x-ticket-session"];
 
@@ -35,7 +36,7 @@ export class FakeBroker {
       const body = await request.json() as Record<string, unknown>;
       this.calls.push({ tool: match[1], body, headers: pick(request), at: performance.now() });
       this.notify();
-      const custom = this.handler?.(match[1], body);
+      const custom = await this.handler?.(match[1], body);
       if (custom) return Response.json(custom.json, { status: custom.status ?? 200 });
       return Response.json(this.answer(match[1], body));
     },

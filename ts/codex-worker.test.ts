@@ -27,12 +27,12 @@ function setup() {
   const requests = (method?: string): Logged[] => existsSync(log)
     ? readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(entry => !method || entry.method === method)
     : [];
-  function start(timeout = 30) {
+  function start(timeout = 30, extra: { args?: string[]; env?: Record<string, string> } = {}) {
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
     const worker = Bun.spawn(["bun", "ts/codex-worker.ts", "--actor", "B", "--broker", broker.url,
       "--token-file", join(dir, "B.token"), "--cwd", dir, "--codex", codex, "--timeout", String(timeout),
-      "--thread-file", join(dir, "state", "B.thread")],
-      { cwd: root, env: { ...env, FAKE_CODEX_LOG: log }, stdout: "inherit", stderr: "pipe" });
+      "--thread-file", join(dir, "state", "B.thread"), ...extra.args ?? []],
+      { cwd: root, env: { ...env, FAKE_CODEX_LOG: log, ...extra.env }, stdout: "inherit", stderr: "pipe" });
     let stderr = "";
     const collected = (async () => {
       for await (const chunk of worker.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk);
@@ -208,13 +208,14 @@ describe("codex worker", () => {
 
   test("compacts the thread before the next ticket when the context is mostly used", async () => {
     const { broker, requests, start } = setup();
-    start();
+    start(30, { env: { FAKE_CODEX_COMPACT_DELAY: "700" } });
     await broker.connected();
     broker.assign("B", "t1", "big");
     broker.assign("B", "t2", "quick");
     await broker.call("finish_task", call => call.body.id === "t2");
     const methods = requests().map(entry => entry.method).filter(method => method !== "initialized");
-    expect(methods).toEqual(["initialize", "thread/start", "turn/start", "thread/compact/start", "turn/start"]);
+    // The next turn starts only after the compaction turn completed.
+    expect(methods).toEqual(["initialize", "thread/start", "turn/start", "thread/compact/start", "compaction/completed", "turn/start"]);
     expect(broker.calls.filter(call => call.tool === "finish_task").map(call => call.body.status)).toEqual(["done", "done"]);
   }, 30000);
 
@@ -229,5 +230,169 @@ describe("codex worker", () => {
     expect(String(finished.body.result)).toContain("Codex App Server exited");
     expect(requests("initialize")).toHaveLength(1);
     expect(await stderr()).toContain("Not respawning");
+  }, 30000);
+
+  test("reports any App Server error as a failed ticket and goes on", async () => {
+    const { broker, requests, start } = setup();
+    start();
+    await broker.connected();
+    broker.assign("B", "t1", "failstart");
+    broker.assign("B", "t2", "quick");
+    const failed = await broker.call("finish_task", call => call.body.id === "t1");
+    expect(failed.body.status).toBe("failed");
+    expect(String(failed.body.result)).toContain("Codex App Server error: turn/start: turn/start refused");
+    expect((await broker.call("finish_task", call => call.body.id === "t2")).body.status).toBe("done");
+    expect(new Set(requests().map(entry => entry.pid)).size).toBe(1);
+  }, 30000);
+
+  test("a timeout whose interrupt loses the race reports the completed turn", async () => {
+    const { broker, requests, start } = setup();
+    start(1);
+    await broker.connected();
+    broker.assign("B", "t1", "hold racecomplete");
+    const finished = await broker.call("finish_task");
+    expect(finished.body).toEqual({ id: "t1", status: "done", result: "Done t1" });
+    expect(requests("turn/interrupt")).toHaveLength(1);
+  }, 30000);
+
+  test("a stop that arrives while turn/start is pending interrupts the turn once it starts", async () => {
+    const { broker, requests, start, until } = setup();
+    start();
+    await broker.connected();
+    broker.assign("B", "t1", "hold slowstart");
+    await until(() => requests("turn/start").length === 1, "turn/start");
+    broker.stopTicket("t1");
+    const finished = await broker.call("finish_task");
+    expect(finished.body).toEqual({ id: "t1", status: "failed", result: "Stopped by operator" });
+    const reply = await broker.call("reply");
+    expect(reply.body).toEqual({ body: "Stopped ticket t1: the turn was interrupted and the ticket reported as failed.", ticket_id: "t1" });
+    expect(requests("turn/interrupt")).toHaveLength(1);
+    await Bun.sleep(300);
+    expect(broker.calls.filter(call => call.tool === "reply")).toHaveLength(1);
+  }, 30000);
+
+  test("a message that arrives while turn/start is pending is steered once the turn starts", async () => {
+    const { broker, requests, start, until } = setup();
+    start();
+    await broker.connected();
+    broker.assign("B", "t1", "hold slowstart");
+    await until(() => requests("turn/start").length === 1, "turn/start");
+    broker.message("B", "finish please", { ticket_id: "t1" });
+    const reply = await broker.call("reply");
+    expect(reply.body).toEqual({ body: "Steer delivered to the running turn.", ticket_id: "t1" });
+    const finished = await broker.call("finish_task");
+    expect(finished.body).toEqual({ id: "t1", status: "done", result: "Finished after steer: finish please" });
+  }, 30000);
+
+  test("a stop during compaction skips the turn", async () => {
+    const { broker, requests, start, until } = setup();
+    start(30, { env: { FAKE_CODEX_COMPACT_DELAY: "1500" } });
+    await broker.connected();
+    broker.assign("B", "t1", "big");
+    broker.assign("B", "t2", "hold");
+    await until(() => requests("thread/compact/start").length === 1, "compaction");
+    broker.stopTicket("t2");
+    const finished = await broker.call("finish_task", call => call.body.id === "t2");
+    expect(finished.body).toEqual({ id: "t2", status: "failed", result: "Stopped by operator" });
+    const reply = await broker.call("reply");
+    expect(reply.body).toEqual({ body: "Stopped ticket t2 before its turn started; it was reported as failed.", ticket_id: "t2" });
+    expect(requests("turn/start")).toHaveLength(1);
+    expect(requests("turn/interrupt")).toHaveLength(0);
+  }, 30000);
+
+  test("a message during compaction is steered after the turn starts", async () => {
+    const { broker, requests, start, until } = setup();
+    start(30, { env: { FAKE_CODEX_COMPACT_DELAY: "1000" } });
+    await broker.connected();
+    broker.assign("B", "t1", "big");
+    broker.assign("B", "t2", "hold");
+    await until(() => requests("thread/compact/start").length === 1, "compaction");
+    broker.message("B", "finish after compaction");
+    const reply = await broker.call("reply");
+    expect(reply.body).toEqual({ body: "Steer delivered to the running turn.", ticket_id: "t2" });
+    const methods = requests().map(entry => entry.method);
+    expect(methods.indexOf("turn/steer")).toBeGreaterThan(methods.lastIndexOf("turn/start"));
+    expect(methods.lastIndexOf("turn/start")).toBeGreaterThan(methods.indexOf("compaction/completed"));
+    expect((await broker.call("finish_task", call => call.body.id === "t2")).body.status).toBe("done");
+  }, 30000);
+
+  test("a stop that races the turn completing replies once, by outcome", async () => {
+    const { broker, requests, start, until } = setup();
+    start();
+    await broker.connected();
+    broker.assign("B", "t1", "hold racecomplete");
+    await until(() => requests("turn/start").length === 1, "turn/start");
+    await Bun.sleep(200);
+    broker.stopTicket("t1");
+    const finished = await broker.call("finish_task");
+    expect(finished.body.status).toBe("failed");
+    expect(String(finished.body.result)).toBe("Stopped by operator. The turn had already finished:\n\nDone t1");
+    const reply = await broker.call("reply");
+    expect(reply.body).toEqual({ body: "Ticket t1 finished before the stop took effect; it was reported as failed with its result attached.", ticket_id: "t1" });
+    await Bun.sleep(300);
+    expect(broker.calls.filter(call => call.tool === "reply")).toHaveLength(1);
+  }, 30000);
+
+  test("claims nothing after the App Server died", async () => {
+    const { broker, requests, start, until } = setup();
+    let release = () => {};
+    // A slow reply keeps the worker busy, so it waits before exiting after the App Server dies.
+    broker.handler = tool => tool === "reply"
+      ? new Promise(resolve => { release = () => resolve(undefined); setTimeout(release, 5000); })
+      : undefined;
+    const { worker, stderr } = start();
+    await broker.connected();
+    await until(() => requests("initialize").length === 1, "initialize");
+    broker.message("B", "Are you there?");
+    await broker.call("reply");
+    process.kill(requests("initialize")[0].pid, "SIGKILL");
+    await Bun.sleep(300);
+    broker.assign("B", "t2", "quick");
+    await Bun.sleep(500);
+    release();
+    expect(await worker.exited).not.toBe(0);
+    expect(await stderr()).toContain("Not respawning");
+    expect(broker.calls.filter(call => call.tool === "claim_task")).toHaveLength(0);
+  }, 30000);
+
+  test("a message about another ticket is not steered into the running turn", async () => {
+    const { broker, requests, start, until } = setup();
+    start();
+    await broker.connected();
+    broker.assign("B", "t1", "hold");
+    await until(() => requests("turn/start").length === 1, "turn/start");
+    broker.message("B", "About the other one", { ticket_id: "t5" });
+    const reply = await broker.call("reply");
+    expect(reply.body).toEqual({ body: "Ticket t5 is not running on this worker; nothing to steer.", ticket_id: "t5" });
+    expect(requests("turn/steer")).toHaveLength(0);
+  }, 30000);
+
+  test("a hung App Server request times out instead of blocking chat", async () => {
+    const { broker, requests, start, until } = setup();
+    start(30, { args: ["--rpc-timeout", "1"] });
+    await broker.connected();
+    broker.assign("B", "t1", "hold hangsteer");
+    await until(() => requests("turn/start").length === 1, "turn/start");
+    broker.message("B", "Hello");
+    const reply = await broker.call("reply");
+    expect(reply.body).toEqual({ body: "Could not steer the running turn: turn/steer got no answer within 1 s", ticket_id: "t1" });
+    broker.message("B", "Second");
+    await broker.until(() => broker.calls.filter(call => call.tool === "reply").length === 2, 15000, "second reply");
+  }, 30000);
+
+  test("saves the thread ID only after the first turn has started", async () => {
+    const { broker, dir, requests, start } = setup();
+    const first = start();
+    await broker.connected();
+    expect(existsSync(join(dir, "state", "B.thread"))).toBe(false);
+    first.worker.kill("SIGTERM");
+    await first.worker.exited;
+    start();
+    await broker.until(() => broker.connections.length === 1, 15000, "a reconnect");
+    expect(requests("thread/start")).toHaveLength(2);
+    expect(requests("thread/resume")).toHaveLength(0);
+    broker.assign("B", "t1", "quick");
+    await broker.call("finish_task");
+    expect(readFileSync(join(dir, "state", "B.thread"), "utf8").trim()).toBe(`thread-${requests("thread/start")[1].pid}`);
   }, 30000);
 });

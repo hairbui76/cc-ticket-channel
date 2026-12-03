@@ -7,7 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import WebSocket from "ws";
 import { actorId, coordinator, isObject, RequestError } from "./auth";
-import { AppServerExited, CodexSession } from "./codex-app-server";
+import { AppServerExited, CodexSession, type Outcome } from "./codex-app-server";
 
 type Credential = {
   renewable: boolean;
@@ -68,6 +68,7 @@ type Options = {
   timeout: number;
   codex: string;
   threadFile: string;
+  rpcTimeout: number;
   credential: Credential;
 };
 
@@ -75,6 +76,9 @@ type Options = {
 const SESSION_ID = randomUUID();
 const IDLE_REPLY = "No running turn to steer; assign a ticket instead.";
 const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+
+/** A claimed ticket. Operator steers wait in `steers` until its turn starts; `stop` skips or interrupts it. */
+type Job = { id: string; stop: boolean; started: boolean; steers: string[] };
 
 const report = (message: string) => console.error(`[ticket-codex] ${message}`);
 
@@ -87,10 +91,11 @@ function config(): Options | undefined {
     socket: { type: "string", default: process.env.TICKET_SOCKET },
     cwd: { type: "string" }, codex: { type: "string", default: "codex" },
     "thread-file": { type: "string" },
+    "rpc-timeout": { type: "string", default: "60" },
     timeout: { type: "string", default: "1800" }, help: { type: "boolean" },
   } });
   if (values.help) {
-    console.log("Usage: bun run codex-worker --actor ID --cwd PROJECT [--broker URL] [--token-file PATH | --oauth-config PATH] [--socket PATH] [--codex COMMAND] [--timeout SECONDS] [--thread-file PATH]");
+    console.log("Usage: bun run codex-worker --actor ID --cwd PROJECT [--broker URL] [--token-file PATH | --oauth-config PATH] [--socket PATH] [--codex COMMAND] [--timeout SECONDS] [--thread-file PATH] [--rpc-timeout SECONDS]");
     return;
   }
   const { actor } = values;
@@ -104,6 +109,8 @@ function config(): Options | undefined {
   broker.pathname = broker.pathname.replace(/\/+$/, "") + "/";
   const codex = Bun.which(values.codex);
   const timeout = Number(values.timeout);
+  const rpcTimeout = Number(values["rpc-timeout"]);
+  if (!Number.isFinite(rpcTimeout) || rpcTimeout <= 0 || rpcTimeout > 3600) throw new Error("Expected --rpc-timeout between 0 and 3600 seconds");
   if (!values.cwd || !statSync(values.cwd).isDirectory() || !codex ||
       !Number.isFinite(timeout) || timeout <= 0 || timeout > 2_147_483) {
     throw new Error("Provide an existing --cwd, a valid timeout and an installed Codex CLI");
@@ -120,7 +127,8 @@ function config(): Options | undefined {
     credential = { renewable: false, get: async () => key, invalidate() {} };
   }
   const threadFile = values["thread-file"] ?? join(homedir(), ".ticket-channel", actor + ".thread");
-  return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, codex, threadFile, credential };
+  return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, codex, threadFile,
+    rpcTimeout: rpcTimeout * 1000, credential };
 }
 
 class Worker {
@@ -129,7 +137,8 @@ class Worker {
   private processing?: Promise<void>;
   private chat: Promise<void> = Promise.resolve();
   private seenMessages = new Set<string>();
-  private stopRequests = new Set<string>();
+  /** The claimed ticket, from claim until it is reported. */
+  private job?: Job;
   private abort = new AbortController();
   private signal = this.abort.signal;
 
@@ -179,12 +188,17 @@ class Worker {
     }
   }
 
-  private reply(body: string, ticket?: string) {
-    return this.operation("reply", ticket ? { body, ticket_id: ticket } : { body });
+  private async reply(body: string, ticket?: string): Promise<void> {
+    await this.operation("reply", ticket ? { body, ticket_id: ticket } : { body });
+  }
+
+  private async finish(id: string, status: "done" | "failed", result: string) {
+    await this.operation("finish_task", { id, status, result: Array.from(result.trim()).slice(0, 12000).join("") });
+    report(`Reported ticket ${id} as ${status}`);
   }
 
   private async processQueue() {
-    while (this.queue.length && !this.signal.aborted) {
+    while (this.queue.length && !this.signal.aborted && this.session.alive) {
       const id = this.queue.shift()!;
       try {
         const claim = await this.operation("claim_task", { id });
@@ -192,70 +206,108 @@ class Worker {
           report(`Ticket ${id} was already claimed or finished`);
           continue;
         }
-        const { cwd, timeout } = this.options;
-        let outcome;
-        try {
-          outcome = await this.session.runTicket(id, claim.body, timeout, cwd);
-        } catch (error) {
-          if (!(error instanceof AppServerExited)) throw error;
-          await this.operation("finish_task", { id, status: "failed",
-            result: `${error.message}. The worker stopped and does not respawn it; inspect the workspace before retrying.` });
-          report(`Reported ticket ${id} as failed`);
+        if (!this.session.alive) {
+          await this.finish(id, "failed", "Codex App Server exited before the ticket started. The worker stopped and does not respawn it.");
           break;
         }
-        const stopped = this.stopRequests.has(id);
-        if (stopped) {
-          const result = outcome.interrupted ? "Stopped by operator"
-            : `Stopped by operator. The turn had already finished:\n\n${outcome.result.trim()}`;
-          await this.operation("finish_task", { id, status: "failed", result: Array.from(result).slice(0, 12000).join("") });
-          report(`Reported ticket ${id} as stopped by the operator`);
-          this.stopRequests.delete(id);
-          await this.reply(`Stopped ticket ${id}: the turn was interrupted and the ticket reported as failed.`, id);
-          continue;
+        const job: Job = { id, stop: false, started: false, steers: [] };
+        this.job = job;
+        const { cwd, timeout } = this.options;
+        let outcome: Outcome | undefined;
+        try {
+          await this.session.compactIfNeeded();
+          if (!job.stop) {
+            await this.session.startTurn(id, claim.body, cwd);
+            job.started = true;
+            if (job.stop) await this.interruptFor(job);
+            else this.serialize(() => this.flushSteers(job));
+            outcome = await this.session.finishTurn(timeout);
+          }
+        } catch (error) {
+          if (error instanceof AppServerExited) {
+            this.job = undefined;
+            await this.finish(id, "failed", `${error.message}. The worker stopped and does not respawn it; inspect the workspace before retrying.`);
+            break;
+          }
+          outcome = { status: "failed", result: `Codex App Server error: ${error instanceof Error ? error.message : "request failed"}. `
+            + "Inspect the workspace before retrying." };
         }
-        await this.operation("finish_task", {
-          id, status: outcome.status, result: Array.from(outcome.result.trim()).slice(0, 12000).join(""),
-        });
-        report(`Reported ticket ${id} as ${outcome.status}`);
+        this.job = undefined;
+        const undelivered = job.steers.splice(0);
+        if (job.stop) {
+          await this.finish(id, "failed", !job.started || outcome?.interrupted ? "Stopped by operator"
+            : `Stopped by operator. The turn had already finished:\n\n${outcome?.result.trim() ?? ""}`);
+          await this.reply(!job.started ? `Stopped ticket ${id} before its turn started; it was reported as failed.`
+            : outcome?.interrupted ? `Stopped ticket ${id}: the turn was interrupted and the ticket reported as failed.`
+            : `Ticket ${id} finished before the stop took effect; it was reported as failed with its result attached.`, id);
+        } else {
+          await this.finish(id, outcome!.status, outcome!.result);
+        }
+        for (const _ of undelivered) await this.reply(`Ticket ${id} ended before its turn could be steered; message not delivered.`, id);
       } catch (error) {
         if (this.signal.aborted) break;
         report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);
       } finally {
         this.pending.delete(id);
-        this.stopRequests.delete(id);
+        if (this.job?.id === id) this.job = undefined;
       }
     }
   }
 
-  /** Operator chat: steer the running turn, or say that nothing is running. */
-  private async onMessage(body: string, ticket: string | undefined) {
-    const running = this.session.runningTicket;
-    let answer = IDLE_REPLY;
-    if (running) {
-      try {
-        if (await this.session.steer(body)) answer = "Steer delivered to the running turn.";
-      } catch (error) {
-        if (error instanceof AppServerExited) throw error;
-        answer = `Could not steer the running turn: ${error instanceof Error ? error.message : "request failed"}`;
-      }
+  /** Steers one operator message into the job's running turn and confirms. */
+  private async steer(job: Job, body: string) {
+    let answer: string;
+    try {
+      answer = this.session.activeTicket === job.id && await this.session.steer(body)
+        ? "Steer delivered to the running turn."
+        : `Ticket ${job.id} already finished; message not delivered.`;
+    } catch (error) {
+      if (error instanceof AppServerExited) throw error;
+      answer = `Could not steer the running turn: ${error instanceof Error ? error.message : "request failed"}`;
     }
-    await this.reply(answer, running ?? ticket);
+    await this.reply(answer, job.id);
   }
 
-  /** Operator stop: interrupt the running turn; processQueue reports the ticket and confirms. */
-  private async onStop(ticket: string) {
-    if (this.session.runningTicket !== ticket) {
-      await this.reply(`Ticket ${ticket} is not running on this worker; nothing to stop.`, ticket);
-      return;
-    }
-    this.stopRequests.add(ticket);
+  /** Delivers messages that arrived while the ticket was being claimed, compacted or started. */
+  private async flushSteers(job: Job) {
+    while (job.steers.length && !job.stop) await this.steer(job, job.steers.shift()!);
+  }
+
+  /** Interrupts the job's turn. A failure is reported only while that turn is still running. */
+  private async interruptFor(job: Job) {
     try {
       await this.session.interrupt();
     } catch (error) {
       if (error instanceof AppServerExited) throw error;
-      this.stopRequests.delete(ticket);
-      await this.reply(`Could not stop ticket ${ticket}: ${error instanceof Error ? error.message : "request failed"}`, ticket);
+      if (this.session.activeTicket !== job.id) return; // the turn just ended; processQueue reports it
+      await this.reply(`Could not interrupt ticket ${job.id}: ${error instanceof Error ? error.message : "request failed"}. `
+        + "It will be reported as stopped when the turn ends.", job.id);
     }
+  }
+
+  /** Operator chat: steer the running turn, hold it until the turn starts, or say that nothing runs. */
+  private async onMessage(body: string, ticket: string | undefined) {
+    const job = this.job;
+    if (!job) return this.reply(IDLE_REPLY, ticket);
+    if (ticket && ticket !== job.id) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to steer.`, ticket);
+    if (job.stop) return this.reply(`Ticket ${job.id} is being stopped; message not delivered.`, job.id);
+    if (!job.started) {
+      job.steers.push(body);
+      return;
+    }
+    await this.steer(job, body);
+  }
+
+  /** Operator stop: interrupt the turn, or skip it if it has not started; processQueue reports and confirms. */
+  private async onStop(ticket: string) {
+    const job = this.job;
+    if (job?.id !== ticket) {
+      await this.reply(`Ticket ${ticket} is not running on this worker; nothing to stop.`, ticket);
+      return;
+    }
+    if (job.stop) return;
+    job.stop = true;
+    if (job.started) await this.interruptFor(job);
   }
 
   /** Runs chat and stop handling one at a time, in arrival order. */
@@ -290,7 +342,8 @@ class Worker {
   private consume(ws: WebSocket, message: WebSocket.RawData) {
     let event: unknown;
     try { event = JSON.parse(message.toString()); } catch { return; }
-    if (!isObject(event)) return;
+    // After the App Server died the worker only reports what it holds; it accepts nothing new.
+    if (!isObject(event) || !this.session.alive) return;
     if (event.kind === "message" || event.kind === "stop") {
       this.consumeOperator(event);
       return;
@@ -390,7 +443,8 @@ try {
     process.once("SIGTERM", stop);
     let session: CodexSession | undefined;
     try {
-      session = await CodexSession.start({ command: options.codex, cwd: options.cwd, threadFile: options.threadFile, log: report });
+      session = await CodexSession.start({ command: options.codex, cwd: options.cwd, threadFile: options.threadFile, log: report,
+        rpcTimeout: options.rpcTimeout });
       const running = session;
       // Shutting down ends the App Server at once, so a running turn does not hold the exit.
       abort.signal.addEventListener("abort", () => { void running.close(); }, { once: true });

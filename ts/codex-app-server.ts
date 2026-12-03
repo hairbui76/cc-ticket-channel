@@ -8,7 +8,7 @@ import { isObject } from "./auth";
 type Process = ChildProcessByStdio<Writable, Readable, null>;
 export type Outcome = { status: "done" | "failed"; result: string; interrupted?: boolean };
 type RpcMessage = Record<string, unknown>;
-type Pending = { method: string; resolve: (value: RpcMessage) => void; reject: (error: Error) => void };
+type Pending = { method: string; resolve: (value: RpcMessage) => void; reject: (error: Error) => void; timer?: ReturnType<typeof setTimeout> };
 type Turn = {
   answer: string;
   completed?: RpcMessage;
@@ -22,7 +22,6 @@ const DEVELOPER_INSTRUCTIONS = "Handle each broker ticket in the assigned worksp
   + "and your normal permissions.";
 /** Compact before the next ticket once the last request used this share of the context window. */
 const COMPACT_AT = 0.8;
-const COMPACT_TIMEOUT = 10 * 60_000;
 const INTERRUPT_GRACE = 60_000;
 
 /** The App Server process ended. The worker exits instead of starting another session. */
@@ -62,6 +61,10 @@ export type SessionOptions = {
   /** Holds the thread ID between runs of the same worker. */
   threadFile: string;
   log?: (message: string) => void;
+  /** Milliseconds to wait for any App Server response. */
+  rpcTimeout?: number;
+  /** Milliseconds to wait for a compaction to finish before starting the next turn anyway. */
+  compactTimeout?: number;
 };
 
 /**
@@ -76,13 +79,19 @@ export class CodexSession {
   private turns = new Map<string, Turn>();
   private dead?: AppServerExited;
   private thread = "";
+  /** False until the thread ID is in the thread file; it is written once the first turn has started. */
+  private saved = false;
   private active?: { turnId: string; ticket: string };
   private contextShare = 0;
-  private compaction?: () => void;
+  private compaction?: { turnId?: string; done: () => void };
   private log: (message: string) => void;
+  private rpcTimeout: number;
+  private compactTimeout: number;
 
   private constructor(private child: Process, private options: SessionOptions) {
     this.log = options.log ?? (() => {});
+    this.rpcTimeout = options.rpcTimeout ?? 60_000;
+    this.compactTimeout = options.compactTimeout ?? 10 * 60_000;
     let launchError: Error | undefined;
     child.on("error", error => { launchError = error; });
     child.stdin.on("error", () => {});
@@ -93,10 +102,10 @@ export class CodexSession {
         reader.close();
         const reason = launchError?.message ?? (signal ? `signal ${signal}` : `exit code ${code}`);
         this.dead = new AppServerExited(`Codex App Server exited (${reason})`);
-        for (const call of this.calls.values()) call.reject(this.dead);
+        for (const call of this.calls.values()) { clearTimeout(call.timer); call.reject(this.dead); }
         this.calls.clear();
         for (const turn of this.turns.values()) turn.done?.();
-        this.compaction?.();
+        this.compaction?.done();
         resolve(this.dead);
       });
     });
@@ -118,7 +127,8 @@ export class CodexSession {
   }
 
   get threadId() { return this.thread; }
-  get runningTicket() { return this.active?.ticket; }
+  /** The ticket whose turn is running now, after turn/start returned. */
+  get activeTicket() { return this.active?.ticket; }
   get alive() { return !this.dead; }
 
   private async open() {
@@ -136,10 +146,14 @@ export class CodexSession {
           + `${error instanceof Error ? error.message : "request failed"}. Not starting a new session; `
           + "the owner decides whether to remove the thread file.");
       }
+      this.saved = true;
+      // No request reports token usage. A thread/tokenUsage/updated notification around the resume, or
+      // the first turn, sets contextShare; until then the next compaction check sees 0.
       this.log(`Resumed Codex thread ${this.thread}`);
     } else {
+      // The thread file is written only after the first turn starts, so a resume never points at a
+      // thread whose rollout may not have been written yet.
       this.thread = id(object((await this.call("thread/start", settings)).thread).id);
-      writeThreadId(threadFile, this.thread);
       this.log(`Started Codex thread ${this.thread}`);
     }
   }
@@ -155,15 +169,21 @@ export class CodexSession {
     return this.send({ method, params });
   }
 
-  call(method: string, params: RpcMessage): Promise<RpcMessage> {
+  call(method: string, params: RpcMessage, timeout = this.rpcTimeout): Promise<RpcMessage> {
     if (this.dead) return Promise.reject(this.dead);
     const requestId = ++this.sequence;
     const result = new Promise<RpcMessage>((resolve, reject) => {
-      this.calls.set(requestId, { method, resolve, reject });
+      const call: Pending = { method, resolve, reject };
+      call.timer = setTimeout(() => {
+        this.calls.delete(requestId);
+        reject(new Error(`${method} got no answer within ${Math.round(timeout / 1000)} s`));
+      }, timeout);
+      this.calls.set(requestId, call);
     });
     this.send({ id: requestId, method, params }).catch(error => {
       const call = this.calls.get(requestId);
       this.calls.delete(requestId);
+      clearTimeout(call?.timer);
       call?.reject(error);
     });
     return result;
@@ -188,6 +208,7 @@ export class CodexSession {
       const call = this.calls.get(message.id);
       if (!call) return;
       this.calls.delete(message.id);
+      clearTimeout(call.timer);
       if (isObject(message.error)) {
         call.reject(new Error(`${call.method}: ${message.error.message ?? "request failed"}`));
       } else if (!isObject(message.result)) {
@@ -204,9 +225,13 @@ export class CodexSession {
       if (isObject(item) && item.type === "agentMessage" && item.phase !== "commentary" && typeof item.text === "string") {
         this.turn(params.turnId).answer = item.text;
       }
+    } else if (method === "turn/started" && isObject(params.turn) && typeof params.turn.id === "string") {
+      if (this.compaction && !this.compaction.turnId && params.turn.id !== this.active?.turnId) this.compaction.turnId = params.turn.id;
     } else if (method === "turn/completed" && isObject(params.turn) && typeof params.turn.id === "string") {
-      if (this.compaction && params.turn.id !== this.active?.turnId) {
-        this.compaction();
+      const compaction = this.compaction;
+      if (compaction && params.turn.id !== this.active?.turnId
+          && (!compaction.turnId || compaction.turnId === params.turn.id)) {
+        compaction.done();
         return;
       }
       const turn = this.turn(params.turn.id);
@@ -230,18 +255,24 @@ export class CodexSession {
     });
   }
 
-  /** Compacts the thread before the next ticket when the context is mostly used. */
-  private async compactIfNeeded() {
+  /**
+   * Compacts the thread when the context is mostly used, and waits for the compaction turn to
+   * complete. If that takes longer than compactTimeout, the share is kept so the next check retries.
+   */
+  async compactIfNeeded() {
     if (this.contextShare < COMPACT_AT) return;
     this.log(`Compacting Codex thread ${this.thread} (${Math.round(this.contextShare * 100)}% of the context window used)`);
-    const finished = new Promise<void>(resolve => {
-      const timer = setTimeout(resolve, COMPACT_TIMEOUT);
-      this.compaction = () => { clearTimeout(timer); resolve(); };
+    let finished = false;
+    const done = new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, this.compactTimeout);
+      this.compaction = { done: () => { clearTimeout(timer); finished = true; resolve(); } };
     });
     try {
       await this.call("thread/compact/start", { threadId: this.thread });
-      await finished;
-      this.contextShare = 0;
+      await done;
+      if (this.dead) throw this.dead;
+      if (finished) this.contextShare = 0;
+      else this.log(`Compaction of thread ${this.thread} did not finish within ${Math.round(this.compactTimeout / 1000)} s`);
     } catch (error) {
       if (error instanceof AppServerExited) throw error;
       this.log(`Compaction failed: ${error instanceof Error ? error.message : "request failed"}`);
@@ -250,10 +281,9 @@ export class CodexSession {
     }
   }
 
-  /** Runs one ticket as a new turn on the session's thread. Throws AppServerExited if the process dies. */
-  async runTicket(ticket: string, body: string, seconds: number, cwd: string): Promise<Outcome> {
+  /** Starts one ticket as a new turn on the session's thread and returns the turn ID. */
+  async startTurn(ticket: string, body: string, cwd: string): Promise<string> {
     if (this.active) throw new Error(`Ticket ${this.active.ticket} is still running`);
-    await this.compactIfNeeded();
     this.turns.clear();
     const turnId = id(object((await this.call("turn/start", {
       threadId: this.thread, cwd, approvalPolicy: "never",
@@ -262,13 +292,30 @@ export class CodexSession {
       input: [{ type: "text", text: `Ticket ${ticket}\n\n${body}`, text_elements: [] }],
     })).turn).id);
     this.active = { turnId, ticket };
+    if (!this.saved) {
+      writeThreadId(this.options.threadFile, this.thread);
+      this.saved = true;
+    }
     this.log(`Running ticket ${ticket} as turn ${turnId} on Codex thread ${this.thread}`);
+    return turnId;
+  }
+
+  /** Waits for the running turn to end. On timeout it interrupts the turn. Throws AppServerExited if the process dies. */
+  async finishTurn(seconds: number): Promise<Outcome> {
+    const active = this.active;
+    if (!active) throw new Error("No turn is running");
+    const { turnId } = active;
     let timedOut = false;
     try {
       if (!await this.waitFor(turnId, seconds * 1000)) {
         if (this.dead) throw this.dead;
         timedOut = true;
-        await this.interrupt();
+        try { await this.interrupt(); }
+        catch (error) {
+          if (error instanceof AppServerExited) throw error;
+          // The turn may have completed just now; the wait below tells.
+          this.log(`Interrupt after timeout failed: ${error instanceof Error ? error.message : "request failed"}`);
+        }
         if (!await this.waitFor(turnId, INTERRUPT_GRACE)) {
           if (this.dead) throw this.dead;
           this.child.kill("SIGKILL");
@@ -277,12 +324,10 @@ export class CodexSession {
       }
       const turn = this.turns.get(turnId)!;
       const completed = turn.completed!;
-      if (timedOut) {
-        return { status: "failed", interrupted: true,
-          result: `Codex timed out after ${seconds} seconds; turn ${turnId} was interrupted. Inspect the workspace before retrying.` };
-      }
       if (completed.status === "interrupted") {
-        return { status: "failed", interrupted: true, result: `Codex turn ${turnId} in thread ${this.thread} was interrupted.` };
+        return { status: "failed", interrupted: true, result: timedOut
+          ? `Codex timed out after ${seconds} seconds; turn ${turnId} was interrupted. Inspect the workspace before retrying.`
+          : `Codex turn ${turnId} in thread ${this.thread} was interrupted.` };
       }
       if (completed.status !== "completed") {
         const error = isObject(completed.error) ? completed.error.message : undefined;
