@@ -396,20 +396,24 @@ describe("codex worker", () => {
     expect(readFileSync(join(dir, "state", "B.thread"), "utf8").trim()).toBe(`thread-${requests("thread/start")[1].pid}`);
   }, 30000);
 
-  test("a session reset (close 4000) interrupts the turn, reports it and exits 3 without reconnecting", async () => {
+  test("a session reset (close 4000) interrupts the turn and exits 3 without any further broker call", async () => {
     const { broker, requests, start, until } = setup();
     const { worker, stderr } = start();
     await broker.connected();
     broker.assign("B", "t1", "hold");
+    broker.assign("B", "t2", "quick");
     await until(() => requests("turn/start").length === 1, "turn/start");
+    broker.message("B", "queued steer while running", { ticket_id: "t1" });
+    await broker.call("reply");
+    const before = broker.calls.length;
     broker.closeAll(4000, "session reset");
-    const finished = await broker.call("finish_task");
-    expect(finished.body).toEqual({ id: "t1", status: "failed", result: "Session reset by operator" });
     expect(await worker.exited).toBe(3);
     expect(requests("turn/interrupt")).toHaveLength(1);
     await Bun.sleep(1500);
+    // Any call with the old session ID would re-pin it, so nothing at all is sent after the reset.
+    expect(broker.calls.slice(before)).toEqual([]);
+    expect(broker.calls.some(call => call.tool === "finish_task")).toBe(false);
     expect(broker.upgrades).toHaveLength(1);
-    expect(broker.calls.some(call => call.tool === "reply")).toBe(false);
     expect(await stderr()).toContain("Session was reset by the operator. Not reconnecting");
   }, 30000);
 

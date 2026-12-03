@@ -178,7 +178,9 @@ class Worker {
     const subject = typeof payload.id === "string" ? payload.id : typeof payload.ticket_id === "string" ? payload.ticket_id : "the operator";
     while (true) {
       this.signal.throwIfAborted();
-      if (this.ended === "pinned") throw new RequestError(409, `Broker rejects this session: ${PINNED}`);
+      // Once the session ended, no call may reach the broker: after a reset any call with this
+      // session ID would re-pin it, and after a pinned-out 409 every call is rejected and audited.
+      if (this.ended) throw new RequestError(409, `Session ended (${this.ended}); not calling the broker`);
       try {
         const key = await this.options.credential.get();
         const response = await fetch(new URL("v1/tools/" + tool, this.options.broker), {
@@ -263,10 +265,9 @@ class Worker {
         }
         this.job = undefined;
         const undelivered = job.steers.splice(0);
-        if (job.ended === "reset") {
-          await this.finish(id, "failed", "Session reset by operator");
-        } else if (job.ended === "pinned") {
-          report(`Ticket ${id} stays running: the broker rejects this worker's session, so it cannot be reported`);
+        if (job.ended) {
+          // No finish_task: the broker fails the actor's running tickets itself when the pin is reset.
+          report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
         } else if (job.stop) {
           await this.finish(id, "failed", !job.started || outcome?.interrupted ? "Stopped by operator"
             : `Stopped by operator. The turn had already finished:\n\n${outcome?.result.trim() ?? ""}`);
@@ -459,8 +460,8 @@ class Worker {
 
   /**
    * The broker ended this session: after a reset (close 4000) or when it rejects the session as
-   * pinned out (409). Nothing reconnects or retries. A running turn is interrupted; after a reset its
-   * ticket is reported failed. Then the worker stops with a distinct exit code.
+   * pinned out (409). Nothing reconnects, retries or calls the broker again. A running turn is
+   * interrupted and its ticket is left to the broker. Then the worker stops with a distinct exit code.
    */
   private endSession(kind: SessionEnd, detail?: string) {
     if (this.ended) return;
