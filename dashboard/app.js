@@ -1,0 +1,1085 @@
+// Ticket broker dashboard. Vanilla ES module, no build step, served under CSP default-src 'self'.
+// Every value from the broker is untrusted text: DOM is built with textContent, never parsed as HTML.
+
+const $ = id => document.getElementById(id);
+const SVG = "http://www.w3.org/2000/svg";
+const TICKET_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+const STATUSES = [
+  { value: "", label: "All" },
+  { value: "queued", label: "Queued", count: c => c.queued },
+  { value: "running", label: "Running", count: c => c.running },
+  { value: "awaiting_ack", label: "Awaiting ack", count: c => c.awaiting_ack },
+  { value: "done", label: "Done", count: c => c.done_today, suffix: " today" },
+  { value: "failed", label: "Failed", count: c => c.failed_today, suffix: " today" },
+];
+const REASONS = { failed: "Failed", awaiting_ack: "Awaiting ack", long_running: "Long running", worker_offline: "Worker offline" };
+const CLIENTS = { "codex-worker": "Codex worker", "claude-channel": "Claude Code", unknown: "Unknown client" };
+
+const state = {
+  view: "overview",
+  overview: null,
+  sessions: [],
+  conversations: [],
+  recent: [],
+  updated: null,
+  tickets: { status: "", worker: "", q: "", items: [], next: null, selected: null, detail: null, drafts: {} },
+  chat: { peer: null, threads: new Map(), unread: {}, peerTickets: [] },
+  history: { kind: "", actor: "", ticket: "", items: [], next: null },
+};
+
+// ------------------------------------------------------------------ helpers
+
+/** Creates an element. props: class, text, on{Event}, dataset, and plain attributes. */
+function h(tag, props = {}, ...children) {
+  const element = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key === "class") element.className = value;
+    else if (key === "text") element.textContent = value;
+    else if (key === "dataset") Object.assign(element.dataset, value);
+    else if (key.startsWith("on")) element.addEventListener(key.slice(2).toLowerCase(), value);
+    else if (value === true) element.setAttribute(key, "");
+    else element.setAttribute(key, String(value));
+  }
+  for (const child of children.flat()) {
+    if (child === null || child === undefined || child === false) continue;
+    element.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return element;
+}
+
+function svg(tag, attributes = {}) {
+  const element = document.createElementNS(SVG, tag);
+  for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, String(value));
+  return element;
+}
+
+const firstLine = text => (text ?? "").split("\n").find(line => line.trim()) ?? "";
+const time = value => (value ? new Date(value) : null);
+const absolute = value => (value ? time(value).toLocaleString() : "—");
+const clock = value => (value ? time(value).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "");
+const relativeFormat = new Intl.RelativeTimeFormat(undefined, { numeric: "auto", style: "short" });
+
+function relative(value) {
+  if (!value) return "—";
+  const seconds = (time(value).getTime() - Date.now()) / 1000;
+  const units = [["day", 86400], ["hour", 3600], ["minute", 60]];
+  for (const [unit, size] of units) {
+    if (Math.abs(seconds) >= size) return relativeFormat.format(Math.round(seconds / size), unit);
+  }
+  return "just now";
+}
+
+function duration(from, to) {
+  if (!from) return "—";
+  const minutes = Math.max(0, Math.round(((to ? time(to) : new Date()) - time(from)) / 60000));
+  if (minutes < 1) return "<1 min";
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  return minutes % 60 ? `${hours} h ${minutes % 60} min` : `${hours} h`;
+}
+
+function timeElement(value, text) {
+  return h("time", { datetime: value ?? undefined, title: absolute(value) }, text ?? relative(value));
+}
+
+function statusPill(status, label) {
+  return h("span", { class: "pill", dataset: { status } }, label ?? status.replace("_", " "));
+}
+
+function dot(online, label) {
+  return h("span", { class: online ? "dot on" : "dot", role: "img", "aria-label": label ?? (online ? "Online" : "Offline") });
+}
+
+function clientLabel(client) {
+  return CLIENTS[client] ?? "Not connected yet";
+}
+
+let toastTimer;
+function toast(message, tone = "info") {
+  const element = $("toast");
+  element.textContent = message;
+  element.dataset.tone = tone;
+  element.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { element.hidden = true; }, tone === "error" ? 6000 : 3500);
+}
+
+function confirmDialog(title, text, action = "Confirm") {
+  const dialog = $("confirm-dialog");
+  $("confirm-title").textContent = title;
+  $("confirm-text").textContent = text;
+  $("confirm-ok").textContent = action;
+  dialog.returnValue = "";
+  dialog.showModal();
+  return new Promise(resolve => dialog.addEventListener("close", () => resolve(dialog.returnValue === "ok"), { once: true }));
+}
+
+function debounce(fn, ms) {
+  let timer;
+  return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), ms); };
+}
+
+// ------------------------------------------------------------------ API
+
+class ApiError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+
+async function api(path, { method = "GET", body } = {}) {
+  const headers = { accept: "application/json" };
+  if (method !== "GET") headers["X-Ticket-Dashboard"] = "1";
+  if (body !== undefined) headers["content-type"] = "application/json";
+  let response;
+  try {
+    response = await fetch(path, { method, headers, credentials: "same-origin",
+      body: body === undefined ? undefined : JSON.stringify(body) });
+  } catch {
+    setLive("down");
+    throw new ApiError(0, "The broker is unreachable");
+  }
+  let data = null;
+  try { data = await response.json(); } catch { /* not JSON */ }
+  if (response.status === 401 && path !== "/api/session") {
+    showSignin();
+    throw new ApiError(401, "Signed out");
+  }
+  if (!response.ok) throw new ApiError(response.status, data?.error ?? `Request failed (HTTP ${response.status})`);
+  return data;
+}
+
+function query(params) {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) if (value !== "" && value != null) search.set(key, String(value));
+  const text = search.toString();
+  return text ? `?${text}` : "";
+}
+
+function fail(error) {
+  if (error instanceof ApiError && error.status === 401) return;
+  toast(error.message, "error");
+}
+
+// ------------------------------------------------------------------ sign-in
+
+function showSignin() {
+  closeStream();
+  $("app").hidden = true;
+  $("signin").hidden = false;
+  $("signin-token").focus();
+}
+
+$("signin-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const input = $("signin-token");
+  const token = input.value.trim();
+  const error = $("signin-error");
+  if (!token) { error.textContent = "Paste the A token."; input.focus(); return; }
+  error.textContent = "";
+  const button = event.submitter ?? event.target.querySelector("button");
+  button.disabled = true;
+  try {
+    const me = await api("/api/session", { method: "POST", body: { token } });
+    input.value = "";
+    await startApp(me);
+  } catch (caught) {
+    error.textContent = caught.status === 401 ? "That token was not accepted. Only the coordinator (A) token can sign in."
+      : caught.status === 429 ? "Too many attempts. Wait a minute and try again." : caught.message;
+    input.select();
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$("signout").addEventListener("click", async () => {
+  try { await api("/api/session", { method: "DELETE" }); } catch { /* signed out anyway */ }
+  showSignin();
+});
+
+async function startApp(me) {
+  $("actor").textContent = me.actor;
+  $("signin").hidden = true;
+  $("app").hidden = false;
+  await refreshAll();
+  openStream();
+  route();
+}
+
+// ------------------------------------------------------------------ live stream
+
+let stream;
+let streamRetry = 1000;
+let streamTimer;
+let streamBroken = false;
+
+function setLive(mode) {
+  const live = $("live");
+  live.dataset.state = mode;
+  $("live-text").textContent = { live: "Live", connecting: "Connecting", reconnecting: "Reconnecting", down: "Broker unreachable" }[mode];
+}
+
+function closeStream() {
+  clearTimeout(streamTimer);
+  stream?.close();
+  stream = undefined;
+}
+
+function openStream() {
+  closeStream();
+  setLive(streamBroken ? "reconnecting" : "connecting");
+  stream = new EventSource("/api/stream");
+  stream.addEventListener("open", () => {
+    setLive("live");
+    streamRetry = 1000;
+    if (streamBroken) {
+      streamBroken = false;
+      refreshAll().catch(fail); // catch up on anything missed while disconnected
+    }
+  });
+  stream.addEventListener("error", () => {
+    streamBroken = true;
+    setLive("reconnecting");
+    if (stream?.readyState !== EventSource.CLOSED) return; // the browser retries by itself
+    closeStream();
+    streamTimer = setTimeout(async () => {
+      try { await api("/api/me"); openStream(); }
+      catch (error) { if (error.status !== 401) { setLive("down"); streamTimer = setTimeout(openStream, streamRetry); } }
+    }, streamRetry);
+    streamRetry = Math.min(streamRetry * 2, 30000);
+  });
+  stream.addEventListener("event", message => onEvent(JSON.parse(message.data)));
+  stream.addEventListener("message", message => onMessage(JSON.parse(message.data)));
+  stream.addEventListener("presence", message => onPresence(JSON.parse(message.data)));
+}
+
+const refreshOverviewSoon = debounce(() => loadOverview().catch(fail), 400);
+const refreshTicketsSoon = debounce(() => loadTickets(true).catch(fail), 400);
+const refreshSessionsSoon = debounce(() => loadSessions().then(renderCurrent).catch(fail), 400);
+
+function onEvent(event) {
+  markUpdated();
+  refreshOverviewSoon();
+  if (state.view === "tickets") refreshTicketsSoon();
+  if (event.ticket_id && event.ticket_id === state.tickets.selected) loadDetail(event.ticket_id).catch(fail);
+  if (["presence", "session_reset", "session_rejected"].includes(event.kind)) refreshSessionsSoon();
+  const filters = state.history;
+  if ((!filters.kind || filters.kind === event.kind) && (!filters.actor || filters.actor === event.actor)
+      && (!filters.ticket || filters.ticket === event.ticket_id) && !filters.items.some(e => e.id === event.id)) {
+    filters.items.unshift(event);
+    if (state.view === "history") renderHistory();
+  }
+}
+
+function onMessage(message) {
+  markUpdated();
+  const thread = state.chat.threads.get(message.peer);
+  if (thread && !thread.items.some(m => m.id === message.id)) thread.items.push(message);
+  const conversation = state.conversations.find(c => c.peer === message.peer);
+  if (conversation) conversation.last = message;
+  const viewing = state.view === "chat" && state.chat.peer === message.peer && document.visibilityState === "visible";
+  if (message.sender !== "operator") {
+    if (viewing) markRead(message.peer, message.id);
+    else state.chat.unread[message.peer] = (state.chat.unread[message.peer] ?? 0) + 1;
+  }
+  if (message.ticket_id && message.ticket_id === state.tickets.selected) loadDetail(message.ticket_id).catch(fail);
+  renderUnread();
+  if (state.view === "chat") renderChat({ scroll: viewing });
+}
+
+function onPresence(worker) {
+  markUpdated();
+  if (state.overview) {
+    const index = state.overview.workers.findIndex(w => w.id === worker.id);
+    if (index >= 0) state.overview.workers[index] = worker;
+    else state.overview.workers.push(worker);
+  }
+  const conversation = state.conversations.find(c => c.peer === worker.id);
+  if (conversation) Object.assign(conversation, { online: worker.online, client: worker.client });
+  if (worker.session !== undefined) {
+    state.sessions = state.sessions.filter(s => s.actor !== worker.id);
+    if (worker.session) state.sessions.push(worker.session);
+  }
+  renderCurrent();
+}
+
+function markUpdated() {
+  state.updated = new Date();
+  $("updated").textContent = `Updated ${state.updated.toLocaleTimeString()}`;
+}
+
+// ------------------------------------------------------------------ data loading
+
+async function loadOverview() {
+  state.overview = await api("/api/overview");
+  markUpdated();
+  if (state.view === "overview") renderOverview();
+  if (state.view === "tickets") renderChips();
+  if (state.view === "workers") renderWorkers();
+  if (state.view === "chat") renderChat();
+  fillWorkerSelects();
+}
+
+async function loadSessions() {
+  state.sessions = await api("/api/sessions");
+}
+
+async function loadConversations() {
+  state.conversations = await api("/api/conversations");
+  for (const conversation of state.conversations) {
+    const last = conversation.last;
+    if (last && last.sender !== "operator" && last.id > readMark(conversation.peer) && !(state.chat.unread[conversation.peer] > 0)) {
+      state.chat.unread[conversation.peer] = 1;
+    }
+  }
+  renderUnread();
+}
+
+async function loadRecent() {
+  state.recent = (await api("/api/tickets?limit=200")).tickets;
+}
+
+async function refreshAll() {
+  await Promise.all([loadOverview(), loadSessions(), loadConversations(), loadRecent()]);
+  const tasks = [];
+  if (state.view === "tickets") tasks.push(loadTickets(true));
+  if (state.tickets.selected) tasks.push(loadDetail(state.tickets.selected));
+  if (state.view === "history") tasks.push(loadHistory(true));
+  if (state.chat.peer) tasks.push(loadThread(state.chat.peer, true));
+  await Promise.all(tasks);
+  renderCurrent();
+}
+
+$("refresh").addEventListener("click", () => refreshAll().then(() => toast("Refreshed")).catch(fail));
+
+// ------------------------------------------------------------------ routing
+
+function route() {
+  const [view = "overview", ...rest] = location.hash.replace(/^#/, "").split("/");
+  const argument = rest.length ? decodeURIComponent(rest.join("/")) : null;
+  state.view = ["overview", "tickets", "workers", "chat", "history"].includes(view) ? view : "overview";
+  for (const link of document.querySelectorAll(".tabs a")) {
+    if (link.dataset.tab === state.view) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== `view-${state.view}`;
+  if (state.view === "tickets") {
+    state.tickets.selected = argument && TICKET_ID.test(argument) ? argument : null;
+    renderTicketFilters();
+    loadTickets(true).catch(fail);
+    if (state.tickets.selected) loadDetail(state.tickets.selected).catch(fail);
+    else renderDetail();
+  } else if (state.view === "chat") {
+    selectPeer(argument).catch(fail);
+  } else if (state.view === "history") {
+    loadHistory(true).catch(fail);
+  } else if (state.view === "workers") {
+    loadRecent().then(renderWorkers).catch(fail);
+    renderWorkers();
+  } else {
+    renderOverview();
+  }
+}
+
+window.addEventListener("hashchange", route);
+
+function go(hash) {
+  if (location.hash === hash) route();
+  else location.hash = hash;
+}
+
+function renderCurrent() {
+  if (state.view === "overview") renderOverview();
+  else if (state.view === "tickets") { renderChips(); renderTickets(); renderDetail(); }
+  else if (state.view === "workers") renderWorkers();
+  else if (state.view === "chat") renderChat();
+  else if (state.view === "history") renderHistory();
+}
+
+// ------------------------------------------------------------------ overview
+
+function renderOverview() {
+  const data = state.overview;
+  if (!data) return;
+  const c = data.counts;
+  const tiles = [
+    { key: "queued", label: "Queued", value: c.queued, status: "queued" },
+    { key: "running", label: "Running", value: c.running, status: "running" },
+    { key: "done", label: "Done today", value: c.done_today, status: "done" },
+    { key: "failed", label: "Failed today", value: c.failed_today, status: "failed" },
+    { key: "ack", label: "Awaiting ack", value: c.awaiting_ack, status: "awaiting_ack" },
+  ];
+  $("kpis").replaceChildren(...tiles.map(tile => h("button", {
+    class: "kpi", type: "button", dataset: { tone: tile.status },
+    "aria-label": `${tile.label}: ${tile.value}. Show these tickets.`,
+    onClick: () => { state.tickets.status = tile.status; state.tickets.worker = ""; state.tickets.q = ""; go("#tickets"); },
+  }, h("span", { class: "kpi-label", text: tile.label }), h("span", { class: "kpi-value", text: tile.value }),
+  h("span", { class: "kpi-hint", text: "View tickets" }))));
+
+  $("attention").replaceChildren(...(data.attention.length ? data.attention.map(item => h("li", {},
+    h("button", { class: "row-button", type: "button", onClick: () => go(`#tickets/${encodeURIComponent(item.ticket_id)}`) },
+      statusPill(item.reason, REASONS[item.reason] ?? item.reason),
+      h("span", { class: "row-main" },
+        h("span", { class: "row-title" }, item.ticket_id, h("span", { class: "muted small", text: item.worker })),
+        h("span", { class: "row-sub", text: item.detail || "" }))))) : [h("li", { class: "empty", text: "Nothing needs attention." })]));
+
+  renderChart($("chart"), data.throughput);
+  $("overview-workers").replaceChildren(...data.workers.map(worker => h("li", {},
+    h("button", { class: "row-button", type: "button", onClick: () => go(`#chat/${encodeURIComponent(worker.id)}`),
+      "aria-label": `${worker.id}, ${worker.online ? "online" : "offline"}. Open chat.` },
+      dot(worker.online),
+      h("span", { class: "row-main" },
+        h("span", { class: "row-title" }, worker.id, h("span", { class: "muted small", text: clientLabel(worker.client) })),
+        h("span", { class: "row-sub" }, worker.current_ticket ? `Running ${worker.current_ticket}`
+          : worker.online ? "Idle" : `Offline, last seen ${relative(worker.last_seen)}`)),
+      worker.current_ticket ? statusPill("running", "Running") : null))));
+}
+
+/** Stacked columns: done (bottom) and failed per hour, with tooltip, legend and a table view. */
+function renderChart(container, rows) {
+  const width = 600, height = 190, left = 30, right = 6, top = 10, bottom = 24;
+  const max = Math.max(1, ...rows.map(r => r.done + r.failed));
+  const step = max <= 4 ? 1 : max <= 10 ? 2 : max <= 25 ? 5 : Math.ceil(max / 5 / 5) * 5;
+  const ceiling = Math.ceil(max / step) * step;
+  const y = value => top + (height - top - bottom) * (1 - value / ceiling);
+  const band = (width - left - right) / rows.length;
+  const barWidth = Math.min(24, band * 0.62);
+  const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "group", "aria-label": "Tickets finished per hour, done and failed" });
+  for (let value = 0; value <= ceiling; value += step) {
+    chart.append(svg("line", { class: value === 0 ? "baseline" : "gridline", x1: left, x2: width - right, y1: y(value), y2: y(value) }));
+    const label = svg("text", { class: "tick", x: left - 6, y: y(value) + 4, "text-anchor": "end" });
+    label.textContent = String(value);
+    chart.append(label);
+  }
+  const roundedTop = (x, yTop, w, hgt) => {
+    const r = Math.min(4, hgt, w / 2);
+    return `M${x},${yTop + hgt}V${yTop + r}Q${x},${yTop} ${x + r},${yTop}H${x + w - r}Q${x + w},${yTop} ${x + w},${yTop + r}V${yTop + hgt}Z`;
+  };
+  rows.forEach((row, index) => {
+    const x = left + band * index + (band - barWidth) / 2;
+    const base = y(0);
+    const doneTop = y(row.done);
+    const total = row.done + row.failed;
+    if (row.done > 0) {
+      const heightDone = base - doneTop;
+      chart.append(row.failed > 0
+        ? svg("rect", { class: "done", x, y: doneTop, width: barWidth, height: heightDone })
+        : svg("path", { class: "done", d: roundedTop(x, doneTop, barWidth, heightDone) }));
+    }
+    if (row.failed > 0) {
+      const gap = row.done > 0 ? 2 : 0;
+      const failedTop = y(total);
+      const heightFailed = Math.max(1, doneTop - failedTop - gap);
+      chart.append(svg("path", { class: "failed", d: roundedTop(x, failedTop, barWidth, heightFailed) }));
+    }
+    const hour = new Date(row.hour);
+    if (index % 3 === 0 || index === rows.length - 1) {
+      const label = svg("text", { class: "tick", x: x + barWidth / 2, y: height - 6, "text-anchor": "middle" });
+      label.textContent = hour.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      chart.append(label);
+    }
+    const name = `${hour.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}: ${row.done} done, ${row.failed} failed`;
+    const hit = svg("rect", { class: "hit", x: left + band * index, y: top, width: band, height: base - top, tabindex: 0, role: "img", "aria-label": name });
+    const show = event => showTooltip(event, hour, row, hit);
+    hit.addEventListener("pointermove", show);
+    hit.addEventListener("focus", show);
+    hit.addEventListener("pointerleave", hideTooltip);
+    hit.addEventListener("blur", hideTooltip);
+    chart.append(hit);
+  });
+  const legend = h("ul", { class: "legend" },
+    h("li", {}, h("span", { class: "swatch done", "aria-hidden": "true" }), "Done"),
+    h("li", {}, h("span", { class: "swatch failed", "aria-hidden": "true" }), "Failed"));
+  const table = h("table", { class: "mini-table" },
+    h("thead", {}, h("tr", {}, h("th", { scope: "col", text: "Hour" }), h("th", { scope: "col", text: "Done" }), h("th", { scope: "col", text: "Failed" }))),
+    h("tbody", {}, rows.map(row => h("tr", {},
+      h("td", { text: new Date(row.hour).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }),
+      h("td", { text: row.done }), h("td", { text: row.failed })))));
+  const open = container.querySelector("details")?.open ?? false;
+  container.replaceChildren(chart, legend, h("details", { open }, h("summary", { text: "Show as table" }), table));
+}
+
+function showTooltip(event, hour, row, target) {
+  const tooltip = $("tooltip");
+  tooltip.replaceChildren(
+    h("div", { class: "tt-title", text: `${hour.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} – ${new Date(hour.getTime() + 3600000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` }),
+    h("div", { class: "tt-row" }, h("span", { class: "key done" }), h("strong", { text: row.done }), "done"),
+    h("div", { class: "tt-row" }, h("span", { class: "key failed" }), h("strong", { text: row.failed }), "failed"));
+  tooltip.hidden = false;
+  const box = target.getBoundingClientRect();
+  const x = event.clientX ?? box.left + box.width / 2;
+  const tipWidth = tooltip.offsetWidth;
+  tooltip.style.left = `${Math.min(window.innerWidth - tipWidth - 8, Math.max(8, x - tipWidth / 2))}px`;
+  tooltip.style.top = `${Math.max(8, box.top - tooltip.offsetHeight - 8)}px`;
+}
+
+function hideTooltip() { $("tooltip").hidden = true; }
+
+// ------------------------------------------------------------------ tickets
+
+function fillWorkerSelects() {
+  const workers = state.overview?.workers.map(w => w.id) ?? [];
+  for (const [id, first] of [["ticket-worker", "All workers"], ["ticket-assignee", null]]) {
+    const select = $(id);
+    const current = select.value;
+    select.replaceChildren(...(first ? [h("option", { value: "", text: first })] : []), ...workers.map(w => h("option", { value: w, text: w })));
+    if (workers.includes(current) || current === "") select.value = current;
+  }
+  $("ticket-worker").value = state.tickets.worker;
+  const actor = $("history-actor");
+  const chosen = actor.value;
+  actor.replaceChildren(h("option", { value: "", text: "All actors" }), ...["A", "operator", ...workers].map(a => h("option", { value: a, text: a })));
+  actor.value = chosen;
+}
+
+function renderTicketFilters() {
+  renderChips();
+  $("ticket-worker").value = state.tickets.worker;
+  $("ticket-search").value = state.tickets.q;
+}
+
+function renderChips() {
+  const counts = state.overview?.counts;
+  $("status-chips").replaceChildren(...STATUSES.map(status => h("button", {
+    class: "chip", type: "button", "aria-pressed": String(state.tickets.status === status.value),
+    onClick: () => { state.tickets.status = status.value; renderChips(); loadTickets(true).catch(fail); },
+  }, status.label, counts && status.count ? h("span", { class: "count", text: `${status.count(counts)}${status.suffix ?? ""}` }) : null)));
+}
+
+$("ticket-worker").addEventListener("change", event => { state.tickets.worker = event.target.value; loadTickets(true).catch(fail); });
+$("ticket-search").addEventListener("input", debounce(event => { state.tickets.q = event.target.value.trim(); loadTickets(true).catch(fail); }, 250));
+$("tickets-more").addEventListener("click", () => loadTickets(false).catch(fail));
+
+let ticketRequest = 0;
+async function loadTickets(reset) {
+  const t = state.tickets;
+  const request = ++ticketRequest;
+  const data = await api(`/api/tickets${query({ status: t.status, worker: t.worker, q: t.q, limit: 50, before_seq: reset ? "" : t.next })}`);
+  if (request !== ticketRequest) return;
+  t.items = reset ? data.tickets : [...t.items, ...data.tickets];
+  t.next = data.next_before_seq;
+  renderTickets();
+}
+
+function resultCell(ticket) {
+  if (ticket.status === "queued" || ticket.status === "running") return h("span", { class: "muted", text: "—" });
+  return h("span", {},
+    h("span", { class: "summary", title: firstLine(ticket.result), text: firstLine(ticket.result) || "(no result)" }),
+    ticket.acknowledged ? h("span", { class: "muted small", text: "Acknowledged" }) : statusPill("awaiting_ack", "Needs ack"));
+}
+
+function renderTickets() {
+  const t = state.tickets;
+  $("ticket-rows").replaceChildren(...t.items.map(ticket => {
+    const open = () => go(`#tickets/${encodeURIComponent(ticket.id)}`);
+    return h("tr", { class: "selectable", "aria-selected": String(ticket.id === t.selected), onClick: open },
+      h("td", {}, h("button", { class: "ticket-link", type: "button", text: ticket.id,
+        onClick: event => { event.stopPropagation(); open(); } }),
+        h("span", { class: "summary", title: firstLine(ticket.body), text: firstLine(ticket.body) })),
+      h("td", { text: ticket.worker }),
+      h("td", {}, statusPill(ticket.status)),
+      h("td", { class: "num hide-narrow" }, ticket.created_at ? timeElement(ticket.created_at) : "—"),
+      h("td", { class: "num hide-narrow", text: duration(ticket.claimed_at, ticket.finished_at) }),
+      h("td", { class: "result-cell" }, resultCell(ticket)));
+  }));
+  $("tickets-empty").hidden = t.items.length > 0;
+  $("tickets-more").hidden = !t.next;
+}
+
+let detailRequest = 0;
+async function loadDetail(id) {
+  const request = ++detailRequest;
+  try {
+    const detail = await api(`/api/tickets/${encodeURIComponent(id)}`);
+    if (request !== detailRequest || state.tickets.selected !== id) return;
+    state.tickets.detail = detail;
+  } catch (error) {
+    if (error.status === 404) { state.tickets.detail = null; toast(`Ticket ${id} was not found`, "error"); go("#tickets"); return; }
+    throw error;
+  }
+  renderDetail();
+  renderTickets();
+}
+
+function timelineItems(detail) {
+  const items = [];
+  for (const event of detail.events) {
+    if (event.kind === "message" || event.kind === "note") continue;
+    const d = event.data ?? {};
+    const text = {
+      assigned: `Assigned to ${d.worker ?? detail.ticket.worker} by ${event.actor}`,
+      claimed: `Claimed by ${event.actor}`,
+      finished: `Finished as ${d.status ?? "?"}`,
+      acked: `Acknowledged by ${event.actor}`,
+      stop: `Operator asked ${d.worker ?? detail.ticket.worker} to stop`,
+    }[event.kind] ?? `${event.kind} (${event.actor})`;
+    items.push({ at: event.at, kind: event.kind, status: d.status, text });
+  }
+  for (const message of detail.messages) {
+    if (message.kind === "note") continue;
+    const who = message.sender === "operator" ? `Operator to ${message.peer}` : `${message.sender} replied`;
+    items.push({ at: message.at, kind: "message", text: `${who}: ${message.body}` });
+  }
+  return items.sort((a, b) => (a.at ?? "").localeCompare(b.at ?? ""));
+}
+
+function renderDetail() {
+  const panel = $("ticket-detail");
+  const t = state.tickets;
+  const detail = t.detail && t.detail.ticket.id === t.selected ? t.detail : null;
+  panel.hidden = !t.selected;
+  panel.parentElement.classList.toggle("open", Boolean(t.selected));
+  if (!t.selected) return;
+  if (!detail) { panel.replaceChildren(h("p", { class: "muted", text: "Loading…" })); return; }
+  const ticket = detail.ticket;
+  const finished = ticket.status === "done" || ticket.status === "failed";
+  const worker = state.overview?.workers.find(w => w.id === ticket.worker);
+  const draft = t.drafts[ticket.id] ?? "";
+  const body = h("textarea", { id: "detail-message", rows: 3, maxlength: 12000, placeholder: `Message ${ticket.worker} about ${ticket.id}`,
+    onInput: event => { t.drafts[ticket.id] = event.target.value; } });
+  body.value = draft;
+  const send = h("button", { class: "button primary small", type: "submit", text: sendLabel(worker) });
+  const timeline = timelineItems(detail);
+  panel.replaceChildren(
+    h("div", { class: "detail-head" },
+      h("div", {},
+        h("h3", { id: "detail-title", text: ticket.id }),
+        h("div", { class: "detail-meta" }, statusPill(ticket.status), h("span", {}, "Worker ", h("strong", { text: ticket.worker })),
+          ticket.created_at ? h("span", {}, "Assigned ", timeElement(ticket.created_at)) : h("span", { text: "Legacy ticket, no times" }))),
+      h("button", { class: "button ghost small", type: "button", "aria-label": "Close details", text: "Close", onClick: () => go("#tickets") })),
+    h("section", {}, h("h4", { text: "Body" }), h("pre", { class: "box", text: ticket.body })),
+    finished ? h("section", {}, h("h4", { text: "Result" }), h("pre", { class: "box", text: ticket.result ?? "(none)" })) : null,
+    h("section", {}, h("h4", { text: "Timeline" }), timeline.length
+      ? h("ol", { class: "timeline" }, timeline.map(item => h("li", { dataset: { kind: item.kind, status: item.status ?? "" } },
+        h("span", { text: item.text }), item.at ? timeElement(item.at, absolute(item.at)) : null)))
+      : h("p", { class: "muted small", text: "No events recorded." })),
+    h("div", { class: "actions" },
+      finished && !ticket.acknowledged ? h("button", { class: "button primary small", type: "button", text: "Acknowledge",
+        onClick: event => acknowledge(ticket.id, event.currentTarget) }) : null,
+      finished && ticket.acknowledged ? h("span", { class: "muted small" }, "Acknowledged ", timeElement(ticket.acked_at)) : null,
+      h("button", { class: "button small", type: "button", text: "Retry as new ticket",
+        onClick: () => openTicketDialog({ id: retryId(ticket.id), worker: ticket.worker, body: ticket.body }) }),
+      h("button", { class: "button ghost small", type: "button", text: `Chat with ${ticket.worker}`,
+        onClick: () => go(`#chat/${encodeURIComponent(ticket.worker)}`) })),
+    h("form", { class: "ticket-message", onSubmit: event => sendTicketMessage(event, ticket, body, send) },
+      h("label", { for: "detail-message", text: `Message ${ticket.worker} about this ticket` }),
+      body,
+      h("div", { class: "composer-row" }, h("span", { class: "muted small", text: "A also gets a note." }), send)));
+}
+
+function retryId(id) {
+  const match = id.match(/^(.*)-retry(?:-(\d+))?$/);
+  const candidate = match ? `${match[1]}-retry-${Number(match[2] ?? 1) + 1}` : `${id}-retry`;
+  return candidate.slice(0, 80);
+}
+
+async function acknowledge(id, button) {
+  button.disabled = true;
+  try {
+    await api(`/api/tickets/${encodeURIComponent(id)}/ack`, { method: "POST" });
+    toast(`Acknowledged ${id}`);
+    await Promise.all([loadDetail(id), loadOverview()]);
+    if (state.view === "tickets") await loadTickets(true);
+  } catch (error) { fail(error); button.disabled = false; }
+}
+
+async function sendTicketMessage(event, ticket, textarea, button) {
+  event.preventDefault();
+  const text = textarea.value.trim();
+  if (!text) { textarea.focus(); return; }
+  button.disabled = true;
+  try {
+    await postMessage(ticket.worker, text, ticket.id);
+    state.tickets.drafts[ticket.id] = "";
+    textarea.value = "";
+    toast(`Sent to ${ticket.worker}; A got a note`);
+  } catch (error) { fail(error); }
+  finally { button.disabled = false; }
+}
+
+// ------------------------------------------------------------------ new ticket
+
+function openTicketDialog({ id = "", worker = "", body = "" } = {}) {
+  fillWorkerSelects();
+  $("ticket-id").value = id;
+  $("ticket-assignee").value = worker || $("ticket-assignee").options[0]?.value || "";
+  $("ticket-body").value = body;
+  $("ticket-error").textContent = "";
+  for (const field of ["ticket-id", "ticket-body"]) delete $(field).dataset.touched;
+  updateBodyCount();
+  $("ticket-dialog").showModal();
+  $(id ? "ticket-body" : "ticket-id").focus();
+}
+
+function updateBodyCount() {
+  $("ticket-body-count").textContent = `${$("ticket-body").value.length} / 8000`;
+}
+
+$("new-ticket").addEventListener("click", () => openTicketDialog());
+$("ticket-cancel").addEventListener("click", () => $("ticket-dialog").close());
+$("ticket-body").addEventListener("input", updateBodyCount);
+for (const field of ["ticket-id", "ticket-body"]) $(field).addEventListener("blur", event => { event.target.dataset.touched = "1"; });
+
+$("ticket-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const id = $("ticket-id").value.trim();
+  const worker = $("ticket-assignee").value;
+  const body = $("ticket-body").value;
+  const error = $("ticket-error");
+  for (const field of ["ticket-id", "ticket-body"]) $(field).dataset.touched = "1";
+  if (!TICKET_ID.test(id)) { error.textContent = "Use 1 to 80 letters, digits, dots, dashes or underscores, starting with a letter or digit."; $("ticket-id").focus(); return; }
+  if (!worker) { error.textContent = "Choose a worker."; $("ticket-assignee").focus(); return; }
+  if (!body.trim() || body.length > 8000) { error.textContent = "Write instructions of 1 to 8000 characters."; $("ticket-body").focus(); return; }
+  error.textContent = "";
+  const submit = $("ticket-submit");
+  submit.disabled = true;
+  try {
+    const ticket = await api("/api/tickets", { method: "POST", body: { id, worker, body } });
+    $("ticket-dialog").close();
+    toast(`Assigned ${ticket.id} to ${ticket.worker}`);
+    loadOverview().catch(fail);
+    go(`#tickets/${encodeURIComponent(ticket.id)}`);
+  } catch (caught) {
+    error.textContent = caught.message;
+  } finally {
+    submit.disabled = false;
+  }
+});
+
+// ------------------------------------------------------------------ workers
+
+function actorStatus(id) {
+  if (id === "A") {
+    const conversation = state.conversations.find(c => c.peer === "A");
+    return { id: "A", online: conversation?.online ?? false, client: conversation?.client ?? null, current_ticket: null, last_seen: null };
+  }
+  return state.overview?.workers.find(w => w.id === id);
+}
+
+function renderWorkers() {
+  if (!state.overview) return;
+  const ids = ["A", ...state.overview.workers.map(w => w.id)];
+  $("worker-cards").replaceChildren(...ids.map(id => workerCard(id, actorStatus(id))));
+}
+
+function workerCard(id, worker) {
+  const session = state.sessions.find(s => s.actor === id) ?? null;
+  const mine = state.recent.filter(t => t.worker === id);
+  const count = status => mine.filter(t => t.status === status).length;
+  const coordinator = id === "A";
+  return h("article", { class: "card worker-card", "aria-labelledby": `worker-${id}` },
+    h("div", { class: "worker-head" },
+      h("h3", { id: `worker-${id}` }, dot(worker?.online), id),
+      h("span", { class: "muted small", text: coordinator ? "Coordinator" : clientLabel(worker?.client) })),
+    h("dl", { class: "facts" },
+      h("dt", { text: "Status" }), h("dd", { text: worker?.online ? `Online via ${clientLabel(worker.client)}` : `Offline${worker?.last_seen ? `, last seen ${relative(worker.last_seen)}` : ""}` }),
+      coordinator ? null : h("dt", { text: "Current" }),
+      coordinator ? null : h("dd", {}, worker?.current_ticket
+        ? h("button", { class: "tag", type: "button", text: worker.current_ticket, onClick: () => go(`#tickets/${encodeURIComponent(worker.current_ticket)}`) })
+        : "Idle")),
+    coordinator ? null : h("div", { class: "counts", "aria-label": "Recent tickets" },
+      h("span", {}, h("strong", { text: count("queued") }), " queued"),
+      h("span", {}, h("strong", { text: count("running") }), " running"),
+      h("span", {}, h("strong", { text: count("done") }), " done"),
+      h("span", {}, h("strong", { text: count("failed") }), " failed")),
+    h("div", { class: "pin" },
+      session
+        ? [h("div", { class: "pin-row" }, h("span", {}, "Session ", h("code", { text: session.session_id_short }), ` · ${session.kind}`),
+            h("button", { class: "button danger small", type: "button", text: "Reset session", onClick: () => resetSession(id) })),
+          h("span", { class: "muted small" }, "Pinned ", timeElement(session.pinned_at), " · seen ", timeElement(session.last_seen_at))]
+        : h("span", { class: "muted small", text: "No session pinned. The next session to connect pins." })),
+    h("div", { class: "actions" },
+      coordinator ? null : h("button", { class: "button small", type: "button", text: "Assign", onClick: () => openTicketDialog({ worker: id }) }),
+      h("button", { class: "button ghost small", type: "button", text: "Chat", onClick: () => go(`#chat/${encodeURIComponent(id)}`) })));
+}
+
+async function resetSession(actor) {
+  const ok = await confirmDialog(`Reset ${actor}'s session?`,
+    `This removes the session pin for ${actor} and closes its live connection. The next session to connect becomes the pinned one. Do this only when you mean to replace ${actor}'s session.`,
+    "Reset session");
+  if (!ok) return;
+  try {
+    await api(`/api/actors/${encodeURIComponent(actor)}/reset-session`, { method: "POST" });
+    toast(`Reset the session pin for ${actor}`);
+    await Promise.all([loadSessions(), loadOverview(), loadConversations()]);
+    renderCurrent();
+  } catch (error) { fail(error); }
+}
+
+// ------------------------------------------------------------------ chat
+
+function readMark(peer) {
+  return Number(localStorage.getItem(`tc-read-${peer}`) ?? 0);
+}
+
+function markRead(peer, id) {
+  if (id > readMark(peer)) localStorage.setItem(`tc-read-${peer}`, String(id));
+  state.chat.unread[peer] = 0;
+}
+
+function renderUnread() {
+  const total = Object.values(state.chat.unread).reduce((sum, n) => sum + n, 0);
+  const badge = $("chat-unread");
+  badge.hidden = total === 0;
+  badge.textContent = String(total);
+  badge.setAttribute("aria-label", `${total} unread`);
+}
+
+async function loadThread(peer, reset) {
+  const existing = state.chat.threads.get(peer);
+  const before = reset || !existing ? "" : existing.next;
+  const data = await api(`/api/messages${query({ peer, limit: 50, before_id: before })}`);
+  const items = reset || !existing ? data.messages : [...data.messages, ...existing.items];
+  state.chat.threads.set(peer, { items, next: data.next_before_id });
+}
+
+async function selectPeer(peer) {
+  if (!state.conversations.length) await loadConversations();
+  const known = state.conversations.some(c => c.peer === peer);
+  state.chat.peer = known ? peer : null;
+  renderChat();
+  if (!state.chat.peer) return;
+  const tasks = [];
+  if (!state.chat.threads.has(peer)) tasks.push(loadThread(peer, true));
+  tasks.push(api(`/api/tickets${query({ worker: peer === "A" ? "" : peer, limit: 20 })}`).then(data => { state.chat.peerTickets = data.tickets; }));
+  await Promise.all(tasks);
+  const thread = state.chat.threads.get(peer);
+  const last = thread?.items.at(-1);
+  markRead(peer, last?.id ?? 0);
+  renderUnread();
+  renderChat({ scroll: true });
+}
+
+function chatMode(status) {
+  if (!status) return "send";
+  if (!status.online) return "queue";
+  if (status.client === "codex-worker" && status.current_ticket) return "steer";
+  return "send";
+}
+
+function sendLabel(status) {
+  return { send: "Send", queue: "Queue", steer: "Steer" }[chatMode(status)];
+}
+
+function renderChat({ scroll = false } = {}) {
+  const peer = state.chat.peer;
+  $("view-chat").querySelector(".chat").classList.toggle("has-peer", Boolean(peer));
+  $("conversations").replaceChildren(...state.conversations.map(conversation => {
+    const unread = state.chat.unread[conversation.peer] ?? 0;
+    const last = conversation.last;
+    return h("li", {}, h("button", {
+      class: "row-button", type: "button", "aria-current": String(conversation.peer === peer),
+      onClick: () => go(`#chat/${encodeURIComponent(conversation.peer)}`),
+    }, dot(conversation.online),
+    h("span", { class: "row-main" },
+      h("span", { class: "row-title" }, conversation.peer,
+        h("span", { class: "muted small", text: conversation.peer === "A" ? "Coordinator" : clientLabel(conversation.client) })),
+      h("span", { class: "row-sub", text: last ? `${last.sender === "operator" ? "You: " : last.kind === "note" ? "Note: " : ""}${firstLine(last.body)}` : "No messages yet" })),
+    unread ? h("span", { class: "badge", "aria-label": `${unread} unread`, text: unread }) : null));
+  }));
+
+  const stop = $("thread-stop");
+  const hint = $("thread-hint");
+  if (!peer) {
+    $("thread-title").textContent = "Choose a conversation";
+    $("thread-sub").textContent = "Talk to coordinator A or any worker.";
+    $("thread").replaceChildren();
+    $("thread-more").hidden = true;
+    stop.hidden = true;
+    hint.hidden = true;
+    $("composer").hidden = true;
+    return;
+  }
+  const status = actorStatus(peer);
+  const conversation = state.conversations.find(c => c.peer === peer);
+  const online = status?.online ?? conversation?.online ?? false;
+  const client = status?.client ?? conversation?.client ?? null;
+  $("thread-title").textContent = peer === "A" ? "A (coordinator)" : peer;
+  $("thread-sub").textContent = `${online ? "Online" : "Offline"} · ${peer === "A" ? "Coordinator" : clientLabel(client)}`
+    + (status?.current_ticket ? ` · running ${status.current_ticket}` : "");
+  const codex = client === "codex-worker";
+  stop.hidden = !(codex && online && status?.current_ticket);
+  stop.textContent = status?.current_ticket ? `Stop turn (${status.current_ticket})` : "Stop turn";
+  const mode = chatMode({ ...status, online, client });
+  if (!online) {
+    hint.hidden = false;
+    hint.replaceChildren(h("span", { text: `${peer} is offline. Messages are queued and delivered when it connects.` }));
+  } else if (codex && !status?.current_ticket) {
+    hint.hidden = false;
+    hint.replaceChildren(h("span", { text: `${peer} is an idle Codex worker. It can only be steered during a ticket; assign one to give it work.` }),
+      h("button", { class: "button small", type: "button", text: "Assign a ticket", onClick: () => openTicketDialog({ worker: peer }) }));
+  } else if (peer !== "A") {
+    hint.hidden = false;
+    hint.replaceChildren(h("span", { text: mode === "steer" ? "Messages steer the running turn. A also gets a note." : "A also gets a note of each message." }));
+  } else {
+    hint.hidden = true;
+  }
+  $("composer").hidden = false;
+  $("composer-send").textContent = sendLabel({ ...status, online, client });
+
+  const select = $("composer-ticket");
+  const chosen = select.value;
+  const options = state.chat.peerTickets.filter(t => peer === "A" || t.worker === peer).slice(0, 20);
+  select.replaceChildren(h("option", { value: "", text: "No ticket" }),
+    ...options.map(t => h("option", { value: t.id, text: `${t.id} (${t.status})` })));
+  if (options.some(t => t.id === chosen)) select.value = chosen;
+  else if (status?.current_ticket && options.some(t => t.id === status.current_ticket)) select.value = status.current_ticket;
+
+  const thread = state.chat.threads.get(peer);
+  $("thread-more").hidden = !thread?.next;
+  $("thread").replaceChildren(...(thread?.items ?? []).map(message => bubble(message)));
+  if (thread && !thread.items.length) $("thread").append(h("li", { class: "empty", text: "No messages yet. Say hello." }));
+  if (scroll) {
+    const box = $("thread-scroll");
+    box.scrollTop = box.scrollHeight;
+  }
+}
+
+function bubble(message) {
+  const kind = message.kind === "note" ? "note" : message.sender === "operator" ? "operator" : "actor";
+  const who = kind === "note" ? "Note" : kind === "operator" ? "You" : message.sender;
+  return h("li", { class: `bubble ${kind}` },
+    h("div", { class: "bubble-text", text: message.body }),
+    h("div", { class: "bubble-meta" },
+      h("span", { text: who }),
+      timeElement(message.at, clock(message.at)),
+      message.ticket_id ? h("button", { class: "tag", type: "button", text: message.ticket_id,
+        "aria-label": `Open ticket ${message.ticket_id}`, onClick: () => go(`#tickets/${encodeURIComponent(message.ticket_id)}`) }) : null,
+      kind === "operator" && !message.delivered_at ? h("span", { text: "Queued" }) : null));
+}
+
+async function postMessage(peer, body, ticketId) {
+  const result = await api("/api/messages", { method: "POST", body: ticketId ? { peer, body, ticket_id: ticketId } : { peer, body } });
+  for (const message of [result.message, result.note]) if (message) onMessage(message);
+  return result;
+}
+
+$("composer").addEventListener("submit", async event => {
+  event.preventDefault();
+  const peer = state.chat.peer;
+  const textarea = $("composer-body");
+  const text = textarea.value.trim();
+  const error = $("composer-error");
+  if (!peer) return;
+  if (!text) { error.textContent = "Write a message first."; textarea.focus(); return; }
+  error.textContent = "";
+  const button = $("composer-send");
+  button.disabled = true;
+  try {
+    await postMessage(peer, text, $("composer-ticket").value || null);
+    textarea.value = "";
+    renderChat({ scroll: true });
+  } catch (caught) {
+    error.textContent = caught.message;
+  } finally {
+    button.disabled = false;
+    textarea.focus();
+  }
+});
+
+$("composer-body").addEventListener("keydown", event => {
+  if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) $("composer").requestSubmit();
+});
+
+$("thread-more").addEventListener("click", async () => {
+  const peer = state.chat.peer;
+  if (!peer) return;
+  const box = $("thread-scroll");
+  const height = box.scrollHeight;
+  try {
+    await loadThread(peer, false);
+    renderChat();
+    box.scrollTop = box.scrollHeight - height;
+  } catch (error) { fail(error); }
+});
+
+$("thread-stop").addEventListener("click", async () => {
+  const peer = state.chat.peer;
+  const ticket = actorStatus(peer)?.current_ticket;
+  if (!ticket) return;
+  const ok = await confirmDialog(`Stop ${peer}?`,
+    `This interrupts the running turn of ${ticket}. The worker reports the ticket as failed ("Stopped by operator"), and A gets a note.`, "Stop turn");
+  if (!ok) return;
+  try {
+    const result = await api(`/api/workers/${encodeURIComponent(peer)}/stop`, { method: "POST", body: { ticket_id: ticket } });
+    toast(result.delivered === "stop" ? `Stop sent to ${peer}` : `${peer} cannot be interrupted; it was asked to stop by message`);
+    await Promise.all([loadOverview(), loadThread(peer, true)]);
+    renderChat({ scroll: true });
+  } catch (error) { fail(error); }
+});
+
+// ------------------------------------------------------------------ history
+
+function eventDetails(event) {
+  const d = event.data ?? {};
+  switch (event.kind) {
+    case "assigned": return `To ${d.worker}: ${firstLine(d.body)}`;
+    case "finished": return `${d.status}: ${firstLine(d.result)}`;
+    case "message": return `${d.sender} → ${d.peer} (message ${d.message_id})`;
+    case "note": return `Note to A (message ${d.message_id})`;
+    case "stop": return `Stop requested for ${d.worker}`;
+    case "presence": return `${d.worker ?? event.actor} ${d.online ? "connected" : "disconnected"}${d.client ? ` (${clientLabel(d.client)})` : ""}`;
+    case "session_reset": return `Session pin removed${d.actor ? ` for ${d.actor}` : ""}`;
+    case "claimed": case "acked": return "";
+    default: return Object.keys(d).length ? JSON.stringify(d) : "";
+  }
+}
+
+let historyRequest = 0;
+async function loadHistory(reset) {
+  const f = state.history;
+  const request = ++historyRequest;
+  const data = await api(`/api/events${query({ kind: f.kind, actor: f.actor, ticket_id: f.ticket, limit: 50, before_id: reset ? "" : f.next })}`);
+  if (request !== historyRequest) return;
+  f.items = reset ? data.events : [...f.items, ...data.events];
+  f.next = data.next_before_id;
+  renderHistory();
+}
+
+function renderHistory() {
+  const f = state.history;
+  $("history-rows").replaceChildren(...f.items.map(event => h("tr", {},
+    h("td", { class: "num" }, timeElement(event.at, absolute(event.at))),
+    h("td", {}, h("span", { class: "pill", dataset: { status: event.kind === "finished" ? event.data?.status : event.kind }, text: event.kind })),
+    h("td", { text: event.actor }),
+    h("td", {}, event.ticket_id ? h("button", { class: "tag", type: "button", text: event.ticket_id,
+      onClick: () => go(`#tickets/${encodeURIComponent(event.ticket_id)}`) }) : "—"),
+    h("td", {}, h("span", { class: "summary", title: eventDetails(event), text: eventDetails(event) })))));
+  $("history-empty").hidden = f.items.length > 0;
+  $("history-more").hidden = !f.next;
+}
+
+const reloadHistory = () => loadHistory(true).catch(fail);
+$("history-kind").addEventListener("change", event => { state.history.kind = event.target.value; reloadHistory(); });
+$("history-actor").addEventListener("change", event => { state.history.actor = event.target.value; reloadHistory(); });
+$("history-ticket").addEventListener("input", debounce(event => {
+  const value = event.target.value.trim();
+  if (value && !TICKET_ID.test(value)) return;
+  state.history.ticket = value;
+  reloadHistory();
+}, 300));
+$("history-filters").addEventListener("submit", event => event.preventDefault());
+$("history-more").addEventListener("click", () => loadHistory(false).catch(fail));
+
+// ------------------------------------------------------------------ start
+
+$("thread-back")?.addEventListener("click", () => go("#chat"));
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && state.view === "chat" && state.chat.peer) {
+    markRead(state.chat.peer, state.chat.threads.get(state.chat.peer)?.items.at(-1)?.id ?? 0);
+    renderUnread();
+    renderChat();
+  }
+});
+setInterval(() => { if (state.view === "tickets" || state.view === "workers") renderCurrent(); }, 60000);
+
+(async () => {
+  try {
+    const me = await api("/api/me");
+    await startApp(me);
+  } catch (error) {
+    if (error.status !== 401) {
+      $("signin").hidden = false;
+      $("signin-error").textContent = error.message;
+    }
+  }
+})();

@@ -1,0 +1,326 @@
+// Checks the dashboard against its development mock server (dashboard/dev/mock-server.mjs):
+// the static files load under the CSP, and every API endpoint the UI calls answers with the
+// shapes from the spec (section 4 and section 7).
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const root = join(import.meta.dir, "..");
+const dashboard = join(root, "dashboard");
+const TOKEN = "test-a-token";
+let base = "";
+let cookie = "";
+let server: ReturnType<typeof Bun.spawn> | undefined;
+
+beforeAll(async () => {
+  server = Bun.spawn(["bun", "dashboard/dev/mock-server.mjs", "--port", "0", "--token", TOKEN, "--no-simulate"],
+    { cwd: root, stdout: "pipe", stderr: "inherit" });
+  const reader = (server.stdout as ReadableStream<Uint8Array>).getReader();
+  let text = "";
+  while (!text.includes("\n")) {
+    const { value, done } = await reader.read();
+    if (done) throw new Error("Mock server exited");
+    text += new TextDecoder().decode(value);
+  }
+  reader.releaseLock();
+  const match = text.match(/Listening on (http:\/\/[^/]+)\//);
+  if (!match) throw new Error(`Unexpected output: ${text}`);
+  base = match[1];
+});
+
+afterAll(async () => {
+  server?.kill();
+  await server?.exited;
+});
+
+type Json = any;
+async function call(path: string, options: { method?: string; body?: unknown; csrf?: boolean; auth?: boolean } = {}) {
+  const { method = "GET", body, csrf = method !== "GET", auth = true } = options;
+  const headers: Record<string, string> = {};
+  if (auth && cookie) headers.cookie = cookie;
+  if (csrf) headers["X-Ticket-Dashboard"] = "1";
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const response = await fetch(base + path, { method, headers, redirect: "manual",
+    body: body === undefined ? undefined : JSON.stringify(body) });
+  const data: Json = response.headers.get("content-type")?.includes("json") ? await response.json() : await response.text();
+  return { status: response.status, data, headers: response.headers };
+}
+
+async function signIn() {
+  const response = await call("/api/session", { method: "POST", body: { token: TOKEN }, csrf: false, auth: false });
+  expect(response.status).toBe(200);
+  cookie = response.headers.get("set-cookie")!.split(";")[0];
+  return response;
+}
+
+const iso = (value: unknown) => value === null || (typeof value === "string" && !Number.isNaN(Date.parse(value)));
+function expectTicket(ticket: Json) {
+  expect(Object.keys(ticket).sort()).toEqual(["acked_at", "acknowledged", "body", "claimed_at", "created_at",
+    "finished_at", "id", "result", "seq", "status", "worker"]);
+  expect([0, 1]).toContain(ticket.acknowledged);
+  for (const key of ["created_at", "claimed_at", "finished_at", "acked_at"]) expect(iso(ticket[key])).toBe(true);
+}
+function expectMessage(message: Json) {
+  expect(Object.keys(message).sort()).toEqual(["at", "body", "delivered_at", "id", "kind", "peer", "sender", "ticket_id"]);
+  expect(["chat", "note"]).toContain(message.kind);
+}
+function expectEvent(event: Json) {
+  expect(Object.keys(event).sort()).toEqual(["actor", "at", "data", "id", "kind", "ticket_id"]);
+  expect(iso(event.at)).toBe(true);
+}
+function expectSession(session: Json) {
+  expect(Object.keys(session).sort()).toEqual(["actor", "kind", "last_seen_at", "online", "pinned_at", "session_id_short"]);
+  expect(["channel", "codex", "mcp"]).toContain(session.kind);
+}
+
+describe("static UI", () => {
+  const index = readFileSync(join(dashboard, "index.html"), "utf8");
+  const app = readFileSync(join(dashboard, "app.js"), "utf8");
+
+  test("/dashboard redirects and index.html is served with the CSP", async () => {
+    const redirect = await call("/dashboard", { auth: false });
+    expect(redirect.status).toBe(302);
+    expect(redirect.headers.get("location")).toBe("/dashboard/");
+    const page = await call("/dashboard/", { auth: false });
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-type")).toContain("text/html");
+    expect(page.headers.get("content-security-policy")).toBe("default-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+    expect(page.data).toBe(index);
+  });
+
+  test("index.html loads its assets from the same origin", async () => {
+    const assets = [...index.matchAll(/(?:src|href)="([^"#][^"]*)"/g)].map(match => match[1]);
+    expect(assets.sort()).toEqual(["app.css", "app.js", "favicon.svg"]);
+    const types: Record<string, string> = { "app.css": "text/css", "app.js": "text/javascript", "favicon.svg": "image/svg+xml" };
+    for (const asset of assets) {
+      const response = await call(`/dashboard/${asset}`, { auth: false });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toContain(types[asset]);
+    }
+    expect((await call("/dashboard/dev/mock-server.mjs", { auth: false })).status).toBe(404);
+    expect((await call("/dashboard/../package.json", { auth: false })).status).toBe(404);
+  });
+
+  test("nothing the CSP would block, and no remote resources", () => {
+    const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    expect(index).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/);
+    expect(index).not.toMatch(/\sstyle=|<style|\son[a-z]+=/i);
+    for (const text of [index, app, css]) expect(text).not.toMatch(/https?:\/\/(?!www\.w3\.org\/2000\/svg)/);
+    expect(css).not.toMatch(/@import|url\(/);
+    expect(app).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function|setAttribute\("style"/);
+  });
+
+  test("app.js parses and every element it looks up exists in index.html", () => {
+    new Bun.Transpiler({ loader: "js" }).transformSync(app);
+    const ids = new Set([...index.matchAll(/\sid="([^"]+)"/g)].map(match => match[1]));
+    const used = new Set([...app.matchAll(/\$\("([^"]+)"\)/g)].map(match => match[1]));
+    const created = new Set(["detail-message", "detail-title"]);
+    for (const id of used) if (!created.has(id)) expect(ids.has(id) ? id : `missing #${id}`).toBe(id);
+    for (const tab of ["overview", "tickets", "workers", "chat", "history"]) expect(ids.has(`view-${tab}`)).toBe(true);
+  });
+
+  test("the UI only calls endpoints covered by these tests", () => {
+    const paths = new Set([...app.matchAll(/[`"](\/api\/[a-z/-]*)/g)].map(match => match[1].replace(/\/$/, "")));
+    expect([...paths].sort()).toEqual(["/api/actors", "/api/conversations", "/api/events", "/api/me", "/api/messages",
+      "/api/overview", "/api/session", "/api/sessions", "/api/stream", "/api/tickets", "/api/workers"]);
+  });
+});
+
+describe("authentication", () => {
+  test("rejects calls without a session and tokens other than A", async () => {
+    expect((await call("/api/me", { auth: false })).status).toBe(401);
+    expect((await call("/api/overview", { auth: false })).data).toEqual({ error: expect.any(String) });
+    const wrong = await call("/api/session", { method: "POST", body: { token: "B-token" }, auth: false });
+    expect(wrong.status).toBe(401);
+    expect(wrong.data.error).toEqual(expect.any(String));
+  });
+
+  test("signs in with the A token and sets a strict HttpOnly cookie", async () => {
+    const response = await signIn();
+    expect(response.data).toEqual({ actor: "A" });
+    const set = response.headers.get("set-cookie")!;
+    expect(set).toMatch(/^tc_session=[A-Za-z0-9_-]{40,};/);
+    for (const flag of ["HttpOnly", "SameSite=Strict", "Path=/"]) expect(set).toContain(flag);
+    expect((await call("/api/me")).data).toEqual({ actor: "A" });
+  });
+
+  test("non-GET calls need the CSRF header", async () => {
+    await signIn();
+    const response = await call("/api/messages", { method: "POST", body: { peer: "A", body: "hi" }, csrf: false });
+    expect(response.status).toBe(403);
+  });
+
+  test("sign out ends the session", async () => {
+    await signIn();
+    expect((await call("/api/session", { method: "DELETE" })).status).toBe(200);
+    expect((await call("/api/me")).status).toBe(401);
+    await signIn();
+  });
+});
+
+describe("API", () => {
+  beforeAll(signIn);
+
+  test("GET /api/overview", async () => {
+    const { status, data } = await call("/api/overview");
+    expect(status).toBe(200);
+    expect(Object.keys(data.counts).sort()).toEqual(["awaiting_ack", "done_today", "failed_today", "queued", "running"]);
+    for (const worker of data.workers) {
+      expect(Object.keys(worker).sort()).toEqual(["client", "current_ticket", "id", "last_seen", "online", "session"]);
+      if (worker.session) expectSession(worker.session);
+    }
+    expect(data.workers.map((w: Json) => w.id)).not.toContain("A");
+    for (const item of data.attention) {
+      expect(Object.keys(item).sort()).toEqual(["detail", "reason", "ticket_id", "worker"]);
+      expect(["failed", "awaiting_ack", "long_running", "worker_offline"]).toContain(item.reason);
+    }
+    expect(new Set(data.attention.map((a: Json) => a.reason))).toEqual(new Set(["failed", "awaiting_ack", "long_running", "worker_offline"]));
+    expect(data.throughput).toHaveLength(12);
+    for (const row of data.throughput) {
+      expect(Object.keys(row).sort()).toEqual(["done", "failed", "hour"]);
+      expect(new Date(row.hour).getMinutes()).toBe(0);
+    }
+  });
+
+  test("GET /api/tickets filters and pages newest first", async () => {
+    const all = await call("/api/tickets?limit=5");
+    expect(all.data.tickets).toHaveLength(5);
+    all.data.tickets.forEach(expectTicket);
+    const seqs = all.data.tickets.map((t: Json) => t.seq);
+    expect(seqs).toEqual([...seqs].sort((a: number, b: number) => b - a));
+    expect(all.data.next_before_seq).toBe(seqs.at(-1));
+    const older = await call(`/api/tickets?limit=5&before_seq=${all.data.next_before_seq}`);
+    expect(older.data.tickets[0].seq).toBeLessThan(seqs.at(-1));
+    const awaiting = (await call("/api/tickets?status=awaiting_ack")).data.tickets;
+    expect(awaiting.length).toBeGreaterThan(0);
+    for (const t of awaiting) { expect(["done", "failed"]).toContain(t.status); expect(t.acknowledged).toBe(0); }
+    for (const t of (await call("/api/tickets?worker=B&status=running")).data.tickets) expect([t.worker, t.status]).toEqual(["B", "running"]);
+    const search = (await call("/api/tickets?q=DASHBOARD")).data;
+    expect(search.tickets.map((t: Json) => t.id)).toContain("dashboard-ui");
+    expect(search.next_before_seq).toBeNull();
+    expect((await call("/api/tickets?limit=500")).data.tickets.length).toBeLessThanOrEqual(200);
+    expect((await call("/api/tickets?status=bogus")).status).toBe(400);
+  });
+
+  test("GET /api/tickets/:id", async () => {
+    const { data } = await call("/api/tickets/dashboard-ui");
+    expectTicket(data.ticket);
+    expect(data.events.map((e: Json) => e.kind)).toEqual(expect.arrayContaining(["assigned", "claimed"]));
+    data.events.forEach(expectEvent);
+    data.messages.forEach(expectMessage);
+    expect(data.messages.every((m: Json) => m.ticket_id === "dashboard-ui")).toBe(true);
+    const legacy = (await call("/api/tickets/legacy-import")).data.ticket;
+    expect(legacy.created_at).toBeNull();
+    expect((await call("/api/tickets/nope")).status).toBe(404);
+  });
+
+  test("POST /api/tickets and POST /api/tickets/:id/ack", async () => {
+    const created = await call("/api/tickets", { method: "POST", body: { id: "ui-test-1", worker: "C", body: "Check the UI" } });
+    expect(created.status).toBe(200);
+    expectTicket(created.data);
+    expect(created.data).toMatchObject({ id: "ui-test-1", worker: "C", status: "queued", acknowledged: 0 });
+    const again = await call("/api/tickets", { method: "POST", body: { id: "ui-test-1", worker: "C", body: "Check the UI" } });
+    expect(again.data.seq).toBe(created.data.seq);
+    expect((await call("/api/tickets", { method: "POST", body: { id: "ui-test-1", worker: "B", body: "Other" } })).status).toBe(409);
+    expect((await call("/api/tickets", { method: "POST", body: { id: "ui-test-2", worker: "nobody", body: "x" } })).status).toBe(400);
+    expect((await call("/api/tickets", { method: "POST", body: { id: "-bad", worker: "C", body: "x" } })).status).toBe(400);
+    expect((await call("/api/tickets/ui-test-1/ack", { method: "POST" })).status).toBe(409);
+    const target = (await call("/api/tickets?status=awaiting_ack&limit=1")).data.tickets[0];
+    const acked = await call(`/api/tickets/${target.id}/ack`, { method: "POST" });
+    expectTicket(acked.data);
+    expect(acked.data.acknowledged).toBe(1);
+    expect(iso(acked.data.acked_at) && acked.data.acked_at !== null).toBe(true);
+  });
+
+  test("GET /api/events filters and pages newest first", async () => {
+    const page = await call("/api/events?limit=3");
+    expect(page.data.events).toHaveLength(3);
+    page.data.events.forEach(expectEvent);
+    const ids = page.data.events.map((e: Json) => e.id);
+    expect(ids).toEqual([...ids].sort((a: number, b: number) => b - a));
+    expect(page.data.next_before_id).toBe(ids.at(-1));
+    for (const e of (await call("/api/events?kind=assigned&actor=A&limit=200")).data.events) expect([e.kind, e.actor]).toEqual(["assigned", "A"]);
+    for (const e of (await call("/api/events?ticket_id=dashboard-ui")).data.events) expect(e.ticket_id).toBe("dashboard-ui");
+  });
+
+  test("GET /api/conversations and GET /api/messages", async () => {
+    const conversations = (await call("/api/conversations")).data;
+    expect(conversations.map((c: Json) => c.peer)).toEqual(["A", "B", "C", "docs-3", "review-4"]);
+    for (const c of conversations) {
+      expect(Object.keys(c).sort()).toEqual(["client", "last", "online", "peer"]);
+      if (c.last) expectMessage(c.last);
+    }
+    const first = (await call("/api/messages?peer=A&limit=2")).data;
+    expect(first.messages).toHaveLength(2);
+    first.messages.forEach(expectMessage);
+    expect(first.messages[0].id).toBeLessThan(first.messages[1].id);
+    expect(first.next_before_id).toBe(first.messages[0].id);
+    const older = (await call(`/api/messages?peer=A&limit=2&before_id=${first.next_before_id}`)).data;
+    expect(older.messages.at(-1).id).toBeLessThan(first.messages[0].id);
+    const pending = (await call("/api/messages?peer=docs-3")).data.messages;
+    expect(pending.some((m: Json) => m.delivered_at === null)).toBe(true);
+    expect((await call("/api/messages?peer=nobody")).status).toBe(400);
+  });
+
+  test("POST /api/messages stores the message and a note to A", async () => {
+    const { data } = await call("/api/messages", { method: "POST", body: { peer: "C", body: "Please hurry", ticket_id: "ssl-renew" } });
+    expectMessage(data.message);
+    expect(data.message).toMatchObject({ peer: "C", sender: "operator", kind: "chat", body: "Please hurry", ticket_id: "ssl-renew" });
+    expectMessage(data.note);
+    expect(data.note).toMatchObject({ peer: "A", kind: "note", body: "Operator messaged C on ssl-renew: Please hurry" });
+    const toA = (await call("/api/messages", { method: "POST", body: { peer: "A", body: "Hello" } })).data;
+    expect(toA.note).toBeNull();
+    const offline = (await call("/api/messages", { method: "POST", body: { peer: "docs-3", body: "Later" } })).data;
+    expect(offline.message.delivered_at).toBeNull();
+    expect((await call("/api/messages", { method: "POST", body: { peer: "C", body: "" } })).status).toBe(400);
+    expect((await call("/api/messages", { method: "POST", body: { peer: "C", body: "x".repeat(12001) } })).status).toBe(400);
+  });
+
+  test("POST /api/workers/:id/stop", async () => {
+    expect((await call("/api/workers/B/stop", { method: "POST", body: { ticket_id: "ssl-renew" } })).status).toBe(409);
+    expect((await call("/api/workers/B/stop", { method: "POST", body: { ticket_id: "dashboard-ui" } })).data)
+      .toEqual({ ok: true, delivered: "stop" });
+    expect((await call("/api/workers/C/stop", { method: "POST", body: { ticket_id: "ssl-renew" } })).data)
+      .toEqual({ ok: true, delivered: "message" });
+    const asked = (await call("/api/messages?peer=C")).data.messages.at(-1);
+    expect(asked.body).toBe("Operator asks you to stop work on ssl-renew");
+    expect((await call("/api/events?kind=stop")).data.events.length).toBe(2);
+  });
+
+  test("GET /api/sessions and POST /api/actors/:id/reset-session", async () => {
+    const sessions = (await call("/api/sessions")).data;
+    expect(sessions.map((s: Json) => s.actor)).toContain("A");
+    sessions.forEach(expectSession);
+    expect((await call("/api/actors/review-4/reset-session", { method: "POST" })).data).toEqual({ ok: true });
+    expect((await call("/api/sessions")).data.map((s: Json) => s.actor)).not.toContain("review-4");
+    const worker = (await call("/api/overview")).data.workers.find((w: Json) => w.id === "review-4");
+    expect(worker).toMatchObject({ online: false, session: null });
+    expect((await call("/api/events?kind=session_reset")).data.events[0].data).toEqual({ actor: "review-4" });
+    expect((await call("/api/actors/nobody/reset-session", { method: "POST" })).status).toBe(404);
+  });
+
+  test("GET /api/stream sends messages, events and presence", async () => {
+    const abort = new AbortController();
+    const response = await fetch(base + "/api/stream", { headers: { cookie }, signal: abort.signal });
+    expect(response.headers.get("content-type")).toContain("text/event-stream");
+    const reader = response.body!.getReader();
+    let text = "";
+    const seen = async (pattern: RegExp) => {
+      const deadline = Date.now() + 5000;
+      while (!pattern.test(text)) {
+        if (Date.now() > deadline) throw new Error(`Stream did not show ${pattern}: ${text}`);
+        const { value } = await reader.read();
+        text += new TextDecoder().decode(value);
+      }
+    };
+    await seen(/: connected/);
+    await call("/api/messages", { method: "POST", body: { peer: "B", body: "Stream check" } });
+    await seen(/event: message\ndata: .*"Stream check"/);
+    await seen(/event: event\ndata: .*"kind":"message"/);
+    await call("/api/actors/C/reset-session", { method: "POST" });
+    await seen(/event: presence\ndata: .*"id":"C"/);
+    const presence = JSON.parse(text.match(/event: presence\ndata: (.*)\n/)![1]);
+    expect(Object.keys(presence).sort()).toEqual(["client", "current_ticket", "id", "last_seen", "online", "session"]);
+    abort.abort();
+  });
+});

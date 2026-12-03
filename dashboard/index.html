@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Ticket broker</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="app.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <!-- Sign-in: only the coordinator (A) token is accepted. -->
+  <main id="signin" class="signin" hidden>
+    <form id="signin-form" class="signin-card" novalidate>
+      <h1>Ticket broker</h1>
+      <p class="muted">Sign in with the coordinator token (<code>A.token</code>). It is sent once and never stored in the browser.</p>
+      <label for="signin-token">A token</label>
+      <input id="signin-token" name="token" type="password" autocomplete="current-password" spellcheck="false" required>
+      <p id="signin-error" class="form-error" role="alert"></p>
+      <button class="button primary" type="submit">Sign in</button>
+    </form>
+  </main>
+
+  <div id="app" class="app" hidden>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-name">Ticket broker</span>
+        <span id="live" class="live" role="status" aria-live="polite"><span class="dot" aria-hidden="true"></span><span id="live-text">Connecting</span></span>
+        <span id="updated" class="muted small"></span>
+      </div>
+      <div class="topbar-actions">
+        <button id="refresh" class="button ghost" type="button" aria-label="Refresh">
+          <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M12 1.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="label-wide">Refresh</span>
+        </button>
+        <span class="actor-chip" title="Signed-in actor">Signed in as <strong id="actor">A</strong></span>
+        <button id="signout" class="button ghost" type="button">Sign out</button>
+        <button id="new-ticket" class="button primary" type="button">New ticket</button>
+      </div>
+    </header>
+
+    <nav class="tabs" aria-label="Sections">
+      <a href="#overview" data-tab="overview">Overview</a>
+      <a href="#tickets" data-tab="tickets">Tickets</a>
+      <a href="#workers" data-tab="workers">Workers</a>
+      <a href="#chat" data-tab="chat">Chat <span id="chat-unread" class="badge" hidden></span></a>
+      <a href="#history" data-tab="history">History</a>
+    </nav>
+
+    <main id="main" tabindex="-1">
+      <section id="view-overview" class="view" aria-labelledby="h-overview" hidden>
+        <h2 id="h-overview" class="sr-only">Overview</h2>
+        <div id="kpis" class="kpis"></div>
+        <div class="grid-2">
+          <section class="card" aria-labelledby="h-attention">
+            <h3 id="h-attention">Needs attention</h3>
+            <ul id="attention" class="list"></ul>
+          </section>
+          <section class="card" aria-labelledby="h-throughput">
+            <h3 id="h-throughput">Finished per hour</h3>
+            <p class="muted small">Last 12 full hours</p>
+            <div id="chart" class="chart"></div>
+          </section>
+        </div>
+        <section class="card" aria-labelledby="h-workers-short">
+          <h3 id="h-workers-short">Workers</h3>
+          <ul id="overview-workers" class="list"></ul>
+        </section>
+      </section>
+
+      <section id="view-tickets" class="view" aria-labelledby="h-tickets" hidden>
+        <h2 id="h-tickets" class="sr-only">Tickets</h2>
+        <div class="filters">
+          <div id="status-chips" class="chips" role="group" aria-label="Status"></div>
+          <div class="filter-fields">
+            <label class="field-inline"><span>Worker</span><select id="ticket-worker"><option value="">All workers</option></select></label>
+            <label class="field-inline grow"><span class="sr-only">Search tickets</span><input id="ticket-search" type="search" placeholder="Search ID or text"></label>
+          </div>
+        </div>
+        <div class="split">
+          <div class="table-wrap">
+            <table class="table" aria-describedby="tickets-caption">
+              <caption id="tickets-caption" class="sr-only">Tickets, newest first. Select a row to open its details.</caption>
+              <thead><tr><th scope="col">Ticket</th><th scope="col">Worker</th><th scope="col">Status</th><th scope="col" class="hide-narrow">Assigned</th><th scope="col" class="hide-narrow">Duration</th><th scope="col">Result</th></tr></thead>
+              <tbody id="ticket-rows"></tbody>
+            </table>
+            <p id="tickets-empty" class="empty" hidden>No tickets match these filters.</p>
+            <button id="tickets-more" class="button ghost more" type="button" hidden>Load older tickets</button>
+          </div>
+          <aside id="ticket-detail" class="detail card" aria-labelledby="detail-title" hidden></aside>
+        </div>
+      </section>
+
+      <section id="view-workers" class="view" aria-labelledby="h-workers" hidden>
+        <h2 id="h-workers" class="sr-only">Workers</h2>
+        <p class="muted small">Each actor signs in once and keeps one session. Reset a pin only when you mean to replace that session.</p>
+        <div id="worker-cards" class="cards"></div>
+      </section>
+
+      <section id="view-chat" class="view" aria-labelledby="h-chat" hidden>
+        <h2 id="h-chat" class="sr-only">Chat</h2>
+        <div class="chat">
+          <nav class="conversations card" aria-label="Conversations"><ul id="conversations" class="list"></ul></nav>
+          <section class="thread card" aria-labelledby="thread-title">
+            <header class="thread-head">
+              <button id="thread-back" class="button ghost small back-to-list" type="button">&larr; Conversations</button>
+              <div class="grow-1">
+                <h3 id="thread-title">Conversation</h3>
+                <p id="thread-sub" class="muted small"></p>
+              </div>
+              <button id="thread-stop" class="button danger" type="button" hidden>Stop turn</button>
+            </header>
+            <div id="thread-scroll" class="thread-scroll">
+              <button id="thread-more" class="button ghost more" type="button" hidden>Load earlier messages</button>
+              <ol id="thread" class="bubbles" aria-live="polite" aria-relevant="additions"></ol>
+            </div>
+            <p id="thread-hint" class="hint" hidden></p>
+            <form id="composer" class="composer">
+              <label for="composer-body" class="sr-only">Message</label>
+              <textarea id="composer-body" rows="2" maxlength="12000" placeholder="Write a message" required></textarea>
+              <div class="composer-row">
+                <label class="field-inline"><span>About</span><select id="composer-ticket"><option value="">No ticket</option></select></label>
+                <button id="composer-send" class="button primary" type="submit">Send</button>
+              </div>
+              <p id="composer-error" class="form-error" role="alert"></p>
+            </form>
+          </section>
+        </div>
+      </section>
+
+      <section id="view-history" class="view" aria-labelledby="h-history" hidden>
+        <h2 id="h-history" class="sr-only">History</h2>
+        <form id="history-filters" class="filters filter-fields">
+          <label class="field-inline"><span>Kind</span>
+            <select id="history-kind">
+              <option value="">All kinds</option>
+              <option>assigned</option><option>claimed</option><option>finished</option><option>acked</option>
+              <option>message</option><option>note</option><option>stop</option><option>presence</option>
+              <option>session_reset</option><option>session_rejected</option>
+            </select>
+          </label>
+          <label class="field-inline"><span>Actor</span><select id="history-actor"><option value="">All actors</option><option>operator</option></select></label>
+          <label class="field-inline grow"><span>Ticket</span><input id="history-ticket" type="search" placeholder="Ticket ID" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,79}"></label>
+        </form>
+        <div class="table-wrap">
+          <table class="table">
+            <caption class="sr-only">Event log, newest first</caption>
+            <thead><tr><th scope="col">Time</th><th scope="col">Kind</th><th scope="col">Actor</th><th scope="col">Ticket</th><th scope="col">Details</th></tr></thead>
+            <tbody id="history-rows"></tbody>
+          </table>
+          <p id="history-empty" class="empty" hidden>No events match these filters.</p>
+          <button id="history-more" class="button ghost more" type="button" hidden>Load older events</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="ticket-dialog" aria-labelledby="ticket-dialog-title">
+    <form id="ticket-form" method="dialog" novalidate>
+      <h2 id="ticket-dialog-title">New ticket</h2>
+      <label for="ticket-id">Ticket ID</label>
+      <input id="ticket-id" name="id" required maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,79}" autocomplete="off" spellcheck="false" aria-describedby="ticket-id-help">
+      <p id="ticket-id-help" class="muted small">Letters, digits, dot, dash or underscore. Reuse the ID when retrying the same assignment.</p>
+      <label for="ticket-assignee">Worker</label>
+      <select id="ticket-assignee" name="worker" required></select>
+      <label for="ticket-body">Instructions</label>
+      <textarea id="ticket-body" name="body" rows="8" maxlength="8000" required aria-describedby="ticket-body-count"></textarea>
+      <p id="ticket-body-count" class="muted small">0 / 8000</p>
+      <p id="ticket-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button class="button ghost" type="button" id="ticket-cancel">Cancel</button>
+        <button class="button primary" type="submit" id="ticket-submit">Assign</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+    <form method="dialog">
+      <h2 id="confirm-title">Confirm</h2>
+      <p id="confirm-text"></p>
+      <div class="dialog-actions">
+        <button class="button ghost" value="cancel" type="submit">Cancel</button>
+        <button class="button danger" value="ok" type="submit" id="confirm-ok">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+</body>
+</html>

@@ -1,0 +1,561 @@
+// Development server for the dashboard. It implements the dashboard HTTP API from
+// docs/superpowers/specs/2026-12-04-postgres-chat-dashboard-design.md (sections 4 and 7) with
+// in-memory fixtures and serves dashboard/ at /dashboard/. Runs on Bun or Node 18+:
+//
+//   bun dashboard/dev/mock-server.mjs [--port 8780] [--host 127.0.0.1] [--token mock-a-token] [--no-simulate]
+//
+// Sign in with the token (default "mock-a-token"). With simulation on, workers answer chat
+// messages and newly assigned tickets are claimed and finished after a few seconds.
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { dirname, extname, join, normalize, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+const { values: options } = parseArgs({ options: {
+  port: { type: "string", default: "8780" },
+  host: { type: "string", default: "127.0.0.1" },
+  token: { type: "string", default: process.env.MOCK_A_TOKEN ?? "mock-a-token" },
+  "no-simulate": { type: "boolean", default: false },
+} });
+const simulate = !options["no-simulate"];
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const CSP = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'";
+const TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
+  ".svg": "image/svg+xml", ".json": "application/json", ".md": "text/markdown; charset=utf-8" };
+const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+
+const iso = ms => (ms == null ? null : new Date(ms).toISOString());
+const digest = value => createHash("sha256").update(value).digest("hex");
+
+// ---------------------------------------------------------------- fixtures
+
+const start = Date.now();
+const actors = {
+  A: { online: true, client: "claude-channel", last_seen: start },
+  B: { online: true, client: "codex-worker", last_seen: start },
+  C: { online: true, client: "claude-channel", last_seen: start },
+  "docs-3": { online: false, client: "claude-channel", last_seen: start - 5 * HOUR },
+  "review-4": { online: true, client: "codex-worker", last_seen: start },
+};
+const workerIds = Object.keys(actors).filter(id => id !== "A");
+const pins = new Map([
+  ["A", { session: randomUUID(), kind: "channel", pinned_at: start - 3 * 24 * HOUR, last_seen_at: start }],
+  ["B", { session: randomUUID(), kind: "codex", pinned_at: start - 2 * 24 * HOUR, last_seen_at: start }],
+  ["C", { session: randomUUID(), kind: "channel", pinned_at: start - 26 * HOUR, last_seen_at: start }],
+  ["docs-3", { session: randomUUID(), kind: "channel", pinned_at: start - 4 * 24 * HOUR, last_seen_at: start - 5 * HOUR }],
+  ["review-4", { session: randomUUID(), kind: "codex", pinned_at: start - 9 * HOUR, last_seen_at: start }],
+]);
+
+let seq = 0;
+let eventId = 0;
+let messageId = 0;
+const tickets = new Map();
+const events = [];
+const messages = [];
+
+function addEvent(kind, actor, ticket_id, data = {}, at = Date.now()) {
+  const event = { id: ++eventId, at, kind, actor, ticket_id: ticket_id ?? null, data };
+  events.push(event);
+  return event;
+}
+
+function addMessage(peer, sender, kind, body, ticket_id, at = Date.now(), delivered = true) {
+  const message = { id: ++messageId, at, peer, sender, kind, body, ticket_id: ticket_id ?? null,
+    delivered_at: delivered && actors[peer]?.online ? at : null };
+  messages.push(message);
+  addEvent(kind === "note" ? "note" : "message", sender, ticket_id,
+    kind === "note" ? { message_id: message.id } : { message_id: message.id, peer, sender }, at);
+  return message;
+}
+
+/** Creates a ticket and replays its lifecycle events at the given offsets (minutes before now). */
+function fixture(id, worker, body, status, { created, claimed, finished, acked, result } = {}) {
+  const at = minutes => (minutes == null ? null : start - minutes * MINUTE);
+  const ticket = { seq: ++seq, id, worker, body, status, result: result ?? null, acknowledged: acked != null ? 1 : 0,
+    created_at: at(created), claimed_at: at(claimed), finished_at: at(finished), acked_at: at(acked) };
+  tickets.set(id, ticket);
+  if (ticket.created_at != null) addEvent("assigned", "A", id, { worker, body }, ticket.created_at);
+  if (ticket.claimed_at != null) addEvent("claimed", worker, id, {}, ticket.claimed_at);
+  if (ticket.finished_at != null) addEvent("finished", worker, id, { status, result: ticket.result }, ticket.finished_at);
+  if (ticket.acked_at != null) addEvent("acked", "A", id, {}, ticket.acked_at);
+  return ticket;
+}
+
+fixture("legacy-import", "C", "Migrated ticket from the SQLite store", "done",
+  { result: "Imported before timestamps existed.", acked: null });
+tickets.get("legacy-import").acknowledged = 1;
+const topics = [
+  ["docs-api", "docs-3", "Document the dashboard API endpoints"],
+  ["fix-login", "B", "Fix the sign-in rate limiter off-by-one"],
+  ["review-pr-41", "review-4", "Review pull request 41 for SQL injection"],
+  ["bench-ws", "C", "Benchmark WebSocket fan-out with 50 watchers"],
+  ["lint-ts", "B", "Run the linter over ts/ and fix warnings"],
+  ["triage-12", "C", "Triage issue 12: events replay twice"],
+  ["pg-index", "review-4", "Check the events indexes on a 1M row table"],
+  ["copy-edit", "docs-3", "Copy edit README.vi.md"],
+];
+let offset = 11 * 60 + 40;
+for (let round = 0; round < 3; round++) {
+  for (const [name, worker, body] of topics) {
+    offset -= 23 + (round * 7 + name.length) % 31;
+    const failed = (name.length + round) % 5 === 0;
+    const created = offset + 6;
+    fixture(`${name}-${round + 1}`, worker, `${body} (round ${round + 1}).\n\nKeep the change small and report how you verified it.`,
+      failed ? "failed" : "done", {
+        created, claimed: created - 1, finished: offset - 4,
+        acked: round < 2 || !failed ? offset - 8 : null,
+        result: failed ? "BLOCKED: the test database was not reachable from the sandbox."
+          : `Done. Changed ${2 + round} files and ran bun test: all tests pass.`,
+      });
+  }
+}
+fixture("pg-migrate", "C", "Write migrate-sqlite and test it against a copy of production data", "done",
+  { created: 95, claimed: 93, finished: 31, result: "Migration copied 412 tickets and 9 OAuth clients. Idempotent on rerun." });
+fixture("ws-presence", "review-4", "Add presence events for watchers", "failed",
+  { created: 70, claimed: 69, finished: 12, result: "BLOCKED: spec section 3 does not say what client a stale socket reports." });
+fixture("dashboard-ui", "B", "Build the dashboard UI from the approved mockup.\n\nVanilla HTML, CSS and JS, no build step.", "running",
+  { created: 52, claimed: 47 });
+fixture("ssl-renew", "C", "Renew the staging certificate and check the ingress", "running", { created: 9, claimed: 8 });
+fixture("docs-ops", "docs-3", "Write the operator guide for Reset session", "queued", { created: 21 });
+fixture("review-pr-44", "review-4", "Review pull request 44", "queued", { created: 2 });
+actors.B.current = "dashboard-ui";
+actors.C.current = "ssl-renew";
+
+addMessage("A", "operator", "chat", "Morning. Please keep B on the dashboard and give C the certificate work.", null, start - 60 * MINUTE);
+addMessage("A", "A", "chat", "Done: dashboard-ui is on B and ssl-renew on C. pg-migrate finished, waiting for your ack.", null, start - 58 * MINUTE);
+addMessage("B", "operator", "chat", "Use system fonts only; the CSP is self.", "dashboard-ui", start - 30 * MINUTE);
+addMessage("B", "B", "chat", "Steer delivered to the running turn.", "dashboard-ui", start - 30 * MINUTE + 4000);
+addMessage("A", "operator", "note", "Operator messaged B on dashboard-ui: Use system fonts only; the CSP is self.", "dashboard-ui", start - 30 * MINUTE);
+addMessage("C", "operator", "chat", "Which ingress controller does staging use?", "ssl-renew", start - 6 * MINUTE);
+addMessage("C", "C", "chat", "ingress-nginx 1.12. I will check the annotations before renewing.", "ssl-renew", start - 5 * MINUTE);
+addMessage("docs-3", "operator", "chat", "When you are back, start with docs-ops.", "docs-ops", start - 15 * MINUTE, false);
+addMessage("A", "operator", "note", "Operator messaged docs-3 on docs-ops: When you are back, start with docs-ops.", "docs-ops", start - 15 * MINUTE);
+
+// ---------------------------------------------------------------- shapes
+
+const ticketView = t => ({ seq: t.seq, id: t.id, worker: t.worker, body: t.body, status: t.status, result: t.result,
+  acknowledged: t.acknowledged, created_at: iso(t.created_at), claimed_at: iso(t.claimed_at),
+  finished_at: iso(t.finished_at), acked_at: iso(t.acked_at) });
+const eventView = e => ({ ...e, at: iso(e.at) });
+const messageView = m => ({ ...m, at: iso(m.at), delivered_at: iso(m.delivered_at) });
+function sessionView(actor) {
+  const pin = pins.get(actor);
+  if (!pin) return null;
+  return { actor, session_id_short: pin.session.slice(0, 8), kind: pin.kind,
+    pinned_at: iso(pin.pinned_at), last_seen_at: iso(pin.last_seen_at), online: actors[actor].online };
+}
+const workerView = id => ({ id, online: actors[id].online, client: actors[id].client ?? null,
+  current_ticket: actors[id].current ?? null, last_seen: iso(actors[id].last_seen), session: sessionView(id) });
+
+// ---------------------------------------------------------------- live stream
+
+const streams = new Set();
+function broadcast(type, data) {
+  const chunk = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const response of streams) response.write(chunk);
+}
+const emit = event => broadcast("event", eventView(event));
+const emitMessage = message => broadcast("message", messageView(message));
+const emitPresence = id => broadcast("presence", workerView(id));
+setInterval(() => { for (const response of streams) response.write(": ping\n\n"); }, 25_000).unref();
+
+function record(kind, actor, ticket, data) {
+  const event = addEvent(kind, actor, ticket, data);
+  emit(event);
+  return event;
+}
+function say(peer, sender, kind, body, ticket) {
+  const before = eventId;
+  const message = addMessage(peer, sender, kind, body, ticket);
+  emitMessage(message);
+  for (const event of events.slice(before)) emit(event);
+  return message;
+}
+
+// ---------------------------------------------------------------- operations
+
+function finish(ticket, status, result) {
+  ticket.status = status;
+  ticket.result = result;
+  ticket.finished_at = Date.now();
+  if (actors[ticket.worker].current === ticket.id) actors[ticket.worker].current = null;
+  record("finished", ticket.worker, ticket.id, { status, result });
+  emitPresence(ticket.worker);
+  for (const next of [...tickets.values()].filter(t => t.worker === ticket.worker && t.status === "queued")) {
+    if (simulate) setTimeout(() => claim(next), 1500).unref();
+    break;
+  }
+}
+
+function claim(ticket) {
+  if (ticket.status !== "queued" || !actors[ticket.worker].online || actors[ticket.worker].current) return;
+  ticket.status = "running";
+  ticket.claimed_at = Date.now();
+  actors[ticket.worker].current = ticket.id;
+  record("claimed", ticket.worker, ticket.id, {});
+  emitPresence(ticket.worker);
+  setTimeout(() => {
+    if (ticket.status === "running") finish(ticket, "done", `Done. Simulated result for ${ticket.id}.`);
+  }, 8000).unref();
+}
+
+function assign({ id, worker, body }) {
+  if (typeof id !== "string" || !ID.test(id)) throw new HttpError(400, "Expected a ticket ID of letters, digits, dot, underscore or dash");
+  if (typeof worker !== "string" || !workerIds.includes(worker)) throw new HttpError(400, "Unknown worker");
+  if (typeof body !== "string" || !body.trim() || body.length > 8000) throw new HttpError(400, "Expected a body of 1 to 8000 characters");
+  const existing = tickets.get(id);
+  if (existing) {
+    if (existing.worker === worker && existing.body === body) return existing;
+    throw new HttpError(409, "Ticket ID already used for another assignment");
+  }
+  const ticket = { seq: ++seq, id, worker, body, status: "queued", result: null, acknowledged: 0,
+    created_at: Date.now(), claimed_at: null, finished_at: null, acked_at: null };
+  tickets.set(id, ticket);
+  record("assigned", "A", id, { worker, body });
+  if (simulate) setTimeout(() => claim(ticket), 2000).unref();
+  return ticket;
+}
+
+function acknowledge(id) {
+  const ticket = tickets.get(id);
+  if (!ticket) throw new HttpError(404, "Ticket not found");
+  if (!["done", "failed"].includes(ticket.status)) throw new HttpError(409, "Ticket has no result yet");
+  if (!ticket.acknowledged) {
+    ticket.acknowledged = 1;
+    ticket.acked_at = Date.now();
+    record("acked", "A", id, {});
+  }
+  return ticket;
+}
+
+function chatBody(body) {
+  if (typeof body !== "string" || !body.trim() || body.length > 12000) {
+    throw new HttpError(400, "Expected a message of 1 to 12000 characters");
+  }
+  return body;
+}
+
+function optionalTicket(value) {
+  if (value == null || value === "") return null;
+  if (typeof value !== "string" || !tickets.has(value)) throw new HttpError(400, "Unknown ticket");
+  return value;
+}
+
+function simulateReply(peer, ticket) {
+  if (!simulate || !actors[peer].online) return;
+  const actor = actors[peer];
+  setTimeout(() => {
+    let body;
+    if (actor.client === "codex-worker") {
+      body = actor.current ? "Steer delivered to the running turn." : "No running turn to steer; assign a ticket instead.";
+    } else if (peer === "A") {
+      body = "Understood. I will update the plan and tell the workers.";
+    } else {
+      body = "Got it. I will take that into account.";
+    }
+    say(peer, peer, "chat", body, actor.current ?? ticket);
+  }, 1200).unref();
+}
+
+function postMessage({ peer, body, ticket_id }) {
+  if (typeof peer !== "string" || !actors[peer]) throw new HttpError(400, "Unknown peer");
+  const text = chatBody(body);
+  const ticket = optionalTicket(ticket_id);
+  const message = say(peer, "operator", "chat", text, ticket);
+  let note = null;
+  if (peer !== "A") {
+    note = say("A", "operator", "note", `Operator messaged ${peer}${ticket ? ` on ${ticket}` : ""}: ${text}`, ticket);
+  }
+  simulateReply(peer, ticket);
+  return { message: messageView(message), note: note && messageView(note) };
+}
+
+function stop(worker, { ticket_id }) {
+  if (!workerIds.includes(worker)) throw new HttpError(404, "Unknown worker");
+  const ticket = typeof ticket_id === "string" ? tickets.get(ticket_id) : undefined;
+  if (!ticket || ticket.worker !== worker || ticket.status !== "running") {
+    throw new HttpError(409, "That ticket is not running on this worker");
+  }
+  const codex = actors[worker].online && actors[worker].client === "codex-worker";
+  if (!codex) say(worker, "operator", "chat", `Operator asks you to stop work on ${ticket.id}`, ticket.id);
+  record("stop", "operator", ticket.id, { worker });
+  say("A", "operator", "note", `Operator stopped ${worker} on ${ticket.id}`, ticket.id);
+  if (codex && simulate) {
+    setTimeout(() => {
+      if (ticket.status !== "running") return;
+      finish(ticket, "failed", "Stopped by operator");
+      say(worker, worker, "chat", `Stopped ticket ${ticket.id}: the turn was interrupted and the ticket reported as failed.`, ticket.id);
+    }, 1000).unref();
+  }
+  return { ok: true, delivered: codex ? "stop" : "message" };
+}
+
+function resetSession(actor) {
+  if (!actors[actor]) throw new HttpError(404, "Unknown actor");
+  pins.delete(actor);
+  record("session_reset", "operator", null, { actor });
+  if (actors[actor].online) {
+    actors[actor].online = false;
+    if (actor !== "A") emitPresence(actor);
+  }
+  if (simulate) {
+    // The same watcher reconnects with a new session after a moment and pins it.
+    setTimeout(() => {
+      pins.set(actor, { session: randomUUID(), kind: actor === "A" || actors[actor].client === "claude-channel" ? "channel" : "codex",
+        pinned_at: Date.now(), last_seen_at: Date.now() });
+      actors[actor].online = true;
+      actors[actor].last_seen = Date.now();
+      record("presence", actor, null, { worker: actor, online: true, client: actors[actor].client });
+      if (actor !== "A") emitPresence(actor);
+    }, 3000).unref();
+  }
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------- queries
+
+function limitOf(query) {
+  const raw = query.get("limit");
+  if (raw == null || raw === "") return 50;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) throw new HttpError(400, "limit must be a positive integer");
+  return Math.min(value, 200);
+}
+function cursorOf(query, name) {
+  const raw = query.get(name);
+  if (raw == null || raw === "") return Infinity;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) throw new HttpError(400, `${name} must be a positive integer`);
+  return value;
+}
+function page(items, limit, key) {
+  const slice = items.slice(0, limit);
+  return { slice, next: items.length > limit ? slice.at(-1)[key] : null };
+}
+
+function startOfToday() {
+  const day = new Date();
+  day.setHours(0, 0, 0, 0);
+  return day.getTime();
+}
+
+function overview() {
+  const all = [...tickets.values()];
+  const today = startOfToday();
+  const now = Date.now();
+  const counts = {
+    queued: all.filter(t => t.status === "queued").length,
+    running: all.filter(t => t.status === "running").length,
+    done_today: all.filter(t => t.status === "done" && t.finished_at >= today).length,
+    failed_today: all.filter(t => t.status === "failed" && t.finished_at >= today).length,
+    awaiting_ack: all.filter(t => ["done", "failed"].includes(t.status) && !t.acknowledged).length,
+  };
+  const attention = [];
+  for (const t of all.sort((a, b) => b.seq - a.seq)) {
+    if (t.status === "failed" && !t.acknowledged) {
+      attention.push({ ticket_id: t.id, worker: t.worker, reason: "failed", detail: (t.result ?? "").split("\n")[0].slice(0, 200) });
+    } else if (t.status === "done" && !t.acknowledged) {
+      attention.push({ ticket_id: t.id, worker: t.worker, reason: "awaiting_ack", detail: "Finished; waiting for acknowledgement" });
+    } else if (t.status === "running" && t.claimed_at != null && now - t.claimed_at >= 30 * MINUTE) {
+      attention.push({ ticket_id: t.id, worker: t.worker, reason: "long_running",
+        detail: `Running for ${Math.floor((now - t.claimed_at) / MINUTE)} minutes` });
+    } else if (t.status === "queued" && !actors[t.worker].online) {
+      attention.push({ ticket_id: t.id, worker: t.worker, reason: "worker_offline", detail: `${t.worker} is offline` });
+    }
+  }
+  const hour = new Date(now);
+  hour.setMinutes(0, 0, 0);
+  const throughput = [];
+  for (let i = 12; i >= 1; i--) {
+    const from = hour.getTime() - i * HOUR;
+    const inHour = all.filter(t => t.finished_at != null && t.finished_at >= from && t.finished_at < from + HOUR);
+    throughput.push({ hour: iso(from), done: inHour.filter(t => t.status === "done").length,
+      failed: inHour.filter(t => t.status === "failed").length });
+  }
+  return { counts, workers: workerIds.map(workerView), attention, throughput };
+}
+
+function listTickets(query) {
+  const status = query.get("status") || "";
+  if (status && !["queued", "running", "done", "failed", "awaiting_ack"].includes(status)) throw new HttpError(400, "Unknown status");
+  const worker = query.get("worker") || "";
+  const q = (query.get("q") || "").toLowerCase();
+  const before = cursorOf(query, "before_seq");
+  const items = [...tickets.values()].filter(t => t.seq < before
+    && (!status || (status === "awaiting_ack" ? ["done", "failed"].includes(t.status) && !t.acknowledged : t.status === status))
+    && (!worker || t.worker === worker)
+    && (!q || t.id.toLowerCase().includes(q) || t.body.toLowerCase().includes(q)))
+    .sort((a, b) => b.seq - a.seq);
+  const { slice, next } = page(items, limitOf(query), "seq");
+  return { tickets: slice.map(ticketView), next_before_seq: next };
+}
+
+function listEvents(query) {
+  const kind = query.get("kind") || "";
+  const ticket = query.get("ticket_id") || "";
+  const actor = query.get("actor") || "";
+  const before = cursorOf(query, "before_id");
+  const items = events.filter(e => e.id < before && (!kind || e.kind === kind)
+    && (!ticket || e.ticket_id === ticket) && (!actor || e.actor === actor)).sort((a, b) => b.id - a.id);
+  const { slice, next } = page(items, limitOf(query), "id");
+  return { events: slice.map(eventView), next_before_id: next };
+}
+
+function listMessages(query) {
+  const peer = query.get("peer");
+  if (!peer || !actors[peer]) throw new HttpError(400, "Unknown peer");
+  const before = cursorOf(query, "before_id");
+  const items = messages.filter(m => m.peer === peer && m.id < before).sort((a, b) => b.id - a.id);
+  const { slice, next } = page(items, limitOf(query), "id");
+  return { messages: slice.reverse().map(messageView), next_before_id: next };
+}
+
+function conversations() {
+  return Object.keys(actors).map(peer => {
+    const last = messages.filter(m => m.peer === peer).at(-1);
+    return { peer, online: actors[peer].online, client: actors[peer].client ?? null, last: last ? messageView(last) : null };
+  });
+}
+
+// ---------------------------------------------------------------- HTTP
+
+const sessions = new Map(); // digest -> expiry
+let failures = [];
+const keyDigest = digest(options.token);
+
+function cookies(request) {
+  return Object.fromEntries((request.headers.cookie ?? "").split(";").map(part => part.trim().split("=")).filter(p => p.length === 2));
+}
+function signedIn(request) {
+  const value = cookies(request).tc_session;
+  if (!value) return false;
+  const key = digest(value);
+  const expiry = sessions.get(key);
+  if (!expiry || expiry.until < Date.now() || expiry.key !== keyDigest) return false;
+  expiry.until = Date.now() + 30 * 24 * HOUR;
+  return true;
+}
+
+async function readJson(request) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > 128 * 1024) throw new HttpError(413, "Request body too large");
+    chunks.push(chunk);
+  }
+  if (!size) return {};
+  try {
+    const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
+    return value;
+  } catch {
+    throw new HttpError(400, "Expected a JSON object");
+  }
+}
+
+function send(response, status, body, headers = {}) {
+  response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
+  response.end(JSON.stringify(body));
+}
+
+async function serveStatic(response, path) {
+  const relative = normalize(decodeURIComponent(path.slice("/dashboard/".length)) || "index.html");
+  if (relative.startsWith("..") || relative.includes(`${sep}..`) || relative.startsWith("dev")) throw new HttpError(404, "Not found");
+  let content;
+  try { content = await readFile(join(root, relative)); }
+  catch { throw new HttpError(404, "Not found"); }
+  response.writeHead(200, { "content-type": TYPES[extname(relative)] ?? "application/octet-stream",
+    "content-security-policy": CSP, "x-content-type-options": "nosniff", "cache-control": "no-cache" });
+  response.end(content);
+}
+
+async function api(request, response, url) {
+  const { pathname: path, searchParams: query } = url;
+  const method = request.method;
+  if (path === "/api/session" && method === "POST") {
+    const now = Date.now();
+    failures = failures.filter(at => at > now - MINUTE);
+    if (failures.length >= 10) throw new HttpError(429, "Too many sign-in attempts. Wait a minute.");
+    const { token } = await readJson(request);
+    if (typeof token !== "string" || digest(token.trim()) !== keyDigest) {
+      failures.push(now);
+      throw new HttpError(401, "Only the coordinator (A) token can sign in");
+    }
+    const value = randomBytes(32).toString("base64url");
+    sessions.set(digest(value), { key: keyDigest, until: now + 30 * 24 * HOUR });
+    return send(response, 200, { actor: "A" },
+      { "set-cookie": `tc_session=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${30 * 24 * 3600}` });
+  }
+  if (!signedIn(request)) throw new HttpError(401, "Sign in first");
+  if (method !== "GET" && request.headers["x-ticket-dashboard"] !== "1") throw new HttpError(403, "Missing X-Ticket-Dashboard header");
+  if (path === "/api/session" && method === "DELETE") {
+    sessions.delete(digest(cookies(request).tc_session));
+    return send(response, 200, { ok: true }, { "set-cookie": "tc_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" });
+  }
+  if (path === "/api/me" && method === "GET") return send(response, 200, { actor: "A" });
+  if (path === "/api/overview" && method === "GET") return send(response, 200, overview());
+  if (path === "/api/tickets" && method === "GET") return send(response, 200, listTickets(query));
+  if (path === "/api/tickets" && method === "POST") return send(response, 200, ticketView(assign(await readJson(request))));
+  let match = path.match(/^\/api\/tickets\/([^/]+)$/);
+  if (match && method === "GET") {
+    const ticket = tickets.get(decodeURIComponent(match[1]));
+    if (!ticket) throw new HttpError(404, "Ticket not found");
+    return send(response, 200, { ticket: ticketView(ticket),
+      events: events.filter(e => e.ticket_id === ticket.id).map(eventView),
+      messages: messages.filter(m => m.ticket_id === ticket.id).map(messageView) });
+  }
+  match = path.match(/^\/api\/tickets\/([^/]+)\/ack$/);
+  if (match && method === "POST") return send(response, 200, ticketView(acknowledge(decodeURIComponent(match[1]))));
+  if (path === "/api/events" && method === "GET") return send(response, 200, listEvents(query));
+  if (path === "/api/conversations" && method === "GET") return send(response, 200, conversations());
+  if (path === "/api/messages" && method === "GET") return send(response, 200, listMessages(query));
+  if (path === "/api/messages" && method === "POST") return send(response, 200, postMessage(await readJson(request)));
+  match = path.match(/^\/api\/workers\/([^/]+)\/stop$/);
+  if (match && method === "POST") return send(response, 200, stop(decodeURIComponent(match[1]), await readJson(request)));
+  match = path.match(/^\/api\/actors\/([^/]+)\/reset-session$/);
+  if (match && method === "POST") return send(response, 200, resetSession(decodeURIComponent(match[1])));
+  if (path === "/api/sessions" && method === "GET") {
+    return send(response, 200, Object.keys(actors).map(sessionView).filter(Boolean));
+  }
+  if (path === "/api/stream" && method === "GET") {
+    response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive" });
+    response.write(": connected\n\n");
+    streams.add(response);
+    request.on("close", () => streams.delete(response));
+    return;
+  }
+  throw new HttpError(404, "Not found");
+}
+
+const server = createServer(async (request, response) => {
+  const url = new URL(request.url ?? "/", "http://localhost");
+  try {
+    if (url.pathname === "/" || url.pathname === "/dashboard") {
+      response.writeHead(302, { location: "/dashboard/" });
+      return response.end();
+    }
+    if (url.pathname.startsWith("/dashboard/") && request.method === "GET") return await serveStatic(response, url.pathname);
+    if (url.pathname.startsWith("/api/")) return await api(request, response, url);
+    throw new HttpError(404, "Not found");
+  } catch (error) {
+    if (response.headersSent) return response.end();
+    if (error instanceof HttpError) return send(response, error.status, { error: error.message });
+    console.error(error);
+    send(response, 500, { error: "Internal error" });
+  }
+});
+
+server.listen(Number(options.port), options.host, () => {
+  const { address, port } = server.address();
+  console.log(`Listening on http://${address}:${port}/dashboard/`);
+});
