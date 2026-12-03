@@ -1,4 +1,8 @@
-"""Exercise the actual MCP stdio processes, WebSocket delivery and SQLite recovery."""
+"""Exercise the actual MCP stdio processes, WebSocket delivery and PostgreSQL recovery.
+
+Needs TEST_DATABASE_URL: a PostgreSQL role that may create databases. Each test gets its own
+throwaway database (see ts/testing.ts).
+"""
 import asyncio
 import json
 import sys
@@ -9,15 +13,49 @@ import shutil
 import sqlite3
 import subprocess
 import unittest
+import uuid
 from contextlib import AsyncExitStack
 from pathlib import Path
 
 import aiohttp
+ROOT = Path(__file__).resolve().parent
+BUN = os.getenv("TICKET_BUN") or shutil.which("bun")
 BROKER = shlex.split(os.environ["TICKET_BROKER_CMD"]) if "TICKET_BROKER_CMD" in os.environ else [
-    os.getenv("TICKET_BROKER_BIN", str(Path(__file__).resolve().parent / "target/release/ticket-broker"))
+    BUN or "bun", str(ROOT / "ts" / "broker.ts")
 ]
 ACTORS = ("A", "B", "C", "docs-3", "review-4")
-BUN = os.getenv("TICKET_BUN") or shutil.which("bun")
+CODE_MODE = os.getenv("TICKET_TEST_CODE_MODE") == "1"
+# Child processes must never pick up a real watcher's broker, token or mode from this shell.
+for _name in [name for name in os.environ if name.startswith("TICKET_")]:
+    del os.environ[_name]
+
+
+class TestDatabase:
+    """A throwaway PostgreSQL database and the URL file the broker reads."""
+
+    def __init__(self, root):
+        result = subprocess.run([BUN, str(ROOT / "ts" / "testing.ts"), "create", "smoke"],
+                                check=True, capture_output=True, text=True)
+        self.url = result.stdout.strip()
+        self.file = Path(root) / "database-url"
+        self.file.write_text(self.url + "\n")
+        self.file.chmod(0o600)
+
+    def drop(self):
+        subprocess.run([BUN, str(ROOT / "ts" / "testing.ts"), "drop", self.url], check=True)
+
+
+async def reset_sessions(url, a_token, *actors):
+    """Press Reset session in the dashboard: a new watcher process brings a new session id."""
+    async with aiohttp.ClientSession() as http:
+        async with http.post(url + "/api/session", json={"token": a_token},
+                             headers={"X-Ticket-Dashboard": "1"}) as res:
+            assert res.status == 200, res.status
+            cookie = res.headers["Set-Cookie"].split(";")[0]
+        for actor in actors:
+            async with http.post(f"{url}/api/actors/{actor}/reset-session",
+                                 headers={"Cookie": cookie, "X-Ticket-Dashboard": "1"}) as res:
+                assert res.status == 200, res.status
 
 
 async def stop(process):
@@ -95,6 +133,8 @@ class RoundTrip(unittest.IsolatedAsyncioTestCase):
             root = Path(temp)
             keys = root / "keys"
             subprocess.run([*BROKER, "init", "--keys", str(keys)], check=True)
+            database = TestDatabase(root)
+            self.addCleanup(database.drop)
             mock = root / "mock-codex"
             mock.write_text("#!" + sys.executable + "\n" + r"""
 import json, os, sys
@@ -137,7 +177,7 @@ for line in sys.stdin:
             mock.chmod(0o700)
             async with AsyncExitStack() as stack:
                 broker = await asyncio.create_subprocess_exec(
-                    *BROKER, "serve", "--port", "0", "--keys", str(keys), "--db", str(root / "db"),
+                    *BROKER, "serve", "--port", "0", "--keys", str(keys), "--database-url-file", str(database.file),
                     stdout=asyncio.subprocess.PIPE)
                 stack.push_async_callback(stop, broker)
                 line = (await asyncio.wait_for(broker.stdout.readline(), 5)).decode().strip()
@@ -150,8 +190,11 @@ for line in sys.stdin:
                     await lead.tool("assign_task", id=name, worker=actor, body="Review documentation")
                 http = await stack.enter_async_context(aiohttp.ClientSession())
                 async with http.post(url + "/v1/tools/claim_task", json={"id": "already-running"},
-                                     headers={"Authorization": "Bearer " + (keys / "B.token").read_text().strip()}) as reply:
+                                     headers={"Authorization": "Bearer " + (keys / "B.token").read_text().strip(),
+                                              "X-Ticket-Session": str(uuid.uuid4())}) as reply:
                     self.assertTrue((await reply.json())["claimed_now"])
+                # That call pinned B to its own session; the worker process brings a new one.
+                await reset_sessions(url, (keys / "A.token").read_text().strip(), "B")
                 worker = await asyncio.create_subprocess_exec(
                     BUN, str(Path(__file__).with_name("ts") / "codex-worker.ts"),
                     "--actor", "B", "--broker", url, "--token-file", str(keys / "B.token"),
@@ -175,18 +218,23 @@ for line in sys.stdin:
             files = {actor: root / "keys" / f"{actor}.token" for actor in ACTORS}
             keys = {a: f.read_text().strip() for a, f in files.items()}
             path = root / "test.sqlite3"
+            database = TestDatabase(root)
+            self.addCleanup(database.drop)
 
-            # Schema and ticket from the original Python release.
+            # Schema and ticket from the original Python release, migrated into PostgreSQL.
             with sqlite3.connect(path) as db:
                 db.execute("""CREATE TABLE tickets (
                     id TEXT PRIMARY KEY, worker TEXT NOT NULL, body TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'queued', result TEXT,
                     acknowledged INTEGER NOT NULL DEFAULT 0)""")
                 db.execute("INSERT INTO tickets(id,worker,body) VALUES ('legacy','C','Existing ticket')")
+            db.close()
+            subprocess.run([*BROKER, "migrate-sqlite", "--db", str(path), "--database-url-file", str(database.file)],
+                           check=True, stdout=subprocess.DEVNULL)
 
             async def serve(stack):
                 process = await asyncio.create_subprocess_exec(
-                    *BROKER, "serve", "--keys", str(root / "keys"), "--db", str(path),
+                    *BROKER, "serve", "--keys", str(root / "keys"), "--database-url-file", str(database.file),
                     "--port", "0", stdout=asyncio.subprocess.PIPE)
                 stack.push_async_callback(stop, process)
                 line = (await asyncio.wait_for(process.stdout.readline(), 5)).decode().strip()
@@ -230,15 +278,24 @@ for line in sys.stdin:
                     async with http.post(url+"/v1/tools/list_tasks", json={}) as res:
                         self.assertEqual(res.status, 401)
                     async with http.post(url+"/v1/tools/assign_task", json={"id":"x"},
-                            headers={"Authorization": "Bearer "+keys["B"]}) as res:
+                            headers={"Authorization": "Bearer "+keys["review-4"],
+                                     "X-Ticket-Session": str(uuid.uuid4())}) as res:
                         self.assertEqual(res.status, 403)
+                    async with http.post(url+"/v1/tools/list_tasks", json={},
+                            headers={"Authorization": "Bearer "+keys["review-4"]}) as res:
+                        self.assertEqual(res.status, 400)
+                    # B is pinned to its watcher's session: another session is refused.
                     with self.assertRaises(aiohttp.WSServerHandshakeError) as caught:
-                        await http.ws_connect(url+"/v1/events", headers={"Authorization": "Bearer "+keys["B"]})
+                        await http.ws_connect(url+"/v1/events", headers={"Authorization": "Bearer "+keys["B"],
+                                                                         "X-Ticket-Session": str(uuid.uuid4())})
                     self.assertEqual(caught.exception.status, 409)
+                await reset_sessions(url, keys["A"], "review-4")
 
-            # A new broker and new stdio processes, using only the database left on disk.
+            # A new broker and new stdio processes, using only the database left behind.
             async with AsyncExitStack() as stack:
                 url = await serve(stack)
+                # Pins survive restarts; the new processes have new sessions, so the owner resets them.
+                await reset_sessions(url, keys["A"], "A", "B")
                 a, b = await asyncio.gather(*(Peer.launch(role, url, files[role], stack) for role in ("A","B")))
                 self.assertEqual((await b.event())["event"], "recover")
                 self.assertEqual((await a.event())["ticket_id"], "two")
@@ -252,8 +309,9 @@ for line in sys.stdin:
                 self.assertTrue(tickets["one"]["acknowledged"] and tickets["two"]["acknowledged"])
                 self.assertEqual(tickets["three"]["status"], "running")
                 self.assertEqual(tickets["legacy"]["status"], "queued")
-                if os.getenv("TICKET_TEST_CODE_MODE") == "1":
+                if CODE_MODE:
                     await a.close()
+                    await reset_sessions(url, keys["A"], "A")
                     lead = await Peer.launch("A", url, files["A"], stack, code_mode=True)
                     worker = await Peer.launch("review-4", url, files["review-4"], stack, code_mode=True)
                     tools = await worker.rpc("tools/list", {})

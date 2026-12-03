@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
@@ -118,11 +119,13 @@ class Worker {
   private queue: string[] = [];
   private pending = new Set<string>();
   private processing?: Promise<void>;
+  /** One session per process: the broker pins this actor to it (reset from the dashboard). */
+  private session = randomUUID();
 
   constructor(private options: Options, private signal: AbortSignal) {}
 
   private headers(key: string) {
-    return { Authorization: "Bearer " + key, "X-Ticket-Actor": this.options.actor };
+    return { Authorization: "Bearer " + key, "X-Ticket-Actor": this.options.actor, "X-Ticket-Session": this.session };
   }
 
   private async operation(tool: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {

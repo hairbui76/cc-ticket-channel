@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import uuid
 from contextlib import AsyncExitStack, suppress
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -101,8 +102,11 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
             issuer_http = await stack.enter_async_context(aiohttp.ClientSession(timeout=timeout)) if socket_path else http
             tokens = TokenSource(issuer_http, oauth)
 
+        # One session per process: the broker pins this actor to it (reset from the dashboard).
+        session = str(uuid.uuid4())
+
         def headers(token):
-            return {"Authorization": f"Bearer {token}", "X-Ticket-Actor": actor}
+            return {"Authorization": f"Bearer {token}", "X-Ticket-Actor": actor, "X-Ticket-Session": session}
 
         @server.call_tool()
         async def call_tool(name, arguments):
