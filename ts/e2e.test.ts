@@ -1,0 +1,335 @@
+// End-to-end operator chat: the real broker on a throwaway PostgreSQL database, real channel.py
+// watchers over stdio, and the real Codex worker driving the fake App Server (ts/testing/fake-codex.ts).
+// No real codex or claude process is ever started. Set TICKET_PYTHON to a Python with
+// requirements.txt installed to skip uv.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
+
+type Json = Record<string, any>;
+const python = process.env.TICKET_PYTHON
+  ? [process.env.TICKET_PYTHON]
+  : ["uv", "run", "--quiet", "--no-project", "--with-requirements", "requirements.txt", "python"];
+// Children never inherit a real watcher's broker, token or mode from this shell.
+const cleanEnv = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
+
+const dir = mkdtempSync(join(tmpdir(), "ticket-e2e-"));
+const keys = join(dir, "keys");
+const codexLog = join(dir, "codex.log");
+let dbUrl = "";
+let base = "";
+let broker: Awaited<ReturnType<typeof startBroker>>;
+let tokens: Record<string, string> = {};
+let cookie = "";
+const stops: (() => Promise<unknown>)[] = [];
+
+beforeAll(async () => {
+  const init = Bun.spawnSync(["bun", "ts/broker.ts", "init", "--keys", keys,
+    "--worker", "B", "--worker", "C", "--worker", "X", "--worker", "M"], { cwd: root });
+  expect(init.exitCode).toBe(0);
+  tokens = Object.fromEntries(["A", "B", "C", "X", "M"].map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
+  dbUrl = await createTestDatabase("e2e");
+  broker = await startBroker(keys, dbUrl, dir);
+  base = broker.base;
+  const r = await fetch(base + "/api/session", { method: "POST",
+    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.A }) });
+  expect(r.status).toBe(200);
+  cookie = r.headers.get("set-cookie")!.split(";")[0];
+});
+afterAll(async () => {
+  for (const stop of stops.splice(0).reverse()) await stop();
+  await broker?.stop();
+  if (dbUrl) await dropTestDatabase(dbUrl);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------- helpers ----------
+
+async function api(method: string, path: string, body?: unknown, expected = 200): Promise<any> {
+  const headers: Record<string, string> = { cookie };
+  if (method !== "GET") headers["x-ticket-dashboard"] = "1";
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const r = await fetch(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const data = await r.json();
+  if (r.status !== expected) throw new Error(`${method} ${path}: ${r.status} ${JSON.stringify(data)}`);
+  return data;
+}
+
+async function until<T>(fn: () => Promise<T | undefined | null | false> | T | undefined | null | false,
+                        what: string, ms = 20000): Promise<T> {
+  const end = Date.now() + ms;
+  while (true) {
+    const value = await fn();
+    if (value) return value;
+    if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
+    await Bun.sleep(50);
+  }
+}
+
+const pin = async (actor: string) => (await api("GET", "/api/sessions")).find((s: any) => s.actor === actor);
+const online = (actor: string) => until(async () => (await pin(actor))?.online, `${actor} online`);
+const thread = async (peer: string) => (await api("GET", `/api/messages?peer=${peer}&limit=200`)).messages as any[];
+const events = async (query: string) => (await api("GET", `/api/events?limit=200&${query}`)).events as any[];
+
+/** A real channel.py process speaking MCP over stdio. */
+async function channel(actor: string) {
+  const tokenFile = join(dir, `${actor}-${crypto.randomUUID()}.token`);
+  writeFileSync(tokenFile, tokens[actor] + "\n", { mode: 0o600 });
+  const child = Bun.spawn([...python, "channel.py", "--actor", actor, "--broker", base, "--token-file", tokenFile],
+    { cwd: root, env: cleanEnv(), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  let stderr = "";
+  (async () => { for await (const c of child.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(c); })();
+  const responses = new Map<number, (message: Json) => void>();
+  const notifications: Json[] = [];
+  (async () => {
+    let buffer = "";
+    for await (const chunk of child.stdout as ReadableStream<Uint8Array>) {
+      buffer += new TextDecoder().decode(chunk);
+      let newline;
+      while ((newline = buffer.indexOf("\n")) >= 0) {
+        const message = JSON.parse(buffer.slice(0, newline));
+        buffer = buffer.slice(newline + 1);
+        if (typeof message.id === "number" && !message.method) responses.get(message.id)?.(message);
+        else if (message.method === "notifications/claude/channel") notifications.push(message.params);
+      }
+    }
+  })();
+  let sequence = 0;
+  const send = (message: Json) => { child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n"); child.stdin.flush(); };
+  async function rpc(method: string, params: Json = {}): Promise<Json> {
+    const id = ++sequence;
+    const answer = new Promise<Json>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${actor} ${method} timed out`)), 30000);
+      responses.set(id, message => { clearTimeout(timer); resolve(message); });
+    });
+    send({ id, method, params });
+    const message = await answer;
+    if (message.error) throw new Error(JSON.stringify(message.error));
+    return message.result;
+  }
+  const stop = async () => { child.kill(); await child.exited; };
+  stops.push(stop);
+  const answer = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e", version: "1" } });
+  expect(answer.capabilities.experimental["claude/channel"]).toBeDefined();
+  send({ method: "notifications/initialized" });
+  return {
+    notifications,
+    stderr: () => stderr,
+    stop,
+    async tool(name: string, args: Json = {}) {
+      const result = await rpc("tools/call", { name, arguments: args });
+      if (result.isError) throw new Error(result.content[0].text);
+      return JSON.parse(result.content[0].text);
+    },
+    /** Wait for (and remove) the first notification matching the predicate. */
+    async next(match: (n: Json) => boolean, what: string) {
+      const found = await until(() => notifications.find(match), `${actor}: ${what}`);
+      notifications.splice(notifications.indexOf(found), 1);
+      return found;
+    },
+  };
+}
+
+/** The real Codex worker with the fake App Server. */
+function codexWorker(actor: string) {
+  const fake = join(dir, "fake-codex");
+  if (!existsSync(fake)) {
+    writeFileSync(fake, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-codex.ts")}" "$@"\n`);
+    chmodSync(fake, 0o700);
+  }
+  const tokenFile = join(dir, `${actor}.codex.token`);
+  writeFileSync(tokenFile, tokens[actor] + "\n", { mode: 0o600 });
+  const child = Bun.spawn(["bun", "ts/codex-worker.ts", "--actor", actor, "--broker", base, "--token-file", tokenFile,
+    "--cwd", dir, "--codex", fake, "--timeout", "60", "--thread-file", join(dir, "state", actor + ".thread")],
+    { cwd: root, env: { ...cleanEnv(), FAKE_CODEX_LOG: codexLog }, stdout: "inherit", stderr: "pipe" });
+  let stderr = "";
+  (async () => { for await (const c of child.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(c); })();
+  const stop = async () => { child.kill(); await child.exited; };
+  stops.push(stop);
+  return { stop, stderr: () => stderr };
+}
+
+const codexRequests = (method: string): Json[] => existsSync(codexLog)
+  ? readFileSync(codexLog, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(e => e.method === method)
+  : [];
+
+/** Collects /api/stream into a list of {event, data}. */
+async function stream() {
+  const controller = new AbortController();
+  const response = await fetch(base + "/api/stream", { headers: { cookie }, signal: controller.signal });
+  expect(response.status).toBe(200);
+  const seen: { event: string; data: any }[] = [];
+  (async () => {
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      for await (const chunk of response.body as ReadableStream<Uint8Array>) {
+        buffer += decoder.decode(chunk);
+        let split;
+        while ((split = buffer.indexOf("\n\n")) >= 0) {
+          const block = buffer.slice(0, split); buffer = buffer.slice(split + 2);
+          const event = /^event: (.*)$/m.exec(block)?.[1];
+          const data = /^data: (.*)$/m.exec(block)?.[1];
+          if (event && data) seen.push({ event, data: JSON.parse(data) });
+        }
+      }
+    } catch { /* aborted */ }
+  })();
+  stops.push(async () => controller.abort());
+  return { seen, close: () => controller.abort() };
+}
+
+// ---------- tests ----------
+
+describe("operator chat end to end", () => {
+  let a: Awaited<ReturnType<typeof channel>>;
+  let b: Awaited<ReturnType<typeof channel>>;
+
+  test("message to a Claude watcher, its reply, SSE, and the note to A", async () => {
+    const sse = await stream();
+    [a, b] = await Promise.all([channel("A"), channel("B")]);
+    await Promise.all([online("A"), online("B")]);
+    await api("POST", "/api/tickets", { id: "chat-1", worker: "B", body: "Summarize the docs" });
+    await b.next(n => n.meta.event === "assigned" && n.meta.ticket_id === "chat-1", "assigned");
+
+    const sent = await api("POST", "/api/messages", { peer: "B", body: "Please keep it short", ticket_id: "chat-1" });
+    const message = await b.next(n => n.meta.event === "message", "operator message");
+    expect(message.content).toBe("Operator message about ticket chat-1: Please keep it short — answer with the reply tool");
+    expect(message.meta).toEqual({ event: "message", message_id: String(sent.message.id), sender: "operator",
+      note: "false", ticket_id: "chat-1" });
+    await until(async () => (await thread("B")).find(m => m.id === sent.message.id)?.delivered_at, "delivered_at for B");
+
+    const reply = await b.tool("reply", { body: "Will do, two paragraphs.", ticket_id: "chat-1" });
+    expect(reply.id).toBeNumber();
+    const stored = (await thread("B")).find(m => m.id === reply.id);
+    expect(stored).toMatchObject({ peer: "B", sender: "B", kind: "chat", body: "Will do, two paragraphs.", ticket_id: "chat-1" });
+    const streamed = await until(() => sse.seen.find(e => e.event === "message" && e.data.id === reply.id), "reply on SSE");
+    expect(streamed.data).toMatchObject({ sender: "B", body: "Will do, two paragraphs." });
+    expect(sse.seen.some(e => e.event === "message" && e.data.id === sent.message.id)).toBe(true);
+    // The worker's own reply is never shown back to it.
+    await Bun.sleep(300);
+    expect(b.notifications.filter(n => n.meta.event === "message")).toEqual([]);
+
+    const note = await a.next(n => n.meta.event === "message", "operator note");
+    expect(note.content).toBe("Operator note: Operator messaged B on chat-1: Please keep it short");
+    expect(note.meta).toMatchObject({ event: "message", message_id: String(sent.note.id), sender: "operator", note: "true" });
+    expect((await thread("A")).find(m => m.id === sent.note.id)).toMatchObject({ kind: "note", sender: "operator", peer: "A" });
+    const detail = await api("GET", "/api/tickets/chat-1");
+    expect(detail.messages.map((m: any) => [m.sender, m.kind])).toEqual([["operator", "chat"], ["operator", "note"], ["B", "chat"]]);
+    sse.close();
+  }, 60000);
+
+  test("stop to a Claude watcher becomes an operator message", async () => {
+    await b.tool("claim_task", { id: "chat-1" });
+    expect(await api("POST", "/api/workers/B/stop", { ticket_id: "chat-1" })).toEqual({ ok: true, delivered: "message" });
+    const stop = await b.next(n => n.meta.event === "message", "stop message");
+    expect(stop.content).toBe("Operator message about ticket chat-1: Operator asks you to stop work on chat-1 — answer with the reply tool");
+    const note = await a.next(n => n.meta.event === "message", "stop note");
+    expect(note.content).toBe("Operator note: Operator asked B to stop work on chat-1");
+    expect((await events("ticket_id=chat-1&kind=stop"))[0]).toMatchObject({ actor: "operator", data: { worker: "B" } });
+    await b.tool("finish_task", { id: "chat-1", status: "failed", result: "Stopped as asked" });
+    await a.next(n => n.meta.event === "result" && n.meta.ticket_id === "chat-1", "result for A");
+  }, 60000);
+
+  test("offline delivery: pending until the watcher connects, replayed after its tickets", async () => {
+    await api("POST", "/api/tickets", { id: "off-1", worker: "C", body: "Later" });
+    const sent = await api("POST", "/api/messages", { peer: "C", body: "Read this when you are back" });
+    expect(sent.message.delivered_at).toBeNull();
+    await Bun.sleep(200);
+    expect((await thread("C")).find(m => m.id === sent.message.id).delivered_at).toBeNull();
+    const c = await channel("C");
+    await until(() => c.notifications.length >= 2, "C replays");
+    expect(c.notifications[0].meta).toMatchObject({ event: "assigned", ticket_id: "off-1" });
+    expect(c.notifications[1].content).toBe("Operator message: Read this when you are back — answer with the reply tool");
+    expect(c.notifications[1].meta.message_id).toBe(String(sent.message.id));
+    expect(c.notifications[1].meta.ticket_id).toBeUndefined();
+    await until(async () => (await thread("C")).find(m => m.id === sent.message.id).delivered_at, "delivered_at for C");
+    await c.stop();
+    await until(async () => !(await pin("C"))?.online, "C offline");
+  }, 60000);
+
+  test("Codex worker: message steers the running turn, stop interrupts it", async () => {
+    codexWorker("X");
+    await online("X");
+    expect((await pin("X")).kind).toBe("codex");
+    expect((await api("GET", "/api/conversations")).find((c: any) => c.peer === "X"))
+      .toMatchObject({ online: true, client: "codex-worker" });
+    // Idle: nothing to steer, and the worker says so.
+    await api("POST", "/api/messages", { peer: "X", body: "Anything running?" });
+    await until(async () => (await thread("X")).find(m => m.sender === "X"
+      && m.body === "No running turn to steer; assign a ticket instead."), "idle reply");
+    expect(codexRequests("turn/steer")).toEqual([]);
+    await api("POST", "/api/tickets", { id: "cx-1", worker: "X", body: "hold" });
+    await until(() => codexRequests("turn/start").length, "turn/start");
+    await until(async () => (await api("GET", "/api/tickets/cx-1")).ticket.status === "running", "cx-1 running");
+    const [start] = codexRequests("turn/start");
+
+    const steer = await api("POST", "/api/messages", { peer: "X", body: "Also update the changelog", ticket_id: "cx-1" });
+    const [steered] = await until(() => codexRequests("turn/steer").length > 0 && codexRequests("turn/steer"), "turn/steer");
+    expect(steered.params.threadId).toBe(start.params.threadId);
+    expect(steered.params.input[0].text).toBe("Also update the changelog");
+    await until(async () => (await thread("X")).find(m => m.sender === "X" && m.body === "Steer delivered to the running turn."),
+      "steer reply");
+    expect((await thread("X")).find(m => m.id === steer.message.id).delivered_at).toBeString();
+    await a.next(n => n.content === "Operator note: Operator messaged X on cx-1: Also update the changelog", "steer note");
+
+    expect(await api("POST", "/api/workers/X/stop", { ticket_id: "cx-1" })).toEqual({ ok: true, delivered: "stop" });
+    const [interrupt] = await until(() => codexRequests("turn/interrupt").length > 0 && codexRequests("turn/interrupt"), "turn/interrupt");
+    expect(interrupt.params.threadId).toBe(start.params.threadId);
+    const ticket = await until(async () => {
+      const t = (await api("GET", "/api/tickets/cx-1")).ticket;
+      return t.status === "failed" && t;
+    }, "cx-1 failed");
+    expect(ticket.result).toBe("Stopped by operator");
+    await until(async () => (await thread("X")).find(m => m.sender === "X" && m.body.startsWith("Stopped ticket cx-1")), "stop reply");
+    const timeline = (await api("GET", "/api/tickets/cx-1")).events.map((e: any) => `${e.kind}:${e.actor}`);
+    const order = ["assigned:operator", "claimed:X", "message:operator", "message:X", "stop:operator", "finished:X"];
+    let at = -1;
+    for (const step of order) {
+      const next = timeline.indexOf(step, at + 1);
+      expect(next).toBeGreaterThan(at);
+      at = next;
+    }
+    expect(timeline.lastIndexOf("message:X")).toBeGreaterThan(timeline.indexOf("finished:X"));
+    const finished = (await api("GET", "/api/tickets/cx-1")).events.find((e: any) => e.kind === "finished");
+    expect(finished.data).toEqual({ status: "failed", result: "Stopped by operator" });
+    await a.next(n => n.meta.event === "result" && n.meta.ticket_id === "cx-1", "cx-1 result for A");
+  }, 60000);
+
+  test("session pins: a second watcher is rejected until the owner resets the session", async () => {
+    const first = await pin("B");
+    expect(first).toMatchObject({ kind: "channel", online: true });
+    const second = await channel("B");
+    const rejected = await until(async () => (await events("kind=session_rejected&actor=B"))[0], "session_rejected for B");
+    expect(rejected.data.kind).toBe("channel");
+    expect(rejected.data.session_id_short).not.toBe(first.session_id_short);
+    await until(() => second.stderr().includes("status=409"), "409 in the second watcher's log");
+    expect((await pin("B")).session_id_short).toBe(first.session_id_short);
+    // The owner retires the old process and presses Reset session.
+    await b.stop();
+    await api("POST", "/api/actors/B/reset-session");
+    const replaced = await until(async () => {
+      const p = await pin("B");
+      return p?.online && p.session_id_short !== first.session_id_short && p;
+    }, "second B watcher pinned", 45000);
+    expect(replaced).toMatchObject({ actor: "B", kind: "channel" });
+    expect((await events("kind=session_reset"))[0].data).toMatchObject({ actor: "B", session_id_short: first.session_id_short });
+    expect((await second.tool("list_tasks", {})).tasks).toBeArray();
+  }, 90000);
+
+  test("/mcp static bearer pins mcp:static; a channel watcher for that actor is rejected", async () => {
+    expect(await pin("M")).toBeUndefined();
+    const ping = await fetch(base + "/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      headers: { authorization: "Bearer " + tokens.M, "content-type": "application/json" } });
+    expect(ping.status).toBe(200);
+    expect(await pin("M")).toMatchObject({ kind: "mcp", session_id_short: "mcp:static" });
+    const watcher = await channel("M");
+    const rejected = await until(async () => (await events("kind=session_rejected&actor=M"))[0], "session_rejected for M");
+    expect(rejected.data.kind).toBe("channel");
+    await until(() => watcher.stderr().includes("status=409"), "409 for the M watcher");
+    expect(await pin("M")).toMatchObject({ kind: "mcp", session_id_short: "mcp:static", online: false });
+    await watcher.stop();
+  }, 60000);
+});
