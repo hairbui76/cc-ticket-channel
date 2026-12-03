@@ -1,0 +1,255 @@
+# PostgreSQL store, operator chat and dashboard — design and contract
+
+Date: 2026-12-04 · Status: approved direction. This is the contract shared by parallel workers.
+
+## Intent
+
+The owner manages the ticket broker from a web dashboard. They want to see status, permanent
+history and the workers, and to **chat both with coordinator A and with any worker**, including
+redirecting a worker in the middle of a ticket. History must be kept forever, so the store moves
+from SQLite to PostgreSQL. Grafana is not wanted; the dashboard is the UI.
+
+Decisions already made:
+
+- **PostgreSQL 16** is the only store, reached through Bun's built-in client (`Bun.sql`). The
+  SQLite store is removed. A one-off command migrates existing data.
+- Chat goes to Claude Code sessions as a Channels `message` event, and they answer with a new
+  `reply` operation. A running Codex worker gets the message through App Server `turn/steer`.
+  **Stop** uses `turn/interrupt`.
+- Every operator message to a worker also posts a **note to A** (in A's conversation and as an
+  event to A's watcher), so A's plan stays in sync.
+- Messages only; there is no live stream of command or file activity.
+- The dashboard is served by the broker at `/dashboard/`. Only the holder of the **A token**
+  signs in (operator = coordinator owner).
+- Events and messages are **append-only and never deleted**.
+
+## Non-goals
+
+Grafana, multiple coordinators, deleting or editing history, live activity streams, cancel and
+reassign operations, and push to remote `/mcp` clients.
+
+## 1. Configuration
+
+- `serve` gains `--database-url-file PATH`. The file holds one line, a `postgres://` URL. The env
+  var `TICKET_DATABASE_URL` is used if the flag is absent. `--db` is removed from `serve`.
+- New command: `bun ts/broker.ts migrate-sqlite --db OLD.sqlite3 [--database-url-file PATH]`. It
+  copies tickets (in rowid order, preserving it as `seq`) and OAuth clients and tokens. It is
+  idempotent: rows that already exist are skipped. Timestamps for old tickets are NULL, with no
+  invented times.
+- Schema migrations run at startup from an ordered list inside the code, recorded in a
+  `schema_migrations(version int primary key, applied_at timestamptz)` table.
+- Tests read `TEST_DATABASE_URL`, and each test file uses its own throwaway database or schema.
+
+## 2. Schema (PostgreSQL)
+
+```sql
+CREATE TABLE tickets (
+  seq          bigserial UNIQUE,                 -- ordering, replaces SQLite rowid
+  id           text PRIMARY KEY,
+  worker       text NOT NULL,
+  body         text NOT NULL,
+  status       text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','done','failed')),
+  result       text,
+  acknowledged boolean NOT NULL DEFAULT false,
+  created_at   timestamptz DEFAULT now(),        -- NULL only for migrated legacy rows
+  claimed_at   timestamptz,
+  finished_at  timestamptz,
+  acked_at     timestamptz
+);
+CREATE INDEX tickets_worker_pending ON tickets(worker) WHERE status IN ('queued','running');
+CREATE INDEX tickets_result_pending ON tickets(acknowledged) WHERE status IN ('done','failed');
+
+CREATE TABLE events (                            -- append-only audit log, never deleted
+  id        bigserial PRIMARY KEY,
+  at        timestamptz NOT NULL DEFAULT now(),
+  kind      text NOT NULL,   -- assigned|claimed|finished|acked|message|note|stop|presence
+  actor     text NOT NULL,   -- 'A', a worker id, or 'operator'
+  ticket_id text,
+  data      jsonb NOT NULL DEFAULT '{}'
+);
+CREATE INDEX events_ticket ON events(ticket_id, id);
+CREATE INDEX events_kind ON events(kind, id);
+
+CREATE TABLE messages (                          -- append-only; only delivered_at is ever updated
+  id           bigserial PRIMARY KEY,
+  at           timestamptz NOT NULL DEFAULT now(),
+  peer         text NOT NULL,   -- the conversation: the actor the operator talks with
+  sender       text NOT NULL,   -- 'operator' or the actor id (= peer)
+  kind         text NOT NULL CHECK (kind IN ('chat','note')),  -- note: system note, used in A's thread
+  body         text NOT NULL,
+  ticket_id    text,
+  delivered_at timestamptz      -- set when pushed to a connected watcher/worker; NULL = pending
+);
+CREATE INDEX messages_peer ON messages(peer, id);
+CREATE INDEX messages_pending ON messages(peer, id) WHERE delivered_at IS NULL;
+
+CREATE TABLE dashboard_sessions (
+  session_digest text PRIMARY KEY, key_digest text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL);
+```
+
+The OAuth tables from `ts/oauth.ts` are ported one-to-one. Integer millisecond columns may stay
+integers (`bigint`).
+
+`events` kinds and their `data`:
+
+- `assigned` {worker, body}
+- `claimed` {}
+- `finished` {status, result}
+- `acked` {}
+- `message` {message_id, peer, sender}
+- `note` {message_id}
+- `stop` {worker}
+- `presence` {worker, online, client}
+
+## 3. Broker behaviour (TypeScript, `ts/`)
+
+- `operate()` and `dispatch()` become async. **The JSON shapes returned by every existing
+  operation stay identical:** `acknowledged` is still the number 0 or 1, and `list_tasks` is
+  still newest-first, now by `seq`.
+  - Ticket objects may gain `created_at`, `claimed_at`, `finished_at`, `acked_at` (ISO strings
+    or null) and `seq`.
+  - Status transitions must be atomic in SQL, for example
+    `UPDATE … WHERE id=$1 AND status='queued' RETURNING …` for a claim.
+  - Each transition writes its `events` row in the same transaction.
+- Code Mode keeps its synchronous script API `ticket.call(op, args)`. The host side uses the
+  quickjs-emscripten **asyncify** build, so each call awaits the database. The whole script runs
+  in one Postgres transaction, with the same limits: 32 calls, 100 ms of CPU budget excluding
+  database waits (or a 2 s wall clock), and 256 KiB.
+- **New operation `reply`**, allowed for every actor, in `/v1/tools/reply`, MCP `tools/call` and
+  Code Mode:
+  - args `{ body: string 1..12000, ticket_id?: ticket id }`;
+  - inserts `messages(peer=actor, sender=actor, kind='chat')` and `events(kind='message')`;
+  - returns `{ id, at }`;
+  - pushes the message to dashboard SSE subscribers.
+- **WebSocket `/v1/events`.**
+  - A client may send the header `X-Ticket-Client: claude-channel` or `codex-worker`. Anything
+    else counts as `unknown`. The broker keeps `{online, client, last_seen}` per actor in memory
+    and writes `presence` events on connect and disconnect.
+  - Existing events are unchanged: `{id, worker, status, kind: assigned|recover|result}`.
+  - New event `message`:
+    `{kind:"message", message_id, peer, sender, body, ticket_id|null, note:boolean, at}`.
+    It is sent to the watcher of `peer`. A `note` is sent to A.
+  - New event `stop`: `{kind:"stop", ticket_id, message_id|null}`, sent only to `codex-worker`
+    clients. For any other client the broker turns a stop request into an operator `message`
+    ("Operator asks you to stop work on <ticket>").
+  - Pending messages (`delivered_at IS NULL`) for that peer replay on connect, oldest first,
+    after the ticket replays. `delivered_at` is set when `ws.send` succeeds.
+- `/mcp` gains the `reply` tool for every role. Instructions mention operator messages.
+
+## 4. Dashboard HTTP API (same origin, JSON)
+
+**Authentication.**
+
+- `POST /api/session` takes `{token}`. Only a static token whose actor is **A** is accepted.
+  - It creates a session: 32 random bytes, of which only the digest is stored, lasting 30 days
+    and extended on use.
+  - It sets the cookie
+    `tc_session=<value>; HttpOnly; SameSite=Strict; Path=/; Secure (when --public-url is https)`.
+  - Failures share the global sign-in failure limiter.
+  - It returns `{actor:"A"}`.
+- `DELETE /api/session` signs out. `GET /api/me` returns `{actor}` or 401.
+- Every other `/api/*` call needs the session cookie. Every non-GET call also needs the header
+  `X-Ticket-Dashboard: 1` (CSRF).
+- Sessions are bound to the A key digest, so rotating `A.token` ends them.
+- Errors are `{error: string}` with a 4xx status.
+
+**Endpoints.** Lists are paginated with `limit` (default 50, maximum 200) and a `before_*`
+cursor.
+
+- `GET /api/overview` returns
+  `{ counts:{queued,running,done_today,failed_today,awaiting_ack}, workers:[Worker], attention:[{ticket_id,worker,reason,detail}], throughput:[{hour,done,failed}] }`.
+  - `Worker` is `{id, online, client, current_ticket|null, last_seen|null}`.
+  - `reason` is `failed` (not acknowledged), `awaiting_ack`, `long_running` (running for 30
+    minutes or more) or `worker_offline` (queued for an offline worker).
+  - `throughput` covers the last 12 full hours, with `hour` as an ISO string.
+  - "today" means the broker's local day.
+- `GET /api/tickets?status=&worker=&q=&limit=&before_seq=` returns
+  `{tickets:[Ticket], next_before_seq|null}`.
+  - `status` also accepts `awaiting_ack`.
+  - `q` matches the id or body, case-insensitive.
+  - Results are newest first.
+- `GET /api/tickets/:id` returns `{ticket, events:[Event], messages:[Message]}`. The messages are
+  those with that `ticket_id`.
+- `POST /api/tickets` takes `{id, worker, body}`. It runs the same path as A's `assign_task` and
+  returns the Ticket. Errors keep `operate()`'s messages and statuses.
+- `POST /api/tickets/:id/ack` runs the same path as `ack_result` and returns the Ticket.
+- `GET /api/events?kind=&ticket_id=&actor=&limit=&before_id=` returns
+  `{events:[Event], next_before_id|null}`, newest first.
+- `GET /api/conversations` returns `[{peer, online, client, last:Message|null}]` for A and every
+  worker.
+- `GET /api/messages?peer=&limit=&before_id=` returns `{messages:[Message], next_before_id|null}`.
+  Within a page the messages run oldest to newest; the cursor goes back in time.
+- `POST /api/messages` takes `{peer, body, ticket_id?}` (body 1..12000).
+  - It stores an operator chat message in `peer`'s conversation and pushes it.
+  - If `peer` is not A, it also stores a note in A's conversation and pushes it to A: "Operator
+    messaged <peer> [on <ticket>]: <body>".
+  - It returns `{message, note|null}`.
+  - A message to an offline actor stays pending and is delivered when the actor connects.
+- `POST /api/workers/:id/stop` takes `{ticket_id}`.
+  - It returns 409 unless that ticket is running on that worker.
+  - It sends `stop` to a codex-worker, or converts it into a message for any other client. It
+    also writes a `stop` event and a note to A.
+  - It returns `{ok:true, delivered:"stop"|"message"}`.
+- `GET /api/stream` is a Server-Sent Events stream:
+  - `event: event` carries an Event;
+  - `event: message` carries a Message;
+  - `event: presence` carries a Worker.
+  - A `: ping` comment is sent every 25 s.
+
+**Shapes.**
+
+- `Ticket` = `{seq,id,worker,body,status,result,acknowledged(0|1),created_at,claimed_at,finished_at,acked_at}`
+- `Event` = `{id,at,kind,actor,ticket_id,data}`
+- `Message` = `{id,at,peer,sender,kind,body,ticket_id,delivered_at}`
+- All times are ISO 8601 strings or null.
+
+**Static UI.** Files in the repo folder `dashboard/` are served at `/dashboard/` with
+`Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'`. `/dashboard`
+redirects to `/dashboard/`.
+
+## 5. Clients
+
+**`channel.py` (Claude Code watcher).**
+
+- It connects with `X-Ticket-Client: claude-channel`.
+- A `message` event becomes a channel notification:
+  - text: "Operator message[ about ticket X]: <body> — answer with the reply tool";
+  - `meta`: `{event:"message", message_id, ticket_id, sender, note}`.
+- A note (to A) becomes "Operator note: <body>". No reply is expected.
+- New tool `reply` `{body, ticket_id?}` for every role, also listed in Code Mode `search_tools`.
+- Instructions: messages from `sender:"operator"` come from the authenticated human operator. Act
+  on them within your normal permissions and answer with `reply`.
+
+**`ts/codex-worker.ts` (Codex worker).**
+
+- It connects with `X-Ticket-Client: codex-worker`.
+- On a `message` event:
+  - while a ticket's turn is running, it forwards the body with App Server `turn/steer` on that
+    thread and turn, then calls `reply` with "Steer delivered to the running turn.";
+  - when idle, it calls `reply` with "No running turn to steer; assign a ticket instead."
+- On a `stop` event for the running ticket, it calls `turn/interrupt`, then `finish_task` with
+  `failed` and "Stopped by operator", then `reply` to confirm.
+- Check the generated App Server schema (`codex app-server generate-json-schema`) for the exact
+  `turn/steer` and `turn/interrupt` params.
+
+**`dashboard/` (static, vanilla HTML/CSS/JS, no build step, no CDN).**
+
+- It implements the approved mockup (https://claude.ai/artifact/BeJnRFwPXNq65DiVxxxmAg): a sign-in
+  screen, Overview, Tickets (filters, detail with timeline, Acknowledge, Retry as new ticket, a
+  per-ticket message box), Workers, Chat (conversation list, thread, Send / Steer / Queue, and
+  Stop for a running Codex worker), History, and a New ticket form.
+- Live updates come from `/api/stream`. The page works at phone width. It uses system fonts only,
+  since the CSP is `self`.
+- For development, provide `dashboard/dev/mock-server.mjs`, a plain Node or Bun server that
+  implements this API with fixtures and serves `dashboard/`.
+
+## 6. Done means
+
+- `bun run typecheck` passes.
+- `bun test` (all files, including the existing remote MCP tests ported to Postgres) and
+  `smoke_test.py` pass against Postgres.
+- New tests cover: timestamps and events per transition, reply, message delivery and replay,
+  notes to A, stop conversion, dashboard auth and CSRF, every API endpoint, SSE, and
+  migrate-sqlite.
+- No secrets are committed. Production data and services are not touched by workers.
