@@ -24,6 +24,9 @@ TEXT = {"type": "string", "minLength": 1}
 TOOLS = {}
 # One session per process, sent on the WebSocket and on every tool call. The broker pins it.
 SESSION = str(uuid.uuid4())
+# The broker closes a watcher's WebSocket with this code when the operator resets its session pin.
+CLOSE_SESSION_RESET = 4000
+PINNED = "pinned to another session"
 
 
 def tool(name, roles, description, properties, required=()):
@@ -144,10 +147,46 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
             return {"Authorization": f"Bearer {token}", "X-Ticket-Actor": actor,
                     "X-Ticket-Client": "claude-channel", "X-Ticket-Session": SESSION}
 
+        # Set once the broker ends this session (reset or pinned elsewhere). It is final for the process:
+        # reconnecting with the same session ID would re-pin it, and every rejected attempt is audited.
+        ended = {"tool_error": None, "output": None}
+
+        async def end_session(reset, detail=""):
+            if ended["tool_error"]:
+                return
+            if reset:
+                ended["tool_error"] = "This watcher's session was reset; restart the session"
+                log = "session was reset by the operator; restart this Claude Code session to reconnect"
+            else:
+                ended["tool_error"] = (f"This watcher's session is not the pinned one ({detail}). "
+                                       "Reset it from the dashboard, then restart the session")
+                log = f"{detail or actor + ' is ' + PINNED}; reset it from the dashboard and restart this Claude Code session"
+            print(f"[ticket-channel] {log}", file=sys.stderr, flush=True)
+            if ended["output"] is not None:
+                params = {"content": f"Ticket channel stopped: {log}.",
+                          "meta": {"event": "session_reset" if reset else "session_rejected"}}
+                notification = types.JSONRPCNotification(jsonrpc="2.0", method="notifications/claude/channel", params=params)
+                with suppress(Exception):
+                    await ended["output"].send(SessionMessage(types.JSONRPCMessage(notification)))
+
+        async def pinned_elsewhere(token):
+            """Asks the broker once whether this session is pinned out; returns its error or None."""
+            try:
+                async with http.post(f"{base}/v1/tools/list_tasks", json={}, headers=headers(token),
+                                     allow_redirects=False) as response:
+                    if response.status != 409 or response.content_type != "application/json":
+                        return None
+                    error = (await response.json()).get("error", "")
+                    return error if PINNED in error else None
+            except (aiohttp.ClientError, TimeoutError, OSError, ValueError):
+                return None
+
         @server.call_tool()
         async def call_tool(name, arguments):
             if name not in (CODE_TOOLS if code_mode else allowed):
                 raise ValueError("Tool unavailable for this identity")
+            if ended["tool_error"] and name != "search_tools":
+                raise ValueError(ended["tool_error"])
             if name == "search_tools":
                 query = arguments.get("query", "").strip().lower()
                 schemas = [spec.model_dump(exclude_none=True) for spec in allowed.values()
@@ -161,14 +200,18 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                 if response.content_type != "application/json":
                     raise ValueError(f"Broker returned HTTP {response.status} without JSON")
                 data = await response.json()
+                if response.status == 409 and PINNED in str(data.get("error", "")):
+                    await end_session(False, str(data["error"]))
+                    raise ValueError(ended["tool_error"])
                 if response.status != 200:
                     raise ValueError(f"Broker {response.status}: {data.get('error', 'request failed')}")
                 return [types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))]
 
         async def listen(output):
             await ready.wait()
+            ended["output"] = output
             retry = 1
-            while True:
+            while not ended["tool_error"]:
                 try:
                     token = await tokens.get() if tokens else key
                     # A dedicated broker hostname should route directly to this endpoint.
@@ -183,6 +226,17 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                             notification = types.JSONRPCNotification(jsonrpc="2.0",
                                 method="notifications/claude/channel", params=params)
                             await output.send(SessionMessage(types.JSONRPCMessage(notification)))
+                    if ws.close_code == CLOSE_SESSION_RESET:
+                        await end_session(True)
+                        return
+                except aiohttp.WSServerHandshakeError as exc:
+                    if exc.status == 409:
+                        detail = await pinned_elsewhere(token)
+                        if detail:
+                            await end_session(False, detail)
+                            return
+                    print(f"[ticket-channel] watcher disconnected: HTTP {exc.status}; retry in {retry}s",
+                          file=sys.stderr, flush=True)
                 except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as exc:
                     if tokens and getattr(exc, "status", None) == 401:
                         tokens.invalidate(token)

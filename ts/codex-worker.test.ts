@@ -395,4 +395,54 @@ describe("codex worker", () => {
     await broker.call("finish_task");
     expect(readFileSync(join(dir, "state", "B.thread"), "utf8").trim()).toBe(`thread-${requests("thread/start")[1].pid}`);
   }, 30000);
+
+  test("a session reset (close 4000) interrupts the turn, reports it and exits 3 without reconnecting", async () => {
+    const { broker, requests, start, until } = setup();
+    const { worker, stderr } = start();
+    await broker.connected();
+    broker.assign("B", "t1", "hold");
+    await until(() => requests("turn/start").length === 1, "turn/start");
+    broker.closeAll(4000, "session reset");
+    const finished = await broker.call("finish_task");
+    expect(finished.body).toEqual({ id: "t1", status: "failed", result: "Session reset by operator" });
+    expect(await worker.exited).toBe(3);
+    expect(requests("turn/interrupt")).toHaveLength(1);
+    await Bun.sleep(1500);
+    expect(broker.upgrades).toHaveLength(1);
+    expect(broker.calls.some(call => call.tool === "reply")).toBe(false);
+    expect(await stderr()).toContain("Session was reset by the operator. Not reconnecting");
+  }, 30000);
+
+  test("a 409 pinned-out upgrade is final: exit 4 without a retry loop", async () => {
+    const { broker, requests, start } = setup();
+    broker.rejectUpgrade = { status: 409, json: { error: "B is pinned to another session; reset it from the dashboard" } };
+    const { worker, stderr } = start();
+    expect(await worker.exited).toBe(4);
+    expect(broker.upgrades).toHaveLength(1);
+    expect(broker.calls).toHaveLength(0);
+    expect(requests("initialize")).toHaveLength(1);
+    expect(await stderr()).toContain("B is pinned to another session; reset it from the dashboard. Not retrying");
+  }, 30000);
+
+  test("a 409 for another reason on the upgrade is retried as before", async () => {
+    const { broker, start } = setup();
+    broker.rejectUpgrade = { status: 409, json: { error: "B already has a connected watcher" } };
+    start();
+    await broker.until(() => broker.upgrades.length >= 2, 15000, "a retry");
+    broker.rejectUpgrade = undefined;
+    await broker.connected();
+  }, 30000);
+
+  test("a 409 pinned-out tool call is final: exit 4 without retrying", async () => {
+    const { broker, start } = setup();
+    broker.handler = tool => tool === "claim_task"
+      ? { status: 409, json: { error: "B is pinned to another session; reset it from the dashboard" } } : undefined;
+    const { worker } = start();
+    await broker.connected();
+    broker.assign("B", "t1", "quick");
+    broker.assign("B", "t2", "quick");
+    expect(await worker.exited).toBe(4);
+    expect(broker.calls.map(call => call.tool)).toEqual(["claim_task"]);
+    expect(broker.upgrades).toHaveLength(1);
+  }, 30000);
 });

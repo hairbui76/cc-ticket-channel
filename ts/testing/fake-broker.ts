@@ -19,6 +19,10 @@ function pick(request: Request) {
 export class FakeBroker {
   readonly calls: Recorded[] = [];
   readonly connections: Connection[] = [];
+  /** Every WebSocket upgrade attempt, accepted or not. */
+  readonly upgrades: Record<string, string>[] = [];
+  /** When set, upgrades are refused with this status and JSON body. */
+  rejectUpgrade?: { status: number; json: unknown };
   readonly tickets = new Map<string, { body: string; status: string }>();
   private waiters: { test: () => boolean; resolve: () => void }[] = [];
   private nextMessage = 1;
@@ -28,6 +32,9 @@ export class FakeBroker {
     fetch: async (request, server) => {
       const url = new URL(request.url);
       if (url.pathname === "/v1/events") {
+        this.upgrades.push(pick(request));
+        this.notify();
+        if (this.rejectUpgrade) return Response.json(this.rejectUpgrade.json, { status: this.rejectUpgrade.status });
         if (server.upgrade(request, { data: { headers: pick(request) } })) return;
         return new Response("upgrade required", { status: 426 });
       }
@@ -43,7 +50,9 @@ export class FakeBroker {
     websocket: {
       open: socket => {
         this.connections.push({ headers: socket.data.headers, socket });
-        this.notify();
+        // Wake waiting tests on a later tick, not inside Bun's open handler: a test that runs on from
+        // there and makes the client send a request at once can leave that request's body unread.
+        setTimeout(() => this.notify(), 0);
       },
       message() {},
       close: socket => {
@@ -119,6 +128,11 @@ export class FakeBroker {
 
   stopTicket(ticket_id: string) {
     this.push({ kind: "stop", ticket_id, message_id: this.nextMessage++ });
+  }
+
+  /** Closes every connected WebSocket with this close code, as a session reset does. */
+  closeAll(code: number, reason = "") {
+    for (const { socket } of this.connections) socket.close(code, reason);
   }
 
   stop() { this.server.stop(true); }

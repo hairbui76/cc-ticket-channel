@@ -18,9 +18,10 @@ afterEach(async () => {
   for (const step of cleanup.splice(0).reverse()) await step();
 });
 
-async function launch(actor: string, options: { codeMode?: boolean } = {}) {
+async function launch(actor: string, options: { codeMode?: boolean; prepare?: (broker: FakeBroker) => void; connect?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "ticket-channel-"));
   const broker = new FakeBroker();
+  options.prepare?.(broker);
   writeFileSync(join(dir, "token"), `token-${actor}\n`);
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
   const child = Bun.spawn([...python, "channel.py", "--actor", actor, "--broker", broker.url,
@@ -74,7 +75,7 @@ async function launch(actor: string, options: { codeMode?: boolean } = {}) {
   const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {},
     clientInfo: { name: "test", version: "1" } });
   send({ method: "notifications/initialized" });
-  await broker.connected(30000);
+  if (options.connect !== false) await broker.connected(30000);
   return { broker, init, rpc, tool, notification };
 }
 
@@ -147,5 +148,60 @@ describe("channel.py", () => {
     const call = await broker.call("execute");
     expect(call.headers["x-ticket-client"]).toBe("claude-channel");
     expect(call.headers["x-ticket-session"]).toBe(broker.connections[0].headers["x-ticket-session"]);
+  }, 60000);
+
+  test("a session reset (close 4000) is final: no reconnect, and tools say so", async () => {
+    const { broker, tool, notification } = await launch("B");
+    broker.closeAll(4000, "session reset");
+    const stopped = await notification();
+    expect(stopped.meta).toEqual({ event: "session_reset" });
+    expect(stopped.content).toContain("session was reset by the operator; restart this Claude Code session to reconnect");
+    await Bun.sleep(2500);
+    expect(broker.upgrades).toHaveLength(1);
+    await expect(tool("list_tasks")).rejects.toThrow("This watcher's session was reset; restart the session");
+    expect(broker.calls).toHaveLength(0);
+  }, 60000);
+
+  test("a 409 pinned-out upgrade is final, with a single probe and no retry loop", async () => {
+    const pinned = { status: 409, json: { error: "B is pinned to another session; reset it from the dashboard" } };
+    const { broker, tool, notification } = await launch("B", { connect: false, prepare: broker => {
+      broker.rejectUpgrade = pinned;
+      broker.handler = () => pinned;
+    } });
+    const stopped = await notification();
+    expect(stopped.meta).toEqual({ event: "session_rejected" });
+    await Bun.sleep(2500);
+    expect(broker.upgrades).toHaveLength(1);
+    expect(broker.calls.map(call => call.tool)).toEqual(["list_tasks"]);
+    await expect(tool("get_task", { id: "t1" })).rejects.toThrow("Reset it from the dashboard, then restart the session");
+    expect(broker.calls).toHaveLength(1);
+  }, 60000);
+
+  test("a 409 for another reason on the upgrade is retried as before", async () => {
+    const { broker } = await launch("B", { connect: false, prepare: broker => {
+      broker.rejectUpgrade = { status: 409, json: { error: "B already has a connected watcher" } };
+    } });
+    await broker.until(() => broker.upgrades.length >= 2, 15000, "a retry");
+    broker.rejectUpgrade = undefined;
+    await broker.connected(15000);
+  }, 60000);
+
+  test("a 409 pinned-out tool answer ends the session for later calls", async () => {
+    const { broker, tool } = await launch("B", { prepare: broker => {
+      broker.handler = tool => tool === "get_task"
+        ? { status: 409, json: { error: "B is pinned to another session; reset it from the dashboard" } } : undefined;
+    } });
+    await expect(tool("get_task", { id: "t1" })).rejects.toThrow("is not the pinned one");
+    await expect(tool("list_tasks")).rejects.toThrow("is not the pinned one");
+    expect(broker.calls.map(call => call.tool)).toEqual(["get_task"]);
+  }, 60000);
+
+  test("a regular 409 from a tool is only an error", async () => {
+    const { broker, tool } = await launch("B", { prepare: broker => {
+      broker.handler = tool => tool === "finish_task" ? { status: 409, json: { error: "Ticket already finished" } } : undefined;
+    } });
+    await expect(tool("finish_task", { id: "t1", status: "done", result: "x" })).rejects.toThrow("Broker 409: Ticket already finished");
+    expect(await tool("list_tasks")).toEqual({ ok: true });
+    expect(broker.upgrades).toHaveLength(1);
   }, 60000);
 });

@@ -78,7 +78,23 @@ const IDLE_REPLY = "No running turn to steer; assign a ticket instead.";
 const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 
 /** A claimed ticket. Operator steers wait in `steers` until its turn starts; `stop` skips or interrupts it. */
-type Job = { id: string; stop: boolean; started: boolean; steers: string[] };
+type Job = { id: string; stop: boolean; started: boolean; steers: string[]; ended?: SessionEnd };
+type SessionEnd = "reset" | "pinned";
+
+/** The broker closes the WebSocket with this code when the operator resets the worker's session pin. */
+const CLOSE_SESSION_RESET = 4000;
+const PINNED = "pinned to another session";
+/** Exit codes when the broker ends this worker's session; the owner restarts the worker on purpose. */
+export const EXIT_SESSION_RESET = 3;
+export const EXIT_PINNED_ELSEWHERE = 4;
+
+function brokerError(text: string) {
+  try {
+    const data: unknown = JSON.parse(text);
+    if (isObject(data) && typeof data.error === "string") return data.error;
+  } catch { /* not JSON */ }
+  return text.slice(0, 200);
+}
 
 const report = (message: string) => console.error(`[ticket-codex] ${message}`);
 
@@ -139,6 +155,9 @@ class Worker {
   private seenMessages = new Set<string>();
   /** The claimed ticket, from claim until it is reported. */
   private job?: Job;
+  /** Set when the broker ended this session. It is final: the same session ID must not reconnect. */
+  private ended?: SessionEnd;
+  exitCode?: number;
   private abort = new AbortController();
   private signal = this.abort.signal;
 
@@ -159,6 +178,7 @@ class Worker {
     const subject = typeof payload.id === "string" ? payload.id : typeof payload.ticket_id === "string" ? payload.ticket_id : "the operator";
     while (true) {
       this.signal.throwIfAborted();
+      if (this.ended === "pinned") throw new RequestError(409, `Broker rejects this session: ${PINNED}`);
       try {
         const key = await this.options.credential.get();
         const response = await fetch(new URL("v1/tools/" + tool, this.options.broker), {
@@ -168,7 +188,15 @@ class Worker {
         });
         if (response.status === 401) this.options.credential.invalidate(key);
         if (!response.ok) {
-          await response.body?.cancel();
+          if (response.status === 409) {
+            const error = brokerError(await response.text());
+            if (error.includes(PINNED)) {
+              this.endSession("pinned", error);
+              throw new RequestError(409, `Broker returned HTTP 409: ${error}`);
+            }
+          } else {
+            await response.body?.cancel();
+          }
           const renew = response.status === 401 && this.options.credential.renewable;
           if (!renew && ![408, 429].includes(response.status) && response.status < 500) {
             throw new RequestError(response.status, `Broker returned HTTP ${response.status}`);
@@ -189,6 +217,7 @@ class Worker {
   }
 
   private async reply(body: string, ticket?: string): Promise<void> {
+    if (this.ended) return;
     await this.operation("reply", ticket ? { body, ticket_id: ticket } : { body });
   }
 
@@ -234,7 +263,11 @@ class Worker {
         }
         this.job = undefined;
         const undelivered = job.steers.splice(0);
-        if (job.stop) {
+        if (job.ended === "reset") {
+          await this.finish(id, "failed", "Session reset by operator");
+        } else if (job.ended === "pinned") {
+          report(`Ticket ${id} stays running: the broker rejects this worker's session, so it cannot be reported`);
+        } else if (job.stop) {
           await this.finish(id, "failed", !job.started || outcome?.interrupted ? "Stopped by operator"
             : `Stopped by operator. The turn had already finished:\n\n${outcome?.result.trim() ?? ""}`);
           await this.reply(!job.started ? `Stopped ticket ${id} before its turn started; it was reported as failed.`
@@ -343,7 +376,7 @@ class Worker {
     let event: unknown;
     try { event = JSON.parse(message.toString()); } catch { return; }
     // After the App Server died the worker only reports what it holds; it accepts nothing new.
-    if (!isObject(event) || !this.session.alive) return;
+    if (!isObject(event) || !this.session.alive || this.ended) return;
     if (event.kind === "message" || event.kind === "stop") {
       this.consumeOperator(event);
       return;
@@ -392,18 +425,58 @@ class Worker {
       ws.on("pong", () => { waitingForPong = false; });
       ws.on("message", data => this.consume(ws, data));
       ws.on("unexpected-response", (_request, response) => {
-        if (response.statusCode === 401) this.options.credential.invalidate(key);
-        response.destroy();
-        ws.terminate();
-        reject(new Error(`Broker connection returned HTTP ${response.statusCode}`));
+        const status = response.statusCode;
+        if (status === 401) this.options.credential.invalidate(key);
+        const failed = () => {
+          ws.terminate();
+          reject(new Error(`Broker connection returned HTTP ${status}`));
+        };
+        if (status !== 409) {
+          response.destroy();
+          failed();
+          return;
+        }
+        // A 409 may say this session is pinned out; read the reason before deciding to retry.
+        let text = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk: string) => { if (text.length < 4096) text += chunk; });
+        response.once("error", failed);
+        response.once("end", () => {
+          const error = brokerError(text);
+          if (error.includes(PINNED)) this.endSession("pinned", error);
+          failed();
+        });
       });
       ws.on("error", reject);
-      ws.on("close", () => {
+      ws.on("close", code => {
+        if (code === CLOSE_SESSION_RESET) this.endSession("reset");
         clearInterval(heartbeat);
         this.signal.removeEventListener("abort", stop);
         resolve();
       });
     });
+  }
+
+  /**
+   * The broker ended this session: after a reset (close 4000) or when it rejects the session as
+   * pinned out (409). Nothing reconnects or retries. A running turn is interrupted; after a reset its
+   * ticket is reported failed. Then the worker stops with a distinct exit code.
+   */
+  private endSession(kind: SessionEnd, detail?: string) {
+    if (this.ended) return;
+    this.ended = kind;
+    this.exitCode = kind === "reset" ? EXIT_SESSION_RESET : EXIT_PINNED_ELSEWHERE;
+    report(kind === "reset"
+      ? "Session was reset by the operator. Not reconnecting; restart the worker to pin a new session."
+      : `${detail ?? `${this.options.actor} is ${PINNED}`}. Not retrying; reset the session from the dashboard, then restart the worker.`);
+    this.queue.length = 0;
+    const job = this.job;
+    if (job) {
+      job.ended = kind;
+      job.stop = true;
+      if (job.started) this.session.interrupt().catch(() => {});
+    }
+    void this.fail();
   }
 
   /** The App Server died: report the running ticket if possible, then stop the worker. */
@@ -419,11 +492,12 @@ class Worker {
   async run() {
     let delay = 1000;
     try {
-      while (!this.signal.aborted) {
+      while (!this.signal.aborted && !this.ended) {
         const started = performance.now();
         try { await this.connect(); }
         catch (error) { if (!this.signal.aborted) report(error instanceof Error ? error.message : "Broker disconnected"); }
         if (performance.now() - started > 20000) delay = 1000;
+        if (this.ended) break;
         try { await sleep(delay, undefined, { signal: this.signal }); } catch { break; }
         delay = Math.min(delay * 2, 20000);
       }
@@ -458,6 +532,10 @@ try {
       });
       await worker.run();
       if (crashed) process.exitCode = 1;
+      else if (worker.exitCode) {
+        report("Closing the Codex App Server.");
+        process.exitCode = worker.exitCode;
+      }
     } catch (error) {
       if (!abort.signal.aborted) throw error;
     } finally {
