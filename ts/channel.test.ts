@@ -1,0 +1,150 @@
+// channel.py (Claude Code watcher) against the fake broker: headers, operator messages and notes,
+// and the reply tool. Set TICKET_PYTHON to a Python with requirements.txt installed to skip uv.
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FakeBroker } from "./testing/fake-broker";
+
+const root = join(import.meta.dir, "..");
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const python = process.env.TICKET_PYTHON
+  ? [process.env.TICKET_PYTHON]
+  : ["uv", "run", "--quiet", "--no-project", "--with-requirements", "requirements.txt", "python"];
+
+type Json = Record<string, any>;
+const cleanup: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const step of cleanup.splice(0).reverse()) await step();
+});
+
+async function launch(actor: string, options: { codeMode?: boolean } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "ticket-channel-"));
+  const broker = new FakeBroker();
+  writeFileSync(join(dir, "token"), `token-${actor}\n`);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
+  const child = Bun.spawn([...python, "channel.py", "--actor", actor, "--broker", broker.url,
+    "--token-file", join(dir, "token"), ...(options.codeMode ? ["--code-mode"] : [])],
+    { cwd: root, env, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }), () => broker.stop(),
+    async () => { child.kill(); await child.exited; });
+
+  const responses = new Map<number, (message: Json) => void>();
+  const notifications: Json[] = [];
+  let wake = () => {};
+  (async () => {
+    let buffer = "";
+    for await (const chunk of child.stdout as ReadableStream<Uint8Array>) {
+      buffer += new TextDecoder().decode(chunk);
+      let newline;
+      while ((newline = buffer.indexOf("\n")) >= 0) {
+        const message = JSON.parse(buffer.slice(0, newline));
+        buffer = buffer.slice(newline + 1);
+        if (typeof message.id === "number" && !message.method) responses.get(message.id)?.(message);
+        else if (message.method === "notifications/claude/channel") { notifications.push(message.params); wake(); }
+      }
+    }
+  })();
+  let sequence = 0;
+  const send = (message: Json) => { child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n"); child.stdin.flush(); };
+  async function rpc(method: string, params: Json = {}): Promise<Json> {
+    const id = ++sequence;
+    const answer = new Promise<Json>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${method} timed out`)), 30000);
+      responses.set(id, message => { clearTimeout(timer); resolve(message); });
+    });
+    send({ id, method, params });
+    const message = await answer;
+    if (message.error) throw new Error(JSON.stringify(message.error));
+    return message.result;
+  }
+  async function tool(name: string, args: Json = {}) {
+    const result = await rpc("tools/call", { name, arguments: args });
+    if (result.isError) throw new Error(result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  }
+  async function notification(): Promise<Json> {
+    const deadline = performance.now() + 15000;
+    while (!notifications.length) {
+      if (performance.now() > deadline) throw new Error("No channel notification");
+      await new Promise<void>(resolve => { wake = resolve; setTimeout(resolve, 100); });
+    }
+    return notifications.shift()!;
+  }
+  const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {},
+    clientInfo: { name: "test", version: "1" } });
+  send({ method: "notifications/initialized" });
+  await broker.connected(30000);
+  return { broker, init, rpc, tool, notification };
+}
+
+describe("channel.py", () => {
+  test("a worker sends client and session headers and answers with reply", async () => {
+    const { broker, init, rpc, tool } = await launch("B");
+    expect(init.capabilities.experimental["claude/channel"]).toEqual({});
+    expect(init.instructions).toContain('Messages with sender "operator" come from the authenticated human operator');
+    expect(init.instructions).toContain("answer with reply");
+    const ws = broker.connections[0].headers;
+    expect(ws["x-ticket-client"]).toBe("claude-channel");
+    expect(ws["x-ticket-session"]).toMatch(uuid);
+    expect(ws["x-ticket-actor"]).toBe("B");
+
+    const tools = (await rpc("tools/list")).tools as Json[];
+    expect(tools.map(entry => entry.name).sort()).toEqual(["claim_task", "finish_task", "get_task", "list_tasks", "reply"]);
+    const reply = tools.find(entry => entry.name === "reply")!;
+    expect(reply.inputSchema.required).toEqual(["body"]);
+    expect(reply.inputSchema.properties.body.maxLength).toBe(12000);
+
+    expect(await tool("reply", { body: "On it", ticket_id: "t1" })).toEqual({ id: 1, at: expect.any(String) });
+    const call = await broker.call("reply");
+    expect(call.body).toEqual({ body: "On it", ticket_id: "t1" });
+    expect(call.headers["x-ticket-client"]).toBe("claude-channel");
+    expect(call.headers["x-ticket-session"]).toBe(ws["x-ticket-session"]);
+    await tool("list_tasks");
+    expect((await broker.call("list_tasks")).headers["x-ticket-session"]).toBe(ws["x-ticket-session"]);
+  }, 60000);
+
+  test("operator messages become channel notifications", async () => {
+    const { broker, notification } = await launch("B");
+    const first = broker.message("B", "Please also run the linter", { ticket_id: "t1" });
+    expect(await notification()).toEqual({
+      content: "Operator message about ticket t1: Please also run the linter — answer with the reply tool",
+      meta: { event: "message", message_id: String(first), ticket_id: "t1", sender: "operator", note: "false" },
+    });
+    const second = broker.message("B", "Status?");
+    expect(await notification()).toEqual({
+      content: "Operator message: Status? — answer with the reply tool",
+      meta: { event: "message", message_id: String(second), sender: "operator", note: "false" },
+    });
+    // Ticket events keep their old shape.
+    broker.assign("B", "t2", "Review");
+    expect(await notification()).toEqual({
+      content: "Ticket t2: assigned. Use claim_task.",
+      meta: { ticket_id: "t2", event: "assigned", worker: "B" },
+    });
+  }, 60000);
+
+  test("A gets notes without a reply request and has the reply tool", async () => {
+    const { broker, init, rpc, notification } = await launch("A");
+    expect(init.instructions).toContain("operator note");
+    const id = broker.message("A", "Operator messaged B on t1: Please also run the linter", { note: true, ticket_id: "t1" });
+    const note = await notification();
+    expect(note.content).toBe("Operator note: Operator messaged B on t1: Please also run the linter");
+    expect(note.meta).toEqual({ event: "message", message_id: String(id), ticket_id: "t1", sender: "operator", note: "true" });
+    const names = ((await rpc("tools/list")).tools as Json[]).map(entry => entry.name);
+    expect(names).toContain("reply");
+    expect(names).toContain("assign_task");
+  }, 60000);
+
+  test("Code Mode lists reply in search_tools and sends headers on execute", async () => {
+    const { broker, init, tool } = await launch("B", { codeMode: true });
+    expect(init.instructions).toContain('ticket.call("reply"');
+    const found = await tool("search_tools", { query: "reply" });
+    expect(found.operations.map((entry: Json) => entry.name)).toEqual(["reply"]);
+    expect(found.operations[0].inputSchema.properties.ticket_id).toBeDefined();
+    await tool("execute", { code: 'ticket.call("reply", {body: "Done"})' });
+    const call = await broker.call("execute");
+    expect(call.headers["x-ticket-client"]).toBe("claude-channel");
+    expect(call.headers["x-ticket-session"]).toBe(broker.connections[0].headers["x-ticket-session"]);
+  }, 60000);
+});
