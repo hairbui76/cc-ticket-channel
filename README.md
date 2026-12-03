@@ -2,7 +2,7 @@
 
 English · [Tiếng Việt](README.vi.md)
 
-Coordinator A assigns tickets to one or more named workers. The TypeScript broker runs on Bun and stores tickets in SQLite and pushes events through WebSocket. Claude Code watchers forward events through MCP Channels. Codex workers consume the same assignments through Codex App Server. Idle watchers make no model calls. Claude Code uses the authentication and usage limits of each signed-in session.
+Coordinator A assigns tickets to one or more named workers. The TypeScript broker runs on Bun, stores tickets and their full history in PostgreSQL 16 and pushes events through WebSocket. Claude Code watchers forward events through MCP Channels. Codex workers consume the same assignments through Codex App Server. Idle watchers make no model calls. Claude Code uses the authentication and usage limits of each signed-in session.
 
 ## Start the broker with Docker
 
@@ -90,7 +90,7 @@ for (const [id, worker, body] of [
 }
 ```
 
-Scripts use synchronous `ticket.call()`. Each call returns its result to the script, and `execute` returns the ordered operation results. The broker uses a QuickJS sandbox with no shell, files, or network API. Each script can issue up to 32 operations. They share a SQLite transaction. Errors roll back the batch and pending notifications are sent after commit. For a single operation, start the watcher without `TICKET_CODE_MODE=1` to use the direct tools and skip sandbox startup per call.
+Scripts use synchronous `ticket.call()`. Each call returns its result to the script, and `execute` returns the ordered operation results. The broker uses a QuickJS sandbox with no shell, files, or network API. Each script can issue up to 32 operations. They share one PostgreSQL transaction. Errors roll back the batch and pending notifications are sent after commit. For a single operation, start the watcher without `TICKET_CODE_MODE=1` to use the direct tools and skip sandbox startup per call.
 
 ## Native install, upgrade and compare with Rust
 
@@ -99,10 +99,26 @@ Run the TypeScript broker with Bun from the repository root.
 ```bash
 bun install --frozen-lockfile
 bun run broker init --keys ~/.ticket-channel --worker review --worker docs
-bun run broker serve --keys ~/.ticket-channel --db ~/.ticket-channel/tickets.sqlite3
+# One line with a postgres:// URL, readable only by the broker user.
+bun run broker serve --keys ~/.ticket-channel --database-url-file ~/.ticket-channel/database-url
 ```
 
-For an upgrade, stop the old broker and pass its existing key directory, SQLite database and OAuth config to `bun run broker serve`. If you switch back to the Rust broker, start the watcher with direct tools. Run one broker at a time against each database.
+`serve` reads the database URL from `--database-url-file`, or from `TICKET_DATABASE_URL` when the flag is absent. Schema migrations run at startup. To upgrade from the SQLite store, stop the old broker and copy its data once. The copy is idempotent, keeps ticket order and leaves timestamps of old tickets empty.
+
+```bash
+bun run broker migrate-sqlite --db ~/.ticket-channel/tickets.sqlite3 --database-url-file ~/.ticket-channel/database-url
+```
+
+Then pass the existing key directory and OAuth config to `bun run broker serve`.
+
+Each actor keeps one session. Watchers send `X-Ticket-Session` with an id made once per process, and the broker pins the actor to the first session it sees. A restarted watcher process is refused with 409 until the owner presses **Reset session** in the dashboard (`POST /api/actors/<id>/reset-session`). The dashboard is served at `/dashboard/`; only the `A` token signs in.
+
+Tests need a PostgreSQL role that may create databases. Each test file creates and drops its own `tc_test_*` database.
+
+```bash
+TEST_DATABASE_URL=postgres://user:password@127.0.0.1/postgres bun test
+TEST_DATABASE_URL=... uv run --with-requirements requirements.txt python smoke_test.py
+``` If you switch back to the Rust broker, start the watcher with direct tools. Run one broker at a time against each database.
 
 To reproduce the latency comparison, install Rust 1.100 or newer, Bun and uv. From the repository root run the following.
 
@@ -120,7 +136,7 @@ Example local run with 100,000 completed tickets, four connected workers, the sa
 | 8 tickets, direct calls in sequence | 21.98 ms | 17.74 ms | 4.39 ms in one batch |
 | 8 tickets, direct calls in parallel | 16.65 ms | 19.03 ms | 4.39 ms in one batch |
 
-Single-ticket results varied between runs. Batching is the main gain here. It reduces the number of MCP calls and commits the assignments in one SQLite transaction.
+Single-ticket results varied between runs. Batching is the main gain here. It reduces the number of MCP calls and commits the assignments in one transaction.
 
 To register the watcher directly in a project, run the following in that project and use the `server:ticket-channel` target in the session's development-channel flag.
 
@@ -192,6 +208,6 @@ ingress:
   - service: http_status:404
 ```
 
-Remote watchers still use the HTTPS hostname. A watcher on the broker host can set `TICKET_SOCKET=/absolute/private/path/tickets.sock` to connect directly, bypassing the tunnel. If a forced shutdown leaves the socket file behind, verify that the broker has stopped before removing it. Keep the SQLite file on the broker's local disk.
+Remote watchers still use the HTTPS hostname. A watcher on the broker host can set `TICKET_SOCKET=/absolute/private/path/tickets.sock` to connect directly, bypassing the tunnel. If a forced shutdown leaves the socket file behind, verify that the broker has stopped before removing it. Keep PostgreSQL close to the broker, preferably on the same host or private network.
 
 [Claude Code Channels](https://code.claude.com/docs/en/channels) · [Cloudflare Tunnel origin protocols](https://developers.cloudflare.com/tunnel/concepts/routing/) · [OAuth token introspection](https://www.rfc-editor.org/rfc/rfc7662)

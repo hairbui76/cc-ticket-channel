@@ -2,7 +2,7 @@
 
 Tiếng Việt · [English](README.md)
 
-Broker TypeScript chạy trên Bun và lưu ticket trong SQLite. Phiên A giao việc cho một hoặc nhiều worker có ID riêng. Claude Code nhận việc qua MCP Channels. Worker Codex nhận cùng loại ticket qua Codex App Server. Cả hai loại worker kết nối WebSocket tới broker. Khi có kết quả hoặc lỗi, broker báo cho A. Mỗi worker dùng phiên đăng nhập của mình để xử lý ticket.
+Broker TypeScript chạy trên Bun và lưu ticket cùng toàn bộ lịch sử trong PostgreSQL 16. Phiên A giao việc cho một hoặc nhiều worker có ID riêng. Claude Code nhận việc qua MCP Channels. Worker Codex nhận cùng loại ticket qua Codex App Server. Cả hai loại worker kết nối WebSocket tới broker. Khi có kết quả hoặc lỗi, broker báo cho A. Mỗi worker dùng phiên đăng nhập của mình để xử lý ticket.
 
 ## Chạy broker bằng Docker
 
@@ -75,17 +75,20 @@ Access token do máy chủ tích hợp cấp có hạn một giờ và chỉ dù
 
 ## Code Mode
 
-Khởi động Claude Code với `TICKET_CODE_MODE=1`. Dùng `search_tools` để xem các thao tác được phép và `execute` để chạy JavaScript đồng bộ qua `ticket.call(tên, tham_số)`. Một lần chạy có thể gọi tối đa 32 thao tác trong cùng một transaction SQLite. Nếu có lỗi, toàn bộ batch được hoàn tác. Thông báo được gửi sau commit. Sandbox QuickJS chỉ có API thao tác ticket. [Ví dụ coordinator giao nhiều việc bằng một lần gọi](README.md#code-mode)
+Khởi động Claude Code với `TICKET_CODE_MODE=1`. Dùng `search_tools` để xem các thao tác được phép và `execute` để chạy JavaScript đồng bộ qua `ticket.call(tên, tham_số)`. Một lần chạy có thể gọi tối đa 32 thao tác trong cùng một transaction PostgreSQL. Nếu có lỗi, toàn bộ batch được hoàn tác. Thông báo được gửi sau commit. Sandbox QuickJS chỉ có API thao tác ticket. [Ví dụ coordinator giao nhiều việc bằng một lần gọi](README.md#code-mode)
 
 ## Cài trực tiếp, nâng cấp và so sánh với Rust
 
 ```bash
 bun install --frozen-lockfile
 bun run broker init --keys ~/.ticket-channel --worker review --worker docs
-bun run broker serve --keys ~/.ticket-channel --db ~/.ticket-channel/tickets.sqlite3
+# Một dòng chứa URL postgres://, chỉ user chạy broker được đọc.
+bun run broker serve --keys ~/.ticket-channel --database-url-file ~/.ticket-channel/database-url
 ```
 
-Khi nâng cấp, dừng broker cũ rồi truyền lại thư mục khóa, database SQLite và cấu hình OAuth hiện có cho broker TypeScript. Nếu chuyển về broker Rust, khởi động watcher ở chế độ tool trực tiếp. Mỗi database chỉ dùng với một broker tại một thời điểm. [Lệnh chạy lại benchmark và đăng ký watcher cho từng project](README.md#native-install-upgrade-and-compare-with-rust)
+`serve` đọc URL database từ `--database-url-file`, hoặc từ `TICKET_DATABASE_URL` nếu không có cờ này. Migration schema chạy khi khởi động. Khi nâng cấp từ SQLite, dừng broker cũ rồi sao chép dữ liệu một lần bằng `bun run broker migrate-sqlite --db ~/.ticket-channel/tickets.sqlite3 --database-url-file ~/.ticket-channel/database-url`. Lệnh này chạy lại an toàn, giữ thứ tự ticket và để trống thời gian của ticket cũ. Sau đó truyền thư mục khóa và cấu hình OAuth hiện có cho broker TypeScript.
+
+Mỗi actor chỉ giữ một phiên. Watcher gửi `X-Ticket-Session` với id tạo một lần cho mỗi tiến trình, và broker ghim actor vào phiên đầu tiên. Tiến trình watcher khởi động lại sẽ bị từ chối (409) cho tới khi chủ hệ thống bấm **Reset session** trên dashboard tại `/dashboard/` (chỉ token của `A` đăng nhập được). Test cần `TEST_DATABASE_URL` trỏ tới role PostgreSQL có quyền tạo database. Nếu chuyển về broker Rust, khởi động watcher ở chế độ tool trực tiếp. Mỗi database chỉ dùng với một broker tại một thời điểm. [Lệnh chạy lại benchmark và đăng ký watcher cho từng project](README.md#native-install-upgrade-and-compare-with-rust)
 
 ## OAuth 2.0 và Bearer token
 
@@ -112,7 +115,7 @@ ingress:
   - service: http_status:404
 ```
 
-Worker ở xa vẫn kết nối qua URL HTTPS. Watcher trên máy chủ có thể đặt `TICKET_SOCKET=/duong/dan/rieng/tickets.sock` để nối trực tiếp vào socket. Nếu máy chủ dừng cưỡng bức và để lại file socket, xác minh broker đã dừng trước khi xóa file. SQLite lưu trên đĩa cục bộ của broker.
+Worker ở xa vẫn kết nối qua URL HTTPS. Watcher trên máy chủ có thể đặt `TICKET_SOCKET=/duong/dan/rieng/tickets.sock` để nối trực tiếp vào socket. Nếu máy chủ dừng cưỡng bức và để lại file socket, xác minh broker đã dừng trước khi xóa file. Đặt PostgreSQL gần broker, tốt nhất trên cùng máy hoặc mạng riêng.
 
 ## Hợp đồng xử lý
 
@@ -127,7 +130,7 @@ Worker ở xa vẫn kết nối qua URL HTTPS. Watcher trên máy chủ có th�
 
 Sự kiện chỉ mang ID ticket và trạng thái. Worker nhận nội dung khi claim thành công. Ticket đã giao khi worker offline sẽ được đẩy khi worker trở lại. Sau khi kết nối lại, ticket đang chạy có thể sinh sự kiện recover. Worker kiểm tra tiến độ hoặc file đã tạo trước khi tiếp tục. Nếu chưa rõ thao tác có hoàn tất, cần xác minh trước khi chạy lại. Broker lưu kết quả cuối cùng và đẩy lại cho A khi A kết nối, cho tới khi A gọi ack_result. Không có cam kết chạy đúng một lần cho các tác dụng phụ bên ngoài broker.
 
-Mỗi triển khai dùng một coordinator A, một tiến trình broker và một database SQLite với số worker do bạn cấu hình. Hệ thống không lưu đăng nhập Claude, không đo quota, không chuyển tài khoản khi hết hạn mức. Nếu nhiều worker sửa cùng repo, giao phạm vi file riêng hoặc cho mỗi worker một Git worktree.
+Mỗi triển khai dùng một coordinator A, một tiến trình broker và một database PostgreSQL với số worker do bạn cấu hình. Hệ thống không lưu đăng nhập Claude, không đo quota, không chuyển tài khoản khi hết hạn mức. Nếu nhiều worker sửa cùng repo, giao phạm vi file riêng hoặc cho mỗi worker một Git worktree.
 
 ## Tài liệu giao thức
 

@@ -35,6 +35,10 @@ function intParam(params: URLSearchParams, name: string, fallback: number | null
 
 const limitOf = (params: URLSearchParams) => intParam(params, "limit", 50, 200)!;
 
+function segment(value: string): string {
+  try { return decodeURIComponent(value); } catch { throw new RequestError(400, "Invalid path"); }
+}
+
 function cookieValue(request: Request, name: string): string | null {
   for (const part of (request.headers.get("cookie") ?? "").split(";")) {
     const [key, ...rest] = part.trim().split("=");
@@ -150,10 +154,10 @@ export class Dashboard {
         { id: body.id, worker: body.worker, body: body.body }, "operator"));
     }
     let m = /^\/api\/tickets\/([^/]+)$/.exec(path);
-    if (m && get) return this.ticket(decodeURIComponent(m[1]));
+    if (m && get) return this.ticket(segment(m[1]));
     m = /^\/api\/tickets\/([^/]+)\/ack$/.exec(path);
     if (m && post) {
-      const id = decodeURIComponent(m[1]);
+      const id = segment(m[1]);
       return this.broker.transaction(ctx => this.broker.operate(ctx, coordinator, "ack_result", { id }, "operator"));
     }
     if (path === "/api/events" && get) return this.events(params);
@@ -167,7 +171,7 @@ export class Dashboard {
     }
     m = /^\/api\/workers\/([^/]+)\/stop$/.exec(path);
     if (m && post) {
-      const worker = this.actor(decodeURIComponent(m[1]));
+      const worker = this.actor(segment(m[1]));
       if (worker === coordinator) throw new RequestError(400, "Unknown worker ID");
       const body = await this.json(request);
       if (typeof body.ticket_id !== "string" || !ticketId.test(body.ticket_id)) {
@@ -177,7 +181,7 @@ export class Dashboard {
     }
     if (path === "/api/sessions" && get) return this.broker.sessions();
     m = /^\/api\/actors\/([^/]+)\/reset-session$/.exec(path);
-    if (m && post) return this.broker.resetSession(this.actor(decodeURIComponent(m[1])));
+    if (m && post) return this.broker.resetSession(this.actor(segment(m[1])));
     throw new RequestError(404, "Unknown endpoint");
   }
 
