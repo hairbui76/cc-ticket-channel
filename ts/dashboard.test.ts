@@ -169,6 +169,9 @@ describe("static UI", () => {
     expect(app).toContain('$("detail-title").focus');
     expect(app).toContain("Back to list");
     expect(app).toContain("defaultPeer(state.conversations, state.chat.unread)");
+    // Reset session warns that running tickets fail and lists the ones that did.
+    expect(app).toContain("is running is marked failed");
+    expect(app).toContain("result?.failed_tickets");
     // Phones: a 360 px search box shows its whole placeholder; the label stays descriptive.
     expect(index).toContain('placeholder="Search"');
     expect(index).toContain('<span class="sr-only">Search tickets by ID or text</span>');
@@ -378,11 +381,23 @@ describe("API", () => {
     const sessions = (await call("/api/sessions")).data;
     expect(sessions.map((s: Json) => s.actor)).toContain("A");
     sessions.forEach(expectSession);
-    expect((await call("/api/actors/review-4/reset-session", { method: "POST" })).data).toEqual({ ok: true });
+    expect((await call("/api/actors/review-4/reset-session", { method: "POST" })).data)
+      .toEqual({ ok: true, actor: "review-4", failed_tickets: [] });
     expect((await call("/api/sessions")).data.map((s: Json) => s.actor)).not.toContain("review-4");
     const worker = (await call("/api/overview")).data.workers.find((w: Json) => w.id === "review-4");
     expect(worker).toMatchObject({ online: false, session: null });
-    expect((await call("/api/events?kind=session_reset")).data.events[0].data).toEqual({ actor: "review-4" });
+    expect((await call("/api/events?kind=session_reset")).data.events[0].data)
+      .toMatchObject({ actor: "review-4", failed_tickets: [] });
+    // B runs dashboard-ui: the reset fails it like a normal finish, and B's queued work stays queued.
+    const queuedBefore = (await call("/api/tickets?worker=B&status=queued")).data.tickets.map((t: Json) => t.id);
+    const reset = (await call("/api/actors/B/reset-session", { method: "POST" })).data;
+    expect(reset).toEqual({ ok: true, actor: "B", failed_tickets: ["dashboard-ui"] });
+    const failed = (await call("/api/tickets/dashboard-ui")).data;
+    expect(failed.ticket).toMatchObject({ status: "failed", acknowledged: 0,
+      result: "Session reset by operator: the session that claimed this ticket was replaced. Inspect the workspace before retrying." });
+    expect(failed.events.at(-1)).toMatchObject({ kind: "finished", actor: "operator", data: { status: "failed" } });
+    expect((await call("/api/tickets?worker=B&status=queued")).data.tickets.map((t: Json) => t.id)).toEqual(queuedBefore);
+    expect((await call("/api/events?kind=session_reset")).data.events[0].data).toMatchObject({ actor: "B", failed_tickets: ["dashboard-ui"] });
     expect((await call("/api/actors/nobody/reset-session", { method: "POST" })).status).toBe(404);
   });
 

@@ -87,8 +87,10 @@ async function watch(actor: string, client = "claude-channel"): Promise<Watch> {
   await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
   return {
     next: (ms = 3000) => queue.length ? Promise.resolve(queue.shift()) : new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`No event for ${actor}`)), ms);
-      waiters.push(value => { clearTimeout(timer); resolve(value); });
+      const waiter = (value: any) => { clearTimeout(timer); resolve(value); };
+      // A timed-out waiter leaves the list, so it cannot swallow a later event.
+      const timer = setTimeout(() => { waiters.splice(waiters.indexOf(waiter), 1); reject(new Error(`No event for ${actor}`)); }, ms);
+      waiters.push(waiter);
     }),
     none: async (ms = 300) => { await Bun.sleep(ms); expect(queue).toEqual([]); },
     close: async () => { ws.close(); await closed; await Bun.sleep(50); },
@@ -204,7 +206,7 @@ describe("session pins", () => {
     await w.close();
     const again = await watch("D", "codex-worker");
     const reset = await api("POST", "/api/actors/D/reset-session");
-    expect(reset).toEqual({ ok: true, actor: "D" });
+    expect(reset).toEqual({ ok: true, actor: "D", failed_tickets: [] });
     expect(await again.closed).toBe(4000);
     expect((await api("GET", "/api/sessions")).find((p: any) => p.actor === "D")).toBeUndefined();
     const event = (await api("GET", "/api/events?kind=session_reset&limit=1")).events[0];
@@ -282,18 +284,58 @@ describe("operator chat", () => {
     expect(await api("POST", "/api/workers/D/stop", { ticket_id: "stop-1" })).toEqual({ ok: true, delivered: "stop" });
     expect(await codex.next()).toEqual({ kind: "stop", ticket_id: "stop-1", message_id: null });
     await codex.close();
+    // A new session for D (a Claude watcher): the reset fails stop-1, so the next stop uses stop-2.
     sessions.D = crypto.randomUUID();
-    await api("POST", "/api/actors/D/reset-session");
+    expect((await api("POST", "/api/actors/D/reset-session")).failed_tickets).toEqual(["stop-1"]);
+    await tool("A", "assign_task", { id: "stop-2", worker: "D", body: "x" });
+    await tool("D", "claim_task", { id: "stop-2" });
     const channel = await watch("D", "claude-channel");
-    expect((await channel.next()).kind).toBe("recover");
-    expect(await api("POST", "/api/workers/D/stop", { ticket_id: "stop-1" })).toEqual({ ok: true, delivered: "message" });
-    expect(await channel.next()).toMatchObject({ kind: "message", sender: "operator", body: "Operator asks you to stop work on stop-1", ticket_id: "stop-1" });
+    expect(await channel.next()).toMatchObject({ kind: "recover", id: "stop-2" });
+    expect(await api("POST", "/api/workers/D/stop", { ticket_id: "stop-2" })).toEqual({ ok: true, delivered: "message" });
+    expect(await channel.next()).toMatchObject({ kind: "message", sender: "operator", body: "Operator asks you to stop work on stop-2", ticket_id: "stop-2" });
     await channel.close();
-    const kinds = (await eventsFor("stop-1")).map(e => e.kind);
-    expect(kinds.filter(k => k === "stop").length).toBe(2);
-    expect(kinds.filter(k => k === "note").length).toBe(2);
+    for (const id of ["stop-1", "stop-2"]) {
+      const kinds = (await eventsFor(id)).map(e => e.kind);
+      expect(kinds.filter(k => k === "stop").length).toBe(1);
+      expect(kinds.filter(k => k === "note").length).toBe(1);
+    }
     const notes = (await api("GET", "/api/tickets/stop-1")).messages.filter((m: any) => m.kind === "note");
     expect(notes[0].body).toBe("Operator asked D to stop work on stop-1");
+  });
+
+  test("reset-session fails the actor's running tickets, pushes results to A and keeps queued ones", async () => {
+    await tool("A", "assign_task", { id: "rs-run", worker: "C", body: "running" });
+    await tool("A", "assign_task", { id: "rs-queued", worker: "C", body: "queued" });
+    await tool("A", "assign_task", { id: "rs-other", worker: "B", body: "other worker" });
+    await tool("C", "claim_task", { id: "rs-run" });
+    await tool("B", "claim_task", { id: "rs-other" });
+    const a = await watch("A");
+    // Drain A's replay of earlier unacknowledged results.
+    try { while (true) await a.next(300); } catch { /* drained */ }
+    const reset = await api("POST", "/api/actors/C/reset-session");
+    expect(reset).toEqual({ ok: true, actor: "C", failed_tickets: ["rs-run"] });
+    expect(await a.next()).toEqual({ id: "rs-run", worker: "C", status: "failed", kind: "result" });
+    await a.none();
+    const run = await tool("A", "get_task", { id: "rs-run" });
+    expect(run).toMatchObject({ status: "failed", acknowledged: 0,
+      result: "Session reset by operator: the session that claimed this ticket was replaced. Inspect the workspace before retrying." });
+    expect(run.finished_at).toBeString();
+    expect((await eventsFor("rs-run")).map(e => `${e.kind}:${e.actor}`)).toEqual(["assigned:A", "claimed:C", "finished:operator"]);
+    expect((await eventsFor("rs-run")).at(-1).data).toEqual({ status: "failed", result: run.result });
+    expect((await tool("A", "get_task", { id: "rs-queued" })).status).toBe("queued");
+    expect((await tool("A", "get_task", { id: "rs-other" })).status).toBe("running");
+    const event = (await api("GET", "/api/events?kind=session_reset&limit=1")).events[0];
+    expect(event.data).toMatchObject({ actor: "C", failed_tickets: ["rs-run"] });
+    // The next session for C gets the queued ticket and can no longer finish the failed one.
+    sessions.C = crypto.randomUUID();
+    const c = await watch("C");
+    const replayed: any[] = [];
+    try { while (true) replayed.push(await c.next(400)); } catch { /* drained */ }
+    expect(replayed.find(e => e.id === "rs-queued")).toMatchObject({ kind: "assigned", worker: "C" });
+    expect(replayed.some(e => e.id === "rs-run")).toBe(false);
+    await tool("C", "finish_task", { id: "rs-run", status: "done", result: "late" }, 409);
+    await c.close();
+    await a.close();
   });
 
   test("presence: events on connect and disconnect, client recorded", async () => {

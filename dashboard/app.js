@@ -819,14 +819,20 @@ function workerCard(id, worker) {
 }
 
 async function resetSession(actor) {
+  const running = actor === "A" ? null : actorStatus(actor)?.current_ticket;
   const ok = await confirmDialog(`Reset ${actor}'s session?`,
-    `This removes the session pin for ${actor} and closes its live connection. The next session to connect becomes the pinned one. Do this only when you mean to replace ${actor}'s session.`,
+    `This removes the session pin for ${actor} and closes its live connection. The next session to connect becomes the pinned one. `
+      + `Any ticket ${actor} is running is marked failed, because the replaced session can no longer report it`
+      + `${running ? ` (now running: ${running})` : ""}; queued tickets wait for the next session. `
+      + `Do this only when you mean to replace ${actor}'s session.`,
     "Reset session");
   if (!ok) return;
   try {
-    await api(`/api/actors/${encodeURIComponent(actor)}/reset-session`, { method: "POST" });
-    toast(`Reset the session pin for ${actor}`);
+    const result = await api(`/api/actors/${encodeURIComponent(actor)}/reset-session`, { method: "POST" });
+    const failed = result?.failed_tickets ?? [];
+    toast(failed.length ? `Reset ${actor}'s session; marked failed: ${failed.join(", ")}` : `Reset the session pin for ${actor}`);
     await Promise.all([loadSessions(), loadOverview(), loadConversations()]);
+    if (failed.length && state.view === "tickets") await loadTickets(true);
     renderCurrent();
   } catch (error) { fail(error); }
 }

@@ -299,10 +299,24 @@ function stop(worker, { ticket_id }) {
   return { ok: true, delivered: codex ? "stop" : "message" };
 }
 
+const RESET_RESULT = "Session reset by operator: the session that claimed this ticket was replaced. "
+  + "Inspect the workspace before retrying.";
+
 function resetSession(actor) {
   if (!actors[actor]) throw new HttpError(404, "Unknown actor");
+  const pin = pins.get(actor);
   pins.delete(actor);
-  record("session_reset", "operator", null, { actor });
+  // As the broker does: the replaced session's running tickets fail; queued ones wait.
+  const failed = [...tickets.values()].filter(t => t.worker === actor && t.status === "running").sort((a, b) => a.seq - b.seq);
+  for (const ticket of failed) {
+    ticket.status = "failed";
+    ticket.result = RESET_RESULT;
+    ticket.finished_at = Date.now();
+    record("finished", "operator", ticket.id, { status: "failed", result: RESET_RESULT });
+  }
+  if (actors[actor].current && failed.some(t => t.id === actors[actor].current)) actors[actor].current = null;
+  const failedTickets = failed.map(t => t.id);
+  record("session_reset", "operator", null, { actor, session_id_short: pin ? pin.session.slice(0, 8) : null, failed_tickets: failedTickets });
   if (actors[actor].online) {
     actors[actor].online = false;
     if (actor !== "A") emitPresence(actor);
@@ -318,7 +332,7 @@ function resetSession(actor) {
       if (actor !== "A") emitPresence(actor);
     }, 3000).unref();
   }
-  return { ok: true };
+  return { ok: true, actor, failed_tickets: failedTickets };
 }
 
 // ---------------------------------------------------------------- queries

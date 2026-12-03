@@ -195,8 +195,10 @@ for line in sys.stdin:
                                      headers={"Authorization": "Bearer " + (keys / "B.token").read_text().strip(),
                                               "X-Ticket-Session": str(uuid.uuid4())}) as reply:
                     self.assertTrue((await reply.json())["claimed_now"])
-                # That call pinned B to its own session; the worker process brings a new one.
+                # That call pinned B to its own session; the worker process brings a new one. The
+                # reset fails the ticket the replaced session was running, and A hears at once.
                 await reset_sessions(url, (keys / "A.token").read_text().strip(), "B")
+                self.assertEqual((await lead.event())["ticket_id"], "already-running")
                 worker = await asyncio.create_subprocess_exec(
                     BUN, str(Path(__file__).with_name("ts") / "codex-worker.ts"),
                     "--actor", "B", "--broker", url, "--token-file", str(keys / "B.token"),
@@ -208,7 +210,9 @@ for line in sys.stdin:
                     self.assertEqual((await lead.event())["ticket_id"], expected)
                 self.assertEqual((await lead.tool("get_task", id="codex-review"))["result"], "Review complete")
                 self.assertEqual((await lead.tool("get_task", id="codex-error"))["status"], "failed")
-                self.assertEqual((await lead.tool("get_task", id="already-running"))["status"], "running")
+                orphan = await lead.tool("get_task", id="already-running")
+                self.assertEqual(orphan["status"], "failed")
+                self.assertTrue(orphan["result"].startswith("Session reset by operator"), orphan["result"])
                 self.assertEqual((root / "runs").read_text().splitlines(), ["codex-review", "codex-error"])
                 # One App Server process and one thread serve every ticket.
                 self.assertEqual((root / "starts").read_text().splitlines(), ["thread/start"])
@@ -301,15 +305,17 @@ for line in sys.stdin:
             async with AsyncExitStack() as stack:
                 url = await serve(stack)
                 # Pins survive restarts; the new processes have new sessions, so the owner resets them.
+                # B's old session was running "one": the reset fails it, since that session is gone.
                 await reset_sessions(url, keys["A"], "A", "B")
                 a, b = await asyncio.gather(*(Peer.launch(role, url, files[role], stack) for role in ("A","B")))
-                self.assertEqual((await b.event())["event"], "recover")
-                self.assertEqual((await a.event())["ticket_id"], "two")
+                self.assertEqual([(await a.event())["ticket_id"] for _ in range(2)], ["one", "two"])
                 self.assertEqual((await a.tool("get_task", id="two"))["result"], "Missing input")
                 await a.tool("ack_result", id="two")
-                await b.tool("finish_task", id="one", status="done", result="Reviewed")
-                await b.tool("finish_task", id="one", status="done", result="Reviewed")
-                self.assertEqual((await a.event())["ticket_id"], "one")
+                one = await a.tool("get_task", id="one")
+                self.assertEqual(one["status"], "failed")
+                self.assertTrue(one["result"].startswith("Session reset by operator"), one["result"])
+                with self.assertRaisesRegex(ValueError, "409"):
+                    await b.tool("finish_task", id="one", status="done", result="Reviewed")
                 await a.tool("ack_result", id="one")
                 tickets = {t["id"]: t for t in (await a.tool("list_tasks"))["tasks"]}
                 self.assertTrue(tickets["one"]["acknowledged"] and tickets["two"]["acknowledged"])

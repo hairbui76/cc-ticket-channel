@@ -12,6 +12,8 @@ import {
 export const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 export const sessionId = /^[A-Za-z0-9-]{8,64}$/;
 export const MESSAGE_MAX = 12000;
+export const RESET_RESULT = "Session reset by operator: the session that claimed this ticket was replaced. "
+  + "Inspect the workspace before retrying.";
 
 type EventRow = { id: string; worker: string; status: Status };
 export type Delivery = EventRow & { kind: "assigned" | "recover" | "result" };
@@ -437,15 +439,29 @@ export class Broker {
     throw new RequestError(409, `${actor} is pinned to another session; reset it from the dashboard`);
   }
 
+  /**
+   * Remove the actor's pin. The old session must not call again (that would re-pin it), so its
+   * running tickets are orphaned: they fail in the same transaction, with finished events and
+   * result pushes to A exactly like a normal finish. Queued tickets wait for the next session.
+   */
   async resetSession(actor: string) {
     if (!this.auth.actors.has(actor)) throw new RequestError(404, "Unknown actor");
-    await this.transaction(async ctx => {
+    const failed = await this.transaction(async ctx => {
       const [removed] = await ctx.db`DELETE FROM actor_sessions WHERE actor=${actor} RETURNING session_id`;
+      const rows = await ctx.db.unsafe(`UPDATE tickets SET status='failed', result=$2, finished_at=now()
+        WHERE worker=$1 AND status='running' RETURNING ${TICKET_COLUMNS}`, [actor, RESET_RESULT]);
+      const tickets = rows.map(ticketRow).sort((a: Ticket, b: Ticket) => a.seq - b.seq);
+      for (const ticket of tickets) {
+        await this.event(ctx, "finished", "operator", ticket.id, { status: "failed", result: RESET_RESULT });
+        ctx.out.push({ type: "ticket", delivery: delivery({ id: ticket.id, worker: actor, status: "failed" }) });
+      }
+      const ids = tickets.map((ticket: Ticket) => ticket.id);
       await this.event(ctx, "session_reset", "operator", null,
-        { actor, session_id_short: removed ? shortSession(removed.session_id) : null });
+        { actor, session_id_short: removed ? shortSession(removed.session_id) : null, failed_tickets: ids });
+      return ids;
     });
     this.connected.get(actor)?.close(4000, "Session reset by operator");
-    return { ok: true, actor };
+    return { ok: true, actor, failed_tickets: failed };
   }
 
   async sessions(): Promise<SessionInfo[]> {

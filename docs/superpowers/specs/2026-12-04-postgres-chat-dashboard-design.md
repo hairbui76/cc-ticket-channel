@@ -289,8 +289,18 @@ replacement session is allowed only when the owner presses **Reset session** in 
   remote connector (`mcp`), never both.
 - The dashboard is the operator, not an actor session. It uses its own cookie session and is
   never pinned or rejected.
-- `POST /api/actors/:id/reset-session` deletes the pin, closes that actor's live WebSocket, and
-  writes a `session_reset` event. The next session to arrive pins.
+- `POST /api/actors/:id/reset-session` deletes the pin, closes that actor's live WebSocket (close
+  code 4000), and writes a `session_reset` event `{actor, session_id_short|null, failed_tickets}`.
+  The next session to arrive pins.
+  - The old client must make no further calls after close 4000, since any call with the old
+    session id would pin it again. Its running work is therefore orphaned: in the **same
+    transaction** as the pin deletion, every ticket of that actor with status `running` becomes
+    `failed` with the result "Session reset by operator: the session that claimed this ticket was
+    replaced. Inspect the workspace before retrying." Each gets a `finished` event with actor
+    `operator`, and after commit A gets the usual `result` push, exactly as for a normal finish.
+  - Queued tickets stay queued for the next session.
+  - It returns `{ok:true, actor, failed_tickets:[ids]}`. The dashboard confirmation says that
+    running tickets will be marked failed, and the toast lists them.
 - `GET /api/sessions` returns `[{actor, session_id_short, kind, pinned_at, last_seen_at, online}]`.
   The overview's `Worker` also gains `session` (the same object, or null). The dashboard shows
   the pin for A and every worker, with a **Reset session** button behind a confirmation.
