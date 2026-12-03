@@ -5,6 +5,7 @@ import sys
 import tempfile
 import os
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import unittest
@@ -16,6 +17,7 @@ BROKER = shlex.split(os.environ["TICKET_BROKER_CMD"]) if "TICKET_BROKER_CMD" in 
     os.getenv("TICKET_BROKER_BIN", str(Path(__file__).resolve().parent / "target/release/ticket-broker"))
 ]
 ACTORS = ("A", "B", "C", "docs-3", "review-4")
+BUN = os.getenv("TICKET_BUN") or shutil.which("bun")
 
 
 async def stop(process):
@@ -87,7 +89,7 @@ class Peer:
 
 
 class RoundTrip(unittest.IsolatedAsyncioTestCase):
-    @unittest.skipIf(os.name == "nt", "App Server fixture uses an executable script")
+    @unittest.skipIf(os.name == "nt" or BUN is None, "App Server fixture needs Bun and an executable script")
     async def test_codex_worker(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -151,7 +153,7 @@ for line in sys.stdin:
                                      headers={"Authorization": "Bearer " + (keys / "B.token").read_text().strip()}) as reply:
                     self.assertTrue((await reply.json())["claimed_now"])
                 worker = await asyncio.create_subprocess_exec(
-                    sys.executable, str(Path(__file__).with_name("codex_worker.py")),
+                    BUN, str(Path(__file__).with_name("ts") / "codex-worker.ts"),
                     "--actor", "B", "--broker", url, "--token-file", str(keys / "B.token"),
                     "--cwd", str(root), "--codex", str(mock), "--timeout", "10")
                 stack.push_async_callback(stop, worker)

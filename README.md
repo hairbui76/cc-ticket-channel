@@ -48,11 +48,12 @@ Use the development-channel flag for this custom plugin or use `--channels plugi
 
 ## Run a Codex worker
 
-Use this setup when the coordinator runs Claude Code and a worker runs Codex. Register the worker ID as usual. On the worker machine, install the Codex CLI and uv, run `codex login`, and clone this repository. With `B` registered, start the adapter from the broker repository.
+Use this setup when the coordinator runs Claude Code and a worker runs Codex. Register the worker ID as usual. On the worker machine, install the Codex CLI and Bun, run `codex login`, and clone this repository. With `B` registered, start the adapter from the broker repository.
 
 ```bash
+bun install --frozen-lockfile
 TICKET_ACTOR=B TICKET_TOKEN_FILE="$HOME/.ticket-channel/B.token" \
-  uv run --no-project --with-requirements requirements.txt python codex_worker.py \
+  bun run codex-worker \
   --cwd /absolute/path/to/worker-project
 ```
 

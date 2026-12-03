@@ -48,11 +48,12 @@ Nếu tổ chức đã thêm plugin vào allowlist, dùng `--channels plugin:tic
 
 ## Chạy worker Codex
 
-Bạn có thể chạy coordinator bằng Claude Code và dùng Codex cho một hoặc nhiều worker. Trên máy chạy worker, cài Codex CLI và uv, đăng nhập bằng `codex login`, rồi clone repo này. Với ID `B` đã đăng ký, chạy từ thư mục repo broker.
+Bạn có thể chạy coordinator bằng Claude Code và dùng Codex cho một hoặc nhiều worker. Trên máy chạy worker, cài Codex CLI và Bun, đăng nhập bằng `codex login`, rồi clone repo này. Với ID `B` đã đăng ký, chạy từ thư mục repo broker.
 
 ```bash
+bun install --frozen-lockfile
 TICKET_ACTOR=B TICKET_TOKEN_FILE="$HOME/.ticket-channel/B.token" \
-  uv run --no-project --with-requirements requirements.txt python codex_worker.py \
+  bun run codex-worker \
   --cwd /duong/dan/tuyet/doi/toi/project-worker
 ```
 

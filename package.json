@@ -4,13 +4,16 @@
   "type": "module",
   "scripts": {
     "broker": "bun ts/broker.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "codex-worker": "bun ts/codex-worker.ts"
   },
   "dependencies": {
-    "quickjs-emscripten": "0.32.0"
+    "quickjs-emscripten": "0.32.0",
+    "ws": "8.21.0"
   },
   "devDependencies": {
     "@types/bun": "1.3.10",
+    "@types/ws": "8.18.1",
     "typescript": "5.9.3"
   }
 }
