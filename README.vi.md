@@ -14,12 +14,23 @@ cd cc-ticket-channel
 mkdir -p data
 chmod 700 data
 export TICKET_UID="$(id -u)" TICKET_GID="$(id -g)"
+(umask 077
+ openssl rand -hex 24 > data/postgres-password
+ printf 'postgres://ticket:%s@db:5432/tickets\n' "$(cat data/postgres-password)" > data/database-url)
 docker compose build
 docker compose run --rm broker init --keys /data/keys --worker review --worker docs --worker tests
 docker compose up -d
 ```
 
-Chạy `init` một lần. Mỗi cờ `--worker` tạo một worker ID. Nếu bỏ các cờ này, broker tạo B và C. Gửi cho mỗi agent riêng file token của họ từ `data/keys/`. Broker dùng cổng 8765 trên loopback và lưu SQLite trong `data/`.
+Chạy `init` một lần. Mỗi cờ `--worker` tạo một worker ID. Nếu bỏ các cờ này, broker tạo B và C. Gửi cho mỗi agent riêng file token của họ từ `data/keys/`. Broker dùng cổng 8765 trên loopback. PostgreSQL 16 chạy trong service `db`, dữ liệu nằm trong volume `pgdata`. Database không mở ra ngoài, chỉ broker kết nối tới qua `data/database-url`. Lịch sử được giữ vĩnh viễn, nên hãy sao lưu volume này, ví dụ `docker compose exec db pg_dump -U ticket tickets`.
+
+Để dùng remote MCP với OAuth và cookie dashboard `Secure`, đặt URL công khai trước khi chạy: `TICKET_PUBLIC_URL=https://tickets.example.com docker compose up -d`. Broker cũng nhận cờ `--public-url`. Dashboard nằm ở `/dashboard/`, chỉ token của `A` đăng nhập được.
+
+Để chuyển ticket và OAuth grant từ store SQLite cũ, dừng broker cũ, chép file vào `data/tickets.sqlite3` rồi chạy migration một lần. Chạy lại vẫn an toàn.
+
+```bash
+docker compose run --rm broker migrate-sqlite --db /data/tickets.sqlite3 --database-url-file /data/database-url
+```
 
 Thêm worker sau khi cài bằng lệnh dưới đây. Khởi động lại broker để nạp ID mới.
 

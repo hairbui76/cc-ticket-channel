@@ -3,3 +3,7 @@
 !bun.lock
 !ts/
 !ts/*.ts
+!dashboard/
+!dashboard/**
+dashboard/dev
+dashboard/dev/**

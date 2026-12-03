@@ -150,7 +150,9 @@ integers (`bigint`).
   - It returns `{actor:"A"}`.
 - `DELETE /api/session` signs out. `GET /api/me` returns `{actor}` or 401.
 - Every other `/api/*` call needs the session cookie. Every non-GET call also needs the header
-  `X-Ticket-Dashboard: 1` (CSRF).
+  `X-Ticket-Dashboard: 1` (CSRF). This includes the sign-in `POST /api/session` and the sign-out
+  `DELETE /api/session`, so the UI must send the header on them too; without it the broker
+  answers 403.
 - Sessions are bound to the A key digest, so rotating `A.token` ends them.
 - Errors are `{error: string}` with a 4xx status.
 

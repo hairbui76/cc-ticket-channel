@@ -14,12 +14,23 @@ cd cc-ticket-channel
 mkdir -p data
 chmod 700 data
 export TICKET_UID="$(id -u)" TICKET_GID="$(id -g)"
+(umask 077
+ openssl rand -hex 24 > data/postgres-password
+ printf 'postgres://ticket:%s@db:5432/tickets\n' "$(cat data/postgres-password)" > data/database-url)
 docker compose build
 docker compose run --rm broker init --keys /data/keys --worker review --worker docs --worker tests
 docker compose up -d
 ```
 
-Run `init` once. Repeat `--worker` for each ID you want. With no worker flags, it creates `B` and `C` for compatibility. Copy only each actor's `data/keys/<id>.token` to their private token file. Docker publishes port 8765 to the host loopback interface and stores SQLite under `data/`.
+Run `init` once. Repeat `--worker` for each ID you want. With no worker flags, it creates `B` and `C` for compatibility. Copy only each actor's `data/keys/<id>.token` to their private token file. Docker publishes port 8765 to the host loopback interface. PostgreSQL 16 runs as the `db` service with its data in the `pgdata` volume. It is not published, and only the broker reaches it through `data/database-url`. History is kept forever, so back up that volume, for example with `docker compose exec db pg_dump -U ticket tickets`.
+
+For remote MCP with OAuth and a `Secure` dashboard cookie, set the public URL before starting: `TICKET_PUBLIC_URL=https://tickets.example.com docker compose up -d`. The broker also accepts `--public-url`. The dashboard is at `/dashboard/`, and only the `A` token signs in.
+
+To bring tickets and OAuth grants over from the old SQLite store, stop the old broker, copy its file to `data/tickets.sqlite3` and run the migration once. It is safe to repeat.
+
+```bash
+docker compose run --rm broker migrate-sqlite --db /data/tickets.sqlite3 --database-url-file /data/database-url
+```
 
 To add a worker later, use the same Compose environment and restart the broker to reload identities.
 
