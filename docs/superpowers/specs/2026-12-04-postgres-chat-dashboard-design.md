@@ -164,7 +164,8 @@ cursor.
   - `Worker` is `{id, online, client, current_ticket|null, last_seen|null}`.
   - `reason` is `failed` (not acknowledged), `awaiting_ack`, `long_running` (running for 30
     minutes or more) or `worker_offline` (queued for an offline worker).
-  - `throughput` covers the last 12 full hours, with `hour` as an ISO string.
+  - `throughput` has 12 hourly buckets ending with the current hour, which is partial (so work
+    finished in this hour shows at once). `hour` is the bucket start as an ISO string.
   - "today" means the broker's local day.
 - `GET /api/tickets?status=&worker=&q=&limit=&before_seq=` returns
   `{tickets:[Ticket], next_before_seq|null}`.

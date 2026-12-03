@@ -255,7 +255,8 @@ export class Dashboard {
     const throughput = await this.sql`SELECT h AS hour,
         count(t.id) FILTER (WHERE t.status='done') AS done,
         count(t.id) FILTER (WHERE t.status='failed') AS failed
-      FROM generate_series(date_trunc('hour', now()) - interval '12 hours', date_trunc('hour', now()) - interval '1 hour',
+      -- 12 hourly buckets ending with the current, partial hour, so recent work shows at once.
+      FROM generate_series(date_trunc('hour', now()) - interval '11 hours', date_trunc('hour', now()),
                            interval '1 hour') AS h
       LEFT JOIN tickets t ON t.finished_at >= h AND t.finished_at < h + interval '1 hour'
       GROUP BY h ORDER BY h`;

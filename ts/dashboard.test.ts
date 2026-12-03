@@ -119,6 +119,48 @@ describe("static UI", () => {
     for (const tab of ["overview", "tickets", "workers", "chat", "history"]) expect(ids.has(`view-${tab}`)).toBe(true);
   });
 
+  // No browser here: these pin the CSS and UI rules that a real-browser check found missing.
+  test("layout keeps content inside the viewport on desktop and phones", () => {
+    const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    const rule = (selector: string) => css.match(new RegExp(`(?:^|\\n)([^{}]*${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[^{}]*)\\{([^}]*)\\}`, "m"));
+    // Single-column grids use a shrinkable track instead of an implicit "auto" one.
+    const shrink = rule(".view, .list");
+    expect(shrink?.[2]).toContain("grid-template-columns: minmax(0, 1fr)");
+    for (const name of [".view", ".list", ".detail", ".thread", ".bubbles", ".composer"]) expect(shrink?.[1]).toContain(name);
+    // List rows shrink and their secondary text is clamped instead of overflowing on one line.
+    expect(rule(".row-button > .row-main")?.[2]).toContain("min-width: 0");
+    const sub = rule(".row-sub")?.[2] ?? "";
+    expect(sub).toContain("-webkit-line-clamp: 2");
+    expect(sub).toContain("overflow-wrap: anywhere");
+    expect(sub).not.toContain("nowrap");
+    // Phones: tickets become cards below 640 px and the five tabs wrap instead of scrolling.
+    const phone = css.slice(css.indexOf("@media (max-width: 640px)"));
+    expect(phone).toContain(".ticket-table tr");
+    expect(phone).toContain("grid-template-columns: minmax(0, 1fr) auto");
+    const narrow = css.slice(css.indexOf("@media (max-width: 720px)"), css.indexOf("@media (max-width: 640px)"));
+    expect(narrow).toMatch(/\.tabs \{[^}]*flex-wrap: wrap/);
+    expect(narrow).toMatch(/\.tabs \{[^}]*overflow-x: visible/);
+    expect(index).toContain('class="table ticket-table"');
+    for (const cell of ["cell-ticket", "cell-worker", "cell-status", "cell-assigned", "cell-duration", "ticket-meta narrow-only"]) {
+      expect(app).toContain(cell);
+    }
+  });
+
+  test("wording and navigation fixes in the UI", () => {
+    expect(index).toContain("Last 12 hours");
+    expect(index).not.toContain("full hours");
+    // A system note in A's thread previews as a note, not as the operator's own message.
+    expect(app).toMatch(/last\.kind === "note" \? "Note: " : last\.sender === "operator" \? "You: "/);
+    // History shows an actor's reply as going to the operator.
+    expect(app).toContain("→ operator (reply)");
+    expect(app).not.toContain("→ ${d.peer} (message");
+    // Narrow screens: the opened ticket is scrolled into view with a way back; desktop chat opens a thread.
+    expect(app).toContain('panel.scrollIntoView');
+    expect(app).toContain('$("detail-title").focus');
+    expect(app).toContain("Back to list");
+    expect(app).toContain("defaultPeer()");
+  });
+
   test("the UI only calls endpoints covered by these tests", () => {
     const paths = new Set([...app.matchAll(/[`"](\/api\/[a-z/-]*)/g)].map(match => match[1].replace(/\/$/, "")));
     expect([...paths].sort()).toEqual(["/api/actors", "/api/conversations", "/api/events", "/api/me", "/api/messages",
@@ -180,6 +222,11 @@ describe("API", () => {
       expect(Object.keys(row).sort()).toEqual(["done", "failed", "hour"]);
       expect(new Date(row.hour).getMinutes()).toBe(0);
     }
+    // The last bucket is the current, partial hour.
+    const current = new Date();
+    current.setMinutes(0, 0, 0);
+    expect(Date.parse(data.throughput[11].hour)).toBe(current.getTime());
+    expect(Date.parse(data.throughput[11].hour) - Date.parse(data.throughput[0].hour)).toBe(11 * 3600_000);
   });
 
   test("GET /api/tickets filters and pages newest first", async () => {

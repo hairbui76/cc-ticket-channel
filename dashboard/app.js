@@ -22,7 +22,8 @@ const state = {
   conversations: [],
   recent: [],
   updated: null,
-  tickets: { status: "", worker: "", q: "", items: [], next: null, selected: null, detail: null, drafts: {} },
+  tickets: { status: "", worker: "", q: "", items: [], next: null, selected: null, detail: null, drafts: {},
+    reveal: false, returnTo: null },
   chat: { peer: null, threads: new Map(), unread: {}, peerTickets: [] },
   history: { kind: "", actor: "", ticket: "", items: [], next: null },
 };
@@ -55,6 +56,11 @@ function svg(tag, attributes = {}) {
 }
 
 const firstLine = text => (text ?? "").split("\n").find(line => line.trim()) ?? "";
+/** The ticket detail stacks under the list at this width (see app.css). */
+const STACKED = window.matchMedia("(max-width: 1000px)");
+/** Chat shows either the conversation list or one thread at this width. */
+const NARROW_CHAT = window.matchMedia("(max-width: 720px)");
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 const time = value => (value ? new Date(value) : null);
 const absolute = value => (value ? time(value).toLocaleString() : "—");
 const clock = value => (value ? time(value).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "");
@@ -363,7 +369,10 @@ function route() {
   }
   for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== `view-${state.view}`;
   if (state.view === "tickets") {
-    state.tickets.selected = argument && TICKET_ID.test(argument) ? argument : null;
+    const selected = argument && TICKET_ID.test(argument) ? argument : null;
+    // A newly chosen ticket is brought into view once its detail renders (narrow screens).
+    if (selected && selected !== state.tickets.selected) state.tickets.reveal = true;
+    state.tickets.selected = selected;
     renderTicketFilters();
     loadTickets(true).catch(fail);
     if (state.tickets.selected) loadDetail(state.tickets.selected).catch(fail);
@@ -571,18 +580,31 @@ function renderTickets() {
   const t = state.tickets;
   $("ticket-rows").replaceChildren(...t.items.map(ticket => {
     const open = () => go(`#tickets/${encodeURIComponent(ticket.id)}`);
+    const assigned = ticket.created_at ? `assigned ${relative(ticket.created_at)}` : "legacy ticket";
     return h("tr", { class: "selectable", "aria-selected": String(ticket.id === t.selected), onClick: open },
-      h("td", {}, h("button", { class: "ticket-link", type: "button", text: ticket.id,
-        onClick: event => { event.stopPropagation(); open(); } }),
-        h("span", { class: "summary", title: firstLine(ticket.body), text: firstLine(ticket.body) })),
-      h("td", { text: ticket.worker }),
-      h("td", {}, statusPill(ticket.status)),
-      h("td", { class: "num hide-narrow" }, ticket.created_at ? timeElement(ticket.created_at) : "—"),
-      h("td", { class: "num hide-narrow", text: duration(ticket.claimed_at, ticket.finished_at) }),
+      h("td", { class: "cell-ticket" }, h("button", { class: "ticket-link", type: "button", text: ticket.id,
+        dataset: { ticket: ticket.id }, onClick: event => { event.stopPropagation(); open(); } }),
+        h("span", { class: "summary", title: firstLine(ticket.body), text: firstLine(ticket.body) }),
+        // Shown only as a card on phones, where the worker, assigned and duration columns are hidden.
+        h("span", { class: "ticket-meta narrow-only",
+          text: `${ticket.worker} · ${assigned} · ${duration(ticket.claimed_at, ticket.finished_at)}` })),
+      h("td", { class: "cell-worker", text: ticket.worker }),
+      h("td", { class: "cell-status" }, statusPill(ticket.status)),
+      h("td", { class: "cell-assigned num hide-narrow" }, ticket.created_at ? timeElement(ticket.created_at) : "—"),
+      h("td", { class: "cell-duration num hide-narrow", text: duration(ticket.claimed_at, ticket.finished_at) }),
       h("td", { class: "result-cell" }, resultCell(ticket)));
   }));
   $("tickets-empty").hidden = t.items.length > 0;
   $("tickets-more").hidden = !t.next;
+  if (t.returnTo) {
+    // Back from a stacked detail: return to the row that was open.
+    const link = [...document.querySelectorAll("#ticket-rows .ticket-link")].find(b => b.dataset.ticket === t.returnTo);
+    t.returnTo = null;
+    if (link) {
+      link.scrollIntoView({ block: "center", behavior: reducedMotion.matches ? "auto" : "smooth" });
+      link.focus({ preventScroll: true });
+    }
+  }
 }
 
 let detailRequest = 0;
@@ -642,7 +664,9 @@ function renderDetail() {
   panel.replaceChildren(
     h("div", { class: "detail-head" },
       h("div", {},
-        h("h3", { id: "detail-title", text: ticket.id }),
+        h("button", { class: "button ghost small stacked-only", type: "button", text: "\u2190 Back to list",
+          onClick: () => { t.returnTo = ticket.id; go("#tickets"); } }),
+        h("h3", { id: "detail-title", tabindex: "-1", text: ticket.id }),
         h("div", { class: "detail-meta" }, statusPill(ticket.status), h("span", {}, "Worker ", h("strong", { text: ticket.worker })),
           ticket.created_at ? h("span", {}, "Assigned ", timeElement(ticket.created_at)) : h("span", { text: "Legacy ticket, no times" }))),
       h("button", { class: "button ghost small", type: "button", "aria-label": "Close details", text: "Close", onClick: () => go("#tickets") })),
@@ -664,6 +688,14 @@ function renderDetail() {
       h("label", { for: "detail-message", text: `Message ${ticket.worker} about this ticket` }),
       body,
       h("div", { class: "composer-row" }, h("span", { class: "muted small", text: "A also gets a note." }), send)));
+  if (t.reveal) {
+    t.reveal = false;
+    // On narrow screens the detail sits below a long list: bring it into view and focus its heading.
+    if (STACKED.matches) {
+      panel.scrollIntoView({ block: "start", behavior: reducedMotion.matches ? "auto" : "smooth" });
+      $("detail-title").focus({ preventScroll: true });
+    }
+  }
 }
 
 function retryId(id) {
@@ -832,8 +864,19 @@ async function loadThread(peer, reset) {
   state.chat.threads.set(peer, { items, next: data.next_before_id });
 }
 
+/** The conversation to open when none is chosen: unread first, then the most recent, then the first. */
+function defaultPeer() {
+  const byRecent = [...state.conversations].sort((a, b) => (b.last?.id ?? 0) - (a.last?.id ?? 0));
+  return (byRecent.find(c => (state.chat.unread[c.peer] ?? 0) > 0) ?? (byRecent[0]?.last ? byRecent[0] : state.conversations[0]))?.peer ?? null;
+}
+
 async function selectPeer(peer) {
   if (!state.conversations.length) await loadConversations();
+  if (!peer && !NARROW_CHAT.matches) {
+    // Side by side, an empty thread panel is wasted: open a conversation right away.
+    peer = defaultPeer();
+    if (peer) history.replaceState(null, "", `#chat/${encodeURIComponent(peer)}`);
+  }
   const known = state.conversations.some(c => c.peer === peer);
   state.chat.peer = known ? peer : null;
   renderChat();
@@ -873,7 +916,7 @@ function renderChat({ scroll = false } = {}) {
     h("span", { class: "row-main" },
       h("span", { class: "row-title" }, conversation.peer,
         h("span", { class: "muted small", text: conversation.peer === "A" ? "Coordinator" : clientLabel(conversation.client) })),
-      h("span", { class: "row-sub", text: last ? `${last.sender === "operator" ? "You: " : last.kind === "note" ? "Note: " : ""}${firstLine(last.body)}` : "No messages yet" })),
+      h("span", { class: "row-sub", text: last ? `${last.kind === "note" ? "Note: " : last.sender === "operator" ? "You: " : ""}${firstLine(last.body)}` : "No messages yet" })),
     unread ? h("span", { class: "badge", "aria-label": `${unread} unread`, text: unread }) : null));
   }));
 
@@ -1014,7 +1057,8 @@ function eventDetails(event) {
   switch (event.kind) {
     case "assigned": return `To ${d.worker}: ${firstLine(d.body)}`;
     case "finished": return `${d.status}: ${firstLine(d.result)}`;
-    case "message": return `${d.sender} → ${d.peer} (message ${d.message_id})`;
+    // An actor's reply is stored in its own conversation (sender = peer); it goes to the operator.
+    case "message": return d.sender === d.peer ? `${d.sender} → operator (reply)` : `${d.sender} → ${d.peer}`;
     case "note": return `Note to A (message ${d.message_id})`;
     case "stop": return `Stop requested for ${d.worker}`;
     case "presence": return `${d.worker ?? event.actor} ${d.online ? "connected" : "disconnected"}${d.client ? ` (${clientLabel(d.client)})` : ""}`;

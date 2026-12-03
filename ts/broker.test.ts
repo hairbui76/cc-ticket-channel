@@ -464,7 +464,13 @@ describe("dashboard API", () => {
     expect(o.throughput).toHaveLength(12);
     const hours = o.throughput.map((h: any) => Date.parse(h.hour));
     expect(hours[11] - hours[0]).toBe(11 * 3600_000);
-    expect(hours[11]).toBeLessThan(Date.now() - (Date.now() % 3600_000) + 1);
+    // The last bucket is the current, partial hour, and it holds what was just finished.
+    const [{ current }] = await sql`SELECT date_trunc('hour', now()) AS current`;
+    expect(hours[11]).toBe((current as Date).getTime());
+    const [finishedNow] = await sql`SELECT count(*) FILTER (WHERE status='done')::int AS done,
+      count(*) FILTER (WHERE status='failed')::int AS failed FROM tickets WHERE finished_at >= date_trunc('hour', now())`;
+    expect(o.throughput[11]).toMatchObject({ done: finishedNow.done, failed: finishedNow.failed });
+    expect(o.throughput[11].done).toBeGreaterThanOrEqual(1);
   });
 
   test("events, conversations and message pagination", async () => {

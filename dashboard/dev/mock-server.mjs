@@ -375,7 +375,8 @@ function overview() {
   const hour = new Date(now);
   hour.setMinutes(0, 0, 0);
   const throughput = [];
-  for (let i = 12; i >= 1; i--) {
+  // 12 hourly buckets ending with the current, partial hour (as the broker does).
+  for (let i = 11; i >= 0; i--) {
     const from = hour.getTime() - i * HOUR;
     const inHour = all.filter(t => t.finished_at != null && t.finished_at >= from && t.finished_at < from + HOUR);
     throughput.push({ hour: iso(from), done: inHour.filter(t => t.status === "done").length,

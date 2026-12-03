@@ -156,6 +156,14 @@ label { font-weight: 550; font-size: 0.9rem; }
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; box-shadow: var(--shadow); }
 .card > h3 { margin-bottom: 10px; }
 .view { display: grid; gap: 16px; }
+/*
+ * Every single-column grid gets a shrinkable track. An implicit "auto" track grows to the
+ * longest unwrapped line inside it, which pushed cards past the viewport on phones and the
+ * conversation list under the thread panel.
+ */
+.view, .list, .detail, .worker-card, .pin, .composer, .ticket-message, .thread, .bubbles,
+.timeline, .signin-card, dialog form { grid-template-columns: minmax(0, 1fr); }
+.view > *, .card, .conversations, .thread, .list > li { min-width: 0; }
 .grid-2 { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); }
 .empty { color: var(--ink-2); padding: 18px; text-align: center; margin: 0; }
 
@@ -173,16 +181,22 @@ label { font-weight: 550; font-size: 0.9rem; }
 
 /* Lists */
 .list { list-style: none; margin: 0; padding: 0; display: grid; }
-.list > li { border-top: 1px solid var(--line); }
+.list > li { border-top: 1px solid var(--line); min-width: 0; }
 .list > li:first-child { border-top: 0; }
 .row-button {
   width: 100%; display: flex; align-items: center; gap: 10px; padding: 10px 4px; border: 0; background: none;
   color: inherit; font: inherit; text-align: left; cursor: pointer; border-radius: 6px;
 }
 .row-button:hover { background: var(--surface-2); }
-.row-main { flex: 1; min-width: 0; }
-.row-title { font-weight: 600; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.row-sub { color: var(--ink-2); font-size: 0.86rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-button > * { flex: none; }
+.row-button > .row-main { flex: 1 1 auto; min-width: 0; display: grid; gap: 1px; }
+.row-title { font-weight: 600; display: flex; gap: 0 8px; align-items: center; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+.row-title > * { min-width: 0; }
+/* Secondary text: at most two lines, long tokens may break anywhere. */
+.row-sub {
+  color: var(--ink-2); font-size: 0.86rem; overflow: hidden; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;
+}
 .list .empty { border: 0; }
 
 /* Pills */
@@ -235,7 +249,9 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 
 /* Tickets */
 .filters { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
-.filter-fields { display: flex; flex-wrap: wrap; gap: 10px; flex: 1; min-width: 260px; }
+.filter-fields { display: flex; flex-wrap: wrap; gap: 10px; flex: 1; min-width: min(260px, 100%); }
+.field-inline { min-width: 0; max-width: 100%; }
+.field-inline select { max-width: 100%; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip {
   border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink); border-radius: 999px;
@@ -254,20 +270,26 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 .table tbody tr.selectable:hover { background: var(--surface-2); }
 .table tbody tr[aria-selected="true"] { background: var(--accent-soft); }
 .table .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
-.ticket-link { font-weight: 650; color: var(--ink); text-decoration: none; background: none; border: 0; padding: 0; font: inherit; cursor: pointer; text-align: left; }
+.ticket-link { overflow-wrap: anywhere; font-weight: 650; color: var(--ink); text-decoration: none; background: none; border: 0; padding: 0; font: inherit; cursor: pointer; text-align: left; }
 .ticket-link:hover { text-decoration: underline; }
 .summary { color: var(--ink-2); font-size: 0.86rem; display: block; max-width: 42ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .result-cell { max-width: 30ch; }
 .result-cell .summary { max-width: 30ch; }
 .detail { position: sticky; top: 12px; display: grid; gap: 14px; max-height: calc(100vh - 24px); overflow: auto; }
 .detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.detail-head > div { min-width: 0; }
+.detail-head h3:focus { outline: none; }
+.detail-head h3:focus-visible { outline: 2px solid var(--focus); }
+/* "Back to list" only where the detail stacks under the list. */
+.stacked-only { display: none !important; }
+.narrow-only { display: none; }
 .detail-head h3 { font-size: 1.05rem; overflow-wrap: anywhere; }
 .detail-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; color: var(--ink-2); font-size: 0.88rem; margin-top: 4px; }
 .detail section h4 { margin: 0 0 6px; font-size: 0.82rem; color: var(--ink-2); text-transform: uppercase; letter-spacing: 0.04em; }
 .box { background: var(--surface-2); border-radius: 8px; padding: 10px 12px; max-height: 240px; overflow: auto; font-size: 0.88rem; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .timeline { list-style: none; margin: 0; padding: 0 0 0 14px; border-left: 2px solid var(--line); display: grid; gap: 10px; }
-.timeline li { position: relative; font-size: 0.9rem; }
+.timeline li { position: relative; font-size: 0.9rem; min-width: 0; overflow-wrap: anywhere; }
 .timeline li::before {
   content: ""; position: absolute; left: -20px; top: 6px; width: 10px; height: 10px; border-radius: 50%;
   background: var(--surface); border: 2px solid var(--line-strong);
@@ -281,14 +303,15 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 .ticket-message textarea { min-height: 64px; }
 
 /* Workers */
-.cards { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); }
+.cards { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); }
 .worker-card { display: grid; gap: 10px; align-content: start; }
-.worker-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.worker-head h3 { font-size: 1.05rem; display: flex; align-items: center; gap: 8px; }
+.worker-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.worker-head h3 { font-size: 1.05rem; display: flex; align-items: center; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
 .facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0; font-size: 0.9rem; }
 .facts dt { color: var(--ink-2); }
 .facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .pin { border: 1px dashed var(--line-strong); border-radius: 8px; padding: 8px 10px; display: grid; gap: 4px; font-size: 0.88rem; }
+.pin-row > * { min-width: 0; overflow-wrap: anywhere; }
 .pin-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .counts { display: flex; gap: 12px; flex-wrap: wrap; font-size: 0.88rem; color: var(--ink-2); }
 .counts strong { color: var(--ink); font-variant-numeric: tabular-nums; }
@@ -298,8 +321,8 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 .conversations { padding: 6px; align-self: start; }
 .conversations .row-button[aria-current="true"] { background: var(--accent-soft); }
 .thread { display: grid; grid-template-rows: auto 1fr auto auto; padding: 0; min-height: 520px; max-height: calc(100vh - 170px); }
-.thread-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
-.thread-head h3 { margin: 0; }
+.thread-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.thread-head h3 { margin: 0; overflow-wrap: anywhere; }
 .thread-head p { margin: 2px 0 0; }
 .thread-scroll { overflow-y: auto; padding: 12px 16px; min-height: 0; }
 .bubbles { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
@@ -337,7 +360,8 @@ dialog p { margin: 0; }
   .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .grid-2 { grid-template-columns: minmax(0, 1fr); }
   .split.open { grid-template-columns: minmax(0, 1fr); }
-  .detail { position: static; max-height: none; }
+  .detail { position: static; max-height: none; scroll-margin-top: 8px; }
+  .stacked-only { display: inline-flex !important; }
 }
 @media (max-width: 720px) {
   .app { padding: 0 10px 32px; }
@@ -352,6 +376,32 @@ dialog p { margin: 0; }
   .thread { max-height: none; min-height: 70vh; }
   .summary { max-width: 24ch; }
   .back-to-list { display: inline-flex !important; }
+  /* All five tabs fit at 360-390 px; if a font is wider they wrap rather than scroll. */
+  .tabs { overflow-x: visible; flex-wrap: wrap; gap: 0; justify-content: space-between; }
+  .tabs a { padding: 10px 5px; font-size: 0.9rem; gap: 4px; flex: 0 1 auto; }
+  .tabs .badge { min-width: 18px; height: 18px; padding: 0 5px; }
+}
+/* Tickets as cards: id and status, summary, "worker · assigned · duration", then result. */
+@media (max-width: 640px) {
+  .ticket-table thead { display: none; }
+  .ticket-table, .ticket-table tbody { display: block; width: 100%; }
+  .ticket-table tr {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; align-items: start;
+    padding: 10px 12px; border-top: 1px solid var(--line);
+  }
+  .ticket-table tbody tr:first-child { border-top: 0; }
+  .ticket-table td { display: block; padding: 0; border: 0; min-width: 0; }
+  .ticket-table td.cell-worker, .ticket-table td.cell-assigned, .ticket-table td.cell-duration { display: none; }
+  .ticket-table td.cell-ticket { grid-column: 1; grid-row: 1; }
+  .ticket-table td.cell-status { grid-column: 2; grid-row: 1; }
+  .ticket-table td.result-cell { grid-column: 1 / -1; max-width: none; display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
+  .ticket-table .summary {
+    max-width: none; white-space: normal; overflow-wrap: anywhere;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;
+  }
+  .ticket-table .result-cell > span { min-width: 0; }
+  .narrow-only { display: block; }
+  .ticket-meta { color: var(--ink-2); font-size: 0.84rem; margin-top: 2px; overflow-wrap: anywhere; }
 }
 @media (prefers-reduced-motion: no-preference) {
   .button, .chip, .kpi, .row-button { transition: background-color 120ms ease, border-color 120ms ease; }
