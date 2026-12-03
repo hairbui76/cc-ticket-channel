@@ -298,38 +298,77 @@ describe("operator chat end to end", () => {
     await a.next(n => n.meta.event === "result" && n.meta.ticket_id === "cx-1", "cx-1 result for A");
   }, 60000);
 
-  test("session pins: a second watcher is rejected until the owner resets the session", async () => {
+  // One session per actor (spec section 7): a rejected or reset watcher stops for good, and a
+  // replacement session is a NEW process started after the owner's reset.
+  test("session pins: a second watcher is rejected for good; after a reset a new process pins", async () => {
     const first = await pin("B");
     expect(first).toMatchObject({ kind: "channel", online: true });
+    const before = (await events("kind=session_rejected&actor=B")).length;
     const second = await channel("B");
-    const rejected = await until(async () => (await events("kind=session_rejected&actor=B"))[0], "session_rejected for B");
+    const stopped = await second.next(n => n.meta.event === "session_rejected", "session_rejected notification");
+    expect(stopped.content).toStartWith("Ticket channel stopped: ");
+    expect(stopped.content).toContain("reset it from the dashboard and restart this Claude Code session");
+    await until(() => second.stderr().includes("reset it from the dashboard and restart this Claude Code session"),
+      "rejection in the second watcher's log");
+    const rejected = await until(async () => {
+      const rows = await events("kind=session_rejected&actor=B");
+      return rows.length > before && rows[0];
+    }, "session_rejected audit event for B");
     expect(rejected.data.kind).toBe("channel");
     expect(rejected.data.session_id_short).not.toBe(first.session_id_short);
-    await until(() => second.stderr().includes("status=409"), "409 in the second watcher's log");
     expect((await pin("B")).session_id_short).toBe(first.session_id_short);
-    // The owner retires the old process and presses Reset session.
-    await b.stop();
+    // The rejection is final: no retries, and tools fail locally without calling the broker.
+    await expect(second.tool("list_tasks", {})).rejects.toThrow("not the pinned one");
+    expect(second.stderr()).not.toContain("retry in");
+
+    // The owner presses Reset session: the pinned watcher is told and stops calling the broker.
     await api("POST", "/api/actors/B/reset-session");
+    const ended = await b.next(n => n.meta.event === "session_reset", "session_reset notification");
+    expect(ended.content).toContain("session was reset by the operator");
+    await until(() => b.stderr().includes("session was reset by the operator; restart this Claude Code session to reconnect"),
+      "reset in the first watcher's log");
+    await expect(b.tool("list_tasks", {})).rejects.toThrow("reset");
+    expect((await events("kind=session_reset"))[0].data).toMatchObject({ actor: "B", session_id_short: first.session_id_short });
+    // Neither old process takes the free pin.
+    await Bun.sleep(2500);
+    expect(await pin("B")).toBeUndefined();
+    await expect(second.tool("list_tasks", {})).rejects.toThrow("not the pinned one");
+
+    // A fresh process is the replacement session.
+    const third = await channel("B");
     const replaced = await until(async () => {
       const p = await pin("B");
       return p?.online && p.session_id_short !== first.session_id_short && p;
-    }, "second B watcher pinned", 45000);
+    }, "new B watcher pinned");
     expect(replaced).toMatchObject({ actor: "B", kind: "channel" });
-    expect((await events("kind=session_reset"))[0].data).toMatchObject({ actor: "B", session_id_short: first.session_id_short });
-    expect((await second.tool("list_tasks", {})).tasks).toBeArray();
+    expect(replaced.session_id_short).not.toBe(rejected.data.session_id_short);
+    expect((await third.tool("list_tasks", {})).tasks).toBeArray();
+    await api("POST", "/api/messages", { peer: "B", body: "Welcome back" });
+    expect((await third.next(n => n.meta.event === "message", "message to the new watcher")).content)
+      .toBe("Operator message: Welcome back \u2014 answer with the reply tool");
+    await Promise.all([second.stop(), b.stop()]);
   }, 90000);
 
-  test("/mcp static bearer pins mcp:static; a channel watcher for that actor is rejected", async () => {
+  test("/mcp static bearer pins mcp:static; a channel watcher for that actor is rejected for good", async () => {
     expect(await pin("M")).toBeUndefined();
     const ping = await fetch(base + "/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
       headers: { authorization: "Bearer " + tokens.M, "content-type": "application/json" } });
     expect(ping.status).toBe(200);
     expect(await pin("M")).toMatchObject({ kind: "mcp", session_id_short: "mcp:static" });
     const watcher = await channel("M");
+    const stopped = await watcher.next(n => n.meta.event === "session_rejected", "session_rejected notification for M");
+    expect(stopped.content).toContain("M is pinned to another session");
+    await until(() => watcher.stderr().includes("reset it from the dashboard and restart this Claude Code session"),
+      "rejection in the M watcher's log");
     const rejected = await until(async () => (await events("kind=session_rejected&actor=M"))[0], "session_rejected for M");
     expect(rejected.data.kind).toBe("channel");
-    await until(() => watcher.stderr().includes("status=409"), "409 for the M watcher");
+    await expect(watcher.tool("list_tasks", {})).rejects.toThrow("not the pinned one");
+    expect(watcher.stderr()).not.toContain("retry in");
     expect(await pin("M")).toMatchObject({ kind: "mcp", session_id_short: "mcp:static", online: false });
+    // The remote connector keeps working on its pinned session.
+    const again = await fetch(base + "/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+      headers: { authorization: "Bearer " + tokens.M, "content-type": "application/json" } });
+    expect(again.status).toBe(200);
     await watcher.stop();
   }, 60000);
 });
