@@ -87,6 +87,82 @@ class Peer:
 
 
 class RoundTrip(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipIf(os.name == "nt", "App Server fixture uses an executable script")
+    async def test_codex_worker(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            keys = root / "keys"
+            subprocess.run([*BROKER, "init", "--keys", str(keys)], check=True)
+            mock = root / "mock-codex"
+            mock.write_text("#!" + sys.executable + "\n" + r"""
+import json, os, sys
+from pathlib import Path
+
+def send(payload):
+    print(json.dumps(payload), flush=True)
+
+assert sys.argv[1:] == ["app-server", "--listen", "stdio://"]
+assert not any(key.startswith("TICKET_") for key in os.environ)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, params = msg.get("method"), msg.get("params", {})
+    if method == "initialized":
+        continue
+    if method == "initialize":
+        result = {}
+    elif method == "thread/start":
+        assert params["approvalPolicy"] == "never"
+        result = {"thread": {"id": "test-thread"}}
+    elif method == "turn/start":
+        assert params["sandboxPolicy"]["networkAccess"] is False
+        assert params["sandboxPolicy"]["writableRoots"] == [os.getcwd()]
+        ticket = params["input"][0]["text"].splitlines()[0].removeprefix("Ticket ")
+        with Path("runs").open("a") as runs:
+            runs.write(ticket + "\n")
+        ids = {"threadId": "test-thread", "turnId": "test-turn"}
+        if ticket == "codex-review":
+            send({"method": "item/completed", "params": {**ids,
+                  "item": {"type": "agentMessage", "phase": "commentary", "text": "Working"}}})
+            send({"method": "item/completed", "params": {**ids,
+                  "item": {"type": "agentMessage", "phase": "final_answer", "text": "Review complete"}}})
+        turn = {"id": "test-turn", "status": "completed" if ticket == "codex-review" else "failed"}
+        send({"method": "turn/completed", "params": {"threadId": "test-thread", "turn": turn}})
+        result = {"turn": turn}
+    else:
+        raise AssertionError(method)
+    send({"id": msg["id"], "result": result})
+""")
+            mock.chmod(0o700)
+            async with AsyncExitStack() as stack:
+                broker = await asyncio.create_subprocess_exec(
+                    *BROKER, "serve", "--port", "0", "--keys", str(keys), "--db", str(root / "db"),
+                    stdout=asyncio.subprocess.PIPE)
+                stack.push_async_callback(stop, broker)
+                line = (await asyncio.wait_for(broker.stdout.readline(), 5)).decode().strip()
+                self.assertTrue(line.startswith("Listening on "), line)
+                url = "http://" + line.removeprefix("Listening on ")
+                lead = await Peer.launch("A", url, keys / "A.token", stack)
+                claude = await Peer.launch("C", url, keys / "C.token", stack)
+                for name, actor in (("already-running", "B"), ("codex-review", "B"),
+                                    ("codex-error", "B"), ("claude-task", "C")):
+                    await lead.tool("assign_task", id=name, worker=actor, body="Review documentation")
+                http = await stack.enter_async_context(aiohttp.ClientSession())
+                async with http.post(url + "/v1/tools/claim_task", json={"id": "already-running"},
+                                     headers={"Authorization": "Bearer " + (keys / "B.token").read_text().strip()}) as reply:
+                    self.assertTrue((await reply.json())["claimed_now"])
+                worker = await asyncio.create_subprocess_exec(
+                    sys.executable, str(Path(__file__).with_name("codex_worker.py")),
+                    "--actor", "B", "--broker", url, "--token-file", str(keys / "B.token"),
+                    "--cwd", str(root), "--codex", str(mock), "--timeout", "10")
+                stack.push_async_callback(stop, worker)
+                self.assertEqual((await claude.event())["ticket_id"], "claude-task")
+                for expected in ("codex-review", "codex-error"):
+                    self.assertEqual((await lead.event())["ticket_id"], expected)
+                self.assertEqual((await lead.tool("get_task", id="codex-review"))["result"], "Review complete")
+                self.assertEqual((await lead.tool("get_task", id="codex-error"))["status"], "failed")
+                self.assertEqual((await lead.tool("get_task", id="already-running"))["status"], "running")
+                self.assertEqual((root / "runs").read_text().splitlines(), ["codex-review", "codex-error"])
+
     async def test_coordinator_workers(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -2,7 +2,7 @@
 
 Tiếng Việt · [English](README.md)
 
-Broker TypeScript chạy trên Bun và lưu ticket trong SQLite. Phiên A giao việc cho một hoặc nhiều worker có ID riêng. Mỗi phiên Claude Code khởi chạy một MCP server cục bộ làm watcher. Watcher mở WebSocket tới broker và đẩy thông báo vào phiên qua Claude Code Channels. Khi worker báo xong hoặc báo lỗi, A nhận thông báo qua cùng đường. Chờ socket không gọi model. Mỗi lần Claude xử lý ticket vẫn dùng phương thức đăng nhập và hạn mức của chính phiên đó.
+Broker TypeScript chạy trên Bun và lưu ticket trong SQLite. Phiên A giao việc cho một hoặc nhiều worker có ID riêng. Claude Code nhận việc qua MCP Channels. Worker Codex nhận cùng loại ticket qua Codex App Server. Cả hai loại worker kết nối WebSocket tới broker. Khi có kết quả hoặc lỗi, broker báo cho A. Mỗi worker dùng phiên đăng nhập của mình để xử lý ticket.
 
 ## Chạy broker bằng Docker
 
@@ -45,6 +45,20 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
 ```
 
 Nếu tổ chức đã thêm plugin vào allowlist, dùng `--channels plugin:ticket-channel@cc-ticket-channel`. Coordinator dùng `list_workers` để xem ID và trạng thái kết nối, rồi giao mỗi ticket cho một ID. Worker offline sẽ nhận ticket khi kết nối lại.
+
+## Chạy worker Codex
+
+Bạn có thể chạy coordinator bằng Claude Code và dùng Codex cho một hoặc nhiều worker. Trên máy chạy worker, cài Codex CLI và uv, đăng nhập bằng `codex login`, rồi clone repo này. Với ID `B` đã đăng ký, chạy từ thư mục repo broker.
+
+```bash
+TICKET_ACTOR=B TICKET_TOKEN_FILE="$HOME/.ticket-channel/B.token" \
+  uv run --no-project --with-requirements requirements.txt python codex_worker.py \
+  --cwd /duong/dan/tuyet/doi/toi/project-worker
+```
+
+Giữ tiến trình chạy nền và nhắn coordinator `A` giao việc cho B như bình thường. Adapter nhận ticket, mở thread Codex trong workspace đã chọn, rồi gửi câu trả lời cuối hoặc lỗi về A. Mỗi worker xử lý một ticket tại một thời điểm. Nên dùng worktree riêng nếu hai worker sửa cùng repo. Codex được ghi trong workspace và lệnh trong sandbox chạy với mạng bị tắt. Timeout mặc định là 30 phút. Dùng `--timeout SO_GIAY` để thay đổi.
+
+Worker ở xa đặt `TICKET_BROKER=https://tickets.example.com`. Có thể dùng `TICKET_OAUTH_CONFIG` thay cho `TICKET_TOKEN_FILE`, hoặc đặt `TICKET_SOCKET` khi nối qua socket cục bộ. Ticket chưa claim được giao lại khi kết nối. Với ticket đã claim trước khi tiến trình dừng, kiểm tra thread trong log và workspace trước khi giao lại.
 
 ## Code Mode
 

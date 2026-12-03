@@ -2,7 +2,7 @@
 
 English · [Tiếng Việt](README.vi.md)
 
-Coordinator A assigns tickets to one or more named workers. The TypeScript broker runs on Bun and stores tickets in SQLite and pushes events through WebSocket. Each watcher forwards those events into its running Claude Code session over MCP stdio. Idle watchers make no model calls. Claude Code uses the authentication and usage limits of each signed-in session.
+Coordinator A assigns tickets to one or more named workers. The TypeScript broker runs on Bun and stores tickets in SQLite and pushes events through WebSocket. Claude Code watchers forward events through MCP Channels. Codex workers consume the same assignments through Codex App Server. Idle watchers make no model calls. Claude Code uses the authentication and usage limits of each signed-in session.
 
 ## Start the broker with Docker
 
@@ -45,6 +45,24 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
 ```
 
 Use the development-channel flag for this custom plugin or use `--channels plugin:ticket-channel@cc-ticket-channel` if your organization has allowlisted it. From coordinator A, use `list_workers` to see registered IDs and their connection status. Assign each ticket to one worker ID. Workers can connect later and receive their queued work.
+
+## Run a Codex worker
+
+Use this setup when the coordinator runs Claude Code and a worker runs Codex. Register the worker ID as usual. On the worker machine, install the Codex CLI and uv, run `codex login`, and clone this repository. With `B` registered, start the adapter from the broker repository.
+
+```bash
+TICKET_ACTOR=B TICKET_TOKEN_FILE="$HOME/.ticket-channel/B.token" \
+  uv run --no-project --with-requirements requirements.txt python codex_worker.py \
+  --cwd /absolute/path/to/worker-project
+```
+
+Leave this command running. Set `TICKET_BROKER=https://tickets.example.com` if the broker is on another machine. For OAuth, set `TICKET_OAUTH_CONFIG` in place of `TICKET_TOKEN_FILE`. For a local Unix socket, set `TICKET_SOCKET`.
+
+Tell coordinator A to assign work to B. The adapter claims each ticket and starts a fresh Codex App Server thread in the chosen workspace. It sends the final response or failure back to A. Each worker handles one ticket at a time. Use separate worktrees when two workers edit the same repository. Codex runs with workspace write access and sandboxed command network access disabled. It reports the thread ID in its log and has a 30-minute per-ticket timeout by default. Set `--timeout SECONDS` to override it.
+
+Queued tickets replay on reconnect. If the adapter stops after claiming a ticket, it reports that ticket as already claimed at the next connection. Inspect the logged thread and workspace before assigning the work again. Use one watcher per ID, such as Codex for B and Claude Code for C.
+
+[Codex App Server protocol](https://developers.openai.com/codex/app-server)
 
 ## Code Mode
 
