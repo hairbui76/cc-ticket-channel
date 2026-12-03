@@ -5,8 +5,9 @@ The operator dashboard for the ticket broker. The broker serves this folder at `
 uses is specified in `docs/superpowers/specs/2026-12-04-postgres-chat-dashboard-design.md`
 (sections 4 and 7).
 
-- `index.html`, `app.css` and `app.js` are plain HTML, CSS and an ES module. There is no build
-  step, no CDN, no inline script or style, and only system fonts.
+- `index.html`, `app.css` and `app.js` are plain HTML, CSS and an ES module. `logic.js` holds the
+  pure helpers `app.js` imports (default conversation, phone card text), which the tests run
+  directly. There is no build step, no CDN, no inline script or style, and only system fonts.
 - Only the coordinator (A) token signs in. The page calls `POST /api/session` once and then relies
   on the `tc_session` cookie. Every non-GET call sends `X-Ticket-Dashboard: 1`.
 - Live updates come from `EventSource('/api/stream')`. After a disconnect the page reconnects and

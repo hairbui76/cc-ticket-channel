@@ -1,7 +1,11 @@
 // Ticket broker dashboard. Vanilla ES module, no build step, served under CSP default-src 'self'.
 // Every value from the broker is untrusted text: DOM is built with textContent, never parsed as HTML.
 
+import { cardMeta, defaultPeer, duration as span, firstLine, hasResult } from "./logic.js";
+
 const $ = id => document.getElementById(id);
+/** Duration for the table: "—" when the ticket never started. */
+const duration = (from, to) => span(from, to) ?? "—";
 const SVG = "http://www.w3.org/2000/svg";
 const TICKET_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const STATUSES = [
@@ -55,7 +59,6 @@ function svg(tag, attributes = {}) {
   return element;
 }
 
-const firstLine = text => (text ?? "").split("\n").find(line => line.trim()) ?? "";
 /** The ticket detail stacks under the list at this width (see app.css). */
 const STACKED = window.matchMedia("(max-width: 1000px)");
 /** Chat shows either the conversation list or one thread at this width. */
@@ -76,14 +79,6 @@ function relative(value) {
   return "just now";
 }
 
-function duration(from, to) {
-  if (!from) return "—";
-  const minutes = Math.max(0, Math.round(((to ? time(to) : new Date()) - time(from)) / 60000));
-  if (minutes < 1) return "<1 min";
-  if (minutes < 60) return `${minutes} min`;
-  const hours = Math.floor(minutes / 60);
-  return minutes % 60 ? `${hours} h ${minutes % 60} min` : `${hours} h`;
-}
 
 function timeElement(value, text) {
   return h("time", { datetime: value ?? undefined, title: absolute(value) }, text ?? relative(value));
@@ -570,7 +565,7 @@ async function loadTickets(reset) {
 }
 
 function resultCell(ticket) {
-  if (ticket.status === "queued" || ticket.status === "running") return h("span", { class: "muted", text: "—" });
+  if (!hasResult(ticket)) return h("span", { class: "muted", text: "—" });
   return h("span", {},
     h("span", { class: "summary", title: firstLine(ticket.result), text: firstLine(ticket.result) || "(no result)" }),
     ticket.acknowledged ? h("span", { class: "muted small", text: "Acknowledged" }) : statusPill("awaiting_ack", "Needs ack"));
@@ -580,19 +575,18 @@ function renderTickets() {
   const t = state.tickets;
   $("ticket-rows").replaceChildren(...t.items.map(ticket => {
     const open = () => go(`#tickets/${encodeURIComponent(ticket.id)}`);
-    const assigned = ticket.created_at ? `assigned ${relative(ticket.created_at)}` : "legacy ticket";
     return h("tr", { class: "selectable", "aria-selected": String(ticket.id === t.selected), onClick: open },
       h("td", { class: "cell-ticket" }, h("button", { class: "ticket-link", type: "button", text: ticket.id,
         dataset: { ticket: ticket.id }, onClick: event => { event.stopPropagation(); open(); } }),
         h("span", { class: "summary", title: firstLine(ticket.body), text: firstLine(ticket.body) }),
         // Shown only as a card on phones, where the worker, assigned and duration columns are hidden.
-        h("span", { class: "ticket-meta narrow-only",
-          text: `${ticket.worker} · ${assigned} · ${duration(ticket.claimed_at, ticket.finished_at)}` })),
+        h("span", { class: "ticket-meta narrow-only", text: cardMeta(ticket, relative) })),
       h("td", { class: "cell-worker", text: ticket.worker }),
       h("td", { class: "cell-status" }, statusPill(ticket.status)),
       h("td", { class: "cell-assigned num hide-narrow" }, ticket.created_at ? timeElement(ticket.created_at) : "—"),
       h("td", { class: "cell-duration num hide-narrow", text: duration(ticket.claimed_at, ticket.finished_at) }),
-      h("td", { class: "result-cell" }, resultCell(ticket)));
+      // A queued or running ticket has no result line on the phone card (the table keeps "—").
+      h("td", { class: hasResult(ticket) ? "result-cell" : "result-cell no-result" }, resultCell(ticket)));
   }));
   $("tickets-empty").hidden = t.items.length > 0;
   $("tickets-more").hidden = !t.next;
@@ -864,17 +858,11 @@ async function loadThread(peer, reset) {
   state.chat.threads.set(peer, { items, next: data.next_before_id });
 }
 
-/** The conversation to open when none is chosen: unread first, then the most recent, then the first. */
-function defaultPeer() {
-  const byRecent = [...state.conversations].sort((a, b) => (b.last?.id ?? 0) - (a.last?.id ?? 0));
-  return (byRecent.find(c => (state.chat.unread[c.peer] ?? 0) > 0) ?? (byRecent[0]?.last ? byRecent[0] : state.conversations[0]))?.peer ?? null;
-}
-
 async function selectPeer(peer) {
   if (!state.conversations.length) await loadConversations();
   if (!peer && !NARROW_CHAT.matches) {
     // Side by side, an empty thread panel is wasted: open a conversation right away.
-    peer = defaultPeer();
+    peer = defaultPeer(state.conversations, state.chat.unread);
     if (peer) history.replaceState(null, "", `#chat/${encodeURIComponent(peer)}`);
   }
   const known = state.conversations.some(c => c.peer === peer);

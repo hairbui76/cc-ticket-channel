@@ -97,12 +97,22 @@ describe("static UI", () => {
       expect(response.status).toBe(200);
       expect(response.headers.get("content-type")).toContain(types[asset]);
     }
+    // Modules app.js imports are served from the same origin too.
+    const imports = [...app.matchAll(/^import [^;]* from "\.\/([^"]+)";/gm)].map(match => match[1]);
+    expect(imports).toEqual(["logic.js"]);
+    for (const module of imports) {
+      const response = await call(`/dashboard/${module}`, { auth: false });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toContain("text/javascript");
+    }
     expect((await call("/dashboard/dev/mock-server.mjs", { auth: false })).status).toBe(404);
     expect((await call("/dashboard/../package.json", { auth: false })).status).toBe(404);
   });
 
   test("nothing the CSP would block, and no remote resources", () => {
     const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    const logic = readFileSync(join(dashboard, "logic.js"), "utf8");
+    expect(logic).not.toMatch(/https?:\/\/|innerHTML|eval\(|new Function/);
     expect(index).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/);
     expect(index).not.toMatch(/\sstyle=|<style|\son[a-z]+=/i);
     for (const text of [index, app, css]) expect(text).not.toMatch(/https?:\/\/(?!www\.w3\.org\/2000\/svg)/);
@@ -158,7 +168,37 @@ describe("static UI", () => {
     expect(app).toContain('panel.scrollIntoView');
     expect(app).toContain('$("detail-title").focus');
     expect(app).toContain("Back to list");
-    expect(app).toContain("defaultPeer()");
+    expect(app).toContain("defaultPeer(state.conversations, state.chat.unread)");
+    // Phones: a 360 px search box shows its whole placeholder; the label stays descriptive.
+    expect(index).toContain('placeholder="Search"');
+    expect(index).toContain('<span class="sr-only">Search tickets by ID or text</span>');
+    const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    expect(css.slice(css.indexOf("@media (max-width: 640px)"))).toContain(".ticket-table td.result-cell.no-result { display: none; }");
+  });
+
+  test("logic.js: default conversation and phone card text", async () => {
+    // A non-literal path keeps TypeScript from resolving the untyped browser module.
+    const logic = await import(join(dashboard, "logic.js"));
+    const conversation = (peer: string, id?: number) => ({ peer, last: id ? { id } : null });
+    const list = [conversation("A", 3), conversation("worker1", 7), conversation("worker2", 9), conversation("idle")];
+    // The most recent conversation WITH unread messages wins over a more recent read one.
+    expect(logic.defaultPeer(list, { worker1: 1 })).toBe("worker1");
+    expect(logic.defaultPeer(list, { A: 2, worker1: 1 })).toBe("worker1");
+    expect(logic.defaultPeer(list, { worker2: 0 })).toBe("worker2");
+    expect(logic.defaultPeer(list, {})).toBe("worker2");
+    expect(logic.defaultPeer([conversation("A"), conversation("B")], {})).toBe("A");
+    expect(logic.defaultPeer([], {})).toBeNull();
+
+    const now = Date.parse("2026-12-04T12:00:00Z");
+    const relative = () => "12 min ago";
+    const base = { worker: "worker2", created_at: "2026-12-04T11:48:00Z", claimed_at: null, finished_at: null };
+    expect(logic.cardMeta({ ...base, status: "queued" }, relative, now)).toBe("worker2 · assigned 12 min ago");
+    expect(logic.cardMeta({ ...base, status: "running", claimed_at: "2026-12-04T11:50:00Z" }, relative, now))
+      .toBe("worker2 · assigned 12 min ago · 10 min");
+    expect(logic.cardMeta({ ...base, created_at: null, status: "done", claimed_at: "2026-12-04T10:00:00Z",
+      finished_at: "2026-12-04T11:30:00Z" }, relative, now)).toBe("worker2 · legacy ticket · 1 h 30 min");
+    expect(["queued", "running"].map(status => logic.hasResult({ status }))).toEqual([false, false]);
+    expect(["done", "failed"].map(status => logic.hasResult({ status }))).toEqual([true, true]);
   });
 
   test("the UI only calls endpoints covered by these tests", () => {

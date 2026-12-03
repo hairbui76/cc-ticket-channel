@@ -394,6 +394,7 @@ dialog p { margin: 0; }
   .ticket-table td.cell-worker, .ticket-table td.cell-assigned, .ticket-table td.cell-duration { display: none; }
   .ticket-table td.cell-ticket { grid-column: 1; grid-row: 1; }
   .ticket-table td.cell-status { grid-column: 2; grid-row: 1; }
+  .ticket-table td.result-cell.no-result { display: none; }
   .ticket-table td.result-cell { grid-column: 1 / -1; max-width: none; display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
   .ticket-table .summary {
     max-width: none; white-space: normal; overflow-wrap: anywhere;
