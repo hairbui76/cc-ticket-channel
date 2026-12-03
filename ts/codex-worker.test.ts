@@ -126,11 +126,12 @@ describe("codex worker", () => {
     expect(requests("turn/steer")).toHaveLength(0);
   }, 30000);
 
-  test("ignores messages for another peer and notes", async () => {
+  test("ignores messages for another peer, its own replies and notes", async () => {
     const { broker, start } = setup();
     start();
     await broker.connected();
     broker.message("C", "Not for B");
+    broker.message("B", "My own earlier reply", { sender: "B" });
     broker.message("B", "Operator messaged C", { note: true });
     broker.message("B", "For B", { ticket_id: "t9" });
     const reply = await broker.call("reply");

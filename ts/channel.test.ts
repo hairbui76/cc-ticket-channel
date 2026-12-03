@@ -111,6 +111,7 @@ describe("channel.py", () => {
       content: "Operator message about ticket t1: Please also run the linter — answer with the reply tool",
       meta: { event: "message", message_id: String(first), ticket_id: "t1", sender: "operator", note: "false" },
     });
+    broker.message("B", "My own reply", { sender: "B" });
     const second = broker.message("B", "Status?");
     expect(await notification()).toEqual({
       content: "Operator message: Status? — answer with the reply tool",

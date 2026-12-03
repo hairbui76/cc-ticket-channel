@@ -52,14 +52,15 @@ tool("reply", "all", "Answer the operator in your conversation with them, option
      {"body": {**TEXT, "maxLength": 12000}, "ticket_id": ID}, ["body"])
 
 
-def notification_params(event, code_mode):
+def notification_params(event, actor, code_mode):
     """Turn a broker event into channel notification params, or None to skip it."""
     if not isinstance(event, dict):
         return None
     kind = event.get("kind")
     if kind == "message":
         body, ticket = event.get("body"), event.get("ticket_id")
-        if not isinstance(body, str) or event.get("message_id") is None:
+        # The actor's own replies are never shown back to it, so a reply cannot start a loop.
+        if not isinstance(body, str) or event.get("message_id") is None or event.get("sender") == actor:
             return None
         note = event.get("note") is True
         about = f" about ticket {ticket}" if ticket else ""
@@ -176,7 +177,7 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                         async for message in ws:
                             if message.type != aiohttp.WSMsgType.TEXT:
                                 break
-                            params = notification_params(message.json(), code_mode)
+                            params = notification_params(message.json(), actor, code_mode)
                             if params is None:
                                 continue
                             notification = types.JSONRPCNotification(jsonrpc="2.0",

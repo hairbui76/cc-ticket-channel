@@ -273,7 +273,9 @@ class Worker {
       if (this.seenMessages.size > 1024) this.seenMessages.delete(this.seenMessages.values().next().value!);
     }
     if (event.kind === "message") {
-      if (event.peer !== this.options.actor || event.note === true || typeof event.body !== "string" || !messageId) return;
+      // Only operator chat is acted on; the worker's own replies and notes never trigger an answer.
+      if (event.peer !== this.options.actor || event.sender !== "operator" || event.note === true
+          || typeof event.body !== "string" || !messageId) return;
       const ticket = typeof event.ticket_id === "string" && ticketId.test(event.ticket_id) ? event.ticket_id : undefined;
       const body = event.body;
       report(`Operator message ${messageId}${ticket ? ` about ticket ${ticket}` : ""}`);
