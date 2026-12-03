@@ -1,5 +1,5 @@
 *
-!Cargo.toml
-!Cargo.lock
-!src/
-!src/*.rs
+!package.json
+!bun.lock
+!ts/
+!ts/*.ts

@@ -1,0 +1,16 @@
+{
+  "name": "cc-ticket-channel",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "broker": "bun ts/broker.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "quickjs-emscripten": "0.32.0"
+  },
+  "devDependencies": {
+    "@types/bun": "1.3.10",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,152 @@
+import { createHash, randomBytes } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+export const coordinator = "A";
+export const actorId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const digest = (token: string) => createHash("sha256").update(token).digest("hex");
+
+export function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export class RequestError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
+export function provision(keys: string, workers: string[], existing: boolean) {
+  const seen = new Set<string>([coordinator.toLowerCase()]);
+  if (existing) {
+    readFileSync(join(keys, "A.token"));
+    for (const name of readdirSync(keys)) {
+      if (name.endsWith(".token")) seen.add(name.slice(0, -6).toLowerCase());
+    }
+  }
+  for (const worker of workers) {
+    if (!actorId.test(worker) || seen.has(worker.toLowerCase())) {
+      throw new Error("Invalid or duplicate worker ID");
+    }
+    seen.add(worker.toLowerCase());
+  }
+  if (!existing) {
+    mkdirSync(dirname(keys), { recursive: true });
+    mkdirSync(keys, { mode: 0o700 });
+  }
+  for (const name of existing ? workers : [coordinator, ...workers]) {
+    writeFileSync(join(keys, name + ".token"), randomBytes(32).toString("hex") + "\n",
+      { mode: 0o600, flag: "wx" });
+  }
+}
+
+export type Identity = { actor: string; expires?: number };
+type OAuthConfig = {
+  introspection_url: string; client_id: string; client_secret: string;
+  issuer: string; audience: string; scope: string;
+  actors: Record<string, string>; cache_seconds?: number;
+};
+
+function oauthConfig(path: string): OAuthConfig {
+  const value: unknown = JSON.parse(readFileSync(path, "utf-8"));
+  const fields = ["introspection_url", "client_id", "client_secret", "issuer", "audience", "scope"];
+  if (!isObject(value) || fields.some(key => typeof value[key] !== "string" || !value[key].trim())) {
+    throw new Error("Invalid OAuth config");
+  }
+  const url = new URL(value.introspection_url as string);
+  const ttl = value.cache_seconds === undefined ? 5 : value.cache_seconds;
+  if (url.protocol !== "https:" || url.username || url.password || url.hash
+      || typeof ttl !== "number" || !Number.isInteger(ttl) || ttl < 0 || ttl > 30
+      || !isObject(value.actors)) {
+    throw new Error("Invalid OAuth config");
+  }
+  return value as OAuthConfig;
+}
+
+export class Auth {
+  readonly actors = new Set<string>();
+  private keys = new Map<string, Identity>();
+  private clientActors = new Map<string, string>();
+  private oauth?: OAuthConfig;
+  private cache = new Map<string, { validUntil: number; identity: Identity }>();
+
+  constructor(keys?: string, config?: string) {
+    if (keys) {
+      for (const name of readdirSync(keys)) {
+        if (!name.endsWith(".token")) continue;
+        const actor = name.slice(0, -6);
+        const token = readFileSync(join(keys, name), "utf-8").trim();
+        const key = digest(token);
+        if (!actorId.test(actor) || !/^[!-~]{32,}$/.test(token) || this.keys.has(key)) {
+          throw new Error("Invalid or duplicate static credential");
+        }
+        this.keys.set(key, { actor });
+        this.actors.add(actor);
+      }
+    }
+    if (config) {
+      this.oauth = oauthConfig(config);
+      for (const [actor, client] of Object.entries(this.oauth.actors)) {
+        if (!actorId.test(actor) || typeof client !== "string" || !client.trim() || this.clientActors.has(client)) {
+          throw new Error("Invalid OAuth worker ID or duplicate client ID");
+        }
+        this.clientActors.set(client, actor);
+        this.actors.add(actor);
+      }
+    }
+    const folded = new Set([...this.actors].map(actor => actor.toLowerCase()));
+    if (!this.actors.has(coordinator) || this.actors.size < 2 || folded.size !== this.actors.size) {
+      throw new Error("Configure coordinator A and at least one worker with distinct IDs");
+    }
+  }
+
+  identify(headers: Headers): Identity | Promise<Identity> {
+    const value = headers.get("authorization");
+    if (!value?.startsWith("Bearer ") || value.length === 7) {
+      throw new RequestError(401, "Invalid bearer token");
+    }
+    const token = value.slice(7);
+    const key = digest(token);
+    const check = (identity?: Identity) => {
+      if (!identity) throw new RequestError(401, "Invalid bearer token");
+      const requested = headers.get("x-ticket-actor");
+      if (requested !== null && requested !== identity.actor) {
+        throw new RequestError(403, "Bearer token does not match watcher identity");
+      }
+      return identity;
+    };
+    const found = this.keys.get(key);
+    if (found || !this.oauth) return check(found);
+    return this.introspect(this.oauth, token, key).then(check);
+  }
+
+  private async introspect(config: OAuthConfig, token: string, key: string): Promise<Identity | undefined> {
+    const cached = this.cache.get(key);
+    if (cached && cached.validUntil > Date.now()) return cached.identity;
+    this.cache.delete(key);
+    const basic = (value: string) => new URLSearchParams([["", value]]).toString().slice(1);
+    let claims: unknown;
+    try {
+      const credentials = Buffer.from(basic(config.client_id) + ":" + basic(config.client_secret));
+      const response = await fetch(config.introspection_url, {
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(8_000),
+        headers: { authorization: "Basic " + credentials.toString("base64") },
+        body: new URLSearchParams({ token, token_type_hint: "access_token" }),
+      });
+      if (response.status !== 200) throw new Error("Token introspection failed");
+      claims = await response.json();
+    } catch {
+      throw new RequestError(503, "OAuth introspection unavailable");
+    }
+    if (!isObject(claims) || claims.active !== true || claims.iss !== config.issuer
+        || typeof claims.client_id !== "string" || typeof claims.exp !== "number"
+        || !Number.isSafeInteger(claims.exp) || typeof claims.scope !== "string") return;
+    const actor = this.clientActors.get(claims.client_id);
+    const audience = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+    const expires = claims.exp * 1_000;
+    if (!actor || expires <= Date.now() || !audience.includes(config.audience)
+        || !claims.scope.split(/\s+/).includes(config.scope)) return;
+    const identity = { actor, expires };
+    if (this.cache.size >= 128) this.cache.delete(this.cache.keys().next().value!);
+    this.cache.set(key, { identity, validUntil: Math.min(expires, Date.now() + 1000 * (config.cache_seconds ?? 5)) });
+    return identity;
+  }
+}

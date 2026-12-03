@@ -2,7 +2,7 @@
 
 English · [Tiếng Việt](README.vi.md)
 
-Coordinator A assigns tickets to one or more named workers. A Rust broker stores the tickets in SQLite and pushes events through WebSocket. Each watcher forwards those events into its running Claude Code session over MCP stdio. Idle watchers make no model calls. Claude Code uses the authentication and usage limits of each signed-in session.
+Coordinator A assigns tickets to one or more named workers. The TypeScript broker runs on Bun and stores tickets in SQLite and pushes events through WebSocket. Each watcher forwards those events into its running Claude Code session over MCP stdio. Idle watchers make no model calls. Claude Code uses the authentication and usage limits of each signed-in session.
 
 ## Start the broker with Docker
 
@@ -40,23 +40,56 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) on each ma
 Start one session for `A` and one for each worker ID. Set `TICKET_TOKEN_FILE` to the individual token file. Set `TICKET_BROKER` to your HTTPS hostname for remote agents. The local default is `http://127.0.0.1:8765`.
 
 ```bash
-TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/review.token" \
+TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/review.token" \
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
 Use the development-channel flag for this custom plugin or use `--channels plugin:ticket-channel@cc-ticket-channel` if your organization has allowlisted it. From coordinator A, use `list_workers` to see registered IDs and their connection status. Assign each ticket to one worker ID. Workers can connect later and receive their queued work.
 
-## Native install and upgrade
+## Code Mode
 
-Build and install the broker with Rust 1.100 or newer from the repository root.
+Set `TICKET_CODE_MODE=1` when opening a Claude Code session. The watcher exposes `search_tools` to discover the permitted operations and `execute` to run JavaScript. For example, coordinator A can pass this script as the `code` argument to `execute`.
 
-```bash
-cargo install --locked --path .
-ticket-broker init --keys ~/.ticket-channel --worker review --worker docs
-ticket-broker serve --keys ~/.ticket-channel --db ~/.ticket-channel/tickets.sqlite3
+```javascript
+for (const [id, worker, body] of [
+  ["review-123", "review", "Review the latest changes"],
+  ["docs-123", "docs", "Update the installation guide"]
+]) {
+  ticket.call("assign_task", { id, worker, body });
+}
 ```
 
-For an upgrade from the Python broker, stop the old process and pass its existing key directory and SQLite database to `ticket-broker serve`. Use the existing OAuth configuration with `--oauth-config` if applicable. Run the Rust smoke test from the repository root with `cargo build --release --locked` followed by `uv run --no-project --with-requirements requirements.txt python smoke_test.py`.
+Scripts use synchronous `ticket.call()`. Each call returns its result to the script, and `execute` returns the ordered operation results. The broker uses a QuickJS sandbox with no shell, files, or network API. Each script can issue up to 32 operations. They share a SQLite transaction. Errors roll back the batch and pending notifications are sent after commit. For a single operation, start the watcher without `TICKET_CODE_MODE=1` to use the direct tools and skip sandbox startup per call.
+
+## Native install, upgrade and compare with Rust
+
+Run the TypeScript broker with Bun from the repository root.
+
+```bash
+bun install --frozen-lockfile
+bun run broker init --keys ~/.ticket-channel --worker review --worker docs
+bun run broker serve --keys ~/.ticket-channel --db ~/.ticket-channel/tickets.sqlite3
+```
+
+For an upgrade, stop the old broker and pass its existing key directory, SQLite database and OAuth config to `bun run broker serve`. If you switch back to the Rust broker, start the watcher with direct tools. Run one broker at a time against each database.
+
+To reproduce the latency comparison, install Rust 1.100 or newer, Bun and uv. From the repository root run the following.
+
+```bash
+cargo build --release --locked
+bun install --frozen-lockfile
+uv run --no-project --with-requirements requirements.txt python benchmark.py
+```
+
+Example local run with 100,000 completed tickets, four connected workers, the same MCP watcher and 120 timed samples per case. The timer stops when the watcher has received the last assignment event. Model time and internet latency are outside this measurement.
+
+| Dispatch | Rust p95 | TypeScript p95 | TypeScript Code Mode p95 |
+| --- | ---: | ---: | ---: |
+| 1 ticket | 2.73 ms | 2.27 ms | 3.70 ms |
+| 8 tickets, direct calls in sequence | 21.98 ms | 17.74 ms | 4.39 ms in one batch |
+| 8 tickets, direct calls in parallel | 16.65 ms | 19.03 ms | 4.39 ms in one batch |
+
+Single-ticket results varied between runs. Batching is the main gain here. It reduces the number of MCP calls and commits the assignments in one SQLite transaction.
 
 To register the watcher directly in a project, run the following in that project and use the `server:ticket-channel` target in the session's development-channel flag.
 

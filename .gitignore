@@ -4,3 +4,4 @@
 __pycache__/
 *.token
 *.sqlite3*
+/node_modules/

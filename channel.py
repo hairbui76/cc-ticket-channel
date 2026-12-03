@@ -47,7 +47,19 @@ tool("finish_task", "worker", "Report success or failure for a claimed ticket, w
      ["id", "status", "result"])
 
 
-async def run(actor, base, key, oauth=None, socket_path=None):
+CODE_TOOLS = {
+    "search_tools": types.Tool(name="search_tools",
+        description="Discover ticket operations for this role and their argument schemas.",
+        inputSchema={"type": "object", "properties": {"query": {"type": "string"}}, "additionalProperties": False}),
+    "execute": types.Tool(name="execute",
+        description="Run synchronous JavaScript using ticket.call(operation, args). Up to 32 calls, committed together.",
+        inputSchema={"type": "object", "properties": {
+            "code": {"type": "string", "minLength": 1, "maxLength": 8192}},
+            "required": ["code"], "additionalProperties": False}),
+}
+
+
+async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
     instructions = (
         "You are coordinator A. Use list_workers to discover IDs, then assign each stable ticket ID to one named worker. "
         "A result event means get_task, summarize the result to the user, then ack_result. "
@@ -59,6 +71,13 @@ async def run(actor, base, key, oauth=None, socket_path=None):
         "A recover event means work was already claimed. Inspect previous outputs before resuming. "
         "If prior execution is ambiguous, ask the operator rather than repeating side effects."
     )
+    if code_mode:
+        instructions += (
+            " Code Mode is enabled. Discover available operations with search_tools. "
+            "Use execute and synchronous ticket.call(name, arguments) for the operations above. "
+            "For an assigned ticket, claim it and read its body before doing work. "
+            "For independent operations, batch them in one script."
+        )
     server = Server("ticket-channel", instructions=instructions)
     role = "A" if actor == "A" else "worker"
     allowed = {name: spec for name, (roles, spec) in TOOLS.items() if roles in ("all", role)}
@@ -71,7 +90,7 @@ async def run(actor, base, key, oauth=None, socket_path=None):
 
     @server.list_tools()
     async def list_tools():
-        return list(allowed.values())
+        return list((CODE_TOOLS if code_mode else allowed).values())
 
     timeout = aiohttp.ClientTimeout(total=15)
     async with AsyncExitStack() as stack:
@@ -87,8 +106,13 @@ async def run(actor, base, key, oauth=None, socket_path=None):
 
         @server.call_tool()
         async def call_tool(name, arguments):
-            if name not in allowed:
+            if name not in (CODE_TOOLS if code_mode else allowed):
                 raise ValueError("Tool unavailable for this identity")
+            if name == "search_tools":
+                query = arguments.get("query", "").strip().lower()
+                schemas = [spec.model_dump(exclude_none=True) for spec in allowed.values()
+                           if query in (spec.name + " " + spec.description).lower()]
+                return [types.TextContent(type="text", text=json.dumps({"operations": schemas}))]
             token = await tokens.get() if tokens else key
             async with http.post(f"{base}/v1/tools/{name}", json=arguments,
                                  headers=headers(token), allow_redirects=False) as response:
@@ -115,7 +139,8 @@ async def run(actor, base, key, oauth=None, socket_path=None):
                                 break
                             event = message.json()
                             operation = "claim_task" if event["kind"] == "assigned" else "get_task"
-                            params = {"content": f"Ticket {event['id']}: {event['kind']}. Use {operation}.",
+                            hint = f"Use execute with ticket.call({json.dumps(operation)}, {{id: {json.dumps(event['id'])}}})." if code_mode else f"Use {operation}."
+                            params = {"content": f"Ticket {event['id']}: {event['kind']}. {hint}",
                                       "meta": {"ticket_id": event["id"], "event": event["kind"],
                                                "worker": event["worker"]}}
                             notification = types.JSONRPCNotification(jsonrpc="2.0",
@@ -148,6 +173,7 @@ if __name__ == "__main__":
     parser.add_argument("--token-file", type=Path, default=os.getenv("TICKET_TOKEN_FILE"))
     parser.add_argument("--oauth-config", type=Path, default=os.getenv("TICKET_OAUTH_CONFIG"))
     parser.add_argument("--socket", type=Path, default=os.getenv("TICKET_SOCKET"))
+    parser.add_argument("--code-mode", action="store_true", default=os.getenv("TICKET_CODE_MODE") == "1")
     args = parser.parse_args()
     if not args.actor or not ACTOR_ID.fullmatch(args.actor):
         parser.error("Set TICKET_ACTOR or --actor to a configured ID such as A or worker-01")
@@ -163,4 +189,4 @@ if __name__ == "__main__":
                         "token_url") if args.oauth_config else None
     key = None if oauth else key_path.read_text(encoding="ascii").strip()
     base = "http://localhost" if args.socket else args.broker.rstrip("/")
-    asyncio.run(run(args.actor, base, key, oauth, args.socket))
+    asyncio.run(run(args.actor, base, key, oauth, args.socket, args.code_mode))

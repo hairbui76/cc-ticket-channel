@@ -2,7 +2,7 @@
 
 Tiếng Việt · [English](README.md)
 
-Broker Rust lưu ticket trong SQLite. Phiên A giao việc cho một hoặc nhiều worker có ID riêng. Mỗi phiên Claude Code khởi chạy một MCP server cục bộ làm watcher. Watcher mở WebSocket tới broker và đẩy thông báo vào phiên qua Claude Code Channels. Khi worker báo xong hoặc báo lỗi, A nhận thông báo qua cùng đường. Chờ socket không gọi model. Mỗi lần Claude xử lý ticket vẫn dùng phương thức đăng nhập và hạn mức của chính phiên đó.
+Broker TypeScript chạy trên Bun và lưu ticket trong SQLite. Phiên A giao việc cho một hoặc nhiều worker có ID riêng. Mỗi phiên Claude Code khởi chạy một MCP server cục bộ làm watcher. Watcher mở WebSocket tới broker và đẩy thông báo vào phiên qua Claude Code Channels. Khi worker báo xong hoặc báo lỗi, A nhận thông báo qua cùng đường. Chờ socket không gọi model. Mỗi lần Claude xử lý ticket vẫn dùng phương thức đăng nhập và hạn mức của chính phiên đó.
 
 ## Chạy broker bằng Docker
 
@@ -40,21 +40,31 @@ Cài [uv](https://docs.astral.sh/uv/getting-started/installation/) trên máy ch
 Khởi động riêng một phiên `A` và một phiên cho mỗi worker ID. Đặt `TICKET_BROKER` thành URL HTTPS nếu broker chạy trên máy khác. Mặc định watcher nối tới `http://127.0.0.1:8765`.
 
 ```bash
-TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/review.token" \
+TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/review.token" \
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
 Nếu tổ chức đã thêm plugin vào allowlist, dùng `--channels plugin:ticket-channel@cc-ticket-channel`. Coordinator dùng `list_workers` để xem ID và trạng thái kết nối, rồi giao mỗi ticket cho một ID. Worker offline sẽ nhận ticket khi kết nối lại.
 
-## Cài trực tiếp và nâng cấp
+## Code Mode
 
-Chạy `cargo install --locked --path .` từ thư mục repo với Rust 1.100 trở lên. Nếu đang dùng broker Python, dừng tiến trình cũ và truyền lại thư mục khóa cùng đường dẫn SQLite hiện có cho `ticket-broker serve`. Giữ cấu hình OAuth cũ nếu đang dùng. [Lệnh chạy trực tiếp và đăng ký watcher cho từng project](README.md#native-install-and-upgrade)
+Khởi động Claude Code với `TICKET_CODE_MODE=1`. Dùng `search_tools` để xem các thao tác được phép và `execute` để chạy JavaScript đồng bộ qua `ticket.call(tên, tham_số)`. Một lần chạy có thể gọi tối đa 32 thao tác trong cùng một transaction SQLite. Nếu có lỗi, toàn bộ batch được hoàn tác. Thông báo được gửi sau commit. Sandbox QuickJS chỉ có API thao tác ticket. [Ví dụ coordinator giao nhiều việc bằng một lần gọi](README.md#code-mode)
+
+## Cài trực tiếp, nâng cấp và so sánh với Rust
+
+```bash
+bun install --frozen-lockfile
+bun run broker init --keys ~/.ticket-channel --worker review --worker docs
+bun run broker serve --keys ~/.ticket-channel --db ~/.ticket-channel/tickets.sqlite3
+```
+
+Khi nâng cấp, dừng broker cũ rồi truyền lại thư mục khóa, database SQLite và cấu hình OAuth hiện có cho broker TypeScript. Nếu chuyển về broker Rust, khởi động watcher ở chế độ tool trực tiếp. Mỗi database chỉ dùng với một broker tại một thời điểm. [Lệnh chạy lại benchmark và đăng ký watcher cho từng project](README.md#native-install-upgrade-and-compare-with-rust)
 
 ## OAuth 2.0 và Bearer token
 
 Xác thực áp dụng cho kết nối HTTP/WebSocket từ watcher đến broker. Claude Code vẫn kết nối watcher bằng MCP stdio. Cả token tĩnh và access token OAuth đều được gửi trong header `Authorization: Bearer`.
 
-- **Bearer tĩnh** dùng khóa riêng từng ID do `ticket-broker init` sinh. Dùng `--keys` ở broker và `TICKET_TOKEN_FILE` ở watcher nếu bạn cần thay đường dẫn mặc định.
+- **Bearer tĩnh** dùng khóa riêng từng ID do lệnh `init` của broker sinh. Dùng `--keys` ở broker và `TICKET_TOKEN_FILE` ở watcher nếu bạn cần thay đường dẫn mặc định.
 - **OAuth 2.0** dùng grant **Client Credentials**. Nhà cung cấp cần hỗ trợ HTTP Basic cho client và introspection theo RFC 7662 qua HTTPS. Tạo một OAuth client cho mỗi vai trò, rồi cấu hình audience và scope của broker. Broker kiểm tra `active`, `client_id`, `iss`, `aud`, `scope` và `exp`. Watcher tự lấy access token, làm mới và kết nối lại khi hết hạn.
 - Khởi động broker với `--oauth-config /duong/dan/broker-oauth.json`. Có thể truyền đồng thời `--keys` để chấp nhận cả hai phương thức. Đặt `TICKET_OAUTH_CONFIG=/duong/dan/B.oauth.json` khi chạy watcher B. Cất JSON chứa secret ngoài repo và đặt quyền `600`.
 

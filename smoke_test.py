@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import os
+import shlex
 import sqlite3
 import subprocess
 import unittest
@@ -11,7 +12,9 @@ from contextlib import AsyncExitStack
 from pathlib import Path
 
 import aiohttp
-BROKER = os.getenv("TICKET_BROKER_BIN", str(Path(__file__).resolve().parent / "target/release/ticket-broker"))
+BROKER = shlex.split(os.environ["TICKET_BROKER_CMD"]) if "TICKET_BROKER_CMD" in os.environ else [
+    os.getenv("TICKET_BROKER_BIN", str(Path(__file__).resolve().parent / "target/release/ticket-broker"))
+]
 ACTORS = ("A", "B", "C", "docs-3", "review-4")
 
 
@@ -30,10 +33,10 @@ class Peer:
         self.reader = asyncio.create_task(self.read())
 
     @classmethod
-    async def launch(cls, actor, url, keyfile, stack):
+    async def launch(cls, actor, url, keyfile, stack, code_mode=False):
         process = await asyncio.create_subprocess_exec(
             sys.executable, str(Path(__file__).with_name("channel.py")), "--actor", actor,
-            "--broker", url, "--token-file", str(keyfile),
+            "--broker", url, "--token-file", str(keyfile), *(["--code-mode"] if code_mode else []),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         peer = cls(process)
         stack.push_async_callback(peer.close)
@@ -87,7 +90,7 @@ class RoundTrip(unittest.IsolatedAsyncioTestCase):
     async def test_coordinator_workers(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            args = [BROKER, "init", "--keys", str(root / "keys")]
+            args = [*BROKER, "init", "--keys", str(root / "keys")]
             for worker in ACTORS[1:]:
                 args.extend(("--worker", worker))
             subprocess.run(args, check=True)
@@ -105,7 +108,7 @@ class RoundTrip(unittest.IsolatedAsyncioTestCase):
 
             async def serve(stack):
                 process = await asyncio.create_subprocess_exec(
-                    BROKER, "serve", "--keys", str(root / "keys"), "--db", str(path),
+                    *BROKER, "serve", "--keys", str(root / "keys"), "--db", str(path),
                     "--port", "0", stdout=asyncio.subprocess.PIPE)
                 stack.push_async_callback(stop, process)
                 line = (await asyncio.wait_for(process.stdout.readline(), 5)).decode().strip()
@@ -171,6 +174,37 @@ class RoundTrip(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(tickets["one"]["acknowledged"] and tickets["two"]["acknowledged"])
                 self.assertEqual(tickets["three"]["status"], "running")
                 self.assertEqual(tickets["legacy"]["status"], "queued")
+                if os.getenv("TICKET_TEST_CODE_MODE") == "1":
+                    await a.close()
+                    lead = await Peer.launch("A", url, files["A"], stack, code_mode=True)
+                    worker = await Peer.launch("review-4", url, files["review-4"], stack, code_mode=True)
+                    tools = await worker.rpc("tools/list", {})
+                    self.assertEqual({tool["name"] for tool in tools["tools"]}, {"search_tools", "execute"})
+                    self.assertEqual((await worker.tool("search_tools", query="assign_task"))["operations"], [])
+                    with self.assertRaisesRegex(ValueError, "400"):
+                        await worker.tool("execute", code='ticket.call("assign_task", {})')
+                    with self.assertRaisesRegex(ValueError, "400"):
+                        await lead.tool("execute", code='ticket.call("assign_task", {id:"rollback",worker:"review-4",body:"x"}); throw 1;')
+                    with self.assertRaisesRegex(ValueError, "404"):
+                        await lead.tool("execute", code='ticket.call("get_task", {id:"rollback"})')
+                    with self.assertRaisesRegex(ValueError, "400"):
+                        await lead.tool("execute", code='while (true) {}')
+                    with self.assertRaisesRegex(ValueError, "400"):
+                        await lead.tool("execute", code=(
+                            'ticket.call("assign_task", {id:"async",worker:"review-4",body:"x"});'
+                            'Promise.resolve().then(() => ticket.call("list_tasks"));'))
+                    with self.assertRaisesRegex(ValueError, "404"):
+                        await lead.tool("execute", code='ticket.call("get_task", {id:"async"})')
+                    result = await lead.tool("execute", code=(
+                        'if (typeof fetch !== "undefined" || typeof process !== "undefined") throw 1;'
+                        'for (let i=0;i<2;i++) ticket.call("assign_task",{id:"code-"+i,worker:"review-4",body:"x"});'))
+                    self.assertEqual(len(result["results"]), 2)
+                    self.assertEqual([(await worker.event())["ticket_id"] for _ in range(2)], ["code-0", "code-1"])
+                    result = await worker.tool("execute", code=(
+                        'const task=ticket.call("claim_task",{id:"code-0"});'
+                        'if (task.claimed_now) ticket.call("finish_task",{id:"code-0",status:"done",result:task.body});'))
+                    self.assertEqual(result["results"][1]["result"]["result"], "x")
+                    self.assertEqual((await lead.event())["ticket_id"], "code-0")
 
 
 if __name__ == "__main__":
