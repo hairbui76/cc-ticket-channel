@@ -1,0 +1,550 @@
+// End-to-end tests for the PostgreSQL broker core, operator chat, session pins and the dashboard
+// API. The real broker runs as a subprocess on a throwaway database.
+import { Database } from "bun:sqlite";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SignInLimiter } from "./auth";
+import { Dashboard } from "./dashboard";
+import { connect, type Sql } from "./db";
+import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
+
+const dir = mkdtempSync(join(tmpdir(), "ticket-core-"));
+const keys = join(dir, "keys");
+let dbUrl = "";
+let base = "";
+let broker: Awaited<ReturnType<typeof startBroker>>;
+let tokens: Record<string, string> = {};
+let cookie = "";
+let sql: Sql;
+const sessions: Record<string, string> = {};
+
+beforeAll(async () => {
+  const init = Bun.spawnSync(["bun", "ts/broker.ts", "init", "--keys", keys, "--worker", "B", "--worker", "C", "--worker", "D"], { cwd: root });
+  expect(init.exitCode).toBe(0);
+  tokens = Object.fromEntries(["A", "B", "C", "D"].map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
+  dbUrl = await createTestDatabase("core");
+  broker = await startBroker(keys, dbUrl, dir);
+  base = broker.base;
+  sql = connect(dbUrl, 2);
+  cookie = await signIn();
+});
+afterAll(async () => {
+  await broker?.stop();
+  await sql?.close();
+  await dropTestDatabase(dbUrl);
+  rmSync(dir, { recursive: true, force: true });
+});
+beforeEach(async () => {
+  // Fresh pins for every test; each actor then uses one session id per test.
+  for (const actor of ["A", "B", "C", "D"]) {
+    await api("POST", `/api/actors/${actor}/reset-session`);
+    sessions[actor] = crypto.randomUUID();
+  }
+});
+
+// ---------- helpers ----------
+
+async function signIn(token = tokens.A) {
+  const r = await fetch(base + "/api/session", { method: "POST",
+    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token }) });
+  expect(r.status).toBe(200);
+  return r.headers.get("set-cookie")!.split(";")[0];
+}
+
+async function api(method: string, path: string, body?: unknown, expected = 200): Promise<any> {
+  const headers: Record<string, string> = { cookie };
+  if (method !== "GET") headers["x-ticket-dashboard"] = "1";
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const r = await fetch(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const data = await r.json();
+  if (r.status !== expected) throw new Error(`${method} ${path}: ${r.status} ${JSON.stringify(data)}`);
+  return data;
+}
+
+async function tool(actor: string, op: string, args: unknown = {}, expected = 200): Promise<any> {
+  const r = await fetch(`${base}/v1/tools/${op}`, { method: "POST", body: JSON.stringify(args), headers: {
+    authorization: "Bearer " + tokens[actor], "x-ticket-session": sessions[actor], "content-type": "application/json" } });
+  const data = await r.json();
+  if (r.status !== expected) throw new Error(`${actor} ${op}: ${r.status} ${JSON.stringify(data)}`);
+  return data;
+}
+
+type Watch = { next: (ms?: number) => Promise<any>; none: (ms?: number) => Promise<void>; close: () => Promise<void>; closed: Promise<number> };
+async function watch(actor: string, client = "claude-channel"): Promise<Watch> {
+  const queue: any[] = [];
+  const waiters: ((value: any) => void)[] = [];
+  const ws = new WebSocket(base.replace("http", "ws") + "/v1/events", { headers: {
+    authorization: "Bearer " + tokens[actor], "x-ticket-session": sessions[actor], "x-ticket-client": client } } as any);
+  ws.onmessage = e => {
+    const event = JSON.parse(String(e.data));
+    const waiter = waiters.shift();
+    if (waiter) waiter(event); else queue.push(event);
+  };
+  const closed = new Promise<number>(resolve => { ws.onclose = e => resolve(e.code); });
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+  return {
+    next: (ms = 3000) => queue.length ? Promise.resolve(queue.shift()) : new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`No event for ${actor}`)), ms);
+      waiters.push(value => { clearTimeout(timer); resolve(value); });
+    }),
+    none: async (ms = 300) => { await Bun.sleep(ms); expect(queue).toEqual([]); },
+    close: async () => { ws.close(); await closed; await Bun.sleep(50); },
+    closed,
+  };
+}
+
+async function until<T>(fn: () => Promise<T | undefined | null | false>, ms = 3000): Promise<T> {
+  const end = Date.now() + ms;
+  while (true) {
+    const value = await fn();
+    if (value) return value;
+    if (Date.now() > end) throw new Error("Timed out waiting for condition");
+    await Bun.sleep(25);
+  }
+}
+
+const eventsFor = async (ticket: string) => (await api("GET", `/api/tickets/${ticket}`)).events as any[];
+
+// ---------- tests ----------
+
+describe("ticket transitions", () => {
+  test("timestamps, events per transition and unchanged JSON shapes", async () => {
+    const assigned = await tool("A", "assign_task", { id: "tr-1", worker: "B", body: "do it" });
+    expect(assigned).toMatchObject({ id: "tr-1", worker: "B", body: "do it", status: "queued", result: null, acknowledged: 0, claimed_at: null });
+    expect(typeof assigned.seq).toBe("number");
+    expect(Date.parse(assigned.created_at)).toBeGreaterThan(Date.now() - 60_000);
+    // Retrying the same assignment is idempotent and writes no second event.
+    expect((await tool("A", "assign_task", { id: "tr-1", worker: "B", body: "do it" })).seq).toBe(assigned.seq);
+    await tool("A", "assign_task", { id: "tr-1", worker: "C", body: "do it" }, 409);
+    await tool("A", "ack_result", { id: "tr-1" }, 409);
+    expect(await tool("B", "claim_task", { id: "tr-1" })).toEqual({ claimed_now: true, status: "running", body: "do it" });
+    expect(await tool("B", "claim_task", { id: "tr-1" })).toEqual({ claimed_now: false, status: "running" });
+    const finished = await tool("B", "finish_task", { id: "tr-1", status: "done", result: "ok" });
+    expect(finished).toMatchObject({ status: "done", result: "ok", acknowledged: 0 });
+    expect(finished.finished_at).toBeString();
+    await tool("B", "finish_task", { id: "tr-1", status: "done", result: "ok" });
+    await tool("B", "finish_task", { id: "tr-1", status: "failed", result: "x" }, 409);
+    const acked = await tool("A", "ack_result", { id: "tr-1" });
+    expect(acked.acknowledged).toBe(1);
+    expect(acked.acked_at).toBeString();
+    expect((await tool("A", "ack_result", { id: "tr-1" })).acknowledged).toBe(1);
+    const ticket = await tool("A", "get_task", { id: "tr-1" });
+    for (const key of ["created_at", "claimed_at", "finished_at", "acked_at"]) expect(ticket[key]).toBeString();
+    const events = await eventsFor("tr-1");
+    expect(events.map(e => [e.kind, e.actor])).toEqual([["assigned", "A"], ["claimed", "B"], ["finished", "B"], ["acked", "A"]]);
+    expect(events[0].data).toEqual({ worker: "B", body: "do it" });
+    expect(events[2].data).toEqual({ status: "done", result: "ok" });
+    expect(events[1].data).toEqual({});
+  });
+
+  test("list_tasks is newest first by seq; workers see only their own", async () => {
+    for (const id of ["ls-1", "ls-2", "ls-3"]) await tool("A", "assign_task", { id, worker: "C", body: "x" });
+    const tasks = (await tool("A", "list_tasks", { limit: 3 })).tasks;
+    expect(tasks.map((t: any) => t.id)).toEqual(["ls-3", "ls-2", "ls-1"]);
+    expect(tasks[0]).toMatchObject({ worker: "C", status: "queued", acknowledged: 0 });
+    expect(tasks[0].body).toBeUndefined();
+    const own = (await tool("B", "list_tasks", { limit: 100 })).tasks;
+    expect(own.every((t: any) => t.worker === "B")).toBe(true);
+    await tool("C", "get_task", { id: "tr-1" }, 404);
+    await tool("B", "assign_task", { id: "x", worker: "C", body: "x" }, 403);
+  });
+
+  test("concurrent claims: exactly one wins", async () => {
+    await tool("A", "assign_task", { id: "race-1", worker: "B", body: "race" });
+    const claims = await Promise.all([1, 2, 3, 4].map(() => tool("B", "claim_task", { id: "race-1" })));
+    expect(claims.filter(c => c.claimed_now).length).toBe(1);
+    expect((await eventsFor("race-1")).filter(e => e.kind === "claimed").length).toBe(1);
+  });
+
+  test("Code Mode runs in one transaction and rolls back on failure", async () => {
+    await tool("A", "execute", { code: 'ticket.call("assign_task", {id:"cm-rb",worker:"B",body:"x"}); throw 1;' }, 400);
+    await tool("A", "get_task", { id: "cm-rb" }, 404);
+    expect(await eventsFor("cm-rb").catch(() => [])).toEqual([]);
+    expect((await sql`SELECT count(*)::int AS n FROM events WHERE ticket_id='cm-rb'`)[0].n).toBe(0);
+    await tool("A", "execute", { code: "while (true) {}" }, 400);
+    const ok = await tool("A", "execute", { code:
+      'const t = ticket.call("assign_task", {id:"cm-ok",worker:"B",body:"x"}); ticket.call("reply", {body:"assigned " + t.id})' });
+    expect(ok.results.map((r: any) => r.operation)).toEqual(["assign_task", "reply"]);
+    expect(ok.results[1].result.id).toBeNumber();
+    const worker = await tool("B", "execute", { code:
+      'const c = ticket.call("claim_task",{id:"cm-ok"}); if (c.claimed_now) ticket.call("finish_task",{id:"cm-ok",status:"done",result:c.body})' });
+    expect(worker.results[1].result.status).toBe("done");
+    await tool("B", "execute", { code: 'ticket.call("assign_task", {})' }, 400);
+  });
+});
+
+describe("session pins", () => {
+  test("/v1 needs X-Ticket-Session; another session gets 409 and a session_rejected event", async () => {
+    const noHeader = await fetch(base + "/v1/tools/list_tasks", { method: "POST", body: "{}",
+      headers: { authorization: "Bearer " + tokens.B } });
+    expect(noHeader.status).toBe(400);
+    const noAuth = await fetch(base + "/v1/tools/list_tasks", { method: "POST", body: "{}" });
+    expect(noAuth.status).toBe(401);
+    await tool("B", "list_tasks");
+    const first = sessions.B;
+    sessions.B = crypto.randomUUID();
+    const rejected = await tool("B", "list_tasks", {}, 409);
+    expect(rejected.error).toBe("B is pinned to another session; reset it from the dashboard");
+    const socket = await fetch(base + "/v1/events", { headers: { authorization: "Bearer " + tokens.B, "x-ticket-session": sessions.B } });
+    expect(socket.status).toBe(409);
+    const events = (await api("GET", "/api/events?kind=session_rejected&actor=B&limit=2")).events;
+    expect(events[0].data).toEqual({ session_id_short: sessions.B.slice(0, 8), kind: "channel" });
+    const pins = await api("GET", "/api/sessions");
+    expect(pins.find((p: any) => p.actor === "B")).toMatchObject({ session_id_short: first.slice(0, 8), kind: "channel", online: false });
+    sessions.B = first;
+    await tool("B", "list_tasks");
+  });
+
+  test("the pin survives disconnects; reset closes the socket and the next session pins", async () => {
+    const w = await watch("D", "codex-worker");
+    expect((await api("GET", "/api/sessions")).find((p: any) => p.actor === "D")).toMatchObject({ kind: "codex", online: true });
+    await w.close();
+    const again = await watch("D", "codex-worker");
+    const reset = await api("POST", "/api/actors/D/reset-session");
+    expect(reset).toEqual({ ok: true, actor: "D" });
+    expect(await again.closed).toBe(4000);
+    expect((await api("GET", "/api/sessions")).find((p: any) => p.actor === "D")).toBeUndefined();
+    const event = (await api("GET", "/api/events?kind=session_reset&limit=1")).events[0];
+    expect(event).toMatchObject({ actor: "operator", data: { actor: "D", session_id_short: sessions.D.slice(0, 8) } });
+    sessions.D = crypto.randomUUID();
+    await tool("D", "list_tasks");
+    await api("POST", "/api/actors/nobody/reset-session", undefined, 404);
+  });
+});
+
+describe("operator chat", () => {
+  test("reply stores a message, writes an event and validates input", async () => {
+    await tool("A", "assign_task", { id: "rp-1", worker: "C", body: "x" });
+    const r = await tool("C", "reply", { body: "On it", ticket_id: "rp-1" });
+    expect(Object.keys(r).sort()).toEqual(["at", "id"]);
+    const thread = (await api("GET", "/api/messages?peer=C")).messages;
+    expect(thread.at(-1)).toMatchObject({ id: r.id, peer: "C", sender: "C", kind: "chat", body: "On it", ticket_id: "rp-1" });
+    expect(thread.at(-1).delivered_at).toBeString();
+    const event = (await eventsFor("rp-1")).find(e => e.kind === "message");
+    expect(event).toMatchObject({ actor: "C", data: { message_id: r.id, peer: "C", sender: "C" } });
+    await tool("C", "reply", { body: "  " }, 400);
+    await tool("C", "reply", { body: "x".repeat(12001) }, 400);
+    await tool("C", "reply", { body: "x", ticket_id: "missing-ticket" }, 404);
+    expect((await tool("A", "reply", { body: "Coordinator here" })).id).toBeNumber();
+  });
+
+  test("operator messages: live push, note to A, pending replay after ticket replays", async () => {
+    await tool("A", "assign_task", { id: "msg-1", worker: "C", body: "work" });
+    // C offline: the message stays pending; A online receives the note at once.
+    const a = await watch("A");
+    const sent = await api("POST", "/api/messages", { peer: "C", body: "Please hurry", ticket_id: "msg-1" });
+    expect(sent.message).toMatchObject({ peer: "C", sender: "operator", kind: "chat", body: "Please hurry", delivered_at: null });
+    expect(sent.note).toMatchObject({ peer: "A", sender: "operator", kind: "note", body: "Operator messaged C on msg-1: Please hurry" });
+    let note = await a.next();
+    while (note.kind !== "message") note = await a.next();
+    expect(note).toEqual({ kind: "message", message_id: sent.note.id, peer: "A", sender: "operator",
+      body: "Operator messaged C on msg-1: Please hurry", ticket_id: "msg-1", note: true, at: sent.note.at });
+    await until(async () => (await api("GET", "/api/messages?peer=A&limit=1")).messages[0].delivered_at);
+    // C connects: ticket replays first, then the pending message.
+    const c = await watch("C");
+    const first = await c.next();
+    expect(first.kind).toBe("assigned");
+    const replayed: any[] = [];
+    while (true) {
+      const next = await c.next();
+      if (next.kind === "message") { replayed.push(next); if (next.message_id === sent.message.id) break; }
+    }
+    expect(replayed.at(-1)).toMatchObject({ sender: "operator", peer: "C", body: "Please hurry", note: false, ticket_id: "msg-1" });
+    await until(async () => (await api("GET", "/api/tickets/msg-1")).messages.find((m: any) => m.id === sent.message.id).delivered_at);
+    // Live delivery while connected, without a ticket; to A itself no note is added.
+    const live = await api("POST", "/api/messages", { peer: "C", body: "Live one" });
+    expect(live.message.delivered_at).toBeString();
+    expect(await c.next()).toMatchObject({ kind: "message", message_id: live.message.id, ticket_id: null, note: false });
+    expect((await api("POST", "/api/messages", { peer: "A", body: "Hi A" })).note).toBeNull();
+    // Nothing is replayed twice.
+    await c.close();
+    const c2 = await watch("C");
+    const kinds: string[] = [];
+    try { while (true) kinds.push((await c2.next(400)).kind); } catch { /* drained */ }
+    expect(kinds.includes("message")).toBe(false);
+    await c2.close();
+    await a.close();
+    await api("POST", "/api/messages", { peer: "C", body: "" }, 400);
+    await api("POST", "/api/messages", { peer: "nobody", body: "x" }, 404);
+    await api("POST", "/api/messages", { peer: "C", body: "x", ticket_id: "nope-1" }, 404);
+  });
+
+  test("stop: a stop event for codex-worker, a message for any other client, 409 unless running", async () => {
+    await tool("A", "assign_task", { id: "stop-1", worker: "D", body: "x" });
+    await api("POST", "/api/workers/D/stop", { ticket_id: "stop-1" }, 409);
+    await tool("D", "claim_task", { id: "stop-1" });
+    await api("POST", "/api/workers/C/stop", { ticket_id: "stop-1" }, 409);
+    const codex = await watch("D", "codex-worker");
+    expect((await codex.next()).kind).toBe("recover");
+    expect(await api("POST", "/api/workers/D/stop", { ticket_id: "stop-1" })).toEqual({ ok: true, delivered: "stop" });
+    expect(await codex.next()).toEqual({ kind: "stop", ticket_id: "stop-1", message_id: null });
+    await codex.close();
+    sessions.D = crypto.randomUUID();
+    await api("POST", "/api/actors/D/reset-session");
+    const channel = await watch("D", "claude-channel");
+    expect((await channel.next()).kind).toBe("recover");
+    expect(await api("POST", "/api/workers/D/stop", { ticket_id: "stop-1" })).toEqual({ ok: true, delivered: "message" });
+    expect(await channel.next()).toMatchObject({ kind: "message", sender: "operator", body: "Operator asks you to stop work on stop-1", ticket_id: "stop-1" });
+    await channel.close();
+    const kinds = (await eventsFor("stop-1")).map(e => e.kind);
+    expect(kinds.filter(k => k === "stop").length).toBe(2);
+    expect(kinds.filter(k => k === "note").length).toBe(2);
+    const notes = (await api("GET", "/api/tickets/stop-1")).messages.filter((m: any) => m.kind === "note");
+    expect(notes[0].body).toBe("Operator asked D to stop work on stop-1");
+  });
+
+  test("presence: events on connect and disconnect, client recorded", async () => {
+    const w = await watch("C", "something-else");
+    const online = await until(async () => (await api("GET", "/api/events?kind=presence&actor=C&limit=1")).events[0]?.data.online === true
+      && (await api("GET", "/api/events?kind=presence&actor=C&limit=1")).events[0]);
+    expect(online.data).toEqual({ worker: "C", online: true, client: "unknown" });
+    const overview = await api("GET", "/api/overview");
+    expect(overview.workers.find((w: any) => w.id === "C")).toMatchObject({ online: true, client: "unknown" });
+    await w.close();
+    const offline = await until(async () => {
+      const [e] = (await api("GET", "/api/events?kind=presence&actor=C&limit=1")).events;
+      return e?.data.online === false && e;
+    });
+    expect(offline.data).toEqual({ worker: "C", online: false, client: "unknown" });
+  });
+});
+
+describe("dashboard API", () => {
+  test("sign-in accepts only the A token; cookie, CSRF, me and sign-out", async () => {
+    const worker = await fetch(base + "/api/session", { method: "POST",
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.B }) });
+    expect(worker.status).toBe(401);
+    expect(await worker.json()).toEqual({ error: "That token was not accepted" });
+    const noCsrf = await fetch(base + "/api/session", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: tokens.A }) });
+    expect(noCsrf.status).toBe(403);
+    const ok = await fetch(base + "/api/session", { method: "POST",
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.A }) });
+    expect(await ok.json()).toEqual({ actor: "A" });
+    const setCookie = ok.headers.get("set-cookie")!;
+    expect(setCookie).toMatch(/^tc_session=[A-Za-z0-9_-]{43}; HttpOnly; SameSite=Strict; Path=\//);
+    expect(setCookie).not.toContain("Secure");
+    const own = setCookie.split(";")[0];
+    expect(await (await fetch(base + "/api/me", { headers: { cookie: own } })).json()).toEqual({ actor: "A" });
+    expect((await fetch(base + "/api/me")).status).toBe(401);
+    expect((await fetch(base + "/api/me", { headers: { cookie: "tc_session=" + "x".repeat(43) } })).status).toBe(401);
+    // Non-GET calls need the CSRF header even with a valid cookie.
+    const csrf = await fetch(base + "/api/messages", { method: "POST", headers: { cookie: own, "content-type": "application/json" },
+      body: JSON.stringify({ peer: "A", body: "x" }) });
+    expect(csrf.status).toBe(403);
+    expect((await csrf.json()).error).toBeString();
+    const out = await fetch(base + "/api/session", { method: "DELETE", headers: { cookie: own, "x-ticket-dashboard": "1" } });
+    expect(out.status).toBe(200);
+    expect((await fetch(base + "/api/me", { headers: { cookie: own } })).status).toBe(401);
+    // The digest, not the cookie value, is stored.
+    expect((await sql`SELECT count(*)::int AS n FROM dashboard_sessions WHERE session_digest=${own.split("=")[1]}`)[0].n).toBe(0);
+  });
+
+  test("tickets: create, filters, search, pagination, detail and ack", async () => {
+    const created = await api("POST", "/api/tickets", { id: "dash-1", worker: "B", body: "Dashboard made 100% of this" });
+    expect(created).toMatchObject({ id: "dash-1", status: "queued", acknowledged: 0 });
+    expect((await eventsFor("dash-1"))[0]).toMatchObject({ kind: "assigned", actor: "operator" });
+    expect((await api("POST", "/api/tickets", { id: "dash-1", worker: "C", body: "other" }, 409)).error)
+      .toBe("ID already belongs to a different assignment");
+    expect((await api("POST", "/api/tickets", { id: "dash-2", worker: "A", body: "x" }, 400)).error).toBe("Unknown worker ID");
+    for (const id of ["dash-2", "dash-3", "dash-4"]) await api("POST", "/api/tickets", { id, worker: "C", body: "page " + id });
+    const page1 = await api("GET", "/api/tickets?worker=C&q=page&limit=2");
+    expect(page1.tickets.map((t: any) => t.id)).toEqual(["dash-4", "dash-3"]);
+    const page2 = await api("GET", `/api/tickets?worker=C&q=page&limit=2&before_seq=${page1.next_before_seq}`);
+    expect(page2.tickets.map((t: any) => t.id)).toEqual(["dash-2"]);
+    expect(page2.next_before_seq).toBeNull();
+    expect((await api("GET", "/api/tickets?q=100%25")).tickets.map((t: any) => t.id)).toEqual(["dash-1"]);
+    expect((await api("GET", "/api/tickets?q=DASH-1")).tickets.map((t: any) => t.id)).toEqual(["dash-1"]);
+    await tool("B", "claim_task", { id: "dash-1" });
+    await tool("B", "finish_task", { id: "dash-1", status: "failed", result: "Broke" });
+    expect((await api("GET", "/api/tickets?status=awaiting_ack")).tickets.some((t: any) => t.id === "dash-1")).toBe(true);
+    expect((await api("GET", "/api/tickets?status=failed")).tickets.every((t: any) => t.status === "failed")).toBe(true);
+    await api("GET", "/api/tickets?status=bogus", undefined, 400);
+    await api("GET", "/api/tickets?limit=201", undefined, 400);
+    const acked = await api("POST", "/api/tickets/dash-1/ack");
+    expect(acked).toMatchObject({ id: "dash-1", acknowledged: 1 });
+    await api("POST", "/api/tickets/dash-2/ack", undefined, 409);
+    await api("GET", "/api/tickets/nope-404", undefined, 404);
+    const detail = await api("GET", "/api/tickets/dash-1");
+    expect(Object.keys(detail.ticket).sort()).toEqual(["acked_at", "acknowledged", "body", "claimed_at", "created_at",
+      "finished_at", "id", "result", "seq", "status", "worker"]);
+    expect(detail.events.map((e: any) => e.kind)).toEqual(["assigned", "claimed", "finished", "acked"]);
+    expect(Object.keys(detail.events[0]).sort()).toEqual(["actor", "at", "data", "id", "kind", "ticket_id"]);
+    expect(detail.events[3].actor).toBe("operator");
+  });
+
+  test("overview: counts, workers, attention and throughput", async () => {
+    await tool("A", "assign_task", { id: "ov-off", worker: "D", body: "x" });
+    await tool("A", "assign_task", { id: "ov-long", worker: "B", body: "x" });
+    await tool("B", "claim_task", { id: "ov-long" });
+    await sql`UPDATE tickets SET claimed_at = now() - interval '45 minutes' WHERE id='ov-long'`;
+    await tool("A", "assign_task", { id: "ov-done", worker: "B", body: "x" });
+    await tool("B", "claim_task", { id: "ov-done" });
+    await tool("B", "finish_task", { id: "ov-done", status: "done", result: "fine" });
+    const o = await api("GET", "/api/overview");
+    expect(Object.keys(o.counts).sort()).toEqual(["awaiting_ack", "done_today", "failed_today", "queued", "running"]);
+    const [counts] = await sql`SELECT count(*) FILTER (WHERE status='queued')::int AS queued,
+      count(*) FILTER (WHERE status='running')::int AS running,
+      count(*) FILTER (WHERE status IN ('done','failed') AND NOT acknowledged)::int AS awaiting FROM tickets`;
+    expect(o.counts.queued).toBe(counts.queued);
+    expect(o.counts.running).toBe(counts.running);
+    expect(o.counts.awaiting_ack).toBe(counts.awaiting);
+    expect(o.counts.done_today).toBeGreaterThanOrEqual(1);
+    expect(o.workers.map((w: any) => w.id)).toEqual(["B", "C", "D"]);
+    const b = o.workers.find((w: any) => w.id === "B");
+    expect(Object.keys(b).sort()).toEqual(["client", "current_ticket", "id", "last_seen", "online", "session"]);
+    expect(b.current_ticket).toBeString();
+    expect(b.session).toMatchObject({ actor: "B", kind: "channel" });
+    const reasons = (id: string) => o.attention.filter((x: any) => x.ticket_id === id).map((x: any) => x.reason);
+    expect(reasons("ov-off")).toEqual(["worker_offline"]);
+    expect(reasons("ov-long")).toEqual(["long_running"]);
+    expect(reasons("ov-done")).toEqual(["awaiting_ack"]);
+    expect(o.throughput).toHaveLength(12);
+    const hours = o.throughput.map((h: any) => Date.parse(h.hour));
+    expect(hours[11] - hours[0]).toBe(11 * 3600_000);
+    expect(hours[11]).toBeLessThan(Date.now() - (Date.now() % 3600_000) + 1);
+  });
+
+  test("events, conversations and message pagination", async () => {
+    const all = await api("GET", "/api/events?limit=3");
+    expect(all.events).toHaveLength(3);
+    expect(all.events[0].id).toBeGreaterThan(all.events[1].id);
+    const older = await api("GET", `/api/events?limit=3&before_id=${all.next_before_id}`);
+    expect(older.events[0].id).toBeLessThan(all.events[2].id);
+    expect((await api("GET", "/api/events?kind=assigned&limit=200")).events.every((e: any) => e.kind === "assigned")).toBe(true);
+    expect((await api("GET", "/api/events?ticket_id=tr-1")).events.every((e: any) => e.ticket_id === "tr-1")).toBe(true);
+    for (let i = 0; i < 5; i++) await tool("D", "reply", { body: "r" + i });
+    const page = await api("GET", "/api/messages?peer=D&limit=2");
+    expect(page.messages.map((m: any) => m.body)).toEqual(["r3", "r4"]);
+    const back = await api("GET", `/api/messages?peer=D&limit=2&before_id=${page.next_before_id}`);
+    expect(back.messages.map((m: any) => m.body)).toEqual(["r1", "r2"]);
+    expect(Object.keys(page.messages[0]).sort()).toEqual(["at", "body", "delivered_at", "id", "kind", "peer", "sender", "ticket_id"]);
+    await api("GET", "/api/messages", undefined, 404);
+    const conversations = await api("GET", "/api/conversations");
+    expect(conversations.map((c: any) => c.peer)).toEqual(["A", "B", "C", "D"]);
+    expect(conversations[3]).toMatchObject({ peer: "D", online: false, last: { body: "r4" } });
+    await api("GET", "/api/unknown", undefined, 404);
+  });
+
+  test("SSE stream carries events, messages and presence", async () => {
+    const controller = new AbortController();
+    const response = await fetch(base + "/api/stream", { headers: { cookie }, signal: controller.signal });
+    expect(response.headers.get("content-type")).toStartWith("text/event-stream");
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const seen: { event: string; data: any }[] = [];
+    const read = async (match: (e: { event: string; data: any }) => boolean) => {
+      while (true) {
+        const found = seen.find(match);
+        if (found) return found;
+        const { value, done } = await reader.read();
+        if (done) throw new Error("stream ended");
+        buffer += decoder.decode(value);
+        let split;
+        while ((split = buffer.indexOf("\n\n")) >= 0) {
+          const chunk = buffer.slice(0, split); buffer = buffer.slice(split + 2);
+          const event = /^event: (.*)$/m.exec(chunk)?.[1];
+          const data = /^data: (.*)$/m.exec(chunk)?.[1];
+          if (event && data) seen.push({ event, data: JSON.parse(data) });
+        }
+      }
+    };
+    await tool("A", "assign_task", { id: "sse-1", worker: "C", body: "stream" });
+    expect((await read(e => e.event === "event" && e.data.ticket_id === "sse-1")).data).toMatchObject({ kind: "assigned", actor: "A" });
+    const r = await tool("C", "reply", { body: "streamed" });
+    expect((await read(e => e.event === "message" && e.data.id === r.id)).data).toMatchObject({ body: "streamed", sender: "C" });
+    const w = await watch("C");
+    expect((await read(e => e.event === "presence" && e.data.id === "C" && e.data.online)).data)
+      .toMatchObject({ id: "C", online: true, client: "claude-channel", current_ticket: null });
+    await w.close();
+    controller.abort();
+    expect((await fetch(base + "/api/stream")).status).toBe(401);
+  });
+
+  test("rotating A.token ends dashboard sessions", async () => {
+    const [row] = await sql`SELECT key_digest FROM dashboard_sessions LIMIT 1`;
+    await sql`UPDATE dashboard_sessions SET key_digest='rotated' WHERE key_digest=${row.key_digest}`;
+    expect((await fetch(base + "/api/me", { headers: { cookie } })).status).toBe(401);
+    await sql`UPDATE dashboard_sessions SET key_digest=${row.key_digest} WHERE key_digest='rotated'`;
+    expect((await fetch(base + "/api/me", { headers: { cookie } })).status).toBe(200);
+  });
+});
+
+describe("static dashboard", () => {
+  test("serves files with the CSP, redirects /dashboard, refuses traversal and dev/", async () => {
+    const site = join(dir, "site");
+    mkdirSync(join(site, "dev"), { recursive: true });
+    writeFileSync(join(site, "index.html"), "<!doctype html><title>t</title>");
+    writeFileSync(join(site, "app.js"), "console.log(1)");
+    writeFileSync(join(site, "dev", "mock-server.mjs"), "x");
+    writeFileSync(join(dir, "secret.txt"), "secret");
+    symlinkSync(join(dir, "secret.txt"), join(site, "link.txt"));
+    const dashboard = new Dashboard(null as any, new SignInLimiter(), false, site);
+    const get = (path: string) => dashboard.handle(new Request("http://x" + path), new URL("http://x" + path), null as any);
+    const index = (await get("/dashboard/"))!;
+    expect(index.status).toBe(200);
+    expect(index.headers.get("content-security-policy")).toBe("default-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+    expect(index.headers.get("content-type")).toStartWith("text/html");
+    expect((await get("/dashboard/app.js"))!.headers.get("content-type")).toContain("javascript");
+    const redirect = (await get("/dashboard"))!;
+    expect([301, 302, 307, 308]).toContain(redirect.status);
+    expect(redirect.headers.get("location")).toBe("/dashboard/");
+    for (const bad of ["/dashboard/../secret.txt", "/dashboard/%2e%2e/secret.txt", "/dashboard/a%2f..%2f..%2fsecret.txt", "/dashboard/dev/mock-server.mjs",
+                       "/dashboard/link.txt", "/dashboard/missing.css", "/dashboard/.hidden"]) {
+      // URL parsing may normalize ".." out of /dashboard/ entirely; then it is not served here at all.
+      const response = await get(bad);
+      expect(response?.status ?? 404).toBe(404);
+    }
+    const none = new Dashboard(null as any, new SignInLimiter(), false, join(dir, "no-such-folder"));
+    expect((await none.handle(new Request("http://x/dashboard/"), new URL("http://x/dashboard/"), null as any))!.status).toBe(404);
+  });
+});
+
+describe("migrate-sqlite", () => {
+  test("copies tickets in rowid order and OAuth rows, idempotently", async () => {
+    const legacy = join(dir, "legacy.sqlite3");
+    const db = new Database(legacy);
+    db.exec(`CREATE TABLE tickets (id TEXT PRIMARY KEY, worker TEXT NOT NULL, body TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'queued', result TEXT, acknowledged INTEGER NOT NULL DEFAULT 0);
+      INSERT INTO tickets VALUES ('old-2','B','second','done','ok',1);
+      INSERT INTO tickets VALUES ('old-1','C','first','queued',NULL,0);
+      CREATE TABLE oauth_clients (client_id TEXT PRIMARY KEY, secret_digest TEXT, auth_method TEXT NOT NULL,
+        redirect_uris TEXT NOT NULL, client_name TEXT, created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL);
+      INSERT INTO oauth_clients VALUES ('tc_old',NULL,'none','["https://x.example/cb"]','Old',1,2);
+      CREATE TABLE oauth_tokens (token_digest TEXT PRIMARY KEY, kind TEXT NOT NULL, family TEXT NOT NULL,
+        client_id TEXT NOT NULL, actor TEXT NOT NULL, key_digest TEXT NOT NULL, resource TEXT NOT NULL,
+        scope TEXT NOT NULL, expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0);
+      INSERT INTO oauth_tokens VALUES ('d1','refresh','f1','tc_old','A','k','r','tickets',9999999999999,1,0);`);
+    db.close();
+    const target = await createTestDatabase("migrate");
+    try {
+      writeFileSync(join(dir, "migrate-url"), target + "\n", { mode: 0o600 });
+      const run = () => {
+        const r = Bun.spawnSync(["bun", "ts/broker.ts", "migrate-sqlite", "--db", legacy, "--database-url-file", join(dir, "migrate-url")], { cwd: root });
+        expect(r.exitCode).toBe(0);
+        return JSON.parse(r.stdout.toString());
+      };
+      const first = run();
+      expect(first.tickets).toEqual({ copied: 2, skipped: 0 });
+      expect(first.oauth_clients).toEqual({ copied: 1, skipped: 0 });
+      expect(first.oauth_tokens).toEqual({ copied: 1, skipped: 0 });
+      expect(first.oauth_codes).toEqual({ copied: 0, skipped: 0 });
+      expect(run().tickets).toEqual({ copied: 0, skipped: 2 });
+      const target_sql = connect(target, 1);
+      try {
+        const rows = await target_sql`SELECT seq::int, id, acknowledged, created_at, claimed_at FROM tickets ORDER BY seq`;
+        expect(rows.map((r: any) => [r.seq, r.id, r.acknowledged, r.created_at])).toEqual([[1, "old-2", true, null], [2, "old-1", false, null]]);
+        const [token] = await target_sql`SELECT used, revoked, expires_at FROM oauth_tokens`;
+        expect([token.used, token.revoked, Number(token.expires_at)]).toEqual([true, false, 9999999999999]);
+        const [fresh] = await target_sql`INSERT INTO tickets(id,worker,body) VALUES ('new-1','B','x') RETURNING seq::int`;
+        expect(fresh.seq).toBe(3);
+        expect((await target_sql`SELECT version FROM schema_migrations`).map((r: any) => r.version)).toEqual([1]);
+      } finally { await target_sql.close(); }
+    } finally {
+      await dropTestDatabase(target);
+    }
+  });
+});
