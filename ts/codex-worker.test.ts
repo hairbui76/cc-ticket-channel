@@ -1,0 +1,232 @@
+// Codex worker against a fake broker and a fake App Server: one process and one thread for the
+// worker's life, chat steering, stop, and exit when the App Server dies.
+import { afterEach, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FakeBroker } from "./testing/fake-broker";
+
+const root = join(import.meta.dir, "..");
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+type Logged = { pid: number; method: string; params: Record<string, any> };
+
+const cleanup: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const step of cleanup.splice(0).reverse()) await step();
+});
+
+function setup() {
+  const dir = mkdtempSync(join(tmpdir(), "ticket-codex-"));
+  const broker = new FakeBroker();
+  const codex = join(dir, "fake-codex");
+  writeFileSync(codex, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-codex.ts")}" "$@"\n`);
+  chmodSync(codex, 0o700);
+  writeFileSync(join(dir, "B.token"), "test-token-B\n");
+  const log = join(dir, "codex.log");
+  cleanup.push(() => broker.stop(), () => rmSync(dir, { recursive: true, force: true }));
+  const requests = (method?: string): Logged[] => existsSync(log)
+    ? readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(entry => !method || entry.method === method)
+    : [];
+  function start(timeout = 30) {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
+    const worker = Bun.spawn(["bun", "ts/codex-worker.ts", "--actor", "B", "--broker", broker.url,
+      "--token-file", join(dir, "B.token"), "--cwd", dir, "--codex", codex, "--timeout", String(timeout),
+      "--thread-file", join(dir, "state", "B.thread")],
+      { cwd: root, env: { ...env, FAKE_CODEX_LOG: log }, stdout: "inherit", stderr: "pipe" });
+    let stderr = "";
+    const collected = (async () => {
+      for await (const chunk of worker.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk);
+    })();
+    cleanup.push(async () => { worker.kill(); await worker.exited; });
+    return { worker, stderr: async () => { await collected; return stderr; } };
+  }
+  async function until(test: () => boolean, what: string, milliseconds = 15000) {
+    const deadline = performance.now() + milliseconds;
+    while (!test()) {
+      if (performance.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+      await Bun.sleep(25);
+    }
+  }
+  return { dir, broker, log, requests, start, until };
+}
+
+describe("codex worker", () => {
+  test("sends client and session headers on the WebSocket and every tool call", async () => {
+    const { broker, start } = setup();
+    start();
+    await broker.connected();
+    broker.assign("B", "t1", "quick");
+    await broker.call("finish_task");
+    const ws = broker.connections[0].headers;
+    expect(ws["x-ticket-client"]).toBe("codex-worker");
+    expect(ws["x-ticket-session"]).toMatch(uuid);
+    expect(ws.authorization).toBe("Bearer test-token-B");
+    expect(broker.calls.length).toBeGreaterThanOrEqual(2);
+    for (const call of broker.calls) {
+      expect(call.headers["x-ticket-client"]).toBe("codex-worker");
+      expect(call.headers["x-ticket-session"]).toBe(ws["x-ticket-session"]);
+    }
+  }, 30000);
+
+  test("runs several tickets as turns of one thread in one App Server process", async () => {
+    const { broker, dir, requests, start } = setup();
+    start();
+    await broker.connected();
+    for (const id of ["t1", "t2", "t3"]) broker.assign("B", id, "quick");
+    await broker.call("finish_task", call => call.body.id === "t3");
+    const finished = broker.calls.filter(call => call.tool === "finish_task");
+    expect(finished.map(call => [call.body.id, call.body.status, call.body.result])).toEqual([
+      ["t1", "done", "Done t1"], ["t2", "done", "Done t2"], ["t3", "done", "Done t3"]]);
+    expect(new Set(requests().map(entry => entry.pid)).size).toBe(1);
+    expect(requests("initialize")).toHaveLength(1);
+    expect(requests("thread/start")).toHaveLength(1);
+    const thread = `thread-${requests()[0].pid}`;
+    expect(requests("turn/start").map(entry => entry.params.threadId)).toEqual([thread, thread, thread]);
+    expect(readFileSync(join(dir, "state", "B.thread"), "utf8").trim()).toBe(thread);
+  }, 30000);
+
+  test("resumes the saved thread on the next start instead of creating one", async () => {
+    const { broker, requests, start } = setup();
+    const first = start();
+    await broker.connected();
+    broker.assign("B", "t1", "quick");
+    await broker.call("finish_task");
+    first.worker.kill("SIGTERM");
+    expect(await first.worker.exited).toBe(0);
+    const thread = `thread-${requests("thread/start")[0].pid}`;
+
+    start();
+    await broker.until(() => broker.connections.length === 1, 15000, "a reconnect");
+    broker.assign("B", "t2", "quick");
+    await broker.call("finish_task", call => call.body.id === "t2");
+    expect(requests("thread/start")).toHaveLength(1);
+    const resumed = requests("thread/resume");
+    expect(resumed).toHaveLength(1);
+    expect(resumed[0].params.threadId).toBe(thread);
+    expect(requests("turn/start").at(-1)!.params.threadId).toBe(thread);
+  }, 30000);
+
+  test("exits non-zero when the saved thread cannot be resumed", async () => {
+    const { dir, requests, start } = setup();
+    mkdirSync(join(dir, "state"));
+    writeFileSync(join(dir, "state", "B.thread"), "thread-gone\n");
+    const { worker, stderr } = start();
+    expect(await worker.exited).not.toBe(0);
+    expect(await stderr()).toContain("Cannot resume Codex thread thread-gone");
+    expect(requests("thread/start")).toHaveLength(0);
+  }, 30000);
+
+  test("answers a message with the idle reply when no turn runs", async () => {
+    const { broker, requests, start } = setup();
+    start();
+    await broker.connected();
+    broker.message("B", "Are you there?");
+    const reply = await broker.call("reply");
+    expect(reply.body).toEqual({ body: "No running turn to steer; assign a ticket instead." });
+    expect(requests("turn/steer")).toHaveLength(0);
+  }, 30000);
+
+  test("ignores messages for another peer and notes", async () => {
+    const { broker, start } = setup();
+    start();
+    await broker.connected();
+    broker.message("C", "Not for B");
+    broker.message("B", "Operator messaged C", { note: true });
+    broker.message("B", "For B", { ticket_id: "t9" });
+    const reply = await broker.call("reply");
+    expect(reply.body).toEqual({ body: "No running turn to steer; assign a ticket instead.", ticket_id: "t9" });
+    await Bun.sleep(300);
+    expect(broker.calls.filter(call => call.tool === "reply")).toHaveLength(1);
+  }, 30000);
+
+  test("steers the running turn and confirms", async () => {
+    const { broker, requests, start, until } = setup();
+    start();
+    await broker.connected();
+    broker.assign("B", "t1", "hold");
+    await until(() => requests("turn/start").length === 1, "turn/start");
+    broker.message("B", "Also update the README", { ticket_id: "t1" });
+    const reply = await broker.call("reply");
+    expect(reply.body).toEqual({ body: "Steer delivered to the running turn.", ticket_id: "t1" });
+    const [steer] = requests("turn/steer");
+    const turn = requests("turn/start")[0];
+    expect(steer.params).toEqual({ threadId: turn.params.threadId, expectedTurnId: `turn-1-${turn.pid}`,
+      input: [{ type: "text", text: "Also update the README", text_elements: [] }] });
+    broker.message("B", "finish now");
+    const finished = await broker.call("finish_task");
+    expect(finished.body).toEqual({ id: "t1", status: "done", result: "Finished after steer: finish now" });
+  }, 30000);
+
+  test("stop interrupts the turn, reports failure, then replies", async () => {
+    const { broker, requests, start, until } = setup();
+    start();
+    await broker.connected();
+    broker.assign("B", "t1", "hold");
+    await until(() => requests("turn/start").length === 1, "turn/start");
+    broker.stopTicket("t1");
+    const reply = await broker.call("reply");
+    const finished = broker.calls.find(call => call.tool === "finish_task")!;
+    expect(finished.body).toEqual({ id: "t1", status: "failed", result: "Stopped by operator" });
+    expect(finished.at).toBeLessThan(reply.at);
+    expect(reply.body.ticket_id).toBe("t1");
+    expect(String(reply.body.body)).toContain("Stopped ticket t1");
+    const [interrupt] = requests("turn/interrupt");
+    expect(interrupt.params.turnId).toBe(`turn-1-${interrupt.pid}`);
+
+    // The session goes on: the next ticket is a new turn on the same thread and process.
+    broker.assign("B", "t2", "quick");
+    await broker.call("finish_task", call => call.body.id === "t2");
+    expect(new Set(requests().map(entry => entry.pid)).size).toBe(1);
+    expect(requests("thread/start")).toHaveLength(1);
+  }, 30000);
+
+  test("stop for a ticket that is not running only replies", async () => {
+    const { broker, requests, start } = setup();
+    start();
+    await broker.connected();
+    broker.stopTicket("t7");
+    const reply = await broker.call("reply");
+    expect(reply.body).toEqual({ body: "Ticket t7 is not running on this worker; nothing to stop.", ticket_id: "t7" });
+    expect(requests("turn/interrupt")).toHaveLength(0);
+    expect(broker.calls.some(call => call.tool === "finish_task")).toBe(false);
+  }, 30000);
+
+  test("a turn timeout interrupts the turn instead of killing the App Server", async () => {
+    const { broker, requests, start } = setup();
+    start(1);
+    await broker.connected();
+    broker.assign("B", "t1", "hold");
+    const finished = await broker.call("finish_task");
+    expect(finished.body.status).toBe("failed");
+    expect(String(finished.body.result)).toContain("timed out after 1 seconds");
+    expect(requests("turn/interrupt")).toHaveLength(1);
+    broker.assign("B", "t2", "quick");
+    await broker.call("finish_task", call => call.body.id === "t2");
+    expect(new Set(requests().map(entry => entry.pid)).size).toBe(1);
+  }, 30000);
+
+  test("compacts the thread before the next ticket when the context is mostly used", async () => {
+    const { broker, requests, start } = setup();
+    start();
+    await broker.connected();
+    broker.assign("B", "t1", "big");
+    broker.assign("B", "t2", "quick");
+    await broker.call("finish_task", call => call.body.id === "t2");
+    const methods = requests().map(entry => entry.method).filter(method => method !== "initialized");
+    expect(methods).toEqual(["initialize", "thread/start", "turn/start", "thread/compact/start", "turn/start"]);
+    expect(broker.calls.filter(call => call.tool === "finish_task").map(call => call.body.status)).toEqual(["done", "done"]);
+  }, 30000);
+
+  test("exits non-zero without respawning when the App Server dies", async () => {
+    const { broker, requests, start } = setup();
+    const { worker, stderr } = start();
+    await broker.connected();
+    broker.assign("B", "t1", "die");
+    expect(await worker.exited).not.toBe(0);
+    const finished = broker.calls.find(call => call.tool === "finish_task")!;
+    expect(finished.body.status).toBe("failed");
+    expect(String(finished.body.result)).toContain("Codex App Server exited");
+    expect(requests("initialize")).toHaveLength(1);
+    expect(await stderr()).toContain("Not respawning");
+  }, 30000);
+});

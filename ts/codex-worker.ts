@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
@@ -6,7 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import WebSocket from "ws";
 import { actorId, coordinator, isObject, RequestError } from "./auth";
-import { executeTicket } from "./codex-app-server";
+import { AppServerExited, CodexSession } from "./codex-app-server";
 
 type Credential = {
   renewable: boolean;
@@ -66,8 +67,14 @@ type Options = {
   cwd: string;
   timeout: number;
   codex: string;
+  threadFile: string;
   credential: Credential;
 };
+
+/** One session ID per worker process, sent on the WebSocket and on every tool call. */
+const SESSION_ID = randomUUID();
+const IDLE_REPLY = "No running turn to steer; assign a ticket instead.";
+const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 
 const report = (message: string) => console.error(`[ticket-codex] ${message}`);
 
@@ -79,10 +86,11 @@ function config(): Options | undefined {
     "oauth-config": { type: "string", default: process.env.TICKET_OAUTH_CONFIG },
     socket: { type: "string", default: process.env.TICKET_SOCKET },
     cwd: { type: "string" }, codex: { type: "string", default: "codex" },
+    "thread-file": { type: "string" },
     timeout: { type: "string", default: "1800" }, help: { type: "boolean" },
   } });
   if (values.help) {
-    console.log("Usage: bun run codex-worker --actor ID --cwd PROJECT [--broker URL] [--token-file PATH | --oauth-config PATH] [--socket PATH] [--codex COMMAND] [--timeout SECONDS]");
+    console.log("Usage: bun run codex-worker --actor ID --cwd PROJECT [--broker URL] [--token-file PATH | --oauth-config PATH] [--socket PATH] [--codex COMMAND] [--timeout SECONDS] [--thread-file PATH]");
     return;
   }
   const { actor } = values;
@@ -111,22 +119,35 @@ function config(): Options | undefined {
     if (!/^[!-~]+$/.test(key)) throw new Error("Expected a nonempty Bearer token");
     credential = { renewable: false, get: async () => key, invalidate() {} };
   }
-  return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, codex, credential };
+  const threadFile = values["thread-file"] ?? join(homedir(), ".ticket-channel", actor + ".thread");
+  return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, codex, threadFile, credential };
 }
 
 class Worker {
   private queue: string[] = [];
   private pending = new Set<string>();
   private processing?: Promise<void>;
+  private chat: Promise<void> = Promise.resolve();
+  private seenMessages = new Set<string>();
+  private stopRequests = new Set<string>();
+  private abort = new AbortController();
+  private signal = this.abort.signal;
 
-  constructor(private options: Options, private signal: AbortSignal) {}
+  constructor(private options: Options, private session: CodexSession, external: AbortSignal) {
+    if (external.aborted) this.abort.abort();
+    else external.addEventListener("abort", () => this.abort.abort(), { once: true });
+  }
 
   private headers(key: string) {
-    return { Authorization: "Bearer " + key, "X-Ticket-Actor": this.options.actor };
+    return {
+      Authorization: "Bearer " + key, "X-Ticket-Actor": this.options.actor,
+      "X-Ticket-Client": "codex-worker", "X-Ticket-Session": SESSION_ID,
+    };
   }
 
   private async operation(tool: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
     let delay = 1000;
+    const subject = typeof payload.id === "string" ? payload.id : typeof payload.ticket_id === "string" ? payload.ticket_id : "the operator";
     while (true) {
       this.signal.throwIfAborted();
       try {
@@ -151,11 +172,15 @@ class Worker {
       } catch (error) {
         if (error instanceof RequestError) throw error;
         this.signal.throwIfAborted();
-        report(`${tool} for ${payload.id} interrupted. Retrying.`);
+        report(`${tool} for ${subject} interrupted. Retrying.`);
       }
       await sleep(delay, undefined, { signal: this.signal });
       delay = Math.min(delay * 2, 20000);
     }
+  }
+
+  private reply(body: string, ticket?: string) {
+    return this.operation("reply", ticket ? { body, ticket_id: ticket } : { body });
   }
 
   private async processQueue() {
@@ -167,8 +192,27 @@ class Worker {
           report(`Ticket ${id} was already claimed or finished`);
           continue;
         }
-        const { codex, cwd, timeout } = this.options;
-        const outcome = await executeTicket(codex, cwd, timeout, id, claim.body, this.signal);
+        const { cwd, timeout } = this.options;
+        let outcome;
+        try {
+          outcome = await this.session.runTicket(id, claim.body, timeout, cwd);
+        } catch (error) {
+          if (!(error instanceof AppServerExited)) throw error;
+          await this.operation("finish_task", { id, status: "failed",
+            result: `${error.message}. The worker stopped and does not respawn it; inspect the workspace before retrying.` });
+          report(`Reported ticket ${id} as failed`);
+          break;
+        }
+        const stopped = this.stopRequests.has(id);
+        if (stopped) {
+          const result = outcome.interrupted ? "Stopped by operator"
+            : `Stopped by operator. The turn had already finished:\n\n${outcome.result.trim()}`;
+          await this.operation("finish_task", { id, status: "failed", result: Array.from(result).slice(0, 12000).join("") });
+          report(`Reported ticket ${id} as stopped by the operator`);
+          this.stopRequests.delete(id);
+          await this.reply(`Stopped ticket ${id}: the turn was interrupted and the ticket reported as failed.`, id);
+          continue;
+        }
         await this.operation("finish_task", {
           id, status: outcome.status, result: Array.from(outcome.result.trim()).slice(0, 12000).join(""),
         });
@@ -178,15 +222,79 @@ class Worker {
         report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);
       } finally {
         this.pending.delete(id);
+        this.stopRequests.delete(id);
       }
+    }
+  }
+
+  /** Operator chat: steer the running turn, or say that nothing is running. */
+  private async onMessage(body: string, ticket: string | undefined) {
+    const running = this.session.runningTicket;
+    let answer = IDLE_REPLY;
+    if (running) {
+      try {
+        if (await this.session.steer(body)) answer = "Steer delivered to the running turn.";
+      } catch (error) {
+        if (error instanceof AppServerExited) throw error;
+        answer = `Could not steer the running turn: ${error instanceof Error ? error.message : "request failed"}`;
+      }
+    }
+    await this.reply(answer, running ?? ticket);
+  }
+
+  /** Operator stop: interrupt the running turn; processQueue reports the ticket and confirms. */
+  private async onStop(ticket: string) {
+    if (this.session.runningTicket !== ticket) {
+      await this.reply(`Ticket ${ticket} is not running on this worker; nothing to stop.`, ticket);
+      return;
+    }
+    this.stopRequests.add(ticket);
+    try {
+      await this.session.interrupt();
+    } catch (error) {
+      if (error instanceof AppServerExited) throw error;
+      this.stopRequests.delete(ticket);
+      await this.reply(`Could not stop ticket ${ticket}: ${error instanceof Error ? error.message : "request failed"}`, ticket);
+    }
+  }
+
+  /** Runs chat and stop handling one at a time, in arrival order. */
+  private serialize(task: () => Promise<void>) {
+    this.chat = this.chat.then(task).catch(error => {
+      if (!this.signal.aborted) report(`Operator request: ${error instanceof Error ? error.message : "failed"}`);
+    });
+  }
+
+  private consumeOperator(event: Record<string, unknown>) {
+    const messageId = typeof event.message_id === "number" || typeof event.message_id === "string" ? String(event.message_id) : undefined;
+    if (messageId) {
+      if (this.seenMessages.has(messageId)) return;
+      this.seenMessages.add(messageId);
+      if (this.seenMessages.size > 1024) this.seenMessages.delete(this.seenMessages.values().next().value!);
+    }
+    if (event.kind === "message") {
+      if (event.peer !== this.options.actor || event.note === true || typeof event.body !== "string" || !messageId) return;
+      const ticket = typeof event.ticket_id === "string" && ticketId.test(event.ticket_id) ? event.ticket_id : undefined;
+      const body = event.body;
+      report(`Operator message ${messageId}${ticket ? ` about ticket ${ticket}` : ""}`);
+      this.serialize(() => this.onMessage(body, ticket));
+    } else if (typeof event.ticket_id === "string" && ticketId.test(event.ticket_id)) {
+      const ticket = event.ticket_id;
+      report(`Operator asked to stop ticket ${ticket}`);
+      this.serialize(() => this.onStop(ticket));
     }
   }
 
   private consume(ws: WebSocket, message: WebSocket.RawData) {
     let event: unknown;
     try { event = JSON.parse(message.toString()); } catch { return; }
-    if (!isObject(event) || event.worker !== this.options.actor || typeof event.id !== "string"
-        || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(event.id) || this.pending.has(event.id)) return;
+    if (!isObject(event)) return;
+    if (event.kind === "message" || event.kind === "stop") {
+      this.consumeOperator(event);
+      return;
+    }
+    if (event.worker !== this.options.actor || typeof event.id !== "string"
+        || !ticketId.test(event.id) || this.pending.has(event.id)) return;
     if (event.kind === "recover") {
       report(`Ticket ${event.id} was already claimed. Inspect the previous run before retrying.`);
     } else if (event.kind === "assigned") {
@@ -208,7 +316,7 @@ class Worker {
     const socketPath = this.options.socket;
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(url, {
-        headers: this.headers(key), handshakeTimeout: 15000, maxPayload: 16384,
+        headers: this.headers(key), handshakeTimeout: 15000, maxPayload: 65536,
         ...(socketPath ? { createConnection: () => createConnection(socketPath) } : {}),
       });
       const stop = () => ws.terminate();
@@ -243,6 +351,16 @@ class Worker {
     });
   }
 
+  /** The App Server died: report the running ticket if possible, then stop the worker. */
+  async fail() {
+    this.queue.length = 0;
+    const settled = Promise.allSettled([this.processing, this.chat]);
+    const limit = new AbortController();
+    await Promise.race([settled, sleep(20000, undefined, { signal: limit.signal }).catch(() => {})]);
+    limit.abort();
+    this.abort.abort();
+  }
+
   async run() {
     let delay = 1000;
     try {
@@ -251,11 +369,12 @@ class Worker {
         try { await this.connect(); }
         catch (error) { if (!this.signal.aborted) report(error instanceof Error ? error.message : "Broker disconnected"); }
         if (performance.now() - started > 20000) delay = 1000;
-        await sleep(delay, undefined, { signal: this.signal });
+        try { await sleep(delay, undefined, { signal: this.signal }); } catch { break; }
         delay = Math.min(delay * 2, 20000);
       }
     } finally {
       await this.processing;
+      await this.chat;
     }
   }
 }
@@ -267,9 +386,27 @@ try {
     const stop = () => abort.abort();
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
-    try { await new Worker(options, abort.signal).run(); }
-    catch (error) { if (!abort.signal.aborted) throw error; }
-    finally {
+    let session: CodexSession | undefined;
+    try {
+      session = await CodexSession.start({ command: options.codex, cwd: options.cwd, threadFile: options.threadFile, log: report });
+      const running = session;
+      // Shutting down ends the App Server at once, so a running turn does not hold the exit.
+      abort.signal.addEventListener("abort", () => { void running.close(); }, { once: true });
+      const worker = new Worker(options, session, abort.signal);
+      let crashed = false;
+      session.exited.then(error => {
+        if (abort.signal.aborted) return;
+        crashed = true;
+        report(`${error.message}. Not respawning; the worker exits.`);
+        return worker.fail();
+      });
+      await worker.run();
+      if (crashed) process.exitCode = 1;
+    } catch (error) {
+      if (!abort.signal.aborted) throw error;
+    } finally {
+      abort.abort();
+      await session?.close();
       process.removeListener("SIGINT", stop);
       process.removeListener("SIGTERM", stop);
     }
