@@ -42,14 +42,18 @@ export function freePort() {
 export const root = join(import.meta.dir, "..");
 
 /** Start `broker.ts serve` on a free port and wait for its Listening line. */
-export async function startBroker(keys: string, databaseUrl: string, dir: string, extra: string[] = []) {
+export async function startBroker(keys: string, databaseUrl: string, dir: string, extra: string[] = [],
+                                  env: Record<string, string> = {}) {
   const urlFile = join(dir, "database-url");
   writeFileSync(urlFile, databaseUrl + "\n", { mode: 0o600 });
   const port = freePort();
   const base = `http://127.0.0.1:${port}`;
   const child = Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", keys, "--database-url-file", urlFile,
     "--port", String(port), ...extra.map(arg => arg.replaceAll("{base}", base))],
-    { cwd: root, stdout: "pipe", stderr: "inherit" });
+    { cwd: root, stdout: "pipe", stderr: "inherit",
+      // Never inherit a real deployment's TICKET_* settings (database, public URL, broker).
+      env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_"))),
+        ...Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v.replaceAll("{base}", base)])) } });
   const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
   const { value } = await reader.read();
   reader.releaseLock();

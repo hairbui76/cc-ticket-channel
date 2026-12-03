@@ -134,6 +134,18 @@ describe("metadata", () => {
   });
 });
 
+test("TICKET_PUBLIC_URL enables the OAuth server like --public-url", async () => {
+  const other = await startBroker(keys, dbUrl, dir, [], { TICKET_PUBLIC_URL: "{base}" });
+  try {
+    const metadata = await fetch(other.base + "/.well-known/oauth-authorization-server");
+    expect(metadata.status).toBe(200);
+    expect(((await metadata.json()) as any).issuer).toBe(other.base);
+  } finally { await other.stop(); }
+  const none = await startBroker(keys, dbUrl, dir, [], { TICKET_PUBLIC_URL: "" });
+  try { expect((await fetch(none.base + "/.well-known/oauth-authorization-server")).status).toBe(404); }
+  finally { await none.stop(); }
+});
+
 describe("/mcp with static bearer tokens", () => {
   test("401 challenge points at resource metadata", async () => {
     const r = await mcp(undefined, "initialize", {});

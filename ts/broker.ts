@@ -155,7 +155,8 @@ if (values.help || !command || command === "help" || command === "--help") {
     + "  ticket-broker-ts serve --keys PATH [--database-url-file PATH] [--host HOST] [--port PORT] [--socket PATH]\n"
     + "                   [--oauth-config PATH] [--public-url URL] [--mcp-allow-origin ORIGIN]\n"
     + "  ticket-broker-ts migrate-sqlite --db OLD.sqlite3 [--database-url-file PATH]\n"
-    + "The database URL comes from --database-url-file or TICKET_DATABASE_URL.");
+    + "The database URL comes from --database-url-file or TICKET_DATABASE_URL, and the public URL from\n"
+    + "--public-url or TICKET_PUBLIC_URL.");
 } else if (command === "init" || command === "add-worker") {
   const workers = values.worker ?? (command === "init" ? ["B", "C"] : []);
   if (!values.keys || !workers.length) throw new Error("Specify --keys and at least one worker");
@@ -171,7 +172,9 @@ if (values.help || !command || command === "help" || command === "--help") {
     if (new URL(origin).origin !== origin) throw new Error("--mcp-allow-origin expects an origin like https://example.com");
     return origin;
   });
-  const publicUrl = values["public-url"] ? validPublicUrl(values["public-url"]) : undefined;
+  // TICKET_PUBLIC_URL lets Compose set the public URL optionally; an empty value means none.
+  const publicUrlValue = values["public-url"] ?? (process.env.TICKET_PUBLIC_URL?.trim() || undefined);
+  const publicUrl = publicUrlValue ? validPublicUrl(publicUrlValue) : undefined;
   await serve(auth, url, values.socket ? { unix: values.socket } : { hostname: values.host, port },
     { publicUrl, allowOrigins });
 } else if (command === "migrate-sqlite") {
