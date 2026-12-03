@@ -253,3 +253,55 @@ redirects to `/dashboard/`.
   notes to A, stop conversion, dashboard auth and CSRF, every API endpoint, SSE, and
   migrate-sqlite.
 - No secrets are committed. Production data and services are not touched by workers.
+
+## 7. One session per actor (owner rule, mandatory)
+
+The owner's rule is that every actor **signs in once and keeps one session**. Every call is
+attached to that original session. Nothing may spawn a new session per ticket or message, and a
+replacement session is allowed only when the owner presses **Reset session** in the dashboard.
+
+**Pinning in the broker.**
+
+- New table:
+  ```sql
+  CREATE TABLE actor_sessions (
+    actor text PRIMARY KEY, session_id text NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('channel','codex','mcp')),
+    pinned_at timestamptz NOT NULL DEFAULT now(), last_seen_at timestamptz NOT NULL DEFAULT now());
+  ```
+- The first authenticated access by an actor pins its session. After that, any access by that
+  actor with a different session id is rejected with **409**
+  `{"error":"<actor> is pinned to another session; reset it from the dashboard"}`. Writing a
+  `session_rejected` event records each rejection. The pin survives disconnects and broker
+  restarts, so the same session reconnects freely.
+- **Where the session id comes from.**
+  - Channels watcher and Codex worker: the header `X-Ticket-Session: <uuid>`, generated once per
+    process and sent on the `/v1/events` WebSocket **and** on every `/v1/tools/*` call. Requests
+    to `/v1/*` without the header get 400.
+  - `/mcp` through OAuth: `mcp:<oauth token family>`. A refreshed token keeps its family, so it
+    stays on the same session. Signing in again on the consent page creates a new family and is
+    therefore rejected while pinned.
+  - `/mcp` through a static bearer: `mcp:static`. The first such use pins it.
+- So **A has exactly one session**: either its Claude Code watcher on `master` (`channel`) or a
+  remote connector (`mcp`), never both.
+- The dashboard is the operator, not an actor session. It uses its own cookie session and is
+  never pinned or rejected.
+- `POST /api/actors/:id/reset-session` deletes the pin, closes that actor's live WebSocket, and
+  writes a `session_reset` event. The next session to arrive pins.
+- `GET /api/sessions` returns `[{actor, session_id_short, kind, pinned_at, last_seen_at, online}]`.
+  The overview's `Worker` also gains `session` (the same object, or null). The dashboard shows
+  the pin for A and every worker, with a **Reset session** button behind a confirmation.
+
+**Codex worker: one long-lived session.**
+
+- `ts/codex-worker.ts` / `ts/codex-app-server.ts` start **one** `codex app-server` process when
+  the worker starts and keep it for the worker's whole life. It is never spawned per ticket.
+- The worker creates **one thread** on first start and persists its id in
+  `~/.ticket-channel/<actor>.thread`. On a later start of the same worker process it resumes that
+  thread, if the App Server schema offers `thread/resume`. Otherwise it reports that it cannot
+  continue and exits.
+- Every ticket is a **new turn (`turn/start`) on that thread**. Steer and stop target that thread
+  and its current turn. Use the App Server's `thread/compact/start` when the context grows large.
+- If the app-server process dies, the worker logs the error and **exits non-zero instead of
+  respawning**. The owner decides whether to start it again, which needs a dashboard reset if
+  the session id changes.
