@@ -1,0 +1,146 @@
+// PostgreSQL connection, in-code schema migrations and row shapes shared by the broker.
+import { SQL } from "bun";
+import { readFileSync } from "node:fs";
+
+export type Sql = SQL;
+/** A pooled connection or an open transaction (TransactionSQL extends SQL). */
+export type Db = SQL;
+
+/** Ordered schema migrations. Append only: never edit an entry that has shipped. */
+export const migrations: { version: number; sql: string }[] = [
+  {
+    version: 1,
+    sql: `
+CREATE TABLE tickets (
+  seq          bigserial UNIQUE,
+  id           text PRIMARY KEY,
+  worker       text NOT NULL,
+  body         text NOT NULL,
+  status       text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','done','failed')),
+  result       text,
+  acknowledged boolean NOT NULL DEFAULT false,
+  created_at   timestamptz DEFAULT now(),
+  claimed_at   timestamptz,
+  finished_at  timestamptz,
+  acked_at     timestamptz
+);
+CREATE INDEX tickets_worker_pending ON tickets(worker) WHERE status IN ('queued','running');
+CREATE INDEX tickets_result_pending ON tickets(acknowledged) WHERE status IN ('done','failed');
+
+CREATE TABLE events (
+  id        bigserial PRIMARY KEY,
+  at        timestamptz NOT NULL DEFAULT now(),
+  kind      text NOT NULL,
+  actor     text NOT NULL,
+  ticket_id text,
+  data      jsonb NOT NULL DEFAULT '{}'
+);
+CREATE INDEX events_ticket ON events(ticket_id, id);
+CREATE INDEX events_kind ON events(kind, id);
+
+CREATE TABLE messages (
+  id           bigserial PRIMARY KEY,
+  at           timestamptz NOT NULL DEFAULT now(),
+  peer         text NOT NULL,
+  sender       text NOT NULL,
+  kind         text NOT NULL CHECK (kind IN ('chat','note')),
+  body         text NOT NULL,
+  ticket_id    text,
+  delivered_at timestamptz
+);
+CREATE INDEX messages_peer ON messages(peer, id);
+CREATE INDEX messages_pending ON messages(peer, id) WHERE delivered_at IS NULL;
+
+CREATE TABLE dashboard_sessions (
+  session_digest text PRIMARY KEY, key_digest text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL);
+
+CREATE TABLE actor_sessions (
+  actor text PRIMARY KEY, session_id text NOT NULL,
+  kind text NOT NULL CHECK (kind IN ('channel','codex','mcp')),
+  pinned_at timestamptz NOT NULL DEFAULT now(), last_seen_at timestamptz NOT NULL DEFAULT now());
+
+CREATE TABLE oauth_clients (
+  client_id text PRIMARY KEY, secret_digest text, auth_method text NOT NULL,
+  redirect_uris text NOT NULL, client_name text, created_at bigint NOT NULL,
+  last_used_at bigint NOT NULL);
+CREATE TABLE oauth_codes (
+  code_digest text PRIMARY KEY, client_id text NOT NULL, redirect_uri text NOT NULL,
+  code_challenge text NOT NULL, actor text NOT NULL, key_digest text NOT NULL,
+  resource text NOT NULL, scope text NOT NULL, family text NOT NULL,
+  expires_at bigint NOT NULL, used boolean NOT NULL DEFAULT false);
+CREATE TABLE oauth_tokens (
+  token_digest text PRIMARY KEY, kind text NOT NULL CHECK (kind IN ('access','refresh')),
+  family text NOT NULL, client_id text NOT NULL, actor text NOT NULL, key_digest text NOT NULL,
+  resource text NOT NULL, scope text NOT NULL, expires_at bigint NOT NULL,
+  used boolean NOT NULL DEFAULT false, revoked boolean NOT NULL DEFAULT false);
+CREATE INDEX oauth_tokens_family ON oauth_tokens(family);
+`,
+  },
+];
+
+/** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */
+export function databaseUrl(file?: string): string {
+  const value = file ? readFileSync(file, "utf-8").trim() : process.env.TICKET_DATABASE_URL?.trim();
+  if (!value) throw new Error("Pass --database-url-file PATH or set TICKET_DATABASE_URL");
+  let url: URL;
+  try { url = new URL(value); } catch { throw new Error("The database URL is not a valid URL"); }
+  if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
+    throw new Error("Expected a postgres:// database URL");
+  }
+  return value;
+}
+
+export function connect(url: string, max = 10): Sql {
+  return new SQL(url, { max, idleTimeout: 30, connectionTimeout: 10 });
+}
+
+/** Apply pending migrations in order. Concurrent starters serialize on an advisory lock. */
+export async function migrate(sql: Sql) {
+  await sql.begin(async tx => {
+    await tx`SELECT pg_advisory_xact_lock(7210364112)`;
+    await tx`CREATE TABLE IF NOT EXISTS schema_migrations (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`;
+    const done = new Set((await tx`SELECT version FROM schema_migrations`).map((r: { version: number }) => r.version));
+    for (const { version, sql: text } of migrations) {
+      if (done.has(version)) continue;
+      await tx.unsafe(text);
+      await tx`INSERT INTO schema_migrations(version) VALUES (${version})`;
+    }
+  });
+}
+
+export const iso = (value: unknown): string | null =>
+  value instanceof Date ? value.toISOString() : value == null ? null : new Date(String(value)).toISOString();
+
+export type Status = "queued" | "running" | "done" | "failed";
+export type Ticket = {
+  seq: number; id: string; worker: string; body: string; status: Status; result: string | null;
+  acknowledged: number; created_at: string | null; claimed_at: string | null;
+  finished_at: string | null; acked_at: string | null;
+};
+export type Event = { id: number; at: string; kind: string; actor: string; ticket_id: string | null; data: unknown };
+export type Message = {
+  id: number; at: string; peer: string; sender: string; kind: "chat" | "note"; body: string;
+  ticket_id: string | null; delivered_at: string | null;
+};
+
+export const TICKET_COLUMNS = "seq,id,worker,body,status,result,acknowledged,created_at,claimed_at,finished_at,acked_at";
+
+export function ticketRow(row: any): Ticket {
+  return {
+    seq: Number(row.seq), id: row.id, worker: row.worker, body: row.body, status: row.status,
+    result: row.result ?? null, acknowledged: row.acknowledged ? 1 : 0,
+    created_at: iso(row.created_at), claimed_at: iso(row.claimed_at),
+    finished_at: iso(row.finished_at), acked_at: iso(row.acked_at),
+  };
+}
+
+export function eventRow(row: any): Event {
+  return { id: Number(row.id), at: iso(row.at)!, kind: row.kind, actor: row.actor,
+    ticket_id: row.ticket_id ?? null, data: row.data ?? {} };
+}
+
+export function messageRow(row: any): Message {
+  return { id: Number(row.id), at: iso(row.at)!, peer: row.peer, sender: row.sender, kind: row.kind,
+    body: row.body, ticket_id: row.ticket_id ?? null, delivered_at: iso(row.delivered_at) };
+}

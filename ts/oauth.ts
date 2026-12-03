@@ -2,9 +2,9 @@
 // A person signs in by pasting an actor's static token; grants are bound to that key's digest,
 // so rotating or deleting the .token file (and restarting) revokes every grant made with it.
 // Only SHA-256 digests of codes, tokens and client secrets are stored.
-import type { Database } from "bun:sqlite";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { Auth, Identity, digest, isObject } from "./auth";
+import { Auth, Identity, SignInLimiter, digest, isObject } from "./auth";
+import type { Db, Sql } from "./db";
 
 export const SCOPE = "tickets";
 const ACCESS_TTL = 60 * 60 * 1000;
@@ -14,30 +14,11 @@ const FORM_TTL = 10 * 60 * 1000;
 const CLIENT_IDLE = 90 * 24 * 60 * 60 * 1000;
 const UNUSED_CLIENT_TTL = 24 * 60 * 60 * 1000;
 const MAX_CLIENTS = 500;
-const FAILURE_WINDOW = 5 * 60 * 1000;
-const MAX_FAILURES = 10;
 const AUTH_METHODS = ["none", "client_secret_post", "client_secret_basic"];
 const GRANT_TYPES = ["authorization_code", "refresh_token"];
 const NO_STORE = { "cache-control": "no-store", pragma: "no-cache" };
 const CORS = { "access-control-allow-origin": "*" };
 
-export const oauthSchema = `
-CREATE TABLE IF NOT EXISTS oauth_clients (
-  client_id TEXT PRIMARY KEY, secret_digest TEXT, auth_method TEXT NOT NULL,
-  redirect_uris TEXT NOT NULL, client_name TEXT, created_at INTEGER NOT NULL,
-  last_used_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS oauth_codes (
-  code_digest TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL,
-  code_challenge TEXT NOT NULL, actor TEXT NOT NULL, key_digest TEXT NOT NULL,
-  resource TEXT NOT NULL, scope TEXT NOT NULL, family TEXT NOT NULL,
-  expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS oauth_tokens (
-  token_digest TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('access','refresh')),
-  family TEXT NOT NULL, client_id TEXT NOT NULL, actor TEXT NOT NULL, key_digest TEXT NOT NULL,
-  resource TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL,
-  used INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0);
-CREATE INDEX IF NOT EXISTS oauth_tokens_family ON oauth_tokens(family);
-`;
 
 type Client = {
   client_id: string; secret_digest: string | null; auth_method: string;
@@ -46,12 +27,12 @@ type Client = {
 type CodeRow = {
   code_digest: string; client_id: string; redirect_uri: string; code_challenge: string;
   actor: string; key_digest: string; resource: string; scope: string; family: string;
-  expires_at: number; used: number;
+  expires_at: number; used: boolean;
 };
 type TokenRow = {
   token_digest: string; kind: "access" | "refresh"; family: string; client_id: string;
   actor: string; key_digest: string; resource: string; scope: string; expires_at: number;
-  used: number; revoked: number;
+  used: boolean; revoked: boolean;
 };
 type Authz = {
   client_id: string; redirect_uri: string; state: string | null;
@@ -102,50 +83,41 @@ export class OAuthServer {
   readonly resource: string;
   readonly resourceMetadataUrl: string;
   private formKey = randomBytes(32);
-  private failures: number[] = [];
-  private lockedUntil = 0;
-  private q;
 
-  constructor(private db: Database, private auth: Auth, publicUrl: string) {
+  constructor(private db: Sql, private auth: Auth, publicUrl: string, private limiter = new SignInLimiter()) {
     this.issuer = validPublicUrl(publicUrl);
     this.resource = this.issuer + "/mcp";
     this.resourceMetadataUrl = this.issuer + "/.well-known/oauth-protected-resource/mcp";
-    db.exec(oauthSchema);
-    this.q = {
-      client: db.query<Client, [string]>("SELECT * FROM oauth_clients WHERE client_id=?"),
-      countClients: db.query<{ n: number }, []>("SELECT count(*) AS n FROM oauth_clients"),
-      insertClient: db.query("INSERT INTO oauth_clients(client_id,secret_digest,auth_method,redirect_uris,client_name,created_at,last_used_at) VALUES (?,?,?,?,?,?,?)"),
-      touchClient: db.query("UPDATE oauth_clients SET last_used_at=? WHERE client_id=?"),
-      insertCode: db.query("INSERT INTO oauth_codes(code_digest,client_id,redirect_uri,code_challenge,actor,key_digest,resource,scope,family,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?)"),
-      code: db.query<CodeRow, [string]>("SELECT * FROM oauth_codes WHERE code_digest=?"),
-      useCode: db.query("UPDATE oauth_codes SET used=1 WHERE code_digest=? AND used=0"),
-      insertToken: db.query("INSERT INTO oauth_tokens(token_digest,kind,family,client_id,actor,key_digest,resource,scope,expires_at) VALUES (?,?,?,?,?,?,?,?,?)"),
-      token: db.query<TokenRow, [string]>("SELECT * FROM oauth_tokens WHERE token_digest=?"),
-      useToken: db.query("UPDATE oauth_tokens SET used=1 WHERE token_digest=? AND used=0"),
-      revokeToken: db.query("UPDATE oauth_tokens SET revoked=1 WHERE token_digest=?"),
-      revokeFamily: db.query("UPDATE oauth_tokens SET revoked=1 WHERE family=?"),
-    };
-    this.purge();
   }
 
   /**
    * Drop expired codes/tokens, clients idle for 90 days with no live tokens, and clients that never
    * completed a sign-in within a day (so open registration cannot fill the table for long).
    */
-  purge(now = Date.now()) {
-    this.db.query("DELETE FROM oauth_codes WHERE expires_at<?").run(now);
-    this.db.query("DELETE FROM oauth_tokens WHERE expires_at<?").run(now);
-    this.db.query(`DELETE FROM oauth_clients WHERE last_used_at<? AND client_id NOT IN
-      (SELECT client_id FROM oauth_tokens WHERE revoked=0)`).run(now - CLIENT_IDLE);
-    this.db.query("DELETE FROM oauth_clients WHERE last_used_at=created_at AND created_at<?").run(now - UNUSED_CLIENT_TTL);
+  async purge(now = Date.now()) {
+    const db = this.db;
+    await db`DELETE FROM oauth_codes WHERE expires_at<${now}`;
+    await db`DELETE FROM oauth_tokens WHERE expires_at<${now}`;
+    await db`DELETE FROM oauth_clients WHERE last_used_at<${now - CLIENT_IDLE} AND client_id NOT IN
+      (SELECT client_id FROM oauth_tokens WHERE NOT revoked)`;
+    await db`DELETE FROM oauth_clients WHERE last_used_at=created_at AND created_at<${now - UNUSED_CLIENT_TTL}`;
+  }
+
+  private async tokenRow(token: string): Promise<TokenRow | undefined> {
+    const [row] = await this.db`SELECT * FROM oauth_tokens WHERE token_digest=${digest(token)}`;
+    return row && { ...row, expires_at: Number(row.expires_at) };
+  }
+
+  private async revokeFamily(family: string, db: Db = this.db) {
+    await db`UPDATE oauth_tokens SET revoked=true WHERE family=${family}`;
   }
 
   /** Resolve a broker-issued access token for the /mcp resource. */
-  verifyAccess(token: string): Identity | undefined {
-    const row = this.q.token.get(digest(token));
+  async verifyAccess(token: string): Promise<Identity | undefined> {
+    const row = await this.tokenRow(token);
     if (!row || row.kind !== "access" || row.revoked || row.expires_at <= Date.now()
         || row.resource !== this.resource || !this.auth.hasKey(row.key_digest)) return;
-    return { actor: row.actor, expires: row.expires_at };
+    return { actor: row.actor, expires: row.expires_at, family: row.family };
   }
 
   /** Handle an OAuth or metadata request, or return undefined when the path is not ours. */
@@ -175,7 +147,7 @@ export class OAuthServer {
       if (path === "/oauth/token") { this.method(request, "POST"); return await this.tokenEndpoint(request); }
       if (path === "/oauth/revoke") { this.method(request, "POST"); return await this.revoke(request); }
       if (path === "/oauth/authorize") {
-        if (request.method === "GET") return this.authorizeGet(url.searchParams);
+        if (request.method === "GET") return await this.authorizeGet(url.searchParams);
         this.method(request, "POST");
         return await this.authorizePost(request);
       }
@@ -247,17 +219,19 @@ export class OAuthServer {
     if (name !== undefined && (typeof name !== "string" || [...name].length > 100)) {
       throw new OAuthError(400, "invalid_client_metadata", "client_name must be a string up to 100 characters");
     }
-    if (this.q.countClients.get()!.n >= MAX_CLIENTS) {
-      this.purge();
-      if (this.q.countClients.get()!.n >= MAX_CLIENTS) {
+    const count = async () => Number((await this.db`SELECT count(*) AS n FROM oauth_clients`)[0].n);
+    if (await count() >= MAX_CLIENTS) {
+      await this.purge();
+      if (await count() >= MAX_CLIENTS) {
         throw new OAuthError(400, "invalid_client_metadata", "Client registration limit reached");
       }
     }
     const now = Date.now();
     const clientId = "tc_" + newSecret();
     const secret = method === "none" ? undefined : newSecret();
-    this.q.insertClient.run(clientId, secret ? digest(secret) : null, method, JSON.stringify(uris),
-      typeof name === "string" ? name.trim() || null : null, now, now);
+    const clientName = typeof name === "string" ? name.trim() || null : null;
+    await this.db`INSERT INTO oauth_clients(client_id,secret_digest,auth_method,redirect_uris,client_name,created_at,last_used_at)
+      VALUES (${clientId},${secret ? digest(secret) : null},${method},${JSON.stringify(uris)},${clientName},${now},${now})`;
     const response: Record<string, unknown> = {
       client_id: clientId,
       client_id_issued_at: Math.floor(now / 1000),
@@ -273,13 +247,15 @@ export class OAuthServer {
   }
 
   // ---- authorization endpoint ----
-  private client(id: string | null | undefined): Client | undefined {
-    return typeof id === "string" && id.length <= 100 ? this.q.client.get(id) ?? undefined : undefined;
+  private async client(id: string | null | undefined): Promise<Client | undefined> {
+    if (typeof id !== "string" || id.length > 100) return;
+    const [row] = await this.db`SELECT * FROM oauth_clients WHERE client_id=${id}`;
+    return row;
   }
 
   /** Validate an authorization request. Client/redirect problems render a page; others redirect. */
-  private parseAuthz(get: (key: string) => string | null): Authz | Response {
-    const client = this.client(get("client_id"));
+  private async parseAuthz(get: (key: string) => string | null): Promise<Authz | Response> {
+    const client = await this.client(get("client_id"));
     if (!client) return this.page("Unknown application", "This sign-in link refers to an application that is not registered here. Start the connection again from your MCP client.", 400);
     const registered: string[] = JSON.parse(client.redirect_uris);
     let redirect = get("redirect_uri");
@@ -319,10 +295,10 @@ export class OAuthServer {
     return sameDigest(this.formToken(authz, issued).split(".")[1], mac);
   }
 
-  private authorizeGet(params: URLSearchParams): Response {
-    const authz = this.parseAuthz(key => params.get(key));
+  private async authorizeGet(params: URLSearchParams): Promise<Response> {
+    const authz = await this.parseAuthz(key => params.get(key));
     if (authz instanceof Response) return authz;
-    return this.consent(authz);
+    return await this.consent(authz);
   }
 
   private async authorizePost(request: Request): Promise<Response> {
@@ -330,7 +306,7 @@ export class OAuthServer {
     try { form = await request.formData(); }
     catch { return this.page("Invalid request", "Expected a form submission.", 400); }
     const get = (key: string) => { const v = form.get(key); return typeof v === "string" ? v : null; };
-    const authz = this.parseAuthz(get);
+    const authz = await this.parseAuthz(get);
     if (authz instanceof Response) return authz;
     if (!this.checkFormToken(get("csrf"), authz)) {
       return this.page("Form expired", "This sign-in form has expired. Go back to your MCP client and start the connection again.", 400);
@@ -339,21 +315,20 @@ export class OAuthServer {
       return this.redirect(authz.redirect_uri, { error: "access_denied", error_description: "The user denied access", state: authz.state });
     }
     const now = Date.now();
-    if (now < this.lockedUntil) {
-      return this.consent(authz, "Too many failed attempts. Wait a few minutes and try again.", 429);
+    if (this.limiter.locked(now)) {
+      return await this.consent(authz, "Too many failed attempts. Wait a few minutes and try again.", 429);
     }
     const pasted = (get("actor_token") ?? "").trim();
     const key = pasted.length >= 32 && pasted.length <= 512 ? this.auth.staticKey(pasted) : undefined;
     if (!key) {
-      this.failures = this.failures.filter(t => now - t < FAILURE_WINDOW);
-      this.failures.push(now);
-      if (this.failures.length >= MAX_FAILURES) { this.lockedUntil = now + FAILURE_WINDOW; this.failures = []; }
-      return this.consent(authz, "That token was not accepted.", 401);
+      this.limiter.fail(now);
+      return await this.consent(authz, "That token was not accepted.", 401);
     }
     const code = newSecret();
-    this.q.insertCode.run(digest(code), authz.client_id, authz.redirect_uri, authz.code_challenge, key.actor,
-      key.keyDigest, authz.resource, authz.scope, newSecret(), now + CODE_TTL);
-    this.q.touchClient.run(now, authz.client_id);
+    await this.db`INSERT INTO oauth_codes(code_digest,client_id,redirect_uri,code_challenge,actor,key_digest,resource,scope,family,expires_at)
+      VALUES (${digest(code)},${authz.client_id},${authz.redirect_uri},${authz.code_challenge},${key.actor},
+              ${key.keyDigest},${authz.resource},${authz.scope},${newSecret()},${now + CODE_TTL})`;
+    await this.db`UPDATE oauth_clients SET last_used_at=${now} WHERE client_id=${authz.client_id}`;
     return this.redirect(authz.redirect_uri, { code, state: authz.state });
   }
 
@@ -398,8 +373,8 @@ button.primary{background:var(--accent);border-color:var(--accent);color:#fff}@m
       { status, headers: this.headers() });
   }
 
-  private consent(authz: Authz, error?: string, status = 200) {
-    const client = this.client(authz.client_id)!;
+  private async consent(authz: Authz, error?: string, status = 200) {
+    const client = (await this.client(authz.client_id))!;
     const name = client.client_name || "An MCP client";
     const host = new URL(authz.redirect_uri).host;
     const hidden = (name: string, value: string | null) =>
@@ -430,7 +405,7 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
     return key => params.get(key);
   }
 
-  private authenticateClient(request: Request, get: (key: string) => string | null): Client {
+  private async authenticateClient(request: Request, get: (key: string) => string | null): Promise<Client> {
     let id = get("client_id"), secret = get("client_secret");
     const header = request.headers.get("authorization");
     if (header?.startsWith("Basic ")) {
@@ -441,7 +416,7 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
       if (id !== null && id !== basicId) throw new OAuthError(401, "invalid_client", "Conflicting client IDs");
       id = basicId; secret = basicSecret;
     }
-    const client = this.client(id);
+    const client = await this.client(id);
     if (!client) throw new OAuthError(401, "invalid_client", "Unknown client");
     if (client.auth_method !== "none") {
       if (!secret || !client.secret_digest || !sameDigest(digest(secret), client.secret_digest)) {
@@ -451,14 +426,15 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
     return client;
   }
 
-  private issue(source: { family: string; client_id: string; actor: string; key_digest: string; resource: string; scope: string }) {
+  private async issue(source: { family: string; client_id: string; actor: string; key_digest: string; resource: string; scope: string },
+                      db: Db = this.db) {
     const now = Date.now();
     const access = newSecret(), refresh = newSecret();
-    this.q.insertToken.run(digest(access), "access", source.family, source.client_id, source.actor,
-      source.key_digest, source.resource, source.scope, now + ACCESS_TTL);
-    this.q.insertToken.run(digest(refresh), "refresh", source.family, source.client_id, source.actor,
-      source.key_digest, source.resource, source.scope, now + REFRESH_TTL);
-    this.q.touchClient.run(now, source.client_id);
+    const { family, client_id, actor, key_digest, resource, scope } = source;
+    await db`INSERT INTO oauth_tokens(token_digest,kind,family,client_id,actor,key_digest,resource,scope,expires_at) VALUES
+      (${digest(access)},'access',${family},${client_id},${actor},${key_digest},${resource},${scope},${now + ACCESS_TTL}),
+      (${digest(refresh)},'refresh',${family},${client_id},${actor},${key_digest},${resource},${scope},${now + REFRESH_TTL})`;
+    await db`UPDATE oauth_clients SET last_used_at=${now} WHERE client_id=${client_id}`;
     return Response.json({
       access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL / 1000,
       refresh_token: refresh, scope: source.scope,
@@ -467,7 +443,7 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
 
   private async tokenEndpoint(request: Request): Promise<Response> {
     const get = await this.form(request);
-    const client = this.authenticateClient(request, get);
+    const client = await this.authenticateClient(request, get);
     const grant = get("grant_type");
     const resource = get("resource");
     if (resource !== null && resource !== "" && resource !== this.resource) {
@@ -476,14 +452,15 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
     if (grant === "authorization_code") {
       const code = get("code"), verifier = get("code_verifier");
       if (!code || !verifier) throw new OAuthError(400, "invalid_request", "code and code_verifier are required");
-      const row = this.q.code.get(digest(code));
+      const [found] = await this.db`SELECT * FROM oauth_codes WHERE code_digest=${digest(code)}`;
+      const row = found && { ...found, expires_at: Number(found.expires_at) } as CodeRow;
       if (!row || row.client_id !== client.client_id) throw new OAuthError(400, "invalid_grant", "Unknown authorization code");
-      if (row.used) {
-        // Replay: revoke everything issued from this code.
-        this.q.revokeFamily.run(row.family);
+      // Consume atomically; a replay revokes everything issued from this code.
+      const consumed = await this.db`UPDATE oauth_codes SET used=true WHERE code_digest=${row.code_digest} AND NOT used RETURNING code_digest`;
+      if (row.used || consumed.length !== 1) {
+        await this.revokeFamily(row.family);
         throw new OAuthError(400, "invalid_grant", "Authorization code already used");
       }
-      if (this.q.useCode.run(row.code_digest).changes !== 1) throw new OAuthError(400, "invalid_grant", "Authorization code already used");
       if (row.expires_at <= Date.now()) throw new OAuthError(400, "invalid_grant", "Authorization code expired");
       const redirect = get("redirect_uri");
       if (redirect !== null ? redirect !== row.redirect_uri
@@ -495,12 +472,12 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
         throw new OAuthError(400, "invalid_grant", "PKCE verification failed");
       }
       if (!this.auth.hasKey(row.key_digest)) throw new OAuthError(400, "invalid_grant", "The actor token was rotated");
-      return this.issue(row);
+      return await this.issue(row);
     }
     if (grant === "refresh_token") {
       const token = get("refresh_token");
       if (!token) throw new OAuthError(400, "invalid_request", "refresh_token is required");
-      const row = this.q.token.get(digest(token));
+      const row = await this.tokenRow(token);
       if (!row || row.kind !== "refresh" || row.client_id !== client.client_id) {
         throw new OAuthError(400, "invalid_grant", "Unknown refresh token");
       }
@@ -509,16 +486,17 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
         throw new OAuthError(400, "invalid_scope", "Only the tickets scope is available");
       }
       if (row.revoked || row.expires_at <= Date.now()) throw new OAuthError(400, "invalid_grant", "Refresh token expired or revoked");
-      if (row.used || this.q.useToken.run(row.token_digest).changes !== 1) {
+      const used = row.used ? [] : await this.db`UPDATE oauth_tokens SET used=true WHERE token_digest=${row.token_digest} AND NOT used RETURNING token_digest`;
+      if (used.length !== 1) {
         // Reuse of a rotated refresh token: assume theft, revoke the whole family.
-        this.q.revokeFamily.run(row.family);
+        await this.revokeFamily(row.family);
         throw new OAuthError(400, "invalid_grant", "Refresh token already used");
       }
       if (!this.auth.hasKey(row.key_digest)) {
-        this.q.revokeFamily.run(row.family);
+        await this.revokeFamily(row.family);
         throw new OAuthError(400, "invalid_grant", "The actor token was rotated");
       }
-      return this.issue(row);
+      return await this.issue(row);
     }
     throw new OAuthError(400, "unsupported_grant_type", "Use authorization_code or refresh_token");
   }
@@ -526,13 +504,13 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
   // ---- RFC 7009 revocation ----
   private async revoke(request: Request): Promise<Response> {
     const get = await this.form(request);
-    const client = this.authenticateClient(request, get);
+    const client = await this.authenticateClient(request, get);
     const token = get("token");
     if (!token) throw new OAuthError(400, "invalid_request", "token is required");
-    const row = this.q.token.get(digest(token));
+    const row = await this.tokenRow(token);
     if (row && row.client_id === client.client_id) {
-      if (row.kind === "refresh") this.q.revokeFamily.run(row.family);
-      else this.q.revokeToken.run(row.token_digest);
+      if (row.kind === "refresh") await this.revokeFamily(row.family);
+      else await this.db`UPDATE oauth_tokens SET revoked=true WHERE token_digest=${row.token_digest}`;
     }
     return new Response(null, { status: 200, headers: { ...NO_STORE, ...CORS } });
   }

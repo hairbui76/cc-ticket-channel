@@ -1,0 +1,454 @@
+// Broker core on PostgreSQL: ticket operations, the append-only events log, operator messages,
+// watcher presence and the one-session-per-actor pin. Every state change runs in one transaction
+// that also writes its events row; WebSocket and SSE pushes happen only after the commit.
+import type { ServerWebSocket } from "bun";
+import { Auth, Identity, RequestError, coordinator, isObject } from "./auth";
+import { CodeEngine } from "./code-mode";
+import {
+  type Db, type Event, type Message, type Sql, type Status, type Ticket,
+  TICKET_COLUMNS, eventRow, iso, messageRow, ticketRow,
+} from "./db";
+
+export const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+export const sessionId = /^[A-Za-z0-9-]{8,64}$/;
+export const MESSAGE_MAX = 12000;
+
+type EventRow = { id: string; worker: string; status: Status };
+export type Delivery = EventRow & { kind: "assigned" | "recover" | "result" };
+export type ClientKind = "claude-channel" | "codex-worker" | "unknown";
+export type Watcher = Identity & {
+  client: ClientKind;
+  session: string;
+  expiryTimer?: ReturnType<typeof setTimeout>;
+  /** Message ids already sent on this socket, so replay and live pushes never duplicate. */
+  sent: Set<number>;
+};
+export type Presence = { online: boolean; client: ClientKind | null; last_seen: string | null };
+export type SessionInfo = {
+  actor: string; session_id_short: string; kind: string; pinned_at: string; last_seen_at: string; online: boolean;
+};
+export type Worker = {
+  id: string; online: boolean; client: ClientKind | null; current_ticket: string | null;
+  last_seen: string | null; session: SessionInfo | null;
+};
+
+type Push =
+  | { type: "ticket"; delivery: Delivery }
+  | { type: "event"; event: Event }
+  | { type: "message"; message: Message }
+  | { type: "stop"; worker: string; ticket_id: string; message_id: number | null }
+  | { type: "presence"; actor: string };
+export type Ctx = { db: Db; out: Push[] };
+export type StreamListener = (kind: "event" | "message" | "presence", data: unknown) => void;
+
+const allTools = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "claim_task", "finish_task", "ack_result", "reply"]);
+export const aTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "ack_result", "reply"]);
+export const workerTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "claim_task", "finish_task", "reply"]);
+const missing = () => new RequestError(404, "Ticket not found");
+
+function delivery({ id, worker, status }: EventRow): Delivery {
+  return { id, worker, status, kind: status === "queued" ? "assigned" : status === "running" ? "recover" : "result" };
+}
+
+export function requiredText(args: Record<string, unknown>, name: string, max: number): string {
+  const value = args[name];
+  if (typeof value !== "string" || !value.trim() || [...value].length > max) {
+    throw new RequestError(400, "Invalid or missing text field");
+  }
+  return value;
+}
+
+export const shortSession = (id: string) => id.startsWith("mcp:") ? "mcp:" + id.slice(4, 12) : id.slice(0, 8);
+
+export function clientKind(value: string | null): ClientKind {
+  return value === "claude-channel" || value === "codex-worker" ? value : "unknown";
+}
+
+export class Broker {
+  readonly connected = new Map<string, ServerWebSocket<Watcher> | null>();
+  private presence = new Map<string, Presence>();
+  private listeners = new Set<StreamListener>();
+
+  constructor(readonly sql: Sql, readonly auth: Auth, private engine = new CodeEngine()) {}
+
+  get workers() { return [...this.auth.actors].filter(id => id !== coordinator).sort(); }
+
+  // ---------- transactions and post-commit fan-out ----------
+
+  /** Run fn in one transaction, then push its WebSocket/SSE effects once it has committed. */
+  async transaction<T>(fn: (ctx: Ctx) => Promise<T>): Promise<T> {
+    const out: Push[] = [];
+    const result = await this.sql.begin(tx => fn({ db: tx, out }));
+    await this.flush(out);
+    return result as T;
+  }
+
+  async event(ctx: Ctx, kind: string, actor: string, ticket: string | null, data: Record<string, unknown> = {}) {
+    const [row] = await ctx.db`INSERT INTO events(kind,actor,ticket_id,data) VALUES (${kind},${actor},${ticket},${data}) RETURNING *`;
+    const event = eventRow(row);
+    ctx.out.push({ type: "event", event });
+    return event;
+  }
+
+  subscribe(listener: StreamListener) {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  private stream(kind: "event" | "message" | "presence", data: unknown) {
+    for (const listener of this.listeners) {
+      try { listener(kind, data); } catch { this.listeners.delete(listener); }
+    }
+  }
+
+  private async flush(out: Push[]) {
+    for (const push of out) {
+      try {
+        if (push.type === "ticket") {
+          const { delivery: event } = push;
+          const watcher = this.connected.get(event.kind === "result" ? coordinator : event.worker);
+          if (watcher) this.send(watcher, event);
+        } else if (push.type === "event") {
+          this.stream("event", push.event);
+        } else if (push.type === "message") {
+          const watcher = this.connected.get(push.message.peer);
+          if (watcher && push.message.sender !== push.message.peer) await this.deliver(watcher, push.message);
+          this.stream("message", push.message);
+        } else if (push.type === "stop") {
+          const watcher = this.connected.get(push.worker);
+          if (watcher) this.send(watcher, { kind: "stop", ticket_id: push.ticket_id, message_id: push.message_id });
+        } else {
+          this.stream("presence", await this.worker(push.actor));
+        }
+      } catch (error) {
+        console.error("Ticket broker push failed", error instanceof Error ? error.name : "Unknown error");
+      }
+    }
+  }
+
+  send(ws: ServerWebSocket<Watcher>, event: unknown) {
+    if (ws.data.expires !== undefined && ws.data.expires <= Date.now()) {
+      ws.close(1008, "Access token expired");
+      return false;
+    }
+    // Disconnect a slow recipient. Its still-pending tickets and messages replay on reconnect.
+    if (ws.send(JSON.stringify(event)) <= 0) {
+      ws.close(1013, "Reconnect to replay queued events");
+      return false;
+    }
+    return true;
+  }
+
+  /** Push one operator message to a watcher and record delivered_at when the send succeeds. */
+  private async deliver(ws: ServerWebSocket<Watcher>, message: Message) {
+    if (ws.data.sent.has(message.id)) return;
+    const sent = this.send(ws, {
+      kind: "message", message_id: message.id, peer: message.peer, sender: message.sender, body: message.body,
+      ticket_id: message.ticket_id, note: message.kind === "note", at: message.at,
+    });
+    if (!sent) return;
+    ws.data.sent.add(message.id);
+    const [row] = await this.sql`UPDATE messages SET delivered_at=now() WHERE id=${message.id} AND delivered_at IS NULL RETURNING delivered_at`;
+    if (row) message.delivered_at = iso(row.delivered_at);
+  }
+
+  // ---------- ticket operations ----------
+
+  private async lookup(db: Db, id: string): Promise<Ticket | undefined> {
+    const [row] = await db.unsafe(`SELECT ${TICKET_COLUMNS} FROM tickets WHERE id=$1`, [id]);
+    return row ? ticketRow(row) : undefined;
+  }
+
+  /**
+   * One broker operation inside an open transaction. actor decides permissions; by is the audit
+   * actor written to events (the dashboard acts as A's permissions but records "operator").
+   */
+  async operate(ctx: Ctx, actor: string, op: string, args: unknown, by = actor): Promise<unknown> {
+    const { db } = ctx;
+    const lead = actor === coordinator;
+    if (!isObject(args)) throw new RequestError(400, "Expected a JSON object");
+    if (!allTools.has(op)) throw new RequestError(404, "Unknown operation");
+    if (op === "list_workers") {
+      if (!lead) throw new RequestError(403, "Coordinator only");
+      return { workers: this.workers.map(id => ({ id, online: !!this.connected.get(id) })) };
+    }
+    if (op === "list_tasks") {
+      const limit = args.limit === undefined ? 30 : args.limit;
+      const offset = args.offset === undefined ? 0 : args.offset;
+      if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 100
+          || typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
+        throw new RequestError(400, "Expected limit 1..100 and a nonnegative safe integer offset");
+      }
+      const columns = "seq,id,worker,status,acknowledged,created_at,claimed_at,finished_at,acked_at";
+      const rows = lead
+        ? await db.unsafe(`SELECT ${columns} FROM tickets ORDER BY seq DESC LIMIT $1 OFFSET $2`, [limit, offset])
+        : await db.unsafe(`SELECT ${columns} FROM tickets WHERE worker=$1 ORDER BY seq DESC LIMIT $2 OFFSET $3`, [actor, limit, offset]);
+      return { tasks: rows.map((row: any) => {
+        const { body: _b, result: _r, ...rest } = ticketRow({ ...row, body: "", result: null });
+        return rest;
+      }) };
+    }
+    if (op === "reply") return this.reply(ctx, actor, args);
+    const { id } = args;
+    if (typeof id !== "string" || !ticketId.test(id)) throw new RequestError(400, "Expected a short ASCII ticket ID");
+    if (op === "assign_task") {
+      if (!lead) throw new RequestError(403, "Coordinator only");
+      const { worker } = args;
+      if (typeof worker !== "string" || worker === coordinator || !this.auth.actors.has(worker)) {
+        throw new RequestError(400, "Unknown worker ID");
+      }
+      const body = requiredText(args, "body", 8000);
+      const [created] = await db.unsafe(
+        `INSERT INTO tickets(id,worker,body) VALUES ($1,$2,$3) ON CONFLICT (id) DO NOTHING RETURNING ${TICKET_COLUMNS}`,
+        [id, worker, body]);
+      if (created) {
+        await this.event(ctx, "assigned", by, id, { worker, body });
+        ctx.out.push({ type: "ticket", delivery: delivery({ id, worker, status: "queued" }) });
+        return ticketRow(created);
+      }
+      const row = (await this.lookup(db, id))!;
+      if (row.worker !== worker || row.body !== body) {
+        throw new RequestError(409, "ID already belongs to a different assignment");
+      }
+      return row;
+    }
+    const row = await this.lookup(db, id);
+    if (!row || (!lead && row.worker !== actor)) throw missing();
+    if (op === "get_task") return row;
+    if (op === "ack_result") {
+      if (!lead) throw new RequestError(403, "Coordinator only");
+      if (row.status !== "done" && row.status !== "failed") throw new RequestError(409, "No result yet");
+      const [acked] = await db.unsafe(`UPDATE tickets SET acknowledged=true, acked_at=now()
+        WHERE id=$1 AND status IN ('done','failed') AND NOT acknowledged RETURNING ${TICKET_COLUMNS}`, [id]);
+      if (acked) {
+        await this.event(ctx, "acked", by, id);
+        return ticketRow(acked);
+      }
+      return { ...row, acknowledged: 1 };
+    }
+    if (row.worker !== actor) throw new RequestError(403, "Assigned worker only");
+    if (op === "claim_task") {
+      const [claimed] = await db`UPDATE tickets SET status='running', claimed_at=now()
+        WHERE id=${id} AND status='queued' RETURNING body`;
+      if (!claimed) {
+        const current = await this.lookup(db, id);
+        return { claimed_now: false, status: current?.status ?? row.status };
+      }
+      await this.event(ctx, "claimed", by, id);
+      return { claimed_now: true, status: "running", body: claimed.body };
+    }
+    const { status } = args;
+    if (status !== "done" && status !== "failed") throw new RequestError(400, "Expected done or failed");
+    const result = requiredText(args, "result", 12000);
+    const [finished] = await db.unsafe(`UPDATE tickets SET status=$2, result=$3, finished_at=now()
+      WHERE id=$1 AND status='running' RETURNING ${TICKET_COLUMNS}`, [id, status, result]);
+    if (finished) {
+      await this.event(ctx, "finished", by, id, { status, result });
+      ctx.out.push({ type: "ticket", delivery: delivery({ id, worker: row.worker, status }) });
+      return ticketRow(finished);
+    }
+    const current = (await this.lookup(db, id)) ?? row;
+    if (current.status !== status || current.result !== result) {
+      throw new RequestError(409, "Claim the ticket first; a final result is immutable");
+    }
+    return current;
+  }
+
+  private async optionalTicket(db: Db, value: unknown): Promise<string | null> {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== "string" || !ticketId.test(value)) throw new RequestError(400, "Expected a short ASCII ticket ID");
+    if (!await this.lookup(db, value)) throw missing();
+    return value;
+  }
+
+  /** reply: an actor's answer in its own conversation with the operator. */
+  private async reply(ctx: Ctx, actor: string, args: Record<string, unknown>) {
+    const body = requiredText(args, "body", MESSAGE_MAX);
+    const ticket = await this.optionalTicket(ctx.db, args.ticket_id);
+    // The operator reads it from the dashboard, so it is delivered once stored.
+    const message = await this.insertMessage(ctx, actor, actor, "chat", body, ticket, true);
+    await this.event(ctx, "message", actor, ticket, { message_id: message.id, peer: actor, sender: actor });
+    return { id: message.id, at: message.at };
+  }
+
+  private async insertMessage(ctx: Ctx, peer: string, sender: string, kind: "chat" | "note", body: string,
+                              ticket: string | null, delivered = false): Promise<Message> {
+    const [row] = await ctx.db`INSERT INTO messages(peer,sender,kind,body,ticket_id,delivered_at)
+      VALUES (${peer},${sender},${kind},${body},${ticket},${delivered ? new Date() : null}) RETURNING *`;
+    const message = messageRow(row);
+    ctx.out.push({ type: "message", message });
+    return message;
+  }
+
+  /** A system note in A's thread, also pushed to A's watcher. */
+  private async note(ctx: Ctx, body: string, ticket: string | null) {
+    const note = await this.insertMessage(ctx, coordinator, "operator", "note", body, ticket);
+    await this.event(ctx, "note", "operator", ticket, { message_id: note.id });
+    return note;
+  }
+
+  /** Operator chat from the dashboard. A message to a worker also leaves a note for A. */
+  async operatorMessage(peer: string, body: string, ticketValue: unknown) {
+    return this.transaction(async ctx => {
+      const ticket = await this.optionalTicket(ctx.db, ticketValue);
+      const message = await this.insertMessage(ctx, peer, "operator", "chat", body, ticket);
+      await this.event(ctx, "message", "operator", ticket, { message_id: message.id, peer, sender: "operator" });
+      const note = peer === coordinator ? null
+        : await this.note(ctx, `Operator messaged ${peer}${ticket ? ` on ${ticket}` : ""}: ${body}`, ticket);
+      return { message, note };
+    });
+  }
+
+  /** Stop a running ticket: a stop event for a Codex worker, otherwise an operator message. */
+  async stop(worker: string, ticket: string) {
+    return this.transaction(async ctx => {
+      const [row] = await ctx.db`SELECT status FROM tickets WHERE id=${ticket} AND worker=${worker} FOR UPDATE`;
+      if (!row || row.status !== "running") throw new RequestError(409, "That ticket is not running on this worker");
+      const codex = this.connected.get(worker)?.data.client === "codex-worker";
+      let message: Message | null = null;
+      if (codex) {
+        ctx.out.push({ type: "stop", worker, ticket_id: ticket, message_id: null });
+      } else {
+        message = await this.insertMessage(ctx, worker, "operator", "chat", `Operator asks you to stop work on ${ticket}`, ticket);
+        await this.event(ctx, "message", "operator", ticket, { message_id: message.id, peer: worker, sender: "operator" });
+      }
+      await this.event(ctx, "stop", "operator", ticket, { worker });
+      await this.note(ctx, `Operator asked ${worker} to stop work on ${ticket}`, ticket);
+      return { ok: true as const, delivered: codex ? "stop" as const : "message" as const };
+    });
+  }
+
+  /** The single write path for /v1/tools/* and MCP tools/call. */
+  async dispatch(identity: Identity, op: string, args: unknown): Promise<unknown> {
+    if (identity.expires !== undefined && identity.expires <= Date.now()) {
+      throw new RequestError(401, "Access token expired");
+    }
+    if (op !== "execute") return this.transaction(ctx => this.operate(ctx, identity.actor, op, args));
+    const source = CodeEngine.check(isObject(args) ? args.code : undefined);
+    const operations = identity.actor === coordinator ? aTools : workerTools;
+    // The whole script runs in one transaction: any failure rolls back every call.
+    return this.transaction(ctx => this.engine.run(source, operations,
+      (name, callArgs) => this.operate(ctx, identity.actor, name, callArgs)));
+  }
+
+  // ---------- sessions and presence ----------
+
+  /**
+   * Pin the actor to this session on first access; reject any other session with 409. The pin
+   * survives disconnects and restarts, and only a dashboard reset removes it.
+   */
+  async pin(actor: string, session: string, kind: "channel" | "codex" | "mcp") {
+    const rows = await this.sql`INSERT INTO actor_sessions(actor,session_id,kind) VALUES (${actor},${session},${kind})
+      ON CONFLICT (actor) DO UPDATE SET last_seen_at=now() WHERE actor_sessions.session_id=EXCLUDED.session_id
+      RETURNING actor`;
+    this.touch(actor);
+    if (rows.length) return;
+    const out: Push[] = [];
+    await this.event({ db: this.sql, out }, "session_rejected", actor, null,
+      { session_id_short: shortSession(session), kind });
+    await this.flush(out);
+    throw new RequestError(409, `${actor} is pinned to another session; reset it from the dashboard`);
+  }
+
+  async resetSession(actor: string) {
+    if (!this.auth.actors.has(actor)) throw new RequestError(404, "Unknown actor");
+    await this.transaction(async ctx => {
+      const [removed] = await ctx.db`DELETE FROM actor_sessions WHERE actor=${actor} RETURNING session_id`;
+      await this.event(ctx, "session_reset", "operator", null,
+        { actor, session_id_short: removed ? shortSession(removed.session_id) : null });
+    });
+    this.connected.get(actor)?.close(4000, "Session reset by operator");
+    return { ok: true, actor };
+  }
+
+  async sessions(): Promise<SessionInfo[]> {
+    const rows = await this.sql`SELECT * FROM actor_sessions ORDER BY actor`;
+    return rows.map((row: any) => this.sessionInfo(row));
+  }
+
+  private sessionInfo(row: any): SessionInfo {
+    return { actor: row.actor, session_id_short: shortSession(row.session_id), kind: row.kind,
+      pinned_at: iso(row.pinned_at)!, last_seen_at: iso(row.last_seen_at)!, online: !!this.connected.get(row.actor) };
+  }
+
+  touch(actor: string) {
+    const current = this.presence.get(actor) ?? { online: false, client: null, last_seen: null };
+    this.presence.set(actor, { ...current, last_seen: new Date().toISOString() });
+  }
+
+  presenceOf(actor: string): Presence {
+    const current = this.presence.get(actor) ?? { online: false, client: null, last_seen: null };
+    return { ...current, online: !!this.connected.get(actor) };
+  }
+
+  /** The dashboard's Worker shape for one actor (A included, for presence events). */
+  async worker(id: string): Promise<Worker> {
+    return (await this.workerList([id]))[0];
+  }
+
+  async workerList(ids = this.workers): Promise<Worker[]> {
+    const running = await this.sql`SELECT DISTINCT ON (worker) worker, id FROM tickets WHERE status='running'
+      ORDER BY worker, claimed_at DESC NULLS LAST, seq DESC`;
+    const current = new Map<string, string>(running.map((r: any) => [r.worker, r.id]));
+    const pins = new Map<string, SessionInfo>((await this.sql`SELECT * FROM actor_sessions`).map((r: any) => [r.actor, this.sessionInfo(r)]));
+    return ids.map(id => {
+      const p = this.presenceOf(id);
+      return { id, online: p.online, client: p.client, current_ticket: current.get(id) ?? null,
+        last_seen: p.last_seen, session: pins.get(id) ?? null };
+    });
+  }
+
+  private async presenceChange(ws: ServerWebSocket<Watcher>, online: boolean) {
+    const { actor, client } = ws.data;
+    this.presence.set(actor, { online, client, last_seen: new Date().toISOString() });
+    const out: Push[] = [];
+    await this.event({ db: this.sql, out }, "presence", actor, null, { worker: actor, online, client });
+    out.push({ type: "presence", actor });
+    await this.flush(out);
+  }
+
+  // ---------- WebSocket lifecycle ----------
+
+  async opened(ws: ServerWebSocket<Watcher>) {
+    const { actor } = ws.data;
+    this.connected.set(actor, ws);
+    if (ws.data.expires !== undefined) {
+      const scheduleExpiry = () => {
+        const remaining = ws.data.expires! - Date.now();
+        if (remaining <= 0) ws.close(1008, "Access token expired");
+        else ws.data.expiryTimer = setTimeout(scheduleExpiry, Math.min(remaining, 2_147_483_647));
+      };
+      scheduleExpiry();
+    }
+    try {
+      await this.presenceChange(ws, true);
+      // Ticket replays first, then pending operator messages, oldest first.
+      const rows: EventRow[] = actor === coordinator
+        ? await this.sql`SELECT id,worker,status FROM tickets WHERE status IN ('done','failed') AND NOT acknowledged ORDER BY seq`
+        : await this.sql`SELECT id,worker,status FROM tickets WHERE worker=${actor} AND status IN ('queued','running') ORDER BY seq`;
+      for (const row of rows) {
+        if (ws.readyState !== WebSocket.OPEN || !this.send(ws, delivery(row))) return;
+      }
+      const pending = await this.sql`SELECT * FROM messages WHERE peer=${actor} AND sender='operator'
+        AND delivered_at IS NULL ORDER BY id`;
+      for (const row of pending) {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        const message = messageRow(row);
+        await this.deliver(ws, message);
+        if (!message.delivered_at) return;
+        this.stream("message", message);
+      }
+    } catch (error) {
+      console.error("Ticket broker replay failed", error instanceof Error ? error.name : "Unknown error");
+      ws.close(1011, "Replay failed");
+    }
+  }
+
+  async closed(ws: ServerWebSocket<Watcher>) {
+    clearTimeout(ws.data.expiryTimer);
+    if (this.connected.get(ws.data.actor) !== ws) return;
+    this.connected.delete(ws.data.actor);
+    try { await this.presenceChange(ws, false); }
+    catch (error) { console.error("Ticket broker presence failed", error instanceof Error ? error.name : "Unknown error"); }
+  }
+}

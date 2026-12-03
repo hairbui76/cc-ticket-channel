@@ -1,154 +1,38 @@
-import { Database } from "bun:sqlite";
-import type { ServerWebSocket } from "bun";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { getQuickJS } from "quickjs-emscripten";
-import { Auth, Identity, RequestError, coordinator, isObject, provision } from "./auth";
-import { executeCode } from "./code-mode";
+import { Auth, Identity, RequestError, SignInLimiter, provision } from "./auth";
+import { Broker, type Watcher, clientKind, sessionId } from "./core";
+import { Dashboard } from "./dashboard";
+import { connect, databaseUrl, migrate } from "./db";
 import { handleMcp } from "./mcp";
+import { migrateSqlite } from "./migrate-sqlite";
 import { OAuthServer, SCOPE, validPublicUrl } from "./oauth";
 
-const schema = `
-PRAGMA journal_mode=WAL;
-PRAGMA busy_timeout=1000;
-CREATE TABLE IF NOT EXISTS tickets (
-  id TEXT PRIMARY KEY, worker TEXT NOT NULL, body TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'queued', result TEXT,
-  acknowledged INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS worker_pending ON tickets(worker) WHERE status IN ('queued','running');
-CREATE INDEX IF NOT EXISTS result_pending ON tickets(acknowledged) WHERE status IN ('done','failed');
-`;
-const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
-type Status = "queued" | "running" | "done" | "failed";
-type EventRow = { id: string; worker: string; status: Status };
-type Ticket = EventRow & { body: string; result: string | null; acknowledged: number };
-type Delivery = EventRow & { kind: "assigned" | "recover" | "result" };
-type Watcher = Identity & { expiryTimer?: ReturnType<typeof setTimeout> };
+type RemoteOptions = { publicUrl?: string; allowOrigins: string[] };
 
-const allTools = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "claim_task", "finish_task", "ack_result"]);
-const aTools = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "ack_result"]);
-const workerTools = new Set(["list_tasks", "get_task", "claim_task", "finish_task"]);
-const missing = () => new RequestError(404, "Ticket not found");
-
-function delivery({ id, worker, status }: EventRow): Delivery {
-  return { id, worker, status, kind: status === "queued" ? "assigned" : status === "running" ? "recover" : "result" };
-}
-
-function requiredText(args: Record<string, unknown>, name: string, max: number): string {
-  const value = args[name];
-  if (typeof value !== "string" || !value.trim() || [...value].length > max) {
-    throw new RequestError(400, "Invalid or missing text field");
+/** The per-process session id that /v1 clients send on every request. */
+function v1Session(headers: Headers): string {
+  const value = headers.get("x-ticket-session");
+  if (value === null || !sessionId.test(value)) {
+    throw new RequestError(400, "Send X-Ticket-Session with this process's session id");
   }
   return value;
 }
 
-type RemoteOptions = { publicUrl?: string; allowOrigins: string[] };
-
-async function serve(auth: Auth, path: string, address: { unix: string } | { hostname: string; port: number },
+async function serve(auth: Auth, url: string, address: { unix: string } | { hostname: string; port: number },
                      remote: RemoteOptions = { allowOrigins: [] }) {
-  const engine = await getQuickJS();
-  const db = new Database(path, { strict: true });
-  db.exec(schema);
-  const oauth = remote.publicUrl ? new OAuthServer(db, auth, remote.publicUrl) : undefined;
-  if (oauth) setInterval(() => oauth.purge(), 60 * 60 * 1000).unref();
+  const sql = connect(url);
+  await migrate(sql);
+  const broker = new Broker(sql, auth);
+  const limiter = new SignInLimiter();
+  const oauth = remote.publicUrl ? new OAuthServer(sql, auth, remote.publicUrl, limiter) : undefined;
+  if (oauth) {
+    await oauth.purge();
+    setInterval(() => oauth.purge().catch(() => console.error("OAuth purge failed")), 60 * 60 * 1000).unref();
+  }
+  const dashboard = new Dashboard(broker, limiter, remote.publicUrl?.startsWith("https:") ?? false);
   const allowedOrigins = new Set([...(oauth ? [oauth.issuer] : []), ...remote.allowOrigins]);
-  const lookup = db.query<Ticket, [string]>("SELECT id,worker,body,status,result,acknowledged FROM tickets WHERE id=?");
-  const insert = db.query("INSERT INTO tickets(id,worker,body) VALUES (?,?,?)");
-  const claim = db.query("UPDATE tickets SET status='running' WHERE id=?");
-  const finish = db.query("UPDATE tickets SET status=?,result=? WHERE id=?");
-  const ack = db.query("UPDATE tickets SET acknowledged=1 WHERE id=?");
-  const listAll = db.query("SELECT id,worker,status,acknowledged FROM tickets ORDER BY rowid DESC LIMIT ? OFFSET ?");
-  const listWorker = db.query("SELECT id,worker,status,acknowledged FROM tickets WHERE worker=? ORDER BY rowid DESC LIMIT ? OFFSET ?");
-  const pendingResults = db.query<EventRow, []>("SELECT id,worker,status FROM tickets WHERE status IN ('done','failed') AND acknowledged=0 ORDER BY rowid");
-  const pendingWorker = db.query<EventRow, [string]>("SELECT id,worker,status FROM tickets WHERE worker=? AND status IN ('queued','running') ORDER BY rowid");
-  const connected = new Map<string, ServerWebSocket<Watcher> | null>();
-
-  function operate(actor: string, op: string, args: unknown, events: Delivery[]) {
-    const lead = actor === coordinator;
-    if (!isObject(args)) throw new RequestError(400, "Expected a JSON object");
-    if (!allTools.has(op)) throw new RequestError(404, "Unknown operation");
-    if (op === "list_workers") {
-      if (!lead) throw new RequestError(403, "Coordinator only");
-      return { workers: [...auth.actors].filter(id => id !== coordinator).sort()
-        .map(id => ({ id, online: !!connected.get(id) })) };
-    }
-    if (op === "list_tasks") {
-      const limit = args.limit === undefined ? 30 : args.limit;
-      const offset = args.offset === undefined ? 0 : args.offset;
-      if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 100
-          || typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
-        throw new RequestError(400, "Expected limit 1..100 and a nonnegative safe integer offset");
-      }
-      return { tasks: lead ? listAll.all(limit, offset) : listWorker.all(actor, limit, offset) };
-    }
-    const { id } = args;
-    if (typeof id !== "string" || !ticketId.test(id)) throw new RequestError(400, "Expected a short ASCII ticket ID");
-    const row = lookup.get(id);
-    if (op === "assign_task") {
-      if (!lead) throw new RequestError(403, "Coordinator only");
-      const { worker } = args;
-      if (typeof worker !== "string" || worker === coordinator || !auth.actors.has(worker)) {
-        throw new RequestError(400, "Unknown worker ID");
-      }
-      const body = requiredText(args, "body", 8000);
-      if (row) {
-        if (row.worker !== worker || row.body !== body) {
-          throw new RequestError(409, "ID already belongs to a different assignment");
-        }
-        return row;
-      }
-      insert.run(id, worker, body);
-      events.push(delivery({ id, worker, status: "queued" }));
-      return { id, worker, body, status: "queued", result: null, acknowledged: 0 };
-    }
-    if (!row || (!lead && row.worker !== actor)) throw missing();
-    if (op === "get_task") return row;
-    if (op === "ack_result") {
-      if (!lead) throw new RequestError(403, "Coordinator only");
-      if (row.status !== "done" && row.status !== "failed") throw new RequestError(409, "No result yet");
-      ack.run(id);
-      return { ...row, acknowledged: 1 };
-    }
-    if (row.worker !== actor) throw new RequestError(403, "Assigned worker only");
-    if (op === "claim_task") {
-      if (row.status !== "queued") return { claimed_now: false, status: row.status };
-      claim.run(id);
-      return { claimed_now: true, status: "running", body: row.body };
-    }
-    const { status } = args;
-    if (status !== "done" && status !== "failed") throw new RequestError(400, "Expected done or failed");
-    const result = requiredText(args, "result", 12000);
-    if (row.status === "running") {
-      finish.run(status, result, id);
-      events.push(delivery({ id, worker: row.worker, status }));
-      return { ...row, status, result };
-    }
-    if (row.status !== status || row.result !== result) {
-      throw new RequestError(409, "Claim the ticket first; a final result is immutable");
-    }
-    return row;
-  }
-
-  const batch = db.transaction((actor: string, source: unknown, events: Delivery[]) =>
-    executeCode(engine, source, actor === coordinator ? aTools : workerTools,
-      (op, args) => operate(actor, op, args, events)));
-
-  /** The single write path for /v1/tools/* and MCP tools/call: run, then push events to watchers. */
-  function dispatch(identity: Identity, op: string, args: unknown) {
-    if (identity.expires !== undefined && identity.expires <= Date.now()) {
-      throw new RequestError(401, "Access token expired");
-    }
-    const events: Delivery[] = [];
-    const response = op === "execute"
-      ? batch.immediate(identity.actor, isObject(args) ? args.code : undefined, events)
-      : operate(identity.actor, op, args, events);
-    for (const event of events) {
-      const watcher = connected.get(event.kind === "result" ? coordinator : event.worker);
-      if (watcher) send(watcher, event);
-    }
-    return response;
-  }
+  const dispatch = (identity: Identity, op: string, args: unknown) => broker.dispatch(identity, op, args);
 
   function challenge(message: string, headers: Record<string, string>) {
     const value = oauth
@@ -176,31 +60,21 @@ async function serve(auth: Auth, path: string, address: { unix: string } | { hos
     try {
       const header = request.headers.get("authorization");
       const token = header?.startsWith("Bearer ") ? header.slice(7) : "";
-      const viaOAuth = token && oauth && !auth.staticKey(token) ? oauth.verifyAccess(token) : undefined;
-      if (viaOAuth) identity = viaOAuth;
+      const isStatic = !!token && !!auth.staticKey(token);
+      const viaOAuth = token && oauth && !isStatic ? await oauth.verifyAccess(token) : undefined;
+      if (viaOAuth) identity = { ...viaOAuth, session: "mcp:" + viaOAuth.family };
       else {
         const credentials = auth.identify(request.headers);
-        identity = credentials instanceof Promise ? await credentials : credentials;
+        const found = credentials instanceof Promise ? await credentials : credentials;
+        identity = { ...found, session: isStatic ? "mcp:static" : "mcp:external" };
       }
+      await broker.pin(identity.actor, identity.session!, "mcp");
       return await handleMcp(request, identity, dispatch, cors);
     } catch (error) {
       if (error instanceof RequestError && error.status === 401) return challenge(error.message, cors);
       if (error instanceof RequestError) return Response.json({ error: error.message }, { status: error.status, headers: cors });
       throw error;
     }
-  }
-
-  function send(ws: ServerWebSocket<Watcher>, event: Delivery) {
-    if (ws.data.expires !== undefined && ws.data.expires <= Date.now()) {
-      ws.close(1008, "Access token expired");
-      return false;
-    }
-    // Disconnect a slow recipient. Its still-pending events will replay from SQLite.
-    if (ws.send(JSON.stringify(event)) <= 0) {
-      ws.close(1013, "Reconnect to replay queued events");
-      return false;
-    }
-    return true;
   }
 
   const app = Bun.serve<Watcher>({
@@ -214,22 +88,27 @@ async function serve(auth: Auth, path: string, address: { unix: string } | { hos
           if (handled) return handled;
         }
         if (url.pathname === "/mcp") return await mcpRoute(request);
+        const page = await dashboard.handle(request, url, server);
+        if (page) return page;
         const isSocket = request.method === "GET" && url.pathname === "/v1/events";
         const tool = request.method === "POST" && /^\/v1\/tools\/([a-z_]+)$/.exec(url.pathname);
         if (!isSocket && !tool) throw new RequestError(404, "Unknown endpoint");
         const credentials = auth.identify(request.headers);
         const identity = credentials instanceof Promise ? await credentials : credentials;
+        const session = v1Session(request.headers);
+        const client = clientKind(request.headers.get("x-ticket-client"));
+        await broker.pin(identity.actor, session, client === "codex-worker" ? "codex" : "channel");
         if (isSocket) {
-          if (connected.has(identity.actor)) throw new RequestError(409, "This identity already has a watcher");
-          connected.set(identity.actor, null);
-          if (server.upgrade(request, { data: identity })) return;
-          connected.delete(identity.actor);
+          if (broker.connected.has(identity.actor)) throw new RequestError(409, "This identity already has a watcher");
+          broker.connected.set(identity.actor, null);
+          if (server.upgrade(request, { data: { ...identity, session, client, sent: new Set<number>() } })) return;
+          broker.connected.delete(identity.actor);
           throw new RequestError(400, "Expected a WebSocket upgrade");
         }
         let args: unknown;
         try { args = await request.json(); }
         catch { throw new RequestError(400, "Invalid JSON"); }
-        return Response.json(dispatch(identity, tool ? tool[1] : "", args));
+        return Response.json(await broker.dispatch({ ...identity, session }, tool ? tool[1] : "", args));
       } catch (error) {
         if (error instanceof RequestError) return Response.json({ error: error.message }, { status: error.status });
         console.error("Ticket broker request failed", error instanceof Error ? error.name : "Unknown error");
@@ -240,23 +119,8 @@ async function serve(auth: Auth, path: string, address: { unix: string } | { hos
       maxPayloadLength: 4096,
       idleTimeout: 60,
       sendPings: true,
-      open(ws) {
-        connected.set(ws.data.actor, ws);
-        if (ws.data.expires !== undefined) {
-          const scheduleExpiry = () => {
-            const remaining = ws.data.expires! - Date.now();
-            if (remaining <= 0) ws.close(1008, "Access token expired");
-            else ws.data.expiryTimer = setTimeout(scheduleExpiry, Math.min(remaining, 2_147_483_647));
-          };
-          scheduleExpiry();
-        }
-        const rows = ws.data.actor === coordinator ? pendingResults.all() : pendingWorker.all(ws.data.actor);
-        for (const row of rows) if (!send(ws, delivery(row))) break;
-      },
-      close(ws) {
-        clearTimeout(ws.data.expiryTimer);
-        if (connected.get(ws.data.actor) === ws) connected.delete(ws.data.actor);
-      },
+      open(ws) { void broker.opened(ws); },
+      close(ws) { void broker.closed(ws); },
       message(ws) { ws.close(1003, "Use HTTP for commands"); },
     },
   });
@@ -265,7 +129,7 @@ async function serve(auth: Auth, path: string, address: { unix: string } | { hos
   if (socket) chmodSync(socket, 0o600);
   async function shutdown() {
     await app.stop(true);
-    db.close();
+    await sql.close();
     if (socket && info) {
       const current = lstatSync(socket, { throwIfNoEntry: false });
       if (current && current.dev === info.dev && current.ino === info.ino) unlinkSync(socket);
@@ -280,18 +144,25 @@ async function serve(auth: Auth, path: string, address: { unix: string } | { hos
 const [command, ...args] = Bun.argv.slice(2);
 const { values } = parseArgs({ args, options: {
   keys: { type: "string" }, worker: { type: "string", multiple: true },
-  "oauth-config": { type: "string" }, db: { type: "string", default: "tickets.sqlite3" },
+  "oauth-config": { type: "string" }, "database-url-file": { type: "string" }, db: { type: "string" },
   host: { type: "string", default: "127.0.0.1" }, port: { type: "string", default: "8765" },
   socket: { type: "string" }, help: { type: "boolean" },
   "public-url": { type: "string" }, "mcp-allow-origin": { type: "string", multiple: true },
 } });
 if (values.help || !command || command === "help" || command === "--help") {
-  console.log("Usage: ticket-broker-ts init|add-worker|serve --keys PATH [--worker ID] [--db PATH] [--host HOST] [--port PORT] [--socket PATH] [--oauth-config PATH] [--public-url URL] [--mcp-allow-origin ORIGIN]");
+  console.log("Usage:\n"
+    + "  ticket-broker-ts init|add-worker --keys PATH [--worker ID]\n"
+    + "  ticket-broker-ts serve --keys PATH [--database-url-file PATH] [--host HOST] [--port PORT] [--socket PATH]\n"
+    + "                   [--oauth-config PATH] [--public-url URL] [--mcp-allow-origin ORIGIN]\n"
+    + "  ticket-broker-ts migrate-sqlite --db OLD.sqlite3 [--database-url-file PATH]\n"
+    + "The database URL comes from --database-url-file or TICKET_DATABASE_URL.");
 } else if (command === "init" || command === "add-worker") {
   const workers = values.worker ?? (command === "init" ? ["B", "C"] : []);
   if (!values.keys || !workers.length) throw new Error("Specify --keys and at least one worker");
   provision(values.keys, workers, command === "add-worker");
 } else if (command === "serve") {
+  if (values.db) throw new Error("--db was removed from serve; use --database-url-file (see migrate-sqlite)");
+  const url = databaseUrl(values["database-url-file"]);
   const auth = new Auth(values.keys, values["oauth-config"]);
   const port = Number(values.port);
   if (!/^\d+$/.test(values.port) || port < 0 || port > 65535) throw new Error("Invalid port");
@@ -301,8 +172,12 @@ if (values.help || !command || command === "help" || command === "--help") {
     return origin;
   });
   const publicUrl = values["public-url"] ? validPublicUrl(values["public-url"]) : undefined;
-  await serve(auth, values.db, values.socket ? { unix: values.socket } : { hostname: values.host, port },
+  await serve(auth, url, values.socket ? { unix: values.socket } : { hostname: values.host, port },
     { publicUrl, allowOrigins });
+} else if (command === "migrate-sqlite") {
+  if (!values.db) throw new Error("Specify --db OLD.sqlite3");
+  const summary = await migrateSqlite(values.db, databaseUrl(values["database-url-file"]));
+  console.log(JSON.stringify(summary));
 } else {
-  throw new Error("Expected init, add-worker or serve");
+  throw new Error("Expected init, add-worker, serve or migrate-sqlite");
 }

@@ -1,49 +1,54 @@
 // End-to-end tests for the remote MCP endpoint and the built-in OAuth server.
-// Each run starts the real broker as a subprocess on a free port.
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+// Each run starts the real broker as a subprocess on a free port, on a throwaway PostgreSQL database.
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
 
-const root = join(import.meta.dir, "..");
 const dir = mkdtempSync(join(tmpdir(), "ticket-remote-"));
 const keys = join(dir, "keys");
-const db = join(dir, "tickets.sqlite3");
+let dbUrl = "";
 let base = "";
-let broker: ReturnType<typeof Bun.spawn> | undefined;
+let broker: Awaited<ReturnType<typeof startBroker>> | undefined;
 let tokens: Record<string, string> = {};
-
-function freePort() {
-  const probe = Bun.serve({ port: 0, fetch: () => new Response() });
-  const port = probe.port;
-  probe.stop(true);
-  return port;
-}
+let cookie = "";
 
 async function start() {
-  const port = freePort();
-  base = `http://127.0.0.1:${port}`;
-  broker = Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", keys, "--db", db, "--port", String(port),
-    "--public-url", base, "--mcp-allow-origin", "http://localhost:6274"], { cwd: root, stdout: "pipe", stderr: "inherit" });
-  const reader = (broker.stdout as ReadableStream<Uint8Array>).getReader();
-  const { value } = await reader.read();
-  reader.releaseLock();
-  expect(new TextDecoder().decode(value)).toContain("Listening");
+  broker = await startBroker(keys, dbUrl, dir, ["--public-url", "{base}", "--mcp-allow-origin", "http://localhost:6274"]);
+  base = broker.base;
   tokens = Object.fromEntries(["A", "B", "C"].map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
 }
 
 async function stop() {
-  broker?.kill();
-  await broker?.exited;
+  await broker?.stop();
+}
+
+/** Dashboard call as the operator (used to reset actor session pins between tests). */
+async function resetSession(actor: string) {
+  const r = await fetch(`${base}/api/actors/${actor}/reset-session`, { method: "POST",
+    headers: { cookie, "x-ticket-dashboard": "1" } });
+  expect(r.status).toBe(200);
 }
 
 beforeAll(async () => {
   const init = Bun.spawnSync(["bun", "ts/broker.ts", "init", "--keys", keys, "--worker", "B", "--worker", "C"], { cwd: root });
   expect(init.exitCode).toBe(0);
+  dbUrl = await createTestDatabase("remote");
   await start();
+  const signIn = await fetch(base + "/api/session", { method: "POST",
+    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.A }) });
+  expect(signIn.status).toBe(200);
+  cookie = signIn.headers.get("set-cookie")!.split(";")[0];
 });
-afterAll(async () => { await stop(); rmSync(dir, { recursive: true, force: true }); });
+afterAll(async () => {
+  await stop();
+  await dropTestDatabase(dbUrl);
+  rmSync(dir, { recursive: true, force: true });
+});
+// One session per actor: every test starts with no pins, as if the owner pressed Reset session.
+beforeEach(async () => { for (const actor of ["A", "B", "C"]) await resetSession(actor); });
 
 let rpcId = 0;
 async function mcp(token: string | undefined, method: string, params?: unknown, extra: Record<string, string> = {}) {
@@ -162,8 +167,8 @@ describe("/mcp with static bearer tokens", () => {
   });
   test("tools are filtered by role", async () => {
     const names = async (t: string) => ((await (await mcp(t, "tools/list")).json()) as any).result.tools.map((x: any) => x.name).sort();
-    expect(await names(tokens.A)).toEqual(["ack_result", "assign_task", "execute", "get_task", "list_tasks", "list_workers"]);
-    expect(await names(tokens.B)).toEqual(["claim_task", "execute", "finish_task", "get_task", "list_tasks"]);
+    expect(await names(tokens.A)).toEqual(["ack_result", "assign_task", "execute", "get_task", "list_tasks", "list_workers", "reply"]);
+    expect(await names(tokens.B)).toEqual(["claim_task", "execute", "finish_task", "get_task", "list_tasks", "reply"]);
     const denied = await (await mcp(tokens.B, "tools/call", { name: "assign_task", arguments: {} })).json() as any;
     expect(denied.error.code).toBe(-32602);
   });
@@ -177,7 +182,8 @@ describe("/mcp with static bearer tokens", () => {
     expect(batch.structuredContent.results).toHaveLength(2);
   });
   test("full ticket round trip and WebSocket push", async () => {
-    const ws = new WebSocket(base.replace("http", "ws") + "/v1/events", { headers: { authorization: "Bearer " + tokens.B } } as any);
+    const ws = new WebSocket(base.replace("http", "ws") + "/v1/events",
+      { headers: { authorization: "Bearer " + tokens.B, "x-ticket-session": crypto.randomUUID() } } as any);
     const event = new Promise<any>((resolve, reject) => {
       ws.onmessage = e => resolve(JSON.parse(String(e.data)));
       ws.onerror = reject;
@@ -186,6 +192,10 @@ describe("/mcp with static bearer tokens", () => {
     await call(tokens.A, "assign_task", { id: "t-1", worker: "B", body: "say hi" });
     expect(await event).toMatchObject({ id: "t-1", worker: "B", kind: "assigned" });
     ws.close();
+    // B's watcher session holds the pin; /mcp is a different session for B until it is reset.
+    const pinned = await (await mcp(tokens.B, "ping")).json() as any;
+    expect(pinned.error).toBe("B is pinned to another session; reset it from the dashboard");
+    await resetSession("B");
     expect((await call(tokens.B, "claim_task", { id: "t-1" })).structuredContent).toMatchObject({ claimed_now: true, body: "say hi" });
     await call(tokens.B, "finish_task", { id: "t-1", status: "done", result: "hi" });
     expect((await call(tokens.A, "get_task", { id: "t-1" })).structuredContent).toMatchObject({ status: "done", result: "hi" });
@@ -259,7 +269,8 @@ describe("OAuth", () => {
     const g = await grant(tokens.B);
     const names = ((await (await mcp(g.access_token, "tools/list")).json()) as any).result.tools.map((t: any) => t.name);
     expect(names).toContain("claim_task");
-    const v1 = await fetch(base + "/v1/tools/list_tasks", { method: "POST", headers: { authorization: "Bearer " + g.access_token }, body: "{}" });
+    const v1 = await fetch(base + "/v1/tools/list_tasks", { method: "POST",
+      headers: { authorization: "Bearer " + g.access_token, "x-ticket-session": crypto.randomUUID() }, body: "{}" });
     expect(v1.status).toBe(401);
   });
   test("refresh rotation and reuse detection", async () => {
@@ -307,16 +318,36 @@ describe("OAuth", () => {
   test("clients that never sign in are pruned after a day", async () => {
     const used = await grant(tokens.A);
     const idle = await (await register()).json() as any;
-    const { Database } = await import("bun:sqlite");
+    const { connect } = await import("./db");
     const { OAuthServer } = await import("./oauth");
     const { Auth } = await import("./auth");
-    const handle = new Database(db);
+    const handle = connect(dbUrl, 1);
     const server = new OAuthServer(handle, new Auth(keys), base);
-    server.purge(Date.now() + 25 * 60 * 60 * 1000);
-    const ids = handle.query<{ client_id: string }, []>("SELECT client_id FROM oauth_clients").all().map(r => r.client_id);
-    handle.close();
+    await server.purge(Date.now() + 25 * 60 * 60 * 1000);
+    const ids = (await handle`SELECT client_id FROM oauth_clients`).map((r: any) => r.client_id);
+    await handle.close();
     expect(ids).toContain(used.client.client_id);
     expect(ids).not.toContain(idle.client_id);
+  });
+  test("/mcp pins one session per actor: static bearer, OAuth family, refresh keeps the family", async () => {
+    expect((await mcp(tokens.A, "ping")).status).toBe(200);
+    const g = await grant(tokens.A);
+    const rejected = await mcp(g.access_token, "ping");
+    expect(rejected.status).toBe(409);
+    expect(((await rejected.json()) as any).error).toBe("A is pinned to another session; reset it from the dashboard");
+    await resetSession("A");
+    expect((await mcp(g.access_token, "ping")).status).toBe(200);
+    // A refreshed token keeps its family, so it stays on the same session.
+    const fresh = await (await token({ grant_type: "refresh_token", refresh_token: g.refresh_token, client_id: g.client.client_id })).json() as any;
+    expect((await mcp(fresh.access_token, "ping")).status).toBe(200);
+    // Signing in again creates a new family, which is rejected while pinned.
+    const again = await grant(tokens.A);
+    expect((await mcp(again.access_token, "ping")).status).toBe(409);
+    expect((await mcp(tokens.A, "ping")).status).toBe(409);
+    const sessions = await (await fetch(base + "/api/sessions", { headers: { cookie } })).json() as any[];
+    const pin = sessions.find(s => s.actor === "A");
+    expect(pin.kind).toBe("mcp");
+    expect(pin.session_id_short).toMatch(/^mcp:[A-Za-z0-9_-]{8}$/);
   });
   test("too many failed sign-ins lock the form", async () => {
     const client = await (await register()).json() as any;
@@ -328,5 +359,9 @@ describe("OAuth", () => {
     expect(statuses[10]).toBe(429);
     form.set("actor_token", tokens.A);
     expect((await submit(form)).status).toBe(429);
+    // The dashboard sign-in shares the same global limiter.
+    const dashboard = await fetch(base + "/api/session", { method: "POST",
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.A }) });
+    expect(dashboard.status).toBe(429);
   });
 });

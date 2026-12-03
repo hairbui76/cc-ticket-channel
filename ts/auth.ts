@@ -38,7 +38,27 @@ export function provision(keys: string, workers: string[], existing: boolean) {
   }
 }
 
-export type Identity = { actor: string; expires?: number };
+/**
+ * Global sliding window shared by every sign-in form (OAuth consent and dashboard): 10 failures
+ * in 5 minutes lock all sign-ins for 5 minutes.
+ */
+export class SignInLimiter {
+  private failures: number[] = [];
+  private lockedUntil = 0;
+  constructor(private window = 5 * 60 * 1000, private max = 10) {}
+  locked(now = Date.now()) { return now < this.lockedUntil; }
+  fail(now = Date.now()) {
+    this.failures = this.failures.filter(t => now - t < this.window);
+    this.failures.push(now);
+    if (this.failures.length >= this.max) { this.lockedUntil = now + this.window; this.failures = []; }
+  }
+}
+
+/**
+ * session: the pinned session id for this access. Set for /v1 (X-Ticket-Session) and /mcp
+ * (mcp:<family> or mcp:static); the dashboard operator has none and is never pinned.
+ */
+export type Identity = { actor: string; expires?: number; session?: string; family?: string };
 type OAuthConfig = {
   introspection_url: string; client_id: string; client_secret: string;
   issuer: string; audience: string; scope: string;

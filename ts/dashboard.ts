@@ -1,0 +1,367 @@
+// Dashboard HTTP API (same origin, JSON), its SSE stream and the static UI at /dashboard/.
+// Only the holder of the A token signs in. Sessions are cookie based, stored as digests and bound
+// to the A key digest, so rotating A.token ends them.
+import type { Server } from "bun";
+import { randomBytes } from "node:crypto";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { join, sep } from "node:path";
+import { RequestError, SignInLimiter, actorId, coordinator, digest, isObject } from "./auth";
+import { Broker, MESSAGE_MAX, requiredText, ticketId } from "./core";
+import { TICKET_COLUMNS, eventRow, messageRow, ticketRow } from "./db";
+
+const COOKIE = "tc_session";
+const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
+const EXTEND_AFTER = 60 * 60 * 1000;
+const PING_MS = 25_000;
+const MAX_STREAMS = 64;
+const STATIC_CSP = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'";
+const LONG_RUNNING_MS = 30 * 60 * 1000;
+
+type Query = { where: string[]; params: unknown[]; p: (value: unknown) => string };
+function query(): Query {
+  const q: Query = { where: [], params: [], p: value => { q.params.push(value); return "$" + q.params.length; } };
+  return q;
+}
+const whereSql = (q: Query) => q.where.length ? "WHERE " + q.where.join(" AND ") : "";
+
+function intParam(params: URLSearchParams, name: string, fallback: number | null, max = Number.MAX_SAFE_INTEGER): number | null {
+  const value = params.get(name);
+  if (value === null || value === "") return fallback;
+  if (!/^\d{1,16}$/.test(value) || Number(value) < 1 || Number(value) > max) {
+    throw new RequestError(400, `Invalid ${name}`);
+  }
+  return Number(value);
+}
+
+const limitOf = (params: URLSearchParams) => intParam(params, "limit", 50, 200)!;
+
+function cookieValue(request: Request, name: string): string | null {
+  for (const part of (request.headers.get("cookie") ?? "").split(";")) {
+    const [key, ...rest] = part.trim().split("=");
+    if (key === name) return rest.join("=");
+  }
+  return null;
+}
+
+export class Dashboard {
+  private streams = 0;
+  private readonly root: string | undefined;
+
+  constructor(private broker: Broker, private limiter: SignInLimiter, private secure: boolean,
+              root = join(import.meta.dir, "..", "dashboard")) {
+    this.root = existsSync(root) ? realpathSync(root) : undefined;
+  }
+
+  private get sql() { return this.broker.sql; }
+
+  /** Handle /api/* and /dashboard*, or return undefined for other paths. */
+  async handle(request: Request, url: URL, server: Server<unknown>): Promise<Response | undefined> {
+    const path = url.pathname;
+    if (path === "/dashboard") return new Response(null, { status: 308, headers: { location: "/dashboard/" } });
+    if (path.startsWith("/dashboard/")) return this.static(request, path.slice("/dashboard/".length));
+    if (path !== "/api" && !path.startsWith("/api/")) return;
+    try {
+      return await this.api(request, url, server);
+    } catch (error) {
+      if (error instanceof RequestError) {
+        return Response.json({ error: error.message }, { status: error.status, headers: { "cache-control": "no-store" } });
+      }
+      throw error;
+    }
+  }
+
+  // ---------- sessions ----------
+
+  private cookie(value: string, maxAge: number) {
+    return `${COOKIE}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${this.secure ? "; Secure" : ""}`;
+  }
+
+  /** Validate the session cookie, extend it on use, and return a Set-Cookie value when extended. */
+  private async session(request: Request): Promise<{ digest: string; setCookie?: string } | undefined> {
+    const value = cookieValue(request, COOKIE);
+    if (!value || !/^[A-Za-z0-9_-]{43}$/.test(value)) return;
+    const sessionDigest = digest(value);
+    const [row] = await this.sql`SELECT key_digest, expires_at FROM dashboard_sessions
+      WHERE session_digest=${sessionDigest} AND expires_at > now()`;
+    if (!row || !this.broker.auth.hasKey(row.key_digest)) return;
+    const expires = (row.expires_at as Date).getTime();
+    if (expires - Date.now() > SESSION_TTL - EXTEND_AFTER) return { digest: sessionDigest };
+    await this.sql`UPDATE dashboard_sessions SET expires_at=${new Date(Date.now() + SESSION_TTL)} WHERE session_digest=${sessionDigest}`;
+    return { digest: sessionDigest, setCookie: this.cookie(value, SESSION_TTL / 1000) };
+  }
+
+  private async signIn(request: Request): Promise<Response> {
+    if (this.limiter.locked()) throw new RequestError(429, "Too many failed attempts. Wait a few minutes and try again.");
+    const body = await this.json(request);
+    const token = typeof body.token === "string" ? body.token.trim() : "";
+    const key = token.length >= 32 && token.length <= 512 ? this.broker.auth.staticKey(token) : undefined;
+    if (!key || key.actor !== coordinator) {
+      this.limiter.fail();
+      throw new RequestError(401, "That token was not accepted");
+    }
+    const value = randomBytes(32).toString("base64url");
+    await this.sql`INSERT INTO dashboard_sessions(session_digest,key_digest,expires_at)
+      VALUES (${digest(value)},${key.keyDigest},${new Date(Date.now() + SESSION_TTL)})`;
+    await this.sql`DELETE FROM dashboard_sessions WHERE expires_at <= now()`;
+    return Response.json({ actor: coordinator }, { headers: { "set-cookie": this.cookie(value, SESSION_TTL / 1000), "cache-control": "no-store" } });
+  }
+
+  private async json(request: Request): Promise<Record<string, unknown>> {
+    let body: unknown;
+    try { body = await request.json(); } catch { throw new RequestError(400, "Invalid JSON"); }
+    if (!isObject(body)) throw new RequestError(400, "Expected a JSON object");
+    return body;
+  }
+
+  // ---------- API routing ----------
+
+  private async api(request: Request, url: URL, server: Server<unknown>): Promise<Response> {
+    const { method } = request;
+    const path = url.pathname;
+    if (method !== "GET" && method !== "HEAD" && request.headers.get("x-ticket-dashboard") !== "1") {
+      throw new RequestError(403, "Missing X-Ticket-Dashboard header");
+    }
+    if (path === "/api/session") {
+      if (method === "POST") return await this.signIn(request);
+      if (method === "DELETE") {
+        const value = cookieValue(request, COOKIE);
+        if (value) await this.sql`DELETE FROM dashboard_sessions WHERE session_digest=${digest(value)}`;
+        return Response.json({ ok: true }, { headers: { "set-cookie": this.cookie("", 0) } });
+      }
+      throw new RequestError(405, "Method not allowed");
+    }
+    const session = await this.session(request);
+    if (!session) throw new RequestError(401, "Sign in first");
+    if (path === "/api/stream" && method === "GET") return this.stream(request, server);
+    const result = await this.route(method, path, url.searchParams, request);
+    const headers: Record<string, string> = { "cache-control": "no-store" };
+    if (session.setCookie) headers["set-cookie"] = session.setCookie;
+    return Response.json(result, { headers });
+  }
+
+  private async route(method: string, path: string, params: URLSearchParams, request: Request): Promise<unknown> {
+    const get = method === "GET", post = method === "POST";
+    if (path === "/api/me" && get) return { actor: coordinator };
+    if (path === "/api/overview" && get) return this.overview();
+    if (path === "/api/tickets" && get) return this.tickets(params);
+    if (path === "/api/tickets" && post) {
+      const body = await this.json(request);
+      return this.broker.transaction(ctx => this.broker.operate(ctx, coordinator, "assign_task",
+        { id: body.id, worker: body.worker, body: body.body }, "operator"));
+    }
+    let m = /^\/api\/tickets\/([^/]+)$/.exec(path);
+    if (m && get) return this.ticket(decodeURIComponent(m[1]));
+    m = /^\/api\/tickets\/([^/]+)\/ack$/.exec(path);
+    if (m && post) {
+      const id = decodeURIComponent(m[1]);
+      return this.broker.transaction(ctx => this.broker.operate(ctx, coordinator, "ack_result", { id }, "operator"));
+    }
+    if (path === "/api/events" && get) return this.events(params);
+    if (path === "/api/conversations" && get) return this.conversations();
+    if (path === "/api/messages" && get) return this.messages(params);
+    if (path === "/api/messages" && post) {
+      const body = await this.json(request);
+      const peer = this.actor(body.peer);
+      const text = requiredText(body, "body", MESSAGE_MAX);
+      return this.broker.operatorMessage(peer, text, body.ticket_id);
+    }
+    m = /^\/api\/workers\/([^/]+)\/stop$/.exec(path);
+    if (m && post) {
+      const worker = this.actor(decodeURIComponent(m[1]));
+      if (worker === coordinator) throw new RequestError(400, "Unknown worker ID");
+      const body = await this.json(request);
+      if (typeof body.ticket_id !== "string" || !ticketId.test(body.ticket_id)) {
+        throw new RequestError(400, "Expected a short ASCII ticket ID");
+      }
+      return this.broker.stop(worker, body.ticket_id);
+    }
+    if (path === "/api/sessions" && get) return this.broker.sessions();
+    m = /^\/api\/actors\/([^/]+)\/reset-session$/.exec(path);
+    if (m && post) return this.broker.resetSession(this.actor(decodeURIComponent(m[1])));
+    throw new RequestError(404, "Unknown endpoint");
+  }
+
+  private actor(value: unknown): string {
+    if (typeof value !== "string" || !actorId.test(value) || !this.broker.auth.actors.has(value)) {
+      throw new RequestError(404, "Unknown actor");
+    }
+    return value;
+  }
+
+  // ---------- read endpoints ----------
+
+  private async overview() {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const [counts] = await this.sql`SELECT
+        count(*) FILTER (WHERE status='queued') AS queued,
+        count(*) FILTER (WHERE status='running') AS running,
+        count(*) FILTER (WHERE status='done' AND finished_at >= ${today}) AS done_today,
+        count(*) FILTER (WHERE status='failed' AND finished_at >= ${today}) AS failed_today,
+        count(*) FILTER (WHERE status IN ('done','failed') AND NOT acknowledged) AS awaiting_ack
+      FROM tickets`;
+    const workers = await this.broker.workerList();
+    const online = new Set(workers.filter(w => w.online).map(w => w.id));
+    const candidates = await this.sql`SELECT id, worker, status, result, claimed_at, finished_at FROM tickets
+      WHERE (status IN ('done','failed') AND NOT acknowledged)
+         OR (status='running' AND claimed_at <= ${new Date(Date.now() - LONG_RUNNING_MS)})
+         OR status='queued'
+      ORDER BY seq LIMIT 1000`;
+    const attention: { ticket_id: string; worker: string; reason: string; detail: string }[] = [];
+    for (const row of candidates) {
+      const base = { ticket_id: row.id as string, worker: row.worker as string };
+      if (row.status === "failed") {
+        attention.push({ ...base, reason: "failed", detail: [...String(row.result ?? "")].slice(0, 200).join("") });
+      } else if (row.status === "done") {
+        attention.push({ ...base, reason: "awaiting_ack", detail: "Done; result not acknowledged" });
+      } else if (row.status === "running") {
+        const minutes = Math.floor((Date.now() - (row.claimed_at as Date).getTime()) / 60000);
+        attention.push({ ...base, reason: "long_running", detail: `Running for ${minutes} min` });
+      } else if (!online.has(row.worker)) {
+        attention.push({ ...base, reason: "worker_offline", detail: `Queued for ${row.worker}, which is offline` });
+      }
+    }
+    const throughput = await this.sql`SELECT h AS hour,
+        count(t.id) FILTER (WHERE t.status='done') AS done,
+        count(t.id) FILTER (WHERE t.status='failed') AS failed
+      FROM generate_series(date_trunc('hour', now()) - interval '12 hours', date_trunc('hour', now()) - interval '1 hour',
+                           interval '1 hour') AS h
+      LEFT JOIN tickets t ON t.finished_at >= h AND t.finished_at < h + interval '1 hour'
+      GROUP BY h ORDER BY h`;
+    return {
+      counts: Object.fromEntries(Object.entries(counts).map(([k, v]) => [k, Number(v)])),
+      workers,
+      attention: attention.slice(0, 100),
+      throughput: throughput.map((r: any) => ({ hour: (r.hour as Date).toISOString(), done: Number(r.done), failed: Number(r.failed) })),
+    };
+  }
+
+  private async tickets(params: URLSearchParams) {
+    const limit = limitOf(params);
+    const q = query();
+    const status = params.get("status");
+    if (status) {
+      if (status === "awaiting_ack") q.where.push("status IN ('done','failed') AND NOT acknowledged");
+      else if (["queued", "running", "done", "failed"].includes(status)) q.where.push(`status=${q.p(status)}`);
+      else throw new RequestError(400, "Invalid status");
+    }
+    const worker = params.get("worker");
+    if (worker) q.where.push(`worker=${q.p(worker)}`);
+    const text = params.get("q");
+    if (text) {
+      if (text.length > 200) throw new RequestError(400, "Search text is too long");
+      const pattern = "%" + text.replace(/[\\%_]/g, ch => "\\" + ch) + "%";
+      q.where.push(`(id ILIKE ${q.p(pattern)} OR body ILIKE ${q.p(pattern)})`);
+    }
+    const before = intParam(params, "before_seq", null);
+    if (before !== null) q.where.push(`seq < ${q.p(before)}`);
+    const rows = await this.sql.unsafe(
+      `SELECT ${TICKET_COLUMNS} FROM tickets ${whereSql(q)} ORDER BY seq DESC LIMIT ${q.p(limit + 1)}`, q.params);
+    const tickets = rows.slice(0, limit).map(ticketRow);
+    return { tickets, next_before_seq: rows.length > limit ? tickets[tickets.length - 1].seq : null };
+  }
+
+  private async ticket(id: string) {
+    if (!ticketId.test(id)) throw new RequestError(400, "Expected a short ASCII ticket ID");
+    const [row] = await this.sql.unsafe(`SELECT ${TICKET_COLUMNS} FROM tickets WHERE id=$1`, [id]);
+    if (!row) throw new RequestError(404, "Ticket not found");
+    const events = await this.sql`SELECT * FROM events WHERE ticket_id=${id} ORDER BY id LIMIT 2000`;
+    const messages = await this.sql`SELECT * FROM messages WHERE ticket_id=${id} ORDER BY id LIMIT 2000`;
+    return { ticket: ticketRow(row), events: events.map(eventRow), messages: messages.map(messageRow) };
+  }
+
+  private async events(params: URLSearchParams) {
+    const limit = limitOf(params);
+    const q = query();
+    for (const name of ["kind", "ticket_id", "actor"]) {
+      const value = params.get(name);
+      if (value) q.where.push(`${name}=${q.p(value)}`);
+    }
+    const before = intParam(params, "before_id", null);
+    if (before !== null) q.where.push(`id < ${q.p(before)}`);
+    const rows = await this.sql.unsafe(`SELECT * FROM events ${whereSql(q)} ORDER BY id DESC LIMIT ${q.p(limit + 1)}`, q.params);
+    const events = rows.slice(0, limit).map(eventRow);
+    return { events, next_before_id: rows.length > limit ? events[events.length - 1].id : null };
+  }
+
+  private async conversations() {
+    const peers = [coordinator, ...this.broker.workers];
+    const result = [];
+    for (const peer of peers) {
+      const [last] = await this.sql`SELECT * FROM messages WHERE peer=${peer} ORDER BY id DESC LIMIT 1`;
+      const presence = this.broker.presenceOf(peer);
+      result.push({ peer, online: presence.online, client: presence.client, last: last ? messageRow(last) : null });
+    }
+    return result;
+  }
+
+  private async messages(params: URLSearchParams) {
+    const peer = this.actor(params.get("peer"));
+    const limit = limitOf(params);
+    const before = intParam(params, "before_id", null);
+    const rows = before === null
+      ? await this.sql`SELECT * FROM messages WHERE peer=${peer} ORDER BY id DESC LIMIT ${limit + 1}`
+      : await this.sql`SELECT * FROM messages WHERE peer=${peer} AND id < ${before} ORDER BY id DESC LIMIT ${limit + 1}`;
+    const page = rows.slice(0, limit).map(messageRow);
+    const next = rows.length > limit ? page[page.length - 1].id : null;
+    return { messages: page.reverse(), next_before_id: next };
+  }
+
+  // ---------- Server-Sent Events ----------
+
+  private stream(request: Request, server: Server<unknown>): Response {
+    if (this.streams >= MAX_STREAMS) throw new RequestError(429, "Too many open streams");
+    server.timeout(request, 0);
+    const encoder = new TextEncoder();
+    let cleanup = () => {};
+    const body = new ReadableStream<Uint8Array>({
+      start: controller => {
+        this.streams++;
+        const write = (text: string) => {
+          try { controller.enqueue(encoder.encode(text)); } catch { cleanup(); }
+        };
+        const unsubscribe = this.broker.subscribe((kind, data) => write(`event: ${kind}\ndata: ${JSON.stringify(data)}\n\n`));
+        const ping = setInterval(() => write(": ping\n\n"), PING_MS);
+        let done = false;
+        cleanup = () => {
+          if (done) return;
+          done = true;
+          this.streams--;
+          clearInterval(ping);
+          unsubscribe();
+          try { controller.close(); } catch { /* already closed */ }
+        };
+        request.signal.addEventListener("abort", () => cleanup(), { once: true });
+        write(": connected\n\n");
+      },
+      cancel: () => cleanup(),
+    });
+    return new Response(body, { headers: {
+      "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", "x-accel-buffering": "no",
+    } });
+  }
+
+  // ---------- static UI ----------
+
+  private async static(request: Request, relative: string): Promise<Response> {
+    const notFound = () => new Response("Not found", { status: 404, headers: { "content-type": "text/plain", "content-security-policy": STATIC_CSP } });
+    if (request.method !== "GET" && request.method !== "HEAD") return new Response(null, { status: 405, headers: { allow: "GET, HEAD" } });
+    if (!this.root) return notFound();
+    let name: string;
+    try { name = decodeURIComponent(relative); } catch { return notFound(); }
+    if (name === "" || name.endsWith("/")) name += "index.html";
+    const parts = name.split("/");
+    // No traversal, hidden files or the development mock server.
+    if (name.includes("\\") || name.includes("\0") || parts.some(p => p === "" || p === ".." || p.startsWith("."))
+        || parts[0] === "dev") return notFound();
+    const full = join(this.root, ...parts);
+    let real: string;
+    try { real = realpathSync(full); } catch { return notFound(); }
+    if (!real.startsWith(this.root + sep) || !statSync(real).isFile()) return notFound();
+    const file = Bun.file(real);
+    return new Response(request.method === "HEAD" ? null : file, { headers: {
+      "content-type": file.type, "content-security-policy": STATIC_CSP, "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY", "referrer-policy": "no-referrer", "cache-control": "no-cache",
+    } });
+  }
+}
