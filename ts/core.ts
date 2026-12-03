@@ -2,7 +2,7 @@
 // watcher presence and the one-session-per-actor pin. Every state change runs in one transaction
 // that also writes its events row; WebSocket and SSE pushes happen only after the commit.
 import type { ServerWebSocket } from "bun";
-import { Auth, Identity, RequestError, coordinator, isObject } from "./auth";
+import { Auth, Identity, RequestError, coordinator, isObject, storableText } from "./auth";
 import { CodeEngine } from "./code-mode";
 import {
   type Db, type Event, type Message, type Sql, type Status, type Ticket,
@@ -22,7 +22,69 @@ export type Watcher = Identity & {
   expiryTimer?: ReturnType<typeof setTimeout>;
   /** Message ids already sent on this socket, so replay and live pushes never duplicate. */
   sent: Set<number>;
+  /** True until the connect replay is done; live pushes wait in backlog meanwhile. */
+  replaying: boolean;
+  backlog: Backlog[];
 };
+type Backlog = { type: "event"; event: unknown; ticketKey?: string } | { type: "message"; message: Message };
+/** A socket whose backlog grows past this during replay is closed and replays again on reconnect. */
+const MAX_BACKLOG = 1000;
+export const AUDIT_WINDOW_MS = 60_000;
+
+/**
+ * Rate limit for repeated audit rows from one actor and session: up to `burst` rows per window
+ * are written at once; later ones are coalesced into one trailing row at the end of the window
+ * that carries the latest data and `suppressed`, the number of rows it stands for.
+ */
+export class AuditThrottle {
+  private entries = new Map<string, {
+    times: number[]; suppressed: number; pending?: (suppressed: number) => Promise<void>;
+    timer?: ReturnType<typeof setTimeout>;
+  }>();
+
+  constructor(private windowMs: number, private burst: number) {}
+
+  submit(key: string, write: (suppressed: number) => Promise<void>): Promise<void> {
+    const now = Date.now();
+    let entry = this.entries.get(key);
+    if (!entry) {
+      if (this.entries.size >= 10_000) this.prune(now);
+      this.entries.set(key, entry = { times: [], suppressed: 0 });
+    }
+    entry.times = entry.times.filter(t => now - t < this.windowMs);
+    if (entry.times.length < this.burst && !entry.timer) {
+      entry.times.push(now);
+      return write(0);
+    }
+    entry.suppressed++;
+    entry.pending = write;
+    if (!entry.timer) {
+      const wait = Math.max(0, entry.times[0] + this.windowMs - now);
+      entry.timer = setTimeout(() => this.fire(key), wait);
+      entry.timer.unref?.();
+    }
+    return Promise.resolve();
+  }
+
+  private fire(key: string) {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    entry.timer = undefined;
+    const write = entry.pending, suppressed = entry.suppressed;
+    entry.pending = undefined;
+    entry.suppressed = 0;
+    if (!write) return;
+    entry.times.push(Date.now());
+    write(suppressed).catch(error =>
+      console.error("Ticket broker audit write failed", error instanceof Error ? error.name : "Unknown error"));
+  }
+
+  private prune(now: number) {
+    for (const [key, entry] of this.entries) {
+      if (!entry.timer && entry.times.every(t => now - t >= this.windowMs)) this.entries.delete(key);
+    }
+  }
+}
 export type Presence = { online: boolean; client: ClientKind | null; last_seen: string | null };
 export type SessionInfo = {
   actor: string; session_id_short: string; kind: string; pinned_at: string; last_seen_at: string; online: boolean;
@@ -55,6 +117,7 @@ export function requiredText(args: Record<string, unknown>, name: string, max: n
   if (typeof value !== "string" || !value.trim() || [...value].length > max) {
     throw new RequestError(400, "Invalid or missing text field");
   }
+  if (!storableText(value)) throw new RequestError(400, "Text must not contain NUL characters or unpaired surrogates");
   return value;
 }
 
@@ -68,8 +131,18 @@ export class Broker {
   readonly connected = new Map<string, ServerWebSocket<Watcher> | null>();
   private presence = new Map<string, Presence>();
   private listeners = new Set<StreamListener>();
+  /** Presence writes per actor run one after another, so online and offline rows keep their order. */
+  private presenceChains = new Map<string, Promise<void>>();
+  private presenceAudit: AuditThrottle;
+  private rejectionAudit: AuditThrottle;
 
-  constructor(readonly sql: Sql, readonly auth: Auth, private engine = new CodeEngine()) {}
+  constructor(readonly sql: Sql, readonly auth: Auth, private engine = new CodeEngine(),
+              options: { auditWindowMs?: number } = {}) {
+    const window = options.auditWindowMs ?? AUDIT_WINDOW_MS;
+    // A connect and a disconnect pass at once; a flapping client is coalesced.
+    this.presenceAudit = new AuditThrottle(window, 4);
+    this.rejectionAudit = new AuditThrottle(window, 1);
+  }
 
   get workers() { return [...this.auth.actors].filter(id => id !== coordinator).sort(); }
 
@@ -107,22 +180,35 @@ export class Broker {
         if (push.type === "ticket") {
           const { delivery: event } = push;
           const watcher = this.connected.get(event.kind === "result" ? coordinator : event.worker);
-          if (watcher) this.send(watcher, event);
+          if (watcher) this.live(watcher, { type: "event", event, ticketKey: `${event.id}:${event.kind}` });
         } else if (push.type === "event") {
           this.stream("event", push.event);
         } else if (push.type === "message") {
           const watcher = this.connected.get(push.message.peer);
-          if (watcher && push.message.sender !== push.message.peer) await this.deliver(watcher, push.message);
+          if (watcher && push.message.sender !== push.message.peer) {
+            if (watcher.data.replaying) this.live(watcher, { type: "message", message: push.message });
+            else await this.deliver(watcher, push.message);
+          }
           this.stream("message", push.message);
         } else if (push.type === "stop") {
           const watcher = this.connected.get(push.worker);
-          if (watcher) this.send(watcher, { kind: "stop", ticket_id: push.ticket_id, message_id: push.message_id });
+          if (watcher) this.live(watcher, { type: "event", event: { kind: "stop", ticket_id: push.ticket_id, message_id: push.message_id } });
         } else {
           this.stream("presence", await this.worker(push.actor));
         }
       } catch (error) {
         console.error("Ticket broker push failed", error instanceof Error ? error.name : "Unknown error");
       }
+    }
+  }
+
+  /** A live push: sent now, or held until the socket's connect replay is done. */
+  private live(ws: ServerWebSocket<Watcher>, item: Backlog) {
+    if (ws.data.replaying) {
+      if (ws.data.backlog.length >= MAX_BACKLOG) ws.close(1013, "Reconnect to replay queued events");
+      else ws.data.backlog.push(item);
+    } else if (item.type === "event") {
+      this.send(ws, item.event);
     }
   }
 
@@ -326,9 +412,12 @@ export class Broker {
     if (op !== "execute") return this.transaction(ctx => this.operate(ctx, identity.actor, op, args));
     const source = CodeEngine.check(isObject(args) ? args.code : undefined);
     const operations = identity.actor === coordinator ? aTools : workerTools;
-    // The whole script runs in one transaction: any failure rolls back every call.
-    return this.transaction(ctx => this.engine.run(source, operations,
-      (name, callArgs) => this.operate(ctx, identity.actor, name, callArgs)));
+    // The whole script runs in one transaction: any failure rolls back every call. The engine
+    // opens it only once an interpreter is free.
+    let ctx: Ctx | undefined;
+    return this.engine.run(source, operations,
+      (name, callArgs) => this.operate(ctx!, identity.actor, name, callArgs),
+      body => this.transaction(open => { ctx = open; return body(); }));
   }
 
   // ---------- sessions and presence ----------
@@ -343,10 +432,8 @@ export class Broker {
       RETURNING actor`;
     this.touch(actor);
     if (rows.length) return;
-    const out: Push[] = [];
-    await this.event({ db: this.sql, out }, "session_rejected", actor, null,
-      { session_id_short: shortSession(session), kind });
-    await this.flush(out);
+    await this.rejectionAudit.submit(`${actor}\n${session}`, suppressed => this.audit("session_rejected", actor,
+      { session_id_short: shortSession(session), kind, ...(suppressed ? { suppressed } : {}) }));
     throw new RequestError(409, `${actor} is pinned to another session; reset it from the dashboard`);
   }
 
@@ -398,13 +485,30 @@ export class Broker {
     });
   }
 
-  private async presenceChange(ws: ServerWebSocket<Watcher>, online: boolean) {
-    const { actor, client } = ws.data;
-    this.presence.set(actor, { online, client, last_seen: new Date().toISOString() });
+  /** One audit row outside any ticket transaction, pushed to the dashboard stream. */
+  private async audit(kind: string, actor: string, data: Record<string, unknown>) {
     const out: Push[] = [];
-    await this.event({ db: this.sql, out }, "presence", actor, null, { worker: actor, online, client });
-    out.push({ type: "presence", actor });
+    await this.event({ db: this.sql, out }, kind, actor, null, data);
     await this.flush(out);
+  }
+
+  /** Queue a presence change behind the actor's earlier ones, so rows keep connect/disconnect order. */
+  private presenceChange(ws: ServerWebSocket<Watcher>, online: boolean): Promise<void> {
+    const { actor } = ws.data;
+    const next = (this.presenceChains.get(actor) ?? Promise.resolve())
+      .then(() => this.writePresence(ws, online))
+      .catch(error => console.error("Ticket broker presence failed", error instanceof Error ? error.name : "Unknown error"));
+    this.presenceChains.set(actor, next);
+    void next.then(() => { if (this.presenceChains.get(actor) === next) this.presenceChains.delete(actor); });
+    return next;
+  }
+
+  private async writePresence(ws: ServerWebSocket<Watcher>, online: boolean) {
+    const { actor, client, session } = ws.data;
+    this.presence.set(actor, { online, client, last_seen: new Date().toISOString() });
+    await this.presenceAudit.submit(`${actor}\n${session}`, suppressed => this.audit("presence", actor,
+      { worker: actor, online, client, ...(suppressed ? { suppressed } : {}) }));
+    await this.flush([{ type: "presence", actor }]);
   }
 
   // ---------- WebSocket lifecycle ----------
@@ -420,27 +524,48 @@ export class Broker {
       };
       scheduleExpiry();
     }
+    // Queued before any await, so a close during the replay is recorded after this online row.
+    const online = this.presenceChange(ws, true);
+    const open = () => ws.readyState === WebSocket.OPEN;
     try {
-      await this.presenceChange(ws, true);
-      // Ticket replays first, then pending operator messages, oldest first.
+      await online;
+      // Ticket replays first, then pending operator messages oldest first, then live pushes that
+      // arrived meanwhile (minus any the replay already covered).
+      const replayed = new Set<string>();
       const rows: EventRow[] = actor === coordinator
         ? await this.sql`SELECT id,worker,status FROM tickets WHERE status IN ('done','failed') AND NOT acknowledged ORDER BY seq`
         : await this.sql`SELECT id,worker,status FROM tickets WHERE worker=${actor} AND status IN ('queued','running') ORDER BY seq`;
       for (const row of rows) {
-        if (ws.readyState !== WebSocket.OPEN || !this.send(ws, delivery(row))) return;
+        const event = delivery(row);
+        replayed.add(`${event.id}:${event.kind}`);
+        if (!open() || !this.send(ws, event)) return;
       }
       const pending = await this.sql`SELECT * FROM messages WHERE peer=${actor} AND sender='operator'
         AND delivered_at IS NULL ORDER BY id`;
       for (const row of pending) {
-        if (ws.readyState !== WebSocket.OPEN) return;
+        if (!open()) return;
         const message = messageRow(row);
         await this.deliver(ws, message);
         if (!message.delivered_at) return;
         this.stream("message", message);
       }
+      while (ws.data.backlog.length) {
+        if (!open()) return;
+        const item = ws.data.backlog.shift()!;
+        if (item.type === "event") {
+          if (item.ticketKey && replayed.has(item.ticketKey)) continue;
+          if (!this.send(ws, item.event)) return;
+        } else {
+          await this.deliver(ws, item.message);
+          if (item.message.delivered_at) this.stream("message", item.message);
+        }
+      }
+      ws.data.replaying = false;
     } catch (error) {
       console.error("Ticket broker replay failed", error instanceof Error ? error.name : "Unknown error");
       ws.close(1011, "Replay failed");
+    } finally {
+      if (ws.data.replaying) ws.data.backlog = [];
     }
   }
 
@@ -448,7 +573,6 @@ export class Broker {
     clearTimeout(ws.data.expiryTimer);
     if (this.connected.get(ws.data.actor) !== ws) return;
     this.connected.delete(ws.data.actor);
-    try { await this.presenceChange(ws, false); }
-    catch (error) { console.error("Ticket broker presence failed", error instanceof Error ? error.name : "Unknown error"); }
+    await this.presenceChange(ws, false);
   }
 }

@@ -19,6 +19,8 @@ const bootstrap = `
 `;
 
 export const LIMITS = { calls: 32, cpuMs: 100, wallMs: 2000, bytes: 256 * 1024, source: 8192 };
+/** Scripts that may wait for a free interpreter; more are refused with 503 instead of piling up. */
+export const MAX_WAITING = 64;
 
 /**
  * An asyncify WebAssembly module can only have one suspended host call at a time, so concurrent
@@ -29,7 +31,7 @@ export class CodeEngine {
   private created = 0;
   private waiting: ((module: QuickJSAsyncWASMModule) => void)[] = [];
 
-  constructor(private size = 4) {}
+  constructor(private size = 4, private maxWaiting = MAX_WAITING) {}
 
   private async acquire(): Promise<QuickJSAsyncWASMModule> {
     const ready = this.idle.pop();
@@ -39,6 +41,7 @@ export class CodeEngine {
       try { return await newQuickJSAsyncWASMModule(); }
       catch (error) { this.created--; throw error; }
     }
+    if (this.waiting.length >= this.maxWaiting) throw new RequestError(503, "Code Mode is busy; retry shortly");
     return new Promise(resolve => this.waiting.push(resolve));
   }
 
@@ -56,10 +59,16 @@ export class CodeEngine {
     return source;
   }
 
-  async run(source: string, operations: ReadonlySet<string>,
-            call: (name: string, args: unknown) => Promise<unknown>) {
+  /**
+   * Take an interpreter first, then let `around` open the transaction the script runs in, so a
+   * script waiting for an interpreter never holds a database connection.
+   */
+  async run<R>(source: string, operations: ReadonlySet<string>,
+               call: (name: string, args: unknown) => Promise<unknown>,
+               around: (body: () => Promise<{ results: { operation: string; result: unknown }[] }>) => Promise<R>
+                 = body => body() as Promise<R>): Promise<R> {
     const module = await this.acquire();
-    try { return await execute(module, source, operations, call); }
+    try { return await around(() => execute(module, source, operations, call)); }
     finally { this.release(module); }
   }
 }

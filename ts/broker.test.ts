@@ -3,6 +3,7 @@
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SignInLimiter } from "./auth";
@@ -335,11 +336,70 @@ describe("dashboard API", () => {
       body: JSON.stringify({ peer: "A", body: "x" }) });
     expect(csrf.status).toBe(403);
     expect((await csrf.json()).error).toBeString();
+    // The digest, not the cookie value, is stored (checked while the session still exists).
+    const value = own.split("=")[1];
+    const sessionDigest = createHash("sha256").update(value).digest("hex");
+    expect((await sql`SELECT count(*)::int AS n FROM dashboard_sessions WHERE session_digest=${sessionDigest}`)[0].n).toBe(1);
+    expect((await sql`SELECT count(*)::int AS n FROM dashboard_sessions WHERE session_digest=${value}`)[0].n).toBe(0);
     const out = await fetch(base + "/api/session", { method: "DELETE", headers: { cookie: own, "x-ticket-dashboard": "1" } });
     expect(out.status).toBe(200);
     expect((await fetch(base + "/api/me", { headers: { cookie: own } })).status).toBe(401);
-    // The digest, not the cookie value, is stored.
-    expect((await sql`SELECT count(*)::int AS n FROM dashboard_sessions WHERE session_digest=${own.split("=")[1]}`)[0].n).toBe(0);
+    expect((await sql`SELECT count(*)::int AS n FROM dashboard_sessions WHERE session_digest=${sessionDigest}`)[0].n).toBe(0);
+  });
+
+  test("signing out closes that session's SSE stream", async () => {
+    const own = await signIn();
+    const response = await fetch(base + "/api/stream", { headers: { cookie: own } });
+    const reader = response.body!.getReader();
+    await reader.read();
+    const out = await fetch(base + "/api/session", { method: "DELETE", headers: { cookie: own, "x-ticket-dashboard": "1" } });
+    expect(out.status).toBe(200);
+    const ended = await Promise.race([
+      (async () => { while (!(await reader.read()).done); return true; })().catch(() => true),
+      Bun.sleep(3000).then(() => false)]);
+    expect(ended).toBe(true);
+  });
+
+  test("a session is bound to A's current key, not to any loaded key", async () => {
+    const own = await signIn();
+    const sessionDigest = createHash("sha256").update(own.split("=")[1]).digest("hex");
+    const workerKey = createHash("sha256").update(tokens.B).digest("hex");
+    const [row] = await sql`SELECT key_digest FROM dashboard_sessions WHERE session_digest=${sessionDigest}`;
+    await sql`UPDATE dashboard_sessions SET key_digest=${workerKey} WHERE session_digest=${sessionDigest}`;
+    expect((await fetch(base + "/api/me", { headers: { cookie: own } })).status).toBe(401);
+    await sql`UPDATE dashboard_sessions SET key_digest=${row.key_digest} WHERE session_digest=${sessionDigest}`;
+    expect((await fetch(base + "/api/me", { headers: { cookie: own } })).status).toBe(200);
+  });
+
+  test("stored text rejects NUL and unpaired surrogates with 400", async () => {
+    await tool("A", "assign_task", { id: "txt-1", worker: "B", body: "bad\u0000body" }, 400);
+    await tool("A", "assign_task", { id: "txt-1", worker: "B", body: "lone \ud800 high" }, 400);
+    await tool("A", "assign_task", { id: "txt-1", worker: "B", body: "lone \udc00 low" }, 400);
+    // A valid surrogate pair is kept exactly, so an idempotent retry still matches.
+    const first = await tool("A", "assign_task", { id: "txt-1", worker: "B", body: "emoji \ud83d\ude80 ok" });
+    expect(first.body).toBe("emoji \u{1F680} ok");
+    expect((await tool("A", "assign_task", { id: "txt-1", worker: "B", body: "emoji \ud83d\ude80 ok" })).seq).toBe(first.seq);
+    await tool("B", "claim_task", { id: "txt-1" });
+    await tool("B", "finish_task", { id: "txt-1", status: "done", result: "nul\u0000" }, 400);
+    await tool("B", "reply", { body: "x\ud800" }, 400);
+    await tool("B", "execute", { code: 'ticket.call("reply", {body: "a\\u0000b"})' }, 400);
+    await api("POST", "/api/messages", { peer: "B", body: "\u0000" }, 400);
+    await api("POST", "/api/tickets", { id: "txt-2", worker: "B", body: "x\udfff" }, 400);
+    await api("GET", "/api/tickets?q=%00", undefined, 400);
+    await api("GET", "/api/tickets?worker=a%00b", undefined, 400);
+    await api("GET", "/api/events?kind=%00", undefined, 400);
+    await api("GET", "/api/tickets/a%00b", undefined, 400);
+    expect((await tool("A", "get_task", { id: "txt-1" })).status).toBe("running");
+  });
+
+  test("the session cookie is Secure under an https public URL", async () => {
+    const secure = await startBroker(keys, dbUrl, dir, ["--public-url", "https://tickets.example.test"]);
+    try {
+      const r = await fetch(secure.base + "/api/session", { method: "POST",
+        headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.A }) });
+      expect(r.status).toBe(200);
+      expect(r.headers.get("set-cookie")).toMatch(/^tc_session=[A-Za-z0-9_-]{43}; HttpOnly; SameSite=Strict; Path=\/; Max-Age=\d+; Secure$/);
+    } finally { await secure.stop(); }
   });
 
   test("tickets: create, filters, search, pagination, detail and ack", async () => {
@@ -464,13 +524,6 @@ describe("dashboard API", () => {
     expect((await fetch(base + "/api/stream")).status).toBe(401);
   });
 
-  test("rotating A.token ends dashboard sessions", async () => {
-    const [row] = await sql`SELECT key_digest FROM dashboard_sessions LIMIT 1`;
-    await sql`UPDATE dashboard_sessions SET key_digest='rotated' WHERE key_digest=${row.key_digest}`;
-    expect((await fetch(base + "/api/me", { headers: { cookie } })).status).toBe(401);
-    await sql`UPDATE dashboard_sessions SET key_digest=${row.key_digest} WHERE key_digest='rotated'`;
-    expect((await fetch(base + "/api/me", { headers: { cookie } })).status).toBe(200);
-  });
 });
 
 describe("static dashboard", () => {
@@ -546,5 +599,21 @@ describe("migrate-sqlite", () => {
     } finally {
       await dropTestDatabase(target);
     }
+  });
+});
+
+// Last: this restarts the shared broker with a new A key.
+describe("A key rotation", () => {
+  test("rotating A.token and restarting ends existing dashboard sessions", async () => {
+    const old = cookie;
+    expect((await fetch(base + "/api/me", { headers: { cookie: old } })).status).toBe(200);
+    await broker.stop();
+    writeFileSync(join(keys, "A.token"), randomBytes(32).toString("hex") + "\n", { mode: 0o600 });
+    tokens.A = readFileSync(join(keys, "A.token"), "utf-8").trim();
+    broker = await startBroker(keys, dbUrl, dir);
+    base = broker.base;
+    expect((await fetch(base + "/api/me", { headers: { cookie: old } })).status).toBe(401);
+    cookie = await signIn();
+    expect((await fetch(base + "/api/me", { headers: { cookie } })).status).toBe(200);
   });
 });

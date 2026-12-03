@@ -101,7 +101,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         if (isSocket) {
           if (broker.connected.has(identity.actor)) throw new RequestError(409, "This identity already has a watcher");
           broker.connected.set(identity.actor, null);
-          if (server.upgrade(request, { data: { ...identity, session, client, sent: new Set<number>() } })) return;
+          if (server.upgrade(request, { data: { ...identity, session, client, sent: new Set<number>(), replaying: true, backlog: [] } })) return;
           broker.connected.delete(identity.actor);
           throw new RequestError(400, "Expected a WebSocket upgrade");
         }

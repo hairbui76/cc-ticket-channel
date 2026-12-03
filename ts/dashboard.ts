@@ -5,7 +5,7 @@ import type { Server } from "bun";
 import { randomBytes } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { join, sep } from "node:path";
-import { RequestError, SignInLimiter, actorId, coordinator, digest, isObject } from "./auth";
+import { RequestError, SignInLimiter, actorId, coordinator, digest, isObject, storableText } from "./auth";
 import { Broker, MESSAGE_MAX, requiredText, ticketId } from "./core";
 import { TICKET_COLUMNS, eventRow, messageRow, ticketRow } from "./db";
 
@@ -14,6 +14,8 @@ const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
 const EXTEND_AFTER = 60 * 60 * 1000;
 const PING_MS = 25_000;
 const MAX_STREAMS = 64;
+/** Chunks an SSE consumer may leave unread before the stream is dropped as too slow. */
+const STREAM_BACKLOG = 512;
 const STATIC_CSP = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 const LONG_RUNNING_MS = 30 * 60 * 1000;
 
@@ -36,7 +38,10 @@ function intParam(params: URLSearchParams, name: string, fallback: number | null
 const limitOf = (params: URLSearchParams) => intParam(params, "limit", 50, 200)!;
 
 function segment(value: string): string {
-  try { return decodeURIComponent(value); } catch { throw new RequestError(400, "Invalid path"); }
+  let decoded: string;
+  try { decoded = decodeURIComponent(value); } catch { throw new RequestError(400, "Invalid path"); }
+  if (!storableText(decoded)) throw new RequestError(400, "Invalid path");
+  return decoded;
 }
 
 function cookieValue(request: Request, name: string): string | null {
@@ -47,13 +52,21 @@ function cookieValue(request: Request, name: string): string | null {
   return null;
 }
 
+export type DashboardOptions = { pingMs?: number; backlog?: number };
+
 export class Dashboard {
   private streams = 0;
+  /** Open SSE streams by session digest, so signing out closes them at once. */
+  private streamsBySession = new Map<string, Set<() => void>>();
   private readonly root: string | undefined;
+  private readonly pingMs: number;
+  private readonly backlog: number;
 
   constructor(private broker: Broker, private limiter: SignInLimiter, private secure: boolean,
-              root = join(import.meta.dir, "..", "dashboard")) {
+              root = join(import.meta.dir, "..", "dashboard"), options: DashboardOptions = {}) {
     this.root = existsSync(root) ? realpathSync(root) : undefined;
+    this.pingMs = options.pingMs ?? PING_MS;
+    this.backlog = options.backlog ?? STREAM_BACKLOG;
   }
 
   private get sql() { return this.broker.sql; }
@@ -85,13 +98,21 @@ export class Dashboard {
     const value = cookieValue(request, COOKIE);
     if (!value || !/^[A-Za-z0-9_-]{43}$/.test(value)) return;
     const sessionDigest = digest(value);
-    const [row] = await this.sql`SELECT key_digest, expires_at FROM dashboard_sessions
-      WHERE session_digest=${sessionDigest} AND expires_at > now()`;
-    if (!row || !this.broker.auth.hasKey(row.key_digest)) return;
+    const row = await this.liveSession(sessionDigest);
+    if (!row) return;
     const expires = (row.expires_at as Date).getTime();
     if (expires - Date.now() > SESSION_TTL - EXTEND_AFTER) return { digest: sessionDigest };
     await this.sql`UPDATE dashboard_sessions SET expires_at=${new Date(Date.now() + SESSION_TTL)} WHERE session_digest=${sessionDigest}`;
     return { digest: sessionDigest, setCookie: this.cookie(value, SESSION_TTL / 1000) };
+  }
+
+  /** The session row while it is unexpired and bound to A's current key (rotating A.token ends it). */
+  private async liveSession(sessionDigest: string): Promise<{ expires_at: Date } | undefined> {
+    const [row] = await this.sql`SELECT key_digest, expires_at FROM dashboard_sessions
+      WHERE session_digest=${sessionDigest} AND expires_at > now()`;
+    const current = this.broker.auth.keyDigestOf(coordinator);
+    if (!row || !current || row.key_digest !== current) return;
+    return row;
   }
 
   private async signIn(request: Request): Promise<Response> {
@@ -125,18 +146,24 @@ export class Dashboard {
     if (method !== "GET" && method !== "HEAD" && request.headers.get("x-ticket-dashboard") !== "1") {
       throw new RequestError(403, "Missing X-Ticket-Dashboard header");
     }
+    for (const [key, value] of url.searchParams) {
+      if (!storableText(key) || !storableText(value)) throw new RequestError(400, "Invalid query text");
+    }
     if (path === "/api/session") {
       if (method === "POST") return await this.signIn(request);
       if (method === "DELETE") {
         const value = cookieValue(request, COOKIE);
-        if (value) await this.sql`DELETE FROM dashboard_sessions WHERE session_digest=${digest(value)}`;
+        if (value) {
+          await this.sql`DELETE FROM dashboard_sessions WHERE session_digest=${digest(value)}`;
+          for (const close of [...this.streamsBySession.get(digest(value)) ?? []]) close();
+        }
         return Response.json({ ok: true }, { headers: { "set-cookie": this.cookie("", 0) } });
       }
       throw new RequestError(405, "Method not allowed");
     }
     const session = await this.session(request);
     if (!session) throw new RequestError(401, "Sign in first");
-    if (path === "/api/stream" && method === "GET") return this.stream(request, server);
+    if (path === "/api/stream" && method === "GET") return this.stream(request, server, session.digest);
     const result = await this.route(method, path, url.searchParams, request);
     const headers: Record<string, string> = { "cache-control": "no-store" };
     if (session.setCookie) headers["set-cookie"] = session.setCookie;
@@ -313,33 +340,50 @@ export class Dashboard {
 
   // ---------- Server-Sent Events ----------
 
-  private stream(request: Request, server: Server<unknown>): Response {
+  /**
+   * The stream ends when the session is signed out, expires or loses A's key (checked on every
+   * ping), and is dropped when the consumer leaves too many chunks unread.
+   */
+  private stream(request: Request, server: Server<unknown>, sessionDigest: string): Response {
     if (this.streams >= MAX_STREAMS) throw new RequestError(429, "Too many open streams");
     server.timeout(request, 0);
     const encoder = new TextEncoder();
-    let cleanup = () => {};
+    let cleanup = (_slow = false) => {};
     const body = new ReadableStream<Uint8Array>({
       start: controller => {
         this.streams++;
         const write = (text: string) => {
-          try { controller.enqueue(encoder.encode(text)); } catch { cleanup(); }
+          try {
+            controller.enqueue(encoder.encode(text));
+            if (controller.desiredSize !== null && controller.desiredSize <= 0) cleanup(true);
+          } catch { cleanup(); }
         };
         const unsubscribe = this.broker.subscribe((kind, data) => write(`event: ${kind}\ndata: ${JSON.stringify(data)}\n\n`));
-        const ping = setInterval(() => write(": ping\n\n"), PING_MS);
+        const ping = setInterval(() => {
+          this.liveSession(sessionDigest).then(live => { if (live) write(": ping\n\n"); else cleanup(); },
+            () => cleanup());
+        }, this.pingMs);
         let done = false;
-        cleanup = () => {
+        const owned = this.streamsBySession.get(sessionDigest) ?? new Set();
+        this.streamsBySession.set(sessionDigest, owned);
+        cleanup = (slow = false) => {
           if (done) return;
           done = true;
           this.streams--;
           clearInterval(ping);
           unsubscribe();
-          try { controller.close(); } catch { /* already closed */ }
+          owned.delete(cleanup);
+          if (!owned.size) this.streamsBySession.delete(sessionDigest);
+          // A slow consumer loses its unread backlog; a finished session gets what was queued.
+          try { if (slow) controller.error(new Error("SSE consumer too slow")); else controller.close(); }
+          catch { /* already closed */ }
         };
+        owned.add(cleanup);
         request.signal.addEventListener("abort", () => cleanup(), { once: true });
         write(": connected\n\n");
       },
       cancel: () => cleanup(),
-    });
+    }, new CountQueuingStrategy({ highWaterMark: this.backlog }));
     return new Response(body, { headers: {
       "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", "x-accel-buffering": "no",
     } });

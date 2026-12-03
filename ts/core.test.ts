@@ -1,0 +1,234 @@
+// In-process tests for broker internals that a subprocess cannot reach deterministically: SSE
+// session expiry and slow consumers, Code Mode connection use, replay ordering, presence ordering
+// and audit throttling. Runs against its own throwaway PostgreSQL database.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Auth, SignInLimiter, provision } from "./auth";
+import { CodeEngine } from "./code-mode";
+import { Broker, type Watcher } from "./core";
+import { Dashboard } from "./dashboard";
+import { connect, migrate, type Sql } from "./db";
+import { createTestDatabase, dropTestDatabase } from "./testing";
+
+const dir = mkdtempSync(join(tmpdir(), "ticket-inproc-"));
+const keys = join(dir, "keys");
+let dbUrl = "";
+let sql: Sql;
+let auth: Auth;
+let tokenA = "";
+
+beforeAll(async () => {
+  provision(keys, ["B", "C", "D", "E"], false);
+  tokenA = readFileSync(join(keys, "A.token"), "utf8").trim();
+  auth = new Auth(keys);
+  dbUrl = await createTestDatabase("inproc");
+  sql = connect(dbUrl, 10);
+  await migrate(sql);
+});
+afterAll(async () => {
+  await sql?.close();
+  if (dbUrl) await dropTestDatabase(dbUrl);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const fakeServer = { timeout() {} } as any;
+
+/** A stand-in for Bun's ServerWebSocket that records what it is sent. */
+function fakeSocket(actor: string, session = crypto.randomUUID(), client: Watcher["client"] = "claude-channel") {
+  const ws = {
+    data: { actor, session, client, sent: new Set<number>(), replaying: true, backlog: [] } as Watcher,
+    readyState: 1,
+    sent: [] as any[],
+    closeCode: undefined as number | undefined,
+    send(text: string) { if (this.readyState !== 1) return 0; this.sent.push(JSON.parse(text)); return text.length; },
+    close(code?: number) { this.readyState = 3; this.closeCode = code; },
+  };
+  return ws;
+}
+
+async function until<T>(fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, what: string, ms = 5000) {
+  const end = Date.now() + ms;
+  while (true) {
+    const value = await fn();
+    if (value) return value as T;
+    if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
+    await Bun.sleep(10);
+  }
+}
+
+async function signIn(dashboard: Dashboard) {
+  const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token: tokenA }),
+    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
+  const response = (await dashboard.handle(request, new URL(request.url), fakeServer))!;
+  expect(response.status).toBe(200);
+  return response.headers.get("set-cookie")!.split(";")[0];
+}
+
+async function openStream(dashboard: Dashboard, cookie: string) {
+  const request = new Request("http://x/api/stream", { headers: { cookie } });
+  const response = (await dashboard.handle(request, new URL(request.url), fakeServer))!;
+  expect(response.status).toBe(200);
+  return response.body!.getReader();
+}
+
+/** Read until the stream ends; returns true when it closed cleanly, false when it errored. */
+async function drain(reader: ReadableStreamDefaultReader<Uint8Array>, ms = 3000) {
+  const deadline = Date.now() + ms;
+  try {
+    while (Date.now() < deadline) {
+      const { done } = await Promise.race([reader.read(),
+        Bun.sleep(deadline - Date.now()).then(() => ({ done: "timeout" as const }))]) as { done: boolean | "timeout" };
+      if (done === "timeout") throw new Error("stream still open");
+      if (done) return true;
+    }
+    throw new Error("stream still open");
+  } catch (error) {
+    if (error instanceof Error && error.message === "stream still open") throw error;
+    return false;
+  }
+}
+
+describe("SSE stream lifetime", () => {
+  test("closes on the next ping once the session expires", async () => {
+    const broker = new Broker(sql, auth);
+    const dashboard = new Dashboard(broker, new SignInLimiter(), false, undefined, { pingMs: 50 });
+    const cookie = await signIn(dashboard);
+    const reader = await openStream(dashboard, cookie);
+    await reader.read();
+    await Bun.sleep(120);
+    const { createHash } = await import("node:crypto");
+    const sessionDigest = createHash("sha256").update(cookie.split("=")[1]).digest("hex");
+    await sql`UPDATE dashboard_sessions SET expires_at = now() - interval '1 second' WHERE session_digest=${sessionDigest}`;
+    expect(await drain(reader)).toBe(true);
+  });
+
+  test("drops a consumer that leaves too much unread", async () => {
+    const broker = new Broker(sql, auth);
+    const dashboard = new Dashboard(broker, new SignInLimiter(), false, undefined, { backlog: 8 });
+    const cookie = await signIn(dashboard);
+    const reader = await openStream(dashboard, cookie);
+    for (let i = 0; i < 20; i++) (broker as any).stream("event", { id: i, payload: "x".repeat(100) });
+    expect((broker as any).listeners.size).toBe(0);
+    expect(await drain(reader)).toBe(false);
+  });
+});
+
+describe("Code Mode and the connection pool", () => {
+  test("scripts waiting for an interpreter hold no transaction", async () => {
+    const pool = connect(dbUrl, 10);
+    const broker = new Broker(pool, auth, new CodeEngine(1));
+    const code = 'for (let i = 0; i < 30; i++) ticket.call("list_tasks", {limit: 1})';
+    let peak = 0;
+    let running = true;
+    const sampler = (async () => {
+      while (running) {
+        const [row] = await sql`SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE datname = current_database() AND xact_start IS NOT NULL AND pid <> pg_backend_pid()`;
+        peak = Math.max(peak, row.n);
+        await Bun.sleep(2);
+      }
+    })();
+    const results = await Promise.all(Array.from({ length: 10 }, () => broker.dispatch({ actor: "A" }, "execute", { code })));
+    running = false;
+    await sampler;
+    await pool.close();
+    expect(results.every((r: any) => r.results.length === 30)).toBe(true);
+    // One interpreter, so at most one script transaction at a time; before the fix all ten were open.
+    expect(peak).toBeLessThanOrEqual(1);
+  });
+
+  test("too many waiting scripts are refused with 503", async () => {
+    const engine = new CodeEngine(1, 2);
+    let release = () => {};
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const slow = () => engine.run('ticket.call("x", {})', new Set(["x"]), async () => { await gate; return {}; });
+    const runs = [slow(), slow(), slow()];
+    await Bun.sleep(20);
+    const refused: any = await slow().catch((error: any) => error);
+    expect(refused.status).toBe(503);
+    release();
+    expect((await Promise.all(runs)).length).toBe(3);
+  });
+});
+
+describe("connect replay", () => {
+  test("live pushes wait for the replay: tickets, then pending messages, then live, no duplicates", async () => {
+    const broker = new Broker(sql, auth);
+    for (let i = 0; i < 40; i++) {
+      await broker.transaction(ctx => broker.operate(ctx, "A", "assign_task", { id: `rp-${i}`, worker: "B", body: "x" }));
+    }
+    const pending = [];
+    for (let i = 0; i < 5; i++) pending.push((await broker.operatorMessage("B", `pending ${i}`, undefined)).message.id);
+    const ws = fakeSocket("B");
+    broker.connected.set("B", ws as any);
+    const opening = broker.opened(ws as any);
+    // Live traffic while the replay runs.
+    const live = await Promise.all([
+      broker.transaction(ctx => broker.operate(ctx, "A", "assign_task", { id: "rp-live", worker: "B", body: "x" })),
+      broker.operatorMessage("B", "live message", undefined),
+    ]);
+    await opening;
+    const liveId = (live[1] as any).message.id;
+    await until(() => ws.sent.some(e => e.kind === "message" && e.message_id === liveId)
+      && ws.sent.some(e => e.id === "rp-live"), "live pushes sent");
+    const tickets = ws.sent.filter(e => e.kind === "assigned").map(e => e.id);
+    const messages = ws.sent.filter(e => e.kind === "message").map(e => e.message_id);
+    expect(new Set(tickets).size).toBe(tickets.length);
+    expect(new Set(messages).size).toBe(messages.length);
+    expect(tickets.slice(0, 40)).toEqual(Array.from({ length: 40 }, (_, i) => `rp-${i}`));
+    expect(tickets).toContain("rp-live");
+    expect(messages).toEqual([...pending, (live[1] as any).message.id]);
+    // Every replayed ticket precedes the first message.
+    const firstMessage = ws.sent.findIndex(e => e.kind === "message");
+    expect(ws.sent.slice(0, firstMessage).filter(e => e.kind === "assigned").length).toBeGreaterThanOrEqual(40);
+    await broker.closed(ws as any);
+  });
+
+  test("a close during the replay is recorded after the online row", async () => {
+    const broker = new Broker(sql, auth);
+    const ws = fakeSocket("C");
+    broker.connected.set("C", ws as any);
+    const opening = broker.opened(ws as any);
+    ws.close(1000);
+    const closing = broker.closed(ws as any);
+    await Promise.all([opening, closing]);
+    const rows = await sql`SELECT data FROM events WHERE kind='presence' AND actor='C' ORDER BY id`;
+    expect(rows.map((r: any) => r.data.online)).toEqual([true, false]);
+  });
+});
+
+describe("audit throttling", () => {
+  test("repeated session rejections: one row now, one trailing row with the count", async () => {
+    const broker = new Broker(sql, auth, undefined, { auditWindowMs: 300 });
+    await broker.pin("D", "11111111-pinned", "channel");
+    for (let i = 0; i < 5; i++) await broker.pin("D", "22222222-other", "channel").catch(() => {});
+    const now = await sql`SELECT data FROM events WHERE kind='session_rejected' AND actor='D' ORDER BY id`;
+    expect(now.map((r: any) => r.data)).toEqual([{ session_id_short: "22222222", kind: "channel" }]);
+    const later = await until(async () => {
+      const rows = await sql`SELECT data FROM events WHERE kind='session_rejected' AND actor='D' ORDER BY id`;
+      return rows.length === 2 && rows;
+    }, "trailing session_rejected row");
+    expect(later[1].data).toEqual({ session_id_short: "22222222", kind: "channel", suppressed: 4 });
+  });
+
+  test("a flapping watcher is coalesced and the last row shows its final state", async () => {
+    const broker = new Broker(sql, auth, undefined, { auditWindowMs: 300 });
+    const session = crypto.randomUUID();
+    for (let i = 0; i < 6; i++) {
+      const ws = fakeSocket("E", session);
+      broker.connected.set("E", ws as any);
+      await broker.opened(ws as any);
+      ws.close(1000);
+      await broker.closed(ws as any);
+    }
+    const immediate = await sql`SELECT data FROM events WHERE kind='presence' AND actor='E' ORDER BY id`;
+    expect(immediate.length).toBe(4);
+    const all = await until(async () => {
+      const rows = await sql`SELECT data FROM events WHERE kind='presence' AND actor='E' ORDER BY id`;
+      return rows.length === 5 && rows;
+    }, "trailing presence row");
+    expect(all[4].data).toEqual({ worker: "E", online: false, client: "claude-channel", suppressed: 8 });
+  });
+});
