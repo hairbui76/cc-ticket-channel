@@ -3,7 +3,7 @@
 // so rotating or deleting the .token file (and restarting) revokes every grant made with it.
 // Only SHA-256 digests of codes, tokens and client secrets are stored.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { Auth, Identity, SignInLimiter, digest, isObject } from "./auth";
+import { Auth, Identity, SignInLimiter, digest, isObject, storableText } from "./auth";
 import type { Db, Sql } from "./db";
 
 export const SCOPE = "tickets";
@@ -45,6 +45,9 @@ class OAuthError extends Error {
   }
 }
 
+/** Returned (not thrown) from a grant transaction, so the work done before the failure commits. */
+const grantError = (description: string) => new OAuthError(400, "invalid_grant", description);
+
 const newSecret = () => randomBytes(32).toString("base64url");
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, ch =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!);
@@ -65,7 +68,7 @@ export function validPublicUrl(value: string): string {
 }
 
 function validRedirect(value: unknown): value is string {
-  if (typeof value !== "string" || value.length > 512 || value.includes("#")) return false;
+  if (typeof value !== "string" || value.length > 512 || value.includes("#") || !storableText(value)) return false;
   let url: URL;
   try { url = new URL(value); } catch { return false; }
   if (url.username || url.password) return false;
@@ -216,8 +219,8 @@ export class OAuthServer {
       throw new OAuthError(400, "invalid_client_metadata", "Only authorization_code, refresh_token and code are supported");
     }
     const name = body.client_name;
-    if (name !== undefined && (typeof name !== "string" || [...name].length > 100)) {
-      throw new OAuthError(400, "invalid_client_metadata", "client_name must be a string up to 100 characters");
+    if (name !== undefined && (typeof name !== "string" || [...name].length > 100 || !storableText(name))) {
+      throw new OAuthError(400, "invalid_client_metadata", "client_name must be plain text up to 100 characters");
     }
     const count = async () => Number((await this.db`SELECT count(*) AS n FROM oauth_clients`)[0].n);
     if (await count() >= MAX_CLIENTS) {
@@ -248,7 +251,7 @@ export class OAuthServer {
 
   // ---- authorization endpoint ----
   private async client(id: string | null | undefined): Promise<Client | undefined> {
-    if (typeof id !== "string" || id.length > 100) return;
+    if (typeof id !== "string" || id.length > 100 || !storableText(id)) return;
     const [row] = await this.db`SELECT * FROM oauth_clients WHERE client_id=${id}`;
     return row;
   }
@@ -441,6 +444,11 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
     }, { headers: { ...NO_STORE, ...CORS } });
   }
 
+  private settle(outcome: Response | OAuthError): Response {
+    if (outcome instanceof OAuthError) throw outcome;
+    return outcome;
+  }
+
   private async tokenEndpoint(request: Request): Promise<Response> {
     const get = await this.form(request);
     const client = await this.authenticateClient(request, get);
@@ -452,51 +460,57 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
     if (grant === "authorization_code") {
       const code = get("code"), verifier = get("code_verifier");
       if (!code || !verifier) throw new OAuthError(400, "invalid_request", "code and code_verifier are required");
-      const [found] = await this.db`SELECT * FROM oauth_codes WHERE code_digest=${digest(code)}`;
-      const row = found && { ...found, expires_at: Number(found.expires_at) } as CodeRow;
-      if (!row || row.client_id !== client.client_id) throw new OAuthError(400, "invalid_grant", "Unknown authorization code");
-      // Consume atomically; a replay revokes everything issued from this code.
-      const consumed = await this.db`UPDATE oauth_codes SET used=true WHERE code_digest=${row.code_digest} AND NOT used RETURNING code_digest`;
-      if (row.used || consumed.length !== 1) {
-        await this.revokeFamily(row.family);
-        throw new OAuthError(400, "invalid_grant", "Authorization code already used");
-      }
-      if (row.expires_at <= Date.now()) throw new OAuthError(400, "invalid_grant", "Authorization code expired");
-      const redirect = get("redirect_uri");
-      if (redirect !== null ? redirect !== row.redirect_uri
-          : JSON.parse(client.redirect_uris).length !== 1) {
-        throw new OAuthError(400, "invalid_grant", "redirect_uri does not match");
-      }
-      const expected = createHash("sha256").update(verifier).digest("base64url");
-      if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || !sameDigest(expected, row.code_challenge)) {
-        throw new OAuthError(400, "invalid_grant", "PKCE verification failed");
-      }
-      if (!this.auth.hasKey(row.key_digest)) throw new OAuthError(400, "invalid_grant", "The actor token was rotated");
-      return await this.issue(row);
+      // One transaction with the code row locked: consuming it, issuing tokens and revoking a
+      // replayed code's family cannot interleave. A failed check still commits the consumption.
+      return this.settle(await this.db.begin(async tx => {
+        const [found] = await tx`SELECT * FROM oauth_codes WHERE code_digest=${digest(code)} FOR UPDATE`;
+        const row = found && { ...found, expires_at: Number(found.expires_at) } as CodeRow;
+        if (!row || row.client_id !== client.client_id) return grantError("Unknown authorization code");
+        if (row.used) {
+          await this.revokeFamily(row.family, tx);
+          return grantError("Authorization code already used");
+        }
+        await tx`UPDATE oauth_codes SET used=true WHERE code_digest=${row.code_digest}`;
+        if (row.expires_at <= Date.now()) return grantError("Authorization code expired");
+        const redirect = get("redirect_uri");
+        if (redirect !== null ? redirect !== row.redirect_uri
+            : JSON.parse(client.redirect_uris).length !== 1) {
+          return grantError("redirect_uri does not match");
+        }
+        const expected = createHash("sha256").update(verifier).digest("base64url");
+        if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || !sameDigest(expected, row.code_challenge)) {
+          return grantError("PKCE verification failed");
+        }
+        if (!this.auth.hasKey(row.key_digest)) return grantError("The actor token was rotated");
+        return await this.issue(row, tx);
+      }));
     }
     if (grant === "refresh_token") {
       const token = get("refresh_token");
       if (!token) throw new OAuthError(400, "invalid_request", "refresh_token is required");
-      const row = await this.tokenRow(token);
-      if (!row || row.kind !== "refresh" || row.client_id !== client.client_id) {
-        throw new OAuthError(400, "invalid_grant", "Unknown refresh token");
-      }
       const scope = get("scope");
       if (scope !== null && scope.split(/\s+/).filter(Boolean).some(s => s !== SCOPE)) {
         throw new OAuthError(400, "invalid_scope", "Only the tickets scope is available");
       }
-      if (row.revoked || row.expires_at <= Date.now()) throw new OAuthError(400, "invalid_grant", "Refresh token expired or revoked");
-      const used = row.used ? [] : await this.db`UPDATE oauth_tokens SET used=true WHERE token_digest=${row.token_digest} AND NOT used RETURNING token_digest`;
-      if (used.length !== 1) {
-        // Reuse of a rotated refresh token: assume theft, revoke the whole family.
-        await this.revokeFamily(row.family);
-        throw new OAuthError(400, "invalid_grant", "Refresh token already used");
-      }
-      if (!this.auth.hasKey(row.key_digest)) {
-        await this.revokeFamily(row.family);
-        throw new OAuthError(400, "invalid_grant", "The actor token was rotated");
-      }
-      return await this.issue(row);
+      // The refresh token row stays locked while it is marked used and the new pair is issued, so
+      // a concurrent reuse waits, then sees it used and revokes the family including the new pair.
+      return this.settle(await this.db.begin(async tx => {
+        const [found] = await tx`SELECT * FROM oauth_tokens WHERE token_digest=${digest(token)} FOR UPDATE`;
+        const row = found && { ...found, expires_at: Number(found.expires_at) } as TokenRow;
+        if (!row || row.kind !== "refresh" || row.client_id !== client.client_id) return grantError("Unknown refresh token");
+        if (row.revoked || row.expires_at <= Date.now()) return grantError("Refresh token expired or revoked");
+        if (row.used) {
+          // Reuse of a rotated refresh token: assume theft, revoke the whole family.
+          await this.revokeFamily(row.family, tx);
+          return grantError("Refresh token already used");
+        }
+        await tx`UPDATE oauth_tokens SET used=true WHERE token_digest=${row.token_digest}`;
+        if (!this.auth.hasKey(row.key_digest)) {
+          await this.revokeFamily(row.family, tx);
+          return grantError("The actor token was rotated");
+        }
+        return await this.issue(row, tx);
+      }));
     }
     throw new OAuthError(400, "unsupported_grant_type", "Use authorization_code or refresh_token");
   }

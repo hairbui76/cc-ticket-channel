@@ -10,6 +10,14 @@ export function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+/**
+ * PostgreSQL text and jsonb reject NUL, and an unpaired UTF-16 surrogate would be stored as U+FFFD
+ * (so an idempotent retry would no longer match). Every stored text input must pass this check.
+ */
+export function storableText(value: string): boolean {
+  return !value.includes("\0") && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(value);
+}
+
 export class RequestError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
@@ -123,6 +131,11 @@ export class Auth {
     const keyDigest = digest(token);
     const found = this.keys.get(keyDigest);
     return found && { actor: found.actor, keyDigest };
+  }
+
+  /** The digest of the actor's currently loaded static key, if it has one. */
+  keyDigestOf(actor: string): string | undefined {
+    for (const [keyDigest, identity] of this.keys) if (identity.actor === actor) return keyDigest;
   }
 
   /** True while a static key with this digest is loaded. OAuth grants are bound to it. */

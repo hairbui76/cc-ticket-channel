@@ -361,6 +361,47 @@ describe("OAuth", () => {
     expect(pin.kind).toBe("mcp");
     expect(pin.session_id_short).toMatch(/^mcp:[A-Za-z0-9_-]{8}$/);
   });
+  test("OAuth inputs reject NUL and unpaired surrogates instead of failing in the database", async () => {
+    const named = await register({ client_name: "bad\u0000name" });
+    expect(named.status).toBe(400);
+    expect(((await named.json()) as any).error).toBe("invalid_client_metadata");
+    expect((await register({ client_name: "lone \ud800" })).status).toBe(400);
+    expect((await register({ redirect_uris: ["https://x.example/cb\u0000"] })).status).toBe(400);
+    const page = await fetch(base + "/oauth/authorize?client_id=%00&response_type=code", { redirect: "manual" });
+    expect(page.status).toBe(400);
+    const anonymous = await token({ grant_type: "refresh_token", refresh_token: "x", client_id: "tc_\u0000" });
+    expect(anonymous.status).toBe(401);
+  });
+
+  // Reuse detection must also cover the pair the winning request just issued.
+  test("concurrent refresh with one token: one wins, and the reuse revokes the winner's new pair", async () => {
+    for (let round = 0; round < 5; round++) {
+      const g = await grant(tokens.A);
+      const responses = await Promise.all([1, 2].map(() =>
+        token({ grant_type: "refresh_token", refresh_token: g.refresh_token, client_id: g.client.client_id })));
+      expect(responses.map(r => r.status).sort()).toEqual([200, 400]);
+      const winner = await responses.find(r => r.status === 200)!.json() as any;
+      expect((await mcp(winner.access_token, "ping")).status).toBe(401);
+      const next = await token({ grant_type: "refresh_token", refresh_token: winner.refresh_token, client_id: g.client.client_id });
+      expect(next.status).toBe(400);
+    }
+  });
+
+  test("concurrent code exchange: one wins, and the replay revokes what it issued", async () => {
+    for (let round = 0; round < 5; round++) {
+      const client = await (await register()).json() as any;
+      const { verifier, challenge } = pkce();
+      const { form } = await consentForm(authorizeUrl(client.client_id, challenge));
+      form.set("actor_token", tokens.A); form.set("action", "approve");
+      const code = new URL((await submit(form)).headers.get("location")!).searchParams.get("code")!;
+      const responses = await Promise.all([1, 2].map(() => token({ grant_type: "authorization_code", code,
+        code_verifier: verifier, client_id: client.client_id, redirect_uri: redirectUri })));
+      expect(responses.map(r => r.status).sort()).toEqual([200, 400]);
+      const winner = await responses.find(r => r.status === 200)!.json() as any;
+      expect((await mcp(winner.access_token, "ping")).status).toBe(401);
+    }
+  });
+
   test("too many failed sign-ins lock the form", async () => {
     const client = await (await register()).json() as any;
     const { form } = await consentForm(authorizeUrl(client.client_id, pkce().challenge));
