@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 
 export const coordinator = "A";
 export const actorId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const digest = (token: string) => createHash("sha256").update(token).digest("hex");
+export const digest = (token: string) => createHash("sha256").update(token).digest("hex");
 
 export function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -96,6 +96,18 @@ export class Auth {
     if (!this.actors.has(coordinator) || this.actors.size < 2 || folded.size !== this.actors.size) {
       throw new Error("Configure coordinator A and at least one worker with distinct IDs");
     }
+  }
+
+  /** Look up a static actor token only (no introspection). Returns the actor and the key digest. */
+  staticKey(token: string): { actor: string; keyDigest: string } | undefined {
+    const keyDigest = digest(token);
+    const found = this.keys.get(keyDigest);
+    return found && { actor: found.actor, keyDigest };
+  }
+
+  /** True while a static key with this digest is loaded. OAuth grants are bound to it. */
+  hasKey(keyDigest: string) {
+    return this.keys.has(keyDigest);
   }
 
   identify(headers: Headers): Identity | Promise<Identity> {

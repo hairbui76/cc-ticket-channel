@@ -61,6 +61,18 @@ Giữ tiến trình chạy nền và nhắn coordinator `A` giao việc cho B nh
 
 Worker ở xa đặt `TICKET_BROKER=https://tickets.example.com`. Có thể dùng `TICKET_OAUTH_CONFIG` thay cho `TICKET_TOKEN_FILE`, hoặc đặt `TICKET_SOCKET` khi nối qua socket cục bộ. Ticket chưa claim được giao lại khi kết nối. Với ticket đã claim trước khi tiến trình dừng, kiểm tra thread trong log và workspace trước khi giao lại.
 
+## Endpoint MCP từ xa
+
+Broker cũng có thể tự làm MCP server tại `https://<host>/mcp` (Streamable HTTP, trả JSON). Client kết nối bằng URL và không cần cài gì trên máy. Chạy `serve` với `--public-url https://<host>` để bật máy chủ OAuth tích hợp. Không có cờ này, `/mcp` chỉ nhận bearer token tĩnh.
+
+- **Claude Desktop hoặc claude.ai.** Vào Settings, chọn Connectors, rồi Add custom connector, và nhập `https://<host>/mcp`. Trang đăng nhập sẽ mở ra. Dán token của actor mà connector sẽ đóng vai, ví dụ nội dung `A.token`, rồi bấm Approve.
+- **Claude Code dùng OAuth.** Chạy `claude mcp add --transport http tickets https://<host>/mcp` rồi xác thực qua `/mcp`.
+- **Claude Code hoặc client khác dùng bearer token.** Chạy `claude mcp add --transport http tickets https://<host>/mcp --header "Authorization: Bearer $(cat ~/.ticket-channel/A.token)"`.
+
+Bộ tool đi theo vai của actor: giống các tool trực tiếp của watcher, thêm `execute`. Client từ xa không nhận sự kiện đẩy, nên hãy gọi `list_tasks` để xem việc mới hoặc kết quả. Kết nối MCP không chiếm chỗ watcher Channels của actor.
+
+Access token do máy chủ tích hợp cấp có hạn một giờ và chỉ dùng được trên `/mcp`. Refresh token được xoay vòng, hạn 30 ngày. Mỗi lần cấp gắn với token tĩnh đã dán lúc đăng nhập, nên thay file `.token` của actor rồi khởi động lại broker sẽ thu hồi các lần cấp của actor đó. Dùng `--mcp-allow-origin https://example.com` để cho phép client chạy trên trình duyệt từ origin khác.
+
 ## Code Mode
 
 Khởi động Claude Code với `TICKET_CODE_MODE=1`. Dùng `search_tools` để xem các thao tác được phép và `execute` để chạy JavaScript đồng bộ qua `ticket.call(tên, tham_số)`. Một lần chạy có thể gọi tối đa 32 thao tác trong cùng một transaction SQLite. Nếu có lỗi, toàn bộ batch được hoàn tác. Thông báo được gửi sau commit. Sandbox QuickJS chỉ có API thao tác ticket. [Ví dụ coordinator giao nhiều việc bằng một lần gọi](README.md#code-mode)

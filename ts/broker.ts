@@ -5,6 +5,8 @@ import { parseArgs } from "node:util";
 import { getQuickJS } from "quickjs-emscripten";
 import { Auth, Identity, RequestError, coordinator, isObject, provision } from "./auth";
 import { executeCode } from "./code-mode";
+import { handleMcp } from "./mcp";
+import { OAuthServer, SCOPE, validPublicUrl } from "./oauth";
 
 const schema = `
 PRAGMA journal_mode=WAL;
@@ -41,10 +43,16 @@ function requiredText(args: Record<string, unknown>, name: string, max: number):
   return value;
 }
 
-async function serve(auth: Auth, path: string, address: { unix: string } | { hostname: string; port: number }) {
+type RemoteOptions = { publicUrl?: string; allowOrigins: string[] };
+
+async function serve(auth: Auth, path: string, address: { unix: string } | { hostname: string; port: number },
+                     remote: RemoteOptions = { allowOrigins: [] }) {
   const engine = await getQuickJS();
   const db = new Database(path, { strict: true });
   db.exec(schema);
+  const oauth = remote.publicUrl ? new OAuthServer(db, auth, remote.publicUrl) : undefined;
+  if (oauth) setInterval(() => oauth.purge(), 60 * 60 * 1000).unref();
+  const allowedOrigins = new Set([...(oauth ? [oauth.issuer] : []), ...remote.allowOrigins]);
   const lookup = db.query<Ticket, [string]>("SELECT id,worker,body,status,result,acknowledged FROM tickets WHERE id=?");
   const insert = db.query("INSERT INTO tickets(id,worker,body) VALUES (?,?,?)");
   const claim = db.query("UPDATE tickets SET status='running' WHERE id=?");
@@ -126,6 +134,62 @@ async function serve(auth: Auth, path: string, address: { unix: string } | { hos
     executeCode(engine, source, actor === coordinator ? aTools : workerTools,
       (op, args) => operate(actor, op, args, events)));
 
+  /** The single write path for /v1/tools/* and MCP tools/call: run, then push events to watchers. */
+  function dispatch(identity: Identity, op: string, args: unknown) {
+    if (identity.expires !== undefined && identity.expires <= Date.now()) {
+      throw new RequestError(401, "Access token expired");
+    }
+    const events: Delivery[] = [];
+    const response = op === "execute"
+      ? batch.immediate(identity.actor, isObject(args) ? args.code : undefined, events)
+      : operate(identity.actor, op, args, events);
+    for (const event of events) {
+      const watcher = connected.get(event.kind === "result" ? coordinator : event.worker);
+      if (watcher) send(watcher, event);
+    }
+    return response;
+  }
+
+  function challenge(message: string, headers: Record<string, string>) {
+    const value = oauth
+      ? `Bearer resource_metadata="${oauth.resourceMetadataUrl}", scope="${SCOPE}"`
+      : `Bearer realm="ticket-channel"`;
+    return Response.json({ error: message }, { status: 401, headers: { ...headers, "www-authenticate": value } });
+  }
+
+  async function mcpRoute(request: Request): Promise<Response> {
+    const origin = request.headers.get("origin");
+    const cors: Record<string, string> = {};
+    if (origin !== null) {
+      // DNS-rebinding protection required by the MCP transport spec.
+      if (!allowedOrigins.has(origin)) return Response.json({ error: "Origin not allowed" }, { status: 403 });
+      Object.assign(cors, { "access-control-allow-origin": origin, vary: "Origin",
+        "access-control-expose-headers": "www-authenticate, mcp-protocol-version" });
+    }
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: { ...cors, "access-control-allow-methods": "POST",
+        "access-control-allow-headers": "authorization, content-type, mcp-protocol-version, mcp-session-id",
+        "access-control-max-age": "600" } });
+    }
+    if (request.method !== "POST") return new Response(null, { status: 405, headers: { ...cors, allow: "POST" } });
+    let identity: Identity;
+    try {
+      const header = request.headers.get("authorization");
+      const token = header?.startsWith("Bearer ") ? header.slice(7) : "";
+      const viaOAuth = token && oauth && !auth.staticKey(token) ? oauth.verifyAccess(token) : undefined;
+      if (viaOAuth) identity = viaOAuth;
+      else {
+        const credentials = auth.identify(request.headers);
+        identity = credentials instanceof Promise ? await credentials : credentials;
+      }
+      return await handleMcp(request, identity, dispatch, cors);
+    } catch (error) {
+      if (error instanceof RequestError && error.status === 401) return challenge(error.message, cors);
+      if (error instanceof RequestError) return Response.json({ error: error.message }, { status: error.status, headers: cors });
+      throw error;
+    }
+  }
+
   function send(ws: ServerWebSocket<Watcher>, event: Delivery) {
     if (ws.data.expires !== undefined && ws.data.expires <= Date.now()) {
       ws.close(1008, "Access token expired");
@@ -145,6 +209,11 @@ async function serve(auth: Auth, path: string, address: { unix: string } | { hos
     async fetch(request, server) {
       try {
         const url = new URL(request.url);
+        if (oauth) {
+          const handled = await oauth.handle(request, url);
+          if (handled) return handled;
+        }
+        if (url.pathname === "/mcp") return await mcpRoute(request);
         const isSocket = request.method === "GET" && url.pathname === "/v1/events";
         const tool = request.method === "POST" && /^\/v1\/tools\/([a-z_]+)$/.exec(url.pathname);
         if (!isSocket && !tool) throw new RequestError(404, "Unknown endpoint");
@@ -160,18 +229,7 @@ async function serve(auth: Auth, path: string, address: { unix: string } | { hos
         let args: unknown;
         try { args = await request.json(); }
         catch { throw new RequestError(400, "Invalid JSON"); }
-        if (identity.expires !== undefined && identity.expires <= Date.now()) {
-          throw new RequestError(401, "Access token expired");
-        }
-        const events: Delivery[] = [];
-        const response = tool && tool[1] === "execute"
-          ? batch.immediate(identity.actor, isObject(args) ? args.code : undefined, events)
-          : operate(identity.actor, tool ? tool[1] : "", args, events);
-        for (const event of events) {
-          const watcher = connected.get(event.kind === "result" ? coordinator : event.worker);
-          if (watcher) send(watcher, event);
-        }
-        return Response.json(response);
+        return Response.json(dispatch(identity, tool ? tool[1] : "", args));
       } catch (error) {
         if (error instanceof RequestError) return Response.json({ error: error.message }, { status: error.status });
         console.error("Ticket broker request failed", error instanceof Error ? error.name : "Unknown error");
@@ -225,9 +283,10 @@ const { values } = parseArgs({ args, options: {
   "oauth-config": { type: "string" }, db: { type: "string", default: "tickets.sqlite3" },
   host: { type: "string", default: "127.0.0.1" }, port: { type: "string", default: "8765" },
   socket: { type: "string" }, help: { type: "boolean" },
+  "public-url": { type: "string" }, "mcp-allow-origin": { type: "string", multiple: true },
 } });
 if (values.help || !command || command === "help" || command === "--help") {
-  console.log("Usage: ticket-broker-ts init|add-worker|serve --keys PATH [--worker ID] [--db PATH] [--host HOST] [--port PORT] [--socket PATH] [--oauth-config PATH]");
+  console.log("Usage: ticket-broker-ts init|add-worker|serve --keys PATH [--worker ID] [--db PATH] [--host HOST] [--port PORT] [--socket PATH] [--oauth-config PATH] [--public-url URL] [--mcp-allow-origin ORIGIN]");
 } else if (command === "init" || command === "add-worker") {
   const workers = values.worker ?? (command === "init" ? ["B", "C"] : []);
   if (!values.keys || !workers.length) throw new Error("Specify --keys and at least one worker");
@@ -237,7 +296,13 @@ if (values.help || !command || command === "help" || command === "--help") {
   const port = Number(values.port);
   if (!/^\d+$/.test(values.port) || port < 0 || port > 65535) throw new Error("Invalid port");
   if (values.socket && lstatSync(values.socket, { throwIfNoEntry: false })) throw new Error("Socket path already exists");
-  await serve(auth, values.db, values.socket ? { unix: values.socket } : { hostname: values.host, port });
+  const allowOrigins = (values["mcp-allow-origin"] ?? []).map(origin => {
+    if (new URL(origin).origin !== origin) throw new Error("--mcp-allow-origin expects an origin like https://example.com");
+    return origin;
+  });
+  const publicUrl = values["public-url"] ? validPublicUrl(values["public-url"]) : undefined;
+  await serve(auth, values.db, values.socket ? { unix: values.socket } : { hostname: values.host, port },
+    { publicUrl, allowOrigins });
 } else {
   throw new Error("Expected init, add-worker or serve");
 }

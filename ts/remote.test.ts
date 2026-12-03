@@ -1,0 +1,332 @@
+// End-to-end tests for the remote MCP endpoint and the built-in OAuth server.
+// Each run starts the real broker as a subprocess on a free port.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const root = join(import.meta.dir, "..");
+const dir = mkdtempSync(join(tmpdir(), "ticket-remote-"));
+const keys = join(dir, "keys");
+const db = join(dir, "tickets.sqlite3");
+let base = "";
+let broker: ReturnType<typeof Bun.spawn> | undefined;
+let tokens: Record<string, string> = {};
+
+function freePort() {
+  const probe = Bun.serve({ port: 0, fetch: () => new Response() });
+  const port = probe.port;
+  probe.stop(true);
+  return port;
+}
+
+async function start() {
+  const port = freePort();
+  base = `http://127.0.0.1:${port}`;
+  broker = Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", keys, "--db", db, "--port", String(port),
+    "--public-url", base, "--mcp-allow-origin", "http://localhost:6274"], { cwd: root, stdout: "pipe", stderr: "inherit" });
+  const reader = (broker.stdout as ReadableStream<Uint8Array>).getReader();
+  const { value } = await reader.read();
+  reader.releaseLock();
+  expect(new TextDecoder().decode(value)).toContain("Listening");
+  tokens = Object.fromEntries(["A", "B", "C"].map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
+}
+
+async function stop() {
+  broker?.kill();
+  await broker?.exited;
+}
+
+beforeAll(async () => {
+  const init = Bun.spawnSync(["bun", "ts/broker.ts", "init", "--keys", keys, "--worker", "B", "--worker", "C"], { cwd: root });
+  expect(init.exitCode).toBe(0);
+  await start();
+});
+afterAll(async () => { await stop(); rmSync(dir, { recursive: true, force: true }); });
+
+let rpcId = 0;
+async function mcp(token: string | undefined, method: string, params?: unknown, extra: Record<string, string> = {}) {
+  const headers: Record<string, string> = { "content-type": "application/json", accept: "application/json, text/event-stream", ...extra };
+  if (token) headers.authorization = "Bearer " + token;
+  const body = method.startsWith("notifications/") ? { jsonrpc: "2.0", method, params }
+    : { jsonrpc: "2.0", id: ++rpcId, method, params };
+  return fetch(base + "/mcp", { method: "POST", headers, body: JSON.stringify(body) });
+}
+async function call(token: string, name: string, args: unknown = {}) {
+  const response = await mcp(token, "tools/call", { name, arguments: args });
+  expect(response.status).toBe(200);
+  return (await response.json() as any).result;
+}
+
+const pkce = () => {
+  const verifier = randomBytes(32).toString("base64url");
+  return { verifier, challenge: createHash("sha256").update(verifier).digest("base64url") };
+};
+const redirectUri = "http://127.0.0.1:33418/callback";
+async function register(body: Record<string, unknown> = {}) {
+  return fetch(base + "/oauth/register", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ redirect_uris: [redirectUri], client_name: "Test <Client>", ...body }) });
+}
+function authorizeUrl(clientId: string, challenge: string, extra: Record<string, string> = {}) {
+  const url = new URL(base + "/oauth/authorize");
+  for (const [k, v] of Object.entries({ response_type: "code", client_id: clientId, redirect_uri: redirectUri,
+    code_challenge: challenge, code_challenge_method: "S256", state: "xyz", scope: "tickets", resource: base + "/mcp", ...extra })) {
+    url.searchParams.set(k, v);
+  }
+  return url;
+}
+async function consentForm(url: URL) {
+  const page = await fetch(url, { redirect: "manual" });
+  expect(page.status).toBe(200);
+  const html = await page.text();
+  const form = new URLSearchParams();
+  for (const m of html.matchAll(/<input type="hidden" name="([a-z_]+)" value="([^"]*)">/g)) {
+    form.set(m[1], m[2].replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">"));
+  }
+  return { html, form };
+}
+async function submit(form: URLSearchParams) {
+  return fetch(base + "/oauth/authorize", { method: "POST", redirect: "manual",
+    headers: { "content-type": "application/x-www-form-urlencoded" }, body: form });
+}
+async function token(params: Record<string, string>, headers: Record<string, string> = {}) {
+  return fetch(base + "/oauth/token", { method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", ...headers }, body: new URLSearchParams(params) });
+}
+/** Full happy path: register, consent with an actor token, exchange the code. */
+async function grant(actorToken: string) {
+  const client = await (await register()).json() as any;
+  const { verifier, challenge } = pkce();
+  const { form } = await consentForm(authorizeUrl(client.client_id, challenge));
+  form.set("actor_token", actorToken); form.set("action", "approve");
+  const redirect = await submit(form);
+  expect(redirect.status).toBe(302);
+  const code = new URL(redirect.headers.get("location")!).searchParams.get("code")!;
+  const response = await token({ grant_type: "authorization_code", code, code_verifier: verifier,
+    client_id: client.client_id, redirect_uri: redirectUri });
+  expect(response.status).toBe(200);
+  return { client, code, verifier, ...(await response.json() as any) };
+}
+
+describe("metadata", () => {
+  test("protected resource metadata", async () => {
+    for (const path of ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"]) {
+      const r = await fetch(base + path);
+      expect(r.status).toBe(200);
+      expect(r.headers.get("access-control-allow-origin")).toBe("*");
+      const body = await r.json() as any;
+      expect(body.resource).toBe(base + "/mcp");
+      expect(body.authorization_servers).toEqual([base]);
+    }
+  });
+  test("authorization server metadata", async () => {
+    const body = await (await fetch(base + "/.well-known/oauth-authorization-server")).json() as any;
+    expect(body.issuer).toBe(base);
+    expect(body.code_challenge_methods_supported).toEqual(["S256"]);
+    expect(body.registration_endpoint).toBe(base + "/oauth/register");
+    expect(body.authorization_response_iss_parameter_supported).toBe(true);
+  });
+});
+
+describe("/mcp with static bearer tokens", () => {
+  test("401 challenge points at resource metadata", async () => {
+    const r = await mcp(undefined, "initialize", {});
+    expect(r.status).toBe(401);
+    expect(r.headers.get("www-authenticate")).toContain(`resource_metadata="${base}/.well-known/oauth-protected-resource/mcp"`);
+    expect((await mcp("not-a-token", "ping")).status).toBe(401);
+  });
+  test("initialize negotiates the protocol version", async () => {
+    const r = await (await mcp(tokens.A, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } })).json() as any;
+    expect(r.result.protocolVersion).toBe("2025-06-18");
+    expect(r.result.capabilities.tools).toBeDefined();
+    expect(r.result.instructions).toContain("coordinator A");
+    const latest = await (await mcp(tokens.A, "initialize", { protocolVersion: "1999-01-01" })).json() as any;
+    expect(latest.result.protocolVersion).toBe("2025-11-25");
+  });
+  test("transport edges", async () => {
+    expect((await mcp(tokens.A, "notifications/initialized")).status).toBe(202);
+    expect((await fetch(base + "/mcp", { headers: { authorization: "Bearer " + tokens.A } })).status).toBe(405);
+    const batch = await fetch(base + "/mcp", { method: "POST", headers: { authorization: "Bearer " + tokens.A, "content-type": "application/json" },
+      body: JSON.stringify([{ jsonrpc: "2.0", id: 1, method: "ping" }]) });
+    expect(batch.status).toBe(400);
+    expect((await mcp(tokens.A, "ping", {}, { "mcp-protocol-version": "1999-01-01" })).status).toBe(400);
+    expect(((await (await mcp(tokens.A, "resources/list")).json()) as any).error.code).toBe(-32601);
+  });
+  test("origin check", async () => {
+    expect((await mcp(tokens.A, "ping", {}, { origin: "https://evil.example" })).status).toBe(403);
+    const ok = await mcp(tokens.A, "ping", {}, { origin: "http://localhost:6274" });
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("access-control-allow-origin")).toBe("http://localhost:6274");
+    expect((await mcp(tokens.A, "ping", {}, { origin: base })).status).toBe(200);
+  });
+  test("tools are filtered by role", async () => {
+    const names = async (t: string) => ((await (await mcp(t, "tools/list")).json()) as any).result.tools.map((x: any) => x.name).sort();
+    expect(await names(tokens.A)).toEqual(["ack_result", "assign_task", "execute", "get_task", "list_tasks", "list_workers"]);
+    expect(await names(tokens.B)).toEqual(["claim_task", "execute", "finish_task", "get_task", "list_tasks"]);
+    const denied = await (await mcp(tokens.B, "tools/call", { name: "assign_task", arguments: {} })).json() as any;
+    expect(denied.error.code).toBe(-32602);
+  });
+  test("tool calls and tool errors", async () => {
+    const workers = await call(tokens.A, "list_workers");
+    expect(workers.structuredContent.workers.map((w: any) => w.id)).toEqual(["B", "C"]);
+    const bad = await call(tokens.A, "assign_task", { id: "t-bad", worker: "nobody", body: "x" });
+    expect(bad.isError).toBe(true);
+    expect(bad.content[0].text).toBe("Unknown worker ID");
+    const batch = await call(tokens.A, "execute", { code: 'ticket.call("list_workers", {}); ticket.call("list_tasks", {limit: 1})' });
+    expect(batch.structuredContent.results).toHaveLength(2);
+  });
+  test("full ticket round trip and WebSocket push", async () => {
+    const ws = new WebSocket(base.replace("http", "ws") + "/v1/events", { headers: { authorization: "Bearer " + tokens.B } } as any);
+    const event = new Promise<any>((resolve, reject) => {
+      ws.onmessage = e => resolve(JSON.parse(String(e.data)));
+      ws.onerror = reject;
+    });
+    await new Promise(resolve => { ws.onopen = resolve; });
+    await call(tokens.A, "assign_task", { id: "t-1", worker: "B", body: "say hi" });
+    expect(await event).toMatchObject({ id: "t-1", worker: "B", kind: "assigned" });
+    ws.close();
+    expect((await call(tokens.B, "claim_task", { id: "t-1" })).structuredContent).toMatchObject({ claimed_now: true, body: "say hi" });
+    await call(tokens.B, "finish_task", { id: "t-1", status: "done", result: "hi" });
+    expect((await call(tokens.A, "get_task", { id: "t-1" })).structuredContent).toMatchObject({ status: "done", result: "hi" });
+    expect((await call(tokens.A, "ack_result", { id: "t-1" })).structuredContent.acknowledged).toBe(1);
+  });
+});
+
+describe("OAuth", () => {
+  test("dynamic client registration validation", async () => {
+    expect((await register({ redirect_uris: ["http://evil.example/cb"] })).status).toBe(400);
+    expect((await register({ redirect_uris: ["https://ok.example/cb#frag"] })).status).toBe(400);
+    expect((await register({ token_endpoint_auth_method: "private_key_jwt" })).status).toBe(400);
+    expect((await register({ grant_types: ["client_credentials"] })).status).toBe(400);
+    const r = await register();
+    expect(r.status).toBe(201);
+    const body = await r.json() as any;
+    expect(body.client_id).toStartWith("tc_");
+    expect(body.client_secret).toBeUndefined();
+  });
+  test("authorize GET rejects bad requests", async () => {
+    const client = await (await register()).json() as any;
+    const { challenge } = pkce();
+    const unknown = await fetch(authorizeUrl("tc_nope", challenge), { redirect: "manual" });
+    expect(unknown.status).toBe(400);
+    const wrongRedirect = await fetch(authorizeUrl(client.client_id, challenge, { redirect_uri: "https://evil.example/cb" }), { redirect: "manual" });
+    expect(wrongRedirect.status).toBe(400);
+    expect(wrongRedirect.headers.get("location")).toBeNull();
+    const noPkce = await fetch(authorizeUrl(client.client_id, challenge, { code_challenge_method: "plain" }), { redirect: "manual" });
+    expect(noPkce.status).toBe(302);
+    expect(new URL(noPkce.headers.get("location")!).searchParams.get("error")).toBe("invalid_request");
+    const page = await fetch(authorizeUrl(client.client_id, challenge), { redirect: "manual" });
+    expect(page.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(page.headers.get("content-security-policy")).toContain("http://127.0.0.1:33418");
+    expect(await page.text()).toContain("Test &lt;Client&gt;");
+  });
+  test("consent: wrong token, tampered CSRF, deny", async () => {
+    const client = await (await register()).json() as any;
+    const { challenge } = pkce();
+    const { form } = await consentForm(authorizeUrl(client.client_id, challenge));
+    const wrong = new URLSearchParams(form); wrong.set("actor_token", "x".repeat(64)); wrong.set("action", "approve");
+    expect((await submit(wrong)).status).toBe(401);
+    const tampered = new URLSearchParams(form); tampered.set("csrf", "abc.def"); tampered.set("actor_token", tokens.A);
+    expect((await submit(tampered)).status).toBe(400);
+    const deny = new URLSearchParams(form); deny.set("action", "deny");
+    const r = await submit(deny);
+    expect(r.status).toBe(302);
+    const location = new URL(r.headers.get("location")!);
+    expect(location.searchParams.get("error")).toBe("access_denied");
+    expect(location.searchParams.get("state")).toBe("xyz");
+    expect(location.searchParams.get("iss")).toBe(base);
+  });
+  test("code exchange, PKCE and code replay", async () => {
+    const client = await (await register()).json() as any;
+    const { verifier, challenge } = pkce();
+    const { form } = await consentForm(authorizeUrl(client.client_id, challenge));
+    form.set("actor_token", tokens.A); form.set("action", "approve");
+    const code = new URL((await submit(form)).headers.get("location")!).searchParams.get("code")!;
+    const badVerifier = await token({ grant_type: "authorization_code", code, code_verifier: pkce().verifier, client_id: client.client_id, redirect_uri: redirectUri });
+    expect(badVerifier.status).toBe(400);
+    expect(((await badVerifier.json()) as any).error).toBe("invalid_grant");
+    // The code was consumed by the failed attempt; a fresh grant works and its replay revokes the family.
+    const g = await grant(tokens.A);
+    expect(g.token_type).toBe("Bearer");
+    expect((await mcp(g.access_token, "ping")).status).toBe(200);
+    const replay = await token({ grant_type: "authorization_code", code: g.code, code_verifier: g.verifier, client_id: g.client.client_id, redirect_uri: redirectUri });
+    expect(replay.status).toBe(400);
+    expect((await mcp(g.access_token, "ping")).status).toBe(401);
+    void verifier;
+  });
+  test("OAuth access token works on /mcp only, as the pasted actor", async () => {
+    const g = await grant(tokens.B);
+    const names = ((await (await mcp(g.access_token, "tools/list")).json()) as any).result.tools.map((t: any) => t.name);
+    expect(names).toContain("claim_task");
+    const v1 = await fetch(base + "/v1/tools/list_tasks", { method: "POST", headers: { authorization: "Bearer " + g.access_token }, body: "{}" });
+    expect(v1.status).toBe(401);
+  });
+  test("refresh rotation and reuse detection", async () => {
+    const g = await grant(tokens.A);
+    const r1 = await token({ grant_type: "refresh_token", refresh_token: g.refresh_token, client_id: g.client.client_id });
+    expect(r1.status).toBe(200);
+    const fresh = await r1.json() as any;
+    expect(fresh.refresh_token).not.toBe(g.refresh_token);
+    expect((await mcp(fresh.access_token, "ping")).status).toBe(200);
+    const reuse = await token({ grant_type: "refresh_token", refresh_token: g.refresh_token, client_id: g.client.client_id });
+    expect(reuse.status).toBe(400);
+    expect((await mcp(fresh.access_token, "ping")).status).toBe(401);
+    const stolen = await token({ grant_type: "refresh_token", refresh_token: fresh.refresh_token, client_id: g.client.client_id });
+    expect(stolen.status).toBe(400);
+  });
+  test("revocation", async () => {
+    const g = await grant(tokens.A);
+    const r = await fetch(base + "/oauth/revoke", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: g.access_token, client_id: g.client.client_id }) });
+    expect(r.status).toBe(200);
+    expect((await mcp(g.access_token, "ping")).status).toBe(401);
+  });
+  test("confidential clients must authenticate", async () => {
+    const client = await (await register({ token_endpoint_auth_method: "client_secret_basic" })).json() as any;
+    expect(client.client_secret).toBeString();
+    const { verifier, challenge } = pkce();
+    const { form } = await consentForm(authorizeUrl(client.client_id, challenge));
+    form.set("actor_token", tokens.A); form.set("action", "approve");
+    const code = new URL((await submit(form)).headers.get("location")!).searchParams.get("code")!;
+    const params = { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: redirectUri };
+    expect((await token({ ...params, client_id: client.client_id })).status).toBe(401);
+    const basic = "Basic " + Buffer.from(`${encodeURIComponent(client.client_id)}:${encodeURIComponent(client.client_secret)}`).toString("base64");
+    expect((await token(params, { authorization: basic })).status).toBe(200);
+  });
+  test("rotating an actor's static key revokes its OAuth grants", async () => {
+    const g = await grant(tokens.C);
+    expect((await mcp(g.access_token, "ping")).status).toBe(200);
+    await stop();
+    writeFileSync(join(keys, "C.token"), randomBytes(32).toString("hex") + "\n", { mode: 0o600 });
+    await start();
+    expect((await mcp(g.access_token, "ping")).status).toBe(401);
+    const refresh = await token({ grant_type: "refresh_token", refresh_token: g.refresh_token, client_id: g.client.client_id });
+    expect(refresh.status).toBe(400);
+  });
+  test("clients that never sign in are pruned after a day", async () => {
+    const used = await grant(tokens.A);
+    const idle = await (await register()).json() as any;
+    const { Database } = await import("bun:sqlite");
+    const { OAuthServer } = await import("./oauth");
+    const { Auth } = await import("./auth");
+    const handle = new Database(db);
+    const server = new OAuthServer(handle, new Auth(keys), base);
+    server.purge(Date.now() + 25 * 60 * 60 * 1000);
+    const ids = handle.query<{ client_id: string }, []>("SELECT client_id FROM oauth_clients").all().map(r => r.client_id);
+    handle.close();
+    expect(ids).toContain(used.client.client_id);
+    expect(ids).not.toContain(idle.client_id);
+  });
+  test("too many failed sign-ins lock the form", async () => {
+    const client = await (await register()).json() as any;
+    const { form } = await consentForm(authorizeUrl(client.client_id, pkce().challenge));
+    form.set("actor_token", "y".repeat(64)); form.set("action", "approve");
+    const statuses: number[] = [];
+    for (let i = 0; i < 11; i++) statuses.push((await submit(form)).status);
+    expect(statuses.slice(0, 10).every(s => s === 401)).toBe(true);
+    expect(statuses[10]).toBe(429);
+    form.set("actor_token", tokens.A);
+    expect((await submit(form)).status).toBe(429);
+  });
+});

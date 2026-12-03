@@ -301,3 +301,18 @@ decide how to add them, so v1 here does not change that table.
 - Exact JSON Schemas for tool inputs, as long as they match `operate()` validation.
 - How the purge and prune timers are scheduled.
 - The exact text of the role instructions.
+
+## Implementation notes (2026-12-03)
+
+These changes were made while building, compared with the draft above:
+
+- `oauth_codes` has an extra `used` column. A code is marked used (rather than deleted) so that a
+  replay can be detected and its token family revoked.
+- Clients that never complete a sign-in are pruned after 24 hours. Open registration therefore
+  cannot fill the 500-client cap for long.
+- The sign-in lockout is **global**: 10 failures in 5 minutes block the form for 5 minutes for
+  everyone. This was accepted for a single-owner broker. An attacker can briefly delay new
+  connector sign-ins, but cannot guess a 256-bit token.
+- `serverInfo.version` is `0.4.0`.
+- Tests are in `ts/remote.test.ts` (20 end-to-end cases against a real broker process). The
+  existing `smoke_test.py` passes against the TypeScript broker.

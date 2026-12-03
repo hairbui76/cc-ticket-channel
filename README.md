@@ -65,6 +65,18 @@ Queued tickets replay on reconnect. If the adapter stops after claiming a ticket
 
 [Codex App Server protocol](https://developers.openai.com/codex/app-server)
 
+## Remote MCP endpoint
+
+The broker can also serve MCP itself at `https://<host>/mcp` (Streamable HTTP, JSON responses). Clients connect by URL and install nothing locally. Start `serve` with `--public-url https://<host>` to enable the built-in OAuth server. Without that flag, `/mcp` accepts static bearer tokens only.
+
+- **Claude Desktop or claude.ai.** Open Settings, then Connectors, then Add custom connector, and enter `https://<host>/mcp`. A sign-in page opens. Paste the token of the actor this connector should act as, for example the contents of `A.token`, and approve.
+- **Claude Code with OAuth.** Run `claude mcp add --transport http tickets https://<host>/mcp`, then authenticate through `/mcp`.
+- **Claude Code or another client with a bearer token.** Run `claude mcp add --transport http tickets https://<host>/mcp --header "Authorization: Bearer $(cat ~/.ticket-channel/A.token)"`.
+
+Tools follow the role of the actor, the same as the watcher's direct tools plus `execute`. Remote clients receive no push events. Call `list_tasks` to see new work or results. An MCP connection does not take the actor's Channels watcher slot.
+
+Access tokens from the built-in server last one hour and work only on `/mcp`. Refresh tokens rotate and last 30 days. Each grant is bound to the static token pasted at sign-in, so replacing an actor's `.token` file and restarting the broker revokes that actor's grants. Use `--mcp-allow-origin https://example.com` to admit browser-based clients from other origins.
+
 ## Code Mode
 
 Set `TICKET_CODE_MODE=1` when opening a Claude Code session. The watcher exposes `search_tools` to discover the permitted operations and `execute` to run JavaScript. For example, coordinator A can pass this script as the `code` argument to `execute`.
