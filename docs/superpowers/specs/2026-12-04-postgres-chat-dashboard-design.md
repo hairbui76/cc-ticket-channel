@@ -347,6 +347,8 @@ redirects to `/dashboard/`.
 **`ts/codex-worker.ts` (Codex worker).**
 
 - It connects with `X-Ticket-Client: codex-worker`.
+- Its Codex sandbox comes from `--sandbox full|workspace` (env `TICKET_CODEX_SANDBOX`), with
+  `--writable-root PATH` and `--network on|off` in workspace mode (section 7).
 - At startup it asks `GET /v1/me` and refuses to run as the coordinator (a 404 means coordinator
   `A`; if the broker cannot be asked it starts anyway, and the broker still keeps the coordinator
   and worker tools apart).
@@ -444,6 +446,17 @@ replacement session is allowed only when the owner presses **Reset session** in 
 - If the app-server process dies, the worker logs the error and **exits non-zero instead of
   respawning**. The owner decides whether to start it again, which needs a dashboard reset if
   the session id changes.
+- Sandbox: `--sandbox full|workspace` (env `TICKET_CODEX_SANDBOX`, default workspace; the flag
+  wins). Names follow the App Server schema of codex-cli 0.173.
+  - workspace: `thread/start` and `thread/resume` send `sandbox: "workspace-write"`; each
+    `turn/start` sends `sandboxPolicy {type: "workspaceWrite", writableRoots: [cwd,
+    ...--writable-root], networkAccess: --network on|off (default off), excludeSlashTmp: true,
+    excludeTmpdirEnvVar: true}`.
+  - full: `sandbox: "danger-full-access"` and `sandboxPolicy {type: "dangerFullAccess"}`;
+    `--writable-root` and `--network` are rejected with it.
+  - `approvalPolicy` is `"never"` in both modes. `thread/resume` carries the sandbox, so a
+    persistent thread follows the current setting. One start log line shows the effective
+    sandbox, with no environment values.
 
 ## 8. Usage reports (plan limits and spend)
 
