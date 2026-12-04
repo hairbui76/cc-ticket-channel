@@ -68,7 +68,8 @@ async function seed(sql: SQL) {
     ('ticket_reassigned','operator','t-mc',${{ ticket: "t-mc", from: "A", to: "master-codex", forced: true }}),
     ('assign_forced','A','t-mc',${{ worker: "master-codex", reason: "offline", by: "A" }}),
     ('ticket_cancelled','A','t-b',${{ ticket: "t-b", worker: "B", reason: "A is done", by: "A" }}),
-    ('lease_released','A','t-b',${{ ticket: "t-b", worker: "B", reason: "cancelled" }})`;
+    ('lease_released','A','t-b',${{ ticket: "t-b", worker: "B", reason: "cancelled" }}),
+    ('note','operator','t-b',${{ message_id: 5, from: "A", to: "A", by: "A" }})`;
   await sql`INSERT INTO messages(peer,sender,kind,body,ticket_id) VALUES
     ('A','operator','chat','Hello A','t-b'), ('A','A','chat','Hi','t-b'), ('A','operator','note','Operator messaged B: A','t-b'),
     ('master-codex','master-codex','chat','done',null), ('B','operator','chat','A',null)`;
@@ -129,7 +130,7 @@ function renamed(before: Snapshot, from: string, to: string): Snapshot {
   for (const { table, column } of ACTOR_COLUMNS) for (const row of after[table]) if (row[column] === from) row[column] = to;
   for (const row of after.events) {
     const data = row.data as Record<string, unknown>;
-    for (const key of EVENT_DATA_KEYS) if (data[key] === from) data[key] = to;
+    for (const { key, kinds } of EVENT_DATA_KEYS) if (data[key] === from && (!kinds || kinds.includes(row.kind as string))) data[key] = to;
     // lease_forced: each conflict's actor.
     if (Array.isArray(data.conflicts)) for (const c of data.conflicts as Record<string, unknown>[]) if (c.actor === from) c.actor = to;
   }
@@ -163,7 +164,8 @@ describe("rename-actor", () => {
     const after = await snapshot(db.url);
     expect(after).toEqual(renamed(before, "A", "master"));
     expect(after).not.toEqual(before);
-    // Independent of the column list: an exact "A" may survive only in free text.
+    // Independent of the column list: an exact "A" may survive only in free text, and in from, to and
+    // by of event kinds that do not name actors there (the note event).
     const leftovers: string[] = [];
     const scan = (value: unknown, path: string) => {
       if (value === "A") leftovers.push(path);
@@ -172,7 +174,7 @@ describe("rename-actor", () => {
       }
     };
     for (const [table, rows] of Object.entries(after)) for (const row of rows) for (const [column, value] of Object.entries(row)) scan(value, `${table}.${column}`);
-    expect([...new Set(leftovers)].sort()).toEqual(["actor_usage.data.note", "events.data.body", "events.data.result",
+    expect([...new Set(leftovers)].sort()).toEqual(["actor_usage.data.note", "events.data.body", "events.data.by", "events.data.from", "events.data.result", "events.data.to",
       "messages.body", "model_config_reports.data.note", "oauth_clients.client_name", "ticket_leases.paths.0", "tickets.result", "token_events.key",
       "usage_samples.data.note"]);
     // The per-location summary.
@@ -191,6 +193,10 @@ describe("rename-actor", () => {
     expect(after.tickets.find(t => t.id === "t-b")).toMatchObject({ worker: "B", body: "A asks B: review", result: "A" });
     expect(after.events.filter(e => e.actor === "master-codex")).toHaveLength(2);
     expect(after.events.find(e => e.kind === "finished")!.data).toEqual({ status: "done", result: "A" });
+    // from, to and by are renamed only in the event kinds that put an actor there.
+    expect(after.events.find(e => e.kind === "note" && (e.data as any).message_id === 5)!.data).toEqual({ message_id: 5, from: "A", to: "A", by: "A" });
+    expect(after.events.filter(e => e.kind === "ticket_reassigned").map(e => e.data)).toEqual([
+      { ticket: "t-a", from: "B", to: "master", forced: false }, { ticket: "t-mc", from: "master", to: "master-codex", forced: true }]);
     expect(after.events.find(e => e.kind === "session_reset")!.data).toEqual({ actor: "master", session_id_short: "abcd1234", failed_tickets: ["t-a"] });
     expect(after.messages.map(m => [m.peer, m.sender, m.body])).toEqual([["master", "operator", "Hello A"], ["master", "master", "Hi"],
       ["master", "operator", "Operator messaged B: A"], ["master-codex", "master-codex", "done"], ["B", "operator", "A"]]);

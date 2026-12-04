@@ -56,6 +56,42 @@ Goal 9 has no migration, no plugin change (the plugin stays 0.10.0) and no unit 
    - **Notifier:** after the restart, no `worker_offline` notice arrives for workers that reconnected.
 4. **Rollback.** Deploy the previous broker commit and restart. No data changed.
 
+## Goal 10 deploy order (reassign, cancel, worker state)
+
+Goal 10 has **migration 11** and no unit change. See [docs/leases.md](../../docs/leases.md#api) for
+`reassign_task` and `cancel_task`.
+
+1. **Broker: stop it before migration 11 runs.** Migration 11 replaces the CHECK constraints on
+   `tickets.status` and `ticket_leases.release_reason` (it adds `cancelled`). No old broker may
+   serve the database while it runs or after it: an old broker does not know `cancelled`. There is
+   a single broker, so a normal restart is enough: it stops the old process, then the new one
+   migrates at start. Do not start the new broker beside a running old one. Check:
+   - `SELECT max(version) FROM schema_migrations` returns 11;
+   - `SELECT count(*) FROM tickets WHERE status = 'cancelled'` returns 0.
+2. **Plugin.** `channel.py` gains the coordinator tools `reassign_task` and `cancel_task` and
+   their instructions (the plugin version is whatever the Goal 10 release sets). Restart the
+   coordinator's Claude Code session, or reconnect `plugin:ticket-channel:watcher` with `/mcp`.
+   The adapters did not change for this: running workers need no restart, but update
+   `~/ctc-runtime` to the same commit as usual.
+3. **Post-checks** with throwaway ticket IDs:
+   - **Reassign:** assign a test ticket to one worker and reassign it to another; the History shows
+     `ticket_reassigned`;
+   - **Cancel:** cancel a queued test ticket; it shows `cancelled`, and the Overview counts it in
+     `cancelled_today`. Its ID cannot be assigned again: use a new ID for new work;
+   - **Worker state:** `list_workers` and `/api/overview` workers carry `state` and `stopped_at`.
+     After `systemctl --user stop` of a worker unit, its state is `stopped` with `stopped_at` set;
+     after the start, `online`;
+   - **Notifier:** after the broker restart, no `worker_offline` notice arrives for workers that
+     reconnected (nothing is evaluated in the first 90 s), and an outage that was already announced
+     before the restart is not announced again.
+4. **Rollback.** Stop the broker, deploy the previous broker commit, then start it. Leave
+   migration 11 and its constraints in place. Tickets cancelled in between stay `cancelled`
+   (acknowledged, leases released); the older code does not know that status.
+
+**Notifier behaviour (Goal 10).** The broker refreshes each connected watcher's `last_seen` every
+60 s (one batched `UPDATE`), so `worker_offline` counts from `last_seen` again and its notice key
+is the same after a restart. A cleanly stopped worker (`state: "stopped"`) is never reported.
+
 ## Plugin files
 
 `channel.py` imports `statusline.py`, `oauth.py` and `quota_probe.py` from its own directory. A
@@ -174,8 +210,8 @@ the adapter, which stops cleanly within the unit's 30 s `TimeoutStopSec`.
   running ticket's agent (5 s grace, then SIGKILL of its process group), reports the ticket failed
   "worker stopped", releases its pin (`POST /v1/session/release`) and exits 0. The dashboard
   History shows "released its session (clean stop)". The next start pins a new session without an
-  operator reset. The Workers card shows the actor offline until then, and no offline notification
-  is sent.
+  operator reset. Until then `list_workers` and the overview report the actor with `state:
+  "stopped"` and `stopped_at` (Goal 10), and no offline notification is sent.
 - **Failure:** `Restart=on-failure` retries after 10 s.
 - **Exit 3** (the operator reset the pin) and **exit 4** (pinned by another session) are not retried
   (`RestartPreventExitStatus=3 4`). Resolve the pin on the dashboard, then

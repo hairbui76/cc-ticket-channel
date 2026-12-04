@@ -2,7 +2,7 @@
 
 A ticket can declare the repository paths it will edit. While that ticket's lease is active, the broker refuses to give overlapping paths to another worker. This stops two workers from editing the same files in parallel and then conflicting when their work is merged. The broker enforces it; the coordinator only has to declare paths and follow the policy below.
 
-A lease is **active** while its ticket is queued, running, or done/failed and not yet acknowledged. It ends when the coordinator acknowledges the result (`ack_result`, reason `acked`) or releases it explicitly (`release_lease`, or the dashboard; reason `released`). Tickets without paths have no lease and never conflict.
+A lease is **active** while its ticket is queued, running, or done/failed and not yet acknowledged. It ends when the coordinator acknowledges the result (`ack_result`, reason `acked`), releases it explicitly (`release_lease`, or the dashboard; reason `released`) or cancels the queued ticket (`cancel_task`, reason `cancelled`). Tickets without paths have no lease and never conflict.
 
 ## Coordinator policy
 
@@ -91,6 +91,18 @@ HTTP 409
 
 **`POST /api/tickets/:id/release-lease`** (dashboard session plus `X-Ticket-Dashboard: 1`; no body). The same as `release_lease`, with `released_by: "operator"`. 404 for an unknown ticket.
 
+**`reassign_task {id, worker, force?}`** (coordinator only; the dashboard's `POST /api/tickets/:id/reassign` `{worker, force?}` as `operator`). Moves a **queued** ticket to another worker; running and finished tickets are refused with 409.
+- **Availability:** the new worker must be available, as for a new assignment; `force: true` overrides it (audited as `assign_forced`).
+- **Lease check:** the ticket's active lease (if any) is checked against **every other active lease except the new worker's own**. That includes the old holder's other leases: moving a ticket away from B conflicts with B's other tickets on the same paths, since B and the new worker would then edit them in parallel. `force: true` overrides it (audited as `lease_forced`).
+- **The lease moves:** the ticket's active lease changes holder to the new worker; its paths and `created_at` stay.
+- **Event:** `ticket_reassigned {ticket, from, to, forced}`. The new worker gets the assignment like a new one; the old one no longer sees the ticket.
+
+**`cancel_task {id, reason}`** (coordinator only; the dashboard's `POST /api/tickets/:id/cancel` `{reason}` as `operator`). Ends a **queued** ticket as `cancelled` (reason: 1..500 characters).
+- `cancelled` is terminal, counts as acknowledged and has no result: no `finished` event and nothing for the coordinator to acknowledge.
+- Its active lease ends with reason `cancelled` (a `lease_released` event), so its paths are free at once.
+- **A cancelled ticket's ID can never be reused.** `assign_task` with the same ID, worker and body answers with the cancelled ticket (a retry); with another worker or body it is refused with 409 "ID already belongs to a different assignment". Assign new work under a new ID.
+- **Event:** `ticket_cancelled {ticket, worker, reason, by}`.
+
 **`list_workers`.** Per worker:
 - `leases: [{ticket, paths, status}]`: active leases, oldest first;
 - `queue_depth`: the number of queued tickets.
@@ -116,10 +128,12 @@ The event's actor is the coordinator's ID, or `operator` from the dashboard. An 
 | `paths` | `text[]`, 1..50 entries |
 | `created_at` | when the lease was created |
 | `released_at`, `released_by` | when it ended, and by whom |
-| `release_reason` | `acked` or `released`; set exactly when `released_at` is |
+| `release_reason` | `acked`, `released` or (migration 11) `cancelled`; set exactly when `released_at` is |
 
 The partial index `ticket_leases_active` on `(actor)` covers the rows where `released_at IS NULL`.
 
 **Rollback.** Older broker code ignores the table: it can stay. Rolled-back code accepts assignments without checking leases. When the new code returns, leases of tickets acknowledged in between are inactive (their tickets are acknowledged), and any others are honoured again.
 
-**rename-actor** knows schema version 10. It renames `ticket_leases.actor` and `ticket_leases.released_by` (also guarded as an actor-like column), and each `actor` inside a `lease_forced` event's `conflicts`, reported as `events.data.conflicts.actor`.
+**Migration 11** (Goal 10) adds the ticket status `cancelled` and the release reason `cancelled` (it replaces the two CHECK constraints). Stop the broker before it runs; with a single broker a normal restart does that (see the [runbook](../deploy/systemd/README.md#goal-10-deploy-order-reassign-cancel-worker-state)).
+
+**rename-actor** knows schema version 11. It renames `ticket_leases.actor` and `ticket_leases.released_by` (also guarded as an actor-like column), and each `actor` inside a `lease_forced` event's `conflicts`, reported as `events.data.conflicts.actor`. In events it renames `from` and `to` only in `ticket_reassigned`, and `by` only in `ticket_cancelled`, `assign_forced` and `model_config_set`: other events may use these words for something that is not an actor.

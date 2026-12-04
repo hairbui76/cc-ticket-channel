@@ -328,6 +328,7 @@ export class Dashboard {
         count(*) FILTER (WHERE status='running') AS running,
         count(*) FILTER (WHERE status='done' AND finished_at >= ${today}) AS done_today,
         count(*) FILTER (WHERE status='failed' AND finished_at >= ${today}) AS failed_today,
+        count(*) FILTER (WHERE status='cancelled' AND finished_at >= ${today}) AS cancelled_today,
         count(*) FILTER (WHERE status IN ('done','failed') AND NOT acknowledged) AS awaiting_ack
       FROM tickets`;
     const workers = await this.broker.workerList();

@@ -240,10 +240,21 @@ describe("session pins", () => {
       .toMatchObject({ session_id_short: old.slice(0, 8), kind: "claude" });
     expect((await tool("A", "get_task", { id: "release-running" })).status).toBe("running");
 
+    const listed = async () => (await tool("A", "list_workers")).workers.find((w: any) => w.id === "D");
+    expect(await listed()).toMatchObject({ online: true, state: "online", stopped_at: null });
+    const stream = await sse();
     const released = await release("D", old);
     expect(released.status).toBe(200);
     expect(await released.json()).toEqual({ released: true });
     expect(await claude.closed).toBe(4000);
+    // Stopped (session released): list_workers, the overview and the SSE presence push say so.
+    const [{ released_at }] = await sql`SELECT released_at FROM released_sessions WHERE actor='D' AND session_id=${old}`;
+    expect(await listed()).toMatchObject({ online: false, state: "stopped", stopped_at: released_at.toISOString() });
+    expect((await api("GET", "/api/overview")).workers.find((w: any) => w.id === "D"))
+      .toMatchObject({ online: false, state: "stopped", stopped_at: released_at.toISOString() });
+    expect((await stream.read(e => e.event === "presence" && e.data.id === "D" && !e.data.online)).data)
+      .toMatchObject({ state: "stopped", stopped_at: released_at.toISOString() });
+    stream.close();
     expect((await api("GET", "/api/sessions")).find((pin: any) => pin.actor === "D")).toBeUndefined();
     expect(await tool("A", "get_task", { id: "release-running" })).toMatchObject({
       status: "failed", result: "worker stopped (session released)", finished_at: expect.any(String), acknowledged: 0,
@@ -272,6 +283,7 @@ describe("session pins", () => {
     const fresh = await watch("D", "claude-worker");
     expect(await nextWhere(fresh, event => event.id === "release-queued"))
       .toMatchObject({ kind: "assigned", worker: "D" });
+    expect(await listed()).toMatchObject({ online: true, state: "online", stopped_at: null });
     expect((await release("D", old)).status).toBe(409);
     expect((await api("GET", "/api/sessions")).find((pin: any) => pin.actor === "D"))
       .toMatchObject({ session_id_short: sessions.D.slice(0, 8), kind: "claude" });
@@ -775,7 +787,7 @@ describe("dashboard API", () => {
     await tool("B", "claim_task", { id: "ov-done" });
     await tool("B", "finish_task", { id: "ov-done", status: "done", result: "fine" });
     const o = await api("GET", "/api/overview");
-    expect(Object.keys(o.counts).sort()).toEqual(["awaiting_ack", "done_today", "failed_today", "queued", "running"]);
+    expect(Object.keys(o.counts).sort()).toEqual(["awaiting_ack", "cancelled_today", "done_today", "failed_today", "queued", "running"]);
     const [counts] = await sql`SELECT count(*) FILTER (WHERE status='queued')::int AS queued,
       count(*) FILTER (WHERE status='running')::int AS running,
       count(*) FILTER (WHERE status IN ('done','failed') AND NOT acknowledged)::int AS awaiting FROM tickets`;
@@ -786,7 +798,8 @@ describe("dashboard API", () => {
     expect(o.workers.map((w: any) => w.id)).toEqual(["B", "C", "D"]);
     const b = o.workers.find((w: any) => w.id === "B");
     expect(Object.keys(b).sort()).toEqual(["account", "available", "client", "current_ticket", "id", "kind", "last_seen", "leases",
-      "model_config", "online", "queue_depth", "reason", "session", "since", "until", "usage", "warnings"]);
+      "model_config", "online", "queue_depth", "reason", "session", "since", "state", "stopped_at", "until", "usage", "warnings"]);
+    for (const w of o.workers) expect([w.state, w.stopped_at]).toEqual([w.online ? "online" : "offline", null]);
     expect(b.current_ticket).toBeString();
     expect(b.session).toMatchObject({ actor: "B", kind: "channel" });
     const reasons = (id: string) => o.attention.filter((x: any) => x.ticket_id === id).map((x: any) => x.reason);
@@ -1072,7 +1085,7 @@ describe("availability", () => {
       { id: "seven_day_fable", label: "7 days · Fable", used_percent: 100, resets_at: ahead(86_400_000), window_minutes: 10080 }] })).status).toBe(200);
     const listed = await workers();
     expect(Object.keys(listed.D).sort()).toEqual(["account", "available", "id", "kind", "leases", "model_config", "online", "queue_depth",
-      "reason", "since", "until", "usage", "warnings"]);
+      "reason", "since", "state", "stopped_at", "until", "usage", "warnings"]);
     expect(Object.keys(listed.D.usage).sort()).toEqual(["age_seconds", "blocked", "observed_at", "spend", "windows"]);
     expect(listed.D.usage.windows[0]).toEqual({ id: "five_hour", label: "5 hours", used_percent: 100, resets_at: expect.any(String) });
     expect(listed.D).toMatchObject({ available: false, kind: "quota", until: listed.D.usage.windows[0].resets_at });
@@ -2136,6 +2149,11 @@ describe("reassign_task and cancel_task (Goal 10)", () => {
     await assign("g10-c2", "C", ["g10/cancel/x.ts"]);
     // The status filter and the overview counts.
     expect((await api("GET", "/api/tickets?status=cancelled")).tickets.some((t: any) => t.id === "g10-c1")).toBe(true);
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const [{ n }] = await sql`SELECT count(*)::int AS n FROM tickets WHERE status='cancelled' AND finished_at >= ${today}`;
+    expect(n).toBeGreaterThanOrEqual(1);
+    expect((await api("GET", "/api/overview")).counts.cancelled_today).toBe(n);
     expect((await api("GET", "/api/tickets?status=awaiting_ack")).tickets.some((t: any) => t.id === "g10-c1")).toBe(false);
     // Reasons: 1..500 characters of text.
     for (const args of [{ id: "g10-c2" }, { id: "g10-c2", reason: "" }, { id: "g10-c2", reason: "  " }, { id: "g10-c2", reason: "x".repeat(501) },

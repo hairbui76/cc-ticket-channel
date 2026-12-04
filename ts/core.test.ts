@@ -595,7 +595,7 @@ describe("usage windows marked limiting: false", () => {
 });
 
 
-test("a clean stop survives broker reconstruction and suppresses offline alarms until a fresh pin", async () => {
+test("a clean stop survives broker reconstruction: state stopped, no offline alarm until a fresh pin", async () => {
   await sql`DELETE FROM actor_sessions WHERE actor='F'`;
   const old = crypto.randomUUID();
   const broker = new Broker(sql, auth);
@@ -613,7 +613,7 @@ test("a clean stop survives broker reconstruction and suppresses offline alarms 
 
   const notices: string[] = [];
   // The broker (next) started now; the notifier's scans run 2 min later, past the 1 min threshold.
-  const notifier = new Notifier({ sql, broker: next.forNotifications(), publicUrl: null,
+  const notifier = new Notifier({ sql, broker: next, publicUrl: null,
     now: () => Date.now() + 120_000, startedAt: Date.now(),
     settings: async () => normalizeNotifySettings({ events: { worker_offline: { enabled: true, minutes: 1 } } }),
     deliver: async notice => { notices.push(notice.key); return { sent: 1, failed: 0 }; },

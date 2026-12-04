@@ -220,8 +220,9 @@ integers (`bigint`).
 cursor.
 
 - `GET /api/overview` returns
-  `{ counts:{queued,running,done_today,failed_today,awaiting_ack}, workers:[Worker], attention:[{ticket_id,worker,reason,detail}], throughput:[{hour,done,failed}] }`.
-  - `Worker` is `{id, online, client, current_ticket|null, last_seen|null, session|null, account|null}`.
+  `{ counts:{queued,running,done_today,failed_today,cancelled_today,awaiting_ack}, workers:[Worker], attention:[{ticket_id,worker,reason,detail}], throughput:[{hour,done,failed}] }`.
+  - `Worker` is `{id, online, state, stopped_at|null, client, current_ticket|null, last_seen|null, session|null, account|null}`;
+    `state` is `online`, `stopped` or `offline` (section 13).
     `account` is the pin's stored account, else the last one the broker saw for the actor.
   - `client` is `claude-channel`, `codex-worker`, `unknown`, `mcp` or null (see **Presence**).
   - `reason` is `failed` (not acknowledged), `awaiting_ack`, `long_running` (running for 30
@@ -279,6 +280,11 @@ per actor. `/mcp` activity writes no `presence` events rows; the SSE stream gets
 Worker when such an actor becomes active and when its 5 minutes run out. `last_seen` is the
 later of the broker's memory and the pin's `last_seen_at` (the pin's alone for `mcp`), so it
 survives a restart. `GET /api/sessions` and `Worker.session` report `online` the same way.
+**Heartbeat (Goal 10).** While a watcher is connected, the broker refreshes its pin's
+`last_seen_at` every 60 s, with one batched `UPDATE` for all connected watchers; a connect and a
+disconnect set it too. Every `last_seen` is the database's `now()`. So `last_seen` is a liveness
+signal: at most a minute old while connected, the disconnect time afterwards, and the same in the
+next broker process.
 Messages to an `mcp` actor stay queued: `/mcp` clients are never pushed anything.
 
 **Display.** The UI names A by the coordinator label everywhere it shows an actor: the header
@@ -822,7 +828,7 @@ behaviour; both default off. The Claude worker has no reuse mode.
 - It records the session in `released_sessions` and writes the audit event `session_released` `{actor, session_id_short, failed_tickets}`.
 - It closes that session's WebSocket (close code 4000) and answers `{released: true}`.
 - Afterwards the released session ID is refused (409 "session ended") on every route, even after a broker restart. Another session ID pins normally, without an operator reset.
-- Until a new session pins the actor, the notifier leaves it out, so a clean stop raises no offline notice.
+- Until a new session pins the actor, `list_workers` and the overview report it as `state: "stopped"` with `stopped_at` (section 13), and the notifier sends no `worker_offline` for it: a clean stop is not an outage.
 
 **Clean stop (adapters).** On SIGTERM or SIGINT an adapter:
 1. stops claiming;
@@ -857,7 +863,7 @@ the adapter exits. Long-lived App Server and ACP processes die with the adapter.
 
 The launchers (`deploy/bin/`) need `TICKET_ACTOR`, `TICKET_BROKER`, `TICKET_TOKEN_FILE` and the project directory (argument 1 or `TICKET_CWD`); the Claude launcher also needs `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`. Each exits 2 when a value is missing, and otherwise `exec`s Bun in `TICKET_RUNTIME` (default `~/ctc-runtime`). The runbook (`deploy/systemd/README.md`) covers the deploy order (broker with migration 9, plugin 0.9.0 with `statusline.py`, runtime), `loginctl enable-linger`, `setpriv`, the env files (mode 0600, `CLAUDE_CODE_OAUTH_TOKEN` only there), the tmux-to-systemd cutover per actor with its pin notes, and the rollback.
 
-**Dashboard.** The Workers card and its model settings show the reported subagents read-only ("Subagents: hard (opus, high) · bulk (sonnet, high)"; one line with an ellipsis on phones). History shows `session_released` as "<actor> released its session (clean stop)". The `claude-worker` client is tagged Claude and gets steer and stop like the other autonomous workers. Presence stays literal: the API does not tell a clean stop from a crash, so a released worker shows offline (without an offline notification) until it pins again.
+**Dashboard.** The Workers card and its model settings show the reported subagents read-only ("Subagents: hard (opus, high) · bulk (sonnet, high)"; one line with an ellipsis on phones). History shows `session_released` as "<actor> released its session (clean stop)". The `claude-worker` client is tagged Claude and gets steer and stop like the other autonomous workers. Presence stays literal (`online` is false), and since Goal 10 the Worker's `state` tells a clean stop (`stopped`) from an outage (`offline`) until the actor pins again (section 13).
 
 **Migration 9.**
 - `actor_sessions.kind` also allows `claude`.
@@ -875,3 +881,15 @@ The full reference is [docs/leases.md](../../leases.md). In short:
 - **Workers:** `list_workers` and `/api/overview` workers add `leases [{ticket, paths, status}]` and `queue_depth`.
 - **Dashboard:** `GET /api/leases` and `POST /api/tickets/:id/release-lease` (operator).
 - **Migration 10** adds `ticket_leases(ticket_id PK → tickets, actor, paths text[], created_at, released_at, released_by, release_reason)` with a partial index on active leases. rename-actor covers `actor`, `released_by` and the conflicts in `lease_forced` events.
+
+## 13. Reassign, cancel and worker state (Goal 10, migration 11)
+
+- **`reassign_task {id, worker, force?}`** and **`cancel_task {id, reason}`** (coordinator; the dashboard's `POST /api/tickets/:id/reassign` and `/cancel` as `operator`) act on queued tickets only. The reference is [docs/leases.md](../../leases.md#api). In short: a reassignment checks the new worker's availability and the ticket's lease against every other active lease except the new worker's own, the old holder's included; its lease moves to the new worker; it writes `ticket_reassigned {ticket, from, to, forced}`. A cancellation makes the ticket `cancelled` (terminal, acknowledged, no result), releases its lease as `cancelled` and writes `ticket_cancelled {ticket, worker, reason, by}`. A cancelled ticket's ID can never be reused: a retry of the same assignment answers with the cancelled ticket, anything else gets 409.
+- **Worker state.** `list_workers`, `GET /api/overview` `workers[]` and the SSE `presence` Worker carry:
+  - `state`: `"online"` (a connected watcher or a recent `/mcp` pin); `"stopped"` when not online and the actor's latest clean session release (`released_sessions`, the `session_released` event) is newer than its last online presence; `"offline"` when not online otherwise (a crash, a lost connection, a reset, or never connected);
+  - `stopped_at`: the time of that release (ISO) when `state` is `"stopped"`, else null.
+  Every online presence begins with a pin, and a pin clears `released_sessions.stopped`, so "a release row with `stopped`" is exactly "released after the last online presence". The session's own disconnect right after its release does not count as presence.
+- **Overview counts** add `cancelled_today` (cancelled since local midnight, like `done_today`).
+- **Notifier** (`worker_offline`; the rules are in the [notifications design](2026-12-04-telegram-notifications-design.md#2a-notifier-rules-tsnotifyts)): it counts from `last_seen`, kept fresh by the heartbeat; the key is `offline:<worker>:<last_seen>`, so it is the same after a broker restart; nothing is evaluated in the first 90 s after the broker starts; a stopped worker is never reported.
+- **Migration 11** replaces the CHECKs on `tickets.status` (adds `cancelled`) and `ticket_leases.release_reason` (adds `cancelled`). Stop the broker before it runs (a normal restart of the single broker).
+- **rename-actor** (schema 11) renames `from`/`to` in `ticket_reassigned` events and `by` in `ticket_cancelled`, `assign_forced` and `model_config_set` events only.

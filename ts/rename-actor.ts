@@ -31,11 +31,20 @@ export const ACTOR_COLUMNS: readonly { table: string; column: string }[] = [
 ];
 
 /**
- * The top-level events.data keys that hold an actor ID: worker (assigned, stop, presence, ticket_cancelled),
- * peer and sender (message), actor (session_reset, session_released), from and to (ticket_reassigned) and by
- * (ticket_cancelled, assign_forced, model_config_set). Other keys hold text, ticket IDs, numbers or flags.
+ * The top-level events.data keys that hold an actor ID, with the event kinds they are matched in
+ * (null: every kind): worker (assigned, stop, presence, ticket_cancelled), peer and sender
+ * (message) and actor (session_reset, session_released) in any event; from and to only in
+ * ticket_reassigned, and by only in ticket_cancelled, assign_forced and model_config_set (generic
+ * words that another event may use for something else). Other keys hold text, ticket IDs, numbers or flags.
  */
-export const EVENT_DATA_KEYS = ["worker", "peer", "sender", "actor", "from", "to", "by"] as const;
+export const EVENT_DATA_KEYS: readonly { key: string; kinds: readonly string[] | null }[] = [
+  { key: "worker", kinds: null }, { key: "peer", kinds: null }, { key: "sender", kinds: null }, { key: "actor", kinds: null },
+  { key: "from", kinds: ["ticket_reassigned"] }, { key: "to", kinds: ["ticket_reassigned"] },
+  { key: "by", kinds: ["ticket_cancelled", "assign_forced", "model_config_set"] },
+];
+/** The WHERE condition for one key: data->>$1 = $2, and the kind when the key is limited to some. */
+const keyMatch = (kinds: readonly string[] | null) => `data->>$1 = $2${kinds ? " AND kind = ANY($3::text[])" : ""}`;
+const keyParams = (key: string, id: string, kinds: readonly string[] | null) => kinds ? [key, id, kinds] : [key, id];
 
 /** A lease_forced event's data.conflicts holds [{actor, ticket, paths, status}]: each actor is renamed too. */
 const CONFLICTS = "events.data.conflicts.actor";
@@ -68,8 +77,8 @@ async function locate(tx: SQL, id: string): Promise<Counts> {
     const [row] = await tx.unsafe(`SELECT count(*)::int AS n FROM ${quote(table)} WHERE ${quote(column)} = $1`, [id]);
     counts[`${table}.${column}`] = row.n;
   }
-  for (const key of EVENT_DATA_KEYS) {
-    const [row] = await tx.unsafe(`SELECT count(*)::int AS n FROM events WHERE data->>$1 = $2`, [key, id]);
+  for (const { key, kinds } of EVENT_DATA_KEYS) {
+    const [row] = await tx.unsafe(`SELECT count(*)::int AS n FROM events WHERE ${keyMatch(kinds)}`, keyParams(key, id, kinds));
     counts[`events.data.${key}`] = row.n;
   }
   const [row] = await tx.unsafe(`SELECT count(*)::int AS n FROM events WHERE ${NAMES_IN_CONFLICTS}`, [id]);
@@ -141,9 +150,11 @@ export async function renameActor(sql: SQL, from: string, to: string,
         const rows = await tx.unsafe(`UPDATE ${quote(table)} SET ${quote(column)} = $2 WHERE ${quote(column)} = $1 RETURNING 1`, [from, to]);
         counts[`${table}.${column}`] = rows.length;
       }
-      for (const key of EVENT_DATA_KEYS) {
-        const rows = await tx.unsafe(`UPDATE events SET data = jsonb_set(data, ARRAY[$1::text], to_jsonb($3::text))
-          WHERE data->>$1 = $2 RETURNING 1`, [key, from, to]);
+      for (const { key, kinds } of EVENT_DATA_KEYS) {
+        // $4 is the new ID (after the optional $3, the kinds).
+        const params = [...keyParams(key, from, kinds), to];
+        const rows = await tx.unsafe(`UPDATE events SET data = jsonb_set(data, ARRAY[$1::text], to_jsonb($${params.length}::text))
+          WHERE ${keyMatch(kinds)} RETURNING 1`, params);
         counts[`events.data.${key}`] = rows.length;
       }
       const nested = await tx.unsafe(`UPDATE events SET data = jsonb_set(data, '{conflicts}', (SELECT jsonb_agg(
