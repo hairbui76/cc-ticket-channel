@@ -103,7 +103,9 @@ class Peer:
             # No Fable probe: this machine may hold a real setup token.
             # A settings file of its own: the watcher reads (and on a model push writes) it, never ~/.claude.
             env={**os.environ, "TICKET_FABLE_PROBE_SECONDS": "0",
-                 "TICKET_CLAUDE_SETTINGS": str(Path(keyfile).with_name(f"{actor}-claude-settings.json"))},
+                 "TICKET_CLAUDE_SETTINGS": str(Path(keyfile).with_name(f"{actor}-claude-settings.json")),
+                 "TICKET_ACCOUNT": f"{actor.lower()}@example.test",
+                 "TICKET_USAGE_FILE": str(Path(keyfile).with_name(f"{actor}-usage.json"))},
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         peer = cls(process)
         stack.push_async_callback(peer.close)
@@ -242,7 +244,9 @@ for line in sys.stdin:
                     BUN, str(Path(__file__).with_name("ts") / "codex-worker.ts"),
                     "--actor", "B", "--broker", url, "--token-file", str(files["B"]),
                     "--cwd", str(root), "--codex", str(mock), "--timeout", "10",
-                    "--thread-file", str(root / "B.thread"))
+                    "--thread-file", str(root / "B.thread"),
+                    # Its own CODEX_HOME and account: never the machine's ~/.codex.
+                    env={**os.environ, "CODEX_HOME": str(root / "codex-home"), "TICKET_ACCOUNT": "b@example.test"})
                 stack.push_async_callback(stop, worker)
                 self.assertEqual((await claude.event())["ticket_id"], "claude-task")
                 for expected in ("codex-review", "codex-error"):

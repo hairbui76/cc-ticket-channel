@@ -82,8 +82,10 @@ async function channel(actor: string, env: Record<string, string> = {}) {
   writeFileSync(tokenFile, tokens[actor] + "\n", { mode: 0o600 });
   // No Fable probe: this machine may hold a real setup token.
   const child = Bun.spawn([...python, "channel.py", "--actor", actor, "--broker", base, "--token-file", tokenFile],
-    // Each watcher reads (and on a model push writes) a settings file of its own, never ~/.claude/settings.json.
-    { cwd: root, env: { ...cleanEnv(), TICKET_FABLE_PROBE_SECONDS: "0", TICKET_CLAUDE_SETTINGS: join(dir, `${actor}-claude-settings.json`), ...env },
+    // Each watcher reads (and on a model push writes) a settings file of its own, never ~/.claude/settings.json,
+    // and never the machine's account or status line files.
+    { cwd: root, env: { ...cleanEnv(), TICKET_FABLE_PROBE_SECONDS: "0", TICKET_CLAUDE_SETTINGS: join(dir, `${actor}-claude-settings.json`),
+        TICKET_ACCOUNT: `${actor.toLowerCase()}@example.test`, TICKET_USAGE_FILE: join(dir, `${actor}-usage.json`), ...env },
       stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   let stderr = "";
   (async () => { for await (const c of child.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(c); })();
@@ -149,7 +151,9 @@ function codexWorker(actor: string) {
   writeFileSync(tokenFile, tokens[actor] + "\n", { mode: 0o600 });
   const child = Bun.spawn(["bun", "ts/codex-worker.ts", "--actor", actor, "--broker", base, "--token-file", tokenFile,
     "--cwd", dir, "--codex", fake, "--timeout", "60", "--thread-file", join(dir, "state", actor + ".thread")],
-    { cwd: root, env: { ...cleanEnv(), FAKE_CODEX_LOG: codexLog }, stdout: "inherit", stderr: "pipe" });
+    // Its own CODEX_HOME and account: never the machine's ~/.codex.
+    { cwd: root, env: { ...cleanEnv(), FAKE_CODEX_LOG: codexLog, CODEX_HOME: join(dir, "codex-home"), TICKET_ACCOUNT: `${actor.toLowerCase()}@example.test` },
+      stdout: "inherit", stderr: "pipe" });
   let stderr = "";
   (async () => { for await (const c of child.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(c); })();
   const stop = async () => { child.kill(); await child.exited; };
