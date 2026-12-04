@@ -88,7 +88,10 @@ async function channel(actor: string, env: Record<string, string> = {}) {
   const child = Bun.spawn([...python, "channel.py", "--actor", actor, "--broker", base, "--token-file", tokenFile],
     // Each watcher reads (and on a model push writes) a settings file of its own, never ~/.claude/settings.json,
     // and never the machine's account or status line files.
+    // Token counting reads its own (absent unless a test writes it) handoff and checkpoint: without them channel.py finds
+    // the Claude process running these tests and reads its real status-line handoff under ~/.ticket-channel.
     { cwd: root, env: { ...cleanEnv(), TICKET_FABLE_PROBE_SECONDS: "0", TICKET_CLAUDE_SETTINGS: join(dir, `${actor}-claude-settings.json`),
+        TICKET_TOKENS_SOURCE: join(dir, `${actor}-no-handoff.json`), TICKET_TOKENS_STATE: join(dir, `${actor}-tokens-state.json`),
         TICKET_ACCOUNT: `${actor.toLowerCase()}@example.test`, TICKET_USAGE_FILE: join(dir, `${actor}-usage.json`), ...env },
       stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   let stderr = "";
@@ -943,14 +946,14 @@ describe("clean stop end to end: Codex and Gemini workers", () => {
     expect(config.reported.subagents).toEqual([{ role: "sol", model: "gpt-6.2-sol", effort: "medium" },
       { role: "terra", model: "gpt-6.1-terra", effort: "high" }]);
 
-    await api("POST", "/api/tickets", { id: "cx-1", worker: "CX", body: "hold", force: true });
-    await running("cx-1");
-    const appServer = await until(() => codexRequests("turn/start").find(e => e.params?.input?.[0]?.text?.includes("cx-1"))
-      ?? codexRequests("turn/start").at(-1), "the cx-1 turn");
+    await api("POST", "/api/tickets", { id: "stop-cx-1", worker: "CX", body: "hold", force: true });
+    await running("stop-cx-1");
+    const appServer = await until(() => codexRequests("turn/start").find(e => e.params?.input?.[0]?.text?.includes("stop-cx-1"))
+      ?? codexRequests("turn/start").at(-1), "the stop-cx-1 turn");
     worker.kill("SIGTERM");
     expect(await worker.exited).toBe(0);
     expect(worker.stderr()).not.toContain("Session was reset by the operator");
-    expect(await ticket("cx-1")).toMatchObject({ status: "failed", result: "worker stopped" });
+    expect(await ticket("stop-cx-1")).toMatchObject({ status: "failed", result: "worker stopped" });
     expect(await pin("CX")).toBeUndefined();
     expect(await released("CX")).toHaveLength(1);
     expect(alive(appServer.pid)).toBe(false);
@@ -958,8 +961,8 @@ describe("clean stop end to end: Codex and Gemini workers", () => {
     const again = codexWorker("CX", subagents);
     await until(async () => (await pin("CX"))?.online, "CX online again");
     expect((await pin("CX")).session_id_short).not.toBe(first);
-    await api("POST", "/api/tickets", { id: "cx-2", worker: "CX", body: "quick", force: true });
-    expect(await finished("cx-2")).toMatchObject({ status: "done" });
+    await api("POST", "/api/tickets", { id: "stop-cx-2", worker: "CX", body: "quick", force: true });
+    expect(await finished("stop-cx-2")).toMatchObject({ status: "done" });
     again.kill("SIGTERM");
     expect(await again.exited).toBe(0);
     expect(await released("CX")).toHaveLength(2);
@@ -991,13 +994,13 @@ describe("clean stop end to end: Codex and Gemini workers", () => {
     const worker = start();
     await until(async () => (await pin("GM"))?.online && (await pin("GM")).kind === "gemini", "GM online as a gemini session");
     const first = (await pin("GM")).session_id_short;
-    await api("POST", "/api/tickets", { id: "gm-1", worker: "GM", body: "hold", force: true });
-    await running("gm-1");
-    await until(() => existsSync(log) && readFileSync(log, "utf8").includes("session/prompt"), "the gm-1 prompt");
+    await api("POST", "/api/tickets", { id: "stop-gm-1", worker: "GM", body: "hold", force: true });
+    await running("stop-gm-1");
+    await until(() => existsSync(log) && readFileSync(log, "utf8").includes("session/prompt"), "the stop-gm-1 prompt");
     worker.child.kill("SIGTERM");
     expect(await worker.child.exited).toBe(0);
     expect(worker.stderr()).not.toContain("Session was reset by the operator");
-    expect(await ticket("gm-1")).toMatchObject({ status: "failed", result: "worker stopped" });
+    expect(await ticket("stop-gm-1")).toMatchObject({ status: "failed", result: "worker stopped" });
     expect(await pin("GM")).toBeUndefined();
     expect(await released("GM")).toHaveLength(1);
     for (const pid of agentPids()) expect(alive(pid)).toBe(false);
@@ -1005,8 +1008,8 @@ describe("clean stop end to end: Codex and Gemini workers", () => {
     const again = start();
     await until(async () => (await pin("GM"))?.online, "GM online again");
     expect((await pin("GM")).session_id_short).not.toBe(first);
-    await api("POST", "/api/tickets", { id: "gm-2", worker: "GM", body: "quick", force: true });
-    expect(await finished("gm-2")).toMatchObject({ status: "done" });
+    await api("POST", "/api/tickets", { id: "stop-gm-2", worker: "GM", body: "quick", force: true });
+    expect(await finished("stop-gm-2")).toMatchObject({ status: "done" });
     again.child.kill("SIGTERM");
     expect(await again.child.exited).toBe(0);
     expect(await released("GM")).toHaveLength(2);
