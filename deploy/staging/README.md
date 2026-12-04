@@ -74,7 +74,9 @@ usage was wrong. Timeouts: `STAGING_ONLINE_SECONDS` (120), `STAGING_TICKET_SECON
 
 - A temp dir from `mktemp -d` (mode 700) for the keys, the database URL, logs, the workspace and the
   adapter's state (thread, session or state dir), all passed explicitly. Nothing is written in
-  `~/.ticket-channel`.
+  `~/.ticket-channel`. It lies in `$TMPDIR` (or `/tmp`), except for `claude`: its worker runs the
+  sessions in the bubblewrap sandbox, where `/tmp` is empty and `~/staging` is hidden, so its temp dir
+  lies in `~/.cache/ticket-staging/` (the run is sandboxed like production; `worker.log` names it).
 - A `tc_test_*` database created from `TEST_DATABASE_URL` and dropped at the end.
 - The real CLI's own login and data when `--fake` is not given (`~/.codex`, the agy data, or the
   Claude token from `--env-file`, with the sessions in their own `CLAUDE_CONFIG_DIR` in the temp dir).

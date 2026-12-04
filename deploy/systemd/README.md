@@ -184,11 +184,17 @@ as before, but:
 - **Read-only:** `~/.local` (the `claude` binary), `~/.bun/bin`, `~/.gitconfig`, `~/.profile`,
   `~/.bashrc`, `~/.zshrc`, `~/.config/systemd`, `~/ctc-runtime`, `~/.ssh` (sessions push with
   `~/.ssh/github_ed25519` through `~/.ssh/config`; they cannot replace or delete the key, and ssh cannot
-  add new hosts to `known_hosts`), and `~/.config/ticket-test` (the test DB URL). The masks inside
-  `~/.ssh` stay in place.
+  add new hosts to `known_hosts`, which is fine: sessions push only to GitHub, whose host key is already
+  there), and `~/.config/ticket-test` (the test DB URL). The masks inside `~/.ssh` stay in place.
 - **Namespaces:** own PID (a fresh `/proc`: the worker and its environment are out of sight), IPC,
   UTS and cgroup; fresh `/dev`, empty `/tmp`, `/var/tmp`, `/dev/shm` and `/run/user` (no D-Bus or
   systemd user socket). The session dies with the worker (`--die-with-parent`).
+- **Spawn:** each session is `bwrap <args> -- claude -p ...` (`sandboxArgs()` then the usual
+  `headlessArgs()`), with the allow-listed environment below plus the worker's process-tree marker
+  `CLAUDE_WORKER_SESSION_TAG`. On a stop or timeout the worker sends SIGTERM to the session's processes
+  but **not** to the two `bwrap` processes (`ts/proc-tree.ts`): a TERM to bwrap would kill the whole
+  sandbox at once and skip the session's grace. When the session exits, bwrap and every leftover in its
+  pid namespace go with it; after the grace, the SIGKILL sweep also kills bwrap.
 - **Environment:** an allow-list: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TZ`,
   `TERM`, `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, the proxy variables,
   `NODE_EXTRA_CA_CERTS`, plus `CLAUDE_CONFIG_DIR`, `TMPDIR=/tmp` and `DISABLE_AUTOUPDATER=1`. No
@@ -224,17 +230,42 @@ profile bwrap /usr/bin/bwrap flags=(unconfined) {
 }
 ```
 
-**Preflight and exit 5.** At start the worker runs the real sandbox around a small probe (exit codes
-only) and checks that the hidden paths are empty, the kept ones readable, the config dir writable and
-the environment filtered. When that fails it logs the reason and exits **5**
-(`EXIT_SANDBOX_UNAVAILABLE`). The unit does not retry it (`RestartPreventExitStatus=3 4 5`): fix bwrap
-or the profile, then `systemctl --user start` the instance.
+**Preflight and exit 5.** At start, before it asks the broker anything, the worker runs the real
+sandbox around a small probe (exit codes only) that uses canary files only: the worker creates a
+random-named `.ticket-sandbox-canary-*` file in every hidden directory, next to every hidden file
+(masked the same way), in the system tmp dirs, the project and the config dir, then checks inside the
+sandbox that the hidden canaries are invisible or empty, the project's is readable, the config dir is
+writable (and the write reaches the host), the read-only directories are not, the environment is
+filtered and the worker is not in the sandbox's `/proc`. It removes every canary again, also on a
+failure, and never opens, reads or lists a real file (it lists names only: in `HOME` for
+`~/.claude.json*`, and in the canary directories for the stale sweep below). It also refuses a `claude`
+binary that lies in a hidden path. When any of that fails it logs the reason and exits **5**
+(`EXIT_SANDBOX_UNAVAILABLE`) without connecting or claiming. The unit does not retry it
+(`RestartPreventExitStatus=3 4 5`): fix bwrap or the profile, then `systemctl --user start` the instance.
+
+**Stale canaries.** A worker killed during its preflight can leave canaries behind. The next preflight
+first deletes them: entries whose name starts with `.ticket-sandbox-canary-`, owned by the worker's uid,
+and only regular files or empty directories (lstat, never following a link). It runs in every canary
+directory, including the shared `/tmp`, `/var/tmp` and `/dev/shm`. Each VM runs one Claude worker per
+uid, so no other preflight's live canaries are in the way; should two run at once, the other one's check
+fails and it exits 5, so run them one at a time.
 
 **`--no-sandbox`.** `TICKET_CLAUDE_SANDBOX=off` in the actor's env file (the launcher passes it
 through; any value other than `on` or `off` exits 2), or `--no-sandbox` on the worker's command line,
-runs sessions without the sandbox, as before Goal 11. Sessions then see the whole home directory,
-including the other agents' logins. Use it only to get a worker back while bwrap is being fixed, and
-remove it afterwards.
+runs sessions without the sandbox, as before Goal 11 (no preflight, the old environment minus
+`TICKET_*`). These are the only two ways: a broken sandbox never falls back to them. Sessions then see
+the whole home directory, including the other agents' logins, so the worker says so:
+
+- the start log reads `Claude sandbox: off (--no-sandbox)` (or `TICKET_CLAUDE_SANDBOX=off`), and every
+  session logs `WARNING: Claude session <id> runs WITHOUT the sandbox`;
+- its model-config report carries `"sandbox": "off"` and `"sandbox_by": "flag"` or `"env"` (with the
+  sandbox on: `"sandbox": "on"`). The broker does not keep these fields yet, so the dashboard card does
+  not show them yet;
+- once per worker start (its first connection, not on reconnects) it writes a chat reply to the
+  operator, `WARNING: the Claude session sandbox is off on <actor> ...`, on the worker's dashboard
+  chat. It is no Telegram notice: workers have no notice path yet.
+
+Use it only to get a worker back while bwrap is being fixed, and remove it afterwards.
 
 ## Plugin files
 

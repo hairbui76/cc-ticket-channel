@@ -47,6 +47,8 @@ const READ_ONLY_HOME = [
   ".ssh", ".ssh/github_ed25519", ".config/ticket-test",
 ] as const;
 const LXD_INSTALLER_SOCKET = "/run/lxd-installer.socket";
+/** The system directories sandboxArgs() mounts an empty tmpfs on. */
+const SANDBOX_TMPFS = ["/tmp", "/var/tmp", "/dev/shm", "/run/user"] as const;
 
 export type SandboxPaths = {
   /** The worker's HOME (the real one; the session keeps it as HOME). */
@@ -138,6 +140,9 @@ export function sandboxLayout(paths: SandboxPaths): SandboxLayout {
   const inside = (path: string) => hidden.find(mask => within(path, mask));
   const blocking = inside(cwd);
   if (blocking) throw new Error(`The working directory ${cwd} lies inside the hidden path ${blocking}`);
+  // The sandbox replaces these with an empty tmpfs: a project there would not exist inside.
+  const emptied = SANDBOX_TMPFS.map(existing).find(dir => dir !== undefined && within(cwd, dir));
+  if (emptied) throw new Error(`The working directory ${cwd} lies inside ${emptied}, which is empty inside the sandbox`);
   // claudeHome is meant to lie inside ~/.ticket-channel or the state dir; any other mask is an error,
   // and so is a mask below it (binding it back in would expose that mask again).
   const reexposed = unique([existing(join(home, ".ticket-channel")), existing(resolve(paths.stateDir))]

@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, describeSandbox, preflight, removeStaleCanaries, sandboxArgs,
@@ -196,6 +197,11 @@ describe("sandboxArgs", () => {
     mkdirSync(hidden);
     expect(() => sandboxArgs({ ...paths, cwd: hidden, hide: [join(home, "project")] })).toThrow(/inside the hidden path/);
     expect(() => sandboxArgs({ ...paths, cwd: join(home, "nowhere") })).toThrow(/does not exist/);
+    // /tmp (and the other system tmp dirs) is an empty tmpfs inside: a project there would vanish.
+    const inTmp = mkdtempSync(join(tmpdir(), "ticket-sandbox-cwd-"));
+    try {
+      expect(() => sandboxArgs({ ...paths, cwd: inTmp })).toThrow(/working directory .* lies inside \/tmp, which is empty inside the sandbox/);
+    } finally { rmSync(inTmp, { recursive: true, force: true }); }
   });
 
   test("rejects a config dir inside a hidden path other than the state dir, or holding one", () => {

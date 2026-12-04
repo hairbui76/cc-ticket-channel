@@ -3,14 +3,22 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const SESSION_TAG = "CLAUDE_WORKER_SESSION_TAG";
-type ProcStat = { parent: number; started: number; state: string };
+/**
+ * The TERM phase skips processes with this comm: a bubblewrap sandbox (ts/claude-sandbox.ts) runs
+ * with --die-with-parent, so a TERM to its outer process kills the whole sandbox at once (its pid
+ * namespace init dies, the kernel SIGKILLs the rest) and the session never gets its grace. The
+ * session inside gets the TERM instead; when it exits, bwrap follows. The KILL sweep still kills bwrap.
+ */
+const TERM_EXEMPT_COMM = "bwrap";
+type ProcStat = { parent: number; started: number; state: string; comm: string };
 
 function procStat(pid: number): ProcStat | undefined {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     // The comm field can contain spaces and closing parentheses.
     const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    return { state: fields[0], parent: Number(fields[1]), started: Number(fields[19]) };
+    return { state: fields[0], parent: Number(fields[1]), started: Number(fields[19]),
+      comm: stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")")) };
   } catch { return undefined; } // The process exited or its proc entry is inaccessible.
 }
 
@@ -85,6 +93,7 @@ export class ProcTree {
   private signalTree(signal: "SIGTERM" | "SIGKILL", includeRoot: boolean): number {
     const members = this.members(includeRoot);
     for (const [pid, info] of members) {
+      if (signal === "SIGTERM" && info.comm === TERM_EXEMPT_COMM) continue;
       // A PID from the scan may have been recycled before we get to it.
       if (procStat(pid)?.started !== info.started) continue;
       try { process.kill(pid, signal); } catch { /* exited or not signalable */ }
@@ -92,7 +101,7 @@ export class ProcTree {
     return members.size;
   }
 
-  /** Send TERM, allow the grace period, then KILL and rescan any remaining members. */
+  /** Send TERM (not to bwrap, see TERM_EXEMPT_COMM), allow the grace period, then KILL and rescan any remaining members. */
   stop(graceMs: number, exited: Promise<unknown>): Promise<void> {
     return this.stopping ??= this.killing ?? this.terminate(graceMs, exited);
   }
