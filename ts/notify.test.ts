@@ -8,7 +8,7 @@ import { Auth, provision } from "./auth";
 import { Broker } from "./core";
 import { connect, migrate, type Sql } from "./db";
 import {
-  DEFAULT_NOTIFY_SETTINGS, EVENT_SEVERITIES, NOTICE_MAX, NOTIFY_EVENTS, Notifier, type Notice, type NotifySettings, compose, firstLine, normalizeNotifySettings, redact, utcTime,
+  DEFAULT_NOTIFY_SETTINGS, EVENT_SEVERITIES, NOTICE_MAX, NOTIFY_EVENTS, Notifier, type Notice, type NotifySettings, compose, firstLine, joinNotifySettings, normalizeNotifySettings, redact, splitNotifySettings, utcTime,
 } from "./notify";
 import { createTestDatabase, dropTestDatabase } from "./testing";
 import { parseUsage } from "./usage";
@@ -122,6 +122,25 @@ async function seenAt(actor: string, at: number) {
   presence.set(actor, { ...current, last_seen: new Date(at).toISOString() });
   await sql`UPDATE actor_sessions SET last_seen_at=${new Date(at)} WHERE actor=${actor}`;
 }
+
+describe("splitNotifySettings and joinNotifySettings (Goal 12's events stored apart)", () => {
+  test("the split keeps Goal 11's events in settings and the later ones in extra_events; the join restores them", () => {
+    const settings = normalizeNotifySettings({ events: { sandbox_off: { enabled: false }, long_running: { minutes: 9 } }, cooldown_minutes: 3 });
+    const stored = splitNotifySettings(settings);
+    expect(Object.keys(stored.settings.events as object)).not.toContain("sandbox_off");
+    expect(Object.keys(stored.settings.events as object)).not.toContain("worker_model_set");
+    expect(stored.extra_events).toEqual({ worker_model_set: { enabled: true }, sandbox_off: { enabled: false } });
+    expect(normalizeNotifySettings(joinNotifySettings(stored.settings, stored.extra_events))).toEqual(settings);
+  });
+  test("settings without events are stored as they are; unknown or odd stored values are left to the parser", () => {
+    expect(splitNotifySettings({ cooldown_minutes: 5 } as any)).toEqual({ settings: { cooldown_minutes: 5 }, extra_events: {} });
+    expect(joinNotifySettings({ cooldown_minutes: 5 }, {})).toEqual({ cooldown_minutes: 5 });
+    expect(joinNotifySettings({ cooldown_minutes: 5 }, { sandbox_off: { enabled: false }, later: { enabled: true } }))
+      .toEqual({ cooldown_minutes: 5, events: { sandbox_off: { enabled: false } } });
+    expect(joinNotifySettings(null, { sandbox_off: { enabled: false } })).toBeNull();
+    expect(joinNotifySettings({ events: [] }, { sandbox_off: { enabled: false } })).toEqual({ events: [] });
+  });
+});
 
 describe("normalizeNotifySettings", () => {
   test("defaults for nothing or an empty object, and a fresh copy each time", () => {

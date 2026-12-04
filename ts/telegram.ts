@@ -12,7 +12,10 @@ import type { Db, Sql } from "./db";
 import { iso } from "./db";
 import { WriteQueue } from "./write-queue";
 
-import { EVENT_SEVERITIES, SEVERITIES, SEVERITY_PREFIX, severityRank, type Notice, type NotifySettings, type Severity } from "./notify";
+import {
+  EVENT_SEVERITIES, SEVERITIES, SEVERITY_PREFIX, joinNotifySettings, severityRank, splitNotifySettings, type Notice, type NotifySettings,
+  type Severity,
+} from "./notify";
 
 export type { Notice, NotifySettings };
 export type SendResult = { sent: number; failed: number };
@@ -347,9 +350,9 @@ export class TelegramService {
 
   async settings(): Promise<NotifySettings> {
     if (this.fileSettings) return this.fileSettings;
-    const [row] = await this.sql`SELECT settings FROM notify_settings`;
+    const [row] = await this.sql`SELECT settings, extra_events FROM notify_settings`;
     if (row) {
-      try { return this.normalize(row.settings); }
+      try { return this.normalize(joinNotifySettings(row.settings, row.extra_events)); }
       catch { this.log("Telegram: stored notification settings are invalid; using the defaults"); }
     }
     return this.normalize({});
@@ -360,8 +363,11 @@ export class TelegramService {
     let settings: NotifySettings;
     try { settings = this.normalize(input); }
     catch (error) { throw new RequestError(400, error instanceof Error ? error.message : "Invalid settings"); }
-    await this.write("telegram_settings", tx => tx`INSERT INTO notify_settings(singleton,settings,updated_at) VALUES (true,${settings},now())
-      ON CONFLICT (singleton) DO UPDATE SET settings=EXCLUDED.settings, updated_at=now()`);
+    // The settings column keeps Goal 11's shape (a rollback reads it); the later events go to extra_events.
+    const stored = splitNotifySettings(settings);
+    await this.write("telegram_settings", tx => tx`INSERT INTO notify_settings(singleton,settings,extra_events,updated_at)
+      VALUES (true,${stored.settings},${stored.extra_events},now())
+      ON CONFLICT (singleton) DO UPDATE SET settings=EXCLUDED.settings, extra_events=EXCLUDED.extra_events, updated_at=now()`);
     return settings;
   }
 

@@ -70,28 +70,47 @@ export function checkTicketRequest(worker: string, pinKind: string | null, reque
 /** The claim answer's run: what the worker should run (null fields: its own default). */
 export type Run = { model: string | null; effort: string | null; tier: Tier | null; source: Source };
 
+/** resolveRun's answer: effective() plus the explicit model it dropped, if any (logged on the claimed event). */
+export type Resolved = Effective & { dropped: { model: string; reason: string } | null };
+
 /**
- * effective() at claim, with the re-resolution a reassignment needs: with a report, an explicit
- * model it does not list is dropped (the tier or the default decides); an effort the kind does
- * not have, or (with a report) one the chosen model does not offer, falls back to that model's
- * default_effort (or null).
+ * effective() at claim, with the re-resolution a reassignment needs (assign_task accepts any model
+ * for a worker that never reported, and reassign_task keeps it):
+ * - an explicit model is dropped unless the claiming worker's report lists it (an alias resolved
+ *   against it); without a report it is always dropped. The tier or the default then decides, and
+ *   the sources say so. `dropped` names the model and why.
+ * - the effort must be one the kind has (Codex: no xhigh or max) and, with a report, one the
+ *   chosen model offers (with no model chosen, the model the worker runs now). Otherwise it falls
+ *   back to the tier's effort, then to the chosen model's default_effort, each under the same
+ *   checks, then to null (the client's own default).
  */
 export function resolveRun(pinKind: string | null, stored: { tier: string | null; req_model: string | null; req_effort: string | null },
-                           mapping: TierMapping, report: ModelConfigReport | null): Effective {
+                           mapping: TierMapping, report: ModelConfigReport | null, worker = "the worker"): Resolved {
   const kind = tierKind(pinKind) ?? "none";
   const tier = isTier(stored.tier) ? stored.tier : null;
+  if (!isKind(kind)) return { ...effective({ tier }, kind, mapping, report), dropped: null };
   let reqModel = stored.req_model;
-  if (reqModel !== null && report && isKind(kind)) {
-    const resolved = resolveAlias(reqModel, report.models);
-    if (resolved === null || !report.models.some(entry => entry.id === resolved)) reqModel = null;
+  let dropped: Resolved["dropped"] = null;
+  if (reqModel !== null) {
+    const resolved = report ? resolveAlias(reqModel, report.models) : null;
+    if (!report) dropped = { model: reqModel, reason: `${worker} has not reported its models` };
+    else if (resolved === null || !report.models.some(entry => entry.id === resolved)) {
+      dropped = { model: reqModel, reason: `not in ${worker}'s model report` };
+    }
+    if (dropped) reqModel = null;
   }
   const result = effective({ tier, reqModel, reqEffort: stored.req_effort }, kind, mapping, report);
-  if (!isKind(kind) || result.effort === null) return result;
-  const offered = result.model === null ? undefined : report?.models.find(entry => entry.id === result.model);
-  const allowed = EFFORTS[kind].includes(result.effort) && (!offered || offered.efforts.includes(result.effort));
-  if (allowed) return result;
-  const sources = { model: result.sources.model, effort: "default" as Source };
-  return { ...result, effort: offered?.default_effort ?? null, sources, source: strongest(sources) };
+  // The model the effort applies to: the chosen one, else the one the worker runs now.
+  const target = result.model ?? report?.current.model ?? null;
+  const offered = target === null ? undefined : report?.models.find(entry => entry.id === target);
+  const fits = (effort: string | null | undefined): effort is string =>
+    effort != null && EFFORTS[kind].includes(effort) && (!offered || offered.efforts.includes(effort));
+  const chosen = result.model === null ? undefined : offered;
+  const chain: [string | null | undefined, Source][] = [
+    [stored.req_effort, "explicit"], [tier ? mapping[kind][tier].effort : null, "tier"], [chosen?.default_effort, "default"]];
+  const [effort, effortSource] = chain.find(([candidate]) => fits(candidate)) ?? [null, "default" as Source];
+  const sources = { model: result.sources.model, effort: effortSource };
+  return { ...result, effort: effort ?? null, sources, source: strongest(sources), dropped };
 }
 
 const strongest = (sources: { model: Source; effort: Source }): Source =>

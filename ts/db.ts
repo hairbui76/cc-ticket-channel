@@ -279,6 +279,9 @@ ALTER TABLE ticket_leases ADD CONSTRAINT ticket_leases_release_reason_check
     // are set at claim (and finish_task may correct model and effort with what really ran).
     // model_tiers is the operator's mapping per worker kind and tier, seeded with DEFAULT_TIERS;
     // Codex has no xhigh or max effort. No column stores an actor ID (rename-actor relies on that).
+    // notify_settings.extra_events holds the settings of the notification events added after Goal 11
+    // (worker_model_set, sandbox_off: LATER_EVENTS in ts/notify.ts), so the settings column keeps
+    // exactly Goal 11's shape and a rolled-back broker still reads it (its parser refuses unknown events).
     version: 12,
     sql: `
 ALTER TABLE tickets
@@ -302,6 +305,7 @@ INSERT INTO model_tiers(kind,tier,model,effort) VALUES
   ('codex','S','sol-latest','medium'),
   ('codex','M','sol-latest','medium'),
   ('codex','L','sol-latest','high');
+ALTER TABLE notify_settings ADD COLUMN extra_events jsonb NOT NULL DEFAULT '{}'::jsonb;
 `,
   },
 ];

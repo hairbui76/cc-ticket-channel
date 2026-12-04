@@ -61,6 +61,42 @@ export const DEFAULT_NOTIFY_SETTINGS: NotifySettings = {
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+/**
+ * The events added after Goal 11. Their settings are stored apart (notify_settings.extra_events,
+ * migration 12), because Goal 11's parser refuses unknown events and a rolled-back broker would
+ * then drop every stored setting for the defaults.
+ */
+export const LATER_EVENTS = ["worker_model_set", "sandbox_off"] as const satisfies readonly NotifyEvent[];
+const isLater = (name: string) => (LATER_EVENTS as readonly string[]).includes(name);
+
+/**
+ * Normalized settings as stored: `settings` in Goal 11's shape, `extra_events` with LATER_EVENTS
+ * only. Settings without an events object (TelegramService's default normalizer passes any object)
+ * are stored as they are.
+ */
+export function splitNotifySettings(settings: NotifySettings): { settings: Record<string, unknown>; extra_events: Record<string, unknown> } {
+  if (!isPlainObject(settings.events)) return { settings, extra_events: {} };
+  const events = Object.entries(settings.events);
+  return {
+    settings: { ...settings, events: Object.fromEntries(events.filter(([name]) => !isLater(name))) },
+    extra_events: Object.fromEntries(events.filter(([name]) => isLater(name))),
+  };
+}
+
+/**
+ * The stored columns joined back into settings input for normalizeNotifySettings: extra_events'
+ * LATER_EVENTS over the settings JSON's events. Other keys of extra_events (events of a later
+ * version, after a rollback to this one) are ignored, so they cannot void the rest; anything wrong
+ * in the settings JSON is left for the parser to refuse.
+ */
+export function joinNotifySettings(settings: unknown, extraEvents: unknown): unknown {
+  if (!isPlainObject(settings) || !isPlainObject(extraEvents)) return settings;
+  const later = Object.entries(extraEvents).filter(([name]) => isLater(name));
+  const events = settings.events === undefined ? {} : settings.events;
+  if (!later.length || !isPlainObject(events)) return settings;
+  return { ...settings, events: { ...events, ...Object.fromEntries(later) } };
+}
+
 function integer(value: unknown, name: string, min: number, max: number): number {
   if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
     throw new Error(`${name} must be an integer ${min}..${max}`);
@@ -243,6 +279,11 @@ export class Notifier {
   private readonly graceMs: number;
   private readonly graceMarginMs: number;
   private readonly pendingMaxMs: number;
+  /**
+   * sandbox_off keys announced by any process (sandbox_off_sent events, read at start without a
+   * time limit): a session that runs on past the delivery log's lookback is not announced again.
+   */
+  private sandboxSent = new Set<string>();
   /** Per worker, the outage period that a previous process already gave its startup grace (offline_grace events). */
   private priorGraces = new Map<string, { since: string; seen: boolean }>();
   /**
@@ -386,6 +427,11 @@ export class Notifier {
         coalesce((data->>'seen')::boolean, true) AS seen
         FROM events WHERE kind = 'offline_grace' ORDER BY data->>'actor', id DESC`) {
       if (row.actor && row.since) this.priorGraces.set(row.actor, { since: row.since, seen: row.seen });
+    }
+    // sandbox_off notices that went out before this process, however long ago (the session may still run).
+    for (const row of await this.sql`SELECT DISTINCT data->>'actor' AS actor, data->>'session' AS session
+        FROM events WHERE kind = 'sandbox_off_sent'`) {
+      if (row.actor && row.session) this.sandboxSent.add(`sandbox_off:${row.actor}:${row.session}`);
     }
     // Before any watcher reconnects to this process (the first scan runs before the broker listens).
     for (const worker of await this.broker.workerList([this.coordinator, ...this.broker.workers])) {
@@ -613,6 +659,23 @@ export class Notifier {
     return granted;
   }
 
+  /**
+   * A sent sandbox_off notice, recorded as a sandbox_off_sent event {actor, session} (rename-actor
+   * renames data.actor), one write of the broker's queue. A failed write is logged: a later
+   * process may then announce the session once more, the lesser harm.
+   */
+  private async recordSandbox(key: string) {
+    this.sandboxSent.add(key);
+    const match = /^sandbox_off:([^:]+):(.+)$/.exec(key);
+    if (!match) return;
+    try {
+      await this.broker.queue.run("sandbox_off_sent", "notifier", tx => tx`INSERT INTO events(kind,actor,ticket_id,data)
+        VALUES ('sandbox_off_sent', ${match[1]}, NULL, ${{ actor: match[1], session: match[2] }})`);
+    } catch (error) {
+      this.fail("sandbox record", error);
+    }
+  }
+
   /** A key whose notice went out (this process or the delivery log). */
   private announced(key: string): boolean {
     return this.lastSent.has(key) || this.offlineSent.has(key);
@@ -743,20 +806,23 @@ export class Notifier {
   }
 
   /**
-   * sandbox_off: a Claude worker whose model-config report says its sessions run without the
-   * sandbox (sandbox "off"), once per session start: the key is sandbox_off:<actor>:<the pin's
-   * short session id>, and only a report received since that pin counts (an older one is the
-   * previous session's). The key stays handled while the condition lasts.
+   * sandbox_off: a Claude worker (pin kind claude: the headless claude-worker, whose sessions the
+   * sandbox wraps) whose model-config report says its sessions run without the sandbox (sandbox
+   * "off"), once per session start: the key is sandbox_off:<actor>:<the pin's short session id>,
+   * and only a report received since that pin counts (an older one is the previous session's).
+   * Reports of other kinds are ignored. The key stays handled while the condition lasts, and a
+   * sent one is recorded durably (a sandbox_off_sent event, see recordSandbox), so no later
+   * process announces the same session again, however long it runs.
    */
   private async scanSandbox(settings: NotifySettings): Promise<Notice[]> {
     if (!settings.events.sandbox_off.enabled) return [];
     const notices: Notice[] = [];
     for (const row of await this.sql`SELECT r.actor, r.data->>'sandbox_by' AS by, s.session_id
         FROM model_config_reports r JOIN actor_sessions s ON s.actor = r.actor
-        WHERE r.data->>'sandbox' = 'off' AND r.received_at >= s.pinned_at ORDER BY r.actor`) {
+        WHERE s.kind = 'claude' AND r.data->>'sandbox' = 'off' AND r.received_at >= s.pinned_at ORDER BY r.actor`) {
       const key = `sandbox_off:${row.actor}:${shortSession(row.session_id)}`;
       this.active.add(key);
-      if (this.handled.has(key)) continue;
+      if (this.handled.has(key) || this.sandboxSent.has(key)) continue;
       this.handled.add(key);
       const by = row.by === "flag" ? " (--no-sandbox)" : row.by === "env" ? " (environment)" : "";
       notices.push({ key, event: "sandbox_off", severity: "warning",
@@ -805,6 +871,7 @@ export class Notifier {
       this.retries.delete(notice.key);
       this.lastSent.set(notice.key, now);
       if (notice.key.startsWith("offline:")) this.offlineSent.add(notice.key);
+      if (notice.event === "sandbox_off") await this.recordSandbox(notice.key);
     } else if (outcome === "none") {
       // No bot or no recipients: nothing went out, so neither the cap nor the cooldown counts it,
       // and a timed condition may fire once recipients exist.

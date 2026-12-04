@@ -24,6 +24,8 @@ export const ACTOR_COLUMNS: readonly { table: string; column: string }[] = [
   { table: "oauth_codes", column: "actor" },
   { table: "oauth_tokens", column: "actor" },
   { table: "model_config_desired", column: "actor" },
+  // Who set the desired config: the coordinator's ID (set_worker_model) or the word "operator".
+  { table: "model_config_desired", column: "updated_by" },
   { table: "model_config_reports", column: "actor" },
   { table: "token_events", column: "actor" },
   { table: "ticket_leases", column: "actor" },
@@ -54,7 +56,7 @@ const NAMES_IN_CONFLICTS = `jsonb_typeof(data->'conflicts') = 'array'
 /** Tables the rename writes, locked for its whole transaction. */
 const LOCKED = [...new Set(ACTOR_COLUMNS.map(c => c.table))];
 /** Column names that look like an actor ID; any such column outside ACTOR_COLUMNS stops the rename. */
-const ACTOR_LIKE = ["actor", "worker", "peer", "sender", "created_by", "assigned_by", "owner", "released_by"];
+const ACTOR_LIKE = ["actor", "worker", "peer", "sender", "created_by", "assigned_by", "owner", "released_by", "updated_by"];
 const KNOWN_VERSION = Math.max(...migrations.map(m => m.version));
 const LOCK_TIMEOUT = "5s";
 
