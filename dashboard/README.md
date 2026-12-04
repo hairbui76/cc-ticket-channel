@@ -30,6 +30,14 @@ uses is specified in `docs/superpowers/specs/2026-12-04-postgres-chat-dashboard-
   becomes unavailable after the dialog opens, the broker's 409 response shows the reason and
   offers the same override.
 
+## Mobile navigation
+
+Below 720 px the sticky app bar opens a side drawer with the section links, theme menu and sign-out.
+Open it with the menu button or a swipe from the left edge. Use a section link, the backdrop, Escape
+or a left swipe to close it. Overview uses a three-plus-two tile grid so all five ticket counts fit
+on screen. In Chat, the conversation scrolls above the composer when the keyboard reduces the
+visible viewport.
+
 ## Worker models
 
 The Workers tab filters by Claude, Codex or Gemini. A card’s **Model** and **Effort** controls use

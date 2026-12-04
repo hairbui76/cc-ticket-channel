@@ -2,7 +2,7 @@
 <html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light">
   <title>Ticket broker</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
@@ -26,6 +26,14 @@
   </main>
 
   <div id="app" class="app" hidden>
+    <header id="mobile-bar" class="mobile-bar" hidden>
+      <button id="drawer-toggle" class="button ghost icon-button" type="button" aria-label="Open dashboard menu" aria-expanded="false" aria-controls="mobile-drawer">
+        <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20"><path d="M3 5h14M3 10h14M3 15h14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+      </button>
+      <span id="mobile-title" class="mobile-title">Ticket broker · Overview</span>
+      <span id="mobile-live" class="mobile-live" role="img" aria-label="Connecting" title="Connecting"><span class="dot" aria-hidden="true"></span></span>
+      <div id="mobile-actions" class="mobile-actions"></div>
+    </header>
     <header class="topbar">
       <div class="brand">
         <span class="brand-name">Ticket broker</span>
@@ -35,9 +43,9 @@
           <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M12 1.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span class="label-wide">Refresh</span>
         </button>
-        <span class="actor-chip" title="Signed-in actor">Signed in as <strong id="actor">A</strong></span>
+        <span id="actor-chip" class="actor-chip" title="Signed-in actor">Signed in as <strong id="actor">A</strong></span>
         <button id="signout" class="button ghost" type="button">Sign out</button>
-        <button id="new-ticket" class="button primary" type="button">New ticket</button>
+        <button id="new-ticket" class="button primary" type="button" aria-label="New ticket"><span class="new-ticket-label">New ticket</span><svg class="mobile-only" aria-hidden="true" viewBox="0 0 20 20" width="20" height="20"><path d="M10 4v12M4 10h12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
         <div class="theme-control">
           <button id="theme-toggle" class="button ghost theme-toggle" type="button" aria-label="Theme: Light" title="Theme: Light"
             aria-haspopup="menu" aria-expanded="false" aria-controls="theme-menu"></button>
@@ -123,6 +131,7 @@
         <div class="filters">
           <div id="status-chips" class="chips" role="group" aria-label="Status"></div>
           <div class="filter-fields">
+            <label class="mobile-only mobile-ticket-status"><span class="sr-only">Status</span><select id="ticket-status-mobile"></select></label>
             <label class="field-inline"><span>Worker</span><select id="ticket-worker"><option value="">All workers</option></select></label>
             <label class="field-inline grow"><span class="sr-only">Search tickets by ID or text</span><input id="ticket-search" type="search" placeholder="Search"></label>
           </div>
@@ -143,7 +152,7 @@
 
       <section id="view-workers" class="view" aria-labelledby="h-workers" hidden>
         <h2 id="h-workers" class="sr-only">Workers</h2>
-        <p class="muted small">Each actor signs in once and keeps one session. Reset a pin only when you mean to replace that session.</p>
+        <p class="muted small worker-intro">Each actor signs in once and keeps one session. Reset a pin only when you mean to replace that session.</p>
         <div class="workers-toolbar">
           <div id="worker-filter" class="chips" role="group" aria-label="Show workers"></div>
           <label class="field-inline"><span>Sort</span>
@@ -206,7 +215,7 @@
           <label class="field-inline grow"><span>Ticket</span><input id="history-ticket" type="search" placeholder="Ticket ID" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,79}"></label>
         </form>
         <div class="table-wrap">
-          <table class="table">
+          <table class="table history-table">
             <caption class="sr-only">Event log, newest first</caption>
             <thead><tr><th scope="col">Time</th><th scope="col">Kind</th><th scope="col">Actor</th><th scope="col">Ticket</th><th scope="col">Details</th></tr></thead>
             <tbody id="history-rows"></tbody>
@@ -304,6 +313,17 @@
       </section>
     </main>
   </div>
+
+  <dialog id="mobile-drawer" class="mobile-drawer" role="dialog" aria-modal="true" aria-label="Dashboard menu" hidden>
+    <div class="drawer-head">
+      <strong>Ticket broker</strong>
+      <button id="drawer-close" class="button ghost icon-button" type="button" aria-label="Close dashboard menu">
+        <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20"><path d="m5 5 10 10M15 5 5 15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div id="drawer-navigation"></div>
+    <div id="drawer-settings" class="drawer-settings"></div>
+  </dialog>
 
   <dialog id="ticket-dialog" aria-labelledby="ticket-dialog-title">
     <form id="ticket-form" method="dialog" novalidate>

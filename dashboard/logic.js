@@ -465,3 +465,40 @@ export function telegramErrorText(message, submittedToken = "") {
   const text = submittedToken ? String(message).replaceAll(submittedToken, "[redacted]") : String(message);
   return text.replace(/\b\d{5,}:[A-Za-z0-9_-]+/g, "[redacted]");
 }
+
+
+// ---------------------------------------------------------------- dashboard navigation
+
+const DASHBOARD_SECTIONS = {
+  overview: "Overview", tickets: "Tickets", workers: "Workers", chat: "Chat", history: "History", settings: "Settings",
+};
+
+export function dashboardSection(hash) {
+  const requested = hash.replace(/^#/, "").split("/")[0];
+  const id = Object.hasOwn(DASHBOARD_SECTIONS, requested) ? requested : "overview";
+  return { id, label: DASHBOARD_SECTIONS[id] };
+}
+
+export function mobileDrawerState(open, action, mobile) {
+  if (!mobile) return false;
+  if (action === "toggle") return !open;
+  if (action === "open") return true;
+  if (["close", "escape", "nav"].includes(action)) return false;
+  return open;
+}
+
+/** Intercept Tab only when focus would cross a drawer boundary. */
+export function drawerFocusTarget(index, count, backwards) {
+  if (!count) return null;
+  if (index < 0) return backwards ? count - 1 : 0;
+  if (backwards && index === 0) return count - 1;
+  if (!backwards && index === count - 1) return 0;
+  return null;
+}
+
+export function drawerSwipe(open, dx, dy) {
+  if (Math.abs(dx) < 56 || Math.abs(dx) < 1.25 * Math.abs(dy)) return null;
+  if (open && dx < 0) return "close";
+  if (!open && dx > 0) return "open";
+  return null;
+}
