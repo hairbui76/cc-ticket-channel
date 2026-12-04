@@ -14,7 +14,7 @@
 // CLAUDE_CONFIG_DIR = a worker-owned directory (--claude-home, default <state-dir>/claude-worker-home)
 // whose settings.json the worker writes, so no session loads the user's plugins, hooks or status line.
 import { randomUUID } from "node:crypto";
-import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +26,7 @@ import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { ClaudeProcess, ClaudeUsage, type Exit, type ModelOption, type Totals, type TurnResult, addTotals, claudeModels, headlessArgs,
   prepareClaudeHome, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
 import { DEFAULT_QUOTA_TTL_MINUTES } from "./gemini-usage";
+import { ProcTree } from "./proc-tree";
 import { type Billing, TokenQueue } from "./token-queue";
 
 export type Options = {
@@ -68,82 +69,15 @@ type Chat = { process: ClaudeSession; timer?: ReturnType<typeof setTimeout> };
 
 const report = (message: string) => console.error(`[ticket-claude] ${message}`);
 
-const SESSION_TAG = "CLAUDE_WORKER_SESSION_TAG";
-type ProcStat = { parent: number; started: number; state: string };
-
-function procStat(pid: number): ProcStat | undefined {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    // The comm field can contain spaces and closing parentheses.
-    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    return { state: fields[0], parent: Number(fields[1]), started: Number(fields[19]) };
-  } catch { return undefined; } // The process exited or its proc entry is inaccessible.
-}
-
 class ClaudeSession extends ClaudeProcess {
-  private known = new Map<number, number>();
-  private readonly marker: Buffer;
-  private readonly uid = process.geteuid?.();
+  private readonly tree: ProcTree;
   private stopping?: Promise<Exit>;
-  private killing?: Promise<void>;
 
   constructor(sessionId: string, command: string, args: string[], cwd: string, env: Record<string, string>) {
-    super(sessionId, command, args, cwd, { ...env, [SESSION_TAG]: sessionId }, report);
-    this.marker = Buffer.from(`\0${SESSION_TAG}=${sessionId}\0`);
-    const pid = this.pid;
-    const root = pid !== undefined && process.platform === "linux" ? procStat(pid) : undefined;
-    if (pid !== undefined && root) this.known.set(pid, root.started);
-  }
-
-  private tagged(pid: number): boolean {
-    try {
-      const dir = `/proc/${pid}`;
-      if (statSync(dir).uid !== this.uid) return false;
-      const env = readFileSync(`${dir}/environ`);
-      const marker = this.marker.subarray(1);
-      return env.subarray(0, marker.length).equals(marker) || env.includes(this.marker);
-    } catch { return false; }
-  }
-
-  private members(): Map<number, ProcStat> {
-    const processes = new Map<number, ProcStat>();
-    const children = new Map<number, number[]>();
-    const members = new Map<number, ProcStat>();
-    for (const name of readdirSync("/proc")) {
-      if (!/^\d+$/.test(name)) continue;
-      const pid = Number(name);
-      if (pid === process.pid) continue;
-      const info = procStat(pid);
-      if (!info) continue;
-      processes.set(pid, info);
-      const siblings = children.get(info.parent);
-      if (siblings) siblings.push(pid);
-      else children.set(info.parent, [pid]);
-      // A tagged process may have been reparented before the first scan. Keep identities of
-      // processes we find so later scans still reach them if they exec with a scrubbed environment.
-      if (this.known.get(pid) === info.started || (this.tagged(pid) && procStat(pid)?.started === info.started)) {
-        members.set(pid, info);
-      }
-    }
-    for (const [pid, parent] of members) {
-      for (const child of children.get(pid) ?? []) {
-        const info = processes.get(child)!;
-        if (!members.has(child) && info.started >= parent.started) members.set(child, info);
-      }
-    }
-    this.known = new Map(Array.from(members, ([pid, info]) => [pid, info.started]));
-    for (const [pid, info] of members) if (info.state === "Z" || info.state === "X") members.delete(pid);
-    return members;
-  }
-
-  private signalTree(signal: "SIGTERM" | "SIGKILL"): number {
-    const members = this.members();
-    for (const [pid, info] of members) {
-      // A PID from the scan may have been recycled before we get to it.
-      if (procStat(pid)?.started !== info.started) continue;
-      try { process.kill(pid, signal); } catch { /* exited or not signalable */ }
-    }
-    return members.size;
+    const tree = new ProcTree(() => report("Some Claude session processes are still present after SIGKILL."), sessionId);
+    super(sessionId, command, args, cwd, tree.env(env), report);
+    this.tree = tree;
+    tree.attach(this.pid);
   }
 
   override stop(graceMs: number): Promise<Exit> {
@@ -152,41 +86,15 @@ class ClaudeSession extends ClaudeProcess {
 
   private async stopTree(graceMs: number): Promise<Exit> {
     this.endInput();
-    this.signalTree("SIGTERM");
-    const deadline = performance.now() + graceMs;
-    const timer = new AbortController();
-    await Promise.race([this.exited, sleep(graceMs, undefined, { signal: timer.signal }).catch(() => {})]);
-    timer.abort();
-    // The leader can exit promptly while another member is still using its grace period.
-    if (performance.now() < deadline && this.members().size) await sleep(Math.max(0, deadline - performance.now()));
-    await this.forceCleanup();
+    await this.tree.stop(graceMs, this.exited);
     return this.exited;
   }
 
   /** Clean up after a normal exit, or wait for the already-running stop to finish. */
   async cleanup() {
     if (this.stopping) await this.stopping;
-    else await this.forceCleanup();
-  }
-
-  private forceCleanup() {
-    return this.killing ??= this.killTree();
-  }
-
-  private async killTree() {
-    if (process.platform !== "linux") {
-      super.kill();
-      return;
-    }
-    const deadline = performance.now() + 500;
-    // Re-scan after SIGKILL for forks that happened during the grace or while sending signals.
-    while (this.signalTree("SIGKILL")) {
-      if (performance.now() >= deadline) {
-        report("Some Claude session processes are still present after SIGKILL.");
-        return;
-      }
-      await sleep(25);
-    }
+    else if (process.platform === "linux") await this.tree.cleanup();
+    else super.kill();
   }
 }
 

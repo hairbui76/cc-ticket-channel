@@ -66,6 +66,7 @@ const SESSION_ID = randomUUID();
 const CLIENT = "gemini-worker";
 const CAPABILITIES = "usage-refresh,model-config";
 const SHUTDOWN_GRACE_MS = 5000;
+const PROCESS_TERM_GRACE_MS = 500;
 const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const INSTRUCTIONS = "This is a ticket from the broker; you run unattended in this workspace. Keep your changes "
   + "scoped to the ticket. If you are blocked or need clarification, start your final answer with BLOCKED: and "
@@ -329,8 +330,8 @@ export class GeminiSession {
   private sessionId?: string;
   /** The session currently running a prompt (used to route session/update and session/cancel). */
   private activeSessionId?: string;
-  /** Triggers shutdown cancellation (session/cancel + grace SIGKILL) for the running prompt. */
-  private activeShutdown?: (graceMs: number) => void;
+  /** Starts the active prompt's protocol cancellation and bounds how long it can take. */
+  private activeCancel?: (graceMs: number) => void;
   private loadSupported = false;
   private closing = false;
   private noRestart = false;
@@ -450,7 +451,9 @@ export class GeminiSession {
         const ready = this.readyWaiters.splice(0);
         for (const resolve of ready) resolve();
         try { this.onReady?.(); } catch { /* reporting must not stop the supervisor */ }
-        const exited = await this.conn!.exited;
+        const conn = this.conn!;
+        const exited = await conn.exited;
+        await conn.close();
         if (this.closing || this.noRestart) break;
         this.lastError = exited.message;
         this.log(`${exited.message}. Restarting ${this.label}.`);
@@ -458,7 +461,7 @@ export class GeminiSession {
         if (this.closing || this.noRestart) break;
         this.lastError = error instanceof Error ? error.message : "start failed";
         this.log(`${this.label} did not start: ${this.lastError}`);
-        this.conn?.kill();
+        await this.conn?.close(PROCESS_TERM_GRACE_MS);
       }
       this.sessionId = undefined;
       if (this.closing || this.noRestart) break;
@@ -742,41 +745,57 @@ export class GeminiSession {
     this.collector = collector;
     this.activeSessionId = sid;
     this.running = true;
-    let triggerShutdown!: (graceMs: number) => void;
-    const shutdown = new Promise<number>(resolve => { triggerShutdown = resolve; });
-    this.activeShutdown = triggerShutdown;
-    const outcome = (result: Json): PromptOutcome => ({
-      stopReason: typeof result?.stopReason === "string" ? result.stopReason : "end_turn",
-      text: (collector.segment.trim() ? collector.segment : collector.transcript).trim(),
-      usage: result?.usage,
-    });
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelDeadline = Infinity;
+    let timedOut = false;
+    let expireCancel!: () => void;
+    const expired = new Promise<"grace">(resolve => { expireCancel = () => resolve("grace"); });
+    const cancel = (graceMs: number, timeout = false) => {
+      const deadline = performance.now() + graceMs;
+      if (deadline >= cancelDeadline) return;
+      if (cancelDeadline === Infinity) {
+        clearTimeout(timeoutTimer);
+        timedOut = timeout;
+        conn.notify("session/cancel", { sessionId: sid });
+      }
+      cancelDeadline = deadline;
+      clearTimeout(cancelTimer);
+      cancelTimer = setTimeout(expireCancel, graceMs);
+    };
+    this.activeCancel = cancel;
     try {
       const request = conn.request<Json>("session/prompt", { sessionId: sid, prompt: [{ type: "text", text }] });
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timedOut = new Promise<"timeout">(resolve => { timer = setTimeout(() => resolve("timeout"), timeoutMs); });
-      const first = await Promise.race([
-        request,
-        timedOut,
-        shutdown.then(graceMs => ({ shutdownGrace: graceMs })),
-      ]).finally(() => clearTimeout(timer));
-      if (first !== "timeout" && !(isObject(first) && typeof first.shutdownGrace === "number")) return outcome(first as Json);
-      const isTimeout = first === "timeout";
-      const graceMs = isTimeout ? this.options.cancelGrace : (first as { shutdownGrace: number }).shutdownGrace;
-      this.cancel();
-      let graceTimer: ReturnType<typeof setTimeout> | undefined;
-      const grace = new Promise<"grace">(resolve => { graceTimer = setTimeout(() => resolve("grace"), graceMs); });
-      const late = await Promise.race([request.catch(() => ({ stopReason: "cancelled" })), grace]).finally(() => clearTimeout(graceTimer));
-      if (late === "grace") {
-        this.log(`The cancelled prompt did not end${isTimeout ? "" : " during shutdown"}; killing ${this.label}`);
-        conn.kill();
-        request.catch(() => {});
-        return { stopReason: "cancelled", text: collector.transcript.trim(), ...(isTimeout ? { timedOut: true } : {}) };
+      timeoutTimer = setTimeout(() => cancel(this.options.cancelGrace, true), timeoutMs);
+      const result = await Promise.race([
+        request.catch((error): Json => {
+          if (cancelDeadline === Infinity) throw error;
+          return { stopReason: "cancelled" };
+        }),
+        expired,
+      ]);
+      clearTimeout(timeoutTimer);
+      clearTimeout(cancelTimer);
+      this.activeCancel = undefined;
+      const timing = timedOut ? { timedOut: true } : {};
+      if (result === "grace") {
+        this.log(`The cancelled prompt did not end; killing ${this.label}`);
+        await conn.close(PROCESS_TERM_GRACE_MS);
+        return { stopReason: "cancelled", text: collector.transcript.trim(), ...timing };
       }
-      return { ...outcome(late as Json), ...(isTimeout ? { timedOut: true } : {}) };
+      if (cancelDeadline !== Infinity) await conn.cleanDescendants(PROCESS_TERM_GRACE_MS);
+      return {
+        stopReason: typeof result?.stopReason === "string" ? result.stopReason : "end_turn",
+        text: collector.segment.trim() || collector.transcript.trim(),
+        usage: result?.usage,
+        ...timing,
+      };
     } finally {
+      clearTimeout(timeoutTimer);
+      clearTimeout(cancelTimer);
       this.collector = undefined;
       this.activeSessionId = undefined;
-      this.activeShutdown = undefined;
+      this.activeCancel = undefined;
       this.running = false;
       if (this.restartPending && !this.noRestart && !this.closing) {
         this.restartPending = false;
@@ -785,16 +804,9 @@ export class GeminiSession {
     }
   }
 
-  /** session/cancel for the running prompt (a notification: the prompt then ends with "cancelled"). */
-  cancel() {
-    const sid = this.activeSessionId ?? this.sessionId;
-    if (sid) this.conn?.notify("session/cancel", { sessionId: sid });
-  }
-
-  /** Cancel the running prompt for shutdown (or reset), killing the child's process group after `graceMs`. */
-  cancelForShutdown(graceMs: number) {
-    if (this.activeShutdown) this.activeShutdown(graceMs);
-    else this.cancel();
+  /** Cancel the running prompt and end the agent if it exceeds the cancellation grace. */
+  cancelPrompt(graceMs = this.options.cancelGrace) {
+    this.activeCancel?.(graceMs);
   }
 
   /**
@@ -1486,7 +1498,7 @@ export class Worker {
     }
     if (job.stop) return;
     job.stop = true;
-    if (job.started && this.session.running) this.session.cancel();
+    if (job.started) this.session.cancelPrompt();
   }
 
   private serialize(task: () => Promise<void>) {
@@ -1632,14 +1644,14 @@ export class Worker {
     if (job) {
       job.ended = kind;
       job.stop = true;
-      if (job.started && this.session.running) this.session.cancelForShutdown(Math.min(SHUTDOWN_GRACE_MS, this.options.cancelGrace));
+      if (job.started && this.session.running) this.session.cancelPrompt(Math.min(SHUTDOWN_GRACE_MS, this.options.cancelGrace));
     }
     void this.stop();
   }
 
   /**
-   * Clean stop on SIGTERM/SIGINT: stop claiming, cancel/kill any running prompt (5 s grace, then
-   * SIGKILL of its process group), report the running ticket failed "worker stopped", call
+   * Clean stop on SIGTERM/SIGINT: stop claiming, cancel any running prompt (up to 5 s before
+   * terminating its agent tree), report the running ticket failed "worker stopped", call
    * POST /v1/session/release (best effort, 5 s), then close the WebSocket so the adapter exits 0.
    */
   shutdown(): Promise<void> {
@@ -1655,7 +1667,7 @@ export class Worker {
       this.session.stopRestarting();
       const graceMs = Math.min(SHUTDOWN_GRACE_MS, this.options.cancelGrace);
       if (this.job) this.job.stopping = true;
-      if (this.session.running) this.session.cancelForShutdown(graceMs);
+      if (this.session.running) this.session.cancelPrompt(graceMs);
       const settled = Promise.allSettled([this.processing, this.chat]);
       const limit = new AbortController();
       await Promise.race([settled, sleep(graceMs + 10_000, undefined, { signal: limit.signal }).catch(() => {})]);

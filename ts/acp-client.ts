@@ -6,6 +6,7 @@ import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { isObject } from "./auth";
+import { ProcTree } from "./proc-tree";
 
 type Json = Record<string, unknown>;
 type Process = ChildProcessByStdio<Writable, Readable, null>;
@@ -44,21 +45,24 @@ export class AcpConnection {
   private sequence = 0;
   private calls = new Map<number, Pending>();
   private dead?: AcpExited;
+  private closing?: Promise<void>;
   private log: (message: string) => void;
 
-  private constructor(private child: Process, private options: AcpOptions, private detached: boolean) {
+  private constructor(private child: Process, private options: AcpOptions, private detached: boolean, private tree: ProcTree) {
     this.pid = child.pid;
     this.log = options.log ?? (() => {});
     let launchError: Error | undefined;
     child.on("error", error => { launchError = error; });
     child.stdin.on("error", () => {});
-    const onParentExit = () => this.kill();
+    const onParentExit = () => {
+      if (process.platform === "linux") void this.tree.cleanup();
+      else if (!this.dead) this.signal("SIGKILL");
+    };
     process.once("exit", onParentExit);
     child.once("exit", () => {
-      // Reap any descendants left in the agent's process group so nothing holds stdio open or survives it.
-      if (this.detached && this.pid) {
-        try { process.kill(-this.pid, "SIGKILL"); } catch { /* group already empty */ }
-      }
+      // Descendants may still be running or holding stdio open after the agent exits.
+      if (process.platform === "linux") void this.tree.cleanup();
+      else if (this.detached && this.pid) this.signal("SIGKILL");
     });
     const reader = createInterface({ input: child.stdout, crlfDelay: Infinity });
     reader.on("line", line => this.handle(line));
@@ -78,11 +82,13 @@ export class AcpConnection {
   /** Start the agent in its own process group. Its stderr is inherited (the CLI logs there), stdout carries only ACP. */
   static spawn(command: string, args: string[], options: AcpOptions): AcpConnection {
     const detached = process.platform !== "win32";
+    const tree = new ProcTree(() => options.log?.("Some ACP agent processes are still present after SIGKILL."));
     const child = spawn(command, args, {
       cwd: options.cwd, stdio: ["pipe", "pipe", options.stderr ?? "inherit"],
-      env: options.env ?? process.env, detached,
+      env: tree.env(options.env ?? process.env), detached,
     }) as unknown as Process;
-    return new AcpConnection(child, options, detached);
+    tree.attach(child.pid);
+    return new AcpConnection(child, options, detached, tree);
   }
 
   get alive() { return !this.dead; }
@@ -118,8 +124,18 @@ export class AcpConnection {
     try { this.child.kill(sig); } catch { /* already exited */ }
   }
 
-  /** End the agent (and its process group): SIGTERM, then SIGKILL after `graceMs`. Resolves once it exited. */
-  async close(graceMs = 5000): Promise<void> {
+  /** End the agent and its descendants, escalating to SIGKILL after `graceMs`. */
+  close(graceMs = 5000): Promise<void> {
+    return this.closing ??= this.closeProcess(graceMs);
+  }
+
+  private async closeProcess(graceMs: number) {
+    if (process.platform === "linux") {
+      if (!this.dead) this.child.stdin.end();
+      await this.tree.stop(graceMs, this.exited);
+      await this.exited;
+      return;
+    }
     if (this.dead) return;
     this.child.stdin.end();
     this.signal("SIGTERM");
@@ -128,7 +144,7 @@ export class AcpConnection {
     clearTimeout(timer);
   }
 
-  kill() { if (!this.dead) this.signal("SIGKILL"); }
+  cleanDescendants(graceMs: number) { return this.tree.cleanDescendants(graceMs); }
 
   private write(message: Json) {
     try { this.child.stdin.write(JSON.stringify(message) + "\n"); }

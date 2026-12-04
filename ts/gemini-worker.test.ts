@@ -1,7 +1,7 @@
 // The Gemini worker against a fake broker and the fake ACP agent (ts/testing/fake-acp.ts), spawned
 // like `gemini --acp`. No real Gemini CLI runs and nothing touches ~/.gemini.
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GeminiUsage, RATE_LIMIT_CLEARS_MS, classifyGeminiError, retryHintMs } from "./gemini-usage";
@@ -180,6 +180,34 @@ describe("gemini worker", () => {
     expect(reply.body.body).toBe("Stopped ticket s1: the prompt was cancelled and the ticket reported as failed.");
     broker.stopTicket("nothing");
     expect((await broker.call("reply", c => c.body.ticket_id === "nothing")).body.body).toBe("Ticket nothing is not running on this worker; nothing to stop.");
+  }, 30000);
+
+  test.skipIf(process.platform !== "linux")("stop reaps an orphaned agy child and the next ticket runs", async () => {
+    const { dir, work, broker, requests, start, finished, until } = setup();
+    const agent = join(dir, "bin", "agy");
+    writeFileSync(agent, readFileSync(agent, "utf8").replace("#!/bin/sh\n", `#!/bin/sh
+if [ "$1" = acp ]; then
+  sh -c 'setsid sleep 120 </dev/null >/dev/null 2>&1 & echo "$!"' > orphan.pid
+fi
+`));
+    const pidFile = join(work, "orphan.pid");
+    const orphan = () => readlinkSync(`/proc/${Number(readFileSync(pidFile, "utf8"))}/cwd`);
+    start(30, { program: false, args: ["--profile", "agy"] });
+    cleanup.push(() => {
+      try { if (orphan() === work) process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL"); }
+      catch { /* the fixture is gone */ }
+    });
+    await broker.connected();
+    broker.assign(ACTOR, "orphan", "hold");
+    await until(() => requests("session/prompt").length === 1, "the prompt");
+    expect(orphan()).toBe(work);
+    broker.stopTicket("orphan");
+    expect((await finished("orphan")).body).toMatchObject({ status: "failed", result: "Stopped by operator" });
+    expect(() => orphan()).toThrow();
+    expect(requests("session/cancel")).toHaveLength(1);
+
+    broker.assign(ACTOR, "after-orphan", "quick");
+    expect((await finished("after-orphan")).body.status).toBe("done");
   }, 30000);
 
   test("a timeout cancels the prompt; a prompt that ignores the cancel gets its agent killed and restarted", async () => {

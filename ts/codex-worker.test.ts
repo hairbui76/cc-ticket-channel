@@ -1,6 +1,6 @@
 // Codex worker against a fake broker and App Server: ticket and chat threads, steering and shutdown.
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
@@ -194,6 +194,32 @@ describe("codex worker", () => {
     await broker.call("finish_task", call => call.body.id === "t2");
     expect(new Set(requests().map(entry => entry.pid)).size).toBe(1);
     expect(requests("thread/start")).toHaveLength(2);
+  }, 30000);
+
+  test.skipIf(process.platform !== "linux")("stop reaps an orphaned App Server child and the next ticket runs", async () => {
+    const { dir, broker, requests, start, until } = setup();
+    const agent = join(dir, "fake-codex");
+    writeFileSync(agent, readFileSync(agent, "utf8").replace("#!/bin/sh\n", `#!/bin/sh
+sh -c 'setsid sleep 120 </dev/null >/dev/null 2>&1 & echo "$!"' > orphan.pid
+`));
+    const pidFile = join(dir, "orphan.pid");
+    const orphan = () => readlinkSync(`/proc/${Number(readFileSync(pidFile, "utf8"))}/cwd`);
+    start();
+    cleanup.push(() => {
+      try { if (orphan() === dir) process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL"); }
+      catch { /* the fixture is gone */ }
+    });
+    await broker.connected();
+    broker.assign("B", "orphan", "hold");
+    await until(() => requests("turn/start").length === 1, "turn/start");
+    expect(orphan()).toBe(dir);
+    broker.stopTicket("orphan");
+    expect((await broker.call("finish_task")).body).toMatchObject({ status: "failed", result: "Stopped by operator" });
+    expect(() => orphan()).toThrow();
+    expect(requests("turn/interrupt")).toHaveLength(1);
+
+    broker.assign("B", "after-orphan", "quick");
+    expect((await broker.call("finish_task", call => call.body.id === "after-orphan")).body.status).toBe("done");
   }, 30000);
 
   test("stop for a ticket that is not running only replies", async () => {
