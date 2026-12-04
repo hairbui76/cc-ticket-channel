@@ -75,6 +75,16 @@ selected test severity. You can also expand
 **Recent deliveries** to see the latest results. A bot and recipients supplied by
 `--telegram-config` are managed in that file.
 
+## Leases
+
+The **Leases** tab (also in the phone drawer) lists the active file leases from `GET /api/leases`, oldest ticket first.
+- **The view:** filter it by worker. Each row links to its ticket and shows the worker, the path chips, the status and the age. **Release** frees the lease after a confirm (`POST /api/tickets/:id/release-lease`).
+- **Elsewhere:** a worker card shows "Leases: N · queue M"; open it for the tickets and paths. A ticket's detail shows its files, the lease state and **Release** while the lease is active.
+- **New ticket:** **Paths** takes one glob per line. If another worker holds the files, the dialog shows the conflicts and the broker's suggestion. It offers **Assign to <holder> instead** when the suggestion names one, and **Force (audited)** after a confirm.
+- **History:** it shows `lease_forced` and `lease_released`.
+
+The code is in `leases.js` and `leases.css`; `app.js` mounts it with hooks marked `g8 leases`. The mock serves leases on several open tickets: assign C with the path `dashboard/app.js` to see a conflict. The rules are in [docs/leases.md](../docs/leases.md).
+
 ## Run it against the mock server
 
 `dev/mock-server.mjs` implements the dashboard API with in-memory fixtures and serves this folder.

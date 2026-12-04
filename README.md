@@ -59,7 +59,7 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.9.0 for this release).
+**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.10.0 for this release).
 
 **Plugin files.** `channel.py` imports `statusline.py`, `oauth.py` and `quota_probe.py` from its own directory, so the installed plugin directory (the one holding `.claude-plugin/plugin.json`) must contain `statusline.py` next to `channel.py`, with the other two and `requirements.txt`. A marketplace install copies the whole repository. If you ever copy files into a plugin directory by hand, copy all of them: without `statusline.py` the watcher stops at start with `ModuleNotFoundError: No module named 'statusline'` and `/mcp` shows it as failed. The same `statusline.py` is the status line command for token counting ([Token usage](#token-usage)).
 
@@ -250,6 +250,14 @@ Exit codes 3 (reset) and 4 (pinned elsewhere) are unchanged; they do not release
 **Migration 9.**
 - The pin kind `claude` joins `channel`, `codex`, `gemini` and `mcp`.
 - A new table, `released_sessions` (actor, session_id, released_at, stopped), records released sessions so they cannot pin again; `stopped` marks the current clean stop for notifications.
+
+## File leases
+
+A ticket can declare the files it will edit: `assign_task` takes optional `paths`, repo-relative globs with `*`, `**` and `?`.
+- **Conflicts:** while that ticket's lease is active (queued, running, or done until `ack_result`), the broker refuses to give overlapping paths to another worker. It answers 409 with the conflicts and a suggestion.
+- **Allowed anyway:** the lease holder may take a follow-up, and `force: true` assigns anyway and is audited as `lease_forced`.
+- **Release:** `release_lease`, or **Release** on the dashboard, frees a lease after a merge. The **Leases** tab lists the active leases, and worker cards show each worker's leases and queue.
+- **Reference:** [docs/leases.md](docs/leases.md) covers the policy, the glob rules and every API field. Migration 10 adds the `ticket_leases` table.
 
 ## Plan usage on the dashboard
 

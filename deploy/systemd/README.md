@@ -20,6 +20,27 @@ existing credentials and logins: nothing here logs in or out.
 4. **Units and launchers** on each VM ([Prepare a VM](#prepare-a-vm)).
 5. **Cutover**, one actor at a time ([Cut over one actor](#cut-over-one-actor)).
 
+## Goal 8 deploy order (file leases)
+
+Goal 8 adds no new process and no unit change. See [docs/leases.md](../../docs/leases.md).
+
+1. **Broker.** Deploy the broker at the Goal 8 commit and restart it. Migration 10 runs at start: it adds the table `ticket_leases` and its partial index; existing rows are not touched. Check:
+   - `SELECT max(version) FROM schema_migrations` returns 10;
+   - `SELECT count(*) FROM ticket_leases` returns 0 (no ticket has a lease yet).
+   The dashboard files are served by the broker, so the Leases tab comes with it.
+2. **Plugin 0.10.0** on every machine with a Claude Code watcher. `channel.py`'s tools changed (`assign_task` takes `paths`; new coordinator tool `release_lease`), and so did the coordinator instructions. Restart those Claude Code sessions, or reconnect `plugin:ticket-channel:watcher` with `/mcp`, so the coordinator sees the new tools. Until then the coordinator assigns without paths, which never conflict.
+3. **Runtime.** Update `~/ctc-runtime` to the same commit and run `bun install --frozen-lockfile`. The adapters did not change in Goal 8, so a running worker needs no restart.
+4. **Post-checks.** In the dashboard, test with throwaway ticket IDs:
+   - **Leases tab:** it loads (empty);
+   - **Conflict:** assign a test ticket with `paths: ["tmp/lease-check/**"]` to one worker, then an overlapping one (`tmp/lease-check/a`) to another. The second gets a 409 with the holder and a suggestion;
+   - **Release:** release the first lease from the Leases tab;
+   - **Coordinator:** `list_workers` shows `leases` and `queue_depth`, and its `/mcp` `tools/list` includes `release_lease`;
+   - **Clean up:** stop or acknowledge the test tickets.
+5. **Rollback.**
+   - **Broker:** deploy the previous broker commit and restart. Leave `ticket_leases` in place: the older code ignores it and simply assigns without lease checks. Do not drop the table.
+   - **Plugin:** going back to 0.9.0 only removes `paths` and `release_lease` from the coordinator's tools.
+   - **Upgrading again:** leases of tickets acknowledged in between are inactive; the others are enforced again.
+
 ## Plugin files
 
 `channel.py` imports `statusline.py`, `oauth.py` and `quota_probe.py` from its own directory. A
@@ -32,7 +53,7 @@ copy all of them together with `requirements.txt`, then check:
 PLUGIN_DIR=/path/to/installed/ticket-channel   # the directory that holds .claude-plugin/plugin.json
 ls "$PLUGIN_DIR"/channel.py "$PLUGIN_DIR"/statusline.py "$PLUGIN_DIR"/oauth.py \
    "$PLUGIN_DIR"/quota_probe.py "$PLUGIN_DIR"/requirements.txt
-grep '"version"' "$PLUGIN_DIR"/.claude-plugin/plugin.json   # "0.9.0"
+grep '"version"' "$PLUGIN_DIR"/.claude-plugin/plugin.json   # "0.10.0"
 ```
 
 ## Prepare a VM

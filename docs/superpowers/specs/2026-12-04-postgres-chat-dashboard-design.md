@@ -614,6 +614,8 @@ Warnings never block: a Fable window at 100% ("fable quota 100% until …"), usa
   touched. The tool descriptions and instructions tell the coordinator to check `available` and
   `reason` first and to force only on the operator's explicit instruction. Assigning to a worker
   that never connected (offline) is therefore refused unless forced.
+- `assign_task` also takes optional `paths` (file leases), and the coordinator has the tool
+  `release_lease`; `list_workers` adds `leases` and `queue_depth` (section 12).
 - `POST /api/tickets` accepts `force: true`.
 
 **Dashboard.**
@@ -860,3 +862,16 @@ The launchers (`deploy/bin/`) need `TICKET_ACTOR`, `TICKET_BROKER`, `TICKET_TOKE
 **Migration 9.**
 - `actor_sessions.kind` also allows `claude`.
 - New table `released_sessions(actor, session_id, released_at, stopped)`, primary key (actor, session_id), with a unique index on actor where `stopped`.
+
+## 12. File leases (Goal 8, migration 10)
+
+The full reference is [docs/leases.md](../../leases.md). In short:
+- **Paths and leases:** `assign_task {id, worker, body, force?, paths?}` takes `paths`, 1..50 repo-relative globs (`*`, `**`, `?`; normalized; at most 200 characters before and after normalizing; case-sensitive). The ticket's lease is active while it is queued, running, or done/failed and not acknowledged.
+- **Conflicts:** an overlap with another actor's active lease is refused with 409 `{error: "paths leased by <actor> (<ticket>)", conflicts: [{actor, ticket, paths, status}], suggestion}`, from `/v1`, Code Mode (which rolls back the batch), `/mcp` (the tool error text, then the JSON) and the dashboard.
+- **Allowed anyway:** the holder may take overlapping paths (a follow-up). `force: true` assigns and writes `lease_forced {ticket, worker, conflicts}`.
+- **Retries:** a retry keeps or refreshes the lease. An acknowledged ticket's retry gets no check and no lease.
+- **New coordinator tool `release_lease {id}`** (`/v1`, `/mcp`, Code Mode, channel.py): returns `{id, released, lease}` and writes `lease_released {ticket, worker, reason}`. `ack_result` also ends the lease (reason `acked`).
+- **Ticket fields:** every ticket row has `paths` (or null); the dashboard detail adds `lease {active, paths, created_at, released_at, released_by, reason}`.
+- **Workers:** `list_workers` and `/api/overview` workers add `leases [{ticket, paths, status}]` and `queue_depth`.
+- **Dashboard:** `GET /api/leases` and `POST /api/tickets/:id/release-lease` (operator).
+- **Migration 10** adds `ticket_leases(ticket_id PK → tickets, actor, paths text[], created_at, released_at, released_by, release_reason)` with a partial index on active leases. rename-actor covers `actor`, `released_by` and the conflicts in `lease_forced` events.

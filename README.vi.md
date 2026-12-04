@@ -59,7 +59,7 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.9.0 cho bản này).
+**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.10.0 cho bản này).
 
 **Các file của plugin.** `channel.py` import `statusline.py`, `oauth.py` và `quota_probe.py` từ chính thư mục của nó, nên thư mục plugin đã cài (thư mục chứa `.claude-plugin/plugin.json`) phải có `statusline.py` cạnh `channel.py`, cùng hai file kia và `requirements.txt`. Cài qua marketplace sẽ chép cả repo. Nếu chép tay file vào thư mục plugin thì chép đủ tất cả: thiếu `statusline.py` thì watcher dừng ngay khi khởi động với `ModuleNotFoundError: No module named 'statusline'` và `/mcp` báo lỗi. Cũng chính `statusline.py` này là lệnh status line để đếm token ([Token usage](#token-usage)).
 
@@ -195,6 +195,14 @@ Mã thoát 3 (reset) và 4 (bị ghim chỗ khác) giữ nguyên.
 - **Hướng dẫn:** [deploy/systemd/README.md](deploy/systemd/README.md) là runbook triển khai Goal 7: thứ tự (broker với migration 9, plugin 0.9.0 có `statusline.py`, `~/ctc-runtime`), `loginctl enable-linger`, `setpriv`, các file env (quyền 0600; `CLAUDE_CODE_OAUTH_TOKEN` của worker Claude chỉ nằm ở đó, không bao giờ trong `~/.bashrc`), cách chuyển từ tmux sang systemd cho từng actor kèm lưu ý về ghim, và cách quay lại. Người vận hành tự chuyển và tự reset ghim nếu cần.
 
 **Migration 9.** Cột `actor_sessions.kind` nhận thêm `claude`, và có bảng mới `released_sessions` ghi các phiên đã giải phóng.
+
+## Khóa file (lease)
+
+Một ticket có thể khai báo các file nó sẽ sửa: `assign_task` nhận `paths` tùy chọn, là các glob tương đối với repo (`*`, `**` và `?`).
+- **Xung đột:** khi lease của ticket đó còn hiệu lực (đang chờ, đang chạy, hoặc đã xong nhưng chưa `ack_result`), broker từ chối giao các đường dẫn chồng lấn cho worker khác. Nó trả về 409 kèm danh sách xung đột và một gợi ý.
+- **Vẫn được phép:** worker đang giữ lease được nhận ticket tiếp nối. `force: true` vẫn giao và được ghi lại thành sự kiện `lease_forced`.
+- **Giải phóng:** dùng `release_lease`, hoặc nút **Release** trên dashboard, để giải phóng lease sau khi merge. Tab **Leases** liệt kê các lease đang hiệu lực, và thẻ worker hiện lease cùng hàng đợi của từng worker.
+- **Tài liệu:** chính sách, quy tắc glob và mọi trường API có trong [docs/leases.md](docs/leases.md) (tiếng Anh). Migration 10 thêm bảng `ticket_leases`.
 
 ## Mức dùng gói trên dashboard
 
