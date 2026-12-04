@@ -1,9 +1,10 @@
+import type { Server } from "bun";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision } from "./auth";
 import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, parseReleaseBody, sessionId, sessionKind,
   startWriteQueueMetrics } from "./core";
-import { Dashboard } from "./dashboard";
+import { Dashboard, clientAddress } from "./dashboard";
 import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
 import { handleMcp } from "./mcp";
 import { migrateSqlite } from "./migrate-sqlite";
@@ -11,7 +12,7 @@ import { readUsage } from "./usage";
 import { MODEL_CONFIG_MAX_BYTES, readModelConfig } from "./model-config";
 import { readTokens } from "./tokens";
 import { errorBody } from "./leases";
-import { OAuthServer, SCOPE, validPublicUrl } from "./oauth";
+import { OAuthServer, PublicWriteGate, SCOPE, validPublicUrl } from "./oauth";
 import { Notifier, normalizeNotifySettings } from "./notify";
 import { TelegramService, type TelegramFileConfig, readTelegramConfig } from "./telegram";
 import { WriteQueue } from "./write-queue";
@@ -21,6 +22,11 @@ type RemoteOptions = {
   /** --telegram-config, already read and checked. */
   telegramFile?: TelegramFileConfig | null;
 };
+
+/** Shutdown: how long the write queue may take to commit the accepted jobs (TimeoutStopSec must exceed it). */
+const SHUTDOWN_DRAIN_MS = 20_000;
+/** Shutdown: how long the requests in flight then have to send their answers before connections are closed. */
+const SHUTDOWN_ANSWER_MS = 2_000;
 
 const BODY_MAX = 128 * 1024;
 // 12,000 Unicode code points can occupy 144,000 bytes in escaped JSON.
@@ -90,7 +96,9 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     ...(Number.isInteger(tokensEvent) && tokensEvent >= 100 && tokensEvent <= 5000 ? { tokensEventMs: tokensEvent } : {}),
   });
   const limiter = new SignInLimiter();
-  const oauth = remote.publicUrl ? new OAuthServer(sql, auth, remote.publicUrl, limiter, queue) : undefined;
+  // The unauthenticated writes (OAuth, dashboard sign-in) pass one admission gate before the queue.
+  const gate = new PublicWriteGate();
+  const oauth = remote.publicUrl ? new OAuthServer(sql, auth, remote.publicUrl, limiter, queue, gate) : undefined;
   if (oauth) {
     await oauth.purge();
     setInterval(() => oauth.purge().catch(() => console.error("OAuth purge failed")), 60 * 60 * 1000).unref();
@@ -111,7 +119,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     lastSent: await telegram.recentKeys(Date.now() - 7 * 24 * 3600e3), ...scaled });
   await notifier.start();
   const dashboard = new Dashboard(broker, limiter, remote.publicUrl?.startsWith("https:") ?? false, undefined,
-    { coordinatorLabel: remote.coordinatorLabel, telegram });
+    { coordinatorLabel: remote.coordinatorLabel, telegram, gate });
   const allowedOrigins = new Set([...(oauth ? [oauth.issuer] : []), ...remote.allowOrigins]);
   const dispatch = (identity: Identity, op: string, args: unknown) => broker.dispatch(identity, op, args);
 
@@ -159,67 +167,16 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     }
   }
 
+  // HTTP requests being handled, so shutdown lets them answer before it closes the connections.
+  let inFlight = 0;
   const app = Bun.serve<Watcher>({
     ...address,
     // The model catalog is the largest supported body. Each route enforces its own limit.
     maxRequestBodySize: MODEL_CONFIG_MAX_BYTES + 1024,
-    async fetch(request, server) {
-      try {
-        const url = new URL(request.url);
-        request = await limitedRequest(request, url.pathname);
-        if (oauth) {
-          const handled = await oauth.handle(request, url);
-          if (handled) return handled;
-        }
-        if (url.pathname === "/mcp") return await mcpRoute(request);
-        const page = await dashboard.handle(request, url, server);
-        if (page) return page;
-        // Who am I: needs only the bearer key (no session header, no pin), so a client can learn
-        // its role and the coordinator's ID before it connects. Older brokers answer 404.
-        if (url.pathname === "/v1/me") {
-          if (request.method !== "GET") throw new RequestError(405, "Use GET");
-          const found = auth.identify(request.headers);
-          const { actor } = found instanceof Promise ? await found : found;
-          return Response.json({ actor, coordinator: auth.coordinator, label: remote.coordinatorLabel ?? auth.coordinator,
-            role: auth.roleOf(actor) }, { headers: { "cache-control": "no-store" } });
-        }
-        const isSocket = request.method === "GET" && url.pathname === "/v1/events";
-        const tool = request.method === "POST" && /^\/v1\/tools\/([a-z_]+)$/.exec(url.pathname);
-        // Usage reports share /v1's auth, session header and pin rules, but are no tool.
-        const usage = request.method === "POST" && url.pathname === "/v1/usage";
-        // So are model-config reports (ts/model-config.ts).
-        const modelConfig = request.method === "POST" && url.pathname === "/v1/model-config";
-        // And token events (ts/tokens.ts), from workers and the coordinator alike.
-        const tokens = request.method === "POST" && url.pathname === "/v1/tokens";
-        const release = request.method === "POST" && url.pathname === "/v1/session/release";
-        if (!isSocket && !tool && !usage && !modelConfig && !tokens && !release) throw new RequestError(404, "Unknown endpoint");
-        const credentials = auth.identify(request.headers);
-        const identity = credentials instanceof Promise ? await credentials : credentials;
-        const session = v1Session(request.headers);
-        if (release) return Response.json(await broker.releaseSession(identity.actor, session, parseReleaseBody(await request.text())));
-        const client = clientKind(request.headers.get("x-ticket-client"));
-        await broker.pin(identity.actor, session, sessionKind(client));
-        if (isSocket) {
-          if (broker.connected.has(identity.actor)) throw new RequestError(409, "This identity already has a watcher");
-          broker.connected.set(identity.actor, null);
-          const account = accountHeader(request.headers.get("x-ticket-account"));
-          const capabilities = capabilitiesHeader(request.headers.get("x-ticket-capabilities"));
-          if (server.upgrade(request, { data: { ...identity, session, client, account, capabilities, sent: new Set<number>(), replaying: true, backlog: [] } })) return;
-          broker.connected.delete(identity.actor);
-          throw new RequestError(400, "Expected a WebSocket upgrade");
-        }
-        if (usage) return Response.json(await broker.reportUsage(identity.actor, await readUsage(request), session));
-        if (modelConfig) return Response.json(await broker.reportModelConfig(identity.actor, await readModelConfig(request), session));
-        if (tokens) return Response.json(await broker.reportTokens(identity.actor, await readTokens(request), session));
-        let args: unknown;
-        try { args = await request.json(); }
-        catch { throw new RequestError(400, "Invalid JSON"); }
-        return Response.json(await broker.dispatch(identity, tool ? tool[1] : "", args, session));
-      } catch (error) {
-        if (error instanceof RequestError) return Response.json(errorBody(error), { status: error.status });
-        console.error("Ticket broker request failed", error instanceof Error ? error.name : "Unknown error");
-        return Response.json({ error: "Internal broker error" }, { status: 500 });
-      }
+    async fetch(request, server): Promise<Response | undefined> {
+      inFlight++;
+      try { return await handle(request, server); }
+      finally { inFlight--; }
     },
     websocket: {
       maxPayloadLength: 4096,
@@ -230,27 +187,106 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       message(ws) { ws.close(1003, "Use HTTP for commands"); },
     },
   });
+
+  async function handle(request: Request, server: Server<Watcher>): Promise<Response | undefined> {
+    try {
+      const url = new URL(request.url);
+      request = await limitedRequest(request, url.pathname);
+      if (oauth) {
+        const handled = await oauth.handle(request, url, clientAddress(server, request));
+        if (handled) return handled;
+      }
+      if (url.pathname === "/mcp") return await mcpRoute(request);
+      const page = await dashboard.handle(request, url, server);
+      if (page) return page;
+      // Who am I: needs only the bearer key (no session header, no pin), so a client can learn
+      // its role and the coordinator's ID before it connects. Older brokers answer 404.
+      if (url.pathname === "/v1/me") {
+        if (request.method !== "GET") throw new RequestError(405, "Use GET");
+        const found = auth.identify(request.headers);
+        const { actor } = found instanceof Promise ? await found : found;
+        return Response.json({ actor, coordinator: auth.coordinator, label: remote.coordinatorLabel ?? auth.coordinator,
+          role: auth.roleOf(actor) }, { headers: { "cache-control": "no-store" } });
+      }
+      const isSocket = request.method === "GET" && url.pathname === "/v1/events";
+      const tool = request.method === "POST" && /^\/v1\/tools\/([a-z_]+)$/.exec(url.pathname);
+      // Usage reports share /v1's auth, session header and pin rules, but are no tool.
+      const usage = request.method === "POST" && url.pathname === "/v1/usage";
+      // So are model-config reports (ts/model-config.ts).
+      const modelConfig = request.method === "POST" && url.pathname === "/v1/model-config";
+      // And token events (ts/tokens.ts), from workers and the coordinator alike.
+      const tokens = request.method === "POST" && url.pathname === "/v1/tokens";
+      const release = request.method === "POST" && url.pathname === "/v1/session/release";
+      if (!isSocket && !tool && !usage && !modelConfig && !tokens && !release) throw new RequestError(404, "Unknown endpoint");
+      const credentials = auth.identify(request.headers);
+      const identity = credentials instanceof Promise ? await credentials : credentials;
+      const session = v1Session(request.headers);
+      if (release) return Response.json(await broker.releaseSession(identity.actor, session, parseReleaseBody(await request.text())));
+      const client = clientKind(request.headers.get("x-ticket-client"));
+      await broker.pin(identity.actor, session, sessionKind(client));
+      if (isSocket) {
+        if (broker.connected.has(identity.actor)) throw new RequestError(409, "This identity already has a watcher");
+        broker.connected.set(identity.actor, null);
+        const account = accountHeader(request.headers.get("x-ticket-account"));
+        const capabilities = capabilitiesHeader(request.headers.get("x-ticket-capabilities"));
+        if (server.upgrade(request, { data: { ...identity, session, client, account, capabilities, sent: new Set<number>(), replaying: true, backlog: [] } })) return;
+        broker.connected.delete(identity.actor);
+        throw new RequestError(400, "Expected a WebSocket upgrade");
+      }
+      if (usage) return Response.json(await broker.reportUsage(identity.actor, await readUsage(request), session));
+      if (modelConfig) return Response.json(await broker.reportModelConfig(identity.actor, await readModelConfig(request), session));
+      if (tokens) return Response.json(await broker.reportTokens(identity.actor, await readTokens(request), session));
+      let args: unknown;
+      try { args = await request.json(); }
+      catch { throw new RequestError(400, "Invalid JSON"); }
+      return Response.json(await broker.dispatch(identity, tool ? tool[1] : "", args, session));
+    } catch (error) {
+      if (error instanceof RequestError) return Response.json(errorBody(error), { status: error.status });
+      console.error("Ticket broker request failed", error instanceof Error ? error.name : "Unknown error");
+      return Response.json({ error: "Internal broker error" }, { status: 500 });
+    }
+  }
   const socket = "unix" in address ? address.unix : undefined;
   const info = socket ? lstatSync(socket) : undefined;
   if (socket) chmodSync(socket, 0o600);
   async function shutdown() {
-    // No new work: the heartbeat, the notifier and Telegram's polling stop, then the server (and
-    // its sockets). The write queue then refuses new jobs (503) and finishes the accepted ones,
-    // and the post-commit pushes still running settle before the pool closes.
+    // 1. No new background work: the heartbeat, the notifier and the metrics timer stop.
     broker.stopHeartbeat();
     notifier.stop();
-    await telegram.stop();
-    await app.stop(true);
-    await queue.drain({ timeoutMs: 10_000 })
-      .catch(error => console.error(error instanceof Error ? error.message : "write-queue: drain failed"));
-    await broker.settle();
     stopMetrics();
-    brokerLock.release();
-    await sql.close();
+    // 2. No new connections (HTTP or WebSocket); the requests in flight go on and get their answers.
+    const stopped = app.stop(false);
+    // 3. The queue refuses new jobs (503) and commits the accepted ones; their callers are still
+    //    connected, so each one hears how its write ended. Then the requests still answering finish.
+    let drained = true;
+    try {
+      await queue.drain({ timeoutMs: SHUTDOWN_DRAIN_MS });
+    } catch (error) {
+      drained = false;
+      console.error(error instanceof Error ? error.message : "write-queue: drain failed");
+    }
+    const answered = Date.now() + SHUTDOWN_ANSWER_MS;
+    while (inFlight > 0 && Date.now() < answered) await Bun.sleep(10);
+    // 4. Telegram's polling and sends.
+    await telegram.stop();
+    // 5. Whatever is still open (watcher sockets, a request that did not finish) is closed.
+    await app.stop(true);
+    await stopped;
     if (socket && info) {
       const current = lstatSync(socket, { throwIfNoEntry: false });
       if (current && current.dev === info.dev && current.ino === info.ino) unlinkSync(socket);
     }
+    // 6. The pool closes only under no running job. A job still running after the drain timeout
+    //    keeps its connection: the process exits and the database aborts that open transaction, so
+    //    no job is ever half closed under its caller.
+    const running = queue.stats().running;
+    if (!drained && running) {
+      console.error(`write-queue: exiting with ${running.label} still running; the database aborts its transaction`);
+      process.exit(1);
+    }
+    await broker.settle();
+    brokerLock.release();
+    await sql.close();
   }
   process.once("SIGTERM", shutdown);
   process.once("SIGINT", shutdown);

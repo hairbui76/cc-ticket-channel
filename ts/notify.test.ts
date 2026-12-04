@@ -80,8 +80,14 @@ const sessions = new Map<string, string>();
 /** Pin the actor (once) and connect its watcher: online in list_workers. */
 async function pin(actor: string) {
   if (!sessions.has(actor)) sessions.set(actor, crypto.randomUUID());
-  await broker.pin(actor, sessions.get(actor)!, "channel");
-  broker.connected.set(actor, fakeSocket(actor, sessions.get(actor)!));
+  const session = sessions.get(actor)!;
+  await broker.pin(actor, session, "channel");
+  // A reconnect: its presence write sets last_seen now. (A pinned session's own requests queue no
+  // pin write any more, only a coalesced touch; this stands in for the connect write.)
+  const [row] = await sql`UPDATE actor_sessions SET last_seen_at=GREATEST(last_seen_at, now())
+    WHERE actor=${actor} AND session_id=${session} RETURNING last_seen_at`;
+  if (row) broker.touch(actor, (row.last_seen_at as Date).toISOString());
+  broker.connected.set(actor, fakeSocket(actor, session));
 }
 /** The watcher (or Codex process) went away; the pin stays. */
 function disconnect(actor: string) { broker.connected.delete(actor); }

@@ -800,7 +800,10 @@ describe("g10/c review fixes", () => {
     // heartbeat cannot run while the pin's job waits: it queues behind it and runs after it.
     const gate = await holder();
     await gate.conn`SELECT pg_advisory_xact_lock(7210364, hashtext('E'))`;
-    const pin = broker.pin("E", sessions.E, "channel");
+    // A pin that goes through the queue: from a process that has not pinned E yet (the first
+    // request after a restart; requests of a session this process pinned queue no pin write).
+    const restarted = new Broker(sql, auth, undefined, { queue: broker.queue });
+    const pin = restarted.pin("E", sessions.E, "channel");
     await waiting(1, "the pin waits for the session lock");
     await Bun.sleep(50);
     const beat = broker.heartbeat();

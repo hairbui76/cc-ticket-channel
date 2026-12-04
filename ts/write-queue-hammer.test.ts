@@ -10,10 +10,10 @@ import { CodeEngine } from "./code-mode";
 import { Broker, type Watcher, writeQueueMetricsLine } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, migrate, type Sql } from "./db";
-import { OAuthServer } from "./oauth";
+import { OAuthServer, PublicWriteGate } from "./oauth";
 import { TelegramService } from "./telegram";
 import { createTestDatabase, dropTestDatabase, startBroker } from "./testing";
-import { WriteQueue } from "./write-queue";
+import { WriteQueue, WriteQueueFull } from "./write-queue";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-wq-wire-"));
 const keys = join(dir, "keys");
@@ -358,13 +358,13 @@ describe("shutdown and stats", () => {
     expect([labels.telegram_settings?.count, labels.telegram_prune?.count, labels.oauth_purge?.count]).toEqual([1, 1, 1]);
   });
 
-  test("SIGTERM under write load: the broker drains and exits cleanly; every stored ticket is whole", async () => {
+  test("SIGTERM under write load: every 200 is stored once, nothing is stored for a caller that saw an error, a clean exit", async () => {
     const db = await createTestDatabase("wqstop");
     const broker = await startBroker(keys, db, dir);
     try {
       const session = crypto.randomUUID();
       const headers = { authorization: `Bearer ${tokenA}`, "content-type": "application/json", "x-ticket-session": session };
-      const ids = range(60).map(i => fresh(`st${i}`));
+      const ids = range(200).map(i => fresh(`st${i}`));
       let first!: () => void;
       const started = new Promise<void>(resolve => { first = resolve; });
       const requests = ids.map(t => fetch(`${broker.base}/v1/tools/assign_task`, { method: "POST", headers,
@@ -379,6 +379,9 @@ describe("shutdown and stats", () => {
         const stored = new Set((await check`SELECT id FROM tickets`).map((r: any) => r.id));
         for (const r of results.filter(r => r.status === 200)) expect(stored.has(r.t)).toBe(true);
         expect(results.some(r => r.status === 200)).toBe(true);
+        // Review round 1, item 4: a caller that saw an error (503, or a dropped connection) has no
+        // write committed behind its back.
+        expect(results.filter(r => r.status !== 200 && stored.has(r.t)).map(r => `${r.t}: ${r.status}`)).toEqual([]);
         const [{ n }] = await check`SELECT count(*)::int AS n FROM tickets t WHERE
           (SELECT count(*) FROM events e WHERE e.ticket_id = t.id AND e.kind = 'assigned') <> 1`;
         expect(n).toBe(0);
@@ -388,4 +391,235 @@ describe("shutdown and stats", () => {
       await dropTestDatabase(db);
     }
   }, 30_000);
+});
+
+// Review round 1 of the wiring (e952ca9). Each test failed before its fix.
+describe("wiring review round 1", () => {
+  /** Make a limit-1 queue full: one job running until release(), one waiting. */
+  function fillQueue(queue: WriteQueue) {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const running = queue.run("blocker", "test", async () => { await held; });
+    const waiting = queue.run("filler", "test", async () => {});
+    return { release, done: Promise.all([running, waiting]) };
+  }
+  const full = (queue: WriteQueue) => queue.run("probe", "test", async () => {}).then(() => false, error => error instanceof WriteQueueFull);
+
+  test("item 1: 500 concurrent OAuth registrations while a worker finishes tickets: its writes keep their latency, none gets a 503", async () => {
+    await sql`DELETE FROM oauth_clients`;
+    const queue = new WriteQueue(sql, { limit: 100 });
+    const broker = new Broker(sql, auth, undefined, { queue });
+    const oauth = new OAuthServer(sql, auth, "https://broker.example", new SignInLimiter(), queue);
+    const session = crypto.randomUUID();
+    await sql`DELETE FROM actor_sessions WHERE actor='E'`;
+    await broker.pin("E", session, "channel");
+    const tickets = range(15).map(i => fresh(`oq${i}`));
+    for (const t of tickets) await broker.dispatch(A, "assign_task", { id: t, worker: "E", body: t, force: true });
+    const register = (i: number) => {
+      const request = new Request("https://broker.example/oauth/register", { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: ["https://client.example/cb"] }) });
+      // 500 different addresses: only the in-flight bound applies, not the per-address bucket.
+      return oauth.handle(request, new URL(request.url), `198.51.${i >> 8}.${i & 255}`).then(r => r!.status);
+    };
+    const registrations = Promise.all(range(500).map(register));
+    const latencies: number[] = [];
+    const failures: string[] = [];
+    for (const t of tickets) {
+      for (const [op, args] of [["claim_task", { id: t }], ["finish_task", { id: t, status: "done", result: "ok" }]] as const) {
+        const started = performance.now();
+        await broker.dispatch({ actor: "E" }, op, args, session).catch(error => failures.push(`${op} ${t}: ${message(error)}`));
+        latencies.push(performance.now() - started);
+      }
+    }
+    const statuses = await registrations;
+    expect(failures).toEqual([]);
+    expect(Math.max(...latencies)).toBeLessThan(250);
+    expect([...new Set(statuses)].sort()).toEqual([201, 429]);
+    // At most 8 public writes in flight or waiting, plus the worker's one.
+    expect(queue.stats().maxDepth).toBeLessThanOrEqual(9);
+    await sql`DELETE FROM oauth_clients`;
+  }, 30_000);
+
+  test("item 1: one address gets 429 past its registration bucket, a full client table 503 without a queue job, a busy gate 429 for sign-in", async () => {
+    await sql`DELETE FROM oauth_clients`;
+    const queue = new WriteQueue(sql);
+    const gate = new PublicWriteGate();
+    const oauth = new OAuthServer(sql, auth, "https://broker.example", new SignInLimiter(), queue, gate);
+    const register = (ip: string) => {
+      const request = new Request("https://broker.example/oauth/register", { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: ["https://client.example/cb"] }) });
+      return oauth.handle(request, new URL(request.url), ip).then(r => r!);
+    };
+    const statuses: number[] = [];
+    for (let i = 0; i < 25; i++) statuses.push((await register("203.0.113.7")).status);
+    expect(statuses.filter(s => s === 201)).toHaveLength(20);
+    const limited = await register("203.0.113.7");
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect((await register("203.0.113.8")).status).toBe(201);
+    // A full client table is answered from a plain read: no queue job.
+    const now = Date.now();
+    await sql`INSERT INTO oauth_clients(client_id,secret_digest,auth_method,redirect_uris,client_name,created_at,last_used_at)
+      SELECT 'tc_fill_' || g, NULL, 'none', '["https://client.example/cb"]', NULL, ${now}, ${now} FROM generate_series(1, 500) g`;
+    const jobs = queue.stats().labels.oauth_register.count;
+    const capped = await register("203.0.113.9");
+    expect(capped.status).toBe(503);
+    expect(queue.stats().labels.oauth_register.count).toBe(jobs);
+    await sql`DELETE FROM oauth_clients`;
+    // Dashboard sign-in shares the gate: with 8 public writes in flight it is refused at once.
+    const broker = new Broker(sql, auth, undefined, { queue });
+    const dashboard = new Dashboard(broker, new SignInLimiter(), false, undefined, { gate });
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const busy = range(8).map(() => gate.run("register", undefined, () => held));
+    const signIn = () => {
+      const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token: tokenA }),
+        headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
+      return dashboard.handle(request, new URL(request.url), fakeServer).then(r => r!.status);
+    };
+    expect(await signIn()).toBe(429);
+    release();
+    await Promise.all(busy);
+    expect(await signIn()).toBe(200);
+  });
+
+  test("item 2: a pinned session's /v1 read neither waits for nor needs the queue; a new session still pins through it", async () => {
+    const queue = new WriteQueue(sql, { limit: 1 });
+    const broker = new Broker(sql, auth, undefined, { queue });
+    const session = crypto.randomUUID();
+    await sql`DELETE FROM actor_sessions WHERE actor='B'`;
+    await broker.pin("B", session, "channel");
+    const pins = () => queue.stats().labels.pin?.count ?? 0;
+    const before = pins();
+    // A 2 s batch holds the queue.
+    const batch = queue.run("codemode_batch", "A", async () => { await Bun.sleep(2000); });
+    const started = performance.now();
+    await broker.pin("B", session, "channel");
+    const read = await broker.dispatch({ actor: "B" }, "list_tasks", { limit: 1 }, session) as any;
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(Array.isArray(read.tasks)).toBe(true);
+    // The queue is full: the pinned session still reads.
+    const filler = queue.run("filler", "test", async () => {});
+    expect(await full(queue)).toBe(true);
+    await broker.pin("B", session, "channel");
+    await broker.dispatch({ actor: "B" }, "list_tasks", { limit: 1 }, session);
+    await Promise.all([batch, filler]);
+    expect(pins()).toBe(before);
+    // Another session still meets the queued pin (and its 409).
+    const other: RequestError = await broker.pin("B", crypto.randomUUID(), "channel")
+      .then(() => new RequestError(200, "pinned"), (error: RequestError) => error);
+    expect(other.status).toBe(409);
+    expect(pins()).toBe(before + 1);
+  }, 10_000);
+
+  test("item 2: last_seen still advances (one coalesced touch per interval, its 503 ignored) and presenceSeq moves", async () => {
+    const queue = new WriteQueue(sql, { limit: 1 });
+    const broker = new Broker(sql, auth, undefined, { queue, pinTouchMs: 200 });
+    const session = crypto.randomUUID();
+    await sql`DELETE FROM actor_sessions WHERE actor='C'`;
+    await broker.pin("C", session, "channel");
+    const seen = async () => ((await sql`SELECT last_seen_at FROM actor_sessions WHERE actor='C'`)[0].last_seen_at as Date).getTime();
+    const first = await seen();
+    const seq = broker.presenceSeq("C");
+    await Bun.sleep(250);
+    // A full queue: the touch is refused (503), the request is not.
+    const blocked = fillQueue(queue);
+    await broker.pin("C", session, "channel");
+    blocked.release();
+    await blocked.done;
+    expect(await seen()).toBe(first);
+    await Bun.sleep(250);
+    for (let i = 0; i < 5; i++) await broker.pin("C", session, "channel");
+    expect(broker.presenceSeq("C")).toBe(seq + 6);
+    await until(async () => (await seen()) > first, "the touch lands");
+    expect(queue.stats().labels.pin_touch.count).toBe(1);
+    expect((await broker.worker("C")).last_seen).toBe(new Date(await seen()).toISOString());
+  });
+
+  test("item 3: a delivered_at update that meets a full queue is retried: no duplicate replay, and the SSE arrives when it lands", async () => {
+    const queue = new WriteQueue(sql, { limit: 1 });
+    const broker = new Broker(sql, auth, undefined, { queue });
+    const session = crypto.randomUUID();
+    await sql`DELETE FROM actor_sessions WHERE actor='D'`;
+    await sql`UPDATE messages SET delivered_at=now() WHERE peer='D' AND delivered_at IS NULL`;
+    await broker.pin("D", session, "channel");
+    const { message: sent } = await broker.operatorMessage("D", `hello ${fresh("m")}`, undefined);
+    const streamed: any[] = [];
+    broker.subscribe((kind, data: any) => { if (kind === "message" && data.id === sent.id) streamed.push(data); });
+    const blocked = fillQueue(queue);
+    const ws = fakeSocket("D", session);
+    broker.connected.set("D", ws as any);
+    await broker.opened(ws as any);
+    expect(ws.sent.filter(e => e.message_id === sent.id)).toHaveLength(1);
+    expect(ws.readyState).toBe(1);
+    expect(streamed).toEqual([]);
+    blocked.release();
+    await blocked.done;
+    await until(async () => (await sql`SELECT delivered_at FROM messages WHERE id=${sent.id}`)[0].delivered_at, "delivered_at lands");
+    await until(() => streamed.length === 1, "the SSE message event");
+    expect(streamed[0].delivered_at).not.toBeNull();
+    await broker.closed(ws as any);
+    const again = fakeSocket("D", session);
+    broker.connected.set("D", again as any);
+    await broker.opened(again as any);
+    expect(again.sent.filter(e => e.message_id === sent.id)).toEqual([]);
+    await broker.closed(again as any);
+
+    // A live push (not a replay) whose delivered_at meets a full queue: the SSE follows the retry.
+    const live = fakeSocket("D", session);
+    live.data.replaying = false;
+    broker.connected.set("D", live as any);
+    const run = queue.run.bind(queue);
+    let refused = 0;
+    queue.run = ((label: string, caller: string, job: any) => label === "deliver" && refused++ === 0
+      ? Promise.reject(new WriteQueueFull(1)) : run(label, caller, job)) as typeof queue.run;
+    const { message: second } = await broker.operatorMessage("D", `again ${fresh("m")}`, undefined);
+    const secondStream: any[] = [];
+    broker.subscribe((kind, data: any) => { if (kind === "message" && data.id === second.id) secondStream.push(data); });
+    expect(live.sent.filter(e => e.message_id === second.id)).toHaveLength(1);
+    await until(() => secondStream.length === 1, "the SSE of the retried delivery");
+    expect(secondStream[0].delivered_at).not.toBeNull();
+    expect(refused).toBeGreaterThanOrEqual(2);
+    queue.run = run as typeof queue.run;
+    broker.connected.delete("D");
+  });
+
+  test("item 5: release_session and reset_session with a full queue still land (retried, not 503)", async () => {
+    const queue = new WriteQueue(sql, { limit: 1 });
+    const broker = new Broker(sql, auth, undefined, { queue });
+    const session = crypto.randomUUID();
+    await sql`DELETE FROM actor_sessions WHERE actor='F'`;
+    await broker.pin("F", session, "channel");
+    let blocked = fillQueue(queue);
+    const releasing = broker.releaseSession("F", session, "stop");
+    await Bun.sleep(300);
+    blocked.release();
+    expect(await releasing).toEqual({ released: true });
+    await blocked.done;
+    expect(await sql`SELECT 1 FROM actor_sessions WHERE actor='F'`).toHaveLength(0);
+    await broker.pin("F", crypto.randomUUID(), "channel");
+    blocked = fillQueue(queue);
+    const resetting = broker.resetSession("F");
+    await Bun.sleep(300);
+    blocked.release();
+    expect((await resetting).ok).toBe(true);
+    await blocked.done;
+    expect(await sql`SELECT 1 FROM actor_sessions WHERE actor='F'`).toHaveLength(0);
+  });
+
+  test("item 6: the post-commit pushes of two quick commits reach SSE in commit order", async () => {
+    const broker = new Broker(sql, auth);
+    const order: string[] = [];
+    broker.subscribe((kind, data: any) => {
+      if (kind === "presence" && data.id === "B") order.push("first");
+      if (kind === "event" && data.kind === "sse_order_second") order.push("second");
+    });
+    const worker = broker.worker.bind(broker);
+    // The first commit's fan-out is slow (its presence push reads the Worker).
+    broker.worker = async (id: string) => { await Bun.sleep(100); return worker(id); };
+    const one = broker.transaction(async ctx => { ctx.out.push({ type: "presence", actor: "B" }); }, "sse_order_1");
+    const two = broker.transaction(async ctx => { await broker.event(ctx, "sse_order_second", "A", null); }, "sse_order_2");
+    await Promise.all([one, two]);
+    expect(order).toEqual(["first", "second"]);
+  });
 });

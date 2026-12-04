@@ -922,13 +922,41 @@ holds no pool connection.
   `migrate()` and the offline CLIs (`rename-actor`, `migrate-sqlite`).
 - **Side effects after commit.** WebSocket and SSE pushes run as the job's `afterCommit` hook: a
   job that rolls back, or the attempt before a 40P01 retry, pushes nothing, and a retried job
-  pushes once. A job never does network I/O and never awaits a push.
+  pushes once. A job never does network I/O and never awaits a push. The pushes of successive
+  commits run one after the other on one chain, in commit order, so SSE events never overtake an
+  earlier commit's.
 - **Limits and errors.** A job that runs longer than **30 s** is rolled back with 503. At most
   **1000** jobs wait; beyond that a write is refused at once with 503 ("The broker is busy").
   A job that still fails with 40P01 (only an out-of-process writer can cause one) is retried once.
-- **Shutdown** (SIGTERM, SIGINT): the heartbeat and the notifier stop, the HTTP server stops, then
-  the queue drains (up to 10 s: it refuses new writes with 503 and finishes the accepted ones), the
-  post-commit pushes settle, and the pool closes.
+- **Pinned sessions do not queue for reads.** The first request of a `/v1` session pins it through
+  the queue. Later requests of the session this process pinned queue nothing: they count as a
+  sighting (`presenceSeq`), and `last_seen_at` gets one best-effort touch (`pin_touch`) per actor
+  at most every 30 s, not awaited, its 503 ignored. A new or another session, and every request
+  after a reset, release or broker restart, pins through the queue again.
+- **Session-critical writes retry a full queue.** A session release, a reset, an operator stop
+  and a disconnect write retry a 503 "busy" every 100 ms for up to 30 s instead of failing, so a
+  stopping worker never leaves a pin behind. A `delivered_at` update that meets a full queue (the
+  message was already sent) waits in an in-memory retry list (100 ms doubling to 5 s, at most
+  10 000 entries, a dropped one logged and replayed on the next connect); the dashboard's SSE
+  `message` event goes out when it lands.
+- **Public writes are admitted first.** The writes anyone can cause without credentials (OAuth
+  registration, authorization, the token and revocation endpoints, dashboard sign-in) pass one
+  admission gate before the queue: at most **8** in flight or waiting, and per client address a
+  token bucket (registration and sign-in: 20 at once, then 10 a minute; authorization 20/min,
+  token 60/min, revocation 30/min). Beyond either, 429 with `Retry-After` at once, nothing queued.
+  A full OAuth client table (500) is answered 503 from a plain read, without a job. Behind a
+  reverse proxy all clients share the proxy's bucket; the in-flight bound is what protects the
+  queue. A sign-out writes only for a live session.
+- **Shutdown** (SIGTERM, SIGINT): 1. the heartbeat, the notifier and the metrics timer stop;
+  2. the server stops accepting HTTP and WebSocket connections, the requests in flight go on;
+  3. the queue drains (up to **20 s**: new writes get 503, the accepted ones commit and their
+  callers, still connected, get their answers; the requests still answering get up to 2 s more);
+  4. Telegram stops; 5. what is still open is closed (watcher sockets: their disconnect writes are
+  refused, last_seen stays at the last heartbeat); 6. the pool closes, but only with no job
+  running. If the drain times out with a job still running, the broker logs it and exits (code 1)
+  without closing the pool under it: the database aborts that open transaction. No write commits
+  after its caller saw an error. The service manager's stop timeout must exceed about 25 s
+  (systemd `TimeoutStopSec=35` or more; Compose `stop_grace_period: 35s`).
 - **Stats.** `GET /api/info` (public) carries `write_queue` with the totals only: `{depth, limit,
   completed, failed, retries, rejected, slow, timeouts}`. Signed in, `GET /api/write-queue` and
   the overview's `write_queue` field return the full stats: also `maxDepth`, `running {label,

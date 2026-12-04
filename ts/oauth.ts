@@ -3,7 +3,7 @@
 // so rotating or deleting the .token file (and restarting) revokes every grant made with it.
 // Only SHA-256 digests of codes, tokens and client secrets are stored.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { Auth, Identity, SignInLimiter, digest, isObject, storableText } from "./auth";
+import { Auth, Identity, RequestError, SignInLimiter, digest, isObject, storableText } from "./auth";
 import type { Db, Sql } from "./db";
 import { WriteQueue } from "./write-queue";
 
@@ -40,11 +40,92 @@ type Authz = {
   code_challenge: string; scope: string; resource: string;
 };
 
+/** The unauthenticated (public) writes that go through PublicWriteGate. */
+export type PublicWrite = "register" | "authorize" | "token" | "revoke" | "sign_in";
+/** Per address: a burst, then perMinute tokens a minute. */
+const PUBLIC_RATES: Record<PublicWrite, { burst: number; perMinute: number }> = {
+  register: { burst: 20, perMinute: 10 },
+  authorize: { burst: 20, perMinute: 20 },
+  token: { burst: 60, perMinute: 60 },
+  revoke: { burst: 30, perMinute: 30 },
+  sign_in: { burst: 20, perMinute: 10 },
+};
+/** Addresses tracked at once; full buckets are dropped first when there are more. */
+const PUBLIC_BUCKETS_MAX = 10_000;
+
+/** 429 from PublicWriteGate: the caller should retry after retryAfter seconds. */
+export class PublicWriteLimited extends RequestError {
+  constructor(readonly retryAfter: number) { super(429, "Too many requests. Try again shortly."); }
+}
+
+/**
+ * Admission for the writes anyone can cause without credentials (OAuth registration, authorization,
+ * the token and revocation endpoints, dashboard sign-in). They share the broker's one write queue,
+ * so they are bounded before it: at most `max` of them in flight or waiting in the queue at once,
+ * and per client address a token bucket. Beyond either, run() rejects at once with
+ * PublicWriteLimited (429) and nothing is queued, so anonymous traffic can neither fill the queue
+ * nor delay the broker's own writes by more than `max` jobs. The address is the socket's peer;
+ * behind a reverse proxy all clients share the proxy's bucket (the in-flight bound is what protects
+ * the queue). Without an address (a Unix socket, in-process callers) only the in-flight bound applies.
+ */
+export class PublicWriteGate {
+  private inFlight = 0;
+  private buckets = new Map<string, { tokens: number; at: number }>();
+  private readonly max: number;
+  private readonly now: () => number;
+
+  constructor(options: { max?: number; now?: () => number } = {}) {
+    this.max = options.max ?? 8;
+    this.now = options.now ?? Date.now;
+  }
+
+  /** Public writes admitted and not yet settled. */
+  get active(): number { return this.inFlight; }
+
+  async run<T>(kind: PublicWrite, ip: string | undefined | null, fn: () => Promise<T>): Promise<T> {
+    if (this.inFlight >= this.max) throw new PublicWriteLimited(1);
+    if (ip) this.take(kind, ip);
+    this.inFlight++;
+    try { return await fn(); }
+    finally { this.inFlight--; }
+  }
+
+  private take(kind: PublicWrite, ip: string) {
+    const { burst, perMinute } = PUBLIC_RATES[kind];
+    const now = this.now();
+    const key = kind + " " + ip;
+    let bucket = this.buckets.get(key);
+    if (bucket) {
+      bucket.tokens = Math.min(burst, bucket.tokens + (now - bucket.at) * perMinute / 60_000);
+      bucket.at = now;
+    } else {
+      if (this.buckets.size >= PUBLIC_BUCKETS_MAX) this.prune(now);
+      this.buckets.set(key, bucket = { tokens: burst, at: now });
+    }
+    if (bucket.tokens < 1) throw new PublicWriteLimited(Math.max(1, Math.ceil((1 - bucket.tokens) * 60 / perMinute)));
+    bucket.tokens -= 1;
+  }
+
+  /** Drop the buckets that have refilled; if none has, the oldest half. */
+  private prune(now: number) {
+    for (const [key, bucket] of this.buckets) {
+      const { burst, perMinute } = PUBLIC_RATES[key.slice(0, key.indexOf(" ")) as PublicWrite];
+      if (bucket.tokens + (now - bucket.at) * perMinute / 60_000 >= burst) this.buckets.delete(key);
+    }
+    if (this.buckets.size < PUBLIC_BUCKETS_MAX) return;
+    const oldest = [...this.buckets].sort(([, a], [, b]) => a.at - b.at).slice(0, PUBLIC_BUCKETS_MAX / 2);
+    for (const [key] of oldest) this.buckets.delete(key);
+  }
+}
+
 class OAuthError extends Error {
-  constructor(readonly status: number, readonly code: string, readonly description?: string) {
+  constructor(readonly status: number, readonly code: string, readonly description?: string, readonly retryAfter?: number) {
     super(code);
   }
 }
+
+/** The client table is full: refused before any queue job (purge() frees idle and unused clients hourly). */
+const registrationFull = () => new OAuthError(503, "temporarily_unavailable", "Client registration limit reached; try again later", 3600);
 
 /** Returned (not thrown) from a grant transaction, so the work done before the failure commits. */
 const grantError = (description: string) => new OAuthError(400, "invalid_grant", description);
@@ -91,8 +172,13 @@ export class OAuthServer {
   /** The broker's write queue: every OAuth write is one job of it (lookups stay outside). */
   private readonly queue: WriteQueue;
 
-  constructor(private db: Sql, private auth: Auth, publicUrl: string, private limiter = new SignInLimiter(), queue?: WriteQueue) {
+  /** Bounds the public writes before they reach the queue (shared with the dashboard's sign-in). */
+  private readonly gate: PublicWriteGate;
+
+  constructor(private db: Sql, private auth: Auth, publicUrl: string, private limiter = new SignInLimiter(), queue?: WriteQueue,
+              gate?: PublicWriteGate) {
     this.queue = queue ?? new WriteQueue(db);
+    this.gate = gate ?? new PublicWriteGate();
     this.issuer = validPublicUrl(publicUrl);
     this.resource = this.issuer + "/mcp";
     this.resourceMetadataUrl = this.issuer + "/.well-known/oauth-protected-resource/mcp";
@@ -132,8 +218,11 @@ export class OAuthServer {
     return { actor: row.actor, expires: row.expires_at, family: row.family };
   }
 
-  /** Handle an OAuth or metadata request, or return undefined when the path is not ours. */
-  async handle(request: Request, url: URL): Promise<Response | undefined> {
+  /**
+   * Handle an OAuth or metadata request, or return undefined when the path is not ours. ip is the
+   * client's address (the socket peer), for the per-address limits of the public writes.
+   */
+  async handle(request: Request, url: URL, ip?: string | null): Promise<Response | undefined> {
     const path = url.pathname;
     const known = path === "/.well-known/oauth-protected-resource"
       || path === "/.well-known/oauth-protected-resource/mcp"
@@ -155,13 +244,13 @@ export class OAuthServer {
         this.method(request, "GET");
         return Response.json(this.serverMetadata(), { headers: { ...CORS, "cache-control": "max-age=300" } });
       }
-      if (path === "/oauth/register") { this.method(request, "POST"); return await this.register(request); }
-      if (path === "/oauth/token") { this.method(request, "POST"); return await this.tokenEndpoint(request); }
-      if (path === "/oauth/revoke") { this.method(request, "POST"); return await this.revoke(request); }
+      if (path === "/oauth/register") { this.method(request, "POST"); return await this.register(request, ip); }
+      if (path === "/oauth/token") { this.method(request, "POST"); return await this.tokenEndpoint(request, ip); }
+      if (path === "/oauth/revoke") { this.method(request, "POST"); return await this.revoke(request, ip); }
       if (path === "/oauth/authorize") {
         if (request.method === "GET") return await this.authorizeGet(url.searchParams);
         this.method(request, "POST");
-        return await this.authorizePost(request);
+        return await this.authorizePost(request, ip);
       }
       throw new OAuthError(404, "not_found", "Unknown endpoint");
     } catch (error) {
@@ -170,7 +259,12 @@ export class OAuthServer {
         if (error.description) body.error_description = error.description;
         const headers: Record<string, string> = { ...NO_STORE, ...CORS };
         if (error.code === "invalid_client" && error.status === 401) headers["www-authenticate"] = 'Basic realm="ticket-channel"';
+        if (error.retryAfter !== undefined) headers["retry-after"] = String(error.retryAfter);
         return Response.json(body, { status: error.status, headers });
+      }
+      if (error instanceof PublicWriteLimited) {
+        return Response.json({ error: "temporarily_unavailable", error_description: error.message },
+          { status: 429, headers: { ...NO_STORE, ...CORS, "retry-after": String(error.retryAfter) } });
       }
       throw error;
     }
@@ -208,7 +302,7 @@ export class OAuthServer {
   }
 
   // ---- RFC 7591 dynamic client registration ----
-  private async register(request: Request): Promise<Response> {
+  private async register(request: Request, ip?: string | null): Promise<Response> {
     let body: unknown;
     try { body = await request.json(); }
     catch { throw new OAuthError(400, "invalid_client_metadata", "Expected a JSON object"); }
@@ -235,18 +329,19 @@ export class OAuthServer {
     const clientId = "tc_" + newSecret();
     const secret = method === "none" ? undefined : newSecret();
     const clientName = typeof name === "string" ? name.trim() || null : null;
+    // A full table is answered from a plain read, so anonymous registrations cannot queue jobs
+    // that only fail (the hourly purge frees idle and unused clients).
+    const count = async (db: Db) => Number((await db`SELECT count(*) AS n FROM oauth_clients`)[0].n);
+    if (await count(this.db) >= MAX_CLIENTS) throw registrationFull();
     // One job: the limit check, the purge it may need and the insert cannot interleave with another registration.
-    await this.queue.run("oauth_register", "oauth", async tx => {
-      const count = async () => Number((await tx`SELECT count(*) AS n FROM oauth_clients`)[0].n);
-      if (await count() >= MAX_CLIENTS) {
+    await this.gate.run("register", ip, () => this.queue.run("oauth_register", "oauth", async tx => {
+      if (await count(tx) >= MAX_CLIENTS) {
         await this.purgeIn(tx, Date.now());
-        if (await count() >= MAX_CLIENTS) {
-          throw new OAuthError(400, "invalid_client_metadata", "Client registration limit reached");
-        }
+        if (await count(tx) >= MAX_CLIENTS) throw registrationFull();
       }
       await tx`INSERT INTO oauth_clients(client_id,secret_digest,auth_method,redirect_uris,client_name,created_at,last_used_at)
         VALUES (${clientId},${secret ? digest(secret) : null},${method},${JSON.stringify(uris)},${clientName},${now},${now})`;
-    });
+    }));
     const response: Record<string, unknown> = {
       client_id: clientId,
       client_id_issued_at: Math.floor(now / 1000),
@@ -316,7 +411,7 @@ export class OAuthServer {
     return await this.consent(authz);
   }
 
-  private async authorizePost(request: Request): Promise<Response> {
+  private async authorizePost(request: Request, ip?: string | null): Promise<Response> {
     let form: FormData;
     try { form = await request.formData(); }
     catch { return this.page("Invalid request", "Expected a form submission.", 400); }
@@ -340,12 +435,17 @@ export class OAuthServer {
       return await this.consent(authz, "That token was not accepted.", 401);
     }
     const code = newSecret();
-    await this.queue.run("oauth_authorize", key.actor, async tx => {
-      await tx`INSERT INTO oauth_codes(code_digest,client_id,redirect_uri,code_challenge,actor,key_digest,resource,scope,family,expires_at)
-        VALUES (${digest(code)},${authz.client_id},${authz.redirect_uri},${authz.code_challenge},${key.actor},
-                ${key.keyDigest},${authz.resource},${authz.scope},${newSecret()},${now + CODE_TTL})`;
-      await tx`UPDATE oauth_clients SET last_used_at=${now} WHERE client_id=${authz.client_id}`;
-    });
+    try {
+      await this.gate.run("authorize", ip, () => this.queue.run("oauth_authorize", key.actor, async tx => {
+        await tx`INSERT INTO oauth_codes(code_digest,client_id,redirect_uri,code_challenge,actor,key_digest,resource,scope,family,expires_at)
+          VALUES (${digest(code)},${authz.client_id},${authz.redirect_uri},${authz.code_challenge},${key.actor},
+                  ${key.keyDigest},${authz.resource},${authz.scope},${newSecret()},${now + CODE_TTL})`;
+        await tx`UPDATE oauth_clients SET last_used_at=${now} WHERE client_id=${authz.client_id}`;
+      }));
+    } catch (error) {
+      if (error instanceof PublicWriteLimited) return await this.consent(authz, "Too many sign-ins at once. Wait a moment and try again.", 429);
+      throw error;
+    }
     return this.redirect(authz.redirect_uri, { code, state: authz.state });
   }
 
@@ -464,7 +564,7 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
     return outcome;
   }
 
-  private async tokenEndpoint(request: Request): Promise<Response> {
+  private async tokenEndpoint(request: Request, ip?: string | null): Promise<Response> {
     const get = await this.form(request);
     const client = await this.authenticateClient(request, get);
     const grant = get("grant_type");
@@ -477,7 +577,7 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
       if (!code || !verifier) throw new OAuthError(400, "invalid_request", "code and code_verifier are required");
       // One write-queue job with the code row locked: consuming it, issuing tokens and revoking a
       // replayed code's family cannot interleave. A failed check still commits the consumption.
-      return this.settle(await this.queue.run("oauth_token_code", "oauth", async tx => {
+      return this.settle(await this.gate.run("token", ip, () => this.queue.run("oauth_token_code", "oauth", async tx => {
         const [found] = await tx`SELECT * FROM oauth_codes WHERE code_digest=${digest(code)} FOR UPDATE`;
         const row = found && { ...found, expires_at: Number(found.expires_at) } as CodeRow;
         if (!row || row.client_id !== client.client_id) return grantError("Unknown authorization code");
@@ -498,7 +598,7 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
         }
         if (!this.auth.hasKey(row.key_digest)) return grantError("The actor token was rotated");
         return await this.issue(row, tx);
-      }));
+      })));
     }
     if (grant === "refresh_token") {
       const token = get("refresh_token");
@@ -509,7 +609,7 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
       }
       // The refresh token row stays locked while it is marked used and the new pair is issued, so
       // a concurrent reuse waits, then sees it used and revokes the family including the new pair.
-      return this.settle(await this.queue.run("oauth_token_refresh", "oauth", async tx => {
+      return this.settle(await this.gate.run("token", ip, () => this.queue.run("oauth_token_refresh", "oauth", async tx => {
         const [found] = await tx`SELECT * FROM oauth_tokens WHERE token_digest=${digest(token)} FOR UPDATE`;
         const row = found && { ...found, expires_at: Number(found.expires_at) } as TokenRow;
         if (!row || row.kind !== "refresh" || row.client_id !== client.client_id) return grantError("Unknown refresh token");
@@ -525,23 +625,23 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
           return grantError("The actor token was rotated");
         }
         return await this.issue(row, tx);
-      }));
+      })));
     }
     throw new OAuthError(400, "unsupported_grant_type", "Use authorization_code or refresh_token");
   }
 
   // ---- RFC 7009 revocation ----
-  private async revoke(request: Request): Promise<Response> {
+  private async revoke(request: Request, ip?: string | null): Promise<Response> {
     const get = await this.form(request);
     const client = await this.authenticateClient(request, get);
     const token = get("token");
     if (!token) throw new OAuthError(400, "invalid_request", "token is required");
     const row = await this.tokenRow(token);
     if (row && row.client_id === client.client_id) {
-      await this.queue.run("oauth_revoke", "oauth", async tx => {
+      await this.gate.run("revoke", ip, () => this.queue.run("oauth_revoke", "oauth", async tx => {
         if (row.kind === "refresh") await this.revokeFamily(row.family, tx);
         else await tx`UPDATE oauth_tokens SET revoked=true WHERE token_digest=${row.token_digest}`;
-      });
+      }));
     }
     return new Response(null, { status: 200, headers: { ...NO_STORE, ...CORS } });
   }

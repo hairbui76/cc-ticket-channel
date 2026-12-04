@@ -13,6 +13,7 @@ import { availability } from "./availability";
 import type { TelegramService } from "./telegram";
 import { parseStatsQuery, tokenStats, withTokens } from "./tokens";
 import { activeLeases, errorBody, leaseOf, leasesHeld, queueDepths } from "./leases";
+import { PublicWriteGate, PublicWriteLimited } from "./oauth";
 
 const COOKIE = "tc_session";
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
@@ -29,6 +30,11 @@ function query(): Query {
   const q: Query = { where: [], params: [], p: value => { q.params.push(value); return "$" + q.params.length; } };
   return q;
 }
+/** The socket peer's address (undefined for a Unix socket or an in-process caller). */
+export function clientAddress(server: Server<unknown>, request: Request): string | undefined {
+  return (server as { requestIP?: (request: Request) => { address: string } | null }).requestIP?.(request)?.address ?? undefined;
+}
+
 const whereSql = (q: Query) => q.where.length ? "WHERE " + q.where.join(" AND ") : "";
 
 function intParam(params: URLSearchParams, name: string, fallback: number | null, max = Number.MAX_SAFE_INTEGER): number | null {
@@ -61,6 +67,8 @@ export type DashboardOptions = {
   pingMs?: number; backlog?: number; coordinatorLabel?: string;
   /** Telegram notifications (/api/notifications*); without it those routes answer 404. */
   telegram?: TelegramService;
+  /** The admission gate of the public writes (sign-in), shared with OAuth (ts/oauth.ts). */
+  gate?: PublicWriteGate;
 };
 
 export class Dashboard {
@@ -73,6 +81,7 @@ export class Dashboard {
   /** --coordinator-label, if given; the coordinator's ID otherwise (see label). */
   private readonly configuredLabel: string | undefined;
   private readonly telegram: TelegramService | undefined;
+  private readonly gate: PublicWriteGate;
 
   constructor(private broker: Broker, private limiter: SignInLimiter, private secure: boolean,
               root = join(import.meta.dir, "..", "dashboard"), options: DashboardOptions = {}) {
@@ -81,6 +90,7 @@ export class Dashboard {
     this.backlog = options.backlog ?? STREAM_BACKLOG;
     this.configuredLabel = options.coordinatorLabel;
     this.telegram = options.telegram;
+    this.gate = options.gate ?? new PublicWriteGate();
   }
 
   private get sql() { return this.broker.sql; }
@@ -94,6 +104,9 @@ export class Dashboard {
     try {
       return await this.api(request, url, server);
     } catch (error) {
+      if (error instanceof PublicWriteLimited) {
+        return Response.json(errorBody(error), { status: 429, headers: { "cache-control": "no-store", "retry-after": String(error.retryAfter) } });
+      }
       if (error instanceof RefreshLimited) {
         return Response.json({ error: error.message, retry_after: error.retryAfter },
           { status: 429, headers: { "cache-control": "no-store", "retry-after": String(error.retryAfter) } });
@@ -139,7 +152,7 @@ export class Dashboard {
     return row;
   }
 
-  private async signIn(request: Request): Promise<Response> {
+  private async signIn(request: Request, ip: string | undefined): Promise<Response> {
     if (this.limiter.locked()) throw new RequestError(429, "Too many failed attempts. Wait a few minutes and try again.");
     const body = await this.json(request);
     const token = typeof body.token === "string" ? body.token.trim() : "";
@@ -149,11 +162,12 @@ export class Dashboard {
       throw new RequestError(401, "That token was not accepted");
     }
     const value = randomBytes(32).toString("base64url");
-    await this.broker.queue.run("dashboard_sign_in", "operator", async tx => {
+    // A public write: bounded by the gate before it may queue (ts/oauth.ts, PublicWriteGate).
+    await this.gate.run("sign_in", ip, () => this.broker.queue.run("dashboard_sign_in", "operator", async tx => {
       await tx`INSERT INTO dashboard_sessions(session_digest,key_digest,expires_at)
         VALUES (${digest(value)},${key.keyDigest},${new Date(Date.now() + SESSION_TTL)})`;
       await tx`DELETE FROM dashboard_sessions WHERE expires_at <= now()`;
-    });
+    }));
     return Response.json(this.me(), { headers: { "set-cookie": this.cookie(value, SESSION_TTL / 1000), "cache-control": "no-store" } });
   }
 
@@ -187,10 +201,11 @@ export class Dashboard {
         { headers: { "cache-control": "no-store" } });
     }
     if (path === "/api/session") {
-      if (method === "POST") return await this.signIn(request);
+      if (method === "POST") return await this.signIn(request, clientAddress(server, request));
       if (method === "DELETE") {
         const value = cookieValue(request, COOKIE);
-        if (value) {
+        // Only a live session's sign-out writes (anyone can send a cookie): a plain read first.
+        if (value && /^[A-Za-z0-9_-]{43}$/.test(value) && await this.liveSession(digest(value))) {
           await this.broker.queue.run("dashboard_sign_out", "operator",
             tx => tx`DELETE FROM dashboard_sessions WHERE session_digest=${digest(value)}`);
           for (const close of [...this.streamsBySession.get(digest(value)) ?? []]) close();

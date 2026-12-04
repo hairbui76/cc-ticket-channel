@@ -17,7 +17,7 @@ import {
   type Db, type Event, type Message, type Sql, type Status, type Ticket,
   TICKET_COLUMNS, eventRow, iso, messageRow, ticketRow,
 } from "./db";
-import { WriteQueue, type WriteQueueStats } from "./write-queue";
+import { WriteQueue, WriteQueueFull, WriteQueueTimeout, type WriteQueueStats } from "./write-queue";
 
 export const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 export const sessionId = /^[A-Za-z0-9-]{8,64}$/;
@@ -30,6 +30,18 @@ export const MCP_TOUCH_MS = 30 * 1000;
 export const HEARTBEAT_MS = 60 * 1000;
 /** The heartbeat's statement timeout: a stalled beat fails and the next tick tries again. */
 export const HEARTBEAT_TIMEOUT_MS = 15 * 1000;
+/**
+ * A /v1 request from the session already pinned (in this process) queues nothing; its last_seen_at
+ * is refreshed by one best-effort touch per actor at most this often.
+ */
+export const PIN_TOUCH_MS = 30 * 1000;
+/** Session-critical writes (release, reset, stop, disconnect) retry a full queue this long, every CRITICAL_RETRY_STEP_MS. */
+export const CRITICAL_RETRY_MS = 30 * 1000;
+const CRITICAL_RETRY_STEP_MS = 100;
+/** delivered_at updates refused by a full queue wait here (retried 100 ms .. 5 s apart) until they land. */
+const DELIVERY_RETRY_MAX = 10_000;
+const DELIVERY_RETRY_MIN_MS = 100;
+const DELIVERY_RETRY_MAX_MS = 5_000;
 
 export const RESET_RESULT = "Session reset by operator: the session that claimed this ticket was replaced. "
   + "Inspect the workspace before retrying.";
@@ -73,6 +85,8 @@ export type Watcher = Identity & {
   backlog: Backlog[];
 };
 type Backlog = { type: "event"; event: unknown; ticketKey?: string } | { type: "message"; message: Message };
+/** What deliver() did with an operator message (see deliver). */
+type Delivered = "not_sent" | "delivered" | "retrying";
 /** A socket whose backlog grows past this during replay is closed and replays again on reconnect. */
 const MAX_BACKLOG = 1000;
 export const AUDIT_WINDOW_MS = 60_000;
@@ -383,12 +397,27 @@ export class Broker {
   readonly queue: WriteQueue;
   /** Post-commit fan-outs (flush) still running; settle() waits for them at shutdown. */
   private flushing = new Set<Promise<void>>();
+  /** The tail of the post-commit fan-outs: one after the other, in commit order. */
+  private flushTail: Promise<void> = Promise.resolve();
+  /**
+   * Per actor, the /v1 session this process has pinned it to (set after a pin committed, removed
+   * by a reset, a release or a refused pin). A request from it queues nothing (see pin).
+   */
+  private pinnedSessions = new Map<string, string>();
+  /** Per actor, when its last best-effort last_seen touch was started (performance.now()). */
+  private pinTouched = new Map<string, number>();
+  private readonly pinTouchMs: number;
+  private readonly criticalRetryMs: number;
+  /** delivered_at updates refused by a full queue, by message id, until they land (retryDelivery). */
+  private deliveryRetries = new Map<number, { message: Message; delay: number; timer?: ReturnType<typeof setTimeout> }>();
 
   constructor(readonly sql: Sql, readonly auth: Auth, private engine = new CodeEngine(),
               options: { auditWindowMs?: number; mcpActiveMs?: number; mcpTouchMs?: number;
                          usageRefreshWaitMs?: number; usageRefreshEveryMs?: number; tokensEventMs?: number;
-                         heartbeatTimeoutMs?: number; queue?: WriteQueue } = {}) {
+                         heartbeatTimeoutMs?: number; queue?: WriteQueue; pinTouchMs?: number; criticalRetryMs?: number } = {}) {
     this.queue = options.queue ?? new WriteQueue(sql);
+    this.pinTouchMs = options.pinTouchMs ?? PIN_TOUCH_MS;
+    this.criticalRetryMs = options.criticalRetryMs ?? CRITICAL_RETRY_MS;
     this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS;
     const window = options.auditWindowMs ?? AUDIT_WINDOW_MS;
     this.mcpActiveMs = options.mcpActiveMs ?? MCP_ACTIVE_MS;
@@ -411,17 +440,43 @@ export class Broker {
    * the job's afterCommit hook, so a rolled-back job, or the attempt before a 40P01 retry, pushes
    * nothing. A top-level call resolves after its pushes went out. Called inside another job, it
    * runs in that job's transaction (a savepoint) and its pushes go out when that job commits.
+   * The fan-outs run one after the other on one chain, in commit order (the hooks fire in commit
+   * order), so WebSocket and SSE pushes never overtake an earlier commit's. Nothing awaits the
+   * chain inside a job, and a fan-out never awaits a transaction (whose own fan-out would queue
+   * behind it).
    */
   async transaction<T>(fn: (ctx: Ctx) => Promise<T>, label = "transaction", caller = "broker"): Promise<T> {
     let flushed: Promise<void> | undefined;
     const result = await this.queue.run(label, caller, async (tx, job) => {
       const out: Push[] = [];
       const value = await fn({ db: tx, out });
-      job.afterCommit(() => { flushed = this.track(this.flush(out)); });
+      job.afterCommit(() => { flushed = this.chainFlush(out); });
       return value;
     });
     if (flushed) await flushed;
     return result;
+  }
+
+  private chainFlush(out: Push[]): Promise<void> {
+    const next = this.flushTail.then(() => this.flush(out));
+    this.flushTail = this.track(next);
+    return this.flushTail;
+  }
+
+  /**
+   * A session-critical write (release, reset, stop, disconnect): a full queue (503) is retried every
+   * CRITICAL_RETRY_STEP_MS for up to criticalRetryMs instead of failing, so a stopping worker never
+   * leaves a pin behind that its replacement could only clear through an operator reset.
+   */
+  private async critical<T>(write: () => Promise<T>): Promise<T> {
+    const deadline = performance.now() + this.criticalRetryMs;
+    for (;;) {
+      try { return await write(); }
+      catch (error) {
+        if (!(error instanceof WriteQueueFull) || performance.now() + CRITICAL_RETRY_STEP_MS > deadline) throw error;
+      }
+      await Bun.sleep(CRITICAL_RETRY_STEP_MS);
+    }
   }
 
   private track(flush: Promise<void>): Promise<void> {
@@ -467,11 +522,13 @@ export class Broker {
           this.stream("event", push.event);
         } else if (push.type === "message") {
           const watcher = this.connected.get(push.message.peer);
+          let delivery: Delivered | undefined;
           if (watcher && push.message.sender !== push.message.peer) {
             if (watcher.data.replaying) this.live(watcher, { type: "message", message: push.message });
-            else await this.deliver(watcher, push.message);
+            else delivery = await this.deliver(watcher, push.message);
           }
-          this.stream("message", push.message);
+          // A delivered_at update waiting for a full queue streams the message once it lands.
+          if (delivery !== "retrying") this.stream("message", push.message);
         } else if (push.type === "stop") {
           const watcher = this.connected.get(push.worker);
           if (watcher) this.live(watcher, { type: "event", event: { kind: "stop", ticket_id: push.ticket_id, message_id: push.message_id } });
@@ -483,7 +540,10 @@ export class Broker {
         } else if (push.type === "tokens") {
           this.tokensChanged(push.actor, push.tickets);
         } else if (push.type === "release") {
-          await this.closeReleasedWatcher(push.actor, push.session);
+          // Not awaited: the offline write that follows writes an audit row (a transaction), whose
+          // fan-out runs on this chain after this one.
+          this.closeReleasedWatcher(push.actor, push.session)
+            .catch(error => console.error("Ticket broker push failed", error instanceof Error ? error.name : "Unknown error"));
         } else {
           this.stream("presence", await this.worker(push.actor));
         }
@@ -516,18 +576,74 @@ export class Broker {
     return true;
   }
 
-  /** Push one operator message to a watcher and record delivered_at when the send succeeds. */
-  private async deliver(ws: ServerWebSocket<Watcher>, message: Message) {
-    if (ws.data.sent.has(message.id)) return;
+  /**
+   * Push one operator message to a watcher and record delivered_at when the send succeeds.
+   * "not_sent": not sent now (already sent on this socket, or the send failed). "delivered": sent and
+   * recorded. "retrying": sent, but the queue was full; the update waits in the retry list, which
+   * streams the message (SSE) once it lands.
+   */
+  private async deliver(ws: ServerWebSocket<Watcher>, message: Message): Promise<Delivered> {
+    if (ws.data.sent.has(message.id)) return "not_sent";
     const sent = this.send(ws, {
       kind: "message", message_id: message.id, peer: message.peer, sender: message.sender, body: message.body,
       ticket_id: message.ticket_id, note: message.kind === "note", at: message.at,
     });
-    if (!sent) return;
+    if (!sent) return "not_sent";
     ws.data.sent.add(message.id);
+    try {
+      await this.markDelivered(message);
+      return "delivered";
+    } catch (error) {
+      if (!this.retriable(error)) throw error;
+      this.retryDelivery(message);
+      return "retrying";
+    }
+  }
+
+  private async markDelivered(message: Message): Promise<boolean> {
     const [row] = await this.queue.run("deliver", message.peer, tx =>
       tx`UPDATE messages SET delivered_at=now() WHERE id=${message.id} AND delivered_at IS NULL RETURNING delivered_at`);
     if (row) message.delivered_at = iso(row.delivered_at);
+    return !!row;
+  }
+
+  /** A full queue, or a job that timed out and was rolled back: the write can simply be tried again. */
+  private retriable(error: unknown): boolean {
+    return error instanceof WriteQueueFull || (error instanceof WriteQueueTimeout && !error.outcomeUnknown);
+  }
+
+  /**
+   * Retry a delivered_at update until it lands (100 ms, doubling up to 5 s), then stream the
+   * message. Bounded: past DELIVERY_RETRY_MAX waiting updates a new one is dropped (logged), and so
+   * is one that meets a closed queue (shutdown) or another error; such a message simply replays on
+   * the next connect.
+   */
+  private retryDelivery(message: Message) {
+    if (this.deliveryRetries.has(message.id)) return;
+    if (this.deliveryRetries.size >= DELIVERY_RETRY_MAX) {
+      console.error(`Ticket broker delivery retry list full (${DELIVERY_RETRY_MAX}); message ${message.id} will replay on reconnect`);
+      return;
+    }
+    const entry: { message: Message; delay: number; timer?: ReturnType<typeof setTimeout> } = { message, delay: DELIVERY_RETRY_MIN_MS };
+    this.deliveryRetries.set(message.id, entry);
+    const attempt = () => {
+      entry.timer = undefined;
+      this.markDelivered(message).then(landed => {
+        this.deliveryRetries.delete(message.id);
+        if (landed) this.stream("message", message);
+      }, error => {
+        if (this.retriable(error)) {
+          entry.delay = Math.min(DELIVERY_RETRY_MAX_MS, entry.delay * 2);
+          entry.timer = setTimeout(attempt, entry.delay);
+          entry.timer.unref?.();
+          return;
+        }
+        this.deliveryRetries.delete(message.id);
+        console.error(`Ticket broker delivery retry of message ${message.id} dropped`, error instanceof Error ? error.name : "Unknown error");
+      });
+    };
+    entry.timer = setTimeout(attempt, entry.delay);
+    entry.timer.unref?.();
   }
 
   // ---------- ticket operations ----------
@@ -833,7 +949,7 @@ export class Broker {
 
   /** Stop a running ticket: a stop event for an autonomous worker, otherwise an operator message. */
   async stop(worker: string, ticket: string) {
-    return this.transaction(async ctx => {
+    return this.critical(() => this.transaction(async ctx => {
       const [row] = await ctx.db`SELECT status FROM tickets WHERE id=${ticket} AND worker=${worker} FOR NO KEY UPDATE`;
       if (!row || row.status !== "running") throw new RequestError(409, "That ticket is not running on this worker");
       const event = autonomous(this.connected.get(worker)?.data.client);
@@ -847,7 +963,7 @@ export class Broker {
       await this.event(ctx, "stop", "operator", ticket, { worker });
       await this.note(ctx, `Operator asked ${worker} to stop work on ${ticket}`, ticket);
       return { ok: true as const, delivered: event ? "stop" as const : "message" as const };
-    }, "stop", "operator");
+    }, "stop", "operator"));
   }
 
   /**
@@ -932,6 +1048,15 @@ export class Broker {
    */
   async pin(actor: string, session: string, kind: SessionKind) {
     const now = Date.now();
+    // A /v1 request from the session this process already pinned the actor to queues nothing (a
+    // read must not wait behind writes, nor fail on a full queue): it counts as a sighting, and
+    // last_seen_at gets one best-effort touch per pinTouchMs. The request's own read or write
+    // still checks the pin in the database. A new or another session pins through the queue.
+    if (kind !== "mcp" && this.pinnedSessions.get(actor) === session) {
+      this.nextPresenceSeq(actor);
+      this.touchPin(actor, session);
+      return;
+    }
     const seen = kind === "mcp" ? this.mcpSeen.get(actor) : undefined;
     const same = seen?.session === session;
     // /mcp is stateless and called per tool use: refresh last_seen_at at most every mcpTouchMs.
@@ -952,11 +1077,36 @@ export class Broker {
     if (pinned.ok) {
       this.nextPresenceSeq(actor);
       if (kind === "mcp") this.mcpActive(actor, session, now, same && now - seen!.at < this.mcpActiveMs);
+      else {
+        this.pinnedSessions.set(actor, session);
+        this.pinTouched.set(actor, performance.now());
+      }
       return;
     }
+    if (this.pinnedSessions.get(actor) === session) this.pinnedSessions.delete(actor);
     await this.rejectionAudit.submit(`${actor}\n${session}`, suppressed => this.audit("session_rejected", actor,
       { session_id_short: shortSession(session), kind, ...(suppressed ? { suppressed } : {}) }));
     throw new RequestError(409, `${actor} is pinned to another session; reset it from the dashboard`);
+  }
+
+  /**
+   * Refresh a pinned session's last_seen_at: at most one queued touch per actor per pinTouchMs,
+   * not awaited, and a refusal (full or closing queue) is ignored: the next request after the
+   * interval tries again, and a connected watcher's heartbeat keeps last_seen fresh anyway.
+   */
+  private touchPin(actor: string, session: string) {
+    const now = performance.now();
+    if (now - (this.pinTouched.get(actor) ?? -Infinity) < this.pinTouchMs) return;
+    this.pinTouched.set(actor, now);
+    this.queue.run("pin_touch", actor, tx => tx`UPDATE actor_sessions SET last_seen_at=GREATEST(last_seen_at, now())
+        WHERE actor=${actor} AND session_id=${session} RETURNING last_seen_at`)
+      .then((rows: any[]) => { if (rows.length) this.touch(actor, iso(rows[0].last_seen_at)!); }, () => {});
+  }
+
+  /** The actor's pin changed (reset, release): its next request pins through the queue again. */
+  private forgetPin(actor: string) {
+    this.pinnedSessions.delete(actor);
+    this.pinTouched.delete(actor);
   }
 
   /**
@@ -979,7 +1129,8 @@ export class Broker {
   async resetSession(actor: string) {
     if (!this.auth.actors.has(actor)) throw new RequestError(404, "Unknown actor");
     this.forgetMcp(actor);
-    const { ids: failed, lastSeen } = await this.transaction(async ctx => {
+    this.forgetPin(actor);
+    const { ids: failed, lastSeen } = await this.critical(() => this.transaction(async ctx => {
       await this.lockSession(ctx.db, actor);
       const [removed] = await ctx.db`DELETE FROM actor_sessions WHERE actor=${actor} RETURNING session_id, last_seen_at`;
       const ids = await this.failRunningTickets(ctx, actor, "operator", RESET_RESULT);
@@ -990,11 +1141,12 @@ export class Broker {
         { actor, session_id_short: removed ? shortSession(removed.session_id) : null, failed_tickets: ids,
           ...(lastSeen ? { last_seen_at: lastSeen } : {}) });
       return { ids, lastSeen };
-    }, "reset_session", "operator");
+    }, "reset_session", "operator"));
     // In memory only once committed.
     if (lastSeen) this.touch(actor, lastSeen);
     this.connected.get(actor)?.close(4000, "Session reset by operator");
     this.forgetMcp(actor);
+    this.forgetPin(actor);
     return { ok: true, actor, failed_tickets: failed };
   }
 
@@ -1008,7 +1160,7 @@ export class Broker {
    */
   async releaseSession(actor: string, session: string, reason?: ReleaseReason): Promise<{ released: true }> {
     const stopped = reason === "stop";
-    return this.transaction(async ctx => {
+    const result = await this.critical(() => this.transaction(async ctx => {
       await this.lockSession(ctx.db, actor);
       if (await this.sessionReleased(ctx.db, actor, session)) throw new RequestError(409, "session ended");
       const [removed] = await ctx.db`DELETE FROM actor_sessions WHERE actor=${actor} AND session_id=${session} RETURNING actor`;
@@ -1019,7 +1171,9 @@ export class Broker {
         { actor, session_id_short: shortSession(session), failed_tickets: failed, reason: stopped ? "stop" : "crash" });
       ctx.out.unshift({ type: "release", actor, session });
       return { released: true as const };
-    }, "release_session", actor);
+    }, "release_session", actor));
+    if (this.pinnedSessions.get(actor) === session) this.forgetPin(actor);
+    return result;
   }
 
   private async closeReleasedWatcher(actor: string, session: string) {
@@ -1510,7 +1664,8 @@ export class Broker {
     // (logged) instead of keeping the actor's presence pending, which the notifier waits for.
     // One write-queue job: the write and (on connect) the released check; the in-memory presence,
     // the audit row (its own job) and the push follow once it has committed.
-    const { row, released } = await this.queue.run(online ? "presence_connect" : "presence_disconnect", actor, async tx => {
+    // A disconnect is session-critical: a full queue is retried (critical), not dropped.
+    const write = () => this.queue.run(online ? "presence_connect" : "presence_disconnect", actor, async tx => {
       if (online) {
         const [row] = await tx`WITH pin AS (UPDATE actor_sessions SET account=${account}, last_seen_at=GREATEST(last_seen_at, now())
           WHERE actor=${actor} AND session_id=${session} RETURNING last_seen_at)
@@ -1527,6 +1682,7 @@ export class Broker {
           SELECT coalesce((SELECT last_seen_at FROM pin), (SELECT at FROM t)) AS at, EXISTS (SELECT 1 FROM pin) AS pinned`;
       return { row, released: false };
     });
+    const { row, released } = await (online ? write() : this.critical(write));
     if (released) {
       ws.close(4000, "session ended");
       return;
@@ -1573,9 +1729,13 @@ export class Broker {
       for (const row of pending) {
         if (!open()) return;
         const message = messageRow(row);
-        await this.deliver(ws, message);
-        if (!message.delivered_at) return;
-        this.stream("message", message);
+        const delivery = await this.deliver(ws, message);
+        if (delivery === "not_sent") return;
+        // "retrying": sent; the retry list records delivered_at and streams it once it lands.
+        if (delivery === "delivered") {
+          if (!message.delivered_at) return;
+          this.stream("message", message);
+        }
       }
       // The desired model config, if any, for a session that applies it; a change during the
       // replay follows from the backlog (the same request_id twice is harmless).
@@ -1592,9 +1752,8 @@ export class Broker {
         if (item.type === "event") {
           if (item.ticketKey && replayed.has(item.ticketKey)) continue;
           if (!this.send(ws, item.event)) return;
-        } else {
-          await this.deliver(ws, item.message);
-          if (item.message.delivered_at) this.stream("message", item.message);
+        } else if (await this.deliver(ws, item.message) === "delivered" && item.message.delivered_at) {
+          this.stream("message", item.message);
         }
       }
       ws.data.replaying = false;
