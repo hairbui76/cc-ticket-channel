@@ -1,0 +1,185 @@
+// The dashboard's file-lease UI (dashboard/leases.js): its pure helpers, the hooks that mount it in
+// app.js, index.html and logic.js, and the mock server's lease routes (dashboard/dev/mock-server.mjs).
+// No browser: the integrator checks the pages in Chromium.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+const root = join(import.meta.dir, "..");
+// Plain browser modules without type declarations: loaded like ts/dashboard.test.ts loads logic.js.
+const leasesModule: any = await import(join(root, "dashboard", "leases.js"));
+const { dashboardSection }: any = await import(join(root, "dashboard", "logic.js"));
+const {
+  filterLeases, followUpHolder, leaseAge, leaseEventText, leaseRefresh, leaseStateText, parseLeaseConflict, parsePathsField,
+  pathsErrorText, releaseConfirmText, workerLeaseSummary,
+} = leasesModule;
+const read = (file: string) => readFileSync(join(root, "dashboard", file), "utf8");
+
+describe("leases.js helpers", () => {
+  test("parsePathsField: one glob per line; blanks and duplicates dropped; the broker's refusals caught early", () => {
+    expect(parsePathsField("")).toEqual({ paths: null, error: null });
+    expect(parsePathsField("  \n\n")).toEqual({ paths: null, error: null });
+    expect(parsePathsField(" ts/core.ts \ndashboard/\n\nts/core.ts\r\n**/x.ts")).toEqual({ paths: ["ts/core.ts", "dashboard/", "**/x.ts"], error: null });
+    expect(parsePathsField(Array.from({ length: 50 }, (_, i) => `f${i}`).join("\n")).paths).toHaveLength(50);
+    const refused: [string, RegExp][] = [
+      [Array.from({ length: 51 }, (_, i) => `f${i}`).join("\n"), /at most 50 paths/],
+      ["x".repeat(201), /^Line 1 \(x+…\): use at most 200 characters\.$/],
+      ["ok\n/etc/passwd", /^Line 2 \(\/etc\/passwd\): use a path relative to the repository/],
+      ["a\\b", /use \/ between folders/],
+      ["../up", /"\.\." is not allowed/],
+      ["a/../b", /"\.\." is not allowed/],
+      ["a//b", /empty folder/],
+    ];
+    for (const [text, message] of refused) {
+      const result = parsePathsField(text);
+      expect({ text: text.slice(0, 30), paths: result.paths }).toEqual({ text: text.slice(0, 30), paths: null });
+      expect(result.error).toMatch(message);
+    }
+  });
+
+  test("parseLeaseConflict and followUpHolder read the 409 body; other errors are not conflicts", () => {
+    const data = { error: "paths leased by B (t-12)", suggestion: "assign to B as a follow-up (it has 1 waiting)",
+      conflicts: [{ actor: "B", ticket: "t-12", paths: ["ts/**"], status: "running" }, { bogus: true }] };
+    expect(parseLeaseConflict({ status: 409, message: data.error, data })).toEqual({ message: "paths leased by B (t-12)",
+      conflicts: [{ actor: "B", ticket: "t-12", paths: ["ts/**"], status: "running" }], suggestion: data.suggestion, holder: "B" });
+    const split = { ...data, suggestion: "split the ticket by files, or use a wip branch and a merge ticket" };
+    expect(parseLeaseConflict({ status: 409, message: "", data: split })!.holder).toBeNull();
+    expect(parseLeaseConflict({ status: 409, message: "worker unavailable: offline", data: { error: "worker unavailable: offline" } })).toBeNull();
+    expect(parseLeaseConflict({ status: 400, message: "x", data })).toBeNull();
+    expect(parseLeaseConflict({ status: 409, message: "x" })).toBeNull();
+    expect(followUpHolder("assign to worker1-codex as a follow-up (it has 0 waiting)")).toEqual({ actor: "worker1-codex", waiting: 0 });
+    expect(followUpHolder("split the ticket by files, or use a wip branch and a merge ticket")).toBeNull();
+    expect(followUpHolder(undefined)).toBeNull();
+  });
+
+  test("pathsErrorText: only the broker's paths 400s go next to the field", () => {
+    expect(pathsErrorText({ status: 400, message: "Invalid paths[1]: \"..\" is not allowed" })).toBe("Invalid paths[1]: \"..\" is not allowed");
+    expect(pathsErrorText({ status: 400, message: "paths must be a list of 1..50 globs" })).toBe("paths must be a list of 1..50 globs");
+    expect(pathsErrorText({ status: 400, message: "Unknown worker ID" })).toBeNull();
+    expect(pathsErrorText({ status: 409, message: "Invalid paths[0]: x" })).toBeNull();
+  });
+
+  test("leaseRefresh: lease_forced, lease_released, assigned and acked refresh the view and the worker cards", () => {
+    for (const kind of ["lease_forced", "lease_released", "assigned", "acked"]) {
+      expect(leaseRefresh({ kind, ticket_id: "t1" })).toEqual({ leases: true, overview: true, ticket: "t1" });
+    }
+    for (const kind of ["claimed", "finished", "message", "presence", "stop"]) {
+      expect(leaseRefresh({ kind, ticket_id: "t1" })).toEqual({ leases: false, overview: false, ticket: null });
+    }
+  });
+
+  test("event and state text", () => {
+    const name = (id: string) => id === "A" ? "master" : id;
+    expect(leaseEventText({ kind: "lease_forced", actor: "operator", ticket_id: "t2",
+      data: { ticket: "t2", worker: "C", conflicts: [{ actor: "B", ticket: "t1", paths: ["ts/**"], status: "queued" },
+        { actor: "D", ticket: "t9", paths: ["x"], status: "done" }] } }, name))
+      .toBe("C: forced past B's lease on t1, D's lease on t9");
+    expect(leaseEventText({ kind: "lease_released", actor: "A", ticket_id: "t1", data: { ticket: "t1", worker: "B", reason: "released" } }, name))
+      .toBe("Lease of t1 released by master");
+    expect(leaseEventText({ kind: "assigned", data: {} })).toBeNull();
+    const when = (v: string) => `@${v}`;
+    expect(leaseStateText({ active: true }, name, when)).toBe("active");
+    expect(leaseStateText({ active: false, reason: "acked", released_at: "T" }, name, when)).toBe("released (acked) at @T");
+    expect(leaseStateText({ active: false, reason: "released", released_by: "operator", released_at: "T" }, name, when))
+      .toBe("released by operator at @T");
+    expect(leaseStateText({ active: false, reason: "released", released_by: "A", released_at: "T" }, name, when)).toBe("released by master at @T");
+    expect(leaseStateText({ active: false, reason: null, released_at: null }, name, when)).toBe("inactive (ticket acknowledged)");
+    expect(leaseStateText(null)).toBeNull();
+  });
+
+  test("worker summary, filter, confirm text and age", () => {
+    expect(workerLeaseSummary({ leases: [{ ticket: "t1", paths: ["ts/**", "a.md"], status: "running" }], queue_depth: 2 }))
+      .toEqual({ count: 1, queue: 2, text: "Leases: 1 · queue 2", title: "t1: ts/**, a.md" });
+    expect(workerLeaseSummary({})).toEqual({ count: 0, queue: 0, text: "Leases: 0 · queue 0", title: "No active leases" });
+    const leases = [{ ticket: "t1", actor: "B" }, { ticket: "t2", actor: "C" }, { ticket: "t3", actor: "B" }];
+    expect(filterLeases(leases, "B").map((l: any) => l.ticket)).toEqual(["t1", "t3"]);
+    expect(filterLeases(leases).map((l: any) => l.ticket)).toEqual(["t1", "t2", "t3"]);
+    expect(filterLeases(undefined)).toEqual([]);
+    expect(releaseConfirmText("t1", ["ts/**", "a.md"])).toBe("ts/**, a.md become free for other workers. Ticket t1 itself is not changed.");
+    const now = Date.parse("2026-12-04T12:00:00Z");
+    expect([leaseAge("2026-12-04T11:59:30Z", now), leaseAge("2026-12-04T11:55:00Z", now), leaseAge("2026-12-04T09:00:00Z", now),
+      leaseAge("2026-12-01T12:00:00Z", now), leaseAge(null, now)]).toEqual(["just now", "5 min", "3 h", "3 d", "—"]);
+  });
+});
+
+describe("hooks in the existing files", () => {
+  test("index.html: stylesheet, nav item, view, history kinds and the assign form fields", () => {
+    const html = read("index.html");
+    for (const part of ['<link rel="stylesheet" href="leases.css">', '<a href="#leases" data-tab="leases">Leases</a>',
+      '<section id="view-leases"', '<div id="leases-root"></div>', "<option>lease_forced</option><option>lease_released</option>",
+      'id="ticket-paths"', 'id="ticket-paths-error"', 'id="ticket-lease-conflict"']) expect(html).toContain(part);
+  });
+  test("app.js mounts leases.js at each hook; logic.js knows the section", () => {
+    const app = read("app.js");
+    expect(app).toContain('import { createLeasesUI } from "./leases.js";');
+    for (const hook of ["leasesUI.onEvent(event)", "leasesUI.show()", "leasesUI.render()", "leasesUI.workerLine(id, worker)",
+      "leasesUI.ticketSection(ticket)", "leasesUI.eventText(event)", "leasesUI.resetAssign()", "leasesUI.assignPaths()",
+      "leasesUI.handleAssignError(caught", "{ data }"]) expect(app).toContain(hook);
+    expect(dashboardSection("#leases")).toEqual({ id: "leases", label: "Leases" });
+    // Every element leases.js looks up exists in index.html (or is one it creates).
+    const html = read("index.html");
+    const ids = [...read("leases.js").matchAll(/\$\("([a-z0-9-]+)"\)/g)].map(m => m[1]);
+    const created = ["leases-worker"];
+    for (const id of new Set(ids)) if (!created.includes(id)) expect({ id, found: html.includes(`id="${id}"`) }).toEqual({ id, found: true });
+    // No inline style or script, as the CSP requires.
+    expect(read("leases.js")).not.toMatch(/innerHTML|style=|\.style\./);
+  });
+});
+
+describe("mock server leases", () => {
+  const TOKEN = "lease-test-token";
+  let base = "";
+  let cookie = "";
+  let server: ReturnType<typeof Bun.spawn> | undefined;
+  beforeAll(async () => {
+    server = Bun.spawn(["bun", "dashboard/dev/mock-server.mjs", "--port", "0", "--token", TOKEN, "--no-simulate"],
+      { cwd: root, env: { ...process.env, MOCK_COORDINATOR: "master", TICKET_COORDINATOR_LABEL: "", MOCK_TELEGRAM_FILE: "" }, stdout: "pipe", stderr: "inherit" });
+    const reader = (server.stdout as ReadableStream<Uint8Array>).getReader();
+    let text = "";
+    while (!text.includes("\n")) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error("Mock server exited");
+      text += new TextDecoder().decode(value);
+    }
+    reader.releaseLock();
+    base = text.match(/Listening on (http:\/\/[^/]+)\//)![1];
+    const signIn = await fetch(base + "/api/session", { method: "POST", headers: { "content-type": "application/json", "X-Ticket-Dashboard": "1" },
+      body: JSON.stringify({ token: TOKEN }) });
+    cookie = signIn.headers.get("set-cookie")!.split(";")[0];
+  });
+  afterAll(async () => { server?.kill(); await server?.exited; });
+  const call = async (path: string, method = "GET", body?: unknown) => {
+    const response = await fetch(base + path, { method, headers: { cookie, ...(method === "GET" ? {} : { "X-Ticket-Dashboard": "1" }),
+      ...(body === undefined ? {} : { "content-type": "application/json" }) }, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: response.status, data: await response.json() as any };
+  };
+
+  test("the docs/leases.md shapes: /api/leases, 409 and 400 on assign, forced, release, detail and overview", async () => {
+    const leases = (await call("/api/leases")).data.leases;
+    expect(leases.length).toBeGreaterThanOrEqual(4);
+    expect(Object.keys(leases[0]).sort()).toEqual(["actor", "created_at", "paths", "status", "ticket"]);
+    const held = leases.find((l: any) => l.ticket === "dashboard-ui");
+    expect(held).toMatchObject({ actor: "B", paths: ["dashboard/**"], status: "running" });
+    const conflict = await call("/api/tickets", "POST", { id: "lt-1", worker: "C", body: "x", paths: ["dashboard/app.js"] });
+    expect(conflict.status).toBe(409);
+    expect(parseLeaseConflict({ status: 409, message: conflict.data.error, data: conflict.data })).toMatchObject({
+      message: "paths leased by B (dashboard-ui)", holder: "B", conflicts: [{ actor: "B", ticket: "dashboard-ui", paths: ["dashboard/**"] }] });
+    const bad = await call("/api/tickets", "POST", { id: "lt-2", worker: "C", body: "x", paths: ["../x"] });
+    expect(pathsErrorText({ status: bad.status, message: bad.data.error })).toBe('Invalid paths[0]: ".." is not allowed');
+    const forced = await call("/api/tickets", "POST", { id: "lt-3", worker: "C", body: "x", paths: ["dashboard/"], force: true });
+    expect(forced.data.paths).toEqual(["dashboard/**"]);
+    const detail = (await call("/api/tickets/lt-3")).data;
+    expect(detail.ticket.lease).toMatchObject({ active: true, paths: ["dashboard/**"], reason: null });
+    expect(detail.events.map((e: any) => e.kind)).toEqual(["assigned", "lease_forced"]);
+    expect(leaseEventText(detail.events[1])).toBe("C: forced past B's lease on dashboard-ui");
+    const released = await call("/api/tickets/lt-3/release-lease", "POST");
+    expect(released.data).toMatchObject({ id: "lt-3", released: true, lease: { active: false, released_by: "operator", reason: "released" } });
+    expect((await call("/api/tickets/lt-3/release-lease", "POST")).data.released).toBe(false);
+    expect((await call("/api/tickets/missing/release-lease", "POST")).status).toBe(404);
+    expect((await call("/api/tickets/lt-3/release-lease", "POST").then(() => fetch(base + "/api/tickets/lt-3/release-lease",
+      { method: "POST", headers: { cookie } }))).status).toBe(403);
+    const workers = (await call("/api/overview")).data.workers;
+    const c = workers.find((w: any) => w.id === "C");
+    expect(Array.isArray(c.leases) && typeof c.queue_depth === "number").toBe(true);
+    expect(workerLeaseSummary(c).text).toMatch(/^Leases: \d+ · queue \d+$/);
+  });
+});
