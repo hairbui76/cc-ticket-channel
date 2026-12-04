@@ -297,6 +297,104 @@ may retry a busy broker for 30 s), and the Claude unit keeps `RestartPreventExit
    `ExecStart` (the old broker does not know the flag). To turn off only the sandbox, set
    `TICKET_CLAUDE_SANDBOX=off` in the Claude actor's env file and restart that unit.
 
+## Goal 12 deploy order
+
+Goal 12 brings per-ticket model tiers (`assign_task` `tier`, `model`, `effort`, the operator's
+tier mapping, `set_worker_model`), `ask_master` (a worker asks master mid-ticket:
+[docs/ask-master.md](../../docs/ask-master.md)), the dashboard's Questions, tier chip and selector,
+**migrations 12 and 13**, **plugin 0.12.0** and adapter changes in all three kinds. **No unit
+template changed** since Goal 11 (`git diff e643b93 -- deploy/systemd/*.service deploy/bin` is
+empty), so there is nothing to copy and no `daemon-reload`. Do the steps in this order.
+
+1. **Broker.** Back up first (`pg_dump -Fc`). Both migrations run at broker start, in one
+   transaction, and both are **additive** (new columns, a new table; no existing column, constraint or
+   row changes):
+   - **12 (tiers):** `tickets` gets the nullable columns `tier` (S, M, L), `req_model`, `req_effort`,
+     `model`, `effort` and `model_source` (explicit, tier, default); old tickets keep NULL in all six.
+     The new table `model_tiers` holds the operator's mapping per kind and tier, seeded with Claude S
+     `claude-sonnet-5-5 medium`, M `claude-opus-5-5 medium`, L `claude-opus-5-5 high`, and Codex S and M
+     `sol-latest medium`, L `sol-latest high`. `notify_settings.extra_events` (jsonb, default `{}`)
+     stores the settings of the notification events added after Goal 11 (`worker_model_set`,
+     `sandbox_off`, `worker_question`), so `notify_settings.settings` keeps exactly Goal 11's shape.
+   - **13 (ask_master):** the new table `ticket_questions` (it references `tickets`), with at most one
+     open question per ticket, the answer, the delivery report (`delivered_at`, `delivered_how`) and
+     `notified_at` (when the `worker_question` notice went out, so no process sends it twice).
+
+   Deploy the broker at the Goal 12 commit and restart it, keeping `--trusted-proxy 10.19.46.1` on its
+   `ExecStart`. A normal restart is enough (one broker: the old process stops, the new one migrates at
+   start). Check:
+   - `curl -s <broker>/api/info` answers (`coordinator`, `write_queue` with `retries` 0);
+   - `SELECT max(version) FROM schema_migrations` returns 13, and the broker log has no migration error;
+   - `SELECT count(*) FROM model_tiers` returns 6 and `SELECT count(*) FROM ticket_questions` returns 0;
+   - the dashboard loads: Settings → Model tiers shows the mapping, Settings → Notifications lists
+     `worker_question`, Overview shows the open questions count.
+   The dashboard files are served by the broker, so the Questions section, the list chip, the History
+   question lines and the tier chip and selector come with it.
+2. **Plugin 0.12.0 on master.** Master is the only Claude Code watcher. `channel.py` now declares the
+   `questions` capability for a coordinator (the broker pushes worker questions only to such a
+   session), gains `answer_question` and the tier and `set_worker_model` guidance, and quotes and
+   escapes every value it takes from an event (a worker's question text cannot end Claude Code's
+   `<channel>` wrapper). Update the plugin (`/plugin marketplace update cc-ticket-channel`, then
+   update `ticket-channel@cc-ticket-channel`), then reconnect `plugin:ticket-channel:watcher` with
+   `/mcp`, or restart that session. `/plugin` shows 0.12.0 and the coordinator's tools include
+   `answer_question` and `set_worker_model`. Until master reconnects, a worker's question gets
+   master "unavailable" at once and the operator answers it from the dashboard.
+3. **Runtime and adapters on each worker VM, one VM at a time.** Update `~/ctc-runtime` to the same
+   commit and run `bun install --frozen-lockfile`. Restart **every** adapter unit, one at a time and
+   each while **idle** (no running ticket on the dashboard; a restart fails a running ticket as
+   "worker stopped"): `systemctl --user restart ticket-claude-worker@<actor>` (likewise
+   `ticket-codex@`, `ticket-gemini@`). What each kind gains:
+   - **Claude:** the capabilities `ticket-model` (a claim's tier, model or effort gives that ticket's
+     fresh session `--model` and `--effort`) and `ask-master`: each ticket session gets its own ask
+     bridge (a socket under `<state-dir>/ask`, bound read-only into the sandbox) and the ask-relay as
+     the MCP server `ticket` through `--mcp-config`, with a per-call `timeout` of 960000 ms (the
+     longest wait, 900 s, plus a minute). The start line still reads `Claude sandbox: bwrap, <n> paths
+     hidden, config dir <dir>` (the model-config report's `sandbox` is `on`; the card shows no
+     "Sandbox off" warning);
+   - **Codex:** `ticket-model` and `ask-master` through the App Server's dynamic tools
+     (`experimentalApi`; `ask_master` and `check_answer` on every thread). The journal shows
+     `ask_master path: dynamicTools`. If it shows `mcp`, the App Server refused the experimental API
+     and the worker offers the ask-relay MCP server instead; `none` means the thread has no ask_master;
+   - **agy (Gemini adapter, agy profile):** `ask-master` through the ACP `mcpServers` of
+     `session/new` (the ask-relay as the stdio server `ticket`; not with `--reuse-session`). The new
+     `--state-dir DIR` option places the ask sockets in `<state-dir>/ask`; its default is the same
+     `~/.ticket-channel` as before, so the units need no change. agy has no tier mapping.
+4. **Post-checks.**
+   - **Tiers:** one throwaway **Tier S** ticket per kind (Claude, Codex, agy). For Claude and Codex
+     the claimed model matches the tier mapping (ticket detail and `get_task`: `model`, `effort`,
+     `model_source` `tier`; Claude S `claude-sonnet-5-5 medium`, Codex S the newest `gpt-N-sol`
+     for `sol-latest`, `medium`). agy ignores the tier and runs its default;
+   - **ask_master:** one round trip per kind: a no-op ticket that asks master one short question
+     (for example "Reply with the word ok") and reports the answer in its result. The ticket detail
+     shows the question answered and delivered (`live`), and the result quotes the answer;
+   - **Codex:** the journal line `ask_master path: dynamicTools` on each Codex worker;
+   - **Claude sandbox:** each Claude worker's start line reads `Claude sandbox: bwrap, …` (on), and
+     `cd ~/ctc-runtime && bun deploy/staging/sandbox-check.ts --cwd <the worker's project dir>`
+     prints `PASS:` and leaves no canary behind;
+   - **set_worker_model:** from master, set one Claude or Codex worker to another allow-listed pair
+     (for example `claude-opus-5-5 high`), check its card shows it in sync, then set it back to the
+     previous pair. History shows both changes.
+5. **Rollback (tested on a copy of production-shaped data).** Goal 11 (e643b93) **runs on schema
+   13**; no restore from the dump is needed. The test migrated a schema-11 database (tickets in every
+   state, events, leases, messages, custom notification settings) with the Goal 12 broker, added
+   Goal 12 rows (tier tickets, an answered and an open question, `extra_events`), then started the
+   Goal 11 broker on it: it started without errors, listed old and Goal 12 tickets (`list_tasks`
+   and the dashboard), read a Goal 12 ticket with `get_task`, and assigned, claimed, finished and
+   acknowledged a new ticket; `notify_settings.settings` stayed untouched. The Goal 12 broker then
+   started again on the same database with nothing to migrate. To roll back:
+   - first remove `sandbox_off` and `worker_model_set` from a `--telegram-config` file's
+     `settings.events` (see the Goal 12 notes above: Goal 11 refuses unknown events there);
+   - deploy e643b93 for the broker and `~/ctc-runtime`, restart the broker (keep
+     `--trusted-proxy`), then the adapter units, each while idle; the plugin may go back to 0.11.0
+     (a 0.12.0 watcher also works: Goal 11 ignores the unknown `questions` capability). Leave
+     migrations 12 and 13 in place;
+   - a question still open when a Goal 11 worker finishes its ticket stays `open` (Goal 11 does not
+     know the table). Before rolling forward again, or right after, close such questions:
+     `UPDATE ticket_questions q SET status='closed' FROM tickets t WHERE q.ticket_id = t.id AND
+     q.status = 'open' AND t.status <> 'running';`
+   - only if the data itself must go back, restore the `pg_dump -Fc` backup (it loses every ticket and
+     event since the backup).
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every
