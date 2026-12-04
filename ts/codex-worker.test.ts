@@ -1,7 +1,7 @@
 // Codex worker against a fake broker and a fake App Server: one process and one thread for the
 // worker's life, chat steering, stop, and exit when the App Server dies.
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
@@ -729,3 +729,113 @@ describe("codex worker role check (GET /v1/me)", () => {
     expect(broker.connections[0].headers["x-ticket-actor"]).toBe("master-codex");
   }, 30000);
 });
+
+describe("codex worker sandbox", () => {
+  const OLD_TURN_POLICY = (cwd: string) => ({ type: "workspaceWrite", networkAccess: false, writableRoots: [cwd],
+    excludeSlashTmp: true, excludeTmpdirEnvVar: true });
+  const sandboxLines = (log: string) => log.split("\n").filter(line => line.includes("Codex sandbox:"));
+
+  test("--sandbox full: danger-full-access on thread/start and on resume, dangerFullAccess on every turn/start", async () => {
+    const { broker, requests, start } = setup();
+    const first = start(30, { args: ["--sandbox", "full"] });
+    await broker.connected();
+    broker.assign("B", "t1", "quick");
+    broker.assign("B", "t2", "quick");
+    await broker.call("finish_task", call => call.body.id === "t2");
+    first.worker.kill("SIGTERM");
+    expect(await first.worker.exited).toBe(0);
+    expect(sandboxLines(await first.stderr())).toEqual(["[ticket-codex] Codex sandbox: full (danger-full-access, network on)"]);
+    expect(requests("thread/start").map(entry => [entry.params.sandbox, entry.params.approvalPolicy])).toEqual([["danger-full-access", "never"]]);
+
+    // The persistent thread is resumed with full access too.
+    const second = start(30, { args: ["--sandbox", "full"] });
+    await broker.until(() => broker.connections.length === 1, 15000, "a reconnect");
+    broker.assign("B", "t3", "quick");
+    await broker.call("finish_task", call => call.body.id === "t3");
+    const resumed = requests("thread/resume");
+    expect(resumed.map(entry => [entry.params.sandbox, entry.params.approvalPolicy])).toEqual([["danger-full-access", "never"]]);
+    const turns = requests("turn/start");
+    expect(turns).toHaveLength(3);
+    for (const turn of turns) {
+      expect(turn.params.sandboxPolicy).toEqual({ type: "dangerFullAccess" });
+      expect(turn.params.approvalPolicy).toBe("never");
+    }
+    second.worker.kill("SIGTERM");
+    await second.worker.exited;
+  }, 30000);
+
+  test("TICKET_CODEX_SANDBOX=full works without the flag, and the flag wins over it", async () => {
+    const fromEnv = setup();
+    fromEnv.start(30, { env: { TICKET_CODEX_SANDBOX: "full" } });
+    await fromEnv.broker.connected();
+    fromEnv.broker.assign("B", "t1", "quick");
+    await fromEnv.broker.call("finish_task");
+    expect(fromEnv.requests("thread/start")[0].params.sandbox).toBe("danger-full-access");
+    expect(fromEnv.requests("turn/start")[0].params.sandboxPolicy).toEqual({ type: "dangerFullAccess" });
+
+    const flag = setup();
+    flag.start(30, { args: ["--sandbox", "workspace"], env: { TICKET_CODEX_SANDBOX: "full" } });
+    await flag.broker.connected();
+    flag.broker.assign("B", "t1", "quick");
+    await flag.broker.call("finish_task");
+    expect(flag.requests("thread/start")[0].params.sandbox).toBe("workspace-write");
+    expect(flag.requests("turn/start")[0].params.sandboxPolicy).toEqual(OLD_TURN_POLICY(realpathSync(flag.dir)));
+  }, 30000);
+
+  test("the default is unchanged: workspace-write on the working directory, network off", async () => {
+    const { broker, dir, requests, start } = setup();
+    const { worker, stderr } = start();
+    await broker.connected();
+    broker.assign("B", "t1", "quick");
+    await broker.call("finish_task");
+    const [thread] = requests("thread/start");
+    expect([thread.params.sandbox, thread.params.approvalPolicy, thread.params.cwd]).toEqual(["workspace-write", "never", realpathSync(dir)]);
+    expect(requests("turn/start")[0].params.sandboxPolicy).toEqual(OLD_TURN_POLICY(realpathSync(dir)));
+    expect(requests("turn/start")[0].params.approvalPolicy).toBe("never");
+    worker.kill("SIGTERM");
+    await worker.exited;
+    expect(sandboxLines(await stderr())).toEqual(["[ticket-codex] Codex sandbox: workspace (workspace-write, network off, writes the working directory)"]);
+  }, 30000);
+
+  test("workspace takes extra writable roots and network on", async () => {
+    const { broker, dir, requests, start } = setup();
+    const shared = join(dir, "shared.git");
+    mkdirSync(shared);
+    start(30, { args: ["--writable-root", shared, "--network", "on"] });
+    await broker.connected();
+    broker.assign("B", "t1", "quick");
+    await broker.call("finish_task");
+    expect(requests("turn/start")[0].params.sandboxPolicy).toEqual({ type: "workspaceWrite", networkAccess: true,
+      writableRoots: [realpathSync(dir), shared], excludeSlashTmp: true, excludeTmpdirEnvVar: true });
+  }, 30000);
+
+  test("--sandbox full --network on exits 1 with a clear error, before the App Server starts", async () => {
+    const { broker, requests, start } = setup();
+    const { worker, stderr } = start(30, { args: ["--sandbox", "full", "--network", "on"] });
+    expect(await worker.exited).toBe(1);
+    expect(await stderr()).toContain("--writable-root and --network apply only to --sandbox workspace; full access already writes anywhere and has the network");
+    expect(requests()).toEqual([]);
+    expect(broker.upgrades).toHaveLength(0);
+    const bad = setup();
+    const env = bad.start(30, { env: { TICKET_CODEX_SANDBOX: "everything" } });
+    expect(await env.worker.exited).toBe(1);
+    const log = await env.stderr();
+    expect(log).toContain("TICKET_CODEX_SANDBOX must be full or workspace");
+    expect(log).not.toContain("everything");
+  }, 30000);
+
+  test("the start log has the sandbox line and no environment values", async () => {
+    const { broker, start } = setup();
+    const secrets = { OPENAI_API_KEY: "sk-test-sandbox-secret", TICKET_ACCOUNT: "ops-sandbox@example.com" };
+    const { worker, stderr } = start(30, { env: { TICKET_CODEX_SANDBOX: "full", ...secrets } });
+    await broker.connected();
+    worker.kill("SIGTERM");
+    await worker.exited;
+    const log = await stderr();
+    const [line] = sandboxLines(log);
+    expect(line).toBe("[ticket-codex] Codex sandbox: full (danger-full-access, network on)");
+    for (const value of Object.values(secrets)) expect(line).not.toContain(value);
+    expect(log).not.toContain("sk-test-sandbox-secret");
+  }, 30000);
+});
+
