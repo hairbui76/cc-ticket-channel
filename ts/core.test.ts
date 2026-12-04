@@ -556,3 +556,39 @@ describe("model config (in process)", () => {
     await sql`DELETE FROM model_config_reports WHERE actor='E'`;
   });
 });
+
+describe("usage windows marked limiting: false", () => {
+  test("parseUsage keeps limiting only when sent and rejects a non-boolean", async () => {
+    const { parseUsage } = await import("./usage");
+    const window = { id: "w", label: "W", used_percent: 100, resets_at: null, window_minutes: 300 };
+    const body = (extra: any) => ({ source: "gemini", observed_at: new Date().toISOString(), windows: [{ ...window, ...extra }] });
+    expect(parseUsage(body({})).data.windows[0]).toEqual(window);
+    expect(parseUsage(body({ limiting: false })).data.windows[0]).toEqual({ ...window, limiting: false });
+    expect(parseUsage(body({ limiting: true })).data.windows[0].limiting).toBe(true);
+    expect(() => parseUsage(body({ limiting: "no" }))).toThrow("Invalid usage field: windows[0].limiting");
+  });
+
+  test("a family not in use only warns; the family in use at 100% blocks until its reset", async () => {
+    const { availability } = await import("./availability");
+    const now = Date.parse("2026-12-04T05:00:00Z");
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const usage = (windows: any[]) => ({ source: "gemini" as const, plan: null, windows, spend: null, tokens: null, blocked: null,
+      observed_at: iso(now - 60_000), received_at: iso(now - 60_000) });
+    const w = (id: string, used: number, limiting: boolean, resets: string | null = null) =>
+      ({ id, label: id, used_percent: used, resets_at: resets, window_minutes: 300, limiting });
+    const up = { online: true, pinned: true };
+    // Using Gemini: the Claude/GPT weekly window at 100% is not in use.
+    const otherFull = availability({ ...up, usage: usage([w("gemini_five_hour", 20, true), w("other_weekly", 100, false, "2026-12-08T00:00:00Z")]) }, now);
+    expect(otherFull).toMatchObject({ available: true, kind: "ok", warnings: ["other_weekly 100% (not in use) until 2026-12-08T00:00Z"] });
+    // The family in use at 100%: blocked until its reset, and available again after it.
+    const geminiFull = usage([w("gemini_five_hour", 100, true, "2026-12-04T06:00:00Z"), w("other_weekly", 100, false)]);
+    expect(availability({ ...up, usage: geminiFull }, now))
+      .toMatchObject({ available: false, kind: "quota", until: "2026-12-04T06:00:00Z", reason: "quota gemini_five_hour 100% until 2026-12-04T06:00Z" });
+    expect(availability({ ...up, usage: geminiFull }, Date.parse("2026-12-04T06:00:01Z")).available).toBe(true);
+    // After a switch to Claude/GPT the flags flip: now the other family limits.
+    const switched = usage([w("gemini_five_hour", 100, false, "2026-12-04T06:00:00Z"), w("other_weekly", 100, true)]);
+    expect(availability({ ...up, usage: switched }, now)).toMatchObject({ available: false, kind: "quota", reason: "quota other_weekly 100%" });
+    // Without the flag a window limits, as before.
+    expect(availability({ ...up, usage: usage([{ id: "primary", label: "p", used_percent: 100, resets_at: null, window_minutes: 300 }]) }, now).available).toBe(false);
+  });
+});

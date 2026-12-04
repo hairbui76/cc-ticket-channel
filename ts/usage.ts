@@ -12,6 +12,12 @@ const FUTURE_SLACK_MS = 10 * 60 * 1000;
 
 export type UsageWindow = {
   id: string; label: string; used_percent: number; resets_at: string | null; window_minutes: number | null;
+  /**
+   * Whether the window can stop the worker (default true when absent). A client sets false on a
+   * window it does not draw from now, for example the quota of a model family it is not using:
+   * such a window only warns (see ts/availability.ts).
+   */
+  limiting?: boolean;
 };
 export type UsageData = {
   source: "claude-statusline" | "codex-app-server" | "gemini";
@@ -80,7 +86,14 @@ function window(value: unknown, index: number): UsageWindow {
     used_percent: number(value.used_percent, at("used_percent"), n => n >= 0 && n <= 100),
     resets_at: nullable(value.resets_at, v => isoTime(v, at("resets_at"))),
     window_minutes: nullable(value.window_minutes, v => number(v, at("window_minutes"), n => Number.isSafeInteger(n) && n > 0)),
+    // Kept only when sent, so reports without it stay as they were.
+    ...(value.limiting === undefined || value.limiting === null ? {} : { limiting: flag(value.limiting, at("limiting")) }),
   };
+}
+
+function flag(value: unknown, field: string): boolean {
+  if (typeof value !== "boolean") throw bad(field);
+  return value;
 }
 
 /** Validate a parsed body. Throws RequestError(400) naming the first invalid field. */

@@ -53,6 +53,10 @@ export function availability({ online, pinned, usage, lastSeen = null }: Availab
   for (const window of full.filter(w => isFableWindow(w.id))) {
     warnings.push(`fable quota ${Math.round(window.used_percent)}%${window.resets_at ? ` until ${minute(window.resets_at)}` : ""}`);
   }
+  // A window the client marked limiting: false (a model family it does not use now) only warns.
+  for (const window of full.filter(w => w.limiting === false && !isFableWindow(w.id))) {
+    warnings.push(`${window.id} ${Math.round(window.used_percent)}% (not in use)${window.resets_at ? ` until ${minute(window.resets_at)}` : ""}`);
+  }
   const result = (kind: AvailabilityKind, reason: string, until: string | null = null, since: string | null = null): Availability =>
     ({ available: kind === "ok", reason, kind, until, since, warnings });
 
@@ -61,7 +65,7 @@ export function availability({ online, pinned, usage, lastSeen = null }: Availab
   if (blocked) {
     return result(blocked.reason, `${BLOCKED_WORDS[blocked.reason] ?? blocked.reason} since ${minute(blocked.since)}`, null, blocked.since);
   }
-  const limiting = full.filter(w => !isFableWindow(w.id));
+  const limiting = full.filter(w => !isFableWindow(w.id) && w.limiting !== false);
   if (limiting.length) {
     // Unavailable until the last of them resets; a window without a reset time keeps it unknown.
     const unknown = limiting.find(w => w.resets_at === null);
