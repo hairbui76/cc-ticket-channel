@@ -104,6 +104,15 @@ Both clients report how much of the account's plan is used, through `POST /v1/us
 
 Usage errors are logged once per kind and never affect tickets.
 
+## Worker availability
+
+The broker never gives new work to a worker that cannot do it. A worker is **unavailable** when it is offline (not connected and without a session pin), when its client reports it blocked, or when a quota window other than a Fable window is at 100% and has not reset yet. A window whose reset time has passed counts as reset. A Fable window at 100%, usage older than 6 hours and no usage report yet are only warnings.
+
+- **Blocked.** Usage reports may carry `"blocked": {"reason": "credits" | "billing" | "quota" | "rate_limit", "message", "since"}`, sent in every report until it clears. The Codex worker sets it when a turn fails for credits, billing, quota or rate limit; credits and billing clear only when a turn completes, and quota or rate limit also clear once every window is back under 100%. The Claude watcher sets `quota` when the Fable probe gets a general 429 rejection and clears it on a successful probe or status line headroom; a rejection for the Fable model alone becomes the Fable window at 100%, not a block.
+- **`list_workers`** shows for each worker `available`, `reason` (for example `out of credits since 2026-12-04T04:17Z` or `quota five_hour 100% until 2026-12-04T06:31Z`), `kind`, `until`, `since`, `warnings` and a short usage summary. Check `available` and `reason` before assigning.
+- **`assign_task`** refuses a new ticket for an unavailable worker with `409 worker unavailable: <reason>`. `force: true` assigns anyway and records an `assign_forced` event with who forced it; use it only on the operator's explicit instruction. Retries of an existing ticket and running tickets are not affected. Assigning to a worker that has never connected is refused too, unless forced.
+- **Dashboard.** Worker and Accounts cards show a badge ("Unavailable: out of credits", "Quota reached until 14:20") and the warnings. In the New ticket form an unavailable worker is greyed with its reason; choosing it offers **Send anyway**, which sends `force: true` (`POST /api/tickets`). Forced assignments appear as `assign_forced` in History.
+
 ## Remote MCP endpoint
 
 The broker can also serve MCP itself at `https://<host>/mcp` (Streamable HTTP, JSON responses). Clients connect by URL and install nothing locally. Start `serve` with `--public-url https://<host>` to enable the built-in OAuth server. Without that flag, `/mcp` accepts static bearer tokens only.

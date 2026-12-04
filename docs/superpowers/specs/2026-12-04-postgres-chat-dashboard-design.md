@@ -184,6 +184,8 @@ integers (`bigint`).
     after the ticket replays. `delivered_at` is set when `ws.send` succeeds.
 - `/mcp` gains the `reply` tool for every role. Instructions mention operator messages. Tool sets
   follow the role ("coordinator" or "worker"), never a literal actor ID.
+- `assign_task` takes an optional `force`, and new work for an unavailable worker is refused
+  (section 8, **Availability**). `list_workers` reports each worker's availability.
 - **`GET /v1/me`** with an actor's bearer key returns
   `{actor, coordinator, label, role: "coordinator"|"worker"}`. It needs no `X-Ticket-Session`
   and pins nothing, so a client can learn its role before it connects; a mismatched
@@ -233,8 +235,9 @@ cursor.
   - Results are newest first.
 - `GET /api/tickets/:id` returns `{ticket, events:[Event], messages:[Message]}`. The messages are
   those with that `ticket_id`.
-- `POST /api/tickets` takes `{id, worker, body}`. It runs the same path as A's `assign_task` and
-  returns the Ticket. Errors keep `operate()`'s messages and statuses.
+- `POST /api/tickets` takes `{id, worker, body, force?}`. It runs the same path as A's
+  `assign_task` (so an unavailable worker gives 409 unless `force: true`, audited with `by:
+  "operator"`; section 8) and returns the Ticket. Errors keep `operate()`'s messages and statuses.
 - `POST /api/tickets/:id/ack` runs the same path as `ack_result` and returns the Ticket.
 - `GET /api/events?kind=&ticket_id=&actor=&limit=&before_id=` returns
   `{events:[Event], next_before_id|null}`, newest first.
@@ -479,7 +482,10 @@ session). It is **not** an MCP tool and not reachable from Code Mode. The body i
   "spend":  { "used_usd": number >= 0 | null, "limit_usd": number > 0 | null,
               "period": "session" | "month" | "day" | null } | null,
   "tokens": { "input": int | null, "output": int | null, "total": int | null,
-              "period": "session" | "day" | "month" | null } | null }
+              "period": "session" | "day" | "month" | null } | null,
+  "blocked": { "reason": "credits" | "billing" | "quota" | "rate_limit",
+               "message": string (one line, <= 300 chars, no secrets),
+               "since": ISO time } | null }
 ```
 
 - Unknown fields are ignored and not stored. Missing nullable fields are null; a missing
@@ -488,6 +494,16 @@ session). It is **not** an MCP tool and not reachable from Code Mode. The body i
   `window_minutes` positive), `observed_at` at most 10 minutes ahead of the broker's clock, and
   `plan` at most 64 characters. Times are stored as UTC ISO strings.
 - The response is `{ok:true}`.
+- **`blocked`** says the client cannot work now. Each report is a full snapshot: the client keeps the
+  blocked state and sends it in every report until it clears; absent or `null` means not blocked.
+  It is stored with the report and in the samples. How the clients set and clear it:
+  - The Codex worker: a turn that fails for credits, billing, quota or rate limit sets it at once
+    (the message has token-like strings and environment values redacted, and control and format
+    characters removed). Credits and billing clear only when a turn completes; quota and
+    rate_limit also clear when every reported window is back under 100%.
+  - `channel.py`: the Fable probe's general 429 rejection sets `quota` ("Claude <claim> limit
+    reached"); a successful probe, or status-line headroom after `since`, clears it. A rejection
+    for the Fable model only is reported as the `seven_day_fable` window at 100%, not as a block.
 - Window ids: for Claude, `five_hour` ("5 hours") and `seven_day` ("7 days"). For Codex, the App
   Server rate-limit windows, labelled from `window_minutes`: 300 is "5 hours", 10080 is "7 days",
   otherwise "N minutes", "N hours" or "N days".
@@ -525,7 +541,41 @@ session). It is **not** an MCP tool and not reachable from Code Mode. The body i
   matches exactly (empty means all), `since` is an inclusive ISO time, and `limit` defaults to 500
   (at most 5000). When more remain, `next_since` is the last sample's time; the next page starts
   there, so de-duplicate by id.
-- SSE `event: usage` carries `{actor, account, usage}` after each stored report.
+- SSE `event: usage` carries `{actor, account, usage}` after each stored report, followed by a
+  `presence` event with the actor's Worker (so availability changes reach dashboards at once).
+
+**Availability** (`ts/availability.ts`). The owner's rule: never assign new work to a worker that
+is out of credits or has a quota window at 100%. The broker computes, for each worker,
+`{available, reason, kind, until, since, warnings[]}`, checking in this order:
+
+1. `offline`: not connected (an `/mcp` pin seen in the last 5 minutes counts as connected) and
+   not pinned. Reason "offline"; `since` is the last time it was seen.
+2. `credits`, `billing`, `quota` or `rate_limit`: `blocked` is set. Reason "out of credits",
+   "billing problem", "quota exhausted" or "rate limited" + " since 2026-12-04T04:17Z"; `since`
+   is `blocked.since`.
+3. `quota`: a window that is not a Fable window (its id does not contain "fable") has
+   `used_percent` >= 100 and `resets_at` null or in the future. Reason "quota five_hour 100%
+   until 2026-12-04T06:31Z"; `until` is the latest reset of such windows (null if one has none).
+   A window whose `resets_at` has passed counts as reset.
+4. Otherwise `available: true`, `kind: "ok"`, reason "ok".
+
+Warnings never block: a Fable window at 100% ("fable quota 100% until …"), usage older than 6 hours
+("usage stale (7h)") and no usage report yet ("no usage data").
+
+- `list_workers` (coordinator) returns per worker `id, online, account, usage, available, reason,
+  kind, until, since, warnings`, where `usage` is `{observed_at, age_seconds, windows:[{id,
+  label, used_percent, resets_at}], spend, blocked}` or null.
+- `/api/overview` workers (and SSE `presence`) and `/api/accounts` rows carry `available, reason,
+  kind, until, since, warnings`; an account row is judged from its freshest report alone.
+- `assign_task {id, worker, body, force?: boolean}`: a **new** ticket for an unavailable worker is
+  refused with 409 `{"error": "worker unavailable: <reason>"}` (the same text as an `/mcp` tool
+  error, and from Code Mode). `force: true` assigns anyway and writes an event `assign_forced`
+  `{worker, reason, by}` (actor and `by`: the coordinator's ID, or "operator" from the
+  dashboard). A retry of an existing ticket ID is answered as before, and running tickets are never
+  touched. The tool descriptions and instructions tell the coordinator to check `available` and
+  `reason` first and to force only on the operator's explicit instruction. Assigning to a worker
+  that never connected (offline) is therefore refused unless forced.
+- `POST /api/tickets` accepts `force: true`.
 
 **Dashboard.**
 
@@ -542,5 +592,12 @@ session). It is **not** an MCP tool and not reachable from Code Mode. The body i
 - No report reads "No usage reported yet" (muted). A report older than 30 minutes is muted and
   reads "stale · updated 2 h ago".
 - Worker cards get a Usage section after the counts with up to 3 meters on one row, the same
-  height on every card (reserved when empty). The overview has an **Accounts** card: one row per account with its
+  height on every card (reserved when empty).
+- Availability badges on worker cards and Accounts cards: "Unavailable: out of credits" (credits
+  or billing), "Quota reached until <time>" (quota or rate_limit, with the date when it is not
+  today), or "Unavailable"; the warnings show below in muted text. An offline worker shows
+  "Offline" in the New ticket form. In that form an unavailable worker is greyed with its reason;
+  choosing it shows the reason and a **Send anyway** checkbox, and only then can the ticket be
+  sent, with `force: true`. A 409 from the broker selects that state too. Forced assignments show
+  as `assign_forced` in History. The overview has an **Accounts** card: one row per account with its
   meters, the actors using it and the updated time, and a "Show as table" view of the same numbers.
