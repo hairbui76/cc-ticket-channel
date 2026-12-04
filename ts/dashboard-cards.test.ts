@@ -218,6 +218,8 @@ describe("worker cards CSS", () => {
     expect(subgrid).toContain(`.worker-card { display: grid; grid-template-rows: subgrid; grid-row: span ${WORKER_CARD_SECTIONS.length};`);
     // The usage section's head and body are two of the card rows.
     expect(subgrid).toContain(".worker-card > .usage { grid-template-rows: subgrid; grid-row: span 2; }");
+    // The rings sit at the top of the usage body, not centred, so they line up across a row too.
+    expect(css).toContain("\n.worker-card .usage-body:has(> .meters) { align-items: start; }");
   });
 
   test("fallback without subgrid: fixed minimum heights for the variable blocks", () => {

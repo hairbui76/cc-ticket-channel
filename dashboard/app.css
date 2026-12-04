@@ -402,6 +402,8 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 .worker-card > * { min-width: 0; }
 .model-config-note { display: grid; gap: 5px; min-width: 0; }
 .worker-card > .model-config-note { margin-top: -5px; }
+/* Rings at the top of the usage body, so a meter label on two lines never moves a card's rings. */
+.worker-card .usage-body:has(> .meters) { align-items: start; }
 @supports (grid-template-rows: subgrid) {
   @media (width >= 720px) {
     .cards { grid-auto-rows: auto; }
