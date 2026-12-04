@@ -239,6 +239,22 @@ CREATE TABLE released_sessions (
 CREATE UNIQUE INDEX released_sessions_stopped ON released_sessions(actor) WHERE stopped;
 `,
   },
+  {
+    // File leases (ts/leases.ts): the paths (normalized globs) a ticket declared it will edit. A lease
+    // is active while released_at is null and its ticket is not acknowledged; ack_result releases it
+    // ("acked"), and so does the coordinator's release_lease ("released"). actor and released_by
+    // name actors (rename-actor covers both).
+    version: 10,
+    sql: `
+CREATE TABLE ticket_leases (
+  ticket_id text PRIMARY KEY REFERENCES tickets(id), actor text NOT NULL,
+  paths text[] NOT NULL CHECK (cardinality(paths) BETWEEN 1 AND 50),
+  created_at timestamptz NOT NULL DEFAULT now(), released_at timestamptz, released_by text,
+  release_reason text CHECK (release_reason IN ('acked','released')),
+  CHECK ((released_at IS NULL) = (release_reason IS NULL)));
+CREATE INDEX ticket_leases_active ON ticket_leases(actor) WHERE released_at IS NULL;
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */
@@ -297,6 +313,8 @@ export type Ticket = {
   seq: number; id: string; worker: string; body: string; status: Status; result: string | null;
   acknowledged: number; created_at: string | null; claimed_at: string | null;
   finished_at: string | null; acked_at: string | null;
+  /** The globs the ticket declared it will edit (its lease's paths), or null. */
+  paths: string[] | null;
 };
 export type Event = { id: number; at: string; kind: string; actor: string; ticket_id: string | null; data: unknown };
 export type Message = {
@@ -304,14 +322,16 @@ export type Message = {
   ticket_id: string | null; delivered_at: string | null;
 };
 
-export const TICKET_COLUMNS = "seq,id,worker,body,status,result,acknowledged,created_at,claimed_at,finished_at,acked_at";
+/** Ticket columns for SELECT and RETURNING; paths comes from the ticket's lease (migration 10). */
+export const TICKET_COLUMNS = "seq,id,worker,body,status,result,acknowledged,created_at,claimed_at,finished_at,acked_at,"
+  + "(SELECT l.paths FROM ticket_leases l WHERE l.ticket_id = tickets.id) AS paths";
 
 export function ticketRow(row: any): Ticket {
   return {
     seq: Number(row.seq), id: row.id, worker: row.worker, body: row.body, status: row.status,
     result: row.result ?? null, acknowledged: row.acknowledged ? 1 : 0,
     created_at: iso(row.created_at), claimed_at: iso(row.claimed_at),
-    finished_at: iso(row.finished_at), acked_at: iso(row.acked_at),
+    finished_at: iso(row.finished_at), acked_at: iso(row.acked_at), paths: row.paths ?? null,
   };
 }
 

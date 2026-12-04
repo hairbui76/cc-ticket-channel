@@ -5,6 +5,8 @@ import type { ServerWebSocket } from "bun";
 import { Auth, Identity, RequestError, isObject, storableText } from "./auth";
 import { CodeEngine } from "./code-mode";
 import { SAMPLE_EVERY_MS, type Usage, type UsageReport } from "./usage";
+import { type Conflict, LEASE_LOCK, LeaseConflict, conflictsWith, leaseOf, leasesHeld, parsePaths, queueDepths, releaseLease, suggestion,
+  writeLease } from "./leases";
 import { type PriceRow, type TokenBatch, type TokensResult, insertTokens, parsePrices, readPrices, withTokens, writePrices } from "./tokens";
 import { type Availability, availability } from "./availability";
 import {
@@ -189,8 +191,10 @@ export function usageRow(row: any): Usage {
   return { ...row.data, observed_at: iso(row.observed_at)!, received_at: iso(row.received_at)! };
 }
 
-const allTools = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "claim_task", "finish_task", "ack_result", "reply"]);
-export const aTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "ack_result", "reply"]);
+const allTools = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "claim_task", "finish_task", "ack_result",
+  "release_lease", "reply"]);
+export const aTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "ack_result",
+  "release_lease", "reply"]);
 export const workerTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "claim_task", "finish_task", "reply"]);
 const missing = () => new RequestError(404, "Ticket not found");
 
@@ -416,9 +420,13 @@ export class Broker {
     if (op === "list_workers") {
       if (!lead) throw new RequestError(403, "Coordinator only");
       const now = Date.now();
+      // Each worker's active leases and queued tickets, so follow-ups can go to the lease holder.
+      const leases = await leasesHeld(db);
+      const depths = await queueDepths(db);
       return { workers: (await this.workerList()).map(w => ({ id: w.id, online: w.online, account: w.account,
         usage: usageSummary(w.usage, now), available: w.available, reason: w.reason, kind: w.kind, until: w.until,
-        since: w.since, warnings: w.warnings, model_config: w.model_config })) };
+        since: w.since, warnings: w.warnings, model_config: w.model_config,
+        leases: leases.get(w.id) ?? [], queue_depth: depths.get(w.id) ?? 0 })) };
     }
     if (op === "list_tasks") {
       const limit = args.limit === undefined ? 30 : args.limit;
@@ -427,7 +435,8 @@ export class Broker {
           || typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
         throw new RequestError(400, "Expected limit 1..100 and a nonnegative safe integer offset");
       }
-      const columns = "seq,id,worker,status,acknowledged,created_at,claimed_at,finished_at,acked_at";
+      const columns = "seq,id,worker,status,acknowledged,created_at,claimed_at,finished_at,acked_at,"
+        + "(SELECT l.paths FROM ticket_leases l WHERE l.ticket_id = tickets.id) AS paths";
       const rows = lead
         ? await db.unsafe(`SELECT ${columns} FROM tickets ORDER BY seq DESC LIMIT $1 OFFSET $2`, [limit, offset])
         : await db.unsafe(`SELECT ${columns} FROM tickets WHERE worker=$1 ORDER BY seq DESC LIMIT $2 OFFSET $3`, [actor, limit, offset]);
@@ -447,30 +456,67 @@ export class Broker {
       }
       const body = requiredText(args, "body", 8000);
       if (args.force !== undefined && typeof args.force !== "boolean") throw new RequestError(400, "force must be a boolean");
+      const paths = parsePaths(args.paths);
       // New work only goes to an available worker; force overrides on the operator's instruction.
       // A retry of an existing ticket ID is answered as before, whatever the worker's state.
       let forced: string | null = null;
-      if (!(await this.lookup(db, id))) {
+      const existing = await this.lookup(db, id);
+      if (existing && (existing.worker !== worker || existing.body !== body)) {
+        throw new RequestError(409, "ID already belongs to a different assignment");
+      }
+      if (!existing) {
         const state = await this.availabilityOf(db, worker);
         if (!state.available) {
           if (args.force !== true) throw new RequestError(409, `worker unavailable: ${state.reason}`);
           forced = state.reason;
         }
       }
+      // Leases: paths overlapping another actor's active lease are refused, unless forced. The
+      // holder itself may take them (a follow-up). Assignments with paths take turns on a lock.
+      // A retry of an acknowledged ticket is answered as before: no check, no lease.
+      const leases = paths !== null && !existing?.acknowledged;
+      let leaseForced: Conflict[] | null = null;
+      if (leases) {
+        await db`SELECT pg_advisory_xact_lock(${LEASE_LOCK})`;
+        const conflicts = await conflictsWith(db, id, worker, paths);
+        if (conflicts.length) {
+          if (args.force !== true) {
+            const holders = new Set(conflicts.map(c => c.actor));
+            let holder = null;
+            if (holders.size === 1) {
+              const [{ n }] = await db`SELECT count(*)::int AS n FROM tickets WHERE worker=${conflicts[0].actor} AND status='queued'`;
+              holder = { available: (await this.availabilityOf(db, conflicts[0].actor)).available, queued: n as number };
+            }
+            throw new LeaseConflict(conflicts, suggestion(conflicts, holder));
+          }
+          leaseForced = conflicts;
+        }
+      }
+      if (existing) {
+        // A retry keeps the lease, or refreshes its paths when they are sent again (audited when forced).
+        if (!leases) return existing;
+        await writeLease(db, id, worker, paths!);
+        if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
+        return (await this.lookup(db, id))!;
+      }
       const [created] = await db.unsafe(
         `INSERT INTO tickets(id,worker,body) VALUES ($1,$2,$3) ON CONFLICT (id) DO NOTHING RETURNING ${TICKET_COLUMNS}`,
         [id, worker, body]);
-      if (created) {
-        await this.event(ctx, "assigned", by, id, { worker, body });
-        if (forced !== null) await this.event(ctx, "assign_forced", by, id, { worker, reason: forced, by });
-        ctx.out.push({ type: "ticket", delivery: delivery({ id, worker, status: "queued" }) });
-        return ticketRow(created);
+      if (!created) {
+        // A concurrent assignment of the same ID won: answered like a retry.
+        const row = (await this.lookup(db, id))!;
+        if (row.worker !== worker || row.body !== body) throw new RequestError(409, "ID already belongs to a different assignment");
+        if (!leases) return row;
+        await writeLease(db, id, worker, paths!);
+        if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
+        return (await this.lookup(db, id))!;
       }
-      const row = (await this.lookup(db, id))!;
-      if (row.worker !== worker || row.body !== body) {
-        throw new RequestError(409, "ID already belongs to a different assignment");
-      }
-      return row;
+      if (leases) await writeLease(db, id, worker, paths!);
+      await this.event(ctx, "assigned", by, id, { worker, body, ...(paths ? { paths } : {}) });
+      if (forced !== null) await this.event(ctx, "assign_forced", by, id, { worker, reason: forced, by });
+      if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
+      ctx.out.push({ type: "ticket", delivery: delivery({ id, worker, status: "queued" }) });
+      return { ...ticketRow(created), paths };
     }
     const row = await this.lookup(db, id);
     if (!row || (!lead && row.worker !== actor)) throw missing();
@@ -483,9 +529,18 @@ export class Broker {
         WHERE id=$1 AND status IN ('done','failed') AND NOT acknowledged RETURNING ${TICKET_COLUMNS}`, [id]);
       if (acked) {
         await this.event(ctx, "acked", by, id);
+        // Acknowledging ends the ticket's lease.
+        await releaseLease(db, id, by, "acked");
         return ticketRow(acked);
       }
       return { ...row, acknowledged: 1 };
+    }
+    if (op === "release_lease") {
+      if (!lead) throw new RequestError(403, "Coordinator only");
+      // For example after merging a ticket's work: its paths are free for other workers again.
+      const released = await releaseLease(db, id, by, "released");
+      if (released) await this.event(ctx, "lease_released", by, id, { ticket: id, worker: row.worker, reason: "released" });
+      return { id, released, lease: await leaseOf(db, id) };
     }
     if (row.worker !== actor) throw new RequestError(403, "Assigned worker only");
     if (op === "claim_task") {

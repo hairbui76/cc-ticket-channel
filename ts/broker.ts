@@ -9,6 +9,7 @@ import { migrateSqlite } from "./migrate-sqlite";
 import { readUsage } from "./usage";
 import { MODEL_CONFIG_MAX_BYTES, readModelConfig } from "./model-config";
 import { readTokens } from "./tokens";
+import { errorBody } from "./leases";
 import { OAuthServer, SCOPE, validPublicUrl } from "./oauth";
 import { Notifier, normalizeNotifySettings } from "./notify";
 import { TelegramService, type TelegramFileConfig, readTelegramConfig } from "./telegram";
@@ -144,7 +145,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         { coordinator: auth.coordinator, label: remote.coordinatorLabel ?? auth.coordinator });
     } catch (error) {
       if (error instanceof RequestError && error.status === 401) return challenge(error.message, cors);
-      if (error instanceof RequestError) return Response.json({ error: error.message }, { status: error.status, headers: cors });
+      if (error instanceof RequestError) return Response.json(errorBody(error), { status: error.status, headers: cors });
       throw error;
     }
   }
@@ -206,7 +207,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         catch { throw new RequestError(400, "Invalid JSON"); }
         return Response.json(await broker.dispatch(identity, tool ? tool[1] : "", args, session));
       } catch (error) {
-        if (error instanceof RequestError) return Response.json({ error: error.message }, { status: error.status });
+        if (error instanceof RequestError) return Response.json(errorBody(error), { status: error.status });
         console.error("Ticket broker request failed", error instanceof Error ? error.name : "Unknown error");
         return Response.json({ error: "Internal broker error" }, { status: 500 });
       }
