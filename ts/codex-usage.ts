@@ -2,7 +2,53 @@
 // the broker as a POST /v1/usage body. Shapes follow `codex app-server generate-json-schema`
 // (GetAccountRateLimitsResponse, AccountRateLimitsUpdatedNotification, GetAccountResponse,
 // GetAccountTokenUsageResponse).
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { isObject } from "./auth";
+import { tokenCount, type Billing, type TokenCounts } from "./token-queue";
+
+export function codexTokenBilling(env: Record<string, string | undefined> = process.env): Billing {
+  try {
+    const auth: unknown = JSON.parse(readFileSync(join(env.CODEX_HOME || join(homedir(), ".codex"), "auth.json"), "utf8"));
+    if (isObject(auth) && (auth.auth_mode === "apikey"
+      || (auth.auth_mode === undefined && !isObject(auth.tokens) && (auth.OPENAI_API_KEY || env.OPENAI_API_KEY)))) return "api_key";
+  } catch { /* no readable auth mode */ }
+  return "subscription";
+}
+
+export type CodexTokenTotals = {
+  input: number; cached: number; written: number | null; output: number; reasoning: number; total: number;
+};
+export const ZERO_CODEX_TOKENS: CodexTokenTotals = { input: 0, cached: 0, written: 0, output: 0, reasoning: 0, total: 0 };
+
+/** Codex 0.173.0 thread/tokenUsage/updated tokenUsage.total. The last breakdown is one response. */
+export function codexTokenTotals(value: unknown): CodexTokenTotals | undefined {
+  if (!isObject(value)) return;
+  const input = tokenCount(value.inputTokens);
+  const cached = tokenCount(value.cachedInputTokens);
+  const written = tokenCount(value.cacheWriteInputTokens);
+  const output = tokenCount(value.outputTokens);
+  const reasoning = tokenCount(value.reasoningOutputTokens);
+  const total = tokenCount(value.totalTokens);
+  if (input !== null && cached !== null && output !== null && reasoning !== null && total !== null) {
+    return { input, cached, written, output, reasoning, total };
+  }
+}
+
+export function codexTokenDelta(start: CodexTokenTotals, end: CodexTokenTotals): TokenCounts | undefined {
+  const input = end.input - start.input;
+  const cached = end.cached - start.cached;
+  const written = end.written === null ? null : end.written - (start.written ?? 0);
+  const output = end.output - start.output;
+  const reasoning = end.reasoning - start.reasoning;
+  const total = end.total - start.total;
+  // Responses usage counts cache reads and writes inside input_tokens, and reasoning inside
+  // output_tokens. A repeated total (such as a rate limit notification) adds no spend.
+  if ([input, cached, written ?? 0, output, reasoning, total].some(value => value < 0)) return;
+  return { input: Math.max(0, input - cached - (written ?? 0)), cached_input: cached, cache_creation: written,
+    output, reasoning, source_total: total };
+}
 
 type Json = Record<string, unknown>;
 export type UsageWindow = { id: string; label: string; used_percent: number; resets_at: string | null; window_minutes: number | null };

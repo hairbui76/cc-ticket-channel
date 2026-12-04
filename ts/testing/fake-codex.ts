@@ -22,6 +22,7 @@
 // Threads it starts are remembered in $FAKE_CODEX_LOG.threads, so thread/resume works across runs.
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { CODEX_TOKEN_NOTIFICATION } from "./fake-token-frames";
 
 const log = process.env.FAKE_CODEX_LOG!;
 const threads = log + ".threads";
@@ -50,6 +51,17 @@ let models = [baseModel, alternateModel, { id: "plain", model: "plain-model", di
   isDefault: false, supportedReasoningEfforts: [], defaultReasoningEffort: "none" }];
 let rateReads = 0;
 const RESETS = 1_800_000_000;
+const tokenSamples = process.env.FAKE_CODEX_TOKEN_SAMPLES === "1";
+const special = CODEX_TOKEN_NOTIFICATION.params.tokenUsage;
+const tokenFields = Object.keys(special.total) as (keyof typeof special.total)[];
+let cumulative = { ...special.total };
+for (const field of tokenFields) cumulative[field] = 0;
+
+function tokenUpdate(turnId: string, last: typeof special.total, add = true) {
+  if (add) for (const field of tokenFields) cumulative[field] += last[field];
+  send({ ...CODEX_TOKEN_NOTIFICATION, params: { threadId: thread, turnId,
+    tokenUsage: { ...special, total: cumulative, last } } });
+}
 
 function note(method: string) {
   appendFileSync(log, JSON.stringify({ pid, method, params: {} }) + "\n");
@@ -62,6 +74,12 @@ function send(message: Record<string, unknown>) {
 function complete(status: string, answer?: string) {
   if (!running) return;
   const { id } = running;
+  if (tokenSamples) {
+    const first = { ...special.total };
+    for (const field of tokenFields) first[field] -= special.last[field];
+    tokenUpdate(id, first);
+    tokenUpdate(id, special.last);
+  }
   if (answer) {
     send({ method: "item/completed", params: { threadId: thread, turnId: id,
       item: { type: "agentMessage", phase: "commentary", text: "Working" } } });
@@ -90,6 +108,10 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     else {
       thread = params.threadId;
       reply({ thread: { id: thread }, model: "base-model", reasoningEffort: configuredEffort ?? "medium", modelProvider: "openai" });
+      if (tokenSamples && !params.excludeTurns) {
+        cumulative = { ...special.total };
+        tokenUpdate("prior-turn", special.last, false);
+      }
     }
   } else if (method === "turn/start") {
     if (params.threadId !== thread) { fail("unknown thread"); continue; }

@@ -2,6 +2,25 @@
 // and `agy models` (a fallback model list when ACP advertises none). The parsers are pure and never
 // throw; the runner starts a program without a shell, with a timeout and an output cap.
 import { spawn } from "node:child_process";
+import { isObject } from "./auth";
+import { tokenCount, type TokenCounts } from "./token-queue";
+
+/**
+ * The agy 1.5.24 session/prompt result. Input excludes cache reads and writes.
+ * The staged total equals input + output + cache reads. We treat thoughtTokens as
+ * already included in outputTokens and report it only as informational reasoning.
+ */
+export function acpPromptTokenCounts(usage: unknown): TokenCounts | undefined {
+  if (!isObject(usage)) return;
+  const counts = {
+    input: tokenCount(usage.inputTokens), cached_input: tokenCount(usage.cachedReadTokens),
+    cache_creation: tokenCount(usage.cachedWriteTokens), output: tokenCount(usage.outputTokens),
+    reasoning: tokenCount(usage.thoughtTokens),
+  };
+  const total = tokenCount(usage.totalTokens);
+  if (total === null && Object.values(counts).every(value => value === null)) return;
+  return { ...counts, ...(total === null ? {} : { source_total: total }) };
+}
 
 export type ModelFamily = "gemini" | "other";
 export type AgentWindow = {

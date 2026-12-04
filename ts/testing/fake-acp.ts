@@ -30,6 +30,7 @@
 // Both log {method: "cli usage" | "cli models"}.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { AGY_PROMPT_RESPONSE } from "./fake-token-frames";
 
 const log = process.env.FAKE_ACP_LOG!;
 const store = log + ".sessions";
@@ -130,6 +131,8 @@ async function prompt(id: unknown, params: any) {
   save(sessionId, text);
   const ticket = /^Ticket (\S+)/.exec(text)?.[1] ?? "chat";
   const has = (word: string) => new RegExp(`\\b${word}\\b`).test(text);
+  const promptUsage = process.env.FAKE_ACP_NO_TOKEN_USAGE === "1" ? undefined
+    : process.env.FAKE_ACP_AGY_TOKENS === "1" ? AGY_PROMPT_RESPONSE.result.usage : usage;
   const done = async (answer: string) => {
     chunk(sessionId, "Working");
     if (!yolo) {
@@ -139,12 +142,12 @@ async function prompt(id: unknown, params: any) {
           { optionId: "allow-always", name: "Always allow", kind: "allow_always" }] });
       if (permission?.outcome?.outcome !== "selected" || !String(permission.outcome.optionId).startsWith("allow")) {
         chunk(sessionId, "Denied");
-        return reply(id, { stopReason: "end_turn", usage });
+        return reply(id, { stopReason: "end_turn", usage: promptUsage });
       }
     }
     update(sessionId, { sessionUpdate: "tool_call", toolCallId: "t1", title: "Read file", kind: "read", status: "completed" });
     chunk(sessionId, answer);
-    reply(id, { stopReason: "end_turn", usage, _meta: { quota: { token_count: { input_tokens: 10, output_tokens: 5 } } } });
+    reply(id, { stopReason: "end_turn", usage: promptUsage, _meta: { quota: { token_count: { input_tokens: 10, output_tokens: 5 } } } });
   };
   if (process.env.FAKE_ACP_UNKNOWN === "1") {
     send({ method: "_fake/telemetry", params: { sessionId, value: 1 } });

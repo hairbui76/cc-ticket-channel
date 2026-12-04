@@ -11,7 +11,8 @@ import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { AppServerExited, CodexSession, modelConfigText, type ModelCatalog, type ModelOption,
   type ModelSelection, type Outcome } from "./codex-app-server";
 import { parseSandbox, SANDBOX_USAGE, sandboxOptions, type SandboxConfig } from "./codex-sandbox";
-import { UsageReporter, type UsageBody } from "./codex-usage";
+import { codexTokenBilling, UsageReporter, type UsageBody } from "./codex-usage";
+import { TokenQueue } from "./token-queue";
 
 type Credential = {
   renewable: boolean;
@@ -197,6 +198,7 @@ class Worker {
   exitCode?: number;
   private abort = new AbortController();
   private signal = this.abort.signal;
+  private readonly tokens: TokenQueue;
   private modelCatalog?: ModelCatalog;
   private modelOverride = NO_MODEL_OVERRIDE;
   private appliedModelRequest: string | null = null;
@@ -217,6 +219,17 @@ class Worker {
   onOutcome?: (outcome: Outcome) => void;
 
   constructor(private options: Options, private session: CodexSession, external: AbortSignal) {
+    this.tokens = new TokenQueue({
+      broker: options.broker, socket: options.socket, billing: codexTokenBilling(), log: report,
+      state: { path: options.threadFile, actor: options.actor, account: options.account },
+      authorize: async () => {
+        const key = await options.credential.get();
+        return { headers: this.headers(key), invalidate: () => options.credential.invalidate(key) };
+      },
+      onPinned: () => this.endSession("pinned"),
+    });
+    session.onTokens = event => this.tokens.enqueue(event);
+    this.signal.addEventListener("abort", () => this.tokens.stop(), { once: true });
     if (external.aborted) this.abort.abort();
     else external.addEventListener("abort", () => this.abort.abort(), { once: true });
     session.onAccountChanged = () => this.refreshModels();
@@ -616,6 +629,7 @@ class Worker {
       let waitingForPong = false;
       ws.on("open", () => {
         report(`Connected as ${this.options.actor}`);
+        this.tokens.start();
         const first = this.onFirstConnect;
         this.onFirstConnect = undefined;
         first?.();
@@ -676,6 +690,7 @@ class Worker {
   private endSession(kind: SessionEnd, detail?: string) {
     if (this.ended) return;
     this.ended = kind;
+    this.tokens.stop(true);
     this.exitCode = kind === "reset" ? EXIT_SESSION_RESET : EXIT_PINNED_ELSEWHERE;
     report(kind === "reset"
       ? "Session was reset by the operator. Not reconnecting; restart the worker to pin a new session."
