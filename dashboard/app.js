@@ -193,7 +193,9 @@ for (const item of themeItems) {
 }
 
 document.addEventListener("click", event => {
-  if (!themeToggle.parentElement.contains(event.target)) closeThemeMenu();
+  if (themeToggle.parentElement.contains(event.target)) return;
+  const active = document.activeElement;
+  closeThemeMenu(active === null || active === document.body || themeMenu.contains(active));
 });
 const closeThemeOnViewportChange = () => closeThemeMenu(themeMenu.contains(document.activeElement));
 window.addEventListener("resize", closeThemeOnViewportChange);
