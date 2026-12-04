@@ -23,6 +23,11 @@
 //   symbolic link cannot be pinned: the layout refuses it (fail closed);
 // - ~/.local (the claude binary), ~/.bun/bin, ~/ctc-runtime and ~/.config/ticket-test are read-only;
 // - new PID, IPC, UTS and cgroup namespaces, a fresh /proc, /dev and /tmp; /run/user is empty;
+// - Goal 12 ask_master: the session's own ask-bridge directory (<state dir>/ask/<session>, holding the bridge's
+//   Unix socket) is bound read-only to /run/user/<uid>/ticket-ask (askMountDir), after the /run/user tmpfs.
+//   Connecting to a socket needs no write access to its mount, so the relay can reach the bridge while the
+//   session can neither remove nor replace the socket. The state dir stays masked, so no session sees
+//   another session's ask directory;
 // - an allow-listed environment (sessionEnvAllow): no TICKET_*, no agent sockets, no other secrets.
 // Readable on purpose: ~/.config/ticket-test (the TEST database URL, for the test suites) and the
 // session's own Claude credential (claude needs it). Every lookup error fails closed: a path the layout
@@ -35,7 +40,7 @@
 // file it reads is ~/.ssh/config, for the github.com IdentityFile.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, constants, lstatSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, type Stats, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, type Stats, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /** The worker exits with this status when the sandbox is required but does not work (not retried by systemd). */
@@ -86,6 +91,17 @@ export const STARTUP_DIRS = [".config/environment.d", ".config/autostart", ".con
 /** bash runs the first of these that exists and is readable for a login shell. */
 const BASH_LOGIN_CHAIN = [".bash_profile", ".bash_login", ".profile"] as const;
 const LXD_INSTALLER_SOCKET = "/run/lxd-installer.socket";
+/** The session's ask-bridge directory is bound here, under /run/user/<uid> (an empty tmpfs otherwise). */
+export const ASK_MOUNT_NAME = "ticket-ask";
+/** The bridge's socket name in its directory (ts/ask-bridge.ts). */
+export const ASK_SOCKET_NAME = "s";
+/** Where the session's ask-bridge directory appears inside the sandbox. */
+export function askMountDir(uid: number | undefined = process.getuid?.()): string {
+  if (uid === undefined) throw new Error("The sandbox needs a uid for the ask_master socket directory");
+  return `/run/user/${uid}/${ASK_MOUNT_NAME}`;
+}
+/** TICKET_ASK_SOCKET inside the sandbox. */
+export const askSocketInside = (uid?: number) => join(askMountDir(uid), ASK_SOCKET_NAME);
 /** The system directories sandboxArgs() mounts an empty tmpfs on. */
 const SANDBOX_TMPFS = ["/tmp", "/var/tmp", "/dev/shm", "/run/user"] as const;
 /**
@@ -110,6 +126,11 @@ export type SandboxPaths = {
   hide?: string[];
   /** The bwrap binary, /usr/bin/bwrap by default. */
   bwrap?: string;
+  /**
+   * The session's ask-bridge directory (Goal 12), a directory inside the state dir: bound read-only to
+   * askMountDir() inside the sandbox. Absent: no ask_master socket in the session.
+   */
+  askDir?: string;
 };
 
 /**
@@ -140,6 +161,8 @@ export type SandboxLayout = {
    */
   pins: string[];
   cwd: string;
+  /** The session's ask-bridge directory (real path), when it has one. */
+  ask?: string;
 };
 
 const MISSING = new Set(["ENOENT", "ENOTDIR"]);
@@ -458,10 +481,27 @@ export function sandboxLayout(paths: SandboxPaths): SandboxLayout {
   const pins = pinned.sort((a, b) => a.split("/").length - b.split("/").length || (a < b ? -1 : a > b ? 1 : 0));
 
   if (within(empty, claudeHome)) throw new Error(`The empty mask file ${empty} lies inside the Claude config directory ${claudeHome}`);
+  const ask = paths.askDir === undefined ? undefined : askDirectory(stateDir, paths.askDir, claudeHome);
   // Last, once every check passed: a refused layout leaves nothing behind.
   emptyFile(stateDir);
   return { empty, maskedDirs, maskedFiles, claudeHome, ssh: { dir: sshDir, kept }, readOnly: finalReadOnly,
-    placeholderFiles: finalFiles, placeholderDirs: finalDirs, pins, cwd };
+    placeholderFiles: finalFiles, placeholderDirs: finalDirs, pins, cwd, ...(ask ? { ask } : {}) };
+}
+
+/**
+ * The session's ask-bridge directory: a real directory (no symbolic link from the state dir down) of this
+ * uid, strictly inside the masked state dir and outside the Claude config dir, so that only the session
+ * it is bound into can reach it. Fails closed.
+ */
+function askDirectory(stateDir: string, askDir: string, claudeHome: string): string {
+  if (!isAbsolute(askDir)) throw new Error(`The ask_master directory must be absolute: ${askDir}`);
+  const path = resolve(askDir);
+  if (path === stateDir || !within(path, stateDir)) throw new Error(`The ask_master directory ${path} does not lie inside the state directory ${stateDir}`);
+  const stat = protectable(stateDir, path);
+  if (!stat || !stat.isDirectory()) throw new Error(`The ask_master directory ${path} is not a directory`);
+  if (process.getuid !== undefined && stat.uid !== process.getuid()) throw new Error(`The ask_master directory ${path} belongs to another user`);
+  if (within(path, claudeHome) || within(claudeHome, path)) throw new Error(`The ask_master directory ${path} overlaps the Claude config directory`);
+  return path;
 }
 
 /**
@@ -478,10 +518,14 @@ export function sandboxArgs(paths: SandboxPaths): string[] {
     "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
     "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
   ];
+  let runUser = false;
   for (const dir of ["/var/tmp", "/dev/shm", "/run/user"]) {
     const real = existing(dir);
     if (dir === "/dev/shm" || (real && isDir(real))) args.push("--tmpfs", dir === "/dev/shm" ? dir : real!);
+    if (dir === "/run/user" && real && isDir(real)) runUser = true;
   }
+  // The ask bind's target lies in the /run/user tmpfs: without it bwrap would create it on the host.
+  if (layout.ask && !runUser) throw new Error("The ask_master socket needs /run/user, which does not exist on this machine");
   if (lstatOrMissing(LXD_INSTALLER_SOCKET)) args.push("--ro-bind", layout.empty, LXD_INSTALLER_SOCKET);
   for (const dir of layout.pins) {
     // A missing one becomes an empty tmpfs: whatever a session writes there never reaches the host.
@@ -505,6 +549,8 @@ export function sandboxArgs(paths: SandboxPaths): string[] {
   }
   for (const file of layout.placeholderFiles) args.push("--ro-bind", layout.empty, file);
   for (const dir of layout.placeholderDirs) args.push("--tmpfs", dir, "--remount-ro", dir);
+  // After the /run/user tmpfs: bwrap creates the target directories inside that tmpfs, not on the host.
+  if (layout.ask) args.push("--ro-bind", layout.ask, askMountDir());
   args.push("--chdir", layout.cwd, "--");
   return args;
 }
@@ -554,18 +600,27 @@ export type SandboxCheck = { ok: true } | { ok: false; reason: string };
 
 /** The prefix of every canary file the self-check creates (and removes again). */
 export const CANARY_PREFIX = ".ticket-sandbox-canary-";
+/**
+ * The prefix of the ask_master canary directory in <state dir>/ask. With its 8 hex digits the name is no longer
+ * than a session's directory name there (16 hex digits), so a state dir that fits the canary's socket path fits
+ * every session's.
+ */
+export const ASK_CANARY_PREFIX = "canary-";
+/** sun_path is 108 bytes on Linux, including the terminating NUL (as in ts/ask-bridge.ts). */
+const SOCKET_PATH_LIMIT = 107;
 
 /**
  * One probe check, run inside the sandbox. Every path a check names is a canary of this run, never a
  * real file: "absent" must not exist, "masked" must read as empty, "present" must hold the run's token,
  * "writable" must be creatable and "readonly" must not be. The probe prints the numbers of failed checks.
  */
-type Check = { kind: "absent" | "masked" | "present" | "writable" | "readonly" | "env" | "proc"; path: string; label: string };
+type Check = { kind: "absent" | "masked" | "present" | "writable" | "readonly" | "env" | "proc" | "connect"; path: string; label: string };
 
 // Inside the sandbox: the probe opens, creates and tests canaries only, and never prints a path's
 // contents or an environment value, only check numbers. noclobber (set -C): it never truncates a file.
 // The writes run in a subshell: a failed redirection of the special builtin ":" exits dash. A masked
 // canary passes only when it can be read and is empty: a read error is a failure, not zero bytes.
+// "connect" opens a Unix socket connection with the worker's own bun ($SANDBOX_PROBE_BUN) and sends nothing.
 const PROBE = `
 set -C
 token=$1; shift
@@ -583,6 +638,9 @@ for spec; do
         || failed="$failed $i" ;;
     proc)
       [ ! -e "/proc/$p" ] || failed="$failed $i" ;;
+    connect)
+      "$SANDBOX_PROBE_BUN" -e 'const s = require("node:net").createConnection(process.argv.at(-1)); s.on("connect", () => process.exit(0)); s.on("error", () => process.exit(1)); setTimeout(() => process.exit(1), 5000)' "$p" >/dev/null 2>&1 \\
+        || failed="$failed $i" ;;
   esac
 done
 echo "SANDBOX-PROBE:$failed"
@@ -683,11 +741,46 @@ class Canaries {
     try { return this.place(dir, suffix); } catch { return undefined; }
   }
 
+  /** The ask_master canary: its directory, and the listener on its socket. */
+  private ask?: { dir: string; socket: string; listener?: { stop(force?: boolean): void } };
+
+  /**
+   * The ask_master canary (Goal 12): a new 0700 directory <state dir>/ask/<ASK_CANARY_PREFIX><8 hex> with a
+   * Unix socket listening in it, like a session's ask bridge. Bun.listen binds synchronously, and the kernel
+   * completes a connection into the backlog while this process waits for the probe. Throws a message.
+   */
+  placeAskSocket(stateDir: string): { dir: string; socket: string } {
+    const parent = join(stateDir, "ask");
+    const dir = join(parent, ASK_CANARY_PREFIX + randomBytes(4).toString("hex"));
+    const socket = join(dir, ASK_SOCKET_NAME);
+    try {
+      mkdirSync(parent, { recursive: true, mode: 0o700 });
+      mkdirSync(dir, { mode: 0o700 });
+    } catch (error) {
+      throw new Error(`cannot create the ask_master canary in ${parent}: ${(error as NodeJS.ErrnoException).code ?? "error"}`);
+    }
+    this.ask = { dir, socket };
+    if (Buffer.byteLength(socket) > SOCKET_PATH_LIMIT) {
+      throw new Error(`the ask_master socket path ${socket} is longer than ${SOCKET_PATH_LIMIT} bytes; use a shorter --state-dir`);
+    }
+    try {
+      this.ask.listener = Bun.listen({ unix: socket, socket: { data() {}, open(client) { client.end(); } } });
+    } catch (error) {
+      throw new Error(`cannot listen on the ask_master canary socket ${socket}: ${(error as NodeJS.ErrnoException).code ?? "error"}`);
+    }
+    return { dir, socket };
+  }
+
   /** Remove every canary of this run; returns the paths that could not be removed. */
   remove(): string[] {
     const left: string[] = [];
     for (const path of this.owned) {
       try { rmSync(path, { force: true }); } catch { left.push(path); }
+    }
+    if (this.ask) {
+      try { this.ask.listener?.stop(true); } catch { /* already stopped */ }
+      try { rmSync(this.ask.socket, { force: true }); rmdirSync(this.ask.dir); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") left.push(this.ask.dir); }
     }
     return left;
   }
@@ -698,8 +791,34 @@ function present(path: string): boolean {
   try { return lstatSync(path, { throwIfNoEntry: false }) !== undefined; } catch { return false; }
 }
 
+/**
+ * Delete the ask_master canaries an earlier self-check left behind in <state dir>/ask: a directory named
+ * ASK_CANARY_PREFIX + 8 hex of this uid (lstat, never a link), after its socket ASK_SOCKET_NAME (a socket of this
+ * uid). Anything else in it keeps the directory. Best effort; returns the removed directories.
+ */
+export function removeStaleAskCanaries(askRoot: string, uid: number | undefined = process.getuid?.()): string[] {
+  const removed: string[] = [];
+  if (uid === undefined) return removed;
+  let entries: string[];
+  try { entries = readdirSync(askRoot); } catch { return removed; }
+  for (const name of entries.filter(entry => new RegExp(`^${ASK_CANARY_PREFIX}[0-9a-f]{8}$`).test(entry))) {
+    const dir = join(askRoot, name);
+    try {
+      const stat = lstatSync(dir);
+      if (!stat.isDirectory() || stat.uid !== uid) continue;
+      const socket = join(dir, ASK_SOCKET_NAME);
+      const inner = lstatSync(socket, { throwIfNoEntry: false });
+      if (inner && inner.isSocket() && inner.uid === uid) unlinkSync(socket);
+      rmdirSync(dir);
+      removed.push(dir);
+    } catch { /* not ours, not empty or gone */ }
+  }
+  return removed;
+}
+
 /** Place the canaries, run the probe in the real sandbox and compare. Throws on a canary error. */
-function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<string, string | undefined>, canaries: Canaries): SandboxCheck {
+function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<string, string | undefined>, canaries: Canaries,
+                      bun: string): SandboxCheck {
   const checks: Check[] = [];
   // A canary in every hidden directory and every system tmpfs: it must not be seen inside. A hidden
   // directory that does not exist yet has nothing to hide (the mask still keeps it from being created).
@@ -725,11 +844,18 @@ function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<st
     { kind: "env", path: "", label: "the session environment still holds TICKET_*, SSH_AUTH_SOCK, DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR or CLAUDECODE" },
     { kind: "proc", path: String(process.pid), label: "the worker's process is visible in the sandbox's /proc" },
   );
+  // ask_master (Goal 12): a socket in an ask directory of the state dir, bound like a session's, must accept a
+  // connection inside the sandbox, from the worker's bun (what runs the relay), while its host path stays hidden.
+  const ask = canaries.placeAskSocket(dirname(layout.empty));
+  checks.push(
+    { kind: "connect", path: askSocketInside(), label: `a socket in the ask_master directory cannot be reached at ${askSocketInside()} inside the sandbox with ${bun}` },
+    { kind: "absent", path: ask.socket, label: `the ask_master directory ${ask.dir} is visible inside the sandbox` },
+  );
 
-  const args = sandboxArgs({ ...paths, hide: [...(paths.hide ?? []), ...fileCanaries.map(canary => canary.path)] });
+  const args = sandboxArgs({ ...paths, hide: [...(paths.hide ?? []), ...fileCanaries.map(canary => canary.path)], askDir: ask.dir });
   const result = spawnSync(args[0], [...args.slice(1), "/bin/sh", "-c", PROBE, "sandbox-probe", canaries.token,
     ...checks.map(check => `${check.kind}:${check.path}`)], {
-    env: sessionEnvAllow(env, layout.claudeHome), encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"],
+    env: { ...sessionEnvAllow(env, layout.claudeHome), SANDBOX_PROBE_BUN: bun }, encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"],
   });
   if (result.error) {
     const code = (result.error as NodeJS.ErrnoException).code;
@@ -762,12 +888,13 @@ function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<st
  * run that was killed (removeStaleCanaries: names with CANARY_PREFIX only), then creates a file with a random name in every
  * hidden directory, next to every hidden file (masked like it), in the system tmp dirs, the working
  * directory and the config dir, runs the sandbox around a probe that tests those canaries (by exit codes
- * only), the filtered environment and the worker's absence from /proc, and removes every canary again
- * in a finally block, also when a step fails. It never opens or reads any other path, and lists only
- * the names in the canary directories (and in HOME, for ~/.claude.json*). Returns ok
+ * only), the filtered environment and the worker's absence from /proc, and that a Unix socket in a canary
+ * ask_master directory (<state dir>/ask/canary-<hex>, bound like a session's) accepts a connection inside, and
+ * removes every canary again in a finally block, also when a step fails. It never opens or reads any other
+ * path, and lists only the names in the canary directories (and in HOME, for ~/.claude.json*). Returns ok
  * or the reasons.
  */
-export function selfCheck(paths: SandboxPaths, env: Record<string, string | undefined> = process.env): SandboxCheck {
+export function selfCheck(paths: SandboxPaths, env: Record<string, string | undefined> = process.env, bun = process.execPath): SandboxCheck {
   let layout: SandboxLayout;
   try {
     layout = sandboxLayout(paths);
@@ -775,11 +902,12 @@ export function selfCheck(paths: SandboxPaths, env: Record<string, string | unde
     return { ok: false, reason: (error as Error).message };
   }
   removeStaleCanaries(canaryDirs(layout));
+  removeStaleAskCanaries(join(dirname(layout.empty), "ask"));
   const canaries = new Canaries();
   let result: SandboxCheck;
   let left: string[] = [];
   try {
-    result = probeSandbox(paths, layout, env, canaries);
+    result = probeSandbox(paths, layout, env, canaries, bun);
   } catch (error) {
     result = { ok: false, reason: (error as Error).message };
   } finally {
@@ -792,11 +920,14 @@ export function selfCheck(paths: SandboxPaths, env: Record<string, string | unde
   return result;
 }
 
-/** Before taking tickets: bwrap exists, then the real sandbox passes selfCheck(). */
-export function preflight(paths: SandboxPaths, env: Record<string, string | undefined> = process.env): SandboxCheck {
+/**
+ * Before taking tickets: bwrap exists, then the real sandbox passes selfCheck(). bun: what runs the sessions'
+ * ask-relay (the worker's own bun); the check connects to its ask_master canary socket with it.
+ */
+export function preflight(paths: SandboxPaths, env: Record<string, string | undefined> = process.env, bun = process.execPath): SandboxCheck {
   const missing = bwrapMissing(paths.bwrap ?? DEFAULT_BWRAP);
   if (missing) return { ok: false, reason: missing };
-  return selfCheck(paths, env);
+  return selfCheck(paths, env, bun);
 }
 
 /** One line for the start log: paths only, never an environment value. */

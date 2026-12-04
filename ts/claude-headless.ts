@@ -90,7 +90,9 @@ export function agentsJson(): string {
     [role, { description, prompt, model, effort }])));
 }
 
-export type SessionSpec = { sessionId: string; model: string | null; effort: string | null; extra?: string[] };
+export type SessionSpec = { sessionId: string; model: string | null; effort: string | null; extra?: string[];
+  /** The --mcp-config JSON (Goal 12: the ask-relay server "ticket"); the session starts no other MCP server. */
+  mcpConfig?: string };
 
 /** The argv after the command: one fresh session, streaming JSON both ways, no permission prompts. */
 export function headlessArgs(spec: SessionSpec): string[] {
@@ -99,7 +101,8 @@ export function headlessArgs(spec: SessionSpec): string[] {
     ...(spec.model ? ["--model", spec.model] : []), ...(spec.effort ? ["--effort", spec.effort] : []),
     "--dangerously-skip-permissions", "--agents", agentsJson(),
     // Only MCP servers the launcher names: the user's own (the ticket-channel watcher among them)
-    // must not start inside a worker's session.
+    // must not start inside a worker's session. --mcp-config takes several values: a flag must follow it.
+    ...(spec.mcpConfig ? ["--mcp-config", spec.mcpConfig] : []),
     "--strict-mcp-config",
     ...(spec.extra ?? [])];
 }

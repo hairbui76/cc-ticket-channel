@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
-import { createConnection } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -281,6 +281,44 @@ describe("ask relay", () => {
     } finally {
       relay.child.stdin.end();
       await relay.child.exited;
+    }
+  });
+
+  test("unknown tool arguments (agy's toolSummary) are ignored: the call works and only known fields reach the bridge", async () => {
+    // A stand-in bridge that records each raw request line and answers it.
+    const stateDir = mkdtempSync(join(tmpdir(), "ask-"));
+    dirs.push(stateDir);
+    const socket = join(stateDir, "s");
+    const lines: Record<string, unknown>[] = [];
+    const server = createServer(connection => {
+      let buffer = "";
+      connection.on("data", chunk => {
+        buffer += chunk.toString();
+        const newline = buffer.indexOf("\n");
+        if (newline < 0) return;
+        const line = JSON.parse(buffer.slice(0, newline));
+        lines.push(line);
+        connection.end(JSON.stringify({ ok: true, answered: true, question_id: "5", text: `answer to ${line.op}` }) + "\n");
+      });
+    });
+    await new Promise<void>(resolve => server.listen(socket, resolve));
+    const relay = spawnRelay({ TICKET_ASK_SOCKET: socket, TICKET_ASK_NONCE: "n".repeat(32) });
+    try {
+      await relay.rpc(1, "initialize", { protocolVersion: "2025-06-18" });
+      const asked = await relay.rpc(2, "tools/call", { name: "ask_master",
+        arguments: { question: "which branch?", wait_seconds: 30, toolSummary: "Asking master", other: { nested: true } } });
+      expect(asked.result).toEqual({ content: [{ type: "text", text: "answer to ask" }], structuredContent: { question_id: "5", answered: true } });
+      const checked = await relay.rpc(3, "tools/call", { name: "check_answer", arguments: { question_id: 5, toolSummary: "Checking" } });
+      expect(checked.result.isError).toBeUndefined();
+      expect(checked.result.content[0].text).toBe("answer to check");
+      expect(lines).toEqual([
+        { op: "ask", question: "which branch?", wait_seconds: 30, nonce: "n".repeat(32) },
+        { op: "check", question_id: 5, nonce: "n".repeat(32) },
+      ]);
+    } finally {
+      relay.child.stdin.end();
+      await relay.child.exited;
+      await new Promise<void>(resolve => server.close(() => resolve()));
     }
   });
 

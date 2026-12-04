@@ -24,19 +24,29 @@
 // field: the worker's default). The default itself (desired) never changes, and the session's init line
 // does not update the reported model while such an override runs. finish_task reports what ran: the
 // init line's model and the effort the session was given.
+// Goal 12 ask_master: the worker also declares "ask-master". Every ticket session gets its own AskBridge
+// (ts/ask-bridge.ts; socket <state-dir>/ask/<16 hex of the session ID>/s) and the ask-relay MCP server "ticket"
+// (--mcp-config; bun ts/ask-relay.ts with TICKET_ASK_SOCKET and TICKET_ASK_NONCE). Inside the sandbox the
+// session's ask directory is bound read-only to /run/user/<uid>/ticket-ask. The bridge's ask callback calls the
+// broker op ask_master {ticket_id, body, wait_seconds} and waits for the broker's {kind: "answer"} push with the
+// returned question_id (or the wait); check waits for an answer to a question of this session. An answer that
+// comes after its wait, while the session still takes input, is sent to it as a user message ("Late answer
+// from master (question N): ..."); once the session ends it is not delivered (it stays with the ticket on the
+// broker). The bridge's job ends when the ticket ends, stops or times out; chat sessions get no relay.
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import WebSocket from "ws";
 import { accountLabel, fileAccount } from "./account";
+import { AskBridge, type AskOutcome, MAX_WAIT_SECONDS } from "./ask-bridge";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { ClaudeProcess, ClaudeUsage, type Exit, type ModelOption, type Totals, type TurnResult, addTotals, claudeModels, headlessArgs,
   prepareClaudeHome, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
-import { EXIT_SANDBOX_UNAVAILABLE, SANDBOX_USAGE, type SandboxPaths, type SandboxSwitch, describeSandbox, preflight, sandboxArgs,
+import { EXIT_SANDBOX_UNAVAILABLE, SANDBOX_USAGE, type SandboxPaths, type SandboxSwitch, askSocketInside, describeSandbox, preflight, sandboxArgs,
   sandboxEnabled, sandboxLayout, sandboxOptions, sessionEnvAllow, within } from "./claude-sandbox";
 import { DEFAULT_QUOTA_TTL_MINUTES } from "./gemini-usage";
 import { ProcTree } from "./proc-tree";
@@ -66,6 +76,10 @@ export type Options = {
   /** Whether sessions run in the bubblewrap sandbox (sandboxEnabled), and its paths. */
   sandbox: SandboxSwitch;
   sandboxPaths: SandboxPaths;
+  /** The bun that runs the sessions' ask-relay (the worker's own, ~/.bun/bin/bun). */
+  bun: string;
+  /** The ask-relay script, <runtime>/ts/ask-relay.ts. */
+  relay: string;
 };
 
 const SESSION_ID = randomUUID();
@@ -81,7 +95,19 @@ export { EXIT_SANDBOX_UNAVAILABLE };
 const STOPPED = "worker stopped";
 
 type SessionEnd = "reset" | "pinned";
-type Job = { id: string; process?: ClaudeSession; stop: boolean; timedOut: boolean; ended?: SessionEnd };
+/** A ticket session's ask_master state (Goal 12). */
+type Ask = {
+  bridge: AskBridge;
+  ticket: string;
+  /** The question IDs this session asked (the broker's answers to ask_master). */
+  questions: Set<string>;
+  /** Answers pushed for this ticket, by question ID (a replayed one is ignored). */
+  answers: Map<string, string>;
+  /** A call waiting for the answer to this question. */
+  waiters: Map<string, (answer: string | null) => void>;
+  closed: boolean;
+};
+type Job = { id: string; process?: ClaudeSession; stop: boolean; timedOut: boolean; ended?: SessionEnd; ask?: Ask };
 /** What a session starts with: model and effort (null: Claude Code's own default) and whether a ticket's run set them. */
 type SessionModel = { model: string | null; effort: string | null; override: boolean };
 type Chat = { process: ClaudeSession; timer?: ReturnType<typeof setTimeout> };
@@ -151,10 +177,29 @@ export type SessionCommand = { command: string; args: string[]; env: Record<stri
  * session (a new ~/.claude.json backup is masked too) and throws when it cannot protect it.
  */
 export function sessionCommand(options: Pick<Options, "claude" | "claudeHome" | "sandbox" | "sandboxPaths">, args: string[],
-                               env: Record<string, string | undefined>): SessionCommand {
+                               env: Record<string, string | undefined>, askDir?: string): SessionCommand {
   if (!options.sandbox.enabled) return { command: options.claude, args, env: sessionEnv(env, options.claudeHome) };
-  const [command, ...wrapper] = sandboxArgs(options.sandboxPaths);
+  const [command, ...wrapper] = sandboxArgs(askDir === undefined ? options.sandboxPaths : { ...options.sandboxPaths, askDir });
   return { command, args: [...wrapper, options.claude, ...args], env: sessionEnvAllow(env, options.claudeHome) };
+}
+
+/** The relay's per-call timeout in the session's MCP config: the longest ask_master wait plus a minute. */
+export const RELAY_TIMEOUT_MS = (MAX_WAIT_SECONDS + 60) * 1000;
+/** A late answer reaches the session as a user message that starts with this. */
+export const LATE_ANSWER_PREFIX = "Late answer from master";
+const questionId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+
+/** A session's ask directory name: 16 hex digits of its session ID (a short socket path, 64 bits). */
+export const askSessionName = (sessionId: string) => sessionId.replace(/-/g, "").slice(0, 16);
+
+/**
+ * The session's --mcp-config (Goal 12): the stdio server "ticket" runs the ask-relay with the bridge's socket
+ * (inside the sandbox: its read-only bind, askSocketInside) and nonce. Nothing else reaches the relay: no
+ * broker token, no TICKET_* setting of the worker.
+ */
+export function askMcpConfig(options: Pick<Options, "bun" | "relay" | "sandbox">, bridge: { socketPath: string; nonce: string }): string {
+  const env = { TICKET_ASK_SOCKET: options.sandbox.enabled ? askSocketInside() : bridge.socketPath, TICKET_ASK_NONCE: bridge.nonce };
+  return JSON.stringify({ mcpServers: { ticket: { type: "stdio", command: options.bun, args: [options.relay], env, timeout: RELAY_TIMEOUT_MS } } });
 }
 
 /** The model-config report's sandbox fields: "on", or "off" with the switch that turned it off. */
@@ -168,10 +213,10 @@ const switchName = (state: SandboxSwitch) => state.enabled ? "" : state.by === "
  * Before connecting: when the sandbox is on, the real sandbox must pass preflight() (canaries only) and
  * the Claude CLI must not lie in a hidden path. Returns the reason it cannot run, or undefined.
  */
-export function sandboxPreflight(options: Pick<Options, "claude" | "sandbox" | "sandboxPaths">,
+export function sandboxPreflight(options: Pick<Options, "claude" | "sandbox" | "sandboxPaths"> & Partial<Pick<Options, "bun">>,
                                  env: Record<string, string | undefined> = process.env): string | undefined {
   if (!options.sandbox.enabled) return undefined;
-  const check = preflight(options.sandboxPaths, env);
+  const check = preflight(options.sandboxPaths, env, options.bun);
   if (!check.ok) return check.reason;
   const layout = sandboxLayout(options.sandboxPaths);
   const claude = existsSync(options.claude) ? realpathSync(options.claude) : options.claude;
@@ -180,7 +225,7 @@ export function sandboxPreflight(options: Pick<Options, "claude" | "sandbox" | "
 }
 
 /** The X-Ticket-Capabilities this worker declares, on its watcher's upgrade and on its requests. */
-export const CAPABILITIES = "usage-refresh, model-config, ticket-model";
+export const CAPABILITIES = "usage-refresh, model-config, ticket-model, ask-master";
 
 const runText = (value: unknown) => typeof value === "string" && /^[A-Za-z0-9][\x20-\x7e]{0,99}$/.test(value) ? value : null;
 
@@ -278,7 +323,7 @@ function config(): Options | undefined {
     account: env.TICKET_ACCOUNT ? accountLabel(env.TICKET_ACCOUNT) : fileAccount(env, actor, report),
     chatIdle: seconds("chat-idle", values["chat-idle"], 86400), grace: seconds("stop-grace", values["stop-grace"], 60),
     usageHeartbeat: seconds("usage-heartbeat", values["usage-heartbeat"], 86400), quotaTtl: ttl * 60_000,
-    extra: values["claude-arg"] ?? [] };
+    extra: values["claude-arg"] ?? [], bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts") };
 }
 
 export class Worker {
@@ -452,10 +497,11 @@ export class Worker {
    * or a ticket's (Goal 12 run). Its tokens, usage and cost flow to the broker. Throws when the sandbox
    * cannot be set up for it (sandboxArgs).
    */
-  private startSession(ticket: string | null, spec: SessionModel = { ...this.desired, override: false }): ClaudeSession {
-    const sessionId = randomUUID();
-    const args = headlessArgs({ sessionId, model: spec.model, effort: spec.effort, extra: this.options.extra });
-    const spawn = sessionCommand(this.options, args, this.env);
+  private startSession(ticket: string | null, spec: SessionModel = { ...this.desired, override: false },
+                       sessionId: string = randomUUID(), ask?: AskBridge): ClaudeSession {
+    const args = headlessArgs({ sessionId, model: spec.model, effort: spec.effort, extra: this.options.extra,
+      ...(ask ? { mcpConfig: askMcpConfig(this.options, ask) } : {}) });
+    const spawn = sessionCommand(this.options, args, this.env, ask?.dir);
     if (!this.options.sandbox.enabled) {
       report(`WARNING: Claude session ${sessionId} runs WITHOUT the sandbox (${switchName(this.options.sandbox)}): it sees the whole home directory.`);
     }
@@ -509,16 +555,32 @@ export class Worker {
 
   /** Runs one ticket in its own session and reports it; run is the claim answer's (Goal 12; absent from older brokers). */
   private async runTicket(id: string, body: string, run?: unknown) {
+    const startedAt = Date.now();
     const job: Job = { id, stop: false, timedOut: false };
     this.job = job;
     this.dropChat("a ticket started");
     const spec = ticketSessionModel(run, this.desired, this.models);
     if (spec.ignored.length) report(`Ticket ${id}: ignoring the broker's ${spec.ignored.join(" and ")} for this ticket; using the default`);
     if (spec.override) report(`Ticket ${id} runs with model ${spec.model ?? "default"}, effort ${spec.effort ?? "default"}`);
+    const sessionId = randomUUID();
+    job.ask = await this.openAsk(id, sessionId, startedAt);
+    if (job.stop) {
+      // Stopped (or the worker's session ended) while the ask bridge was set up: no session was started.
+      await this.closeAsk(job);
+      this.job = undefined;
+      if (job.ended) report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
+      else if (this.stopping) await this.finish(id, "failed", STOPPED);
+      else {
+        await this.finish(id, "failed", "Stopped by operator");
+        await this.reply(`Stopped ticket ${id} before its Claude session started; the ticket was reported as failed.`, id);
+      }
+      return;
+    }
     let process: ClaudeSession;
     try {
-      process = this.startSession(id, spec);
+      process = this.startSession(id, spec, sessionId, job.ask?.bridge);
     } catch (error) {
+      await this.closeAsk(job);
       this.job = undefined;
       const reason = error instanceof Error ? error.message : "error";
       report(`Ticket ${id}: cannot start the sandboxed session: ${reason}`);
@@ -534,10 +596,14 @@ export class Worker {
       if (queued <= 0) process.endInput();
     })(process.onResult);
     process.send(body);
-    const timer = setTimeout(() => { job.timedOut = true; void process.stop(this.options.grace); }, this.options.timeout * 1000);
+    const timer = setTimeout(() => {
+      job.timedOut = true;
+      job.ask?.bridge.endJob();
+      void process.stop(this.options.grace);
+    }, this.options.timeout * 1000);
     let exit;
     try { exit = await process.exited; }
-    finally { clearTimeout(timer); await process.cleanup(); }
+    finally { clearTimeout(timer); await process.cleanup(); await this.closeAsk(job); }
     this.job = undefined;
     const last = process.results.at(-1);
     // What really ran: the init line's model (else the one it was given) and the effort it was given.
@@ -585,6 +651,117 @@ export class Worker {
         this.pending.delete(id);
       }
     }
+  }
+
+  // ---------- ask_master (Goal 12) ----------
+
+  /**
+   * The ticket session's ask bridge, listening and running the ticket (its ID, timeout and start). When it
+   * cannot be set up, the session runs without ask_master (logged): the tool is an aid, not a requirement.
+   */
+  private async openAsk(ticket: string, sessionId: string, startedAt: number): Promise<Ask | undefined> {
+    let bridge: AskBridge | undefined;
+    try {
+      // The callbacks run only once the bridge listens, after state is set.
+      let state: Ask | undefined;
+      bridge = new AskBridge({ stateDir: resolve(this.options.stateDir), session: askSessionName(sessionId),
+        ask: (ticketId, question, wait, signal) => this.askMaster(state!, ticketId, question, wait, signal),
+        check: (id, wait, signal) => this.checkAnswer(state!, id, wait, signal) });
+      state = { bridge, ticket, questions: new Set(), answers: new Map(), waiters: new Map(), closed: false };
+      await bridge.listen();
+      bridge.startJob({ ticketId: ticket, timeoutSeconds: this.options.timeout, startedAt });
+      return state;
+    } catch (error) {
+      report(`Ticket ${ticket}: ask_master is not available in this session: ${error instanceof Error ? error.message : "error"}`);
+      await bridge?.close().catch(() => {});
+      return undefined;
+    }
+  }
+
+  /** The ticket is over: wake any waiting call, stop the bridge and remove its socket directory. */
+  private async closeAsk(job: Job) {
+    const state = job.ask;
+    if (!state || state.closed) return;
+    state.closed = true;
+    for (const done of [...state.waiters.values()]) done(null);
+    try { await state.bridge.close(); } catch { report(`Ticket ${job.id}: could not close its ask bridge.`); }
+  }
+
+  /** The bridge's ask: the broker op ask_master, then the answer push for its question_id, or the wait. */
+  private async askMaster(state: Ask, ticket: string, question: string, wait: number, signal: AbortSignal): Promise<AskOutcome> {
+    const answer = await this.operation("ask_master", { ticket_id: ticket, body: question, wait_seconds: wait }, true);
+    const raw = answer.question_id;
+    const id = typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : typeof raw === "string" ? raw : "";
+    if (!questionId.test(id)) {
+      // No question was recorded: the broker's notice says why (master cannot receive it).
+      const notice = [answer.notice, answer.error, answer.message].find(value => typeof value === "string" && value.trim());
+      throw new Error(typeof notice === "string" ? notice.trim() : "master cannot receive the question now");
+    }
+    report(`Ticket ${ticket}: asked master (question ${id})`);
+    if (state.closed) return { question_id: id, answer: null };
+    state.questions.add(id);
+    const until = typeof answer.wait_until === "string" ? Date.parse(answer.wait_until) : NaN;
+    const ms = Math.min(wait * 1000, Number.isFinite(until) ? until - Date.now() : Infinity);
+    return { question_id: id, answer: await this.waitAnswer(state, id, ms, signal) };
+  }
+
+  /** The bridge's check: only for a question this session asked. */
+  private async checkAnswer(state: Ask, id: string, wait: number, signal: AbortSignal): Promise<AskOutcome> {
+    if (!state.questions.has(id)) throw new Error(`question ${id} was not asked in this ticket's session`);
+    return { question_id: id, answer: await this.waitAnswer(state, id, wait * 1000, signal) };
+  }
+
+  /** The answer already pushed, or the next push for id within ms; null when none comes or the call ends. */
+  private waitAnswer(state: Ask, id: string, ms: number, signal: AbortSignal): Promise<string | null> {
+    const known = state.answers.get(id);
+    if (known !== undefined) return Promise.resolve(known);
+    if (!(ms > 0) || state.closed || signal.aborted) return Promise.resolve(null);
+    return new Promise(resolve => {
+      const done = (answer: string | null) => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", aborted);
+        if (state.waiters.get(id) === done) state.waiters.delete(id);
+        resolve(answer);
+      };
+      const aborted = () => done(null);
+      const timer = setTimeout(aborted, ms);
+      signal.addEventListener("abort", aborted, { once: true });
+      state.waiters.set(id, done);
+    });
+  }
+
+  /**
+   * A pushed {kind: "answer", question_id, ticket_id, body}: wakes the call waiting for it; a late one (no call
+   * waits) goes to the still-running session as a user message. A replay of an answer already seen, or an answer
+   * for a ticket whose session is not running here, is not delivered (it stays with the ticket on the broker).
+   */
+  private onAnswer(event: Record<string, unknown>) {
+    const raw = event.question_id;
+    const id = typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : typeof raw === "string" ? raw : "";
+    const ticket = event.ticket_id;
+    if (!questionId.test(id) || typeof ticket !== "string" || !ticketId.test(ticket) || typeof event.body !== "string" || !event.body.trim()) {
+      report("Ignoring an invalid answer from the broker.");
+      return;
+    }
+    const job = this.job;
+    const state = job?.ask;
+    if (!job || !state || state.closed || state.ticket !== ticket) {
+      report(`Answer to question ${id}: ticket ${ticket}'s session is not running here; not delivered.`);
+      return;
+    }
+    if (state.answers.has(id)) return;
+    state.answers.set(id, event.body);
+    const waiting = state.waiters.get(id);
+    if (waiting) {
+      report(`Ticket ${ticket}: master answered question ${id}`);
+      waiting(event.body);
+      return;
+    }
+    // Not (yet) a question of this session: kept, in case its ask_master call has not returned yet.
+    if (!state.questions.has(id)) return;
+    const sent = !job.stop && !job.timedOut && job.process?.send(`${LATE_ANSWER_PREFIX} (question ${id}):\n${event.body}`) === true;
+    report(sent ? `Ticket ${ticket}: late answer to question ${id} sent to its session`
+      : `Ticket ${ticket}: late answer to question ${id} not delivered: its session is ending`);
   }
 
   // ---------- operator chat and stop ----------
@@ -643,6 +820,7 @@ export class Worker {
     if (job?.id !== ticket) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to stop.`, ticket);
     if (job.stop) return;
     job.stop = true;
+    job.ask?.bridge.endJob();
     report(`Stopping ticket ${ticket}`);
     await job.process?.stop(this.options.grace);
   }
@@ -659,6 +837,7 @@ export class Worker {
     if (!isObject(event) || this.ended) return;
     if (event.kind === "usage_refresh") return this.reportUsage(true);
     if (event.kind === "model_config") return this.applyModelPush(event);
+    if (event.kind === "answer") return this.onAnswer(event);
     if (event.kind === "stop" && typeof event.ticket_id === "string" && ticketId.test(event.ticket_id)) {
       const ticket = event.ticket_id;
       report(`Operator asked to stop ticket ${ticket}`);
@@ -754,6 +933,7 @@ export class Worker {
     if (this.job) {
       this.job.ended = kind;
       this.job.stop = true;
+      this.job.ask?.bridge.endJob();
       void this.job.process?.stop(this.options.grace);
     }
     this.dropChat("the session ended");
@@ -779,6 +959,7 @@ export class Worker {
     this.queue.length = 0;
     if (this.job) {
       this.job.stop = true;
+      this.job.ask?.bridge.endJob();
       void this.job.process?.stop(this.options.grace);
     }
     this.dropChat("the worker is stopping");

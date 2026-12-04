@@ -60,6 +60,7 @@ export function callBridge(bridge: Bridge, request: Record<string, unknown>): Pr
 async function callTool(bridge: Bridge | null, name: string, args: Record<string, unknown>): Promise<ToolResult> {
   const error = (text: string): ToolResult => ({ content: [{ type: "text", text }], isError: true });
   if (!bridge) return error("ask_master is not available in this session (no ask bridge is configured).");
+  // Only the known arguments are forwarded; any other is ignored, not refused (agy adds toolSummary to every call).
   const request: Record<string, unknown> = name === "ask_master"
     ? { op: "ask", question: args.question }
     : { op: "check", question_id: args.question_id };

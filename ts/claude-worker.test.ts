@@ -12,7 +12,10 @@ import { statSync } from "node:fs";
 import { ClaudeUsage, GENERATED_SETTINGS, type Totals, addTotals, agentsJson, claudeModels, classifyClaudeError, headlessArgs,
   prepareClaudeHome, rateLimitWindows, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
 import { CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, sandboxArgs, sessionEnvAllow } from "./claude-sandbox";
-import { CAPABILITIES, sandboxReport, sessionCommand, sessionEnv, ticketSessionModel } from "./claude-worker";
+import { CAPABILITIES, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askMcpConfig, askSessionName, sandboxReport, sessionCommand, sessionEnv,
+  ticketSessionModel } from "./claude-worker";
+import { timeoutText } from "./ask-bridge";
+import { lstatSync } from "node:fs";
 
 const root = join(import.meta.dir, "..");
 // Fixtures live in the worktree, not /tmp: /tmp is an empty tmpfs inside the sandbox (.gitignore'd).
@@ -307,7 +310,7 @@ describe("claude worker", () => {
     expect(existsSync(join(dir, "state", "claude-worker-home", ".credentials.json"))).toBe(false);
     const ws = broker.connections[0].headers;
     expect(ws).toMatchObject({ "x-ticket-client": "claude-worker", "x-ticket-account": "claude@example.test",
-      "x-ticket-capabilities": "usage-refresh, model-config, ticket-model" });
+      "x-ticket-capabilities": "usage-refresh, model-config, ticket-model, ask-master" });
     for (const call of broker.calls) expect(call.headers["x-ticket-session"]).toBe(ws["x-ticket-session"]);
     // Goal 12: the tool calls declare ticket-model too (the broker reads it on the request or the upgrade).
     for (const call of broker.calls) expect(call.headers["x-ticket-capabilities"]).toBe(CAPABILITIES);
@@ -688,6 +691,159 @@ describe("claude worker: per-ticket model (Goal 12)", () => {
   }, 60000);
 });
 
+describe("claude worker: ask_master (Goal 12)", () => {
+  const inside = `/run/user/${process.getuid!()}/ticket-ask/s`;
+  const relayScript = join(root, "ts", "ask-relay.ts");
+  type RelayEntry = { server: { type: string; command: string; args: string[]; env: Record<string, string>; timeout: number };
+    environ: string[]; results: { content: { text: string }[]; isError?: boolean }[] };
+  /** The fake broker's ask_master: question IDs from `first` up (or a notice and no question). */
+  function askOps(broker: FakeBroker, first: number, notice?: string) {
+    let next = first;
+    broker.handler = tool => tool !== "ask_master" ? undefined
+      : notice ? { json: { notice } } : { json: { question_id: next++, wait_until: new Date(Date.now() + 900_000).toISOString() } };
+  }
+  const answer = (broker: FakeBroker, question_id: number, ticket_id: string, body: string) =>
+    broker.push({ kind: "answer", question_id, ticket_id, body });
+  const askDirOf = (dir: string, session: string) => join(dir, "state", "ask", askSessionName(session));
+
+  test("the capability; the relay's --mcp-config (sandbox on and off); the ask dir's read-only bind in the bwrap args", () => {
+    expect(CAPABILITIES.split(", ")).toEqual(["usage-refresh", "model-config", "ticket-model", "ask-master"]);
+    expect(RELAY_TIMEOUT_MS).toBe((900 + 60) * 1000);
+    expect(askSessionName("01234567-89ab-4cde-8f01-23456789abcd")).toBe("0123456789ab4cde");
+    const bridge = { socketPath: "/state/ask/0123456789ab4cde/s", nonce: "ab".repeat(16) };
+    const relay = { bun: "/home/u/.bun/bin/bun", relay: "/home/u/ctc-runtime/ts/ask-relay.ts" };
+    const server = (config: string) => JSON.parse(config).mcpServers.ticket;
+    expect(Object.keys(JSON.parse(askMcpConfig({ ...relay, sandbox: { enabled: true } }, bridge)).mcpServers)).toEqual(["ticket"]);
+    expect(server(askMcpConfig({ ...relay, sandbox: { enabled: true } }, bridge))).toEqual({ type: "stdio", command: relay.bun,
+      args: [relay.relay], env: { TICKET_ASK_SOCKET: inside, TICKET_ASK_NONCE: bridge.nonce }, timeout: 960_000 });
+    expect(server(askMcpConfig({ ...relay, sandbox: { enabled: false, by: "flag" } }, bridge)).env)
+      .toEqual({ TICKET_ASK_SOCKET: bridge.socketPath, TICKET_ASK_NONCE: bridge.nonce });
+    // --mcp-config takes several values: the next argument is a flag, and --strict-mcp-config stays.
+    const config = askMcpConfig({ ...relay, sandbox: { enabled: true } }, bridge);
+    const args = headlessArgs({ sessionId: "s-1", model: null, effort: null, mcpConfig: config, extra: ["--x"] });
+    expect(args.slice(args.indexOf("--mcp-config"), args.indexOf("--mcp-config") + 3)).toEqual(["--mcp-config", config, "--strict-mcp-config"]);
+    expect(headlessArgs({ sessionId: "s-1", model: null, effort: null })).not.toContain("--mcp-config");
+    // The bind: the session's own ask dir, read-only at /run/user/<uid>/ticket-ask, right before --chdir.
+    const { dir } = setup();
+    prepareClaudeHome(join(dir, "state", "claude-worker-home"), dir);
+    const askDir = join(dir, "state", "ask", "0123456789ab4cde");
+    mkdirSync(askDir, { recursive: true, mode: 0o700 });
+    const paths = { home: dir, claudeHome: join(dir, "state", "claude-worker-home"), stateDir: join(dir, "state"),
+      tokenFile: join(dir, "B.token"), cwd: realpathSync(dir) };
+    const options = { claude: "/opt/claude", claudeHome: paths.claudeHome, sandbox: { enabled: true } as const, sandboxPaths: paths };
+    const on = sessionCommand(options, ["-p"], {}, askDir);
+    const chdir = on.args.indexOf("--chdir");
+    expect(on.args.slice(chdir - 3, chdir)).toEqual(["--ro-bind", realpathSync(askDir), inside.slice(0, -2)]);
+    expect(on.args.indexOf("/run/user")).toBeLessThan(chdir - 3);
+    expect(sessionCommand(options, ["-p"], {}).args).not.toContain(inside.slice(0, -2));
+  });
+
+  for (const sandbox of [true, false]) test(`end to end (sandbox ${sandbox ? "on, the real bwrap" : "off"}): the fake claude calls ask_master through the relay; the answer push resolves it`, async () => {
+    const { dir, broker, log, logged, start, finished, sessionOf } = setup();
+    askOps(broker, 7);
+    start({ sandbox });
+    await broker.connected();
+    broker.assign("B", "a1", "askmaster wait=60 which branch?");
+    const call = await broker.call("ask_master");
+    expect(call.body).toEqual({ ticket_id: "a1", body: "askmaster wait=60 which branch?", wait_seconds: 60 });
+    expect(call.headers["x-ticket-capabilities"]).toBe(CAPABILITIES);
+    const [entry] = logged("start");
+    const askDir = askDirOf(dir, sessionOf(entry));
+    expect(lstatSync(join(askDir, "s")).isSocket()).toBe(true);
+    expect(statSync(askDir).mode & 0o777).toBe(0o700);
+    answer(broker, 7, "a1", "use main");
+    expect(await finished("a1")).toMatchObject({ status: "done",
+      result: "Done: askmaster wait=60 which branch?\nAnswer from master (question 7):\nuse main" });
+    // The session's argv: the relay server "ticket" run by the worker's bun, with the socket and nonce only.
+    const config = JSON.parse(entry.args![entry.args!.indexOf("--mcp-config") + 1]);
+    expect(entry.args!.indexOf("--strict-mcp-config")).toBe(entry.args!.indexOf("--mcp-config") + 2);
+    const server = config.mcpServers.ticket;
+    expect(server).toMatchObject({ type: "stdio", command: process.execPath, args: [relayScript], timeout: RELAY_TIMEOUT_MS });
+    expect(Object.keys(server.env)).toEqual(["TICKET_ASK_SOCKET", "TICKET_ASK_NONCE"]);
+    expect(server.env.TICKET_ASK_SOCKET).toBe(sandbox ? inside : join(askDir, "s"));
+    expect(server.env.TICKET_ASK_NONCE).toMatch(/^[0-9a-f]{32}$/);
+    // No broker token or TICKET_* setting in the session's environment, nor in the relay's (its /proc environ).
+    const relay = logged("relay")[0] as unknown as RelayEntry;
+    expect(relay.server).toEqual(server);
+    expect(relay.environ.filter(entry => entry.startsWith("TICKET_")).map(entry => entry.split("=")[0]).sort())
+      .toEqual(["TICKET_ASK_NONCE", "TICKET_ASK_SOCKET"]);
+    expect(relay.environ.some(entry => entry.includes("test-token-B"))).toBe(false);
+    expect(entry.env).toEqual([]);
+    if (sandbox) expect(entry.envNames!.filter(name => name.startsWith("TICKET_"))).toEqual([]);
+    expect(readFileSync(log, "utf8")).not.toContain("test-token-B");
+    for (const call of broker.calls) expect(JSON.stringify(call.body)).not.toContain(server.env.TICKET_ASK_NONCE);
+    // The ticket is over: the bridge closed and removed its directory.
+    expect(existsSync(askDir)).toBe(false);
+  }, 40000);
+
+  test("a wait without an answer gives the fixed text; the late answer goes to the still-running session; after it ends nothing is injected", async () => {
+    const { broker, logged, start, finished, until } = setup();
+    askOps(broker, 9);
+    const { worker, stderr } = start({ env: { FAKE_CLAUDE_SLOW_MS: "4000" } });
+    await broker.connected();
+    broker.assign("B", "a2", "askmaster wait=1 slow");
+    await until(() => logged("asked").length === 1, "the ask_master result");
+    expect(logged("asked")[0].text).toBe(timeoutText("9"));
+    answer(broker, 9, "a2", "late body");
+    expect(await finished("a2")).toMatchObject({ status: "done", result: `Done: ${LATE_ANSWER_PREFIX} (question 9):\nlate body` });
+    expect(logged("message").map(entry => entry.text)).toEqual(["askmaster wait=1 slow", "Late answer from master (question 9):\nlate body"]);
+    // After the session ended: a replay, a new answer for that ticket, one for another ticket: none is delivered.
+    answer(broker, 9, "a2", "late body");
+    answer(broker, 10, "a2", "after the end");
+    answer(broker, 11, "other", "not ours");
+    await Bun.sleep(600);
+    expect(logged("message")).toHaveLength(2);
+    expect(logged("start")).toHaveLength(1);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+    const text = await stderr();
+    expect(text).toContain("Ticket a2: late answer to question 9 sent to its session");
+    expect(text).toContain("Answer to question 10: ticket a2's session is not running here; not delivered.");
+    expect(text).toContain("Answer to question 11: ticket other's session is not running here; not delivered.");
+  }, 40000);
+
+  test("check_answer waits for the answer push to a question of this session; a notice from the broker is the tool's error", async () => {
+    const { broker, logged, start, finished, until } = setup();
+    askOps(broker, 12);
+    start();
+    await broker.connected();
+    broker.assign("B", "a3", "askmaster check wait=1 checkwait=20");
+    await until(() => logged("asked").length === 1, "the ask_master result");
+    answer(broker, 12, "a3", "checked");
+    expect((await finished("a3")).status).toBe("done");
+    const relay = logged("relay")[0] as unknown as RelayEntry;
+    expect(relay.results.map(result => result.content[0].text)).toEqual([timeoutText("12"), "Answer from master (question 12):\nchecked"]);
+    // Master cannot receive questions: the broker records none and says why.
+    askOps(broker, 0, "master is offline; proceed conservatively");
+    broker.assign("B", "a4", "askmaster wait=5");
+    expect((await finished("a4")).status).toBe("done");
+    expect(logged("asked")[1].text).toBe("could not reach master: master is offline; proceed conservatively");
+  }, 40000);
+
+  for (const end of ["stop", "timeout"] as const) test(`the bridge closes when the ticket ${end === "stop" ? "is stopped" : "times out"}`, async () => {
+    const { dir, broker, logged, start, finished, until, sessionOf } = setup();
+    askOps(broker, 20);
+    start({ args: end === "timeout" ? ["--timeout", "3"] : [] });
+    await broker.connected();
+    broker.assign("B", "c1", "askmaster wait=60 slow");
+    const call = await broker.call("ask_master");
+    // With a 3 s timeout the deadline margin (5 min) leaves no wait.
+    expect(call.body.wait_seconds).toBe(end === "timeout" ? 0 : 60);
+    const askDir = askDirOf(dir, sessionOf(logged("start")[0]));
+    expect(existsSync(join(askDir, "s"))).toBe(true);
+    if (end === "stop") {
+      await Bun.sleep(300);
+      broker.stopTicket("c1");
+      expect(await finished("c1")).toMatchObject({ status: "failed", result: "Stopped by operator" });
+    } else {
+      await until(() => logged("asked").length === 1, "the ask_master result");
+      expect(logged("asked")[0].text).toBe(timeoutText("20"));
+      expect((await finished("c1")).result).toStartWith("Timed out after 3 s");
+    }
+    expect(existsSync(askDir)).toBe(false);
+  }, 40000);
+});
+
 describe("claude worker sandbox (Goal 11 b)", () => {
   const SH_NAMES = new Set(["PWD", "OLDPWD", "SHLVL", "_"]);
   const pathsOf = (dir: string) => ({ home: dir, claudeHome: join(dir, "state", "claude-worker-home"), stateDir: join(dir, "state"),
@@ -727,7 +883,7 @@ describe("claude worker sandbox (Goal 11 b)", () => {
   });
 
   test("on: the session runs as bwrap <sandboxArgs> -- claude ..., sees the allow-listed environment, and the canaries show the masks", async () => {
-    const { dir, broker, claude, logged, workerEnv, probeList, start, finished, sessionAlive, until } = setup();
+    const { dir, broker, claude, logged, workerEnv, probeList, start, finished, sessionAlive, until, sessionOf } = setup();
     mkdirSync(join(dir, ".claude"));
     const { worker, stderr } = start();
     await broker.connected();
@@ -762,7 +918,11 @@ describe("claude worker sandbox (Goal 11 b)", () => {
       const outer = statFields(init).parent;
       expect(statFields(outer)).toEqual({ comm: "bwrap", parent: worker.pid });
       const argv = readFileSync(`/proc/${outer}/cmdline`, "utf8").split("\0").slice(0, -1);
-      expect(argv).toEqual([...sessionArgs, claude, ...entry.args!]);
+      // Goal 12: the session's own ask directory is bound read-only at /run/user/<uid>/ticket-ask, last before --chdir.
+      const askDir = join(realpathSync(paths.stateDir), "ask", askSessionName(sessionOf(entry)));
+      const chdir = sessionArgs.indexOf("--chdir");
+      expect(argv).toEqual([...sessionArgs.slice(0, chdir), "--ro-bind", askDir, `/run/user/${process.getuid!()}/ticket-ask`,
+        ...sessionArgs.slice(chdir), claude, ...entry.args!]);
       expect(argv).toContain("--die-with-parent");
       expect(argv).toEqual(expect.arrayContaining(["--tmpfs", realpathSync(paths.stateDir)]));
       // The environment: exactly sessionEnvAllow() plus ProcTree's marker (and what sh itself sets).
