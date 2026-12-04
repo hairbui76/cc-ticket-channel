@@ -204,6 +204,32 @@ announced again, and its back-online notice still comes when the worker returns 
 - **/mcp presence:** the activity window is measured with `clock_timestamp()`, so an assignment that
   waited on a lock does not count an /mcp pin that expired meanwhile.
 
+**Goal 12 notes (model tiers, migration 12): rollback and rename.**
+- **Rollback to Goal 11:** first, if the broker runs with `--telegram-config` (or
+  `TICKET_TELEGRAM_CONFIG`), remove `sandbox_off` and `worker_model_set` from that file's
+  `settings.events`. Goal 11 refuses unknown events in the file, so a rolled-back broker would
+  **not start** with them. The Goal 12 broker accepts them but logs, once at start,
+  `Telegram: WARNING: --telegram-config contains Goal 12 events …; remove them before rolling back
+  to Goal 11`. Then stop the broker, deploy the previous broker commit and start it. Leave
+  migration 12 in place. The settings stored in the database need nothing: they are already
+  rollback-safe (see the next point).
+- **Notification settings:** the settings of the two new events (`worker_model_set`,
+  `sandbox_off`) are stored in the new column `notify_settings.extra_events`, not in the
+  `settings` JSON. That JSON keeps the Goal 11 shape, so a rolled-back Goal 11 broker still reads
+  the muted events and custom thresholds instead of falling back to the defaults. A save made
+  while rolled back leaves `extra_events` alone, and the Goal 12 broker picks both up again.
+- **sandbox_off:** the notice comes only for `claude` workers (the headless claude-worker), once per
+  session. Each notice sent is recorded as a `sandbox_off_sent` event (data `actor`, `session`: the
+  short session id), so a later broker start does not repeat it for a session that is still running,
+  however old. These rows appear in History (as raw data); they need nothing.
+- **rename-actor:** it now also renames `model_config_desired.updated_by` (the coordinator's ID
+  after `set_worker_model`). It refuses a database whose schema it does not know, so run it from
+  the broker version that serves the database: the Goal 11 rename refuses schema 12 (it changes
+  nothing and says so). After a broker rollback, a rename still needs the Goal 12 code.
+- **ask_master (migration 13):** it only adds the `ticket_questions` table (it references `tickets`). A
+  broker rolled back to 12 runs on schema 13 and ignores the table; its `rename-actor` refuses schema 13.
+  The notification setting `worker_question` is stored in `extra_events` like the other Goal 12 events.
+
 ## Goal 11 deploy order
 
 Goal 11 brings the broker's single write queue ([README](../../README.md#broker-concurrency-model)),

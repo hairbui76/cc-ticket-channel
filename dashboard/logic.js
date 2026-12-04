@@ -455,6 +455,7 @@ export const EVENT_SEVERITIES = {
   ticket_failed: ["error"], operator_message: ["info"], worker_availability: ["error", "warning", "info"],
   assign_forced: ["warning"], long_running: ["warning"], unacked_result: ["warning"], worker_offline: ["error", "info"],
   worker_model_set: ["info"], sandbox_off: ["warning"], // g12 tiers (ts/notify.ts)
+  worker_question: ["info"], // g12 ask_master (ts/notify.ts)
 };
 export const NOTIFICATION_MINIMUMS = { info: "All", warning: "Warning and above", error: "Errors only" };
 
@@ -478,6 +479,8 @@ export const NOTIFICATION_EVENTS = [
   // g12 tiers: the broker's two new rules (ts/notify.ts), both on by default.
   { id: "worker_model_set", label: "Worker model set by master", description: "The coordinator changes a worker's default model and effort (set_worker_model)." },
   { id: "sandbox_off", label: "Sandbox off", description: "A Claude worker session starts without its sandbox (--no-sandbox or the environment switch)." },
+  // g12 ask_master (ts/notify.ts), on by default.
+  { id: "worker_question", label: "Worker question", description: "A worker asks master a question that master cannot take (offline), or that stays unanswered for 10 minutes while its ticket runs." },
 ];
 export const NOTIFICATION_MINUTES = { min: 1, max: 10080 };
 export const NOTIFICATION_LIMITS = [

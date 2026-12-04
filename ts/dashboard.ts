@@ -314,6 +314,16 @@ export class Dashboard {
         { id, reason: body.reason }, "operator"),
         "cancel_task", "operator");
     }
+    // ask_master: the operator answers a worker's open question, through the coordinator's
+    // answer_question with by "operator" (which leaves a note for the coordinator). {body} only.
+    m = /^\/api\/questions\/(\d{1,15})\/answer$/.exec(path);
+    if (m && post) {
+      const id = Number(m[1]);
+      const body = await this.json(request);
+      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "answer_question",
+        { question_id: id, body: body.body }, "operator"),
+        "answer_question", "operator");
+    }
     if (path === "/api/events" && get) return this.events(params);
     // File leases (ts/leases.ts): the active ones, oldest ticket first.
     if (path === "/api/leases" && get) return { leases: await activeLeases(this.sql) };

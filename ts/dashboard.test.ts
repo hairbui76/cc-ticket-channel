@@ -999,7 +999,7 @@ describe("static UI", () => {
         ticket_failed: { enabled: true }, operator_message: { enabled: false }, worker_availability: { enabled: false },
         assign_forced: { enabled: false }, long_running: { enabled: false, minutes: 10080 },
         unacked_result: { enabled: false, minutes: 1 }, worker_offline: { enabled: true, minutes: 5 },
-        worker_model_set: { enabled: false }, sandbox_off: { enabled: false },
+        worker_model_set: { enabled: false }, sandbox_off: { enabled: false }, worker_question: { enabled: false },
       }, severities: { error: true, warning: false, info: false }, cooldown_minutes: 1440, max_per_minute: 60,
     });
     for (const [key, badValue] of [["long_running_minutes", "10081"], ["unacked_result_minutes", "0"], ["worker_offline_minutes", "1.5"],
