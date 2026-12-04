@@ -1,16 +1,20 @@
-// The ACP agent worker (Gemini CLI or Antigravity `agy`): one persistent ACP agent child (Agent
-// Client Protocol over stdio) and one ACP session for the worker's life, resumed with session/load
-// after a restart when the agent offers it. Everything agent-specific lives in PROFILES; the rest
-// speaks standard ACP and detects features (loadSession, models, session/set_model). Each ticket is a
-// prompt in that session. It mirrors ts/codex-worker.ts for the broker side: the same /v1 tool
-// calls, session pin, stop, reset and pinned-out handling. Differences:
+// The ACP agent worker (Antigravity `agy` or Gemini CLI): one persistent ACP agent child (Agent
+// Client Protocol over stdio) and a fresh ACP session per ticket (session/new, never reused across
+// tickets), plus a fresh chat-only session for idle operator chat (kept up to 30 minutes idle or
+// until a ticket starts). --reuse-session restores the old single long-lived session with
+// session/load. Everything agent-specific lives in PROFILES; the rest speaks standard ACP and
+// detects features (loadSession, configOptions, models, session/set_model). It mirrors
+// ts/codex-worker.ts for the broker side: the same /v1 tool calls, session pin, clean release on
+// SIGTERM/SIGINT, stop, reset and pinned-out handling. Differences:
 // - ACP cannot add input to a running prompt, so operator chat during a ticket is queued and sent
 //   as the next prompt in the same session when the current one ends.
-// - The child is restarted with backoff when it exits; a ticket that was running fails.
-// - Usage is the session's token counts (source "gemini") plus a blocked state on quota, rate-limit
-//   and billing errors. Models come from the ACP session and are switched with session/set_model.
+// - The child runs in its own process group and is restarted with backoff when it exits; a ticket
+//   that was running fails.
+// - Usage is the session's token counts (source "gemini") plus `agy usage` windows and a blocked
+//   state on quota, rate-limit and billing errors. Desired model/effort is applied to every new
+//   session (session/set_config_option or session/set_model) before its prompt.
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -39,6 +43,10 @@ export type Options = {
   command: string[];
   profile: AgentProfile;
   sessionFile: string;
+  /** Keep the old single long-lived session across tickets and restarts (default false). */
+  reuseSession: boolean;
+  /** Milliseconds an idle chat session is kept for follow-up chat before being dropped (default 30 min). */
+  chatIdleMs: number;
   /** Milliseconds to wait for initialize, session/new, session/load and set_model. */
   rpcTimeout: number;
   key: string;
@@ -57,7 +65,7 @@ export type Options = {
 const SESSION_ID = randomUUID();
 const CLIENT = "gemini-worker";
 const CAPABILITIES = "usage-refresh,model-config";
-const IDLE_REPLY = "No running ticket; assign a ticket instead.";
+const SHUTDOWN_GRACE_MS = 5000;
 const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const INSTRUCTIONS = "This is a ticket from the broker; you run unattended in this workspace. Keep your changes "
   + "scoped to the ticket. If you are blocked or need clarification, start your final answer with BLOCKED: and "
@@ -247,6 +255,16 @@ function writeSessionId(path: string, id: string) {
   renameSync(temporary, path);
 }
 
+function removeSessionFile(path: string, log: (message: string) => void) {
+  try {
+    unlinkSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      log(`Could not remove old session file ${path}: ${error instanceof Error ? error.message : "error"}`);
+    }
+  }
+}
+
 /** The allow option of a session/request_permission request, by kind: allow_always, else allow_once. */
 export function allowOption(options: unknown): string | undefined {
   if (!Array.isArray(options)) return;
@@ -261,17 +279,23 @@ const KNOWN_UPDATES = new Set(["user_message_chunk", "agent_message_chunk", "age
 type Collector = { segment: string; transcript: string };
 
 /**
- * One ACP agent child at a time, restarted with backoff when it exits, and one ACP session kept
- * across restarts (session/load when initialize says loadSession). Tool permissions are granted by
- * answering every session/request_permission with its allow option (the Gemini profile also starts
- * the CLI in YOLO mode). Models come from the session's `models`; session/set_model is used while
- * the agent has it, else the model applies on a new session (the profile's model arguments).
+ * One ACP agent child at a time, restarted with backoff when it exits. By default each ticket
+ * (and each idle chat window) starts a fresh ACP session with `session/new` in the same child;
+ * `--reuse-session` keeps one session across tickets and restarts (`session/load` when supported).
+ * Tool permissions are granted by answering every session/request_permission with its allow option.
+ * Desired model/effort is applied to each new session (`session/set_config_option` or `session/set_model`).
  */
 export class GeminiSession {
   private conn?: AcpConnection;
+  /** The initial/probe session (or the single long-lived session when `--reuse-session` is set). */
   private sessionId?: string;
+  /** The session currently running a prompt (used to route session/update and session/cancel). */
+  private activeSessionId?: string;
+  /** Triggers shutdown cancellation (session/cancel + grace SIGKILL) for the running prompt. */
+  private activeShutdown?: (graceMs: number) => void;
   private loadSupported = false;
   private closing = false;
+  private noRestart = false;
   private collector?: Collector;
   private readyWaiters: (() => void)[] = [];
   private supervisor?: Promise<void>;
@@ -280,6 +304,7 @@ export class GeminiSession {
   private desired: string | null = null;
   /** The CLI's own default model, as the first session reported it. */
   private cliDefault: string | null = null;
+  private modelGeneration = 0;
   setModelSupported = true;
   models: ModelInfo[] = [];
   currentModel: string | null = null;
@@ -317,7 +342,7 @@ export class GeminiSession {
   /** Called whenever a new child is ready. */
   onReady?: () => void;
 
-  constructor(private options: Pick<Options, "command" | "profile" | "cwd" | "sessionFile" | "rpcTimeout" | "cancelGrace" | "restartMax">,
+  constructor(private options: Pick<Options, "command" | "profile" | "cwd" | "sessionFile" | "reuseSession" | "rpcTimeout" | "cancelGrace" | "restartMax">,
               private log: (message: string) => void = report) {}
 
   private get label() { return this.options.profile.label; }
@@ -352,10 +377,21 @@ export class GeminiSession {
   get ready() { return !!this.conn?.alive && !!this.sessionId; }
   get id() { return this.sessionId; }
   get pid() { return this.conn?.pid; }
+  get connection() { return this.conn; }
+  get generation() { return this.modelGeneration; }
 
-  /** Start the supervisor: start the child, restart it with backoff whenever it exits. */
+  /** Start the supervisor: delete any stale .session file (unless --reuse-session), then start the child. */
   start() {
+    if (!this.options.reuseSession) removeSessionFile(this.options.sessionFile, this.log);
     this.supervisor ??= this.supervise();
+  }
+
+  /** Prevent further restarts during clean shutdown and wake anyone waiting for readiness. */
+  stopRestarting() {
+    this.noRestart = true;
+    const waiting = this.readyWaiters.splice(0);
+    for (const resolve of waiting) resolve();
+    this.wake?.();
   }
 
   private args(): string[] {
@@ -368,7 +404,7 @@ export class GeminiSession {
 
   private async supervise() {
     let delay = 1000;
-    while (!this.closing) {
+    while (!this.closing && !this.noRestart) {
       const started = performance.now();
       try {
         await this.launch();
@@ -377,16 +413,17 @@ export class GeminiSession {
         for (const resolve of ready) resolve();
         try { this.onReady?.(); } catch { /* reporting must not stop the supervisor */ }
         const exited = await this.conn!.exited;
-        if (this.closing) break;
+        if (this.closing || this.noRestart) break;
         this.lastError = exited.message;
         this.log(`${exited.message}. Restarting ${this.label}.`);
       } catch (error) {
-        if (this.closing) break;
+        if (this.closing || this.noRestart) break;
         this.lastError = error instanceof Error ? error.message : "start failed";
         this.log(`${this.label} did not start: ${this.lastError}`);
         this.conn?.kill();
       }
       this.sessionId = undefined;
+      if (this.closing || this.noRestart) break;
       if (performance.now() - started > 60_000) delay = 1000;
       await new Promise<void>(resolve => {
         const timer = setTimeout(resolve, delay);
@@ -413,7 +450,7 @@ export class GeminiSession {
     }, timeout);
     const capabilities = isObject(init?.agentCapabilities) ? init.agentCapabilities : {};
     this.loadSupported = capabilities.loadSession === true;
-    const saved = this.freshSession ? undefined : readSessionId(this.options.sessionFile);
+    const saved = !this.options.reuseSession || this.freshSession ? undefined : readSessionId(this.options.sessionFile);
     if (this.freshSession) this.log(`Starting a new ${this.label} session for the chosen model`);
     this.freshSession = false;
     let response: Json | undefined;
@@ -434,17 +471,56 @@ export class GeminiSession {
         throw new Error("session/new returned no valid sessionId");
       }
       this.sessionId = response.sessionId;
-      writeSessionId(this.options.sessionFile, this.sessionId);
+      if (this.options.reuseSession) writeSessionId(this.options.sessionFile, this.sessionId);
       this.log(`Started ${this.label} session ${this.sessionId} (pid ${conn.pid})`);
     }
-    this.takeModels(response);
+    const before = this.modelsKnown ? this.snapshot() : "";
+    this.takeModels(response, false);
     // A restarted child starts on the agent's default: put the operator's choice back.
     if (this.modelSource === "config") {
-      await this.applyConfig(this.desired, this.desiredEffort).catch(error =>
+      await this.applyConfig(this.desired, this.desiredEffort, this.sessionId, false, false).catch(error =>
         this.log(`Could not restore the model settings: ${error instanceof Error ? error.message : "error"}`));
     } else if (this.setModelSupported && this.desired && this.currentModel !== this.desired) {
-      await this.applyModel(this.desired).catch(error =>
+      await this.applyModel(this.desired, this.sessionId).catch(error =>
         this.log(`Could not restore model ${this.desired}: ${error instanceof Error ? error.message : "error"}`));
+    }
+    this.modelsChanged(before);
+  }
+
+  /**
+   * Create a fresh ACP session in the running agent process and apply the desired model/effort
+   * before any prompt runs. With --reuse-session, returns the single long-lived session.
+   */
+  async newSession(): Promise<{ sessionId: string; conn: AcpConnection }> {
+    const conn = this.conn;
+    if (!conn?.alive || !this.sessionId) throw new AcpExited(`${this.label} is not running (${this.lastError})`);
+    if (this.options.reuseSession) return { sessionId: this.sessionId, conn };
+    const response = await conn.request<Json>("session/new", { cwd: this.options.cwd, mcpServers: [] }, this.options.rpcTimeout);
+    if (typeof response?.sessionId !== "string" || !/^[A-Za-z0-9_-]{1,200}$/.test(response.sessionId)) {
+      throw new Error("session/new returned no valid sessionId");
+    }
+    const sessionId = response.sessionId;
+    const before = this.snapshot();
+    this.takeModels(response, false);
+    if (this.modelSource === "config") {
+      await this.applyConfig(this.desired, this.desiredEffort, sessionId, false, false).catch(error =>
+        this.log(`Could not apply model settings to session ${sessionId}: ${error instanceof Error ? error.message : "error"}`));
+    } else if (this.setModelSupported && this.desired && this.currentModel !== this.desired) {
+      await this.applyModel(this.desired, sessionId).catch(error =>
+        this.log(`Could not apply model ${this.desired} to session ${sessionId}: ${error instanceof Error ? error.message : "error"}`));
+    }
+    this.modelsChanged(before);
+    return { sessionId, conn };
+  }
+
+  /** Re-apply the desired model/effort to an existing session (e.g. a reused idle chat session after model_config changed). */
+  async applyDesiredTo(sessionId: string): Promise<void> {
+    if (!this.conn?.alive) return;
+    if (this.modelSource === "config") {
+      await this.applyConfig(this.desired, this.desiredEffort, sessionId, true, false);
+    } else if (this.setModelSupported) {
+      const target = this.desired ?? this.cliDefault;
+      if (target) await this.applyModel(target, sessionId);
     }
   }
 
@@ -460,7 +536,7 @@ export class GeminiSession {
    * options of category "model" (with "thought_level" as efforts), else `models`, else the
    * profile's models command, else none (reported as models []).
    */
-  private takeModels(response: Json | undefined) {
+  private takeModels(response: Json | undefined, emit = true) {
     const first = !this.modelsKnown;
     this.modelsKnown = true;
     const before = first ? "" : this.snapshot();
@@ -490,7 +566,7 @@ export class GeminiSession {
       this.cliDefault = this.currentModel;
       this.cliDefaultEffort = this.currentEffort;
     }
-    this.modelsChanged(before);
+    if (emit) this.modelsChanged(before);
   }
 
   /** ACP config options: a select of category "model" (required) and one of "thought_level". */
@@ -580,12 +656,13 @@ export class GeminiSession {
       this.logOnce(`update:${String(kind)}`, `Ignoring the unknown session/update kind ${label(kind) ?? "?"}`);
       return;
     }
-    if (kind === "config_option_update" && params.sessionId === this.sessionId && Array.isArray(update?.configOptions)) {
+    const targetSession = this.activeSessionId ?? this.sessionId;
+    if (kind === "config_option_update" && params.sessionId === targetSession && Array.isArray(update?.configOptions)) {
       const before = this.snapshot();
       if (this.takeConfigOptions(update.configOptions)) this.modelsChanged(before);
       return;
     }
-    if (params.sessionId !== this.sessionId || !this.collector || !update) return;
+    if (params.sessionId !== this.activeSessionId || !this.collector || !update) return;
     if (kind === "agent_message_chunk") {
       const content = isObject(update.content) ? update.content : undefined;
       if (content?.type !== "text" || typeof content.text !== "string") return;
@@ -614,44 +691,56 @@ export class GeminiSession {
   }
 
   /**
-   * Run one prompt. Resolves with its outcome (timedOut after `timeoutMs`: cancelled, or the child
-   * killed when the cancel did not end it within cancelGrace). Rejects with AcpError for an error
-   * answer and AcpExited when the child died.
+   * Run one prompt in `sessionId` (defaults to the probe/reused session). Resolves with its outcome
+   * (timedOut after `timeoutMs`: cancelled, or the child killed when the cancel did not end it
+   * within cancelGrace). Rejects with AcpError for an error answer and AcpExited when the child died.
    */
-  async prompt(text: string, timeoutMs: number): Promise<PromptOutcome> {
+  async prompt(text: string, timeoutMs: number, sessionId?: string): Promise<PromptOutcome> {
     const conn = this.conn;
-    const sessionId = this.sessionId;
-    if (!conn?.alive || !sessionId) throw new AcpExited(`${this.label} is not running (${this.lastError})`);
+    const sid = sessionId ?? this.sessionId;
+    if (!conn?.alive || !sid) throw new AcpExited(`${this.label} is not running (${this.lastError})`);
     if (this.running) throw new Error("A prompt is already running");
     const collector: Collector = { segment: "", transcript: "" };
     this.collector = collector;
+    this.activeSessionId = sid;
     this.running = true;
+    let triggerShutdown!: (graceMs: number) => void;
+    const shutdown = new Promise<number>(resolve => { triggerShutdown = resolve; });
+    this.activeShutdown = triggerShutdown;
     const outcome = (result: Json): PromptOutcome => ({
       stopReason: typeof result?.stopReason === "string" ? result.stopReason : "end_turn",
       text: (collector.segment.trim() ? collector.segment : collector.transcript).trim(),
       usage: result?.usage,
     });
     try {
-      const request = conn.request<Json>("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
+      const request = conn.request<Json>("session/prompt", { sessionId: sid, prompt: [{ type: "text", text }] });
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timedOut = new Promise<"timeout">(resolve => { timer = setTimeout(() => resolve("timeout"), timeoutMs); });
-      const first = await Promise.race([request, timedOut]).finally(() => clearTimeout(timer));
-      if (first !== "timeout") return outcome(first);
+      const first = await Promise.race([
+        request,
+        timedOut,
+        shutdown.then(graceMs => ({ shutdownGrace: graceMs })),
+      ]).finally(() => clearTimeout(timer));
+      if (first !== "timeout" && !(isObject(first) && typeof first.shutdownGrace === "number")) return outcome(first as Json);
+      const isTimeout = first === "timeout";
+      const graceMs = isTimeout ? this.options.cancelGrace : (first as { shutdownGrace: number }).shutdownGrace;
       this.cancel();
       let graceTimer: ReturnType<typeof setTimeout> | undefined;
-      const grace = new Promise<"grace">(resolve => { graceTimer = setTimeout(() => resolve("grace"), this.options.cancelGrace); });
+      const grace = new Promise<"grace">(resolve => { graceTimer = setTimeout(() => resolve("grace"), graceMs); });
       const late = await Promise.race([request.catch(() => ({ stopReason: "cancelled" })), grace]).finally(() => clearTimeout(graceTimer));
       if (late === "grace") {
-        this.log(`The cancelled prompt did not end; killing ${this.label}`);
+        this.log(`The cancelled prompt did not end${isTimeout ? "" : " during shutdown"}; killing ${this.label}`);
         conn.kill();
         request.catch(() => {});
-        return { stopReason: "cancelled", text: collector.transcript.trim(), timedOut: true };
+        return { stopReason: "cancelled", text: collector.transcript.trim(), ...(isTimeout ? { timedOut: true } : {}) };
       }
-      return { ...outcome(late as Json), timedOut: true };
+      return { ...outcome(late as Json), ...(isTimeout ? { timedOut: true } : {}) };
     } finally {
       this.collector = undefined;
+      this.activeSessionId = undefined;
+      this.activeShutdown = undefined;
       this.running = false;
-      if (this.restartPending) {
+      if (this.restartPending && !this.noRestart && !this.closing) {
         this.restartPending = false;
         void this.restart();
       }
@@ -660,7 +749,14 @@ export class GeminiSession {
 
   /** session/cancel for the running prompt (a notification: the prompt then ends with "cancelled"). */
   cancel() {
-    if (this.sessionId) this.conn?.notify("session/cancel", { sessionId: this.sessionId });
+    const sid = this.activeSessionId ?? this.sessionId;
+    if (sid) this.conn?.notify("session/cancel", { sessionId: sid });
+  }
+
+  /** Cancel the running prompt for shutdown (or reset), killing the child's process group after `graceMs`. */
+  cancelForShutdown(graceMs: number) {
+    if (this.activeShutdown) this.activeShutdown(graceMs);
+    else this.cancel();
   }
 
   /**
@@ -672,20 +768,38 @@ export class GeminiSession {
    *   model stays what the agent says, so the broker shows the change as pending.
    */
   async setModel(model: string | null, effort: string | null = null): Promise<"live" | "restart"> {
+    const prevModel = this.desired;
+    const prevEffort = this.desiredEffort;
     this.desired = model;
     this.desiredEffort = effort;
     if (this.modelSource === "config" && this.ready) {
-      await this.applyConfig(model, effort);
-      return "live";
+      try {
+        await this.applyConfig(model, effort);
+        this.modelGeneration++;
+        return "live";
+      } catch (error) {
+        if (error instanceof AcpError && error.code === -32602) {
+          this.desired = prevModel;
+          this.desiredEffort = prevEffort;
+        }
+        throw error;
+      }
     }
     const target = model ?? this.cliDefault;
     if (this.setModelSupported && target && this.ready) {
       try {
         await this.applyModel(target);
         this.setModelWorked = true;
+        this.modelGeneration++;
         return "live";
       } catch (error) {
-        if (!(error instanceof AcpError && error.code === METHOD_NOT_FOUND)) throw error;
+        if (!(error instanceof AcpError && error.code === METHOD_NOT_FOUND)) {
+          if (error instanceof AcpError && error.code === -32602) {
+            this.desired = prevModel;
+            this.desiredEffort = prevEffort;
+          }
+          throw error;
+        }
         this.setModelSupported = false;
         this.log(`${this.label} has no session/set_model; the model applies on a new session`);
       }
@@ -698,37 +812,40 @@ export class GeminiSession {
         + "and its model is what the agent reports");
       this.freshSession = true;
     }
+    this.modelGeneration++;
     if (this.running) this.restartPending = true;
     else await this.restart();
     return "restart";
   }
 
   /** Set the model and effort config options (null: the values the first session had). */
-  private async applyConfig(model: string | null, effort: string | null) {
+  private async applyConfig(model: string | null, effort: string | null, sessionId = this.sessionId!, force = false, emit = true) {
     const targetModel = model ?? this.cliDefault;
-    if (targetModel && this.modelConfigId && targetModel !== this.currentModel) await this.setConfig(this.modelConfigId, targetModel);
+    if (targetModel && this.modelConfigId && (force || targetModel !== this.currentModel)) {
+      await this.setConfig(this.modelConfigId, targetModel, sessionId, emit);
+    }
     // An effort the (new) model does not have is not set: a model without efforts keeps none.
     const targetEffort = effort ?? this.cliDefaultEffort;
-    if (targetEffort && this.effortConfigId && targetEffort !== this.currentEffort && this.effortsOf(this.currentModel).includes(targetEffort)) {
-      await this.setConfig(this.effortConfigId, targetEffort);
+    if (targetEffort && this.effortConfigId && (force || targetEffort !== this.currentEffort) && this.effortsOf(this.currentModel).includes(targetEffort)) {
+      await this.setConfig(this.effortConfigId, targetEffort, sessionId, emit);
     }
   }
 
-  private async setConfig(configId: string, value: string) {
+  private async setConfig(configId: string, value: string, sessionId = this.sessionId!, emit = true) {
     const before = this.snapshot();
-    const result = await this.conn!.request<Json>("session/set_config_option", { sessionId: this.sessionId!, configId, value }, this.options.rpcTimeout);
+    const result = await this.conn!.request<Json>("session/set_config_option", { sessionId, configId, value }, this.options.rpcTimeout);
     if (!(Array.isArray(result?.configOptions) && this.takeConfigOptions(result.configOptions))) {
       if (configId === this.modelConfigId) this.currentModel = value; else this.currentEffort = value;
     }
-    this.modelsChanged(before);
+    if (emit) this.modelsChanged(before);
   }
 
-  private async applyModel(model: string) {
-    await this.conn!.request("session/set_model", { sessionId: this.sessionId!, modelId: model }, this.options.rpcTimeout);
+  private async applyModel(model: string, sessionId = this.sessionId!) {
+    await this.conn!.request("session/set_model", { sessionId, modelId: model }, this.options.rpcTimeout);
     this.currentModel = model;
   }
 
-  /** End the current child; the supervisor starts a new one at once (it resumes the session). */
+  /** End the current child; the supervisor starts a new one at once. */
   async restart() {
     const conn = this.conn;
     if (!conn?.alive) return;
@@ -738,6 +855,9 @@ export class GeminiSession {
 
   async close() {
     this.closing = true;
+    this.noRestart = true;
+    const waiting = this.readyWaiters.splice(0);
+    for (const resolve of waiting) resolve();
     this.wake?.();
     await this.conn?.close();
     await this.supervisor;
@@ -746,7 +866,8 @@ export class GeminiSession {
 
 // ---------------------------------------------------------------- the broker side
 
-type Job = { id: string; stop: boolean; started: boolean; chats: string[]; ended?: SessionEnd; deadline: number };
+type Job = { id: string; stop: boolean; stopping: boolean; started: boolean; sessionId?: string; chats: string[]; ended?: SessionEnd; deadline: number };
+type IdleChat = { sessionId: string; conn: AcpConnection; lastActiveAt: number; generation: number };
 /** A prompt's end as a ticket result. `usable`: the session can take the next prompt (no error, timeout or stop). */
 type Result = { status: "done" | "failed"; result: string; stopped?: boolean; usable?: boolean };
 type SessionEnd = "reset" | "pinned";
@@ -759,13 +880,19 @@ export class Worker {
   private models: Promise<void> = Promise.resolve();
   private seenMessages = new Set<string>();
   private job?: Job;
+  private idleChat?: IdleChat;
+  private idleChatRun?: Promise<void>;
   private ended?: SessionEnd;
+  private stopping = false;
+  private shutdownPromise?: Promise<void>;
   exitCode?: number;
   private abort = new AbortController();
   private signal = this.abort.signal;
+  private claimAbort = new AbortController();
   private readonly tokens: TokenQueue;
   private warnedMissingTokens = false;
   private connected = false;
+  private everConnected = false;
   private lastUsage?: string;
   private lastUsageAt = 0;
   private lastModels?: string;
@@ -780,8 +907,8 @@ export class Worker {
       onPinned: () => this.endSession("pinned"),
     });
     this.signal.addEventListener("abort", () => this.tokens.stop(), { once: true });
-    if (external.aborted) this.abort.abort();
-    else external.addEventListener("abort", () => this.abort.abort(), { once: true });
+    if (external.aborted) void this.shutdown();
+    else external.addEventListener("abort", () => { void this.shutdown(); }, { once: true });
     // A new model can change which quota family limits the worker: report both.
     session.onModels = () => { this.queueModels(null); void this.postUsage(); };
     session.onReady = () => this.queueModels(null);
@@ -794,17 +921,18 @@ export class Worker {
       "X-Ticket-Client": CLIENT, "X-Ticket-Session": SESSION_ID };
   }
 
-  private async operation(tool: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private async operation(tool: string, payload: Record<string, unknown>, extraSignal?: AbortSignal): Promise<Record<string, unknown>> {
     let delay = 1000;
     const subject = typeof payload.id === "string" ? payload.id : typeof payload.ticket_id === "string" ? payload.ticket_id : "the operator";
+    const opSignal = extraSignal ? AbortSignal.any([this.signal, extraSignal]) : this.signal;
     while (true) {
-      this.signal.throwIfAborted();
+      opSignal.throwIfAborted();
       if (this.ended) throw new RequestError(409, `Session ended (${this.ended}); not calling the broker`);
       try {
         const response = await fetch(new URL("v1/tools/" + tool, this.options.broker), {
           method: "POST", headers: { ...this.headers(this.options.key), "content-type": "application/json" },
           body: JSON.stringify(payload), redirect: "error", unix: this.options.socket,
-          signal: AbortSignal.any([this.signal, AbortSignal.timeout(15000)]),
+          signal: AbortSignal.any([opSignal, AbortSignal.timeout(15000)]),
         });
         if (!response.ok) {
           if (response.status === 409) {
@@ -826,10 +954,10 @@ export class Worker {
         return data;
       } catch (error) {
         if (error instanceof RequestError) throw error;
-        this.signal.throwIfAborted();
+        opSignal.throwIfAborted();
         report(`${tool} for ${subject} interrupted. Retrying.`);
       }
-      await sleep(delay, undefined, { signal: this.signal });
+      await sleep(delay, undefined, { signal: opSignal });
       delay = Math.min(delay * 2, 20000);
     }
   }
@@ -967,18 +1095,59 @@ export class Worker {
     report(`Reported ticket ${id} as ${status}`);
   }
 
+  /** Best-effort finish_task during clean shutdown (bounded to 5 s so shutdown cannot stall). */
+  private async finishForShutdown(id: string) {
+    if (this.ended) return;
+    try {
+      const response = await fetch(new URL("v1/tools/finish_task", this.options.broker), {
+        method: "POST", headers: { ...this.headers(this.options.key), "content-type": "application/json" },
+        body: JSON.stringify({ id, status: "failed", result: "worker stopped" }), redirect: "error",
+        unix: this.options.socket, signal: AbortSignal.timeout(SHUTDOWN_GRACE_MS),
+      });
+      if (response.ok) {
+        await response.body?.cancel();
+        report(`Reported ticket ${id} as failed (worker stopped)`);
+      } else {
+        const error = brokerError(await response.text());
+        if (response.status === 409 && error.includes(PINNED)) this.endSession("pinned", error);
+        else report(`Could not report ticket ${id} failed on shutdown: HTTP ${response.status}: ${error}`);
+      }
+    } catch (error) {
+      report(`Could not report ticket ${id} failed on shutdown: ${error instanceof Error ? error.message : "error"}`);
+    }
+  }
+
+  /** Best-effort POST /v1/session/release (5 s timeout) so the broker releases this worker's session pin. */
+  private async releaseSession() {
+    if (this.ended || !this.everConnected) return;
+    try {
+      const response = await fetch(new URL("v1/session/release", this.options.broker), {
+        method: "POST", headers: { ...this.headers(this.options.key), "content-type": "application/json" },
+        body: "{}", redirect: "error", unix: this.options.socket, signal: AbortSignal.timeout(SHUTDOWN_GRACE_MS),
+      });
+      if (response.ok) {
+        await response.body?.cancel();
+        report("Released broker session");
+      } else {
+        const error = brokerError(await response.text());
+        report(`Session release returned HTTP ${response.status}: ${error}`);
+      }
+    } catch (error) {
+      report(`Session release failed: ${error instanceof Error ? error.message : "error"}`);
+    }
+  }
+
   /** Runs one prompt of the job and turns its end into a ticket result. */
-  private async runPrompt(job: Job, text: string, ticketId: string | null): Promise<Result> {
+  private async runPrompt(job: Job, sessionId: string, text: string, ticketId: string | null): Promise<Result> {
     const remaining = Math.max(1, job.deadline - Date.now());
-    const session = this.session.id;
-    const key = `${session}:${randomUUID()}`;
+    const key = `${sessionId}:${randomUUID()}`;
     const model = tokenModel(this.session.currentModel, this.session.currentEffort);
     let outcome: PromptOutcome;
     try {
-      outcome = await this.session.prompt(text, remaining);
+      outcome = await this.session.prompt(text, remaining, sessionId);
     } catch (error) {
       if (error instanceof AcpExited) {
-        return { status: "failed", result: `${error.message} while ticket ${job.id} ran. ${this.label} is restarted and the session resumed when it can be; inspect the workspace before retrying.` };
+        return { status: "failed", result: `${error.message} while ticket ${job.id} ran. ${this.label} is restarted${this.options.reuseSession ? " and the session resumed when it can be" : ""}; inspect the workspace before retrying.` };
       }
       const code = error instanceof AcpError ? error.code : null;
       const message = error instanceof Error ? error.message : "request failed";
@@ -988,9 +1157,9 @@ export class Worker {
       return { status: "failed", result: `${this.label} error${code !== null ? ` ${code}` : ""}: ${message}${blocked ? ` (worker blocked: ${blocked})` : ""}. Inspect the workspace before retrying.` };
     }
     const counts = acpPromptTokenCounts(outcome.usage);
-    if (session && counts) {
+    if (counts) {
       this.tokens.enqueue({ ...counts, key, at: new Date().toISOString(), model, ticket_id: ticketId });
-    } else if (!this.warnedMissingTokens && !this.ended) {
+    } else if (!this.warnedMissingTokens && !this.ended && !this.stopping) {
       this.warnedMissingTokens = true;
       report("No token usage returned for an ACP prompt.");
     }
@@ -1012,10 +1181,10 @@ export class Worker {
   }
 
   private async processQueue() {
-    while (this.queue.length && !this.signal.aborted) {
+    while (this.queue.length && !this.signal.aborted && !this.stopping) {
       const id = this.queue.shift()!;
       try {
-        const claim = await this.operation("claim_task", { id });
+        const claim = await this.operation("claim_task", { id }, this.claimAbort.signal);
         if (claim.claimed_now !== true || typeof claim.body !== "string") {
           report(`Ticket ${id} was already claimed or finished`);
           continue;
@@ -1025,27 +1194,52 @@ export class Worker {
           report(`Ticket ${id} not started: this worker's session ${this.ended === "reset" ? "was reset" : "is pinned out"}`);
           break;
         }
-        const job: Job = { id, stop: false, started: false, chats: [], deadline: Date.now() + this.options.timeout * 1000 };
+        if (this.stopping) {
+          await this.finishForShutdown(id);
+          break;
+        }
+        // Starting a ticket drops any idle chat session.
+        this.idleChat = undefined;
+        const job: Job = { id, stop: false, stopping: false, started: false, chats: [], deadline: Date.now() + this.options.timeout * 1000 };
         this.job = job;
+        if (this.idleChatRun) await this.idleChatRun;
         let result: Result | undefined;
-        if (!await this.session.whenReady(this.options.rpcTimeout)) {
-          result = { status: "failed", result: `${this.label} is not ready (${this.session.lastError}). The ticket was not started.` };
-        } else if (!job.stop && !job.ended) {
-          job.started = true;
-          report(`Running ticket ${id} in ${this.label} session ${this.session.id}`);
-          result = await this.runPrompt(job, `Ticket ${id}\n\n${claim.body}\n\n---\n${INSTRUCTIONS}`, id);
-          // Operator messages that came during the prompt: the next prompts of the same session, while
-          // it can take them. The ticket's result is the last prompt's.
-          while (result.usable && job.chats.length && !job.stop && !job.ended && Date.now() < job.deadline) {
-            const message = job.chats.shift()!;
-            report(`Sending the operator's message as the next prompt of ticket ${id}`);
-            result = await this.runPrompt(job, `Message from the operator about ticket ${id}:\n\n${message}`, null);
+        if (job.stopping || this.stopping) {
+          // Shutdown arrived while waiting for an idle chat prompt to finish.
+        } else if (!await this.session.whenReady(this.options.rpcTimeout)) {
+          if (!job.stopping && !this.stopping) {
+            result = { status: "failed", result: `${this.label} is not ready (${this.session.lastError}). The ticket was not started.` };
+          }
+        } else if (!job.stop && !job.stopping && !job.ended) {
+          let ticketSessionId = "";
+          try {
+            ({ sessionId: ticketSessionId } = await this.session.newSession());
+          } catch (error) {
+            if (!job.stopping && !this.stopping) {
+              const message = error instanceof Error ? error.message : "could not start session";
+              result = { status: "failed", result: `${this.label} could not start a session for ticket ${id}: ${message}` };
+            }
+          }
+          if (ticketSessionId && !job.stop && !job.stopping && !job.ended) {
+            job.sessionId = ticketSessionId;
+            job.started = true;
+            report(`Running ticket ${id} in ${this.label} session ${ticketSessionId}`);
+            result = await this.runPrompt(job, ticketSessionId, `Ticket ${id}\n\n${claim.body}\n\n---\n${INSTRUCTIONS}`, id);
+            // Operator messages that came during the prompt: the next prompts of the same session, while
+            // it can take them. The ticket's result is the last prompt's.
+            while (result.usable && job.chats.length && !job.stop && !job.stopping && !job.ended && Date.now() < job.deadline) {
+              const message = job.chats.shift()!;
+              report(`Sending the operator's message as the next prompt of ticket ${id}`);
+              result = await this.runPrompt(job, ticketSessionId, `Message from the operator about ticket ${id}:\n\n${message}`, null);
+            }
           }
         }
         this.job = undefined;
         const undelivered = job.chats.splice(0);
         if (job.ended) {
           report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
+        } else if (job.stopping || this.stopping) {
+          await this.finishForShutdown(id);
         } else if (job.stop) {
           await this.finish(id, "failed", !job.started || result?.stopped ? "Stopped by operator"
             : `Stopped by operator. The prompt had already finished:\n\n${result?.result ?? ""}`);
@@ -1055,9 +1249,11 @@ export class Worker {
         } else {
           await this.finish(id, result!.status, result!.result);
         }
-        for (const _ of undelivered) await this.reply(`Ticket ${id} ended before your message could be sent as a prompt; not delivered.`, id);
+        if (!job.stopping && !this.stopping && !job.ended) {
+          for (const _ of undelivered) await this.reply(`Ticket ${id} ended before your message could be sent as a prompt; not delivered.`, id);
+        }
       } catch (error) {
-        if (this.signal.aborted) break;
+        if (this.signal.aborted || this.stopping) break;
         report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);
       } finally {
         this.pending.delete(id);
@@ -1066,15 +1262,116 @@ export class Worker {
     }
   }
 
-  /** Operator chat: queued as the next prompt of the running ticket (ACP cannot add input to a running prompt). */
+  /**
+   * Operator chat: during a ticket, queued as the next prompt in that ticket's session; while idle
+   * (no ticket_id), runs in a fresh chat-only session kept for up to 30 minutes idle or until a
+   * ticket starts.
+   */
   private async onMessage(body: string, ticket: string | undefined) {
+    if (this.stopping || this.ended) return;
     const job = this.job;
-    if (!job) return this.reply(IDLE_REPLY, ticket);
-    if (ticket && ticket !== job.id) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to send it to.`, ticket);
-    if (job.stop) return this.reply(`Ticket ${job.id} is being stopped; message not delivered.`, job.id);
-    job.chats.push(body);
-    await this.reply(`Queued for ticket ${job.id}: ${this.label} cannot take input during a prompt, so your message is sent as the `
-      + "next prompt in the same session when the current one ends.", job.id);
+    if (job) {
+      if (ticket && ticket !== job.id) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to send it to.`, ticket);
+      if (job.stop || job.stopping) return this.reply(`Ticket ${job.id} is being stopped; message not delivered.`, job.id);
+      job.chats.push(body);
+      await this.reply(`Queued for ticket ${job.id}: ${this.label} cannot take input during a prompt, so your message is sent as the `
+        + "next prompt in the same session when the current one ends.", job.id);
+      return;
+    }
+    if (ticket) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to send it to.`, ticket);
+    const run = this.runIdleChat(body);
+    this.idleChatRun = run;
+    try { await run; }
+    finally { if (this.idleChatRun === run) this.idleChatRun = undefined; }
+  }
+
+  private async runIdleChat(body: string) {
+    if (this.stopping || this.ended) return;
+    if (!await this.session.whenReady(this.options.rpcTimeout)) {
+      if (!this.stopping && !this.ended) await this.reply(`${this.label} is not ready (${this.session.lastError}).`);
+      return;
+    }
+    if (this.stopping || this.ended) return;
+    if (this.job) {
+      await this.onMessage(body, undefined);
+      return;
+    }
+    let chat = this.idleChat;
+    const now = Date.now();
+    const alive = chat && chat.conn === this.session.connection && chat.conn.alive;
+    const fresh = alive && (this.options.reuseSession || now - chat!.lastActiveAt < this.options.chatIdleMs);
+    let sessionId: string;
+    let conn: AcpConnection;
+    if (fresh && chat) {
+      sessionId = chat.sessionId;
+      conn = chat.conn;
+      if (chat.generation !== this.session.generation) {
+        await this.session.applyDesiredTo(sessionId).catch(error =>
+          report(`Could not apply model settings to chat session: ${error instanceof Error ? error.message : "error"}`));
+        chat.generation = this.session.generation;
+      }
+    } else {
+      this.idleChat = undefined;
+      try {
+        ({ sessionId, conn } = await this.session.newSession());
+      } catch (error) {
+        if (!this.stopping && !this.ended) {
+          await this.reply(`${this.label} could not start a chat session: ${error instanceof Error ? error.message : "error"}`);
+        }
+        return;
+      }
+      chat = { sessionId, conn, lastActiveAt: Date.now(), generation: this.session.generation };
+      if (!this.job && !this.stopping && !this.ended) this.idleChat = chat;
+    }
+    const key = `${sessionId}:${randomUUID()}`;
+    const model = tokenModel(this.session.currentModel, this.session.currentEffort);
+    let outcome: PromptOutcome;
+    try {
+      outcome = await this.session.prompt(body, this.options.timeout * 1000, sessionId);
+    } catch (error) {
+      if (this.idleChat?.sessionId === sessionId) this.idleChat = undefined;
+      if (this.stopping || this.ended) return;
+      if (error instanceof AcpExited) {
+        await this.reply(`${error.message} during idle chat. ${this.label} is restarted.`);
+        return;
+      }
+      const code = error instanceof AcpError ? error.code : null;
+      const message = error instanceof Error ? error.message : "request failed";
+      const blocked = this.usage.promptFailed(code, message, error instanceof AcpError ? error.data : undefined);
+      void this.postUsage();
+      this.scheduleUnblock();
+      await this.reply(`${this.label} error${code !== null ? ` ${code}` : ""}: ${message}${blocked ? ` (worker blocked: ${blocked})` : ""}.`);
+      return;
+    }
+    const counts = acpPromptTokenCounts(outcome.usage);
+    if (counts) {
+      this.tokens.enqueue({ ...counts, key, at: new Date().toISOString(), model, ticket_id: null });
+    } else if (!this.warnedMissingTokens && !this.ended && !this.stopping) {
+      this.warnedMissingTokens = true;
+      report("No token usage returned for an ACP prompt.");
+    }
+    if (outcome.stopReason !== "cancelled" || outcome.usage) {
+      this.usage.promptSucceeded(outcome.usage);
+      void this.postUsage();
+    }
+    if (this.idleChat?.sessionId === sessionId && !this.job && !this.stopping && !this.ended) {
+      this.idleChat.lastActiveAt = Date.now();
+    }
+    if (this.stopping || this.ended) return;
+    if (outcome.timedOut) {
+      this.idleChat = undefined;
+      await this.reply(`${this.label} timed out after ${this.options.timeout} seconds; the prompt was cancelled.`
+        + (outcome.text ? `\n\nPartial answer:\n${outcome.text}` : ""));
+    } else if (outcome.stopReason === "cancelled") {
+      await this.reply("Cancelled.");
+    } else if (outcome.stopReason === "refusal") {
+      await this.reply(`${this.label} refused the request.${outcome.text ? `\n\n${outcome.text}` : ""}`);
+    } else if (outcome.stopReason !== "end_turn") {
+      await this.reply(`${this.label} stopped early (${outcome.stopReason}).${outcome.text ? `\n\n${outcome.text}` : ""}`);
+    } else {
+      const text = Array.from((outcome.text || `${this.label} ended without a response.`).trim()).slice(0, 12000).join("");
+      await this.reply(text);
+    }
   }
 
   private async onStop(ticket: string) {
@@ -1118,7 +1415,7 @@ export class Worker {
   private consume(ws: WebSocket, message: WebSocket.RawData) {
     let event: unknown;
     try { event = JSON.parse(message.toString()); } catch { return; }
-    if (!isObject(event) || this.ended) return;
+    if (!isObject(event) || this.ended || this.stopping) return;
     if (event.kind === "usage_refresh") {
       if (typeof event.request_id === "string") void this.refreshAgentUsage();
       return;
@@ -1165,6 +1462,7 @@ export class Worker {
       ws.on("open", () => {
         report(`Connected as ${this.options.actor}`);
         this.connected = true;
+        this.everConnected = true;
         this.tokens.start();
         // On every connect: the current usage and models (the broker may have restarted).
         this.lastModels = undefined;
@@ -1230,9 +1528,38 @@ export class Worker {
     if (job) {
       job.ended = kind;
       job.stop = true;
-      if (job.started && this.session.running) this.session.cancel();
+      if (job.started && this.session.running) this.session.cancelForShutdown(Math.min(SHUTDOWN_GRACE_MS, this.options.cancelGrace));
     }
     void this.stop();
+  }
+
+  /**
+   * Clean stop on SIGTERM/SIGINT: stop claiming, cancel/kill any running prompt (5 s grace, then
+   * SIGKILL of its process group), report the running ticket failed "worker stopped", call
+   * POST /v1/session/release (best effort, 5 s), then close the WebSocket so the adapter exits 0.
+   */
+  shutdown(): Promise<void> {
+    return this.shutdownPromise ??= (async () => {
+      if (this.ended) {
+        await this.stop();
+        return;
+      }
+      this.stopping = true;
+      this.claimAbort.abort();
+      this.queue.length = 0;
+      this.idleChat = undefined;
+      this.session.stopRestarting();
+      const graceMs = Math.min(SHUTDOWN_GRACE_MS, this.options.cancelGrace);
+      if (this.job) this.job.stopping = true;
+      if (this.session.running) this.session.cancelForShutdown(graceMs);
+      const settled = Promise.allSettled([this.processing, this.chat]);
+      const limit = new AbortController();
+      await Promise.race([settled, sleep(graceMs + 10_000, undefined, { signal: limit.signal }).catch(() => {})]);
+      limit.abort();
+      this.tokens.stop(false);
+      await this.releaseSession();
+      this.abort.abort();
+    })();
   }
 
   async stop() {
@@ -1284,6 +1611,8 @@ function config(): Options | undefined {
     // Older form: the program for the profile's command (its arguments stay).
     gemini: { type: "string" },
     "session-file": { type: "string" },
+    "reuse-session": { type: "boolean", default: false },
+    "chat-idle": { type: "string", default: "1800" },
     "rpc-timeout": { type: "string", default: "120" },
     "usage-heartbeat": { type: "string", default: "900" },
     "cancel-grace": { type: "string", default: "30" },
@@ -1293,10 +1622,12 @@ function config(): Options | undefined {
   if (values.help) {
     console.log("Usage: bun run gemini-worker --actor ID --cwd PROJECT [--profile gemini|agy] [--agent-cmd \"PROGRAM ARGS\"] "
       + "[--broker URL] [--token-file PATH] [--socket PATH] [--gemini PROGRAM] [--timeout SECONDS] [--session-file PATH] "
-      + "[--rpc-timeout SECONDS] [--usage-heartbeat SECONDS] [--cancel-grace SECONDS] [--restart-max SECONDS]\n"
+      + "[--reuse-session] [--chat-idle SECONDS] [--rpc-timeout SECONDS] [--usage-heartbeat SECONDS] [--cancel-grace SECONDS] "
+      + "[--restart-max SECONDS]\n"
       + "--profile (TICKET_AGENT_PROFILE, default agy) picks the agent: agy runs `agy acp --dangerously-skip-permissions "
       + "--disable-telemetry` (usage from `agy usage` every TICKET_AGENT_USAGE_SECONDS, default 300), gemini runs `gemini --acp "
-      + "--approval-mode yolo --skip-trust`. --agent-cmd (TICKET_AGENT_CMD) replaces that command, split like argv (quotes, no shell).");
+      + "--approval-mode yolo --skip-trust`. --agent-cmd (TICKET_AGENT_CMD) replaces that command, split like argv (quotes, no shell).\n"
+      + "By default each ticket runs in a fresh ACP session (session/new); --reuse-session keeps the old single session across tickets.");
     return;
   }
   const { actor } = values;
@@ -1318,6 +1649,7 @@ function config(): Options | undefined {
     return n;
   };
   const timeout = seconds("timeout", values.timeout, 2_147_483);
+  const chatIdle = seconds("chat-idle", values["chat-idle"], 86400);
   const rpcTimeout = seconds("rpc-timeout", values["rpc-timeout"], 3600);
   const usageHeartbeat = seconds("usage-heartbeat", values["usage-heartbeat"], 86400);
   const cancelGrace = seconds("cancel-grace", values["cancel-grace"], 3600);
@@ -1333,6 +1665,7 @@ function config(): Options | undefined {
   }
   return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, command, profile,
     sessionFile: values["session-file"] ?? join(homedir(), ".ticket-channel", actor + ".session"),
+    reuseSession: values["reuse-session"] === true, chatIdleMs: chatIdle * 1000,
     rpcTimeout: rpcTimeout * 1000, key, account: agentAccount(actor, profile, process.env, report),
     usageHeartbeat: usageHeartbeat * 1000, cancelGrace: cancelGrace * 1000, restartMax: restartMax * 1000,
     agentUsageInterval: agentUsageInterval * 1000 };
@@ -1372,16 +1705,16 @@ if (import.meta.main) {
     if (options) {
       await checkWorkerRole(options);
       const abort = new AbortController();
-      const stop = () => abort.abort();
-      process.once("SIGINT", stop);
-      process.once("SIGTERM", stop);
       const session = new GeminiSession(options);
       const ttl = Number(process.env.TICKET_GEMINI_QUOTA_TTL_MINUTES ?? DEFAULT_QUOTA_TTL_MINUTES);
       if (!Number.isFinite(ttl) || ttl <= 0 || ttl > 7 * 1440) throw new Error("TICKET_GEMINI_QUOTA_TTL_MINUTES must be 1..10080 minutes");
       const usage = new GeminiUsage(Date.now, process.env, ttl, options.profile);
       report(`Agent: ${options.profile.label} (profile ${options.profile.name}), command ${options.command.map(a => JSON.stringify(a)).join(" ")}`);
+      const worker = new Worker(options, session, usage, abort.signal);
+      const stop = () => { void worker.shutdown(); };
+      process.once("SIGINT", stop);
+      process.once("SIGTERM", stop);
       try {
-        const worker = new Worker(options, session, usage, abort.signal);
         session.start();
         await worker.run();
         if (worker.exitCode) {
@@ -1389,7 +1722,7 @@ if (import.meta.main) {
           process.exitCode = worker.exitCode;
         }
       } finally {
-        abort.abort();
+        await worker.shutdown();
         await session.close();
         process.removeListener("SIGINT", stop);
         process.removeListener("SIGTERM", stop);

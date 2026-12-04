@@ -46,16 +46,25 @@ export class AcpConnection {
   private dead?: AcpExited;
   private log: (message: string) => void;
 
-  private constructor(private child: Process, private options: AcpOptions) {
+  private constructor(private child: Process, private options: AcpOptions, private detached: boolean) {
     this.pid = child.pid;
     this.log = options.log ?? (() => {});
     let launchError: Error | undefined;
     child.on("error", error => { launchError = error; });
     child.stdin.on("error", () => {});
+    const onParentExit = () => this.kill();
+    process.once("exit", onParentExit);
+    child.once("exit", () => {
+      // Reap any descendants left in the agent's process group so nothing holds stdio open or survives it.
+      if (this.detached && this.pid) {
+        try { process.kill(-this.pid, "SIGKILL"); } catch { /* group already empty */ }
+      }
+    });
     const reader = createInterface({ input: child.stdout, crlfDelay: Infinity });
     reader.on("line", line => this.handle(line));
     this.exited = new Promise(resolve => {
       child.once("close", (code, signal) => {
+        process.removeListener("exit", onParentExit);
         reader.close();
         const reason = launchError?.message ?? (signal ? `signal ${signal}` : `exit code ${code}`);
         this.dead = new AcpExited(`ACP agent exited (${reason})`);
@@ -66,13 +75,14 @@ export class AcpConnection {
     });
   }
 
-  /** Start the agent. Its stderr is inherited (the CLI logs there), stdout carries only ACP. */
+  /** Start the agent in its own process group. Its stderr is inherited (the CLI logs there), stdout carries only ACP. */
   static spawn(command: string, args: string[], options: AcpOptions): AcpConnection {
+    const detached = process.platform !== "win32";
     const child = spawn(command, args, {
       cwd: options.cwd, stdio: ["pipe", "pipe", options.stderr ?? "inherit"],
-      env: options.env ?? process.env,
+      env: options.env ?? process.env, detached,
     }) as unknown as Process;
-    return new AcpConnection(child, options);
+    return new AcpConnection(child, options, detached);
   }
 
   get alive() { return !this.dead; }
@@ -98,17 +108,27 @@ export class AcpConnection {
     if (!this.dead) this.write({ jsonrpc: "2.0", method, params });
   }
 
-  /** End the agent: SIGTERM, then SIGKILL after `graceMs`. Resolves once it exited. */
+  private signal(sig: NodeJS.Signals) {
+    if (this.detached && this.pid) {
+      try { process.kill(-this.pid, sig); return; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+      }
+    }
+    try { this.child.kill(sig); } catch { /* already exited */ }
+  }
+
+  /** End the agent (and its process group): SIGTERM, then SIGKILL after `graceMs`. Resolves once it exited. */
   async close(graceMs = 5000): Promise<void> {
     if (this.dead) return;
     this.child.stdin.end();
-    this.child.kill("SIGTERM");
-    const timer = setTimeout(() => this.child.kill("SIGKILL"), graceMs);
+    this.signal("SIGTERM");
+    const timer = setTimeout(() => this.signal("SIGKILL"), graceMs);
     await this.exited;
     clearTimeout(timer);
   }
 
-  kill() { if (!this.dead) this.child.kill("SIGKILL"); }
+  kill() { if (!this.dead) this.signal("SIGKILL"); }
 
   private write(message: Json) {
     try { this.child.stdin.write(JSON.stringify(message) + "\n"); }

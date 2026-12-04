@@ -4,9 +4,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import WebSocket from "ws";
 import { GeminiUsage, RATE_LIMIT_CLEARS_MS, classifyGeminiError, retryHintMs } from "./gemini-usage";
 import { PROFILES, agentAccount, agentProfile, allowOption, geminiAccount, splitCommand } from "./gemini-worker";
-import { FakeBroker } from "./testing/fake-broker";
+import { FakeBroker, type Recorded } from "./testing/fake-broker";
 
 const root = join(import.meta.dir, "..");
 const ACTOR = "worker1-gemini";
@@ -14,12 +15,92 @@ const EMAIL = "owner@example.com";
 const SECRET = "ya29.SECRET-ACCESS-TOKEN-should-never-appear";
 type Logged = { pid: number; method: string; params: any; args: string[] };
 
+const HEADER_NAMES = ["authorization", "x-ticket-actor", "x-ticket-client", "x-ticket-session", "x-ticket-account",
+  "x-ticket-capabilities"];
+function pickHeaders(request: Request) {
+  return Object.fromEntries(HEADER_NAMES.flatMap(name => {
+    const value = request.headers.get(name);
+    return value === null ? [] : [[name, value]];
+  }));
+}
+
+function isAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch { return false; }
+}
+
+/**
+ * Local wrapper around FakeBroker for Goal 7's POST /v1/session/release (ts/testing/fake-broker.ts
+ * is owned by another worker in Goal 7 and unified by the integrator).
+ */
+function wrapBroker(inner: FakeBroker) {
+  const releases: Recorded[] = [];
+  let releaseHandler: ((headers: Record<string, string>) => { status?: number; json: unknown } | undefined) | undefined;
+  const proxy = Bun.serve<{ headers: Record<string, string>; upstream?: WebSocket }>({
+    port: 0, hostname: "127.0.0.1",
+    fetch: async (request, server) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/session/release" && request.method === "POST") {
+        const headers = pickHeaders(request);
+        let body: Record<string, unknown> = {};
+        try { body = await request.json() as Record<string, unknown>; } catch { /* optional empty body */ }
+        releases.push({ tool: "session/release", body, headers, at: performance.now() });
+        const custom = releaseHandler?.(headers);
+        return Response.json(custom?.json ?? { released: true }, { status: custom?.status ?? 200 });
+      }
+      if (url.pathname === "/v1/events") {
+        const headers = pickHeaders(request);
+        if (inner.rejectUpgrade) {
+          inner.upgrades.push(headers);
+          return Response.json(inner.rejectUpgrade.json, { status: inner.rejectUpgrade.status });
+        }
+        if (server.upgrade(request, { data: { headers } })) return;
+        return new Response("upgrade required", { status: 426 });
+      }
+      const upstream = new URL(url.pathname + url.search, inner.url);
+      const init: RequestInit = { method: request.method, headers: request.headers };
+      if (request.method !== "GET" && request.method !== "HEAD") init.body = await request.arrayBuffer();
+      const response = await fetch(upstream, init);
+      return new Response(response.body, { status: response.status, headers: response.headers });
+    },
+    websocket: {
+      open(client) {
+        const upstream = new WebSocket(inner.url.replace(/^http/, "ws") + "/v1/events", { headers: client.data.headers });
+        client.data.upstream = upstream;
+        upstream.on("message", data => {
+          if (client.readyState === 1) client.send(data.toString());
+        });
+        upstream.on("close", (code, reason) => {
+          if (client.readyState === 1) client.close(code, reason.toString());
+        });
+        upstream.on("error", () => {
+          if (client.readyState === 1) client.close(1011);
+        });
+      },
+      message(client, msg) {
+        const upstream = client.data.upstream;
+        if (upstream?.readyState === WebSocket.OPEN) upstream.send(msg);
+      },
+      close(client) {
+        client.data.upstream?.close();
+      },
+    },
+  });
+  return {
+    url: `http://127.0.0.1:${proxy.port}`,
+    releases,
+    setReleaseHandler(fn: typeof releaseHandler) { releaseHandler = fn; },
+    stop() { proxy.stop(true); inner.stop(); },
+  };
+}
+
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
 
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), "ticket-gemini-"));
   const broker = new FakeBroker();
+  const wrapper = wrapBroker(broker);
   const gemini = join(dir, "fake-gemini");
   writeFileSync(gemini, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-acp.ts")}" "$@"\n`);
   chmodSync(gemini, 0o700);
@@ -33,7 +114,7 @@ function setup() {
   mkdirSync(work);
   const log = join(dir, "acp.log");
   const sessionFile = join(dir, "state", `${ACTOR}.session`);
-  cleanup.push(() => broker.stop(), () => rmSync(dir, { recursive: true, force: true }));
+  cleanup.push(() => wrapper.stop(), () => rmSync(dir, { recursive: true, force: true }));
   const requests = (method?: string): Logged[] => existsSync(log)
     // A line the fake is still writing is skipped.
     ? readFileSync(log, "utf8").split("\n").flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } })
@@ -50,7 +131,7 @@ function setup() {
   /** extra.program false: no --gemini, the profile's (or --agent-cmd's) command is used, with the shims on PATH. */
   function start(timeout = 30, extra: { args?: string[]; env?: Record<string, string>; program?: false } = {}) {
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
-    const worker = Bun.spawn(["bun", "ts/gemini-worker.ts", "--actor", ACTOR, "--broker", broker.url,
+    const worker = Bun.spawn(["bun", "ts/gemini-worker.ts", "--actor", ACTOR, "--broker", wrapper.url,
       "--token-file", join(dir, "token"), "--cwd", work, ...(extra.program === false ? [] : ["--gemini", gemini]), "--timeout", String(timeout),
       "--session-file", sessionFile, "--rpc-timeout", "10", "--restart-max", "1", ...extra.args ?? []],
       // With --gemini (the fake as the program) the tests keep the gemini profile; the default (agy) is tested with the shims.
@@ -72,7 +153,8 @@ function setup() {
     }
   }
   const finished = (id: string) => broker.call("finish_task", call => call.body.id === id, 20000);
-  return { dir, work, home, broker, log, requests, start, until, sessionFile, finished, gemini };
+  return { dir, work, home, broker, releases: wrapper.releases, setReleaseHandler: wrapper.setReleaseHandler,
+    log, requests, start, until, sessionFile, finished, gemini };
 }
 
 describe("gemini worker", () => {
@@ -101,8 +183,10 @@ describe("gemini worker", () => {
     expect(log).not.toContain("test-token-G");
   }, 30000);
 
-  test("runs tickets as prompts of one session; the result is the final message; the session ID is saved", async () => {
+  test("runs each ticket in a fresh session (never reused) in the same process and deletes any stale .session file", async () => {
     const { broker, requests, start, finished, sessionFile, work } = setup();
+    mkdirSync(join(sessionFile, ".."), { recursive: true });
+    writeFileSync(sessionFile, "stale-old-session\n");
     start();
     await broker.connected();
     for (const id of ["t1", "t2"]) broker.assign(ACTOR, id, "quick");
@@ -110,12 +194,27 @@ describe("gemini worker", () => {
     expect(broker.calls.filter(c => c.tool === "finish_task").map(c => [c.body.id, c.body.status, c.body.result]))
       .toEqual([["t1", "done", "Done t1 with auto"], ["t2", "done", "Done t2 with auto"]]);
     expect(requests("initialize")).toHaveLength(1);
+    expect(requests("session/load")).toEqual([]);
+    expect(requests("session/new").every(r => r.params.cwd === work)).toBe(true);
+    const prompts = requests("session/prompt");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0].params.sessionId).not.toBe(prompts[1].params.sessionId);
+    expect(prompts[0].params.prompt[0].text).toStartWith("Ticket t1\n\nquick\n\n---\n");
+    // The stale .session file was removed at start and never recreated.
+    expect(existsSync(sessionFile)).toBe(false);
+  }, 30000);
+
+  test("--reuse-session keeps the old single session across tickets and saves the session ID", async () => {
+    const { broker, requests, start, finished, sessionFile, work } = setup();
+    start(30, { args: ["--reuse-session"] });
+    await broker.connected();
+    for (const id of ["t1", "t2"]) broker.assign(ACTOR, id, "quick");
+    await finished("t2");
+    expect(requests("initialize")).toHaveLength(1);
     expect(requests("session/new")).toHaveLength(1);
     expect(requests("session/new")[0].params).toEqual({ cwd: work, mcpServers: [] });
     const session = `sess-${requests("initialize")[0].pid}-1`;
-    const prompts = requests("session/prompt");
-    expect(prompts.map(p => p.params.sessionId)).toEqual([session, session]);
-    expect(prompts[0].params.prompt[0].text).toStartWith("Ticket t1\n\nquick\n\n---\n");
+    expect(requests("session/prompt").map(p => p.params.sessionId)).toEqual([session, session]);
     expect(readFileSync(sessionFile, "utf8").trim()).toBe(session);
   }, 30000);
 
@@ -171,21 +270,20 @@ describe("gemini worker", () => {
     expect(requests("session/cancel")).toHaveLength(1);
     broker.assign(ACTOR, "n1", "never");
     expect((await finished("n1")).body.result).toStartWith("Gemini CLI timed out after 1 seconds");
-    // The agent that ignored the cancel was killed; a new one resumes the same session.
+    // The agent that ignored the cancel was killed; a new one starts fresh (no session/load by default).
     await until(() => requests("initialize").length === 2, "a restarted agent");
-    const first = requests("session/new")[0];
-    await until(() => requests("session/load").length === 1, "session/load");
-    expect(requests("session/load")[0].params.sessionId).toBe(`sess-${first.pid}-1`);
+    expect(requests("session/load")).toEqual([]);
     broker.assign(ACTOR, "q1", "quick");
     expect((await finished("q1")).body).toMatchObject({ status: "done", result: "Done q1 with auto" });
   }, 40000);
 
-  test("operator chat during a prompt is queued and sent as the next prompt in the same session", async () => {
+  test("operator chat during a prompt is queued and sent as the next prompt in the same ticket session", async () => {
     const { broker, requests, start, finished, until } = setup();
     start(30, { env: { FAKE_ACP_SLOW_MS: "1500", GEMINI_API_KEY: "fake-key" } });
     await broker.connected();
-    broker.message(ACTOR, "Are you idle?");
-    expect((await broker.call("reply")).body).toEqual({ body: "No running ticket; assign a ticket instead." });
+    broker.message(ACTOR, "wrong ticket", { ticket_id: "missing-t" });
+    expect((await broker.call("reply", c => c.body.ticket_id === "missing-t")).body)
+      .toEqual({ body: "Ticket missing-t is not running on this worker; nothing to send it to.", ticket_id: "missing-t" });
     broker.assign(ACTOR, "c1", "slow");
     await until(() => requests("session/prompt").length === 1, "the prompt");
     broker.message(ACTOR, "please also say hi", { ticket_id: "c1" });
@@ -201,6 +299,46 @@ describe("gemini worker", () => {
     expect(broker.tokens.flatMap(post => post.body.events as Record<string, unknown>[]).map(event => event.ticket_id))
       .toEqual(["c1", null]);
     expect(broker.tokens.every(post => post.body.billing === "api_key")).toBe(true);
+  }, 30000);
+
+  test("idle chat uses a fresh chat-only session, reuses it within the idle window, then starts a new one; tickets drop it", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    start(30, { program: false, args: ["--chat-idle", "0.6"], env: { FAKE_ACP_CONFIG_OPTIONS: "1" } });
+    await broker.connected();
+    // First idle chat creates a fresh chat-only session.
+    broker.message(ACTOR, "hello idle 1");
+    const r1 = await broker.call("reply", c => c.body.body === "Echo: hello idle 1");
+    expect(r1.body.ticket_id).toBeUndefined();
+    const chatSession1 = requests("session/prompt")[0].params.sessionId as string;
+    // Follow-up idle chat within the idle window reuses that chat session.
+    broker.message(ACTOR, "hello idle 2");
+    await broker.call("reply", c => c.body.body === "Echo: hello idle 2");
+    expect(requests("session/prompt")[1].params.sessionId).toBe(chatSession1);
+    // Idle tokens are attributed with ticket_id: null and key <session>:<uuid>.
+    await until(() => broker.tokens.flatMap(p => p.body.events as unknown[]).length >= 2, "two idle chat token events");
+    const chatEvents = broker.tokens.flatMap(p => p.body.events as Record<string, unknown>[]);
+    expect(chatEvents.map(e => e.ticket_id)).toEqual([null, null]);
+    expect(chatEvents[0].key).toMatch(new RegExp(`^${chatSession1}:[a-f0-9-]{36}$`));
+    // After the idle window expires, a new chat session is started.
+    await Bun.sleep(700);
+    broker.message(ACTOR, "hello after expiry");
+    await broker.call("reply", c => c.body.body === "Echo: hello after expiry");
+    const chatSession2 = requests("session/prompt")[2].params.sessionId as string;
+    expect(chatSession2).not.toBe(chatSession1);
+    // Starting a ticket runs in its own fresh session and drops the idle chat session.
+    broker.assign(ACTOR, "ic1", "quick");
+    await finished("ic1");
+    const ticketSession = requests("session/prompt")[3].params.sessionId as string;
+    expect(ticketSession).not.toBe(chatSession2);
+    expect(ticketSession).not.toBe(chatSession1);
+    // Immediate idle chat after the ticket gets a brand-new chat session (not the ticket's, not the dropped chat's).
+    broker.message(ACTOR, "hello after ticket");
+    await broker.call("reply", c => c.body.body === "Echo: hello after ticket");
+    const chatSession3 = requests("session/prompt")[4].params.sessionId as string;
+    expect(chatSession3).not.toBe(ticketSession);
+    expect(chatSession3).not.toBe(chatSession2);
+    // All sessions ran inside the same long-lived agy acp process.
+    expect(requests("initialize")).toHaveLength(1);
   }, 30000);
 
   test("agy maps the staged prompt response and reuses its prompt UUID after a 500", async () => {
@@ -338,7 +476,7 @@ describe("gemini worker", () => {
     expect(broker.modelConfigs.find(m => m.body.applied_request_id === "req-3")!.body.current).toEqual({ model: "auto", effort: null });
   }, 30000);
 
-  test("the chosen model survives an agent restart (set again on the resumed session)", async () => {
+  test("the chosen model survives an agent restart (applied to the new session)", async () => {
     const { broker, requests, start, finished, until } = setup();
     start();
     await broker.connected();
@@ -347,10 +485,11 @@ describe("gemini worker", () => {
     await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "req-f"), "applied");
     broker.assign(ACTOR, "x1", "die");
     expect((await finished("x1")).body.result).toContain("exited");
-    await until(() => requests("session/load").length === 1, "the resumed session");
-    await until(() => requests("session/set_model").length === 2, "the model set again");
+    await until(() => requests("initialize").length === 2, "the restarted agent");
     broker.assign(ACTOR, "x2", "quick");
     expect((await finished("x2")).body.result).toBe("Done x2 with gemini-2.5-flash");
+    const x2Session = requests("session/prompt").at(-1)!.params.sessionId;
+    expect(requests("session/set_model").some(r => r.params.sessionId === x2Session && r.params.modelId === "gemini-2.5-flash")).toBe(true);
   }, 30000);
 
   test("without session/set_model the model applies by restarting the agent with -m", async () => {
@@ -391,7 +530,7 @@ describe("gemini worker", () => {
     expect(requests("initialize")[2].args).toEqual(["--acp", "--approval-mode", "yolo", "--skip-trust"]);
   }, 40000);
 
-  test("a crash during a ticket fails it; the agent restarts and resumes the session", async () => {
+  test("a crash during a ticket fails it; the agent restarts and runs the next ticket in a fresh session", async () => {
     const { broker, requests, start, finished, until } = setup();
     start();
     await broker.connected();
@@ -399,25 +538,25 @@ describe("gemini worker", () => {
     const crashed = await finished("k1");
     expect(crashed.body.status).toBe("failed");
     expect(crashed.body.result).toStartWith("ACP agent exited (exit code 3) while ticket k1 ran.");
-    await until(() => requests("session/load").length === 1, "session/load");
-    const session = requests("session/new")[0];
-    expect(requests("session/load")[0].params.sessionId).toBe(`sess-${session.pid}-1`);
-    expect(requests("session/load")[0].pid).not.toBe(session.pid);
+    await until(() => requests("initialize").length === 2, "the restarted agent");
+    const firstPid = requests("initialize")[0].pid;
+    expect(requests("initialize")[1].pid).not.toBe(firstPid);
+    expect(requests("session/load")).toEqual([]);
     broker.assign(ACTOR, "k2", "quick");
     await finished("k2");
-    expect(requests("session/prompt").at(-1)!.params.sessionId).toBe(`sess-${session.pid}-1`);
+    expect(requests("session/prompt").at(-1)!.pid).toBe(requests("initialize")[1].pid);
   }, 30000);
 
-  test("resumes the saved session when the worker starts again; an unknown one gets a new session", async () => {
+  test("--reuse-session resumes the saved session when the worker starts again; an unknown one gets a new session", async () => {
     const { broker, requests, start, finished, sessionFile } = setup();
-    const first = start();
+    const first = start(30, { args: ["--reuse-session"] });
     await broker.connected();
     broker.assign(ACTOR, "a1", "quick");
     await finished("a1");
     first.worker.kill("SIGTERM");
     expect(await first.worker.exited).toBe(0);
     const saved = readFileSync(sessionFile, "utf8").trim();
-    const second = start();
+    const second = start(30, { args: ["--reuse-session"] });
     await broker.until(() => broker.connections.length === 1, 15000, "a reconnect");
     broker.assign(ACTOR, "a2", "quick");
     await finished("a2");
@@ -426,7 +565,7 @@ describe("gemini worker", () => {
     second.worker.kill("SIGTERM");
     await second.worker.exited;
     writeFileSync(sessionFile, "gone-session\n");
-    start();
+    start(30, { args: ["--reuse-session"] });
     await broker.until(() => broker.connections.length === 1, 15000, "a reconnect");
     broker.assign(ACTOR, "a3", "quick");
     await finished("a3");
@@ -434,17 +573,88 @@ describe("gemini worker", () => {
     expect(readFileSync(sessionFile, "utf8").trim()).not.toBe("gone-session");
   }, 40000);
 
-  test("a session reset (close 4000) cancels the prompt and exits 3 without any further broker call", async () => {
-    const { broker, requests, start, until } = setup();
+  test("clean stop on SIGTERM during a running ticket: cancels prompt, reports failed 'worker stopped', releases session, exits 0, no orphan", async () => {
+    const { broker, releases, requests, start, until } = setup();
+    const { worker } = start(30, { program: false });
+    await broker.connected();
+    broker.assign(ACTOR, "st1", "hold");
+    await until(() => requests("session/prompt").length === 1, "the prompt");
+    const promptSession = requests("session/prompt")[0].params.sessionId;
+    const agentPid = requests("initialize")[0].pid;
+    const wsSession = broker.connections[0].headers["x-ticket-session"];
+    expect(isAlive(agentPid)).toBe(true);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+    expect(requests("session/cancel")).toEqual([expect.objectContaining({ params: { sessionId: promptSession } })]);
+    const finishCall = broker.calls.find(c => c.tool === "finish_task" && c.body.id === "st1");
+    expect(finishCall?.body).toEqual({ id: "st1", status: "failed", result: "worker stopped" });
+    expect(releases).toHaveLength(1);
+    expect(releases[0].headers["x-ticket-session"]).toBe(wsSession);
+    expect(releases[0].headers["x-ticket-actor"]).toBe(ACTOR);
+    expect(releases[0].headers["x-ticket-client"]).toBe("gemini-worker");
+    expect(releases[0].headers.authorization).toBe("Bearer test-token-G");
+    // finish_task is reported before session/release.
+    expect(finishCall!.at).toBeLessThan(releases[0].at);
+    for (let i = 0; i < 40 && isAlive(agentPid); i++) await Bun.sleep(25);
+    expect(isAlive(agentPid)).toBe(false);
+  }, 30000);
+
+  test("clean stop on SIGTERM while idle releases the session, exits 0, and kills the agent child", async () => {
+    const { broker, releases, requests, start, until } = setup();
+    const { worker } = start(30, { program: false });
+    await broker.connected();
+    await until(() => requests("initialize").length === 1, "agent initialized");
+    const agentPid = requests("initialize")[0].pid;
+    const wsSession = broker.connections[0].headers["x-ticket-session"];
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+    expect(releases).toHaveLength(1);
+    expect(releases[0].headers["x-ticket-session"]).toBe(wsSession);
+    for (let i = 0; i < 40 && isAlive(agentPid); i++) await Bun.sleep(25);
+    expect(isAlive(agentPid)).toBe(false);
+  }, 30000);
+
+  test("clean stop on SIGTERM kills a stuck prompt and agent ignoring SIGTERM (and its grandchildren) with SIGKILL: no orphans", async () => {
+    const { broker, releases, requests, start, until } = setup();
+    const { worker } = start(30, {
+      program: false,
+      args: ["--cancel-grace", "1"],
+      env: { FAKE_ACP_IGNORE_SIGTERM: "1", FAKE_ACP_SPAWN_GRANDCHILD: "1" },
+    });
+    await broker.connected();
+    await until(() => requests("grandchild").length === 1 && requests("initialize").length === 1, "agent and grandchild started");
+    const agentPid = requests("initialize")[0].pid;
+    const grandchildPid = requests("grandchild")[0].params.childPid as number;
+    broker.assign(ACTOR, "stuck1", "never");
+    await until(() => requests("session/prompt").length === 1, "the stuck prompt");
+    expect(isAlive(agentPid)).toBe(true);
+    expect(isAlive(grandchildPid)).toBe(true);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+    expect(requests("session/cancel")).toHaveLength(1);
+    expect(broker.calls.find(c => c.tool === "finish_task" && c.body.id === "stuck1")?.body)
+      .toEqual({ id: "stuck1", status: "failed", result: "worker stopped" });
+    expect(releases).toHaveLength(1);
+    for (let i = 0; i < 40 && (isAlive(agentPid) || isAlive(grandchildPid)); i++) await Bun.sleep(25);
+    expect(isAlive(agentPid)).toBe(false);
+    expect(isAlive(grandchildPid)).toBe(false);
+  }, 30000);
+
+  test("a session reset (close 4000) cancels the prompt, does not release, kills the agent, and exits 3", async () => {
+    const { broker, releases, requests, start, until } = setup();
     const { worker, stderr } = start();
     await broker.connected();
     broker.assign(ACTOR, "z1", "hold");
     await until(() => requests("session/prompt").length === 1, "the prompt");
+    const agentPid = requests("initialize")[0].pid;
     const before = broker.calls.length;
     broker.closeAll(4000, "session reset");
     expect(await worker.exited).toBe(3);
     expect(requests("session/cancel")).toHaveLength(1);
-    await Bun.sleep(500);
+    expect(releases).toEqual([]);
+    for (let i = 0; i < 40 && isAlive(agentPid); i++) await Bun.sleep(25);
+    expect(isAlive(agentPid)).toBe(false);
+    await Bun.sleep(200);
     expect(broker.calls.slice(before)).toEqual([]);
     expect(await stderr()).toContain("Session was reset by the operator. Not reconnecting");
   }, 30000);
@@ -466,12 +676,13 @@ describe("gemini worker", () => {
     expect(broker.calls.filter(call => call.tool === "finish_task")).toEqual([]);
   }, 30000);
 
-  test("a 409 pinned-out upgrade is final: exit 4", async () => {
-    const { broker, start } = setup();
+  test("a 409 pinned-out upgrade is final: exit 4 (no release)", async () => {
+    const { broker, releases, start } = setup();
     broker.rejectUpgrade = { status: 409, json: { error: `${ACTOR} is pinned to another session; reset it from the dashboard` } };
     const { worker } = start();
     expect(await worker.exited).toBe(4);
     expect(broker.upgrades).toHaveLength(1);
+    expect(releases).toEqual([]);
   }, 30000);
 
   test("refuses to start as the coordinator", async () => {
@@ -548,10 +759,10 @@ describe("agent profiles", () => {
     expect(await bad.stderr()).toContain("Unknown agent profile claude; use gemini or agy");
   }, 40000);
 
-  test("an agent without loadSession starts a new session each time; without set_model or a model argument (agy) the model stays pending", async () => {
+  test("an agent without loadSession starts a new session each time (--reuse-session); without set_model or a model argument (agy) the model stays pending", async () => {
     const { broker, requests, start, finished, until } = setup();
     const env = { TICKET_AGENT_PROFILE: "agy", FAKE_ACP_NO_LOAD: "1", FAKE_ACP_NO_SET_MODEL: "1" };
-    const first = start(30, { program: false, env });
+    const first = start(30, { program: false, args: ["--reuse-session"], env });
     await broker.connected();
     await until(() => broker.modelConfigs.length >= 1, "the model report");
     broker.push({ kind: "model_config", model: "gemini-2.5-pro", effort: null, request_id: "req-agy" });
@@ -564,7 +775,7 @@ describe("agent profiles", () => {
     expect(first.partial()).toContain("has neither session/set_model nor a model argument");
     first.worker.kill("SIGTERM");
     await first.worker.exited;
-    const second = start(30, { program: false, env });
+    const second = start(30, { program: false, args: ["--reuse-session"], env });
     await broker.until(() => broker.connections.length === 1, 15000, "a reconnect");
     broker.assign(ACTOR, "nl1", "quick");
     await finished("nl1");
@@ -690,10 +901,32 @@ describe("agy usage, model families and model sources", () => {
     expect(requests("session/set_model")).toEqual([]);
     broker.assign(ACTOR, "co1", "quick");
     expect((await finished("co1")).body.result).toBe("Done co1 with claude-opus/high");
+    // A second ticket gets a brand-new session and also has the desired model/effort applied before its prompt.
+    broker.assign(ACTOR, "co2", "quick");
+    expect((await finished("co2")).body.result).toBe("Done co2 with claude-opus/high");
+    const prompts = requests("session/prompt");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0].params.sessionId).not.toBe(prompts[1].params.sessionId);
+    for (const p of prompts) {
+      const sid = p.params.sessionId;
+      expect(requests("session/set_config_option").filter(r => r.params.sessionId === sid).map(r => [r.params.configId, r.params.value]))
+        .toEqual([["model", "claude-opus"], ["thought_level", "high"]]);
+    }
+    // Idle chat also gets the desired model/effort on its fresh session, and updates if model_config changes while idle.
+    broker.message(ACTOR, "quick");
+    await broker.call("reply", c => c.body.body === "Done chat with claude-opus/high");
+    const chatSid = requests("session/prompt")[2].params.sessionId;
+    expect(chatSid).not.toBe(prompts[1].params.sessionId);
+    broker.push({ kind: "model_config", model: "gemini-3-pro", effort: "xhigh", request_id: "cfg-xh" });
+    await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "cfg-xh"), "xhigh");
+    broker.message(ACTOR, "quick");
+    await broker.call("reply", c => c.body.body === "Done chat with gemini-3-pro/xhigh");
+    expect(requests("session/prompt")[3].params.sessionId).toBe(chatSid);
     // A model without efforts: only the model is set, no thought_level call.
+    const beforeOrch = requests("session/set_config_option").length;
     broker.push({ kind: "model_config", model: "orchestrator", effort: null, request_id: "cfg-o" });
     await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "cfg-o"), "orchestrator");
-    expect(requests("session/set_config_option").slice(2).map(r => [r.params.configId, r.params.value])).toEqual([["model", "orchestrator"]]);
+    expect(requests("session/set_config_option").slice(beforeOrch).map(r => [r.params.configId, r.params.value])).toEqual([["model", "orchestrator"]]);
     // Both null: back to the first session's model and effort.
     broker.push({ kind: "model_config", model: null, effort: null, request_id: "cfg-2" });
     await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "cfg-2"), "reset");

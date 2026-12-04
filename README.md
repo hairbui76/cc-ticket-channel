@@ -141,20 +141,17 @@ Start it with `tmux new -d -s worker1-gemini '~/.local/bin/ticket-gemini ~/work'
 - Quota and rate-limit errors from prompts still block, and clear after the error's hint or `TICKET_GEMINI_QUOTA_TTL_MINUTES` (default 60). A rate limit clears after its hint or 10 minutes. A billing block lasts until a prompt succeeds or the worker restarts.
 
 **Models.** The worker takes what the agent advertises, in this order:
-1. ACP config options of category `model` (and `thought_level` as the effort), set live with `session/set_config_option`;
-2. the session's `models`, set live with `session/set_model` while it works;
+1. ACP config options of category `model` (and `thought_level` as the effort), set live with `session/set_config_option` and applied to every new session before its prompt;
+2. the session's `models`, set live with `session/set_model` while it works and applied to every new session;
 3. for `agy`, the output of `agy models` when ACP advertises none.
 
 Without a live switch the change is reported as applying on restart. The Gemini profile restarts with `-m MODEL`. `agy acp` has no model flag, so for `agy` the worker starts a new ACP session and reports the model the agent says it runs.
 
-**Everything else** is standard ACP and detected:
-- `session/load` is used when `initialize` says `loadSession`, with the session ID kept in `~/.ticket-channel/<actor>.session`; otherwise a new session starts.
-- Unknown notifications and requests are logged once and ignored.
-- If the process exits it is restarted with backoff, and the session is resumed when possible. A ticket running during a crash is reported failed.
-- Each ticket is one prompt, and the result is the agent's final message. `BLOCKED:` answers, refusals and errors fail the ticket.
-- The timeout is 30 minutes (`--timeout`). A timeout or a stop sends `session/cancel`; a prompt that does not end within `--cancel-grace` gets the process killed and restarted.
-- ACP cannot add input to a running prompt, so operator chat during a ticket is queued as the next prompt of the same session.
-- Session resets give exit 3 and pinned-out sessions exit 4, as for the Codex worker.
+**Sessions, chat, and clean stop:**
+- **Fresh session per ticket (default).** Every ticket runs in a new ACP session (`session/new`) inside the same long-lived agent process and is never reused across tickets. Any old `~/.ticket-channel/<actor>.session` file is ignored and removed at start. Pass `--reuse-session` to restore the old single long-lived session across tickets and restarts (`session/load` when `initialize` advertises `loadSession`, saved in `--session-file`).
+- **Chat.** ACP cannot add input to a running prompt, so operator chat during a ticket is queued as the next prompt in that ticket's session. Chat while idle starts a fresh chat-only session that is kept for follow-up chat until 30 minutes idle (`--chat-idle SECONDS`, default `1800`) or until a ticket starts, then dropped (its tokens are reported with `ticket_id: null`).
+- **Clean stop (`SIGTERM`/`SIGINT`).** The worker stops claiming new tickets, sends `session/cancel` to any running prompt (5 s grace, then `SIGKILL` of the agent's process group), reports the running ticket failed `"worker stopped"`, calls `POST /v1/session/release` (best effort, 5 s), stops and reaps the agent process group so no orphan survives, and exits 0.
+- **Resets, crashes, and timeouts.** Session resets give exit 3 and pinned-out sessions exit 4 (without releasing). Unknown notifications and requests are logged once and ignored. If the agent process exits unexpectedly it is restarted with backoff (a running ticket fails). Each ticket has a 30-minute timeout (`--timeout`); `BLOCKED:` answers, refusals and errors fail the ticket. A timeout or operator stop sends `session/cancel`; a prompt that does not end within `--cancel-grace` gets the agent process group killed and restarted.
 
 **What the staging check must confirm on the real `agy`:**
 - `agy acp` and the two flags;
@@ -239,7 +236,7 @@ How each client applies it:
 | Client | Applies | How |
 |---|---|---|
 | Codex worker | next turn | the model and effort go into the next `turn/start` (models from the App Server's `model/list`) |
-| ACP agent worker (Antigravity or Gemini CLI) | live | the agent's ACP config options (model and thought_level, so it can have an effort) with `session/set_config_option`, else `session/set_model`, applied again after every restart. Without a live switch it applies on restart: Gemini restarts with `-m`, and `agy` (no model flag) starts a new session and reports what the agent runs. |
+| ACP agent worker (Antigravity or Gemini CLI) | live | the agent's ACP config options (model and thought_level, so it can have an effort) with `session/set_config_option`, else `session/set_model`, applied to every new ticket/chat session and after every restart. Without a live switch it applies on restart: Gemini restarts with `-m`, and `agy` (no model flag) starts a new session and reports what the agent runs. |
 | Claude Code watcher | next session | `channel.py` writes `model`, plus `modelSettings["<canonical model id>"].effortLevel`, into `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR/settings.json` or `TICKET_CLAUDE_SETTINGS` if set). It writes atomically, keeps other keys, saves a timestamped `.bak-` copy (the newest 5 are kept), and does not overwrite a file Claude Code changed meanwhile. It takes effect when the Claude Code session restarts. Default (null) leaves the file as it is. |
 
 Statuses:
