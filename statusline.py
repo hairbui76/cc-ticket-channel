@@ -4,11 +4,14 @@
 Claude Code pipes its status line JSON to stdin. This script prints one short line, such as
 "5h 42% · 7d 18%" or "$3.42 session", and writes the usage it found to ~/.ticket-channel/usage.json
 (or $TICKET_USAGE_FILE) in the /v1/usage body shape. channel.py reports that file to the broker.
-Standard library only, no network, and it never fails: bad input still prints a line.
+Also publishes transcript metadata to the watcher with the same Claude parent process.
+TICKET_TOKENS_SOURCE overrides that handoff path. No prompt or transcript text is copied.
+Standard library only, no network, and bad input still prints a line.
 """
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -116,14 +119,89 @@ def line(body, data):
     return " · ".join(parts) or "usage n/a"
 
 
-def write(path, body):
+TOKEN_FIELDS = {"input": "input_tokens", "cached_input": "cache_read_input_tokens",
+                "cache_creation": "cache_creation_input_tokens", "output": "output_tokens"}
+TOKEN_SESSION = re.compile(r"[A-Za-z0-9_-]{1,100}")
+
+
+def token_counts(usage):
+    if not isinstance(usage, dict):
+        return None
+    counts = {name: value if type(value := usage.get(field)) is int and 0 <= value <= 2**53 - 1 else None
+              for name, field in TOKEN_FIELDS.items()}
+    return counts if any(value is not None for value in counts.values()) else None
+
+
+def claude_parent():
+    """Identify the installed Claude process across shell/uv children, including across /clear."""
+    pid = os.getppid()
+    while pid > 1:
+        try:
+            proc = Path(f"/proc/{pid}")
+            fields = (proc / "stat").read_text().rpartition(")")[2].split()
+            exe = (proc / "exe").readlink()
+            if exe.name == "claude" or exe.parent.name == "versions" and exe.parent.parent.name == "claude":
+                boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                return f"{boot}-{pid}-{fields[19]}"
+            pid = int(fields[1])
+        except (IndexError, OSError, ValueError):
+            return None
+    return None
+
+
+def token_source_path():
+    if override := os.getenv("TICKET_TOKENS_SOURCE"):
+        return Path(override).expanduser()
+    if owner := claude_parent():
+        return Path.home() / ".ticket-channel" / "claude-tokens" / f"{owner}.json"
+    return None
+
+
+def uses_api_key(settings_path):
+    # Never read the value of the environment key, run a helper or inspect credentials.
+    if "ANTHROPIC_API_KEY" in os.environ:
+        return True
+    try:
+        settings = json.loads(settings_path.read_bytes())
+    except (OSError, ValueError):
+        return False
+    return isinstance(settings, dict) and bool(settings.get("apiKeyHelper"))
+
+
+def token_status(data, api_key):
+    session = data.get("session_id")
+    if not isinstance(session, str) or not TOKEN_SESSION.fullmatch(session):
+        return None
+    path = data.get("transcript_path")
+    model = data.get("model")
+    # Claude Code 2.1.336's FEt/N9s puts latest-request usage in context_window.*
+    # despite the total_* names. Only an explicitly cumulative extension can be differenced.
+    cumulative = token_counts(data.get("cumulative_usage"))
+    cost = data.get("cost")
+    dollars = number(cost.get("total_cost_usd")) if api_key and isinstance(cost, dict) else None
+    return {"session": session, "path": path if isinstance(path, str) and path else None,
+            "model": model.get("id") if isinstance(model, dict) else None,
+            "billing": "api_key" if api_key else "subscription", "cumulative": cumulative,
+            "cost_usd": dollars if dollars is not None and dollars >= 0 else None, "at": datetime.now(timezone.utc).isoformat()}
+
+
+def write(path, body, *, durable=False):
     """Replaces the file atomically; the temporary file is created 0600 in the same folder."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=".usage-", suffix=".tmp")
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as output:
             json.dump(body, output, separators=(",", ":"))
+            if durable:
+                output.flush()
+                os.fsync(output.fileno())
         os.replace(temporary, path)
+        if durable:
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     except BaseException:
         try:
             os.unlink(temporary)
@@ -144,6 +222,14 @@ def main():
             write(Path(os.getenv("TICKET_USAGE_FILE") or Path.home() / ".ticket-channel" / "usage.json").expanduser(), body)
     except Exception as exc:  # A status line must always print something.
         print(f"[statusline] {type(exc).__name__}", file=sys.stderr)
+    try:
+        if source := token_source_path():
+            config = Path(os.getenv("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
+            settings = Path(os.getenv("TICKET_CLAUDE_SETTINGS") or config / "settings.json").expanduser()
+            if snapshot := token_status(data, uses_api_key(settings)):
+                write(source, snapshot)
+    except Exception as exc:  # Telemetry must never break the status display.
+        print(f"[statusline] token metadata: {type(exc).__name__}", file=sys.stderr)
     try:
         text = line(body, data)
     except Exception:
