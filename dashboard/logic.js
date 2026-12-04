@@ -375,13 +375,29 @@ export function accountTags(tags) {
   return Object.keys(TAG_ORDER).filter(tag => tags.includes(tag));
 }
 
-/** Accounts by quota, highest first; rows without usage last; then named accounts by name, unknown ones last. */
-export function sortAccounts(rows) {
-  const key = row => ({ id: row.actors[0] ?? "", name: row.account ?? row.actors[0] ?? "", quota: quotaOf(row.usage) });
-  return [...rows].sort((a, b) => {
-    const x = key(a), y = key(b);
-    return byQuota(-1)(x, y) || (a.account === null) - (b.account === null) || byName(x, y);
-  });
+const ACCOUNT_GROUPS = { claude: 0, codex: 1, gemini: 2 };
+/** An account's tag group: its first Claude, Codex or Gemini tag; 3 (after the groups) without one. */
+const accountGroup = tags => Math.min(3, ...tags.map(tag => ACCOUNT_GROUPS[tag] ?? 3));
+/** No account reported, or an API key rather than a signed-in account. */
+export const isKeyOrUnknownAccount = account => account == null || /^api[\s_-]?key$/i.test(account.trim());
+
+/**
+ * Compare two accounts, entries {account, tags, quota, name, id}: Claude, then Codex, then Gemini
+ * (an account with none of them after the groups); inside a group, signed-in accounts before API-key
+ * and unknown ones; then quota highest first, no data last; then by name. Entries that tie on all of
+ * these compare equal, so a stable sort keeps their order.
+ */
+export function compareAccounts(a, b) {
+  return accountGroup(a.tags) - accountGroup(b.tags)
+    || isKeyOrUnknownAccount(a.account) - isKeyOrUnknownAccount(b.account)
+    || byQuota(-1)(a, b) || byName(a, b);
+}
+
+/** Order the /api/accounts rows; tagsOf(row) gives the tags of the actors using the account. */
+export function sortAccounts(rows, tagsOf = () => []) {
+  const keyed = rows.map(row => ({ row, account: row.account, tags: tagsOf(row), quota: quotaOf(row.usage),
+    id: row.actors[0] ?? "", name: row.account ?? row.actors[0] ?? "" }));
+  return keyed.sort(compareAccounts).map(entry => entry.row);
 }
 
 // ---------------------------------------------------------------- Telegram notifications
