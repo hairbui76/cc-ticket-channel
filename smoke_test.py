@@ -183,6 +183,9 @@ for line in sys.stdin:
     if method.startswith("account/"):  # usage reads: answered as a signed-out App Server would
         send({"id": msg["id"], "error": {"code": -32600, "message": "not signed in"}})
         continue
+    if method in ("model/list", "config/read"):  # model discovery: unavailable, the worker goes on without it
+        send({"id": msg["id"], "error": {"code": -32601, "message": "method not found"}})
+        continue
     if method == "initialize":
         result = {}
     elif method == "thread/start":
