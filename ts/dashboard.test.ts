@@ -64,7 +64,7 @@ function expectAvailability(entry: Json) {
 }
 function expectTicket(ticket: Json) {
   expect(Object.keys(ticket).sort()).toEqual(["acked_at", "acknowledged", "body", "claimed_at", "created_at",
-    "finished_at", "id", "result", "seq", "status", "worker"]);
+    "finished_at", "id", "result", "seq", "status", "tokens", "worker"]);
   expect([0, 1]).toContain(ticket.acknowledged);
   for (const key of ["created_at", "claimed_at", "finished_at", "acked_at"]) expect(iso(ticket[key])).toBe(true);
 }
@@ -147,7 +147,7 @@ describe("static UI", () => {
     const used = new Set([...app.matchAll(/\$\("([^"]+)"\)/g)].map(match => match[1]));
     const created = new Set(["detail-message", "detail-title"]);
     for (const id of used) if (!created.has(id)) expect(ids.has(id) ? id : `missing #${id}`).toBe(id);
-    for (const tab of ["overview", "tickets", "workers", "chat", "history", "settings"]) expect(ids.has(`view-${tab}`)).toBe(true);
+    for (const tab of ["overview", "tickets", "workers", "chat", "history", "usage", "settings"]) expect(ids.has(`view-${tab}`)).toBe(true);
   });
 
   // No browser here: these pin the CSS and UI rules that a real-browser check found missing.
@@ -286,6 +286,10 @@ describe("static UI", () => {
       const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
       return (hi + 0.05) / (lo + 0.05);
     };
+    for (const color of logic.TOKEN_PALETTE) {
+      expect(ratio(color, light.surface)).toBeGreaterThanOrEqual(3);
+      expect(ratio(color, dark.surface)).toBeGreaterThanOrEqual(3);
+    }
     const pairs = [["ink", "page"], ["ink", "surface"], ["ink", "surface-2"], ["ink", "accent-soft"], ["ink-2", "page"],
       ["ink-2", "surface"], ["ink-2", "surface-2"], ["ink-2", "accent-soft"], ["accent", "surface"], ["accent", "page"],
       ["accent-ink", "accent"], ["danger", "surface"], ["danger", "danger-soft"], ["danger-ink", "danger"], ["ok", "ok-soft"],
@@ -740,7 +744,7 @@ describe("static UI", () => {
   });
 
   test("notification settings submit the secret in the request only and open Telegram safely", () => {
-    expect(index).toMatch(/data-tab="history">History<\/a>\s*<a href="#settings" data-tab="settings">Settings<\/a>/);
+    expect(index).toMatch(/data-tab="history">History<\/a>\s*<a href="#usage" data-tab="usage">Usage<\/a>\s*<a href="#settings" data-tab="settings">Settings<\/a>/);
     expect(index).toMatch(/<input id="telegram-token" type="password" autocomplete="off" spellcheck="false" required>/);
     expect(index).toMatch(/href="https:\/\/t.me\/BotFather"[^>]*rel="noopener noreferrer"/);
     expect(app).toMatch(/const token = input.value.trim\(\);\s*input.value = "";/);
@@ -929,11 +933,50 @@ describe("static UI", () => {
     expect(runs).toHaveLength(2);
   });
 
+  test("token usage uses stable colours, separate money formats and a day-series pivot", async () => {
+    const { tokenSeriesColor, formatTokens, formatTokenMoney, tokenShare, pivotTokenDays, ticketTokenMoney } =
+      await import(join(dashboard, "logic.js"));
+    const keys = ["master", "worker1", "worker1-gemini"];
+    const palette = Object.fromEntries(keys.map(key => [key, tokenSeriesColor(key)]));
+    expect(keys.slice().reverse().map(key => tokenSeriesColor(key))).toEqual(keys.slice().reverse().map(key => palette[key]));
+    expect(tokenSeriesColor(keys[1])).toBe(palette.worker1);
+    expect(new Set(Object.values(palette)).size).toBe(3);
+    expect(formatTokens(1240000, true)).toBe("1.2M");
+    expect(formatTokens(null, true)).toBe("—");
+    expect(formatTokenMoney(null)).toBe("—");
+    expect(formatTokenMoney(0)).toBe("$0.00");
+    expect(formatTokenMoney(2.12)).toBe("$2.12");
+    expect(tokenShare(4, 16)).toBe("25.0%");
+    expect(tokenShare(0, 0)).toBe("0.0%");
+    const chart = pivotTokenDays([{ day: "2026-12-05", key: "b", total: 4 },
+      { day: "2026-12-04", key: "a", total: 7 }, { day: "2026-12-05", key: "b", total: 6 },
+      { day: "2026-12-05", key: "a", total: 2 }]);
+    expect(chart.series).toEqual(["a", "b"]);
+    expect(chart.days.map((row: Json) => [row.day, row.total])).toEqual([["2026-12-04", 7], ["2026-12-05", 12]]);
+    expect(chart.days[1].values.get("b")).toBe(10);
+    expect(ticketTokenMoney({ spent_usd: 0, api_equivalent_usd: 4 })).toEqual({ label: "Spent (API key)", value: 0 });
+    expect(ticketTokenMoney({ spent_usd: null, api_equivalent_usd: 4 })).toEqual({ label: "API-equivalent (estimate)", value: 4 });
+    expect(ticketTokenMoney({ spent_usd: null, api_equivalent_usd: null }).value).toBeNull();
+  });
+
+  test("Usage and price controls are wired without mixing money fields", () => {
+    expect(index).toContain('href="#usage" data-tab="usage"');
+    expect(index).toContain('href="#settings/prices"');
+    expect(index).toContain("API-equivalent is an estimate at public API list prices; subscriptions are not billed per token.");
+    expect(index).toContain("Spent (API key)");
+    expect(app).toContain('["Spent (API key)", totals.spent_usd]');
+    expect(app).toContain('["API-equivalent (estimate)", totals.api_equivalent_usd]');
+    expect(app).toContain('query({ range, group, by, tz: tokenZone })');
+    expect(app).toContain('stream.addEventListener("tokens", refreshTokensSoon)');
+    expect(app).toContain('api("/api/token-prices", { method: "PUT", body: { prices } })');
+    expect(app).not.toMatch(/innerHTML/);
+  });
+
   test("the UI only calls endpoints covered by these tests", () => {
     const paths = new Set([...app.matchAll(/[`"](\/api\/[a-z/-]*)/g)].map(match => match[1].replace(/\/$/, "")));
     expect([...paths].sort()).toEqual(["/api/accounts", "/api/actors", "/api/conversations", "/api/events", "/api/info", "/api/me", "/api/messages", "/api/model-config",
       "/api/notifications", "/api/notifications/log", "/api/notifications/pairing", "/api/notifications/recipients",
-      "/api/notifications/settings", "/api/notifications/test", "/api/notifications/token", "/api/overview", "/api/session", "/api/sessions", "/api/stream", "/api/tickets", "/api/usage/refresh", "/api/workers"]);
+      "/api/notifications/settings", "/api/notifications/test", "/api/notifications/token", "/api/overview", "/api/session", "/api/sessions", "/api/stream", "/api/tickets", "/api/token-prices", "/api/tokens", "/api/usage/refresh", "/api/workers"]);
   });
 });
 
@@ -1004,6 +1047,60 @@ describe("API", () => {
     current.setMinutes(0, 0, 0);
     expect(Date.parse(data.throughput[11].hour)).toBe(current.getTime());
     expect(Date.parse(data.throughput[11].hour) - Date.parse(data.throughput[0].hour)).toBe(11 * 3600_000);
+  });
+
+  test("token statistics and prices follow the amended money and grouping contract", async () => {
+    expect((await call("/api/tokens", { auth: false })).status).toBe(401);
+    expect((await call("/api/tokens?tz=Invalid/Zone")).status).toBe(400);
+    expect((await call("/api/tokens?group=bad")).status).toBe(400);
+    const read = (query: string) => call(`/api/tokens?${query}`);
+    const all = (await read("range=all&group=actor&tz=America%2FLos_Angeles")).data;
+    expect(all).toMatchObject({ range: "all", group: "actor", tz: "America/Los_Angeles" });
+    expect(all.kpi.today).toBeLessThanOrEqual(all.kpi.d7);
+    expect(all.kpi.d7).toBeLessThanOrEqual(all.kpi.d30);
+    expect(all.kpi.spent_today).not.toBeNull();
+    expect(all.kpi.api_equivalent_today).not.toBeNull();
+    expect(all.rows.find((entry: Json) => entry.key === "master")).toMatchObject({ api_equivalent_usd: null });
+    expect(all.rows.find((entry: Json) => entry.key === "worker1-codex")).toMatchObject({ spent_usd: null, api_equivalent_usd: null });
+    const { input, cached_input, cache_creation, output, total, reasoning } = all.totals;
+    expect(total).toBe(input + cached_input + cache_creation + output);
+    expect(reasoning).toBeGreaterThan(0);
+    expect("cost_usd" in all.totals).toBe(false);
+    for (const range of ["24h", "7d", "30d", "all"]) {
+      for (const group of ["actor", "account", "model", "ticket"]) {
+        const { status, data } = await read(`range=${range}&group=${group}`);
+        expect(status).toBe(200);
+        expect(data).toMatchObject({ range, group, tz: "UTC" });
+        if (group === "ticket") expect(data.rows.some((row: Json) => row.key === null && row.label === "chat/idle")).toBe(true);
+      }
+      for (const by of ["actor", "model"]) {
+        const { data } = await read(`range=${range}&group=day&by=${by}&tz=America%2FLos_Angeles`);
+        expect(data).toMatchObject({ by, tz: "America/Los_Angeles" });
+        for (const row of data.rows) expect(row.day).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      }
+    }
+    const spent = (await call("/api/tickets/usage-pricing-review")).data.ticket.tokens;
+    expect(spent.spent_usd).toBeGreaterThan(0);
+    expect(spent.api_equivalent_usd).toBeNull();
+    const estimate = (await call("/api/tickets/ssl-renew")).data.ticket.tokens;
+    expect(estimate.api_equivalent_usd).toBeGreaterThan(0);
+    expect(estimate.spent_usd).toBeNull();
+
+    const prices = (await call("/api/token-prices")).data;
+    expect(prices.map((row: Json) => row.model)).toEqual(["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]);
+    expect(prices[2]).toMatchObject({ cache_read: null, long_context: { threshold_tokens: 100000, input: 0.5, output: 2.5 } });
+    const put = (prices: Json[], csrf = true) => call("/api/token-prices", { method: "PUT", body: { prices }, csrf });
+    expect((await put(prices, false)).status).toBe(403);
+    expect((await put([prices[0], prices[0]])).status).toBe(400);
+    try {
+      const changed = prices.map((row: Json) => row.model === "claude-sonnet-5-5" ? { ...row, input: row.input + 1 } : row);
+      expect((await put(changed)).status).toBe(200);
+      const current = (await read("range=all&group=actor&tz=America%2FLos_Angeles")).data.totals;
+      expect(current.spent_usd).toBe(all.totals.spent_usd);
+      expect(current.api_equivalent_usd).toBeGreaterThan(all.totals.api_equivalent_usd);
+    } finally {
+      await put(prices);
+    }
   });
 
   test("GET /api/tickets filters and pages newest first", async () => {

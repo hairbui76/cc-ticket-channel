@@ -470,7 +470,7 @@ export function telegramErrorText(message, submittedToken = "") {
 // ---------------------------------------------------------------- dashboard navigation
 
 const DASHBOARD_SECTIONS = {
-  overview: "Overview", tickets: "Tickets", workers: "Workers", chat: "Chat", history: "History", settings: "Settings",
+  overview: "Overview", tickets: "Tickets", workers: "Workers", chat: "Chat", history: "History", usage: "Usage", settings: "Settings",
 };
 
 export function dashboardSection(hash) {
@@ -501,4 +501,45 @@ export function drawerSwipe(open, dx, dy) {
   if (open && dx < 0) return "close";
   if (!open && dx > 0) return "open";
   return null;
+}
+
+// ---------------------------------------------------------------- token statistics
+
+export const TOKEN_PALETTE = [
+  "#306fc4", "#ad486d", "#297b65", "#916522", "#7556b6", "#bd5930", "#3a798f", "#78801f",
+  "#a94d40", "#5b6aa8", "#3f8462", "#a3449d", "#7b635c", "#8d5d91", "#547a27", "#a16219",
+  "#5975ad", "#006f8b", "#844bb0", "#a34977", "#657c38", "#b24e20", "#257b83",
+];
+
+export function tokenSeriesColor(id) {
+  let hash = 2166136261 ^ 80;
+  for (const character of String(id ?? "")) hash = Math.imul(hash ^ character.codePointAt(0), 16777619);
+  return TOKEN_PALETTE[(hash >>> 0) % TOKEN_PALETTE.length];
+}
+
+const tokenNumber = new Intl.NumberFormat();
+export const formatTokens = (count, abbreviated = false) => count == null ? "—" : abbreviated ? compact(count) : tokenNumber.format(count);
+export const formatTokenMoney = value => value == null ? "—" : money(value);
+export const tokenShare = (part, total) => `${total > 0 ? (100 * part / total).toFixed(1) : "0.0"}%`;
+
+export function pivotTokenDays(rows) {
+  const series = new Set();
+  const days = new Map();
+  for (const { day, key, total } of rows) {
+    series.add(key);
+    if (!days.has(day)) days.set(day, { day, total: 0, values: new Map() });
+    const bucket = days.get(day);
+    bucket.values.set(key, (bucket.values.get(key) ?? 0) + total);
+    bucket.total += total;
+  }
+  return {
+    series: [...series].sort((a, b) => String(a ?? "").localeCompare(String(b ?? ""))),
+    days: [...days.values()].sort((a, b) => a.day.localeCompare(b.day)),
+  };
+}
+
+export function ticketTokenMoney(tokens) {
+  if (tokens?.spent_usd != null) return { label: "Spent (API key)", value: tokens.spent_usd };
+  if (tokens?.api_equivalent_usd != null) return { label: "API-equivalent (estimate)", value: tokens.api_equivalent_usd };
+  return { label: "Pricing", value: null };
 }

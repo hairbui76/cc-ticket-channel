@@ -73,6 +73,7 @@
       <a href="#workers" data-tab="workers">Workers</a>
       <a href="#chat" data-tab="chat">Chat <span id="chat-unread" class="badge" hidden></span></a>
       <a href="#history" data-tab="history">History</a>
+      <a href="#usage" data-tab="usage">Usage</a>
       <a href="#settings" data-tab="settings">Settings</a>
       <div class="tabs-status">
         <span id="live" class="live" role="status" aria-live="polite"><span class="dot" aria-hidden="true"></span><span id="live-text">Connecting</span></span>
@@ -140,7 +141,7 @@
           <div class="table-wrap">
             <table class="table ticket-table" aria-describedby="tickets-caption">
               <caption id="tickets-caption" class="sr-only">Tickets, newest first. Select a row to open its details.</caption>
-              <thead><tr><th scope="col">Ticket</th><th scope="col">Worker</th><th scope="col">Status</th><th scope="col" class="hide-narrow">Assigned</th><th scope="col" class="hide-narrow">Duration</th><th scope="col">Result</th></tr></thead>
+              <thead><tr><th scope="col">Ticket</th><th scope="col">Worker</th><th scope="col">Status</th><th scope="col" class="hide-narrow">Assigned</th><th scope="col" class="hide-narrow">Duration</th><th scope="col">Tokens</th><th scope="col">Result</th></tr></thead>
               <tbody id="ticket-rows"></tbody>
             </table>
             <p id="tickets-empty" class="empty" hidden>No tickets match these filters.</p>
@@ -225,91 +226,170 @@
         </div>
       </section>
 
+      <section id="view-usage" class="view" aria-labelledby="h-token-usage" hidden>
+        <div class="section-head token-toolbar">
+          <h2 id="h-token-usage">Token usage</h2>
+          <label class="field-inline"><span>Range</span>
+            <select id="token-range">
+              <option value="24h">24h</option><option value="7d" selected>7d</option>
+              <option value="30d">30d</option><option value="all">All</option>
+            </select>
+          </label>
+        </div>
+        <p id="token-load-error" class="form-error" role="alert" hidden></p>
+        <div id="token-kpis" class="token-kpis" aria-label="Token and pricing totals"></div>
+
+        <section class="card token-chart-card" aria-labelledby="h-token-chart">
+          <div class="section-head">
+            <h3 id="h-token-chart">Tokens per day</h3>
+            <label class="field-inline"><span>Series</span>
+              <select id="token-by"><option value="actor">By worker</option><option value="model">By model</option></select>
+            </label>
+          </div>
+          <div id="token-legend" class="token-legend" role="group" aria-label="Visible series"></div>
+          <div id="token-chart" class="table-scroll token-chart" tabindex="0" aria-label="Scrollable token chart"></div>
+          <details id="token-chart-details">
+            <summary>Show as table</summary>
+            <div id="token-chart-table" class="table-scroll" tabindex="0" aria-label="Scrollable daily token table"></div>
+          </details>
+        </section>
+
+        <section class="card token-breakdown" aria-labelledby="h-token-breakdown">
+          <div class="section-head">
+            <h3 id="h-token-breakdown">Token breakdown</h3>
+            <label class="field-inline"><span>Group by</span>
+              <select id="token-group"><option value="actor">Worker</option><option value="account">Account</option><option value="model">Model</option></select>
+            </label>
+          </div>
+          <div class="table-scroll" tabindex="0" aria-label="Scrollable token breakdown">
+            <table class="table">
+              <caption class="sr-only">Token breakdown for the selected range</caption>
+              <thead><tr>
+                <th id="token-group-heading" scope="col">Worker</th><th scope="col">Input</th>
+                <th scope="col">Cached read</th><th scope="col">Cache write</th><th scope="col">Output</th>
+                <th scope="col">Reasoning</th><th id="token-total-heading" scope="col" aria-sort="descending">
+                  <button id="token-sort" class="button ghost small" type="button">Total ↓</button></th>
+                <th scope="col">Share %</th><th scope="col">Spent (API key)</th><th scope="col">API-equivalent</th>
+              </tr></thead>
+              <tbody id="token-breakdown-rows"></tbody>
+            </table>
+          </div>
+          <p class="muted small token-footnote">API-equivalent is an estimate at public API list prices; subscriptions are not billed per token.</p>
+        </section>
+
+        <section class="card" aria-labelledby="h-token-tickets">
+          <h3 id="h-token-tickets">Top 20 tickets by tokens</h3>
+          <ol id="token-tickets" class="token-top-tickets"></ol>
+          <p id="token-idle" class="token-idle" hidden></p>
+        </section>
+      </section>
+
       <section id="view-settings" class="view" aria-labelledby="h-settings" hidden>
         <h2 id="h-settings" class="sr-only">Settings</h2>
-        <h3 id="h-notifications" class="notifications-title">Notifications</h3>
-        <p id="notifications-loading" class="muted" role="status">Loading notifications…</p>
-        <p id="notifications-error" class="form-error" role="alert" hidden></p>
-        <div id="notifications-content" class="notifications-stack" hidden>
-          <div class="grid-2 notifications-cards">
-            <section class="card notifications-stack" aria-labelledby="h-telegram">
-              <h4 id="h-telegram">Telegram bot</h4>
-              <div id="telegram-setup" class="notifications-stack">
-                <ol class="telegram-steps">
-                  <li>Create a bot with <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather</a>.</li>
-                  <li>Paste your bot token below and save it.</li>
-                  <li>Choose <strong>Connect Telegram</strong>, then open the link and send <code>/start</code>.</li>
-                </ol>
-                <form id="telegram-token-form" class="notifications-stack" method="post">
-                  <label for="telegram-token">Bot token</label>
-                  <div class="telegram-token-controls">
-                    <input id="telegram-token" type="password" autocomplete="off" spellcheck="false" required>
-                    <button id="telegram-token-save" class="button primary" type="submit">Save</button>
+        <nav class="settings-links" aria-label="Settings sections">
+          <a id="settings-notifications-link" class="button ghost" href="#settings">Notifications</a>
+          <a id="settings-prices-link" class="button ghost" href="#settings/prices">Prices</a>
+        </nav>
+        <div id="settings-notifications" class="notifications-stack">
+          <h3 id="h-notifications" class="notifications-title">Notifications</h3>
+          <p id="notifications-loading" class="muted" role="status">Loading notifications…</p>
+          <p id="notifications-error" class="form-error" role="alert" hidden></p>
+          <div id="notifications-content" class="notifications-stack" hidden>
+            <div class="grid-2 notifications-cards">
+              <section class="card notifications-stack" aria-labelledby="h-telegram">
+                <h4 id="h-telegram">Telegram bot</h4>
+                <div id="telegram-setup" class="notifications-stack">
+                  <ol class="telegram-steps">
+                    <li>Create a bot with <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather</a>.</li>
+                    <li>Paste your bot token below and save it.</li>
+                    <li>Choose <strong>Connect Telegram</strong>, then open the link and send <code>/start</code>.</li>
+                  </ol>
+                  <form id="telegram-token-form" class="notifications-stack" method="post">
+                    <label for="telegram-token">Bot token</label>
+                    <div class="telegram-token-controls">
+                      <input id="telegram-token" type="password" autocomplete="off" spellcheck="false" required>
+                      <button id="telegram-token-save" class="button primary" type="submit">Save</button>
+                    </div>
+                    <p id="telegram-token-error" class="form-error" role="alert"></p>
+                  </form>
+                </div>
+                <div id="telegram-configured" class="notifications-stack" hidden>
+                  <dl class="telegram-facts">
+                    <dt>Bot</dt><dd id="telegram-username"></dd>
+                    <dt>Token</dt><dd id="telegram-token-hint"></dd>
+                    <dt>Source</dt><dd id="telegram-source"></dd>
+                  </dl>
+                  <div id="telegram-status"></div>
+                  <p id="telegram-file-note" class="muted small" hidden>Remove the token from --telegram-config to disconnect this bot.</p>
+                </div>
+                <div class="actions">
+                  <button id="telegram-connect" class="button primary" type="button" disabled>Connect Telegram</button>
+                  <button id="telegram-remove" class="button danger" type="button" aria-describedby="telegram-file-note" hidden>Remove bot</button>
+                </div>
+                <p id="telegram-link-expired" class="notification-expired small" role="status" hidden>Link expired</p>
+                <p id="telegram-resumed" class="muted small" role="status" hidden>A connect link from before the broker restarted is still active, and new chats that use it appear here. Create a new link to see it again.</p>
+                <div id="telegram-pairing" class="notifications-stack" hidden>
+                  <div class="actions">
+                    <a id="telegram-open" class="button primary" target="_blank" rel="noopener noreferrer">Open Telegram</a>
+                    <a id="telegram-group" class="button" target="_blank" rel="noopener noreferrer">Add to a group</a>
+                    <button id="telegram-copy" class="button" type="button">Copy</button>
                   </div>
-                  <p id="telegram-token-error" class="form-error" role="alert"></p>
-                </form>
-              </div>
-              <div id="telegram-configured" class="notifications-stack" hidden>
-                <dl class="telegram-facts">
-                  <dt>Bot</dt><dd id="telegram-username"></dd>
-                  <dt>Token</dt><dd id="telegram-token-hint"></dd>
-                  <dt>Source</dt><dd id="telegram-source"></dd>
-                </dl>
-                <div id="telegram-status"></div>
-                <p id="telegram-file-note" class="muted small" hidden>Remove the token from --telegram-config to disconnect this bot.</p>
-              </div>
-              <div class="actions">
-                <button id="telegram-connect" class="button primary" type="button" disabled>Connect Telegram</button>
-                <button id="telegram-remove" class="button danger" type="button" aria-describedby="telegram-file-note" hidden>Remove bot</button>
-              </div>
-              <p id="telegram-link-expired" class="notification-expired small" role="status" hidden>Link expired</p>
-              <p id="telegram-resumed" class="muted small" role="status" hidden>A connect link from before the broker restarted is still active, and new chats that use it appear here. Create a new link to see it again.</p>
-              <div id="telegram-pairing" class="notifications-stack" hidden>
-                <div class="actions">
-                  <a id="telegram-open" class="button primary" target="_blank" rel="noopener noreferrer">Open Telegram</a>
-                  <a id="telegram-group" class="button" target="_blank" rel="noopener noreferrer">Add to a group</a>
-                  <button id="telegram-copy" class="button" type="button">Copy</button>
+                  <input id="telegram-copy-value" type="text" aria-label="Telegram pairing link" readonly hidden>
+                  <p id="telegram-countdown" class="muted small" role="timer"></p>
                 </div>
-                <input id="telegram-copy-value" type="text" aria-label="Telegram pairing link" readonly hidden>
-                <p id="telegram-countdown" class="muted small" role="timer"></p>
-              </div>
-            </section>
-            <section class="card notifications-stack" aria-labelledby="h-recipients">
-              <h4 id="h-recipients">Recipients</h4>
-              <p id="telegram-recipients-empty" class="muted">Use Connect Telegram in step 3 to add a private chat or group.</p>
-              <ul id="telegram-recipients" class="list"></ul>
-              <div class="actions">
-                <button id="telegram-test" class="button" type="button" disabled>Send test notification</button>
-              </div>
-            </section>
-          </div>
-
-          <section class="card notifications-stack" aria-labelledby="h-events">
-            <h4 id="h-events">Notification events</h4>
-            <p id="notification-settings-file" class="muted small" hidden>These settings are read-only: they come from --telegram-config.</p>
-            <form id="notification-settings-form" novalidate>
-              <fieldset id="notification-fields" class="notifications-stack" aria-labelledby="h-events">
-                <div id="notification-events"></div>
-                <div id="notification-limits" class="notification-limits"></div>
+              </section>
+              <section class="card notifications-stack" aria-labelledby="h-recipients">
+                <h4 id="h-recipients">Recipients</h4>
+                <p id="telegram-recipients-empty" class="muted">Use Connect Telegram in step 3 to add a private chat or group.</p>
+                <ul id="telegram-recipients" class="list"></ul>
                 <div class="actions">
-                  <button id="notification-settings-save" class="button primary" type="submit">Save settings</button>
+                  <button id="telegram-test" class="button" type="button" disabled>Send test notification</button>
                 </div>
-              </fieldset>
-              <p id="notification-settings-error" class="form-error" role="alert"></p>
-            </form>
-          </section>
-
-          <details id="notification-log" class="card notifications-stack">
-            <summary>Recent deliveries</summary>
-            <p id="notification-log-message" class="muted small" role="status"></p>
-            <div id="notification-log-table" class="table-scroll" hidden>
-              <table class="mini-table notification-deliveries">
-                <thead><tr><th scope="col">Time</th><th scope="col">Event</th><th scope="col">Status</th><th scope="col">Attempts</th><th scope="col">Error</th></tr></thead>
-                <tbody id="notification-log-rows"></tbody>
-              </table>
+              </section>
             </div>
-          </details>
+
+            <section class="card notifications-stack" aria-labelledby="h-events">
+              <h4 id="h-events">Notification events</h4>
+              <p id="notification-settings-file" class="muted small" hidden>These settings are read-only: they come from --telegram-config.</p>
+              <form id="notification-settings-form" novalidate>
+                <fieldset id="notification-fields" class="notifications-stack" aria-labelledby="h-events">
+                  <div id="notification-events"></div>
+                  <div id="notification-limits" class="notification-limits"></div>
+                  <div class="actions">
+                    <button id="notification-settings-save" class="button primary" type="submit">Save settings</button>
+                  </div>
+                </fieldset>
+                <p id="notification-settings-error" class="form-error" role="alert"></p>
+              </form>
+            </section>
+
+            <details id="notification-log" class="card notifications-stack">
+              <summary>Recent deliveries</summary>
+              <p id="notification-log-message" class="muted small" role="status"></p>
+              <div id="notification-log-table" class="table-scroll" hidden>
+                <table class="mini-table notification-deliveries">
+                  <thead><tr><th scope="col">Time</th><th scope="col">Event</th><th scope="col">Status</th><th scope="col">Attempts</th><th scope="col">Error</th></tr></thead>
+                  <tbody id="notification-log-rows"></tbody>
+                </table>
+              </div>
+            </details>
+          </div>
         </div>
+        <section id="settings-prices" class="card" aria-labelledby="h-token-prices" hidden>
+          <h3 id="h-token-prices">Prices</h3>
+          <p class="muted small">USD per million tokens. The seed values are public list prices and can be edited.
+            Models without a price show —.</p>
+          <form id="token-price-form" novalidate>
+            <fieldset id="token-price-fields" disabled>
+              <div id="token-price-rows"></div>
+              <div class="actions">
+                <button id="token-price-add" class="button" type="button">Add price</button>
+                <button class="button primary" type="submit">Save prices</button>
+              </div>
+            </fieldset>
+            <p id="token-price-error" class="form-error" role="alert"></p>
+          </form>
+        </section>
       </section>
     </main>
   </div>

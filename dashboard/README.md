@@ -38,6 +38,18 @@ or a left swipe to close it. Overview uses a three-plus-two tile grid so all fiv
 on screen. In Chat, the conversation scrolls above the composer when the keyboard reduces the
 visible viewport.
 
+## Token usage and prices
+
+The **Usage** tab uses the browser’s time zone. Select a range, switch the daily chart between
+workers and models, or use the legend to hide series. The daily table follows the chart’s filters.
+The three token KPIs cover today, seven days and thirty days. **Spent (API key)** and
+**API-equivalent (estimate)** cover the selected range and are separate figures. Ticket totals
+exclude reasoning from the sum because it is already part of output.
+
+**Settings → Prices** edits rates in USD per million tokens. The mock uses the Claude seed rates
+from the Goal 6 contract and leaves its Codex and Gemini models unpriced. Blank cache-write rates
+use the assumed 1.25× input rate for 5-minute writes and 2× for 1-hour writes in the mock.
+
 ## Worker models
 
 The Workers tab filters by Claude, Codex or Gemini. A card’s **Model** and **Effort** controls use
