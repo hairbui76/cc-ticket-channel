@@ -10,7 +10,9 @@
 // 4/5. model config: applies "next_turn" (each new session starts with the desired model and
 //    effort), with the Opus and Sonnet subagents reported and passed to every session.
 // Auth for Claude Code is the CLAUDE_CODE_OAUTH_TOKEN the launcher sets: it is passed through to the
-// sessions and never read, printed or changed here; nothing ever logs in or out.
+// sessions and never read, printed or changed here; nothing ever logs in or out. Sessions run with
+// CLAUDE_CONFIG_DIR = a worker-owned directory (--claude-home, default <state-dir>/claude-worker-home)
+// whose settings.json the worker writes, so no session loads the user's plugins, hooks or status line.
 import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -21,8 +23,8 @@ import { parseArgs } from "node:util";
 import WebSocket from "ws";
 import { accountLabel, fileAccount } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
-import { ClaudeProcess, ClaudeUsage, type ModelOption, type TurnResult, claudeModels, headlessArgs, subagentReport,
-  tokenEventOf } from "./claude-headless";
+import { ClaudeProcess, ClaudeUsage, type ModelOption, type Totals, type TurnResult, addTotals, claudeModels, headlessArgs,
+  prepareClaudeHome, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
 import { DEFAULT_QUOTA_TTL_MINUTES } from "./gemini-usage";
 import { type Billing, TokenQueue } from "./token-queue";
 
@@ -36,6 +38,8 @@ export type Options = {
   claude: string;
   key: string;
   stateDir: string;
+  /** The sessions' CLAUDE_CONFIG_DIR (prepareClaudeHome), never the user's ~/.claude. */
+  claudeHome: string;
   account?: string;
   /** Milliseconds: an idle chat session is dropped after this long without a message. */
   chatIdle: number;
@@ -74,10 +78,14 @@ function brokerError(text: string) {
   return text.slice(0, 200);
 }
 
-/** The sessions' environment: the worker's own, without the broker settings (TICKET_*). */
-export function sessionEnv(env: Record<string, string | undefined> = process.env): Record<string, string> {
-  return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] =>
-    entry[1] !== undefined && !entry[0].startsWith("TICKET_") && entry[0] !== "CLAUDECODE"));
+/**
+ * The sessions' environment: the worker's own without the broker settings (TICKET_*), and with
+ * CLAUDE_CONFIG_DIR set to the worker-owned config directory, so no session reads the user's
+ * ~/.claude (its plugins, hooks, status line or stored login).
+ */
+export function sessionEnv(env: Record<string, string | undefined>, claudeHome: string): Record<string, string> {
+  return { ...Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] =>
+    entry[1] !== undefined && !entry[0].startsWith("TICKET_") && entry[0] !== "CLAUDECODE")), CLAUDE_CONFIG_DIR: claudeHome };
 }
 
 /** Subscription unless Claude Code runs on an API key (ANTHROPIC_API_KEY). */
@@ -94,6 +102,7 @@ function config(): Options | undefined {
     socket: { type: "string", default: env.TICKET_SOCKET },
     cwd: { type: "string" }, claude: { type: "string", default: "claude" },
     "state-dir": { type: "string" },
+    "claude-home": { type: "string" },
     timeout: { type: "string", default: "1800" },
     "chat-idle": { type: "string", default: "1800" },
     "stop-grace": { type: "string", default: "5" },
@@ -103,7 +112,7 @@ function config(): Options | undefined {
   } });
   if (values.help) {
     console.log("Usage: bun ts/claude-worker.ts --actor ID --cwd PROJECT [--broker URL] [--token-file PATH] [--socket PATH] "
-      + "[--claude COMMAND] [--timeout SECONDS] [--chat-idle SECONDS] [--stop-grace SECONDS] [--state-dir DIR] "
+      + "[--claude COMMAND] [--timeout SECONDS] [--chat-idle SECONDS] [--stop-grace SECONDS] [--state-dir DIR] [--claude-home DIR] "
       + "[--usage-heartbeat SECONDS] [--claude-arg ARG ...]\n"
       + "Claude Code authenticates with CLAUDE_CODE_OAUTH_TOKEN (or ANTHROPIC_API_KEY) from the environment.");
     return;
@@ -134,8 +143,9 @@ function config(): Options | undefined {
   }
   const ttl = Number(env.TICKET_CLAUDE_QUOTA_TTL_MINUTES ?? DEFAULT_QUOTA_TTL_MINUTES);
   if (!Number.isFinite(ttl) || ttl <= 0 || ttl > 7 * 1440) throw new Error("TICKET_CLAUDE_QUOTA_TTL_MINUTES must be 1..10080 minutes");
-  return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, claude, key,
-    stateDir: values["state-dir"] ?? join(homedir(), ".ticket-channel"),
+  const stateDir = values["state-dir"] ?? join(homedir(), ".ticket-channel");
+  return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, claude, key, stateDir,
+    claudeHome: prepareClaudeHome(values["claude-home"] ?? join(stateDir, "claude-worker-home")),
     account: env.TICKET_ACCOUNT ? accountLabel(env.TICKET_ACCOUNT) : fileAccount(env, actor, report),
     chatIdle: seconds("chat-idle", values["chat-idle"], 86400), grace: seconds("stop-grace", values["stop-grace"], 60),
     usageHeartbeat: seconds("usage-heartbeat", values["usage-heartbeat"], 86400), quotaTtl: ttl * 60_000,
@@ -290,7 +300,13 @@ export class Worker {
   private startSession(ticket: string | null): ClaudeProcess {
     const sessionId = randomUUID();
     const args = headlessArgs({ sessionId, model: this.desired.model, effort: this.desired.effort, extra: this.options.extra });
-    const process = new ClaudeProcess(sessionId, this.options.claude, args, this.options.cwd, sessionEnv(this.env), report);
+    const process = new ClaudeProcess(sessionId, this.options.claude, args, this.options.cwd,
+      sessionEnv(this.env, this.options.claudeHome), report);
+    // Per-message events by model, so that the session's remainder never counts them again.
+    const reported = new Map<string, Totals>();
+    void process.exited.then(() => {
+      for (const event of remainderEvents(process.results.at(-1)?.modelUsage, reported, sessionId, ticket)) this.tokens.enqueue(event);
+    });
     process.onLine = line => {
       if (line.type === "system" && line.subtype === "init" && typeof line.model === "string" && line.model !== this.lastModel) {
         this.lastModel = line.model;
@@ -303,7 +319,10 @@ export class Worker {
         if (this.usage.failed(line.error, message)) this.reportUsage(true);
       }
       const event = tokenEventOf(line, sessionId, ticket);
-      if (event) this.tokens.enqueue(event);
+      if (event) {
+        addTotals(reported, event);
+        this.tokens.enqueue(event);
+      }
     };
     process.onResult = result => {
       if (!result.isError && this.usage.succeeded()) this.reportUsage(true);

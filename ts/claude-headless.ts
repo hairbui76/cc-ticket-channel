@@ -23,6 +23,9 @@
 //   verification_required, billing_error, rate_limit, overloaded, invalid_request,
 //   model_not_found, server_error, unknown, max_output_tokens, cloud_credential_error.
 import { type ChildProcess, spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { isObject } from "./auth";
 import { cleanMessage } from "./codex-usage";
@@ -111,6 +114,8 @@ export function headlessArgs(spec: SessionSpec): string[] {
  */
 export function tokenEventOf(line: Record<string, unknown>, session: string, ticket: string | null): TokenEvent | null {
   if (line.type !== "assistant" || line.is_api_error_message === true || line.error) return null;
+  // A subagent's message (forwarded with parent_tool_use_id) is counted by remainderEvents instead.
+  if (typeof line.parent_tool_use_id === "string" && line.parent_tool_use_id) return null;
   const message = line.message;
   if (!isObject(message) || !message.stop_reason || typeof message.id !== "string" || !message.id) return null;
   const usage = message.usage;
@@ -245,9 +250,89 @@ export class ClaudeUsage {
   }
 }
 
+/**
+ * The rest of a session's tokens: result.modelUsage (verified in 2.1.336: per model, cumulative for
+ * the whole query() call, covering the same calls as total_cost_usd, subagents and auxiliary calls
+ * included) minus what was already reported per message, one event per model keyed
+ * <session>:rest:<model>. Every session is one fresh process, so its last result holds the whole
+ * session. A model is matched by its modelUsage key or canonicalModel; each field is clamped at 0,
+ * so nothing is counted twice; a model with nothing left gives no event.
+ */
+export function remainderEvents(modelUsage: unknown, reported: ReadonlyMap<string, Totals>, session: string,
+                                ticket: string | null, at = new Date().toISOString()): TokenEvent[] {
+  if (!isObject(modelUsage)) return [];
+  const events: TokenEvent[] = [];
+  const used = new Set<string>();
+  for (const [key, value] of Object.entries(modelUsage)) {
+    if (!isObject(value)) continue;
+    const canonical = typeof value.canonicalModel === "string" ? value.canonicalModel : null;
+    const name = reported.has(key) ? key : canonical !== null && reported.has(canonical) ? canonical : key;
+    const seen = used.has(name) ? undefined : reported.get(name);
+    used.add(name);
+    const left = (total: unknown, already: number) => {
+      const count = tokenCount(total);
+      return count === null ? null : Math.max(0, count - already);
+    };
+    const counts = { input: left(value.inputTokens, seen?.input ?? 0), cached_input: left(value.cacheReadInputTokens, seen?.cached_input ?? 0),
+      cache_creation: left(value.cacheCreationInputTokens, seen?.cache_creation ?? 0), output: left(value.outputTokens, seen?.output ?? 0) };
+    if (![counts.input, counts.cached_input, counts.cache_creation, counts.output].some(count => count)) continue;
+    const model = /^[\x21-\x7e]{1,100}$/.test(name) ? name : null;
+    const eventKey = `${session}:rest:${model ?? "unknown"}`;
+    if (!/^[\x20-\x7e]{1,200}$/.test(eventKey)) continue;
+    const event: TokenEvent = { key: eventKey, at, model, ...counts, reasoning: null, ticket_id: ticket };
+    const hour = left(value.cacheCreationEphemeral1hInputTokens, seen?.cache_creation_1h ?? 0);
+    if (hour !== null && counts.cache_creation !== null && hour <= counts.cache_creation) event.cache_creation_1h = hour;
+    events.push(event);
+  }
+  return events;
+}
+
+/** Per-model sums of the events already reported for a session. */
+export type Totals = { input: number; cached_input: number; cache_creation: number; cache_creation_1h: number; output: number };
+export function addTotals(map: Map<string, Totals>, event: TokenEvent) {
+  const key = event.model ?? "unknown";
+  const totals = map.get(key) ?? { input: 0, cached_input: 0, cache_creation: 0, cache_creation_1h: 0, output: 0 };
+  totals.input += event.input ?? 0;
+  totals.cached_input += event.cached_input ?? 0;
+  totals.cache_creation += event.cache_creation ?? 0;
+  totals.cache_creation_1h += event.cache_creation_1h ?? 0;
+  totals.output += event.output ?? 0;
+  map.set(key, totals);
+}
+
+// ---------- the sessions' own Claude Code configuration ----------
+
+/**
+ * The settings.json every session reads (CLAUDE_CONFIG_DIR/settings.json). Nothing is copied from
+ * the user's settings: no enabledPlugins (no plugin is installed in this directory either), no
+ * hooks, no statusLine, no permissions (--dangerously-skip-permissions) and no env (the worker's
+ * environment is passed as is). The model and effort come from the flags. The only key is
+ * attribution, empty, so commits and PRs made in a ticket carry no attribution lines.
+ */
+export const GENERATED_SETTINGS = { attribution: { commit: "", pr: "" } };
+
+/**
+ * Create the sessions' CLAUDE_CONFIG_DIR (mode 0700) and write its settings.json (0600). It must not
+ * be the user's own ~/.claude or the home directory. No credentials are written: Claude Code takes
+ * CLAUDE_CODE_OAUTH_TOKEN from the environment before any stored login (verified in 2.1.336).
+ */
+export function prepareClaudeHome(dir: string, home = homedir()): string {
+  const target = resolve(dir);
+  const forbidden = [join(home, ".claude"), home].map(path => existsSync(path) ? realpathSync(path) : resolve(path));
+  mkdirSync(target, { recursive: true, mode: 0o700 });
+  const real = realpathSync(target);
+  if (forbidden.includes(real)) throw new Error("The Claude worker's config directory must not be ~/.claude or the home directory");
+  chmodSync(real, 0o700);
+  const settings = join(real, "settings.json");
+  const temporary = `${settings}.${process.pid}.tmp`;
+  writeFileSync(temporary, JSON.stringify(GENERATED_SETTINGS, null, 2) + "\n", { mode: 0o600 });
+  renameSync(temporary, settings);
+  return real;
+}
+
 // ---------- the process ----------
 
-export type TurnResult = { text: string; isError: boolean; apiError: string | null; costUsd: number | null };
+export type TurnResult = { text: string; isError: boolean; apiError: string | null; costUsd: number | null; modelUsage: unknown };
 export type Exit = { code: number | null; signal: NodeJS.Signals | null };
 
 /**
@@ -286,7 +371,8 @@ export class ClaudeProcess {
       if (line.type === "result") {
         const result: TurnResult = { text: typeof line.result === "string" ? line.result : "",
           isError: line.is_error === true, apiError: typeof line.api_error === "string" ? line.api_error : null,
-          costUsd: typeof line.total_cost_usd === "number" && Number.isFinite(line.total_cost_usd) ? line.total_cost_usd : null };
+          costUsd: typeof line.total_cost_usd === "number" && Number.isFinite(line.total_cost_usd) ? line.total_cost_usd : null,
+          modelUsage: line.modelUsage ?? null };
         this.results.push(result);
         try { this.onResult?.(result, line); } catch { this.log("A result handler failed."); }
       }
