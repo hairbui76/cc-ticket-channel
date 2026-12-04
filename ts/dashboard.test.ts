@@ -63,8 +63,11 @@ function expectAvailability(entry: Json) {
   expect(Array.isArray(entry.warnings) && entry.warnings.every((warning: unknown) => typeof warning === "string")).toBe(true);
 }
 function expectTicket(ticket: Json) {
-  expect(Object.keys(ticket).sort()).toEqual(["acked_at", "acknowledged", "body", "claimed_at", "created_at",
-    "finished_at", "id", "result", "seq", "status", "tokens", "worker"]);
+  // paths: the ticket's file lease globs or null; the detail also carries lease (docs/leases.md).
+  const keys = ["acked_at", "acknowledged", "body", "claimed_at", "created_at", "finished_at", "id", "paths", "result", "seq", "status",
+    "tokens", "worker"];
+  expect(Object.keys(ticket).sort()).toEqual(("lease" in ticket ? [...keys, "lease"] : keys).sort());
+  expect(ticket.paths === null || (Array.isArray(ticket.paths) && ticket.paths.every((p: unknown) => typeof p === "string"))).toBe(true);
   expect([0, 1]).toContain(ticket.acknowledged);
   for (const key of ["created_at", "claimed_at", "finished_at", "acked_at"]) expect(iso(ticket[key])).toBe(true);
 }
@@ -110,9 +113,9 @@ describe("static UI", () => {
 
   test("index.html loads its assets from the same origin", async () => {
     const assets = [...index.matchAll(/(?:src|href)="([^"#][^"]*)"/g)].map(match => match[1]).filter(ref => ref !== "https://t.me/BotFather");
-    expect(assets.sort()).toEqual(["app.css", "app.js", "favicon.svg", "theme.js"]);
+    expect(assets.sort()).toEqual(["app.css", "app.js", "favicon.svg", "leases.css", "theme.js"]);
     const types: Record<string, string> = { "app.css": "text/css", "app.js": "text/javascript", "favicon.svg": "image/svg+xml",
-      "theme.js": "text/javascript" };
+      "leases.css": "text/css", "theme.js": "text/javascript" };
     for (const asset of assets) {
       const response = await call(`/dashboard/${asset}`, { auth: false });
       expect(response.status).toBe(200);
@@ -120,7 +123,7 @@ describe("static UI", () => {
     }
     // Modules app.js imports are served from the same origin too.
     const imports = [...app.matchAll(/^import [^;]* from "\.\/([^"]+)";/gm)].map(match => match[1]);
-    expect(imports).toEqual(["logic.js"]);
+    expect(imports).toEqual(["logic.js", "leases.js"]);
     for (const module of imports) {
       const response = await call(`/dashboard/${module}`, { auth: false });
       expect(response.status).toBe(200);
@@ -419,7 +422,8 @@ describe("static UI", () => {
     expect(app).toMatch(/class: "pill availability-badge"[^\n]*[\s\S]*?"aria-hidden": "true", text: badge.icon[\s\S]*?text: badge.label/);
     expect(index).toMatch(/<input id="ticket-force" type="checkbox" aria-describedby="ticket-availability-reason"> Send anyway/);
     expect(app).toContain('const force = $("ticket-force").checked;');
-    expect(app).toMatch(/api\("\/api\/tickets", \{ method: "POST", body: \{ id, worker, body, \.\.\.\(force \? \{ force: true \} : \{\}\) \} \}\)/);
+    // The leases UI adds the optional paths after force (dashboard/leases.js).
+    expect(app).toMatch(/api\("\/api\/tickets", \{ method: "POST", body: \{ id, worker, body, \.\.\.\(force \? \{ force: true \} : \{\}\), \.\.\.\(paths \? \{ paths \} : \{\}\) \} \}\)/);
   });
 
   test("logic.js: availability labels use the local reset time and include a date after midnight", async () => {
@@ -1125,8 +1129,9 @@ describe("API", () => {
     expect(status).toBe(200);
     expect(Object.keys(data.counts).sort()).toEqual(["awaiting_ack", "done_today", "failed_today", "queued", "running"]);
     for (const worker of data.workers) {
-      expect(Object.keys(worker).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session", "usage",
-        ...availabilityKeys].sort());
+      expect(Object.keys(worker).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "leases", "online", "queue_depth",
+        "session", "usage", ...availabilityKeys].sort());
+      expect(Array.isArray(worker.leases) && Number.isInteger(worker.queue_depth)).toBe(true);
       expectAvailability(worker);
       if (worker.session) expectSession(worker.session);
     }
@@ -1231,6 +1236,7 @@ describe("API", () => {
   test("GET /api/tickets/:id", async () => {
     const { data } = await call("/api/tickets/dashboard-ui");
     expectTicket(data.ticket);
+    expect(data.ticket.lease).toMatchObject({ active: true, paths: ["dashboard/**"], released_at: null, reason: null });
     expect(data.events.map((e: Json) => e.kind)).toEqual(expect.arrayContaining(["assigned", "claimed"]));
     data.events.forEach(expectEvent);
     data.messages.forEach(expectMessage);
