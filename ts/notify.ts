@@ -299,6 +299,8 @@ export class Notifier {
   private readonly graceMarginMs: number;
   private readonly pendingMaxMs: number;
   private readonly reconnectMs: number;
+  /** The end of the reconnect window when a scan held back a due notice only because of it: one more scan then. */
+  private followUpAt?: number;
   /**
    * sandbox_off keys announced by any process (sandbox_off_sent events, read at start without a
    * time limit): a session that runs on past the delivery log's lookback is not announced again.
@@ -500,6 +502,7 @@ export class Notifier {
     const notices: Notice[] = [];
     this.active.clear();
     this.held.clear();
+    this.followUpAt = undefined;
     let failed = false;
     const steps: [string, () => Promise<Notice[]>][] = [
       ["events", () => this.scanEvents(settings)],
@@ -523,6 +526,9 @@ export class Notifier {
       }
       this.loggedOffline.clear();
     }
+    // A notice held back only by the reconnect window: scan again once it ends (the periodic scan may
+    // fall just inside it and the process restart before the next one).
+    if (this.followUpAt !== undefined) this.wake(Math.max(this.followUpAt - now, 0) + 1);
     // Older notices first: due retries go before this scan's new ones.
     notices.unshift(...this.dueRetries(notices, now, failed));
     for (const notice of notices) await this.send(notice, settings, now);
@@ -924,7 +930,11 @@ export class Notifier {
     // condition holds: it fires anew when the condition returns.
     if (this.handled.has(key) && this.announced(key)) this.held.add(key);
     // A never-seen worker within this process's reconnect window: its watcher may still be reconnecting.
-    if (reconnecting || !due(since)) return notices;
+    if (!due(since)) return notices;
+    if (reconnecting) {
+      this.followUpAt = (this.startedAt ?? now) + this.reconnectMs;
+      return notices;
+    }
     this.active.add(key);
     if (this.handled.has(key)) return notices;
     this.handled.add(key);
