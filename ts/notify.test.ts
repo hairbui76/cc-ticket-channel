@@ -8,7 +8,7 @@ import { Auth, provision } from "./auth";
 import { Broker } from "./core";
 import { connect, migrate, type Sql } from "./db";
 import {
-  DEFAULT_NOTIFY_SETTINGS, NOTICE_MAX, Notifier, type Notice, type NotifySettings, firstLine, normalizeNotifySettings, redact, utcTime,
+  DEFAULT_NOTIFY_SETTINGS, EVENT_SEVERITIES, NOTICE_MAX, NOTIFY_EVENTS, Notifier, type Notice, type NotifySettings, compose, firstLine, normalizeNotifySettings, redact, utcTime,
 } from "./notify";
 import { createTestDatabase, dropTestDatabase } from "./testing";
 import { parseUsage } from "./usage";
@@ -113,6 +113,7 @@ describe("normalizeNotifySettings", () => {
       events: { ticket_failed: { enabled: true }, operator_message: { enabled: true }, worker_availability: { enabled: true },
         assign_forced: { enabled: true }, long_running: { enabled: true, minutes: 60 }, unacked_result: { enabled: true, minutes: 30 },
         worker_offline: { enabled: true, minutes: 5 } },
+      severities: { error: true, warning: true, info: true },
       cooldown_minutes: 30, max_per_minute: 20 });
   });
 
@@ -185,8 +186,8 @@ describe("Notifier triggers", () => {
     await t.notifier.tick();
     await t.notifier.tick();
     const row = await ticketRow("t-1");
-    expect(t.sent).toEqual([{ key: `failed:t-1:${row.finished_at.toISOString()}`, event: "ticket_failed",
-      text: `❌ Ticket t-1 failed on B: Compile error in foo.ts\n${URL_}/dashboard/#tickets/t-1` }]);
+    expect(t.sent).toEqual([{ key: `failed:t-1:${row.finished_at.toISOString()}`, event: "ticket_failed", severity: "error",
+      text: `🔴 ❌ Ticket t-1 failed on B: Compile error in foo.ts\n${URL_}/dashboard/#tickets/t-1` }]);
   });
 
   test("ticket_failed from a session reset", async () => {
@@ -196,7 +197,7 @@ describe("Notifier triggers", () => {
     await assign("t-r", "B"); await claim("t-r", "B");
     await broker.resetSession("B");
     await t.notifier.tick();
-    expect(t.sent.map(n => n.text.split("\n")[0])).toEqual(["❌ Ticket t-r failed on B: Session reset by operator: the session that "
+    expect(t.sent.map(n => n.text.split("\n")[0])).toEqual(["🔴 ❌ Ticket t-r failed on B: Session reset by operator: the session that "
       + "claimed this ticket was replaced. Inspect the workspace before retrying."]);
   });
 
@@ -210,8 +211,8 @@ describe("Notifier triggers", () => {
     await broker.operatorMessage("B", "operator to B (leaves a note for A)", null);
     await t.notifier.tick();
     const [message] = await sql`SELECT id FROM messages WHERE sender='A'`;
-    expect(t.sent).toEqual([{ key: `msg:${message.id}`, event: "operator_message",
-      text: `💬 master: Need your call on the schema\n${URL_}/dashboard/#chat/A` }]);
+    expect(t.sent).toEqual([{ key: `msg:${message.id}`, event: "operator_message", severity: "info",
+      text: `🔵 💬 master: Need your call on the schema\n${URL_}/dashboard/#chat/A` }]);
   });
 
   test("assign_forced", async () => {
@@ -220,8 +221,8 @@ describe("Notifier triggers", () => {
     await assign("t-f", "C", true);
     await t.notifier.tick();
     const [event] = await sql`SELECT id FROM events WHERE kind='assign_forced'`;
-    expect(t.sent).toEqual([{ key: `forced:${event.id}`, event: "assign_forced",
-      text: `⚠️ Forced assignment: t-f to C by A (offline)\n${URL_}/dashboard/#tickets/t-f` }]);
+    expect(t.sent).toEqual([{ key: `forced:${event.id}`, event: "assign_forced", severity: "warning",
+      text: `🟠 ⚠️ Forced assignment: t-f to C by A (offline)\n${URL_}/dashboard/#tickets/t-f` }]);
   });
 
   test("long_running: once per claim, after the threshold", async () => {
@@ -236,8 +237,8 @@ describe("Notifier triggers", () => {
     await t.notifier.tick();
     t.clock.at += 120 * MIN;
     await t.notifier.tick();
-    expect(t.sent).toEqual([{ key: `long:t-l:${claimed.toISOString()}`, event: "long_running",
-      text: `🐢 Ticket t-l running for 75 min on B\n${URL_}/dashboard/#tickets/t-l` }]);
+    expect(t.sent).toEqual([{ key: `long:t-l:${claimed.toISOString()}`, event: "long_running", severity: "warning",
+      text: `🟠 🐢 Ticket t-l running for 75 min on B\n${URL_}/dashboard/#tickets/t-l` }]);
   });
 
   test("unacked_result: once per result, not after an ack", async () => {
@@ -253,8 +254,8 @@ describe("Notifier triggers", () => {
     t.clock.at = finished.getTime() + 32 * MIN + 5000;
     await t.notifier.tick();
     await t.notifier.tick();
-    expect(t.sent).toEqual([{ key: `unacked:t-u:${finished.toISOString()}`, event: "unacked_result",
-      text: `📭 Result of t-u (failed) not acked for 32 min\n${URL_}/dashboard/#tickets/t-u` }]);
+    expect(t.sent).toEqual([{ key: `unacked:t-u:${finished.toISOString()}`, event: "unacked_result", severity: "warning",
+      text: `🟠 📭 Result of t-u (failed) not acked for 32 min\n${URL_}/dashboard/#tickets/t-u` }]);
   });
 
   test("worker_offline: a pinned worker that disconnects with a queued ticket fires once after N minutes", async () => {
@@ -274,8 +275,8 @@ describe("Notifier triggers", () => {
     await t.notifier.tick();
     t.clock.at += 60 * MIN;
     await t.notifier.tick();
-    expect(t.sent).toEqual([{ key: `offline:B:${lastSeen}`, event: "worker_offline",
-      text: `📴 B offline for 6 min with 1 queued, 0 running\n${URL_}/dashboard/#workers` }]);
+    expect(t.sent).toEqual([{ key: `offline:B:${lastSeen}`, event: "worker_offline", severity: "error",
+      text: `🔴 📴 B offline for 6 min with 1 queued, 0 running\n${URL_}/dashboard/#workers` }]);
   });
 
   test("worker_offline: back online ends the period with a notice; a new period fires again", async () => {
@@ -291,10 +292,10 @@ describe("Notifier triggers", () => {
     await t.notifier.tick();
     await t.notifier.tick();
     expect(t.sent.map(n => [n.key, n.text.split("\n")[0]])).toEqual([
-      [`offline:B:${first}`, "📴 B offline for 6 min with 0 queued, 1 running"],
-      [`online:B:${first}`, "🔌 B back online"],
+      [`offline:B:${first}`, "🔴 📴 B offline for 6 min with 0 queued, 1 running"],
+      [`online:B:${first}`, "🔵 🔌 B back online"],
     ]);
-    expect(t.sent[1]).toEqual({ key: `online:B:${first}`, event: "worker_offline", text: `🔌 B back online\n${URL_}/dashboard/#workers` });
+    expect(t.sent[1]).toEqual({ key: `online:B:${first}`, event: "worker_offline", severity: "info", text: `🔵 🔌 B back online\n${URL_}/dashboard/#workers` });
     // A short disconnect that never reached the threshold: no offline and no back-online notice.
     await Bun.sleep(5);
     await pin("B");
@@ -355,7 +356,7 @@ describe("Notifier triggers", () => {
     expect(t.sent.length).toBe(1);
     expect(t.sent[0].event).toBe("worker_offline");
     expect(t.sent[0].key).toMatch(/^offline:B:\d{4}-\d\d-\d\dT/);
-    expect(t.sent[0].text).toBe(`📴 B offline for 7 min with 2 queued, 1 running\n${URL_}/dashboard/#workers`);
+    expect(t.sent[0].text).toBe(`🔴 📴 B offline for 7 min with 2 queued, 1 running\n${URL_}/dashboard/#workers`);
     // C and D are offline too, but have no work.
     // Back online, then offline again: a new period.
     await pin("B");
@@ -379,25 +380,25 @@ describe("Notifier triggers", () => {
     await usage("B", { blocked: { reason: "credits", message: "out of credits", since } });
     await t.notifier.tick();
     await t.notifier.tick();
-    expect(t.sent).toEqual([{ key: `avail:B:credits:${since}`, event: "worker_availability",
-      text: `⛔ B unavailable: out of credits\n${URL_}/dashboard/#workers` }]);
+    expect(t.sent).toEqual([{ key: `avail:B:credits:${since}`, event: "worker_availability", severity: "error",
+      text: `🔴 ⛔ B unavailable: out of credits\n${URL_}/dashboard/#workers` }]);
     // The quota until the window resets, then back to ok when it has.
     const resets = new Date(t.clock.at + 90 * MIN).toISOString();
     await usage("B", { blocked: null, windows: [{ id: "five_hour", label: "5 hours", used_percent: 100, resets_at: resets, window_minutes: 300 }] });
     await t.notifier.tick();
-    expect(t.sent[1]).toEqual({ key: `avail:B:quota:${resets}`, event: "worker_availability",
-      text: `⏳ B quota reached until ${utcTime(resets, t.clock.at)}\n${URL_}/dashboard/#workers` });
+    expect(t.sent[1]).toEqual({ key: `avail:B:quota:${resets}`, event: "worker_availability", severity: "warning",
+      text: `🟠 ⏳ B quota reached until ${utcTime(resets, t.clock.at)}\n${URL_}/dashboard/#workers` });
     t.clock.at += 91 * MIN;
     await t.notifier.tick();
-    expect(t.sent[2]).toEqual({ key: `avail:B:ok:${resets}`, event: "worker_availability",
-      text: `✅ B available again\n${URL_}/dashboard/#workers` });
+    expect(t.sent[2]).toEqual({ key: `avail:B:ok:${resets}`, event: "worker_availability", severity: "info",
+      text: `🔵 ✅ B available again\n${URL_}/dashboard/#workers` });
     // C recovers (its baseline was credits); D going offline and back is not this event.
     await usage("C", { blocked: null });
     await unpin("B");
     await t.notifier.tick();
     await pin("B");
     await t.notifier.tick();
-    expect(t.sent.slice(3).map(n => n.text.split("\n")[0])).toEqual(["✅ C available again"]);
+    expect(t.sent.slice(3).map(n => n.text.split("\n")[0])).toEqual(["🔵 ✅ C available again"]);
   });
 
   test("other blocked kinds and a quota without a reset time", async () => {
@@ -409,7 +410,7 @@ describe("Notifier triggers", () => {
     await usage("C", { blocked: { reason: "rate_limit", message: "slow down", since } });
     await usage("D", { blocked: { reason: "quota", message: "quota", since } });
     await t.notifier.tick();
-    expect(t.sent.map(n => n.text)).toEqual(["⛔ B unavailable: billing problem", "⛔ C unavailable: rate limited", "⏳ D quota reached"]);
+    expect(t.sent.map(n => n.text)).toEqual(["🔴 ⛔ B unavailable: billing problem", "🟠 ⛔ C unavailable: rate limited", "🟠 ⏳ D quota reached"]);
   });
 });
 
@@ -473,7 +474,7 @@ describe("Notifier rules", () => {
     expect(t.sent).toEqual([]);
     t.settings.value = { events: { long_running: { minutes: 60 } } };
     await t.notifier.tick();
-    expect(t.sent.map(n => n.text.split("\n")[0])).toEqual(["🐢 Ticket th-1 running for 61 min on B"]);
+    expect(t.sent.map(n => n.text.split("\n")[0])).toEqual(["🟠 🐢 Ticket th-1 running for 61 min on B"]);
   });
 
   test("invalid settings are logged and the last good ones kept", async () => {
@@ -501,7 +502,7 @@ describe("Notifier rules", () => {
     await usage("B", blocked);
     t.clock.at += 10 * MIN;
     await t.notifier.tick();
-    expect(t.sent.map(n => n.text.split("\n")[0])).toEqual(["⛔ B unavailable: out of credits", "✅ B available again"]);
+    expect(t.sent.map(n => n.text.split("\n")[0])).toEqual(["🔴 ⛔ B unavailable: out of credits", "🔵 ✅ B available again"]);
     await usage("B", { blocked: null });
     await t.notifier.tick();
     await usage("B", blocked);
@@ -540,8 +541,8 @@ describe("Notifier rules", () => {
     await fail("cap-6", "B", "bad 6");
     await t.notifier.tick();
     expect(t.sent.slice(3).map(n => [n.event, n.text])).toEqual([
-      ["summary", `📦 3 more notifications suppressed (limit 3/min)\n${URL_}/dashboard/`],
-      ["ticket_failed", `❌ Ticket cap-6 failed on B: bad 6\n${URL_}/dashboard/#tickets/cap-6`],
+      ["summary", `🔴 📦 3 more notifications suppressed (limit 3/min)\n${URL_}/dashboard/`],
+      ["ticket_failed", `🔴 ❌ Ticket cap-6 failed on B: bad 6\n${URL_}/dashboard/#tickets/cap-6`],
     ]);
     expect(t.sent[3].key).toMatch(/^summary:\d+$/);
     // The summary does not count toward the cap: two more fit in this minute.
@@ -611,8 +612,8 @@ describe("Notifier rules", () => {
     await broker.dispatch(A, "reply", { body: "the key is eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln ok" });
     await t.notifier.tick();
     expect(t.sent.map(n => n.text.split("\n")[0])).toEqual([
-      "❌ Ticket sec-1 failed on B: Failed with Bearer [redacted] and [redacted]",
-      "💬 A: the key is [redacted] ok",
+      "🔴 ❌ Ticket sec-1 failed on B: Failed with Bearer [redacted] and [redacted]",
+      "🔵 💬 A: the key is [redacted] ok",
     ]);
     const id = "L" + "x".repeat(79);
     await fail(id, "B", "r".repeat(30));
@@ -628,7 +629,7 @@ describe("Notifier rules", () => {
     await t.notifier.tick();
     await fail("n-1", "B", "bad");
     await t.notifier.tick();
-    expect(t.sent.map(n => n.text)).toEqual(["❌ Ticket n-1 failed on B: bad"]);
+    expect(t.sent.map(n => n.text)).toEqual(["🔴 ❌ Ticket n-1 failed on B: bad"]);
   });
 
   test("start scans on the interval and wakes early on bus events; stop ends both", async () => {
@@ -640,7 +641,7 @@ describe("Notifier rules", () => {
     await fail("w-1", "B", "woken");
     const end = Date.now() + 5000;
     while (!sent.length && Date.now() < end) await Bun.sleep(10);
-    expect(sent.map(n => n.text)).toEqual(["❌ Ticket w-1 failed on B: woken"]);
+    expect(sent.map(n => n.text)).toEqual(["🔴 ❌ Ticket w-1 failed on B: woken"]);
     notifier.stop();
     await fail("w-2", "B", "after stop");
     await Bun.sleep(200);
@@ -746,5 +747,96 @@ describe("delivery outcomes", () => {
     await u.notifier.tick();
     expect(sent).toEqual([]);
     expect((u.notifier as any).retries.size).toBe(0);
+  });
+});
+
+describe("severities", () => {
+  test("the default mapping, and settings: severities validated and merged over the defaults", () => {
+    expect(EVENT_SEVERITIES).toEqual({
+      ticket_failed: ["error"], operator_message: ["info"], worker_availability: ["error", "warning", "info"],
+      assign_forced: ["warning"], long_running: ["warning"], unacked_result: ["warning"], worker_offline: ["error", "info"] });
+    expect(Object.keys(EVENT_SEVERITIES).sort()).toEqual([...NOTIFY_EVENTS].sort());
+    expect(normalizeNotifySettings({ severities: { info: false } }).severities).toEqual({ error: true, warning: true, info: false });
+    expect(() => normalizeNotifySettings({ severities: { fatal: true } })).toThrow("Unknown severity: fatal");
+    expect(() => normalizeNotifySettings({ severities: { info: "no" } })).toThrow("severities.info must be a boolean");
+    expect(() => normalizeNotifySettings({ severities: [] })).toThrow("severities must be an object");
+  });
+
+  test("an event goes out only if its toggle AND its severity are on; skipped notices are not recorded and not capped", async () => {
+    await pin("B");
+    const t = setup({ settings: { severities: { error: false }, max_per_minute: 1 } });
+    await t.notifier.tick();
+    await fail("sv-1", "B", "broken");          // error: switched off
+    await assign("sv-f", "C", true);             // warning: on
+    await t.notifier.tick();
+    expect(t.sent.map(n => [n.event, n.severity, n.text.split(" ")[0]])).toEqual([["assign_forced", "warning", "🟠"]]);
+    expect([...t.lastSent.keys()].some(k => k.startsWith("failed:"))).toBe(false);
+    // The skipped error did not take the one slot of this minute's cap: nothing was suppressed.
+    expect((t.notifier as any).suppressed).toBe(0);
+    // The event toggle off with its severity on: nothing either.
+    t.settings.value = { events: { assign_forced: { enabled: false } } };
+    await assign("sv-g", "C", true);
+    t.clock.at += 61_000;
+    await t.notifier.tick();
+    expect(t.sent).toHaveLength(1);
+  });
+
+  test("a timed condition skipped for its severity fires once the severity is switched on", async () => {
+    await pin("B");
+    const t = setup({ settings: { severities: { warning: false }, events: { long_running: { minutes: 1 } } } });
+    await t.notifier.tick();
+    await assign("sv-l", "B"); await claim("sv-l", "B");
+    t.clock.at += 2 * MIN;
+    await t.notifier.tick();
+    expect(t.sent).toEqual([]);
+    t.settings.value = { events: { long_running: { minutes: 1 } } };
+    await t.notifier.tick();
+    expect(t.sent.map(n => [n.event, n.severity])).toEqual([["long_running", "warning"]]);
+    expect(t.sent[0].text).toStartWith("🟠 🐢 Ticket sv-l running for");
+  });
+
+  test("worker_availability severities: credits and billing error, quota and rate limit warning, available again info", async () => {
+    for (const actor of ["B", "C", "D"]) await pin(actor);
+    const t = setup();
+    for (const actor of ["B", "C", "D"]) await usage(actor, {});
+    await t.notifier.tick();
+    const blocked = (reason: string) => ({ blocked: { reason, message: "x", since: new Date(observed).toISOString() } });
+    await usage("B", blocked("billing"));
+    await usage("C", blocked("rate_limit"));
+    await usage("D", { windows: [{ id: "primary", label: "5 hours", used_percent: 100, resets_at: null, window_minutes: 300 }] });
+    await t.notifier.tick();
+    await usage("B", {});
+    await t.notifier.tick();
+    expect(t.sent.map(n => [n.text.split("\n")[0], n.severity])).toEqual([
+      ["🔴 ⛔ B unavailable: billing problem", "error"], ["🟠 ⛔ C unavailable: rate limited", "warning"],
+      ["🟠 ⏳ D quota reached", "warning"], ["🔵 ✅ B available again", "info"]]);
+  });
+
+  test("the summary takes the highest severity it holds back", async () => {
+    await pin("B");
+    const t = setup({ settings: { max_per_minute: 1, events: { long_running: { minutes: 1 } } } });
+    await t.notifier.tick();
+    await assign("su-1", "C", true);              // warning, sent
+    await assign("su-2", "C", true);              // warning, held back
+    await t.notifier.tick();
+    t.clock.at += 61_000;
+    await t.notifier.tick();
+    expect(t.sent.at(-1)!).toMatchObject({ event: "summary", severity: "warning" });
+    expect(t.sent.at(-1)!.text).toStartWith("🟠 📦 1 more notification suppressed");
+    await fail("su-3", "B", "x");                 // error, sent (a new minute)
+    await assign("su-4", "C", true);              // warning, held back
+    await fail("su-5", "B", "y");                 // error, held back
+    await t.notifier.tick();
+    t.clock.at += 61_000;
+    await t.notifier.tick();
+    expect(t.sent.at(-1)!).toMatchObject({ event: "summary", severity: "error" });
+    expect(t.sent.at(-1)!.text).toStartWith("🔴 📦 2 more notifications suppressed");
+  });
+
+  test("the prefix counts toward the 1000-character limit", () => {
+    const text = compose("error", "x".repeat(2000), "https://t.example/dashboard/");
+    expect(Array.from(text).length).toBeLessThanOrEqual(NOTICE_MAX);
+    expect(text).toStartWith("🔴 x");
+    expect(compose("info", "hi", null)).toBe("🔵 hi");
   });
 });

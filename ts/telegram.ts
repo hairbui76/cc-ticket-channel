@@ -11,7 +11,7 @@ import { RequestError, digest, isObject, storableText } from "./auth";
 import type { Sql } from "./db";
 import { iso } from "./db";
 
-import type { Notice, NotifySettings } from "./notify";
+import { EVENT_SEVERITIES, SEVERITIES, SEVERITY_PREFIX, severityRank, type Notice, type NotifySettings, type Severity } from "./notify";
 
 export type { Notice, NotifySettings };
 export type SendResult = { sent: number; failed: number };
@@ -181,14 +181,24 @@ export function readTelegramConfig(path: string): TelegramFileConfig {
 
 // ---------------------------------------------------------------- the service
 
-export type Recipient = { id: number; title: string; chat_type: string; source: "dashboard" | "file"; added_at: string };
+/** min_severity: the lowest severity this chat receives (default info: everything). */
+export type Recipient = { id: number; title: string; chat_type: string; source: "dashboard" | "file"; added_at: string; min_severity: Severity };
 export type Pairing = { url: string; group_url: string; expires_at: string };
+function parseSeverity(value: unknown, field: string): Severity {
+  if (typeof value !== "string" || !(SEVERITIES as readonly string[]).includes(value)) {
+    throw new RequestError(400, `${field} must be one of ${SEVERITIES.join(", ")}`);
+  }
+  return value as Severity;
+}
+
 export type NotificationsView = {
   telegram: {
     configured: boolean; bot_username: string | null; token_hint: string | null;
     source: "dashboard" | "file" | null; polling: boolean; last_error: string | null;
   };
   recipients: Recipient[];
+  /** The severities each event's notices carry (settings.severities switches them on and off). */
+  event_severities: typeof EVENT_SEVERITIES;
   settings: NotifySettings;
   /** "file" when --telegram-config sets them (read-only), else "dashboard". */
   settings_source: "dashboard" | "file";
@@ -348,7 +358,7 @@ export class TelegramService {
 
   async view(): Promise<NotificationsView> {
     const bot = await this.bot();
-    const rows = await this.sql`SELECT id, title, chat_type, source, added_at FROM telegram_recipients ORDER BY id`;
+    const rows = await this.sql`SELECT id, title, chat_type, source, added_at, min_severity FROM telegram_recipients ORDER BY id`;
     const pairing = this.pairing && this.pairing.expires > this.now() ? this.pairing : null;
     return {
       telegram: {
@@ -356,7 +366,8 @@ export class TelegramService {
         source: bot?.source ?? null, polling: this.pollLoop !== null, last_error: this.lastError,
       },
       recipients: rows.map((r: any) => ({ id: Number(r.id), title: r.title, chat_type: r.chat_type, source: r.source,
-        added_at: iso(r.added_at)! })),
+        added_at: iso(r.added_at)!, min_severity: r.min_severity })),
+      event_severities: EVENT_SEVERITIES,
       settings: await this.settings(),
       settings_source: this.fileSettings ? "file" : "dashboard",
       pairing: pairing ? this.pairingLinks(pairing) : null,
@@ -445,11 +456,31 @@ export class TelegramService {
     return { ok: true };
   }
 
-  /** POST /api/notifications/test: waits for the sends (the only send on a request path). */
-  async test(): Promise<SendResult> {
+  /**
+   * PUT /api/notifications/recipients/:id {min_severity}: the lowest severity the chat receives.
+   * Allowed for file recipients too: it is a dashboard preference, not part of the file.
+   */
+  async setRecipient(id: number, body: unknown): Promise<Recipient> {
+    if (!isObject(body)) throw new RequestError(400, "Expected a JSON object");
+    const unknown = Object.keys(body).filter(key => key !== "min_severity");
+    if (unknown.length) throw new RequestError(400, `Unknown field: ${unknown[0].slice(0, 40)}`);
+    const min = parseSeverity(body.min_severity, "min_severity");
+    const [row] = await this.sql`UPDATE telegram_recipients SET min_severity=${min} WHERE id=${id}
+      RETURNING id, title, chat_type, source, added_at, min_severity`;
+    if (!row) throw new RequestError(404, "Recipient not found");
+    return { id: Number(row.id), title: row.title, chat_type: row.chat_type, source: row.source, added_at: iso(row.added_at)!, min_severity: row.min_severity };
+  }
+
+  /**
+   * POST /api/notifications/test {severity?}: one test notice with that severity's prefix (default
+   * info). It goes to the recipients whose minimum it meets and ignores the severity master
+   * switches. It waits for the sends (the only send on a request path).
+   */
+  async test(severity: unknown = undefined): Promise<SendResult> {
+    const level = severity === undefined || severity === null ? "info" : parseSeverity(severity, "severity");
     if (!(await this.bot())) throw new RequestError(409, "Set the bot token first");
     const link = this.options.publicUrl ? `\n${this.options.publicUrl}/dashboard/` : "";
-    return this.sendNotice({ key: `test:${this.now()}`, event: "test", text: TEST_TEXT + link });
+    return this.sendNotice({ key: `test:${this.now()}`, event: "test", severity: level, text: SEVERITY_PREFIX[level] + TEST_TEXT + link });
   }
 
   async deliveryLog(limit: number): Promise<LogEntry[]> {
@@ -470,7 +501,10 @@ export class TelegramService {
       const bot = await this.bot();
       if (!bot) return result;
       const api = this.api(bot.token);
-      const recipients = await this.sql`SELECT id, chat_id, title FROM telegram_recipients ORDER BY id`;
+      // Only the chats whose minimum this notice meets (a notice without a severity counts as info).
+      const level = (SEVERITIES as readonly string[]).includes(notice.severity) ? notice.severity : "info";
+      const recipients = (await this.sql`SELECT id, chat_id, title, min_severity FROM telegram_recipients ORDER BY id`)
+        .filter((r: any) => severityRank(level) >= severityRank(r.min_severity as Severity));
       const key = [...String(notice.key)].slice(0, 200).join("");
       const event = [...String(notice.event)].slice(0, 40).join("");
       for (const r of recipients) {

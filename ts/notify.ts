@@ -15,8 +15,30 @@ export type NotifyEvent = typeof NOTIFY_EVENTS[number];
 const TIMED = ["long_running", "unacked_result", "worker_offline"] as const;
 type TimedEvent = typeof TIMED[number];
 
+/** Notice severities, lowest first. */
+export const SEVERITIES = ["info", "warning", "error"] as const;
+export type Severity = typeof SEVERITIES[number];
+export const severityRank = (severity: Severity) => SEVERITIES.indexOf(severity);
+/** The text prefix of each severity, put before the event's own emoji. */
+export const SEVERITY_PREFIX: Record<Severity, string> = { error: "🔴 ", warning: "🟠 ", info: "🔵 " };
+/**
+ * The severities each event's notices carry:
+ * - ticket_failed: error;
+ * - operator_message (the coordinator writes to the operator): info;
+ * - worker_availability: error for credits or billing, warning for quota or rate_limit, info when available again;
+ * - assign_forced, long_running, unacked_result: warning;
+ * - worker_offline: error while it holds work, info when back online.
+ * A summary takes the highest severity it contains; a test notice the one asked for (default info).
+ */
+export const EVENT_SEVERITIES: Record<NotifyEvent, Severity[]> = {
+  ticket_failed: ["error"], operator_message: ["info"], worker_availability: ["error", "warning", "info"],
+  assign_forced: ["warning"], long_running: ["warning"], unacked_result: ["warning"], worker_offline: ["error", "info"],
+};
+
 export type NotifySettings = {
   events: { [E in NotifyEvent]: E extends TimedEvent ? { enabled: boolean; minutes: number } : { enabled: boolean } };
+  /** Master switches per severity: a notice goes out only if its event is enabled AND its severity is on. */
+  severities: Record<Severity, boolean>;
   cooldown_minutes: number;
   max_per_minute: number;
 };
@@ -27,6 +49,7 @@ export const DEFAULT_NOTIFY_SETTINGS: NotifySettings = {
     assign_forced: { enabled: true }, long_running: { enabled: true, minutes: 60 },
     unacked_result: { enabled: true, minutes: 30 }, worker_offline: { enabled: true, minutes: 5 },
   },
+  severities: { error: true, warning: true, info: true },
   cooldown_minutes: 30,
   max_per_minute: 20,
 };
@@ -50,7 +73,7 @@ export function normalizeNotifySettings(input: unknown): NotifySettings {
   if (input === undefined || input === null) return result;
   if (!isPlainObject(input)) throw new Error("Notification settings must be a JSON object");
   for (const key of Object.keys(input)) {
-    if (!["events", "cooldown_minutes", "max_per_minute"].includes(key)) throw new Error(`Unknown setting: ${key}`);
+    if (!["events", "severities", "cooldown_minutes", "max_per_minute"].includes(key)) throw new Error(`Unknown setting: ${key}`);
   }
   if (input.events !== undefined) {
     if (!isPlainObject(input.events)) throw new Error("events must be an object");
@@ -71,12 +94,20 @@ export function normalizeNotifySettings(input: unknown): NotifySettings {
       }
     }
   }
+  if (input.severities !== undefined) {
+    if (!isPlainObject(input.severities)) throw new Error("severities must be an object");
+    for (const [name, value] of Object.entries(input.severities)) {
+      if (!(SEVERITIES as readonly string[]).includes(name)) throw new Error(`Unknown severity: ${name}`);
+      if (typeof value !== "boolean") throw new Error(`severities.${name} must be a boolean`);
+      result.severities[name as Severity] = value;
+    }
+  }
   if (input.cooldown_minutes !== undefined) result.cooldown_minutes = integer(input.cooldown_minutes, "cooldown_minutes", 1, 1440);
   if (input.max_per_minute !== undefined) result.max_per_minute = integer(input.max_per_minute, "max_per_minute", 1, 60);
   return result;
 }
 
-export type Notice = { key: string; event: NotifyEvent | "summary" | "test"; text: string };
+export type Notice = { key: string; event: NotifyEvent | "summary" | "test"; severity: Severity; text: string };
 
 export const NOTICE_MAX = 1000;
 /** Free text taken from a result or a message: its first line, at most this long. */
@@ -127,11 +158,12 @@ export function utcTime(value: string, now: number): string {
   return `${day}${time.slice(11, 16)} UTC`;
 }
 
-/** The body, cut so that body plus link stay within NOTICE_MAX characters. */
-function compose(body: string, link: string | null): string {
+/** The severity prefix and body, cut so that they plus the link stay within NOTICE_MAX characters. */
+export function compose(severity: Severity, body: string, link: string | null): string {
   const room = NOTICE_MAX - (link ? Array.from(link).length + 1 : 0);
-  const chars = Array.from(body);
-  const text = chars.length > room ? chars.slice(0, room - 1).join("") + "…" : body;
+  const full = SEVERITY_PREFIX[severity] + body;
+  const chars = Array.from(full);
+  const text = chars.length > room ? chars.slice(0, room - 1).join("") + "…" : full;
   return link ? `${text}\n${link}` : text;
 }
 
@@ -196,6 +228,8 @@ export class Notifier {
   /** Notices to try again (Telegram took none of them), by key. */
   private retries = new Map<string, { notice: Notice; due: number; giveUpAt: number }>();
   private suppressed = 0;
+  /** The highest severity among the notices the cap held back (the summary takes it). */
+  private suppressedSeverity: Severity = "info";
   private suppressedSince = 0;
   private lastSettings: NotifySettings = structuredClone(DEFAULT_NOTIFY_SETTINGS) as NotifySettings;
   private chain: Promise<void> = Promise.resolve();
@@ -318,13 +352,13 @@ export class Notifier {
       const data = (row.data ?? {}) as Record<string, unknown>;
       if (row.kind === "finished" && data.status === "failed" && settings.events.ticket_failed.enabled) {
         const finished = iso(row.finished_at) ?? iso(row.at) ?? String(id);
-        notices.push({ key: `failed:${row.ticket_id}:${finished}`, event: "ticket_failed",
-          text: compose(`❌ Ticket ${row.ticket_id} failed on ${row.worker ?? "?"}: ${firstLine(String(data.result ?? row.result ?? ""), LINE_MAX, this.options.env) || "no result"}`,
+        notices.push({ key: `failed:${row.ticket_id}:${finished}`, event: "ticket_failed", severity: "error",
+          text: compose("error", `❌ Ticket ${row.ticket_id} failed on ${row.worker ?? "?"}: ${firstLine(String(data.result ?? row.result ?? ""), LINE_MAX, this.options.env) || "no result"}`,
             this.link(`#tickets/${encodeURIComponent(row.ticket_id)}`)) });
       } else if (row.kind === "assign_forced" && settings.events.assign_forced.enabled) {
         const reason = firstLine(String(data.reason ?? ""), LINE_MAX, this.options.env) || "no reason";
-        notices.push({ key: `forced:${id}`, event: "assign_forced",
-          text: compose(`⚠️ Forced assignment: ${row.ticket_id} to ${String(data.worker ?? row.worker ?? "?")} by ${String(data.by ?? "?")} (${reason})`,
+        notices.push({ key: `forced:${id}`, event: "assign_forced", severity: "warning",
+          text: compose("warning", `⚠️ Forced assignment: ${row.ticket_id} to ${String(data.worker ?? row.worker ?? "?")} by ${String(data.by ?? "?")} (${reason})`,
             this.link(`#tickets/${encodeURIComponent(row.ticket_id)}`)) });
       }
     }
@@ -346,8 +380,8 @@ export class Notifier {
       if (this.seenMessages.has(id)) continue;
       this.seenMessages.add(id);
       if (!settings.events.operator_message.enabled) continue;
-      notices.push({ key: `msg:${id}`, event: "operator_message",
-        text: compose(`💬 ${this.coordinatorLabel}: ${firstLine(row.body, LINE_MAX, this.options.env)}`,
+      notices.push({ key: `msg:${id}`, event: "operator_message", severity: "info",
+        text: compose("info", `💬 ${this.coordinatorLabel}: ${firstLine(row.body, LINE_MAX, this.options.env)}`,
           this.link(`#chat/${encodeURIComponent(this.coordinator)}`)) });
     }
     const end = rows.length === 1000 ? Number(rows[rows.length - 1].id) : Number(max);
@@ -380,14 +414,16 @@ export class Notifier {
       if (!settings.events.worker_availability.enabled) continue;
       if (current.kind === "ok") {
         if (!BLOCKED_KINDS.has(previous.kind)) continue;
-        notices.push({ key: `avail:${name}:ok:${previous.since ?? previous.until ?? "-"}`, event: "worker_availability",
-          text: compose(`✅ ${name} available again`, this.link("#workers")) });
+        notices.push({ key: `avail:${name}:ok:${previous.since ?? previous.until ?? "-"}`, event: "worker_availability", severity: "info",
+          text: compose("info", `✅ ${name} available again`, this.link("#workers")) });
       } else if (BLOCKED_KINDS.has(current.kind)) {
         const text = current.kind === "quota"
           ? `⏳ ${name} quota reached${current.until ? ` until ${utcTime(current.until, now)}` : ""}`
           : `⛔ ${name} unavailable: ${AVAILABILITY_WORDS[current.kind]}`;
-        notices.push({ key: `avail:${name}:${current.kind}:${current.since ?? current.until ?? "-"}`, event: "worker_availability",
-          text: compose(text, this.link("#workers")) });
+        // Credits and billing need the operator; a quota or rate limit clears by itself.
+        const severity: Severity = current.kind === "quota" || current.kind === "rate_limit" ? "warning" : "error";
+        notices.push({ key: `avail:${name}:${current.kind}:${current.since ?? current.until ?? "-"}`, event: "worker_availability", severity,
+          text: compose(severity, text, this.link("#workers")) });
       }
     }
     return notices;
@@ -408,7 +444,7 @@ export class Notifier {
       this.offlineSince.delete(name);
       const sent = this.offlineSent.delete(`offline:${name}:${since}`);
       if (!sent || !rule.enabled) return [];
-      return [{ key: `online:${name}:${since}`, event: "worker_offline", text: compose(`🔌 ${name} back online`, this.link("#workers")) }];
+      return [{ key: `online:${name}:${since}`, event: "worker_offline", severity: "info", text: compose("info", `🔌 ${name} back online`, this.link("#workers")) }];
     }
     const since = this.offlineSince.get(name) ?? worker.last_seen ?? worker.since ?? new Date(now).toISOString();
     this.offlineSince.set(name, since);
@@ -418,8 +454,8 @@ export class Notifier {
     if (this.handled.has(key)) return [];
     this.handled.add(key);
     const minutes = Math.floor((now - Date.parse(since)) / this.minuteMs);
-    return [{ key, event: "worker_offline",
-      text: compose(`📴 ${name} offline for ${minutes} min with ${queued} queued, ${running} running`, this.link("#workers")) }];
+    return [{ key, event: "worker_offline", severity: "error",
+      text: compose("error", `📴 ${name} offline for ${minutes} min with ${queued} queued, ${running} running`, this.link("#workers")) }];
   }
 
   private async scanTickets(settings: NotifySettings, now: number): Promise<Notice[]> {
@@ -434,8 +470,8 @@ export class Notifier {
         this.active.add(key);
         if (this.handled.has(key)) continue;
         this.handled.add(key);
-        notices.push({ key, event: "long_running",
-          text: compose(`🐢 Ticket ${row.id} running for ${Math.floor((now - Date.parse(claimed)) / this.minuteMs)} min on ${row.worker}`,
+        notices.push({ key, event: "long_running", severity: "warning",
+          text: compose("warning", `🐢 Ticket ${row.id} running for ${Math.floor((now - Date.parse(claimed)) / this.minuteMs)} min on ${row.worker}`,
             this.link(`#tickets/${encodeURIComponent(row.id)}`)) });
       }
     }
@@ -449,8 +485,8 @@ export class Notifier {
         this.active.add(key);
         if (this.handled.has(key)) continue;
         this.handled.add(key);
-        notices.push({ key, event: "unacked_result",
-          text: compose(`📭 Result of ${row.id} (${row.status}) not acked for ${Math.floor((now - Date.parse(finished)) / this.minuteMs)} min`,
+        notices.push({ key, event: "unacked_result", severity: "warning",
+          text: compose("warning", `📭 Result of ${row.id} (${row.status}) not acked for ${Math.floor((now - Date.parse(finished)) / this.minuteMs)} min`,
             this.link(`#tickets/${encodeURIComponent(row.id)}`)) });
       }
     }
@@ -460,6 +496,13 @@ export class Notifier {
   // ---------- rate limits and delivery ----------
 
   private async send(notice: Notice, settings: NotifySettings, now: number) {
+    // Its severity switched off: not sent, not recorded, not counted toward the cap; a timed
+    // condition may fire once the severity is switched on again.
+    if (!settings.severities[notice.severity]) {
+      this.retries.delete(notice.key);
+      this.handled.delete(notice.key);
+      return;
+    }
     const last = this.lastSent.get(notice.key);
     if (last !== undefined && now - last < settings.cooldown_minutes * this.minuteMs) return;
     this.sentTimes = this.sentTimes.filter(at => now - at < this.minuteMs);
@@ -473,6 +516,7 @@ export class Notifier {
         }
       }
       this.suppressed++;
+      if (severityRank(notice.severity) > severityRank(this.suppressedSeverity)) this.suppressedSeverity = notice.severity;
       return;
     }
     this.sentTimes.push(now);
@@ -520,9 +564,11 @@ export class Notifier {
   private async flushSummary(settings: NotifySettings, now: number) {
     if (this.suppressed === 0 || now - this.suppressedSince < this.minuteMs) return;
     const count = this.suppressed;
+    const severity = this.suppressedSeverity;
     this.suppressed = 0;
-    await this.deliver({ key: `summary:${now}`, event: "summary",
-      text: compose(`📦 ${count} more notification${count === 1 ? "" : "s"} suppressed (limit ${settings.max_per_minute}/min)`, this.link()) });
+    this.suppressedSeverity = "info";
+    await this.deliver({ key: `summary:${now}`, event: "summary", severity,
+      text: compose(severity, `📦 ${count} more notification${count === 1 ? "" : "s"} suppressed (limit ${settings.max_per_minute}/min)`, this.link()) });
   }
 
   /**

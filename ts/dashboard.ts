@@ -267,11 +267,19 @@ export class Dashboard {
     if (sub === "/token" && method === "DELETE") return tg.deleteToken();
     if (sub === "/pairing" && method === "POST") return tg.createPairing();
     if (sub === "/settings" && method === "PUT") return tg.putSettings((await this.json(request)).settings);
-    if (sub === "/test" && method === "POST") return tg.test();
+    if (sub === "/test" && method === "POST") {
+      // The body is optional: {severity} (default info).
+      const text = await request.text();
+      let body: unknown = {};
+      if (text.trim()) { try { body = JSON.parse(text); } catch { throw new RequestError(400, "Invalid JSON"); } }
+      if (!isObject(body)) throw new RequestError(400, "Expected a JSON object");
+      return tg.test(body.severity);
+    }
     if (sub === "/log" && method === "GET") return tg.deliveryLog(limitOf(params));
     const m = /^\/recipients\/([^/]+)$/.exec(sub);
-    if (m && method === "DELETE") {
+    if (m && (method === "DELETE" || method === "PUT")) {
       if (!/^\d{1,15}$/.test(m[1])) throw new RequestError(400, "Invalid recipient ID");
+      if (method === "PUT") return tg.setRecipient(Number(m[1]), await this.json(request));
       return tg.removeRecipient(Number(m[1]));
     }
     throw new RequestError(404, "Unknown endpoint");

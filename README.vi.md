@@ -237,15 +237,21 @@ Broker có thể gửi tin nhắn Telegram khi có việc cần bạn chú ý. C
 
 Trên cùng trang đó bạn có thể kết nối nhiều chat, gỡ một chat và gửi tin thử. Nhật ký gửi liệt kê các lần gửi gần đây, số lần thử và lỗi.
 
-| Sự kiện | Gửi khi | Tin nhắn | Mặc định |
-|---|---|---|---|
-| `ticket_failed` | một ticket kết thúc với trạng thái failed | ❌ Ticket t1 failed on B: dòng đầu của kết quả | bật |
-| `operator_message` | coordinator trả lời bạn (tool `reply` của nó) | 💬 A: dòng đầu của câu trả lời | bật |
-| `worker_availability` | một worker không sẵn sàng nữa (hết credit, lỗi thanh toán, bị giới hạn tốc độ, quota 100%), và lần nữa khi nó sẵn sàng lại | ⛔ B unavailable: out of credits · ⏳ B quota reached until 14:20 UTC · ✅ B available again | bật |
-| `assign_forced` | một ticket bị ép giao cho worker không sẵn sàng | ⚠️ Forced assignment: t2 to C by A (offline) | bật |
-| `long_running` | một ticket đã chạy N phút kể từ khi được nhận (một lần cho mỗi lần nhận) | 🐢 Ticket t3 running for 61 min on B | bật, 60 phút |
-| `unacked_result` | một kết quả đã chờ xác nhận N phút (một lần cho mỗi kết quả) | 📭 Result of t4 (done) not acked for 31 min | bật, 30 phút |
-| `worker_offline` | một worker còn ticket queued hoặc running đã mất kết nối N phút, kể cả khi phiên của nó vẫn được ghim; khi nó kết nối lại sau đó thì có thông báo đã online lại | 📴 B offline for 6 min with 1 queued, 0 running · 🔌 B back online | bật, 5 phút |
+| Sự kiện | Gửi khi | Mức độ | Tin nhắn | Mặc định |
+|---|---|---|---|---|
+| `ticket_failed` | một ticket kết thúc với trạng thái failed | error | 🔴 ❌ Ticket t1 failed on B: dòng đầu của kết quả | bật |
+| `operator_message` | coordinator trả lời bạn (tool `reply` của nó) | info | 🔵 💬 A: dòng đầu của câu trả lời | bật |
+| `worker_availability` | một worker không sẵn sàng nữa, và lần nữa khi nó sẵn sàng lại | error (hết credit, lỗi thanh toán), warning (quota 100%, bị giới hạn tốc độ), info (sẵn sàng lại) | 🔴 ⛔ B unavailable: out of credits · 🟠 ⏳ B quota reached until 14:20 UTC · 🔵 ✅ B available again | bật |
+| `assign_forced` | một ticket bị ép giao cho worker không sẵn sàng | warning | 🟠 ⚠️ Forced assignment: t2 to C by A (offline) | bật |
+| `long_running` | một ticket đã chạy N phút kể từ khi được nhận (một lần cho mỗi lần nhận) | warning | 🟠 🐢 Ticket t3 running for 61 min on B | bật, 60 phút |
+| `unacked_result` | một kết quả đã chờ xác nhận N phút (một lần cho mỗi kết quả) | warning | 🟠 📭 Result of t4 (done) not acked for 31 min | bật, 30 phút |
+| `worker_offline` | một worker còn ticket queued hoặc running đã mất kết nối N phút, kể cả khi phiên của nó vẫn được ghim; khi nó kết nối lại sau đó thì có thông báo đã online lại | error (offline khi còn việc), info (online lại) | 🔴 📴 B offline for 6 min with 1 queued, 0 running · 🔵 🔌 B back online | bật, 5 phút |
+
+**Mức độ.** Mỗi thông báo là error (🔴), warning (🟠) hoặc info (🔵), hiện trước emoji riêng của sự kiện.
+- **Công tắc tổng:** `severities` trong phần cài đặt có một công tắc cho mỗi mức độ, mặc định đều bật. Thông báo chỉ được gửi khi cả sự kiện lẫn mức độ của nó đều bật. Thông báo bị bỏ qua vì mức độ thì không được ghi nhận là đã gửi và không tính vào giới hạn mỗi phút. Ticket chạy lâu hay worker offline vẫn được thông báo khi bật lại mức độ đó trong lúc điều kiện vẫn còn.
+- **Theo từng chat:** mỗi chat đã kết nối có một mức tối thiểu (`min_severity`, mặc định `info`: nhận mọi thứ), đặt trên người nhận. Thông báo chỉ tới các chat mà nó đạt mức tối thiểu. Ví dụ, nhóm đặt `error` chỉ nhận lỗi.
+- **Tin tóm tắt 📦** lấy mức cao nhất trong số các thông báo bị giới hạn giữ lại.
+- **Send test notification** nhận một mức độ (mặc định info), dùng tiền tố của mức đó và tôn trọng mức tối thiểu của từng chat. Nó bỏ qua công tắc tổng, nên vẫn kiểm tra được một chat khi một mức độ đang tắt.
 
 - Lần đầu broker thấy một worker là mốc ban đầu của worker đó, nên khởi động lại không thông báo lại những trạng thái đã có từ trước.
 - Mỗi thông báo gắn với một điều kiện (ví dụ lần thất bại của ticket này, hoặc đợt offline này của worker). Cùng một điều kiện chỉ được gửi tối đa một lần mỗi `cooldown_minutes` (30). Khi khởi động, broker đọc lại các lần gửi thành công từ nhật ký gửi, nên khởi động lại không gửi lặp.
