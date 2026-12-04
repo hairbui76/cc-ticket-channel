@@ -652,9 +652,11 @@ describe("model config end to end", () => {
     expect(audit.map((e: any) => [e.data.actor, e.data.model, e.data.effort, e.data.by])).toEqual(expect.arrayContaining([
       ["K", "alternate", "high", "operator"], ["L", "opus", "high", "operator"], ["G", "gemini-2.5-pro", null, "operator"], ["K", null, null, "operator"]]));
 
-    // The coordinator sees model_config in list_workers but has no way to change it.
+    // The coordinator sees model_config in list_workers but has no way to change it. (Earlier tests pinned A: reset it.)
+    await api("POST", "/api/actors/A/reset-session");
+    const session = crypto.randomUUID();
     const coordinator = (op: string, args: unknown) => fetch(`${base}/v1/tools/${op}`, { method: "POST", body: JSON.stringify(args),
-      headers: { authorization: "Bearer " + tokens.A, "x-ticket-session": crypto.randomUUID(), "content-type": "application/json" } });
+      headers: { authorization: "Bearer " + tokens.A, "x-ticket-session": session, "content-type": "application/json" } });
     const listed = await (await coordinator("list_workers", {})).json() as any;
     expect(listed.workers.find((w: any) => w.id === "G").model_config).toMatchObject({ desired: { model: "gemini-2.5-pro", effort: null }, status: "in_sync" });
     for (const op of ["set_model_config", "model_config"]) expect((await coordinator(op, { actor: "K", model: "base" })).status).not.toBe(200);
