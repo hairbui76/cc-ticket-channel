@@ -78,42 +78,49 @@ Tin nhắn của operator gửi lúc ticket đang chạy được thêm vào tur
 
 Worker ở xa đặt `TICKET_BROKER=https://tickets.example.com`. Có thể dùng `TICKET_OAUTH_CONFIG` thay cho `TICKET_TOKEN_FILE`, hoặc đặt `TICKET_SOCKET` khi nối qua socket cục bộ. `TICKET_CODEX_SANDBOX` (hoặc `--sandbox full|workspace`, cùng `--writable-root ĐƯỜNG_DẪN` và `--network on|off`) chọn sandbox của Codex; xem bên dưới. Adapter báo tài khoản cho dashboard theo cách tương tự: `TICKET_ACCOUNT` nếu được đặt, nếu không thì `~/.ticket-channel/B.account` (file riêng của actor, hoặc `TICKET_ACCOUNT_FILE`), nếu không nữa thì "API key" khi đăng nhập bằng API key, hoặc email của lần đăng nhập trong `$CODEX_HOME/auth.json` (mặc định `~/.codex/auth.json`). Adapter không bao giờ đọc file dùng chung `~/.ticket-channel/account`, vì file đó chứa tài khoản Claude khi cả hai chạy trên cùng một máy. Email được đọc từ ID token chỉ để hiển thị; adapter không bao giờ gửi hay ghi log token. Ticket chưa claim được giao lại khi kết nối. Với ticket đã claim trước khi tiến trình dừng, kiểm tra thread trong log và workspace trước khi giao lại.
 
-## Chạy worker Gemini
+## Chạy worker agent ACP (Gemini CLI hoặc Antigravity)
 
-Worker Gemini chạy ticket bằng Gemini CLI qua Agent Client Protocol (`gemini --acp`). Đã kiểm thử với Gemini CLI 0.72.0 (ACP phiên bản giao thức 1).
+Worker agent ACP chạy ticket bằng một agent nói Agent Client Protocol qua stdio. Cùng một worker chạy được **Gemini CLI** hoặc **Antigravity CLI** của Google (`agy`), chọn bằng cấu hình. Chủ sở hữu chưa chọn giữa hai lựa chọn. Với broker, worker luôn là worker Gemini: client `gemini-worker`, loại phiên `gemini`, nguồn mức dùng `gemini`.
+
+**Chọn agent.**
+- **Lựa chọn 1, Antigravity: `agy acp` (`--profile agy`).** Google giới thiệu `agy` là bản kế nhiệm của Gemini CLI. Lệnh `agy acp` cung cấp ACP qua stdio, có tiếp tục phiên. Đăng nhập một lần trên VM worker bằng `agy acp --login` (đăng nhập không cần trình duyệt). *Chưa được kiểm chứng ở đây: repo này chưa từng chạy `agy`.* Điều đó gồm cách đăng nhập, nội dung lỗi, việc nó có báo model hay hỗ trợ `session/set_model` không, và nơi nó lưu tài khoản đã đăng nhập; vì vậy dashboard không hiện tài khoản trừ khi bạn đặt `TICKET_ACCOUNT` hoặc `~/.ticket-channel/<actor>.account`.
+- **Lựa chọn 2, Gemini CLI với API key (`--profile gemini`, mặc định).** Từ 2026-06-18, Gemini CLI chỉ chạy với Gemini API key trả phí, Vertex AI, hoặc Code Assist Standard/Enterprise. Đăng nhập bằng tài khoản Google cá nhân không còn dùng được. Đặt `GEMINI_API_KEY` (hoặc thiết lập Vertex) trong môi trường của worker. Worker chuyển môi trường cho agent, trừ các thiết lập `TICKET_*` của chính nó.
+
+| Profile | Lệnh | Danh tính trên dashboard | Đổi model |
+|---|---|---|---|
+| `gemini` | `gemini --acp --approval-mode yolo --skip-trust` | email đang dùng trong `~/.gemini/google_accounts.json` (`$GEMINI_CLI_HOME`) | `session/set_model` (ngay lập tức), nếu không thì tiến trình mới với `-m MODEL` |
+| `agy` | `agy acp` | không biết (đặt `TICKET_ACCOUNT` hoặc file tài khoản) | `session/set_model` nếu có, nếu không thì không đổi được |
+
+`--profile gemini|agy` (hoặc `TICKET_AGENT_PROFILE`, mặc định `gemini`) chọn profile. `--agent-cmd "CHƯƠNG_TRÌNH THAM_SỐ"` (hoặc `TICKET_AGENT_CMD`) thay lệnh của profile. Lệnh được tách như argv: không qua shell, hỗ trợ ngoặc `'…'` và `"…"`. Lệnh rỗng là lỗi. Mọi thứ khác là ACP chuẩn và được dò từ agent:
+- chỉ dùng `session/load` khi `initialize` báo `loadSession`, nếu không thì mở phiên mới mỗi lần (có ghi log);
+- đọc model từ `session/new` hoặc `session/load`, và chỉ dùng `session/set_model` nếu nó chạy được; agent không có model thì báo `models: []`;
+- thông báo, loại update và yêu cầu không biết được ghi log một lần rồi bỏ qua.
 
 **Các bước cho người vận hành (worker1-gemini trên worker1):**
 
-1. Trên VM worker, cài Node và Gemini CLI, rồi đăng nhập một lần ở chế độ tương tác: chạy `gemini` trong thư mục dự án (ví dụ `~/work`, trong tmux) và hoàn tất đăng nhập Google. Worker không bao giờ tự đăng nhập.
-2. Trên broker: `bun ts/broker.ts add-worker --keys PATH --worker worker1-gemini --coordinator master`, rồi khởi động lại broker để nó nạp khóa mới.
+1. Cài agent và đăng nhập (lựa chọn 1 hoặc 2 ở trên).
+2. Trên broker: `bun ts/broker.ts add-worker --keys PATH --worker worker1-gemini --coordinator master`, rồi khởi động lại broker để nạp khóa mới.
 3. Chép `worker1-gemini.token` vào `~/.ticket-channel/worker1-gemini.token` trên VM worker (quyền 0600).
-4. Chạy trong tmux bằng launcher `~/.local/bin/ticket-gemini [THƯ_MỤC_DỰ_ÁN]` (mặc định `~/work`). Launcher đặt `TICKET_ACTOR=worker1-gemini`, file token và URL broker, rồi chạy `bun run gemini-worker --cwd DIR` từ bản runtime. Để nó chạy liên tục.
+4. Chạy launcher `~/.local/bin/ticket-gemini [THƯ_MỤC_DỰ_ÁN]` (mặc định `~/work`) trong tmux và để nó chạy. Launcher chuyển tiếp `TICKET_AGENT_PROFILE` và `TICKET_AGENT_CMD`; nội dung xem phần tiếng Anh. Ví dụ: `TICKET_AGENT_PROFILE=agy ticket-gemini`, hoặc `GEMINI_API_KEY=… ticket-gemini`.
 
-Không dùng launcher: `TICKET_ACTOR=ID TICKET_TOKEN_FILE=PATH bun run gemini-worker --cwd PROJECT [--gemini COMMAND] [--timeout SECONDS] [--session-file PATH] [--rpc-timeout SECONDS] [--cancel-grace SECONDS] [--restart-max SECONDS]`.
-
-**Worker chạy gì.** Một tiến trình `gemini --acp --approval-mode yolo --skip-trust` và một phiên ACP trong suốt vòng đời của worker.
-- **Tự động cho phép.** Chế độ YOLO tự duyệt mọi lệnh gọi công cụ. `--skip-trust` chỉ tin cậy thư mục dự án trong lần chạy đó; thiếu nó, Gemini CLI không giao diện sẽ từ chối thư mục chưa được tin cậy và tắt lại YOLO. Yêu cầu cấp quyền nào vẫn đến sẽ được trả lời bằng lựa chọn cho phép. Chỉ dùng trên máy hoặc thư mục dành riêng cho worker.
-- **Khởi động lại.** Khi tiến trình thoát, nó được khởi động lại với backoff (1 giây, gấp đôi dần tới `--restart-max`, mặc định 60 giây). Phiên được tiếp tục bằng `session/load`; ID phiên lưu trong `~/.ticket-channel/<actor>.session`. Phiên đã lưu mà không tải lại được sẽ được thay bằng phiên mới. Ticket đang chạy lúc tiến trình sập được báo là thất bại.
-- **Ticket.** Mỗi ticket là một prompt trong phiên đó, và kết quả là tin nhắn cuối của agent. Câu trả lời bắt đầu bằng `BLOCKED:`, một lời từ chối hoặc một lỗi đều làm ticket thất bại. Mỗi ticket có hạn 30 phút (`--timeout`). Hết hạn hoặc lệnh dừng sẽ gửi `session/cancel`, và ticket được báo là thất bại. Prompt không kết thúc trong `--cancel-grace` (30 giây) thì tiến trình bị kill rồi khởi động lại.
-- **Chat của người vận hành.** ACP không thể thêm dữ liệu vào prompt đang chạy. Tin nhắn đến trong lúc chạy ticket được xếp hàng: worker trả lời "Queued for ticket X…", và khi prompt hiện tại xong thì gửi tin đó thành prompt kế tiếp trong cùng phiên. Kết quả ticket khi đó là câu trả lời của prompt ấy. Khi không có ticket nào chạy, worker trả lời rằng không có gì để gửi tới.
+**Worker chạy gì.** Một tiến trình agent và một phiên ACP trong suốt vòng đời của worker.
+- **Tự động cho phép.** Mỗi `session/request_permission` được trả lời bằng lựa chọn cho phép của yêu cầu đó, chọn theo loại (`allow_always` trước, nếu không thì `allow_once`), nên agent không có chế độ YOLO vẫn chạy không cần người. Profile Gemini còn chạy CLI ở chế độ YOLO với `--skip-trust`, chỉ tin cậy thư mục dự án trong lần chạy đó; thiếu nó, Gemini CLI không giao diện sẽ từ chối thư mục chưa tin cậy. Chỉ dùng worker trên máy hoặc thư mục dành riêng cho nó.
+- **Khởi động lại.** Khi tiến trình thoát, nó được khởi động lại với backoff (1 giây, gấp đôi dần tới `--restart-max`, mặc định 60 giây). Phiên được tiếp tục bằng `session/load` nếu agent hỗ trợ; ID phiên lưu trong `~/.ticket-channel/<actor>.session`. Ticket đang chạy lúc tiến trình sập được báo là thất bại.
+- **Ticket.** Mỗi ticket là một prompt trong phiên đó, và kết quả là tin nhắn cuối của agent. Câu trả lời bắt đầu bằng `BLOCKED:`, một lời từ chối hoặc một lỗi đều làm ticket thất bại. Mỗi ticket có hạn 30 phút (`--timeout`). Hết hạn hoặc lệnh dừng sẽ gửi `session/cancel`. Prompt không kết thúc trong `--cancel-grace` thì tiến trình bị kill rồi khởi động lại.
+- **Chat của người vận hành.** ACP không thể thêm dữ liệu vào prompt đang chạy. Tin nhắn đến trong lúc chạy ticket được xếp hàng: worker trả lời "Queued for ticket X…", và khi prompt hiện tại xong thì gửi tin đó thành prompt kế tiếp trong cùng phiên. Khi không có ticket nào chạy, worker trả lời rằng không có gì để gửi tới.
 - **Kết thúc phiên.** Phiên bị reset (thoát mã 3) và phiên bị ghim chỗ khác (thoát mã 4) được xử lý như worker Codex.
-- **Danh tính.** Tài khoản hiện trên dashboard lấy theo thứ tự:
-  1. `TICKET_ACCOUNT`;
-  2. email của tài khoản Google đang dùng trong `~/.gemini/google_accounts.json` (`$GEMINI_CLI_HOME/.gemini` nếu được đặt; file này chỉ chứa email);
-  3. `~/.ticket-channel/<actor>.account`.
-
-  Không file token hay thông tin đăng nhập nào được đọc hoặc ghi log.
-- **Mức dùng.** Worker báo nguồn `gemini`: tổng token của các prompt trong phiên, không có cửa sổ gói (ACP không cung cấp). Nó đặt `blocked` khi một prompt lỗi:
+- **Danh tính.** Tài khoản trên dashboard lấy từ `TICKET_ACCOUNT`, nếu không thì từ danh tính của profile (xem bảng), nếu không nữa thì từ `~/.ticket-channel/<actor>.account`. Không file token hay thông tin đăng nhập nào được đọc hoặc ghi log.
+- **Mức dùng.** Worker báo nguồn `gemini`: tổng token của các prompt trong phiên, không có cửa sổ gói. Nó đặt `blocked` khi một prompt lỗi:
   - `quota` khi gặp RESOURCE_EXHAUSTED hoặc một quota được nêu tên;
   - `billing` khi có vấn đề thanh toán;
   - `rate_limit` với mọi lỗi 429 khác.
 
-  Trong lúc bị chặn, broker không giao việc mới cho worker.
+  Đây là lỗi của Google API; với `agy`, việc phân loại này chỉ là giả định, chưa được kiểm chứng.
 - **Khi nào hết bị chặn.**
-  - Chặn `quota` tự hết sau thời gian thử lại mà lỗi gợi ý (RetryInfo `retryDelay`, hoặc "retry in 23s"). Nếu lỗi không gợi ý, nó hết sau `TICKET_GEMINI_QUOTA_TTL_MINUTES` (mặc định 60).
+  - Chặn `quota` hết sau thời gian thử lại mà lỗi gợi ý (RetryInfo `retryDelay`, hoặc "retry in 23s"), nếu không thì sau `TICKET_GEMINI_QUOTA_TTL_MINUTES` (mặc định 60).
   - `rate_limit` hết sau thời gian gợi ý, nếu không thì sau 10 phút.
   - `billing` giữ nguyên tới khi một prompt thành công hoặc worker khởi động lại.
-  - Mọi prompt thành công đều xóa mọi trạng thái chặn. Việc hết chặn được báo ngay.
+  - Việc hết chặn được báo ngay.
 
 ## Mức dùng gói trên dashboard
 
@@ -166,7 +173,7 @@ Cách từng client áp dụng:
 | Client | Có hiệu lực | Cách làm |
 |---|---|---|
 | Worker Codex | turn kế tiếp | model và effort đi vào `turn/start` kế tiếp (danh sách model lấy từ `model/list` của App Server) |
-| Worker Gemini | ngay lập tức | `session/set_model` trên phiên đang chạy, và đặt lại sau mỗi lần khởi động lại; Gemini không có thiết lập effort |
+| Worker agent ACP (Gemini CLI hoặc agy) | ngay lập tức | `session/set_model` trên phiên đang chạy, và đặt lại sau mỗi lần khởi động lại. Agent không có nó thì được chạy tiến trình mới với tham số model (Gemini: `-m`), báo là có hiệu lực khi khởi động lại. Chưa biết tham số model nào của `agy`, nên nếu không có `session/set_model` thì không đổi được model. Agent ACP không có thiết lập effort. |
 | Watcher Claude Code | phiên kế tiếp | `channel.py` ghi `model` và `modelSettings["<ID model chuẩn>"].effortLevel` vào `~/.claude/settings.json` (hoặc `$CLAUDE_CONFIG_DIR/settings.json`, hoặc `TICKET_CLAUDE_SETTINGS` nếu được đặt). Việc ghi là nguyên tử, giữ các khóa khác, lưu bản sao `.bak-` có dấu thời gian (giữ 5 bản mới nhất), và không ghi đè file mà Claude Code vừa đổi. Thay đổi có hiệu lực khi phiên Claude Code khởi động lại. Default (null) để nguyên file. |
 
 Trạng thái:

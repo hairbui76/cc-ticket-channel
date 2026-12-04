@@ -648,11 +648,23 @@ Warnings never block: a Fable window at 100% ("fable quota 100% until …"), usa
   ```
 - `rename-actor` covers both new tables (schema version 5).
 
-**Gemini worker** (`ts/gemini-worker.ts`, `ts/acp-client.ts`).
+**ACP agent worker** (`ts/gemini-worker.ts`, `ts/acp-client.ts`): Gemini CLI or Antigravity `agy`.
 - It sends `X-Ticket-Client: gemini-worker`; the broker pins it with session kind `gemini`.
 - Like the Codex worker it gets `stop` events, and the dashboard tags it Gemini.
-- It drives one `gemini --acp --approval-mode yolo --skip-trust` child (ACP protocol 1, Gemini CLI
-  0.72.0) and one session, resumed with `session/load` after a restart.
+- It drives one ACP agent child (ACP protocol 1) and one session.
+- The agent is a configuration choice: `--profile gemini|agy` (`TICKET_AGENT_PROFILE`, default `gemini`) and `--agent-cmd` (`TICKET_AGENT_CMD`, split like argv, no shell). Only the profile holds agent-specific details:
+
+  | Profile | Default command | Identity | Model argument without set_model | Errors |
+  |---|---|---|---|---|
+  | `gemini` | `gemini --acp --approval-mode yolo --skip-trust` | `active` in `$GEMINI_CLI_HOME/.gemini/google_accounts.json` | `-m MODEL` | Google API: quota (RESOURCE_EXHAUSTED or a quota), billing, rate_limit (other 429); RetryInfo / "retry in" hints |
+  | `agy` | `agy acp` | none (unverified, not guessed) | none | the same classifier (assumed, unverified) |
+
+- Everything else is standard ACP with feature detection:
+  - `session/load` only when `initialize` returns `agentCapabilities.loadSession`, else a new session (logged);
+  - `session/request_permission` is answered with the allow option by kind (`allow_always`, else `allow_once`);
+  - models come from `session/new`/`session/load` (`models.availableModels`); `session/set_model` is used while it works (applies `live`); otherwise the model is applied on a new process through the profile's model argument (applies `restart`), and without one it cannot be switched;
+  - an agent without models reports `models: []`;
+  - unknown notifications, update kinds and agent requests are logged once and ignored.
 - Operator chat during a prompt is queued as the next prompt of the same session.
 - Usage source `gemini` carries the session's tokens and `blocked`. Quota and rate-limit blocks clear
   after the error's retry hint, else after `TICKET_GEMINI_QUOTA_TTL_MINUTES` (default 60) for a quota
@@ -677,7 +689,7 @@ Warnings never block: a Fable window at 100% ("fable quota 100% until …"), usa
   `applied_request_id`), and when their model list changes.
 - `applies`:
   - `next_turn` (Codex): the next `turn/start` carries the model and effort;
-  - `live` (Gemini): `session/set_model`;
+  - `live` (ACP agent worker): `session/set_model`, or `restart` when the agent lacks it;
   - `restart` (Claude): `channel.py` writes `model` and `modelSettings[<canonical id>].effortLevel`
     into the Claude settings file atomically with a timestamped backup, and the change takes effect
     in the next session.

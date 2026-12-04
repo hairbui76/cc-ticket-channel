@@ -82,42 +82,66 @@ Queued tickets replay on reconnect. If the adapter stops after claiming a ticket
 
 [Codex App Server protocol](https://developers.openai.com/codex/app-server)
 
-## Run a Gemini worker
+## Run an ACP agent worker (Gemini CLI or Antigravity)
 
-A Gemini worker runs tickets with Gemini CLI through the Agent Client Protocol (`gemini --acp`). Tested with Gemini CLI 0.72.0 (ACP protocol version 1).
+An ACP agent worker runs tickets with an agent that speaks the Agent Client Protocol over stdio. The same worker runs **Gemini CLI** or Google's **Antigravity CLI** (`agy`), selected by configuration. The owner's choice between the two is pending. The broker sees it as a Gemini worker either way: client `gemini-worker`, session kind `gemini`, usage source `gemini`.
+
+**Choose the agent.**
+- **Option 1, Antigravity: `agy acp` (`--profile agy`).** Google names `agy` as Gemini CLI's successor. Its `agy acp` command serves ACP over stdio, with session resume. Sign in once on the worker VM with `agy acp --login`, which signs in without a browser. *Unverified here: nothing in this repository has run `agy`.* That covers its login, its error texts, whether it reports models or supports `session/set_model`, and where it keeps the signed-in account, so the dashboard shows no account unless you set `TICKET_ACCOUNT` or `~/.ticket-channel/<actor>.account`.
+- **Option 2, Gemini CLI with an API key (`--profile gemini`, the default).** Since 2026-06-18, Gemini CLI works only with a paid Gemini API key, Vertex AI, or Code Assist Standard/Enterprise. A personal Google account login no longer works. Put `GEMINI_API_KEY` (or the Vertex settings) in the worker's environment. The worker passes the environment to the agent, minus its own `TICKET_*` settings.
+
+| Profile | Command | Identity on the dashboard | Model switch |
+|---|---|---|---|
+| `gemini` | `gemini --acp --approval-mode yolo --skip-trust` | the active email in `~/.gemini/google_accounts.json` (`$GEMINI_CLI_HOME`) | `session/set_model` (live), else a new process with `-m MODEL` |
+| `agy` | `agy acp` | none known (set `TICKET_ACCOUNT` or the account file) | `session/set_model` when it has it, else not switchable |
+
+`--profile gemini|agy` (or `TICKET_AGENT_PROFILE`, default `gemini`) picks the profile. `--agent-cmd "PROGRAM ARGS"` (or `TICKET_AGENT_CMD`) replaces the profile's command. It is split like argv: no shell, with `'…'` and `"…"` quoting. An empty command is an error. Everything else is standard ACP and detected from the agent:
+- it uses `session/load` only when `initialize` says `loadSession`, otherwise it starts a new session each time (and logs it);
+- it reads models from `session/new` or `session/load` and uses `session/set_model` only if it works; an agent with no models reports `models: []`;
+- it logs unknown notifications, update kinds and agent requests once and otherwise ignores them.
 
 **Operator steps (worker1-gemini on worker1):**
 
-1. On the worker VM, install Node and Gemini CLI, then sign in once interactively: run `gemini` in the project directory (for example `~/work`, in tmux) and finish the Google login. The worker never logs in itself.
+1. Install the agent and sign it in (option 1 or 2 above).
 2. On the broker: `bun ts/broker.ts add-worker --keys PATH --worker worker1-gemini --coordinator master`, then restart the broker so it loads the new key.
 3. Copy `worker1-gemini.token` to `~/.ticket-channel/worker1-gemini.token` on the worker VM (mode 0600).
-4. Start it in tmux with the launcher `~/.local/bin/ticket-gemini [PROJECT_DIR]` (default `~/work`). It sets `TICKET_ACTOR=worker1-gemini`, the token file and the broker URL, and runs `bun run gemini-worker --cwd DIR` from the runtime checkout. Leave it running.
+4. Start the launcher `~/.local/bin/ticket-gemini [PROJECT_DIR]` (default `~/work`) in tmux and leave it running. It passes `TICKET_AGENT_PROFILE` and `TICKET_AGENT_CMD` through. Its content:
 
-Without the launcher: `TICKET_ACTOR=ID TICKET_TOKEN_FILE=PATH bun run gemini-worker --cwd PROJECT [--gemini COMMAND] [--timeout SECONDS] [--session-file PATH] [--rpc-timeout SECONDS] [--cancel-grace SECONDS] [--restart-max SECONDS]`.
+```sh
+#!/bin/sh
+DIR="${1:-$HOME/work}"
+export TICKET_ACTOR=worker1-gemini
+export TICKET_COORDINATOR=master
+export TICKET_TOKEN_FILE=$HOME/.ticket-channel/worker1-gemini.token
+export TICKET_BROKER=http://127.0.0.1:8765
+export TICKET_AGENT_PROFILE="${TICKET_AGENT_PROFILE:-gemini}"
+if [ -n "${TICKET_AGENT_CMD:-}" ]; then export TICKET_AGENT_CMD; fi
+export PATH=$HOME/.bun/bin:$HOME/.local/node/bin:$HOME/.local/bin:$PATH
+cd $HOME/ctc-runtime && exec bun run gemini-worker --cwd "$DIR"
+```
 
-**What it runs.** One `gemini --acp --approval-mode yolo --skip-trust` process and one ACP session for the worker's life.
-- **Auto-approval.** YOLO mode approves every tool call. `--skip-trust` trusts the project folder for that run only; without it a headless Gemini CLI refuses an untrusted folder, and would also turn YOLO back off. Any permission request that still arrives is answered with the allow option. Use it only on a machine or folder dedicated to the worker.
-- **Restarts.** If the process exits it is restarted with backoff (1 s, doubling up to `--restart-max`, default 60 s). The session is resumed with `session/load`; its ID is kept in `~/.ticket-channel/<actor>.session`. A saved session that can no longer be loaded is replaced by a new one. A ticket running during a crash is reported failed.
-- **Tickets.** Each ticket is one prompt in that session, and the result is the agent's final message. An answer that starts with `BLOCKED:`, a refusal or an error fails the ticket. Each ticket has a 30-minute timeout (`--timeout`). A timeout or a stop sends `session/cancel`, and the ticket is reported failed. A prompt that does not end within `--cancel-grace` (30 s) gets the process killed and restarted.
-- **Operator chat.** ACP cannot add input to a running prompt. A message during a ticket is queued: the worker replies "Queued for ticket X…", and when the prompt ends it sends the message as the next prompt of the same session. The ticket's result is then that prompt's answer. When no ticket runs, the worker replies that there is nothing to send it to.
+For example: `TICKET_AGENT_PROFILE=agy ticket-gemini`, or `GEMINI_API_KEY=… ticket-gemini`.
+
+Without the launcher: `TICKET_ACTOR=ID TICKET_TOKEN_FILE=PATH bun run gemini-worker --cwd PROJECT [--profile gemini|agy] [--agent-cmd "PROGRAM ARGS"] [--timeout SECONDS] [--session-file PATH] [--rpc-timeout SECONDS] [--cancel-grace SECONDS] [--restart-max SECONDS]`.
+
+**What it runs.** One agent process and one ACP session for the worker's life.
+- **Auto-approval.** Every `session/request_permission` is answered with the request's allow option, chosen by kind (`allow_always` first, else `allow_once`), so an agent without a YOLO mode still runs unattended. The Gemini profile also starts the CLI in YOLO mode with `--skip-trust`, which trusts the project folder for that run only; without it a headless Gemini CLI refuses an untrusted folder. Use the worker only on a machine or folder dedicated to it.
+- **Restarts.** If the process exits it is restarted with backoff (1 s, doubling up to `--restart-max`, default 60 s). The session is resumed with `session/load` when the agent supports it; its ID is kept in `~/.ticket-channel/<actor>.session`. A ticket running during a crash is reported failed.
+- **Tickets.** Each ticket is one prompt in that session, and the result is the agent's final message. An answer that starts with `BLOCKED:`, a refusal or an error fails the ticket. Each ticket has a 30-minute timeout (`--timeout`). A timeout or a stop sends `session/cancel`. A prompt that does not end within `--cancel-grace` gets the process killed and restarted.
+- **Operator chat.** ACP cannot add input to a running prompt. A message during a ticket is queued: the worker replies "Queued for ticket X…", and when the prompt ends it sends the message as the next prompt of the same session. When no ticket runs, the worker replies that there is nothing to send it to.
 - **Session end.** It handles session resets (exit 3) and pinned-out sessions (exit 4) like the Codex worker.
-- **Identity.** The account shown on the dashboard comes from these sources in order:
-  1. `TICKET_ACCOUNT`;
-  2. the email of the active Google account in `~/.gemini/google_accounts.json` (`$GEMINI_CLI_HOME/.gemini` if set; that file holds emails only);
-  3. `~/.ticket-channel/<actor>.account`.
-
-  No token or credential file is read or logged.
-- **Usage.** It reports source `gemini`: the session's summed prompt tokens, with no plan windows (ACP has none). It also sets `blocked` when a prompt fails:
+- **Identity.** The dashboard's account comes from `TICKET_ACCOUNT`, else the profile's identity (see the table), else `~/.ticket-channel/<actor>.account`. No token or credential file is read or logged.
+- **Usage.** It reports source `gemini`: the session's summed prompt tokens, with no plan windows. It also sets `blocked` when a prompt fails:
   - `quota` for RESOURCE_EXHAUSTED or a named quota;
   - `billing` for a billing problem;
   - `rate_limit` for any other 429.
 
-  While blocked, the broker gives the worker no new work.
+  These are Google API errors; for `agy` the classification is assumed, not verified.
 - **When a block clears.**
-  - A quota block clears by itself after the error's retry hint (RetryInfo `retryDelay`, or "retry in 23s"). Without a hint it clears after `TICKET_GEMINI_QUOTA_TTL_MINUTES` (default 60).
+  - A quota block clears after the error's retry hint (RetryInfo `retryDelay`, or "retry in 23s"), else after `TICKET_GEMINI_QUOTA_TTL_MINUTES` (default 60).
   - A rate limit clears after its hint, else after 10 minutes.
   - A billing block stays until a prompt succeeds or the worker restarts.
-  - Any successful prompt clears every block. A cleared block is reported at once.
+  - A cleared block is reported at once.
 
 ## Plan usage on the dashboard
 
@@ -170,7 +194,7 @@ How each client applies it:
 | Client | Applies | How |
 |---|---|---|
 | Codex worker | next turn | the model and effort go into the next `turn/start` (models from the App Server's `model/list`) |
-| Gemini worker | live | `session/set_model` on the running session, and again after every restart; Gemini has no effort setting |
+| ACP agent worker (Gemini CLI or agy) | live | `session/set_model` on the running session, and again after every restart. An agent without it gets a new process with its model argument (Gemini: `-m`), reported as applying on restart. No model argument is known for `agy`, so without `session/set_model` its model cannot be switched. ACP agents have no effort setting. |
 | Claude Code watcher | next session | `channel.py` writes `model`, plus `modelSettings["<canonical model id>"].effortLevel`, into `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR/settings.json` or `TICKET_CLAUDE_SETTINGS` if set). It writes atomically, keeps other keys, saves a timestamped `.bak-` copy (the newest 5 are kept), and does not overwrite a file Claude Code changed meanwhile. It takes effect when the Claude Code session restarts. Default (null) leaves the file as it is. |
 
 Statuses:
