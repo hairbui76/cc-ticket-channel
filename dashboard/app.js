@@ -8,6 +8,7 @@ import {
   sortAccounts, tagCounts, themeChoice, usageMeters, usageStat, WORKER_FILTERS, workerFilter, workerSort,
   modelConfigChange, modelConfigOptions, modelConfigSelection, modelConfigStatus,
   isAutonomous, notificationSettingsFromForm, telegramChatType, telegramCountdown, telegramErrorText, telegramFailureText, telegramPairingHref, telegramRecipientLabel,
+  dashboardSection, drawerFocusTarget, drawerSwipe, mobileDrawerState,
 } from "./logic.js";
 
 const $ = id => document.getElementById(id);
@@ -71,6 +72,7 @@ function svg(tag, attributes = {}) {
 /** The ticket detail stacks under the list at this width (see app.css). */
 const STACKED = window.matchMedia("(max-width: 1000px)");
 /** Chat shows either the conversation list or one thread at this width. */
+const MOBILE = window.matchMedia("(width < 720px)");
 const NARROW_CHAT = window.matchMedia("(max-width: 720px)");
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 const time = value => (value ? new Date(value) : null);
@@ -136,7 +138,7 @@ function wireRadioMenu(toggle, menu, items, choose) {
     menu.hidden = false;
     const anchor = toggle.getBoundingClientRect();
     const below = innerHeight - anchor.bottom - 8;
-    const above = anchor.top - 8;
+    const above = anchor.top - (MOBILE.matches && !menu.closest("#mobile-drawer") ? 64 : 8);
     const openUp = menu.scrollHeight > below && above > below;
     menu.dataset.placement = openUp ? "above" : "below";
     menu.style.maxHeight = `${Math.max(0, openUp ? above : below)}px`;
@@ -190,6 +192,7 @@ function wireRadioMenu(toggle, menu, items, choose) {
   const closeOnViewportChange = () => close(menu.contains(document.activeElement));
   window.addEventListener("resize", closeOnViewportChange);
   window.addEventListener("scroll", closeOnViewportChange, { passive: true });
+  return close;
 }
 
 // ------------------------------------------------------------------ theme
@@ -217,7 +220,7 @@ function applyTheme() {
   for (const item of themeItems) item.setAttribute("aria-checked", String(item.dataset.themeChoice === theme));
 }
 
-wireRadioMenu(themeToggle, themeMenu, themeItems, item => {
+const closeThemeMenu = wireRadioMenu(themeToggle, themeMenu, themeItems, item => {
   theme = themeChoice(item.dataset.themeChoice);
   try { localStorage.setItem(THEME_KEY, theme); } catch { /* not persisted */ }
   applyTheme();
@@ -301,6 +304,7 @@ function fail(error) {
 // ------------------------------------------------------------------ sign-in
 
 function showSignin() {
+  setMobileDrawer("close");
   resetModelConfigs();
   accountsRefreshScheduler.setHidden(true);
   leaveNotificationSettings();
@@ -370,6 +374,7 @@ function setLive(mode) {
   if (live.dataset.state === mode) return;
   live.dataset.state = mode;
   $("live-text").textContent = { live: "Live", connecting: "Connecting", reconnecting: "Reconnecting", down: "Broker unreachable" }[mode];
+  syncMobileStatus();
 }
 
 function closeStream() {
@@ -488,6 +493,7 @@ function markUpdated() {
   time.dateTime = at.toISOString();
   time.textContent = updatedClock.format(at);
   $("updated").hidden = false;
+  syncMobileStatus();
 }
 
 // ------------------------------------------------------------------ data loading
@@ -545,10 +551,16 @@ $("refresh").addEventListener("click", () => refreshAll().then(() => toast("Refr
 // ------------------------------------------------------------------ routing
 
 function route() {
-  const [view = "overview", ...rest] = location.hash.replace(/^#/, "").split("/");
+  const { id: view, label } = dashboardSection(location.hash);
+  const [, ...rest] = location.hash.replace(/^#/, "").split("/");
   const argument = rest.length ? decodeURIComponent(rest.join("/")) : null;
   if (state.view === "settings" && view !== "settings") leaveNotificationSettings();
-  state.view = ["overview", "tickets", "workers", "chat", "history", "settings"].includes(view) ? view : "overview";
+  state.view = view;
+  $("mobile-title").textContent = `Ticket broker · ${label}`;
+  if (MOBILE.matches) {
+    setMobileDrawer("nav");
+    window.scrollTo(0, 0);
+  }
   for (const link of document.querySelectorAll(".tabs a")) {
     if (link.dataset.tab === state.view) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
@@ -610,7 +622,7 @@ function renderOverview() {
   ];
   $("kpis").replaceChildren(...tiles.map(tile => h("button", {
     class: "kpi", type: "button", dataset: { tone: tile.status },
-    "aria-label": `${tile.label}: ${tile.value}. Show these tickets.`,
+    "aria-label": `${tile.label}: ${tile.value}. View tickets.`,
     onClick: () => { state.tickets.status = tile.status; state.tickets.worker = ""; state.tickets.q = ""; go("#tickets"); },
   }, h("span", { class: "kpi-label", text: tile.label }), h("span", { class: "kpi-value", text: tile.value }),
   h("span", { class: "kpi-hint", text: "View tickets" }))));
@@ -739,9 +751,21 @@ function renderChips() {
   const counts = state.overview?.counts;
   $("status-chips").replaceChildren(...STATUSES.map(status => h("button", {
     class: "chip", type: "button", "aria-pressed": String(state.tickets.status === status.value),
-    onClick: () => { state.tickets.status = status.value; renderChips(); loadTickets(true).catch(fail); },
+    onClick: () => setTicketStatus(status.value),
   }, status.label, counts && status.count ? h("span", { class: "count", text: `${status.count(counts)}${status.suffix ?? ""}` }) : null)));
+  $("ticket-status-mobile").replaceChildren(...STATUSES.map(status => h("option", {
+    value: status.value, text: status.value
+      ? status.label + (counts && status.count ? ` · ${status.count(counts)}` : "") : "All statuses",
+  })));
+  $("ticket-status-mobile").value = state.tickets.status;
 }
+
+function setTicketStatus(status) {
+  state.tickets.status = status;
+  renderChips();
+  loadTickets(true).catch(fail);
+}
+$("ticket-status-mobile").addEventListener("change", event => setTicketStatus(event.target.value));
 
 $("ticket-worker").addEventListener("change", event => { state.tickets.worker = event.target.value; loadTickets(true).catch(fail); });
 $("ticket-search").addEventListener("input", debounce(event => { state.tickets.q = event.target.value.trim(); loadTickets(true).catch(fail); }, 250));
@@ -2183,6 +2207,134 @@ async function loadNotificationLog() {
 $("notification-log").addEventListener("toggle", event => {
   if (settingsVisible() && event.currentTarget.open) loadNotificationLog();
 });
+
+// ------------------------------------------------------------------ mobile navigation
+
+const mobileBar = $("mobile-bar");
+const drawer = $("mobile-drawer");
+const drawerToggle = $("drawer-toggle");
+const tabs = document.querySelector(".tabs");
+const desktopBar = document.querySelector(".topbar");
+const desktopActions = desktopBar.querySelector(".topbar-actions");
+
+function syncMobileStatus() {
+  const live = $("mobile-live");
+  const stamp = $("updated-time").textContent;
+  const label = $("live-text").textContent + (stamp ? `, updated ${stamp}` : "");
+  live.dataset.state = $("live").dataset.state ?? "connecting";
+  live.title = label;
+  live.setAttribute("aria-label", label);
+}
+
+function setMobileDrawer(action) {
+  if ($("app").hidden && action === "open") return;
+  const open = mobileDrawerState(drawer.open, action, MOBILE.matches);
+  if (open === drawer.open) return;
+  drawerToggle.setAttribute("aria-expanded", String(open));
+  document.documentElement.classList.toggle("mobile-drawer-open", open);
+  if (open) {
+    drawer.showModal();
+    tabs.querySelector("a")?.focus({ preventScroll: true });
+  } else {
+    closeThemeMenu();
+    drawer.close();
+    if (MOBILE.matches && !$("app").hidden) drawerToggle.focus({ preventScroll: true });
+  }
+}
+
+function syncMobileNavigation() {
+  const status = $("updated").parentElement;
+  const theme = themeToggle.parentElement;
+  if (MOBILE.matches) {
+    if (!mobileBar.hidden) return;
+    $("mobile-actions").append($("new-ticket"), $("refresh"));
+    $("drawer-navigation").append(tabs);
+    $("drawer-settings").append(theme, $("actor-chip"), status, $("signout"));
+    mobileBar.hidden = drawer.hidden = false;
+    desktopBar.hidden = true;
+    syncMobileStatus();
+  } else if (!mobileBar.hidden) {
+    const restoreTab = drawer.contains(document.activeElement);
+    setMobileDrawer("desktop");
+    desktopActions.append($("refresh"), $("actor-chip"), $("signout"), $("new-ticket"), theme);
+    desktopBar.after(tabs);
+    tabs.append(status);
+    mobileBar.hidden = drawer.hidden = true;
+    desktopBar.hidden = false;
+    if (restoreTab) tabs.querySelector('[aria-current="page"]')?.focus({ preventScroll: true });
+  }
+  syncMobileViewport();
+}
+
+drawerToggle.addEventListener("click", () => setMobileDrawer("toggle"));
+$("drawer-close").addEventListener("click", () => setMobileDrawer("close"));
+drawer.addEventListener("cancel", event => {
+  event.preventDefault();
+  setMobileDrawer("escape");
+});
+drawer.addEventListener("click", event => {
+  if (event.target !== drawer) return;
+  const bounds = drawer.getBoundingClientRect();
+  if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) {
+    setMobileDrawer("close");
+  }
+});
+tabs.addEventListener("click", event => {
+  if (event.target.closest("a[data-tab]")) setMobileDrawer("nav");
+});
+drawer.addEventListener("keydown", event => {
+  if (event.key !== "Tab" || event.defaultPrevented) return;
+  const items = [...drawer.querySelectorAll("a[href], button, select, input, [tabindex]")]
+    .filter(item => !item.disabled && item.tabIndex >= 0 && item.getClientRects().length);
+  const next = drawerFocusTarget(items.indexOf(document.activeElement), items.length, event.shiftKey);
+  if (next === null) return;
+  event.preventDefault();
+  items[next].focus();
+});
+
+let drawerGesture = null;
+let handledSwipe = null;
+function startDrawerGesture(event) {
+  if (event.pointerType === "touch" && event.isPrimary) {
+    drawerGesture = { id: event.pointerId, x: event.clientX, y: event.clientY, open: drawer.open };
+  }
+}
+$("app").addEventListener("pointerdown", event => {
+  if (MOBILE.matches && !drawer.open && event.clientX <= 18 && event.clientY >= mobileBar.getBoundingClientRect().bottom) {
+    startDrawerGesture(event);
+  }
+});
+drawer.addEventListener("pointerdown", startDrawerGesture);
+window.addEventListener("pointercancel", event => {
+  if (drawerGesture?.id === event.pointerId) drawerGesture = null;
+});
+window.addEventListener("pointerup", event => {
+  if (drawerGesture?.id !== event.pointerId) return;
+  const { x, y, open } = drawerGesture;
+  drawerGesture = null;
+  if (open !== drawer.open) return;
+  const action = drawerSwipe(open, event.clientX - x, event.clientY - y);
+  if (!action) return;
+  handledSwipe = { id: event.pointerId, until: performance.now() + 350 };
+  setMobileDrawer(action);
+});
+document.addEventListener("click", event => {
+  if (!handledSwipe || event.pointerId !== handledSwipe.id || performance.now() > handledSwipe.until) return;
+  handledSwipe = null;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}, true);
+
+function syncMobileViewport() {
+  const viewport = window.visualViewport;
+  const height = MOBILE.matches && viewport?.scale === 1 && viewport.height < window.innerHeight ? viewport.height : null;
+  if (height) document.documentElement.style.setProperty("--mobile-viewport-height", `${height}px`);
+  else document.documentElement.style.removeProperty("--mobile-viewport-height");
+}
+
+MOBILE.addEventListener("change", syncMobileNavigation);
+window.visualViewport?.addEventListener("resize", syncMobileViewport);
+syncMobileNavigation();
 
 // ------------------------------------------------------------------ start
 

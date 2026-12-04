@@ -205,7 +205,7 @@ describe("static UI", () => {
     // Other containers scroll only on the axis they mean to: tables sideways, never vertically.
     expect(css).toMatch(/\.table-wrap \{[^}]*overflow-x: auto; overflow-y: hidden/);
     const vertical = [...css.matchAll(/([^{}]+)\{([^{}]*overflow(?:-y)?\s*:\s*auto[^{}]*)\}/g)].map(m => m[1].trim());
-    expect(vertical.sort()).toEqual([".box", ".detail", ".radio-menu", ".thread-scroll"]);
+    expect(vertical.sort()).toEqual(["#mobile-drawer[open]", ".box", ".detail", ".radio-menu", ".thread-scroll"]);
   });
 
   test("theme button controls one menu with three radio items and a visible check mark", () => {
@@ -809,6 +809,42 @@ describe("static UI", () => {
       .toMatchObject({ events: { long_running: { enabled: false, minutes: 60 }, worker_offline: { enabled: true, minutes: 5 } },
         cooldown_minutes: 30, max_per_minute: 20 });
     expect(() => normalizeNotificationSettings({ max_per_minute: "2" })).toThrow(/whole number/);
+  });
+
+  test("logic.js: sections, mobile drawer actions, and focus wrapping", async () => {
+    const { dashboardSection, mobileDrawerState, drawerFocusTarget, drawerSwipe } = await import(join(dashboard, "logic.js"));
+    expect(dashboardSection("#tickets/ticket-1")).toEqual({ id: "tickets", label: "Tickets" });
+    expect(dashboardSection("#chat/master").label).toBe("Chat");
+    expect(dashboardSection("#nope").id).toBe("overview");
+    expect(dashboardSection("").label).toBe("Overview");
+    expect(mobileDrawerState(false, "open", true)).toBe(true);
+    expect(mobileDrawerState(false, "toggle", true)).toBe(true);
+    for (const action of ["toggle", "close", "escape", "nav"]) expect(mobileDrawerState(true, action, true)).toBe(false);
+    expect(mobileDrawerState(true, "open", false)).toBe(false);
+    expect(drawerFocusTarget(4, 5, false)).toBe(0);
+    expect(drawerFocusTarget(0, 5, true)).toBe(4);
+    expect(drawerFocusTarget(2, 5, false)).toBeNull();
+    expect(drawerFocusTarget(-1, 5, true)).toBe(4);
+    expect(drawerSwipe(false, 70, 10)).toBe("open");
+    expect(drawerSwipe(true, -70, 10)).toBe("close");
+    expect(drawerSwipe(true, -70, 80)).toBeNull();
+    expect(drawerSwipe(false, -70, 10)).toBeNull();
+  });
+
+  test("mobile uses the original navigation in a modal drawer at widths below 720 px", () => {
+    const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    expect(index).toMatch(/id="drawer-toggle"[^>]*aria-expanded="false" aria-controls="mobile-drawer"/);
+    expect(index).toMatch(/<dialog id="mobile-drawer"[^>]*role="dialog" aria-modal="true" aria-label="Dashboard menu"/);
+    expect(app).toContain('matchMedia("(width < 720px)")');
+    expect(app).toContain('drawer.showModal()');
+    expect(app).toContain('$("drawer-navigation").append(tabs)');
+    expect(app).toContain('drawerFocusTarget(');
+    expect(app).toContain('window.visualViewport?.addEventListener("resize", syncMobileViewport)');
+    expect(css).toMatch(/@media \(width < 720px\)[\s\S]*?\.mobile-bar \{[^}]*position: sticky[^}]*block-size: 56px/);
+    expect(css).toMatch(/@media \(width < 720px\) and \(prefers-reduced-motion: no-preference\)[\s\S]*?animation: drawer-slide/);
+    expect(css).toContain("env(safe-area-inset-bottom)");
+    expect(css).toContain("100dvh");
+    expect(app).not.toMatch(/innerHTML/);
   });
 
   test("tab status places the timestamp beside the connection live region", () => {
