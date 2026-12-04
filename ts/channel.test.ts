@@ -311,4 +311,86 @@ describe("channel.py", () => {
       expect(broker.connections[0].headers["x-ticket-account"]).toBe("b".repeat(200));
     }, 60000);
   });
+
+  describe("usage reports", () => {
+    const sample = (percent: number) => ({ source: "claude-statusline", plan: null, observed_at: "2026-12-04T01:00:00Z",
+      windows: [{ id: "five_hour", label: "5 hours", used_percent: percent, resets_at: null, window_minutes: 300 }],
+      spend: null, tokens: null });
+    function usageFile(body?: unknown) {
+      const dir = mkdtempSync(join(tmpdir(), "ticket-usage-"));
+      cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+      const path = join(dir, "usage.json");
+      if (body !== undefined) writeFileSync(path, typeof body === "string" ? body : JSON.stringify(body));
+      return { path, env: { TICKET_USAGE_FILE: path, TICKET_USAGE_INTERVAL: "0.3" } };
+    }
+
+    test("posts the usage file after connecting, again only when it changes", async () => {
+      const file = usageFile(sample(42));
+      const { broker, tool } = await launch("B", { env: file.env });
+      await broker.until(() => broker.usage.length === 1, 10000, "a usage report");
+      const [first] = broker.usage;
+      expect(first.body).toEqual(sample(42));
+      expect(first.headers["x-ticket-client"]).toBe("claude-channel");
+      expect(first.headers["x-ticket-session"]).toBe(broker.connections[0].headers["x-ticket-session"]);
+      expect(first.headers.authorization).toBe("Bearer token-B");
+      await Bun.sleep(1200);
+      expect(broker.usage).toHaveLength(1);
+      writeFileSync(file.path, JSON.stringify(sample(43)));
+      await broker.until(() => broker.usage.length === 2, 10000, "a second usage report");
+      expect(broker.usage[1].body).toEqual(sample(43));
+      // Usage is not a tool: tool calls are unaffected.
+      expect(await tool("list_tasks")).toEqual({ ok: true });
+      expect(broker.calls.map(call => call.tool)).toEqual(["list_tasks"]);
+    }, 60000);
+
+    test("logs a failing report once, keeps working and retries until it is accepted", async () => {
+      const file = usageFile(sample(10));
+      const { broker, tool, stderr } = await launch("B", { env: file.env,
+        prepare: broker => { broker.usageHandler = () => ({ status: 500, json: { error: "database down" } }); } });
+      await broker.until(() => broker.usage.length >= 3, 10000, "repeated attempts");
+      expect(stderr().match(/usage report: broker answered HTTP 500 database down/g)).toHaveLength(1);
+      expect(await tool("list_tasks")).toEqual({ ok: true });
+      broker.usageHandler = undefined;
+      const accepted = broker.usage.length;
+      await broker.until(() => broker.usage.length === accepted + 1, 10000, "the accepted report");
+      await Bun.sleep(1000);
+      expect(broker.usage).toHaveLength(accepted + 1);
+    }, 60000);
+
+    test("an invalid or missing usage file is never posted", async () => {
+      const file = usageFile("{not json");
+      const { broker, stderr } = await launch("B", { env: file.env });
+      await Bun.sleep(1500);
+      expect(broker.usage).toHaveLength(0);
+      expect(stderr().match(/usage report: .* is not a JSON object/g)).toHaveLength(1);
+      rmSync(file.path);
+      await Bun.sleep(700);
+      writeFileSync(file.path, JSON.stringify(sample(5)));
+      await broker.until(() => broker.usage.length === 1, 10000, "a report once the file is valid");
+    }, 60000);
+
+    test("nothing is posted after a session reset", async () => {
+      const file = usageFile(sample(20));
+      const { broker, notification } = await launch("B", { env: file.env });
+      await broker.until(() => broker.usage.length === 1, 10000, "a usage report");
+      broker.closeAll(4000, "session reset");
+      expect((await notification()).meta).toEqual({ event: "session_reset" });
+      writeFileSync(file.path, JSON.stringify(sample(21)));
+      await Bun.sleep(1500);
+      expect(broker.usage).toHaveLength(1);
+      expect(broker.calls).toHaveLength(0);
+    }, 60000);
+
+    test("a pinned-out 409 on a usage report ends the session", async () => {
+      const file = usageFile(sample(30));
+      const { broker, tool, notification } = await launch("B", { env: file.env, prepare: broker => {
+        broker.usageHandler = () => ({ status: 409, json: { error: "B is pinned to another session; reset it from the dashboard" } });
+      } });
+      expect((await notification()).meta).toEqual({ event: "session_rejected" });
+      writeFileSync(file.path, JSON.stringify(sample(31)));
+      await Bun.sleep(1000);
+      expect(broker.usage).toHaveLength(1);
+      await expect(tool("list_tasks")).rejects.toThrow("is not the pinned one");
+    }, 60000);
+  });
 });

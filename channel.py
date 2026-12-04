@@ -30,6 +30,8 @@ PINNED = "pinned to another session"
 # X-Ticket-Account: a display label for the signed-in account, sent on WebSocket upgrades only.
 # Header values stay ASCII, so the client sends 1..200 printable ASCII characters or nothing.
 ACCOUNT_LABEL = re.compile(r"[\x20-\x7e]{1,200}")
+# POST /v1/usage takes at most 8 KiB.
+USAGE_LIMIT = 8192
 
 
 def tool(name, roles, description, properties, required=()):
@@ -103,6 +105,15 @@ def account_label(value):
         return None
     value = value.strip()
     return value if ACCOUNT_LABEL.fullmatch(value) else None
+
+
+def usage_seconds(text):
+    """The usage check interval: TICKET_USAGE_INTERVAL seconds (for tests), default 60."""
+    try:
+        value = float(text) if text else 60.0
+    except ValueError:
+        return 60.0
+    return value if 0.05 <= value <= 3600 else 60.0
 
 
 def detect_account():
@@ -229,6 +240,68 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
             except (aiohttp.ClientError, TimeoutError, OSError, ValueError):
                 return None
 
+        # Plan usage written by statusline.py. It is reported 5 s after each connection and then every
+        # 60 s, only when the file changed since the last report that the broker accepted.
+        usage_path = Path(os.getenv("TICKET_USAGE_FILE") or Path.home() / ".ticket-channel" / "usage.json").expanduser()
+        usage_interval = usage_seconds(os.getenv("TICKET_USAGE_INTERVAL"))
+        usage = {"sent": None, "logged": set()}
+        connected = asyncio.Event()
+
+        def usage_problem(kind, message):
+            if kind not in usage["logged"]:
+                usage["logged"].add(kind)
+                print(f"[ticket-channel] usage report: {message}", file=sys.stderr, flush=True)
+
+        async def report_usage():
+            if ended["tool_error"]:
+                return
+            try:
+                mtime = usage_path.stat().st_mtime_ns
+                content = usage_path.read_bytes()
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                return usage_problem("read", f"cannot read {usage_path} ({type(exc).__name__})")
+            if (mtime, content) == usage["sent"]:
+                return
+            if len(content) > USAGE_LIMIT:
+                return usage_problem("size", f"{usage_path} is larger than {USAGE_LIMIT} bytes")
+            try:
+                body = json.loads(content)
+            except ValueError:
+                body = None
+            if not isinstance(body, dict):
+                return usage_problem("json", f"{usage_path} is not a JSON object")
+            try:
+                token = await tokens.get() if tokens else key
+                async with http.post(f"{base}/v1/usage", json=body, headers=headers(token),
+                                     allow_redirects=False) as response:
+                    if response.status == 401 and tokens:
+                        tokens.invalidate(token)
+                    data = await response.json() if response.content_type == "application/json" else None
+                    error = str(data.get("error", "")) if isinstance(data, dict) else ""
+                    if response.status == 409 and PINNED in error:
+                        return await end_session(False, error)
+                    if response.status != 200:
+                        return usage_problem(f"http {response.status}", f"broker answered HTTP {response.status} {error}".rstrip())
+            except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as exc:
+                return usage_problem(type(exc).__name__, f"{type(exc).__name__}; will retry")
+            usage["sent"] = (mtime, content)
+            usage["logged"].clear()
+
+        async def usage_loop():
+            while not ended["tool_error"]:
+                await connected.wait()
+                connected.clear()
+                await asyncio.sleep(min(5, usage_interval))
+                while not ended["tool_error"] and not connected.is_set():
+                    try:
+                        await report_usage()
+                    except Exception as exc:  # Never let usage reporting break the watcher.
+                        usage_problem("internal", type(exc).__name__)
+                    with suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(connected.wait(), usage_interval)
+
         @server.call_tool()
         async def call_tool(name, arguments):
             if name not in (CODE_TOOLS if code_mode else allowed):
@@ -265,6 +338,7 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                     # A dedicated broker hostname should route directly to this endpoint.
                     async with http.ws_connect(f"{base}/v1/events", heartbeat=20, headers=upgrade_headers(token)) as ws:
                         retry = 1
+                        connected.set()
                         async for message in ws:
                             if message.type != aiohttp.WSMsgType.TEXT:
                                 break
@@ -296,13 +370,15 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
 
         async with stdio_server() as (incoming, outgoing):
             listener = asyncio.create_task(listen(outgoing))
+            reporter = asyncio.create_task(usage_loop())
             try:
                 opts = server.create_initialization_options(experimental_capabilities={"claude/channel": {}})
                 await server.run(incoming, outgoing, opts)
             finally:
-                listener.cancel()
-                with suppress(asyncio.CancelledError):
-                    await listener
+                for task in (listener, reporter):
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
 
 
 if __name__ == "__main__":
