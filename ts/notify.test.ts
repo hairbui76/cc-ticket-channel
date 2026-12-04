@@ -37,6 +37,7 @@ afterAll(async () => {
 beforeEach(async () => {
   await sql`TRUNCATE tickets, events, messages, actor_sessions, actor_usage, usage_samples RESTART IDENTITY`;
   broker = new Broker(sql, auth);
+  sessions.clear();
 });
 
 type Setup = {
@@ -62,7 +63,26 @@ function setup(options: { publicUrl?: string | null; settings?: unknown; lastSen
 }
 
 const A = { actor: "A" };
-async function pin(actor: string) { await broker.pin(actor, crypto.randomUUID(), "channel"); }
+/** A stand-in for a connected watcher's socket. */
+function fakeSocket(actor: string, session: string) {
+  return { data: { actor, session, client: "claude-channel", account: null, sent: new Set<number>(), replaying: false, backlog: [] },
+    readyState: 1, send: (text: string) => text.length, close() {} } as any;
+}
+const sessions = new Map<string, string>();
+/** Pin the actor (once) and connect its watcher: online in list_workers. */
+async function pin(actor: string) {
+  if (!sessions.has(actor)) sessions.set(actor, crypto.randomUUID());
+  await broker.pin(actor, sessions.get(actor)!, "channel");
+  broker.connected.set(actor, fakeSocket(actor, sessions.get(actor)!));
+}
+/** The watcher (or Codex process) went away; the pin stays. */
+function disconnect(actor: string) { broker.connected.delete(actor); }
+/** Disconnected and the pin removed (as after a session reset). */
+async function unpin(actor: string) {
+  disconnect(actor);
+  sessions.delete(actor);
+  await sql`DELETE FROM actor_sessions WHERE actor=${actor}`;
+}
 async function assign(id: string, worker: string, force = false) {
   return broker.dispatch(A, "assign_task", { id, worker, body: `do ${id}`, ...(force ? { force: true } : {}) });
 }
@@ -237,10 +257,92 @@ describe("Notifier triggers", () => {
       text: `📭 Result of t-u (failed) not acked for 32 min\n${URL_}/dashboard/#tickets/t-u` }]);
   });
 
+  test("worker_offline: a pinned worker that disconnects with a queued ticket fires once after N minutes", async () => {
+    await pin("B"); await pin("C");
+    await assign("pq-1", "B");
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } } });
+    await t.notifier.tick();
+    const lastSeen = (await broker.worker("B")).last_seen!;
+    disconnect("B");
+    disconnect("C"); // C has no queued or running ticket: never notified.
+    const worker = await broker.worker("B");
+    expect([worker.online, worker.available, worker.kind]).toEqual([false, true, "ok"]);
+    t.clock.at = Date.parse(lastSeen) + 4 * MIN;
+    await t.notifier.tick();
+    expect(t.sent).toEqual([]);
+    t.clock.at = Date.parse(lastSeen) + 6 * MIN;
+    await t.notifier.tick();
+    t.clock.at += 60 * MIN;
+    await t.notifier.tick();
+    expect(t.sent).toEqual([{ key: `offline:B:${lastSeen}`, event: "worker_offline",
+      text: `📴 B offline for 6 min with 1 queued, 0 running\n${URL_}/dashboard/#workers` }]);
+  });
+
+  test("worker_offline: back online ends the period with a notice; a new period fires again", async () => {
+    await pin("B");
+    await assign("bo-1", "B"); await claim("bo-1", "B");
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } } });
+    await t.notifier.tick();
+    const first = (await broker.worker("B")).last_seen!;
+    disconnect("B");
+    t.clock.at = Date.parse(first) + 6 * MIN;
+    await t.notifier.tick();
+    await pin("B");
+    await t.notifier.tick();
+    await t.notifier.tick();
+    expect(t.sent.map(n => [n.key, n.text.split("\n")[0]])).toEqual([
+      [`offline:B:${first}`, "📴 B offline for 6 min with 0 queued, 1 running"],
+      [`online:B:${first}`, "🔌 B back online"],
+    ]);
+    expect(t.sent[1]).toEqual({ key: `online:B:${first}`, event: "worker_offline", text: `🔌 B back online\n${URL_}/dashboard/#workers` });
+    // A short disconnect that never reached the threshold: no offline and no back-online notice.
+    await Bun.sleep(5);
+    await pin("B");
+    disconnect("B");
+    t.clock.at = Date.now() + MIN;
+    await t.notifier.tick();
+    await pin("B");
+    await t.notifier.tick();
+    expect(t.sent.length).toBe(2);
+    // A new period: a new key and a new notice.
+    await Bun.sleep(5);
+    await pin("B");
+    const second = (await broker.worker("B")).last_seen!;
+    expect(second).not.toBe(first);
+    disconnect("B");
+    t.clock.at = Math.max(t.clock.at, Date.parse(second)) + 6 * MIN;
+    await t.notifier.tick();
+    expect(t.sent.slice(2).map(n => n.key)).toEqual([`offline:B:${second}`]);
+  });
+
+  test("worker_offline: no back-online notice when the toggle is off or the offline notice was not delivered", async () => {
+    await pin("B");
+    await assign("bt-1", "B");
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } } });
+    await t.notifier.tick();
+    disconnect("B");
+    t.clock.at += 6 * MIN;
+    await t.notifier.tick();
+    t.settings.value = { events: { worker_offline: { enabled: false } } };
+    await pin("B");
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.key.split(":")[0])).toEqual(["offline"]);
+    let fail = true;
+    const u = setup({ deliver: async n => { if (fail) throw new Error("down"); u.sent.push(n); } });
+    await u.notifier.tick();
+    disconnect("B");
+    u.clock.at += 6 * MIN;
+    await u.notifier.tick();
+    fail = false;
+    await pin("B");
+    await u.notifier.tick();
+    expect(u.sent).toEqual([]);
+  });
+
   test("worker_offline: unpinned with work, after N minutes, once per offline period", async () => {
     await pin("B");
     await assign("q-1", "B"); await assign("q-2", "B"); await assign("r-1", "B"); await claim("r-1", "B");
-    await sql`DELETE FROM actor_sessions WHERE actor='B'`;
+    await unpin("B");
     const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } } });
     const start = t.clock.at;
     await t.notifier.tick();
@@ -258,13 +360,13 @@ describe("Notifier triggers", () => {
     // Back online, then offline again: a new period.
     await pin("B");
     await t.notifier.tick();
-    await sql`DELETE FROM actor_sessions WHERE actor='B'`;
+    await unpin("B");
     t.clock.at += 1000;
     await t.notifier.tick();
     t.clock.at += 6 * MIN;
     await t.notifier.tick();
-    expect(t.sent.length).toBe(2);
-    expect(t.sent[1].key).not.toBe(t.sent[0].key);
+    expect(t.sent.map(n => n.key.split(":")[0])).toEqual(["offline", "online", "offline"]);
+    expect(t.sent[2].key).not.toBe(t.sent[0].key);
   });
 
   test("worker_availability: a baseline first, then unavailable and available again; offline is not this event", async () => {
@@ -291,7 +393,7 @@ describe("Notifier triggers", () => {
       text: `✅ B available again\n${URL_}/dashboard/#workers` });
     // C recovers (its baseline was credits); D going offline and back is not this event.
     await usage("C", { blocked: null });
-    await sql`DELETE FROM actor_sessions WHERE actor='B'`;
+    await unpin("B");
     await t.notifier.tick();
     await pin("B");
     await t.notifier.tick();
@@ -337,7 +439,7 @@ describe("Notifier rules", () => {
     await assign("x-f", "D", true);
     await assign("x-l", "C"); await claim("x-l", "C");
     await usage("B", { blocked: { reason: "credits", message: "none", since: new Date().toISOString() } });
-    await sql`DELETE FROM actor_sessions WHERE actor='C'`;
+    await unpin("C");
     await t.notifier.tick();
     t.clock.at += 24 * 60 * MIN;
     await t.notifier.tick();
@@ -485,7 +587,7 @@ describe("Notifier rules", () => {
   test("a failed scan step forgets no handled condition", async () => {
     await pin("B");
     await assign("pf-1", "B");
-    await sql`DELETE FROM actor_sessions WHERE actor='B'`;
+    await unpin("B");
     const t = setup();
     await t.notifier.tick();
     t.clock.at += 6 * MIN;

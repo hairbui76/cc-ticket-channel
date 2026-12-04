@@ -3,7 +3,7 @@
 // Detection scans the tickets, events and messages tables and the workers' availability on an
 // interval; the broker's in-process bus only wakes the scan early. Nothing here throws into the
 // broker: every error is caught and logged by name.
-import type { Broker } from "./core";
+import type { Broker, Worker } from "./core";
 import { type Sql, iso } from "./db";
 
 export const NOTIFY_EVENTS = [
@@ -178,8 +178,10 @@ export class Notifier {
   private active = new Set<string>();
   /** The last non-offline availability per worker; absent until the first observation (the baseline). */
   private availState = new Map<string, AvailState>();
-  /** When each worker was first seen offline in its current offline period. */
+  /** The start of each disconnected worker's current offline period. */
   private offlineSince = new Map<string, string>();
+  /** Offline notices delivered for a period that has not ended (offline:<worker>:<since>). */
+  private offlineSent = new Set<string>();
   private sentTimes: number[] = [];
   private suppressed = 0;
   private suppressedSince = 0;
@@ -347,25 +349,13 @@ export class Notifier {
       counts.set(row.worker, entry);
     }
     const notices: Notice[] = [];
+    const rule = settings.events.worker_offline;
     for (const worker of workers) {
       const name = worker.id;
-      if (worker.kind === "offline") {
-        const since = this.offlineSince.get(name) ?? worker.since ?? new Date(now).toISOString();
-        this.offlineSince.set(name, since);
-        const { queued, running } = counts.get(name) ?? { queued: 0, running: 0 };
-        const minutes = Math.floor((now - Date.parse(since)) / MINUTE_MS);
-        const key = `offline:${name}:${since}`;
-        const rule = settings.events.worker_offline;
-        if (!rule.enabled || queued + running === 0 || now - Date.parse(since) <= rule.minutes * MINUTE_MS) continue;
-        this.active.add(key);
-        if (!this.handled.has(key)) {
-          this.handled.add(key);
-          notices.push({ key, event: "worker_offline",
-            text: compose(`📴 ${name} offline for ${minutes} min with ${queued} queued, ${running} running`, this.link("#workers")) });
-        }
-        continue;
-      }
-      this.offlineSince.delete(name);
+      if (name === this.coordinator) continue;
+      notices.push(...this.offline(worker, rule, counts.get(name) ?? { queued: 0, running: 0 }, now));
+      // Offline (not connected and not pinned) never changes the availability state.
+      if (worker.kind === "offline") continue;
       const previous = this.availState.get(name);
       const current: AvailState = { kind: worker.kind, since: worker.since, until: worker.until };
       this.availState.set(name, current);
@@ -385,6 +375,35 @@ export class Notifier {
       }
     }
     return notices;
+  }
+
+  /**
+   * worker_offline: a worker that is not connected (list_workers' online is false, pinned or not)
+   * while it has queued or running tickets. The period starts when it was last connected or seen,
+   * else at the first scan that saw it disconnected; reconnecting ends it, with a back-online
+   * notice if an offline notice went out for that period.
+   */
+  private offline(worker: Worker, rule: NotifySettings["events"]["worker_offline"],
+                  { queued, running }: { queued: number; running: number }, now: number): Notice[] {
+    const name = worker.id;
+    if (worker.online) {
+      const since = this.offlineSince.get(name);
+      if (since === undefined) return [];
+      this.offlineSince.delete(name);
+      const sent = this.offlineSent.delete(`offline:${name}:${since}`);
+      if (!sent || !rule.enabled) return [];
+      return [{ key: `online:${name}:${since}`, event: "worker_offline", text: compose(`🔌 ${name} back online`, this.link("#workers")) }];
+    }
+    const since = this.offlineSince.get(name) ?? worker.last_seen ?? worker.since ?? new Date(now).toISOString();
+    this.offlineSince.set(name, since);
+    const key = `offline:${name}:${since}`;
+    if (!rule.enabled || queued + running === 0 || now - Date.parse(since) <= rule.minutes * MINUTE_MS) return [];
+    this.active.add(key);
+    if (this.handled.has(key)) return [];
+    this.handled.add(key);
+    const minutes = Math.floor((now - Date.parse(since)) / MINUTE_MS);
+    return [{ key, event: "worker_offline",
+      text: compose(`📴 ${name} offline for ${minutes} min with ${queued} queued, ${running} running`, this.link("#workers")) }];
   }
 
   private async scanTickets(settings: NotifySettings, now: number): Promise<Notice[]> {
@@ -441,7 +460,10 @@ export class Notifier {
       return;
     }
     this.sentTimes.push(now);
-    if (await this.deliver(notice)) this.lastSent.set(notice.key, now);
+    if (await this.deliver(notice)) {
+      this.lastSent.set(notice.key, now);
+      if (notice.key.startsWith("offline:")) this.offlineSent.add(notice.key);
+    }
   }
 
   /** After a minute of suppression, one summary of what the cap held back (it does not count toward the cap). */
