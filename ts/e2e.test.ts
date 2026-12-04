@@ -3,7 +3,7 @@
 // No real codex or claude process is ever started. Set TICKET_PYTHON to a Python with
 // requirements.txt installed to skip uv.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { provision } from "./auth";
@@ -29,9 +29,10 @@ const stops: (() => Promise<unknown>)[] = [];
 beforeAll(async () => {
   const init = Bun.spawnSync(["bun", "ts/broker.ts", "init", "--keys", keys,
     "--worker", "B", "--worker", "C", "--worker", "X", "--worker", "M", "--worker", "Y", "--worker", "Q",
-    "--worker", "R", "--worker", "S", "--worker", "O"], { cwd: root });
+    "--worker", "R", "--worker", "S", "--worker", "O", "--worker", "K", "--worker", "L", "--worker", "G", "--worker", "U", "--worker", "V"],
+    { cwd: root });
   expect(init.exitCode).toBe(0);
-  tokens = Object.fromEntries(["A", "B", "C", "X", "M", "Y", "Q", "R", "S", "O"].map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
+  tokens = Object.fromEntries(["A", "B", "C", "X", "M", "Y", "Q", "R", "S", "O", "K", "L", "G", "U", "V"].map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
   dbUrl = await createTestDatabase("e2e");
   broker = await startBroker(keys, dbUrl, dir);
   base = broker.base;
@@ -81,7 +82,9 @@ async function channel(actor: string, env: Record<string, string> = {}) {
   writeFileSync(tokenFile, tokens[actor] + "\n", { mode: 0o600 });
   // No Fable probe: this machine may hold a real setup token.
   const child = Bun.spawn([...python, "channel.py", "--actor", actor, "--broker", base, "--token-file", tokenFile],
-    { cwd: root, env: { ...cleanEnv(), TICKET_FABLE_PROBE_SECONDS: "0", ...env }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    // Each watcher reads (and on a model push writes) a settings file of its own, never ~/.claude/settings.json.
+    { cwd: root, env: { ...cleanEnv(), TICKET_FABLE_PROBE_SECONDS: "0", TICKET_CLAUDE_SETTINGS: join(dir, `${actor}-claude-settings.json`), ...env },
+      stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   let stderr = "";
   (async () => { for await (const c of child.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(c); })();
   const responses = new Map<number, (message: Json) => void>();
@@ -554,4 +557,108 @@ describe("usage refresh end to end", () => {
       old.close();
     }
   }, 60_000);
+});
+
+describe("model config end to end", () => {
+  /** The real Gemini worker on the fake ACP agent. */
+  function geminiWorker(actor: string) {
+    const agent = join(dir, "fake-gemini");
+    if (!existsSync(agent)) {
+      writeFileSync(agent, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-acp.ts")}" "$@"\n`);
+      chmodSync(agent, 0o700);
+    }
+    const tokenFile = join(dir, `${actor}.gemini.token`);
+    writeFileSync(tokenFile, tokens[actor] + "\n", { mode: 0o600 });
+    const work = join(dir, `${actor}-work`);
+    mkdirSync(work, { recursive: true });
+    const child = Bun.spawn(["bun", "ts/gemini-worker.ts", "--actor", actor, "--broker", base, "--token-file", tokenFile,
+      "--cwd", work, "--gemini", agent, "--session-file", join(dir, "state", `${actor}.session`)],
+      { cwd: root, env: { ...cleanEnv(), FAKE_ACP_LOG: geminiLog, GEMINI_CLI_HOME: join(dir, "gemini-home") }, stdout: "inherit", stderr: "inherit" });
+    stops.push(async () => { child.kill(); await child.exited; });
+  }
+  const geminiLog = join(dir, "acp.log");
+  const geminiRequests = (method: string): Json[] => existsSync(geminiLog)
+    ? readFileSync(geminiLog, "utf8").split("\n").flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } })
+      .filter(e => e.method === method) : [];
+  const configs = async () => Object.fromEntries((await api("GET", "/api/model-config")).map((row: any) => [row.actor, row]));
+  const put = (actor: string, body: unknown, expected = 200) => api("PUT", `/api/workers/${actor}/model-config`, body, expected);
+
+  test("Codex next turn, Claude settings file (restart), Gemini live; unsupported, offline, clearing, errors; coordinator read-only", async () => {
+    // Claude: a settings file with other keys, which must survive the write.
+    const settingsFile = join(dir, "L-settings.json");
+    writeFileSync(settingsFile, JSON.stringify({ theme: "dark", permissions: { allow: ["Bash(ls)"] } }, null, 2));
+    await channel("L", { TICKET_CLAUDE_SETTINGS: settingsFile });
+    codexWorker("K");
+    geminiWorker("G");
+    // A client from before model config: connected, no capability.
+    const old = new WebSocket(base.replace("http", "ws") + "/v1/events", { headers: { authorization: "Bearer " + tokens.U,
+      "x-ticket-session": crypto.randomUUID(), "x-ticket-client": "claude-channel" } } as any);
+    await new Promise((resolve, reject) => { old.onopen = resolve; old.onerror = reject; });
+    stops.push(async () => old.close());
+    await until(async () => { const c = await configs(); return ["K", "L", "G"].every(a => c[a]?.reported); }, "three model reports", 30000);
+    let c = await configs();
+    expect(c.K.reported.applies).toBe("next_turn");
+    expect(c.L.reported.applies).toBe("restart");
+    expect(c.G.reported.applies).toBe("live");
+    expect(c.G.reported.models.every((m: any) => m.efforts.length === 0)).toBe(true);
+    expect(c.U).toMatchObject({ status: "unsupported", reported: null });
+    expect(c.V).toMatchObject({ status: "offline" });
+    expect(Object.values(c).every((row: any) => row.status !== "pending")).toBe(true);
+
+    // Errors: no report yet (409), unknown model or effort (400), effort for a model without one (400), bad body (400).
+    expect((await put("U", { model: "x", effort: null }, 409)).error).toBe("worker has not reported its models");
+    expect((await put("K", { model: "nope", effort: null }, 400)).error).toBe("unknown model: nope");
+    expect((await put("K", { model: "alternate", effort: "low" }, 400)).error).toBe("unknown effort for alternate: low");
+    expect((await put("G", { model: "gemini-2.5-pro", effort: "high" }, 400)).error).toBe("model gemini-2.5-pro has no effort setting");
+    await put("K", { model: "alternate", extra: 1 }, 400);
+
+    // Codex: pushed, acknowledged, in_sync, and the next turn/start carries it.
+    await put("K", { model: "alternate", effort: "high" });
+    await until(async () => (await configs()).K.status === "in_sync" && (await configs()).K.reported.applied_request_id, "K in sync", 20000);
+    c = await configs();
+    expect(c.K.desired).toMatchObject({ model: "alternate", effort: "high" });
+    expect(c.K.reported.current).toEqual({ model: "alternate", effort: "high" });
+    await api("POST", "/api/tickets", { id: "mc-codex", worker: "K", body: "quick", force: true });
+    await until(async () => (await api("GET", "/api/tickets/mc-codex")).ticket.status === "done", "mc-codex done", 20000);
+    const turn = codexRequests("turn/start").at(-1)!;
+    expect(turn.params).toMatchObject({ model: "alternate-model", effort: "high" });
+
+    // Claude: written atomically with a backup, other keys kept, then "restart".
+    await put("L", { model: "opus", effort: "high" });
+    await until(async () => (await configs()).L.status === "restart", "L restart", 20000);
+    const written = JSON.parse(readFileSync(settingsFile, "utf8"));
+    expect(written.model).toBe("opus");
+    expect(written.theme).toBe("dark");
+    expect(written.permissions).toEqual({ allow: ["Bash(ls)"] });
+    const keys = Object.keys(written.modelSettings ?? {});
+    expect(keys.length).toBe(1);
+    expect(keys[0]).toStartWith("claude-opus");
+    expect(written.modelSettings[keys[0]].effortLevel).toBe("high");
+    const backups = readdirSync(dir).filter(name => name.startsWith("L-settings.json.bak-"));
+    expect(backups.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.parse(readFileSync(join(dir, backups[0]), "utf8")).theme).toBe("dark");
+    expect(readdirSync(dir).filter(name => name.startsWith("L-settings.json") && /tmp/.test(name))).toEqual([]);
+
+    // Gemini: session/set_model at once, in_sync (live).
+    await put("G", { model: "gemini-2.5-pro", effort: null });
+    await until(async () => (await configs()).G.status === "in_sync" && (await configs()).G.reported.current.model === "gemini-2.5-pro", "G in sync", 20000);
+    expect(geminiRequests("session/set_model").map(r => r.params.modelId)).toContain("gemini-2.5-pro");
+
+    // Both null clears the override: in_sync, desired null.
+    await put("K", { model: null, effort: null });
+    c = await configs();
+    expect(c.K).toMatchObject({ desired: null, status: "in_sync" });
+    const audit = await events("kind=model_config_set");
+    expect(audit.map((e: any) => [e.data.actor, e.data.model, e.data.effort, e.data.by])).toEqual(expect.arrayContaining([
+      ["K", "alternate", "high", "operator"], ["L", "opus", "high", "operator"], ["G", "gemini-2.5-pro", null, "operator"], ["K", null, null, "operator"]]));
+
+    // The coordinator sees model_config in list_workers but has no way to change it.
+    const coordinator = (op: string, args: unknown) => fetch(`${base}/v1/tools/${op}`, { method: "POST", body: JSON.stringify(args),
+      headers: { authorization: "Bearer " + tokens.A, "x-ticket-session": crypto.randomUUID(), "content-type": "application/json" } });
+    const listed = await (await coordinator("list_workers", {})).json() as any;
+    expect(listed.workers.find((w: any) => w.id === "G").model_config).toMatchObject({ desired: { model: "gemini-2.5-pro", effort: null }, status: "in_sync" });
+    for (const op of ["set_model_config", "model_config"]) expect((await coordinator(op, { actor: "K", model: "base" })).status).not.toBe(200);
+    expect((await fetch(`${base}/api/workers/K/model-config`, { method: "PUT", headers: { authorization: "Bearer " + tokens.A,
+      "x-ticket-dashboard": "1", "content-type": "application/json" }, body: JSON.stringify({ model: "base", effort: null }) })).status).toBe(401);
+  }, 90_000);
 });

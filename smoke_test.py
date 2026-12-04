@@ -101,7 +101,9 @@ class Peer:
             sys.executable, str(Path(__file__).with_name("channel.py")), "--actor", actor,
             "--broker", url, "--token-file", str(keyfile), *(["--code-mode"] if code_mode else []),
             # No Fable probe: this machine may hold a real setup token.
-            env={**os.environ, "TICKET_FABLE_PROBE_SECONDS": "0"},
+            # A settings file of its own: the watcher reads (and on a model push writes) it, never ~/.claude.
+            env={**os.environ, "TICKET_FABLE_PROBE_SECONDS": "0",
+                 "TICKET_CLAUDE_SETTINGS": str(Path(keyfile).with_name(f"{actor}-claude-settings.json"))},
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         peer = cls(process)
         stack.push_async_callback(peer.close)
