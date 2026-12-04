@@ -20,6 +20,8 @@
 //                 "client/response". The turn then completes with "Tool said: <text>", or with "hold"
 //                 keeps running (turn/steer with "finish" ends it)
 //   toolcall:NAME - sends item/tool/call for the tool NAME and answers with its response
+//   namespace[:null] - with ask or toolcall: the item/tool/call params also carry namespace "ticket" (or null),
+//                 as codex-cli 0.173.0's DynamicToolCallParams may
 //   approval    - sends the server request item/commandExecution/requestApproval and answers with its response
 // Dynamic tools (experimental API): $FAKE_CODEX_REFUSE is "experimental" (initialize with
 // capabilities.experimentalApi fails) or "dynamicTools" (thread/start with dynamicTools fails).
@@ -248,7 +250,8 @@ function rateUpdate(used: number) {
 
 /** Runs the ask/toolcall/approval keywords of a ticket body against the client. */
 async function tools(body: string, turn: { id: string; ticket: string }) {
-  const context = { threadId: thread, turnId: turn.id };
+  const namespace = /\bnamespace(:null)?\b/.exec(body);
+  const context = { threadId: thread, turnId: turn.id, ...(namespace ? { namespace: namespace[1] ? null : "ticket" } : {}) };
   const ask = /\bask(?::([0-9]+))?/.exec(body);
   const named = /\btoolcall:([A-Za-z_]+)/.exec(body);
   let text = "";

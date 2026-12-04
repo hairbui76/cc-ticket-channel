@@ -134,6 +134,23 @@ describe("ask_master as App Server dynamic tools", () => {
     expect(requests("client/response")[2].params.error.code).toBe(-32601);
   }, 20000);
 
+  test("an item/tool/call that carries a namespace (codex-cli 0.173.0) is answered as without one; the namespace is ignored", async () => {
+    const { codex, dir, requests, calls } = await session();
+    await codex.startTurn("t1", "ask:30 namespace", dir);
+    expect((await codex.finishTurn(10)).result).toBe("Tool said: stub answer to ask_master");
+    await codex.startTurn("t2", "ask namespace:null", dir);
+    expect((await codex.finishTurn(10)).result).toBe("Tool said: stub answer to ask_master");
+    const turn = expect.stringMatching(/^turn-/);
+    expect(calls).toEqual([
+      { tool: "ask_master", args: { question: "Which database?", wait_seconds: 30, unknown_argument: "ignored" },
+        context: { threadId: codex.threadId || expect.any(String), turnId: turn, callId: "call-1" } },
+      { tool: "ask_master", args: { question: "Which database?", unknown_argument: "ignored" },
+        context: { threadId: codex.threadId || expect.any(String), turnId: turn, callId: "call-1" } },
+    ]);
+    expect(requests("client/response").map(item => item.params.result)).toEqual([0, 1].map(() => ({ success: true,
+      contentItems: [{ type: "inputText", text: "stub answer to ask_master" }] })));
+  }, 20000);
+
   test("a handler that throws gives success false", async () => {
     const { codex, dir } = await session({}, { call: async () => { throw new Error("boom"); } });
     await codex.startTurn("t1", "ask", dir);
