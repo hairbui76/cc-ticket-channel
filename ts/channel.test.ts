@@ -1,10 +1,11 @@
 // channel.py (Claude Code watcher) against the fake broker: headers, operator messages and notes,
 // and the reply tool. Set TICKET_PYTHON to a Python with requirements.txt installed to skip uv.
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
+import { fakeClaudeSettings } from "./testing/fake-claude-settings";
 
 const root = join(import.meta.dir, "..");
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -53,7 +54,10 @@ async function launch(actor: string, options: Options = {}) {
   options.prepare?.(broker);
   writeFileSync(join(dir, "token"), `token-${actor}\n`);
   // The Fable probe stays off unless a test turns it on: this machine may hold a real setup token.
-  const extra: Record<string, string | undefined> = { TICKET_FABLE_PROBE_SECONDS: "0", ...options.env };
+  const extra: Record<string, string | undefined> = {
+    ...fakeHome(), CLAUDE_CONFIG_DIR: undefined, TICKET_CLAUDE_SETTINGS: join(dir, "settings.json"),
+    TICKET_FABLE_PROBE_SECONDS: "0", ...options.env,
+  };
   const env = Object.fromEntries(Object.entries({ ...process.env, ...extra })
     .filter(([name, value]) => value !== undefined && (!name.startsWith("TICKET_") || extra[name] !== undefined)));
   const child = Bun.spawn([...python, "channel.py", "--actor", actor, "--broker", broker.url,
@@ -540,7 +544,7 @@ describe("channel.py", () => {
       const { broker, notification } = await launch("B", {
         env: { ...file.env, ...probeEnv(api), TICKET_FABLE_PROBE_SECONDS: "0", TICKET_USAGE_INTERVAL: "600" },
       });
-      expect(broker.upgrades[0]["x-ticket-capabilities"]).toBe("usage-refresh");
+      expect(broker.upgrades[0]["x-ticket-capabilities"]).toBe("usage-refresh,model-config");
       writeFileSync(file.path, JSON.stringify(sample(73)));
       broker.refreshUsage("first");
       await broker.until(() => broker.usage.length === 1, 3000, "the immediate report");
@@ -640,3 +644,171 @@ describe("channel.py", () => {
   }, 60000);
 });
 
+
+describe("Claude model configuration", () => {
+  const original = '{"theme":"dark","model":"sonnet","effortLevel":"medium","permissions":{"allow":["Read"]}}\n';
+  function settings(initial = original, reportGate?: Promise<void>) {
+    const file = fakeClaudeSettings(initial, reportGate);
+    cleanup.push(() => rmSync(file.dir, { recursive: true, force: true }));
+    return file;
+  }
+
+  function push(broker: FakeBroker, model: unknown, effort: unknown) {
+    const request_id = crypto.randomUUID();
+    broker.push({ kind: "model_config", model, effort, request_id });
+    return request_id;
+  }
+
+  test("advertises the capability and reports saved settings on connect", async () => {
+    const file = settings();
+    const { broker } = await launch("B", { prepare: file.prepare, env: { ...file.env, TICKET_USAGE_INTERVAL: "600" } });
+    expect(broker.upgrades[0]["x-ticket-capabilities"]).toBe("usage-refresh,model-config");
+    const report = await file.report(0);
+    expect(report.headers["x-ticket-session"]).toBe(broker.connections[0].headers["x-ticket-session"]);
+    expect(report.body).toMatchObject({ current: { model: "sonnet", effort: "medium" }, applies: "restart",
+      applied_request_id: null, models: expect.arrayContaining([
+        expect.objectContaining({ id: "opus", efforts: ["low", "medium", "high", "xhigh"], default_effort: "medium" }),
+        expect.objectContaining({ id: "haiku", efforts: [], default_effort: null }),
+        expect.objectContaining({ id: "opusplan" }),
+      ]) });
+    expect(Number.isFinite(Date.parse(String(report.body.observed_at)))).toBe(true);
+    expect(readFileSync(file.path, "utf8")).toBe(original);
+    expect(file.backups()).toEqual([]);
+  }, 15000);
+
+  test("reads CLAUDE_CONFIG_DIR and reports again on reconnect", async () => {
+    const file = settings();
+    const { broker } = await launch("B", { prepare: file.prepare,
+      env: { ...file.env, TICKET_CLAUDE_SETTINGS: undefined, CLAUDE_CONFIG_DIR: file.dir } });
+    const first = await file.report(0);
+    expect(first.body.current).toEqual({ model: "sonnet", effort: "medium" });
+    broker.closeAll(1001, "reconnect");
+    const second = await file.report(1);
+    expect(second.body.current).toEqual(first.body.current);
+    expect(second.body.applied_request_id).toBeNull();
+    expect(broker.upgrades).toHaveLength(2);
+  }, 15000);
+
+  test("a slow initial model report does not delay a WebSocket session reset", async () => {
+    const gate = Promise.withResolvers<void>();
+    const file = settings(original, gate.promise);
+    try {
+      const { broker, notification } = await launch("B", { prepare: file.prepare, env: file.env });
+      await file.report(0);
+      broker.closeAll(4000, "session reset");
+      const stopped = await Promise.race([notification(), Bun.sleep(1000).then(() => null)]);
+      expect(stopped?.meta).toEqual({ event: "session_reset" });
+    } finally {
+      gate.resolve();
+    }
+  }, 15000);
+
+  test("atomically saves changes, preserves settings and prunes the oldest backups", async () => {
+    const file = settings();
+    for (let day = 1; day <= 5; day++) {
+      writeFileSync(`${file.path}.bak-2026010${day}T000000.000000Z`, `older ${day}\n`);
+    }
+    const { broker, notification, stderr } = await launch("B", { prepare: file.prepare, env: file.env });
+    await file.report(0);
+    const inode = statSync(file.path).ino;
+    const request = push(broker, "opus", "high");
+    expect((await file.report(1)).body).toMatchObject({ current: { model: "opus", effort: "high" }, applied_request_id: request });
+    const saved = JSON.parse(readFileSync(file.path, "utf8"));
+    expect(saved).toEqual({ ...JSON.parse(original), model: "opus", effortLevel: "high" });
+    expect(Object.keys(saved)).toEqual(Object.keys(JSON.parse(original)));
+    expect(statSync(file.path).ino).not.toBe(inode);
+    expect(statSync(file.path).mode & 0o777).toBe(0o640);
+    const backups = file.backups();
+    expect(backups).toHaveLength(5);
+    expect(backups[0]).toBe("settings.json.bak-20260102T000000.000000Z");
+    expect(readFileSync(join(file.dir, backups.at(-1)!), "utf8")).toBe(original);
+    expect(statSync(join(file.dir, backups.at(-1)!)).mode & 0o777).toBe(0o640);
+
+    broker.message("B", "Next actual notification");
+    expect((await notification()).content).toContain("Next actual notification");
+    expect(stderr()).not.toContain("ignoring unknown broker event kind 'model_config'");
+  }, 15000);
+
+  test.each(['{"model":', '{"model":"opus","model":"sonnet"}', '{"model":"opus","number":NaN}'])(
+    "reports invalid settings once and leaves the exact bytes untouched", async invalid => {
+      const file = settings(invalid);
+      const { broker, stderr } = await launch("B", { prepare: file.prepare, env: file.env });
+      await file.report(0);
+      for (const index of [1, 2]) {
+        push(broker, "opus", "high");
+        expect((await file.report(index)).body.applied_request_id).toBeNull();
+      }
+      expect(readFileSync(file.path, "utf8")).toBe(invalid);
+      expect(file.backups()).toEqual([]);
+      expect(stderr().match(/settings must contain a valid JSON object/g)).toHaveLength(1);
+    }, 15000);
+
+  test("rejects an unknown alias and an unsupported or unpersistable effort", async () => {
+    const file = settings();
+    const { broker, stderr } = await launch("B", { prepare: file.prepare, env: file.env });
+    await file.report(0);
+    const changes = [["invented-model", "high"], ["haiku", "high"], ["opus", "max"]];
+    for (const [index, [model, effort]] of changes.entries()) {
+      push(broker, model, effort);
+      expect((await file.report(index + 1)).body).toMatchObject({
+        current: { model: "sonnet", effort: "medium" }, applied_request_id: null,
+      });
+    }
+    expect(stderr()).toContain("unsupported model alias");
+    expect(stderr()).toContain("unsupported effort");
+    expect(readFileSync(file.path, "utf8")).toBe(original);
+    expect(file.backups()).toEqual([]);
+  }, 15000);
+
+  test("null leaves each setting unchanged and a no-op makes no backup", async () => {
+    const file = settings();
+    const { broker } = await launch("B", { prepare: file.prepare, env: file.env });
+    await file.report(0);
+    let request = push(broker, null, null);
+    expect((await file.report(1)).body).toMatchObject({ current: { model: "sonnet", effort: "medium" }, applied_request_id: request });
+    expect(readFileSync(file.path, "utf8")).toBe(original);
+    expect(file.backups()).toEqual([]);
+    request = push(broker, "opus", null);
+    expect((await file.report(2)).body).toMatchObject({ current: { model: "opus", effort: "medium" }, applied_request_id: request });
+    request = push(broker, null, "high");
+    expect((await file.report(3)).body).toMatchObject({ current: { model: "opus", effort: "high" }, applied_request_id: request });
+    expect(JSON.parse(readFileSync(file.path, "utf8"))).toMatchObject({ model: "opus", effortLevel: "high" });
+  }, 15000);
+
+  test("re-reads a concurrent file replacement before applying the push", async () => {
+    const file = settings();
+    const { broker } = await launch("B", { prepare: file.prepare, env: file.race(1) });
+    await file.report(0);
+    const request = push(broker, "opus", "high");
+    expect((await file.report(1)).body.applied_request_id).toBe(request);
+    expect(JSON.parse(readFileSync(file.path, "utf8"))).toEqual({ model: "opus", effortLevel: "high", external: 1 });
+    expect(file.backups()).toHaveLength(1);
+    expect(JSON.parse(readFileSync(join(file.dir, file.backups()[0]), "utf8"))).toEqual({
+      model: "sonnet", effortLevel: "medium", external: 1,
+    });
+  }, 15000);
+
+  test("a second concurrent change leaves the external edit intact", async () => {
+    const file = settings();
+    const { broker, stderr } = await launch("B", { prepare: file.prepare, env: file.race(2) });
+    await file.report(0);
+    push(broker, "opus", "high");
+    expect((await file.report(1)).body).toMatchObject({
+      current: { model: "sonnet", effort: "medium" }, applied_request_id: null,
+    });
+    expect(stderr()).toContain("settings changed twice");
+    expect(JSON.parse(readFileSync(file.path, "utf8"))).toEqual({ model: "sonnet", effortLevel: "medium", external: 1 });
+    expect(file.backups()).toEqual([]);
+  }, 15000);
+
+  test("the usage tick re-reports an external settings edit", async () => {
+    const file = settings();
+    await launch("B", { prepare: file.prepare, env: file.env });
+    await file.report(0);
+    writeFileSync(file.path, '{"model":"opus","effortLevel":"high"}\n');
+    expect((await file.report(1)).body).toMatchObject({
+      current: { model: "opus", effort: "high" }, applied_request_id: null,
+    });
+    expect(file.backups()).toEqual([]);
+  }, 15000);
+});

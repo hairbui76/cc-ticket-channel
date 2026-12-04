@@ -4,9 +4,12 @@ import asyncio
 import json
 import os
 import re
+import stat
 import sys
+import tempfile
 import uuid
 from contextlib import AsyncExitStack, suppress
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -37,6 +40,26 @@ USAGE_WINDOWS = 4
 USAGE_REFRESH_INTERVAL = 5
 TICKET_EVENT_KINDS = ("assigned", "recover", "result")
 CHANNEL_EVENT_KINDS = ("message", *TICKET_EVENT_KINDS)
+
+# Claude Code 2.1.336 native bundle: recognized aliases and their built-in model fallbacks.
+# Provider/account catalogs may resolve aliases differently. max is session-only, and "default"
+# is a /model command sentinel (the picker uses null), not a value in the saved alias table.
+CLAUDE_MODELS = {
+    model: {"id": model, "label": label, "efforts": ("low", "medium", "high", "xhigh")[:levels],
+            "default_effort": default}
+    for model, label, levels, default in (
+        ("sonnet", "Sonnet", 3, "high"),
+        ("opus", "Opus", 4, "medium"),
+        ("haiku", "Haiku", 0, None),
+        ("fable", "Fable", 4, "medium"),
+        ("best", "Best", 4, None),
+        ("sonnet[1m]", "Sonnet (1M context)", 3, "high"),
+        ("opus[1m]", "Opus (1M context)", 4, "medium"),
+        ("fable[1m]", "Fable (1M context)", 4, "medium"),
+        ("opusplan", "Opus Plan", 3, None),
+        ("opusplan[1m]", "Opus Plan (1M context)", 3, None),
+    )
+}
 
 
 def tool(name, roles, description, properties, required=()):
@@ -294,6 +317,139 @@ def channel_instructions(actor, role, label, code_mode):
     return instructions
 
 
+def claude_settings_path():
+    if override := os.getenv("TICKET_CLAUDE_SETTINGS"):
+        return Path(override).expanduser()
+    config = os.getenv("CLAUDE_CONFIG_DIR")
+    return (Path(config).expanduser() if config else Path.home() / ".claude") / "settings.json"
+
+
+def settings_stamp(info):
+    return None if info is None else (info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_size)
+
+
+def read_settings_file(path):
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("settings must be a regular file")
+            return file.read(), info
+    except FileNotFoundError:
+        return None, None
+
+
+def parse_settings(raw):
+    def unique_object(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate settings key")
+        return result
+
+    def invalid_constant(_):
+        raise ValueError("invalid JSON constant")
+
+    if raw is None:
+        return {}
+    try:
+        settings = json.loads(raw, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    except (ValueError, RecursionError):
+        settings = None
+    if not isinstance(settings, dict):
+        raise ValueError("settings must contain a valid JSON object")
+    return settings
+
+
+def config_string(value):
+    return isinstance(value, str) and 1 <= len(value) <= 100 and value.isprintable()
+
+
+def saved_model_config(settings):
+    model, effort = settings.get("model"), settings.get("effortLevel")
+    return {"model": model if config_string(model) else None, "effort": effort if config_string(effort) else None}
+
+
+def replace_settings(path, settings, original, info):
+    """Replace one snapshot, or return False if Claude wrote a new snapshot first."""
+    payload = (json.dumps(settings, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    mode = stat.S_IMODE(info.st_mode) if info is not None else 0o600
+    staged = backup = None
+    replaced = False
+    dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as file:
+            staged = Path(file.name)
+            os.fchmod(file.fileno(), mode)
+            file.write(payload)
+            file.flush()
+            os.fsync(file.fileno())
+
+        if original is not None:
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+            candidate = path.with_name(f"{path.name}.bak-{timestamp}")
+            with os.fdopen(os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+                backup = candidate
+                os.fchmod(file.fileno(), mode)
+                file.write(original)
+                file.flush()
+                os.fsync(file.fileno())
+            os.fsync(dir_fd)
+
+        latest, latest_info = read_settings_file(path)
+        if latest != original or settings_stamp(latest_info) != settings_stamp(info):
+            return False
+        os.replace(staged, path)
+        replaced = True
+        os.fsync(dir_fd)
+
+        prefix = f"{path.name}.bak-"
+        backups = sorted(item for item in path.parent.iterdir()
+                         if item.name.startswith(prefix)
+                         and re.fullmatch(r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z", item.name[len(prefix):])
+                         and stat.S_ISREG(item.lstat().st_mode))
+        for old in backups[:-5]:
+            old.unlink(missing_ok=True)
+        if len(backups) > 5:
+            os.fsync(dir_fd)
+        return True
+    finally:
+        try:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+            if backup is not None and not replaced:
+                backup.unlink(missing_ok=True)
+                os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+
+def update_claude_settings(path, model, effort):
+    if model is not None and (not config_string(model) or model not in CLAUDE_MODELS):
+        raise ValueError("unsupported model alias")
+    for _ in range(2):
+        raw, info = read_settings_file(path)
+        settings = parse_settings(raw)
+        if effort is not None:
+            effective_model = model if model is not None else settings.get("model")
+            # With no explicit model the default is resolved by Claude; use the portable effort levels.
+            if effective_model is None:
+                efforts = CLAUDE_MODELS["sonnet"]["efforts"]
+            elif config_string(effective_model) and effective_model in CLAUDE_MODELS:
+                efforts = CLAUDE_MODELS[effective_model]["efforts"]
+            else:
+                efforts = ()
+            if not config_string(effort) or effort not in efforts:
+                raise ValueError("unsupported effort for the selected model")
+        updated = dict(settings)
+        for key, value in (("model", model), ("effortLevel", effort)):
+            if value is not None:
+                updated[key] = value
+        if updated == settings or replace_settings(path, updated, raw, info):
+            return
+    raise ValueError("settings changed twice while applying the request")
+
+
 async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
     timeout = aiohttp.ClientTimeout(total=15)
     async with AsyncExitStack() as stack:
@@ -326,7 +482,7 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                     "X-Ticket-Client": "claude-channel", "X-Ticket-Session": SESSION}
 
         def upgrade_headers(token):
-            values = {**headers(token), "X-Ticket-Capabilities": "usage-refresh"}
+            values = {**headers(token), "X-Ticket-Capabilities": "usage-refresh,model-config"}
             if account:
                 values["X-Ticket-Account"] = account
             return values
@@ -375,6 +531,82 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
         refresh_requested = asyncio.Event()
         # Per-model weekly limits (the Fable quota) that the status line does not show.
         probe = QuotaProbe.from_env()
+
+        settings_path = claude_settings_path()
+        model_lock = asyncio.Lock()
+        model_state = {"observed": object(), "current": saved_model_config({}), "dirty": True,
+                       "request_id": None, "connection": 0, "reported_connection": None, "logged": set()}
+
+        def model_problem(message):
+            if message not in model_state["logged"]:
+                model_state["logged"].add(message)
+                print(f"[ticket-channel] model config: {message}", file=sys.stderr, flush=True)
+
+        async def report_model_config(force=False):
+            if ended["tool_error"]:
+                return
+            connection = model_state["connection"]
+            if force or connection != model_state["reported_connection"]:
+                model_state["dirty"] = True
+            try:
+                try:
+                    marker = settings_stamp(settings_path.stat(follow_symlinks=False))
+                except FileNotFoundError:
+                    marker = None
+                if marker != model_state["observed"]:
+                    raw, info = read_settings_file(settings_path)
+                    model_state["observed"] = settings_stamp(info)
+                    model_state["dirty"] = True
+                    model_state["current"] = saved_model_config(parse_settings(raw))
+            except (ValueError, OSError) as exc:
+                model_problem(str(exc) if isinstance(exc, ValueError) else f"cannot read settings ({type(exc).__name__})")
+            if not model_state["dirty"]:
+                return
+            body = {"current": model_state["current"], "models": list(CLAUDE_MODELS.values()),
+                    "applies": "restart", "applied_request_id": model_state["request_id"],
+                    "observed_at": datetime.now(timezone.utc).isoformat()}
+            try:
+                token = await tokens.get() if tokens else key
+                if ended["tool_error"]:
+                    return
+                async with http.post(f"{base}/v1/model-config", json=body, headers=headers(token),
+                                     allow_redirects=False) as response:
+                    if response.status == 401 and tokens:
+                        tokens.invalidate(token)
+                    if response.status == 409 and response.content_type == "application/json":
+                        data = await response.json()
+                        error = str(data.get("error", "")) if isinstance(data, dict) else ""
+                        if PINNED in error:
+                            return await end_session(False, error)
+                    # Older brokers can still host this watcher. Try again on reconnect or an edit.
+                    if not 200 <= response.status < 300 and response.status != 404:
+                        return model_problem(f"broker answered HTTP {response.status}; will retry")
+            except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as exc:
+                return model_problem(f"report failed ({type(exc).__name__}); will retry")
+            model_state["dirty"] = False
+            model_state["reported_connection"] = connection
+            model_state["request_id"] = None
+
+        async def handle_model_config(event):
+            async with model_lock:
+                if ended["tool_error"]:
+                    return
+                model_state["request_id"] = None
+                try:
+                    request_id = event.get("request_id")
+                    if not isinstance(request_id, str) or len(request_id) != 36:
+                        raise ValueError("invalid model config request ID")
+                    try:
+                        uuid.UUID(request_id)
+                    except ValueError:
+                        raise ValueError("invalid model config request ID") from None
+                    if "model" not in event or "effort" not in event:
+                        raise ValueError("incomplete model config request")
+                    update_claude_settings(settings_path, event["model"], event["effort"])
+                    model_state["request_id"] = request_id
+                except (ValueError, RecursionError, OSError) as exc:
+                    model_problem(str(exc) if isinstance(exc, ValueError) else f"cannot save settings ({type(exc).__name__})")
+                await report_model_config(force=True)
 
         def usage_problem(kind, message):
             if kind not in usage["logged"]:
@@ -450,8 +682,13 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
             while not ended["tool_error"]:
                 await connected.wait()
                 connected.clear()
+                # Report immediately without delaying the WebSocket reader or a session reset.
+                async with model_lock:
+                    await report_model_config()
                 await asyncio.sleep(min(5, usage_interval))
                 while not ended["tool_error"] and not connected.is_set():
+                    async with model_lock:
+                        await report_model_config()
                     async with usage_lock:
                         await report_safely()
                     with suppress(asyncio.TimeoutError):
@@ -509,12 +746,16 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                     # A dedicated broker hostname should route directly to this endpoint.
                     async with http.ws_connect(f"{base}/v1/events", heartbeat=20, headers=upgrade_headers(token)) as ws:
                         retry = 1
+                        model_state["connection"] += 1
                         connected.set()
                         async for message in ws:
                             if message.type != aiohttp.WSMsgType.TEXT:
                                 break
                             event = message.json()
                             kind = event.get("kind") if isinstance(event, dict) else None
+                            if kind == "model_config":
+                                await handle_model_config(event)
+                                continue
                             if kind == "usage_refresh":
                                 if isinstance(event.get("request_id"), str):
                                     refresh_requested.set()
