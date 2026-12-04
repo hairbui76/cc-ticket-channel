@@ -894,7 +894,8 @@ function renderDetail() {
   body.value = draft;
   const send = h("button", { class: "button primary small", type: "submit", text: sendLabel(worker) });
   const timeline = timelineItems(detail);
-  panel.replaceChildren(
+  // replaceChildren turns null into the text "null": leave out the sections a ticket does not have.
+  panel.replaceChildren(...[
     h("div", { class: "detail-head" },
       h("div", {},
         h("button", { class: "button ghost small stacked-only", type: "button", text: "\u2190 Back to list",
@@ -921,7 +922,8 @@ function renderDetail() {
     h("form", { class: "ticket-message", onSubmit: event => sendTicketMessage(event, ticket, body, send) },
       h("label", { for: "detail-message", text: `Message ${name(ticket.worker)} about this ticket` }),
       body,
-      h("div", { class: "composer-row" }, h("span", { class: "muted small", text: `${name(state.me.actor)} also gets a note.` }), send)));
+      h("div", { class: "composer-row" }, h("span", { class: "muted small", text: `${name(state.me.actor)} also gets a note.` }), send)),
+  ].filter(Boolean));
   if (t.reveal) {
     t.reveal = false;
     // On narrow screens the detail sits below a long list: bring it into view and focus its heading.

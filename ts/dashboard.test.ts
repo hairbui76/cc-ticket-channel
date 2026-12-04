@@ -878,6 +878,12 @@ describe("static UI", () => {
     expect(app).not.toMatch(/innerHTML/);
   });
 
+  test("the ticket detail never renders a literal null (DOM replaceChildren stringifies null)", () => {
+    const detail = app.slice(app.indexOf("const timeline = timelineItems(detail);"), app.indexOf("if (t.reveal) {"));
+    expect(detail).toContain("panel.replaceChildren(...[");
+    expect(detail).toContain("].filter(Boolean));");
+  });
+
   test("tab status places the timestamp beside the connection live region", () => {
     const nav = index.match(/<nav class="tabs"[^>]*>([\s\S]*?)<\/nav>/)?.[1] ?? "";
     expect(nav.indexOf('class="tabs-status"')).toBeGreaterThan(nav.indexOf('data-tab="settings"'));
