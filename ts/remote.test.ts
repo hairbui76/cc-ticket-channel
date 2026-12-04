@@ -226,6 +226,25 @@ describe("/mcp presence", () => {
 });
 
 describe("/mcp with static bearer tokens", () => {
+  test("assign_task to an unavailable worker is a tool error; force assigns and is audited; list_workers shows why", async () => {
+    // C has never connected and has no pin: offline.
+    const workers = (await call(tokens.A, "list_workers")).structuredContent.workers;
+    expect(workers.find((w: any) => w.id === "C")).toMatchObject({ available: false, kind: "offline", reason: "offline" });
+    const refused = await call(tokens.A, "assign_task", { id: "mcp-av-1", worker: "C", body: "x" });
+    expect(refused).toEqual({ content: [{ type: "text", text: "worker unavailable: offline" }], isError: true });
+    const forced = await call(tokens.A, "assign_task", { id: "mcp-av-1", worker: "C", body: "x", force: true });
+    expect(forced.isError).toBeUndefined();
+    expect(forced.structuredContent).toMatchObject({ id: "mcp-av-1", worker: "C", status: "queued" });
+    const events = await (await fetch(`${base}/api/events?ticket_id=mcp-av-1&kind=assign_forced`, { headers: { cookie } })).json() as any;
+    expect(events.events[0]).toMatchObject({ actor: "A", data: { worker: "C", reason: "offline", by: "A" } });
+    const tools = ((await (await mcp(tokens.A, "tools/list")).json()) as any).result.tools;
+    const assign = tools.find((t: any) => t.name === "assign_task");
+    expect(assign.inputSchema.properties.force).toEqual({ type: "boolean" });
+    expect(assign.description).toContain("Refused with 409 when the worker is unavailable");
+    expect(assign.description).toContain("force:true only on the operator's explicit instruction");
+    expect(tools.find((t: any) => t.name === "list_workers").description).toContain("Check available and reason before assigning");
+  });
+
   test("401 challenge points at resource metadata", async () => {
     const r = await mcp(undefined, "initialize", {});
     expect(r.status).toBe(401);
@@ -590,6 +609,8 @@ describe("coordinator master (serve --coordinator master)", () => {
     const events: any[] = [];
     ws.onmessage = e => events.push(JSON.parse(String(e.data)));
     await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+    // The workers' sessions start (a /v1 call pins them), so they are not offline.
+    for (const worker of ["B", "master-codex"]) expect((await tool(worker, "list_tasks")).status).toBe(200);
     expect((await tool("master", "assign_task", { id: "m-1", worker: "B", body: "hello" })).status).toBe(200);
     expect((await tool("master", "assign_task", { id: "m-2", worker: "master-codex", body: "codex work" })).status).toBe(200);
     expect((await tool("master", "assign_task", { id: "m-3", worker: "master", body: "self" })).status).toBe(400);
