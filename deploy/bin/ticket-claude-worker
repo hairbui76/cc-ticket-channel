@@ -4,6 +4,9 @@
 # CLAUDE_CODE_OAUTH_TOKEN (or ANTHROPIC_API_KEY) from the private systemd EnvironmentFile (mode 0600).
 # The token is passed to the worker in the environment only: nothing here prints it, reads
 # ~/.bashrc or runs claude login.
+# TICKET_CLAUDE_SANDBOX (on by default, or off) is passed through to the worker, which runs every
+# session in a bubblewrap sandbox unless it is off (ts/claude-sandbox.ts); it exits 5 when the
+# sandbox is on but does not work.
 set -eu
 
 fail() {
@@ -16,6 +19,11 @@ fail() {
 [ -n "${TICKET_TOKEN_FILE:-}" ] || fail "TICKET_TOKEN_FILE is required"
 [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || [ -n "${ANTHROPIC_API_KEY:-}" ] \
     || fail "CLAUDE_CODE_OAUTH_TOKEN is required (or ANTHROPIC_API_KEY)"
+
+case "${TICKET_CLAUDE_SANDBOX:-}" in
+    ""|on|off) ;;
+    *) fail "TICKET_CLAUDE_SANDBOX must be on or off" ;;
+esac
 
 DIR=${1:-${TICKET_CWD:-}}
 [ -n "$DIR" ] || fail "Provide a project directory as argument 1 or TICKET_CWD"
@@ -34,6 +42,9 @@ case "$TICKET_RUNTIME" in /*) ;; *) TICKET_RUNTIME=$PWD/$TICKET_RUNTIME ;; esac
 [ -f "$TICKET_TOKEN_FILE" ] && [ -r "$TICKET_TOKEN_FILE" ] || fail "TICKET_TOKEN_FILE must name a readable file"
 [ -d "$TICKET_RUNTIME" ] && [ -x "$TICKET_RUNTIME" ] || fail "TICKET_RUNTIME must name an accessible directory"
 export TICKET_COORDINATOR TICKET_RUNTIME TICKET_TOKEN_FILE
+if [ -n "${TICKET_CLAUDE_SANDBOX:-}" ]; then
+    export TICKET_CLAUDE_SANDBOX
+fi
 
 set --
 if [ -n "${TICKET_TIMEOUT:-}" ]; then
