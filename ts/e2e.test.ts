@@ -441,7 +441,22 @@ describe("coordinator master end to end", () => {
     expect(await pin("master")).toBeUndefined();
   }, 30000);
 
-  // channel.py still decides the coordinator by the actor ID "A" (worker2-codex owns it); the
-  // integration step enables this once it reads GET /v1/me.
-  test.todo("channel.py as coordinator master gets results and coordinator tools (needs channel.py /v1/me support)", () => {});
+  test("channel.py as coordinator master: coordinator tools, assigns, gets the result push and acks", async () => {
+    // Fresh pins: the earlier test's B watcher stops for good on its reset.
+    for (const actor of ["master", "B"]) await api("POST", `/api/actors/${actor}/reset-session`);
+    const lead = await channel("master");
+    const b = await channel("B");
+    await Promise.all([online("master"), online("B")]);
+    expect((await pin("master")).kind).toBe("channel");
+    expect((await lead.tool("list_workers")).workers.map((w: Json) => w.id)).toEqual(["B", "master-codex"]);
+    await lead.tool("assign_task", { id: "mc-1", worker: "B", body: "Say hello" });
+    await b.next(n => n.meta.event === "assigned" && n.meta.ticket_id === "mc-1", "mc-1 assigned");
+    expect((await b.tool("claim_task", { id: "mc-1" })).claimed_now).toBe(true);
+    await b.tool("finish_task", { id: "mc-1", status: "done", result: "hello" });
+    await lead.next(n => n.meta.event === "result" && n.meta.ticket_id === "mc-1", "mc-1 result for master");
+    expect((await lead.tool("ack_result", { id: "mc-1" })).acknowledged).toBe(1);
+    // Operator chat to a worker reaches master's watcher as a note.
+    await api("POST", "/api/messages", { peer: "B", body: "Thanks", ticket_id: "mc-1" });
+    await lead.next(n => n.content === "Operator note: Operator messaged B on mc-1: Thanks", "note for master");
+  }, 90000);
 });

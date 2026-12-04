@@ -183,13 +183,41 @@ def detect_account(actor):
     return "API key" if os.getenv("ANTHROPIC_API_KEY") else None
 
 
-async def discover_identity(http, base, actor, key, tokens):
-    retry = 1
+IDENTITY_WAIT = 10.0
+
+
+def identity_wait(text):
+    """How long to wait for GET /v1/me before falling back: TICKET_IDENTITY_WAIT seconds (for tests), default 10."""
+    try:
+        value = float(text) if text else IDENTITY_WAIT
+    except ValueError:
+        return IDENTITY_WAIT
+    return value if 0.1 <= value <= 120 else IDENTITY_WAIT
+
+
+def fallback_identity(actor, configured):
+    """The role when the broker cannot be asked: TICKET_COORDINATOR (default A) names the coordinator."""
+    coordinator = configured if configured and ACTOR_ID.fullmatch(configured) else "A"
+    return ("coordinator" if actor == coordinator else "worker"), coordinator
+
+
+async def discover_identity(http, base, actor, key, tokens, wait=IDENTITY_WAIT, configured=None):
+    """Ask the broker who this key is (GET /v1/me). A 404 means a broker from before /v1/me, whose
+    coordinator is A. The MCP server only answers initialize after this, so the wait is capped (the
+    broker may be down while Claude Code starts the watcher): after `wait` seconds the role comes
+    from TICKET_COORDINATOR, with one line on stderr."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait
+    retry = 0.5
+    problem = "no answer"
     while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
         try:
             token = await tokens.get() if tokens else key
-            async with http.get(f"{base}/v1/me", headers={"Authorization": f"Bearer {token}"},
-                                allow_redirects=False) as response:
+            async with http.get(f"{base}/v1/me", headers={"Authorization": f"Bearer {token}"}, allow_redirects=False,
+                                timeout=aiohttp.ClientTimeout(total=max(0.1, remaining))) as response:
                 if response.status == 404:
                     legacy_coordinator = "A"
                     role = "coordinator" if actor == legacy_coordinator else "worker"
@@ -206,10 +234,15 @@ async def discover_identity(http, base, actor, key, tokens):
                 problem = f"HTTP {response.status}"
         except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as exc:
             problem = type(exc).__name__
-        print(f"[ticket-channel] identity lookup failed: {problem}; retry in {retry}s",
-              file=sys.stderr, flush=True)
-        await asyncio.sleep(retry)
-        retry = min(retry * 2, 20)
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(retry, remaining))
+        retry = min(retry * 2, 4)
+    role, coordinator = fallback_identity(actor, configured)
+    print(f"[ticket-channel] broker identity unknown after {wait:g}s ({problem}); assuming coordinator "
+          f"{coordinator} from TICKET_COORDINATOR, so {actor} runs as {role}", file=sys.stderr, flush=True)
+    return role, coordinator
 
 
 def channel_instructions(actor, role, label, code_mode):
@@ -250,7 +283,9 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
             issuer_http = await stack.enter_async_context(aiohttp.ClientSession(timeout=timeout)) if socket_path else http
             tokens = TokenSource(issuer_http, oauth)
 
-        role, label = await discover_identity(http, base, actor, key, tokens)
+        role, label = await discover_identity(http, base, actor, key, tokens,
+                                              wait=identity_wait(os.environ.get("TICKET_IDENTITY_WAIT")),
+                                              configured=os.environ.get("TICKET_COORDINATOR"))
         server = Server("ticket-channel", instructions=channel_instructions(actor, role, label, code_mode))
         allowed = {name: spec for name, (roles, spec) in TOOLS.items() if roles in ("all", role)}
         ready = asyncio.Event()

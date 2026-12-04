@@ -192,6 +192,26 @@ describe("channel.py", () => {
     expect(names).toEqual(["ack_result", "assign_task", "get_task", "list_tasks", "list_workers", "reply"]);
   }, 60000);
 
+  test("an unreachable /v1/me is capped: after the wait the role comes from TICKET_COORDINATOR, logged once", async () => {
+    const started = performance.now();
+    // The broker answers /v1/me with 503 for the whole wait, as during a deploy.
+    const master = await launch("master", { connect: false, env: { TICKET_IDENTITY_WAIT: "1.5", TICKET_COORDINATOR: "master" },
+      prepare: broker => { broker.me = { status: 503, json: { error: "starting" } }; } });
+    expect(performance.now() - started).toBeLessThan(15000);
+    expect(master.init.instructions).toStartWith("You are coordinator master.");
+    expect(master.broker.meCalls.length).toBeGreaterThan(1);
+    const lines = master.stderr().split("\n").filter(line => line.includes("broker identity unknown"));
+    expect(lines).toEqual(["[ticket-channel] broker identity unknown after 1.5s (HTTP 503); assuming coordinator master "
+      + "from TICKET_COORDINATOR, so master runs as coordinator"]);
+    const names = ((await master.rpc("tools/list")).tools as Json[]).map(entry => entry.name);
+    expect(names).toContain("assign_task");
+    // Without TICKET_COORDINATOR the default is A, so another actor is a worker.
+    const worker = await launch("master", { connect: false, env: { TICKET_IDENTITY_WAIT: "0.5" },
+      prepare: broker => { broker.me = { status: 503, json: {} }; } });
+    expect(worker.init.instructions).toStartWith("You are worker master.");
+    expect(worker.stderr()).toContain("assuming coordinator A from TICKET_COORDINATOR, so master runs as worker");
+  }, 60000);
+
   test("coordinator Code Mode exposes operations in search_tools and sends headers on execute", async () => {
     const { broker, init, tool } = await launch("master", {
       codeMode: true, identity: { actor: "master", coordinator: "master", label: "master", role: "coordinator" },
