@@ -281,6 +281,29 @@ export const workerTools: ReadonlySet<string> = new Set(["list_tasks", "get_task
  * pool (reads are concurrent); inside a Code Mode batch they run on the batch's transaction.
  */
 export const readTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "list_workers"]);
+
+/**
+ * How a request may be pinned (Broker.pin): "read" for a pure read, which a lock-free cold check
+ * may admit on a cache miss; "write" for everything else, which takes the queued pin.
+ */
+export type PinAccess = "read" | "write";
+
+/** A /v1 request's pin access: only POST /v1/tools/<a read tool> is a read. */
+export function pinAccessV1(tool: string | undefined): PinAccess {
+  return tool !== undefined && readTools.has(tool) ? "read" : "write";
+}
+
+/**
+ * An /mcp request's pin access, from its JSON-RPC body: initialize, tools/list and tools/call of a
+ * read tool are reads. Anything else (other methods, Code Mode's execute, a write tool, a
+ * notification, a body that does not parse) is a write.
+ */
+export function pinAccessMcp(message: unknown): PinAccess {
+  if (!isObject(message)) return "write";
+  if (message.method === "initialize" || message.method === "tools/list") return "read";
+  if (message.method !== "tools/call" || !isObject(message.params)) return "write";
+  return typeof message.params.name === "string" && readTools.has(message.params.name) ? "read" : "write";
+}
 const missing = () => new RequestError(404, "Ticket not found");
 /**
  * The lease lock (re-entrant within a transaction). Since Goal 11 every broker write runs in the
@@ -414,7 +437,7 @@ export class Broker {
   private presenceSeqs = new Map<string, number>();
   private presenceAudit: AuditThrottle;
   private rejectionAudit: AuditThrottle;
-  /** The last /mcp pin write (or cold pin check) per actor, which throttles last_seen_at updates. */
+  /** The last /mcp pin write per actor, which throttles last_seen_at updates. */
   private mcpSeen = new Map<string, { session: string; at: number }>();
   /** Pushes the presence change when an /mcp actor's activity window runs out. */
   private mcpExpiry = new Map<string, ReturnType<typeof setTimeout>>();
@@ -448,20 +471,16 @@ export class Broker {
   /** The tail of the post-commit fan-outs: one after the other, in commit order. */
   private flushTail: Promise<void> = Promise.resolve();
   /**
-   * Per actor, the /v1 session this process has pinned it to (set after a pin committed or a cold
-   * pin check found its row, removed by a reset, a release or a refused pin). A request from it
-   * queues nothing (see pin).
+   * Per actor, the /v1 session this process has pinned it to (set after a pin committed, removed
+   * by a reset, a release or a refused pin). A request from it queues nothing (see pin).
    */
   private pinnedSessions = new Map<string, string>();
   /** Per actor, when its last best-effort last_seen touch was started (performance.now()). */
   private pinTouched = new Map<string, number>();
   private readonly pinTouchMs: number;
-  /**
-   * Per actor, bumped when a reset or a release of its pin commits. A cold pin check (coldPin) that
-   * read the epoch before the bump never fills the cache after it.
-   */
-  private pinEpochs = new Map<string, number>();
-  /** Tests only: awaited between the cold pin check's read and its cache fill (the reset race). */
+  /** actor + session of the queued pins started behind an admitted cold read (backgroundPin). */
+  private backgroundPins = new Set<string>();
+  /** Tests only: awaited right after the cold pin check's read (a reset racing it). */
   coldPinHook?: (actor: string, session: string) => Promise<void>;
   private readonly criticalRetryMs: number;
   /** delivered_at updates refused by a full queue, by message id, until they land (retryDelivery). */
@@ -1433,14 +1452,18 @@ export class Broker {
   /**
    * Pin the actor to this session on first access; reject any other session with 409. The pin
    * survives disconnects and restarts until a dashboard reset or the owning session's release.
+   * access "read" is for a pure read request only (pinAccessV1, pinAccessMcp): on a cache miss it
+   * may be admitted by a lock-free check on the pool (coldPin). Everything else ("write": every
+   * write, WebSocket upgrade, Code Mode, any other /mcp request) takes the queued pin.
    */
-  async pin(actor: string, session: string, kind: SessionKind) {
+  async pin(actor: string, session: string, kind: SessionKind, access: PinAccess = "write") {
     const now = Date.now();
     // A /v1 request from the session this process already pinned the actor to queues nothing (a
     // read must not wait behind writes, nor fail on a full queue): it counts as a sighting, and
     // last_seen_at gets one best-effort touch per pinTouchMs. The request's own read or write
-    // still checks the pin in the database. On a cache miss, a pin row that already names this
-    // session is read on the pool (coldPin). A new or another session pins through the queue.
+    // still checks the pin in the database. On a cache miss a pure read whose pin row already
+    // names this session is admitted by a read on the pool (coldPin). Anything else pins through
+    // the queue.
     if (kind !== "mcp" && this.pinnedSessions.get(actor) === session) {
       this.nextPresenceSeq(actor);
       this.touchPin(actor, session);
@@ -1451,7 +1474,23 @@ export class Broker {
     // /mcp is stateless and called per tool use: refresh last_seen_at at most every mcpTouchMs.
     // A reset clears mcpSeen, so a replaced session still meets the database check below.
     if (same && now - seen!.at < this.mcpTouchMs) return;
-    if (await this.coldPin(actor, session, kind, now, same && now - seen!.at < this.mcpActiveMs)) return;
+    const wasActive = same && now - seen!.at < this.mcpActiveMs;
+    if (access === "read" && await this.coldPin(actor, session, kind)) {
+      this.backgroundPin(actor, session, kind, now, wasActive);
+      return;
+    }
+    if (await this.queuedPin(actor, session, kind, now, wasActive)) return;
+    await this.rejectionAudit.submit(`${actor}\n${session}`, suppressed => this.audit("session_rejected", actor,
+      { session_id_short: shortSession(session), kind, ...(suppressed ? { suppressed } : {}) }));
+    throw new RequestError(409, `${actor} is pinned to another session; reset it from the dashboard`);
+  }
+
+  /**
+   * The queued pin (production's path): creates the pin or refreshes its last_seen_at, in queue
+   * order with resets and other pins. Once committed, the caches (pinnedSessions, the /mcp window)
+   * are filled. False when another session holds the pin; 409 "session ended" for a released one.
+   */
+  private async queuedPin(actor: string, session: string, kind: SessionKind, now: number, wasActive: boolean): Promise<boolean> {
     const pinned = await this.queue.run("pin", actor, async db => {
       await this.lockSession(db, actor);
       if (await this.sessionReleased(db, actor, session)) throw new RequestError(409, "session ended");
@@ -1466,60 +1505,53 @@ export class Broker {
     this.touch(actor, pinned.at);
     if (pinned.ok) {
       this.nextPresenceSeq(actor);
-      if (kind === "mcp") this.mcpActive(actor, session, now, same && now - seen!.at < this.mcpActiveMs);
+      if (kind === "mcp") this.mcpActive(actor, session, now, wasActive);
       else {
         this.pinnedSessions.set(actor, session);
         this.pinTouched.set(actor, performance.now());
       }
-      return;
+      return true;
     }
     if (this.pinnedSessions.get(actor) === session) this.pinnedSessions.delete(actor);
-    await this.rejectionAudit.submit(`${actor}\n${session}`, suppressed => this.audit("session_rejected", actor,
-      { session_id_short: shortSession(session), kind, ...(suppressed ? { suppressed } : {}) }));
-    throw new RequestError(409, `${actor} is pinned to another session; reset it from the dashboard`);
+    return false;
   }
 
   /**
-   * A cache miss (a /v1 session this process has not pinned, as after a restart, or /mcp past its
-   * touch window) whose pin row already names this session needs no queued pin. One lock-free read
-   * on the pool decides, so the request neither waits for nor fails on a full or blocked queue.
-   * The request then counts as pinned: a sighting, the cache filled, last_seen_at touched in the
-   * background (not awaited, a refusal ignored). For such a row the queued pin would only refresh
-   * last_seen_at; the read also declines a row the queued pin would treat differently (another
-   * kind, a released session, a stopped flag left for the actor, which the queued pin clears).
-   * Anything else (no row, another session's, a failed read) returns false: the queued pin creates
-   * the pin or answers 409, as before. The read is not ordered against the queue: if a reset or a
-   * release of the actor committed meanwhile (pinEpochs moved), it fills nothing and returns false.
+   * The cold pin check of a pure read on a cache miss: one lock-free read on the pool, so the read
+   * neither waits for nor fails on a full or blocked queue. True when the pin row names this
+   * session with the same kind, the session is not released and no stopped flag is left for the
+   * actor (the queued pin would clear it): that one request is admitted. It changes no state: no
+   * cache, no /mcp window or expiry push, no presence sequence. The read is not ordered against
+   * the queue (a reset or a release may be queued or committing), which is safe only because the
+   * request is a read: a /v1 read checks the pin again itself; any write takes the queued pin.
+   * Anything else (no row, another session's, a failed read) returns false: the queued pin decides.
    */
-  private async coldPin(actor: string, session: string, kind: SessionKind, now: number, wasActive: boolean): Promise<boolean> {
-    const epoch = this.pinEpochs.get(actor) ?? 0;
-    const window = this.mcpActiveMs / 1000;
-    let row: any;
+  private async coldPin(actor: string, session: string, kind: SessionKind): Promise<boolean> {
     try {
-      [row] = await this.sql`SELECT s.kind, s.last_seen_at,
-          (s.last_seen_at > clock_timestamp() - make_interval(secs => ${window})) AS recent,
+      const [row] = await this.sql`SELECT s.kind,
           EXISTS (SELECT 1 FROM released_sessions r
             WHERE r.actor=s.actor AND (r.session_id=s.session_id OR r.stopped)) AS released
         FROM actor_sessions s WHERE s.actor=${actor} AND s.session_id=${session}`;
       await this.coldPinHook?.(actor, session);
+      return !!row && row.kind === kind && !row.released;
     } catch {
       return false;
     }
-    if (!row || row.kind !== kind || row.released || (this.pinEpochs.get(actor) ?? 0) !== epoch) return false;
-    this.touch(actor, iso(row.last_seen_at)!);
-    this.nextPresenceSeq(actor);
-    if (kind === "mcp") {
-      // mcpSeen throttles the next try to one per mcpTouchMs. If the pin was not recent by the
-      // database, the dashboard hears again once the touch lands.
-      this.mcpActive(actor, session, now, wasActive);
-      void this.pinTouchJob(actor, session).then(landed => {
-        if (landed && !row.recent) this.flush([{ type: "presence", actor }]).catch(() => console.error("Ticket broker presence push failed"));
-      });
-    } else {
-      this.pinnedSessions.set(actor, session);
-      this.touchPin(actor, session);
-    }
-    return true;
+  }
+
+  /**
+   * After an admitted cold read: the queued pin that read would have run, started and not awaited
+   * (at most one per actor and session at a time). It refreshes last_seen_at and fills the caches
+   * exactly as a request's queued pin does, in queue order; a refusal (full or blocked queue), a
+   * 409 or a released session is ignored: the read was answered already, and the next request meets
+   * the same checks.
+   */
+  private backgroundPin(actor: string, session: string, kind: SessionKind, now: number, wasActive: boolean) {
+    const key = `${actor}\n${session}`;
+    if (this.backgroundPins.has(key)) return;
+    this.backgroundPins.add(key);
+    void this.queuedPin(actor, session, kind, now, wasActive).catch(() => false)
+      .finally(() => this.backgroundPins.delete(key));
   }
 
   /**
@@ -1531,23 +1563,9 @@ export class Broker {
     const now = performance.now();
     if (now - (this.pinTouched.get(actor) ?? -Infinity) < this.pinTouchMs) return;
     this.pinTouched.set(actor, now);
-    void this.pinTouchJob(actor, session);
-  }
-
-  /** One best-effort pin_touch job; true once it landed on the session's row, false if refused or gone. */
-  private pinTouchJob(actor: string, session: string): Promise<boolean> {
-    return this.queue.run("pin_touch", actor, tx => tx`UPDATE actor_sessions SET last_seen_at=GREATEST(last_seen_at, now())
+    this.queue.run("pin_touch", actor, tx => tx`UPDATE actor_sessions SET last_seen_at=GREATEST(last_seen_at, now())
         WHERE actor=${actor} AND session_id=${session} RETURNING last_seen_at`)
-      .then((rows: any[]) => {
-        if (!rows.length) return false;
-        this.touch(actor, iso(rows[0].last_seen_at)!);
-        return true;
-      }, () => false);
-  }
-
-  /** A reset or a release of the actor's pin committed: a cold pin check still in flight fills nothing. */
-  private bumpPinEpoch(actor: string) {
-    this.pinEpochs.set(actor, (this.pinEpochs.get(actor) ?? 0) + 1);
+      .then((rows: any[]) => { if (rows.length) this.touch(actor, iso(rows[0].last_seen_at)!); }, () => {});
   }
 
   /** The actor's pin changed (reset, release): its next request pins through the queue again. */
@@ -1591,7 +1609,6 @@ export class Broker {
       return { ids, lastSeen };
     }, "reset_session", "operator"));
     // In memory only once committed.
-    this.bumpPinEpoch(actor);
     if (lastSeen) this.touch(actor, lastSeen);
     this.connected.get(actor)?.close(4000, "Session reset by operator");
     this.forgetMcp(actor);
@@ -1621,7 +1638,6 @@ export class Broker {
       ctx.out.unshift({ type: "release", actor, session });
       return { released: true as const };
     }, "release_session", actor));
-    this.bumpPinEpoch(actor);
     if (this.pinnedSessions.get(actor) === session) this.forgetPin(actor);
     return result;
   }

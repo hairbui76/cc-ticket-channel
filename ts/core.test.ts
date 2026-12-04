@@ -273,8 +273,7 @@ describe("/mcp presence", () => {
     expect(await lastSeenAt("F")).toBe(first);
     await Bun.sleep(320);
     await broker.pin("F", "mcp:static", "mcp");
-    // Past the window the pin row is read on the pool (Goal 13): the touch lands in the background.
-    await until(async () => (await lastSeenAt("F")) > first, "the background touch", 3000);
+    expect(await lastSeenAt("F")).toBeGreaterThan(first);
     // Another session is still checked against the database while the throttle holds.
     await expect(broker.pin("F", "mcp:other-family", "mcp")).rejects.toThrow("pinned to another session");
     // After a reset the next session pins at once, and the old one is refused.
@@ -806,9 +805,6 @@ describe("g10/c review fixes", () => {
     // A pin that goes through the queue: from a process that has not pinned E yet (the first
     // request after a restart; requests of a session this process pinned queue no pin write).
     const restarted = new Broker(sql, auth, undefined, { queue: broker.queue });
-    // Since Goal 13 such a pin first reads the row on the pool and needs no queued pin; a failed
-    // read falls back to the queued pin, which is the path under test here.
-    restarted.coldPinHook = async () => { throw new Error("force the queued pin"); };
     const pin = restarted.pin("E", sessions.E, "channel");
     await waiting(1, "the pin waits for the session lock");
     await Bun.sleep(50);
