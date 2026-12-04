@@ -1028,4 +1028,32 @@ describe("g11 hardening", () => {
       conn.release();
     }
   }, 10000);
+
+  test("round 2 item 2: the presence sequence moves at the start of each last_seen write, and not for a disconnected actor", async () => {
+    await sql`DELETE FROM actor_sessions WHERE actor IN ('E','F')`;
+    const broker = new Broker(sql, auth);
+    const session = crypto.randomUUID();
+    expect(broker.presenceSeq("E")).toBe(0);
+    await broker.pin("E", session, "channel");
+    expect(broker.presenceSeq("E")).toBe(1);
+    const ws = fakeSocket("E", session);
+    broker.connected.set("E", ws as any);
+    const opened = broker.opened(ws as any);
+    expect(broker.presenceSeq("E")).toBe(2); // counted when the connect write is queued, before it runs
+    await opened;
+    await broker.heartbeat();
+    expect(broker.presenceSeq("E")).toBe(3);
+    const closed = broker.closed(ws as any);
+    expect(broker.presenceSeq("E")).toBe(4);
+    await closed;
+    // Disconnected: heartbeats (for other actors) and time do not move it.
+    await broker.pin("F", crypto.randomUUID(), "channel");
+    broker.connected.set("F", fakeSocket("F") as any);
+    await broker.heartbeat();
+    expect(broker.presenceSeq("E")).toBe(4);
+    // Seen again (a pin's request): it moves.
+    await broker.pin("E", session, "channel");
+    expect(broker.presenceSeq("E")).toBe(5);
+    broker.connected.delete("F");
+  });
 });

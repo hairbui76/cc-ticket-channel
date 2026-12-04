@@ -309,6 +309,8 @@ export class Broker {
   private presenceChains = new Map<string, Promise<void>>();
   /** Per actor with a pending presence chain, since when it has been pending (performance.now()). */
   private presencePendingSince = new Map<string, number>();
+  /** Per actor, how many last_seen writes this process started (presenceSeq). */
+  private presenceSeqs = new Map<string, number>();
   private presenceAudit: AuditThrottle;
   private rejectionAudit: AuditThrottle;
   /** The last /mcp pin write per actor, which throttles last_seen_at updates. */
@@ -838,6 +840,7 @@ export class Broker {
     });
     this.touch(actor, pinned.at);
     if (pinned.ok) {
+      this.nextPresenceSeq(actor);
       if (kind === "mcp") this.mcpActive(actor, session, now, same && now - seen!.at < this.mcpActiveMs);
       return;
     }
@@ -1347,7 +1350,23 @@ export class Broker {
     return since === undefined ? null : performance.now() - since;
   }
 
+  /**
+   * The actor's presence sequence: it grows with every last_seen write this process starts (a
+   * pin's request, and each presence write: connect, disconnect, heartbeat) at the moment it is
+   * started. A presence write starts only while the actor is or was just connected, so once the
+   * actor is offline the sequence moves on only when it is seen again. The notifier compares it
+   * to tell a reconnect from a late write that was already queued when it judged the outage.
+   */
+  presenceSeq(actor: string): number {
+    return this.presenceSeqs.get(actor) ?? 0;
+  }
+
+  private nextPresenceSeq(actor: string) {
+    this.presenceSeqs.set(actor, this.presenceSeq(actor) + 1);
+  }
+
   private chainPresence(actor: string, write: () => Promise<void>): Promise<void> {
+    this.nextPresenceSeq(actor);
     if (!this.presenceChains.has(actor)) this.presencePendingSince.set(actor, performance.now());
     const next = (this.presenceChains.get(actor) ?? Promise.resolve())
       .then(write)

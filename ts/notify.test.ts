@@ -50,14 +50,16 @@ function setup(options: { publicUrl?: string | null; settings?: unknown; lastSen
   /** The broker's start; by default 2 min ago: past the 90 s startup grace, within the 5 min threshold for never-seen workers. */
   startedAt?: number;
   /** false: no injected clock (the database's now(), and the broker start at the first scan). */
-  clock?: false; minuteMs?: number } = {}): Setup {
+  clock?: false; minuteMs?: number;
+  /** The notifier's database handle (default the shared one; a test may wrap it to inject failures). */
+  sql?: Sql } = {}): Setup {
   const sent: Notice[] = [];
   const logs: string[] = [];
   const clock = { at: Date.now() };
   const settings = { value: options.settings ?? {} as unknown };
   const lastSent = options.lastSent ?? new Map<string, number>();
   const notifier = new Notifier({
-    sql, broker, publicUrl: options.publicUrl === undefined ? URL_ : options.publicUrl,
+    sql: options.sql ?? sql, broker, publicUrl: options.publicUrl === undefined ? URL_ : options.publicUrl,
     settings: async () => settings.value as NotifySettings,
     deliver: options.deliver ?? (async n => { sent.push(n); return { sent: 1, failed: 0 }; }),
     now: options.clock === false ? undefined : () => clock.at, lastSent, env: options.env ?? {}, log: line => logs.push(line),
@@ -937,7 +939,7 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
    * Broker processes one after another: each restart is a new Broker and a new Notifier whose
    * lastSent is the delivery log so far (successful sends), as ts/broker.ts builds it.
    */
-  function processes() {
+  function processes(db?: Sql) {
     const all: Notice[] = [];
     const log = new Map<string, number>();
     const deliver = async (n: Notice) => { all.push(n); log.set(n.key, Date.now()); return { sent: 1, failed: 0 }; };
@@ -946,7 +948,7 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
       all,
       restart(at: number) {
         broker = new Broker(sql, auth);
-        current = setup({ settings, deliver, lastSent: new Map(log), startedAt: at });
+        current = setup({ settings, deliver, lastSent: new Map(log), startedAt: at, sql: db });
         current.clock.at = at;
         return current;
       },
@@ -1333,5 +1335,155 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     await t.notifier.tick();
     expect(delivered).toEqual([]);
     expect((t.notifier as any).retries.size).toBe(0);
+  });
+
+  // ---------- goal 11, round 2 ----------
+
+  /** A promise the test opens. */
+  function gate() {
+    let open!: () => void;
+    const promise = new Promise<void>(resolve => { open = resolve; });
+    return { promise, open };
+  }
+
+  test("round 2 item 1: an offline_grace insert that keeps failing grants no grace: a restart loop still reports the outage within threshold plus one interval", async () => {
+    // As in the item 2 restart loop: B and C share their last sighting, so B may be reconnecting.
+    await pin("C"); await pin("B");
+    await assign("g11-r1", "B");
+    await broker.heartbeat();
+    const down = (await broker.worker("B")).last_seen!;
+    const T = Date.parse(down);
+    // Every process's grace record fails (a DB error on that INSERT only).
+    let failures = 0;
+    const failing = new Proxy(sql, {
+      apply(target, self, args) {
+        const text = Array.isArray(args[0]) ? args[0].join("?") : "";
+        if (text.includes("INSERT INTO events") && text.includes("'offline_grace'")) {
+          failures++;
+          return Promise.reject(new Error("injected grace record failure"));
+        }
+        return Reflect.apply(target, self, args);
+      },
+    }) as Sql;
+    const run = processes(failing);
+    const reportedAt = await restartLoop(run, T + 30_000, 10, MIN, 30_000);
+    expect(failures).toBeGreaterThan(0);
+    expect((await sql`SELECT count(*)::int AS n FROM events WHERE kind='offline_grace'`)[0].n).toBe(0);
+    expect(run.all.map(n => n.key)).toEqual([`offline:B:${down}`]);
+    expect(reportedAt! - T).toBeLessThanOrEqual(5 * MIN + 30_000);
+  });
+
+  test("round 2 item 2: a late disconnect write visible before its presence chain clears is no recovery (no back-online, no second offline notice)", async () => {
+    await pin("B");
+    await assign("g11-r2", "B");
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } } });
+    (t.notifier as any).pendingMaxMs = 200;
+    const t0 = t.clock.at;
+    await t.notifier.tick();
+    // B disconnects; its disconnect write is stalled, then commits (the pin's last_seen_at is
+    // visible), then stalls again before the chain clears (the audit row and the push).
+    const start = gate(), committed = gate(), finish = gate();
+    (broker as any).chainPresence("B", async () => {
+      await start.promise;
+      await sql`UPDATE actor_sessions SET last_seen_at=${new Date(t0 + 30_000)} WHERE actor='B'`;
+      committed.open();
+      await finish.promise;
+      await seenAt("B", t0 + 30_000);
+    });
+    disconnect("B"); await seenAt("B", t0);
+    t.clock.at = t0 + 6 * MIN;
+    await t.notifier.tick();
+    await Bun.sleep(250);
+    await t.notifier.tick();
+    const down = `offline:B:${new Date(t0).toISOString()}`;
+    expect(t.sent.map(n => n.key)).toEqual([down]);
+    start.open();
+    await committed.promise;
+    expect((await broker.worker("B")).last_seen).toBe(new Date(t0 + 30_000).toISOString());
+    expect(broker.presencePending("B")).toBe(true);
+    for (let i = 0; i < 3; i++) { t.clock.at += MIN; await t.notifier.tick(); }
+    expect(t.sent.map(n => n.key)).toEqual([down]);
+    // The chain clears: the settled value is still the late write's.
+    finish.open();
+    await Bun.sleep(10);
+    expect(broker.presencePending("B")).toBe(false);
+    for (let i = 0; i < 3; i++) { t.clock.at += MIN; await t.notifier.tick(); }
+    expect(t.sent.map(n => n.key)).toEqual([down]);
+    // A real reconnect ends the period.
+    await pin("B");
+    t.clock.at += MIN;
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.key)).toEqual([down, `online:B:${new Date(t0).toISOString()}`]);
+  });
+
+  test("round 2 item 2: a real reconnect between scans, after the late write settled, ends the period", async () => {
+    await pin("B");
+    await assign("g11-r3", "B");
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } } });
+    (t.notifier as any).pendingMaxMs = 200;
+    const t0 = t.clock.at;
+    await t.notifier.tick();
+    const late = gate();
+    (broker as any).chainPresence("B", () => late.promise);
+    disconnect("B"); await seenAt("B", t0);
+    t.clock.at = t0 + 6 * MIN;
+    await t.notifier.tick();
+    await Bun.sleep(250);
+    await t.notifier.tick();
+    const since = new Date(t0).toISOString();
+    expect(t.sent.map(n => n.key)).toEqual([`offline:B:${since}`]);
+    // The late write lands with the disconnect's time and the chain clears.
+    await seenAt("B", t0 + 100);
+    late.open();
+    await Bun.sleep(10);
+    expect(broker.presencePending("B")).toBe(false);
+    // Before the next scan B really reconnects and goes away again (the broker's own connect and
+    // disconnect); its new last sighting is put on the test clock.
+    const ws = fakeSocket("B", sessions.get("B")!);
+    await broker.opened(ws);
+    await broker.closed(ws);
+    const again = t.clock.at + 30_000;
+    await seenAt("B", again);
+    t.clock.at += MIN;
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.key)).toEqual([`offline:B:${since}`, `online:B:${since}`]);
+    // The new outage is timed from the new sighting.
+    t.clock.at = again + 4 * MIN;
+    await t.notifier.tick();
+    expect(t.sent).toHaveLength(2);
+    t.clock.at = again + 6 * MIN;
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.key).slice(2)).toEqual([`offline:B:${new Date(again).toISOString()}`]);
+  });
+
+  test("round 2 item 3: a failed offline notice is not retried under a pending presence write once a raised threshold makes it ineligible", async () => {
+    await pin("B");
+    await assign("g11-r4", "B");
+    const outcome = { value: { sent: 0, failed: 1 } };
+    const delivered: Notice[] = [];
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } },
+      deliver: async n => { if (outcome.value.sent) delivered.push(n); return outcome.value; } });
+    await t.notifier.tick();
+    const since = Date.parse((await broker.worker("B")).last_seen!);
+    disconnect("B");
+    t.clock.at = since + 6 * MIN;
+    await t.notifier.tick();
+    expect((t.notifier as any).retries.size).toBe(1);
+    // A presence write of B is pending (within the bound); the threshold is raised to 30 min.
+    const write = gate();
+    (broker as any).chainPresence("B", () => write.promise);
+    t.settings.value = { events: { worker_offline: { minutes: 30 } } };
+    outcome.value = { sent: 1, failed: 0 };
+    t.clock.at = since + 12 * MIN;
+    await t.notifier.tick();
+    expect(broker.presencePending("B")).toBe(true);
+    expect(delivered).toEqual([]);
+    expect((t.notifier as any).retries.size).toBe(0);
+    // Once the raised threshold has passed, the outage is reported.
+    write.open();
+    await Bun.sleep(10);
+    t.clock.at = since + 31 * MIN;
+    await t.notifier.tick();
+    expect(delivered.map(n => n.key)).toEqual([`offline:B:${new Date(since).toISOString()}`]);
   });
 });
