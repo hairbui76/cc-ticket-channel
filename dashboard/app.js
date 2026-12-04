@@ -9,7 +9,8 @@ import {
   modelConfigChange, modelConfigOptions, modelConfigSelection, modelConfigStatus,
   isAutonomous, notificationSettingsFromForm, telegramChatType, telegramCountdown, telegramErrorText, telegramFailureText, telegramPairingHref, telegramRecipientLabel,
   dashboardSection, drawerFocusTarget, drawerSwipe, mobileDrawerState,
-  formatTokens, formatTokenMoney, pivotTokenDays, ticketTokenMoney, tokenSeriesColor, tokenShare,
+  formatTokens, formatTokenMoney, ticketTokenMoney, tokenChartSeries, tokenModelOrder, tokenSeriesColor, tokenSeriesSlots, tokenShare,
+  EVENT_SEVERITIES, NOTIFICATION_LEVELS, NOTIFICATION_MINIMUMS, OTHER_TOKEN_SERIES, notificationEventMuted,
 } from "./logic.js";
 
 const $ = id => document.getElementById(id);
@@ -219,6 +220,7 @@ function applyTheme() {
   themeToggle.title = label;
   themeToggle.replaceChildren(selected.querySelector("svg").cloneNode(true));
   for (const item of themeItems) item.setAttribute("aria-checked", String(item.dataset.themeChoice === theme));
+  if (state.view === "usage") renderTokenChart();
 }
 
 const closeThemeMenu = wireRadioMenu(themeToggle, themeMenu, themeItems, item => {
@@ -354,6 +356,7 @@ $("signout").addEventListener("click", async () => {
 async function startApp(me) {
   setCoordinator(me);
   $("actor").textContent = name(me.actor);
+  $("actor-chip").title = `Signed in as ${name(me.actor)}`;
   $("signin").hidden = true;
   $("app").hidden = false;
   await refreshAll();
@@ -1097,8 +1100,12 @@ $("worker-sort").addEventListener("change", event => {
 });
 
 /** Every card's sort and filter keys: tag, quota and display name. */
+function configuredActorIds() {
+  return [state.me.actor, ...(state.overview?.workers ?? []).map(worker => worker.id)];
+}
+
 function workerEntries() {
-  return [state.me.actor, ...state.overview.workers.map(w => w.id)].map(id => {
+  return configuredActorIds().map(id => {
     const worker = actorStatus(id);
     const session = state.sessions.find(s => s.actor === id) ?? null;
     const { tag, inferred } = actorTag(id, worker, session);
@@ -1236,7 +1243,8 @@ function severityLine(percent) {
  * One radial meter: a 64 px ring (6 px stroke, round cap) filling clockwise from 12 o'clock, the
  * percentage in the middle in text ink, then the label, the reset time and the severity line.
  */
-function meterElement(meter, usage) {
+function meterElement(meter, usage, compact = false) {
+  const inactive = compact && meter.limiting === false;
   const { size, stroke } = RING;
   const radius = (size - stroke) / 2;
   const length = 2 * Math.PI * radius;
@@ -1249,14 +1257,14 @@ function meterElement(meter, usage) {
       "stroke-dasharray": `${(length * percent) / 100} ${length}`, transform: `rotate(-90 ${size / 2} ${size / 2})` }));
   }
   const stale = isStale(usage.observed_at);
-  const label = meterLabel(meter, formatTime, formatDay) + (stale ? `, stale, updated ${relative(usage.observed_at)}` : "");
-  const element = h("div", { class: "meter", role: "img", tabindex: 0, "aria-label": label, dataset: { severity: level, focusKey: `meter-${meter.key}` } },
+  const label = meterLabel(meter, formatTime, formatDay) + (inactive ? ", not in use" : "") + (stale ? `, stale, updated ${relative(usage.observed_at)}` : "");
+  const element = h("div", { class: "meter", role: "img", tabindex: 0, "aria-label": label, dataset: { severity: level, focusKey: `meter-${meter.key}`, limiting: String(!inactive) } },
     h("div", { class: "ring" }, ring, h("span", { class: "ring-value", "aria-hidden": "true", text: `${Math.round(percent)}%` })),
     h("span", { class: "meter-label", "aria-hidden": "true", text: meter.kind === "spend" ? meter.caption : meter.label }),
     h("span", { class: "meter-reset", "aria-hidden": "true",
       text: meter.kind === "spend" ? meter.period ?? "API key" : resetText(meter.resets_at, Date.now(), formatTime, formatDay) || "\u00a0" }),
-    severityLine(percent));
-  const show = event => showUsageTooltip(event, element, meter, usage);
+    inactive ? h("span", { class: "meter-status", text: "Not in use" }) : severityLine(percent));
+  const show = event => showUsageTooltip(event, element, meter, usage, inactive);
   element.addEventListener("pointermove", show);
   element.addEventListener("focus", show);
   element.addEventListener("pointerleave", hideTooltip);
@@ -1264,8 +1272,8 @@ function meterElement(meter, usage) {
   return element;
 }
 
-function showUsageTooltip(event, target, meter, usage) {
-  const rows = [`${meter.percent.toFixed(1).replace(/\.0$/, "")}% used`];
+function showUsageTooltip(event, target, meter, usage, inactive) {
+  const rows = [inactive ? "Not in use" : `${meter.percent.toFixed(1).replace(/\.0$/, "")}% used`];
   if (meter.caption) rows.push(`${meter.caption}${meter.period ? ` ${meter.period}` : ""}`);
   if (meter.resets_at) rows.push(`Resets ${absolute(meter.resets_at)}`);
   if (meter.window_minutes) rows.push(`Window ${meter.window_minutes} min`);
@@ -1285,7 +1293,7 @@ function showUsageTooltip(event, target, meter, usage) {
 /** Up to max meters, else one stat figure, else "No usage reported yet". Compact meters share the width. */
 function usageBody(usage, max, compact = false) {
   const meters = usageMeters(usage, max);
-  if (meters.length) return h("div", { class: compact ? "meters compact" : "meters" }, meters.map(meter => meterElement(meter, usage)));
+  if (meters.length) return h("div", { class: compact ? "meters compact" : "meters" }, meters.map(meter => meterElement(meter, usage, compact)));
   const stat = usageStat(usage);
   if (stat) {
     return h("div", { class: "usage-stat", role: "img", "aria-label": `${stat.value} ${stat.unit}` },
@@ -1380,7 +1388,8 @@ function accountCard(row) {
   const stale = row.usage && isStale(row.observed_at);
   const tags = accountTags(row.actors.map(actor => actorTag(actor, actorStatus(actor), state.sessions.find(s => s.actor === actor) ?? null).tag));
   const label = row.account ?? "Unknown account";
-  return h("li", { class: `account-card${stale ? " stale" : ""}` },
+  const wide = (row.usage?.windows?.length ?? 0) >= 4;
+  return h("li", { class: `account-card${stale ? " stale" : ""}${wide ? " account-card-wide" : ""}` },
     h("div", { class: "account-card-head" },
       h("h4", { class: "account-name", title: row.account ?? "No account reported", text: label }),
       h("div", { class: "account-chips", title: row.actors.map(name).join(", ") },
@@ -1388,7 +1397,7 @@ function accountCard(row) {
         row.actors.map(actor => h("button", { class: "tag", type: "button", text: name(actor), "aria-label": `${name(actor)}: open chat`,
           onClick: () => go(`#chat/${encodeURIComponent(actor)}`) })))),
     availabilityStatus(row, true),
-    h("div", { class: "account-card-usage" }, usageBody(row.usage, 4, true)),
+    h("div", { class: "account-card-usage" }, usageBody(row.usage, Infinity, true)),
     h("p", { class: "usage-updated", title: row.observed_at ? absolute(row.observed_at) : "",
       text: row.usage ? updatedText(row.observed_at) : "" }));
 }
@@ -1915,22 +1924,60 @@ function notificationNumber(name, label, range, accessibleLabel = label) {
     h("input", { type: "number", name, min: range.min, max: range.max, step: 1, required: true, "aria-label": accessibleLabel }));
 }
 
+function severityMarker(level) {
+  return h("span", { class: "notification-severity-marker", dataset: { severity: level }, "aria-hidden": "true" });
+}
+
+$("notification-severities").replaceChildren(...Object.entries(NOTIFICATION_LEVELS).map(([key, level]) =>
+  h("label", {},
+    h("input", { type: "checkbox", role: "switch", class: "notification-switch", name: `severity_${key}` }),
+    severityMarker(key), level.label)));
+
 $("notification-events").replaceChildren(...NOTIFICATION_EVENTS.map(({ id, label, description, minutes }) =>
-  h("div", { class: "notification-event" },
+  h("div", { class: "notification-event", dataset: { event: id } },
     h("div", {},
       h("label", {},
-        h("input", { type: "checkbox", role: "switch", class: "notification-switch", name: id, "aria-describedby": `notify-${id}-description` }),
+        h("input", { type: "checkbox", role: "switch", class: "notification-switch", name: id,
+          "aria-describedby": `notify-${id}-description notify-${id}-muted` }),
         label),
-      h("p", { id: `notify-${id}-description`, class: "muted small", text: description })),
+      h("p", { id: `notify-${id}-description`, class: "muted small", text: description }),
+      h("div", { class: "notification-severity-chips" }),
+      h("p", { id: `notify-${id}-muted`, class: "small muted notification-muted-reason", hidden: true })),
     minutes === undefined ? null : notificationNumber(`${id}_minutes`, "Threshold (minutes)", NOTIFICATION_MINUTES, `${label} threshold (minutes)`))));
 $("notification-limits").replaceChildren(...NOTIFICATION_LIMITS.map(limit => notificationNumber(limit.id, limit.label, limit)));
 
+function renderNotificationSeverities() {
+  const switches = Object.fromEntries(Object.keys(NOTIFICATION_LEVELS).map(key => [key, notificationField(`severity_${key}`).checked]));
+  const mapping = notifications.data?.event_severities ?? EVENT_SEVERITIES;
+  for (const row of $("notification-events").children) {
+    const id = row.dataset.event;
+    const levels = (mapping[id] ?? []).filter(level => Object.hasOwn(NOTIFICATION_LEVELS, level));
+    const muted = notificationEventMuted(levels, switches);
+    const labels = levels.map(level => NOTIFICATION_LEVELS[level].label);
+    row.dataset.muted = String(muted);
+    for (const field of row.querySelectorAll("input")) {
+      field.disabled = muted;
+      if (muted) field.setAttribute("aria-disabled", "true");
+      else field.removeAttribute("aria-disabled");
+    }
+    row.querySelector(".notification-severity-chips").replaceChildren(...levels.map(level =>
+      h("span", { class: "notification-severity-chip", dataset: { severity: level } }, severityMarker(level), NOTIFICATION_LEVELS[level].label)));
+    const note = row.querySelector(".notification-muted-reason");
+    note.hidden = !muted;
+    note.textContent = muted ? `Muted by severity. Turn on ${labels.join(" or ")} to edit this event.` : "";
+  }
+}
+
 function setNotificationFields(settings) {
+  for (const key of Object.keys(NOTIFICATION_LEVELS)) {
+    notificationField(`severity_${key}`).checked = settings.severities?.[key] ?? true;
+  }
   for (const { id, minutes } of NOTIFICATION_EVENTS) {
     notificationField(id).checked = settings.events[id].enabled;
     if (minutes !== undefined) notificationField(`${id}_minutes`).value = settings.events[id].minutes;
   }
   for (const { id } of NOTIFICATION_LIMITS) notificationField(id).value = settings[id];
+  renderNotificationSeverities();
 }
 
 function notificationError(id, message = "") {
@@ -1943,23 +1990,44 @@ function renderNotificationButtons() {
   const data = notifications.data;
   $("telegram-connect").disabled = !data?.telegram.configured;
   $("telegram-remove").disabled = data?.telegram.source === "file";
-  $("telegram-test").disabled = !data?.recipients.length;
+  $("telegram-test").disabled = $("telegram-test-severity").disabled = !data?.recipients.length;
 }
 
 function renderTelegramRecipients(recipients) {
   $("telegram-recipients-empty").hidden = recipients.length > 0;
   $("telegram-recipients").replaceChildren(...recipients.map(recipient => {
     const label = telegramRecipientLabel(recipient);
+    const minimum = h("select", { "aria-label": `Minimum severity for ${label}`, dataset: { recipientMinimum: String(recipient.id) },
+      onChange: event => changeRecipientMinimum(recipient, event.currentTarget) },
+      Object.entries(NOTIFICATION_MINIMUMS).map(([value, text]) => h("option", { value, text })));
+    minimum.value = recipient.min_severity ?? "info";
     return h("li", { class: "notification-recipient" },
       h("div", {},
         h("strong", { text: label }),
         h("span", { class: "small muted" }, telegramChatType(recipient.chat_type), " · ",
           recipient.source === "file" ? "File (from --telegram-config)" : "Dashboard", " · Added ",
           timeElement(recipient.added_at, absolute(recipient.added_at)))),
-      h("button", { class: "button danger small", type: "button", disabled: recipient.source === "file",
-        "aria-label": `Disconnect ${label}`, title: recipient.source === "file" ? "This recipient is managed by --telegram-config" : null,
-        text: "Disconnect", onClick: event => disconnectTelegramRecipient(recipient, event.currentTarget) }));
+      h("div", { class: "recipient-notification-actions" },
+        h("label", { class: "field-inline" }, h("span", { text: "Minimum" }), minimum),
+        h("button", { class: "button danger small", type: "button", disabled: recipient.source === "file",
+          "aria-label": `Disconnect ${label}`, title: recipient.source === "file" ? "This recipient is managed by --telegram-config" : null,
+          text: "Disconnect", onClick: event => disconnectTelegramRecipient(recipient, event.currentTarget) })));
   }));
+}
+
+async function changeRecipientMinimum(recipient, select) {
+  const id = String(recipient.id);
+  const min_severity = select.value;
+  const focused = document.activeElement === select;
+  const saved = await changeNotifications(select, "notifications-error", async () => {
+    const updated = await api(`/api/notifications/recipients/${encodeURIComponent(id)}`, { method: "PUT", body: { min_severity } });
+    applyNotificationData({ ...notifications.data, recipients: notifications.data.recipients.map(row => String(row.id) === id ? updated : row) });
+  });
+  if (!saved) select.value = recipient.min_severity ?? "info";
+  if (focused && settingsVisible() && document.activeElement === document.body) {
+    [...$("telegram-recipients").querySelectorAll("[data-recipient-minimum]")]
+      .find(control => control.dataset.recipientMinimum === id)?.focus();
+  }
 }
 
 function updatePairingCountdown() {
@@ -2161,14 +2229,21 @@ async function disconnectTelegramRecipient(recipient, button) {
   if (settingsVisible()) (removed ? $("telegram-connect") : button).focus();
 }
 
-notificationForm.addEventListener("input", () => { notifications.draft = true; });
+notificationForm.addEventListener("input", event => {
+  notifications.draft = true;
+  if (event.target.name?.startsWith("severity_")) renderNotificationSeverities();
+});
 notificationForm.addEventListener("submit", async event => {
   event.preventDefault();
   const fields = $("notification-fields");
   if (fields.disabled || notifications.busy) return;
   let settings;
   try {
-    settings = notificationSettingsFromForm(new FormData(notificationForm));
+    // Native FormData drops disabled controls. Severity muting preserves their checked values and thresholds.
+    settings = notificationSettingsFromForm({
+      has: name => notificationField(name).checked,
+      get: name => notificationField(name).value,
+    });
   } catch (error) {
     notificationError("notification-settings-error", error.message);
     notificationForm.querySelector(":invalid")?.focus();
@@ -2193,9 +2268,11 @@ notificationForm.addEventListener("submit", async event => {
 $("telegram-test").addEventListener("click", async event => {
   const button = event.currentTarget;
   await changeNotifications(button, "notifications-error", async () => {
-    const { sent, failed } = await api("/api/notifications/test", { method: "POST" });
+    const severity = $("telegram-test-severity").value;
+    const { sent, failed } = await api("/api/notifications/test", { method: "POST", body: { severity } });
     if (settingsVisible()) {
-      toast(`Sent to ${sent} ${sent === 1 ? "chat" : "chats"}, ${failed} failed`, failed ? "error" : "info");
+      const result = sent || failed ? `Sent to ${sent} ${sent === 1 ? "chat" : "chats"}, ${failed} failed` : "No recipient accepts this severity.";
+      toast(result, failed ? "error" : "info");
       if ($("notification-log").open) loadNotificationLog();
     }
   });
@@ -2236,10 +2313,29 @@ const TOKEN_COLUMNS = [
 const TOKEN_RANGES = { "24h": "Last 24 hours", "7d": "Last 7 days", "30d": "Last 30 days", all: "All time" };
 const PRICE_MISSING = "No list price is set for those models.";
 const tokenZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-const tokenView = { request: 0, chart: null, breakdown: null, ascending: false, hiddenSeries: { actor: new Set(), model: new Set() } };
+const tokenView = {
+  request: 0, chart: null, breakdown: null, ascending: false, chartSlots: null, actorSlots: null, modelSlots: null,
+  hiddenSeries: { actor: new Set(), model: new Set() },
+};
 
-const tokenLabel = (key, by) => key == null ? (by === "actor" ? "Unknown worker" : "Unknown model")
-  : by === "actor" ? name(key) : key;
+function tokenLabel(key, by) {
+  if (key === OTHER_TOKEN_SERIES) return "Other";
+  if (key == null) return by === "actor" ? "Unknown worker" : "Unknown model";
+  return by === "actor" ? name(key) : key;
+}
+const tokenSeriesKey = key => key === OTHER_TOKEN_SERIES ? "Other" : key ?? "";
+
+function tokenSlots(by) {
+  if (by === "actor") {
+    tokenView.actorSlots ??= tokenSeriesSlots(configuredActorIds());
+    return tokenView.actorSlots;
+  }
+  // The model slots use the all-time ranking for this page, independent of the selected range.
+  tokenView.modelSlots ??= api(`/api/tokens${query({ range: "all", group: "model", tz: tokenZone })}`)
+    .then(data => tokenSeriesSlots(tokenModelOrder(data.rows)))
+    .catch(error => { tokenView.modelSlots = null; throw error; });
+  return tokenView.modelSlots;
+}
 
 function tokenMoneyNode(value) {
   return value == null
@@ -2326,17 +2422,19 @@ function renderTokenChart() {
   if (!data) return;
   const by = data.by ?? $("token-by").value;
   const hidden = tokenView.hiddenSeries[by];
-  const { series, days } = pivotTokenDays(data.rows);
+  const slots = tokenView.chartSlots;
+  const { series, days } = tokenChartSeries(data.rows, slots);
+  const fill = key => tokenSeriesColor(slots, key, document.documentElement.dataset.theme);
   const visible = series.filter(key => !hidden.has(key));
   const legend = $("token-legend");
   const legendFocus = legend.contains(document.activeElement) ? document.activeElement.dataset.tokenSeries : null;
   legend.replaceChildren(...series.map(key => h("button", {
     class: "button ghost small token-series", type: "button", "aria-pressed": String(!hidden.has(key)),
-    dataset: { tokenSeries: key ?? "" },
+    dataset: { tokenSeries: tokenSeriesKey(key) },
     onClick: () => { if (hidden.has(key)) hidden.delete(key); else hidden.add(key); renderTokenChart(); },
   }, svg("svg", { width: 12, height: 12, "aria-hidden": "true", viewBox: "0 0 12 12" }), tokenLabel(key, by))));
   [...legend.children].forEach((button, i) => {
-    button.querySelector("svg").append(svg("rect", { width: 12, height: 12, rx: 2, fill: tokenSeriesColor(series[i]) }));
+    button.querySelector("svg").append(svg("rect", { width: 12, height: 12, rx: 2, fill: fill(series[i]) }));
     if (button.dataset.tokenSeries === legendFocus) button.focus({ preventScroll: true });
   });
 
@@ -2376,10 +2474,24 @@ function renderTokenChart() {
       const value = day.values.get(key) ?? 0;
       if (!value) continue;
       const size = value / max * (bottom - top);
-      chart.append(svg("rect", { x: x + (step - barWidth) / 2, y: y - size, width: barWidth, height: size,
-        fill: tokenSeriesColor(key), "data-token-series": key ?? "", "aria-hidden": "true" }));
       segments.push({ key, value, top: y - size, bottom: y });
       y -= size;
+    }
+    const barLeft = x + (step - barWidth) / 2;
+    const barRight = barLeft + barWidth;
+    segments.forEach((segment, index) => {
+      const { top, bottom, key } = segment;
+      const attrs = { fill: fill(key), "data-token-series": tokenSeriesKey(key), "aria-hidden": "true" };
+      if (index === segments.length - 1) {
+        const radius = Math.min(4, bottom - top);
+        chart.append(svg("path", { ...attrs, d: `M${barLeft},${bottom} V${top + radius} Q${barLeft},${top} ${barLeft + radius},${top}
+          H${barRight - radius} Q${barRight},${top} ${barRight},${top + radius} V${bottom} Z` }));
+      } else {
+        chart.append(svg("rect", { ...attrs, x: barLeft, y: top, width: barWidth, height: bottom - top }));
+      }
+    });
+    for (const segment of segments.slice(1)) {
+      chart.append(svg("line", { class: "token-stack-gap", x1: barLeft, x2: barRight, y1: segment.bottom, y2: segment.bottom }));
     }
     const text = svg("text", { x: x + step / 2, y: height - 10, "text-anchor": "middle", class: "token-axis" });
     text.textContent = day.day.slice(5);
@@ -2426,11 +2538,12 @@ async function loadTokens() {
   $("view-usage").setAttribute("aria-busy", "true");
   const read = (group, by) => api(`/api/tokens${query({ range, group, by, tz: tokenZone })}`);
   try {
-    const [chart, breakdown, tickets] = await Promise.all([read("day", by), read(group), read("ticket")]);
+    const [chart, breakdown, tickets, slots] = await Promise.all([read("day", by), read(group), read("ticket"), tokenSlots(by)]);
     if (request !== tokenView.request || state.view !== "usage" || $("app").hidden) return;
     $("token-load-error").hidden = true;
     tokenView.breakdown = breakdown;
     tokenView.chart = chart;
+    tokenView.chartSlots = slots;
     renderTokenKpis(breakdown);
     renderTokenChart();
     renderTokenBreakdown();
