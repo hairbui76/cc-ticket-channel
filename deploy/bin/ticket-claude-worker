@@ -1,24 +1,25 @@
 #!/bin/sh
-# Launcher template for the Claude worker (ts/claude-worker.ts): one fresh headless Claude Code
-# session per ticket. Copy it to ~/.local/bin/ticket-claude-worker (mode 0700). systemd runs it from
-# ticket-claude-worker@<actor>.service with EnvironmentFile=%h/.config/ticket-channel/<actor>.env,
-# which sets at least:
-#   TICKET_ACTOR=worker2                      the worker's actor ID
-#   CLAUDE_CODE_OAUTH_TOKEN=...               the existing login's token (mode 0600 file; never commit it)
-# and optionally TICKET_BROKER, TICKET_TOKEN_FILE, TICKET_ACCOUNT, TICKET_CLAUDE_CWD,
-# TICKET_CLAUDE_TIMEOUT and TICKET_REPO. Nothing here logs in, logs out or prints the token.
+# Launcher for the Claude worker (ts/claude-worker.ts): one fresh headless Claude Code session per
+# ticket. Install it as ~/.local/bin/ticket-claude-worker (mode 0700). systemd runs it from
+# ticket-claude-worker@<actor>.service with EnvironmentFile=%h/.config/ticket-channel/<actor>.env.
+# Environment (the same contract as the other deploy/bin launchers):
+#   TICKET_ACTOR, TICKET_BROKER, TICKET_TOKEN_FILE   required
+#   the project directory                            argument 1, else TICKET_CWD (required)
+#   CLAUDE_CODE_OAUTH_TOKEN                          the existing login's token (or ANTHROPIC_API_KEY)
+#   TICKET_REPO                                      the checkout to run from (default ~/ctc-runtime)
+#   TICKET_ACCOUNT, TICKET_CLAUDE_TIMEOUT            optional
+# Exit 2 when a required value is missing. Nothing here logs in, logs out or prints the token.
 set -eu
-: "${TICKET_ACTOR:?Set TICKET_ACTOR}"
+missing() { echo "ticket-claude-worker: set $1" >&2; exit 2; }
+[ -n "${TICKET_ACTOR:-}" ] || missing TICKET_ACTOR
+[ -n "${TICKET_BROKER:-}" ] || missing TICKET_BROKER
+[ -n "${TICKET_TOKEN_FILE:-}" ] || missing TICKET_TOKEN_FILE
+DIR="${1:-${TICKET_CWD:-}}"
+[ -n "$DIR" ] || missing "the project directory (argument 1 or TICKET_CWD)"
 if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && [ -z "${ANTHROPIC_API_KEY:-}" ]; then
-  echo "ticket-claude-worker: set CLAUDE_CODE_OAUTH_TOKEN (or ANTHROPIC_API_KEY) in the environment file" >&2
-  exit 1
+  missing "CLAUDE_CODE_OAUTH_TOKEN (or ANTHROPIC_API_KEY) in the environment file"
 fi
-export CLAUDE_CODE_OAUTH_TOKEN="${CLAUDE_CODE_OAUTH_TOKEN:-}"
-[ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || unset CLAUDE_CODE_OAUTH_TOKEN
-export TICKET_BROKER="${TICKET_BROKER:-http://127.0.0.1:8765}"
-export TICKET_TOKEN_FILE="${TICKET_TOKEN_FILE:-$HOME/.ticket-channel/$TICKET_ACTOR.token}"
-export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
-REPO="${TICKET_REPO:-$HOME/ctc-runtime}"
-DIR="${1:-${TICKET_CLAUDE_CWD:-$HOME/work}}"
-cd "$REPO"
-exec bun ts/claude-worker.ts --actor "$TICKET_ACTOR" --cwd "$DIR" --timeout "${TICKET_CLAUDE_TIMEOUT:-1800}"
+export TICKET_ACTOR TICKET_BROKER TICKET_TOKEN_FILE
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.local/node/bin:$PATH"
+cd "${TICKET_REPO:-$HOME/ctc-runtime}"
+exec bun run claude-worker --actor "$TICKET_ACTOR" --cwd "$DIR" --timeout "${TICKET_CLAUDE_TIMEOUT:-1800}"

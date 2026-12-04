@@ -154,11 +154,11 @@ Without a live switch the change is reported as applying on restart. The Gemini 
 
 `ts/claude-worker.ts` runs each ticket in a fresh headless Claude Code session (`claude -p`) instead of one long interactive session. The `channel.py` watcher stays for the interactive coordinator. It connects like the Codex worker: client `claude-worker`, the same pin, exit codes 3 (reset) and 4 (pinned elsewhere).
 
-**Start it** with the launcher template `deploy/ticket-claude-worker` (copy it to `~/.local/bin/ticket-claude-worker`). The environment file must set `TICKET_ACTOR` and `CLAUDE_CODE_OAUTH_TOKEN`, the existing login's token (or `ANTHROPIC_API_KEY`). The worker passes the token to its sessions and never reads, prints or changes it, and nothing logs in or out. The account label comes from `TICKET_ACCOUNT`, else `~/.ticket-channel/<actor>.account`.
+**Start it** with the launcher `deploy/bin/ticket-claude-worker` (install it as `~/.local/bin/ticket-claude-worker`). It runs `bun run claude-worker` from `TICKET_REPO` (default `~/ctc-runtime`). It needs `TICKET_ACTOR`, `TICKET_BROKER`, `TICKET_TOKEN_FILE`, the project directory (argument 1, else `TICKET_CWD`) and `CLAUDE_CODE_OAUTH_TOKEN`, the existing login's token (or `ANTHROPIC_API_KEY`). It exits 2 when one is missing. The worker passes the token to its sessions and never reads, prints or changes it, and nothing logs in or out. The account label comes from `TICKET_ACCOUNT`, else `~/.ticket-channel/<actor>.account`.
 
 ```sh
-bun ts/claude-worker.ts --actor worker2 --cwd ~/work [--timeout 1800] [--chat-idle 1800] [--stop-grace 5] \
-  [--broker URL | --socket PATH] [--token-file PATH] [--claude COMMAND] [--state-dir DIR] [--claude-arg ARG ...]
+bun run claude-worker --actor worker2 --cwd ~/work [--timeout 1800] [--chat-idle 1800] [--stop-grace 5] \
+  [--broker URL | --socket PATH] [--token-file PATH] [--claude COMMAND] [--state-dir DIR] [--claude-home DIR] [--claude-arg ARG ...]
 ```
 
 **Sessions.**
@@ -168,7 +168,11 @@ bun ts/claude-worker.ts --actor worker2 --cwd ~/work [--timeout 1800] [--chat-id
 - **Stop** (a stop event, or the broker's "Operator asks you to stop work on X" message) and **timeout** (`--timeout`, default 1800 s) cancel the session: SIGINT, SIGTERM after half of `--stop-grace`, then SIGKILL.
 - **No orphans.** Every session leads its own process group, and the whole group is SIGKILLed when its ticket or chat ends, so nothing it started outlives it.
 - **Clean stop:** on SIGTERM or SIGINT the worker claims nothing more, cancels the running session, reports its ticket failed "worker stopped", calls `POST /v1/session/release` (best effort, 5 s) and exits 0.
-- **No MCP servers.** `--strict-mcp-config` keeps the user's MCP servers, the ticket-channel watcher among them, out of the sessions. `TICKET_*` variables are not passed to them either.
+- **Isolated from the interactive setup.** Sessions run with `CLAUDE_CONFIG_DIR` set to a worker-owned directory, by default `<state-dir>/claude-worker-home` (mode 0700, never `~/.claude`).
+  - The worker writes its `settings.json` itself: only `"attribution": {"commit": "", "pr": ""}`, so commits carry no attribution lines.
+  - No key is copied from the user's settings: no `enabledPlugins` (no plugin is installed there either), no `hooks`, no `statusLine`, no `permissions` (the sessions skip them) and no `env` (the worker's environment is passed as is).
+  - No credentials file is written or copied: Claude Code takes `CLAUDE_CODE_OAUTH_TOKEN` from the environment before any stored login.
+  - `--strict-mcp-config` also keeps every MCP server out, plugin servers included, and no `TICKET_*` variable reaches a session, so the ticket-channel watcher cannot start inside one.
 
 **Model and subagents.** The worker declares `model-config` and reports `applies: "next_turn"`: every new session starts with the desired model and effort. The models are the aliases and catalog of Claude Code 2.1.336 (the same list `channel.py` reports). Every session gets two subagents through `--agents`, also reported as `subagents`:
 - `hard`: Opus at effort high, for hard work;
@@ -180,13 +184,20 @@ bun ts/claude-worker.ts --actor worker2 --cwd ~/work [--timeout 1800] [--chat-id
 - **Tokens:** one `/v1/tokens` event per finished assistant message (`stop_reason` set), with key `<session>:<message id>`, through the durable token queue.
   - The mapping: `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens` (its 1-hour part from `cache_creation.ephemeral_1h_input_tokens`) and `output_tokens`; reasoning is not given.
   - On an API key, the session's cumulative `total_cost_usd` is also sent as cost deltas (`cost_source: "client"`).
+- **Subagent tokens:** the stream carries only the main session's messages, so the rest of a session comes from the last result's `modelUsage`.
+  - `modelUsage` is per model and cumulative for the whole session, covering subagents and auxiliary calls (the same calls as `total_cost_usd`).
+  - What was not already reported per message is sent per model as `<session>:rest:<model>` when the session ends, clamped at zero, so nothing is counted twice.
+  - A forwarded subagent message (`parent_tool_use_id` set) never counts per message.
 
 **Verified on Claude Code 2.1.336** (`claude --help`, the bundle's schemas, and one captured headless run in `ts/testing/fixtures/claude-stream.jsonl`, redacted):
 - the flags above;
 - an `--agents` entry is `{description, prompt, model?, effort?, tools?, …}`;
 - `effort` takes `low|medium|high|xhigh|max`;
 - the stream's `system/init`, `assistant`, `rate_limit_event` and `result` shapes;
-- the assistant error values (`authentication_failed`, `billing_error`, `rate_limit`, `overloaded`, …).
+- the assistant error values (`authentication_failed`, `billing_error`, `rate_limit`, `overloaded`, …);
+- `--strict-mcp-config` connects no plugin MCP servers ("This session runs with --strict-mcp-config, which connects no plugin servers"), but it does not turn off plugin hooks: hence the separate `CLAUDE_CONFIG_DIR`;
+- `CLAUDE_CODE_OAUTH_TOKEN` in the environment is used before any stored credentials (only `ANTHROPIC_API_KEY` comes first), so a fresh `CLAUDE_CONFIG_DIR` needs no `.credentials.json`;
+- `--forward-subagent-text` forwards subagent text and thinking blocks (with `--print` and stream-json); its per-message usage is not documented, so the worker relies on `modelUsage` instead.
 
 ## Plan usage on the dashboard
 
