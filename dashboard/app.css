@@ -179,16 +179,17 @@ label { font-weight: 550; font-size: 0.9rem; }
  * longest unwrapped line inside it, which pushed cards past the viewport on phones and the
  * conversation list under the thread panel.
  */
-.view, .list, .detail, .worker-card, .pin, .composer, .ticket-message, .thread, .bubbles,
+.view, .list, .detail, .composer, .ticket-message, .thread, .bubbles,
 .timeline, .signin-card, dialog form { grid-template-columns: minmax(0, 1fr); }
 .view > *, .card, .conversations, .thread, .list > li { min-width: 0; }
 .grid-2 { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); }
 .empty { color: var(--ink-2); padding: 18px; text-align: center; margin: 0; }
 
 /* KPI tiles */
-.kpis { display: grid; gap: 12px; grid-template-columns: repeat(5, minmax(0, 1fr)); }
+/* Tiles in a row share one height (every row as tall as the tallest) and keep content at the top. */
+.kpis { display: grid; gap: 12px; grid-template-columns: repeat(5, minmax(0, 1fr)); grid-auto-rows: 1fr; align-items: stretch; }
 .kpi {
-  text-align: left; display: grid; gap: 2px; padding: 14px 16px; border-radius: var(--radius); border: 1px solid var(--line);
+  text-align: left; display: grid; gap: 2px; align-content: start; padding: 14px 16px; border-radius: var(--radius); border: 1px solid var(--line);
   background: var(--surface); color: var(--ink); font: inherit; cursor: pointer; box-shadow: var(--shadow);
 }
 .kpi:hover { border-color: var(--line-strong); background: var(--surface-2); }
@@ -322,18 +323,45 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 .ticket-message textarea { min-height: 64px; }
 
 /* Workers */
-.cards { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); }
-.worker-card { display: grid; gap: 10px; align-content: start; }
-.worker-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
-.worker-head h3 { font-size: 1.05rem; display: flex; align-items: center; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
-.facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0; font-size: 0.9rem; }
+/*
+ * Worker cards: auto-fill columns of 280 px or more (empty tracks keep the last row from
+ * stretching), every row as tall as the tallest card. Each card is a flex column whose sections
+ * are one line each, in the same order on every card, with the actions pinned to the bottom.
+ */
+.cards {
+  display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
+  grid-auto-rows: 1fr; align-items: stretch;
+}
+.worker-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.worker-card > .actions { margin-top: auto; }
+.worker-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.worker-head h3 { font-size: 1.05rem; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.worker-name, .worker-kind { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.worker-kind { flex: none; max-width: 55%; }
+/* One line, cut with an ellipsis; the title attribute holds the full value. */
+.account { margin: 0; color: var(--ink-2); font-size: 0.86rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.worker-card > .account { margin-top: -6px; }
+.facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; margin: 0; font-size: 0.9rem; }
 .facts dt { color: var(--ink-2); }
-.facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-.pin { border: 1px dashed var(--line-strong); border-radius: 8px; padding: 8px 10px; display: grid; gap: 4px; font-size: 0.88rem; }
-.pin-row > * { min-width: 0; overflow-wrap: anywhere; }
-.pin-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.counts { display: flex; gap: 12px; flex-wrap: wrap; font-size: 0.88rem; color: var(--ink-2); }
-.counts strong { color: var(--ink); font-variant-numeric: tabular-nums; }
+.facts dd { margin: 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.facts .tag { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }
+/* Counts: the number over its label, four equal columns (two wide ones for the coordinator). */
+.counts { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.counts li { display: grid; min-width: 0; }
+.counts.two li { grid-column: span 2; }
+.counts strong { color: var(--ink); font-variant-numeric: tabular-nums; font-size: 1.05rem; line-height: 1.2; }
+.counts span { color: var(--ink-2); font-size: 0.8rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Pin box: id and kind on line 1, pinned and seen on line 2, Reset session at the top right. */
+.pin {
+  border: 1px dashed var(--line-strong); border-radius: 8px; padding: 8px 10px; font-size: 0.88rem;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "id reset" "seen seen";
+  align-items: center; gap: 4px 8px;
+}
+.pin-id { grid-area: id; min-height: 30px; display: flex; align-items: center; gap: 4px; min-width: 0; white-space: nowrap; overflow: hidden; }
+.pin-id code { overflow: hidden; text-overflow: ellipsis; }
+.pin-reset { grid-area: reset; }
+.pin-seen { grid-area: seen; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pin.empty .pin-id { color: var(--ink-2); }
 
 /* Chat */
 .chat { display: grid; gap: 16px; grid-template-columns: 260px minmax(0, 1fr); min-height: 520px; }
@@ -343,6 +371,7 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 .thread-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
 .thread-head h3 { margin: 0; overflow-wrap: anywhere; }
 .thread-head p { margin: 2px 0 0; }
+.thread-head .account { max-width: 100%; }
 .thread-scroll { overflow-y: auto; padding: 12px 16px; min-height: 0; }
 .bubbles { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
 .bubble { max-width: min(560px, 85%); padding: 8px 12px; border-radius: 12px; background: var(--surface-2); justify-self: start; }

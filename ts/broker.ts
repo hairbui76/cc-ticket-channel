@@ -1,7 +1,7 @@
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { Auth, Identity, RequestError, SignInLimiter, coordinatorLabel, provision } from "./auth";
-import { Broker, type Watcher, clientKind, sessionId } from "./core";
+import { Broker, type Watcher, accountHeader, clientKind, sessionId } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, databaseUrl, migrate } from "./db";
 import { handleMcp } from "./mcp";
@@ -102,7 +102,8 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         if (isSocket) {
           if (broker.connected.has(identity.actor)) throw new RequestError(409, "This identity already has a watcher");
           broker.connected.set(identity.actor, null);
-          if (server.upgrade(request, { data: { ...identity, session, client, sent: new Set<number>(), replaying: true, backlog: [] } })) return;
+          const account = accountHeader(request.headers.get("x-ticket-account"));
+          if (server.upgrade(request, { data: { ...identity, session, client, account, sent: new Set<number>(), replaying: true, backlog: [] } })) return;
           broker.connected.delete(identity.actor);
           throw new RequestError(400, "Expected a WebSocket upgrade");
         }

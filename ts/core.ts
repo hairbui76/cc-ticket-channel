@@ -26,6 +26,8 @@ export type Delivery = EventRow & { kind: "assigned" | "recover" | "result" };
 export type ClientKind = "claude-channel" | "codex-worker" | "mcp" | "unknown";
 export type Watcher = Identity & {
   client: ClientKind;
+  /** The X-Ticket-Account the watcher sent on upgrade (accountHeader), or null. */
+  account: string | null;
   session: string;
   expiryTimer?: ReturnType<typeof setTimeout>;
   /** Message ids already sent on this socket, so replay and live pushes never duplicate. */
@@ -93,13 +95,14 @@ export class AuditThrottle {
     }
   }
 }
-export type Presence = { online: boolean; client: ClientKind | null; last_seen: string | null };
+export type Presence = { online: boolean; client: ClientKind | null; last_seen: string | null; account: string | null };
 export type SessionInfo = {
   actor: string; session_id_short: string; kind: string; pinned_at: string; last_seen_at: string; online: boolean;
+  account: string | null;
 };
 export type Worker = {
   id: string; online: boolean; client: ClientKind | null; current_ticket: string | null;
-  last_seen: string | null; session: SessionInfo | null;
+  last_seen: string | null; session: SessionInfo | null; account: string | null;
 };
 
 type Push =
@@ -130,6 +133,24 @@ export function requiredText(args: Record<string, unknown>, name: string, max: n
 }
 
 export const shortSession = (id: string) => id.startsWith("mcp:") ? "mcp:" + id.slice(4, 12) : id.slice(0, 8);
+
+/**
+ * The optional X-Ticket-Account upgrade header (usually the email a client is signed in with):
+ * 1..200 printable characters that the database can store. Anything else is ignored (null),
+ * never an error. Header bytes arrive as Latin-1, so UTF-8 text is decoded first.
+ */
+export function accountHeader(value: string | null): string | null {
+  if (value === null) return null;
+  let text = value.trim();
+  if (/[\u0080-\u00ff]/.test(text) && !/[^\u0000-\u00ff]/.test(text)) {
+    const decoded = Buffer.from(text, "latin1").toString("utf8");
+    if (!decoded.includes("\uFFFD")) text = decoded;
+  }
+  const length = [...text].length;
+  if (length < 1 || length > 200 || !storableText(text)) return null;
+  if (/[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/u.test(text)) return null;
+  return text;
+}
 
 export function clientKind(value: string | null): ClientKind {
   return value === "claude-channel" || value === "codex-worker" ? value : "unknown";
@@ -519,7 +540,8 @@ export class Broker {
   private sessionInfo(row: any): SessionInfo {
     return { actor: row.actor, session_id_short: shortSession(row.session_id), kind: row.kind,
       pinned_at: iso(row.pinned_at)!, last_seen_at: iso(row.last_seen_at)!,
-      online: !!this.connected.get(row.actor) || this.mcpRecent(row.kind, row.last_seen_at) };
+      online: !!this.connected.get(row.actor) || this.mcpRecent(row.kind, row.last_seen_at),
+      account: row.account ?? null };
   }
 
   /** An /mcp pin seen within the activity window: the actor counts as online with client "mcp". */
@@ -528,25 +550,27 @@ export class Broker {
   }
 
   touch(actor: string) {
-    const current = this.presence.get(actor) ?? { online: false, client: null, last_seen: null };
+    const current = this.presence.get(actor) ?? { online: false, client: null, last_seen: null, account: null };
     this.presence.set(actor, { ...current, last_seen: new Date().toISOString() });
   }
 
   /**
    * Live presence: a connected watcher, or else an /mcp pin seen within the activity window.
    * last_seen is the later of this process's memory and the pin's last_seen_at (the pin alone
-   * for /mcp), so it survives a broker restart.
+   * for /mcp), so it survives a broker restart. account is the pin's (persisted on each connect),
+   * else the last one this process saw for the actor.
    */
   presenceOf(actor: string, pin: SessionInfo | null = null): Presence {
-    const current = this.presence.get(actor) ?? { online: false, client: null, last_seen: null };
+    const current = this.presence.get(actor) ?? { online: false, client: null, last_seen: null, account: null };
     const lastSeen = [current.last_seen, pin?.last_seen_at ?? null].filter((v): v is string => !!v).sort().at(-1) ?? null;
-    if (this.connected.get(actor)) return { ...current, online: true, last_seen: lastSeen };
+    const account = pin ? pin.account : current.account;
+    if (this.connected.get(actor)) return { ...current, online: true, last_seen: lastSeen, account };
     // An /mcp actor's last activity is its pin's last_seen_at, the value the window is measured on.
     if (pin?.kind === "mcp") {
       const online = this.mcpRecent(pin.kind, pin.last_seen_at);
-      return { online, client: online ? "mcp" : current.client, last_seen: pin.last_seen_at };
+      return { online, client: online ? "mcp" : current.client, last_seen: pin.last_seen_at, account };
     }
-    return { ...current, online: false, last_seen: lastSeen };
+    return { ...current, online: false, last_seen: lastSeen, account };
   }
 
   /** The dashboard's Worker shape for one actor (A included, for presence events). */
@@ -562,7 +586,7 @@ export class Broker {
     return ids.map(id => {
       const p = this.presenceOf(id, pins.get(id) ?? null);
       return { id, online: p.online, client: p.client, current_ticket: current.get(id) ?? null,
-        last_seen: p.last_seen, session: pins.get(id) ?? null };
+        last_seen: p.last_seen, session: pins.get(id) ?? null, account: p.account };
     });
   }
 
@@ -585,8 +609,10 @@ export class Broker {
   }
 
   private async writePresence(ws: ServerWebSocket<Watcher>, online: boolean) {
-    const { actor, client, session } = ws.data;
-    this.presence.set(actor, { online, client, last_seen: new Date().toISOString() });
+    const { actor, client, session, account } = ws.data;
+    // Each connect of the pinned session records the account it reports (null when it sends none).
+    if (online) await this.sql`UPDATE actor_sessions SET account=${account} WHERE actor=${actor} AND session_id=${session}`;
+    this.presence.set(actor, { online, client, last_seen: new Date().toISOString(), account });
     await this.presenceAudit.submit(`${actor}\n${session}`, suppressed => this.audit("presence", actor,
       { worker: actor, online, client, ...(suppressed ? { suppressed } : {}) }));
     await this.flush([{ type: "presence", actor }]);

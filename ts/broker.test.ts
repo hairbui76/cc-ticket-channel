@@ -73,11 +73,11 @@ async function tool(actor: string, op: string, args: unknown = {}, expected = 20
 }
 
 type Watch = { next: (ms?: number) => Promise<any>; none: (ms?: number) => Promise<void>; close: () => Promise<void>; closed: Promise<number> };
-async function watch(actor: string, client = "claude-channel"): Promise<Watch> {
+async function watch(actor: string, client = "claude-channel", extra: Record<string, string> = {}): Promise<Watch> {
   const queue: any[] = [];
   const waiters: ((value: any) => void)[] = [];
   const ws = new WebSocket(base.replace("http", "ws") + "/v1/events", { headers: {
-    authorization: "Bearer " + tokens[actor], "x-ticket-session": sessions[actor], "x-ticket-client": client } } as any);
+    authorization: "Bearer " + tokens[actor], "x-ticket-session": sessions[actor], "x-ticket-client": client, ...extra } } as any);
   ws.onmessage = e => {
     const event = JSON.parse(String(e.data));
     const waiter = waiters.shift();
@@ -354,6 +354,56 @@ describe("operator chat", () => {
   });
 });
 
+describe("accounts", () => {
+  /** The account as /api/sessions, the overview Worker (and its session) and conversations show it. */
+  const accounts = async (actor: string) => {
+    const pin = (await api("GET", "/api/sessions")).find((s: any) => s.actor === actor);
+    const worker = (await api("GET", "/api/overview")).workers.find((w: any) => w.id === actor);
+    const conversation = (await api("GET", "/api/conversations")).find((c: any) => c.peer === actor);
+    return [pin ? pin.account : null, worker.account, worker.session ? worker.session.account : null, conversation.account];
+  };
+  const settles = async (actor: string, value: string | null) => {
+    await until(async () => (await accounts(actor)).every(v => v === value)).catch(async () => {
+      throw new Error(`account of ${actor} did not become ${value}: ${JSON.stringify(await accounts(actor))}`);
+    });
+  };
+
+  test("X-Ticket-Account is kept in presence and on the pin, refreshed on each connect; invalid values are ignored", async () => {
+    await settles("C", null);
+    let w = await watch("C", "claude-channel", { "x-ticket-account": "  ops@example.com " });
+    await settles("C", "ops@example.com");
+    // Tool calls carry no account and leave it alone; so does a disconnect.
+    await tool("C", "list_tasks");
+    await w.close();
+    expect(await accounts("C")).toEqual(Array(4).fill("ops@example.com"));
+    const row = await sql`SELECT account FROM actor_sessions WHERE actor='C'`;
+    expect(row[0].account).toBe("ops@example.com");
+    // The next connect of the pinned session replaces it, also with nothing. Non-ASCII arrives
+    // as UTF-8 bytes on the wire (this client only takes Latin-1 strings, so pass them as such).
+    const utf8 = Buffer.from("Đặng Thu <thu@example.com>", "utf8").toString("latin1");
+    w = await watch("C", "claude-channel", { "x-ticket-account": utf8 });
+    await settles("C", "Đặng Thu <thu@example.com>");
+    await w.close();
+    for (const invalid of ["x".repeat(201), "tab\there", "soft\u00adhyphen", " "]) {
+      w = await watch("C", "claude-channel", { "x-ticket-account": invalid });
+      await settles("C", null);
+      await w.close();
+      w = await watch("C", "claude-channel", { "x-ticket-account": "reset@example.com" });
+      await settles("C", "reset@example.com");
+      await w.close();
+    }
+    w = await watch("C", "claude-channel", { "x-ticket-account": "y".repeat(200) });
+    await settles("C", "y".repeat(200));
+    await w.close();
+    w = await watch("C");
+    await settles("C", null);
+    await w.close();
+    // A reset removes the pin and with it the stored account.
+    await api("POST", "/api/actors/C/reset-session");
+    expect(await accounts("C")).toEqual([null, null, null, null]);
+  });
+});
+
 describe("dashboard API", () => {
   test("sign-in accepts only the A token; cookie, CSRF, me and sign-out", async () => {
     const worker = await fetch(base + "/api/session", { method: "POST",
@@ -496,7 +546,7 @@ describe("dashboard API", () => {
     expect(o.counts.done_today).toBeGreaterThanOrEqual(1);
     expect(o.workers.map((w: any) => w.id)).toEqual(["B", "C", "D"]);
     const b = o.workers.find((w: any) => w.id === "B");
-    expect(Object.keys(b).sort()).toEqual(["client", "current_ticket", "id", "last_seen", "online", "session"]);
+    expect(Object.keys(b).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session"]);
     expect(b.current_ticket).toBeString();
     expect(b.session).toMatchObject({ actor: "B", kind: "channel" });
     const reasons = (id: string) => o.attention.filter((x: any) => x.ticket_id === id).map((x: any) => x.reason);
@@ -642,7 +692,7 @@ describe("migrate-sqlite", () => {
         expect([token.used, token.revoked, Number(token.expires_at)]).toEqual([true, false, 9999999999999]);
         const [fresh] = await target_sql`INSERT INTO tickets(id,worker,body) VALUES ('new-1','B','x') RETURNING seq::int`;
         expect(fresh.seq).toBe(3);
-        expect((await target_sql`SELECT version FROM schema_migrations`).map((r: any) => r.version)).toEqual([1]);
+        expect((await target_sql`SELECT version FROM schema_migrations`).map((r: any) => r.version)).toEqual([1, 2]);
       } finally { await target_sql.close(); }
     } finally {
       await dropTestDatabase(target);

@@ -77,6 +77,11 @@ CREATE TABLE oauth_tokens (
 CREATE INDEX oauth_tokens_family ON oauth_tokens(family);
 `,
   },
+  {
+    // The account a watcher reports (X-Ticket-Account), refreshed on each connect of the pin.
+    version: 2,
+    sql: `ALTER TABLE actor_sessions ADD COLUMN account text;`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */

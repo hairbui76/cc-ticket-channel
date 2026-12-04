@@ -328,9 +328,9 @@ export class Dashboard {
   private async conversations() {
     const actors = await this.broker.workerList([coordinator, ...this.broker.workers]);
     const result = [];
-    for (const { id: peer, online, client, last_seen } of actors) {
+    for (const { id: peer, online, client, last_seen, account } of actors) {
       const [last] = await this.sql`SELECT * FROM messages WHERE peer=${peer} ORDER BY id DESC LIMIT 1`;
-      result.push({ peer, online, client, last_seen, last: last ? messageRow(last) : null });
+      result.push({ peer, online, client, last_seen, account, last: last ? messageRow(last) : null });
     }
     return result;
   }

@@ -70,7 +70,8 @@ function expectEvent(event: Json) {
   expect(iso(event.at)).toBe(true);
 }
 function expectSession(session: Json) {
-  expect(Object.keys(session).sort()).toEqual(["actor", "kind", "last_seen_at", "online", "pinned_at", "session_id_short"]);
+  expect(Object.keys(session).sort()).toEqual(["account", "actor", "kind", "last_seen_at", "online", "pinned_at", "session_id_short"]);
+  expect(session.account === null || typeof session.account === "string").toBe(true);
   expect(["channel", "codex", "mcp"]).toContain(session.kind);
 }
 
@@ -253,7 +254,7 @@ describe("static UI", () => {
     // One helper names actors; A stays the ID in every request and comparison.
     expect(app).toContain("const name = id => displayName(id, state.me.label);");
     for (const use of ['$("actor").textContent = name(me.actor)', "name(conversation.peer)", "`${name(peer)} (coordinator)`",
-      "name(id)),", 'h("td", { text: name(event.actor) })', "by ${name(event.actor)}", "Note to ${name(\"A\")}",
+      'h("span", { class: "worker-name", text: name(id) })', 'h("td", { text: name(event.actor) })', "by ${name(event.actor)}", "Note to ${name(\"A\")}",
       "name(message.sender)", "text: name(a)", "${name(\"A\")} also gets a note", "Talk to coordinator ${name(\"A\")}",
       "coordinator ${state.me.label}", "setCoordinator(info?.coordinator)"]) {
       expect(app.includes(use) ? use : `missing: ${use}`).toBe(use);
@@ -262,6 +263,44 @@ describe("static UI", () => {
     expect(app).not.toMatch(/"[^"]*\bA (also|got|gets)\b[^"]*"|coordinator A\b|A token|\(A\) token|"A \(coordinator\)"/);
     expect(index).toContain('coordinator <strong class="coordinator-name">A</strong>');
     expect(index).not.toContain(">A token<");
+  });
+
+  test("worker cards: same size, same sections in the same order, aligned pin box and actions", () => {
+    const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    const rule = (selector: string) => css.match(new RegExp(`(?:^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\{([^}]*)\\}`))?.[1] ?? "";
+    // Grid: auto-fill tracks of at least 280 px (the last row keeps the same width), every row
+    // as tall as the tallest card, cards stretched.
+    expect(rule(".cards")).toContain("grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr))");
+    expect(rule(".cards")).toContain("grid-auto-rows: 1fr");
+    expect(rule(".cards")).toContain("align-items: stretch");
+    expect(rule(".worker-card")).toContain("display: flex; flex-direction: column");
+    expect(rule(".worker-card > .actions")).toContain("margin-top: auto");
+    // The pin box: id and kind on line 1, pinned/seen on line 2, Reset session at the top right.
+    expect(rule(".pin")).toContain(`grid-template-areas: "id reset" "seen seen"`);
+    expect(rule(".pin-reset")).toContain("grid-area: reset");
+    expect(rule(".pin-id")).toContain("min-height: 30px"); // as tall as the button, so empty boxes match
+    for (const one of [".account", ".pin-seen", ".worker-name, .worker-kind"]) expect(rule(one)).toContain("text-overflow: ellipsis");
+    expect(rule(".facts dd")).toContain("white-space: nowrap");
+    expect(rule(".counts")).toContain("grid-template-columns: repeat(4, minmax(0, 1fr))");
+    expect(rule(".counts.two li")).toContain("grid-column: span 2");
+    // Overview tiles line up the same way.
+    expect(rule(".kpis")).toContain("grid-auto-rows: 1fr");
+    // Every card, the coordinator's included, builds the same sections in this order.
+    const card = app.slice(app.indexOf("function workerCard("), app.indexOf("async function resetSession("));
+    const order = ['class: "worker-head"', "accountLine(", 'h("dt", { text: "Status" })', 'h("dt", { text: "Current" })',
+      'h("ul", { class: `counts', 'class: session ? "pin" : "pin empty"', 'class: "pin-id"', "pin-reset", 'class: "pin-seen', 'h("div", { class: "actions" }'];
+    const positions = order.map(part => card.indexOf(part));
+    expect(positions.every(p => p > 0) ? positions : order.filter((_, i) => positions[i] < 0)).toEqual([...positions].sort((a, b) => a - b));
+    expect(card).toContain('"awaiting ack"');
+    expect(card).toContain('"assigned today"');
+    expect(card).toContain('"No session pinned"');
+    // No section is left out for the coordinator (only the Assign button is).
+    expect(card).not.toMatch(/coordinator \? null : h\("(dt|dd|div|ul)"/);
+    // The account line: "—" when unknown, the full value in the title; also in the thread header.
+    expect(app).toContain('title: account ?? "No account reported"');
+    expect(app).toContain('account ?? "—"');
+    expect(index).toContain('<p id="thread-account" class="account" hidden></p>');
+    expect(app).toContain('accountElement.title = account ?? "No account reported"');
   });
 
   test("wording and navigation fixes in the UI", () => {
@@ -384,7 +423,7 @@ describe("API", () => {
     expect(status).toBe(200);
     expect(Object.keys(data.counts).sort()).toEqual(["awaiting_ack", "done_today", "failed_today", "queued", "running"]);
     for (const worker of data.workers) {
-      expect(Object.keys(worker).sort()).toEqual(["client", "current_ticket", "id", "last_seen", "online", "session"]);
+      expect(Object.keys(worker).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session"]);
       if (worker.session) expectSession(worker.session);
     }
     expect(data.workers.map((w: Json) => w.id)).not.toContain("A");
@@ -470,7 +509,7 @@ describe("API", () => {
     const conversations = (await call("/api/conversations")).data;
     expect(conversations.map((c: Json) => c.peer)).toEqual(["A", "B", "C", "docs-3", "review-4", "master-codex"]);
     for (const c of conversations) {
-      expect(Object.keys(c).sort()).toEqual(["client", "last", "last_seen", "online", "peer"]);
+      expect(Object.keys(c).sort()).toEqual(["account", "client", "last", "last_seen", "online", "peer"]);
       expect(iso(c.last_seen)).toBe(true);
       if (c.last) expectMessage(c.last);
     }
@@ -479,7 +518,11 @@ describe("API", () => {
     expect((await call("/api/sessions")).data.find((p: Json) => p.actor === "A")).toMatchObject({ kind: "mcp", online: true,
       session_id_short: "mcp:static" });
     expect((await call("/api/overview")).data.workers.find((w: Json) => w.id === "master-codex"))
-      .toMatchObject({ online: true, client: "codex-worker" });
+      .toMatchObject({ online: true, client: "codex-worker", account: "master@example.com" });
+    // Accounts: what each watcher reported, null when unknown, the same on every endpoint.
+    expect(conversations.find((c: Json) => c.peer === "C").account).toBe("owner@example.com");
+    expect(conversations.find((c: Json) => c.peer === "A").account).toBeNull();
+    expect((await call("/api/sessions")).data.find((p: Json) => p.actor === "B").account).toBe("builds@example.com");
     const first = (await call("/api/messages?peer=A&limit=2")).data;
     expect(first.messages).toHaveLength(2);
     first.messages.forEach(expectMessage);
@@ -562,7 +605,7 @@ describe("API", () => {
     await call("/api/actors/C/reset-session", { method: "POST" });
     await seen(/event: presence\ndata: .*"id":"C"/);
     const presence = JSON.parse(text.match(/event: presence\ndata: (.*)\n/)![1]);
-    expect(Object.keys(presence).sort()).toEqual(["client", "current_ticket", "id", "last_seen", "online", "session"]);
+    expect(Object.keys(presence).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session"]);
     abort.abort();
   });
 });

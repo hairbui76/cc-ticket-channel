@@ -47,12 +47,14 @@ const digest = value => createHash("sha256").update(value).digest("hex");
 
 const start = Date.now();
 const actors = {
-  A: { online: false, client: null, last_seen: start - 2 * MINUTE },
-  B: { online: true, client: "codex-worker", last_seen: start },
-  C: { online: true, client: "claude-channel", last_seen: start },
-  "docs-3": { online: false, client: "claude-channel", last_seen: start - 5 * HOUR },
-  "review-4": { online: true, client: "codex-worker", last_seen: start },
-  "master-codex": { online: true, client: "codex-worker", last_seen: start },
+  // account: what the watcher sent as X-Ticket-Account (A works through /mcp, which sends none).
+  A: { online: false, client: null, last_seen: start - 2 * MINUTE, account: null },
+  B: { online: true, client: "codex-worker", last_seen: start, account: "builds@example.com" },
+  C: { online: true, client: "claude-channel", last_seen: start, account: "owner@example.com" },
+  "docs-3": { online: false, client: "claude-channel", last_seen: start - 5 * HOUR,
+    account: "documentation-team.shared-workspace.long-address@docs.example.com" },
+  "review-4": { online: true, client: "codex-worker", last_seen: start, account: null },
+  "master-codex": { online: true, client: "codex-worker", last_seen: start, account: "master@example.com" },
 };
 const workerIds = Object.keys(actors).filter(id => id !== "A");
 const pins = new Map([
@@ -63,6 +65,8 @@ const pins = new Map([
   ["review-4", { session: randomUUID(), kind: "codex", pinned_at: start - 9 * HOUR, last_seen_at: start }],
   ["master-codex", { session: randomUUID(), kind: "codex", pinned_at: start - 6 * HOUR, last_seen_at: start }],
 ]);
+// Each pin stores the account its session reported on its last connect.
+for (const [id, pin] of pins) pin.account = actors[id].account ?? null;
 if (simulate) {
   // A's Claude Desktop calls /mcp now and then; each call refreshes the pin's last_seen_at.
   setInterval(() => {
@@ -171,16 +175,19 @@ function presence(id) {
   const pin = pins.get(id);
   if (pin?.kind === "mcp" && !actors[id].online) {
     const online = Date.now() - pin.last_seen_at < MCP_ACTIVE;
-    return { online, client: online ? "mcp" : actors[id].client ?? null, last_seen: iso(Math.max(pin.last_seen_at, actors[id].last_seen ?? 0)) };
+    return { online, client: online ? "mcp" : actors[id].client ?? null, last_seen: iso(Math.max(pin.last_seen_at, actors[id].last_seen ?? 0)),
+      account: pin.account ?? null };
   }
-  return { online: actors[id].online, client: actors[id].client ?? null, last_seen: iso(actors[id].last_seen) };
+  // As the broker: the pin's account (stored on each connect), else the last one reported.
+  return { online: actors[id].online, client: actors[id].client ?? null, last_seen: iso(actors[id].last_seen),
+    account: pin ? pin.account ?? null : actors[id].account ?? null };
 }
 function sessionView(actor) {
   const pin = pins.get(actor);
   if (!pin) return null;
   const short = pin.session.startsWith("mcp:") ? `mcp:${pin.session.slice(4, 12)}` : pin.session.slice(0, 8);
   return { actor, session_id_short: short, kind: pin.kind,
-    pinned_at: iso(pin.pinned_at), last_seen_at: iso(pin.last_seen_at), online: presence(actor).online };
+    pinned_at: iso(pin.pinned_at), last_seen_at: iso(pin.last_seen_at), online: presence(actor).online, account: pin.account ?? null };
 }
 const workerView = id => ({ id, ...presence(id), current_ticket: actors[id].current ?? null, session: sessionView(id) });
 
@@ -356,7 +363,7 @@ function resetSession(actor) {
     setTimeout(() => {
       const mcp = pin?.kind === "mcp";
       pins.set(actor, { session: mcp ? "mcp:static" : randomUUID(), kind: mcp ? "mcp" : actors[actor].client === "claude-channel" ? "channel" : "codex",
-        pinned_at: Date.now(), last_seen_at: Date.now() });
+        pinned_at: Date.now(), last_seen_at: Date.now(), account: mcp ? null : actors[actor].account });
       if (!mcp) {
         actors[actor].online = true;
         actors[actor].last_seen = Date.now();
@@ -470,8 +477,8 @@ function listMessages(query) {
 function conversations() {
   return Object.keys(actors).map(peer => {
     const last = messages.filter(m => m.peer === peer).at(-1);
-    const { online, client, last_seen } = presence(peer);
-    return { peer, online, client, last_seen, last: last ? messageView(last) : null };
+    const { online, client, last_seen, account } = presence(peer);
+    return { peer, online, client, last_seen, account, last: last ? messageView(last) : null };
   });
 }
 

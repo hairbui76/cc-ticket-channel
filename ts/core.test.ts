@@ -38,7 +38,7 @@ const fakeServer = { timeout() {} } as any;
 /** A stand-in for Bun's ServerWebSocket that records what it is sent. */
 function fakeSocket(actor: string, session = crypto.randomUUID(), client: Watcher["client"] = "claude-channel") {
   const ws = {
-    data: { actor, session, client, sent: new Set<number>(), replaying: true, backlog: [] } as Watcher,
+    data: { actor, session, client, account: null, sent: new Set<number>(), replaying: true, backlog: [] } as Watcher,
     readyState: 1,
     sent: [] as any[],
     closeCode: undefined as number | undefined,

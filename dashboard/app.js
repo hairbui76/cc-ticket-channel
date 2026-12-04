@@ -333,7 +333,7 @@ function onPresence(worker) {
     else state.overview.workers.push(worker);
   }
   const conversation = state.conversations.find(c => c.peer === worker.id);
-  if (conversation) Object.assign(conversation, { online: worker.online, client: worker.client, last_seen: worker.last_seen });
+  if (conversation) Object.assign(conversation, { online: worker.online, client: worker.client, last_seen: worker.last_seen, account: worker.account });
   if (worker.session !== undefined) {
     state.sessions = state.sessions.filter(s => s.actor !== worker.id);
     if (worker.session) state.sessions.push(worker.session);
@@ -815,7 +815,7 @@ function actorStatus(id) {
   if (id === "A") {
     const conversation = state.conversations.find(c => c.peer === "A");
     return { id: "A", online: conversation?.online ?? false, client: conversation?.client ?? null, current_ticket: null,
-      last_seen: conversation?.last_seen ?? null };
+      last_seen: conversation?.last_seen ?? null, account: conversation?.account ?? null };
   }
   return state.overview?.workers.find(w => w.id === id);
 }
@@ -826,32 +826,51 @@ function renderWorkers() {
   $("worker-cards").replaceChildren(...ids.map(id => workerCard(id, actorStatus(id))));
 }
 
+/** The account line: the reported account (usually an email), or "—" when unknown. */
+function accountLine(account) {
+  return h("p", { class: "account", title: account ?? "No account reported" },
+    h("span", { class: "sr-only", text: "Account: " }), account ?? "—");
+}
+
+/**
+ * Every card has the same sections in the same order, each one line tall, so cards in a row
+ * line up: header, account, status, current ticket, counts, session pin box, actions (bottom).
+ */
 function workerCard(id, worker) {
   const session = state.sessions.find(s => s.actor === id) ?? null;
-  const mine = state.recent.filter(t => t.worker === id);
-  const count = status => mine.filter(t => t.status === status).length;
   const coordinator = id === "A";
+  const status = presenceText(worker, relative);
+  const kind = coordinator ? (name(id) === id ? "Coordinator" : `Coordinator (actor ${id})`) : clientLabel(worker?.client);
+  let counts;
+  if (coordinator) {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    counts = [[state.overview?.counts.awaiting_ack ?? 0, "awaiting ack"],
+      [state.recent.filter(t => t.created_at && time(t.created_at) >= today).length, "assigned today"]];
+  } else {
+    const mine = state.recent.filter(t => t.worker === id);
+    counts = ["queued", "running", "done", "failed"].map(s => [mine.filter(t => t.status === s).length, s]);
+  }
+  const current = worker?.current_ticket;
   return h("article", { class: "card worker-card", "aria-labelledby": `worker-${id}` },
     h("div", { class: "worker-head" },
-      h("h3", { id: `worker-${id}` }, dot(worker?.online, presenceText(worker, relative)), name(id)),
-      h("span", { class: "muted small", text: coordinator ? (name(id) === id ? "Coordinator" : `Coordinator (actor ${id})`) : clientLabel(worker?.client) })),
+      h("h3", { id: `worker-${id}`, title: name(id) }, dot(worker?.online, status), h("span", { class: "worker-name", text: name(id) })),
+      h("span", { class: "worker-kind muted small", text: kind, title: kind })),
+    accountLine(worker?.account ?? null),
     h("dl", { class: "facts" },
-      h("dt", { text: "Status" }), h("dd", { text: presenceText(worker, relative) }),
-      coordinator ? null : h("dt", { text: "Current" }),
-      coordinator ? null : h("dd", {}, worker?.current_ticket
-        ? h("button", { class: "tag", type: "button", text: worker.current_ticket, onClick: () => go(`#tickets/${encodeURIComponent(worker.current_ticket)}`) })
+      h("dt", { text: "Status" }), h("dd", { text: status, title: status }),
+      h("dt", { text: "Current" }), h("dd", {}, coordinator ? "—" : current
+        ? h("button", { class: "tag", type: "button", text: current, title: current, onClick: () => go(`#tickets/${encodeURIComponent(current)}`) })
         : "Idle")),
-    coordinator ? null : h("div", { class: "counts", "aria-label": "Recent tickets" },
-      h("span", {}, h("strong", { text: count("queued") }), " queued"),
-      h("span", {}, h("strong", { text: count("running") }), " running"),
-      h("span", {}, h("strong", { text: count("done") }), " done"),
-      h("span", {}, h("strong", { text: count("failed") }), " failed")),
-    h("div", { class: "pin" },
-      session
-        ? [h("div", { class: "pin-row" }, h("span", {}, "Session ", h("code", { text: session.session_id_short }), ` · ${session.kind}`),
-            h("button", { class: "button danger small", type: "button", text: "Reset session", onClick: () => resetSession(id) })),
-          h("span", { class: "muted small" }, "Pinned ", timeElement(session.pinned_at), " · seen ", timeElement(session.last_seen_at))]
-        : h("span", { class: "muted small", text: "No session pinned. The next session to connect pins." })),
+    h("ul", { class: `counts ${coordinator ? "two" : "four"}`, "aria-label": coordinator ? "Coordinator tickets" : "Recent tickets" },
+      counts.map(([value, label]) => h("li", {}, h("strong", { text: value }), h("span", { text: label })))),
+    h("div", { class: session ? "pin" : "pin empty" },
+      h("div", { class: "pin-id" }, session
+        ? [h("span", { class: "sr-only", text: "Session " }), h("code", { text: session.session_id_short }), ` · ${session.kind}`]
+        : "No session pinned"),
+      session ? h("button", { class: "button danger small pin-reset", type: "button", text: "Reset session", onClick: () => resetSession(id) }) : null,
+      h("div", { class: "pin-seen muted small", title: session ? `Pinned ${absolute(session.pinned_at)}, seen ${absolute(session.last_seen_at)}` : "" },
+        session ? ["Pinned ", timeElement(session.pinned_at), " · seen ", timeElement(session.last_seen_at)] : "The next session to connect pins.")),
     h("div", { class: "actions" },
       coordinator ? null : h("button", { class: "button small", type: "button", text: "Assign", onClick: () => openTicketDialog({ worker: id }) }),
       h("button", { class: "button ghost small", type: "button", text: "Chat", onClick: () => go(`#chat/${encodeURIComponent(id)}`) })));
@@ -968,6 +987,7 @@ function renderChat({ scroll = false } = {}) {
   if (!peer) {
     $("thread-title").textContent = "Choose a conversation";
     $("thread-sub").textContent = `Talk to coordinator ${name("A")} or any worker.`;
+    $("thread-account").hidden = true;
     $("thread").replaceChildren();
     $("thread-more").hidden = true;
     stop.hidden = true;
@@ -983,6 +1003,11 @@ function renderChat({ scroll = false } = {}) {
   $("thread-title").textContent = peer === "A" ? `${name(peer)} (coordinator)` : peer;
   $("thread-sub").textContent = (peer === "A" ? "Coordinator · " : "") + presenceText({ online, client, last_seen }, relative)
     + (status?.current_ticket ? ` · running ${status.current_ticket}` : "");
+  const account = status?.account ?? conversation?.account ?? null;
+  const accountElement = $("thread-account");
+  accountElement.hidden = false;
+  accountElement.title = account ?? "No account reported";
+  accountElement.replaceChildren(h("span", { class: "sr-only", text: "Account: " }), account ?? "—");
   const codex = client === "codex-worker";
   stop.hidden = !(codex && online && status?.current_ticket);
   stop.textContent = status?.current_ticket ? `Stop turn (${status.current_ticket})` : "Stop turn";
