@@ -758,7 +758,7 @@ describe("dashboard API", () => {
     await api("GET", "/api/tickets/nope-404", undefined, 404);
     const detail = await api("GET", "/api/tickets/dash-1");
     expect(Object.keys(detail.ticket).sort()).toEqual(["acked_at", "acknowledged", "body", "claimed_at", "created_at",
-      "finished_at", "id", "paths", "result", "seq", "status", "tokens", "worker"]);
+      "finished_at", "id", "lease", "paths", "result", "seq", "status", "tokens", "worker"]);
     expect(detail.ticket.tokens).toBeNull();
     expect(detail.events.map((e: any) => e.kind)).toEqual(["assigned", "claimed", "finished", "acked"]);
     expect(Object.keys(detail.events[0]).sort()).toEqual(["actor", "at", "data", "id", "kind", "ticket_id"]);
@@ -1861,6 +1861,40 @@ describe("file leases", () => {
     const [event] = (await api("GET", "/api/events?kind=lease_released&ticket_id=lz-r2")).events;
     expect(event).toMatchObject({ actor: "A", data: { ticket: "lz-r2", worker: "C", reason: "released" } });
     await assign("lz-r3", "D", ["rel/a"]);
+  });
+
+  test("dashboard: POST /api/tickets passes paths, a 409 carries conflicts and suggestion, GET /api/leases, the detail's lease", async () => {
+    await present("B", "C", "D");
+    // The operator assigns with paths from the dashboard.
+    const created = await api("POST", "/api/tickets", { id: "lz-d1", worker: "B", body: "from the dashboard", paths: ["dash/**"] });
+    expect(created.paths).toEqual(["dash/**"]);
+    // An overlapping assignment from the dashboard: the same 409 body as /v1.
+    const refused = await fetch(base + "/api/tickets", { method: "POST", headers: { cookie, "x-ticket-dashboard": "1",
+      "content-type": "application/json" }, body: JSON.stringify({ id: "lz-d2", worker: "C", body: "x", paths: ["dash/app.js"] }) });
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({ error: "paths leased by B (lz-d1)",
+      conflicts: [{ actor: "B", ticket: "lz-d1", paths: ["dash/**"], status: "queued" }],
+      suggestion: expect.stringMatching(/^(assign to B as a follow-up \(it has \d+ waiting\)|split the ticket by files, or use a wip branch and a merge ticket)$/) });
+    await api("POST", "/api/tickets", { id: "lz-d2", worker: "C", body: "x", paths: ["/abs"] }, 400);
+    // Forced from the dashboard: audited with the operator as the actor.
+    await api("POST", "/api/tickets", { id: "lz-d3", worker: "C", body: "x", paths: ["dash/app.js"], force: true });
+    expect((await api("GET", "/api/events?kind=lease_forced&ticket_id=lz-d3")).events[0]).toMatchObject({ actor: "operator",
+      data: { ticket: "lz-d3", worker: "C" } });
+    // GET /api/leases: the active leases, oldest ticket first; dashboard session only.
+    const leases = (await api("GET", "/api/leases")).leases as any[];
+    expect(leases.filter(l => l.ticket.startsWith("lz-d"))).toEqual([
+      { ticket: "lz-d1", actor: "B", paths: ["dash/**"], status: "queued", created_at: expect.any(String) },
+      { ticket: "lz-d3", actor: "C", paths: ["dash/app.js"], status: "queued", created_at: expect.any(String) }]);
+    expect((await fetch(base + "/api/leases")).status).toBe(401);
+    // Ticket detail: paths and the lease, active then released; null without paths.
+    expect((await api("GET", "/api/tickets/lz-d1")).ticket).toMatchObject({ paths: ["dash/**"],
+      lease: { active: true, paths: ["dash/**"], created_at: expect.any(String), released_at: null, released_by: null, reason: null } });
+    await tool("A", "release_lease", { id: "lz-d1" });
+    expect((await api("GET", "/api/tickets/lz-d1")).ticket.lease).toMatchObject({ active: false, reason: "released", released_by: "A",
+      released_at: expect.any(String) });
+    expect((await api("GET", "/api/leases")).leases.some((l: any) => l.ticket === "lz-d1")).toBe(false);
+    await api("POST", "/api/tickets", { id: "lz-d4", worker: "D", body: "no paths" });
+    expect((await api("GET", "/api/tickets/lz-d4")).ticket).toMatchObject({ paths: null, lease: null });
   });
 
   test("list_workers: leases and queue_depth per worker; the coordinator's tool list has release_lease", async () => {
