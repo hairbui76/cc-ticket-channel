@@ -1,7 +1,7 @@
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision } from "./auth";
-import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, sessionId } from "./core";
+import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, sessionId, sessionKind } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
 import { handleMcp } from "./mcp";
@@ -135,7 +135,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         const identity = credentials instanceof Promise ? await credentials : credentials;
         const session = v1Session(request.headers);
         const client = clientKind(request.headers.get("x-ticket-client"));
-        await broker.pin(identity.actor, session, client === "codex-worker" ? "codex" : "channel");
+        await broker.pin(identity.actor, session, sessionKind(client));
         if (isSocket) {
           if (broker.connected.has(identity.actor)) throw new RequestError(409, "This identity already has a watcher");
           broker.connected.set(identity.actor, null);

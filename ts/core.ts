@@ -25,7 +25,22 @@ export const RESET_RESULT = "Session reset by operator: the session that claimed
 type EventRow = { id: string; worker: string; status: Status };
 export type Delivery = EventRow & { kind: "assigned" | "recover" | "result" };
 /** "mcp" is never sent by a client: it marks an actor recently active through the stateless /mcp. */
-export type ClientKind = "claude-channel" | "codex-worker" | "mcp" | "unknown";
+export type ClientKind = "claude-channel" | "codex-worker" | "gemini-worker" | "mcp" | "unknown";
+/** actor_sessions.kind: what pinned the actor. */
+export type SessionKind = "channel" | "codex" | "gemini" | "mcp";
+
+/**
+ * Autonomous workers (Codex, Gemini) run tickets without a person at the keyboard: a stop is an
+ * event they act on, not an operator message. Every special case for them goes through here.
+ */
+export function autonomous(client: ClientKind | null | undefined): boolean {
+  return client === "codex-worker" || client === "gemini-worker";
+}
+
+/** The pin kind a /v1 client gets: its own for autonomous workers, otherwise "channel". */
+export function sessionKind(client: ClientKind): Exclude<SessionKind, "mcp"> {
+  return client === "codex-worker" ? "codex" : client === "gemini-worker" ? "gemini" : "channel";
+}
 export type Watcher = Identity & {
   client: ClientKind;
   /** The X-Ticket-Account the watcher sent on upgrade (accountHeader), or null. */
@@ -198,7 +213,7 @@ export class RefreshLimited extends RequestError {
 }
 
 export function clientKind(value: string | null): ClientKind {
-  return value === "claude-channel" || value === "codex-worker" ? value : "unknown";
+  return value === "claude-channel" || value === "codex-worker" || value === "gemini-worker" ? value : "unknown";
 }
 
 export class Broker {
@@ -493,14 +508,14 @@ export class Broker {
     });
   }
 
-  /** Stop a running ticket: a stop event for a Codex worker, otherwise an operator message. */
+  /** Stop a running ticket: a stop event for an autonomous worker (Codex, Gemini), otherwise an operator message. */
   async stop(worker: string, ticket: string) {
     return this.transaction(async ctx => {
       const [row] = await ctx.db`SELECT status FROM tickets WHERE id=${ticket} AND worker=${worker} FOR UPDATE`;
       if (!row || row.status !== "running") throw new RequestError(409, "That ticket is not running on this worker");
-      const codex = this.connected.get(worker)?.data.client === "codex-worker";
+      const event = autonomous(this.connected.get(worker)?.data.client);
       let message: Message | null = null;
-      if (codex) {
+      if (event) {
         ctx.out.push({ type: "stop", worker, ticket_id: ticket, message_id: null });
       } else {
         message = await this.insertMessage(ctx, worker, "operator", "chat", `Operator asks you to stop work on ${ticket}`, ticket);
@@ -508,7 +523,7 @@ export class Broker {
       }
       await this.event(ctx, "stop", "operator", ticket, { worker });
       await this.note(ctx, `Operator asked ${worker} to stop work on ${ticket}`, ticket);
-      return { ok: true as const, delivered: codex ? "stop" as const : "message" as const };
+      return { ok: true as const, delivered: event ? "stop" as const : "message" as const };
     });
   }
 
@@ -534,7 +549,7 @@ export class Broker {
    * Pin the actor to this session on first access; reject any other session with 409. The pin
    * survives disconnects and restarts, and only a dashboard reset removes it.
    */
-  async pin(actor: string, session: string, kind: "channel" | "codex" | "mcp") {
+  async pin(actor: string, session: string, kind: SessionKind) {
     const now = Date.now();
     const seen = kind === "mcp" ? this.mcpSeen.get(actor) : undefined;
     const same = seen?.session === session;

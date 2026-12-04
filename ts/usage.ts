@@ -14,7 +14,7 @@ export type UsageWindow = {
   id: string; label: string; used_percent: number; resets_at: string | null; window_minutes: number | null;
 };
 export type UsageData = {
-  source: "claude-statusline" | "codex-app-server";
+  source: "claude-statusline" | "codex-app-server" | "gemini";
   plan: string | null;
   windows: UsageWindow[];
   spend: { used_usd: number | null; limit_usd: number | null; period: "session" | "month" | "day" | null } | null;
@@ -29,7 +29,7 @@ export type UsageReport = { observed_at: string; data: UsageData };
 /** What Worker, /api/sessions items and /api/accounts carry: the data plus its two times. */
 export type Usage = UsageData & { observed_at: string; received_at: string };
 
-const SOURCES = ["claude-statusline", "codex-app-server"] as const;
+const SOURCES = ["claude-statusline", "codex-app-server", "gemini"] as const;
 const SPEND_PERIODS = ["session", "month", "day"] as const;
 const TOKEN_PERIODS = ["session", "day", "month"] as const;
 const BLOCKED_REASONS = ["credits", "billing", "quota", "rate_limit"] as const;
