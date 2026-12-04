@@ -9,6 +9,7 @@ import WebSocket from "ws";
 import { accountLabel, codexAccount } from "./account";
 import { actorId, coordinator, isObject, RequestError } from "./auth";
 import { AppServerExited, CodexSession, type Outcome } from "./codex-app-server";
+import { UsageReporter, type UsageBody } from "./codex-usage";
 
 type Credential = {
   renewable: boolean;
@@ -73,6 +74,9 @@ type Options = {
   credential: Credential;
   /** Sent as X-Ticket-Account on every WebSocket upgrade, never on tool calls. */
   account?: string;
+  /** Milliseconds between account/rateLimits/read polls, and before unchanged usage is reported again. */
+  usagePoll: number;
+  usageHeartbeat: number;
 };
 
 /** One session ID per worker process, sent on the WebSocket and on every tool call. */
@@ -111,10 +115,12 @@ function config(): Options | undefined {
     cwd: { type: "string" }, codex: { type: "string", default: "codex" },
     "thread-file": { type: "string" },
     "rpc-timeout": { type: "string", default: "60" },
+    "usage-poll": { type: "string", default: "300" },
+    "usage-heartbeat": { type: "string", default: "900" },
     timeout: { type: "string", default: "1800" }, help: { type: "boolean" },
   } });
   if (values.help) {
-    console.log("Usage: bun run codex-worker --actor ID --cwd PROJECT [--broker URL] [--token-file PATH | --oauth-config PATH] [--socket PATH] [--codex COMMAND] [--timeout SECONDS] [--thread-file PATH] [--rpc-timeout SECONDS]");
+    console.log("Usage: bun run codex-worker --actor ID --cwd PROJECT [--broker URL] [--token-file PATH | --oauth-config PATH] [--socket PATH] [--codex COMMAND] [--timeout SECONDS] [--thread-file PATH] [--rpc-timeout SECONDS] [--usage-poll SECONDS] [--usage-heartbeat SECONDS]");
     return;
   }
   const { actor } = values;
@@ -130,6 +136,11 @@ function config(): Options | undefined {
   const timeout = Number(values.timeout);
   const rpcTimeout = Number(values["rpc-timeout"]);
   if (!Number.isFinite(rpcTimeout) || rpcTimeout <= 0 || rpcTimeout > 3600) throw new Error("Expected --rpc-timeout between 0 and 3600 seconds");
+  const usagePoll = Number(values["usage-poll"]);
+  const usageHeartbeat = Number(values["usage-heartbeat"]);
+  if (![usagePoll, usageHeartbeat].every(value => Number.isFinite(value) && value > 0 && value <= 86400)) {
+    throw new Error("Expected --usage-poll and --usage-heartbeat between 0 and 86400 seconds");
+  }
   if (!values.cwd || !statSync(values.cwd).isDirectory() || !codex ||
       !Number.isFinite(timeout) || timeout <= 0 || timeout > 2_147_483) {
     throw new Error("Provide an existing --cwd, a valid timeout and an installed Codex CLI");
@@ -150,7 +161,8 @@ function config(): Options | undefined {
     report("TICKET_ACCOUNT is not 1..200 printable ASCII characters; not sending X-Ticket-Account");
   }
   return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, codex, threadFile,
-    rpcTimeout: rpcTimeout * 1000, credential, account: codexAccount(process.env, report) };
+    rpcTimeout: rpcTimeout * 1000, credential, account: codexAccount(process.env, report),
+    usagePoll: usagePoll * 1000, usageHeartbeat: usageHeartbeat * 1000 };
 }
 
 class Worker {
@@ -166,6 +178,8 @@ class Worker {
   exitCode?: number;
   private abort = new AbortController();
   private signal = this.abort.signal;
+  /** Called once, when the first WebSocket connection opens. */
+  onFirstConnect?: () => void;
 
   constructor(private options: Options, private session: CodexSession, external: AbortSignal) {
     if (external.aborted) this.abort.abort();
@@ -222,6 +236,29 @@ class Worker {
       await sleep(delay, undefined, { signal: this.signal });
       delay = Math.min(delay * 2, 20000);
     }
+  }
+
+  /**
+   * One POST /v1/usage, without retrying: the reporter tries again on its next read. Nothing is
+   * sent once the session ended, and a pinned-out 409 ends it as any other broker call does.
+   */
+  async postUsage(body: UsageBody): Promise<void> {
+    if (this.ended || this.signal.aborted) return;
+    const key = await this.options.credential.get();
+    if (this.ended || this.signal.aborted) return;
+    const response = await fetch(new URL("v1/usage", this.options.broker), {
+      method: "POST", headers: { ...this.headers(key), "content-type": "application/json" },
+      body: JSON.stringify(body), redirect: "error", unix: this.options.socket,
+      signal: AbortSignal.any([this.signal, AbortSignal.timeout(15000)]),
+    });
+    if (response.status === 401) this.options.credential.invalidate(key);
+    if (response.ok) {
+      await response.body?.cancel();
+      return;
+    }
+    const error = brokerError(await response.text());
+    if (response.status === 409 && error.includes(PINNED)) this.endSession("pinned", error);
+    throw new Error(`broker returned HTTP ${response.status}: ${error}`);
   }
 
   private async reply(body: string, ticket?: string): Promise<void> {
@@ -421,6 +458,9 @@ class Worker {
       let waitingForPong = false;
       ws.on("open", () => {
         report(`Connected as ${this.options.actor}`);
+        const first = this.onFirstConnect;
+        this.onFirstConnect = undefined;
+        first?.();
         heartbeat = setInterval(() => {
           if (ws.readyState !== WebSocket.OPEN) return;
           if (waitingForPong) ws.terminate();
@@ -531,6 +571,12 @@ try {
       // Shutting down ends the App Server at once, so a running turn does not hold the exit.
       abort.signal.addEventListener("abort", () => { void running.close(); }, { once: true });
       const worker = new Worker(options, session, abort.signal);
+      // Usage reporting shares the App Server session and never affects ticket handling.
+      const usage = new UsageReporter(running, { post: body => worker.postUsage(body), log: report,
+        pollMs: options.usagePoll, heartbeatMs: options.usageHeartbeat });
+      running.onRateLimits = params => usage.updated(params);
+      worker.onFirstConnect = () => usage.start();
+      abort.signal.addEventListener("abort", () => usage.stop(), { once: true });
       let crashed = false;
       session.exited.then(error => {
         if (abort.signal.aborted) return;

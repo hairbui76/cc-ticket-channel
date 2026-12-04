@@ -150,6 +150,9 @@ for line in sys.stdin:
     method, params = msg.get("method"), msg.get("params", {})
     if method == "initialized":
         continue
+    if method.startswith("account/"):  # usage reads: answered as a signed-out App Server would
+        send({"id": msg["id"], "error": {"code": -32600, "message": "not signed in"}})
+        continue
     if method == "initialize":
         result = {}
     elif method == "thread/start":

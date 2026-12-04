@@ -87,6 +87,8 @@ export class CodexSession {
   private log: (message: string) => void;
   private rpcTimeout: number;
   private compactTimeout: number;
+  /** Receives account/rateLimits/updated notifications (account-wide, without a thread ID). */
+  onRateLimits?: (params: RpcMessage) => void;
 
   private constructor(private child: Process, private options: SessionOptions) {
     this.log = options.log ?? (() => {});
@@ -219,6 +221,10 @@ export class CodexSession {
       return;
     }
     const { method, params } = message;
+    if (method === "account/rateLimits/updated" && isObject(params)) {
+      try { this.onRateLimits?.(params); } catch { /* usage must not affect tickets */ }
+      return;
+    }
     if (!isObject(params) || params.threadId !== this.thread || !this.thread) return;
     if (method === "item/completed" && typeof params.turnId === "string") {
       const item = params.item;
