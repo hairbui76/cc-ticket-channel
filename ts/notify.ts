@@ -191,6 +191,8 @@ export type NotifierOptions = {
   minuteMs?: number;
   /** Environment values to redact from texts (default process.env). */
   env?: Record<string, string | undefined>;
+  /** When this broker process started (default: when the notifier is constructed, at broker start). */
+  startedAt?: number;
   log?: (line: string) => void;
 };
 
@@ -207,6 +209,8 @@ export class Notifier {
   private readonly retryAfterMs: number;
   private readonly lastSent: Map<string, number>;
   private readonly log: (line: string) => void;
+  /** No offline period starts before this: presence from before the broker started is unknown. */
+  private readonly startedAt: number;
   private initialized = false;
   private eventFloor = 0;
   private eventCursor = 0;
@@ -249,6 +253,7 @@ export class Notifier {
     this.retryAfterMs = RETRY_AFTER_MS / MINUTE_MS * this.minuteMs;
     this.lastSent = options.lastSent ?? new Map();
     this.log = options.log ?? (line => console.error(line));
+    this.startedAt = options.startedAt ?? this.now();
   }
 
   private get coordinator() { return this.broker.auth.coordinator; }
@@ -431,31 +436,42 @@ export class Notifier {
 
   /**
    * worker_offline: a worker that is not connected (list_workers' online is false, pinned or not)
-   * while it has queued or running tickets. The period starts when it was last connected or seen,
-   * else at the first scan that saw it disconnected; reconnecting ends it, with a back-online
-   * notice if an offline notice went out for that period.
+   * while it has queued or running tickets, for the whole threshold without a break. The period
+   * starts at the later of when it was last connected or seen and this broker's start (presence
+   * before a restart was not observed), else at the first scan that saw it disconnected. Being seen
+   * again ends the period: a scan that finds it connected, or a last_seen later than the period's
+   * start (a reconnect between scans). An ended period sends a back-online notice if an offline
+   * notice went out for it; a later disconnect starts a new period and its timer from zero.
    */
   private offline(worker: Worker, rule: NotifySettings["events"]["worker_offline"],
                   { queued, running }: { queued: number; running: number }, now: number): Notice[] {
     const name = worker.id;
-    if (worker.online) {
-      const since = this.offlineSince.get(name);
-      if (since === undefined) return [];
+    const notices: Notice[] = [];
+    const stored = this.offlineSince.get(name);
+    const seenAt = worker.last_seen ?? worker.since;
+    const seen = seenAt ? Date.parse(seenAt) : NaN;
+    const from = Number.isNaN(seen) ? undefined : Math.max(seen, this.startedAt);
+    if (stored !== undefined && (worker.online || (from !== undefined && from > Date.parse(stored)))) {
       this.offlineSince.delete(name);
-      const sent = this.offlineSent.delete(`offline:${name}:${since}`);
-      if (!sent || !rule.enabled) return [];
-      return [{ key: `online:${name}:${since}`, event: "worker_offline", severity: "info", text: compose("info", `🔌 ${name} back online`, this.link("#workers")) }];
+      const sent = this.offlineSent.delete(`offline:${name}:${stored}`);
+      if (sent && rule.enabled) {
+        notices.push({ key: `online:${name}:${stored}`, event: "worker_offline", severity: "info",
+          text: compose("info", `🔌 ${name} back online`, this.link("#workers")) });
+      }
     }
-    const since = this.offlineSince.get(name) ?? worker.last_seen ?? worker.since ?? new Date(now).toISOString();
+    if (worker.online) return notices;
+    const since = this.offlineSince.get(name)
+      ?? new Date(from ?? Math.max(now, this.startedAt)).toISOString();
     this.offlineSince.set(name, since);
     const key = `offline:${name}:${since}`;
-    if (!rule.enabled || queued + running === 0 || now - Date.parse(since) <= rule.minutes * this.minuteMs) return [];
+    if (!rule.enabled || queued + running === 0 || now - Date.parse(since) <= rule.minutes * this.minuteMs) return notices;
     this.active.add(key);
-    if (this.handled.has(key)) return [];
+    if (this.handled.has(key)) return notices;
     this.handled.add(key);
     const minutes = Math.floor((now - Date.parse(since)) / this.minuteMs);
-    return [{ key, event: "worker_offline", severity: "error",
-      text: compose("error", `📴 ${name} offline for ${minutes} min with ${queued} queued, ${running} running`, this.link("#workers")) }];
+    notices.push({ key, event: "worker_offline", severity: "error",
+      text: compose("error", `📴 ${name} offline for ${minutes} min with ${queued} queued, ${running} running`, this.link("#workers")) });
+    return notices;
   }
 
   private async scanTickets(settings: NotifySettings, now: number): Promise<Notice[]> {
