@@ -7,6 +7,10 @@ import { CodeEngine } from "./code-mode";
 import { SAMPLE_EVERY_MS, type Usage, type UsageReport } from "./usage";
 import { type Availability, availability } from "./availability";
 import {
+  type DesiredConfig, MODEL_CONFIG, type ModelChoice, type ModelConfigReport, type ModelConfigStatus, type ModelConfigSummary,
+  checkDesired, modelConfigStatus, parseDesired,
+} from "./model-config";
+import {
   type Db, type Event, type Message, type Sql, type Status, type Ticket,
   TICKET_COLUMNS, eventRow, iso, messageRow, ticketRow,
 } from "./db";
@@ -124,7 +128,24 @@ export type SessionInfo = {
 export type Worker = {
   id: string; online: boolean; client: ClientKind | null; current_ticket: string | null;
   last_seen: string | null; session: SessionInfo | null; account: string | null; usage: Usage | null;
+  /** The desired and current model and effort, and whether they agree (ts/model-config.ts). */
+  model_config: ModelConfigSummary;
 } & Availability;
+/** GET /api/model-config items. kind is the pin's session kind (null when not pinned). */
+export type ModelConfigView = {
+  actor: string; kind: string | null; desired: DesiredConfig | null;
+  reported: (ModelConfigReport & { received_at: string }) | null; status: ModelConfigStatus;
+};
+/** The push a capable session gets on every change and on (re)connect while a desired config exists. */
+type ModelConfigEvent = { kind: "model_config"; model: string | null; effort: string | null; request_id: string };
+type ModelConfigs = {
+  desired: Map<string, DesiredConfig & { request_id: string }>;
+  reports: Map<string, { report: ModelConfigReport; received_at: string }>;
+};
+
+function desiredRow(row: any): DesiredConfig & { request_id: string } {
+  return { model: row.model ?? null, effort: row.effort ?? null, updated_at: iso(row.updated_at)!, request_id: row.request_id };
+}
 
 /** list_workers' compact usage: what a coordinator needs to choose a worker. */
 export function usageSummary(usage: Usage | null, now = Date.now()) {
@@ -143,7 +164,8 @@ type Push =
   | { type: "message"; message: Message }
   | { type: "stop"; worker: string; ticket_id: string; message_id: number | null }
   | { type: "presence"; actor: string }
-  | { type: "usage"; actor: string; account: string | null; usage: Usage };
+  | { type: "usage"; actor: string; account: string | null; usage: Usage }
+  | { type: "model_config"; actor: string; event: ModelConfigEvent };
 export type Ctx = { db: Db; out: Push[] };
 export type StreamListener = (kind: "event" | "message" | "presence" | "usage", data: unknown) => void;
 
@@ -299,6 +321,9 @@ export class Broker {
         } else if (push.type === "stop") {
           const watcher = this.connected.get(push.worker);
           if (watcher) this.live(watcher, { type: "event", event: { kind: "stop", ticket_id: push.ticket_id, message_id: push.message_id } });
+        } else if (push.type === "model_config") {
+          const watcher = this.connected.get(push.actor);
+          if (watcher && this.capable(watcher)) this.live(watcher, { type: "event", event: push.event });
         } else if (push.type === "usage") {
           this.stream("usage", { actor: push.actor, account: push.account, usage: push.usage });
         } else {
@@ -367,7 +392,7 @@ export class Broker {
       const now = Date.now();
       return { workers: (await this.workerList()).map(w => ({ id: w.id, online: w.online, account: w.account,
         usage: usageSummary(w.usage, now), available: w.available, reason: w.reason, kind: w.kind, until: w.until,
-        since: w.since, warnings: w.warnings })) };
+        since: w.since, warnings: w.warnings, model_config: w.model_config })) };
     }
     if (op === "list_tasks") {
       const limit = args.limit === undefined ? 30 : args.limit;
@@ -761,17 +786,97 @@ export class Broker {
     return (await this.workerList([id]))[0];
   }
 
+  /** A connected watcher that declared the model-config capability (older test sockets may carry none). */
+  private capable(ws: ServerWebSocket<Watcher> | null | undefined): boolean {
+    return !!ws?.data.capabilities?.has(MODEL_CONFIG);
+  }
+
+  private async loadModelConfigs(): Promise<ModelConfigs> {
+    const desired: ModelConfigs["desired"] = new Map((await this.sql`SELECT * FROM model_config_desired`)
+      .map((row: any) => [row.actor as string, desiredRow(row)] as const));
+    const reports: ModelConfigs["reports"] = new Map((await this.sql`SELECT * FROM model_config_reports`).map((row: any) =>
+      [row.actor as string, { report: row.data as ModelConfigReport, received_at: iso(row.received_at)! }] as const));
+    return { desired, reports };
+  }
+
+  private modelConfigSummary(actor: string, online: boolean, configs: ModelConfigs): ModelConfigSummary {
+    const stored = configs.desired.get(actor);
+    const desired: ModelChoice | null = stored ? { model: stored.model, effort: stored.effort } : null;
+    const report = configs.reports.get(actor)?.report ?? null;
+    return { desired, current: report ? { model: report.current.model, effort: report.current.effort } : null,
+      status: modelConfigStatus({ online, capable: this.capable(this.connected.get(actor)), desired, report }) };
+  }
+
+  /** GET /api/model-config: the coordinator and every worker. */
+  async modelConfigs(ids = [this.auth.coordinator, ...this.workers]): Promise<ModelConfigView[]> {
+    const workers = await this.workerList(ids);
+    const configs = await this.loadModelConfigs();
+    return workers.map(worker => {
+      const stored = configs.desired.get(worker.id);
+      const reported = configs.reports.get(worker.id);
+      return { actor: worker.id, kind: worker.session?.kind ?? null,
+        desired: stored ? { model: stored.model, effort: stored.effort, updated_at: stored.updated_at } : null,
+        reported: reported ? { ...reported.report, received_at: reported.received_at } : null,
+        status: worker.model_config.status };
+    });
+  }
+
+  /**
+   * Store a client's model-config report as the actor's latest (an older observed_at than the
+   * stored one is ignored). Dashboards get the Worker (with its model_config) at once.
+   */
+  async reportModelConfig(actor: string, report: ModelConfigReport): Promise<{ ok: true }> {
+    await this.transaction(async ctx => {
+      const [row] = await ctx.db`INSERT INTO model_config_reports(actor,data,received_at) VALUES (${actor},${report},now())
+        ON CONFLICT (actor) DO UPDATE SET data=EXCLUDED.data, received_at=EXCLUDED.received_at
+        WHERE (model_config_reports.data->>'observed_at')::timestamptz <= (EXCLUDED.data->>'observed_at')::timestamptz
+        RETURNING actor`;
+      if (row) ctx.out.push({ type: "presence", actor });
+    });
+    return { ok: true };
+  }
+
+  /**
+   * PUT /api/workers/:id/model-config, the only way to set it: {model, effort}, null meaning the
+   * client's own default (both null removes the override). Checked against the actor's last
+   * report (409 without one), audited as model_config_set, and pushed after commit to the actor's
+   * session when it has the model-config capability.
+   */
+  async setModelConfig(actor: string, body: unknown, by = "operator"): Promise<ModelConfigView> {
+    if (!this.auth.actors.has(actor)) throw new RequestError(404, "Unknown actor");
+    const { model, effort } = parseDesired(body);
+    await this.transaction(async ctx => {
+      const [report] = await ctx.db`SELECT data FROM model_config_reports WHERE actor=${actor} FOR SHARE`;
+      checkDesired({ model, effort }, report ? report.data as ModelConfigReport : null);
+      const request_id = crypto.randomUUID();
+      if (model === null && effort === null) {
+        await ctx.db`DELETE FROM model_config_desired WHERE actor=${actor}`;
+      } else {
+        await ctx.db`INSERT INTO model_config_desired(actor,model,effort,request_id,updated_at,updated_by)
+          VALUES (${actor},${model},${effort},${request_id},now(),${by})
+          ON CONFLICT (actor) DO UPDATE SET model=EXCLUDED.model, effort=EXCLUDED.effort, request_id=EXCLUDED.request_id,
+            updated_at=EXCLUDED.updated_at, updated_by=EXCLUDED.updated_by`;
+      }
+      await this.event(ctx, "model_config_set", by, null, { actor, model, effort, by });
+      ctx.out.push({ type: "model_config", actor, event: { kind: "model_config", model, effort, request_id } });
+      ctx.out.push({ type: "presence", actor });
+    });
+    return (await this.modelConfigs([actor]))[0];
+  }
+
   async workerList(ids = this.workers, now = Date.now()): Promise<Worker[]> {
     const running = await this.sql`SELECT DISTINCT ON (worker) worker, id FROM tickets WHERE status='running'
       ORDER BY worker, claimed_at DESC NULLS LAST, seq DESC`;
     const current = new Map<string, string>(running.map((r: any) => [r.worker, r.id]));
     const usage = await this.usageByActor();
     const pins = new Map<string, SessionInfo>((await this.sql`SELECT * FROM actor_sessions`).map((r: any) => [r.actor, this.sessionInfo(r, usage)]));
+    const configs = await this.loadModelConfigs();
     return ids.map(id => {
       const p = this.presenceOf(id, pins.get(id) ?? null);
       const latest = usage.get(id) ?? null;
       return { id, online: p.online, client: p.client, current_ticket: current.get(id) ?? null,
         last_seen: p.last_seen, session: pins.get(id) ?? null, account: p.account, usage: latest,
+        model_config: this.modelConfigSummary(id, p.online, configs),
         ...availability({ online: p.online, pinned: pins.has(id), usage: latest, lastSeen: p.last_seen }, now) };
     });
   }
@@ -841,6 +946,15 @@ export class Broker {
         await this.deliver(ws, message);
         if (!message.delivered_at) return;
         this.stream("message", message);
+      }
+      // The desired model config, if any, for a session that applies it; a change during the
+      // replay follows from the backlog (the same request_id twice is harmless).
+      if (this.capable(ws)) {
+        const [row] = await this.sql`SELECT * FROM model_config_desired WHERE actor=${actor}`;
+        if (row) {
+          const { model, effort, request_id } = desiredRow(row);
+          if (!open() || !this.send(ws, { kind: "model_config", model, effort, request_id } satisfies ModelConfigEvent)) return;
+        }
       }
       while (ws.data.backlog.length) {
         if (!open()) return;

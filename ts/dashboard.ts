@@ -232,6 +232,10 @@ export class Dashboard {
       }
       return this.broker.stop(worker, body.ticket_id);
     }
+    // Model config: read for everyone; set only here, by the operator (the coordinator cannot).
+    if (path === "/api/model-config" && get) return this.broker.modelConfigs();
+    m = /^\/api\/workers\/([^/]+)\/model-config$/.exec(path);
+    if (m && method === "PUT") return this.broker.setModelConfig(this.actor(segment(m[1])), await this.json(request), "operator");
     if (path === "/api/sessions" && get) return this.broker.sessions();
     if (path === "/api/accounts" && get) return this.accounts();
     if (path === "/api/usage/history" && get) return this.usageHistory(params);
