@@ -92,6 +92,8 @@ Tin nhắn của operator gửi lúc ticket đang chạy được thêm vào tur
 
 Worker ở xa đặt `TICKET_BROKER=https://tickets.example.com`. Có thể dùng `TICKET_OAUTH_CONFIG` thay cho `TICKET_TOKEN_FILE`, hoặc đặt `TICKET_SOCKET` khi nối qua socket cục bộ. `TICKET_CODEX_SANDBOX` (hoặc `--sandbox full|workspace`, cùng `--writable-root ĐƯỜNG_DẪN` và `--network on|off`) chọn sandbox của Codex; xem bên dưới. Adapter báo tài khoản cho dashboard theo cách tương tự: `TICKET_ACCOUNT` nếu được đặt, nếu không thì `~/.ticket-channel/B.account` (file riêng của actor, hoặc `TICKET_ACCOUNT_FILE`), nếu không nữa thì "API key" khi đăng nhập bằng API key, hoặc email của lần đăng nhập trong `$CODEX_HOME/auth.json` (mặc định `~/.codex/auth.json`). Adapter không bao giờ đọc file dùng chung `~/.ticket-channel/account`, vì file đó chứa tài khoản Claude khi cả hai chạy trên cùng một máy. Email được đọc từ ID token chỉ để hiển thị; adapter không bao giờ gửi hay ghi log token. Ticket chưa claim được giao lại khi kết nối. Với ticket đã claim trước khi tiến trình dừng, kiểm tra thread trong log và workspace trước khi giao lại.
 
+**ask_master và tier.** Như mọi adapter, worker Codex cho agent của nó tool `ask_master` (một dynamic tool qua `experimentalApi`, dự phòng bằng relay MCP; xem [docs/ask-master.md](docs/ask-master.md#the-worker-adapters), tiếng Anh), và chạy `tier` của ticket theo bảng tier Codex của người vận hành ([Mức model](#cài-plugin-claude-code)).
+
 ## Chạy worker agent ACP (Antigravity hoặc Gemini CLI)
 
 Worker agent ACP chạy ticket bằng một agent nói Agent Client Protocol qua stdio. **Chủ sở hữu dùng Antigravity CLI của Google (`agy`)**, là profile mặc định. Gemini CLI với API key là profile thay thế. Với broker, worker luôn là worker Gemini: client `gemini-worker`, loại phiên `gemini`, nguồn mức dùng `gemini`.
@@ -135,6 +137,8 @@ Worker agent ACP chạy ticket bằng một agent nói Agent Client Protocol qua
 
 Nếu không đổi ngay được, thay đổi được báo là có hiệu lực khi khởi động lại. Profile Gemini khởi động lại với `-m MODEL`. `agy acp` không có tham số model, nên với `agy` worker mở một phiên ACP mới và báo model mà agent cho biết nó đang chạy.
 
+**ask_master và tier.** Với profile `agy`, worker này cũng cho agent tool `ask_master`, kèm giới hạn: nó là một MCP server truyền trong `session/new` (agent thấy tên `mcp_ticket_ask_master`), `toolSummary` bị bỏ qua, không có ở chế độ `--reuse-session`, và profile Gemini CLI không có tool này ([docs/ask-master.md](docs/ask-master.md#the-worker-adapters), tiếng Anh). Bảng tier không có mục cho loại worker này, nên nó chạy model mặc định của chính nó.
+
 **Mọi thứ khác** là ACP chuẩn và được dò tự động:
 - **Mỗi ticket một phiên mới (mặc định).** Mỗi ticket chạy trong một phiên ACP mới (`session/new`) bên trong cùng tiến trình agent và không bao giờ dùng lại cho ticket khác. File `~/.ticket-channel/<actor>.session` cũ bị bỏ qua và xóa khi khởi động. Dùng `--reuse-session` để quay lại kiểu một phiên lâu dài (`session/load` khi `initialize` báo `loadSession`, lưu trong `--session-file`).
 - Thông báo và yêu cầu không biết được ghi log một lần rồi bỏ qua.
@@ -157,6 +161,8 @@ Nếu không đổi ngay được, thay đổi được báo là có hiệu lự
 `ts/claude-worker.ts` chạy mỗi ticket trong một phiên Claude Code headless mới (`claude -p`) thay cho một phiên tương tác dài. Watcher `channel.py` vẫn dùng cho coordinator tương tác. Nó kết nối như worker Codex: client `claude-worker` (loại phiên `claude`, nên broker gửi sự kiện dừng cho nó), cùng quy tắc ghim phiên, thoát mã 3 (reset) và 4 (bị ghim chỗ khác).
 
 **Khởi động** bằng launcher `deploy/bin/ticket-claude-worker` (cài vào `~/.local/bin/ticket-claude-worker`), thường qua `ticket-claude-worker@<actor>.service`. Launcher có cùng hợp đồng biến môi trường với `ticket-codex` và `ticket-gemini` (`TICKET_ACTOR`, `TICKET_BROKER`, `TICKET_TOKEN_FILE`, thư mục dự án là tham số 1 hoặc `TICKET_CWD`, `TICKET_RUNTIME`, `TICKET_TIMEOUT`) và cần thêm `CLAUDE_CODE_OAUTH_TOKEN`, token của lần đăng nhập sẵn có (hoặc `ANTHROPIC_API_KEY`), lấy từ file môi trường riêng của systemd (quyền 0600). Thiếu giá trị nào thì launcher thoát mã 2; nếu đủ, nó `exec` `bun run claude-worker` trong `TICKET_RUNTIME`. Worker chuyển token cho các phiên qua biến môi trường. Nó không đọc `~/.bashrc`, không in token và không bao giờ chạy `claude login`.
+
+**ask_master và tier.** Như mọi adapter, worker Claude cho mỗi phiên tool `ask_master` (một relay stdio truyền bằng `--mcp-config`, timeout cho mỗi server là 960000 ms; xem [docs/ask-master.md](docs/ask-master.md#the-worker-adapters), tiếng Anh), và chạy `tier` của ticket theo bảng tier Claude của người vận hành ([Mức model](#cài-plugin-claude-code)).
 
 - **Mỗi ticket:** một tiến trình `claude -p --input-format stream-json --output-format stream-json --verbose --session-id <uuid mới> --dangerously-skip-permissions --agents <subagent> --strict-mcp-config`, kèm `--model` và `--effort` khi người vận hành đã chọn. Nội dung ticket là tin nhắn đầu; kết quả của turn cuối là kết quả ticket.
 - **Chat trong lúc chạy ticket** được ghi vào stdin của phiên đó thành một turn nữa. Chat lúc rảnh mở một phiên chỉ để chat, giữ đến khi rảnh `--chat-idle` giây (mặc định 1800) hoặc một ticket bắt đầu.
