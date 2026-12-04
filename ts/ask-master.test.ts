@@ -249,6 +249,19 @@ describe("ask_master: who may ask, and the checks", () => {
     await broker.dispatch({ actor: "B" }, "finish_task", { id, status: "done", result: "ok" }, sessions.B);
   });
 
+  test("wait_seconds null or absent means the default 300 s", async () => {
+    const id = await running("B");
+    await age("B", 3600);
+    const nulled = await ask("B", { ticket_id: id, body: "null wait?", wait_seconds: null });
+    expect(nulled).toMatchObject({ ticket_id: id, master: "notified" });
+    expect(Date.parse(nulled.wait_until) - (await question(nulled.question_id)).asked_at.getTime()).toBe(300_000);
+    await answer({ question_id: nulled.question_id, body: "ok" });
+    await age("B", 31);
+    const absent = await ask("B", { ticket_id: id, body: "no wait given?" });
+    expect(Date.parse(absent.wait_until) - (await question(absent.question_id)).asked_at.getTime()).toBe(300_000);
+    await broker.dispatch({ actor: "B" }, "finish_task", { id, status: "done", result: "ok" }, sessions.B);
+  });
+
   test("limits: one open question per ticket (409 naming it), 5 per ticket, 30 s spacing (429 retry_after)", async () => {
     const id = await running("C");
     const first = await ask("C", { ticket_id: id, body: "first" });
