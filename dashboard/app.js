@@ -12,6 +12,7 @@ import {
   formatTokens, formatTokenMoney, ticketTokenMoney, tokenChartSeries, tokenModelOrder, tokenSeriesColor, tokenSeriesSlots, tokenShare,
   EVENT_SEVERITIES, NOTIFICATION_LEVELS, NOTIFICATION_MINIMUMS, OTHER_TOKEN_SERIES, notificationEventMuted,
 } from "./logic.js";
+import { createLeasesUI } from "./leases.js"; // g8 leases
 
 const $ = id => document.getElementById(id);
 /** Duration for the table: "—" when the ticket never started. */
@@ -288,7 +289,7 @@ async function api(path, { method = "GET", body } = {}) {
     showSignin();
     throw new ApiError(401, "Signed out");
   }
-  if (!response.ok) throw new ApiError(response.status, data?.error ?? `Request failed (HTTP ${response.status})`);
+  if (!response.ok) throw Object.assign(new ApiError(response.status, data?.error ?? `Request failed (HTTP ${response.status})`), { data }); // g8 leases: keep the body (409 conflicts)
   return data;
 }
 
@@ -303,6 +304,11 @@ function fail(error) {
   if (error instanceof ApiError && error.status === 401) return;
   toast(error.message, "error");
 }
+
+// g8 leases: the Leases view, worker line, ticket lease and assign conflicts live in leases.js.
+const leasesUI = createLeasesUI({ h, $, api, toast, confirmDialog, go, name, absolute, timeElement, statusPill, fail, state,
+  refreshOverview: () => refreshOverviewSoon(), reloadDetail: id => loadDetail(id),
+  onAssigned: ticket => { $("ticket-dialog").close(); toast(`Assigned ${ticket.id} to ${name(ticket.worker)}`); loadOverview().catch(fail); go(`#tickets/${encodeURIComponent(ticket.id)}`); } });
 
 // ------------------------------------------------------------------ sign-in
 
@@ -435,6 +441,7 @@ function onEvent(event) {
     filters.items.unshift(event);
     if (state.view === "history") renderHistory();
   }
+  leasesUI.onEvent(event); // g8 leases
 }
 
 function onMessage(message) {
@@ -601,6 +608,7 @@ function route() {
     if (notifications.data) renderTelegramPairing();
     loadNotifications();
     if ($("notification-log").open) loadNotificationLog();
+  } else if (state.view === "leases") { leasesUI.show(); // g8 leases
   } else if (state.view === "workers") {
     loadModelConfigs();
     loadRecent().then(renderWorkers).catch(fail);
@@ -623,6 +631,7 @@ function renderCurrent() {
   else if (state.view === "workers") renderWorkers();
   else if (state.view === "chat") renderChat();
   else if (state.view === "history") renderHistory();
+  else if (state.view === "leases") leasesUI.render(); // g8 leases
 }
 
 // ------------------------------------------------------------------ overview
@@ -866,7 +875,7 @@ function timelineItems(detail) {
       finished: `Finished as ${d.status ?? "?"}`,
       acked: `Acknowledged by ${name(event.actor)}`,
       stop: `Operator asked ${name(d.worker ?? detail.ticket.worker)} to stop`,
-    }[event.kind] ?? `${event.kind} (${name(event.actor)})`;
+    }[event.kind] ?? leasesUI.eventText(event) ?? `${event.kind} (${name(event.actor)})`; // g8 leases: eventText
     items.push({ at: event.at, kind: event.kind, status: d.status, text });
   }
   for (const message of detail.messages) {
@@ -904,6 +913,7 @@ function renderDetail() {
           ticket.created_at ? h("span", {}, "Assigned ", timeElement(ticket.created_at)) : h("span", { text: "Legacy ticket, no times" }))),
       h("button", { class: "button ghost small", type: "button", "aria-label": "Close details", text: "Close", onClick: () => go("#tickets") })),
     ticketTokenBreakdown(ticket.tokens),
+    leasesUI.ticketSection(ticket), // g8 leases
     h("section", {}, h("h4", { text: "Body" }), h("pre", { class: "box", text: ticket.body })),
     finished ? h("section", {}, h("h4", { text: "Result" }), h("pre", { class: "box", text: ticket.result ?? "(none)" })) : null,
     h("section", {}, h("h4", { text: "Timeline" }), timeline.length
@@ -1012,6 +1022,7 @@ function openTicketDialog({ id = "", worker = "", body = "" } = {}) {
   picker.value = worker || picker.options[0]?.value || "";
   $("ticket-body").value = body;
   $("ticket-error").textContent = "";
+  leasesUI.resetAssign(); // g8 leases
   for (const field of ["ticket-id", "ticket-body"]) delete $(field).dataset.touched;
   updateBodyCount();
   updateTicketAssignment();
@@ -1048,12 +1059,14 @@ $("ticket-form").addEventListener("submit", async event => {
   if (!body.trim() || body.length > 8000) { error.textContent = "Write instructions of 1 to 8000 characters."; $("ticket-body").focus(); return; }
   const force = $("ticket-force").checked;
   if (assigningTicket || !canAssign(assignmentEntry(worker), force)) return;
+  const paths = leasesUI.assignPaths(); // g8 leases
+  if (paths === false) return; // g8 leases
   error.textContent = "";
   assigningTicket = true;
   updateTicketAssignment();
   let unavailableResponse = false;
   try {
-    const ticket = await api("/api/tickets", { method: "POST", body: { id, worker, body, ...(force ? { force: true } : {}) } });
+    const ticket = await api("/api/tickets", { method: "POST", body: { id, worker, body, ...(force ? { force: true } : {}), ...(paths ? { paths } : {}) } }); // g8 leases: paths
     $("ticket-dialog").close();
     toast(`Assigned ${ticket.id} to ${name(ticket.worker)}`);
     loadOverview().catch(fail);
@@ -1064,6 +1077,7 @@ $("ticket-form").addEventListener("submit", async event => {
       assignmentConflict = { id: worker, available: false, reason: caught.message.slice(UNAVAILABLE_ERROR.length).trim() };
       $("ticket-force").checked = false;
       fillTicketAssignees();
+    } else if (leasesUI.handleAssignError(caught, { id, worker, body, paths })) { // g8 leases
     } else {
       error.textContent = caught.message;
     }
@@ -1195,6 +1209,7 @@ function workerCard(id, worker, entry = actorTag(id, worker, null)) {
           onClick: () => go(`#tickets/${encodeURIComponent(current)}`) })
         : "Idle")),
     availabilityStatus(worker),
+    leasesUI.workerLine(id, worker), // g8 leases
     modelConfigControls(id),
     h("ul", { class: `counts ${coordinator ? "two" : "four"}`, "aria-label": coordinator ? "Coordinator tickets" : "Recent tickets" },
       counts.map(([value, label]) => h("li", {}, h("strong", { text: value }), h("span", { text: label })))),
@@ -1863,6 +1878,7 @@ function eventDetails(event) {
     case "presence": return `${name(d.worker ?? event.actor)} ${d.online ? "connected" : "disconnected"}${d.client ? ` (${clientLabel(d.client)})` : ""}`;
     case "session_reset": return `Session pin removed${d.actor ? ` for ${name(d.actor)}` : ""}`;
     case "assign_forced": return `Forced onto ${name(d.worker)} by ${name(d.by)}: ${d.reason}`;
+    case "lease_forced": case "lease_released": return leasesUI.eventText(event); // g8 leases
     case "claimed": case "acked": return "";
     default: return Object.keys(d).length ? JSON.stringify(d) : "";
   }

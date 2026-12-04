@@ -499,6 +499,7 @@ export function telegramErrorText(message, submittedToken = "") {
 
 const DASHBOARD_SECTIONS = {
   overview: "Overview", tickets: "Tickets", workers: "Workers", chat: "Chat", history: "History", usage: "Usage", settings: "Settings",
+  leases: "Leases", // g8 leases
 };
 
 export function dashboardSection(hash) {

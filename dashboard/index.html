@@ -7,6 +7,7 @@
   <title>Ticket broker</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="leases.css"><!-- g8 leases -->
   <script src="theme.js"></script>
   <script type="module" src="app.js"></script>
 </head>
@@ -71,6 +72,7 @@
       <a href="#overview" data-tab="overview">Overview</a>
       <a href="#tickets" data-tab="tickets">Tickets</a>
       <a href="#workers" data-tab="workers">Workers</a>
+      <a href="#leases" data-tab="leases">Leases</a><!-- g8 leases -->
       <a href="#chat" data-tab="chat">Chat <span id="chat-unread" class="badge" hidden></span></a>
       <a href="#history" data-tab="history">History</a>
       <a href="#usage" data-tab="usage">Usage</a>
@@ -201,6 +203,12 @@
         </div>
       </section>
 
+      <!-- g8 leases: the Leases view, rendered by leases.js -->
+      <section id="view-leases" class="view" aria-labelledby="h-leases" hidden>
+        <h2 id="h-leases" class="sr-only">Leases</h2>
+        <div id="leases-root"></div>
+      </section>
+
       <section id="view-history" class="view" aria-labelledby="h-history" hidden>
         <h2 id="h-history" class="sr-only">History</h2>
         <form id="history-filters" class="filters filter-fields">
@@ -210,6 +218,7 @@
               <option>assigned</option><option>claimed</option><option>finished</option><option>acked</option>
               <option>message</option><option>note</option><option>stop</option><option>presence</option>
               <option>session_reset</option><option>session_rejected</option><option>assign_forced</option>
+              <option>lease_forced</option><option>lease_released</option><!-- g8 leases -->
             </select>
           </label>
           <label class="field-inline"><span>Actor</span><select id="history-actor"><option value="">All actors</option><option>operator</option></select></label>
@@ -427,6 +436,12 @@
       <label for="ticket-body">Instructions</label>
       <textarea id="ticket-body" name="body" rows="8" maxlength="8000" required aria-describedby="ticket-body-count"></textarea>
       <p id="ticket-body-count" class="muted small">0 / 8000</p>
+      <!-- g8 leases: optional paths and the lease conflict panel (leases.js) -->
+      <label for="ticket-paths">Paths <span class="muted small">(optional)</span></label>
+      <textarea id="ticket-paths" name="paths" rows="3" class="mono" spellcheck="false" autocomplete="off" aria-describedby="ticket-paths-help ticket-paths-error" placeholder="ts/core.ts&#10;dashboard/"></textarea>
+      <p id="ticket-paths-help" class="muted small">One glob per line (*, ** and ?); a trailing / is the whole folder. Another worker's active lease on these files is refused.</p>
+      <p id="ticket-paths-error" class="form-error" role="alert"></p>
+      <div id="ticket-lease-conflict" class="lease-conflict" role="alert" hidden></div>
       <p id="ticket-error" class="form-error" role="alert"></p>
       <div class="dialog-actions">
         <button class="button ghost" type="button" id="ticket-cancel">Cancel</button>
