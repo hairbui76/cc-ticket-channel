@@ -133,7 +133,7 @@ describe("channel.py", () => {
     expect(init.instructions).toContain("use force only on the operator's explicit instruction");
     const tools = (await rpc("tools/list")).tools as Json[];
     expect(tools.map(entry => entry.name).sort()).toEqual([
-      "ack_result", "assign_task", "get_task", "list_tasks", "list_workers", "release_lease", "reply",
+      "ack_result", "assign_task", "cancel_task", "get_task", "list_tasks", "list_workers", "reassign_task", "release_lease", "reply",
     ]);
     // File leases: assign_task takes paths, release_lease frees a lease, and the instructions state the policy.
     const assign = tools.find(entry => entry.name === "assign_task")!;
@@ -213,7 +213,8 @@ describe("channel.py", () => {
     expect(note.content).toBe("Operator note: Operator messaged B on t1: Please also run the linter");
     expect(note.meta).toEqual({ event: "message", message_id: String(id), ticket_id: "t1", sender: "operator", note: "true" });
     const names = ((await rpc("tools/list")).tools as Json[]).map(entry => entry.name).sort();
-    expect(names).toEqual(["ack_result", "assign_task", "get_task", "list_tasks", "list_workers", "release_lease", "reply"]);
+    expect(names).toEqual(["ack_result", "assign_task", "cancel_task", "get_task", "list_tasks", "list_workers", "reassign_task",
+      "release_lease", "reply"]);
   }, 60000);
 
   test("an unreachable /v1/me is capped: after the wait the role comes from TICKET_COORDINATOR, logged once", async () => {
@@ -241,8 +242,9 @@ describe("channel.py", () => {
       codeMode: true, identity: { actor: "master", coordinator: "master", label: "master", role: "coordinator" },
     });
     expect(init.instructions).toContain('ticket.call("reply"');
+    // A substring search: "assign_task" also finds reassign_task.
     expect((await tool("search_tools", { query: "assign_task" })).operations.map((entry: Json) => entry.name))
-      .toEqual(["assign_task"]);
+      .toEqual(["assign_task", "reassign_task"]);
     const found = await tool("search_tools", { query: "reply" });
     expect(found.operations.map((entry: Json) => entry.name)).toEqual(["reply"]);
     expect(found.operations[0].inputSchema.properties.ticket_id).toBeDefined();
@@ -670,6 +672,34 @@ describe("channel.py", () => {
     const code = await launch("A", { codeMode: true });
     const found = await code.tool("search_tools", { query: "assign" });
     expect(found.operations.find((entry: Json) => entry.name === "assign_task").inputSchema.properties.force.type).toBe("boolean");
+  }, 60000);
+
+  test("reassign_task and cancel_task: schemas, instructions, the direct tools and Code Mode", async () => {
+    const direct = await launch("A");
+    expect(direct.init.instructions).toContain("use reassign_task");
+    expect(direct.init.instructions).toContain("cancel_task with a reason; a running ticket is refused with 409, so ask the operator to Stop it");
+    const tools = Object.fromEntries(((await direct.rpc("tools/list")).tools as Json[]).map(entry => [entry.name, entry]));
+    expect(tools.reassign_task.inputSchema).toEqual({ type: "object", additionalProperties: false, required: ["id", "worker"],
+      properties: { id: expect.any(Object), worker: { type: "string", pattern: "[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
+        force: { type: "boolean", description: expect.stringContaining("operator's explicit instruction") } } });
+    expect(tools.cancel_task.inputSchema).toEqual({ type: "object", additionalProperties: false, required: ["id", "reason"],
+      properties: { id: expect.any(Object), reason: { type: "string", minLength: 1, maxLength: 500 } } });
+    expect(tools.reassign_task.description).toContain("running one is refused with 409");
+    expect(tools.cancel_task.description).toContain("\"cancelled\"");
+    await direct.tool("reassign_task", { id: "t1", worker: "C", force: true });
+    expect((await direct.broker.call("reassign_task")).body).toEqual({ id: "t1", worker: "C", force: true });
+    await direct.tool("cancel_task", { id: "t2", reason: "not needed" });
+    expect((await direct.broker.call("cancel_task")).body).toEqual({ id: "t2", reason: "not needed" });
+    const code = await launch("A", { codeMode: true });
+    const found = await code.tool("search_tools", { query: "cancel" });
+    expect(found.operations.map((entry: Json) => entry.name)).toContain("cancel_task");
+    expect((await code.tool("search_tools", { query: "reassign" })).operations.map((entry: Json) => entry.name)).toContain("reassign_task");
+    // Workers never get them.
+    const worker = await launch("B", { identity: { actor: "B", coordinator: "A", label: "A", role: "worker" } });
+    const names = ((await worker.rpc("tools/list")).tools as Json[]).map(entry => entry.name);
+    expect(names).not.toContain("reassign_task");
+    expect(names).not.toContain("cancel_task");
+    expect(worker.init.instructions).not.toContain("cancel_task");
   }, 60000);
 });
 

@@ -156,6 +156,23 @@ describe("/mcp: the lease policy and a conflict's details", () => {
     expect(toolsFor("B").map(t => t.name)).not.toContain("release_lease");
     expect(instructions("A")).toContain(LEASE_POLICY);
     expect(instructions("B")).not.toContain("release_lease");
+    // Goal 10: reassign_task and cancel_task, coordinator only.
+    const { REASSIGN_POLICY, CANCEL_POLICY } = await import("./mcp");
+    expect(tools.reassign_task.inputSchema).toEqual({ type: "object", additionalProperties: false, required: ["id", "worker"],
+      properties: { id: expect.any(Object), worker: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }, force: { type: "boolean" } } });
+    expect(tools.cancel_task.inputSchema).toEqual({ type: "object", additionalProperties: false, required: ["id", "reason"],
+      properties: { id: expect.any(Object), reason: { type: "string", minLength: 1, maxLength: 500 } } });
+    expect(tools.reassign_task.description).toContain(REASSIGN_POLICY);
+    expect(tools.cancel_task.description).toContain(CANCEL_POLICY);
+    for (const text of [instructions("A"), tools.execute.description]) {
+      expect(text).toContain("reassign_task");
+      expect(text).toContain("cancel_task");
+    }
+    expect(instructions("A")).toContain(REASSIGN_POLICY);
+    expect(instructions("A")).toContain(CANCEL_POLICY);
+    expect(toolsFor("B").map(t => t.name)).not.toContain("reassign_task");
+    expect(toolsFor("B").map(t => t.name)).not.toContain("cancel_task");
+    expect(instructions("B")).not.toContain("cancel_task");
     for (const phrase of ["paths", "follow-up", "at most 1", "split the work by files", "wip branches plus a merge ticket",
       "force only on the operator's explicit instruction", "release_lease"]) expect(LEASE_POLICY).toContain(phrase);
     const conflicts = [{ actor: "B", ticket: "t1", paths: ["ts/**"], status: "running" as const }];
@@ -190,13 +207,28 @@ describe("lease queries", () => {
     sql`INSERT INTO tickets(id,worker,body,status,acknowledged) VALUES (${id},${worker},'x',${status},${acknowledged})`;
 
   test("migration 10: the table, its checks and the active index", async () => {
-    expect((await sql`SELECT max(version)::int AS v FROM schema_migrations`)[0].v).toBe(10);
+    expect((await sql`SELECT version FROM schema_migrations WHERE version = 10`).length).toBe(1);
     expect((await sql`SELECT indexname FROM pg_indexes WHERE tablename='ticket_leases'`).map((r: any) => r.indexname).sort())
       .toEqual(["ticket_leases_active", "ticket_leases_pkey"]);
     await expect(sql`INSERT INTO ticket_leases(ticket_id,actor,paths) VALUES ('missing','B',${["x"]})`).rejects.toThrow();
     await ticket("t", "B");
     await expect(sql`INSERT INTO ticket_leases(ticket_id,actor,paths) VALUES ('t','B',${[]})`).rejects.toThrow();
     await expect(sql`INSERT INTO ticket_leases(ticket_id,actor,paths,release_reason) VALUES ('t','B',${["x"]},'acked')`).rejects.toThrow();
+  });
+
+  test("migration 11: a lease may be released as cancelled, of a cancelled ticket; other reasons and statuses are refused", async () => {
+    expect((await sql`SELECT max(version)::int AS v FROM schema_migrations`)[0].v).toBe(11);
+    await ticket("c", "B", "cancelled", true);
+    await expect(ticket("z", "B", "stopped")).rejects.toThrow();
+    await writeLease(sql, "c", "B", ["x/**"]);
+    expect(await releaseLease(sql, "c", "A", "cancelled")).toBe(true);
+    expect(await leaseOf(sql, "c")).toMatchObject({ active: false, reason: "cancelled", released_by: "A" });
+    await expect(sql`UPDATE ticket_leases SET release_reason='dropped' WHERE ticket_id='c'`).rejects.toThrow();
+    // A cancelled ticket counts as acknowledged: an unreleased lease of one is not active either.
+    await ticket("c2", "B", "cancelled", true);
+    await writeLease(sql, "c2", "B", ["y/**"]);
+    expect((await leaseOf(sql, "c2"))!.active).toBe(false);
+    expect(await conflictsWith(sql, "new", "C", ["y/a"])).toEqual([]);
   });
 
   test("active while queued, running or unacknowledged; released by release or ack; refreshed by a retry", async () => {

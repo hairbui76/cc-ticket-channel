@@ -97,7 +97,9 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   const minute = Number(process.env.TICKET_NOTIFY_MINUTE_MS);
   const scaled = Number.isInteger(minute) && minute >= 200 && minute < 60_000
     ? { minuteMs: minute, intervalMs: minute / 2, wakeMs: Math.min(1000, minute / 10) } : {};
-  const notifier = new Notifier({ sql, broker: broker.forNotifications(), publicUrl: remote.publicUrl ?? null, coordinatorLabel: remote.coordinatorLabel,
+  // last_seen of every connected watcher stays at most a minute old, also across a broker restart.
+  broker.startHeartbeat();
+  const notifier = new Notifier({ sql, broker, publicUrl: remote.publicUrl ?? null, coordinatorLabel: remote.coordinatorLabel,
     settings: () => telegram.settings(), deliver: notice => telegram.sendNotice(notice),
     lastSent: await telegram.recentKeys(Date.now() - 7 * 24 * 3600e3), ...scaled });
   await notifier.start();

@@ -25,6 +25,8 @@ export const MESSAGE_MAX = 12000;
 export const MCP_ACTIVE_MS = 5 * 60 * 1000;
 /** /mcp requests refresh the pin's last_seen_at at most this often. */
 export const MCP_TOUCH_MS = 30 * 1000;
+/** While a watcher is connected, its pin's last_seen_at is refreshed this often (one batched UPDATE). */
+export const HEARTBEAT_MS = 60 * 1000;
 
 export const RESET_RESULT = "Session reset by operator: the session that claimed this ticket was replaced. "
   + "Inspect the workspace before retrying.";
@@ -133,9 +135,20 @@ export type SessionInfo = {
   /** What the pinned session's connected watcher declared in X-Ticket-Capabilities (sorted; [] when not connected). */
   capabilities: string[];
 };
+/**
+ * online: a connected watcher or a recent /mcp pin. stopped: not online, and the actor's latest
+ * clean session release (released_sessions, the session_released event) is newer than its last
+ * online presence: no session has pinned the actor since (every online presence starts with a
+ * pin, and a pin clears released_sessions.stopped). offline: not online otherwise.
+ */
+export type WorkerState = "online" | "stopped" | "offline";
 export type Worker = {
   id: string; online: boolean; client: ClientKind | null; current_ticket: string | null;
   last_seen: string | null; session: SessionInfo | null; account: string | null; usage: Usage | null;
+  /** online, stopped (session released) or offline; see WorkerState. */
+  state: WorkerState;
+  /** When the clean release that stopped the worker happened (ISO); null unless state is "stopped". */
+  stopped_at: string | null;
   /** The desired and current model and effort, and whether they agree (ts/model-config.ts). */
   model_config: ModelConfigSummary;
 } & Availability;
@@ -192,11 +205,15 @@ export function usageRow(row: any): Usage {
 }
 
 const allTools = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "claim_task", "finish_task", "ack_result",
-  "release_lease", "reply"]);
+  "release_lease", "reassign_task", "cancel_task", "reply"]);
 export const aTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "ack_result",
-  "release_lease", "reply"]);
+  "release_lease", "reassign_task", "cancel_task", "reply"]);
+/** cancel_task's reason: 1..CANCEL_REASON_MAX characters. */
+export const CANCEL_REASON_MAX = 500;
 export const workerTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "claim_task", "finish_task", "reply"]);
 const missing = () => new RequestError(404, "Ticket not found");
+/** reassign_task and cancel_task on a ticket that is no longer queued. */
+const notQueued = (id: string, status: string) => new RequestError(409, `ticket ${id} is ${status}; use Stop for a running ticket`);
 
 function delivery({ id, worker, status }: EventRow): Delivery {
   return { id, worker, status, kind: status === "queued" ? "assigned" : status === "running" ? "recover" : "result" };
@@ -272,6 +289,7 @@ export class Broker {
   private mcpExpiry = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly mcpActiveMs: number;
   private readonly mcpTouchMs: number;
+  private heartbeatTimer?: ReturnType<typeof setInterval>;
   /** Called with the actor after each stored usage report (refreshUsage waits on them). */
   private usageStored = new Set<(actor: string) => void>();
   /** When the last usage refresh was accepted (epoch ms). */
@@ -423,7 +441,7 @@ export class Broker {
       // Each worker's active leases and queued tickets, so follow-ups can go to the lease holder.
       const leases = await leasesHeld(db);
       const depths = await queueDepths(db);
-      return { workers: (await this.workerList()).map(w => ({ id: w.id, online: w.online, account: w.account,
+      return { workers: (await this.workerList()).map(w => ({ id: w.id, online: w.online, state: w.state, stopped_at: w.stopped_at, account: w.account,
         usage: usageSummary(w.usage, now), available: w.available, reason: w.reason, kind: w.kind, until: w.until,
         since: w.since, warnings: w.warnings, model_config: w.model_config,
         leases: leases.get(w.id) ?? [], queue_depth: depths.get(w.id) ?? 0 })) };
@@ -464,13 +482,7 @@ export class Broker {
       if (existing && (existing.worker !== worker || existing.body !== body)) {
         throw new RequestError(409, "ID already belongs to a different assignment");
       }
-      if (!existing) {
-        const state = await this.availabilityOf(db, worker);
-        if (!state.available) {
-          if (args.force !== true) throw new RequestError(409, `worker unavailable: ${state.reason}`);
-          forced = state.reason;
-        }
-      }
+      if (!existing) forced = await this.checkAvailable(db, worker, args.force === true);
       // Leases: paths overlapping another actor's active lease are refused, unless forced. The
       // holder itself may take them (a follow-up). Assignments with paths take turns on a lock.
       // A retry of an acknowledged ticket is answered as before: no check, no lease.
@@ -478,19 +490,7 @@ export class Broker {
       let leaseForced: Conflict[] | null = null;
       if (leases) {
         await db`SELECT pg_advisory_xact_lock(${LEASE_LOCK})`;
-        const conflicts = await conflictsWith(db, id, worker, paths);
-        if (conflicts.length) {
-          if (args.force !== true) {
-            const holders = new Set(conflicts.map(c => c.actor));
-            let holder = null;
-            if (holders.size === 1) {
-              const [{ n }] = await db`SELECT count(*)::int AS n FROM tickets WHERE worker=${conflicts[0].actor} AND status='queued'`;
-              holder = { available: (await this.availabilityOf(db, conflicts[0].actor)).available, queued: n as number };
-            }
-            throw new LeaseConflict(conflicts, suggestion(conflicts, holder));
-          }
-          leaseForced = conflicts;
-        }
+        leaseForced = await this.checkLease(db, id, worker, paths, args.force === true);
       }
       if (existing) {
         // A retry keeps the lease, or refreshes its paths when they are sent again (audited when forced).
@@ -518,6 +518,10 @@ export class Broker {
       ctx.out.push({ type: "ticket", delivery: delivery({ id, worker, status: "queued" }) });
       return { ...ticketRow(created), paths };
     }
+    if (op === "reassign_task" || op === "cancel_task") {
+      if (!lead) throw new RequestError(403, "Coordinator only");
+      return op === "reassign_task" ? this.reassign(ctx, id, args, by) : this.cancel(ctx, id, args, by);
+    }
     const row = await this.lookup(db, id);
     if (!row || (!lead && row.worker !== actor)) throw missing();
     // The coordinator also sees the ticket's token usage (null when none was reported).
@@ -544,11 +548,13 @@ export class Broker {
     }
     if (row.worker !== actor) throw new RequestError(403, "Assigned worker only");
     if (op === "claim_task") {
+      // The worker is part of the condition: a reassignment may commit between the lookup and this update.
       const [claimed] = await db`UPDATE tickets SET status='running', claimed_at=now()
-        WHERE id=${id} AND status='queued' RETURNING body`;
+        WHERE id=${id} AND worker=${actor} AND status='queued' RETURNING body`;
       if (!claimed) {
         const current = await this.lookup(db, id);
-        return { claimed_now: false, status: current?.status ?? row.status };
+        if (!current || current.worker !== actor) throw missing();
+        return { claimed_now: false, status: current.status };
       }
       await this.event(ctx, "claimed", by, id);
       return { claimed_now: true, status: "running", body: claimed.body };
@@ -568,6 +574,95 @@ export class Broker {
       throw new RequestError(409, "Claim the ticket first; a final result is immutable");
     }
     return current;
+  }
+
+  /**
+   * assign_task's and reassign_task's availability check: null when the worker is available, else
+   * 409 "worker unavailable: <reason>", or the reason when force overrides it.
+   */
+  private async checkAvailable(db: Db, worker: string, force: boolean): Promise<string | null> {
+    const state = await this.availabilityOf(db, worker);
+    if (state.available) return null;
+    if (!force) throw new RequestError(409, `worker unavailable: ${state.reason}`);
+    return state.reason;
+  }
+
+  /**
+   * The lease check of assign_task and reassign_task (the caller holds LEASE_LOCK): paths that
+   * overlap another actor's active lease are a LeaseConflict (409 with conflicts and a suggestion)
+   * unless forced; the conflicts that force overrode are returned for lease_forced, else null.
+   */
+  private async checkLease(db: Db, ticket: string, worker: string, paths: readonly string[], force: boolean): Promise<Conflict[] | null> {
+    const conflicts = await conflictsWith(db, ticket, worker, paths);
+    if (!conflicts.length) return null;
+    if (force) return conflicts;
+    const holders = new Set(conflicts.map(c => c.actor));
+    let holder = null;
+    if (holders.size === 1) {
+      const [{ n }] = await db`SELECT count(*)::int AS n FROM tickets WHERE worker=${conflicts[0].actor} AND status='queued'`;
+      holder = { available: (await this.availabilityOf(db, conflicts[0].actor)).available, queued: n as number };
+    }
+    throw new LeaseConflict(conflicts, suggestion(conflicts, holder));
+  }
+
+  /**
+   * reassign_task {id, worker, force?}: move a queued ticket to another worker. The new worker
+   * must be available and the ticket's lease (if any) may not overlap any other active lease
+   * except the new worker's own: the old holder's other leases count too, as for assign_task;
+   * force overrides both (audited as assign_forced and lease_forced). The ticket's active lease
+   * moves with it. The new worker is notified like a new assignment; the old one no longer sees it.
+   */
+  private async reassign(ctx: Ctx, id: string, args: Record<string, unknown>, by: string): Promise<Ticket> {
+    const { db } = ctx;
+    const { worker } = args;
+    if (typeof worker !== "string" || worker === this.auth.coordinator || !this.auth.actors.has(worker)) {
+      throw new RequestError(400, "Unknown worker ID");
+    }
+    if (args.force !== undefined && typeof args.force !== "boolean") throw new RequestError(400, "force must be a boolean");
+    const force = args.force === true;
+    // The lease lock first (the order assign_task takes), then the ticket's row: the status
+    // decision, the lease check and the move are one atomic step.
+    await db`SELECT pg_advisory_xact_lock(${LEASE_LOCK})`;
+    const [locked] = await db`SELECT worker, status FROM tickets WHERE id=${id} FOR UPDATE`;
+    if (!locked) throw missing();
+    if (locked.status !== "queued") throw notQueued(id, locked.status);
+    const from = locked.worker as string;
+    if (from === worker) throw new RequestError(409, `ticket ${id} is already assigned to ${worker}`);
+    const unavailable = await this.checkAvailable(db, worker, force);
+    const [lease] = await db`SELECT paths FROM ticket_leases WHERE ticket_id=${id} AND released_at IS NULL`;
+    const leaseForced = lease ? await this.checkLease(db, id, worker, lease.paths, force) : null;
+    const [moved] = await db.unsafe(`UPDATE tickets SET worker=$2 WHERE id=$1 AND status='queued' RETURNING ${TICKET_COLUMNS}`,
+      [id, worker]);
+    if (!moved) throw notQueued(id, (await this.lookup(db, id))?.status ?? "missing");
+    if (lease) await db`UPDATE ticket_leases SET actor=${worker} WHERE ticket_id=${id} AND released_at IS NULL`;
+    await this.event(ctx, "ticket_reassigned", by, id, { ticket: id, from, to: worker, forced: unavailable !== null || leaseForced !== null });
+    if (unavailable !== null) await this.event(ctx, "assign_forced", by, id, { worker, reason: unavailable, by });
+    if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
+    ctx.out.push({ type: "ticket", delivery: delivery({ id, worker, status: "queued" }) });
+    return ticketRow(moved);
+  }
+
+  /**
+   * cancel_task {id, reason}: end a queued ticket as "cancelled", which counts as acknowledged and
+   * has no result (no finished event, nothing for the coordinator to ack). Its lease is released
+   * with reason "cancelled".
+   */
+  private async cancel(ctx: Ctx, id: string, args: Record<string, unknown>, by: string): Promise<Ticket> {
+    const { db } = ctx;
+    const reason = requiredText(args, "reason", CANCEL_REASON_MAX);
+    const [cancelled] = await db.unsafe(`UPDATE tickets SET status='cancelled', acknowledged=true, finished_at=now(), acked_at=now()
+      WHERE id=$1 AND status='queued' RETURNING ${TICKET_COLUMNS}`, [id]);
+    if (!cancelled) {
+      const current = await this.lookup(db, id);
+      if (!current) throw missing();
+      throw notQueued(id, current.status);
+    }
+    const ticket = ticketRow(cancelled);
+    await this.event(ctx, "ticket_cancelled", by, id, { ticket: id, worker: ticket.worker, reason, by });
+    if (await releaseLease(db, id, by, "cancelled")) {
+      await this.event(ctx, "lease_released", by, id, { ticket: id, worker: ticket.worker, reason: "cancelled" });
+    }
+    return ticket;
   }
 
   private async optionalTicket(db: Db, value: unknown): Promise<string | null> {
@@ -689,13 +784,13 @@ export class Broker {
       if (await this.sessionReleased(db, actor, session)) throw new RequestError(409, "session ended");
       const rows = await db`INSERT INTO actor_sessions(actor,session_id,kind) VALUES (${actor},${session},${kind})
         ON CONFLICT (actor) DO UPDATE SET last_seen_at=now() WHERE actor_sessions.session_id=EXCLUDED.session_id
-        RETURNING actor`;
-      if (!rows.length) return false;
+        RETURNING actor, last_seen_at`;
+      if (!rows.length) return { ok: false, at: iso((await db`SELECT now() AS at`)[0].at)! };
       await db`UPDATE released_sessions SET stopped=false WHERE actor=${actor} AND stopped`;
-      return true;
+      return { ok: true, at: iso(rows[0].last_seen_at)! };
     });
-    this.touch(actor);
-    if (pinned) {
+    this.touch(actor, pinned.at);
+    if (pinned.ok) {
       if (kind === "mcp") this.mcpActive(actor, session, now, same && now - seen!.at < this.mcpActiveMs);
       return;
     }
@@ -760,23 +855,6 @@ export class Broker {
     } else {
       await this.flush([{ type: "presence", actor }]);
     }
-  }
-
-  /** Notifier view only: a clean stop persists until the next pin. Dashboard presence stays literal. */
-  forNotifications(): Broker {
-    const workerList: Broker["workerList"] = async (ids, now) => {
-      const workers = await this.workerList(ids, now);
-      const rows = await this.sql`SELECT actor FROM released_sessions WHERE stopped`;
-      const stopped = new Set<string>(rows.map((row: { actor: string }) => row.actor));
-      return workers.filter(worker => !stopped.has(worker.id));
-    };
-    return new Proxy(this, {
-      get(target, property) {
-        if (property === "workerList") return workerList;
-        const value = Reflect.get(target, property);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
   }
 
   /**
@@ -953,9 +1031,46 @@ export class Broker {
     return kind === "mcp" && lastSeen !== null && Date.now() - new Date(lastSeen).getTime() < this.mcpActiveMs;
   }
 
-  touch(actor: string) {
+  /** Record that the actor was seen at `at`, a database time (now() of the write that saw it). */
+  touch(actor: string, at: string) {
     const current = this.presence.get(actor) ?? { online: false, client: null, last_seen: null, account: null };
-    this.presence.set(actor, { ...current, last_seen: new Date().toISOString() });
+    if (current.last_seen && current.last_seen >= at) return;
+    this.presence.set(actor, { ...current, last_seen: at });
+  }
+
+  /**
+   * The presence heartbeat: one batched UPDATE that sets last_seen_at=now() on the pins of all
+   * connected watchers, so last_seen is a liveness signal (at most HEARTBEAT_MS old while
+   * connected) that survives a broker restart. Each actor's later presence write (a disconnect)
+   * waits for it, so a disconnect's last_seen is never older than a heartbeat's.
+   */
+  heartbeat(): Promise<number> {
+    const live = [...this.connected.values()].filter((ws): ws is ServerWebSocket<Watcher> => !!ws);
+    if (!live.length) return Promise.resolve(0);
+    const actors = live.map(ws => ws.data.actor);
+    const update = (async () => {
+      const rows = await this.sql`UPDATE actor_sessions s SET last_seen_at=now()
+        FROM unnest(${actors}::text[], ${live.map(ws => ws.data.session)}::text[]) AS c(actor, session_id)
+        WHERE s.actor=c.actor AND s.session_id=c.session_id RETURNING s.actor, s.last_seen_at`;
+      for (const row of rows) if (this.connected.get(row.actor)) this.touch(row.actor, iso(row.last_seen_at)!);
+      return rows.length;
+    })();
+    for (const actor of actors) this.chainPresence(actor, () => update.then(() => undefined, () => undefined));
+    return update;
+  }
+
+  /** Run heartbeat() every intervalMs until stopHeartbeat(); a failed beat is logged by name. */
+  startHeartbeat(intervalMs = HEARTBEAT_MS) {
+    if (this.heartbeatTimer) return;
+    this.heartbeatTimer = setInterval(() => {
+      this.heartbeat().catch(error => console.error("Ticket broker heartbeat failed", error instanceof Error ? error.name : "Unknown error"));
+    }, intervalMs);
+    this.heartbeatTimer.unref?.();
+  }
+
+  stopHeartbeat() {
+    clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = undefined;
   }
 
   /**
@@ -1078,11 +1193,16 @@ export class Broker {
     const usage = await this.usageByActor();
     const pins = new Map<string, SessionInfo>((await this.sql`SELECT * FROM actor_sessions`).map((r: any) => [r.actor, this.sessionInfo(r, usage)]));
     const configs = await this.loadModelConfigs();
+    // At most one row per actor (a partial unique index); a pin clears it.
+    const stopped = new Map<string, string>((await this.sql`SELECT actor, released_at FROM released_sessions WHERE stopped`)
+      .map((r: any) => [r.actor, iso(r.released_at)!]));
     return ids.map(id => {
       const p = this.presenceOf(id, pins.get(id) ?? null);
       const latest = usage.get(id) ?? null;
+      const stoppedAt = p.online ? null : stopped.get(id) ?? null;
       return { id, online: p.online, client: p.client, current_ticket: current.get(id) ?? null,
         last_seen: p.last_seen, session: pins.get(id) ?? null, account: p.account, usage: latest,
+        state: p.online ? "online" as const : stoppedAt ? "stopped" as const : "offline" as const, stopped_at: stoppedAt,
         model_config: this.modelConfigSummary(id, p.online, configs),
         ...availability({ online: p.online, pinned: pins.has(id), usage: latest, lastSeen: p.last_seen }, now) };
     });
@@ -1097,9 +1217,12 @@ export class Broker {
 
   /** Queue a presence change behind the actor's earlier ones, so rows keep connect/disconnect order. */
   private presenceChange(ws: ServerWebSocket<Watcher>, online: boolean): Promise<void> {
-    const { actor } = ws.data;
+    return this.chainPresence(ws.data.actor, () => this.writePresence(ws, online));
+  }
+
+  private chainPresence(actor: string, write: () => Promise<void>): Promise<void> {
     const next = (this.presenceChains.get(actor) ?? Promise.resolve())
-      .then(() => this.writePresence(ws, online))
+      .then(write)
       .catch(error => console.error("Ticket broker presence failed", error instanceof Error ? error.name : "Unknown error"));
     this.presenceChains.set(actor, next);
     void next.then(() => { if (this.presenceChains.get(actor) === next) this.presenceChains.delete(actor); });
@@ -1108,17 +1231,24 @@ export class Broker {
 
   private async writePresence(ws: ServerWebSocket<Watcher>, online: boolean) {
     const { actor, client, session, account } = ws.data;
-    // Each connect of the pinned session records the account it reports (null when it sends none).
-    if (online) {
-      const [pin] = await this.sql`UPDATE actor_sessions SET account=${account}
-        WHERE actor=${actor} AND session_id=${session} RETURNING actor`;
-      // A release may commit after /v1/events pinned but before the upgrade callback runs.
-      if (!pin && await this.sessionReleased(this.sql, actor, session)) {
-        ws.close(4000, "session ended");
-        return;
-      }
+    // A connect and a disconnect both set the pin's last_seen_at; last_seen is the database's now()
+    // (the same clock as the heartbeat), also when there is no pin. Each connect of the pinned
+    // session records the account it reports (null when it sends none).
+    const [row] = online
+      ? await this.sql`WITH pin AS (UPDATE actor_sessions SET account=${account}, last_seen_at=now()
+          WHERE actor=${actor} AND session_id=${session} RETURNING actor)
+          SELECT now() AS at, EXISTS (SELECT 1 FROM pin) AS pinned`
+      : await this.sql`WITH pin AS (UPDATE actor_sessions SET last_seen_at=now()
+          WHERE actor=${actor} AND session_id=${session} RETURNING actor)
+          SELECT now() AS at, EXISTS (SELECT 1 FROM pin) AS pinned`;
+    // A release may commit after /v1/events pinned but before the upgrade callback runs.
+    if (online && !row.pinned && await this.sessionReleased(this.sql, actor, session)) {
+      ws.close(4000, "session ended");
+      return;
     }
-    this.presence.set(actor, { online, client, last_seen: new Date().toISOString(), account });
+    const at = iso(row.at)!;
+    const previous = this.presence.get(actor)?.last_seen;
+    this.presence.set(actor, { online, client, last_seen: previous && previous > at ? previous : at, account });
     await this.presenceAudit.submit(`${actor}\n${session}`, suppressed => this.audit("presence", actor,
       { worker: actor, online, client, ...(suppressed ? { suppressed } : {}) }));
     await this.flush([{ type: "presence", actor }]);

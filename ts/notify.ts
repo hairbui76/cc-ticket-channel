@@ -122,6 +122,14 @@ const TIMED_KEY = /^(offline|long|unacked):/;
 /** Events and messages are re-read this many ids back, for transactions that commit out of id order. */
 const LOOKBACK_IDS = 200;
 const BLOCKED_KINDS = new Set(["credits", "billing", "quota", "rate_limit"]);
+/** No worker_offline evaluation this long after the broker starts (scaled with minuteMs), so reconnecting workers are not reported. */
+export const STARTUP_GRACE_MS = 90_000;
+
+/** The worker and the period start of an offline:<worker>:<ISO time> key. */
+function offlineKey(key: string): { name: string; since: string } | null {
+  const match = /^offline:(.+):(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)$/.exec(key);
+  return match ? { name: match[1], since: match[2] } : null;
+}
 
 /**
  * Removes secrets from free text, ported from cleanMessage (ts/codex-usage.ts) but keeping line
@@ -173,11 +181,13 @@ const AVAILABILITY_WORDS: Record<string, string> = {
 
 export type NotifierOptions = {
   sql: Sql;
+  /** The broker itself: list_workers' state tells a clean stop from an outage. */
   broker: Broker;
   /** The broker's --public-url origin; null means texts carry no link. */
   publicUrl: string | null;
   settings: () => Promise<NotifySettings>;
   deliver: (notice: Notice) => Promise<unknown>;
+  /** The clock of every rule (tests inject one); by default the database's now(), read once per scan. */
   now?: () => number;
   /** Milliseconds between scans (default 30 s). */
   intervalMs?: number;
@@ -191,7 +201,7 @@ export type NotifierOptions = {
   minuteMs?: number;
   /** Environment values to redact from texts (default process.env). */
   env?: Record<string, string | undefined>;
-  /** When this broker process started (default: when the notifier is constructed, at broker start). */
+  /** When this broker process started (default: the database's now() at the first scan, at broker start). */
   startedAt?: number;
   log?: (line: string) => void;
 };
@@ -202,15 +212,16 @@ export class Notifier {
   private readonly sql: Sql;
   private readonly broker: Broker;
   private readonly base: string | null;
-  private readonly now: () => number;
+  private readonly now?: () => number;
   private readonly intervalMs: number;
   private readonly wakeMs: number;
   private readonly minuteMs: number;
   private readonly retryAfterMs: number;
   private readonly lastSent: Map<string, number>;
   private readonly log: (line: string) => void;
-  /** No offline period starts before this: presence from before the broker started is unknown. */
-  private readonly startedAt: number;
+  /** The broker's start: worker_offline is not evaluated within the startup grace after it. */
+  private startedAt?: number;
+  private readonly graceMs: number;
   private initialized = false;
   private eventFloor = 0;
   private eventCursor = 0;
@@ -228,6 +239,8 @@ export class Notifier {
   private offlineSince = new Map<string, string>();
   /** Offline notices delivered for a period that has not ended (offline:<worker>:<since>). */
   private offlineSent = new Set<string>();
+  /** Per worker, the start of the latest offline period announced before this process (the delivery log). */
+  private loggedOffline = new Map<string, string>();
   private sentTimes: number[] = [];
   /** Notices to try again (Telegram took none of them), by key. */
   private retries = new Map<string, { notice: Notice; due: number; giveUpAt: number }>();
@@ -246,14 +259,22 @@ export class Notifier {
     this.sql = options.sql;
     this.broker = options.broker;
     this.base = options.publicUrl ? options.publicUrl.replace(/\/+$/, "") + "/dashboard/" : null;
-    this.now = options.now ?? Date.now;
+    this.now = options.now;
     this.intervalMs = options.intervalMs ?? 30_000;
     this.wakeMs = options.wakeMs ?? 1000;
     this.minuteMs = options.minuteMs ?? MINUTE_MS;
     this.retryAfterMs = RETRY_AFTER_MS / MINUTE_MS * this.minuteMs;
     this.lastSent = options.lastSent ?? new Map();
     this.log = options.log ?? (line => console.error(line));
-    this.startedAt = options.startedAt ?? this.now();
+    this.startedAt = options.startedAt;
+    this.graceMs = STARTUP_GRACE_MS / MINUTE_MS * this.minuteMs;
+  }
+
+  /** The time of a scan: the injected clock, else the database's now() (the clock last_seen is written with). */
+  private async clock(): Promise<number> {
+    if (this.now) return this.now();
+    const [{ now }] = await this.sql`SELECT now() AS now`;
+    return Date.parse(iso(now)!);
   }
 
   private get coordinator() { return this.broker.auth.coordinator; }
@@ -310,6 +331,16 @@ export class Notifier {
     this.messageFloor = this.messageCursor = Number(messages);
     // Keys sent before (the delivery log) count as handled for the timed conditions.
     for (const key of this.lastSent.keys()) this.handled.add(key);
+    // The latest offline notice per worker that went out before this process: the same period
+    // (the same last_seen) is not announced again, and its back-online notice still follows.
+    for (const key of this.lastSent.keys()) {
+      const parsed = offlineKey(key);
+      if (!parsed) continue;
+      const { name, since } = parsed;
+      if (this.lastSent.has(`online:${name}:${since}`)) continue;
+      if ((this.loggedOffline.get(name) ?? "") < since) this.loggedOffline.set(name, since);
+    }
+    for (const [name, since] of this.loggedOffline) this.offlineSent.add(`offline:${name}:${since}`);
     this.initialized = true;
   }
 
@@ -318,7 +349,8 @@ export class Notifier {
     let settings = this.lastSettings;
     try { settings = this.lastSettings = normalizeNotifySettings(await this.options.settings()); }
     catch (error) { this.fail("settings", error); }
-    const now = this.now();
+    const now = await this.clock();
+    this.startedAt ??= now;
     await this.flushSummary(settings, now);
     const notices: Notice[] = [];
     this.active.clear();
@@ -335,6 +367,14 @@ export class Notifier {
     // Conditions that ended (finished, acked, back online) or are switched off are forgotten; the
     // cooldown still holds their keys. After a failed step nothing is forgotten.
     if (!failed) for (const key of this.handled) if (!this.active.has(key)) this.handled.delete(key);
+    // Offline notices of periods that no longer exist (from the delivery log) are forgotten once evaluated.
+    if (!failed && !this.inGrace(now)) {
+      for (const key of this.offlineSent) {
+        const name = offlineKey(key)?.name;
+        if (!name || key !== `offline:${name}:${this.offlineSince.get(name)}`) this.offlineSent.delete(key);
+      }
+      this.loggedOffline.clear();
+    }
     // Older notices first: due retries go before this scan's new ones.
     notices.unshift(...this.dueRetries(notices, now, failed));
     for (const notice of notices) await this.send(notice, settings, now);
@@ -405,10 +445,21 @@ export class Notifier {
     }
     const notices: Notice[] = [];
     const rule = settings.events.worker_offline;
+    const grace = this.inGrace(now);
+    // Within the startup grace, offline conditions already handled (the delivery log) stay handled.
+    if (grace) for (const key of this.handled) if (key.startsWith("offline:")) this.active.add(key);
     for (const worker of workers) {
       const name = worker.id;
       if (name === this.coordinator) continue;
-      notices.push(...this.offline(worker, rule, counts.get(name) ?? { queued: 0, running: 0 }, now));
+      // A clean stop (session released) is not an outage: no worker_offline, and its period ends
+      // without a back-online notice. The worker's availability is not tracked until it is back.
+      if (worker.state === "stopped") {
+        const stored = this.offlineSince.get(name);
+        if (stored !== undefined) this.offlineSent.delete(`offline:${name}:${stored}`);
+        this.offlineSince.delete(name);
+        continue;
+      }
+      if (!grace) notices.push(...this.offline(worker, rule, counts.get(name) ?? { queued: 0, running: 0 }, now));
       // Offline (not connected and not pinned) never changes the availability state.
       if (worker.kind === "offline") continue;
       const previous = this.availState.get(name);
@@ -434,23 +485,33 @@ export class Notifier {
     return notices;
   }
 
+  /** Within the startup grace after the broker's start (when no worker_offline is evaluated). */
+  private inGrace(now: number): boolean {
+    return now - (this.startedAt ?? now) < this.graceMs;
+  }
+
   /**
-   * worker_offline: a worker that is not connected (list_workers' online is false, pinned or not)
-   * while it has queued or running tickets, for the whole threshold without a break. The period
-   * starts at the later of when it was last connected or seen and this broker's start (presence
-   * before a restart was not observed), else at the first scan that saw it disconnected. Being seen
-   * again ends the period: a scan that finds it connected, or a last_seen later than the period's
-   * start (a reconnect between scans). An ended period sends a back-online notice if an offline
-   * notice went out for it; a later disconnect starts a new period and its timer from zero.
+   * worker_offline: a worker that is not connected (list_workers' state is "offline", pinned or
+   * not) while it has queued or running tickets, for the whole threshold without a break. A
+   * stopped worker (a clean release) is never reported, and nothing is evaluated within the
+   * startup grace. The period starts at the worker's last_seen, which the broker's heartbeat keeps
+   * at most a minute old while it is connected and a disconnect sets, all in database time; the
+   * notice key offline:<worker>:<last_seen> is therefore the same after a broker restart, and the
+   * delivery log keeps it from being sent twice. A worker never seen (no pin, nothing in this
+   * process) continues the period last announced for it, else is offline since the broker start
+   * (it has not been seen since; the grace still lets it reconnect first). Being seen again ends the period: a scan that finds it connected, or a
+   * last_seen later than the period's start (a reconnect between scans). An ended period sends a
+   * back-online notice if an offline notice went out for it; a later disconnect starts a new
+   * period and its timer from zero.
    */
   private offline(worker: Worker, rule: NotifySettings["events"]["worker_offline"],
                   { queued, running }: { queued: number; running: number }, now: number): Notice[] {
     const name = worker.id;
     const notices: Notice[] = [];
     const stored = this.offlineSince.get(name);
-    const seenAt = worker.last_seen ?? worker.since;
+    const seenAt = worker.last_seen ?? (worker.kind === "offline" ? worker.since : null);
     const seen = seenAt ? Date.parse(seenAt) : NaN;
-    const from = Number.isNaN(seen) ? undefined : Math.max(seen, this.startedAt);
+    const from = Number.isNaN(seen) ? undefined : seen;
     if (stored !== undefined && (worker.online || (from !== undefined && from > Date.parse(stored)))) {
       this.offlineSince.delete(name);
       const sent = this.offlineSent.delete(`offline:${name}:${stored}`);
@@ -461,7 +522,8 @@ export class Notifier {
     }
     if (worker.online) return notices;
     const since = this.offlineSince.get(name)
-      ?? new Date(from ?? Math.max(now, this.startedAt)).toISOString();
+      ?? (from !== undefined ? new Date(from).toISOString()
+        : this.loggedOffline.get(name) ?? new Date(Math.min(this.startedAt ?? now, now)).toISOString());
     this.offlineSince.set(name, since);
     const key = `offline:${name}:${since}`;
     if (!rule.enabled || queued + running === 0 || now - Date.parse(since) <= rule.minutes * this.minuteMs) return notices;
