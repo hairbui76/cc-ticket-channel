@@ -32,10 +32,10 @@ beforeAll(async () => {
   const init = Bun.spawnSync(["bun", "ts/broker.ts", "init", "--keys", keys,
     "--worker", "B", "--worker", "C", "--worker", "X", "--worker", "M", "--worker", "Y", "--worker", "Q",
     "--worker", "R", "--worker", "S", "--worker", "O", "--worker", "K", "--worker", "L", "--worker", "G", "--worker", "U", "--worker", "V",
-    "--worker", "TC", "--worker", "TX", "--worker", "TG"],
+    "--worker", "TC", "--worker", "TX", "--worker", "TG", "--worker", "CL"],
     { cwd: root });
   expect(init.exitCode).toBe(0);
-  tokens = Object.fromEntries(["A", "B", "C", "X", "M", "Y", "Q", "R", "S", "O", "K", "L", "G", "U", "V", "TC", "TX", "TG"]
+  tokens = Object.fromEntries(["A", "B", "C", "X", "M", "Y", "Q", "R", "S", "O", "K", "L", "G", "U", "V", "TC", "TX", "TG", "CL"]
     .map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
   dbUrl = await createTestDatabase("e2e");
   broker = await startBroker(keys, dbUrl, dir);
@@ -823,3 +823,100 @@ test("token usage end to end: real client reports, separate money, attribution, 
     await sql.close();
   }
 }, 90_000);
+
+describe("claude worker end to end", () => {
+  /** The real Claude worker (ts/claude-worker.ts) on the fake `claude -p` (ts/testing/fake-claude.ts). */
+  const claudeLog = join(dir, "claude.log");
+  const fake = join(dir, "fake-claude");
+  const tokenFile = join(dir, "CL.claude.token");
+  const work = join(dir, "CL-work");
+  const logged = (event: string): Json[] => existsSync(claudeLog)
+    ? readFileSync(claudeLog, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(entry => entry.event === event) : [];
+  const sessionOf = (entry: Json) => entry.args[entry.args.indexOf("--session-id") + 1] as string;
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  function claudeWorker() {
+    if (!existsSync(fake)) {
+      writeFileSync(fake, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-claude.ts")}" "$@"\n`);
+      chmodSync(fake, 0o700);
+      writeFileSync(tokenFile, tokens.CL + "\n", { mode: 0o600 });
+      mkdirSync(work, { recursive: true });
+    }
+    const child = Bun.spawn(["bun", "ts/claude-worker.ts", "--actor", "CL", "--broker", base, "--token-file", tokenFile, "--cwd", work,
+      "--claude", fake, "--state-dir", join(dir, "CL-state"), "--stop-grace", "1"],
+      { cwd: root, env: { ...cleanEnv(), FAKE_CLAUDE_LOG: claudeLog, FAKE_CLAUDE_SLOW_MS: "2500",
+        CLAUDE_CODE_OAUTH_TOKEN: "fixture-oauth-value" }, stdout: "inherit", stderr: "inherit" });
+    stops.push(async () => { child.kill("SIGKILL"); await child.exited; });
+    return child;
+  }
+  const ticket = async (id: string) => (await api("GET", `/api/tickets/${id}`)).ticket;
+  const finished = (id: string) => until(async () => { const t = await ticket(id); return t.status !== "running" && t.status !== "queued" && t; },
+    `${id} finished`, 30000);
+  const assign = (id: string, body: string) => api("POST", "/api/tickets", { id, worker: "CL", body, force: true });
+
+  test("fresh session per ticket, chat, stop, subagents, token remainders, SIGTERM release and a fresh start", async () => {
+    const worker = claudeWorker();
+    await until(async () => (await pin("CL"))?.online && (await pin("CL")).kind === "claude", "CL online as a claude session");
+    const first = (await pin("CL")).session_id_short;
+
+    // Two tickets, two sessions.
+    await assign("cl-1", "subagent first");
+    expect(await finished("cl-1")).toMatchObject({ status: "done", result: "Done: subagent first" });
+    await assign("cl-2", "second");
+    expect(await finished("cl-2")).toMatchObject({ status: "done", result: "Done: second" });
+    const starts = logged("start");
+    expect(starts).toHaveLength(2);
+    expect(sessionOf(starts[0])).not.toBe(sessionOf(starts[1]));
+    expect(starts.every(entry => entry.env.length === 0 && entry.configDir === join(dir, "CL-state", "claude-worker-home"))).toBe(true);
+
+    // Chat during a ticket reaches that ticket's session.
+    await assign("cl-3", "slow work");
+    await until(() => logged("start").length === 3, "the third session");
+    await api("POST", "/api/messages", { peer: "CL", body: "also check the docs", ticket_id: "cl-3" });
+    expect(await finished("cl-3")).toMatchObject({ status: "done", result: "Done: also check the docs" });
+    const third = logged("start")[2].pid;
+    expect(logged("message").filter(entry => entry.pid === third).map(entry => entry.text)).toEqual(["slow work", "also check the docs"]);
+    expect((await thread("CL")).some((m: any) => m.sender === "CL" && m.body === "Message delivered to ticket cl-3's session.")).toBe(true);
+
+    // A stop from the broker is a stop event for a claude-worker; the session's process is gone afterwards.
+    await assign("cl-4", "slow");
+    await until(() => logged("start").length === 4, "the fourth session");
+    expect(await api("POST", "/api/workers/CL/stop", { ticket_id: "cl-4" })).toEqual({ ok: true, delivered: "stop" });
+    expect(await finished("cl-4")).toMatchObject({ status: "failed", result: "Stopped by operator" });
+    expect(alive(logged("start")[3].pid)).toBe(false);
+
+    // Model config: next_turn with the hard and bulk subagents.
+    const config = (await api("GET", "/api/model-config")).find((row: any) => row.actor === "CL");
+    expect(config.reported).toMatchObject({ applies: "next_turn", subagents: [{ role: "hard", model: "opus", effort: "high" },
+      { role: "bulk", model: "sonnet", effort: "high" }] });
+
+    // Tokens: per message, and the subagent remainder of the first session as <session>:rest:<model>.
+    const sql = connect(dbUrl, 1);
+    try {
+      const rest = `${sessionOf(starts[0])}:rest:claude-sonnet-5-5`;
+      const rows = await until(async () => {
+        const found = await sql`SELECT key, ticket_id, model, input, output FROM token_events WHERE actor='CL' ORDER BY id`;
+        return found.some((row: any) => row.key === rest) && found;
+      }, "the remainder event");
+      expect(rows.find((row: any) => row.key === rest)).toMatchObject({ ticket_id: "cl-1", model: "claude-sonnet-5-5", input: "500", output: "50" });
+      expect(rows.filter((row: any) => row.ticket_id === "cl-1").map((row: any) => row.key).sort())
+        .toEqual([`${sessionOf(starts[0])}:msg_fake_1_${starts[0].pid}`, rest].sort());
+    } finally { await sql.close(); }
+
+    // SIGTERM during a ticket: reported failed "worker stopped", the pin released, exit 0, nothing left behind.
+    await assign("cl-5", "grandchild slow");
+    await until(() => logged("start").length === 5, "the fifth session");
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+    expect(await ticket("cl-5")).toMatchObject({ status: "failed", result: "worker stopped" });
+    expect(await pin("CL")).toBeUndefined();
+    expect((await events("kind=session_released")).some((e: any) => e.actor === "CL" && e.data.actor === "CL")).toBe(true);
+    for (const entry of logged("start")) expect(alive(entry.pid)).toBe(false);
+
+    // A fresh start pins without an operator reset.
+    claudeWorker();
+    await until(async () => (await pin("CL"))?.online && (await pin("CL")).kind === "claude", "CL online again");
+    expect((await pin("CL")).session_id_short).not.toBe(first);
+    await assign("cl-6", "after restart");
+    expect(await finished("cl-6")).toMatchObject({ status: "done", result: "Done: after restart" });
+  }, 120_000);
+});
