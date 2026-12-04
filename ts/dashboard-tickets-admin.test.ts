@@ -14,7 +14,7 @@ const { availabilityBadge }: any = await import(join(root, "dashboard", "logic.j
 const { leaseRefresh }: any = await import(join(root, "dashboard", "leases.js"));
 const {
   FINISHED_STATUSES, REASON_MAX, STOPPED_LABEL, adminConflict, cancelBody, cancelConfirmText, createTicketsAdminUI, forceReassignText,
-  isFinished, isStopped, needsAck, reassignBody, reassignChoices, reassignFollowUp, sinceText, stoppedText, ticketAdminActions,
+  isFinished, isStopped, needsAck, reassignBody, reassignChoices, reassignFollowUp, releasedText, sinceText, stoppedText, ticketAdminActions,
   ticketEventText, ticketOf, unavailableReason,
 } = admin;
 
@@ -45,6 +45,19 @@ describe("event text", () => {
       .toBe("Coordinator cancelled t-2 (Coordinator): Not needed");
     expect(ticketEventText(event({ worker: "w" }))).toBe("master cancelled t-2 (w)");
     expect(ticketEventText(event(undefined))).toBe("master cancelled t-2 (?)");
+  });
+
+  test("session_released names the reason: a clean stop, or a crash that leaves the worker offline", () => {
+    const event = (data: unknown) => ({ kind: "session_released", actor: "worker2-codex", ticket_id: null, data });
+    expect(releasedText(event({ actor: "worker2-codex", failed_tickets: [], reason: "stop" })))
+      .toBe("worker2-codex released its session (clean stop)");
+    expect(releasedText(event({ actor: "master", failed_tickets: ["t-1", "t-2"], reason: "crash" }), name))
+      .toBe("Coordinator released its session (crash, offline); failed: t-1, t-2");
+    // Before Goal 10 the event had no reason: no claim either way.
+    expect(releasedText(event({ actor: "worker2-codex", failed_tickets: [] }))).toBe("worker2-codex released its session");
+    expect(releasedText(event({ reason: "other" }))).toBe("worker2-codex released its session");
+    expect(releasedText(event(null))).toBe("worker2-codex released its session");
+    expect(releasedText({ kind: "session_reset", data: {} })).toBeNull();
   });
 
   test("other kinds are left to the caller", () => {
@@ -213,6 +226,7 @@ describe("hooks", () => {
       "needsAck(ticket) ? h(\"button\"",
       "...adminUI.detailButtons(ticket), // g10 admin",
       'case "ticket_reassigned": case "ticket_cancelled": return adminUI.eventText(event); // g10 admin',
+      'case "session_released": return adminUI.releasedText(event); // g10 admin',
       "const status = adminUI.stoppedText(worker) ?? presenceText(worker, relative); // g10 admin",
     ]) expect(app).toContain(hook);
     // The ticket detail still never renders a literal null: the admin buttons are spread, never null.

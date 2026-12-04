@@ -1,6 +1,6 @@
 // Ticket admin in the dashboard (Goal 10): reassign or cancel a queued ticket, the "cancelled"
-// status, the history and timeline text of those events, and the "stopped (session released)"
-// worker state. The broker API: POST /api/tickets/:id/reassign {worker, force?} and
+// status, the history and timeline text of those events, the "stopped (session released)" worker
+// state and the session_released reason in History. The broker API: POST /api/tickets/:id/reassign {worker, force?} and
 // POST /api/tickets/:id/cancel {reason}, each 200 with the ticket or 409 {error, conflicts?, suggestion?}
 // (docs/leases.md). A cancelled ticket is acknowledged, has no result, and its lease is released with
 // reason "cancelled". list_workers, /api/overview workers and the SSE presence worker carry state
@@ -127,6 +127,19 @@ export function ticketEventText(event, name = id => id) {
     return `${by} cancelled ${ticket} (${name(d.worker ?? "?")}): ${d.reason ?? ""}`.replace(/: $/, "");
   }
   return null;
+}
+
+/**
+ * History text for session_released, or null for other kinds. Since Goal 10 the event's reason
+ * tells a clean stop ("stop": the worker shows Stopped) from a crash ("crash": the worker stays
+ * offline). Older events have no reason and make no claim either way.
+ */
+export function releasedText(event, name = id => id) {
+  if (event?.kind !== "session_released") return null;
+  const d = event.data ?? {};
+  const why = d.reason === "stop" ? " (clean stop)" : d.reason === "crash" ? " (crash, offline)" : "";
+  const failed = Array.isArray(d.failed_tickets) && d.failed_tickets.length ? `; failed: ${d.failed_tickets.join(", ")}` : "";
+  return `${name(d.actor ?? event.actor ?? "?")} released its session${why}${failed}`;
 }
 
 // ------------------------------------------------------------------ DOM
@@ -325,6 +338,7 @@ export function createTicketsAdminUI(ctx) {
       ].filter(Boolean);
     },
     eventText: event => ticketEventText(event, name),
+    releasedText: event => releasedText(event, name),
     stoppedText: worker => stoppedText(worker),
     /** A queued ticket changed elsewhere while its dialog is open: close the dialog (its buttons are gone). */
     onDetail(ticket) {

@@ -78,16 +78,27 @@ this order.
    then reconnect `plugin:ticket-channel:watcher` with `/mcp`, or restart that session. `/plugin`
    shows 0.11.0, and the coordinator's tools include `reassign_task` and `cancel_task`. The remote
    `/mcp` endpoint is part of the broker: after step 1 its `initialize` reports `0.11.0`.
-3. **Runtime and adapters on each worker VM, while idle.** The adapters changed. They now track
-   each agent's process tree (`ts/proc-tree.ts`), so a stop also ends the agent's escaped
-   descendants. Update `~/ctc-runtime` to the same commit and run
-   `bun install --frozen-lockfile`. Then restart each adapter unit, one actor at a time:
+3. **Runtime and adapters on each worker VM, while idle.** The adapters changed in two ways:
+   - **Process tree:** they track each agent's process tree (`ts/proc-tree.ts`), so a stop also
+     ends the agent's escaped descendants;
+   - **Release reason:** they send `POST /v1/session/release` with `{"reason": "stop"}` on a clean
+     stop (SIGTERM or SIGINT, exit 0) and `{"reason": "crash"}` after a crash or fatal error (Codex:
+     its App Server died; Gemini: a fatal error). Claude releases only on a signal, so always as
+     `"stop"`. Only `"stop"` makes the worker `stopped`. A crash, or a release with no reason, still
+     frees the pin, but the worker stays `offline` and `worker_offline` can fire.
+
+   Update `~/ctc-runtime` to the same commit and run `bun install --frozen-lockfile`. Then restart
+   each adapter unit, one actor at a time:
    - **Idle first:** on the dashboard, check that the actor has no running ticket. If it has one,
      let it finish. A restart stops the running ticket as "worker stopped".
    - **Restart:** `systemctl --user restart ticket-codex@<actor>` (likewise `ticket-gemini@` and
-     `ticket-claude-worker@`). The clean stop releases the pin, and the new process pins a fresh
-     session without an operator reset.
-   - **Check:** the worker card shows "Stopped (session released)" briefly, then online again.
+     `ticket-claude-worker@`). The release frees the pin, and the new process pins a fresh session
+     without an operator reset.
+   - **Check:** the worker card is online again within seconds. This first restart is stopped by
+     the **old** adapter, which releases with no reason, so the card shows it briefly as offline
+     (History: "released its session", no suffix), not as Stopped. That is expected. Because the
+     worker is idle and back within the threshold, no `worker_offline` notice is sent. From now on
+     a restart shows "Stopped (session released)" briefly, and History says "(clean stop)".
 4. **Post-checks** with throwaway ticket IDs:
    - **Reassign:** assign a test ticket with no paths to a busy worker, so it stays queued, and
      reassign it to another worker from the ticket detail. History shows `ticket_reassigned`, and
@@ -99,9 +110,11 @@ this order.
      assigned again, so use a new ID for new work;
    - **Coordinator:** `list_workers` gives each worker `state` and `stopped_at`. A
      `reassign_task` or `cancel_task` on a running ticket is refused with 409;
-   - **Worker state:** after `systemctl --user stop` of one idle worker unit, its card and
-     `/api/overview` show `state: "stopped"` with `stopped_at`, live, and no `worker_offline`
-     notice is sent. After `systemctl --user start`, it is `online` again;
+   - **Worker state:** after `systemctl --user stop` of one idle worker unit (a new adapter now),
+     its card and `/api/overview` show `state: "stopped"` with `stopped_at`, live, History shows
+     "<actor> released its session (clean stop)", and no `worker_offline` notice is sent. After
+     `systemctl --user start`, it is `online` again. Do not provoke a crash on production: a
+     crash release reads "(crash, offline)" in History, and the card stays offline;
    - **No leftovers:** after that stop, no agent process is left without its adapter. Each
      adapter marks its agents with `CLAUDE_WORKER_SESSION_TAG` in their environment. This prints
      the marked processes whose parent is neither marked nor an adapter, so it prints nothing
@@ -119,8 +132,8 @@ this order.
      done
      ```
    - **Notifier:** after the broker restart, no `worker_offline` notice arrives for workers that
-     reconnected (nothing is evaluated in the first 90 s), and an outage that was already
-     announced before the restart is not announced again.
+     reconnected, and an outage that was already announced before the restart is not announced
+     again (see the grace rule below).
 5. **Rollback.**
    - **Broker:** stop the broker, deploy the previous broker commit, then start it. Leave migration
      11 and its constraints in place; never revert them by hand. Tickets cancelled in between stay
@@ -130,13 +143,26 @@ this order.
    - **Plugin:** going back to 0.10.0 only removes `reassign_task` and `cancel_task` from the
      coordinator's tools. Reconnect with `/mcp`.
    - **Adapters:** the previous runtime commit works against either broker. Restart the units
-     while idle, as in step 3.
+     while idle, as in step 3. Against the Goal 10 broker, old adapters release with no reason, so
+     each clean stop counts as a crash: the worker shows offline instead of Stopped, and a stopped
+     worker with queued tickets is reported by `worker_offline` after the threshold.
    - **Upgrading again:** the new broker sees migration 11 as done and starts without migrating.
 
 **Notifier behaviour (Goal 10).** The broker refreshes each connected watcher's `last_seen` every
-60 s (one batched `UPDATE`), so `worker_offline` counts from `last_seen` again and its notice key
-is the same after a restart. A cleanly stopped worker (`state: "stopped"`) is never reported. A
-worker that crashed (it exits non-zero) still frees its pin, but stays `offline` and is reported.
+60 s (one batched `UPDATE`, never two at once, 15 s statement timeout), so `worker_offline` counts
+from `last_seen` again and its notice key is the same after a restart. A cleanly stopped worker
+(release reason `"stop"`, `state: "stopped"`) is never reported. A worker that crashed (release
+reason `"crash"` or none; it exits non-zero) still frees its pin, but stays `offline` and is
+reported like any outage.
+
+**The startup grace rule.** For 90 s after the broker starts, `worker_offline` is not judged for
+a worker that may still be reconnecting: one never seen, one last seen within 10 s before the start
+or later, or one last seen within 10 s of the last other actor (the broker went down under them
+all). A worker last seen earlier on its own was already down before this broker started: it is
+judged at once, so a restart loop cannot keep postponing its notice. The outage clock survives
+restarts (an operator reset keeps the removed pin's `last_seen_at` in its `session_reset` event),
+an outage announced before the restart is not announced again, and its back-online notice still
+comes when the worker returns within the grace.
 
 ## Plugin files
 
@@ -258,7 +284,10 @@ the adapter, which stops cleanly within the unit's 30 s `TimeoutStopSec`.
   History shows "released its session (clean stop)". The next start pins a new session without an
   operator reset. Until then `list_workers` and the overview report the actor with `state:
   "stopped"` and `stopped_at` (Goal 10), and no offline notification is sent.
-- **Failure:** `Restart=on-failure` retries after 10 s.
+- **Failure:** `Restart=on-failure` retries after 10 s. An adapter that crashes (Codex: its App
+  Server died; Gemini: a fatal error) still releases its pin, with reason `"crash"`: History shows
+  "released its session (crash, offline)", the actor stays `offline` (not `stopped`), and
+  `worker_offline` fires as for any outage. The retry pins a fresh session without a reset.
 - **Exit 3** (the operator reset the pin) and **exit 4** (pinned by another session) are not retried
   (`RestartPreventExitStatus=3 4`). Resolve the pin on the dashboard, then
   `systemctl --user start` the instance.

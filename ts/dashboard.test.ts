@@ -629,7 +629,7 @@ describe("static UI", () => {
     const css = readFileSync(join(dashboard, "app.css"), "utf8");
     expect(app).toContain('h("p", { class: "model-config-subagents", hidden: true })');
     expect(app).toContain("subagentsText(entry?.reported?.subagents)");
-    expect(app).toContain('case "session_released": return `${name(d.actor ?? event.actor)} released its session (clean stop)`');
+    expect(app).toContain('case "session_released": return adminUI.releasedText(event); // g10 admin');
     expect(app).toContain("A message starts a fresh chat-only session");
     expect(app).not.toContain("is an idle Codex worker");
     expect(css).toMatch(/@media \(width < 720px\) \{\n  \.model-config-subagents \{ overflow: hidden; white-space: nowrap; text-overflow: ellipsis;/);

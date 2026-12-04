@@ -262,7 +262,7 @@ fixture("ingress-notes", "worker2-codex", "Document the staging ingress annotati
 tickets.get("ingress-notes").lease = { paths: ["deploy/ingress/README.md"], created_at: start - 45 * MINUTE, released_at: null, released_by: null, reason: null };
 addEvent("lease_forced", "operator", "ingress-notes", { ticket: "ingress-notes", worker: "worker2-codex",
   conflicts: [{ actor: "C", ticket: "ssl-renew", paths: ["deploy/ingress/**", "deploy/certs/staging.pem"], status: "running" }] }, start - 45 * MINUTE);
-addEvent("session_released", "worker2-codex", null, { actor: "worker2-codex", failed_tickets: [] }, start - 40 * MINUTE);
+addEvent("session_released", "worker2-codex", null, { actor: "worker2-codex", session_id_short: "c0dex123", failed_tickets: [], reason: "stop" }, start - 40 * MINUTE);
 actors.B.current = "dashboard-ui";
 actors.C.current = "ssl-renew";
 
