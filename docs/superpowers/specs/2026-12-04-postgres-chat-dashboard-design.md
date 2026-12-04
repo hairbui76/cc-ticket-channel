@@ -135,6 +135,9 @@ integers (`bigint`).
     rules (surrounding spaces are trimmed; UTF-8 bytes are decoded). An invalid value is ignored
     (treated as absent), never an error. Each connect of the pinned session stores the value, or
     null when none was sent, in `actor_sessions.account` (migration 2).
+    Clients send it on every (re)connect upgrade only, never on `/v1/tools/*` calls, and never send
+    a token or key in it; the two clients in this repository send printable ASCII only (an email
+    address or "API key") and omit the header when they have no valid label.
   - Existing events are unchanged: `{id, worker, status, kind: assigned|recover|result}`.
   - New event `message`:
     `{kind:"message", message_id, peer, sender, body, ticket_id|null, note:boolean, at}`.
