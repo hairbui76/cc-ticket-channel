@@ -726,7 +726,8 @@ class Worker {
       });
       ws.on("error", reject);
       ws.on("close", code => {
-        if (code === CLOSE_SESSION_RESET) this.endSession("reset");
+        // After this worker's own release the broker closes the socket with the same code: that is no reset.
+        if (code === CLOSE_SESSION_RESET && !this.stopping) this.endSession("reset");
         clearInterval(heartbeat);
         clearInterval(modelPoll);
         if (this.modelConnection === ws) this.modelConnection = undefined;

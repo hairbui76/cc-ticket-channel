@@ -32,10 +32,10 @@ beforeAll(async () => {
   const init = Bun.spawnSync(["bun", "ts/broker.ts", "init", "--keys", keys,
     "--worker", "B", "--worker", "C", "--worker", "X", "--worker", "M", "--worker", "Y", "--worker", "Q",
     "--worker", "R", "--worker", "S", "--worker", "O", "--worker", "K", "--worker", "L", "--worker", "G", "--worker", "U", "--worker", "V",
-    "--worker", "TC", "--worker", "TX", "--worker", "TG", "--worker", "CL"],
+    "--worker", "TC", "--worker", "TX", "--worker", "TG", "--worker", "CL", "--worker", "CX", "--worker", "GM"],
     { cwd: root });
   expect(init.exitCode).toBe(0);
-  tokens = Object.fromEntries(["A", "B", "C", "X", "M", "Y", "Q", "R", "S", "O", "K", "L", "G", "U", "V", "TC", "TX", "TG", "CL"]
+  tokens = Object.fromEntries(["A", "B", "C", "X", "M", "Y", "Q", "R", "S", "O", "K", "L", "G", "U", "V", "TC", "TX", "TG", "CL", "CX", "GM"]
     .map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
   dbUrl = await createTestDatabase("e2e");
   broker = await startBroker(keys, dbUrl, dir);
@@ -163,7 +163,7 @@ function codexWorker(actor: string, env: Record<string, string> = {}) {
   (async () => { for await (const c of child.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(c); })();
   const stop = async () => { child.kill(); await child.exited; };
   stops.push(stop);
-  return { stop, exited: child.exited, stderr: () => stderr };
+  return { stop, exited: child.exited, stderr: () => stderr, kill: (signal: NodeJS.Signals) => child.kill(signal) };
 }
 
 const codexRequests = (method: string): Json[] => existsSync(codexLog)
@@ -923,4 +923,92 @@ describe("claude worker end to end", () => {
     await assign("cl-6", "after restart");
     expect(await finished("cl-6")).toMatchObject({ status: "done", result: "Done: after restart" });
   }, 120_000);
+});
+
+describe("clean stop end to end: Codex and Gemini workers", () => {
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const ticket = async (id: string) => (await api("GET", `/api/tickets/${id}`)).ticket;
+  const finished = (id: string) => until(async () => { const t = await ticket(id); return t.status !== "running" && t.status !== "queued" && t; },
+    `${id} finished`, 30000);
+  const running = (id: string) => until(async () => (await ticket(id)).status === "running", `${id} running`);
+  const released = async (actor: string) => (await events("kind=session_released")).filter((e: any) => e.actor === actor && e.data.actor === actor);
+
+  test("Codex: SIGTERM during a ticket exits 0 (not 3), releases the pin, and a fresh start pins without a reset", async () => {
+    const subagents = { FAKE_CODEX_SUBAGENTS: "gpt-6.2-sol,gpt-6.1-terra" };
+    const worker = codexWorker("CX", subagents);
+    await until(async () => (await pin("CX"))?.online && (await pin("CX")).kind === "codex", "CX online as a codex session");
+    const first = (await pin("CX")).session_id_short;
+    const config = (await api("GET", "/api/model-config")).find((row: any) => row.actor === "CX");
+    expect(config.reported.applies).toBe("next_turn");
+    expect(config.reported.subagents).toEqual([{ role: "sol", model: "gpt-6.2-sol", effort: "medium" },
+      { role: "terra", model: "gpt-6.1-terra", effort: "high" }]);
+
+    await api("POST", "/api/tickets", { id: "cx-1", worker: "CX", body: "hold", force: true });
+    await running("cx-1");
+    const appServer = await until(() => codexRequests("turn/start").find(e => e.params?.input?.[0]?.text?.includes("cx-1"))
+      ?? codexRequests("turn/start").at(-1), "the cx-1 turn");
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+    expect(worker.stderr()).not.toContain("Session was reset by the operator");
+    expect(await ticket("cx-1")).toMatchObject({ status: "failed", result: "worker stopped" });
+    expect(await pin("CX")).toBeUndefined();
+    expect(await released("CX")).toHaveLength(1);
+    expect(alive(appServer.pid)).toBe(false);
+
+    const again = codexWorker("CX", subagents);
+    await until(async () => (await pin("CX"))?.online, "CX online again");
+    expect((await pin("CX")).session_id_short).not.toBe(first);
+    await api("POST", "/api/tickets", { id: "cx-2", worker: "CX", body: "quick", force: true });
+    expect(await finished("cx-2")).toMatchObject({ status: "done" });
+    again.kill("SIGTERM");
+    expect(await again.exited).toBe(0);
+    expect(await released("CX")).toHaveLength(2);
+  }, 90_000);
+
+  test("Gemini: SIGTERM during a ticket exits 0 (not 3), releases the pin, and a fresh start pins without a reset", async () => {
+    const agent = join(dir, "fake-gemini-stop");
+    writeFileSync(agent, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-acp.ts")}" "$@"\n`);
+    chmodSync(agent, 0o700);
+    const log = join(dir, "acp-stop.log");
+    const tokenFile = join(dir, "GM.gemini.token");
+    writeFileSync(tokenFile, tokens.GM + "\n", { mode: 0o600 });
+    const work = join(dir, "GM-work");
+    mkdirSync(work, { recursive: true });
+    const start = () => {
+      let stderr = "";
+      const child = Bun.spawn(["bun", "ts/gemini-worker.ts", "--actor", "GM", "--broker", base, "--token-file", tokenFile,
+        "--cwd", work, "--gemini", agent, "--session-file", join(dir, "state", "GM.session")],
+        // The gemini profile: the default (agy) would also run `agy usage` and `agy models`, which must never reach a real agy.
+        { cwd: root, env: { ...cleanEnv(), TICKET_AGENT_PROFILE: "gemini", FAKE_ACP_LOG: log, GEMINI_CLI_HOME: join(dir, "gemini-home-stop") },
+          stdout: "inherit", stderr: "pipe" });
+      (async () => { for await (const c of child.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(c); })();
+      stops.push(async () => { child.kill("SIGKILL"); await child.exited; });
+      return { child, stderr: () => stderr };
+    };
+    const agentPids = () => existsSync(log) ? [...new Set(readFileSync(log, "utf8").split("\n")
+      .flatMap(line => { try { return [JSON.parse(line).pid as number]; } catch { return []; } }))] : [];
+
+    const worker = start();
+    await until(async () => (await pin("GM"))?.online && (await pin("GM")).kind === "gemini", "GM online as a gemini session");
+    const first = (await pin("GM")).session_id_short;
+    await api("POST", "/api/tickets", { id: "gm-1", worker: "GM", body: "hold", force: true });
+    await running("gm-1");
+    await until(() => existsSync(log) && readFileSync(log, "utf8").includes("session/prompt"), "the gm-1 prompt");
+    worker.child.kill("SIGTERM");
+    expect(await worker.child.exited).toBe(0);
+    expect(worker.stderr()).not.toContain("Session was reset by the operator");
+    expect(await ticket("gm-1")).toMatchObject({ status: "failed", result: "worker stopped" });
+    expect(await pin("GM")).toBeUndefined();
+    expect(await released("GM")).toHaveLength(1);
+    for (const pid of agentPids()) expect(alive(pid)).toBe(false);
+
+    const again = start();
+    await until(async () => (await pin("GM"))?.online, "GM online again");
+    expect((await pin("GM")).session_id_short).not.toBe(first);
+    await api("POST", "/api/tickets", { id: "gm-2", worker: "GM", body: "quick", force: true });
+    expect(await finished("gm-2")).toMatchObject({ status: "done" });
+    again.child.kill("SIGTERM");
+    expect(await again.child.exited).toBe(0);
+    expect(await released("GM")).toHaveLength(2);
+  }, 90_000);
 });
