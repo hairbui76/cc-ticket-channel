@@ -512,6 +512,8 @@ describe("gemini worker", () => {
     const finishCall = broker.calls.find(c => c.tool === "finish_task" && c.body.id === "st1");
     expect(finishCall?.body).toEqual({ id: "st1", status: "failed", result: "worker stopped" });
     expect(broker.releases).toHaveLength(1);
+    // A deliberate stop: the broker records the worker as stopped (no worker_offline).
+    expect(broker.releases[0].body).toEqual({ reason: "stop" });
     expect(broker.releases[0].headers["x-ticket-session"]).toBe(wsSession);
     expect(broker.releases[0].headers["x-ticket-actor"]).toBe(ACTOR);
     expect(broker.releases[0].headers["x-ticket-client"]).toBe("gemini-worker");

@@ -603,7 +603,8 @@ export class Worker {
     this.tokens.stop();
     await this.trackRelease(async () => {
       try {
-        const status = await this.post("session/release", {});
+        // shutdown() runs only on SIGTERM/SIGINT: a deliberate stop (the broker marks the worker stopped).
+        const status = await this.post("session/release", { reason: "stop" });
         report(status === 200 ? "Released the session." : `Session release answered HTTP ${status}.`);
         return status === 200;
       } catch {

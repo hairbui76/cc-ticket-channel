@@ -219,13 +219,16 @@ describe("session pins", () => {
 
   test("release requires the owning session, fails running work and lets a fresh session pin", async () => {
     const old = sessions.D;
-    const release = (actor: string, session: string, token = tokens[actor]) => fetch(base + "/v1/session/release", {
-      method: "POST", headers: { authorization: "Bearer " + token, "x-ticket-session": session },
-    });
+    // A deliberate clean stop (SIGTERM or an operator stop): the worker sends reason "stop".
+    const release = (actor: string, session: string, token = tokens[actor], body: string = JSON.stringify({ reason: "stop" })) =>
+      fetch(base + "/v1/session/release", {
+        method: "POST", headers: { authorization: "Bearer " + token, "x-ticket-session": session, "content-type": "application/json" }, body,
+      });
     expect((await release("D", old, "invalid")).status).toBe(401);
     expect((await fetch(base + "/v1/session/release", { method: "POST", headers: { authorization: "Bearer " + tokens.D } })).status).toBe(400);
     expect((await release("D", old)).status).toBe(409);
     expect((await api("GET", "/api/sessions")).find((pin: any) => pin.actor === "D")).toBeUndefined();
+    for (const body of ['{"reason":"later"}', "[]", "not json"]) expect((await release("D", old, tokens.D, body)).status).toBe(400);
 
     await present("C");
     const claude = await watch("D", "claude-worker", { "x-ticket-account": "claude-test-account" });
@@ -269,7 +272,7 @@ describe("session pins", () => {
     const audits = (await api("GET", "/api/events?kind=session_released&actor=D")).events;
     expect(audits).toHaveLength(1);
     expect(audits[0]).toMatchObject({ actor: "D", ticket_id: null,
-      data: { actor: "D", session_id_short: old.slice(0, 8), failed_tickets: ["release-running"] } });
+      data: { actor: "D", session_id_short: old.slice(0, 8), failed_tickets: ["release-running"], reason: "stop" } });
     for (const path of ["/v1/events", "/v1/tools/list_tasks", "/v1/usage", "/v1/tokens", "/v1/model-config"]) {
       const stale = await fetch(base + path, {
         ...(path === "/v1/events" ? {} : { method: "POST", body: "{}" }),

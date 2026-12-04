@@ -198,6 +198,8 @@ class Worker {
   private idleExpiry?: ReturnType<typeof setTimeout>;
   private shutdownTask?: Promise<void>;
   private stopping = false;
+  /** Set by fail() (the App Server died): the shutdown's release is a crash, not a clean stop. */
+  private crashed = false;
   /**
    * The broker closes the socket with 4000 both for an operator reset and after this worker's own
    * POST /v1/session/release. Only a release that answered ok makes a 4000 close ours; one that comes
@@ -817,7 +819,9 @@ class Worker {
     try {
       try { await this.session.stop(); } catch { report("Could not close the Codex App Server cleanly."); }
       if (job) await this.cleanupPost("v1/tools/finish_task", { id: job.id, status: "failed", result: "worker stopped" });
-      await this.trackRelease(() => this.cleanupPost("v1/session/release", {}));
+      // Only a deliberate stop is "stop" (the broker marks the worker stopped); after an App Server
+      // crash the pin is still freed, as a "crash", so the worker stays offline and alerts fire.
+      await this.trackRelease(() => this.cleanupPost("v1/session/release", { reason: this.crashed ? "crash" : "stop" }));
     } finally {
       this.abort.abort();
     }
@@ -825,6 +829,7 @@ class Worker {
 
   /** The App Server died: report the running ticket if possible, then stop the worker. */
   async fail() {
+    this.crashed = true;
     this.queue.length = 0;
     const settled = Promise.allSettled([this.processing, this.chat]);
     const limit = new AbortController();

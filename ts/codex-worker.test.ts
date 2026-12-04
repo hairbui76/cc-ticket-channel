@@ -246,6 +246,9 @@ describe("codex worker", () => {
     expect(String(finished.body.result)).toContain("Codex App Server exited");
     expect(requests("initialize")).toHaveLength(1);
     expect(await stderr()).toContain("Not respawning");
+    // A crash still frees the pin (a restart needs no reset), but as a crash: the broker keeps the
+    // worker offline (not stopped), so worker_offline still fires.
+    expect(broker.releases.map(release => release.body)).toEqual([{ reason: "crash" }]);
   }, 30000);
 
   test("reports any App Server error as a failed ticket and goes on", async () => {
@@ -1206,6 +1209,7 @@ describe("Codex context lifecycle", () => {
     expect(finished.body).toEqual({ id: "shutdown", status: "failed", result: "worker stopped" });
     expect(broker.releases).toHaveLength(1);
     const [release] = broker.releases;
+    expect(release.body).toEqual({ reason: "stop" });
     expect(release.headers["x-ticket-session"]).toBe(broker.upgrades[0]["x-ticket-session"]);
     expect(release.headers["x-ticket-client"]).toBe("codex-worker");
     expect(release.at).toBeGreaterThanOrEqual(finished.at);

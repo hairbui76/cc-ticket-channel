@@ -27,6 +27,8 @@ export const MCP_ACTIVE_MS = 5 * 60 * 1000;
 export const MCP_TOUCH_MS = 30 * 1000;
 /** While a watcher is connected, its pin's last_seen_at is refreshed this often (one batched UPDATE). */
 export const HEARTBEAT_MS = 60 * 1000;
+/** The heartbeat's statement timeout: a stalled beat fails and the next tick tries again. */
+export const HEARTBEAT_TIMEOUT_MS = 15 * 1000;
 
 export const RESET_RESULT = "Session reset by operator: the session that claimed this ticket was replaced. "
   + "Inspect the workspace before retrying.";
@@ -212,6 +214,11 @@ export const aTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "l
 export const CANCEL_REASON_MAX = 500;
 export const workerTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "claim_task", "finish_task", "reply"]);
 const missing = () => new RequestError(404, "Ticket not found");
+/**
+ * The lease lock (re-entrant within a transaction). Every coordinator ticket write takes it before
+ * it touches a ticket row, so a Code Mode batch of several writes cannot deadlock with another.
+ */
+const leaseLock = async (db: Db) => { await db`SELECT pg_advisory_xact_lock(${LEASE_LOCK})`; };
 /** reassign_task and cancel_task on a ticket that is no longer queued. */
 const notQueued = (id: string, status: string) => new RequestError(409, `ticket ${id} is ${status}; use Stop for a running ticket`);
 
@@ -270,6 +277,21 @@ export class RefreshLimited extends RequestError {
   constructor(readonly retryAfter: number) { super(429, "usage refresh limited"); }
 }
 
+/** Why a /v1 session released its pin: a deliberate clean stop, or a crash or fatal error. */
+export type ReleaseReason = "stop" | "crash";
+
+/** The body of POST /v1/session/release: {} or {reason: "stop" | "crash"}; none means "crash". */
+export function parseReleaseBody(text: string): ReleaseReason | undefined {
+  if (!text.trim()) return undefined;
+  let body: unknown;
+  try { body = JSON.parse(text); } catch { throw new RequestError(400, "Invalid JSON"); }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) throw new RequestError(400, "Expected a JSON object");
+  const { reason } = body as { reason?: unknown };
+  if (reason === undefined) return undefined;
+  if (reason !== "stop" && reason !== "crash") throw new RequestError(400, 'reason must be "stop" or "crash"');
+  return reason;
+}
+
 export function clientKind(value: string | null): ClientKind {
   if (value === "claude-channel" || (value !== null && Object.hasOwn(autonomousClients, value))) return value as ClientKind;
   return "unknown";
@@ -290,6 +312,12 @@ export class Broker {
   private readonly mcpActiveMs: number;
   private readonly mcpTouchMs: number;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
+  /** The heartbeat in flight: a tick while it runs is skipped, so beats never pile up under a DB stall. */
+  private heartbeatRunning?: Promise<number>;
+  private readonly heartbeatTimeoutMs: number;
+  /** Per actor, when it was last seen before this process (loadSeenBefore), loaded once. */
+  private seenBefore?: Promise<Map<string, string>>;
+  private seenBeforeMap?: Map<string, string>;
   /** Called with the actor after each stored usage report (refreshUsage waits on them). */
   private usageStored = new Set<(actor: string) => void>();
   /** When the last usage refresh was accepted (epoch ms). */
@@ -304,7 +332,9 @@ export class Broker {
 
   constructor(readonly sql: Sql, readonly auth: Auth, private engine = new CodeEngine(),
               options: { auditWindowMs?: number; mcpActiveMs?: number; mcpTouchMs?: number;
-                         usageRefreshWaitMs?: number; usageRefreshEveryMs?: number; tokensEventMs?: number } = {}) {
+                         usageRefreshWaitMs?: number; usageRefreshEveryMs?: number; tokensEventMs?: number;
+                         heartbeatTimeoutMs?: number } = {}) {
+    this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS;
     const window = options.auditWindowMs ?? AUDIT_WINDOW_MS;
     this.mcpActiveMs = options.mcpActiveMs ?? MCP_ACTIVE_MS;
     this.mcpTouchMs = options.mcpTouchMs ?? MCP_TOUCH_MS;
@@ -421,8 +451,8 @@ export class Broker {
 
   // ---------- ticket operations ----------
 
-  private async lookup(db: Db, id: string): Promise<Ticket | undefined> {
-    const [row] = await db.unsafe(`SELECT ${TICKET_COLUMNS} FROM tickets WHERE id=$1`, [id]);
+  private async lookup(db: Db, id: string, forUpdate = false): Promise<Ticket | undefined> {
+    const [row] = await db.unsafe(`SELECT ${TICKET_COLUMNS} FROM tickets WHERE id=$1${forUpdate ? " FOR UPDATE" : ""}`, [id]);
     return row ? ticketRow(row) : undefined;
   }
 
@@ -478,20 +508,20 @@ export class Broker {
       // New work only goes to an available worker; force overrides on the operator's instruction.
       // A retry of an existing ticket ID is answered as before, whatever the worker's state.
       let forced: string | null = null;
-      const existing = await this.lookup(db, id);
+      // The lease lock first, then the ticket's row (the order of every coordinator ticket write): a
+      // retry reads the current assignee, not one that a concurrent reassignment is moving.
+      await leaseLock(db);
+      const existing = await this.lookup(db, id, true);
       if (existing && (existing.worker !== worker || existing.body !== body)) {
         throw new RequestError(409, "ID already belongs to a different assignment");
       }
       if (!existing) forced = await this.checkAvailable(db, worker, args.force === true);
       // Leases: paths overlapping another actor's active lease are refused, unless forced. The
-      // holder itself may take them (a follow-up). Assignments with paths take turns on a lock.
+      // holder itself may take them (a follow-up). Assignments take turns on the lease lock.
       // A retry of an acknowledged ticket is answered as before: no check, no lease.
       const leases = paths !== null && !existing?.acknowledged;
       let leaseForced: Conflict[] | null = null;
-      if (leases) {
-        await db`SELECT pg_advisory_xact_lock(${LEASE_LOCK})`;
-        leaseForced = await this.checkLease(db, id, worker, paths, args.force === true);
-      }
+      if (leases) leaseForced = await this.checkLease(db, id, worker, paths, args.force === true);
       if (existing) {
         // A retry keeps the lease, or refreshes its paths when they are sent again (audited when forced).
         if (!leases) return existing;
@@ -522,6 +552,8 @@ export class Broker {
       if (!lead) throw new RequestError(403, "Coordinator only");
       return op === "reassign_task" ? this.reassign(ctx, id, args, by) : this.cancel(ctx, id, args, by);
     }
+    // The coordinator's ticket writes take the lease lock before any ticket row (one lock order).
+    if (lead && (op === "ack_result" || op === "release_lease")) await leaseLock(db);
     const row = await this.lookup(db, id);
     if (!row || (!lead && row.worker !== actor)) throw missing();
     // The coordinator also sees the ticket's token usage (null when none was reported).
@@ -562,14 +594,17 @@ export class Broker {
     const { status } = args;
     if (status !== "done" && status !== "failed") throw new RequestError(400, "Expected done or failed");
     const result = requiredText(args, "result", 12000);
+    // The worker is part of the condition, as for claim_task: a reassignment (and the new worker's
+    // claim) may commit between the lookup and this update.
     const [finished] = await db.unsafe(`UPDATE tickets SET status=$2, result=$3, finished_at=now()
-      WHERE id=$1 AND status='running' RETURNING ${TICKET_COLUMNS}`, [id, status, result]);
+      WHERE id=$1 AND worker=$4 AND status='running' RETURNING ${TICKET_COLUMNS}`, [id, status, result, actor]);
     if (finished) {
       await this.event(ctx, "finished", by, id, { status, result });
       ctx.out.push({ type: "ticket", delivery: delivery({ id, worker: row.worker, status }) });
       return ticketRow(finished);
     }
     const current = (await this.lookup(db, id)) ?? row;
+    if (current.worker !== actor) throw new RequestError(409, `ticket ${id} is no longer assigned to ${actor}`);
     if (current.status !== status || current.result !== result) {
       throw new RequestError(409, "Claim the ticket first; a final result is immutable");
     }
@@ -622,7 +657,7 @@ export class Broker {
     const force = args.force === true;
     // The lease lock first (the order assign_task takes), then the ticket's row: the status
     // decision, the lease check and the move are one atomic step.
-    await db`SELECT pg_advisory_xact_lock(${LEASE_LOCK})`;
+    await leaseLock(db);
     const [locked] = await db`SELECT worker, status FROM tickets WHERE id=${id} FOR UPDATE`;
     if (!locked) throw missing();
     if (locked.status !== "queued") throw notQueued(id, locked.status);
@@ -650,6 +685,9 @@ export class Broker {
   private async cancel(ctx: Ctx, id: string, args: Record<string, unknown>, by: string): Promise<Ticket> {
     const { db } = ctx;
     const reason = requiredText(args, "reason", CANCEL_REASON_MAX);
+    // The lease lock before the ticket's row, as reassign_task: a batch that cancels and then
+    // reassigns cannot deadlock with a concurrent reassignment.
+    await leaseLock(db);
     const [cancelled] = await db.unsafe(`UPDATE tickets SET status='cancelled', acknowledged=true, finished_at=now(), acked_at=now()
       WHERE id=$1 AND status='queued' RETURNING ${TICKET_COLUMNS}`, [id]);
     if (!cancelled) {
@@ -783,7 +821,8 @@ export class Broker {
       await this.lockSession(db, actor);
       if (await this.sessionReleased(db, actor, session)) throw new RequestError(409, "session ended");
       const rows = await db`INSERT INTO actor_sessions(actor,session_id,kind) VALUES (${actor},${session},${kind})
-        ON CONFLICT (actor) DO UPDATE SET last_seen_at=now() WHERE actor_sessions.session_id=EXCLUDED.session_id
+        ON CONFLICT (actor) DO UPDATE SET last_seen_at=GREATEST(actor_sessions.last_seen_at, now())
+          WHERE actor_sessions.session_id=EXCLUDED.session_id
         RETURNING actor, last_seen_at`;
       if (!rows.length) return { ok: false, at: iso((await db`SELECT now() AS at`)[0].at)! };
       await db`UPDATE released_sessions SET stopped=false WHERE actor=${actor} AND stopped`;
@@ -817,10 +856,15 @@ export class Broker {
     this.forgetMcp(actor);
     const failed = await this.transaction(async ctx => {
       await this.lockSession(ctx.db, actor);
-      const [removed] = await ctx.db`DELETE FROM actor_sessions WHERE actor=${actor} RETURNING session_id`;
+      const [removed] = await ctx.db`DELETE FROM actor_sessions WHERE actor=${actor} RETURNING session_id, last_seen_at`;
       const ids = await this.failRunningTickets(ctx, actor, "operator", RESET_RESULT);
+      // The removed pin's last_seen_at is kept in the event: after a restart it is still when the
+      // actor was last seen, so an outage's clock does not start again (loadSeenBefore).
+      const lastSeen = removed ? iso(removed.last_seen_at) : null;
       await this.event(ctx, "session_reset", "operator", null,
-        { actor, session_id_short: removed ? shortSession(removed.session_id) : null, failed_tickets: ids });
+        { actor, session_id_short: removed ? shortSession(removed.session_id) : null, failed_tickets: ids,
+          ...(lastSeen ? { last_seen_at: lastSeen } : {}) });
+      if (lastSeen) this.touch(actor, lastSeen);
       return ids;
     });
     this.connected.get(actor)?.close(4000, "Session reset by operator");
@@ -828,17 +872,23 @@ export class Broker {
     return { ok: true, actor, failed_tickets: failed };
   }
 
-  /** An authenticated /v1 session can release only its own existing pin. */
-  async releaseSession(actor: string, session: string): Promise<{ released: true }> {
+  /**
+   * An authenticated /v1 session can release only its own existing pin. Only a deliberate clean
+   * shutdown (reason "stop": SIGTERM or an operator stop, the worker exits 0) marks the actor
+   * stopped. A crash or fatal error ("crash", also when no reason is given) releases the pin too,
+   * so a restart needs no reset, but the actor stays offline and worker_offline still fires.
+   */
+  async releaseSession(actor: string, session: string, reason?: ReleaseReason): Promise<{ released: true }> {
+    const stopped = reason === "stop";
     return this.transaction(async ctx => {
       await this.lockSession(ctx.db, actor);
       if (await this.sessionReleased(ctx.db, actor, session)) throw new RequestError(409, "session ended");
       const [removed] = await ctx.db`DELETE FROM actor_sessions WHERE actor=${actor} AND session_id=${session} RETURNING actor`;
       if (!removed) throw new RequestError(409, "Session does not own the actor's pin");
-      await ctx.db`INSERT INTO released_sessions(actor,session_id) VALUES (${actor},${session})`;
+      await ctx.db`INSERT INTO released_sessions(actor,session_id,stopped) VALUES (${actor},${session},${stopped})`;
       const failed = await this.failRunningTickets(ctx, actor, actor, RELEASE_RESULT);
       await this.event(ctx, "session_released", actor, null,
-        { actor, session_id_short: shortSession(session), failed_tickets: failed });
+        { actor, session_id_short: shortSession(session), failed_tickets: failed, reason: stopped ? "stop" : "crash" });
       ctx.out.unshift({ type: "release", actor, session });
       return { released: true as const };
     });
@@ -879,8 +929,18 @@ export class Broker {
     this.mcpExpiry.delete(actor);
   }
 
+  /** The pins with mcp_recent: an /mcp pin seen within the activity window, by the database's clock. */
+  private pinRows(db: Db, actor?: string) {
+    const window = this.mcpActiveMs / 1000;
+    return actor === undefined
+      ? db`SELECT *, (kind = 'mcp' AND last_seen_at > now() - make_interval(secs => ${window})) AS mcp_recent
+          FROM actor_sessions ORDER BY actor`
+      : db`SELECT *, (kind = 'mcp' AND last_seen_at > now() - make_interval(secs => ${window})) AS mcp_recent
+          FROM actor_sessions WHERE actor=${actor}`;
+  }
+
   async sessions(): Promise<SessionInfo[]> {
-    const rows = await this.sql`SELECT * FROM actor_sessions ORDER BY actor`;
+    const rows = await this.pinRows(this.sql);
     const usage = await this.usageByActor();
     return rows.map((row: any) => this.sessionInfo(row, usage));
   }
@@ -1016,7 +1076,7 @@ export class Broker {
   private sessionInfo(row: any, usage = new Map<string, Usage>()): SessionInfo {
     return { actor: row.actor, session_id_short: shortSession(row.session_id), kind: row.kind,
       pinned_at: iso(row.pinned_at)!, last_seen_at: iso(row.last_seen_at)!,
-      online: !!this.connected.get(row.actor) || this.mcpRecent(row.kind, row.last_seen_at),
+      online: !!this.connected.get(row.actor) || row.mcp_recent === true,
       account: row.account ?? null, usage: usage.get(row.actor) ?? null, capabilities: this.capabilitiesOf(row.actor, row.session_id) };
   }
 
@@ -1024,11 +1084,6 @@ export class Broker {
   capabilitiesOf(actor: string, session: string): string[] {
     const ws = this.connected.get(actor);
     return ws && ws.data.session === session ? [...ws.data.capabilities].sort() : [];
-  }
-
-  /** An /mcp pin seen within the activity window: the actor counts as online with client "mcp". */
-  private mcpRecent(kind: string, lastSeen: Date | string | null): boolean {
-    return kind === "mcp" && lastSeen !== null && Date.now() - new Date(lastSeen).getTime() < this.mcpActiveMs;
   }
 
   /** Record that the actor was seen at `at`, a database time (now() of the write that saw it). */
@@ -1042,21 +1097,27 @@ export class Broker {
    * The presence heartbeat: one batched UPDATE that sets last_seen_at=now() on the pins of all
    * connected watchers, so last_seen is a liveness signal (at most HEARTBEAT_MS old while
    * connected) that survives a broker restart. Each actor's later presence write (a disconnect)
-   * waits for it, so a disconnect's last_seen is never older than a heartbeat's.
+   * waits for it, so a disconnect's last_seen is never older than a heartbeat's. Only one beat runs
+   * at a time (a call meanwhile gets the running one), under a statement timeout; like every
+   * last_seen write it never moves last_seen_at backwards.
    */
   heartbeat(): Promise<number> {
+    if (this.heartbeatRunning) return this.heartbeatRunning;
     const live = [...this.connected.values()].filter((ws): ws is ServerWebSocket<Watcher> => !!ws);
     if (!live.length) return Promise.resolve(0);
     const actors = live.map(ws => ws.data.actor);
-    const update = (async () => {
-      const rows = await this.sql`UPDATE actor_sessions s SET last_seen_at=now()
+    const update = this.sql.begin(async tx => {
+      await tx.unsafe(`SET LOCAL statement_timeout = ${Math.max(1, Math.floor(this.heartbeatTimeoutMs))}`);
+      return tx`UPDATE actor_sessions s SET last_seen_at=GREATEST(s.last_seen_at, now())
         FROM unnest(${actors}::text[], ${live.map(ws => ws.data.session)}::text[]) AS c(actor, session_id)
         WHERE s.actor=c.actor AND s.session_id=c.session_id RETURNING s.actor, s.last_seen_at`;
+    }).then((rows: any[]) => {
       for (const row of rows) if (this.connected.get(row.actor)) this.touch(row.actor, iso(row.last_seen_at)!);
       return rows.length;
-    })();
+    });
+    const running = this.heartbeatRunning = update.finally(() => { if (this.heartbeatRunning === running) this.heartbeatRunning = undefined; });
     for (const actor of actors) this.chainPresence(actor, () => update.then(() => undefined, () => undefined));
-    return update;
+    return running;
   }
 
   /** Run heartbeat() every intervalMs until stopHeartbeat(); a failed beat is logged by name. */
@@ -1075,26 +1136,51 @@ export class Broker {
 
   /**
    * Live presence: a connected watcher, or else an /mcp pin seen within the activity window.
-   * last_seen is the later of this process's memory and the pin's last_seen_at (the pin alone
-   * for /mcp), so it survives a broker restart. account is the pin's (persisted on each connect),
+   * last_seen is the latest of this process's memory, the pin's last_seen_at (the pin alone for
+   * /mcp) and the sighting recorded by a reset or release (loadSeenBefore), so it survives a broker
+   * restart. account is the pin's (persisted on each connect),
    * else the last one this process saw for the actor.
    */
   presenceOf(actor: string, pin: SessionInfo | null = null): Presence {
     const current = this.presence.get(actor) ?? { online: false, client: null, last_seen: null, account: null };
-    const lastSeen = [current.last_seen, pin?.last_seen_at ?? null].filter((v): v is string => !!v).sort().at(-1) ?? null;
+    const lastSeen = [current.last_seen, pin?.last_seen_at ?? null, this.seenBeforeMap?.get(actor) ?? null]
+      .filter((v): v is string => !!v).sort().at(-1) ?? null;
     const account = pin ? pin.account : current.account;
     if (this.connected.get(actor)) return { ...current, online: true, last_seen: lastSeen, account };
     // An /mcp actor's last activity is its pin's last_seen_at, the value the window is measured on.
     if (pin?.kind === "mcp") {
-      const online = this.mcpRecent(pin.kind, pin.last_seen_at);
+      // pin.online: seen within the activity window, measured by the database (pinRows).
+      const online = pin.online;
       return { online, client: online ? "mcp" : current.client, last_seen: pin.last_seen_at, account };
     }
     return { ...current, online: false, last_seen: lastSeen, account };
   }
 
+  /**
+   * Per actor, when it was last seen as far as the database knows once its pin is gone: a reset's
+   * removed pin (data.last_seen_at; an older reset that removed a pin, its time) or a release (its
+   * time). Read once per process; this process's own resets and releases update its memory. So a
+   * worker whose pin was reset keeps its last_seen across broker restarts, and an outage's clock
+   * does not start again with every restart.
+   */
+  private async loadSeenBefore(): Promise<void> {
+    if (this.seenBeforeMap) return;
+    this.seenBefore ??= (async () => {
+      const rows = await this.sql`SELECT data->>'actor' AS actor, max(CASE
+          WHEN kind = 'session_released' THEN at
+          WHEN data ? 'last_seen_at' THEN (data->>'last_seen_at')::timestamptz
+          WHEN data->>'session_id_short' IS NOT NULL THEN at END) AS at
+        FROM events WHERE kind IN ('session_reset', 'session_released') GROUP BY 1`;
+      return new Map<string, string>(rows.filter((r: any) => r.actor && r.at).map((r: any) => [r.actor, iso(r.at)!]));
+    })();
+    try { this.seenBeforeMap = await this.seenBefore; }
+    catch (error) { this.seenBefore = undefined; throw error; }
+  }
+
   /** Availability of one actor right now, read inside the caller's transaction. */
   async availabilityOf(db: Db, actor: string, now = Date.now()): Promise<Availability> {
-    const [pinRow] = await db`SELECT * FROM actor_sessions WHERE actor=${actor}`;
+    await this.loadSeenBefore();
+    const [pinRow] = await this.pinRows(db, actor);
     const [usageRow_] = await db`SELECT * FROM actor_usage WHERE actor=${actor}`;
     const pin = pinRow ? this.sessionInfo(pinRow) : null;
     const presence = this.presenceOf(actor, pin);
@@ -1187,11 +1273,12 @@ export class Broker {
   }
 
   async workerList(ids = this.workers, now = Date.now()): Promise<Worker[]> {
+    await this.loadSeenBefore();
     const running = await this.sql`SELECT DISTINCT ON (worker) worker, id FROM tickets WHERE status='running'
       ORDER BY worker, claimed_at DESC NULLS LAST, seq DESC`;
     const current = new Map<string, string>(running.map((r: any) => [r.worker, r.id]));
     const usage = await this.usageByActor();
-    const pins = new Map<string, SessionInfo>((await this.sql`SELECT * FROM actor_sessions`).map((r: any) => [r.actor, this.sessionInfo(r, usage)]));
+    const pins = new Map<string, SessionInfo>((await this.pinRows(this.sql)).map((r: any) => [r.actor, this.sessionInfo(r, usage)]));
     const configs = await this.loadModelConfigs();
     // At most one row per actor (a partial unique index); a pin clears it.
     const stopped = new Map<string, string>((await this.sql`SELECT actor, released_at FROM released_sessions WHERE stopped`)
@@ -1215,9 +1302,21 @@ export class Broker {
     await this.flush(out);
   }
 
-  /** Queue a presence change behind the actor's earlier ones, so rows keep connect/disconnect order. */
+  /**
+   * Queue a presence change behind the actor's earlier ones, so rows keep connect/disconnect order.
+   * A disconnect records when it happened (performance.now()), even if its write runs later.
+   */
   private presenceChange(ws: ServerWebSocket<Watcher>, online: boolean): Promise<void> {
-    return this.chainPresence(ws.data.actor, () => this.writePresence(ws, online));
+    const at = performance.now();
+    return this.chainPresence(ws.data.actor, () => this.writePresence(ws, online, at));
+  }
+
+  /**
+   * True while a presence write of the actor (a disconnect, or a heartbeat it waits for) is queued
+   * or running: its last_seen is not settled yet, so the notifier does not judge its outage.
+   */
+  presencePending(actor: string): boolean {
+    return this.presenceChains.has(actor);
   }
 
   private chainPresence(actor: string, write: () => Promise<void>): Promise<void> {
@@ -1229,18 +1328,22 @@ export class Broker {
     return next;
   }
 
-  private async writePresence(ws: ServerWebSocket<Watcher>, online: boolean) {
+  private async writePresence(ws: ServerWebSocket<Watcher>, online: boolean, queuedAt = performance.now()) {
     const { actor, client, session, account } = ws.data;
-    // A connect and a disconnect both set the pin's last_seen_at; last_seen is the database's now()
-    // (the same clock as the heartbeat), also when there is no pin. Each connect of the pinned
-    // session records the account it reports (null when it sends none).
+    // A connect and a disconnect both set the pin's last_seen_at, in database time (the heartbeat's
+    // clock), also when there is no pin, and never backwards. A disconnect that waited (behind a
+    // stalled heartbeat) records the time of the disconnect, not of the write: a late write must not
+    // look like a fresh sighting. Each connect of the pinned session records the account it reports
+    // (null when it sends none).
+    const waited = online ? 0 : Math.max(0, performance.now() - queuedAt) / 1000;
     const [row] = online
-      ? await this.sql`WITH pin AS (UPDATE actor_sessions SET account=${account}, last_seen_at=now()
-          WHERE actor=${actor} AND session_id=${session} RETURNING actor)
-          SELECT now() AS at, EXISTS (SELECT 1 FROM pin) AS pinned`
-      : await this.sql`WITH pin AS (UPDATE actor_sessions SET last_seen_at=now()
-          WHERE actor=${actor} AND session_id=${session} RETURNING actor)
-          SELECT now() AS at, EXISTS (SELECT 1 FROM pin) AS pinned`;
+      ? await this.sql`WITH pin AS (UPDATE actor_sessions SET account=${account}, last_seen_at=GREATEST(last_seen_at, now())
+          WHERE actor=${actor} AND session_id=${session} RETURNING last_seen_at)
+          SELECT coalesce((SELECT last_seen_at FROM pin), now()) AS at, EXISTS (SELECT 1 FROM pin) AS pinned`
+      : await this.sql`WITH t AS (SELECT now() - make_interval(secs => ${waited}) AS at),
+          pin AS (UPDATE actor_sessions SET last_seen_at=GREATEST(last_seen_at, (SELECT at FROM t))
+          WHERE actor=${actor} AND session_id=${session} RETURNING last_seen_at)
+          SELECT coalesce((SELECT last_seen_at FROM pin), (SELECT at FROM t)) AS at, EXISTS (SELECT 1 FROM pin) AS pinned`;
     // A release may commit after /v1/events pinned but before the upgrade callback runs.
     if (online && !row.pinned && await this.sessionReleased(this.sql, actor, session)) {
       ws.close(4000, "session ended");

@@ -1183,8 +1183,8 @@ export class Worker {
   }
 
   /** Best-effort POST /v1/session/release (5 s timeout) so the broker releases this worker's session pin. */
-  private releaseSession(): Promise<boolean> {
-    return this.trackRelease(() => this.postRelease());
+  private releaseSession(reason: "stop" | "crash"): Promise<boolean> {
+    return this.trackRelease(() => this.postRelease(reason));
   }
 
   /** A 4000 close: see `released`. */
@@ -1206,12 +1206,12 @@ export class Worker {
     return ok;
   }
 
-  private async postRelease(): Promise<boolean> {
+  private async postRelease(reason: "stop" | "crash"): Promise<boolean> {
     if (this.ended || !this.everConnected) return false;
     try {
       const response = await fetch(new URL("v1/session/release", this.options.broker), {
         method: "POST", headers: { ...this.headers(this.options.key), "content-type": "application/json" },
-        body: "{}", redirect: "error", unix: this.options.socket, signal: AbortSignal.timeout(SHUTDOWN_GRACE_MS),
+        body: JSON.stringify({ reason }), redirect: "error", unix: this.options.socket, signal: AbortSignal.timeout(SHUTDOWN_GRACE_MS),
       });
       if (response.ok) {
         await response.body?.cancel();
@@ -1641,8 +1641,9 @@ export class Worker {
    * Clean stop on SIGTERM/SIGINT: stop claiming, cancel/kill any running prompt (5 s grace, then
    * SIGKILL of its process group), report the running ticket failed "worker stopped", call
    * POST /v1/session/release (best effort, 5 s), then close the WebSocket so the adapter exits 0.
+   * reason "crash" (a fatal error, exit 1) still frees the pin but leaves the worker offline, not stopped.
    */
-  shutdown(): Promise<void> {
+  shutdown(reason: "stop" | "crash" = "stop"): Promise<void> {
     return this.shutdownPromise ??= (async () => {
       if (this.ended) {
         await this.stop();
@@ -1661,7 +1662,7 @@ export class Worker {
       await Promise.race([settled, sleep(graceMs + 10_000, undefined, { signal: limit.signal }).catch(() => {})]);
       limit.abort();
       this.tokens.stop(false);
-      await this.releaseSession();
+      await this.releaseSession(reason);
       this.abort.abort();
     })();
   }
@@ -1818,15 +1819,17 @@ if (import.meta.main) {
       const stop = () => { void worker.shutdown(); };
       process.once("SIGINT", stop);
       process.once("SIGTERM", stop);
+      let fatal = true;
       try {
         session.start();
         await worker.run();
+        fatal = false;
         if (worker.exitCode) {
           report(`Closing ${options.profile.label}.`);
           process.exitCode = worker.exitCode;
         }
       } finally {
-        await worker.shutdown();
+        await worker.shutdown(fatal ? "crash" : "stop");
         await session.close();
         process.removeListener("SIGINT", stop);
         process.removeListener("SIGTERM", stop);
