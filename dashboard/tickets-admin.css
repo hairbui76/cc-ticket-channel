@@ -1,0 +1,20 @@
+/* Ticket admin (dashboard/tickets-admin.js): the cancelled status, the reassign and cancel dialogs,
+   their timeline dots and the stopped (session released) worker. Theme colours come from app.css's
+   variables (light and dark). */
+
+/* Cancelled is finished and muted: no alarm colour. */
+.pill[data-status="cancelled"] { background: var(--idle-soft); color: var(--idle); }
+.pill[data-status="cancelled"]::before { background: transparent; box-shadow: inset 0 0 0 1.5px currentColor; }
+.timeline li[data-kind="ticket_reassigned"]::before { border-color: var(--info); }
+.timeline li[data-kind="ticket_cancelled"]::before { border-color: var(--offline); background: var(--offline); }
+
+#reassign-worker option.unavailable, #reassign-worker option:disabled { color: var(--ink-2); }
+#reassign-reason { color: var(--danger); overflow-wrap: anywhere; }
+#reassign-reason:empty, #reassign-error:empty, #cancel-error:empty { display: none; }
+#reassign-force-help { margin-top: -4px; }
+#cancel-reason { min-height: 72px; resize: vertical; }
+
+/* A stopped worker released its session on purpose: a hollow grey dot and muted status text. */
+.worker-card[data-state="stopped"] .worker-head .dot,
+#overview-workers li[data-state="stopped"] .dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--offline); }
+.worker-card[data-state="stopped"] .facts dd:first-of-type { color: var(--ink-2); white-space: normal; overflow-wrap: anywhere; }

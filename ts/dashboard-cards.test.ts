@@ -106,6 +106,7 @@ const HOUR = 3_600_000;
 
 async function cardKit(modelRows: Record<string, unknown>) {
   const logic = await import(join(dashboard, "logic.js"));
+  const admin = await import(join(dashboard, "tickets-admin.js"));
   const stubs = {
     document: fakeDocument, Node: FakeNode,
     state: { me: { actor: COORDINATOR, label: "Coordinator" }, sessions: [], recent: [], overview: { counts: { awaiting_ack: 0 } } },
@@ -115,6 +116,7 @@ async function cardKit(modelRows: Record<string, unknown>) {
         : Object.assign(new FakeElement("details"), { className: "lease-line" }),
     },
     modelConfigs: { rows: new Map(Object.entries(modelRows)), saving: new Map(), errors: new Map(), loadError: null },
+    adminUI: { stoppedText: (worker: unknown) => admin.stoppedText(worker, () => "14:05") }, // g10 admin
     go() {}, openTicketDialog() {}, resetSession() {}, showUsageTooltip() {}, hideTooltip() {}, saveModelConfig() {},
   };
   const scope = { ...logic, ...stubs };
@@ -142,6 +144,9 @@ const workers = {
   "worker2-codex": { online: true, client: "codex-worker", account: "w2@example.com", usage,
     available: false, kind: "quota", until: new Date(now + 5 * HOUR).toISOString(), reason: "Quota reached" },
   "worker3-gemini": { online: false, client: "gemini-worker", last_seen: new Date(now - HOUR).toISOString(), account: null },
+  // g10 admin: stopped cleanly; the broker marks it unavailable but the card shows no alarm badge.
+  "worker4-codex": { online: false, client: "codex-worker", last_seen: new Date(now - HOUR).toISOString(), account: null,
+    state: "stopped", stopped_at: new Date(now - HOUR).toISOString(), available: false, kind: "offline", reason: "Session released" },
 };
 const modelRows = {
   "worker1-cw": { status: "in_sync", reported: { applies: "next_turn", current: { model: "opus-5.5", effort: "high" },
@@ -163,7 +168,7 @@ describe("worker cards", () => {
       // Each section is one row of the card: a direct child, or one of the usage section's two rows.
       expect(rowsOf(card).map(row => row.dataset.section)).toEqual(WORKER_CARD_SECTIONS);
     }
-    const [coordinator, claude, codex, gemini] = cards;
+    const [coordinator, claude, codex, gemini, stopped] = cards;
     // The coordinator has no lease line and no subagents: the rows are there, empty or hidden.
     expect(coordinator.querySelector('[data-section="leases"]')!.childNodes).toEqual([]);
     expect(coordinator.querySelector(".model-config-subagents")!.hidden).toBe(true);
@@ -172,7 +177,12 @@ describe("worker cards", () => {
     expect(claude.querySelector(".model-config-subagents")!.hidden).toBe(false);
     expect(claude.querySelector(".model-config-subagents")!.textContent).toBe("Subagents: hard (opus, high) · bulk (sonnet, high)");
     expect(codex.querySelector('[data-section="badges"]')!.querySelector(".availability-badge")!.textContent).toContain("Quota reached");
-    for (const card of [coordinator, claude, gemini]) expect(card.querySelector(".availability-badge")).toBeNull();
+    for (const card of [coordinator, claude, gemini, stopped]) expect(card.querySelector(".availability-badge")).toBeNull();
+    // g10 admin: the stopped worker says so (muted via data-state), offline stays as it was.
+    expect(stopped.dataset.state).toBe("stopped");
+    expect(stopped.querySelector('[data-section="status"]')!.querySelector("dd")!.textContent).toBe("Stopped (session released) · since 14:05");
+    expect(gemini.dataset.state).toBeUndefined();
+    expect(gemini.querySelector('[data-section="status"]')!.querySelector("dd")!.textContent).toBe("Offline · last seen just now");
     expect(gemini.querySelector(".model-config-subagents")!.hidden).toBe(true);
     // The usage rows stay inside the labelled Usage section.
     for (const card of cards) {

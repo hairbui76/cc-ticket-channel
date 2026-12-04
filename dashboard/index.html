@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="app.css">
   <link rel="stylesheet" href="leases.css"><!-- g8 leases -->
   <link rel="stylesheet" href="home.css"><!-- g9 home -->
+  <link rel="stylesheet" href="tickets-admin.css"><!-- g10 admin -->
   <script src="theme.js"></script>
   <script type="module" src="app.js"></script>
 </head>
@@ -237,6 +238,7 @@
               <option>message</option><option>note</option><option>stop</option><option>presence</option>
               <option>session_reset</option><option>session_rejected</option><option>assign_forced</option>
               <option>lease_forced</option><option>lease_released</option><!-- g8 leases -->
+              <option>ticket_reassigned</option><option>ticket_cancelled</option><!-- g10 admin -->
             </select>
           </label>
           <label class="field-inline"><span>Actor</span><select id="history-actor"><option value="">All actors</option><option>operator</option></select></label>
@@ -467,6 +469,40 @@
       <div class="dialog-actions">
         <button class="button ghost" type="button" id="ticket-cancel">Cancel</button>
         <button class="button primary" type="submit" id="ticket-submit">Assign</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- g10 admin: reassign or cancel a queued ticket (tickets-admin.js) -->
+  <dialog id="reassign-dialog" aria-labelledby="reassign-title" aria-describedby="reassign-current">
+    <form id="reassign-form" method="dialog" novalidate>
+      <h2 id="reassign-title">Reassign ticket</h2>
+      <p id="reassign-current" class="muted small"></p>
+      <label for="reassign-worker">New worker</label>
+      <select id="reassign-worker" required aria-describedby="reassign-reason"></select>
+      <p id="reassign-reason" class="small" role="status"></p>
+      <label class="ticket-override"><input id="reassign-force" type="checkbox" aria-describedby="reassign-force-help"> Force (audited)</label>
+      <p id="reassign-force-help" class="muted small">Allows an unavailable worker or files another worker still holds. You confirm first, and the broker records it.</p>
+      <div id="reassign-conflict" class="lease-conflict" role="alert" hidden></div>
+      <p id="reassign-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button class="button ghost" type="button" id="reassign-close">Close</button>
+        <button class="button primary" type="submit" id="reassign-submit">Reassign</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="cancel-dialog" aria-labelledby="cancel-title" aria-describedby="cancel-current">
+    <form id="cancel-form" method="dialog" novalidate>
+      <h2 id="cancel-title">Cancel ticket</h2>
+      <p id="cancel-current" class="muted small"></p>
+      <label for="cancel-reason">Reason</label>
+      <textarea id="cancel-reason" name="reason" rows="3" maxlength="500" required aria-describedby="cancel-reason-count cancel-error"></textarea>
+      <p id="cancel-reason-count" class="muted small">0 / 500</p>
+      <p id="cancel-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button class="button ghost" type="button" id="cancel-close">Keep ticket</button>
+        <button class="button danger" type="submit" id="cancel-submit">Cancel ticket</button>
       </div>
     </form>
   </dialog>

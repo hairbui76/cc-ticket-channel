@@ -109,6 +109,16 @@ The code is in `leases.js` and `leases.css`; `app.js` mounts it with hooks marke
 
 The code is in `home.js` and `home.css`; `app.js` mounts it with hooks marked `g9 home`. `ts/dashboard-home.test.ts` checks the links, the manifest, the icon sizes and the card's helpers.
 
+## Reassign, cancel and stopped workers
+
+- **Queued tickets:** the ticket detail of a queued ticket has **Reassign…** and **Cancel ticket…**. No other status shows them; a running ticket keeps **Stop** in Chat.
+- **Reassign…** lists the other workers, available ones first. Unavailable ones are disabled and show their reason. **Force (audited)** makes them selectable, and the dialog asks for a confirm before it sends `force: true`. A 409 shows the broker's error. A lease conflict also shows the conflicts and the suggestion, with **Reassign to <holder> instead** and **Force (audited)**.
+- **Cancel ticket…** needs a reason of 1 to 500 characters and a confirm. A cancelled ticket is finished: it gets a muted **cancelled** pill and a **Cancelled** filter, and it needs no acknowledgement.
+- **History and timeline:** "<by> reassigned <ticket> from <from> to <to>" (plus " (forced)"), and "<by> cancelled <ticket> (<worker>): <reason>".
+- **Stopped workers:** a worker that stopped cleanly and released its session (`state: "stopped"` in `/api/overview`) shows "Stopped (session released) · since <time>" in muted text, with a hollow dot. Offline workers look as before.
+
+The code is in `tickets-admin.js` and `tickets-admin.css`; `app.js` mounts it with hooks marked `g10 admin`. In the mock, `worker2-codex` is stopped and has the queued ticket `ingress-notes`. Reassign it to anyone but C to see a lease conflict. `ts/dashboard-tickets-admin.test.ts` checks the helpers and hooks.
+
 ## Run it against the mock server
 
 `dev/mock-server.mjs` implements the dashboard API with in-memory fixtures and serves this folder.

@@ -56,7 +56,8 @@ const actors = {
   worker1: { online: true, client: "claude-channel", last_seen: start, account: "owner@example.com" },
   worker2: { online: true, client: "claude-channel", last_seen: start, account: null },
   "worker1-codex": { online: true, client: "codex-worker", last_seen: start, account: null },
-  "worker2-codex": { online: true, client: "codex-worker", last_seen: start, account: null },
+  // g10 admin: stopped cleanly 40 minutes ago and released its session (state "stopped").
+  "worker2-codex": { online: false, client: "codex-worker", last_seen: start - 40 * MINUTE, account: null, stopped_at: start - 40 * MINUTE },
   "master-codex": { online: true, client: "codex-worker", last_seen: start, account: "master@example.com" },
   "worker1-gemini": { online: true, client: "gemini-worker", last_seen: start, account: "gemini@example.com" },
   B: { online: true, client: "codex-worker", last_seen: start, account: "builds@example.com" },
@@ -72,7 +73,7 @@ const CLIENT_SESSION_KINDS = { "codex-worker": "codex", "claude-channel": "chann
 const workerIds = Object.keys(actors).filter(id => id !== coordinatorId);
 const pins = new Map([
   [coordinatorId, { session: "mcp:static", kind: "mcp", pinned_at: start - 3 * 24 * HOUR, last_seen_at: start - 2 * MINUTE }],
-  ...["worker1", "worker2", "worker1-codex", "worker2-codex"].map(id =>
+  ...["worker1", "worker2", "worker1-codex"].map(id =>
     [id, { session: randomUUID(), kind: CLIENT_SESSION_KINDS[actors[id].client], pinned_at: start, last_seen_at: start }]),
   ["B", { session: randomUUID(), kind: "codex", pinned_at: start - 2 * 24 * HOUR, last_seen_at: start }],
   ["C", { session: randomUUID(), kind: "channel", pinned_at: start - 26 * HOUR, last_seen_at: start }],
@@ -255,6 +256,13 @@ for (const [id, paths] of [["dashboard-ui", ["dashboard/**"]], ["ssl-renew", ["d
   const ticket = tickets.get(id);
   ticket.lease = { paths, created_at: ticket.created_at ?? start, released_at: null, released_by: null, reason: null };
 }
+// g10 admin: a queued ticket left on the stopped worker, force-assigned past C's deploy/ingress/** lease
+// (reassigning it to anyone but C is a lease conflict, with C as the follow-up suggestion).
+fixture("ingress-notes", "worker2-codex", "Document the staging ingress annotations in deploy/ingress/README.md", "queued", { created: 45 });
+tickets.get("ingress-notes").lease = { paths: ["deploy/ingress/README.md"], created_at: start - 45 * MINUTE, released_at: null, released_by: null, reason: null };
+addEvent("lease_forced", "operator", "ingress-notes", { ticket: "ingress-notes", worker: "worker2-codex",
+  conflicts: [{ actor: "C", ticket: "ssl-renew", paths: ["deploy/ingress/**", "deploy/certs/staging.pem"], status: "running" }] }, start - 45 * MINUTE);
+addEvent("session_released", "worker2-codex", null, { actor: "worker2-codex", failed_tickets: [] }, start - 40 * MINUTE);
 actors.B.current = "dashboard-ui";
 actors.C.current = "ssl-renew";
 
@@ -353,6 +361,12 @@ function sessionView(actor) {
     usage: usageView(actor) };
 }
 const workerView = id => ({ id, ...presence(id), current_ticket: actors[id].current ?? null, session: sessionView(id), usage: usageView(id) });
+/** g10 admin: "online", "stopped" (the worker stopped cleanly and released its session) or "offline", and since when it stopped. */
+function workerState(id) {
+  const { online } = presence(id);
+  const stopped = !online && actors[id].stopped_at != null;
+  return { state: online ? "online" : stopped ? "stopped" : "offline", stopped_at: stopped ? iso(actors[id].stopped_at) : null };
+}
 
 /** Assignment rules for the in-memory availability fixtures. */
 function availability(id) {
@@ -498,6 +512,63 @@ function assign({ id, worker, body, force, paths }) {
   record("assigned", coordinatorId, id, { worker, body, ...(wanted ? { paths: wanted } : {}) });
   if (conflicts.length) record("lease_forced", "operator", id, { ticket: id, worker, conflicts });
   if (simulate) setTimeout(() => claim(ticket), 2000).unref();
+  return ticket;
+}
+
+// ---------------------------------------------------------------- g10 admin: reassign and cancel a queued ticket
+
+/** A queued ticket, else 404 or the 409 the contract names. */
+function queuedTicket(id) {
+  const ticket = tickets.get(id);
+  if (!ticket) throw new HttpError(404, "Ticket not found");
+  if (ticket.status !== "queued") throw new HttpError(409, `ticket ${id} is ${ticket.status}; use Stop for a running ticket`);
+  return ticket;
+}
+
+/** Other tickets' active leases that the ticket's paths would overlap on the new worker. */
+function reassignConflicts(ticket, worker) {
+  if (!leaseActive(ticket)) return [];
+  return [...tickets.values()].filter(t => t !== ticket && leaseActive(t) && t.worker !== worker
+    && t.lease.paths.some(held => ticket.lease.paths.some(path => globsOverlap(path, held))))
+    .sort((a, b) => a.seq - b.seq).map(t => ({ actor: t.worker, ticket: t.id, paths: t.lease.paths, status: t.status }));
+}
+
+function reassign(id, { worker, force }) {
+  const ticket = queuedTicket(id);
+  if (typeof worker !== "string" || !workerIds.includes(worker)) throw new HttpError(400, "Unknown worker");
+  if (force !== undefined && typeof force !== "boolean") throw new HttpError(400, "force must be a boolean");
+  if (worker === ticket.worker) throw new HttpError(409, `ticket ${id} is already assigned to ${worker}`);
+  const status = availability(worker);
+  if (!status.available && force !== true) throw new HttpError(409, `worker unavailable: ${status.reason}`);
+  const conflicts = reassignConflicts(ticket, worker);
+  if (conflicts.length && force !== true) {
+    const holders = new Set(conflicts.map(c => c.actor));
+    const holder = conflicts[0].actor;
+    const queued = [...tickets.values()].filter(t => t.worker === holder && t.status === "queued").length;
+    const suggestion = holders.size === 1 && availability(holder).available && queued <= 1
+      ? `assign to ${holder} as a follow-up (it has ${queued} waiting)`
+      : "split the ticket by files, or use a wip branch and a merge ticket";
+    throw new HttpError(409, `paths leased by ${holder} (${conflicts[0].ticket})`, { conflicts, suggestion });
+  }
+  const from = ticket.worker;
+  ticket.worker = worker;
+  record("ticket_reassigned", "operator", id, { ticket: id, from, to: worker, forced: force === true });
+  if (conflicts.length) record("lease_forced", "operator", id, { ticket: id, worker, conflicts });
+  emitPresence(from);
+  emitPresence(worker);
+  if (simulate) setTimeout(() => claim(ticket), 2000).unref();
+  return ticket;
+}
+
+function cancelTicket(id, { reason }) {
+  const ticket = queuedTicket(id);
+  const text = typeof reason === "string" ? reason.trim() : "";
+  if (!text || text.length > 500) throw new HttpError(400, "Expected a reason of 1 to 500 characters");
+  ticket.status = "cancelled";
+  ticket.finished_at = Date.now();
+  releaseLease(ticket, "operator", "cancelled");
+  record("ticket_cancelled", "operator", id, { ticket: id, worker: ticket.worker, reason: text, by: "operator" });
+  emitPresence(ticket.worker);
   return ticket;
 }
 
@@ -680,14 +751,14 @@ function overview() {
       failed: inHour.filter(t => t.status === "failed").length });
   }
   const leases = activeLeases();
-  return { counts, workers: workerIds.map(id => ({ ...workerView(id), ...availability(id),
+  return { counts, workers: workerIds.map(id => ({ ...workerView(id), ...availability(id), ...workerState(id), // g10 admin: state
     leases: leases.filter(l => l.actor === id).map(({ ticket, paths, status }) => ({ ticket, paths, status })),
     queue_depth: all.filter(t => t.worker === id && t.status === "queued").length })), attention, throughput };
 }
 
 function listTickets(query) {
   const status = query.get("status") || "";
-  if (status && !["queued", "running", "done", "failed", "awaiting_ack"].includes(status)) throw new HttpError(400, "Unknown status");
+  if (status && !["queued", "running", "done", "failed", "cancelled", "awaiting_ack"].includes(status)) throw new HttpError(400, "Unknown status"); // g10 admin: cancelled
   const worker = query.get("worker") || "";
   const q = (query.get("q") || "").toLowerCase();
   const before = cursorOf(query, "before_seq");
@@ -1248,6 +1319,10 @@ async function api(request, response, url) {
   }
   match = path.match(/^\/api\/tickets\/([^/]+)\/ack$/);
   if (match && method === "POST") return send(response, 200, ticketView(acknowledge(decodeURIComponent(match[1]))));
+  match = path.match(/^\/api\/tickets\/([^/]+)\/reassign$/); // g10 admin
+  if (match && method === "POST") return send(response, 200, { ticket: ticketView(reassign(decodeURIComponent(match[1]), await readJson(request))) });
+  match = path.match(/^\/api\/tickets\/([^/]+)\/cancel$/); // g10 admin
+  if (match && method === "POST") return send(response, 200, { ticket: ticketView(cancelTicket(decodeURIComponent(match[1]), await readJson(request))) });
   match = path.match(/^\/api\/tickets\/([^/]+)\/release-lease$/);
   if (match && method === "POST") {
     const ticket = tickets.get(decodeURIComponent(match[1]));
