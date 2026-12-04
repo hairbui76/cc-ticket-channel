@@ -15,6 +15,7 @@ import type { TelegramService } from "./telegram";
 import { parseStatsQuery, tokenStats, withTokens } from "./tokens";
 import { activeLeases, errorBody, leaseOf, leasesHeld, queueDepths } from "./leases";
 import { PublicWriteGate, PublicWriteLimited } from "./oauth";
+import { questionRow } from "./questions";
 
 const COOKIE = "tc_session";
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
@@ -316,6 +317,7 @@ export class Dashboard {
     }
     // ask_master: the operator answers a worker's open question, through the coordinator's
     // answer_question with by "operator" (which leaves a note for the coordinator). {body} only.
+    if (path === "/api/questions" && get) return this.questions(params);
     m = /^\/api\/questions\/(\d{1,15})\/answer$/.exec(path);
     if (m && post) {
       const id = Number(m[1]);
@@ -420,6 +422,8 @@ export class Dashboard {
         count(*) FILTER (WHERE status='cancelled' AND finished_at >= ${today}) AS cancelled_today,
         count(*) FILTER (WHERE status IN ('done','failed') AND NOT acknowledged) AS awaiting_ack
       FROM tickets`;
+    // ask_master: the questions still waiting for an answer (the dashboard's Overview badge).
+    const [{ n: openQuestions }] = await this.sql`SELECT count(*)::int AS n FROM ticket_questions WHERE status='open'`;
     const workers = await this.broker.workerList();
     const online = new Set(workers.filter(w => w.online).map(w => w.id));
     const candidates = await this.sql`SELECT id, worker, status, result, claimed_at, finished_at FROM tickets
@@ -457,6 +461,7 @@ export class Dashboard {
       workers: workers.map(worker => ({ ...worker, leases: leases.get(worker.id) ?? [], queue_depth: depths.get(worker.id) ?? 0 })),
       attention: attention.slice(0, 100),
       throughput: throughput.map((r: any) => ({ hour: (r.hour as Date).toISOString(), done: Number(r.done), failed: Number(r.failed) })),
+      open_questions: Number(openQuestions),
       // The write queue's full stats (signed in): depth, totals, the running job, per-label times.
       write_queue: this.broker.queue.stats(),
     };
@@ -495,6 +500,33 @@ export class Dashboard {
     const messages = await this.sql`SELECT * FROM messages WHERE ticket_id=${id} ORDER BY id LIMIT 2000`;
     const [ticket] = await withTokens(this.sql, [ticketRow(row)]);
     return { ticket: { ...ticket, lease: await leaseOf(this.sql, id) }, events: events.map(eventRow), messages: messages.map(messageRow) };
+  }
+
+  /**
+   * ask_master questions, oldest first: ?ticket=<id> (all of a ticket's, at most QUESTIONS_PER_TICKET),
+   * optionally with &status=open|answered|closed; or ?status=open alone (every open question, at most
+   * one per ticket: the ticket list's chips). Bodies and answers are worker and operator text: the UI
+   * renders them as text. late: answered after the worker's wait_until.
+   */
+  private async questions(params: URLSearchParams) {
+    const q = query();
+    const ticket = params.get("ticket") || null;
+    if (ticket !== null) {
+      if (!ticketId.test(ticket)) throw new RequestError(400, "Expected a short ASCII ticket ID");
+      q.where.push(`ticket_id=${q.p(ticket)}`);
+    }
+    const status = params.get("status") || null;
+    if (status !== null) {
+      if (!["open", "answered", "closed"].includes(status)) throw new RequestError(400, "Invalid status");
+      q.where.push(`status=${q.p(status)}`);
+    }
+    if (ticket === null && status !== "open") throw new RequestError(400, "Expected ticket, or status=open");
+    const rows = await this.sql.unsafe(`SELECT *, answered_at > wait_until AS late FROM ticket_questions ${whereSql(q)}
+      ORDER BY id LIMIT 1000`, q.params);
+    return { questions: rows.map((row: any) => {
+      const { notified_at: _notified, ...question } = questionRow(row);
+      return { ...question, late: row.late === true };
+    }) };
   }
 
   private async events(params: URLSearchParams) {

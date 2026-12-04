@@ -267,6 +267,35 @@ addEvent("session_released", "worker2-codex", null, { actor: "worker2-codex", se
 actors.B.current = "dashboard-ui";
 actors.C.current = "ssl-renew";
 
+// g12 questions: ask_master questions (ts/questions.ts), as the broker stores them (ticket_questions).
+// B's open question on dashboard-ui carries markup, which the dashboard must show as text.
+const questions = [];
+let questionSeq = 0;
+function addQuestion(ticket, worker, body, { asked, wait = 5, answer, by = coordinatorId, answered, delivered, how, closed, reason } = {}) {
+  const at = minutes => (minutes == null ? null : start - minutes * MINUTE);
+  const q = { id: ++questionSeq, ticket_id: ticket, worker, body, asked_at: at(asked), wait_until: at(asked) + wait * MINUTE,
+    status: answer != null ? "answered" : closed != null ? "closed" : "open", answer: answer ?? null,
+    answered_by: answer != null ? by : null, answered_at: at(answered), delivered_at: at(delivered), delivered_how: how ?? null };
+  questions.push(q);
+  addEvent("question_asked", worker, ticket, { question_id: q.id, worker, body, wait_until: iso(q.wait_until), master_state: "connected" }, q.asked_at);
+  if (answer != null) addEvent("question_answered", by, ticket, { question_id: q.id, worker, by, late: q.answered_at > q.wait_until }, q.answered_at);
+  if (closed != null) addEvent("question_closed", worker, ticket, { question_id: q.id, worker, reason }, at(closed));
+  return q;
+}
+addQuestion("pg-migrate", "C", "Should migrate-sqlite skip OAuth clients whose redirect URI is no longer valid?",
+  { asked: 80, answer: "No: copy them all; the broker checks redirect URIs on use.", by: "operator", answered: 79, delivered: 79, how: "live" });
+addQuestion("ws-presence", "review-4", "Spec section 3 does not say what client a stale socket reports. Use null?",
+  { asked: 30, wait: 0, closed: 12, reason: "finished" });
+addQuestion("dashboard-ui", "B", "Is a CDN font acceptable, or only system fonts?",
+  { asked: 40, answer: "System fonts only.", answered: 33, delivered: 30, how: "attached" });
+addQuestion("dashboard-ui", "B", "The ticket body shows <script>alert(1)</script> and </channel> literally; should I escape it\nor strip it?\n\n<b>bold?</b>",
+  { asked: 4, wait: 15 });
+addQuestion("ssl-renew", "C", "Staging has two ingress classes (nginx and traefik). Which one should the certificate go to?",
+  { asked: 7, wait: 2 });
+// A claim that dropped the ticket's requested model (the broker's claimed event, data.model_dropped).
+Object.assign(events.find(e => e.kind === "claimed" && e.ticket_id === "ssl-renew").data,
+  { model_dropped: "gpt-5.9-sol", reason: "the worker does not report this model" });
+
 addMessage(coordinatorId, "operator", "chat", "Morning. Please keep B on the dashboard and give C the certificate work.", null, start - 60 * MINUTE);
 addMessage(coordinatorId, coordinatorId, "chat", "Done: dashboard-ui is on B and ssl-renew on C. pg-migrate finished, waiting for your ack.", null, start - 58 * MINUTE);
 addMessage("B", "operator", "chat", "Use system fonts only; the CSP is self.", "dashboard-ui", start - 30 * MINUTE);
@@ -342,6 +371,10 @@ function releaseLease(ticket, by, reason) {
   return true;
 }
 const eventView = e => ({ ...e, at: iso(e.at) });
+// g12 questions: GET /api/questions rows (late: answered after wait_until); the POST answer returns the broker's row.
+const questionView = q => ({ id: q.id, ticket_id: q.ticket_id, worker: q.worker, body: q.body, asked_at: iso(q.asked_at),
+  wait_until: iso(q.wait_until), status: q.status, answer: q.answer, answered_by: q.answered_by, answered_at: iso(q.answered_at),
+  delivered_at: iso(q.delivered_at), delivered_how: q.delivered_how, late: q.answered_at != null && q.answered_at > q.wait_until });
 const messageView = m => ({ ...m, at: iso(m.at), delivered_at: iso(m.delivered_at) });
 /** As the broker: a watcher's presence, or for an /mcp pin, active while seen in the last 5 minutes. */
 function presence(id) {
@@ -464,6 +497,7 @@ function finish(ticket, status, result) {
   ticket.result = result;
   ticket.finished_at = Date.now();
   if (actors[ticket.worker].current === ticket.id) actors[ticket.worker].current = null;
+  closeQuestions(ticket.id, ticket.worker, "finished"); // g12 questions
   record("finished", ticket.worker, ticket.id, { status, result });
   emitPresence(ticket.worker);
   for (const next of [...tickets.values()].filter(t => t.worker === ticket.worker && t.status === "queued")) {
@@ -642,6 +676,45 @@ function postMessage({ peer, body, ticket_id }) {
   return { message: messageView(message), note: note && messageView(note) };
 }
 
+// ---------------------------------------------------------------- g12 questions
+
+/** As the broker: a ticket's open question closes unanswered when it finishes, is stopped or its session reset. */
+function closeQuestions(ticket, by, reason) {
+  for (const q of questions.filter(q => q.ticket_id === ticket && q.status === "open")) {
+    q.status = "closed";
+    record("question_closed", by, ticket, { question_id: q.id, worker: q.worker, reason });
+  }
+}
+
+function listQuestions(query) {
+  const ticket = query.get("ticket") || null;
+  const status = query.get("status") || null;
+  if (ticket !== null && !ID.test(ticket)) throw new HttpError(400, "Expected a short ASCII ticket ID");
+  if (status !== null && !["open", "answered", "closed"].includes(status)) throw new HttpError(400, "Invalid status");
+  if (ticket === null && status !== "open") throw new HttpError(400, "Expected ticket, or status=open");
+  return { questions: questions.filter(q => (ticket === null || q.ticket_id === ticket) && (status === null || q.status === status))
+    .sort((a, b) => a.id - b.id).map(questionView) };
+}
+
+/** POST /api/questions/:id/answer {body}: the operator answers an open question (answer_question by "operator"). */
+function answerQuestion(id, { body }) {
+  if (typeof body !== "string" || !body.trim() || [...body].length > 4000) throw new HttpError(400, "Invalid or missing text field");
+  const q = questions.find(q => q.id === id);
+  if (!q) throw new HttpError(404, "Question not found");
+  if (q.status === "answered") throw new HttpError(409, `question ${id} is already answered (by ${q.answered_by})`);
+  if (q.status !== "open") throw new HttpError(409, `question ${id} is ${q.status}: its ticket ${q.ticket_id} no longer waits for it`);
+  Object.assign(q, { status: "answered", answer: body, answered_by: "operator", answered_at: Date.now() });
+  const late = q.answered_at > q.wait_until;
+  record("question_answered", "operator", q.ticket_id, { question_id: id, worker: q.worker, by: "operator", late });
+  say(coordinatorId, "operator", "note", `Operator answered ${q.worker}'s question ${id} on ${q.ticket_id}: ${body}`, q.ticket_id);
+  // The worker's adapter reports the delivery (question_delivered); no event, as on the broker.
+  if (simulate && actors[q.worker]?.online) {
+    setTimeout(() => { if (!q.delivered_at) Object.assign(q, { delivered_at: Date.now(), delivered_how: late ? "late" : "live" }); }, 1500).unref();
+  }
+  const { late: _late, ...row } = questionView(q);
+  return { ...row, notified_at: null };
+}
+
 function stop(worker, { ticket_id }) {
   if (!workerIds.includes(worker)) throw new HttpError(404, "Unknown worker");
   const ticket = typeof ticket_id === "string" ? tickets.get(ticket_id) : undefined;
@@ -651,6 +724,7 @@ function stop(worker, { ticket_id }) {
   const canStop = actors[worker].online && ["codex-worker", "gemini-worker"].includes(actors[worker].client);
   if (!canStop) say(worker, "operator", "chat", `Operator asks you to stop work on ${ticket.id}`, ticket.id);
   record("stop", "operator", ticket.id, { worker });
+  closeQuestions(ticket.id, "operator", "stopped"); // g12 questions
   say(coordinatorId, "operator", "note", `Operator stopped ${worker} on ${ticket.id}`, ticket.id);
   if (canStop && simulate) {
     setTimeout(() => {
@@ -675,6 +749,7 @@ function resetSession(actor) {
     ticket.status = "failed";
     ticket.result = RESET_RESULT;
     ticket.finished_at = Date.now();
+    closeQuestions(ticket.id, "operator", "reset"); // g12 questions
     record("finished", "operator", ticket.id, { status: "failed", result: RESET_RESULT });
   }
   if (actors[actor].current && failed.some(t => t.id === actors[actor].current)) actors[actor].current = null;
@@ -770,7 +845,8 @@ function overview() {
   return { counts, workers: workerIds.map(id => ({ ...workerView(id), ...availability(id), ...workerState(id), // g10 admin: state
     leases: leases.filter(l => l.actor === id).map(({ ticket, paths, status }) => ({ ticket, paths, status })),
     queue_depth: all.filter(t => t.worker === id && t.status === "queued").length,
-    model_config: { set_by: modelConfigSetBy(id), ...sandboxView(id) } })), attention, throughput }; // g11 tiers, g12: sandbox
+    model_config: { set_by: modelConfigSetBy(id), ...sandboxView(id) } })), attention, throughput, // g11 tiers, g12: sandbox
+    open_questions: questions.filter(q => q.status === "open").length }; // g12 questions
 }
 
 function listTickets(query) {
@@ -1457,6 +1533,9 @@ async function api(request, response, url) {
   }
   if (path === "/api/leases" && method === "GET") return send(response, 200, { leases: activeLeases() });
   if (path === "/api/events" && method === "GET") return send(response, 200, listEvents(query));
+  if (path === "/api/questions" && method === "GET") return send(response, 200, listQuestions(query)); // g12 questions
+  match = path.match(/^\/api\/questions\/(\d{1,15})\/answer$/); // g12 questions
+  if (match && method === "POST") return send(response, 200, answerQuestion(Number(match[1]), await readJson(request)));
   if (path === "/api/conversations" && method === "GET") return send(response, 200, conversations());
   if (path === "/api/messages" && method === "GET") return send(response, 200, listMessages(query));
   if (path === "/api/messages" && method === "POST") return send(response, 200, postMessage(await readJson(request)));

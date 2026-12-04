@@ -1,0 +1,38 @@
+/* ask_master questions (dashboard/questions.js): the ticket detail's Questions section and answer
+   form, the ticket list chip and the Overview row. Theme colours come from app.css's variables
+   (light and dark). */
+
+.question-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+.question { display: grid; gap: 6px; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
+.question[data-status="open"] { border-color: var(--warn); }
+.question-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.question-body, .question-answer-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.question-times { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 2px 14px; color: var(--ink-2); font-size: 0.84rem; }
+.question-times li { min-width: 0; }
+.question-reply { display: grid; gap: 4px; min-width: 0; }
+.question-answer { display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); }
+.question-answer label { font-size: 0.88rem; color: var(--ink-2); }
+.question-answer textarea { min-height: 64px; }
+.question-answer textarea[aria-invalid="true"] { border-color: var(--danger); }
+.question-answer .form-error { margin: 0; overflow-wrap: anywhere; }
+
+/* The status words: Open (waiting), Answered, Closed (unanswered), Late. */
+.question-status {
+  display: inline-flex; align-items: center; min-height: 20px; padding: 0 8px; border-radius: 999px;
+  font-size: 0.76rem; font-weight: 600; color: var(--ink-2); background: var(--surface-2);
+}
+.question-status[data-status="open"] { color: var(--warn); background: var(--warn-soft); }
+.question-status[data-status="answered"] { color: var(--ok); background: var(--ok-soft); }
+.question-status[data-status="late"] { color: var(--danger); background: var(--danger-soft); }
+
+/* The list chip beside a ticket's ID, and the count on the Overview row. */
+.question-chip {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 1.5em; min-height: 18px; padding: 0 6px; margin-inline-start: 6px;
+  border-radius: 999px; font-size: 0.72rem; font-weight: 700; line-height: 1; vertical-align: 1px;
+  color: var(--warn); background: var(--warn-soft);
+}
+.question-attention .question-chip { margin-inline-start: 0; min-width: 2em; min-height: 22px; font-size: 0.82rem; flex: none; }
+
+@media (forced-colors: active) {
+  .question-status, .question-chip { border: 1px solid CanvasText; }
+}

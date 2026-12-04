@@ -16,6 +16,7 @@ import { createLeasesUI } from "./leases.js"; // g8 leases
 import { createHomeUI } from "./home.js"; // g9 home
 import { createTicketsAdminUI, isFinished, needsAck } from "./tickets-admin.js"; // g10 admin
 import { createTiersUI } from "./tiers.js"; // g11 tiers
+import { createQuestionsUI } from "./questions.js"; // g12 questions
 
 const $ = id => document.getElementById(id);
 /** Duration for the table: "—" when the ticket never started. */
@@ -325,6 +326,9 @@ const adminUI = createTicketsAdminUI({ h, $, api, toast, confirmDialog, name, st
 const tiersUI = createTiersUI({ h, $, api, toast, fail, name, state,
   kindOf: id => actorTag(id, actorStatus(id), state.sessions.find(s => s.actor === id) ?? null).tag,
   modelReport: id => modelConfigs.rows.get(id)?.reported ?? null, modelRows: () => [...modelConfigs.rows.values()] });
+// g12 questions: ask_master questions (detail section and answer form, list chip, Overview row, event text) live in questions.js.
+const questionsUI = createQuestionsUI({ h, api, toast, name, timeElement,
+  reloadDetail: id => loadDetail(id), rerender: () => renderDetail() });
 // g9 home: the Overview token usage card, home links and theme-color live in home.js.
 const homeUI = createHomeUI({ h, svg, $, api, hideTooltip, visible: () => state.view === "overview" && !$("app").hidden });
 
@@ -681,12 +685,15 @@ function renderOverview() {
   }, h("span", { class: "kpi-label", text: tile.label }), h("span", { class: "kpi-value", text: tile.value }),
   h("span", { class: "kpi-hint", text: "View tickets" }))));
 
-  $("attention").replaceChildren(...(data.attention.length ? data.attention.map(item => h("li", {},
+  const questionsRow = questionsUI.attentionRow(data.open_questions, () => { // g12 questions: open questions sit on running tickets
+    state.tickets.status = "running"; state.tickets.worker = ""; state.tickets.q = ""; go("#tickets");
+  });
+  $("attention").replaceChildren(...(questionsRow ? [questionsRow] : []), ...(data.attention.length ? data.attention.map(item => h("li", {},
     h("button", { class: "row-button", type: "button", onClick: () => go(`#tickets/${encodeURIComponent(item.ticket_id)}`) },
       statusPill(item.reason, REASONS[item.reason] ?? item.reason),
       h("span", { class: "row-main" },
         h("span", { class: "row-title" }, item.ticket_id, h("span", { class: "muted small", text: name(item.worker) })),
-        h("span", { class: "row-sub", text: item.detail || "" }))))) : [h("li", { class: "empty", text: "Nothing needs attention." })]));
+        h("span", { class: "row-sub", text: item.detail || "" }))))) : questionsRow ? [] : [h("li", { class: "empty", text: "Nothing needs attention." })])); // g12 questions
 
   renderChart($("chart"), data.throughput);
   renderAccounts();
@@ -830,7 +837,8 @@ let ticketRequest = 0;
 async function loadTickets(reset) {
   const t = state.tickets;
   const request = ++ticketRequest;
-  const data = await api(`/api/tickets${query({ status: t.status, worker: t.worker, q: t.q, limit: 50, before_seq: reset ? "" : t.next })}`);
+  const [data] = await Promise.all([api(`/api/tickets${query({ status: t.status, worker: t.worker, q: t.q, limit: 50, before_seq: reset ? "" : t.next })}`),
+    questionsUI.loadOpen().catch(() => null)]); // g12 questions: the open-question chips
   if (request !== ticketRequest) return;
   t.items = reset ? data.tickets : [...t.items, ...data.tickets];
   t.next = data.next_before_seq;
@@ -851,6 +859,7 @@ function renderTickets() {
     return h("tr", { class: "selectable", "aria-selected": String(ticket.id === t.selected), onClick: open },
       h("td", { class: "cell-ticket" }, h("button", { class: "ticket-link", type: "button", text: ticket.id,
         dataset: { ticket: ticket.id }, onClick: event => { event.stopPropagation(); open(); } }),
+        questionsUI.listChip(ticket), // g12 questions: an open question
         tiersUI.listBits(ticket), // g11 tiers: the tier chip and "model · effort"
         h("span", { class: "summary", title: firstLine(ticket.body), text: firstLine(ticket.body) }),
         // Shown only as a card on phones, where the worker, assigned and duration columns are hidden.
@@ -882,7 +891,7 @@ let detailRequest = 0;
 async function loadDetail(id) {
   const request = ++detailRequest;
   try {
-    const detail = await api(`/api/tickets/${encodeURIComponent(id)}`);
+    const [detail] = await Promise.all([api(`/api/tickets/${encodeURIComponent(id)}`), questionsUI.load(id).catch(() => null)]); // g12 questions
     if (request !== detailRequest || state.tickets.selected !== id) return;
     state.tickets.detail = detail;
     adminUI.onDetail(detail.ticket); // g10 admin
@@ -901,12 +910,12 @@ function timelineItems(detail) {
     const d = event.data ?? {};
     const text = {
       assigned: `Assigned to ${name(d.worker ?? detail.ticket.worker)} by ${name(event.actor)}`,
-      claimed: `Claimed by ${name(event.actor)}`,
+      claimed: `Claimed by ${name(event.actor)}${event.data?.model_dropped ? `; ${questionsUI.droppedText(event)}` : ""}`, // g12 questions: model_dropped
       finished: `Finished as ${d.status ?? "?"}`,
       acked: `Acknowledged by ${name(event.actor)}`,
       stop: `Operator asked ${name(d.worker ?? detail.ticket.worker)} to stop`,
       assign_forced: `Forced onto ${name(d.worker ?? detail.ticket.worker)} by ${name(d.by ?? event.actor)}: ${d.reason ?? "?"}`, // g10 admin: a forced reassign
-    }[event.kind] ?? leasesUI.eventText(event) ?? adminUI.eventText(event) ?? `${event.kind} (${name(event.actor)})`; // g8 leases: eventText
+    }[event.kind] ?? questionsUI.eventText(event) ?? leasesUI.eventText(event) ?? adminUI.eventText(event) ?? `${event.kind} (${name(event.actor)})`; // g8 leases: eventText; g12 questions
     items.push({ at: event.at, kind: event.kind, status: d.status, text });
   }
   for (const message of detail.messages) {
@@ -934,6 +943,7 @@ function renderDetail() {
   body.value = draft;
   const send = h("button", { class: "button primary small", type: "submit", text: sendLabel(worker) });
   const timeline = timelineItems(detail);
+  const refocus = questionsUI.keepFocus(); // g12 questions: a re-render keeps a focused answer box
   // replaceChildren turns null into the text "null": leave out the sections a ticket does not have.
   panel.replaceChildren(...[
     h("div", { class: "detail-head" },
@@ -948,6 +958,7 @@ function renderDetail() {
     tiersUI.detailSection(ticket), // g11 tiers: tier, model, effort and source
     leasesUI.ticketSection(ticket), // g8 leases
     h("section", {}, h("h4", { text: "Body" }), h("pre", { class: "box", text: ticket.body })),
+    questionsUI.detailSection(ticket), // g12 questions: each question, its times, status and answer; an answer box while open
     finished && (ticket.status !== "cancelled" || ticket.result) ? h("section", {}, h("h4", { text: "Result" }), h("pre", { class: "box", text: ticket.result ?? "(none)" })) : null, // g10 admin
     h("section", {}, h("h4", { text: "Timeline" }), timeline.length
       ? h("ol", { class: "timeline" }, timeline.map(item => h("li", { dataset: { kind: item.kind, status: item.status ?? "" } },
@@ -968,6 +979,7 @@ function renderDetail() {
       body,
       h("div", { class: "composer-row" }, h("span", { class: "muted small", text: `${name(state.me.actor)} also gets a note.` }), send)),
   ].filter(Boolean));
+  refocus(); // g12 questions
   if (t.reveal) {
     t.reveal = false;
     // On narrow screens the detail sits below a long list: bring it into view and focus its heading.
@@ -1968,7 +1980,9 @@ function eventDetails(event) {
     case "lease_forced": case "lease_released": return leasesUI.eventText(event); // g8 leases
     case "ticket_reassigned": case "ticket_cancelled": return adminUI.eventText(event); // g10 admin
     case "model_tiers_set": return tiersUI.eventText(event); // g11 tiers
-    case "claimed": case "acked": return "";
+    case "question_asked": case "question_answered": case "question_closed": return questionsUI.eventText(event); // g12 questions
+    case "claimed": return questionsUI.eventText(event) ?? ""; // g12 questions: model_dropped
+    case "acked": return "";
     default: return Object.keys(d).length ? JSON.stringify(d) : "";
   }
 }
