@@ -1,6 +1,6 @@
 {
   "name": "ticket-channel",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Receive and coordinate work tickets through a private Ticket Channel broker.",
   "mcpServers": {
     "watcher": {
