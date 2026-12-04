@@ -5,6 +5,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { Auth, Identity, SignInLimiter, digest, isObject, storableText } from "./auth";
 import type { Db, Sql } from "./db";
+import { WriteQueue } from "./write-queue";
 
 export const SCOPE = "tickets";
 const ACCESS_TTL = 60 * 60 * 1000;
@@ -87,7 +88,11 @@ export class OAuthServer {
   readonly resourceMetadataUrl: string;
   private formKey = randomBytes(32);
 
-  constructor(private db: Sql, private auth: Auth, publicUrl: string, private limiter = new SignInLimiter()) {
+  /** The broker's write queue: every OAuth write is one job of it (lookups stay outside). */
+  private readonly queue: WriteQueue;
+
+  constructor(private db: Sql, private auth: Auth, publicUrl: string, private limiter = new SignInLimiter(), queue?: WriteQueue) {
+    this.queue = queue ?? new WriteQueue(db);
     this.issuer = validPublicUrl(publicUrl);
     this.resource = this.issuer + "/mcp";
     this.resourceMetadataUrl = this.issuer + "/.well-known/oauth-protected-resource/mcp";
@@ -98,7 +103,10 @@ export class OAuthServer {
    * completed a sign-in within a day (so open registration cannot fill the table for long).
    */
   async purge(now = Date.now()) {
-    const db = this.db;
+    await this.queue.run("oauth_purge", "oauth", tx => this.purgeIn(tx, now));
+  }
+
+  private async purgeIn(db: Db, now: number) {
     await db`DELETE FROM oauth_codes WHERE expires_at<${now}`;
     await db`DELETE FROM oauth_tokens WHERE expires_at<${now}`;
     await db`DELETE FROM oauth_clients WHERE last_used_at<${now - CLIENT_IDLE} AND client_id NOT IN
@@ -111,7 +119,8 @@ export class OAuthServer {
     return row && { ...row, expires_at: Number(row.expires_at) };
   }
 
-  private async revokeFamily(family: string, db: Db = this.db) {
+  /** Inside a write-queue job: db is that job's transaction. */
+  private async revokeFamily(family: string, db: Db) {
     await db`UPDATE oauth_tokens SET revoked=true WHERE family=${family}`;
   }
 
@@ -222,19 +231,22 @@ export class OAuthServer {
     if (name !== undefined && (typeof name !== "string" || [...name].length > 100 || !storableText(name))) {
       throw new OAuthError(400, "invalid_client_metadata", "client_name must be plain text up to 100 characters");
     }
-    const count = async () => Number((await this.db`SELECT count(*) AS n FROM oauth_clients`)[0].n);
-    if (await count() >= MAX_CLIENTS) {
-      await this.purge();
-      if (await count() >= MAX_CLIENTS) {
-        throw new OAuthError(400, "invalid_client_metadata", "Client registration limit reached");
-      }
-    }
     const now = Date.now();
     const clientId = "tc_" + newSecret();
     const secret = method === "none" ? undefined : newSecret();
     const clientName = typeof name === "string" ? name.trim() || null : null;
-    await this.db`INSERT INTO oauth_clients(client_id,secret_digest,auth_method,redirect_uris,client_name,created_at,last_used_at)
-      VALUES (${clientId},${secret ? digest(secret) : null},${method},${JSON.stringify(uris)},${clientName},${now},${now})`;
+    // One job: the limit check, the purge it may need and the insert cannot interleave with another registration.
+    await this.queue.run("oauth_register", "oauth", async tx => {
+      const count = async () => Number((await tx`SELECT count(*) AS n FROM oauth_clients`)[0].n);
+      if (await count() >= MAX_CLIENTS) {
+        await this.purgeIn(tx, Date.now());
+        if (await count() >= MAX_CLIENTS) {
+          throw new OAuthError(400, "invalid_client_metadata", "Client registration limit reached");
+        }
+      }
+      await tx`INSERT INTO oauth_clients(client_id,secret_digest,auth_method,redirect_uris,client_name,created_at,last_used_at)
+        VALUES (${clientId},${secret ? digest(secret) : null},${method},${JSON.stringify(uris)},${clientName},${now},${now})`;
+    });
     const response: Record<string, unknown> = {
       client_id: clientId,
       client_id_issued_at: Math.floor(now / 1000),
@@ -328,10 +340,12 @@ export class OAuthServer {
       return await this.consent(authz, "That token was not accepted.", 401);
     }
     const code = newSecret();
-    await this.db`INSERT INTO oauth_codes(code_digest,client_id,redirect_uri,code_challenge,actor,key_digest,resource,scope,family,expires_at)
-      VALUES (${digest(code)},${authz.client_id},${authz.redirect_uri},${authz.code_challenge},${key.actor},
-              ${key.keyDigest},${authz.resource},${authz.scope},${newSecret()},${now + CODE_TTL})`;
-    await this.db`UPDATE oauth_clients SET last_used_at=${now} WHERE client_id=${authz.client_id}`;
+    await this.queue.run("oauth_authorize", key.actor, async tx => {
+      await tx`INSERT INTO oauth_codes(code_digest,client_id,redirect_uri,code_challenge,actor,key_digest,resource,scope,family,expires_at)
+        VALUES (${digest(code)},${authz.client_id},${authz.redirect_uri},${authz.code_challenge},${key.actor},
+                ${key.keyDigest},${authz.resource},${authz.scope},${newSecret()},${now + CODE_TTL})`;
+      await tx`UPDATE oauth_clients SET last_used_at=${now} WHERE client_id=${authz.client_id}`;
+    });
     return this.redirect(authz.redirect_uri, { code, state: authz.state });
   }
 
@@ -429,8 +443,9 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
     return client;
   }
 
+  /** Inside the token endpoint's write-queue job: db is that job's transaction. */
   private async issue(source: { family: string; client_id: string; actor: string; key_digest: string; resource: string; scope: string },
-                      db: Db = this.db) {
+                      db: Db) {
     const now = Date.now();
     const access = newSecret(), refresh = newSecret();
     const { family, client_id, actor, key_digest, resource, scope } = source;
@@ -460,9 +475,9 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
     if (grant === "authorization_code") {
       const code = get("code"), verifier = get("code_verifier");
       if (!code || !verifier) throw new OAuthError(400, "invalid_request", "code and code_verifier are required");
-      // One transaction with the code row locked: consuming it, issuing tokens and revoking a
+      // One write-queue job with the code row locked: consuming it, issuing tokens and revoking a
       // replayed code's family cannot interleave. A failed check still commits the consumption.
-      return this.settle(await this.db.begin(async tx => {
+      return this.settle(await this.queue.run("oauth_token_code", "oauth", async tx => {
         const [found] = await tx`SELECT * FROM oauth_codes WHERE code_digest=${digest(code)} FOR UPDATE`;
         const row = found && { ...found, expires_at: Number(found.expires_at) } as CodeRow;
         if (!row || row.client_id !== client.client_id) return grantError("Unknown authorization code");
@@ -494,7 +509,7 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
       }
       // The refresh token row stays locked while it is marked used and the new pair is issued, so
       // a concurrent reuse waits, then sees it used and revokes the family including the new pair.
-      return this.settle(await this.db.begin(async tx => {
+      return this.settle(await this.queue.run("oauth_token_refresh", "oauth", async tx => {
         const [found] = await tx`SELECT * FROM oauth_tokens WHERE token_digest=${digest(token)} FOR UPDATE`;
         const row = found && { ...found, expires_at: Number(found.expires_at) } as TokenRow;
         if (!row || row.kind !== "refresh" || row.client_id !== client.client_id) return grantError("Unknown refresh token");
@@ -523,8 +538,10 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
     if (!token) throw new OAuthError(400, "invalid_request", "token is required");
     const row = await this.tokenRow(token);
     if (row && row.client_id === client.client_id) {
-      if (row.kind === "refresh") await this.revokeFamily(row.family);
-      else await this.db`UPDATE oauth_tokens SET revoked=true WHERE token_digest=${row.token_digest}`;
+      await this.queue.run("oauth_revoke", "oauth", async tx => {
+        if (row.kind === "refresh") await this.revokeFamily(row.family, tx);
+        else await tx`UPDATE oauth_tokens SET revoked=true WHERE token_digest=${row.token_digest}`;
+      });
     }
     return new Response(null, { status: 200, headers: { ...NO_STORE, ...CORS } });
   }

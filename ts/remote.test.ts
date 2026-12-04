@@ -151,7 +151,7 @@ test("TICKET_PUBLIC_URL enables the OAuth server like --public-url", async () =>
 
 describe("coordinator label", () => {
   test("defaults to A: /api/info, /api/me and the /mcp instructions", async () => {
-    expect(await (await fetch(base + "/api/info")).json()).toEqual({ coordinator: { actor: "A", label: "A" } });
+    expect(await (await fetch(base + "/api/info")).json()).toEqual({ coordinator: { actor: "A", label: "A" }, write_queue: expect.any(Object) });
     expect(await (await fetch(base + "/api/me", { headers: { cookie } })).json()).toEqual({ actor: "A", label: "A" });
     const init = await (await mcp(tokens.A, "initialize", {})).json() as any;
     expect(init.result.instructions).toStartWith("You are coordinator A of a ticket broker.");
@@ -163,7 +163,7 @@ describe("coordinator label", () => {
       for (const [extra, env] of [[["--coordinator-label", "master"], {}], [[], { TICKET_COORDINATOR_LABEL: "master" }]] as const) {
         const other = await startBroker(keys, dbUrl, dir, [...extra], { ...env });
         try {
-          expect(await (await fetch(other.base + "/api/info")).json()).toEqual({ coordinator: { actor: "A", label: "master" } });
+          expect(await (await fetch(other.base + "/api/info")).json()).toEqual({ coordinator: { actor: "A", label: "master" }, write_queue: expect.any(Object) });
           const signIn = await fetch(other.base + "/api/session", { method: "POST",
             headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.A }) });
           expect(await signIn.json()).toEqual({ actor: "A", label: "master" });
@@ -588,9 +588,9 @@ describe("coordinator master (serve --coordinator master)", () => {
     await expect(startBroker(mkeys, mdb, mdir, ["--coordinator", "B", "--coordinator-label", "master-codex"])).rejects.toThrow("Broker did not start");
     const viaEnv = await startBroker(mkeys, mdb, mdir, [], { TICKET_COORDINATOR: "master" });
     try {
-      expect(await (await fetch(viaEnv.base + "/api/info")).json()).toEqual({ coordinator: { actor: "master", label: "master" } });
+      expect(await (await fetch(viaEnv.base + "/api/info")).json()).toEqual({ coordinator: { actor: "master", label: "master" }, write_queue: expect.any(Object) });
     } finally { await viaEnv.stop(); }
-    expect(await (await fetch(base + "/api/info")).json()).toEqual({ coordinator: { actor: "master", label: "master" } });
+    expect(await (await fetch(base + "/api/info")).json()).toEqual({ coordinator: { actor: "master", label: "master" }, write_queue: expect.any(Object) });
   });
 
   test("init and add-worker take --coordinator or TICKET_COORDINATOR", () => {

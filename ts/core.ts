@@ -17,6 +17,7 @@ import {
   type Db, type Event, type Message, type Sql, type Status, type Ticket,
   TICKET_COLUMNS, eventRow, iso, messageRow, ticketRow,
 } from "./db";
+import { WriteQueue, type WriteQueueStats } from "./write-queue";
 
 export const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 export const sessionId = /^[A-Za-z0-9-]{8,64}$/;
@@ -213,14 +214,19 @@ export const aTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "l
 /** cancel_task's reason: 1..CANCEL_REASON_MAX characters. */
 export const CANCEL_REASON_MAX = 500;
 export const workerTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "claim_task", "finish_task", "reply"]);
+/**
+ * The /v1 and MCP tools that only read. Called on their own they run outside the write queue, on the
+ * pool (reads are concurrent); inside a Code Mode batch they run on the batch's transaction.
+ */
+export const readTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "list_workers"]);
 const missing = () => new RequestError(404, "Ticket not found");
 /**
- * The lease lock (re-entrant within a transaction). Every transaction that can lock more than one
- * ticket row takes it before its first ticket row: every coordinator ticket write, every Code Mode
- * batch (of any actor, at its start) and a reset or release that fails an actor's running tickets.
- * So at most one such transaction holds ticket rows at a time, and one that locks a single row
- * (a worker's claim_task or finish_task outside a batch, a stop) waits on nothing else while it
- * holds it: no lock cycle, whatever order a batch takes its tickets in.
+ * The lease lock (re-entrant within a transaction). Since Goal 11 every broker write runs in the
+ * single write queue (ts/write-queue.ts), one transaction at a time, so no two broker transactions
+ * can wait on each other. The lock stays as a safety net against the out-of-process writers
+ * (rename-actor, migrate): every transaction that can lock more than one ticket row still takes it
+ * before its first ticket row (every coordinator ticket write, every Code Mode batch at its start,
+ * a reset or release that fails an actor's running tickets).
  */
 const leaseLock = async (db: Db) => { await db`SELECT pg_advisory_xact_lock(${LEASE_LOCK})`; };
 /** reassign_task and cancel_task on a ticket that is no longer queued. */
@@ -301,6 +307,39 @@ export function clientKind(value: string | null): ClientKind {
   return "unknown";
 }
 
+/** How often the server log gets the write queue's metrics line (only while it is not idle). */
+export const WRITE_QUEUE_METRICS_MS = 60_000;
+
+/**
+ * The write queue's metrics line: depth, maxDepth and the lifetime totals, plus the p95 run time
+ * of the five labels with the slowest p95. null when the queue was idle since `previous` (the
+ * stats of the last line): nothing waiting or running and no job completed or rejected meanwhile.
+ */
+export function writeQueueMetricsLine(stats: WriteQueueStats, previous: WriteQueueStats | null): string | null {
+  const idle = stats.depth === 0 && stats.running === null
+    && previous !== null && stats.completed === previous.completed && stats.rejected === previous.rejected;
+  if (idle) return null;
+  const top = Object.entries(stats.labels).filter(([, label]) => label.run.count > 0)
+    .sort(([a, x], [b, y]) => y.run.p95 - x.run.p95 || (a < b ? -1 : 1)).slice(0, 5)
+    .map(([label, value]) => `${label}=${value.run.p95}ms`);
+  return `write-queue: depth=${stats.depth} maxDepth=${stats.maxDepth} completed=${stats.completed} retries=${stats.retries} `
+    + `rejected=${stats.rejected} slow=${stats.slow} timeouts=${stats.timeouts} p95: ${top.join(" ") || "-"}`;
+}
+
+/** Log writeQueueMetricsLine every intervalMs while the queue is not idle. Returns the stop function. */
+export function startWriteQueueMetrics(queue: WriteQueue, log: (line: string) => void = line => console.log(line),
+                                       intervalMs = WRITE_QUEUE_METRICS_MS): () => void {
+  let previous: WriteQueueStats | null = null;
+  const timer = setInterval(() => {
+    const stats = queue.stats();
+    const line = writeQueueMetricsLine(stats, previous);
+    previous = stats;
+    if (line) log(line);
+  }, intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
 export class Broker {
   readonly connected = new Map<string, ServerWebSocket<Watcher> | null>();
   private presence = new Map<string, Presence>();
@@ -337,11 +376,19 @@ export class Broker {
   private tokensTimer: ReturnType<typeof setTimeout> | undefined;
   private lastTokensEvent = -Infinity;
   private readonly tokensEventMs: number;
+  /**
+   * The process's single write queue: every broker write runs in it, one transaction at a time
+   * (ts/write-queue.ts). broker.ts creates it and shares it with OAuth, Telegram and the notifier.
+   */
+  readonly queue: WriteQueue;
+  /** Post-commit fan-outs (flush) still running; settle() waits for them at shutdown. */
+  private flushing = new Set<Promise<void>>();
 
   constructor(readonly sql: Sql, readonly auth: Auth, private engine = new CodeEngine(),
               options: { auditWindowMs?: number; mcpActiveMs?: number; mcpTouchMs?: number;
                          usageRefreshWaitMs?: number; usageRefreshEveryMs?: number; tokensEventMs?: number;
-                         heartbeatTimeoutMs?: number } = {}) {
+                         heartbeatTimeoutMs?: number; queue?: WriteQueue } = {}) {
+    this.queue = options.queue ?? new WriteQueue(sql);
     this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS;
     const window = options.auditWindowMs ?? AUDIT_WINDOW_MS;
     this.mcpActiveMs = options.mcpActiveMs ?? MCP_ACTIVE_MS;
@@ -358,12 +405,37 @@ export class Broker {
 
   // ---------- transactions and post-commit fan-out ----------
 
-  /** Run fn in one transaction, then push its WebSocket/SSE effects once it has committed. */
-  async transaction<T>(fn: (ctx: Ctx) => Promise<T>): Promise<T> {
-    const out: Push[] = [];
-    const result = await this.sql.begin(tx => fn({ db: tx, out }));
-    await this.flush(out);
-    return result as T;
+  /**
+   * Run fn as one job of the write queue (one transaction; label and caller are for its stats and
+   * the server log), then push its WebSocket/SSE effects once it has committed. The pushes run as
+   * the job's afterCommit hook, so a rolled-back job, or the attempt before a 40P01 retry, pushes
+   * nothing. A top-level call resolves after its pushes went out. Called inside another job, it
+   * runs in that job's transaction (a savepoint) and its pushes go out when that job commits.
+   */
+  async transaction<T>(fn: (ctx: Ctx) => Promise<T>, label = "transaction", caller = "broker"): Promise<T> {
+    let flushed: Promise<void> | undefined;
+    const result = await this.queue.run(label, caller, async (tx, job) => {
+      const out: Push[] = [];
+      const value = await fn({ db: tx, out });
+      job.afterCommit(() => { flushed = this.track(this.flush(out)); });
+      return value;
+    });
+    if (flushed) await flushed;
+    return result;
+  }
+
+  private track(flush: Promise<void>): Promise<void> {
+    const tracked = flush.catch(() => {}).finally(() => { this.flushing.delete(tracked); });
+    this.flushing.add(tracked);
+    return tracked;
+  }
+
+  /**
+   * Wait for the post-commit pushes still running (shutdown, after the queue has drained). The
+   * pushes may queue their own small writes (delivered_at); after drain() those fail and are logged.
+   */
+  async settle(): Promise<void> {
+    while (this.flushing.size) await Promise.allSettled([...this.flushing]);
   }
 
   async event(ctx: Ctx, kind: string, actor: string, ticket: string | null, data: Record<string, unknown> = {}) {
@@ -453,7 +525,8 @@ export class Broker {
     });
     if (!sent) return;
     ws.data.sent.add(message.id);
-    const [row] = await this.sql`UPDATE messages SET delivered_at=now() WHERE id=${message.id} AND delivered_at IS NULL RETURNING delivered_at`;
+    const [row] = await this.queue.run("deliver", message.peer, tx =>
+      tx`UPDATE messages SET delivered_at=now() WHERE id=${message.id} AND delivered_at IS NULL RETURNING delivered_at`);
     if (row) message.delivered_at = iso(row.delivered_at);
   }
 
@@ -478,9 +551,10 @@ export class Broker {
       if (!lead) throw new RequestError(403, "Coordinator only");
       const now = Date.now();
       // Each worker's active leases and queued tickets, so follow-ups can go to the lease holder.
+      // Every read uses ctx.db: inside a Code Mode batch that is the job's own transaction, never the pool.
       const leases = await leasesHeld(db);
       const depths = await queueDepths(db);
-      return { workers: (await this.workerList()).map(w => ({ id: w.id, online: w.online, state: w.state, stopped_at: w.stopped_at, account: w.account,
+      return { workers: (await this.workerList(this.workers, now, db)).map(w => ({ id: w.id, online: w.online, state: w.state, stopped_at: w.stopped_at, account: w.account,
         usage: usageSummary(w.usage, now), available: w.available, reason: w.reason, kind: w.kind, until: w.until,
         since: w.since, warnings: w.warnings, model_config: w.model_config,
         leases: leases.get(w.id) ?? [], queue_depth: depths.get(w.id) ?? 0 })) };
@@ -754,7 +828,7 @@ export class Broker {
       const note = peer === this.auth.coordinator ? null
         : await this.note(ctx, `Operator messaged ${peer}${ticket ? ` on ${ticket}` : ""}: ${body}`, ticket);
       return { message, note };
-    });
+    }, "operator_message", "operator");
   }
 
   /** Stop a running ticket: a stop event for an autonomous worker, otherwise an operator message. */
@@ -773,40 +847,76 @@ export class Broker {
       await this.event(ctx, "stop", "operator", ticket, { worker });
       await this.note(ctx, `Operator asked ${worker} to stop work on ${ticket}`, ticket);
       return { ok: true as const, delivered: event ? "stop" as const : "message" as const };
-    });
+    }, "stop", "operator");
   }
 
-  /** The single write path for /v1/tools/* and MCP tools/call. */
+  /**
+   * The single path for /v1/tools/* and MCP tools/call. A write is one job of the write queue
+   * (labelled with the operation, the actor as caller); a read (readTools) runs outside it on the
+   * pool. A Code Mode script is ONE job (codemode_batch), reads included.
+   */
   async dispatch(identity: Identity, op: string, args: unknown, session?: string): Promise<unknown> {
     if (identity.expires !== undefined && identity.expires <= Date.now()) {
       throw new RequestError(401, "Access token expired");
     }
-    if (op !== "execute") return this.sessionTransaction(identity.actor, session, ctx => this.operate(ctx, identity.actor, op, args));
+    if (op !== "execute") {
+      if (readTools.has(op)) return this.sessionRead(identity.actor, session, ctx => this.operate(ctx, identity.actor, op, args));
+      return this.sessionTransaction(identity.actor, session, ctx => this.operate(ctx, identity.actor, op, args),
+        allTools.has(op) ? op : "unknown_operation");
+    }
     const source = CodeEngine.check(isObject(args) ? args.code : undefined);
     const operations = identity.actor === this.auth.coordinator ? aTools : workerTools;
-    // The whole script runs in one transaction: any failure rolls back every call. The engine
-    // opens it only once an interpreter is free. A batch may write several tickets in any order,
-    // so it takes the lease lock before its first call (see leaseLock): batches take turns.
+    // The whole script runs in one transaction, one write-queue job: any failure rolls back every
+    // call. The engine queues it only once an interpreter is free. Every call, reads included,
+    // uses the job's transaction (ctx.db), never the pool. The lease lock at its start is the
+    // pre-queue safety net (see leaseLock).
+    // If the job times out, run() rejects while the script may still be ending (its next call
+    // fails at once); the interpreter is handed back only once the script itself has ended.
     let ctx: Ctx | undefined;
     return this.engine.run(source, operations,
       (name, callArgs) => this.operate(ctx!, identity.actor, name, callArgs),
-      body => this.sessionTransaction(identity.actor, session, async open => { await leaseLock(open.db); ctx = open; return body(); }));
+      body => {
+        let script: Promise<unknown> | undefined;
+        return this.sessionTransaction(identity.actor, session, async open => {
+          await leaseLock(open.db);
+          ctx = open;
+          const running = body();
+          script = running;
+          return running;
+        }, "codemode_batch").finally(() => script?.then(() => {}, () => {}));
+      });
   }
 
   // ---------- sessions and presence ----------
 
-  /** Hold the pin through a /v1 operation, even if parsing or interpreter admission took time. */
-  private sessionTransaction<T>(actor: string, session: string | undefined, fn: (ctx: Ctx) => Promise<T>): Promise<T> {
+  /** Hold the pin through a /v1 write (one queue job), even if parsing or interpreter admission took time. */
+  private sessionTransaction<T>(actor: string, session: string | undefined, fn: (ctx: Ctx) => Promise<T>,
+                                label: string): Promise<T> {
     return this.transaction(async ctx => {
       if (session !== undefined) {
         const [pin] = await ctx.db`SELECT actor FROM actor_sessions WHERE actor=${actor} AND session_id=${session} FOR KEY SHARE`;
         if (!pin) throw new RequestError(409, "session ended");
       }
       return fn(ctx);
-    });
+    }, label, actor);
   }
 
-  /** Serialize pin changes even when there is no pin row to lock. */
+  /**
+   * A /v1 read: outside the write queue, on the pool, with no lock. The pin is checked first, as
+   * for a write; a read that races a release of its session answers with what it read.
+   */
+  private async sessionRead<T>(actor: string, session: string | undefined, fn: (ctx: Ctx) => Promise<T>): Promise<T> {
+    if (session !== undefined) {
+      const [pin] = await this.sql`SELECT actor FROM actor_sessions WHERE actor=${actor} AND session_id=${session}`;
+      if (!pin) throw new RequestError(409, "session ended");
+    }
+    return fn({ db: this.sql, out: [] });
+  }
+
+  /**
+   * Serialize pin changes even when there is no pin row to lock. Kept with the write queue as a
+   * safety net against out-of-process writers (rename-actor).
+   */
   private async lockSession(db: Db, actor: string): Promise<void> {
     await db`SELECT pg_advisory_xact_lock(7210364, hashtext(${actor}))`;
   }
@@ -827,7 +937,7 @@ export class Broker {
     // /mcp is stateless and called per tool use: refresh last_seen_at at most every mcpTouchMs.
     // A reset clears mcpSeen, so a replaced session still meets the database check below.
     if (same && now - seen!.at < this.mcpTouchMs) return;
-    const pinned = await this.sql.begin(async db => {
+    const pinned = await this.queue.run("pin", actor, async db => {
       await this.lockSession(db, actor);
       if (await this.sessionReleased(db, actor, session)) throw new RequestError(409, "session ended");
       const rows = await db`INSERT INTO actor_sessions(actor,session_id,kind) VALUES (${actor},${session},${kind})
@@ -869,7 +979,7 @@ export class Broker {
   async resetSession(actor: string) {
     if (!this.auth.actors.has(actor)) throw new RequestError(404, "Unknown actor");
     this.forgetMcp(actor);
-    const failed = await this.transaction(async ctx => {
+    const { ids: failed, lastSeen } = await this.transaction(async ctx => {
       await this.lockSession(ctx.db, actor);
       const [removed] = await ctx.db`DELETE FROM actor_sessions WHERE actor=${actor} RETURNING session_id, last_seen_at`;
       const ids = await this.failRunningTickets(ctx, actor, "operator", RESET_RESULT);
@@ -879,9 +989,10 @@ export class Broker {
       await this.event(ctx, "session_reset", "operator", null,
         { actor, session_id_short: removed ? shortSession(removed.session_id) : null, failed_tickets: ids,
           ...(lastSeen ? { last_seen_at: lastSeen } : {}) });
-      if (lastSeen) this.touch(actor, lastSeen);
-      return ids;
-    });
+      return { ids, lastSeen };
+    }, "reset_session", "operator");
+    // In memory only once committed.
+    if (lastSeen) this.touch(actor, lastSeen);
     this.connected.get(actor)?.close(4000, "Session reset by operator");
     this.forgetMcp(actor);
     return { ok: true, actor, failed_tickets: failed };
@@ -908,7 +1019,7 @@ export class Broker {
         { actor, session_id_short: shortSession(session), failed_tickets: failed, reason: stopped ? "stop" : "crash" });
       ctx.out.unshift({ type: "release", actor, session });
       return { released: true as const };
-    });
+    }, "release_session", actor);
   }
 
   private async closeReleasedWatcher(actor: string, session: string) {
@@ -966,9 +1077,9 @@ export class Broker {
     return rows.map((row: any) => this.sessionInfo(row, usage));
   }
 
-  /** The latest usage report of every actor that sent one. */
-  async usageByActor(): Promise<Map<string, Usage>> {
-    return new Map((await this.sql`SELECT * FROM actor_usage`).map((row: any) => [row.actor, usageRow(row)]));
+  /** The latest usage report of every actor that sent one (db: a job's transaction inside one). */
+  async usageByActor(db: Db = this.sql): Promise<Map<string, Usage>> {
+    return new Map((await db`SELECT * FROM actor_usage`).map((row: any) => [row.actor, usageRow(row)]));
   }
 
   /**
@@ -1002,7 +1113,7 @@ export class Broker {
       // The report may change the actor's availability: dashboards get the Worker (with it) at once.
       ctx.out.push({ type: "presence", actor });
       return true;
-    });
+    }, "report_usage");
     if (stored) for (const listener of [...this.usageStored]) listener(actor);
     return { ok: true };
   }
@@ -1018,7 +1129,7 @@ export class Broker {
       const { tickets, ...result } = await insertTokens(ctx.db, actor, pin?.account ?? null, batch);
       if (result.accepted) ctx.out.push({ type: "tokens", actor, tickets });
       return result;
-    });
+    }, "report_tokens");
   }
 
   /**
@@ -1051,7 +1162,7 @@ export class Broker {
   /** PUT /api/token-prices: replace every price row (no audit event: amendment 1, D). */
   async setTokenPrices(body: unknown): Promise<{ prices: PriceRow[]; updated_at: string | null }> {
     const rows = parsePrices(body);
-    await this.sql.begin(tx => writePrices(tx, rows));
+    await this.queue.run("set_token_prices", "operator", tx => writePrices(tx, rows));
     return this.tokenPrices();
   }
 
@@ -1127,7 +1238,8 @@ export class Broker {
     const live = [...this.connected.values()].filter((ws): ws is ServerWebSocket<Watcher> => !!ws);
     if (!live.length) return Promise.resolve(0);
     const actors = live.map(ws => ws.data.actor);
-    const update = this.sql.begin(async tx => {
+    // One write-queue job; the statement timeout stays inside it (SET LOCAL ends with the job).
+    const update = this.queue.run("heartbeat", "broker", async tx => {
       await tx.unsafe(`SET LOCAL statement_timeout = ${Math.max(1, Math.floor(this.heartbeatTimeoutMs))}`);
       return tx`UPDATE actor_sessions s SET last_seen_at=GREATEST(s.last_seen_at, now())
         FROM unnest(${actors}::text[], ${live.map(ws => ws.data.session)}::text[]) AS c(actor, session_id)
@@ -1184,23 +1296,31 @@ export class Broker {
    * worker whose pin was reset keeps its last_seen across broker restarts, and an outage's clock
    * does not start again with every restart.
    */
-  private async loadSeenBefore(): Promise<void> {
+  private async loadSeenBefore(db: Db = this.sql): Promise<void> {
     if (this.seenBeforeMap) return;
-    this.seenBefore ??= (async () => {
-      const rows = await this.sql`SELECT data->>'actor' AS actor, max(CASE
+    const load = async (on: Db) => {
+      const rows = await on`SELECT data->>'actor' AS actor, max(CASE
           WHEN kind = 'session_released' THEN at
           WHEN data ? 'last_seen_at' THEN (data->>'last_seen_at')::timestamptz
           WHEN data->>'session_id_short' IS NOT NULL THEN at END) AS at
         FROM events WHERE kind IN ('session_reset', 'session_released') GROUP BY 1`;
       return new Map<string, string>(rows.filter((r: any) => r.actor && r.at).map((r: any) => [r.actor, iso(r.at)!]));
-    })();
-    try { this.seenBeforeMap = await this.seenBefore; }
+    };
+    // Inside a write-queue job: read on the job's own transaction, never the pool (and never wait
+    // for a pool read that another caller started).
+    if (this.queue.inJob) {
+      const map = await load(db);
+      this.seenBeforeMap ??= map;
+      return;
+    }
+    this.seenBefore ??= load(this.sql);
+    try { this.seenBeforeMap ??= await this.seenBefore; }
     catch (error) { this.seenBefore = undefined; throw error; }
   }
 
   /** Availability of one actor right now, read inside the caller's transaction. */
   async availabilityOf(db: Db, actor: string, now = Date.now()): Promise<Availability> {
-    await this.loadSeenBefore();
+    await this.loadSeenBefore(db);
     const [pinRow] = await this.pinRows(db, actor);
     const [usageRow_] = await db`SELECT * FROM actor_usage WHERE actor=${actor}`;
     const pin = pinRow ? this.sessionInfo(pinRow) : null;
@@ -1219,10 +1339,10 @@ export class Broker {
     return !!ws?.data.capabilities?.has(MODEL_CONFIG);
   }
 
-  private async loadModelConfigs(): Promise<ModelConfigs> {
-    const desired: ModelConfigs["desired"] = new Map((await this.sql`SELECT * FROM model_config_desired`)
+  private async loadModelConfigs(db: Db = this.sql): Promise<ModelConfigs> {
+    const desired: ModelConfigs["desired"] = new Map((await db`SELECT * FROM model_config_desired`)
       .map((row: any) => [row.actor as string, desiredRow(row)] as const));
-    const reports: ModelConfigs["reports"] = new Map((await this.sql`SELECT * FROM model_config_reports`).map((row: any) =>
+    const reports: ModelConfigs["reports"] = new Map((await db`SELECT * FROM model_config_reports`).map((row: any) =>
       [row.actor as string, { report: row.data as ModelConfigReport, received_at: iso(row.received_at)! }] as const));
     return { desired, reports };
   }
@@ -1261,7 +1381,7 @@ export class Broker {
         WHERE (model_config_reports.data->>'observed_at')::timestamptz <= (EXCLUDED.data->>'observed_at')::timestamptz
         RETURNING actor`;
       if (row) ctx.out.push({ type: "presence", actor });
-    });
+    }, "report_model_config");
     return { ok: true };
   }
 
@@ -1289,20 +1409,21 @@ export class Broker {
       await this.event(ctx, "model_config_set", by, null, { actor, model, effort, by });
       ctx.out.push({ type: "model_config", actor, event: { kind: "model_config", model, effort, request_id } });
       ctx.out.push({ type: "presence", actor });
-    });
+    }, "set_model_config", by);
     return (await this.modelConfigs([actor]))[0];
   }
 
-  async workerList(ids = this.workers, now = Date.now()): Promise<Worker[]> {
-    await this.loadSeenBefore();
-    const running = await this.sql`SELECT DISTINCT ON (worker) worker, id FROM tickets WHERE status='running'
+  /** The Worker shapes; db is the caller's transaction when called inside a write-queue job. */
+  async workerList(ids = this.workers, now = Date.now(), db: Db = this.sql): Promise<Worker[]> {
+    await this.loadSeenBefore(db);
+    const running = await db`SELECT DISTINCT ON (worker) worker, id FROM tickets WHERE status='running'
       ORDER BY worker, claimed_at DESC NULLS LAST, seq DESC`;
     const current = new Map<string, string>(running.map((r: any) => [r.worker, r.id]));
-    const usage = await this.usageByActor();
-    const pins = new Map<string, SessionInfo>((await this.pinRows(this.sql)).map((r: any) => [r.actor, this.sessionInfo(r, usage)]));
-    const configs = await this.loadModelConfigs();
+    const usage = await this.usageByActor(db);
+    const pins = new Map<string, SessionInfo>((await this.pinRows(db)).map((r: any) => [r.actor, this.sessionInfo(r, usage)]));
+    const configs = await this.loadModelConfigs(db);
     // At most one row per actor (a partial unique index); a pin clears it.
-    const stopped = new Map<string, string>((await this.sql`SELECT actor, released_at FROM released_sessions WHERE stopped`)
+    const stopped = new Map<string, string>((await db`SELECT actor, released_at FROM released_sessions WHERE stopped`)
       .map((r: any) => [r.actor, iso(r.released_at)!]));
     return ids.map(id => {
       const p = this.presenceOf(id, pins.get(id) ?? null);
@@ -1316,11 +1437,9 @@ export class Broker {
     });
   }
 
-  /** One audit row outside any ticket transaction, pushed to the dashboard stream. */
+  /** One audit row outside any ticket transaction (its own write-queue job), pushed to the dashboard stream. */
   private async audit(kind: string, actor: string, data: Record<string, unknown>) {
-    const out: Push[] = [];
-    await this.event({ db: this.sql, out }, kind, actor, null, data);
-    await this.flush(out);
+    await this.transaction(async ctx => { await this.event(ctx, kind, actor, null, data); }, "audit", actor);
   }
 
   /**
@@ -1389,20 +1508,26 @@ export class Broker {
     // (null when it sends none).
     // The disconnect write runs under the heartbeat's statement timeout: a blocked write fails
     // (logged) instead of keeping the actor's presence pending, which the notifier waits for.
-    const [row] = online
-      ? await this.sql`WITH pin AS (UPDATE actor_sessions SET account=${account}, last_seen_at=GREATEST(last_seen_at, now())
+    // One write-queue job: the write and (on connect) the released check; the in-memory presence,
+    // the audit row (its own job) and the push follow once it has committed.
+    const { row, released } = await this.queue.run(online ? "presence_connect" : "presence_disconnect", actor, async tx => {
+      if (online) {
+        const [row] = await tx`WITH pin AS (UPDATE actor_sessions SET account=${account}, last_seen_at=GREATEST(last_seen_at, now())
           WHERE actor=${actor} AND session_id=${session} RETURNING last_seen_at)
-          SELECT coalesce((SELECT last_seen_at FROM pin), now()) AS at, EXISTS (SELECT 1 FROM pin) AS pinned`
-      : await this.sql.begin(async tx => {
-        await tx.unsafe(`SET LOCAL statement_timeout = ${Math.max(1, Math.floor(this.heartbeatTimeoutMs))}`);
-        const waited = Math.max(0, performance.now() - queuedAt) / 1000;
-        return tx`WITH t AS (SELECT now() - make_interval(secs => ${waited}) AS at),
+          SELECT coalesce((SELECT last_seen_at FROM pin), now()) AS at, EXISTS (SELECT 1 FROM pin) AS pinned`;
+        // A release may commit after /v1/events pinned but before the upgrade callback runs.
+        return { row, released: !row.pinned && await this.sessionReleased(tx, actor, session) };
+      }
+      await tx.unsafe(`SET LOCAL statement_timeout = ${Math.max(1, Math.floor(this.heartbeatTimeoutMs))}`);
+      // Measured inside the job: the time spent waiting in the queue counts too.
+      const waited = Math.max(0, performance.now() - queuedAt) / 1000;
+      const [row] = await tx`WITH t AS (SELECT now() - make_interval(secs => ${waited}) AS at),
           pin AS (UPDATE actor_sessions SET last_seen_at=GREATEST(last_seen_at, (SELECT at FROM t))
           WHERE actor=${actor} AND session_id=${session} RETURNING last_seen_at)
           SELECT coalesce((SELECT last_seen_at FROM pin), (SELECT at FROM t)) AS at, EXISTS (SELECT 1 FROM pin) AS pinned`;
-      });
-    // A release may commit after /v1/events pinned but before the upgrade callback runs.
-    if (online && !row.pinned && await this.sessionReleased(this.sql, actor, session)) {
+      return { row, released: false };
+    });
+    if (released) {
       ws.close(4000, "session ended");
       return;
     }

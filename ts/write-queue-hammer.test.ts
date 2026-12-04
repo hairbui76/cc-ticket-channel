@@ -1,0 +1,391 @@
+// Goal 11: the single write queue wired into the broker. A hammer of concurrent clients (no 40P01,
+// no retries, no lost update, FIFO per caller), the pool stall of 37fcc8f, afterCommit delivery,
+// shutdown draining (503 afterwards), the stats endpoints and the metrics line. Its own database.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Auth, RequestError, SignInLimiter, provision } from "./auth";
+import { CodeEngine } from "./code-mode";
+import { Broker, type Watcher, writeQueueMetricsLine } from "./core";
+import { Dashboard } from "./dashboard";
+import { connect, migrate, type Sql } from "./db";
+import { OAuthServer } from "./oauth";
+import { TelegramService } from "./telegram";
+import { createTestDatabase, dropTestDatabase, startBroker } from "./testing";
+import { WriteQueue } from "./write-queue";
+
+const dir = mkdtempSync(join(tmpdir(), "ticket-wq-wire-"));
+const keys = join(dir, "keys");
+const WORKERS = ["B", "C", "D", "E", "F"] as const;
+let dbUrl = "";
+let sql: Sql;
+let auth: Auth;
+let tokenA = "";
+
+beforeAll(async () => {
+  provision(keys, [...WORKERS], false);
+  tokenA = readFileSync(join(keys, "A.token"), "utf8").trim();
+  auth = new Auth(keys);
+  dbUrl = await createTestDatabase("wqwire");
+  sql = connect(dbUrl, 10);
+  await migrate(sql);
+});
+afterAll(async () => {
+  await sql?.close();
+  if (dbUrl) await dropTestDatabase(dbUrl);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const fakeServer = { timeout() {} } as any;
+const A = { actor: "A" };
+const fresh = (prefix: string) => `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+const range = (n: number) => Array.from({ length: n }, (_, i) => i);
+
+/** A stand-in for Bun's ServerWebSocket that records what it is sent. */
+function fakeSocket(actor: string, session: string = crypto.randomUUID()) {
+  return {
+    data: { actor, session, client: "claude-channel", account: null, capabilities: new Set<string>(), sent: new Set<number>(),
+      replaying: true, backlog: [] } as Watcher,
+    readyState: 1,
+    sent: [] as any[],
+    send(text: string) { if (this.readyState !== 1) return 0; this.sent.push(JSON.parse(text)); return text.length; },
+    close() { this.readyState = 3; },
+  };
+}
+
+async function until(fn: () => unknown, what: string, ms = 5000) {
+  const end = Date.now() + ms;
+  while (!(await fn())) {
+    if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
+    await Bun.sleep(10);
+  }
+}
+
+const message = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
+
+async function eventCounts(ids: string[]): Promise<Map<string, number>> {
+  const rows = await sql`SELECT ticket_id || ':' || kind AS key, count(*)::int AS n FROM events
+    WHERE ticket_id = ANY(${ids}) GROUP BY 1`;
+  return new Map(rows.map((r: any) => [r.key as string, r.n as number]));
+}
+
+async function states(ids: string[]): Promise<Map<string, { worker: string; status: string }>> {
+  const rows = await sql`SELECT id, worker, status FROM tickets WHERE id = ANY(${ids})`;
+  return new Map(rows.map((r: any) => [r.id as string, { worker: r.worker, status: r.status }]));
+}
+
+describe("the write queue under load", () => {
+  test("hammer: assign + retry, reassign, cancel, claim + finish, clashing batches, presence and heartbeats", async () => {
+    const pool = connect(dbUrl, 10);
+    const broker = new Broker(pool, auth, new CodeEngine(4));
+    const body = (id: string) => `body ${id}`;
+    const assign = (id: string, worker: string) => broker.dispatch(A, "assign_task", { id, worker, body: body(id), force: true });
+    const execute = (actor: string, code: string) => broker.dispatch({ actor }, "execute", { code });
+    const call = (op: string, args: Record<string, unknown>) => `ticket.call(${JSON.stringify(op)}, ${JSON.stringify(args)});`;
+    const run = fresh("h");
+    const id = (name: string) => `${run}-${name}`;
+
+    // Set up (one after the other): R (B's, to move to C), X (D's, to cancel), W (E's, to claim and
+    // finish) and P (pairs of F's, claimed and finished in batches against coordinator retries).
+    const R = range(6).map(i => id(`r${i}`)), X = range(6).map(i => id(`x${i}`)), W = range(6).map(i => id(`w${i}`));
+    const P = range(4).map(i => [id(`p${i}a`), id(`p${i}b`)] as const);
+    for (const t of R) await assign(t, "B");
+    for (const t of X) await assign(t, "D");
+    for (const t of W) await assign(t, "E");
+    for (const t of P.flat()) await assign(t, "F");
+    const sessions: Record<string, string> = Object.fromEntries(WORKERS.map(w => [w, crypto.randomUUID() as string]));
+    for (const w of WORKERS) await broker.pin(w, sessions[w], "channel");
+
+    // Which tickets each operation touched, in the order the operations ran.
+    const ran: string[] = [];
+    const operate = broker.operate.bind(broker);
+    broker.operate = async (...args: Parameters<Broker["operate"]>) => {
+      const callArgs = args[3] as { id?: string };
+      if (typeof callArgs?.id === "string") ran.push(callArgs.id);
+      return operate(...args);
+    };
+
+    const tasks: Promise<unknown>[] = [];
+    // a. A FIFO client: 15 new tickets for C, each sent twice at once (the retry), none awaited.
+    const fifo = range(15).map(i => id(`f${String(i).padStart(2, "0")}`));
+    for (const t of fifo) tasks.push(assign(t, "C"), assign(t, "C"));
+    // b. Reassign R to C; c. cancel X.
+    for (const t of R) tasks.push(broker.dispatch(A, "reassign_task", { id: t, worker: "C", force: true }));
+    for (const t of X) tasks.push(broker.dispatch(A, "cancel_task", { id: t, reason: "hammer" }));
+    // d. E claims and finishes each of W.
+    for (const t of W) {
+      tasks.push((async () => {
+        await broker.dispatch({ actor: "E" }, "claim_task", { id: t });
+        await broker.dispatch({ actor: "E" }, "finish_task", { id: t, status: "done", result: "ok" });
+      })());
+    }
+    // e. Batches in clashing orders: F claims a then b (and finishes b then a), while the
+    //    coordinator retries b, reads list_workers, then retries a, in one batch.
+    for (const [a, b] of P) {
+      tasks.push((async () => {
+        await execute("F", call("claim_task", { id: a }) + call("claim_task", { id: b }));
+        await execute("F", call("finish_task", { id: b, status: "done", result: "ok" })
+          + call("finish_task", { id: a, status: "done", result: "ok" }));
+      })());
+      tasks.push(execute("A", call("assign_task", { id: b, worker: "F", body: body(b), force: true })
+        + call("list_workers", {}) + call("assign_task", { id: a, worker: "F", body: body(a), force: true })));
+    }
+    // f. Coordinator batches that create the same two new tickets in opposite orders.
+    const N = range(4).map(i => [id(`n${i}`), id(`m${i}`)] as const);
+    for (const [n, m] of N) {
+      const one = (t: string) => call("assign_task", { id: t, worker: "D", body: body(t), force: true });
+      tasks.push(execute("A", one(n) + one(m)), execute("A", one(m) + one(n)));
+    }
+    // g. Presence: every worker connects and disconnects five times; heartbeats run meanwhile.
+    for (const w of WORKERS) {
+      tasks.push((async () => {
+        for (let k = 0; k < 5; k++) {
+          const ws = fakeSocket(w, sessions[w]);
+          broker.connected.set(w, ws as any);
+          await broker.opened(ws as any);
+          await broker.heartbeat();
+          await broker.closed(ws as any);
+        }
+      })());
+    }
+    tasks.push((async () => { for (let k = 0; k < 10; k++) { await broker.heartbeat(); await Bun.sleep(5); } })());
+
+    const outcomes = await Promise.allSettled(tasks);
+    broker.operate = operate;
+    expect(outcomes.filter(o => o.status === "rejected").map(o => message((o as PromiseRejectedResult).reason))).toEqual([]);
+    const stats = broker.queue.stats();
+    expect(stats.retries).toBe(0);
+    expect([stats.failed, stats.timeouts, stats.rejected]).toEqual([0, 0, 0]);
+    expect(stats.labels.codemode_batch.count).toBe(P.length * 3 + N.length * 2);
+    expect(stats.labels.heartbeat.count).toBeGreaterThan(0);
+    expect(stats.labels.presence_connect.count).toBe(WORKERS.length * 5);
+    expect(stats.labels.presence_disconnect.count).toBe(WORKERS.length * 5);
+    expect(await broker.queue.drain({ timeoutMs: 5000 }).then(() => "idle")).toBe("idle");
+    await broker.settle();
+
+    // Final states, and every change exactly once (no lost or doubled update).
+    const all = [...fifo, ...R, ...X, ...W, ...P.flat(), ...N.flat()];
+    const state = await states(all);
+    const counts = await eventCounts(all);
+    const expectState = (ids: readonly string[], worker: string, status: string) => {
+      for (const t of ids) expect([t, state.get(t)]).toEqual([t, { worker, status }]);
+    };
+    expectState(fifo, "C", "queued");
+    expectState(R, "C", "queued");
+    expectState(X, "D", "cancelled");
+    expectState(W, "E", "done");
+    expectState(P.flat(), "F", "done");
+    expectState(N.flat(), "D", "queued");
+    for (const t of all) expect([t, counts.get(`${t}:assigned`)]).toEqual([t, 1]);
+    for (const t of R) expect([t, counts.get(`${t}:ticket_reassigned`)]).toEqual([t, 1]);
+    for (const t of X) expect([t, counts.get(`${t}:ticket_cancelled`)]).toEqual([t, 1]);
+    for (const t of [...W, ...P.flat()]) {
+      expect([t, counts.get(`${t}:claimed`), counts.get(`${t}:finished`)]).toEqual([t, 1, 1]);
+    }
+    // FIFO per caller: the FIFO client's operations ran in the order it sent them, and its
+    // tickets were created (seq) in that order.
+    const fifoSet = new Set(fifo);
+    expect(ran.filter(t => fifoSet.has(t))).toEqual(fifo.flatMap(t => [t, t]));
+    const created = await sql`SELECT id FROM tickets WHERE id = ANY(${fifo}) ORDER BY seq`;
+    expect(created.map((r: any) => r.id)).toEqual(fifo);
+    // Presence ended offline for everyone, with one audit row per connect and disconnect at most.
+    for (const w of WORKERS) expect((await broker.worker(w)).online).toBe(false);
+    await pool.close();
+  }, 60_000);
+
+  test("pool stall (37fcc8f): 20 concurrent coordinator and worker batches that read inside the batch finish with a pool of 4", async () => {
+    const pool = connect(dbUrl, 4);
+    const broker = new Broker(pool, auth, new CodeEngine(8));
+    const tickets = range(10).map(i => fresh(`ps${i}`));
+    const owner = (i: number) => WORKERS[i % WORKERS.length];
+    for (const [i, t] of tickets.entries()) {
+      await broker.dispatch(A, "assign_task", { id: t, worker: owner(i), body: t, force: true });
+    }
+    const call = (op: string, args: Record<string, unknown>) => `ticket.call(${JSON.stringify(op)}, ${JSON.stringify(args)});`;
+    const batches: Promise<unknown>[] = [];
+    for (const [i, t] of tickets.entries()) {
+      // The coordinator reads list_workers (the read that took a second pool connection) inside its batch.
+      batches.push(broker.dispatch(A, "execute", { code: call("list_workers", {})
+        + call("assign_task", { id: t, worker: owner(i), body: t, force: true }) + call("list_workers", {}) + call("list_tasks", { limit: 5 }) }));
+      batches.push(broker.dispatch({ actor: owner(i) }, "execute", { code: call("list_tasks", { limit: 5 })
+        + call("claim_task", { id: t }) + call("get_task", { id: t }) }));
+    }
+    const all = Promise.allSettled(batches);
+    const outcome = await Promise.race([all, Bun.sleep(15_000).then(() => "stalled" as const)]);
+    expect(outcome).not.toBe("stalled");
+    const settled = outcome as PromiseSettledResult<unknown>[];
+    expect(settled.filter(o => o.status === "rejected").map(o => message((o as PromiseRejectedResult).reason))).toEqual([]);
+    expect(broker.queue.stats().retries).toBe(0);
+    const rows = await sql`SELECT status FROM tickets WHERE id = ANY(${tickets})`;
+    expect(rows.map((r: any) => r.status)).toEqual(tickets.map(() => "running"));
+    await pool.close();
+  }, 30_000);
+});
+
+describe("afterCommit delivery", () => {
+  test("a rolled-back batch delivers nothing", async () => {
+    const broker = new Broker(sql, auth);
+    const ws = fakeSocket("B");
+    ws.data.replaying = false;
+    broker.connected.set("B", ws as any);
+    const streamed: unknown[] = [];
+    broker.subscribe((kind, data) => streamed.push([kind, data]));
+    const t = fresh("rb");
+    const outcome: RequestError = await broker.dispatch(A, "execute", { code:
+      `ticket.call("assign_task", {id: "${t}", worker: "B", body: "x", force: true}); ticket.call("ack_result", {id: "missing-${t}"})` })
+      .then(() => new RequestError(200, "committed"), (error: RequestError) => error);
+    expect(outcome).toBeInstanceOf(RequestError);
+    expect(outcome.status).toBe(404);
+    await Bun.sleep(50);
+    expect(ws.sent).toEqual([]);
+    expect(streamed).toEqual([]);
+    expect(await sql`SELECT id FROM tickets WHERE id=${t}`).toHaveLength(0);
+    broker.connected.delete("B");
+  });
+
+  test("a job retried after 40P01 delivers once", async () => {
+    const broker = new Broker(sql, auth, undefined, { queue: new WriteQueue(sql, { retryJitterMs: [1, 2] }) });
+    const ws = fakeSocket("B");
+    ws.data.replaying = false;
+    broker.connected.set("B", ws as any);
+    const streamed: any[] = [];
+    broker.subscribe((kind, data) => { if (kind === "event") streamed.push(data); });
+    const operate = broker.operate.bind(broker);
+    let attempts = 0;
+    broker.operate = async (...args: Parameters<Broker["operate"]>) => {
+      const result = await operate(...args);
+      // The first attempt has done its work (and collected its pushes), then hits a real 40P01.
+      if (++attempts === 1) {
+        await args[0].db.unsafe(`DO $$ BEGIN RAISE EXCEPTION 'simulated deadlock' USING ERRCODE = '40P01'; END $$`);
+      }
+      return result;
+    };
+    const t = fresh("dl");
+    await broker.dispatch(A, "assign_task", { id: t, worker: "B", body: "x", force: true });
+    broker.operate = operate;
+    expect(attempts).toBe(2);
+    expect(broker.queue.stats().retries).toBe(1);
+    expect(broker.queue.stats().labels.assign_task.retries).toBe(1);
+    expect(ws.sent.filter(e => e.id === t)).toHaveLength(1);
+    expect(streamed.filter(e => e.ticket_id === t && e.kind === "assigned")).toHaveLength(1);
+    expect((await eventCounts([t])).get(`${t}:assigned`)).toBe(1);
+    broker.connected.delete("B");
+    await broker.dispatch(A, "cancel_task", { id: t, reason: "test done" });
+  });
+});
+
+describe("shutdown and stats", () => {
+  async function signIn(dashboard: Dashboard) {
+    const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token: tokenA }),
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
+    const response = (await dashboard.handle(request, new URL(request.url), fakeServer))!;
+    expect(response.status).toBe(200);
+    return response.headers.get("set-cookie")!.split(";")[0];
+  }
+  const get = (dashboard: Dashboard, path: string, cookie?: string) => {
+    const request = new Request("http://x" + path, { headers: cookie ? { cookie } : {} });
+    return dashboard.handle(request, new URL(request.url), fakeServer).then(r => r!);
+  };
+
+  test("drain() lets the accepted writes finish; a write after it gets 503, reads still work", async () => {
+    const broker = new Broker(sql, auth);
+    const dashboard = new Dashboard(broker, new SignInLimiter(), false);
+    const cookie = await signIn(dashboard);
+    const ids = range(20).map(i => fresh(`dr${i}`));
+    const pending = ids.map(t => broker.dispatch(A, "assign_task", { id: t, worker: "C", body: t, force: true }));
+    await broker.queue.drain({ timeoutMs: 10_000 });
+    await broker.settle();
+    const settled = await Promise.allSettled(pending);
+    expect(settled.every(o => o.status === "fulfilled")).toBe(true);
+    expect(await sql`SELECT id FROM tickets WHERE id = ANY(${ids})`).toHaveLength(ids.length);
+    const late: RequestError = await broker.dispatch(A, "assign_task", { id: fresh("late"), worker: "C", body: "x", force: true })
+      .then(() => new RequestError(200, "accepted"), (error: RequestError) => error);
+    expect(late).toBeInstanceOf(RequestError);
+    expect(late.status).toBe(503);
+    const request = new Request("http://x/api/tickets", { method: "POST",
+      body: JSON.stringify({ id: fresh("late"), worker: "C", body: "x", force: true }),
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1", cookie } });
+    const response = (await dashboard.handle(request, new URL(request.url), fakeServer))!;
+    expect(response.status).toBe(503);
+    expect(((await broker.dispatch(A, "list_tasks", { limit: 1 })) as any).tasks).toHaveLength(1);
+    expect(broker.queue.stats().closed).toBe(true);
+    for (const t of ids) await sql`UPDATE tickets SET status='cancelled', acknowledged=true WHERE id=${t}`;
+  });
+
+  test("/api/info shows publicStats only; /api/write-queue and the overview's write_queue need sign-in", async () => {
+    const broker = new Broker(sql, auth);
+    const dashboard = new Dashboard(broker, new SignInLimiter(), false);
+    await broker.dispatch(A, "reply", { body: "hello" });
+    const info = await (await get(dashboard, "/api/info")).json() as any;
+    expect(Object.keys(info.write_queue).sort()).toEqual(
+      ["completed", "depth", "failed", "limit", "rejected", "retries", "slow", "timeouts"]);
+    expect(info.write_queue.limit).toBe(1000);
+    expect(info.write_queue.completed).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(info)).not.toContain("reply");
+    expect((await get(dashboard, "/api/write-queue")).status).toBe(401);
+    const cookie = await signIn(dashboard);
+    const full = await (await get(dashboard, "/api/write-queue", cookie)).json() as any;
+    expect(full.labels.reply.count).toBe(1);
+    expect(full.labels.dashboard_sign_in.count).toBe(1);
+    expect(full).toHaveProperty("running");
+    expect(full).toHaveProperty("maxDepth");
+    const overview = await (await get(dashboard, "/api/overview", cookie)).json() as any;
+    expect(overview.write_queue.labels.reply.count).toBe(1);
+  });
+
+  test("the metrics line: totals and the five slowest labels' p95, nothing while idle", () => {
+    const label = (p95: number, count = 3) => ({ count, failed: 0, retries: 0, slow: 0, timeouts: 0,
+      wait: { count, p50: 0, p95: 0, max: 0 }, run: { count, p50: p95, p95, max: p95 } });
+    const stats = { depth: 2, maxDepth: 7, limit: 1000, completed: 40, failed: 1, retries: 0, rejected: 3, slow: 1, timeouts: 0,
+      running: null, closed: false, nested: 0,
+      labels: { a: label(1), b: label(9), c: label(5), d: label(7), e: label(2), f: label(3), g: label(0, 0) } };
+    expect(writeQueueMetricsLine(stats, null)).toBe(
+      "write-queue: depth=2 maxDepth=7 completed=40 retries=0 rejected=3 slow=1 timeouts=0 p95: b=9ms d=7ms c=5ms f=3ms e=2ms");
+    const idle = { ...stats, depth: 0 };
+    expect(writeQueueMetricsLine(idle, idle)).toBeNull();
+    expect(writeQueueMetricsLine({ ...idle, completed: 41 }, idle)).not.toBeNull();
+  });
+
+  test("Telegram and OAuth writes are jobs of the queue they are given", async () => {
+    const queue = new WriteQueue(sql);
+    const telegram = new TelegramService(sql, { queue });
+    await telegram.putSettings({});
+    await telegram.prune();
+    const oauth = new OAuthServer(sql, auth, "https://broker.example", new SignInLimiter(), queue);
+    await oauth.purge();
+    const labels = queue.stats().labels;
+    expect([labels.telegram_settings?.count, labels.telegram_prune?.count, labels.oauth_purge?.count]).toEqual([1, 1, 1]);
+  });
+
+  test("SIGTERM under write load: the broker drains and exits cleanly; every stored ticket is whole", async () => {
+    const db = await createTestDatabase("wqstop");
+    const broker = await startBroker(keys, db, dir);
+    try {
+      const session = crypto.randomUUID();
+      const headers = { authorization: `Bearer ${tokenA}`, "content-type": "application/json", "x-ticket-session": session };
+      const ids = range(60).map(i => fresh(`st${i}`));
+      let first!: () => void;
+      const started = new Promise<void>(resolve => { first = resolve; });
+      const requests = ids.map(t => fetch(`${broker.base}/v1/tools/assign_task`, { method: "POST", headers,
+        body: JSON.stringify({ id: t, worker: "B", body: t, force: true }) })
+        .then(async r => { first(); return { t, status: r.status }; }, () => ({ t, status: 0 })));
+      await started;
+      broker.child.kill("SIGTERM");
+      const results = await Promise.all(requests);
+      expect(await broker.child.exited).toBe(0);
+      const check = connect(db, 2);
+      try {
+        const stored = new Set((await check`SELECT id FROM tickets`).map((r: any) => r.id));
+        for (const r of results.filter(r => r.status === 200)) expect(stored.has(r.t)).toBe(true);
+        expect(results.some(r => r.status === 200)).toBe(true);
+        const [{ n }] = await check`SELECT count(*)::int AS n FROM tickets t WHERE
+          (SELECT count(*) FROM events e WHERE e.ticket_id = t.id AND e.kind = 'assigned') <> 1`;
+        expect(n).toBe(0);
+      } finally { await check.close(); }
+    } finally {
+      if (broker.child.exitCode === null) await broker.stop();
+      await dropTestDatabase(db);
+    }
+  }, 30_000);
+});

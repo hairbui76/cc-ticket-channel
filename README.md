@@ -427,6 +427,12 @@ for (const [id, worker, body] of [
 
 Scripts use synchronous `ticket.call()`. Each call returns its result to the script, and `execute` returns the ordered operation results. The broker uses a QuickJS sandbox with no shell, files, or network API. Each script can issue up to 32 operations. They share one PostgreSQL transaction. Errors roll back the batch and pending notifications are sent after commit. For a single operation, start the watcher without `TICKET_CODE_MODE=1` to use the direct tools and skip sandbox startup per call.
 
+## Broker concurrency model
+
+The broker has one in-process writer. Every write (a ticket operation, a pin, presence, a report, an OAuth or Telegram write) runs as one job of a single write queue: one PostgreSQL transaction at a time, in arrival order. Writes cannot deadlock each other, and a waiting write holds no database connection. Reads (`list_workers`, `list_tasks`, `get_task`, the dashboard pages) run concurrently outside the queue. A Code Mode script is one job, with its reads on the same transaction. Pushes to watchers and dashboards go out only after the commit.
+
+A job that runs longer than 30 seconds is rolled back with 503. When 1000 writes are already waiting, a new write gets 503 at once; clients retry shortly. On shutdown the broker stops accepting writes (503), finishes the accepted ones (up to 10 seconds), then exits. `GET /api/info` shows the queue's totals; signed in, `GET /api/write-queue` (and the overview's `write_queue`) shows per-operation counts and times. While busy, the server log prints a `write-queue:` metrics line every minute. The details are in the [design](docs/superpowers/specs/2026-12-04-postgres-chat-dashboard-design.md#14-broker-concurrency-model-goal-11).
+
 ## Native install, upgrade and compare with Rust
 
 Run the TypeScript broker with Bun from the repository root.

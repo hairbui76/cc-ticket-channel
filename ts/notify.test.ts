@@ -939,7 +939,7 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
    * Broker processes one after another: each restart is a new Broker and a new Notifier whose
    * lastSent is the delivery log so far (successful sends), as ts/broker.ts builds it.
    */
-  function processes(db?: Sql) {
+  function processes(db?: Sql, onBroker?: (broker: Broker) => void) {
     const all: Notice[] = [];
     const log = new Map<string, number>();
     const deliver = async (n: Notice) => { all.push(n); log.set(n.key, Date.now()); return { sent: 1, failed: 0 }; };
@@ -948,6 +948,7 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
       all,
       restart(at: number) {
         broker = new Broker(sql, auth);
+        onBroker?.(broker);
         current = setup({ settings, deliver, lastSent: new Map(log), startedAt: at, sql: db });
         current.clock.at = at;
         return current;
@@ -1353,19 +1354,15 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     await broker.heartbeat();
     const down = (await broker.worker("B")).last_seen!;
     const T = Date.parse(down);
-    // Every process's grace record fails (a DB error on that INSERT only).
+    // Every process's grace record fails (its write-queue job throws, so it rolls back).
     let failures = 0;
-    const failing = new Proxy(sql, {
-      apply(target, self, args) {
-        const text = Array.isArray(args[0]) ? args[0].join("?") : "";
-        if (text.includes("INSERT INTO events") && text.includes("'offline_grace'")) {
-          failures++;
-          return Promise.reject(new Error("injected grace record failure"));
-        }
-        return Reflect.apply(target, self, args);
-      },
-    }) as Sql;
-    const run = processes(failing);
+    const run = processes(undefined, b => {
+      const queue = b.queue;
+      const original = queue.run.bind(queue);
+      queue.run = ((label: string, caller: string, job: Parameters<typeof original>[2]) => label !== "offline_grace"
+        ? original(label, caller, job)
+        : original(label, caller, async () => { failures++; throw new Error("injected grace record failure"); })) as typeof queue.run;
+    });
     const reportedAt = await restartLoop(run, T + 30_000, 10, MIN, 30_000);
     expect(failures).toBeGreaterThan(0);
     expect((await sql`SELECT count(*)::int AS n FROM events WHERE kind='offline_grace'`)[0].n).toBe(0);

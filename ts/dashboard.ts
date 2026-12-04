@@ -121,7 +121,12 @@ export class Dashboard {
     if (!row) return;
     const expires = (row.expires_at as Date).getTime();
     if (expires - Date.now() > SESSION_TTL - EXTEND_AFTER) return { digest: sessionDigest };
-    await this.sql`UPDATE dashboard_sessions SET expires_at=${new Date(Date.now() + SESSION_TTL)} WHERE session_digest=${sessionDigest}`;
+    // A write-queue job, best effort: a busy or closing queue (503) must not fail the request; the
+    // session is still valid and the next request extends it.
+    const extended = await this.broker.queue.run("dashboard_session_extend", "operator",
+      tx => tx`UPDATE dashboard_sessions SET expires_at=${new Date(Date.now() + SESSION_TTL)} WHERE session_digest=${sessionDigest}`)
+      .then(() => true, () => false);
+    if (!extended) return { digest: sessionDigest };
     return { digest: sessionDigest, setCookie: this.cookie(value, SESSION_TTL / 1000) };
   }
 
@@ -144,9 +149,11 @@ export class Dashboard {
       throw new RequestError(401, "That token was not accepted");
     }
     const value = randomBytes(32).toString("base64url");
-    await this.sql`INSERT INTO dashboard_sessions(session_digest,key_digest,expires_at)
-      VALUES (${digest(value)},${key.keyDigest},${new Date(Date.now() + SESSION_TTL)})`;
-    await this.sql`DELETE FROM dashboard_sessions WHERE expires_at <= now()`;
+    await this.broker.queue.run("dashboard_sign_in", "operator", async tx => {
+      await tx`INSERT INTO dashboard_sessions(session_digest,key_digest,expires_at)
+        VALUES (${digest(value)},${key.keyDigest},${new Date(Date.now() + SESSION_TTL)})`;
+      await tx`DELETE FROM dashboard_sessions WHERE expires_at <= now()`;
+    });
     return Response.json(this.me(), { headers: { "set-cookie": this.cookie(value, SESSION_TTL / 1000), "cache-control": "no-store" } });
   }
 
@@ -173,16 +180,19 @@ export class Dashboard {
     for (const [key, value] of url.searchParams) {
       if (!storableText(key) || !storableText(value)) throw new RequestError(400, "Invalid query text");
     }
-    // Public: the sign-in page names the coordinator before anyone signs in.
+    // Public: the sign-in page names the coordinator before anyone signs in. write_queue holds the
+    // queue's totals only (publicStats: no labels, no callers); the full stats need sign-in.
     if (path === "/api/info" && method === "GET") {
-      return Response.json({ coordinator: this.me() }, { headers: { "cache-control": "no-store" } });
+      return Response.json({ coordinator: this.me(), write_queue: this.broker.queue.publicStats() },
+        { headers: { "cache-control": "no-store" } });
     }
     if (path === "/api/session") {
       if (method === "POST") return await this.signIn(request);
       if (method === "DELETE") {
         const value = cookieValue(request, COOKIE);
         if (value) {
-          await this.sql`DELETE FROM dashboard_sessions WHERE session_digest=${digest(value)}`;
+          await this.broker.queue.run("dashboard_sign_out", "operator",
+            tx => tx`DELETE FROM dashboard_sessions WHERE session_digest=${digest(value)}`);
           for (const close of [...this.streamsBySession.get(digest(value)) ?? []]) close();
         }
         return Response.json({ ok: true }, { headers: { "set-cookie": this.cookie("", 0) } });
@@ -202,26 +212,31 @@ export class Dashboard {
     const get = method === "GET", post = method === "POST";
     if (path === "/api/me" && get) return this.me();
     if (path === "/api/overview" && get) return this.overview();
+    // The write queue's full stats (labels, the running job's caller): signed in only.
+    if (path === "/api/write-queue" && get) return this.broker.queue.stats();
     if (path === "/api/tickets" && get) return this.tickets(params);
     if (path === "/api/tickets" && post) {
       const body = await this.json(request);
       return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "assign_task",
         { id: body.id, worker: body.worker, body: body.body, ...(body.force === undefined ? {} : { force: body.force }),
           ...(body.paths === undefined ? {} : { paths: body.paths }) },
-        "operator"));
+        "operator"),
+        "assign_task", "operator");
     }
     let m = /^\/api\/tickets\/([^/]+)$/.exec(path);
     if (m && get) return this.ticket(segment(m[1]));
     m = /^\/api\/tickets\/([^/]+)\/ack$/.exec(path);
     if (m && post) {
       const id = segment(m[1]);
-      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "ack_result", { id }, "operator"));
+      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "ack_result", { id }, "operator"),
+        "ack_result", "operator");
     }
     // The operator frees a ticket's file lease, through the same path as the coordinator's release_lease.
     m = /^\/api\/tickets\/([^/]+)\/release-lease$/.exec(path);
     if (m && post) {
       const id = segment(m[1]);
-      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "release_lease", { id }, "operator"));
+      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "release_lease", { id }, "operator"),
+        "release_lease", "operator");
     }
     // The operator reassigns or cancels a queued ticket, through the coordinator's reassign_task and cancel_task.
     m = /^\/api\/tickets\/([^/]+)\/reassign$/.exec(path);
@@ -229,14 +244,16 @@ export class Dashboard {
       const id = segment(m[1]);
       const body = await this.json(request);
       return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "reassign_task",
-        { id, worker: body.worker, ...(body.force === undefined ? {} : { force: body.force }) }, "operator"));
+        { id, worker: body.worker, ...(body.force === undefined ? {} : { force: body.force }) }, "operator"),
+        "reassign_task", "operator");
     }
     m = /^\/api\/tickets\/([^/]+)\/cancel$/.exec(path);
     if (m && post) {
       const id = segment(m[1]);
       const body = await this.json(request);
       return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "cancel_task",
-        { id, reason: body.reason }, "operator"));
+        { id, reason: body.reason }, "operator"),
+        "cancel_task", "operator");
     }
     if (path === "/api/events" && get) return this.events(params);
     // File leases (ts/leases.ts): the active ones, oldest ticket first.
@@ -368,6 +385,8 @@ export class Dashboard {
       workers: workers.map(worker => ({ ...worker, leases: leases.get(worker.id) ?? [], queue_depth: depths.get(worker.id) ?? 0 })),
       attention: attention.slice(0, 100),
       throughput: throughput.map((r: any) => ({ hour: (r.hour as Date).toISOString(), done: Number(r.done), failed: Number(r.failed) })),
+      // The write queue's full stats (signed in): depth, totals, the running job, per-label times.
+      write_queue: this.broker.queue.stats(),
     };
   }
 

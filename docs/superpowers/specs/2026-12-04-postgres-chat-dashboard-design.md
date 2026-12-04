@@ -206,9 +206,10 @@ integers (`bigint`).
   - Failures share the global sign-in failure limiter.
   - It returns `{actor, label}`: the coordinator's configured ID and its label (section 1).
 - `DELETE /api/session` signs out. `GET /api/me` returns `{actor, label}` or 401.
-- `GET /api/info` needs no session and returns `{coordinator:{actor, label}}`, so the sign-in
-  page can name the coordinator. The dashboard takes the coordinator's ID from here and from
-  `/api/me`; it never assumes `A`.
+- `GET /api/info` needs no session and returns `{coordinator:{actor, label}, write_queue}`, so the
+  sign-in page can name the coordinator. The dashboard takes the coordinator's ID from here and
+  from `/api/me`; it never assumes `A`. `write_queue` holds the write queue's totals only
+  (section 14); the full stats need sign-in.
 - Every other `/api/*` call needs the session cookie. Every non-GET call also needs the header
   `X-Ticket-Dashboard: 1` (CSRF). This includes the sign-in `POST /api/session` and the sign-out
   `DELETE /api/session`, so the UI must send the header on them too; without it the broker
@@ -893,3 +894,49 @@ The full reference is [docs/leases.md](../../leases.md). In short:
 - **Notifier** (`worker_offline`; the rules are in the [notifications design](2026-12-04-telegram-notifications-design.md#2a-notifier-rules-tsnotifyts)): it counts from `last_seen`, kept fresh by the heartbeat; the key is `offline:<worker>:<last_seen>`, so it is the same after a broker restart; within the first 90 s after the broker starts only workers whose outage began before it are judged; a stopped worker is never reported.
 - **Migration 11** replaces the CHECKs on `tickets.status` (adds `cancelled`) and `ticket_leases.release_reason` (adds `cancelled`). Stop the broker before it runs (a normal restart of the single broker).
 - **rename-actor** (schema 11) renames `from`/`to` in `ticket_reassigned` events and `by` in `ticket_cancelled`, `assign_forced` and `model_config_set` events only.
+
+## 14. Broker concurrency model (Goal 11)
+
+**One in-process writer.** Every write of the broker process runs as one job of a single write
+queue (`ts/write-queue.ts`, created once in `ts/broker.ts` and shared by the broker core, OAuth,
+Telegram and the notifier). A job is one PostgreSQL transaction; the next job starts only after
+the previous one has committed or rolled back. No two broker transactions ever hold row locks at
+the same time, so a lock-order deadlock between them (40P01) cannot happen, and a waiting writer
+holds no pool connection.
+
+- **What is a job** (label = the operation, caller = the actor): every `/v1` and MCP write
+  (`assign_task`, `reassign_task`, `cancel_task`, `claim_task`, `finish_task`, `ack_result`,
+  `release_lease`, `reply`), the session release and reset, the pin, operator messages and stops,
+  usage, token and model-config reports, setting a model config, token prices, the presence
+  heartbeat (its `SET LOCAL statement_timeout` stays inside the job), each connect or disconnect
+  write (with its released check), presence and rejection audit rows, `delivered_at`, the
+  notifier's `offline_grace` row, Telegram's writes (settings, token, pairing, recipients, prune,
+  update offset and each `notify_log` row, never the HTTP call), the OAuth writes (purge,
+  registration, authorization codes, the token endpoint, revocation) and the dashboard's sign-in
+  sessions.
+- **The Code Mode batch is ONE job** (label `codemode_batch`): all its calls, reads included, run
+  on that job's transaction, never on the pool. It still takes an interpreter before it queues.
+- **Reads are concurrent and stay outside**: `list_workers`, `list_tasks` and `get_task` called on
+  their own (they check the pin without a lock), the overview and every dashboard GET, token
+  statistics, the notifier's scans, the OAuth lookups, the WebSocket replay reads, the startup
+  `migrate()` and the offline CLIs (`rename-actor`, `migrate-sqlite`).
+- **Side effects after commit.** WebSocket and SSE pushes run as the job's `afterCommit` hook: a
+  job that rolls back, or the attempt before a 40P01 retry, pushes nothing, and a retried job
+  pushes once. A job never does network I/O and never awaits a push.
+- **Limits and errors.** A job that runs longer than **30 s** is rolled back with 503. At most
+  **1000** jobs wait; beyond that a write is refused at once with 503 ("The broker is busy").
+  A job that still fails with 40P01 (only an out-of-process writer can cause one) is retried once.
+- **Shutdown** (SIGTERM, SIGINT): the heartbeat and the notifier stop, the HTTP server stops, then
+  the queue drains (up to 10 s: it refuses new writes with 503 and finishes the accepted ones), the
+  post-commit pushes settle, and the pool closes.
+- **Stats.** `GET /api/info` (public) carries `write_queue` with the totals only: `{depth, limit,
+  completed, failed, retries, rejected, slow, timeouts}`. Signed in, `GET /api/write-queue` and
+  the overview's `write_queue` field return the full stats: also `maxDepth`, `running {label,
+  caller, ms}`, `closed`, `nested` and per label `{count, failed, retries, slow, timeouts, wait,
+  run}` (p50/p95/max in ms). The server log gets one `write-queue:` metrics line every 60 s while
+  the queue is not idle: depth, maxDepth, completed, retries, rejected, slow, timeouts and the p95
+  run time of the five labels with the slowest p95. Slow jobs (over 500 ms), timeouts and retries
+  are logged too.
+- **Locks kept as a safety net.** The lease advisory lock (`LEASE_LOCK`, taken at the start of a
+  batch and before the first ticket row of every multi-row write) and the per-actor session lock
+  stay: `rename-actor` and `migrate` still write from other processes.

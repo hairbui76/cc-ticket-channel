@@ -1,7 +1,8 @@
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision } from "./auth";
-import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, parseReleaseBody, sessionId, sessionKind } from "./core";
+import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, parseReleaseBody, sessionId, sessionKind,
+  startWriteQueueMetrics } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
 import { handleMcp } from "./mcp";
@@ -13,6 +14,7 @@ import { errorBody } from "./leases";
 import { OAuthServer, SCOPE, validPublicUrl } from "./oauth";
 import { Notifier, normalizeNotifySettings } from "./notify";
 import { TelegramService, type TelegramFileConfig, readTelegramConfig } from "./telegram";
+import { WriteQueue } from "./write-queue";
 
 type RemoteOptions = {
   publicUrl?: string; allowOrigins: string[]; coordinatorLabel?: string;
@@ -78,19 +80,24 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   const refreshWait = Number(process.env.TICKET_USAGE_REFRESH_WAIT_MS);
   // TICKET_TOKENS_EVENT_MS shortens the SSE "tokens" debounce, for tests only (100..5000).
   const tokensEvent = Number(process.env.TICKET_TOKENS_EVENT_MS);
+  // The process's single write queue (ts/write-queue.ts): every broker write, one transaction at a
+  // time. Reads (and startup migrate() above) stay outside it.
+  const queue = new WriteQueue(sql);
+  const stopMetrics = startWriteQueueMetrics(queue);
   const broker = new Broker(sql, auth, undefined, {
+    queue,
     ...(Number.isInteger(refreshWait) && refreshWait >= 100 && refreshWait <= 5000 ? { usageRefreshWaitMs: refreshWait } : {}),
     ...(Number.isInteger(tokensEvent) && tokensEvent >= 100 && tokensEvent <= 5000 ? { tokensEventMs: tokensEvent } : {}),
   });
   const limiter = new SignInLimiter();
-  const oauth = remote.publicUrl ? new OAuthServer(sql, auth, remote.publicUrl, limiter) : undefined;
+  const oauth = remote.publicUrl ? new OAuthServer(sql, auth, remote.publicUrl, limiter, queue) : undefined;
   if (oauth) {
     await oauth.purge();
     setInterval(() => oauth.purge().catch(() => console.error("OAuth purge failed")), 60 * 60 * 1000).unref();
   }
   // Telegram delivery never blocks a broker operation: sends run outside requests (except the test send).
   const telegram = new TelegramService(sql, { file: remote.telegramFile ?? null, publicUrl: remote.publicUrl ?? null,
-    normalizeSettings: normalizeNotifySettings });
+    normalizeSettings: normalizeNotifySettings, queue });
   await telegram.start();
   // The notifier's cooldown survives restarts through the delivery log (successful sends only).
   // TICKET_NOTIFY_MINUTE_MS shortens the notifier's minute, scans and wake-ups, for tests only (200..60000).
@@ -227,9 +234,17 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   const info = socket ? lstatSync(socket) : undefined;
   if (socket) chmodSync(socket, 0o600);
   async function shutdown() {
+    // No new work: the heartbeat, the notifier and Telegram's polling stop, then the server (and
+    // its sockets). The write queue then refuses new jobs (503) and finishes the accepted ones,
+    // and the post-commit pushes still running settle before the pool closes.
+    broker.stopHeartbeat();
     notifier.stop();
     await telegram.stop();
     await app.stop(true);
+    await queue.drain({ timeoutMs: 10_000 })
+      .catch(error => console.error(error instanceof Error ? error.message : "write-queue: drain failed"));
+    await broker.settle();
+    stopMetrics();
     brokerLock.release();
     await sql.close();
     if (socket && info) {

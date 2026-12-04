@@ -8,8 +8,9 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { RequestError, digest, isObject, storableText } from "./auth";
-import type { Sql } from "./db";
+import type { Db, Sql } from "./db";
 import { iso } from "./db";
+import { WriteQueue } from "./write-queue";
 
 import { EVENT_SEVERITIES, SEVERITIES, SEVERITY_PREFIX, severityRank, type Notice, type NotifySettings, type Severity } from "./notify";
 
@@ -218,6 +219,8 @@ export type TelegramOptions = {
   /** Delay after a failed getUpdates (409 waits 6x longer). */
   pollRetryMs?: number;
   log?: (line: string) => void;
+  /** The broker's write queue: every write here is one job of it. Default: a queue of its own (tests). */
+  queue?: WriteQueue;
 };
 
 function defaultNormalize(input: unknown): NotifySettings {
@@ -266,7 +269,10 @@ export class TelegramService {
   private stopped = false;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
 
+  private readonly queue: WriteQueue;
+
   constructor(private readonly sql: Sql, private readonly options: TelegramOptions = {}) {
+    this.queue = options.queue ?? new WriteQueue(sql);
     this.normalize = options.normalizeSettings ?? defaultNormalize;
     this.now = options.now ?? Date.now;
     this.log = options.log ?? (line => console.error(line));
@@ -278,6 +284,11 @@ export class TelegramService {
 
   private api(token: string) { return new BotApi(token, this.options.api); }
 
+  /** One write as one job of the write queue. Never wraps a Telegram HTTP call (no network I/O in a job). */
+  private write<T>(label: string, job: (tx: Db) => Promise<T>): Promise<T> {
+    return this.queue.run(label, "telegram", job);
+  }
+
   private setError(message: string, fromPolling = false) {
     this.lastError = redact(message, this.file?.token);
     this.lastErrorFromPolling = fromPolling;
@@ -286,7 +297,7 @@ export class TelegramService {
   /** Sync the file's recipients, validate the file's token, prune, and poll if a code is active. */
   async start() {
     if (this.file) {
-      await this.sql.begin(async tx => {
+      await this.write("telegram_file_sync", async tx => {
         await tx`DELETE FROM telegram_recipients WHERE source='file' AND NOT (chat_id = ANY(${this.file!.chatIds}))`;
         for (const chatId of this.file!.chatIds) {
           await tx`INSERT INTO telegram_recipients(chat_id,title,chat_type,source)
@@ -349,8 +360,8 @@ export class TelegramService {
     let settings: NotifySettings;
     try { settings = this.normalize(input); }
     catch (error) { throw new RequestError(400, error instanceof Error ? error.message : "Invalid settings"); }
-    await this.sql`INSERT INTO notify_settings(singleton,settings,updated_at) VALUES (true,${settings},now())
-      ON CONFLICT (singleton) DO UPDATE SET settings=EXCLUDED.settings, updated_at=now()`;
+    await this.write("telegram_settings", tx => tx`INSERT INTO notify_settings(singleton,settings,updated_at) VALUES (true,${settings},now())
+      ON CONFLICT (singleton) DO UPDATE SET settings=EXCLUDED.settings, updated_at=now()`);
     return settings;
   }
 
@@ -396,7 +407,8 @@ export class TelegramService {
     if (!me || !Number.isSafeInteger(Number(me.id)) || typeof me.username !== "string") {
       throw new RequestError(502, "Telegram's getMe answer was not understood");
     }
-    await this.sql.begin(async tx => {
+    // getMe (above) ran before the job: no network I/O inside it.
+    await this.write("telegram_set_token", async tx => {
       const [old] = await tx`SELECT bot_id FROM telegram_bot`;
       // Another bot cannot write to the old bot's chats, and its update offsets differ.
       if (old && Number(old.bot_id) !== Number(me.id)) {
@@ -418,7 +430,7 @@ export class TelegramService {
   /** DELETE /api/notifications/token: forget the token, the dashboard's recipients and the pairing codes. */
   async deleteToken(): Promise<NotificationsView> {
     if (this.file) throw new RequestError(409, "The bot token comes from --telegram-config");
-    await this.sql.begin(async tx => {
+    await this.write("telegram_delete_token", async tx => {
       await tx`DELETE FROM telegram_bot`;
       await tx`DELETE FROM telegram_recipients WHERE source='dashboard'`;
       await tx`DELETE FROM telegram_pairing`;
@@ -439,7 +451,7 @@ export class TelegramService {
     if (!bot.bot_username) throw new RequestError(409, "The bot token has not been checked with Telegram yet");
     const code = randomBytes(18).toString("base64url");
     const expires = this.now() + PAIRING_TTL_MS;
-    await this.sql.begin(async tx => {
+    await this.write("telegram_create_pairing", async tx => {
       await tx`DELETE FROM telegram_pairing WHERE used_at IS NULL OR created_at < now() - interval '1 day'`;
       await tx`INSERT INTO telegram_pairing(code_digest,expires_at) VALUES (${digest(code)},${new Date(expires)})`;
     });
@@ -449,10 +461,12 @@ export class TelegramService {
   }
 
   async removeRecipient(id: number): Promise<{ ok: true }> {
-    const [row] = await this.sql`SELECT source FROM telegram_recipients WHERE id=${id}`;
-    if (!row) throw new RequestError(404, "Recipient not found");
-    if (row.source === "file") throw new RequestError(409, "This recipient comes from --telegram-config");
-    await this.sql`DELETE FROM telegram_recipients WHERE id=${id} AND source='dashboard'`;
+    await this.write("telegram_remove_recipient", async tx => {
+      const [row] = await tx`SELECT source FROM telegram_recipients WHERE id=${id}`;
+      if (!row) throw new RequestError(404, "Recipient not found");
+      if (row.source === "file") throw new RequestError(409, "This recipient comes from --telegram-config");
+      await tx`DELETE FROM telegram_recipients WHERE id=${id} AND source='dashboard'`;
+    });
     return { ok: true };
   }
 
@@ -465,8 +479,8 @@ export class TelegramService {
     const unknown = Object.keys(body).filter(key => key !== "min_severity");
     if (unknown.length) throw new RequestError(400, `Unknown field: ${unknown[0].slice(0, 40)}`);
     const min = parseSeverity(body.min_severity, "min_severity");
-    const [row] = await this.sql`UPDATE telegram_recipients SET min_severity=${min} WHERE id=${id}
-      RETURNING id, title, chat_type, source, added_at, min_severity`;
+    const [row] = await this.write("telegram_set_recipient", tx => tx`UPDATE telegram_recipients SET min_severity=${min} WHERE id=${id}
+      RETURNING id, title, chat_type, source, added_at, min_severity`);
     if (!row) throw new RequestError(404, "Recipient not found");
     return { id: Number(row.id), title: row.title, chat_type: row.chat_type, source: row.source, added_at: iso(row.added_at)!, min_severity: row.min_severity };
   }
@@ -522,8 +536,9 @@ export class TelegramService {
           else if (e instanceof TelegramError && e.status === 401) this.setError("token rejected");
           else this.setError(`Sending failed: ${error}`);
         }
-        await this.sql`INSERT INTO notify_log(event,key,recipient_id,ok,attempts,error)
-          VALUES (${event},${key},${Number(r.id)},${ok},${attempts},${error})`
+        // Only the log row is a queue job; the send above ran outside any job.
+        await this.write("notify_log", tx => tx`INSERT INTO notify_log(event,key,recipient_id,ok,attempts,error)
+          VALUES (${event},${key},${Number(r.id)},${ok},${attempts},${error})`)
           .catch(() => this.log("Telegram: writing the delivery log failed"));
       }
       if (result.sent > 0 && result.failed === 0 && !this.lastErrorFromPolling) this.lastError = null;
@@ -540,9 +555,11 @@ export class TelegramService {
   }
 
   async prune() {
-    await this.sql`DELETE FROM notify_log WHERE at < now() - make_interval(days => ${LOG_KEEP_DAYS})`;
-    await this.sql`DELETE FROM notify_log WHERE id <= (SELECT id FROM notify_log ORDER BY id DESC OFFSET ${LOG_KEEP_ROWS} LIMIT 1)`;
-    await this.sql`DELETE FROM telegram_pairing WHERE expires_at < now() - interval '1 day'`;
+    await this.write("telegram_prune", async tx => {
+      await tx`DELETE FROM notify_log WHERE at < now() - make_interval(days => ${LOG_KEEP_DAYS})`;
+      await tx`DELETE FROM notify_log WHERE id <= (SELECT id FROM notify_log ORDER BY id DESC OFFSET ${LOG_KEEP_ROWS} LIMIT 1)`;
+      await tx`DELETE FROM telegram_pairing WHERE expires_at < now() - interval '1 day'`;
+    });
   }
 
   // ---------- pairing by long polling ----------
@@ -592,7 +609,7 @@ export class TelegramService {
         }
         if (next !== offset) {
           if (this.file) this.fileOffset = next;
-          else await this.sql`UPDATE telegram_bot SET update_offset=${next} WHERE update_offset < ${next}`;
+          else await this.write("telegram_update_offset", tx => tx`UPDATE telegram_bot SET update_offset=${next} WHERE update_offset < ${next}`);
         }
       } catch (error) {
         if (signal.aborted || this.stopped) return;
@@ -623,7 +640,7 @@ export class TelegramService {
     if (!code || !chat || !Number.isSafeInteger(chat.id) || chat.id === 0) return;
     const title = chatTitle(chat);
     const type = typeof chat.type === "string" && /^[a-z_]{1,20}$/.test(chat.type) ? chat.type : "unknown";
-    const paired = await this.sql.begin(async tx => {
+    const paired = await this.write("telegram_pairing", async tx => {
       const [row] = await tx`UPDATE telegram_pairing SET used_at=${new Date(this.now())}
         WHERE code_digest=${digest(code)} AND used_at IS NULL AND expires_at > ${new Date(this.now())} RETURNING code_digest`;
       if (!row) return false;

@@ -796,17 +796,23 @@ describe("g10/c review fixes", () => {
 
   test("finding 5: a pin transaction that started before a heartbeat does not move last_seen back", async () => {
     const { broker, sessions } = await connectedPair();
+    // An out-of-process writer (rename-actor) holds E's session lock. Since the write queue, the
+    // heartbeat cannot run while the pin's job waits: it queues behind it and runs after it.
     const gate = await holder();
     await gate.conn`SELECT pg_advisory_xact_lock(7210364, hashtext('E'))`;
     const pin = broker.pin("E", sessions.E, "channel");
     await waiting(1, "the pin waits for the session lock");
     await Bun.sleep(50);
-    expect(await broker.heartbeat()).toBe(2);
-    const [{ last_seen_at: beat }] = await sql`SELECT last_seen_at FROM actor_sessions WHERE actor='E'`;
+    const beat = broker.heartbeat();
+    await until(() => broker.queue.depth === 1, "the heartbeat waits in the queue");
     await gate.commit();
     await pin;
+    expect(await beat).toBe(2);
     const [{ last_seen_at: after }] = await sql`SELECT last_seen_at FROM actor_sessions WHERE actor='E'`;
-    expect(after.getTime()).toBeGreaterThanOrEqual(beat.getTime());
+    const [{ last_seen_at: f }] = await sql`SELECT last_seen_at FROM actor_sessions WHERE actor='F'`;
+    // The beat committed last and set both pins; nothing moved E's back.
+    expect(after.getTime()).toBe(f.getTime());
+    expect(broker.queue.stats().retries).toBe(0);
     broker.connected.clear();
   });
 
@@ -903,11 +909,13 @@ describe("g10/c review fixes", () => {
     const batch = broker.dispatch({ actor: "A" }, "execute", { code:
       `ticket.call("cancel_task", {id: "${x}", reason: "dup"}); ticket.call("reassign_task", {id: "${y}", worker: "F", force: true})` })
       .then(() => "ok", error => error);
-    await waiting(2, "the batch waits");
+    // Since the write queue the batch waits in the queue behind the reassignment, not on a lock.
+    await until(() => broker.queue.depth === 1, "the batch waits in the write queue");
     await gate.commit();
     const outcomes = await Promise.all([single, batch]);
     for (const outcome of outcomes) expect(String(outcome?.message ?? outcome)).not.toContain("deadlock");
     expect(outcomes).toEqual(["ok", "ok"]);
+    expect(broker.queue.stats().retries).toBe(0);
     const rows = await sql`SELECT id, worker, status FROM tickets WHERE id IN (${x}, ${y}) ORDER BY id`;
     expect(rows.map((r: any) => [r.id, r.worker, r.status])).toEqual([[x, "F", "cancelled"], [y, "F", "queued"]].sort());
     await broker.dispatch({ actor: "A" }, "cancel_task", { id: y, reason: "test done" });
@@ -949,6 +957,9 @@ describe("g11 hardening", () => {
       const outcomes = await Promise.all([coordinator, worker]);
       for (const outcome of outcomes) expect(String(outcome?.message ?? outcome)).not.toContain("deadlock");
       expect(outcomes).toEqual(["ok", "ok"]);
+      // One writer: the batches ran one after the other, so no 40P01 and no retry.
+      expect(broker.queue.stats().retries).toBe(0);
+      expect(broker.queue.stats().labels.codemode_batch.count).toBe(2);
       expect((await sql`SELECT status FROM tickets WHERE id IN (${x}, ${y})`).map((r: any) => r.status)).toEqual(["running", "running"]);
       broker.operate = operate;
       for (const id of [x, y]) await broker.dispatch({ actor: "E" }, "finish_task", { id, status: "done", result: "ok" });
@@ -983,6 +994,7 @@ describe("g11 hardening", () => {
     const outcomes = await Promise.all([batch, release]);
     for (const outcome of outcomes) expect(String(outcome?.message ?? outcome)).not.toContain("deadlock");
     expect(outcomes).toEqual(["ok", "ok"]);
+    expect(broker.queue.stats().retries).toBe(0);
     broker.operate = operate;
     for (const id of [x, y]) await broker.dispatch({ actor: "A" }, "ack_result", { id });
   }, 15000);

@@ -361,6 +361,12 @@ Access token do máy chủ tích hợp cấp có hạn một giờ và chỉ dù
 
 Khởi động Claude Code với `TICKET_CODE_MODE=1`. Dùng `search_tools` để xem các thao tác được phép và `execute` để chạy JavaScript đồng bộ qua `ticket.call(tên, tham_số)`. Một lần chạy có thể gọi tối đa 32 thao tác trong cùng một transaction PostgreSQL. Nếu có lỗi, toàn bộ batch được hoàn tác. Thông báo được gửi sau commit. Sandbox QuickJS chỉ có API thao tác ticket. [Ví dụ coordinator giao nhiều việc bằng một lần gọi](README.md#code-mode)
 
+## Mô hình đồng thời của broker
+
+Broker chỉ có một luồng ghi trong tiến trình. Mọi thao tác ghi (thao tác ticket, pin, presence, báo cáo, ghi OAuth hay Telegram) chạy thành một job của một hàng đợi ghi duy nhất: mỗi lúc một transaction PostgreSQL, theo thứ tự đến. Các thao tác ghi không thể deadlock lẫn nhau, và thao tác đang chờ không giữ kết nối cơ sở dữ liệu. Thao tác đọc (`list_workers`, `list_tasks`, `get_task`, các trang dashboard) chạy song song, ngoài hàng đợi. Một script Code Mode là một job, các lần đọc của nó dùng chung transaction đó. Thông báo tới watcher và dashboard chỉ được gửi sau commit.
+
+Job chạy quá 30 giây bị hoàn tác với mã 503. Khi đã có 1000 thao tác ghi đang chờ, thao tác ghi mới nhận 503 ngay; client thử lại sau ít giây. Khi tắt, broker ngừng nhận thao tác ghi (503), hoàn tất các thao tác đã nhận (tối đa 10 giây) rồi thoát. `GET /api/info` cho xem tổng số của hàng đợi; khi đã đăng nhập, `GET /api/write-queue` (và trường `write_queue` của overview) cho xem số lượng và thời gian theo từng thao tác. Khi bận, log của broker in một dòng `write-queue:` mỗi phút. [Chi tiết trong tài liệu thiết kế](docs/superpowers/specs/2026-12-04-postgres-chat-dashboard-design.md#14-broker-concurrency-model-goal-11)
+
 ## Cài trực tiếp, nâng cấp và so sánh với Rust
 
 ```bash

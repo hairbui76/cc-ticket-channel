@@ -589,8 +589,9 @@ export class Notifier {
     let granted = this.graces.get(id);
     if (granted === undefined) {
       try {
-        await this.sql`INSERT INTO events(kind,actor,ticket_id,data)
-          VALUES ('offline_grace', ${worker.id}, NULL, ${{ actor: worker.id, since, seen }})`;
+        // A write: one job of the broker's write queue (the notifier's scans stay outside it).
+        await this.broker.queue.run("offline_grace", "notifier", tx => tx`INSERT INTO events(kind,actor,ticket_id,data)
+          VALUES ('offline_grace', ${worker.id}, NULL, ${{ actor: worker.id, since, seen }})`);
         granted = true;
       } catch (error) {
         granted = false;
