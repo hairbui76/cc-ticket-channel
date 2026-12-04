@@ -19,7 +19,7 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const TABLES = ["tickets", "events", "messages", "dashboard_sessions", "actor_sessions", "released_sessions", "actor_usage", "usage_samples",
   "oauth_clients", "oauth_codes", "oauth_tokens", "model_config_desired", "model_config_reports", "token_events", "token_prices",
-  "schema_migrations"];
+  "ticket_leases", "schema_migrations"];
 
 /**
  * A migrated throwaway database whose URL carries a password: the test role's own, or PASSWORD
@@ -60,6 +60,8 @@ async function seed(sql: SQL) {
     ('session_reset','operator',null,${{ actor: "A", session_id_short: "abcd1234", failed_tickets: ["t-a"] }}),
     ('presence','A',null,${{ worker: "A", online: true, client: "claude-channel" }}),
     ('presence','master-codex',null,${{ worker: "master-codex", online: true, client: "codex-worker" }}),
+    ('lease_forced','A','t-b',${{ ticket: "t-b", worker: "B", conflicts: [{ actor: "A", ticket: "t-a", paths: ["docs/**"], status: "queued" },
+      { actor: "master-codex", ticket: "t-mc", paths: ["ts/*"], status: "running" }] }}),
     ('session_rejected','A',null,${{ session_id_short: "ffff0000", kind: "channel" }}),
     ('model_config_set','operator',null,${{ actor: "A", model: "opus", effort: "high", by: "operator" }})`;
   await sql`INSERT INTO messages(peer,sender,kind,body,ticket_id) VALUES
@@ -81,6 +83,10 @@ async function seed(sql: SQL) {
     ('A','A:1',now(),'opus',1,2,3,null,'a@example.com','subscription'), ('A','A:2',now(),null,1,1,2,'t-b',null,null),
     ('B','B:1',now(),'opus',5,5,10,'t-b',null,'api_key'), ('master-codex','A',now(),'gpt',1,1,2,'t-mc','codex@example.com',null)`;
   await sql`INSERT INTO token_prices(model,input,output) VALUES ('A*',1,2)`;
+  // File leases (migration 10): the holder and who released it are actors; the paths are text.
+  await sql`INSERT INTO ticket_leases(ticket_id,actor,paths) VALUES ('t-a','A',${["docs/**"]}), ('t-mc','master-codex',${["ts/*"]})`;
+  await sql`INSERT INTO ticket_leases(ticket_id,actor,paths,released_at,released_by,release_reason)
+    VALUES ('t-b','B',${["A"]},now(),'A','acked')`;
   await sql`INSERT INTO actor_usage(actor,account,data,observed_at) VALUES
     ('A','a@example.com',${usage("A")},now()), ('B',null,${usage("B")},now()), ('master-codex',null,${usage("master-codex")},now())`;
   await sql`INSERT INTO usage_samples(actor,account,observed_at,data) VALUES
@@ -101,7 +107,7 @@ async function seed(sql: SQL) {
 type Snapshot = Record<string, Record<string, unknown>[]>;
 /** Tables keyed by actor sort by something the rename does not change. */
 const ORDER: Record<string, string> = { actor_sessions: "session_id", released_sessions: "session_id", actor_usage: "data->>'note'",
-  model_config_desired: "request_id", model_config_reports: "data->>'note'", token_events: "id" };
+  model_config_desired: "request_id", model_config_reports: "data->>'note'", token_events: "id", ticket_leases: "ticket_id" };
 async function snapshot(url: string): Promise<Snapshot> {
   return using_(url, async sql => {
     const out: Snapshot = {};
@@ -119,6 +125,8 @@ function renamed(before: Snapshot, from: string, to: string): Snapshot {
   for (const row of after.events) {
     const data = row.data as Record<string, unknown>;
     for (const key of EVENT_DATA_KEYS) if (data[key] === from) data[key] = to;
+    // lease_forced: each conflict's actor.
+    if (Array.isArray(data.conflicts)) for (const c of data.conflicts as Record<string, unknown>[]) if (c.actor === from) c.actor = to;
   }
   return after;
 }
@@ -160,15 +168,17 @@ describe("rename-actor", () => {
     };
     for (const [table, rows] of Object.entries(after)) for (const row of rows) for (const [column, value] of Object.entries(row)) scan(value, `${table}.${column}`);
     expect([...new Set(leftovers)].sort()).toEqual(["actor_usage.data.note", "events.data.body", "events.data.result",
-      "messages.body", "model_config_reports.data.note", "oauth_clients.client_name", "tickets.result", "token_events.key",
+      "messages.body", "model_config_reports.data.note", "oauth_clients.client_name", "ticket_leases.paths.0", "tickets.result", "token_events.key",
       "usage_samples.data.note"]);
     // The per-location summary.
     const counts = Object.fromEntries(run.stdout.trim().split("\n").slice(1).map(line => line.trim().split(/\s+/)).map(([k, v]) => [k, Number(v)]));
     expect(counts).toEqual({
-      "tickets.worker": 1, "events.actor": 6, "messages.peer": 3, "messages.sender": 1, "actor_sessions.actor": 1, "released_sessions.actor": 1,
+      "tickets.worker": 1, "events.actor": 7, "messages.peer": 3, "messages.sender": 1, "actor_sessions.actor": 1, "released_sessions.actor": 1,
       "actor_usage.actor": 1, "usage_samples.actor": 2, "oauth_codes.actor": 1, "oauth_tokens.actor": 2,
       "model_config_desired.actor": 1, "model_config_reports.actor": 1, "token_events.actor": 2,
-      "events.data.worker": 1, "events.data.peer": 2, "events.data.sender": 1, "events.data.actor": 2, total: 29 });
+      "ticket_leases.actor": 1, "ticket_leases.released_by": 1,
+      "events.data.worker": 1, "events.data.peer": 2, "events.data.sender": 1, "events.data.actor": 2,
+      "events.data.conflicts.actor": 1, total: 33 });
     expect(run.stdout.split("\n")[0]).toBe("Renamed A to master");
     // Spot checks on what must stay: master-codex, B, free text, digests and the dashboard session.
     expect(after.tickets.find(t => t.id === "t-mc")!.worker).toBe("master-codex");
@@ -186,6 +196,10 @@ describe("rename-actor", () => {
     expect(after.token_events.map(r => [r.actor, r.key, r.ticket_id])).toEqual([["master", "A:1", null], ["master", "A:2", "t-b"],
       ["B", "B:1", "t-b"], ["master-codex", "A", "t-mc"]]);
     expect(after.token_prices).toEqual(before.token_prices);
+    expect(after.ticket_leases.map(r => [r.ticket_id, r.actor, r.paths, r.released_by])).toEqual([["t-a", "master", ["docs/**"], null],
+      ["t-b", "B", ["A"], "master"], ["t-mc", "master-codex", ["ts/*"], null]]);
+    expect((after.events.find(e => e.kind === "lease_forced")!.data as any).conflicts.map((c: any) => [c.actor, c.ticket]))
+      .toEqual([["master", "t-a"], ["master-codex", "t-mc"]]);
     expect(after.oauth_tokens.filter(t => t.actor === "master").map(t => [t.token_digest, t.key_digest, t.family]))
       .toEqual([["tk-a1", "kdA", "fam1"], ["tk-a2", "kdA", "fam1"]]);
     expect(after.oauth_clients).toEqual(before.oauth_clients);
@@ -201,7 +215,7 @@ describe("rename-actor", () => {
     const once = await snapshot(db.url);
     const again = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
     expect(again).toMatchObject({ code: 0, stderr: "" });
-    expect(again.stdout.trim()).toBe("already renamed: no rows name A, 29 name master; nothing changed");
+    expect(again.stdout.trim()).toBe("already renamed: no rows name A, 33 name master; nothing changed");
     expect(await snapshot(db.url)).toEqual(once);
     // An empty database has nothing to rename.
     const empty = await database("empty");
@@ -222,7 +236,7 @@ describe("rename-actor", () => {
       const before = await snapshot(db.url);
       const run = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
       expect({ label, code: run.code, stdout: run.stdout }).toEqual({ label, code: 1, stdout: "" });
-      expect(run.stderr).toMatch(/^rename-actor: refused, nothing changed: master already has rows \(.+ 1\) while A has 29; refusing to merge two actors\n$/);
+      expect(run.stderr).toMatch(/^rename-actor: refused, nothing changed: master already has rows \(.+ 1\) while A has 33; refusing to merge two actors\n$/);
       noSecret(run, db.url);
       expect(await snapshot(db.url)).toEqual(before);
     }
@@ -266,7 +280,7 @@ describe("rename-actor", () => {
     const run = cli(["--database-url-file", db.file, "--from", "A", "--to", "master", "--dry-run"]);
     expect(run.code).toBe(0);
     expect(run.stdout.split("\n")[0]).toBe("Dry run (rolled back): would rename A to master");
-    expect(run.stdout).toMatch(/total\s+29/);
+    expect(run.stdout).toMatch(/total\s+33/);
     expect(await snapshot(db.url)).toEqual(before);
   }, 60000);
 

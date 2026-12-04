@@ -26,6 +26,8 @@ export const ACTOR_COLUMNS: readonly { table: string; column: string }[] = [
   { table: "model_config_desired", column: "actor" },
   { table: "model_config_reports", column: "actor" },
   { table: "token_events", column: "actor" },
+  { table: "ticket_leases", column: "actor" },
+  { table: "ticket_leases", column: "released_by" },
 ];
 
 /**
@@ -35,10 +37,15 @@ export const ACTOR_COLUMNS: readonly { table: string; column: string }[] = [
  */
 export const EVENT_DATA_KEYS = ["worker", "peer", "sender", "actor"] as const;
 
+/** A lease_forced event's data.conflicts holds [{actor, ticket, paths, status}]: each actor is renamed too. */
+const CONFLICTS = "events.data.conflicts.actor";
+const NAMES_IN_CONFLICTS = `jsonb_typeof(data->'conflicts') = 'array'
+  AND EXISTS (SELECT 1 FROM jsonb_array_elements(data->'conflicts') c WHERE c->>'actor' = $1)`;
+
 /** Tables the rename writes, locked for its whole transaction. */
 const LOCKED = [...new Set(ACTOR_COLUMNS.map(c => c.table))];
 /** Column names that look like an actor ID; any such column outside ACTOR_COLUMNS stops the rename. */
-const ACTOR_LIKE = ["actor", "worker", "peer", "sender", "created_by", "assigned_by", "owner"];
+const ACTOR_LIKE = ["actor", "worker", "peer", "sender", "created_by", "assigned_by", "owner", "released_by"];
 const KNOWN_VERSION = Math.max(...migrations.map(m => m.version));
 const LOCK_TIMEOUT = "5s";
 
@@ -65,6 +72,8 @@ async function locate(tx: SQL, id: string): Promise<Counts> {
     const [row] = await tx.unsafe(`SELECT count(*)::int AS n FROM events WHERE data->>$1 = $2`, [key, id]);
     counts[`events.data.${key}`] = row.n;
   }
+  const [row] = await tx.unsafe(`SELECT count(*)::int AS n FROM events WHERE ${NAMES_IN_CONFLICTS}`, [id]);
+  counts[CONFLICTS] = row.n;
   return counts;
 }
 
@@ -137,6 +146,11 @@ export async function renameActor(sql: SQL, from: string, to: string,
           WHERE data->>$1 = $2 RETURNING 1`, [key, from, to]);
         counts[`events.data.${key}`] = rows.length;
       }
+      const nested = await tx.unsafe(`UPDATE events SET data = jsonb_set(data, '{conflicts}', (SELECT jsonb_agg(
+          CASE WHEN c->>'actor' = $1 THEN jsonb_set(c, '{actor}', to_jsonb($2::text)) ELSE c END ORDER BY n)
+          FROM jsonb_array_elements(data->'conflicts') WITH ORDINALITY AS e(c, n)))
+        WHERE ${NAMES_IN_CONFLICTS} RETURNING 1`, [from, to]);
+      counts[CONFLICTS] = nested.length;
       const left = sum(await locate(tx, from));
       if (left !== 0 || sum(counts) !== sum(source)) throw new Error(`Rename check failed: ${left} rows still name ${from}`);
       result = { status: options.dryRun ? "dry-run" : "renamed", counts, total: sum(counts) };
