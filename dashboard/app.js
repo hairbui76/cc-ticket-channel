@@ -14,6 +14,7 @@ import {
 } from "./logic.js";
 import { createLeasesUI } from "./leases.js"; // g8 leases
 import { createHomeUI } from "./home.js"; // g9 home
+import { createTicketsAdminUI, isFinished, needsAck } from "./tickets-admin.js"; // g10 admin
 
 const $ = id => document.getElementById(id);
 /** Duration for the table: "—" when the ticket never started. */
@@ -27,6 +28,7 @@ const STATUSES = [
   { value: "awaiting_ack", label: "Awaiting ack", count: c => c.awaiting_ack },
   { value: "done", label: "Done", count: c => c.done_today, suffix: " today" },
   { value: "failed", label: "Failed", count: c => c.failed_today, suffix: " today" },
+  { value: "cancelled", label: "Cancelled" }, // g10 admin
 ];
 const REASONS = { failed: "Failed", awaiting_ack: "Awaiting ack", long_running: "Long running", worker_offline: "Worker offline" };
 
@@ -311,6 +313,9 @@ const leasesUI = createLeasesUI({ h, $, api, toast, confirmDialog, go, name, abs
   refreshOverview: () => refreshOverviewSoon(), reloadDetail: id => loadDetail(id),
   isAssigning: () => assigningTicket, setAssigning: busy => { assigningTicket = busy; updateTicketAssignment(); },
   onAssigned: ticket => { $("ticket-dialog").close(); toast(`Assigned ${ticket.id} to ${name(ticket.worker)}`); loadOverview().catch(fail); go(`#tickets/${encodeURIComponent(ticket.id)}`); } });
+// g10 admin: reassign and cancel a queued ticket, their event text and the stopped worker state live in tickets-admin.js.
+const adminUI = createTicketsAdminUI({ h, $, api, toast, confirmDialog, name, statusPill, fail, state, leasesUI,
+  reloadDetail: id => loadDetail(id), refresh: () => Promise.all([loadOverview(), state.view === "tickets" ? loadTickets(true) : null]) });
 // g9 home: the Overview token usage card, home links and theme-color live in home.js.
 const homeUI = createHomeUI({ h, svg, $, api, hideTooltip, visible: () => state.view === "overview" && !$("app").hidden });
 
@@ -670,14 +675,14 @@ function renderOverview() {
   renderChart($("chart"), data.throughput);
   renderAccounts();
   homeUI.show(); // g9 home
-  $("overview-workers").replaceChildren(...data.workers.map(worker => h("li", {},
+  $("overview-workers").replaceChildren(...data.workers.map(worker => h("li", { dataset: adminUI.stoppedText(worker) ? { state: "stopped" } : undefined }, // g10 admin
     h("button", { class: "row-button", type: "button", onClick: () => go(`#chat/${encodeURIComponent(worker.id)}`),
-      "aria-label": `${name(worker.id)}, ${presenceText(worker, relative)}. Open chat.` },
-      dot(worker.online, presenceText(worker, relative)),
+      "aria-label": `${name(worker.id)}, ${adminUI.stoppedText(worker) ?? presenceText(worker, relative)}. Open chat.` }, // g10 admin
+      dot(worker.online, adminUI.stoppedText(worker) ?? presenceText(worker, relative)), // g10 admin
       h("span", { class: "row-main" },
         h("span", { class: "row-title" }, name(worker.id), h("span", { class: "muted small", text: clientLabel(worker.client) })),
         h("span", { class: "row-sub" }, worker.current_ticket ? `Running ${worker.current_ticket}`
-          : worker.online && worker.client !== "mcp" ? "Idle" : presenceText(worker, relative))),
+          : worker.online && worker.client !== "mcp" ? "Idle" : adminUI.stoppedText(worker) ?? presenceText(worker, relative))), // g10 admin
       worker.current_ticket ? statusPill("running", "Running") : null))));
 }
 
@@ -863,6 +868,7 @@ async function loadDetail(id) {
     const detail = await api(`/api/tickets/${encodeURIComponent(id)}`);
     if (request !== detailRequest || state.tickets.selected !== id) return;
     state.tickets.detail = detail;
+    adminUI.onDetail(detail.ticket); // g10 admin
   } catch (error) {
     if (error.status === 404) { state.tickets.detail = null; toast(`Ticket ${id} was not found`, "error"); go("#tickets"); return; }
     throw error;
@@ -882,7 +888,7 @@ function timelineItems(detail) {
       finished: `Finished as ${d.status ?? "?"}`,
       acked: `Acknowledged by ${name(event.actor)}`,
       stop: `Operator asked ${name(d.worker ?? detail.ticket.worker)} to stop`,
-    }[event.kind] ?? leasesUI.eventText(event) ?? `${event.kind} (${name(event.actor)})`; // g8 leases: eventText
+    }[event.kind] ?? leasesUI.eventText(event) ?? adminUI.eventText(event) ?? `${event.kind} (${name(event.actor)})`; // g8 leases: eventText
     items.push({ at: event.at, kind: event.kind, status: d.status, text });
   }
   for (const message of detail.messages) {
@@ -902,7 +908,7 @@ function renderDetail() {
   if (!t.selected) return;
   if (!detail) { panel.replaceChildren(h("p", { class: "muted", text: "Loading…" })); return; }
   const ticket = detail.ticket;
-  const finished = ticket.status === "done" || ticket.status === "failed";
+  const finished = isFinished(ticket.status); // g10 admin: cancelled is finished too
   const worker = state.overview?.workers.find(w => w.id === ticket.worker);
   const draft = t.drafts[ticket.id] ?? "";
   const body = h("textarea", { id: "detail-message", rows: 3, maxlength: 12000, placeholder: `Message ${name(ticket.worker)} about ${ticket.id}`,
@@ -923,15 +929,16 @@ function renderDetail() {
     ticketTokenBreakdown(ticket.tokens),
     leasesUI.ticketSection(ticket), // g8 leases
     h("section", {}, h("h4", { text: "Body" }), h("pre", { class: "box", text: ticket.body })),
-    finished ? h("section", {}, h("h4", { text: "Result" }), h("pre", { class: "box", text: ticket.result ?? "(none)" })) : null,
+    finished && (ticket.status !== "cancelled" || ticket.result) ? h("section", {}, h("h4", { text: "Result" }), h("pre", { class: "box", text: ticket.result ?? "(none)" })) : null, // g10 admin
     h("section", {}, h("h4", { text: "Timeline" }), timeline.length
       ? h("ol", { class: "timeline" }, timeline.map(item => h("li", { dataset: { kind: item.kind, status: item.status ?? "" } },
         h("span", { text: item.text }), item.at ? timeElement(item.at, absolute(item.at)) : null)))
       : h("p", { class: "muted small", text: "No events recorded." })),
     h("div", { class: "actions" },
-      finished && !ticket.acknowledged ? h("button", { class: "button primary small", type: "button", text: "Acknowledge",
+      needsAck(ticket) ? h("button", { class: "button primary small", type: "button", text: "Acknowledge", // g10 admin: needsAck
         onClick: event => acknowledge(ticket.id, event.currentTarget) }) : null,
       finished && ticket.acknowledged ? h("span", { class: "muted small" }, "Acknowledged ", timeElement(ticket.acked_at)) : null,
+      ...adminUI.detailButtons(ticket), // g10 admin: Reassign… and Cancel ticket… on a queued ticket
       h("button", { class: "button small", type: "button", text: "Retry as new ticket",
         onClick: () => openTicketDialog({ id: retryId(ticket.id), worker: ticket.worker, body: ticket.body }) }),
       h("button", { class: "button ghost small", type: "button", text: `Chat with ${name(ticket.worker)}`,
@@ -1204,7 +1211,7 @@ const cardSlot = (section, content) => h("div", { class: "card-slot", dataset: {
 function workerCard(id, worker, entry = actorTag(id, worker, null)) {
   const session = state.sessions.find(s => s.actor === id) ?? null;
   const coordinator = id === state.me.actor;
-  const status = presenceText(worker, relative);
+  const status = adminUI.stoppedText(worker) ?? presenceText(worker, relative); // g10 admin: stopped (session released)
   let counts;
   if (coordinator) {
     const today = new Date();
@@ -1218,7 +1225,8 @@ function workerCard(id, worker, entry = actorTag(id, worker, null)) {
   const current = worker?.current_ticket;
   const availability = availabilityStatus(worker);
   availability.dataset.section = "badges";
-  return h("article", { class: "card worker-card", "aria-labelledby": `worker-${id}`, dataset: { actor: id } },
+  return h("article", { class: "card worker-card", "aria-labelledby": `worker-${id}`,
+    dataset: { actor: id, ...(adminUI.stoppedText(worker) ? { state: "stopped" } : {}) } }, // g10 admin
     h("div", { class: "worker-head", dataset: { section: "header" } },
       h("h3", { id: `worker-${id}`, title: name(id) }, dot(worker?.online, status), h("span", { class: "worker-name", text: name(id) })),
       h("span", { class: "worker-tags" }, tagChip(entry),
@@ -1932,6 +1940,7 @@ function eventDetails(event) {
       + (d.failed_tickets?.length ? `; failed: ${d.failed_tickets.join(", ")}` : "");
     case "assign_forced": return `Forced onto ${name(d.worker)} by ${name(d.by)}: ${d.reason}`;
     case "lease_forced": case "lease_released": return leasesUI.eventText(event); // g8 leases
+    case "ticket_reassigned": case "ticket_cancelled": return adminUI.eventText(event); // g10 admin
     case "claimed": case "acked": return "";
     default: return Object.keys(d).length ? JSON.stringify(d) : "";
   }

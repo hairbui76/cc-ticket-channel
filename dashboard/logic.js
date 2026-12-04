@@ -65,7 +65,7 @@ const quotaClock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute:
 
 /** Offline already has a presence label. Other assignment blocks get a pill. */
 export function availabilityBadge(entry, now = Date.now()) {
-  if (entry?.available !== false || entry.kind === "offline") return null;
+  if (entry?.available !== false || entry.kind === "offline" || entry.state === "stopped") return null; // g10 admin: stopped is muted, not an alarm
   if (entry.kind === "credits" || entry.kind === "billing") {
     return { status: "critical", icon: "⚠︎", label: "Unavailable: out of credits" };
   }

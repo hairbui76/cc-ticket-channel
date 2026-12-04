@@ -112,7 +112,8 @@ export function pathsErrorText(error) {
 /** What a stream event refreshes: the Leases view, and whether worker cards need the overview again. */
 export function leaseRefresh(event) {
   const kind = event?.kind;
-  const leases = ["lease_forced", "lease_released", "assigned", "acked"].includes(kind);
+  // g10 admin: a reassigned ticket's lease changes holder; a cancelled one's is released.
+  const leases = ["lease_forced", "lease_released", "assigned", "acked", "ticket_reassigned", "ticket_cancelled"].includes(kind);
   return { leases, overview: leases, ticket: leases ? event.ticket_id ?? null : null };
 }
 
@@ -351,6 +352,18 @@ export function createLeasesUI(ctx) {
     }
   }
 
+  /** The conflict panel's content: the message, each holder's ticket and paths, the suggestion and the buttons (g10 admin reuses it). */
+  function conflictContent(conflict, buttons) {
+    return [
+      h("p", { class: "lease-conflict-title", text: conflict.message }),
+      h("ul", { class: "lease-conflict-list" }, conflict.conflicts.map(c => h("li", {},
+        h("span", {}, h("strong", { text: name(c.actor) }), " · ", h("code", { text: c.ticket }), " · ", statusPill(pillStatus(c.status))),
+        pathChips(c.paths)))),
+      conflict.suggestion ? h("p", { class: "small", text: `Suggestion: ${conflict.suggestion}.` }) : null,
+      h("div", { class: "lease-conflict-actions" }, buttons),
+    ].filter(Boolean);
+  }
+
   /** A paths 400 or a lease 409 from POST /api/tickets: shown here (true), else left to app.js (false). */
   function handleAssignError(error, request) {
     const pathsText = pathsErrorText(error);
@@ -373,13 +386,7 @@ export function createLeasesUI(ctx) {
         worker => confirmDialog("Force this assignment?", forceConfirmText(worker, conflict.conflicts, name), "Force")) });
     if (holderButton) buttons.push(holderButton);
     buttons.push(forceButton);
-    panel.replaceChildren(
-      h("p", { class: "lease-conflict-title", text: conflict.message }),
-      h("ul", { class: "lease-conflict-list" }, conflict.conflicts.map(c => h("li", {},
-        h("span", {}, h("strong", { text: name(c.actor) }), " · ", h("code", { text: c.ticket }), " · ", statusPill(pillStatus(c.status))),
-        pathChips(c.paths)))),
-      conflict.suggestion ? h("p", { class: "small", text: `Suggestion: ${conflict.suggestion}.` }) : null,
-      h("div", { class: "lease-conflict-actions" }, buttons));
+    panel.replaceChildren(...conflictContent(conflict, buttons));
     panel.hidden = false;
     (holderButton ?? forceButton).focus();
     return true;
@@ -394,7 +401,7 @@ export function createLeasesUI(ctx) {
       const refresh = leaseRefresh(event);
       if (refresh.leases && state.view === "leases") reloadSoon();
     },
-    workerLine, ticketSection, resetAssign, assignPaths, handleAssignError,
+    workerLine, ticketSection, resetAssign, assignPaths, handleAssignError, conflictContent,
     eventText: event => leaseEventText(event, name),
   };
 }
