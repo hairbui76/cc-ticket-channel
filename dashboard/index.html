@@ -204,7 +204,11 @@
       <input id="ticket-id" name="id" required maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,79}" autocomplete="off" spellcheck="false" aria-describedby="ticket-id-help">
       <p id="ticket-id-help" class="muted small">Letters, digits, dot, dash or underscore. Reuse the ID when retrying the same assignment.</p>
       <label for="ticket-assignee">Worker</label>
-      <select id="ticket-assignee" name="worker" required></select>
+      <select id="ticket-assignee" name="worker" required aria-describedby="ticket-availability-reason"></select>
+      <div id="ticket-availability" hidden>
+        <p id="ticket-availability-reason" class="small" role="status"></p>
+        <label class="ticket-override"><input id="ticket-force" type="checkbox" aria-describedby="ticket-availability-reason"> Send anyway</label>
+      </div>
       <label for="ticket-body">Instructions</label>
       <textarea id="ticket-body" name="body" rows="8" maxlength="8000" required aria-describedby="ticket-body-count"></textarea>
       <p id="ticket-body-count" class="muted small">0 / 8000</p>

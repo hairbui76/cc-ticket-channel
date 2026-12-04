@@ -53,7 +53,15 @@ async function signIn() {
   return response;
 }
 
+const availabilityKeys = ["available", "reason", "kind", "until", "since", "warnings"];
 const iso = (value: unknown) => value === null || (typeof value === "string" && !Number.isNaN(Date.parse(value)));
+function expectAvailability(entry: Json) {
+  expect(typeof entry.available).toBe("boolean");
+  expect(entry.reason === null || typeof entry.reason === "string").toBe(true);
+  expect(["ok", "offline", "credits", "billing", "quota", "rate_limit"]).toContain(entry.kind);
+  expect(iso(entry.until) && iso(entry.since)).toBe(true);
+  expect(Array.isArray(entry.warnings) && entry.warnings.every((warning: unknown) => typeof warning === "string")).toBe(true);
+}
 function expectTicket(ticket: Json) {
   expect(Object.keys(ticket).sort()).toEqual(["acked_at", "acknowledged", "body", "claimed_at", "created_at",
     "finished_at", "id", "result", "seq", "status", "worker"]);
@@ -362,6 +370,43 @@ describe("static UI", () => {
     expect(app).toContain('stream.addEventListener("usage"');
   });
 
+  test("availability badges keep a visible icon and label, and the form posts force only when checked", () => {
+    expect(app).toMatch(/class: "pill availability-badge"[^\n]*[\s\S]*?"aria-hidden": "true", text: badge.icon[\s\S]*?text: badge.label/);
+    expect(index).toMatch(/<input id="ticket-force" type="checkbox" aria-describedby="ticket-availability-reason"> Send anyway/);
+    expect(app).toContain('const force = $("ticket-force").checked;');
+    expect(app).toMatch(/api\("\/api\/tickets", \{ method: "POST", body: \{ id, worker, body, \.\.\.\(force \? \{ force: true \} : \{\}\) \} \}\)/);
+  });
+
+  test("logic.js: availability labels use the local reset time and include a date after midnight", async () => {
+    const { availabilityBadge } = await import(join(dashboard, "logic.js"));
+    const now = new Date(2026, 11, 4, 21).getTime();
+    for (const kind of ["credits", "billing"]) {
+      expect(availabilityBadge({ available: false, kind }, now))
+        .toMatchObject({ status: "critical", label: "Unavailable: out of credits" });
+    }
+    const today = new Date(2026, 11, 4, 23, 7);
+    expect(availabilityBadge({ available: false, kind: "quota", until: today.toISOString() }, now)?.label)
+      .toBe("Quota reached until 23:07");
+    const tomorrow = new Date(2026, 11, 5, 1, 15);
+    const date = tomorrow.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    expect(availabilityBadge({ available: false, kind: "rate_limit", until: tomorrow.toISOString() }, now)?.label)
+      .toBe(`Quota reached until ${date}, 01:15`);
+    expect(availabilityBadge({ available: false, kind: "quota", until: null }, now)?.label).toBe("Quota reached");
+    expect(availabilityBadge({ available: false, kind: "offline" }, now)).toBeNull();
+    expect(availabilityBadge({ available: true, kind: "ok", warnings: ["Fable quota reached"] }, now)).toBeNull();
+    expect(availabilityBadge(undefined, now)).toBeNull();
+  });
+
+  test("logic.js: assignment requires explicit force for unavailable workers", async () => {
+    const { canAssign } = await import(join(dashboard, "logic.js"));
+    expect(canAssign({ available: true, warnings: ["Fable quota reached"] }, false)).toBe(true);
+    expect(canAssign({ available: false, kind: "offline" }, false)).toBe(false);
+    expect(canAssign({ available: false, kind: "quota" }, true)).toBe(true);
+    expect(canAssign({ available: false }, "true")).toBe(false);
+    expect(canAssign({}, false)).toBe(true); // Older broker responses still work.
+    expect(canAssign(null, true)).toBe(false);
+  });
+
   test("logic.js: usage meters, stat figures, severity and wording", async () => {
     const logic = await import(join(dashboard, "logic.js"));
     expect([0, 69.9, 70, 89.9, 90, 100].map(logic.severity)).toEqual(["normal", "normal", "high", "high", "critical", "critical"]);
@@ -623,7 +668,9 @@ describe("API", () => {
     expect(status).toBe(200);
     expect(Object.keys(data.counts).sort()).toEqual(["awaiting_ack", "done_today", "failed_today", "queued", "running"]);
     for (const worker of data.workers) {
-      expect(Object.keys(worker).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session", "usage"]);
+      expect(Object.keys(worker).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session", "usage",
+        ...availabilityKeys].sort());
+      expectAvailability(worker);
       if (worker.session) expectSession(worker.session);
     }
     expect(data.workers.map((w: Json) => w.id)).not.toContain("master");
@@ -694,6 +741,32 @@ describe("API", () => {
     expect(iso(acked.data.acked_at) && acked.data.acked_at !== null).toBe(true);
   });
 
+  test("POST /api/tickets rejects unavailable workers unless explicitly forced", async () => {
+    const overview = (await call("/api/overview")).data;
+    for (const [worker, kind] of [["credits-5", "credits"], ["quota-6", "quota"], ["docs-3", "offline"]]) {
+      const entry = overview.workers.find((w: Json) => w.id === worker);
+      expect(entry).toMatchObject({ available: false, kind });
+      if (kind === "quota") {
+        const until = Date.parse(entry.until) - Date.now();
+        expect(until).toBeGreaterThan(110 * 60_000);
+        expect(until).toBeLessThanOrEqual(120 * 60_000);
+      }
+      const body = { id: `availability-${kind}`, worker, body: "Check assignment" };
+      const rejected = await call("/api/tickets", { method: "POST", body });
+      expect(rejected.status).toBe(409);
+      expect(rejected.data).toEqual({ error: `worker unavailable: ${entry.reason}` });
+      expect((await call("/api/tickets", { method: "POST", body: { ...body, force: "true" } })).status).not.toBe(200);
+      expect((await call(`/api/tickets/${body.id}`)).status).toBe(404);
+      const forced = await call("/api/tickets", { method: "POST", body: { ...body, force: true } });
+      expect(forced.status).toBe(200);
+      expect(forced.data).toMatchObject({ id: body.id, worker, status: "queued" });
+    }
+    expect(overview.workers.find((w: Json) => w.id === "fable-7"))
+      .toMatchObject({ available: true, kind: "ok", warnings: [expect.stringMatching(/Fable.*100%/)] });
+    expect((await call("/api/tickets", { method: "POST",
+      body: { id: "availability-fable", worker: "fable-7", body: "Warnings allow assignment" } })).status).toBe(200);
+  });
+
   test("GET /api/events filters and pages newest first", async () => {
     const page = await call("/api/events?limit=3");
     expect(page.data.events).toHaveLength(3);
@@ -707,7 +780,7 @@ describe("API", () => {
 
   test("GET /api/conversations and GET /api/messages", async () => {
     const conversations = (await call("/api/conversations")).data;
-    expect(conversations.map((c: Json) => c.peer)).toEqual(["master", "B", "C", "docs-3", "review-4", "master-codex"]);
+    expect(conversations.map((c: Json) => c.peer)).toEqual(["master", "B", "C", "docs-3", "review-4", "master-codex", "credits-5", "quota-6", "fable-7"]);
     for (const c of conversations) {
       expect(Object.keys(c).sort()).toEqual(["account", "client", "last", "last_seen", "online", "peer", "usage"]);
       expect(iso(c.last_seen)).toBe(true);
@@ -763,9 +836,14 @@ describe("API", () => {
   test("GET /api/accounts and GET /api/usage/history", async () => {
     const accounts = (await call("/api/accounts")).data;
     for (const row of accounts) {
-      expect(Object.keys(row).sort()).toEqual(["account", "actors", "observed_at", "usage"]);
+      expect(Object.keys(row).sort()).toEqual(["account", "actors", "observed_at", "usage", ...availabilityKeys].sort());
+      expectAvailability(row);
       if (row.usage) expectUsage(row.usage);
     }
+    expect(accounts.find((a: Json) => a.account === "credits@example.com")).toMatchObject({ available: false, kind: "credits" });
+    expect(accounts.find((a: Json) => a.account === "quota@example.com")).toMatchObject({ available: false, kind: "quota" });
+    expect(accounts.find((a: Json) => a.account === "fable@example.com"))
+      .toMatchObject({ available: true, warnings: [expect.stringMatching(/Fable.*100%/)] });
     // Deduplicated: B and review-4 share one account; A has none but reported, so it gets its own row, last.
     expect(accounts.find((a: Json) => a.account === "builds@example.com")).toMatchObject({ actors: ["B", "review-4"] });
     expect(accounts.at(-1)).toMatchObject({ account: null, actors: ["master"] });

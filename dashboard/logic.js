@@ -51,6 +51,32 @@ export function presenceText(status, relative) {
   return status?.last_seen ? `Offline · last seen ${relative(status.last_seen)}` : "Offline";
 }
 
+/** A worker is assignable unless the broker marks it unavailable. */
+export const canAssign = (entry, force = false) => !!entry && (entry.available !== false || force === true);
+
+const quotaClock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+
+/** Offline already has a presence label. Other assignment blocks get a pill. */
+export function availabilityBadge(entry, now = Date.now()) {
+  if (entry?.available !== false || entry.kind === "offline") return null;
+  if (entry.kind === "credits" || entry.kind === "billing") {
+    return { status: "critical", icon: "⚠︎", label: "Unavailable: out of credits" };
+  }
+  if (entry.kind === "quota" || entry.kind === "rate_limit") {
+    const reset = new Date(entry.until ?? NaN);
+    let label = "Quota reached";
+    if (Number.isFinite(reset.getTime())) {
+      const today = new Date(now);
+      const date = reset.toDateString() === today.toDateString() ? "" : reset.toLocaleDateString(undefined, {
+        month: "short", day: "numeric", year: reset.getFullYear() === today.getFullYear() ? undefined : "numeric",
+      }) + ", ";
+      label += ` until ${date}${quotaClock.format(reset)}`;
+    }
+    return { status: "quota", icon: "◷", label };
+  }
+  return { status: "critical", icon: "⚠︎", label: "Unavailable" };
+}
+
 /** Theme choices: no stored (or an unknown) value means light. */
 export const THEMES = ["light", "dark", "system"];
 export const themeChoice = stored => (THEMES.includes(stored) ? stored : "light");
