@@ -8,6 +8,8 @@
 //   hold        - runs until session/cancel, then stopReason "cancelled"
 //   never       - never answers and ignores session/cancel
 //   quota       - JSON-RPC error 429 "... RESOURCE_EXHAUSTED ... quota ..."
+//   quotaretry  - like quota, with "Please retry in 1.2s" and a RetryInfo retryDelay "1s" in error.data
+//   billing     - JSON-RPC error 403 "BILLING_DISABLED ..."
 //   ratelimit   - JSON-RPC error 429 "Rate limit exceeded. Try again later."
 //   fail        - JSON-RPC error 500 "Internal error"
 //   blocked     - answers "BLOCKED: missing credentials"
@@ -78,6 +80,11 @@ async function prompt(id: unknown, params: any) {
     reply(id, { stopReason: "end_turn", usage, _meta: { quota: { token_count: { input_tokens: 10, output_tokens: 5 } } } });
   };
   if (has("die")) { chunk(sessionId, "About to crash"); setTimeout(() => process.exit(3), 50); return; }
+  if (has("quotaretry")) {
+    return send({ id, error: { code: 429, message: "You exceeded your current quota. RESOURCE_EXHAUSTED. Please retry in 1.2s.",
+      data: { details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "1s" }] } } });
+  }
+  if (has("billing")) return fail(id, 403, "BILLING_DISABLED: This API method requires billing to be enabled.");
   if (has("quota")) return fail(id, 429, "You exceeded your current quota, please check your plan and billing details. RESOURCE_EXHAUSTED: Quota exceeded for metric: generate_content_free_tier_requests, limit: 50");
   if (has("ratelimit")) return fail(id, 429, "Rate limit exceeded. Try again later.");
   if (has("fail")) return fail(id, 500, "Internal error");

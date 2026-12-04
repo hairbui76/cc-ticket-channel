@@ -18,6 +18,23 @@ export type GeminiUsageBody = {
 
 /** A rate-limit block clears by itself after this long: such limits are short and no prompt runs while blocked. */
 export const RATE_LIMIT_CLEARS_MS = 10 * 60_000;
+/** A quota block without a retry hint clears after this many minutes (TICKET_GEMINI_QUOTA_TTL_MINUTES). */
+export const DEFAULT_QUOTA_TTL_MINUTES = 60;
+
+/**
+ * The retry delay a Gemini error names, in milliseconds: google.rpc.RetryInfo's retryDelay
+ * ("retryDelay": "23s" or "23.5s"), or text such as "Please retry in 23.4s" / "retry after 2 minutes".
+ * Undefined when there is none (or it is absurd: over a week).
+ */
+export function retryHintMs(message: string, data?: unknown): number | undefined {
+  const text = message + (data === undefined ? "" : " " + JSON.stringify(data));
+  const units: Record<string, number> = { ms: 1, s: 1000, sec: 1000, second: 1000, seconds: 1000, m: 60_000, min: 60_000,
+    mins: 60_000, minute: 60_000, minutes: 60_000, h: 3_600_000, hour: 3_600_000, hours: 3_600_000 };
+  const info = /retryDelay\\?["']?\s*[:=]\s*\\?["']?(\d+(?:\.\d+)?)s/i.exec(text);
+  const words = /retry (?:in|after) (\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?|m|mins?|minutes?|h|hours?)\b/i.exec(text);
+  const ms = info ? Number(info[1]) * 1000 : words ? Number(words[1]) * units[words[2].toLowerCase()] : undefined;
+  return ms !== undefined && Number.isFinite(ms) && ms > 0 && ms <= 7 * 86_400_000 ? Math.ceil(ms) : undefined;
+}
 
 /**
  * Whether a failed prompt means the account cannot take work. Gemini CLI answers session/prompt
@@ -36,6 +53,8 @@ export function classifyGeminiError(code: number | null, message: string): Gemin
 const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
 
 export class GeminiUsage {
+  /** When the current block clears by itself (epoch ms); undefined for billing, which waits for a success. */
+  clearsAt: number | undefined;
   private input = 0;
   private output = 0;
   private total = 0;
@@ -43,7 +62,12 @@ export class GeminiUsage {
   blocked: GeminiBlocked | null = null;
   private observedAt = new Date();
 
-  constructor(private now: () => number = Date.now, private env: Record<string, string | undefined> = process.env) {}
+  private quotaTtlMs: number;
+
+  constructor(private now: () => number = Date.now, private env: Record<string, string | undefined> = process.env,
+              quotaTtlMinutes = DEFAULT_QUOTA_TTL_MINUTES) {
+    this.quotaTtlMs = quotaTtlMinutes * 60_000;
+  }
 
   /** Adds a prompt's usage (PromptResponse.usage); a prompt that ran clears any block. */
   promptSucceeded(usage: unknown) {
@@ -55,24 +79,34 @@ export class GeminiUsage {
     }
     this.prompts++;
     this.blocked = null;
+    this.clearsAt = undefined;
     this.observedAt = new Date(this.now());
   }
 
-  /** Records a failed prompt; returns the block reason when it blocks the worker. */
-  promptFailed(code: number | null, message: string): GeminiBlockReason | undefined {
+  /**
+   * Records a failed prompt; returns the block reason when it blocks the worker. A quota or rate
+   * limit clears by itself after the error's retry hint, else after the quota TTL (quota) or
+   * RATE_LIMIT_CLEARS_MS (rate limit). Billing clears only after a successful prompt or a restart.
+   */
+  promptFailed(code: number | null, message: string, data?: unknown): GeminiBlockReason | undefined {
     const reason = classifyGeminiError(code, message);
     if (reason) {
-      const since = this.blocked?.reason === reason ? this.blocked.since : new Date(this.now()).toISOString();
+      const now = this.now();
+      const since = this.blocked?.reason === reason ? this.blocked.since : new Date(now).toISOString();
       this.blocked = { reason, message: cleanMessage(message, this.env).replace(/^Codex reported a blocking error$/, "Gemini reported a blocking error"), since };
-      this.observedAt = new Date(this.now());
+      const hint = retryHintMs(message, data);
+      this.clearsAt = reason === "billing" ? undefined
+        : now + (hint ?? (reason === "quota" ? this.quotaTtlMs : RATE_LIMIT_CLEARS_MS));
+      this.observedAt = new Date(now);
     }
     return reason;
   }
 
-  /** A rate-limit block that is old enough clears itself; quota and billing wait for a successful prompt. */
+  /** Clears a quota or rate-limit block whose time has come; true when it cleared. */
   expire(): boolean {
-    if (this.blocked?.reason === "rate_limit" && this.now() - Date.parse(this.blocked.since) >= RATE_LIMIT_CLEARS_MS) {
+    if (this.blocked && this.clearsAt !== undefined && this.now() >= this.clearsAt) {
       this.blocked = null;
+      this.clearsAt = undefined;
       this.observedAt = new Date(this.now());
       return true;
     }

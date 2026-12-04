@@ -18,7 +18,7 @@ import WebSocket from "ws";
 import { AcpConnection, AcpError, AcpExited, ACP_PROTOCOL_VERSION, METHOD_NOT_FOUND } from "./acp-client";
 import { accountLabel, fileAccount } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
-import { GeminiUsage, type GeminiUsageBody } from "./gemini-usage";
+import { DEFAULT_QUOTA_TTL_MINUTES, GeminiUsage, type GeminiUsageBody } from "./gemini-usage";
 
 type Json = Record<string, unknown>;
 
@@ -533,6 +533,22 @@ export class Worker {
     }
   }
 
+  private unblockTimer?: ReturnType<typeof setTimeout>;
+
+  /** Report at once when a quota or rate-limit block clears by itself (the broker refuses work until then). */
+  private scheduleUnblock() {
+    clearTimeout(this.unblockTimer);
+    const at = this.usage.clearsAt;
+    if (at === undefined) return;
+    this.unblockTimer = setTimeout(() => {
+      if (this.usage.expire()) {
+        report("The Gemini block has expired; reporting the worker available again");
+        void this.postUsage(true);
+      }
+    }, Math.min(Math.max(0, at - Date.now()) + 50, 2_147_483_647));
+    this.unblockTimer.unref?.();
+  }
+
   modelReport(appliedRequestId: string | null): ModelReport {
     return {
       current: { model: this.session.currentModel, effort: null },
@@ -599,8 +615,9 @@ export class Worker {
       }
       const code = error instanceof AcpError ? error.code : null;
       const message = error instanceof Error ? error.message : "request failed";
-      const blocked = this.usage.promptFailed(code, message);
+      const blocked = this.usage.promptFailed(code, message, error instanceof AcpError ? error.data : undefined);
       void this.postUsage();
+      this.scheduleUnblock();
       return { status: "failed", result: `Gemini CLI error${code !== null ? ` ${code}` : ""}: ${message}${blocked ? ` (worker blocked: ${blocked})` : ""}. Inspect the workspace before retrying.` };
     }
     if (outcome.stopReason !== "cancelled" || outcome.usage) {
@@ -866,6 +883,7 @@ export class Worker {
       }
     } finally {
       clearInterval(this.heartbeat);
+      clearTimeout(this.unblockTimer);
       await this.processing;
       await this.chat;
     }
@@ -966,7 +984,9 @@ if (import.meta.main) {
       process.once("SIGINT", stop);
       process.once("SIGTERM", stop);
       const session = new GeminiSession(options);
-      const usage = new GeminiUsage();
+      const ttl = Number(process.env.TICKET_GEMINI_QUOTA_TTL_MINUTES ?? DEFAULT_QUOTA_TTL_MINUTES);
+      if (!Number.isFinite(ttl) || ttl <= 0 || ttl > 7 * 1440) throw new Error("TICKET_GEMINI_QUOTA_TTL_MINUTES must be 1..10080 minutes");
+      const usage = new GeminiUsage(Date.now, process.env, ttl);
       try {
         const worker = new Worker(options, session, usage, abort.signal);
         session.start();

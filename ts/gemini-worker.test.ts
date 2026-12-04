@@ -4,9 +4,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { GeminiUsage, RATE_LIMIT_CLEARS_MS, classifyGeminiError } from "./gemini-usage";
+import { GeminiUsage, RATE_LIMIT_CLEARS_MS, classifyGeminiError, retryHintMs } from "./gemini-usage";
 import { allowOption, geminiAccount } from "./gemini-worker";
-import { FakeBroker, type Recorded } from "./testing/fake-broker";
+import { FakeBroker } from "./testing/fake-broker";
 
 const root = join(import.meta.dir, "..");
 const ACTOR = "worker1-gemini";
@@ -17,31 +17,9 @@ type Logged = { pid: number; method: string; params: any; args: string[] };
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
 
-/**
- * The fake broker plus POST /v1/model-config (recorded in `modelConfigs`), which ts/testing/fake-broker.ts
- * does not serve yet: its Bun.serve call is wrapped while it is constructed.
- */
-function brokerWithModelConfig(): FakeBroker & { modelConfigs: Recorded[] } {
-  const modelConfigs: Recorded[] = [];
-  const original = Bun.serve;
-  let broker: FakeBroker;
-  (Bun as any).serve = (options: any) => original({ ...options, fetch: async (request: Request, server: any) => {
-    if (new URL(request.url).pathname === "/v1/model-config" && request.method === "POST") {
-      const body = await request.json() as Record<string, unknown>;
-      modelConfigs.push({ tool: "model-config", body, headers: { client: request.headers.get("x-ticket-client") ?? "" }, at: performance.now() });
-      (broker as any).notify();
-      return Response.json({ ok: true });
-    }
-    return options.fetch(request, server);
-  } });
-  try { broker = new FakeBroker(); }
-  finally { (Bun as any).serve = original; }
-  return Object.assign(broker, { modelConfigs });
-}
-
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), "ticket-gemini-"));
-  const broker = brokerWithModelConfig();
+  const broker = new FakeBroker();
   const gemini = join(dir, "fake-gemini");
   writeFileSync(gemini, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-acp.ts")}" "$@"\n`);
   chmodSync(gemini, 0o700);
@@ -249,6 +227,34 @@ describe("gemini worker", () => {
     await until(() => (broker.usage.at(-1)!.body.tokens as any)?.total === 30, "summed tokens");
   }, 30000);
 
+  test("a quota block clears itself after the error's retry hint and is reported at once; billing stays", async () => {
+    const { broker, start, finished, until } = setup();
+    start();
+    await broker.connected();
+    broker.assign(ACTOR, "v1", "quotaretry");
+    await finished("v1");
+    await until(() => broker.usage.some(u => (u.body.blocked as any)?.reason === "quota"), "blocked quota");
+    const blockedAt = performance.now();
+    // No prompt runs: the timer clears it about 1 s later (the RetryInfo retryDelay).
+    await until(() => broker.usage.at(-1)!.body.blocked === null, "the block cleared by its hint", 5000);
+    expect(performance.now() - blockedAt).toBeGreaterThan(700);
+    broker.assign(ACTOR, "v2", "billing");
+    await finished("v2");
+    await until(() => (broker.usage.at(-1)!.body.blocked as any)?.reason === "billing", "blocked billing");
+    await Bun.sleep(1500);
+    expect((broker.usage.at(-1)!.body.blocked as any)?.reason).toBe("billing");
+  }, 30000);
+
+  test("without a hint a quota block lasts TICKET_GEMINI_QUOTA_TTL_MINUTES", async () => {
+    const { broker, start, finished, until } = setup();
+    start(30, { env: { TICKET_GEMINI_QUOTA_TTL_MINUTES: "0.02" } });
+    await broker.connected();
+    broker.assign(ACTOR, "ttl1", "quota");
+    await finished("ttl1");
+    await until(() => broker.usage.some(u => (u.body.blocked as any)?.reason === "quota"), "blocked quota");
+    await until(() => broker.usage.at(-1)!.body.blocked === null, "the block cleared by the TTL", 5000);
+  }, 30000);
+
   test("usage_refresh is answered with the current snapshot", async () => {
     const { broker, start, until } = setup();
     start();
@@ -444,6 +450,38 @@ describe("gemini helpers", () => {
     expect(classifyGeminiError(402, "Payment required")).toBe("billing");
     expect(classifyGeminiError(500, "Internal error")).toBeUndefined();
     expect(classifyGeminiError(400, "Invalid argument")).toBeUndefined();
+  });
+
+  test("retryHintMs: RetryInfo retryDelay and 'retry in' text", () => {
+    expect(retryHintMs("x", { details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "23s" }] })).toBe(23000);
+    expect(retryHintMs(`{"error":{"details":[{"retryDelay":"7.5s"}]}}`)).toBe(7500);
+    expect(retryHintMs(`quota exceeded {\"retryDelay\": \"12s\"}`)).toBe(12000);
+    expect(retryHintMs("Please retry in 23.4s.")).toBe(23400);
+    expect(retryHintMs("retry after 2 minutes")).toBe(120000);
+    expect(retryHintMs("Retry in 1 hour")).toBe(3_600_000);
+    expect(retryHintMs("quota exceeded")).toBeUndefined();
+    expect(retryHintMs("retry in 30 days")).toBeUndefined();
+  });
+
+  test("GeminiUsage: quota TTL, retry hint, rate limit 10 min, billing until a success", () => {
+    let now = Date.parse("2026-12-04T10:00:00Z");
+    const usage = new GeminiUsage(() => now, {}, 60);
+    usage.promptFailed(429, "RESOURCE_EXHAUSTED quota");
+    expect(usage.clearsAt).toBe(now + 3_600_000);
+    now += 3_599_000;
+    expect(usage.body().blocked?.reason).toBe("quota");
+    now += 1000;
+    expect(usage.body().blocked).toBeNull();
+    usage.promptFailed(429, "RESOURCE_EXHAUSTED quota. Please retry in 30s.");
+    expect(usage.clearsAt).toBe(now + 30_000);
+    now += 30_000;
+    expect(usage.body().blocked).toBeNull();
+    usage.promptFailed(403, "BILLING_DISABLED");
+    expect(usage.clearsAt).toBeUndefined();
+    now += 30 * 86_400_000;
+    expect(usage.body().blocked?.reason).toBe("billing");
+    usage.promptSucceeded(null);
+    expect(usage.body().blocked).toBeNull();
   });
 
   test("GeminiUsage: blocked with a clean message, cleared by success; rate limits expire on their own", () => {
