@@ -190,6 +190,14 @@ announced again, and its back-online notice still comes when the worker returns 
   waited on a lock does not count an /mcp pin that expired meanwhile.
 
 **Goal 12 notes (model tiers, migration 12): rollback and rename.**
+- **Rollback to Goal 11:** first, if the broker runs with `--telegram-config` (or
+  `TICKET_TELEGRAM_CONFIG`), remove `sandbox_off` and `worker_model_set` from that file's
+  `settings.events`. Goal 11 refuses unknown events in the file, so a rolled-back broker would
+  **not start** with them. The Goal 12 broker accepts them but logs, once at start,
+  `Telegram: WARNING: --telegram-config contains Goal 12 events …; remove them before rolling back
+  to Goal 11`. Then stop the broker, deploy the previous broker commit and start it. Leave
+  migration 12 in place. The settings stored in the database need nothing: they are already
+  rollback-safe (see the next point).
 - **Notification settings:** the settings of the two new events (`worker_model_set`,
   `sandbox_off`) are stored in the new column `notify_settings.extra_events`, not in the
   `settings` JSON. That JSON keeps the Goal 11 shape, so a rolled-back Goal 11 broker still reads

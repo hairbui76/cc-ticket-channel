@@ -565,6 +565,26 @@ describe("--telegram-config", () => {
     await waitFor(async () => (await recipients()).some(r => r.chat_id === 1003));
   });
 
+  test("Goal 12 events in the file are accepted, with one rollback warning at start", async () => {
+    const warning = (line: string) => line.includes("telegram-config contains Goal 12 events");
+    // Without them: no warning.
+    logs.length = 0;
+    await service({ file: readTelegramConfig(write("g11.json", { bot_token: TOKEN, settings: { events: { long_running: { minutes: 9 } } } })) }).start();
+    expect(logs.filter(warning)).toEqual([]);
+    const file = readTelegramConfig(write("g12.json", { bot_token: TOKEN, chat_ids: [1001],
+      settings: { events: { sandbox_off: { enabled: false }, long_running: { minutes: 9 }, worker_model_set: { enabled: true } } } }));
+    const tg = service({ file });
+    await tg.start();
+    expect(logs.filter(warning)).toEqual(["Telegram: WARNING: --telegram-config contains Goal 12 events "
+      + "worker_model_set, sandbox_off; remove them before rolling back to Goal 11"]);
+    expect(logs.join("\n")).not.toContain(TOKEN.split(":")[1]);
+    const view = await tg.view();
+    expect(view.settings.events).toMatchObject({ sandbox_off: { enabled: false }, worker_model_set: { enabled: true }, long_running: { minutes: 9 } });
+    // Once: only at start, not on later reads.
+    await tg.view();
+    expect(logs.filter(warning)).toHaveLength(1);
+  });
+
   test("a rejected file token is logged and the service keeps going", async () => {
     const bad = token();
     const tg = service({ file: readTelegramConfig(write("bad-token.json", { bot_token: bad, chat_ids: [5] })) });
