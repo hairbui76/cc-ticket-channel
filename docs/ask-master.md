@@ -118,14 +118,47 @@ the caller's, and 409 for a question that has no answer.
 
 ## The worker adapters
 
-All three adapters give the worker's agent an `ask_master` tool. The question is limited to 2000
-characters (code points) and `wait_seconds` follows the broker's rule above. The adapter asks the
-broker for the running ticket, waits until `wait_until` for the `answer` push and reports
-`question_delivered` (`live`, `late` or `attached`).
+All three adapters give the worker's agent the same two tools, `ask_master` and `check_answer`
+(`TOOLS` in `ts/ask-relay.ts`; the Codex worker offers the same specs as dynamic tools). Behind
+them is one shared core (`AskCore` and `AskDesk` in `ts/ask-bridge.ts`): it asks the broker for the
+running ticket, waits for the `answer` push and reports `question_delivered` (`live`, `late` or
+`attached`).
+
+### The tools' parameters
+
+| Tool | Parameter | As the code defines it |
+| --- | --- | --- |
+| `ask_master` | `question` (required) | string, 1..2000 characters (schema `minLength` 1, `maxLength` 2000). The core trims it, refuses a blank one and counts code points as the broker does; a longer one is refused without a broker call. It becomes the broker's `body`. |
+| `ask_master` | `wait_seconds` | schema: integer 0..900; absent means 300. See the wait below. |
+| `check_answer` | `question_id` (required) | string or integer: the `question_id` an earlier `ask_master` call in the same ticket session returned (any other is refused). A string must match `[A-Za-z0-9][A-Za-z0-9._-]{0,79}`; an integer must be a non-negative safe integer. |
+| `check_answer` | `wait_seconds` | as for `ask_master` |
+
+- **Other arguments.** The schemas say `additionalProperties: false`, but the adapters forward only
+  the parameters above and ignore any other argument rather than refuse it (agy adds `toolSummary`
+  to every call).
+- **The wait.** The core accepts any number >= 0 (anything else is refused) and grants
+  `floor(min(wait_seconds or 300, 900, the ticket's wait budget left, the time until 5 minutes
+  before the ticket's deadline))`, at least 0. The ticket's wait budget is
+  `min(30 minutes, ticket timeout / 3)`; every call, `check_answer` included, uses it up by the time
+  it really took. `ask_master` passes the granted value to the broker as `wait_seconds`.
+- **One call at a time.** While an `ask_master` or `check_answer` call is in flight in the session,
+  another one is refused.
+- **What the agent gets.** An answer: `Answer from master (question N):` and the text. No answer
+  within the wait (or master `unavailable`, which does not wait): a fixed text that tells the agent
+  to take the reversible, in-scope option and report the question and its choice in its result
+  (plus the broker's `note`, if any). The relay also returns `structuredContent`
+  `{question_id, answered}`. If the broker call itself does not settle within the granted wait plus
+  5 seconds, `ask_master` fails with a "did not acknowledge" error and `check_answer` returns the
+  no-answer text. A broker refusal comes back as an error, `could not ask master: ...`.
+- **The relay's timeout.** Where the worker configures the stdio relay with a per-call timeout,
+  it is the longest wait plus a minute: 960000 ms for Claude (the server's `timeout`) and 960 s
+  for the Codex MCP fallback (`tool_timeout_sec`). The agy `session/new` entry sets none.
+
+### How the tool reaches the agent
 
 | Adapter | How the tool reaches the agent | Notes |
 | --- | --- | --- |
-| Claude (`claude-worker`) | a stdio MCP relay passed to each `claude -p` session with `--mcp-config` | the relay's per-server tool timeout is 960000 ms (16 minutes), longer than the 900 s maximum wait |
+| Claude (`claude-worker`) | a stdio MCP relay passed to each ticket's `claude -p` session with `--mcp-config` (chat sessions get none) | the relay's per-server tool timeout is 960000 ms (16 minutes), longer than the 900 s maximum wait |
 | Codex (`codex-worker`) | a dynamic tool on the thread (`experimentalApi` `dynamicTools`); an MCP relay is the fallback | the tool's `namespace` parameter is ignored |
 | ACP agent (`gemini-worker`, `agy` profile) | an MCP server given in `session/new` `mcpServers`; the agent names the tool `mcp_ticket_ask_master` | `toolSummary` is ignored; not offered in `--reuse-session` mode; the Gemini CLI profile has no `ask_master` |
 
