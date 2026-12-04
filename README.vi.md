@@ -57,7 +57,7 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
 
 Nếu tổ chức đã thêm plugin vào allowlist, dùng `--channels plugin:ticket-channel@cc-ticket-channel`. Coordinator dùng `list_workers` để xem ID và trạng thái kết nối, rồi giao mỗi ticket cho một ID. Worker offline sẽ nhận ticket khi kết nối lại.
 
-Watcher báo cho broker biết nó chạy bằng tài khoản nào để dashboard hiển thị trên thẻ worker. Nó gửi `TICKET_ACCOUNT` nếu biến này được đặt, nếu không thì gửi email trong `~/.claude.json`, nếu không nữa thì gửi "API key" khi có `ANTHROPIC_API_KEY`. Nhãn này nằm trong header `X-Ticket-Account` của mỗi kết nối WebSocket. Nó không bao giờ là token hay key, và bị bỏ qua nếu không phải 1 đến 200 ký tự ASCII in được.
+Watcher báo cho broker biết nó chạy bằng tài khoản nào để dashboard hiển thị trên thẻ worker. Nó gửi `TICKET_ACCOUNT` nếu biến này được đặt, nếu không thì gửi dòng đầu của `~/.ticket-channel/account` (hoặc của file trong `TICKET_ACCOUNT_FILE`), nếu không thì gửi email trong `~/.claude.json`, nếu không nữa thì gửi "API key" khi có `ANTHROPIC_API_KEY`. Dùng file này khi phiên đăng nhập bằng token dài hạn: watcher được kết nối lại bằng `/mcp` sẽ đọc lại file, nhưng không thấy giá trị env mới. File không hợp lệ bị bỏ qua kèm một cảnh báo. Nhãn này nằm trong header `X-Ticket-Account` của mỗi kết nối WebSocket. Nó không bao giờ là token hay key, và bị bỏ qua nếu không phải 1 đến 200 ký tự ASCII in được.
 
 ## Chạy worker Codex
 
@@ -74,7 +74,7 @@ Giữ tiến trình chạy nền và nhắn coordinator `A` giao việc cho B nh
 
 Tin nhắn của operator gửi lúc ticket đang chạy được thêm vào turn đang chạy (`turn/steer`). Tin nhắn đến trong lúc adapter đang nhận ticket hoặc đang nén thread sẽ được giữ lại và chuyển vào turn ngay khi turn bắt đầu. Tin nhắn về một ticket khác không được chuyển vào turn. Khi không có ticket nào chạy, adapter trả lời rằng không có gì để điều hướng. Yêu cầu dừng sẽ ngắt turn, hoặc bỏ qua turn nếu nó chưa bắt đầu, rồi báo ticket thất bại với "Stopped by operator".
 
-Worker ở xa đặt `TICKET_BROKER=https://tickets.example.com`. Có thể dùng `TICKET_OAUTH_CONFIG` thay cho `TICKET_TOKEN_FILE`, hoặc đặt `TICKET_SOCKET` khi nối qua socket cục bộ. Adapter báo tài khoản cho dashboard theo cách tương tự: `TICKET_ACCOUNT` nếu được đặt, nếu không thì "API key" khi đăng nhập bằng API key, hoặc email của lần đăng nhập trong `$CODEX_HOME/auth.json` (mặc định `~/.codex/auth.json`). Email được đọc từ ID token chỉ để hiển thị; adapter không bao giờ gửi hay ghi log token. Ticket chưa claim được giao lại khi kết nối. Với ticket đã claim trước khi tiến trình dừng, kiểm tra thread trong log và workspace trước khi giao lại.
+Worker ở xa đặt `TICKET_BROKER=https://tickets.example.com`. Có thể dùng `TICKET_OAUTH_CONFIG` thay cho `TICKET_TOKEN_FILE`, hoặc đặt `TICKET_SOCKET` khi nối qua socket cục bộ. Adapter báo tài khoản cho dashboard theo cách tương tự: `TICKET_ACCOUNT` nếu được đặt, nếu không thì file tài khoản, nếu không nữa thì "API key" khi đăng nhập bằng API key, hoặc email của lần đăng nhập trong `$CODEX_HOME/auth.json` (mặc định `~/.codex/auth.json`). Email được đọc từ ID token chỉ để hiển thị; adapter không bao giờ gửi hay ghi log token. Ticket chưa claim được giao lại khi kết nối. Với ticket đã claim trước khi tiến trình dừng, kiểm tra thread trong log và workspace trước khi giao lại.
 
 ## Endpoint MCP từ xa
 

@@ -13,12 +13,36 @@ export function accountLabel(value: unknown): string | undefined {
 }
 
 /**
- * The Codex worker's account: TICKET_ACCOUNT, else $CODEX_HOME/auth.json (default ~/.codex):
+ * The first line of $TICKET_ACCOUNT_FILE (default ~/.ticket-channel/account), if it is a valid label.
+ * A missing file is skipped quietly; an unreadable or invalid one is skipped with a warning that
+ * does not repeat its contents.
+ */
+export function fileAccount(env: Record<string, string | undefined>, warn: (message: string) => void): string | undefined {
+  const path = env.TICKET_ACCOUNT_FILE || join(homedir(), ".ticket-channel", "account");
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT") warn(`Cannot read ${path} (${code ?? "error"}); ignoring it`);
+    return;
+  }
+  const label = accountLabel(text.split(/\r?\n/)[0]);
+  if (!label) warn(`${path} does not start with 1..200 printable ASCII characters; ignoring it`);
+  return label;
+}
+
+/**
+ * The Codex worker's account: TICKET_ACCOUNT, else the account file (see fileAccount), else
+ * $CODEX_HOME/auth.json (default ~/.codex):
  * "API key" in API-key mode, otherwise the `email` claim of tokens.id_token. The token is decoded
  * for display only; its signature is not checked and it is never logged or sent.
  */
-export function codexAccount(env: Record<string, string | undefined> = process.env): string | undefined {
+export function codexAccount(env: Record<string, string | undefined> = process.env,
+  warn: (message: string) => void = () => {}): string | undefined {
   if (env.TICKET_ACCOUNT) return accountLabel(env.TICKET_ACCOUNT);
+  const fromFile = fileAccount(env, warn);
+  if (fromFile) return fromFile;
   try {
     const auth: unknown = JSON.parse(readFileSync(join(env.CODEX_HOME || join(homedir(), ".codex"), "auth.json"), "utf8"));
     if (!isObject(auth)) return;

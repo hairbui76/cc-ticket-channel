@@ -138,6 +138,10 @@ integers (`bigint`).
     Clients send it on every (re)connect upgrade only, never on `/v1/tools/*` calls, and never send
     a token or key in it; the two clients in this repository send printable ASCII only (an email
     address or "API key") and omit the header when they have no valid label.
+    They take the first valid one of: env `TICKET_ACCOUNT`; the first line of the file named by
+    `TICKET_ACCOUNT_FILE` (default `~/.ticket-channel/account`), which can change without
+    restarting the client's host session; then the client's own login (`~/.claude.json`
+    `oauthAccount.emailAddress` or "API key" for the watcher, `$CODEX_HOME/auth.json` for Codex).
   - Existing events are unchanged: `{id, worker, status, kind: assigned|recover|result}`.
   - New event `message`:
     `{kind:"message", message_id, peer, sender, body, ticket_id|null, note:boolean, at}`.
