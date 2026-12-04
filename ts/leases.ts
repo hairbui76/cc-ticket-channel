@@ -2,7 +2,7 @@
 // ticket's lease is active (the ticket is queued or running, or done/failed and not yet acknowledged),
 // the broker refuses another actor's assignment whose paths overlap it, unless the assignment goes to
 // the lease holder (a follow-up) or is forced. A lease ends on ack_result ("acked") or with
-// release_lease ("released", for example after a merge).
+// release_lease ("released", for example after a merge), or when a queued ticket is cancelled ("cancelled").
 //
 // Glob syntax (repo-relative, "/"-separated): literal segments, `*` (any run of characters within one
 // segment), `?` (one character within a segment) and `**` (a whole segment: any number of segments,
@@ -109,7 +109,8 @@ export function overlappingPaths(wanted: readonly string[], held: readonly strin
 export type LeaseStatus = "queued" | "running" | "done" | "failed";
 export type Conflict = { actor: string; ticket: string; paths: string[]; status: LeaseStatus };
 export type LeaseView = { active: boolean; paths: string[]; created_at: string; released_at: string | null;
-  released_by: string | null; reason: "acked" | "released" | null };
+  released_by: string | null; reason: ReleaseReason | null };
+export type ReleaseReason = "acked" | "released" | "cancelled";
 
 /** A 409 with the conflicting leases and a suggestion in the JSON body (extra fields beside error). */
 export class LeaseConflict extends RequestError {
@@ -147,7 +148,7 @@ export async function writeLease(db: Db, ticket: string, worker: string, paths: 
 }
 
 /** End the ticket's lease; true when it was active. */
-export async function releaseLease(db: Db, ticket: string, by: string, reason: "acked" | "released"): Promise<boolean> {
+export async function releaseLease(db: Db, ticket: string, by: string, reason: ReleaseReason): Promise<boolean> {
   const rows = await db`UPDATE ticket_leases SET released_at = now(), released_by = ${by}, release_reason = ${reason}
     WHERE ticket_id = ${ticket} AND released_at IS NULL RETURNING ticket_id`;
   return rows.length > 0;

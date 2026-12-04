@@ -192,11 +192,15 @@ export function usageRow(row: any): Usage {
 }
 
 const allTools = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "claim_task", "finish_task", "ack_result",
-  "release_lease", "reply"]);
+  "release_lease", "reassign_task", "cancel_task", "reply"]);
 export const aTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "ack_result",
-  "release_lease", "reply"]);
+  "release_lease", "reassign_task", "cancel_task", "reply"]);
+/** cancel_task's reason: 1..CANCEL_REASON_MAX characters. */
+export const CANCEL_REASON_MAX = 500;
 export const workerTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "claim_task", "finish_task", "reply"]);
 const missing = () => new RequestError(404, "Ticket not found");
+/** reassign_task and cancel_task on a ticket that is no longer queued. */
+const notQueued = (id: string, status: string) => new RequestError(409, `ticket ${id} is ${status}; use Stop for a running ticket`);
 
 function delivery({ id, worker, status }: EventRow): Delivery {
   return { id, worker, status, kind: status === "queued" ? "assigned" : status === "running" ? "recover" : "result" };
@@ -464,13 +468,7 @@ export class Broker {
       if (existing && (existing.worker !== worker || existing.body !== body)) {
         throw new RequestError(409, "ID already belongs to a different assignment");
       }
-      if (!existing) {
-        const state = await this.availabilityOf(db, worker);
-        if (!state.available) {
-          if (args.force !== true) throw new RequestError(409, `worker unavailable: ${state.reason}`);
-          forced = state.reason;
-        }
-      }
+      if (!existing) forced = await this.checkAvailable(db, worker, args.force === true);
       // Leases: paths overlapping another actor's active lease are refused, unless forced. The
       // holder itself may take them (a follow-up). Assignments with paths take turns on a lock.
       // A retry of an acknowledged ticket is answered as before: no check, no lease.
@@ -478,19 +476,7 @@ export class Broker {
       let leaseForced: Conflict[] | null = null;
       if (leases) {
         await db`SELECT pg_advisory_xact_lock(${LEASE_LOCK})`;
-        const conflicts = await conflictsWith(db, id, worker, paths);
-        if (conflicts.length) {
-          if (args.force !== true) {
-            const holders = new Set(conflicts.map(c => c.actor));
-            let holder = null;
-            if (holders.size === 1) {
-              const [{ n }] = await db`SELECT count(*)::int AS n FROM tickets WHERE worker=${conflicts[0].actor} AND status='queued'`;
-              holder = { available: (await this.availabilityOf(db, conflicts[0].actor)).available, queued: n as number };
-            }
-            throw new LeaseConflict(conflicts, suggestion(conflicts, holder));
-          }
-          leaseForced = conflicts;
-        }
+        leaseForced = await this.checkLease(db, id, worker, paths, args.force === true);
       }
       if (existing) {
         // A retry keeps the lease, or refreshes its paths when they are sent again (audited when forced).
@@ -518,6 +504,10 @@ export class Broker {
       ctx.out.push({ type: "ticket", delivery: delivery({ id, worker, status: "queued" }) });
       return { ...ticketRow(created), paths };
     }
+    if (op === "reassign_task" || op === "cancel_task") {
+      if (!lead) throw new RequestError(403, "Coordinator only");
+      return op === "reassign_task" ? this.reassign(ctx, id, args, by) : this.cancel(ctx, id, args, by);
+    }
     const row = await this.lookup(db, id);
     if (!row || (!lead && row.worker !== actor)) throw missing();
     // The coordinator also sees the ticket's token usage (null when none was reported).
@@ -544,11 +534,13 @@ export class Broker {
     }
     if (row.worker !== actor) throw new RequestError(403, "Assigned worker only");
     if (op === "claim_task") {
+      // The worker is part of the condition: a reassignment may commit between the lookup and this update.
       const [claimed] = await db`UPDATE tickets SET status='running', claimed_at=now()
-        WHERE id=${id} AND status='queued' RETURNING body`;
+        WHERE id=${id} AND worker=${actor} AND status='queued' RETURNING body`;
       if (!claimed) {
         const current = await this.lookup(db, id);
-        return { claimed_now: false, status: current?.status ?? row.status };
+        if (!current || current.worker !== actor) throw missing();
+        return { claimed_now: false, status: current.status };
       }
       await this.event(ctx, "claimed", by, id);
       return { claimed_now: true, status: "running", body: claimed.body };
@@ -568,6 +560,94 @@ export class Broker {
       throw new RequestError(409, "Claim the ticket first; a final result is immutable");
     }
     return current;
+  }
+
+  /**
+   * assign_task's and reassign_task's availability check: null when the worker is available, else
+   * 409 "worker unavailable: <reason>", or the reason when force overrides it.
+   */
+  private async checkAvailable(db: Db, worker: string, force: boolean): Promise<string | null> {
+    const state = await this.availabilityOf(db, worker);
+    if (state.available) return null;
+    if (!force) throw new RequestError(409, `worker unavailable: ${state.reason}`);
+    return state.reason;
+  }
+
+  /**
+   * The lease check of assign_task and reassign_task (the caller holds LEASE_LOCK): paths that
+   * overlap another actor's active lease are a LeaseConflict (409 with conflicts and a suggestion)
+   * unless forced; the conflicts that force overrode are returned for lease_forced, else null.
+   */
+  private async checkLease(db: Db, ticket: string, worker: string, paths: readonly string[], force: boolean): Promise<Conflict[] | null> {
+    const conflicts = await conflictsWith(db, ticket, worker, paths);
+    if (!conflicts.length) return null;
+    if (force) return conflicts;
+    const holders = new Set(conflicts.map(c => c.actor));
+    let holder = null;
+    if (holders.size === 1) {
+      const [{ n }] = await db`SELECT count(*)::int AS n FROM tickets WHERE worker=${conflicts[0].actor} AND status='queued'`;
+      holder = { available: (await this.availabilityOf(db, conflicts[0].actor)).available, queued: n as number };
+    }
+    throw new LeaseConflict(conflicts, suggestion(conflicts, holder));
+  }
+
+  /**
+   * reassign_task {id, worker, force?}: move a queued ticket to another worker. The new worker
+   * must be available and its lease (if any) may not overlap a third actor's, as for assign_task;
+   * force overrides both (audited as assign_forced and lease_forced). The ticket's active lease
+   * moves with it. The new worker is notified like a new assignment; the old one no longer sees it.
+   */
+  private async reassign(ctx: Ctx, id: string, args: Record<string, unknown>, by: string): Promise<Ticket> {
+    const { db } = ctx;
+    const { worker } = args;
+    if (typeof worker !== "string" || worker === this.auth.coordinator || !this.auth.actors.has(worker)) {
+      throw new RequestError(400, "Unknown worker ID");
+    }
+    if (args.force !== undefined && typeof args.force !== "boolean") throw new RequestError(400, "force must be a boolean");
+    const force = args.force === true;
+    // The lease lock first (the order assign_task takes), then the ticket's row: the status
+    // decision, the lease check and the move are one atomic step.
+    await db`SELECT pg_advisory_xact_lock(${LEASE_LOCK})`;
+    const [locked] = await db`SELECT worker, status FROM tickets WHERE id=${id} FOR UPDATE`;
+    if (!locked) throw missing();
+    if (locked.status !== "queued") throw notQueued(id, locked.status);
+    const from = locked.worker as string;
+    if (from === worker) throw new RequestError(409, `ticket ${id} is already assigned to ${worker}`);
+    const unavailable = await this.checkAvailable(db, worker, force);
+    const [lease] = await db`SELECT paths FROM ticket_leases WHERE ticket_id=${id} AND released_at IS NULL`;
+    const leaseForced = lease ? await this.checkLease(db, id, worker, lease.paths, force) : null;
+    const [moved] = await db.unsafe(`UPDATE tickets SET worker=$2 WHERE id=$1 AND status='queued' RETURNING ${TICKET_COLUMNS}`,
+      [id, worker]);
+    if (!moved) throw notQueued(id, (await this.lookup(db, id))?.status ?? "missing");
+    if (lease) await db`UPDATE ticket_leases SET actor=${worker} WHERE ticket_id=${id} AND released_at IS NULL`;
+    await this.event(ctx, "ticket_reassigned", by, id, { ticket: id, from, to: worker, forced: unavailable !== null || leaseForced !== null });
+    if (unavailable !== null) await this.event(ctx, "assign_forced", by, id, { worker, reason: unavailable, by });
+    if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
+    ctx.out.push({ type: "ticket", delivery: delivery({ id, worker, status: "queued" }) });
+    return ticketRow(moved);
+  }
+
+  /**
+   * cancel_task {id, reason}: end a queued ticket as "cancelled", which counts as acknowledged and
+   * has no result (no finished event, nothing for the coordinator to ack). Its lease is released
+   * with reason "cancelled".
+   */
+  private async cancel(ctx: Ctx, id: string, args: Record<string, unknown>, by: string): Promise<Ticket> {
+    const { db } = ctx;
+    const reason = requiredText(args, "reason", CANCEL_REASON_MAX);
+    const [cancelled] = await db.unsafe(`UPDATE tickets SET status='cancelled', acknowledged=true, finished_at=now(), acked_at=now()
+      WHERE id=$1 AND status='queued' RETURNING ${TICKET_COLUMNS}`, [id]);
+    if (!cancelled) {
+      const current = await this.lookup(db, id);
+      if (!current) throw missing();
+      throw notQueued(id, current.status);
+    }
+    const ticket = ticketRow(cancelled);
+    await this.event(ctx, "ticket_cancelled", by, id, { ticket: id, worker: ticket.worker, reason, by });
+    if (await releaseLease(db, id, by, "cancelled")) {
+      await this.event(ctx, "lease_released", by, id, { ticket: id, worker: ticket.worker, reason: "cancelled" });
+    }
+    return ticket;
   }
 
   private async optionalTicket(db: Db, value: unknown): Promise<string | null> {

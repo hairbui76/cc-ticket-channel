@@ -1970,3 +1970,303 @@ describe("file leases", () => {
     expect(Array.isArray(listed.B.leases) && typeof listed.B.queue_depth === "number").toBe(true);
   });
 });
+
+describe("reassign_task and cancel_task (Goal 10)", () => {
+  const assign = (id: string, worker: string, paths?: string[], extra: Record<string, unknown> = {}) =>
+    tool("A", "assign_task", { id, worker, body: `work on ${id}`, ...(paths ? { paths } : {}), ...extra });
+  const raw = async (actor: string, op: string, args: unknown) => {
+    const r = await fetch(`${base}/v1/tools/${op}`, { method: "POST", body: JSON.stringify(args), headers: {
+      authorization: "Bearer " + tokens[actor], "x-ticket-session": sessions[actor], "content-type": "application/json" } });
+    return { status: r.status, data: await r.json() as any };
+  };
+  const lease = async (id: string) => (await sql`SELECT actor, paths, released_by, release_reason, released_at IS NULL AS active
+    FROM ticket_leases WHERE ticket_id=${id}`)[0];
+  /** Everything a watcher receives until it has been quiet for a while. */
+  const drain = async (w: Watch) => {
+    const got: any[] = [];
+    while (true) { try { got.push(await w.next(400)); } catch { return got; } }
+  };
+  const TICKET_KEYS = ["acked_at", "acknowledged", "body", "claimed_at", "created_at", "finished_at", "id", "paths", "result", "seq",
+    "status", "worker"];
+  beforeAll(async () => {
+    await sql`UPDATE tickets SET status='failed', result='cleared', finished_at=now(), acknowledged=true, acked_at=now()
+      WHERE status IN ('queued','running')`;
+    await sql`UPDATE ticket_leases SET released_at=now(), release_reason='released' WHERE released_at IS NULL`;
+  });
+  afterAll(async () => { await sql`UPDATE ticket_leases SET released_at=now(), release_reason='released' WHERE released_at IS NULL`; });
+
+  test("migration 11: the status and release_reason checks accept cancelled", async () => {
+    expect((await sql`SELECT max(version)::int AS v FROM schema_migrations`)[0].v).toBe(11);
+    expect(migrations.at(-1)!.version).toBe(11);
+    await expect(sql`INSERT INTO tickets(id,worker,body,status) VALUES ('g10-bad','B','x','stopped')`).rejects.toThrow();
+  });
+
+  test("reassign a queued ticket: the lease moves, the new worker is notified, the old one no longer sees it", async () => {
+    await present("B", "C");
+    // Earlier tests may leave pending messages and tickets that replay on connect.
+    const b = await watch("B");
+    await drain(b);
+    await assign("g10-r1", "B", ["g10/r1/**"]);
+    expect(await b.next()).toEqual({ id: "g10-r1", worker: "B", status: "queued", kind: "assigned" });
+    const c = await watch("C");
+    await drain(c);
+    const moved = await tool("A", "reassign_task", { id: "g10-r1", worker: "C" });
+    expect(Object.keys(moved).sort()).toEqual(TICKET_KEYS);
+    expect(moved).toMatchObject({ id: "g10-r1", worker: "C", status: "queued", acknowledged: 0, paths: ["g10/r1/**"] });
+    // Notified exactly like a new assignment.
+    expect(await c.next()).toEqual({ id: "g10-r1", worker: "C", status: "queued", kind: "assigned" });
+    expect(await drain(b)).toEqual([]);
+    expect(await lease("g10-r1")).toEqual({ actor: "C", paths: ["g10/r1/**"], released_by: null, release_reason: null, active: true });
+    expect((await tool("A", "list_workers")).workers.find((w: any) => w.id === "C").leases)
+      .toContainEqual({ ticket: "g10-r1", paths: ["g10/r1/**"], status: "queued" });
+    // The old worker: not listed, not readable, not claimable; nothing replays on reconnect.
+    expect((await tool("B", "list_tasks")).tasks.some((t: any) => t.id === "g10-r1")).toBe(false);
+    await tool("B", "get_task", { id: "g10-r1" }, 404);
+    await tool("B", "claim_task", { id: "g10-r1" }, 404);
+    await b.close();
+    const again = await watch("B");
+    expect((await drain(again)).filter(e => e.id === "g10-r1")).toEqual([]);
+    await again.close();
+    // The event, then the new worker claims it.
+    const events = await eventsFor("g10-r1");
+    expect(events.map(e => e.kind)).toEqual(["assigned", "ticket_reassigned"]);
+    expect(events[1]).toMatchObject({ actor: "A", ticket_id: "g10-r1", data: { ticket: "g10-r1", from: "B", to: "C", forced: false } });
+    expect(await tool("C", "claim_task", { id: "g10-r1" })).toMatchObject({ claimed_now: true, status: "running" });
+    await c.close();
+    // A ticket without paths moves too, without a lease.
+    await assign("g10-r2", "B");
+    expect(await tool("A", "reassign_task", { id: "g10-r2", worker: "C" })).toMatchObject({ worker: "C", paths: null });
+    expect(await lease("g10-r2")).toBeUndefined();
+  });
+
+  test("reassign refusals: running, done, cancelled, missing, same worker, bad arguments, workers", async () => {
+    await present("B", "C");
+    await assign("g10-x1", "B");
+    await tool("B", "claim_task", { id: "g10-x1" });
+    expect(await raw("A", "reassign_task", { id: "g10-x1", worker: "C" }))
+      .toEqual({ status: 409, data: { error: "ticket g10-x1 is running; use Stop for a running ticket" } });
+    await tool("B", "finish_task", { id: "g10-x1", status: "done", result: "ok" });
+    expect((await raw("A", "reassign_task", { id: "g10-x1", worker: "C" })).data.error).toBe("ticket g10-x1 is done; use Stop for a running ticket");
+    await tool("A", "ack_result", { id: "g10-x1" });
+    await assign("g10-x2", "B");
+    expect(await raw("A", "reassign_task", { id: "g10-x2", worker: "B" }))
+      .toEqual({ status: 409, data: { error: "ticket g10-x2 is already assigned to B" } });
+    expect((await raw("A", "reassign_task", { id: "g10-nope", worker: "C" })).status).toBe(404);
+    for (const args of [{ id: "g10-x2", worker: "A" }, { id: "g10-x2", worker: "nobody" }, { id: "g10-x2" },
+      { id: "g10-x2", worker: "C", force: "yes" }, { id: "bad id", worker: "C" }]) {
+      expect({ args, status: (await raw("A", "reassign_task", args)).status }).toEqual({ args, status: 400 });
+    }
+    expect(await raw("B", "reassign_task", { id: "g10-x2", worker: "C" })).toEqual({ status: 403, data: { error: "Coordinator only" } });
+    expect(await raw("B", "cancel_task", { id: "g10-x2", reason: "x" })).toEqual({ status: 403, data: { error: "Coordinator only" } });
+    expect((await tool("A", "get_task", { id: "g10-x2" })).worker).toBe("B");
+    expect((await eventsFor("g10-x2")).map(e => e.kind)).toEqual(["assigned"]);
+  });
+
+  test("an unavailable worker is a 409 unless forced; a forced reassign is audited", async () => {
+    await present("B");
+    await assign("g10-u1", "B");
+    // D has no session in this test: offline.
+    expect(await raw("A", "reassign_task", { id: "g10-u1", worker: "D" }))
+      .toEqual({ status: 409, data: { error: "worker unavailable: offline" } });
+    expect(await tool("A", "reassign_task", { id: "g10-u1", worker: "D", force: true })).toMatchObject({ worker: "D" });
+    const events = await eventsFor("g10-u1");
+    expect(events.map(e => [e.kind, e.data])).toEqual([
+      ["assigned", { worker: "B", body: "work on g10-u1" }],
+      ["ticket_reassigned", { ticket: "g10-u1", from: "B", to: "D", forced: true }],
+      ["assign_forced", { worker: "D", reason: "offline", by: "A" }]]);
+    // force:true with nothing to override is not "forced".
+    await present("C");
+    await tool("A", "reassign_task", { id: "g10-u1", worker: "C", force: true });
+    expect((await eventsFor("g10-u1")).at(-1)!.data).toEqual({ ticket: "g10-u1", from: "D", to: "C", forced: false });
+  });
+
+  test("a lease conflict is a 409 with conflicts and suggestion; the holder may take it; force moves it and is audited", async () => {
+    await present("B", "C", "D");
+    await assign("g10-l0", "B", ["g10/lease/**"]);
+    await assign("g10-l1", "C", ["g10/lease/a.ts"], { force: true });
+    // Moving g10-l1 to D would overlap B's lease (g10-l0).
+    const refused = await raw("A", "reassign_task", { id: "g10-l1", worker: "D" });
+    expect(refused).toEqual({ status: 409, data: { error: "paths leased by B (g10-l0)",
+      conflicts: [{ actor: "B", ticket: "g10-l0", paths: ["g10/lease/**"], status: "queued" }],
+      suggestion: expect.stringMatching(/^(assign to B as a follow-up \(it has \d+ waiting\)|split the ticket by files, or use a wip branch and a merge ticket)$/) } });
+    expect(await lease("g10-l1")).toMatchObject({ actor: "C", active: true });
+    expect((await tool("A", "get_task", { id: "g10-l1" })).worker).toBe("C");
+    // To the holder: a follow-up, no audit.
+    expect(await tool("A", "reassign_task", { id: "g10-l1", worker: "B" })).toMatchObject({ worker: "B", paths: ["g10/lease/a.ts"] });
+    expect(await lease("g10-l1")).toMatchObject({ actor: "B", active: true });
+    expect((await eventsFor("g10-l1")).at(-1)).toMatchObject({ kind: "ticket_reassigned", data: { from: "C", to: "B", forced: false } });
+    // Moving g10-l0 away from B now overlaps g10-l1 (B's too, so B may keep both); to D it needs force.
+    expect((await raw("A", "reassign_task", { id: "g10-l0", worker: "D" })).data.conflicts)
+      .toEqual([{ actor: "B", ticket: "g10-l1", paths: ["g10/lease/a.ts"], status: "queued" }]);
+    expect(await tool("A", "reassign_task", { id: "g10-l0", worker: "D", force: true })).toMatchObject({ worker: "D" });
+    expect(await lease("g10-l0")).toMatchObject({ actor: "D", active: true });
+    const events = (await eventsFor("g10-l0")).slice(-2);
+    expect(events.map(e => [e.kind, e.actor, e.data])).toEqual([
+      ["ticket_reassigned", "A", { ticket: "g10-l0", from: "B", to: "D", forced: true }],
+      ["lease_forced", "A", { ticket: "g10-l0", worker: "D", conflicts: [{ actor: "B", ticket: "g10-l1", paths: ["g10/lease/a.ts"], status: "queued" }] }]]);
+    // A released lease does not move and is not checked.
+    await tool("A", "release_lease", { id: "g10-l1" });
+    await tool("A", "reassign_task", { id: "g10-l1", worker: "C" });
+    expect(await lease("g10-l1")).toMatchObject({ actor: "B", active: false, release_reason: "released" });
+  });
+
+  test("cancel a queued ticket: terminal, acknowledged, no result; the lease is released as cancelled", async () => {
+    await present("B", "C");
+    const a = await watch("A");
+    await drain(a);
+    await assign("g10-c1", "B", ["g10/cancel/**"]);
+    const cancelled = await tool("A", "cancel_task", { id: "g10-c1", reason: "not needed any more" });
+    expect(Object.keys(cancelled).sort()).toEqual(TICKET_KEYS);
+    expect(cancelled).toMatchObject({ id: "g10-c1", worker: "B", status: "cancelled", result: null, acknowledged: 1,
+      claimed_at: null, finished_at: expect.any(String), acked_at: expect.any(String), paths: ["g10/cancel/**"] });
+    // No result event for the coordinator, and nothing to ack (no replay on reconnect either).
+    expect(await drain(a)).toEqual([]);
+    await a.close();
+    const replay = await watch("A");
+    expect((await drain(replay)).filter(e => e.id === "g10-c1")).toEqual([]);
+    await replay.close();
+    expect(await lease("g10-c1")).toEqual({ actor: "B", paths: ["g10/cancel/**"], released_by: "A", release_reason: "cancelled", active: false });
+    expect((await api("GET", "/api/tickets/g10-c1")).ticket.lease).toMatchObject({ active: false, reason: "cancelled", released_by: "A" });
+    const events = await eventsFor("g10-c1");
+    expect(events.map(e => [e.kind, e.actor, e.data])).toEqual([
+      ["assigned", "A", { worker: "B", body: "work on g10-c1", paths: ["g10/cancel/**"] }],
+      ["ticket_cancelled", "A", { ticket: "g10-c1", worker: "B", reason: "not needed any more", by: "A" }],
+      ["lease_released", "A", { ticket: "g10-c1", worker: "B", reason: "cancelled" }]]);
+    // The paths are free again.
+    await assign("g10-c2", "C", ["g10/cancel/x.ts"]);
+    // The status filter and the overview counts.
+    expect((await api("GET", "/api/tickets?status=cancelled")).tickets.some((t: any) => t.id === "g10-c1")).toBe(true);
+    expect((await api("GET", "/api/tickets?status=awaiting_ack")).tickets.some((t: any) => t.id === "g10-c1")).toBe(false);
+    // Reasons: 1..500 characters of text.
+    for (const args of [{ id: "g10-c2" }, { id: "g10-c2", reason: "" }, { id: "g10-c2", reason: "  " }, { id: "g10-c2", reason: "x".repeat(501) },
+      { id: "g10-c2", reason: 5 }]) {
+      expect({ args, status: (await raw("A", "cancel_task", args)).status }).toEqual({ args, status: 400 });
+    }
+    expect((await raw("A", "cancel_task", { id: "g10-nope", reason: "x" })).status).toBe(404);
+    expect((await tool("A", "cancel_task", { id: "g10-c2", reason: "é".repeat(500) })).status).toBe("cancelled");
+  });
+
+  test("a cancelled ticket stays cancelled", async () => {
+    await present("B", "C");
+    await assign("g10-s1", "B");
+    await tool("A", "cancel_task", { id: "g10-s1", reason: "dropped" });
+    const stays = "ticket g10-s1 is cancelled; use Stop for a running ticket";
+    expect(await raw("A", "cancel_task", { id: "g10-s1", reason: "again" })).toEqual({ status: 409, data: { error: stays } });
+    expect(await raw("A", "reassign_task", { id: "g10-s1", worker: "C" })).toEqual({ status: 409, data: { error: stays } });
+    expect(await tool("B", "claim_task", { id: "g10-s1" })).toEqual({ claimed_now: false, status: "cancelled" });
+    expect((await raw("B", "finish_task", { id: "g10-s1", status: "done", result: "x" })).status).toBe(409);
+    expect((await raw("A", "ack_result", { id: "g10-s1" })).status).toBe(409);
+    // A retry of the original assignment answers with the cancelled ticket; it does not come back.
+    expect(await assign("g10-s1", "B")).toMatchObject({ status: "cancelled", acknowledged: 1 });
+    expect((await api("POST", `/api/workers/B/stop`, { ticket_id: "g10-s1" }, 409)).error).toBe("That ticket is not running on this worker");
+    const b = await watch("B");
+    expect((await drain(b)).filter(e => e.id === "g10-s1")).toEqual([]);
+    await b.close();
+    expect(await tool("A", "get_task", { id: "g10-s1" })).toMatchObject({ status: "cancelled", worker: "B", result: null });
+    expect((await eventsFor("g10-s1")).map(e => e.kind)).toEqual(["assigned", "ticket_cancelled"]);
+  });
+
+  test("races with claim_task: only one wins", async () => {
+    await present("B", "C");
+    const outcomes = new Set<string>();
+    for (let i = 0; i < 12; i++) {
+      const id = `g10-race-c${i}`;
+      await assign(id, "B", [`g10/race/c${i}`]);
+      const [claim, cancel] = await Promise.all([raw("B", "claim_task", { id }), raw("A", "cancel_task", { id, reason: "race" })]);
+      const [row] = await sql`SELECT status FROM tickets WHERE id=${id}`;
+      if (claim.data.claimed_now) {
+        expect(cancel).toEqual({ status: 409, data: { error: `ticket ${id} is running; use Stop for a running ticket` } });
+        expect(row.status).toBe("running");
+        expect(await lease(id)).toMatchObject({ active: true });
+        outcomes.add("claim");
+      } else {
+        expect({ claim, cancel: cancel.status }).toEqual({ claim: { status: 200, data: { claimed_now: false, status: "cancelled" } }, cancel: 200 });
+        expect(row.status).toBe("cancelled");
+        outcomes.add("cancel");
+      }
+    }
+    for (let i = 0; i < 12; i++) {
+      const id = `g10-race-r${i}`;
+      await assign(id, "B");
+      const [claim, reassign] = await Promise.all([raw("B", "claim_task", { id }), raw("A", "reassign_task", { id, worker: "C" })]);
+      const [row] = await sql`SELECT status, worker FROM tickets WHERE id=${id}`;
+      if (claim.status === 200 && claim.data.claimed_now) {
+        expect(reassign).toEqual({ status: 409, data: { error: `ticket ${id} is running; use Stop for a running ticket` } });
+        expect(row).toEqual({ status: "running", worker: "B" });
+      } else {
+        expect({ claim: claim.status, reassign: reassign.status }).toEqual({ claim: 404, reassign: 200 });
+        expect(row).toEqual({ status: "queued", worker: "C" });
+      }
+    }
+    // Both orders are possible; at least one race finished (the assertions above check each).
+    expect(outcomes.size).toBeGreaterThan(0);
+  });
+
+  test("Code Mode: both run in the batch transaction", async () => {
+    await present("B", "C");
+    await assign("g10-m1", "B");
+    await assign("g10-m2", "B");
+    const r = await raw("A", "execute", { code: 'ticket.call("reassign_task", {id: "g10-m1", worker: "C"}); '
+      + 'ticket.call("cancel_task", {id: "g10-m2", reason: "batch"}); ticket.call("get_task", {id: "g10-m1"}).worker' });
+    expect(r.status).toBe(200);
+    expect(JSON.stringify(r.data)).toContain("C");
+    expect((await tool("A", "get_task", { id: "g10-m2" })).status).toBe("cancelled");
+    // A failing call rolls the whole batch back.
+    await assign("g10-m3", "B");
+    const failed = await raw("A", "execute", { code: 'ticket.call("cancel_task", {id: "g10-m3", reason: "x"}); '
+      + 'ticket.call("cancel_task", {id: "g10-m2", reason: "y"})' });
+    expect(failed.status).toBe(409);
+    expect((await tool("A", "get_task", { id: "g10-m3" })).status).toBe("queued");
+    expect((await raw("B", "execute", { code: 'ticket.call("cancel_task", {id: "g10-m3", reason: "x"})' })).status).toBe(400);
+  });
+
+  test("dashboard: POST /api/tickets/:id/reassign and /cancel, by the operator", async () => {
+    await present("B", "C");
+    await assign("g10-d1", "B", ["g10/dash/**"]);
+    await assign("g10-d2", "B");
+    for (const path of ["/api/tickets/g10-d1/reassign", "/api/tickets/g10-d1/cancel"]) {
+      const post = (headers: Record<string, string>) => fetch(base + path, { method: "POST",
+        headers: { "content-type": "application/json", ...headers }, body: JSON.stringify({ worker: "C", reason: "x" }) });
+      expect((await post({ "x-ticket-dashboard": "1" })).status).toBe(401);
+      expect((await post({ cookie })).status).toBe(403);
+      const bad = await fetch(base + path, { method: "POST", headers: { cookie, "x-ticket-dashboard": "1" }, body: "nope" });
+      expect(bad.status).toBe(400);
+    }
+    // Reassign: the ticket, as the tool returns it.
+    const moved = await api("POST", "/api/tickets/g10-d1/reassign", { worker: "C" });
+    expect(Object.keys(moved).sort()).toEqual(TICKET_KEYS);
+    expect(moved).toMatchObject({ id: "g10-d1", worker: "C", status: "queued", paths: ["g10/dash/**"] });
+    expect((await eventsFor("g10-d1")).at(-1)).toMatchObject({ kind: "ticket_reassigned", actor: "operator",
+      data: { ticket: "g10-d1", from: "B", to: "C", forced: false } });
+    // Errors: {error}, plus conflicts and suggestion for a lease conflict.
+    expect(await api("POST", "/api/tickets/g10-d1/reassign", { worker: "D" }, 409)).toEqual({ error: "worker unavailable: offline" });
+    await api("POST", "/api/tickets/g10-d1/reassign", { worker: "D", force: true });
+    expect((await eventsFor("g10-d1")).slice(-2).map(e => [e.kind, e.actor, e.data])).toEqual([
+      ["ticket_reassigned", "operator", { ticket: "g10-d1", from: "C", to: "D", forced: true }],
+      ["assign_forced", "operator", { worker: "D", reason: "offline", by: "operator" }]]);
+    await assign("g10-d3", "B", ["g10/dash/x"], { force: true });
+    const conflict = await api("POST", "/api/tickets/g10-d3/reassign", { worker: "C" }, 409);
+    expect(Object.keys(conflict).sort()).toEqual(["conflicts", "error", "suggestion"]);
+    expect(conflict.conflicts).toEqual([{ actor: "D", ticket: "g10-d1", paths: ["g10/dash/**"], status: "queued" }]);
+    await api("POST", "/api/tickets/g10-d2/reassign", {}, 400);
+    await api("POST", "/api/tickets/g10-d2/reassign", { worker: "C", force: 1 }, 400);
+    await api("POST", "/api/tickets/g10-nope/reassign", { worker: "C" }, 404);
+    // Cancel: the ticket; the lease released by the operator.
+    const cancelled = await api("POST", "/api/tickets/g10-d1/cancel", { reason: "operator changed plans" });
+    expect(Object.keys(cancelled).sort()).toEqual(TICKET_KEYS);
+    expect(cancelled).toMatchObject({ id: "g10-d1", worker: "D", status: "cancelled", acknowledged: 1, result: null });
+    expect((await eventsFor("g10-d1")).slice(-2).map(e => [e.kind, e.actor, e.data])).toEqual([
+      ["ticket_cancelled", "operator", { ticket: "g10-d1", worker: "D", reason: "operator changed plans", by: "operator" }],
+      ["lease_released", "operator", { ticket: "g10-d1", worker: "D", reason: "cancelled" }]]);
+    expect((await api("GET", "/api/tickets/g10-d1")).ticket.lease).toMatchObject({ active: false, released_by: "operator", reason: "cancelled" });
+    expect(await api("POST", "/api/tickets/g10-d1/cancel", { reason: "again" }, 409))
+      .toEqual({ error: "ticket g10-d1 is cancelled; use Stop for a running ticket" });
+    await api("POST", "/api/tickets/g10-d2/cancel", {}, 400);
+    await api("POST", "/api/tickets/g10-d2/cancel", { reason: "x".repeat(501) }, 400);
+    await tool("B", "claim_task", { id: "g10-d2" });
+    expect(await api("POST", "/api/tickets/g10-d2/cancel", { reason: "x" }, 409))
+      .toEqual({ error: "ticket g10-d2 is running; use Stop for a running ticket" });
+    expect(await api("POST", "/api/tickets/g10-d2/reassign", { worker: "C" }, 409))
+      .toEqual({ error: "ticket g10-d2 is running; use Stop for a running ticket" });
+  });
+});
