@@ -1,7 +1,9 @@
 // ask_master questions (Goal 12) in the dashboard: the ticket detail's Questions section with the
 // operator's answer form, the ticket list's open-question chip, the Overview's open-question row,
-// and the History and timeline text of question_asked, question_answered, question_closed and a
-// claimed event's model_dropped. app.js mounts it at the hooks marked "g12 questions".
+// and the History and timeline text of question_asked, question_answered, question_closed,
+// question_delivered and a claimed event's model_dropped. app.js mounts it at the hooks marked
+// "g12 questions". The list and the detail never wait for the questions: load and loadOpen say
+// whether what they show changed, and app.js redraws then.
 //
 // A question's body is the worker's output and an answer is free text: both are only ever set as
 // text (h's text prop, textContent), never parsed as HTML. The API is /api/questions (read) and
@@ -9,7 +11,7 @@
 
 /** The broker's limit on an answer (ts/questions.ts ANSWER_BODY_MAX), in characters (code points). */
 export const ANSWER_MAX = 4000;
-export const QUESTION_EVENTS = ["question_asked", "question_answered", "question_closed"];
+export const QUESTION_EVENTS = ["question_asked", "question_answered", "question_closed", "question_delivered"];
 export const QUESTION_STATUS = { open: "Open", answered: "Answered", closed: "Closed" };
 
 const firstLine = text => (text ?? "").split("\n").find(line => line.trim()) ?? "";
@@ -18,11 +20,20 @@ const plain = id => id;
 const naming = name => id => (id === "operator" ? "Operator" : name(id));
 const characters = text => [...text].length;
 
-/** How the answer reached the worker (delivered_how): live while it waited, late after, attached to a later turn. */
+/**
+ * How the answer reached the worker (delivered_how): live while it waited, late as a message after its wait, or
+ * attached (nothing was sent: the worker's session had ended or could not take it; docs/ask-master.md).
+ */
 export const DELIVERED = {
   live: "Delivered live, while the worker waited",
   late: "Delivered late, after the worker stopped waiting",
-  attached: "Delivered with the worker's next turn",
+  attached: "Attached to the ticket, not sent: the worker's session had ended or could not take it",
+};
+/** question_delivered's History line, by how. */
+const DELIVERED_EVENT = {
+  live: (worker, id) => `${worker} got the answer to question ${id} live, while it waited`,
+  late: (worker, id) => `${worker} got the answer to question ${id} late, as a message after its wait`,
+  attached: (worker, id) => `The answer to ${worker}'s question ${id} was attached to the ticket, not sent: the worker's session had ended or could not take it`,
 };
 /** Why a question was closed unanswered (question_closed data.reason). */
 export const CLOSE_REASONS = {
@@ -76,6 +87,11 @@ export function questionEventText(event, actorName = plain) {
       return `${name(d.by ?? event.actor)} answered ${name(d.worker ?? "?")}'s question ${id}${d.late ? " (late: after the worker's wait)" : ""}`;
     case "question_closed":
       return `Question ${id} from ${name(d.worker ?? "?")} closed unanswered: ${CLOSE_REASONS[d.reason] ?? d.reason ?? "?"}`;
+    case "question_delivered": {
+      const worker = name(d.worker ?? event.actor ?? "?");
+      return Object.hasOwn(DELIVERED_EVENT, d.how) ? DELIVERED_EVENT[d.how](worker, id)
+        : `The answer to ${worker}'s question ${id} was delivered (${d.how ?? "?"})`;
+    }
     case "claimed": {
       const dropped = droppedText(event);
       return dropped ? dropped[0].toUpperCase() + dropped.slice(1) : null;
@@ -125,20 +141,33 @@ export function createQuestionsUI(ctx) {
   /** question ID → the inline error shown under its answer box. */
   const errors = new Map();
   const busy = new Set();
-  let openRequest = 0;
+  /** Request order: a response older than one already applied is dropped (overlapping refreshes). */
+  let requests = 0;
+  const appliedTicket = new Map();
+  let appliedOpen = 0;
 
+  /** Load a ticket's questions: true when they changed (the detail needs a redraw); an older response is dropped. */
   async function load(ticket) {
+    const request = ++requests;
     const data = await api(`/api/questions?ticket=${encodeURIComponent(ticket)}`);
-    byTicket.set(ticket, Array.isArray(data?.questions) ? data.questions : []);
-    return byTicket.get(ticket);
+    if (request < (appliedTicket.get(ticket) ?? 0)) return false;
+    appliedTicket.set(ticket, request);
+    const next = Array.isArray(data?.questions) ? data.questions : [];
+    const changed = !byTicket.has(ticket) || JSON.stringify(byTicket.get(ticket)) !== JSON.stringify(next);
+    byTicket.set(ticket, next);
+    return changed;
   }
 
+  /** Load the open questions (the list chips): true when they changed (the list needs a redraw). */
   async function loadOpen() {
-    const request = ++openRequest;
+    const request = ++requests;
     const data = await api("/api/questions?status=open");
-    if (request !== openRequest) return open;
-    open = new Map((data?.questions ?? []).map(q => [q.ticket_id, q]));
-    return open;
+    if (request < appliedOpen) return false;
+    appliedOpen = request;
+    const next = new Map((data?.questions ?? []).map(q => [q.ticket_id, q]));
+    const changed = JSON.stringify([...next]) !== JSON.stringify([...open]);
+    open = next;
+    return changed;
   }
 
   async function submit(event, q, textarea, button) {
@@ -167,7 +196,8 @@ export function createQuestionsUI(ctx) {
 
   function answerForm(q) {
     const field = `question-answer-${q.id}`;
-    const textarea = h("textarea", { id: field, rows: 3, maxlength: ANSWER_MAX, required: true,
+    // No maxlength: a browser counts it in UTF-16 units (4000 emoji would stop at 2000); answerBody checks code points.
+    const textarea = h("textarea", { id: field, rows: 3, required: true,
       "aria-describedby": `${field}-count ${field}-error`, "aria-invalid": errors.has(q.id) ? "true" : undefined,
       placeholder: `Answer ${name(q.worker)}`,
       onInput: event => {

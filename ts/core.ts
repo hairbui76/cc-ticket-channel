@@ -1065,8 +1065,9 @@ export class Broker {
 
   /**
    * question_delivered {question_id, how}: the asking worker's adapter reports how the answer
-   * reached its session (live, late or attached). The first report counts; a repeat answers with
-   * the stored question. Until then the answer replays on every reconnect while the ticket runs.
+   * reached its session (live, late or attached). The first report counts, audited (and streamed)
+   * as question_delivered {question_id, worker, how}; a repeat answers with the stored question.
+   * Until then the answer replays on every reconnect while the ticket runs.
    */
   private async questionDelivered(ctx: Ctx, actor: string, args: Record<string, unknown>): Promise<Question> {
     const { db } = ctx;
@@ -1077,7 +1078,9 @@ export class Broker {
     if (current.status !== "answered") throw new RequestError(409, `question ${id} has no answer`);
     if (current.delivered_at) return questionRow(current);
     const [row] = await db`UPDATE ticket_questions SET delivered_at=now(), delivered_how=${how} WHERE id=${id} RETURNING *`;
-    return questionRow(row);
+    const question = questionRow(row);
+    await this.event(ctx, "question_delivered", actor, question.ticket_id, { question_id: id, worker: question.worker, how });
+    return question;
   }
 
   /** Close a ticket's open question (inside the caller's job), audited as question_closed {question_id, worker, reason}. */

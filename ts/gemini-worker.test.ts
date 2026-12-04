@@ -1324,6 +1324,76 @@ describe("agy worker: ask_master (Goal 12)", () => {
     expect(text).toContain("Answer to question 10: ticket a2's session is not running here; attached, not injected.");
   }, 40000);
 
+  test("a late answer is reported late only once the agent took its prompt; a late prompt that fails is attached", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    askOps(broker, 9);
+    start(1200, { ...agy, env: { FAKE_ACP_SLOW_MS: "2500" } });
+    await broker.connected();
+    broker.assign(ACTOR, "a5", "askmaster wait=1 slow");
+    await until(() => requests("asked").length === 1, "the ask_master result");
+    // The late answer's prompt is "slow": the agent says nothing for 2.5 s, then answers.
+    answer(broker, 9, "a5", "slow down");
+    await until(() => requests("session/prompt").length === 2, "the late answer's prompt", 10000);
+    await Bun.sleep(1000);
+    expect(deliveries(broker)).toEqual([]);
+    expect((await finished("a5")).body.status).toBe("done");
+    await broker.until(() => deliveries(broker).length === 1, 5000, "the delivery report");
+    expect(deliveries(broker)).toEqual([[9, "late"]]);
+    // The agent refuses the late answer's prompt (a JSON-RPC error): attached, not late.
+    broker.assign(ACTOR, "a6", "askmaster wait=1 slow");
+    await until(() => requests("asked").length === 2, "the second ask_master result");
+    answer(broker, 10, "a6", "fail it");
+    expect((await finished("a6")).body).toMatchObject({ status: "failed", result: expect.stringContaining("error 500: Internal error") });
+    await broker.until(() => deliveries(broker).length === 2, 5000, "the second delivery report");
+    expect(deliveries(broker)).toEqual([[9, "late"], [10, "attached"]]);
+    expect(requests("session/prompt").map(entry => entry.params.prompt[0].text).filter(text => text.startsWith(LATE_ANSWER_PREFIX)))
+      .toEqual([`${LATE_ANSWER_PREFIX} (question 9):\nslow down`, `${LATE_ANSWER_PREFIX} (question 10):\nfail it`]);
+  }, 40000);
+
+  test("one delivery per question: check_answer returns a late answer still queued (live) and the queued prompt is dropped", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    askOps(broker, 12);
+    start(1200, agy);
+    await broker.connected();
+    broker.assign(ACTOR, "a7", "askmaster wait=1 checkafter=1500");
+    await until(() => requests("asked").length === 1, "the ask_master result");
+    answer(broker, 12, "a7", "use main");
+    expect((await finished("a7")).body).toMatchObject({ status: "done",
+      result: `Done a7: ${timeoutText("12")}\nAnswer from master (question 12):\nuse main` });
+    expect(requests("checked")[0].params.text).toBe("Answer from master (question 12):\nuse main");
+    await broker.until(() => deliveries(broker).length === 1, 5000, "the delivery report");
+    await Bun.sleep(300);
+    expect(deliveries(broker)).toEqual([[12, "live"]]);
+    // Only the ticket's own prompt ran: the queued late answer was dropped.
+    expect(requests("session/prompt")).toHaveLength(1);
+  }, 40000);
+
+  test("a relay connection that is never closed does not hold the ticket's end, the next ticket or the shutdown", async () => {
+    const { broker, requests, start, finished } = setup();
+    askOps(broker, 50);
+    const { worker } = start(1200, { ...agy, env: { FAKE_ACP_SLOW_MS: "20000" } });
+    await broker.connected();
+    broker.assign(ACTOR, "h1", "askmaster wait=60 slow holdsocket");
+    await broker.call("ask_master");
+    const socket = socketOf(ticketServer(requests));
+    await Bun.sleep(300);
+    broker.stopTicket("h1");
+    const stopped = performance.now();
+    expect((await finished("h1")).body).toMatchObject({ status: "failed", result: "Stopped by operator" });
+    expect(performance.now() - stopped).toBeLessThan(5000);
+    expect(existsSync(join(socket, ".."))).toBe(false);
+    // The queue goes on; then a shutdown with a held connection ends within its bound too.
+    broker.assign(ACTOR, "h2", "quick");
+    expect((await finished("h2")).body.status).toBe("done");
+    broker.assign(ACTOR, "h3", "askmaster wait=60 slow holdsocket");
+    await broker.until(() => broker.calls.filter(call => call.tool === "ask_master").length === 2, 10000, "the second ask_master");
+    await Bun.sleep(300);
+    const terminated = performance.now();
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+    expect(performance.now() - terminated).toBeLessThan(8000);
+  }, 60000);
+
   test("a late answer still queued when the ticket is stopped is attached, not sent", async () => {
     const { broker, requests, start, finished, until } = setup();
     askOps(broker, 30);

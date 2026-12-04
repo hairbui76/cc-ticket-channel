@@ -279,6 +279,7 @@ function addQuestion(ticket, worker, body, { asked, wait = 5, answer, by = coord
   questions.push(q);
   addEvent("question_asked", worker, ticket, { question_id: q.id, worker, body, wait_until: iso(q.wait_until), master_state: "connected" }, q.asked_at);
   if (answer != null) addEvent("question_answered", by, ticket, { question_id: q.id, worker, by, late: q.answered_at > q.wait_until }, q.answered_at);
+  if (how != null) addEvent("question_delivered", worker, ticket, { question_id: q.id, worker, how }, q.delivered_at);
   if (closed != null) addEvent("question_closed", worker, ticket, { question_id: q.id, worker, reason }, at(closed));
   return q;
 }
@@ -707,9 +708,13 @@ function answerQuestion(id, { body }) {
   const late = q.answered_at > q.wait_until;
   record("question_answered", "operator", q.ticket_id, { question_id: id, worker: q.worker, by: "operator", late });
   say(coordinatorId, "operator", "note", `Operator answered ${q.worker}'s question ${id} on ${q.ticket_id}: ${body}`, q.ticket_id);
-  // The worker's adapter reports the delivery (question_delivered); no event, as on the broker.
+  // The worker's adapter reports the delivery (question_delivered): the first report is an event, as on the broker.
   if (simulate && actors[q.worker]?.online) {
-    setTimeout(() => { if (!q.delivered_at) Object.assign(q, { delivered_at: Date.now(), delivered_how: late ? "late" : "live" }); }, 1500).unref();
+    setTimeout(() => {
+      if (q.delivered_at) return;
+      Object.assign(q, { delivered_at: Date.now(), delivered_how: late ? "late" : "live" });
+      record("question_delivered", q.worker, q.ticket_id, { question_id: id, worker: q.worker, how: q.delivered_how });
+    }, 1500).unref();
   }
   const { late: _late, ...row } = questionView(q);
   return { ...row, notified_at: null };

@@ -147,7 +147,7 @@ class AskHub {
       return this.link;
     };
     this.desk = new AskDesk({ log: report, askMaster: payload => linked().askMaster(payload),
-      delivered: payload => linked().delivered(payload), inject: (ticket, text) => linked().inject(ticket, text) });
+      delivered: payload => linked().delivered(payload), inject: (ticket, text, signal) => linked().inject(ticket, text, signal) });
     this.core = new AskCore(this.desk.callbacks);
   }
 

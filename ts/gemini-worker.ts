@@ -21,9 +21,11 @@
 // toolSummary argument, which the relay ignores. The broker side is the shared AskDesk: ask_master, the {kind:
 // "answer"} pushes and question_delivered. ACP cannot add input to a running prompt, so an answer that comes after
 // its wait while the ticket still runs is queued like operator chat and sent as the next prompt of the same
-// session ("Late answer from master (question N): ...", reported late, at the moment it is sent); one that cannot
-// be sent any more (the ticket ended, was stopped or timed out first) is attached. The bridge's job ends when
-// the ticket ends, stops or times out. Idle chat sessions get no relay.
+// session ("Late answer from master (question N): ...", reported late once the agent took that prompt: its first
+// turn update or its answer); one that cannot be sent any more (the ticket ended, was stopped or timed out first) or
+// that the agent refused is attached, and one that check_answer returned first (live) is dropped from the queue.
+// The bridge's job ends when the ticket ends, stops or times out; its close drops any relay connection still open
+// after a 1 s grace. Idle chat sessions get no relay.
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -368,6 +370,8 @@ export function allowOption(options: unknown): string | undefined {
 const KNOWN_UPDATES = new Set(["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update",
   "plan", "available_commands_update", "current_mode_update", "config_option_update", "session_info_update", "usage_update"]);
 const MODEL_EFFORT_LEVELS = ["low", "medium", "high"];
+/** session/update kinds that are the agent's work on the running prompt: the agent took the prompt. */
+const TURN_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
 
 type Collector = { segment: string; transcript: string };
 
@@ -390,6 +394,8 @@ export class GeminiSession {
   private closing = false;
   private noRestart = false;
   private collector?: Collector;
+  /** The running prompt's onAccepted (once): the agent's first turn update for it, or its answer. */
+  private promptAccepted?: () => void;
   private readyWaiters: (() => void)[] = [];
   private supervisor?: Promise<void>;
   private wake?: () => void;
@@ -828,6 +834,7 @@ export class GeminiSession {
       return;
     }
     if (params.sessionId !== this.activeSessionId || !this.collector || !update) return;
+    if (TURN_UPDATES.has(kind)) this.promptAccepted?.();
     if (kind === "agent_message_chunk") {
       const content = isObject(update.content) ? update.content : undefined;
       if (content?.type !== "text" || typeof content.text !== "string") return;
@@ -860,7 +867,7 @@ export class GeminiSession {
    * (timedOut after `timeoutMs`: cancelled, or the child killed when the cancel did not end it
    * within cancelGrace). Rejects with AcpError for an error answer and AcpExited when the child died.
    */
-  async prompt(text: string, timeoutMs: number, sessionId?: string): Promise<PromptOutcome> {
+  async prompt(text: string, timeoutMs: number, sessionId?: string, onAccepted?: () => void): Promise<PromptOutcome> {
     const conn = this.conn;
     const sid = sessionId ?? this.sessionId;
     if (!conn?.alive || !sid) throw new AcpExited(`${this.label} is not running (${this.lastError})`);
@@ -869,6 +876,9 @@ export class GeminiSession {
     this.collector = collector;
     this.activeSessionId = sid;
     this.running = true;
+    let acceptedHook = onAccepted;
+    const accepted = () => { const hook = acceptedHook; acceptedHook = undefined; hook?.(); };
+    this.promptAccepted = accepted;
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     let cancelTimer: ReturnType<typeof setTimeout> | undefined;
     let cancelDeadline = Infinity;
@@ -892,7 +902,8 @@ export class GeminiSession {
       const request = conn.request<Json>("session/prompt", { sessionId: sid, prompt: [{ type: "text", text }] });
       timeoutTimer = setTimeout(() => cancel(this.options.cancelGrace, true), timeoutMs);
       const result = await Promise.race([
-        request.catch((error): Json => {
+        // The agent's own answer (any stop reason) means it took the prompt; an error answer does not.
+        request.then(value => { accepted(); return value; }, (error): Json => {
           if (cancelDeadline === Infinity) throw error;
           return { stopReason: "cancelled" };
         }),
@@ -920,6 +931,8 @@ export class GeminiSession {
       this.collector = undefined;
       this.activeSessionId = undefined;
       this.activeCancel = undefined;
+      this.promptAccepted = undefined;
+      acceptedHook = undefined;
       this.running = false;
       if (this.restartPending && !this.noRestart && !this.closing) {
         this.restartPending = false;
@@ -1063,8 +1076,8 @@ export class GeminiSession {
 // ---------------------------------------------------------------- the broker side
 
 /**
- * What waits for the next prompt of a ticket session: an operator message, or master's late answer (sent(true) when
- * it is sent as a prompt, sent(false) when the ticket ended first).
+ * What waits for the next prompt of a ticket session: an operator message, or master's late answer (sent(true) once
+ * the agent took it as a prompt, sent(false) when it did not or the ticket ended first; the first call counts).
  */
 type Queued = { kind: "operator"; text: string } | { kind: "answer"; text: string; sent: (ok: boolean) => void };
 /** A ticket session's ask_master bridge (Goal 12); its questions and answers are the worker's AskDesk's. */
@@ -1402,13 +1415,13 @@ export class Worker {
   }
 
   /** Runs one prompt of the job and turns its end into a ticket result. */
-  private async runPrompt(job: Job, sessionId: string, text: string, ticketId: string | null): Promise<Result> {
+  private async runPrompt(job: Job, sessionId: string, text: string, ticketId: string | null, onAccepted?: () => void): Promise<Result> {
     const remaining = Math.max(1, job.deadline - Date.now());
     const key = `${sessionId}:${randomUUID()}`;
     const model = tokenModel(this.session.currentModel, this.session.currentEffort);
     let outcome: PromptOutcome;
     try {
-      outcome = await this.session.prompt(text, remaining, sessionId);
+      outcome = await this.session.prompt(text, remaining, sessionId, onAccepted);
     } catch (error) {
       if (error instanceof AcpExited) {
         return { status: "failed", result: `${error.message} while ticket ${job.id} ran. ${this.label} is restarted${this.options.reuseSession ? " and the session resumed when it can be" : ""}; inspect the workspace before retrying.` };
@@ -1509,9 +1522,10 @@ export class Worker {
             while (result.usable && job.chats.length && !job.stop && !job.stopping && !job.ended && Date.now() < job.deadline) {
               const next = job.chats.shift()!;
               if (next.kind === "answer") {
-                next.sent(true);
+                // Late once the agent took the prompt (its first turn update or its answer); attached when it did not.
                 report(`Sending master's late answer as the next prompt of ticket ${id}`);
-                result = await this.runPrompt(job, ticketSessionId, next.text, id);
+                result = await this.runPrompt(job, ticketSessionId, next.text, id, () => next.sent(true));
+                next.sent(false);
               } else {
                 report(`Sending the operator's message as the next prompt of ticket ${id}`);
                 result = await this.runPrompt(job, ticketSessionId, `Message from the operator about ticket ${id}:\n\n${next.text}`, null);
@@ -1563,16 +1577,25 @@ export class Worker {
   /**
    * The worker's ask_master state (ts/ask-bridge.ts, shared with the Claude worker): the running ticket's questions,
    * the answer pushes and their question_delivered reports. A late answer is queued as the next prompt of the
-   * still-running ticket session; the promise settles when it is sent (late) or the ticket ended first (attached).
+   * still-running ticket session; the promise settles once the agent took that prompt (late), or false when it did
+   * not or the ticket ended first (attached), or when check_answer returned it live first (dropped from the queue).
    */
   private readonly desk = new AskDesk({ log: report,
     askMaster: payload => this.operation("ask_master", payload, undefined, { once: true, refuse: askRefusal }),
     delivered: payload => this.operation("question_delivered", payload),
-    inject: (ticket, text) => {
+    inject: (ticket, text, signal) => {
       const job = this.job;
       if (job?.id !== ticket || !job.started || job.stop || job.stopping || job.ended || !job.ask || job.ask.closed
           || Date.now() >= job.deadline) return false;
-      return new Promise<boolean>(resolve => job.chats.push({ kind: "answer", text, sent: resolve }));
+      return new Promise<boolean>(resolve => {
+        const item: Queued = { kind: "answer", text, sent: resolve };
+        job.chats.push(item);
+        // check_answer returned it live: dropped while still queued (once its prompt is being sent, it stays).
+        signal.addEventListener("abort", () => {
+          const at = job.chats.indexOf(item);
+          if (at >= 0) { job.chats.splice(at, 1); resolve(false); }
+        }, { once: true });
+      });
     } });
 
   /**

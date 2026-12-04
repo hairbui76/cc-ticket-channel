@@ -10,13 +10,18 @@ import { chmodSync, lstatSync, mkdirSync, rmSync, rmdirSync, unlinkSync } from "
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 
-/** A request or response line is at most this many bytes, newline included. */
-export const FRAME_LIMIT = 8 * 1024;
 /**
  * A question is at most this many characters (Unicode code points, as the broker counts its 2000-character body
- * limit, QUESTION_BODY_MAX in ts/questions.ts); the frame limit bounds it in bytes too.
+ * limit, QUESTION_BODY_MAX in ts/questions.ts).
  */
 export const QUESTION_LIMIT = 2000;
+/**
+ * A request line is at most this many bytes, newline included. It is sized for the worst JSON encoding of the longest
+ * question: 12 bytes per code point (an astral character as two \uXXXX escapes; a control character or a lone
+ * surrogate takes 6), 24,000 bytes, plus the envelope (nonce, op, wait_seconds). The question's own limit is checked
+ * on the decoded text.
+ */
+export const FRAME_LIMIT = 32 * 1024;
 /** The question is longer than QUESTION_LIMIT characters (code points). */
 export const questionTooLong = (question: string) => [...question].length > QUESTION_LIMIT;
 export const DEFAULT_WAIT_SECONDS = 300;
@@ -27,6 +32,8 @@ export const TOTAL_WAIT_CAP_SECONDS = 30 * 60;
 export const DEADLINE_MARGIN_SECONDS = 5 * 60;
 /** How long past the granted wait the bridge gives the callback before it gives up on it. */
 export const CALLBACK_GRACE_MS = 5000;
+/** How long close() lets the stop answers reach the relays before it drops every connection. */
+export const CLOSE_GRACE_MS = 1000;
 export const STOP_TEXT = "ticket is being stopped";
 const QUESTION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const SESSION = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -264,19 +271,36 @@ export class AskBridge extends AskCore {
     this.server = server;
   }
 
-  /** Wake any waiting call with STOP_TEXT, stop listening and remove the socket and its directory. */
+  /**
+   * Wake any waiting call with STOP_TEXT, stop listening and remove the socket and its directory. The stop answers
+   * get CLOSE_GRACE_MS to reach the relays; then every connection is dropped, so a peer that keeps its connection
+   * open (an agent may keep its MCP child alive) cannot hold the ticket's end. Ends within about CLOSE_GRACE_MS.
+   */
   async close(): Promise<void> {
     if (this.closedSocket) return;
     this.closedSocket = true;
     this.shut();
     const server = this.server;
     this.server = null;
-    // Let the stop answer reach the relay before the connections go.
-    await Promise.allSettled([...this.handling]);
-    for (const socket of this.sockets) socket.end();
-    if (server) await new Promise<void>(resolve => server.close(() => resolve()));
+    // No new connection; the callback runs once the last one is gone.
+    const listening = server ? new Promise<void>(resolve => server.close(() => resolve())) : Promise.resolve();
+    const deadline = Date.now() + CLOSE_GRACE_MS;
+    const within = (promise: Promise<unknown>) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      return Promise.race([promise, new Promise<void>(resolve => { timer = setTimeout(resolve, Math.max(0, deadline - Date.now())); })])
+        .finally(() => clearTimeout(timer));
+    };
+    // Let the stop answers out, then end the connections; whatever is still open at the deadline is destroyed.
+    await within(Promise.allSettled([...this.handling]));
+    const ended = [...this.sockets].map(socket => new Promise<void>(resolve => {
+      if (socket.destroyed) return resolve();
+      socket.once("close", () => resolve());
+      socket.end();
+    }));
+    await within(Promise.all(ended));
     for (const socket of this.sockets) socket.destroy();
     this.sockets.clear();
+    await within(listening);
     try { unlinkSync(this.socketPath); } catch {}
     try { rmdirSync(this.dir); } catch {
       try { rmSync(this.dir, { recursive: true, force: true }); } catch {}
@@ -376,8 +400,11 @@ export type AskDeskOptions = {
   askMaster(payload: { ticket_id: string; body: string; wait_seconds: number }): Promise<Record<string, unknown>>;
   /** The broker op question_delivered; the broker keeps the first report. */
   delivered(payload: { question_id: number | string; how: DeliveredHow }): Promise<unknown>;
-  /** Put a late answer into the ticket's still-running session: true when it took it. */
-  inject(ticket: string, text: string): boolean | Promise<boolean>;
+  /**
+   * Put a late answer into the ticket's still-running session: true when it took it. A worker that queues it (the
+   * agy worker: the next prompt) drops it and answers false when signal aborts: check_answer returned it live first.
+   */
+  inject(ticket: string, text: string, signal: AbortSignal): boolean | Promise<boolean>;
   log(message: string): void;
 };
 
@@ -389,8 +416,8 @@ type TicketAsk = {
   answers: Map<string, string>;
   /** A call waiting for the answer to this question. */
   waiters: Map<string, (answer: string | null) => void>;
-  /** Late answers being injected right now. */
-  injecting: Set<string>;
+  /** Late answers being injected right now; aborting one drops it if it is still queued. */
+  injecting: Map<string, AbortController>;
   closed: boolean;
 };
 type Delivery = { how: DeliveredHow; reported: boolean; sending: boolean };
@@ -403,7 +430,7 @@ const askId = (raw: unknown): string => {
 };
 
 /**
- * The adapter's ask_master state, shared by the Claude and Codex workers: the running ticket's questions, the
+ * The adapter's ask_master state, shared by the Claude, Codex and agy workers: the running ticket's questions, the
  * broker's answer pushes and the delivery reports. Its callbacks are the AskCore's (or AskBridge's) ask and check.
  *
  * - ask: ask_master's reply is {question_id, ticket_id, wait_until, master: "notified" | "unavailable", note?}. With
@@ -411,7 +438,8 @@ const askId = (raw: unknown): string => {
  * - An answer reaches the session live (a waiting ask or check call), late (injected into the still-running session
  *   after the wait) or is attached (the ticket's session is over: nothing is injected). Each is reported once with
  *   question_delivered {question_id, how}; until then the broker replays it on every reconnect. A replay of an answer
- *   already delivered is ignored (only a report that did not reach the broker is sent again).
+ *   already delivered is ignored (only a report that did not reach the broker is sent again). One delivery per
+ *   question: a late answer still queued (the agy worker's next prompt) when check_answer returns it is dropped (live).
  */
 export class AskDesk {
   private state?: TicketAsk;
@@ -428,7 +456,7 @@ export class AskDesk {
   /** The ticket started running in this session. */
   begin(ticket: string): void {
     this.end();
-    this.state = { ticket, questions: new Set(), answers: new Map(), waiters: new Map(), injecting: new Set(), closed: false };
+    this.state = { ticket, questions: new Set(), answers: new Map(), waiters: new Map(), injecting: new Map(), closed: false };
   }
 
   /** The ticket's session is over: a waiting call gets no answer; an answer held and not delivered is attached. */
@@ -470,7 +498,11 @@ export class AskDesk {
     const state = this.state;
     if (!state || !state.questions.has(id)) throw new Error(`question ${id} was not asked in this ticket's session`);
     const answer = await this.waitAnswer(state, id, wait * 1000, signal);
-    if (answer !== null) this.deliver(id, "live");
+    if (answer !== null) {
+      // One delivery per question: returned live, so a late answer still queued as the next prompt is dropped.
+      this.deliver(id, "live");
+      state.injecting.get(id)?.abort();
+    }
     return { question_id: id, answer };
   }
 
@@ -524,13 +556,18 @@ export class AskDesk {
     }
     // Not (yet) a question of this ticket: held for its ask_master reply (attached when the ticket ends first).
     if (!state.questions.has(id)) return;
-    state.injecting.add(id);
+    const queued = new AbortController();
+    state.injecting.set(id, queued);
     let sent = false;
-    try { sent = await this.options.inject(ticket, lateAnswerText(id, event.body)) === true; }
+    try { sent = await this.options.inject(ticket, lateAnswerText(id, event.body), queued.signal) === true; }
     catch { sent = false; }
     finally { state.injecting.delete(id); }
+    if (!sent && queued.signal.aborted && this.deliveries.get(id)?.how === "live") {
+      this.options.log(`Ticket ${ticket}: the queued late answer to question ${id} was dropped: check_answer returned it live`);
+      return;
+    }
     this.options.log(sent ? `Ticket ${ticket}: late answer to question ${id} sent to its session`
-      : `Ticket ${ticket}: late answer to question ${id} not injected: its session is ending; attached`);
+      : `Ticket ${ticket}: late answer to question ${id} not taken by its session (ending, or the prompt was refused); attached`);
     this.deliver(id, sent ? "late" : "attached");
   }
 

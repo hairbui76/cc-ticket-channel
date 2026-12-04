@@ -154,6 +154,8 @@ describe("the answer form", () => {
     expect(answerBody("😀".repeat(4000)).body.body).toHaveLength(8000);
     expect(answerBody("😀".repeat(4001)).error).toBe("The answer is 4001 characters; at most 4000.");
     expect(answerCount(" ab😀 ")).toBe("3 / 4000");
+    expect(answerCount("😀".repeat(4000))).toBe("4000 / 4000");
+    expect(answerCount("😀".repeat(4001))).toBe("4001 / 4000");
     expect(answerError({ status: 409, message: "question 7 is already answered (by A)" })).toBe("question 7 is already answered (by A)");
     expect(answerError(new Error(""))).toBe("The answer was not sent.");
   });
@@ -163,7 +165,8 @@ describe("the answer form", () => {
     await ui.load("fix-1");
     const form = find(ui.detailSection({ id: "fix-1" }), n => n.tag === "form");
     const textarea = find(form, n => n.tag === "textarea");
-    expect(textarea).toMatchObject({ id: "question-answer-7", maxlength: 4000, "aria-describedby": "question-answer-7-count question-answer-7-error" });
+    expect(textarea).toMatchObject({ id: "question-answer-7", "aria-describedby": "question-answer-7-count question-answer-7-error" });
+    expect(textarea.maxlength).toBeUndefined();
     expect(find(form, n => n.tag === "label")).toMatchObject({ for: "question-answer-7", text: "Answer question 7" });
     textarea.value = "  Escape it; never strip.  ";
     await form.onSubmit({ preventDefault() {} });
@@ -207,6 +210,156 @@ describe("the answer form", () => {
   });
 });
 
+describe("the answer box counts code points, not UTF-16 units", () => {
+  test("no maxlength that would stop 4000 astral characters at 2000; the counter and the check count code points", async () => {
+    const { ui } = makeUI([q()]);
+    await ui.load("fix-1");
+    const textarea = () => find(ui.detailSection({ id: "fix-1" }), n => n.tag === "textarea");
+    // A browser's maxlength counts UTF-16 units: 4000 would cut 4000 emoji (8000 units) at 2000.
+    const max = textarea().maxlength;
+    expect(max === undefined || max >= 2 * ANSWER_MAX).toBe(true);
+    const emoji = "😀".repeat(ANSWER_MAX);
+    const count = { textContent: "" };
+    textarea().onInput({ target: { value: emoji, parentElement: { querySelector: () => count } } });
+    expect(count.textContent).toBe("4000 / 4000");
+    expect(textarea().value).toBe(emoji);
+    expect(find(ui.detailSection({ id: "fix-1" }), n => n.class?.includes("question-count")).text).toBe("4000 / 4000");
+    textarea().onInput({ target: { value: emoji + "😀", parentElement: { querySelector: () => count } } });
+    expect(count.textContent).toBe("4001 / 4000");
+  });
+});
+
+// ---------------------------------------------------------------- app.js: the list and the detail do not wait for questions
+
+/** A promise with its resolve and reject. */
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+/** app.js's own source between two markers, run as a function of the names it uses (the real loadTickets/loadDetail). */
+function appFunction(from: string, to: string, names: string[], result: string) {
+  const app = read("app.js");
+  const start = app.indexOf(from);
+  const end = app.indexOf(to, start);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  return (...values: unknown[]) => new Function(...names, `${app.slice(start, end)}\nreturn ${result};`)(...values);
+}
+/** The call settles within ms, or "pending". */
+const within = <T>(promise: Promise<T>, ms = 300) => Promise.race([promise.then(() => "settled"), Bun.sleep(ms).then(() => "pending")]);
+
+describe("app.js: a slow or failed questions request never holds or breaks the ticket list or the detail", () => {
+  const ticket = { id: "fix-1", worker: "B", status: "running", body: "Work" };
+  /** The real questions UI on an api whose /api/questions calls wait for the test. */
+  function slowQuestions() {
+    const pending: { path: string; reply: ReturnType<typeof deferred<any>> }[] = [];
+    const api = (path: string) => {
+      if (path.startsWith("/api/questions")) {
+        const reply = deferred<any>();
+        pending.push({ path, reply });
+        return reply.promise;
+      }
+      if (path.startsWith("/api/tickets/")) return Promise.resolve({ ticket, events: [] });
+      if (path.startsWith("/api/tickets")) return Promise.resolve({ tickets: [ticket], next_before_seq: null });
+      throw new Error(`unexpected ${path}`);
+    };
+    const ui = createQuestionsUI({ h, api, toast: () => {}, name: names, timeElement: () => ({ tag: "time", children: [] }),
+      reloadDetail: async () => {}, rerender: () => {} });
+    return { api, ui, pending };
+  }
+
+  test("the list renders at once; the chips come with the questions; a failure leaves the list as it is", async () => {
+    const { api, ui, pending } = slowQuestions();
+    const state = { tickets: { status: "", worker: "", q: "", items: [] as any[], next: null } };
+    const renders: (unknown | null)[] = [];
+    const renderTickets = () => renders.push(state.tickets.items.map(t => ui.listChip(t)?.text ?? null));
+    const loadTickets = appFunction("let ticketRequest = 0;", "function resultCell(", ["api", "query", "questionsUI", "renderTickets", "state"],
+      "loadTickets")(api, () => "", ui, renderTickets, state);
+    expect(await within(loadTickets(true))).toBe("settled");
+    expect(renders).toEqual([[null]]);
+    expect(state.tickets.items).toEqual([ticket]);
+    // The open questions arrive: the list is drawn again, with the chip.
+    pending.find(p => p.path === "/api/questions?status=open")!.reply.resolve({ questions: [q()] });
+    await Bun.sleep(10);
+    expect(renders).toEqual([[null], ["Question"]]);
+    // The same open questions again: nothing to redraw. A failed call: the list stays, nothing throws.
+    expect(await within(loadTickets(true))).toBe("settled");
+    pending.at(-1)!.reply.resolve({ questions: [q()] });
+    await Bun.sleep(10);
+    expect(renders).toEqual([[null], ["Question"], ["Question"]]);
+    expect(await within(loadTickets(true))).toBe("settled");
+    pending.at(-1)!.reply.reject(Object.assign(new Error("Service unavailable"), { status: 503 }));
+    await Bun.sleep(10);
+    expect(renders).toHaveLength(4);
+  });
+
+  test("the detail renders at once; the Questions section comes with the questions; a failure leaves the detail as it is", async () => {
+    const { api, ui, pending } = slowQuestions();
+    const state: any = { tickets: { selected: "fix-1", detail: null } };
+    const sections: (unknown | null)[] = [];
+    const renderDetail = () => sections.push(state.tickets.detail ? (ui.detailSection(state.tickets.detail.ticket) ? "Questions" : "none") : "loading");
+    const toasts: string[] = [];
+    const loadDetail = appFunction("let detailRequest = 0;", "function timelineItems(", ["api", "questionsUI", "state", "adminUI", "toast", "go",
+      "renderDetail", "renderTickets"], "loadDetail")(api, ui, state, { onDetail() {} }, (text: string) => toasts.push(text), () => {}, renderDetail, () => {});
+    expect(await within(loadDetail("fix-1"))).toBe("settled");
+    expect(state.tickets.detail.ticket).toEqual(ticket);
+    expect(sections).toEqual(["none"]);
+    pending.find(p => p.path === "/api/questions?ticket=fix-1")!.reply.resolve({ questions: [q()] });
+    await Bun.sleep(10);
+    expect(sections).toEqual(["none", "Questions"]);
+    // A refresh whose questions fail keeps the detail (and the last questions); nothing throws.
+    expect(await within(loadDetail("fix-1"))).toBe("settled");
+    expect(sections).toEqual(["none", "Questions", "Questions"]);
+    pending.at(-1)!.reply.reject(new Error("Service unavailable"));
+    await Bun.sleep(10);
+    expect(sections).toHaveLength(3);
+    // Questions that arrive after another ticket was opened do not redraw it.
+    expect(await within(loadDetail("fix-1"))).toBe("settled");
+    state.tickets.selected = "other";
+    pending.at(-1)!.reply.resolve({ questions: [q({ status: "answered", answer: "Yes", answered_by: "A", answered_at: asked })] });
+    await Bun.sleep(10);
+    expect(sections).toHaveLength(4);
+    expect(toasts).toEqual([]);
+  });
+
+  test("overlapping refreshes (answered, note, delivered events): the newest questions win, whatever order they arrive in", async () => {
+    const { api, ui, pending } = slowQuestions();
+    const state: any = { tickets: { selected: "fix-1", detail: null } };
+    const shown: string[] = [];
+    const renderDetail = () => shown.push(ui.questionsOf("fix-1")?.[0]?.delivered_how ?? "none");
+    const loadDetail = appFunction("let detailRequest = 0;", "function timelineItems(", ["api", "questionsUI", "state", "adminUI", "toast", "go",
+      "renderDetail", "renderTickets"], "loadDetail")(api, ui, state, { onDetail() {} }, () => {}, () => {}, renderDetail, () => {});
+    const answered = q({ status: "answered", answer: "Yes", answered_by: "operator", answered_at: asked });
+    await loadDetail("fix-1");
+    pending[0].reply.resolve({ questions: [answered] });
+    await Bun.sleep(10);
+    expect(shown.at(-1)).toBe("none");
+    // Three refreshes start; the newest (delivered) answers first, then an older one with the stale row.
+    await loadDetail("fix-1");
+    await loadDetail("fix-1");
+    await loadDetail("fix-1");
+    pending[3].reply.resolve({ questions: [{ ...answered, delivered_at: asked, delivered_how: "live" }] });
+    await Bun.sleep(10);
+    pending[1].reply.resolve({ questions: [answered] });
+    pending[2].reply.resolve({ questions: [answered] });
+    await Bun.sleep(10);
+    expect(ui.questionsOf("fix-1")[0].delivered_how).toBe("live");
+    expect(shown.at(-1)).toBe("live");
+    // The newest questions arrive after a later refresh already drew the detail: still drawn.
+    await loadDetail("fix-1");
+    await loadDetail("fix-1");
+    pending[5].reply.resolve({ questions: [{ ...answered, delivered_at: asked, delivered_how: "late" }] });
+    await Bun.sleep(10);
+    expect(shown.at(-1)).toBe("late");
+    pending[4].reply.resolve({ questions: [answered] });
+    await Bun.sleep(10);
+    expect(shown.at(-1)).toBe("late");
+    expect(ui.questionsOf("fix-1")[0].delivered_how).toBe("late");
+  });
+});
+
 describe("chips and the Overview row", () => {
   test("the list chip marks a ticket with an open question, from GET /api/questions?status=open", async () => {
     const { ui, calls } = makeUI([q(), q({ id: 9, ticket_id: "other", status: "answered" })]);
@@ -240,8 +393,16 @@ describe("chips and the Overview row", () => {
 describe("History and timeline lines", () => {
   const event = (kind: string, actor: string, data: Record<string, unknown>) => ({ id: 1, at: asked, kind, actor, ticket_id: "fix-1", data });
 
-  test("question_asked, question_answered and question_closed read as sentences", () => {
-    expect(QUESTION_EVENTS).toEqual(["question_asked", "question_answered", "question_closed"]);
+  test("question_asked, question_answered, question_closed and question_delivered read as sentences", () => {
+    expect(QUESTION_EVENTS).toEqual(["question_asked", "question_answered", "question_closed", "question_delivered"]);
+    expect(questionEventText(event("question_delivered", "B", { question_id: 7, worker: "B", how: "live" }), names))
+      .toBe("B got the answer to question 7 live, while it waited");
+    expect(questionEventText(event("question_delivered", "B", { question_id: 7, worker: "B", how: "late" }), names))
+      .toBe("B got the answer to question 7 late, as a message after its wait");
+    expect(questionEventText(event("question_delivered", "B", { question_id: 7, worker: "B", how: "attached" }), names))
+      .toBe("The answer to B's question 7 was attached to the ticket, not sent: the worker's session had ended or could not take it");
+    expect(questionEventText({ kind: "question_delivered", actor: "B", data: { question_id: 7, how: "carrier pigeon" } }, names))
+      .toBe("The answer to B's question 7 was delivered (carrier pigeon)");
     expect(questionEventText(event("question_asked", "B", { question_id: 7, worker: "B", body: "\nWhich ingress?\nDetails", master_state: "connected" }), names))
       .toBe("B asked question 7: Which ingress?");
     expect(questionEventText(event("question_asked", "B", { question_id: 7, worker: "B", body: "Q", master_state: "offline" }), names))
@@ -283,10 +444,8 @@ describe("hooks", () => {
       "const questionsUI = createQuestionsUI({ h, api, toast, name, timeElement,",
       "questionsUI.listChip(ticket), // g12 questions",
       "questionsUI.detailSection(ticket), // g12 questions",
-      "questionsUI.load(id).catch(() => null)]); // g12 questions",
-      "questionsUI.loadOpen().catch(() => null)]); // g12 questions",
       "questionsUI.attentionRow(data.open_questions,",
-      'case "question_asked": case "question_answered": case "question_closed": return questionsUI.eventText(event); // g12 questions',
+      'case "question_asked": case "question_answered": case "question_closed": case "question_delivered": return questionsUI.eventText(event); // g12 questions',
       'case "claimed": return questionsUI.eventText(event) ?? ""; // g12 questions: model_dropped',
       "?? questionsUI.eventText(event) ?? leasesUI.eventText(event)",
       "const refocus = questionsUI.keepFocus();",
@@ -308,7 +467,8 @@ describe("hooks", () => {
 
   test("index.html: the stylesheet and the History kinds", () => {
     expect(index).toContain('<link rel="stylesheet" href="questions.css"><!-- g12 questions -->');
-    expect(index).toContain("<option>question_asked</option><option>question_answered</option><option>question_closed</option><!-- g12 questions -->");
+    expect(index).toContain("<option>question_asked</option><option>question_answered</option><option>question_closed</option>"
+      + "<option>question_delivered</option><!-- g12 questions -->");
   });
 
   test("Settings → Notifications lists worker_question (info) beside worker_model_set and sandbox_off, as ts/notify.ts does", async () => {

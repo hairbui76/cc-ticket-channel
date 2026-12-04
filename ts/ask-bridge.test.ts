@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
-import { createConnection, createServer } from "node:net";
+import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  AskBridge, AskCore, AskDesk, AskRefused, CALLBACK_GRACE_MS, FRAME_LIMIT, MAX_WAIT_SECONDS, RELAY_MARGIN_SECONDS, RELAY_TIMEOUT_MS,
+  AskBridge, AskCore, AskDesk, AskRefused, CALLBACK_GRACE_MS, CLOSE_GRACE_MS, FRAME_LIMIT, MAX_WAIT_SECONDS, RELAY_MARGIN_SECONDS, RELAY_TIMEOUT_MS,
   QUESTION_LIMIT, STOP_TEXT, askRefusal, lateAnswerText, timeoutText, toolRequest, type AskCallbacks, type AskOutcome, type DeliveredHow,
 } from "./ask-bridge";
 import { ASK_MASTER_DESCRIPTION, QUESTION_MAX, TOOLS } from "./ask-relay";
@@ -100,6 +100,25 @@ describe("ask bridge", () => {
     const fits = JSON.stringify({ nonce: bridge.nonce, op: "ask", question: "\u{1F600}".repeat(2000) });
     expect(Buffer.byteLength(fits) + 1).toBeLessThanOrEqual(FRAME_LIMIT);
     expect((await rawExchange(bridge.socketPath, fits + "\n")).ok).toBe(true);
+  });
+
+  test("the worst-case question (2000 code points that JSON escapes to 6 bytes each) fits in a frame", async () => {
+    const { bridge, calls } = await makeBridge(() => ({ question_id: 1, answer: "yes" }));
+    bridge.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
+    // A control character and a lone surrogate are written as \uXXXX: 6 bytes for one code point.
+    for (const question of ["\u0001".repeat(QUESTION_LIMIT), "\uD800".repeat(QUESTION_LIMIT), "\"\\\u{1F600}\u0002".repeat(QUESTION_LIMIT / 4)]) {
+      expect([...question]).toHaveLength(QUESTION_LIMIT);
+      const frame = JSON.stringify({ nonce: bridge.nonce, op: "ask", question, wait_seconds: 900.5 }) + "\n";
+      expect(Buffer.byteLength(frame)).toBeLessThanOrEqual(FRAME_LIMIT);
+      expect(await rawExchange(bridge.socketPath, frame)).toEqual({ ok: true, answered: true, question_id: "1", text: "Answer from master (question 1):\nyes" });
+    }
+    // An encoder that writes every astral character as two escapes (12 bytes), as Python's json.dumps does.
+    const ascii = `{"nonce":"${bridge.nonce}","op":"ask","question":"${"\\ud83d\\ude00".repeat(QUESTION_LIMIT)}","wait_seconds":900}\n`;
+    expect(Buffer.byteLength(ascii)).toBeLessThanOrEqual(FRAME_LIMIT);
+    expect((await rawExchange(bridge.socketPath, ascii)).ok).toBe(true);
+    expect(calls.at(-1)!.question).toBe("\u{1F600}".repeat(QUESTION_LIMIT));
+    expect(calls.map(call => [...call.question!].length)).toEqual(Array(4).fill(QUESTION_LIMIT));
+    expect(Buffer.byteLength(JSON.stringify({ nonce: bridge.nonce, op: "ask", question: "\u0001".repeat(QUESTION_LIMIT) }))).toBeGreaterThan(8 * 1024);
   });
 
   test("a second concurrent call is refused while one is in flight", async () => {
@@ -206,6 +225,38 @@ describe("ask bridge", () => {
     expect(calls[0].signal.aborted).toBe(true);
     expect(existsSync(bridge.dir)).toBe(false);
   });
+
+  test("close() ends within its bound when a peer never closes its connection; a waiting call still gets the stop text", async () => {
+    const { bridge, calls } = await makeBridge(() => new Promise<AskOutcome>(() => {}));
+    bridge.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
+    // Two peers that never end their side (half-open allowed): one idle with half a frame, one waiting for an answer.
+    const open = (path: string) => new Promise<Socket>(resolve => {
+      const socket = createConnection({ path, allowHalfOpen: true }, () => resolve(socket));
+      socket.on("error", () => {});
+    });
+    const idle = await open(bridge.socketPath);
+    const waiting = await open(bridge.socketPath);
+    const peers = [idle, waiting];
+    try {
+      // The bridge ends each connection (the peer reads its end) and drops it.
+      const closed = peers.map(peer => new Promise<void>(resolve => peer.once("end", () => resolve())));
+      idle.write('{"nonce":');
+      let received = "";
+      waiting.on("data", chunk => { received += chunk.toString(); });
+      waiting.write(JSON.stringify({ nonce: bridge.nonce, op: "ask", question: "q?", wait_seconds: 900 }) + "\n");
+      while (calls.length === 0) await Bun.sleep(5);
+      const started = performance.now();
+      const outcome = await Promise.race([bridge.close().then(() => "closed"), Bun.sleep(CLOSE_GRACE_MS + 4000).then(() => "stalled")]);
+      expect(outcome).toBe("closed");
+      expect(performance.now() - started).toBeLessThan(CLOSE_GRACE_MS + 1000);
+      expect(JSON.parse(received.split("\n")[0])).toEqual({ ok: false, error: STOP_TEXT });
+      // The bridge dropped both connections and removed its directory.
+      await Promise.all(closed);
+      expect(existsSync(bridge.dir)).toBe(false);
+    } finally {
+      for (const peer of peers) peer.destroy();
+    }
+  }, 15000);
 
   test("endJob() wakes a waiting call too", async () => {
     const { bridge, calls } = await makeBridge(() => new Promise<AskOutcome>(() => {}));
@@ -418,7 +469,8 @@ describe("the relay's per-call timeout", () => {
 describe("AskDesk: the broker contract (reply, answer pushes, question_delivered)", () => {
   type Reported = { question_id: number | string; how: DeliveredHow };
   function makeDesk(options: { reply?: (payload: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>;
-    inject?: (ticket: string, text: string) => boolean | Promise<boolean>; delivered?: (payload: Reported) => Promise<unknown> } = {}) {
+    inject?: (ticket: string, text: string, signal?: AbortSignal) => boolean | Promise<boolean>;
+    delivered?: (payload: Reported) => Promise<unknown> } = {}) {
     const asked: Record<string, unknown>[] = [];
     const reported: Reported[] = [];
     const injected: [string, string][] = [];
@@ -431,7 +483,7 @@ describe("AskDesk: the broker contract (reply, answer pushes, question_delivered
           wait_until: new Date(Date.now() + payload.wait_seconds * 1000).toISOString(), master: "notified" };
       },
       delivered: payload => { reported.push(payload); return options.delivered ? options.delivered(payload) : Promise.resolve({}); },
-      inject: (ticket, text) => { injected.push([ticket, text]); return options.inject ? options.inject(ticket, text) : true; },
+      inject: (ticket, text, signal) => { injected.push([ticket, text]); return options.inject ? options.inject(ticket, text, signal) : true; },
       log: message => logs.push(message),
     });
     const core = new AskCore(desk.callbacks);
@@ -507,6 +559,44 @@ describe("AskDesk: the broker contract (reply, answer pushes, question_delivered
     await settle();
     expect(injected).toHaveLength(1);
     expect(reported).toEqual([{ question_id: 42, how: "attached" }, { question_id: 50, how: "attached" }, { question_id: 51, how: "attached" }]);
+  });
+
+  test("one delivery per question: check_answer takes a late answer still queued (live) and the queued prompt is dropped", async () => {
+    // As the agy worker queues a late answer as the next prompt: pending until it is sent, dropped on abort.
+    const queue: { text: string; sent: (ok: boolean) => void }[] = [];
+    const { desk, core, start, reported, injected, logs } = makeDesk({ inject: (_ticket, text, signal) => new Promise<boolean>(resolve => {
+      const item = { text, sent: resolve };
+      queue.push(item);
+      signal?.addEventListener("abort", () => {
+        const at = queue.indexOf(item);
+        if (at >= 0) { queue.splice(at, 1); resolve(false); }
+      }, { once: true });
+    }) });
+    start();
+    expect((await core.handle({ op: "ask", question: "q", wait_seconds: 0 })).ok).toBe(true);
+    const pushed = push(desk, 42, "use main");
+    await settle();
+    expect(injected).toHaveLength(1);
+    expect(queue).toHaveLength(1);
+    expect(reported).toEqual([]);
+    expect(await core.handle({ op: "check", question_id: 42, wait_seconds: 0 }))
+      .toEqual({ ok: true, answered: true, question_id: "42", text: "Answer from master (question 42):\nuse main" });
+    await pushed;
+    await settle();
+    expect(queue).toEqual([]);
+    expect(reported).toEqual([{ question_id: 42, how: "live" }]);
+    expect(logs).toContain("Ticket t-1: the queued late answer to question 42 was dropped: check_answer returned it live");
+    // The other order: the late prompt was sent first; check_answer still reads it, and the report stays late.
+    await push(desk, 42, "use main");
+    expect((await core.handle({ op: "ask", question: "q2", wait_seconds: 0 })).ok).toBe(true);
+    const second = push(desk, 43, "use dev");
+    await settle();
+    queue.shift()!.sent(true);
+    await second;
+    expect((await core.handle({ op: "check", question_id: 43, wait_seconds: 0 })).ok).toBe(true);
+    await settle();
+    expect(reported).toEqual([{ question_id: 42, how: "live" }, { question_id: 43, how: "late" }]);
+    expect(injected).toHaveLength(2);
   });
 
   test("an answer held for a reply that never registers it is attached when the ticket ends", async () => {

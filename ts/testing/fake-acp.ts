@@ -20,7 +20,10 @@
 //                 wait_seconds from "wait=N" (default 1) and agy's extra toolSummary argument. It logs "asked"
 //                 {text} and "relay" {server, environ, results}; then ("slow") waits $FAKE_ACP_SLOW_MS, and answers
 //                 "Done <ticket>: <tool text>". session/cancel ends it (stopReason "cancelled"; a waiting call's
-//                 answer is still logged when it comes within a second).
+//                 answer is still logged when it comes within a second). With "checkafter=MS" it then waits MS and
+//                 calls check_answer {question_id, wait_seconds: 0} (logged "checked" {text}). With "holdsocket" it
+//                 also opens a connection of its own to the relay's socket, sends half a line and never closes it
+//                 (an MCP child the agent keeps alive with a connection open).
 //   anything else is echoed: "Echo: <text>"
 // $FAKE_ACP_NO_LOAD=1 turns loadSession off; $FAKE_ACP_NO_SET_MODEL=1 makes session/set_model
 // "method not found"; $FAKE_ACP_NO_MODELS=1 leaves `models` out of session/new and load;
@@ -36,6 +39,7 @@
 // As `agy models` it prints $FAKE_AGY_MODELS (default: a list with a "*" on the current model).
 // Both log {method: "cli usage" | "cli models"}.
 import { spawn } from "node:child_process";
+import { createConnection } from "node:net";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { AGY_PROMPT_RESPONSE } from "./fake-token-frames";
@@ -147,6 +151,9 @@ const models = (state: SessionState) => (process.env.FAKE_ACP_NO_MODELS === "1" 
 const modes = { availableModes: [{ id: "default", name: "Default" }, { id: "yolo", name: "YOLO" }],
   currentModeId: args.includes("yolo") ? "yolo" : "default" };
 
+/** Connections "holdsocket" keeps open for the life of the process. */
+const heldSockets: unknown[] = [];
+
 async function prompt(id: unknown, params: any) {
   const sessionId = String(params.sessionId);
   if (!sessions()[sessionId]) return fail(id, -32602, `Session not found: ${sessionId}`);
@@ -222,6 +229,11 @@ async function askMaster(id: unknown, sessionId: string, ticket: string, text: s
     else {
       const env = { ...process.env, ...Object.fromEntries((server.env ?? []).map((pair: any) => [pair.name, pair.value])) };
       relay = spawn(server.command, server.args ?? [], { env, stdio: ["pipe", "pipe", "ignore"] });
+      if (/\bholdsocket\b/.test(text)) {
+        const held = createConnection({ path: env.TICKET_ASK_SOCKET!, allowHalfOpen: true }, () => held.write('{"nonce":'));
+        held.on("error", () => {});
+        heldSockets.push(held);
+      }
       const pending = new Map<number, (value: any) => void>();
       createInterface({ input: relay.stdout! }).on("line", line => {
         try { const message = JSON.parse(line); pending.get(message.id)?.(message); } catch { /* not ours */ }
@@ -252,8 +264,18 @@ async function askMaster(id: unknown, sessionId: string, ticket: string, text: s
       texts.push(String(asked.result?.content?.[0]?.text ?? JSON.stringify(asked.error ?? null)));
       results.push(asked.result ?? null);
       update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "ask1", status: "completed" });
+      const checkAfter = /\bcheckafter=(\d+)/.exec(text)?.[1];
+      if (checkAfter) {
+        note("asked", { text: texts[0] });
+        if (await Promise.race([cancel, Bun.sleep(Number(checkAfter))]) === "cancelled") return reply(id, { stopReason: "cancelled" });
+        const checked = await rpc("tools/call", { name: "check_answer",
+          arguments: { question_id: asked.result?.structuredContent?.question_id, wait_seconds: 0 } });
+        if (checked === "cancelled") return reply(id, { stopReason: "cancelled" });
+        texts.push(String(checked.result?.content?.[0]?.text ?? JSON.stringify(checked.error ?? null)));
+        note("checked", { text: texts.at(-1) });
+      }
     }
-    note("asked", { text: texts[0] });
+    if (!/\bcheckafter=\d+/.test(text)) note("asked", { text: texts[0] });
     note("relay", { server, environ, results });
     if (/\bslow\b/.test(text) && await Promise.race([cancel, Bun.sleep(Number(process.env.FAKE_ACP_SLOW_MS ?? 800))]) === "cancelled") {
       return reply(id, { stopReason: "cancelled" });

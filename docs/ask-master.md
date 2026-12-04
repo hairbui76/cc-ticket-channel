@@ -94,11 +94,18 @@ its pinned `/v1` session. `how` is one of:
 
 - `live`: the answer resolved a tool call that was still waiting for it;
 - `late`: the wait was over, and the answer was injected into the still-running session (a user
-  message for Claude, `turn/steer` for Codex, the next prompt for agy);
-- `attached`: the session had ended or the injection failed; nothing was injected.
+  message for Claude, `turn/steer` for Codex, the next prompt for agy: reported once agy took that
+  prompt, with its first turn update or its answer);
+- `attached`: the session had ended or the injection failed (agy refused the prompt); nothing was
+  injected.
+
+One delivery per question: an answer still queued as agy's next prompt when `check_answer` returns
+it is dropped from the queue (`live`).
 
 Until this report, the answer replays on every reconnect while the ticket runs. The first report
-counts; a repeat returns the stored question unchanged. Status codes: 400 for a bad `how` or
+counts, recorded as the event `question_delivered` (`worker`, `how`; streamed to the dashboard, so
+an open ticket shows the new delivery state); a repeat returns the stored question unchanged and
+records nothing. Status codes: 400 for a bad `how` or
 `question_id`, 403 from the coordinator or without a `/v1` session, 404 for a question that is not
 the caller's, and 409 for a question that has no answer.
 
@@ -110,7 +117,8 @@ the caller's, and 409 for a question that has no answer.
 - `get_task` lists the ticket's `questions`. A worker sees only its own; the coordinator sees all.
   The ticket and its questions are read in one statement (one snapshot).
 - Events: `question_asked` (`master_state`: `connected`, `offline` or `incapable`),
-  `question_answered` (`by`, `late`) and `question_closed` (`reason`).
+  `question_answered` (`by`, `late`), `question_closed` (`reason`) and `question_delivered`
+  (`worker`, `how`).
 - Telegram `worker_question` (info) fires when master could not take the question, or when the
   question is still open 10 minutes after it was asked while the ticket runs. It goes out at most
   once per question (but see [Known limits](#known-limits)). A sent notice is recorded in
@@ -150,6 +158,11 @@ running ticket, waits for the `answer` push and reports `question_delivered` (`l
   `{question_id, answered}`. If the broker call itself does not settle within the granted wait plus
   5 seconds, `ask_master` fails with a "did not acknowledge" error and `check_answer` returns the
   no-answer text. A broker refusal comes back as an error, `could not ask master: ...`.
+- **The socket.** A request line to the per-session bridge socket is at most 32 KiB, enough for
+  the longest question in any JSON encoding (12 bytes per code point at most); the 2000-character
+  limit is checked on the decoded text. When the ticket ends, a waiting call gets the stop text,
+  and every connection still open 1 s later is dropped, so a relay that keeps its connection open
+  cannot hold the ticket's end.
 - **The relay's timeout.** Where the worker configures the stdio relay with a per-call timeout,
   it is the longest wait plus a minute: 960000 ms for Claude (the server's `timeout`) and 960 s
   for the Codex MCP fallback (`tool_timeout_sec`). The agy `session/new` entry sets none.

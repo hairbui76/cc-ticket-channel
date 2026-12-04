@@ -837,8 +837,9 @@ let ticketRequest = 0;
 async function loadTickets(reset) {
   const t = state.tickets;
   const request = ++ticketRequest;
-  const [data] = await Promise.all([api(`/api/tickets${query({ status: t.status, worker: t.worker, q: t.q, limit: 50, before_seq: reset ? "" : t.next })}`),
-    questionsUI.loadOpen().catch(() => null)]); // g12 questions: the open-question chips
+  // g12 questions: the open-question chips. The list never waits for them: drawn again when they arrive changed.
+  questionsUI.loadOpen().then(changed => { if (changed) renderTickets(); }, () => {});
+  const data = await api(`/api/tickets${query({ status: t.status, worker: t.worker, q: t.q, limit: 50, before_seq: reset ? "" : t.next })}`);
   if (request !== ticketRequest) return;
   t.items = reset ? data.tickets : [...t.items, ...data.tickets];
   t.next = data.next_before_seq;
@@ -890,8 +891,13 @@ function renderTickets() {
 let detailRequest = 0;
 async function loadDetail(id) {
   const request = ++detailRequest;
+  // g12 questions: the Questions section. The detail never waits for it: drawn again when newer questions arrive
+  // changed while this ticket's detail is shown; a failed call leaves the detail (and the last questions) as they are.
+  questionsUI.load(id).then(changed => {
+    if (changed && state.tickets.selected === id && state.tickets.detail?.ticket?.id === id) renderDetail();
+  }, () => {});
   try {
-    const [detail] = await Promise.all([api(`/api/tickets/${encodeURIComponent(id)}`), questionsUI.load(id).catch(() => null)]); // g12 questions
+    const detail = await api(`/api/tickets/${encodeURIComponent(id)}`);
     if (request !== detailRequest || state.tickets.selected !== id) return;
     state.tickets.detail = detail;
     adminUI.onDetail(detail.ticket); // g10 admin
@@ -1980,7 +1986,7 @@ function eventDetails(event) {
     case "lease_forced": case "lease_released": return leasesUI.eventText(event); // g8 leases
     case "ticket_reassigned": case "ticket_cancelled": return adminUI.eventText(event); // g10 admin
     case "model_tiers_set": return tiersUI.eventText(event); // g11 tiers
-    case "question_asked": case "question_answered": case "question_closed": return questionsUI.eventText(event); // g12 questions
+    case "question_asked": case "question_answered": case "question_closed": case "question_delivered": return questionsUI.eventText(event); // g12 questions
     case "claimed": return questionsUI.eventText(event) ?? ""; // g12 questions: model_dropped
     case "acked": return "";
     default: return Object.keys(d).length ? JSON.stringify(d) : "";

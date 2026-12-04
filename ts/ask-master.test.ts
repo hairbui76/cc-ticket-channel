@@ -473,9 +473,21 @@ describe("answer_question and the answer push", () => {
       const refusal = await refused(call);
       expect([refusal.status, refusal.message]).toEqual([status, expect.stringContaining(message)]);
     }
-    const first = await delivered("C", { question_id: asked.question_id, how: "late" });
-    expect(first).toMatchObject({ id: asked.question_id, delivered_how: "late", delivered_at: expect.any(String) });
-    expect(await delivered("C", { question_id: asked.question_id, how: "live" })).toEqual(first);
+    const streamed: any[] = [];
+    const unsubscribe = broker.subscribe((kind, data) => { if (kind === "event") streamed.push(data); });
+    let first: any;
+    try {
+      first = await delivered("C", { question_id: asked.question_id, how: "late" });
+      expect(first).toMatchObject({ id: asked.question_id, delivered_how: "late", delivered_at: expect.any(String) });
+      expect(await delivered("C", { question_id: asked.question_id, how: "live" })).toEqual(first);
+      await broker.settle();
+    } finally { unsubscribe(); }
+    // The first report is audited and streamed (the dashboard's open ticket refreshes its delivery line); a repeat is not.
+    const events = await sql`SELECT kind, actor, ticket_id, data FROM events WHERE kind='question_delivered' AND ticket_id=${id}`;
+    expect(events.map((e: any) => ({ ...e }))).toEqual([{ kind: "question_delivered", actor: "C", ticket_id: id,
+      data: { question_id: asked.question_id, worker: "C", how: "late" } }]);
+    expect(streamed.filter(e => e.kind === "question_delivered")).toEqual([expect.objectContaining({ kind: "question_delivered", actor: "C",
+      ticket_id: id, data: { question_id: asked.question_id, worker: "C", how: "late" } })]);
     expect(kinds(await reconnect("C", "codex-worker", ASK), "answer")).toEqual([]);
     // An unanswered question cannot be delivered.
     await age("C", 31);
