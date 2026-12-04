@@ -1,0 +1,20 @@
+[Unit]
+Description=Ticket Channel Codex worker (%i)
+
+[Service]
+Type=exec
+Environment=TICKET_ACTOR=%i PATH=%h/.local/bin:%h/.bun/bin:%h/.local/node/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=%h/.config/ticket-channel/%i.env
+ExecStart=%h/.local/bin/ticket-codex ${TICKET_CWD}
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=3 4
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=30
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
