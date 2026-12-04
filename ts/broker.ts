@@ -7,8 +7,8 @@ import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
 import { handleMcp } from "./mcp";
 import { migrateSqlite } from "./migrate-sqlite";
 import { readUsage } from "./usage";
-import { readModelConfig } from "./model-config";
-import { TOKENS_MAX_BYTES, readTokens } from "./tokens";
+import { MODEL_CONFIG_MAX_BYTES, readModelConfig } from "./model-config";
+import { readTokens } from "./tokens";
 import { OAuthServer, SCOPE, validPublicUrl } from "./oauth";
 import { Notifier, normalizeNotifySettings } from "./notify";
 import { TelegramService, type TelegramFileConfig, readTelegramConfig } from "./telegram";
@@ -19,8 +19,44 @@ type RemoteOptions = {
   telegramFile?: TelegramFileConfig | null;
 };
 
-/** Declared request bodies above this are refused, except POST /v1/tokens (TOKENS_MAX_BYTES). */
 const BODY_MAX = 128 * 1024;
+// 12,000 Unicode code points can occupy 144,000 bytes in escaped JSON.
+const LONG_TEXT_BODY_MAX = 192 * 1024;
+// 200 price rows, each with a 100-character model and an optional long-context tier.
+const PRICE_BODY_MAX = 384 * 1024;
+
+function requestBodyLimit(method: string, path: string): number {
+  if (method === "PUT" && path === "/api/token-prices") return PRICE_BODY_MAX;
+  if (method === "POST" && ["/mcp", "/api/messages", "/v1/tools/finish_task", "/v1/tools/reply"].includes(path)) {
+    return LONG_TEXT_BODY_MAX;
+  }
+  return BODY_MAX;
+}
+
+/** The report readers enforce their own limits. Apply the other route limits to chunked bodies too. */
+async function limitedRequest(request: Request, path: string): Promise<Request> {
+  if (request.method === "POST" && ["/v1/usage", "/v1/model-config", "/v1/tokens"].includes(path)) return request;
+  const max = requestBodyLimit(request.method, path);
+  const declared = request.headers.get("content-length");
+  if (declared !== null && Number(declared) > max) throw new RequestError(413, "Request body too large");
+  if (declared !== null || !request.body) return request;
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > max) {
+        await reader.cancel().catch(() => {});
+        throw new RequestError(413, "Request body too large");
+      }
+      chunks.push(value);
+    }
+  } finally { reader.releaseLock(); }
+  return new Request(request, { body: Buffer.concat(chunks, size) });
+}
 
 /** The per-process session id that /v1 clients send on every request. */
 function v1Session(headers: Headers): string {
@@ -115,14 +151,12 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
 
   const app = Bun.serve<Watcher>({
     ...address,
-    // The largest body is a POST /v1/tokens batch; other routes keep the former 128 KiB (see BODY_MAX).
-    maxRequestBodySize: TOKENS_MAX_BYTES + 1024,
+    // The model catalog is the largest supported body. Each route enforces its own limit.
+    maxRequestBodySize: MODEL_CONFIG_MAX_BYTES + 1024,
     async fetch(request, server) {
       try {
         const url = new URL(request.url);
-        if (url.pathname !== "/v1/tokens" && Number(request.headers.get("content-length") ?? 0) > BODY_MAX) {
-          throw new RequestError(413, "Request body too large");
-        }
+        request = await limitedRequest(request, url.pathname);
         if (oauth) {
           const handled = await oauth.handle(request, url);
           if (handled) return handled;

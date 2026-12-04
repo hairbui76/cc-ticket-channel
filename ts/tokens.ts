@@ -50,7 +50,7 @@ export const COUNTS = ["input", "cached_input", "cache_creation", "output", "rea
 export type Counts = Record<typeof COUNTS[number], number | null>;
 export type TokenEvent = Counts & {
   key: string; at: string; model: string | null; cache_creation_1h: number | null; source_total: number | null;
-  cost_usd: number | null; ticket_id: string | null;
+  cost_usd: number | null; ticket_id?: string | null;
 };
 export type TokenBatch = { billing: Billing | null; cost_source: "client" | null; events: TokenEvent[] };
 export type TokensResult = { accepted: number; duplicates: number; unattributed: number };
@@ -93,7 +93,7 @@ function event(value: unknown, index: number, now: number, clientCost: boolean):
   }
   return { key: value.key, at: isoTime(value.at, at("at"), now), model: model as string | null, ...counts,
     cache_creation_1h: hour, source_total: count(value.source_total, at("source_total")), cost_usd: cost,
-    ticket_id: ticket as string | null };
+    ...(Object.hasOwn(value, "ticket_id") ? { ticket_id: ticket as string | null } : {}) };
 }
 
 /**
@@ -102,8 +102,8 @@ function event(value: unknown, index: number, now: number, clientCost: boolean):
  * zone, at most 10 minutes ahead), model (1..100 printable characters or null), the five counts
  * and cache_creation_1h (integers 0..1e15 or null; cache_creation_1h at most cache_creation),
  * source_total (optional, the same), cost_usd (optional, 0..1e6, only with cost_source "client";
- * a cost-only event has no counts) and ticket_id (optional, the ticket ID pattern). Absent
- * nullable fields are null; unknown fields are dropped. The first invalid field is a 400 that names it.
+ * a cost-only event has no counts) and ticket_id (a ticket ID, null for chat/idle, or omitted
+ * for inference). Other absent nullable fields are null. Unknown fields are dropped.
  */
 export function parseTokens(body: unknown, now = Date.now()): TokenBatch {
   if (!isObject(body)) throw new RequestError(400, "Expected a JSON object");
@@ -142,12 +142,12 @@ export const totalOf = (e: Counts) => (e.input ?? 0) + (e.cached_input ?? 0) + (
  */
 export async function insertTokens(db: Db, actor: string, account: string | null, batch: TokenBatch)
     : Promise<TokensResult & { tickets: string[] }> {
-  const rows = batch.events.map((e, i) => ({ ...e, i, total: totalOf(e) }));
+  const rows = batch.events.map((e, i) => ({ ...e, i, total: totalOf(e), infer_ticket: e.ticket_id === undefined }));
   const stored = await db.unsafe(`
     WITH input AS (
       SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS x(i int, key text, at timestamptz, model text, input bigint,
         cached_input bigint, cache_creation bigint, cache_creation_1h bigint, output bigint, reasoning bigint, total bigint,
-        source_total bigint, cost_usd float8, ticket_id text)
+        source_total bigint, cost_usd float8, ticket_id text, infer_ticket boolean)
     )
     INSERT INTO token_events(actor,key,at,model,input,cached_input,cache_creation,cache_creation_1h,output,reasoning,total,
       source_total,cost_usd,ticket_id,account,billing,cost_source)
@@ -155,7 +155,7 @@ export async function insertTokens(db: Db, actor: string, account: string | null
       x.total, x.source_total, x.cost_usd,
       CASE WHEN x.ticket_id IS NOT NULL
         THEN (SELECT t.id FROM tickets t WHERE t.id = x.ticket_id AND t.worker = $2)
-        ELSE (SELECT t.id FROM tickets t WHERE t.worker = $2 AND t.claimed_at <= x.at
+        WHEN x.infer_ticket THEN (SELECT t.id FROM tickets t WHERE t.worker = $2 AND t.claimed_at <= x.at
                 AND (t.finished_at IS NULL OR x.at <= t.finished_at)
               ORDER BY t.claimed_at DESC, t.seq DESC LIMIT 1)
       END,
@@ -165,7 +165,7 @@ export async function insertTokens(db: Db, actor: string, account: string | null
     RETURNING key, ticket_id`, [JSON.stringify(rows), actor, account, batch.billing, batch.cost_source]);
   // The first event with a key is the one a conflict-free insert stores.
   const sent = new Map<string, string | null>();
-  for (const e of batch.events) if (!sent.has(e.key)) sent.set(e.key, e.ticket_id);
+  for (const e of batch.events) if (!sent.has(e.key)) sent.set(e.key, e.ticket_id ?? null);
   let unattributed = 0;
   const tickets = new Set<string>();
   for (const row of stored as any[]) {

@@ -865,8 +865,24 @@ const TOKEN_SEEDS = [
   { model: "claude-haiku-5-5", input: 0.10, output: 0.50, cache_read: null,
     long_context: { threshold_tokens: 100000, input: 0.50, output: 2.50 } },
   { model: "claude-fable-5-2", input: 8, output: 40, cache_read: 0.20 },
+  ...[
+    ["gpt-6.2-astra", 8, 40, 0.40, 16, 60], ["gpt-6.2-sol", 2, 10, 0.10, 4, 15],
+    ["gpt-6.1-sol", 2, 10, 0.10, 4, 15], ["gpt-6.1-terra", 1, 5, 0.05, 2, 7.50],
+    ["gpt-6-astra", 10, 50, 1, 20, 75], ["gpt-6-sol", 2, 10, 0.20, 4, 15],
+    ["gpt-6-luna", 0.10, 0.50, 0.01, 0.20, 0.75],
+  ].map(([model, input, output, cache_read, li, lo]) => ({ model, input, output, cache_read,
+    long_context: { threshold_tokens: 272000, input: li, output: lo } })),
+  ...[
+    ["gemini-4-carbon", 4, 20, 0.20], ["gemini-4-neon", 3, 15, 0.15],
+    ["gemini-4-hydrogen", 1.50, 7.50, 0.075], ["gemini-4-argon", 4, 20, 0.20],
+  ].map(([model, input, output, cache_read]) => ({ model, input, output, cache_read })),
+  { model: "gemini-3.1-pro-preview", input: 2, output: 12, cache_read: 0.20,
+    long_context: { threshold_tokens: 200000, input: 4, output: 18 } },
 ];
-let tokenPrices = structuredClone(TOKEN_SEEDS);
+const priceOrder = (a, b) => a.model < b.model ? -1 : a.model > b.model ? 1 : 0;
+let tokenPrices = TOKEN_SEEDS.map(row => ({ cache_write: null, cache_write_1h: null, long_context: null, ...row })).sort(priceOrder);
+let tokenPricesUpdatedAt = iso(Date.now());
+const tokenPriceView = () => ({ prices: tokenPrices, updated_at: tokenPricesUpdatedAt });
 const TOKEN_ALIASES = {
   opus: "claude-opus-5-5", "opus[1m]": "claude-opus-5-5", sonnet: "claude-sonnet-5-5",
   "sonnet[1m]": "claude-sonnet-5-5", haiku: "claude-haiku-5-5", fable: "claude-fable-5-2", "fable[1m]": "claude-fable-5-2",
@@ -878,9 +894,9 @@ const TOKEN_PROFILES = [
   ["worker1", "claude-team@example.com", "subscription", ["claude-sonnet-5-5", "claude-fable-5-2"]],
   ["worker2", "claude-team@example.com", "subscription", ["claude-haiku-5-5", "claude-sonnet-5-5"]],
   ["worker1-codex", "codex-builds@example.com", "subscription", ["gpt-6.1"]],
-  ["worker2-codex", "codex-team@example.com", "subscription", ["gpt-6.2"]],
-  ["master-codex", "master@example.com", "subscription", ["gpt-6.2-codex"]],
-  ["worker1-gemini", "gemini@example.com", null, ["gemini-3-pro", "claude-opus-5-5-high"]],
+  ["worker2-codex", "codex-team@example.com", "subscription", ["gpt-6.2-sol"]],
+  ["master-codex", "master@example.com", "subscription", ["gpt-6.2-astra-high"]],
+  ["worker1-gemini", "gemini@example.com", null, ["gemini-4-neon-xhigh", "claude-opus-5-5-high"]],
 ];
 const tokenEvents = [];
 
@@ -927,16 +943,17 @@ mockToken(TOKEN_PROFILES[0], apiTicket.claimed_at + MINUTE, 153, apiTicket.id);
 
 if (simulate) setInterval(() => {
   mockToken(TOKEN_PROFILES[3], Date.now(), tokenSeed++);
-  broadcast("tokens", {});
+  broadcast("tokens", { actors: [TOKEN_PROFILES[3][0]], tickets: [] });
 }, 12_000).unref();
 
 function matchedTokenPrice(model) {
   if (!model) return null;
   const id = TOKEN_ALIASES[model] ?? model;
-  const base = id.replace(/-(?:minimal|low|medium|high)$/, "");
-  return tokenPrices.find(row => row.model === id)
-    ?? tokenPrices.find(row => row.model === base)
-    ?? tokenPrices.filter(row => row.model.endsWith("*") && base.startsWith(row.model.slice(0, -1)))
+  const bare = id.replace(/\[1m\]$/i, "");
+  const base = bare.replace(/-(?:minimal|low|medium|high|xhigh|max)$/, "");
+  return [model, id, bare, base].map(candidate => tokenPrices.find(row => row.model === candidate && !row.model.endsWith("*")))
+    .find(Boolean)
+    ?? tokenPrices.filter(row => row.model.endsWith("*") && [model, id].some(value => value.startsWith(row.model.slice(0, -1))))
       .sort((a, b) => b.model.length - a.model.length)[0];
 }
 
@@ -976,10 +993,10 @@ function ticketTokens(ticket) {
 }
 
 function tokensView(query) {
-  const range = query.get("range") ?? "7d";
-  const group = query.get("group") ?? "actor";
-  const by = query.get("by") ?? "actor";
-  const tz = query.get("tz") ?? "UTC";
+  const range = query.get("range") || "7d";
+  const group = query.get("group") || "actor";
+  const by = query.get("by") || "actor";
+  const tz = query.get("tz") || "UTC";
   const rangeDays = { "24h": 1, "7d": 7, "30d": 30, all: Infinity };
   const keys = { actor: "actor", account: "account", model: "model", ticket: "ticket_id" };
   if (!Object.hasOwn(rangeDays, range) || (!Object.hasOwn(keys, group) && group !== "day") || !["actor", "model"].includes(by)) {
@@ -990,7 +1007,7 @@ function tokensView(query) {
   catch { throw new HttpError(400, "Invalid time zone"); }
   const now = Date.now();
   const dayKey = ms => date.format(ms);
-  const recent = days => tokenEvents.filter(event => event.at >= now - days * 24 * HOUR && event.at <= now);
+  const recent = days => tokenEvents.filter(event => event.at >= now - days * 24 * HOUR);
   const events = recent(rangeDays[range]);
   const totals = tokenTotals(events);
   const buckets = new Map();
@@ -1005,7 +1022,8 @@ function tokensView(query) {
       if (!buckets.has(day)) buckets.set(day, new Map());
       append(buckets.get(day), event[by], event);
     }
-    rows = [...buckets].sort(([a], [b]) => a.localeCompare(b)).flatMap(([day, series]) => [...series].map(([key, events]) => {
+    rows = [...buckets].sort(([a], [b]) => a.localeCompare(b)).flatMap(([day, series]) => [...series].sort(([a], [b]) =>
+      a === b ? 0 : a === null ? 1 : b === null ? -1 : a < b ? -1 : 1).map(([key, events]) => {
       const { total, spent_usd, api_equivalent_usd } = tokenTotals(events);
       return { day, key, total, spent_usd, api_equivalent_usd };
     }));
@@ -1013,16 +1031,16 @@ function tokensView(query) {
     for (const event of events) append(buckets, event[keys[group]], event);
     rows = [...buckets].map(([key, bucket]) => {
       const metrics = tokenTotals(bucket);
-      return { key, label: key ?? (group === "ticket" ? "chat/idle" : "Unknown"), ...metrics,
+      const label = group === "actor" && key === coordinatorId ? coordinatorLabel
+        : key ?? (group === "ticket" ? "chat/idle" : group === "account" ? "no account" : "unknown model");
+      return { key, label, ...metrics,
         share: totals.total ? metrics.total / totals.total : 0 };
-    }).sort((a, b) => b.total - a.total);
-    if (group === "ticket") {
-      const idle = rows.find(row => row.key === null);
-      rows = [...rows.filter(row => row.key !== null).slice(0, idle ? 49 : 50), ...(idle ? [idle] : [])].sort((a, b) => b.total - a.total);
-    }
+    }).sort((a, b) => b.total - a.total ||
+      (a.key === b.key ? 0 : a.key === null ? 1 : b.key === null ? -1 : a.key < b.key ? -1 : 1));
+    if (group === "ticket") rows = rows.slice(0, 50);
   }
   const kpi = {};
-  for (const [label, bucket] of [["today", tokenEvents.filter(event => event.at <= now && dayKey(event.at) === dayKey(now))],
+  for (const [label, bucket] of [["today", tokenEvents.filter(event => dayKey(event.at) >= dayKey(now))],
     ["d7", recent(7)], ["d30", recent(30)]]) {
     const { total, spent_usd, api_equivalent_usd } = tokenTotals(bucket);
     kpi[label] = total;
@@ -1033,30 +1051,41 @@ function tokensView(query) {
     totals, kpi, rows };
 }
 
-function saveMockTokenPrices(prices) {
-  if (!Array.isArray(prices)) throw new HttpError(400, "Expected a prices array");
+function saveMockTokenPrices(body) {
+  const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+  if (!object(body) || Object.keys(body).some(key => key !== "prices") || !Array.isArray(body.prices) || body.prices.length > 200) {
+    throw new HttpError(400, "Expected a prices array of at most 200 rows");
+  }
   const seen = new Set();
   const amount = (value, label) => {
-    if (!Number.isFinite(value) || value < 0) throw new HttpError(400, `${label} must be a non-negative number`);
+    if (!Number.isFinite(value) || value < 0 || value > 10000) throw new HttpError(400, `${label} must be between 0 and 10000`);
     return value;
   };
-  const normalized = prices.map(row => {
-    const model = typeof row?.model === "string" ? row.model.trim() : "";
-    if (!model || model.length > 101 || !/^[^*\p{C}]+\*?$/u.test(model)) throw new HttpError(400, "Invalid model or prefix");
+  const optional = ["cache_read", "cache_write", "cache_write_1h"];
+  const normalized = body.prices.map(row => {
+    if (!object(row) || Object.keys(row).some(key => !["model", "input", "output", "long_context", ...optional].includes(key))) {
+      throw new HttpError(400, "Invalid price row");
+    }
+    const model = row.model;
+    if (typeof model !== "string" || !model || [...model].length > 100 || model.trim() !== model
+        || model.slice(0, -1).includes("*") || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}]/u.test(model)) throw new HttpError(400, "Invalid model or prefix");
     if (seen.has(model)) throw new HttpError(400, `Duplicate price for ${model}`);
     seen.add(model);
-    const price = { model, input: amount(row.input, "Input price"), output: amount(row.output, "Output price"),
-      cache_read: row.cache_read == null ? null : amount(row.cache_read, "Cache read price") };
-    for (const field of ["cache_write", "cache_write_1h"]) if (row[field] != null) price[field] = amount(row[field], field);
+    const price = { model, input: amount(row.input, "Input price"), output: amount(row.output, "Output price"), long_context: null };
+    for (const field of optional) price[field] = row[field] == null ? null : amount(row[field], field);
     if (row.long_context != null) {
+      if (!object(row.long_context) || Object.keys(row.long_context).some(key => !["threshold_tokens", "input", "output"].includes(key))) {
+        throw new HttpError(400, "Invalid long-context tier");
+      }
       const { threshold_tokens, input, output } = row.long_context;
-      if (!Number.isInteger(threshold_tokens) || threshold_tokens < 1) throw new HttpError(400, "Invalid long-context threshold");
+      if (!Number.isSafeInteger(threshold_tokens) || threshold_tokens < 1 || threshold_tokens > 1e9) throw new HttpError(400, "Invalid long-context threshold");
       price.long_context = { threshold_tokens, input: amount(input, "Long context input"), output: amount(output, "Long context output") };
     }
     return price;
   });
-  tokenPrices = normalized;
-  return tokenPrices;
+  tokenPrices = normalized.sort(priceOrder);
+  tokenPricesUpdatedAt = tokenPrices.length ? iso(Date.now()) : null;
+  return tokenPriceView();
 }
 
 async function api(request, response, url) {
@@ -1087,8 +1116,8 @@ async function api(request, response, url) {
   if (path === "/api/me" && method === "GET") return send(response, 200, { actor: coordinatorId, label: coordinatorLabel });
   if (path === "/api/model-config" && method === "GET") return send(response, 200, Object.keys(actors).map(modelConfigView));
   if (path === "/api/tokens" && method === "GET") return send(response, 200, tokensView(query));
-  if (path === "/api/token-prices" && method === "GET") return send(response, 200, tokenPrices);
-  if (path === "/api/token-prices" && method === "PUT") return send(response, 200, saveMockTokenPrices((await readJson(request)).prices));
+  if (path === "/api/token-prices" && method === "GET") return send(response, 200, tokenPriceView());
+  if (path === "/api/token-prices" && method === "PUT") return send(response, 200, saveMockTokenPrices(await readJson(request)));
   if (path === "/api/overview" && method === "GET") return send(response, 200, overview());
   if (path === "/api/tickets" && method === "GET") return send(response, 200, listTickets(query));
   if (path === "/api/tickets" && method === "POST") return send(response, 200, ticketView(assign(await readJson(request))));

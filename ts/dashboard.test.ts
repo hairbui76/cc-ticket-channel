@@ -1086,15 +1086,21 @@ describe("API", () => {
     expect(estimate.api_equivalent_usd).toBeGreaterThan(0);
     expect(estimate.spent_usd).toBeNull();
 
-    const prices = (await call("/api/token-prices")).data;
-    expect(prices.map((row: Json) => row.model)).toEqual(["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]);
-    expect(prices[2]).toMatchObject({ cache_read: null, long_context: { threshold_tokens: 100000, input: 0.5, output: 2.5 } });
+    const priceView = (await call("/api/token-prices")).data;
+    expect(priceView.updated_at).toBeString();
+    const prices = priceView.prices;
+    expect(prices.map((row: Json) => row.model)).toContain("gemini-4-neon");
+    expect(prices.find((row: Json) => row.model === "claude-haiku-5-5")).toMatchObject({
+      cache_read: null, cache_write: null, cache_write_1h: null, long_context: { threshold_tokens: 100000, input: 0.5, output: 2.5 },
+    });
     const put = (prices: Json[], csrf = true) => call("/api/token-prices", { method: "PUT", body: { prices }, csrf });
     expect((await put(prices, false)).status).toBe(403);
     expect((await put([prices[0], prices[0]])).status).toBe(400);
     try {
       const changed = prices.map((row: Json) => row.model === "claude-sonnet-5-5" ? { ...row, input: row.input + 1 } : row);
-      expect((await put(changed)).status).toBe(200);
+      const saved = await put(changed);
+      expect(saved.status).toBe(200);
+      expect(saved.data).toEqual((await call("/api/token-prices")).data);
       const current = (await read("range=all&group=actor&tz=America%2FLos_Angeles")).data.totals;
       expect(current.spent_usd).toBe(all.totals.spent_usd);
       expect(current.api_equivalent_usd).toBeGreaterThan(all.totals.api_equivalent_usd);

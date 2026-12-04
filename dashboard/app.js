@@ -2519,7 +2519,7 @@ async function loadTokenPrices(force = false) {
   priceEditor.loading = true;
   try {
     const data = await api("/api/token-prices");
-    $("token-price-rows").replaceChildren(...(Array.isArray(data) ? data : data.prices ?? data.rows).map(priceRow));
+    $("token-price-rows").replaceChildren(...data.prices.map(priceRow));
     priceEditor.loaded = true;
     $("token-price-error").textContent = "";
   } catch (error) {

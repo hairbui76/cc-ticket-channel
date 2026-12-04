@@ -1,6 +1,8 @@
 // A small stand-in for the broker's /v1 surface, used by client tests. It records every request
 // and lets a test push events to connected watchers. It does not implement the real store.
 import type { ServerWebSocket } from "bun";
+import { RequestError } from "../auth";
+import { readTokens } from "../tokens";
 
 export type Recorded = { tool: string; body: Record<string, unknown>; headers: Record<string, string>; at: number };
 export type Connection = { headers: Record<string, string>; socket: ServerWebSocket<{ headers: Record<string, string> }> };
@@ -25,7 +27,7 @@ export class FakeBroker {
   readonly modelConfigs: Recorded[] = [];
   /** Every POST /v1/tokens, including retry attempts. */
   readonly tokens: Recorded[] = [];
-  tokensHandler?: (body: Record<string, unknown>) => Answer | Promise<Answer>;
+  tokensHandler?: (body: Record<string, unknown>, post: Recorded) => Answer | Response | Promise<Answer | Response>;
   /** When set, answers POST /v1/usage instead of {ok: true}. */
   usageHandler?: (body: Record<string, unknown>) => Answer | Promise<Answer>;
   readonly connections: Connection[] = [];
@@ -71,10 +73,17 @@ export class FakeBroker {
         return Response.json({ ok: true });
       }
       if (url.pathname === "/v1/tokens" && request.method === "POST") {
+        try { await readTokens(request.clone()); }
+        catch (error) {
+          if (error instanceof RequestError) return Response.json({ error: error.message }, { status: error.status });
+          throw error;
+        }
         const body = await request.json() as Record<string, unknown>;
-        this.tokens.push({ tool: "tokens", body, headers: pick(request), at: performance.now() });
+        const post = { tool: "tokens", body, headers: pick(request), at: performance.now() };
+        this.tokens.push(post);
         this.notify();
-        const custom = await this.tokensHandler?.(body);
+        const custom = await this.tokensHandler?.(body, post);
+        if (custom instanceof Response) return custom;
         return Response.json(custom?.json ?? { accepted: Array.isArray(body.events) ? body.events.length : 0,
           duplicates: 0, unattributed: 0 }, { status: custom?.status ?? 200 });
       }

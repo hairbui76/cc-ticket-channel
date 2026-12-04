@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { SignInLimiter } from "./auth";
 import { Dashboard } from "./dashboard";
 import { connect, migrations, type Sql } from "./db";
+import { MODEL_CONFIG_MAX_BYTES } from "./model-config";
 import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-core-"));
@@ -119,6 +120,8 @@ async function until<T>(fn: () => Promise<T | undefined | null | false>, ms = 30
 }
 
 const eventsFor = async (ticket: string) => (await api("GET", `/api/tickets/${ticket}`)).events as any[];
+const escapedJson = (body: unknown) => JSON.stringify(body).replace(/[\uD800-\uDFFF]/g,
+  value => "\\u" + value.charCodeAt(0).toString(16).padStart(4, "0"));
 
 // ---------- tests ----------
 
@@ -1167,7 +1170,7 @@ describe("model config", () => {
   beforeEach(cleanup);
   afterAll(cleanup);
 
-  test("POST /v1/model-config: /v1 auth, session and pin rules, validation and the 8 KiB cap", async () => {
+  test("POST /v1/model-config: /v1 auth, session and pin rules, validation and the report cap", async () => {
     expect((await post("B", reportBody())).data).toEqual({ ok: true });
     const [row] = await sql`SELECT data, received_at FROM model_config_reports WHERE actor='B'`;
     expect(row.data).toEqual({ ...reportBody({ observed_at: row.data.observed_at }) });
@@ -1181,9 +1184,14 @@ describe("model config", () => {
     for (const bad of [{ ...reportBody(), applies: "soon" }, { ...reportBody(), models: [{ id: "x" }] }, { ...reportBody(), current: null }]) {
       expect((await post("B", bad)).status).toBe(400);
     }
-    const big = reportBody({ models: Array.from({ length: 100 }, (_, i) => ({ id: `model-${i}`, label: "L".repeat(90), efforts: [] })) });
-    expect(JSON.stringify(big).length).toBeGreaterThan(8192);
-    expect((await post("B", big)).status).toBe(413);
+    const text = (n: number) => "🚀".repeat(97) + String(n).padStart(3, "0");
+    const efforts = Array.from({ length: 10 }, (_, i) => text(i));
+    const large = escapedJson(reportBody({ models: Array.from({ length: 100 }, (_, i) => ({
+      id: text(i), label: text(i), efforts, default_effort: efforts[0],
+    })) }));
+    expect(Buffer.byteLength(large)).toBeGreaterThan(1_500_000);
+    expect((await post("C", large)).status).toBe(200);
+    expect((await post("B", " ".repeat(MODEL_CONFIG_MAX_BYTES + 1))).status).toBe(413);
     // An older report than the stored one is ignored.
     const older = reportBody({ observed_at: new Date(Date.now() - 3_600_000).toISOString(), current: { model: "opus", effort: null } });
     expect((await post("B", older)).status).toBe(200);
@@ -1397,8 +1405,8 @@ describe("token usage", () => {
     expect(size).toBeLessThan(256 * 1024);
     expect((await post("B", big)).data).toEqual({ accepted: 500, duplicates: 0, unattributed: 0 });
     expect((await post("B", { ...big, padding: "z".repeat(256 * 1024 - size + 10) })).status).toBe(413);
-    // Every other route keeps the 128 KiB limit.
-    const tooBig = await fetch(base + "/v1/tools/reply", { method: "POST", body: JSON.stringify({ body: "x".repeat(130 * 1024) }),
+    // The long-text routes allow more escaped JSON than the default 128 KiB route.
+    const tooBig = await fetch(base + "/v1/tools/reply", { method: "POST", body: JSON.stringify({ body: "x".repeat(193 * 1024) }),
       headers: { authorization: "Bearer " + tokens.B, "x-ticket-session": sessions.B, "content-type": "application/json" } });
     expect(tooBig.status).toBe(413);
   });
@@ -1555,4 +1563,75 @@ describe("token usage", () => {
     for (const [query, ms] of Object.entries(timings)) expect({ query, fast: ms < 500 }).toEqual({ query, fast: true });
     await sql`DELETE FROM tickets WHERE id LIKE 'perf-%'`;
   }, 60000);
+});
+
+// These stress fixtures write large messages and tickets. Run them after the shared-history tests.
+test("body limits accept fully escaped long results and chat on MCP, /v1 and the dashboard", async () => {
+  const headers = (actor: string) => ({ authorization: "Bearer " + tokens[actor], "x-ticket-session": sessions[actor],
+    "content-type": "application/json" });
+  const postMcp = async (name: string, args: unknown) => {
+    const body = escapedJson({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+    const response = await fetch(base + "/mcp", { method: "POST", headers: headers("D"), body });
+    expect(response.status).toBe(200);
+    const { result, error } = await response.json() as any;
+    expect(error).toBeUndefined();
+    expect(result.isError).toBeUndefined();
+    return result.structuredContent;
+  };
+  const long = "🚀".repeat(12000);
+  expect(Buffer.byteLength(escapedJson({ body: long }))).toBeGreaterThan(128 * 1024);
+  await present("B");
+  await postMcp("list_tasks", {});
+  for (const [worker, send] of [
+    ["B", async (name: string, args: unknown) => {
+      const response = await fetch(base + "/v1/tools/" + name, { method: "POST", headers: headers("B"), body: escapedJson(args) });
+      expect(response.status).toBe(200);
+      return response.json();
+    }],
+    ["D", postMcp],
+  ] as const) {
+    const id = `body-limit-${worker}`;
+    await tool("A", "assign_task", { id, worker, body: "Check the report" });
+    expect(await send("claim_task", { id })).toMatchObject({ claimed_now: true });
+    expect(await send("finish_task", { id, status: "done", result: long })).toMatchObject({ result: long });
+    expect(await send("reply", { ticket_id: id, body: long })).toMatchObject({ id: expect.any(Number) });
+  }
+  const chat = await fetch(base + "/api/messages", { method: "POST",
+    headers: { cookie, "x-ticket-dashboard": "1", "content-type": "application/json" },
+    body: escapedJson({ peer: "B", body: long }) });
+  expect(chat.status).toBe(200);
+  expect(await chat.json()).toMatchObject({ message: { body: long } });
+  const oversizedDefault = await fetch(base + "/api/session", { method: "POST",
+    headers: { "x-ticket-dashboard": "1", "content-type": "application/json" },
+    body: JSON.stringify({ token: tokens.A, padding: " ".repeat(129 * 1024) }) });
+  expect(oversizedDefault.status).toBe(413);
+  const chunked = (body: string) => new ReadableStream<Uint8Array>({
+    start(controller) {
+      const bytes = new TextEncoder().encode(body);
+      controller.enqueue(bytes.subarray(0, 8192));
+      controller.enqueue(bytes.subarray(8192));
+      controller.close();
+    },
+  });
+  const opaqueHeaders = { "x-ticket-dashboard": "1", "content-type": "application/json" };
+  const chunkedSignIn = (payload: unknown) => fetch(base + "/api/session", {
+    method: "POST", headers: opaqueHeaders, body: chunked(JSON.stringify(payload)),
+  });
+  expect((await chunkedSignIn({ token: tokens.A })).status).toBe(200);
+  expect((await chunkedSignIn({ token: tokens.A, padding: " ".repeat(129 * 1024) })).status).toBe(413);
+});
+
+test("the price PUT accepts 200 maximum-length model rows with complete long-context tiers", async () => {
+  const saved = (await api("GET", "/api/token-prices")).prices;
+  const prices = Array.from({ length: 200 }, (_, i) => ({ model: "🚀".repeat(97) + String(i).padStart(3, "0"),
+    input: 10000, output: 10000, cache_read: 10000, cache_write: 10000, cache_write_1h: 10000,
+    long_context: { threshold_tokens: 100000, input: 10000, output: 10000 } }));
+  const body = escapedJson({ prices });
+  expect(Buffer.byteLength(body)).toBeGreaterThan(256 * 1024);
+  try {
+    const response = await fetch(base + "/api/token-prices", { method: "PUT",
+      headers: { cookie, "x-ticket-dashboard": "1", "content-type": "application/json" }, body });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ prices, updated_at: expect.any(String) });
+  } finally { await api("PUT", "/api/token-prices", { prices: saved }); }
 });

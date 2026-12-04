@@ -33,7 +33,7 @@ describe("parseTokens", () => {
       { key: "thread-1:turn-1", at: "2026-12-04T11:59:00.000Z", model: "gpt-5.5", input: 100, cached_input: 900, cache_creation: 30,
         cache_creation_1h: 30, output: 50, reasoning: 20, source_total: 1050, cost_usd: null, ticket_id: "t-1" },
       { key: "k", at: "2026-12-04T12:00:00.000Z", model: null, input: null, cached_input: null, cache_creation: null, cache_creation_1h: null,
-        output: null, reasoning: null, source_total: null, cost_usd: null, ticket_id: null }] });
+        output: null, reasoning: null, source_total: null, cost_usd: null }] });
     expect(parseTokens({ events: [event()] }, now)).toMatchObject({ billing: null, cost_source: null });
     // A client that reports cost: cost-only events (no counts) carry the spend delta.
     const cost = parseTokens({ billing: "api_key", cost_source: "client", events: [event({ cost_usd: 0.25 }),
@@ -271,10 +271,12 @@ describe("storage and statistics", () => {
       event({ key: "7", at: at(30) }),                        // own-run is running
       event({ key: "8", at: at(200) }),                       // before any claim
       event({ key: "9", ticket_id: "own-queued", at: at(1) }), // assigned, not yet claimed: kept
+      event({ key: "chat", ticket_id: null, at: at(5) }),    // explicit chat/idle while own-run is active
     ] });
-    expect(result).toEqual({ accepted: 9, duplicates: 0, unattributed: 2, tickets: ["own-done", "own-queued", "own-run"] });
+    expect(result).toEqual({ accepted: 10, duplicates: 0, unattributed: 2, tickets: ["own-done", "own-queued", "own-run"] });
     const rows = Object.fromEntries((await sql`SELECT key, ticket_id FROM token_events`).map((r: any) => [r.key, r.ticket_id]));
-    expect(rows).toEqual({ 1: "own-done", 2: null, 3: null, 4: "own-done", 5: "own-done", 6: null, 7: "own-run", 8: null, 9: "own-queued" });
+    expect(rows).toEqual({ 1: "own-done", 2: null, 3: null, 4: "own-done", 5: "own-done", 6: null, 7: "own-run", 8: null, 9: "own-queued",
+      chat: null });
     // Overlapping runs (a reset and a new claim): the latest claim wins. Only the actor's own tickets count.
     await sql`INSERT INTO tickets(id,worker,body,status,claimed_at) VALUES ('own-later','B','x','running',${t(10)})`;
     await insert("B", { events: [event({ key: "10", at: at(5) })] });

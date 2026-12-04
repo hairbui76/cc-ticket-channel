@@ -889,13 +889,13 @@ describe("Claude token reporting", () => {
     return {
       env, requests, state, append, report,
       prepare(broker: FakeBroker, response?: (post: TokenPost, count: number) => Response) {
-        broker.server.reload({ routes: { "/v1/tokens": { POST: async request => {
-          const post = { body: await request.json() as Json, session: request.headers.get("x-ticket-session"),
-            actor: request.headers.get("x-ticket-actor"), client: request.headers.get("x-ticket-client"), at: performance.now() };
+        broker.tokensHandler = (body, entry) => {
+          const post = { body, session: entry.headers["x-ticket-session"] ?? null,
+            actor: entry.headers["x-ticket-actor"] ?? null, client: entry.headers["x-ticket-client"] ?? null, at: entry.at };
           requests.push(post);
           return response?.(post, requests.length) ??
-            Response.json({ accepted: post.body.events.length, duplicates: 0, unattributed: post.body.events.length });
-        } } } });
+            Response.json({ accepted: (body.events as unknown[]).length, duplicates: 0, unattributed: 0 });
+        };
       },
     };
   }

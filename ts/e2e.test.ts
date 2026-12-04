@@ -3,10 +3,11 @@
 // No real codex or claude process is ever started. Set TICKET_PYTHON to a Python with
 // requirements.txt installed to skip uv.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { provision } from "./auth";
+import { connect } from "./db";
 import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
 
 type Json = Record<string, any>;
@@ -14,7 +15,8 @@ const python = process.env.TICKET_PYTHON
   ? [process.env.TICKET_PYTHON]
   : ["uv", "run", "--quiet", "--no-project", "--with-requirements", "requirements.txt", "python"];
 // Children never inherit a real watcher's broker, token or mode from this shell.
-const cleanEnv = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
+const cleanEnv = () => Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+  !name.startsWith("TICKET_") && !["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"].includes(name)));
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-e2e-"));
 const keys = join(dir, "keys");
@@ -29,10 +31,12 @@ const stops: (() => Promise<unknown>)[] = [];
 beforeAll(async () => {
   const init = Bun.spawnSync(["bun", "ts/broker.ts", "init", "--keys", keys,
     "--worker", "B", "--worker", "C", "--worker", "X", "--worker", "M", "--worker", "Y", "--worker", "Q",
-    "--worker", "R", "--worker", "S", "--worker", "O", "--worker", "K", "--worker", "L", "--worker", "G", "--worker", "U", "--worker", "V"],
+    "--worker", "R", "--worker", "S", "--worker", "O", "--worker", "K", "--worker", "L", "--worker", "G", "--worker", "U", "--worker", "V",
+    "--worker", "TC", "--worker", "TX", "--worker", "TG"],
     { cwd: root });
   expect(init.exitCode).toBe(0);
-  tokens = Object.fromEntries(["A", "B", "C", "X", "M", "Y", "Q", "R", "S", "O", "K", "L", "G", "U", "V"].map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
+  tokens = Object.fromEntries(["A", "B", "C", "X", "M", "Y", "Q", "R", "S", "O", "K", "L", "G", "U", "V", "TC", "TX", "TG"]
+    .map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
   dbUrl = await createTestDatabase("e2e");
   broker = await startBroker(keys, dbUrl, dir);
   base = broker.base;
@@ -141,7 +145,7 @@ async function channel(actor: string, env: Record<string, string> = {}) {
 }
 
 /** The real Codex worker with the fake App Server. */
-function codexWorker(actor: string) {
+function codexWorker(actor: string, env: Record<string, string> = {}) {
   const fake = join(dir, "fake-codex");
   if (!existsSync(fake)) {
     writeFileSync(fake, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-codex.ts")}" "$@"\n`);
@@ -152,13 +156,14 @@ function codexWorker(actor: string) {
   const child = Bun.spawn(["bun", "ts/codex-worker.ts", "--actor", actor, "--broker", base, "--token-file", tokenFile,
     "--cwd", dir, "--codex", fake, "--timeout", "60", "--thread-file", join(dir, "state", actor + ".thread")],
     // Its own CODEX_HOME and account: never the machine's ~/.codex.
-    { cwd: root, env: { ...cleanEnv(), FAKE_CODEX_LOG: codexLog, CODEX_HOME: join(dir, "codex-home"), TICKET_ACCOUNT: `${actor.toLowerCase()}@example.test` },
+    { cwd: root, env: { ...cleanEnv(), FAKE_CODEX_LOG: codexLog, CODEX_HOME: join(dir, "codex-home"),
+        TICKET_ACCOUNT: `${actor.toLowerCase()}@example.test`, ...env },
       stdout: "inherit", stderr: "pipe" });
   let stderr = "";
   (async () => { for await (const c of child.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(c); })();
   const stop = async () => { child.kill(); await child.exited; };
   stops.push(stop);
-  return { stop, stderr: () => stderr };
+  return { stop, exited: child.exited, stderr: () => stderr };
 }
 
 const codexRequests = (method: string): Json[] => existsSync(codexLog)
@@ -670,3 +675,143 @@ describe("model config end to end", () => {
       "x-ticket-dashboard": "1", "content-type": "application/json" }, body: JSON.stringify({ model: "base", effort: null }) })).status).toBe(401);
   }, 90_000);
 });
+
+test("token usage end to end: real client reports, separate money, attribution, duplicate replay and reset", async () => {
+  const sql = connect(dbUrl, 2);
+  const feeds = await stream();
+  const stats = (group: string, extra = "") => api("GET", `/api/tokens?range=all&group=${group}${extra}`);
+  const detail = async (id: string) => (await api("GET", `/api/tickets/${id}`)).ticket;
+
+  function claudeSource(actor: string, paid = false) {
+    const session = `tokens-${actor}`;
+    const transcript = join(dir, `${session}.jsonl`);
+    const handoff = join(dir, `${session}-handoff.json`);
+    const state = join(dir, `${session}-checkpoint.json`);
+    const env = { ...cleanEnv(), TICKET_TOKENS_SOURCE: handoff, TICKET_TOKENS_STATE: state, TICKET_TOKENS_INTERVAL: "0.05",
+      TICKET_CLAUDE_SETTINGS: join(dir, `${actor}-tokens-settings.json`), TICKET_USAGE_FILE: join(dir, `${actor}-tokens-usage.json`),
+      ...(paid ? { ANTHROPIC_API_KEY: "fixture-only" } : {}) };
+    writeFileSync(transcript, "");
+    const statusline = (cost?: number) => {
+      const result = Bun.spawnSync([...python, "statusline.py"], { cwd: root, env, stdin: Buffer.from(JSON.stringify({
+        session_id: session, transcript_path: transcript, model: { id: "opus" },
+        ...(cost === undefined ? {} : { cost: { total_cost_usd: cost } }),
+      })) });
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(readFileSync(handoff, "utf8")).billing).toBe(paid ? "api_key" : "subscription");
+    };
+    const append = (id: string, model = "opus") => appendFileSync(transcript, JSON.stringify({
+      type: "assistant", sessionId: session, timestamp: new Date().toISOString(),
+      message: { id, model, stop_reason: "end_turn", usage: {
+        input_tokens: 12, cache_read_input_tokens: 3, cache_creation_input_tokens: 4,
+        cache_creation: { ephemeral_1h_input_tokens: 1 }, output_tokens: 8,
+      } },
+    }) + "\n");
+    statusline(paid ? 0.2 : undefined);
+    return { env, state, statusline, append };
+  }
+
+  try {
+    const baseline = await stats("actor");
+    // The preceding coordinator test pins A to a temporary direct-tools session.
+    await api("POST", "/api/actors/A/reset-session");
+    const coordinator = claudeSource("A", true);
+    const claude = claudeSource("TC");
+    const [lead, watcher] = await Promise.all([channel("A", coordinator.env), channel("TC", claude.env)]);
+    await until(() => existsSync(coordinator.state) && existsSync(claude.state), "both transcript baselines");
+    expect(JSON.parse(readFileSync(coordinator.state, "utf8")).sessions["tokens-A"].cost.micros).toBe(200000);
+
+    const codex = codexWorker("TX", { FAKE_CODEX_TOKEN_SAMPLES: "1", FAKE_CODEX_BASE_MODEL: "gpt-6.2-sol" });
+    const agyProgram = join(dir, "agy");
+    writeFileSync(agyProgram, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-acp.ts")}" "$@"\n`, { mode: 0o700 });
+    const agy = Bun.spawn(["bun", "ts/gemini-worker.ts", "--actor", "TG", "--broker", base,
+      "--token-file", join(keys, "TG.token"), "--cwd", dir, "--profile", "agy", "--gemini", agyProgram,
+      "--session-file", join(dir, "state", "TG.session")], { cwd: root, env: { ...cleanEnv(),
+        TICKET_AGENT_PROFILE: "agy", FAKE_ACP_LOG: join(dir, "tokens-acp.log"), FAKE_ACP_CONFIG_OPTIONS: "1",
+        FAKE_ACP_CONFIG_MODEL: "gemini-4-neon", FAKE_ACP_AGY_TOKENS: "1", GEMINI_CLI_HOME: join(dir, "agy-home") },
+      stdout: "inherit", stderr: "inherit" });
+    stops.push(async () => { agy.kill(); await agy.exited; });
+    await Promise.all([online("TX"), online("TG")]);
+    await until(async () => (await api("GET", "/api/model-config")).some((row: Json) =>
+      row.actor === "TX" && row.reported?.models.some((model: Json) => model.id === "base")), "Codex model catalog");
+
+    coordinator.append("paid");
+    coordinator.statusline(0.337);
+    const work = [["TC", "tokens-claude"], ["TX", "tokens-codex"], ["TG", "tokens-agy"]] as const;
+    for (const [worker, id] of work) await lead.tool("assign_task", { id, worker, body: "quick" });
+    await watcher.next(n => n.meta.ticket_id === "tokens-claude" && n.meta.event === "assigned", "Claude ticket");
+    expect(await watcher.tool("claim_task", { id: "tokens-claude" })).toMatchObject({ claimed_now: true });
+    claude.append("priced");
+    await until(async () => (await detail("tokens-claude")).tokens?.total === 27, "Claude transcript attribution");
+    await watcher.tool("finish_task", { id: "tokens-claude", status: "done", result: "Done" });
+    claude.append("unknown", "no-published-price");
+
+    await until(async () => (await detail("tokens-codex")).tokens?.total === 142
+      && (await detail("tokens-agy")).tokens?.total === 39636, "Codex and agy tokens");
+    await until(async () => (await stats("model")).rows.some((row: Json) => row.key === "no-published-price"),
+      "unknown model report");
+    await until(async () => (await stats("actor")).rows.find((row: Json) => row.key === "A" && row.spent_usd !== null), "client spend");
+
+    const actors = await stats("actor");
+    const actor = (key: string) => actors.rows.find((row: Json) => row.key === key);
+    expect(actor("A")).toMatchObject({ total: 27, events: 2, spent_usd: 0.137, api_equivalent_usd: null });
+    expect(actor("TC")).toMatchObject({ total: 54, spent_usd: null });
+    expect(actor("TC").api_equivalent_usd).toBeCloseTo(0.0002316, 8);
+    expect(actor("TX").api_equivalent_usd).toBeCloseTo(0.000382, 8);
+    expect(actor("TG").api_equivalent_usd).toBeCloseTo(0.06460035, 8);
+    const models = (await stats("model")).rows;
+    expect(models.map((row: Json) => row.key)).toEqual(expect.arrayContaining(["gpt-6.2-sol-low", "gemini-4-neon-medium"]));
+    expect(models.find((row: Json) => row.key === "no-published-price")).toMatchObject({ spent_usd: null, api_equivalent_usd: null });
+    const { formatTokenMoney } = await import(join(root, "dashboard", "logic.js"));
+    expect(formatTokenMoney(models.find((row: Json) => row.key === "no-published-price").api_equivalent_usd)).toBe("—");
+    expect((await stats("ticket")).rows.find((row: Json) => row.key === null)).toMatchObject({ key: null, label: "chat/idle" });
+
+    const days = await stats("day", "&by=model&tz=Asia%2FHo_Chi_Minh");
+    expect(days).toMatchObject({ by: "model", tz: "Asia/Ho_Chi_Minh" });
+    const day = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+    expect(days.rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ day, key: "gpt-6.2-sol-low", spent_usd: null, api_equivalent_usd: expect.any(Number) }),
+      expect.objectContaining({ day, key: null, spent_usd: 0.137 }),
+    ]));
+    for (const period of ["today", "d7", "d30"]) {
+      expect(actors.kpi[`spent_${period}`] - (baseline.kpi[`spent_${period}`] ?? 0)).toBeCloseTo(0.137, 8);
+      const equivalent = actor("TC").api_equivalent_usd + actor("TX").api_equivalent_usd + actor("TG").api_equivalent_usd;
+      expect(actors.kpi[`api_equivalent_${period}`] - (baseline.kpi[`api_equivalent_${period}`] ?? 0)).toBeCloseTo(equivalent, 8);
+      expect(actors.kpi).not.toHaveProperty(`cost_${period}`);
+    }
+    const list = (await api("GET", "/api/tickets?limit=30")).tickets;
+    for (const [, id] of work) {
+      const expected = (await detail(id)).tokens;
+      expect(expected).not.toHaveProperty("cost_usd");
+      expect(list.find((row: Json) => row.id === id).tokens).toEqual(expected);
+      expect((await lead.tool("get_task", { id })).tokens).toEqual(expected);
+    }
+    await until(() => feeds.seen.some(row => row.event === "tokens" && row.data.actors.includes("TX")
+      && row.data.tickets.includes("tokens-codex")), "tokens SSE with matching actor and ticket");
+
+    // A lost acknowledgement can replay this exact client event on the same pin.
+    const [pinRow] = await sql`SELECT session_id FROM actor_sessions WHERE actor='TX'`;
+    const [record] = await sql`SELECT key,at,model,input::int,cached_input::int,cache_creation::int,output::int,
+      reasoning::int,source_total::int,ticket_id FROM token_events WHERE actor='TX'`;
+    const retry = await fetch(base + "/v1/tokens", { method: "POST", headers: {
+      authorization: "Bearer " + tokens.TX, "content-type": "application/json", "x-ticket-client": "codex-worker",
+      "x-ticket-session": pinRow.session_id,
+    }, body: JSON.stringify({ billing: "subscription", cost_source: null, events: [record] }) });
+    expect(await retry.json()).toEqual({ accepted: 0, duplicates: 1, unattributed: 0 });
+    expect((await stats("actor")).totals).toEqual(actors.totals);
+
+    for (const id of ["A", "TC", "TX", "TG"]) await api("POST", `/api/actors/${id}/reset-session`);
+    await Promise.all([lead.next(n => n.meta.event === "session_reset", "coordinator reset"),
+      watcher.next(n => n.meta.event === "session_reset", "Claude reset")]);
+    expect(await codex.exited).toBe(3);
+    expect(await agy.exited).toBe(3);
+    coordinator.append("after-reset");
+    coordinator.statusline(3);
+    claude.append("after-reset");
+    await Bun.sleep(400);
+    expect((await stats("actor")).totals).toEqual(actors.totals);
+    for (const id of ["A", "TC", "TX", "TG"]) expect(await pin(id)).toBeUndefined();
+  } finally {
+    await feeds.close();
+    await sql.close();
+  }
+}, 90_000);

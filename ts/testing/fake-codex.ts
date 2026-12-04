@@ -39,9 +39,10 @@ const accountMode = process.env.FAKE_CODEX_ACCOUNT ?? "chatgpt";
 const rateStep = Number(process.env.FAKE_CODEX_RATE_STEP ?? 0);
 const modelDelay = Number(process.env.FAKE_CODEX_MODEL_DELAY ?? 0);
 let failModelList = process.env.FAKE_CODEX_FAIL_MODEL_LIST === "once";
-const configuredModel = process.env.FAKE_CODEX_USE_CATALOG_DEFAULT ? null : "base-model";
+const baseSlug = process.env.FAKE_CODEX_BASE_MODEL ?? "base-model";
+const configuredModel = process.env.FAKE_CODEX_USE_CATALOG_DEFAULT ? null : baseSlug;
 const configuredEffort = configuredModel ? "low" : null;
-const baseModel = { id: "base", model: "base-model", displayName: "Base", description: "", hidden: false, isDefault: true,
+const baseModel = { id: "base", model: baseSlug, displayName: "Base", description: "", hidden: false, isDefault: true,
   supportedReasoningEfforts: ["low", "medium", "high"].map(reasoningEffort => ({ reasoningEffort, description: "" })),
   defaultReasoningEffort: "medium" };
 const alternateModel = { id: "alternate", model: "alternate-model", displayName: "Alternate", description: "", hidden: false,
@@ -101,13 +102,13 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
   else if (method === "thread/start") {
     thread = `thread-${pid}`;
     appendFileSync(threads, thread + "\n");
-    reply({ thread: { id: thread }, model: "base-model", reasoningEffort: configuredEffort ?? "medium", modelProvider: "openai" });
+    reply({ thread: { id: thread }, model: baseSlug, reasoningEffort: configuredEffort ?? "medium", modelProvider: "openai" });
   } else if (method === "thread/resume") {
     const known = existsSync(threads) && readFileSync(threads, "utf8").split("\n").includes(params.threadId);
     if (!known) fail(`no rollout found for thread id ${params.threadId}`);
     else {
       thread = params.threadId;
-      reply({ thread: { id: thread }, model: "base-model", reasoningEffort: configuredEffort ?? "medium", modelProvider: "openai" });
+      reply({ thread: { id: thread }, model: baseSlug, reasoningEffort: configuredEffort ?? "medium", modelProvider: "openai" });
       if (tokenSamples && !params.excludeTurns) {
         cumulative = { ...special.total };
         tokenUpdate("prior-turn", special.last, false);

@@ -7,7 +7,9 @@ import { RequestError, isObject, storableText } from "./auth";
 /** The X-Ticket-Capabilities token for clients that apply pushed model configs. */
 export const MODEL_CONFIG = "model-config";
 /** Largest accepted report body, in bytes. */
-export const MODEL_CONFIG_MAX_BYTES = 8 * 1024;
+// 100 models × (ID, label, ten efforts and default effort) × 100 characters
+// × up to 12 bytes per escaped supplementary character, plus the JSON envelope.
+export const MODEL_CONFIG_MAX_BYTES = 2 * 1024 * 1024;
 export const MAX_MODELS = 100;
 export const MAX_EFFORTS = 10;
 const TEXT_MAX = 100;

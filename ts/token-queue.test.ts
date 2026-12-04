@@ -78,3 +78,15 @@ test("a pinned-out tokens response stops retries and new sends", async () => {
     broker.stop();
   }
 });
+
+test("the fake broker rejects a cost without client provenance", async () => {
+  const broker = new FakeBroker();
+  try {
+    const response = await fetch(broker.url + "/v1/tokens", { method: "POST", body: JSON.stringify({
+      billing: "api_key", cost_source: null, events: [{ ...event("missing-source"), cost_usd: 0.01 }],
+    }) });
+    expect(response.status).toBe(400);
+    expect((await response.json() as { error: string }).error).toContain("cost_usd");
+    expect(broker.tokens).toEqual([]);
+  } finally { broker.stop(); }
+});

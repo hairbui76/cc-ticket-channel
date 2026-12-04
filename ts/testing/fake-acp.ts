@@ -74,12 +74,13 @@ const MODELS = [
 // Like agy 1.5.24: per-model thinking levels, a thought_level option that lists the current model's
 // levels (none for the orchestrator), and a `models` list of "<model>-<level>" IDs (the bare ID
 // for a model without levels).
+const primaryModel = process.env.FAKE_ACP_CONFIG_MODEL ?? "gemini-3-pro";
 const CONFIG_MODELS = [
-  { value: "gemini-3-pro", name: "Gemini 3 Pro", levels: ["low", "medium", "high", "xhigh"] },
+  { value: primaryModel, name: "Gemini 3 Pro", levels: ["low", "medium", "high", "xhigh"] },
   { value: "claude-opus", name: "Claude Opus", levels: ["low", "medium", "high"] },
   { value: "orchestrator", name: "Orchestrator", levels: [] as string[] },
 ];
-let configModel = "gemini-3-pro";
+let configModel = primaryModel;
 let configEffort = "medium";
 const levelsOf = (model: string) => CONFIG_MODELS.find(m => m.value === model)?.levels ?? [];
 const configOptions = () => process.env.FAKE_ACP_CONFIG_OPTIONS !== "1" ? undefined : [
