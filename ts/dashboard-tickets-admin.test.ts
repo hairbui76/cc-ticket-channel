@@ -205,7 +205,7 @@ describe("hooks", () => {
   test("app.js mounts tickets-admin.js at marked hooks", () => {
     for (const hook of [
       'import { createTicketsAdminUI, isFinished, needsAck } from "./tickets-admin.js"; // g10 admin',
-      '{ value: "cancelled", label: "Cancelled" }, // g10 admin',
+      '{ value: "cancelled", label: "Cancelled", count: c => c.cancelled_today, suffix: " today" }, // g10 admin',
       "const adminUI = createTicketsAdminUI({",
       "adminUI.onDetail(detail.ticket); // g10 admin",
       "?? leasesUI.eventText(event) ?? adminUI.eventText(event) ??",

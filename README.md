@@ -61,7 +61,7 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.10.0 for this release).
+**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.11.0 for this release).
 
 **Plugin files.** `channel.py` imports `statusline.py`, `oauth.py` and `quota_probe.py` from its own directory, so the installed plugin directory (the one holding `.claude-plugin/plugin.json`) must contain `statusline.py` next to `channel.py`, with the other two and `requirements.txt`. A marketplace install copies the whole repository. If you ever copy files into a plugin directory by hand, copy all of them: without `statusline.py` the watcher stops at start with `ModuleNotFoundError: No module named 'statusline'` and `/mcp` shows it as failed. The same `statusline.py` is the status line command for token counting ([Token usage](#token-usage)).
 
@@ -260,6 +260,15 @@ A ticket can declare the files it will edit: `assign_task` takes optional `paths
 - **Allowed anyway:** the lease holder may take a follow-up, and `force: true` assigns anyway and is audited as `lease_forced`.
 - **Release:** `release_lease`, or **Release** on the dashboard, frees a lease after a merge. The **Leases** tab lists the active leases, and worker cards show each worker's leases and queue.
 - **Reference:** [docs/leases.md](docs/leases.md) covers the policy, the glob rules and every API field. Migration 10 adds the `ticket_leases` table.
+
+## Reassign or cancel a queued ticket
+
+Plugin 0.11.0 gives the coordinator two tools; the dashboard's ticket detail has the same actions as **Reassign…** and **Cancel ticket…**.
+- **`reassign_task {id, worker, force?}`** moves a queued ticket to another available worker. Its file lease moves with it, under the same 409 checks as `assign_task`. `force: true` overrides them and is audited. The event is `ticket_reassigned`.
+- **`cancel_task {id, reason}`** ends a queued ticket as `cancelled`. A cancelled ticket is final and acknowledged, has no result, and its lease is released. Its ID cannot be reused. The event is `ticket_cancelled`, and the Overview counts `cancelled_today`.
+- **Running tickets** are refused with 409: use **Stop** in Chat.
+- **Worker state:** `list_workers`, `/api/overview` and the dashboard stream give each worker `state` (`online`, `stopped` or `offline`) and `stopped_at`. A worker that stopped cleanly and released its session shows "Stopped (session released)" and gets no offline notification.
+- **Migration 11** adds the `cancelled` status. Stop the broker before it runs; see the [Goal 10 runbook](deploy/systemd/README.md#goal-10-deploy-order-reassign-cancel-worker-state).
 
 ## Plan usage on the dashboard
 

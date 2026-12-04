@@ -1,8 +1,10 @@
 // Ticket admin in the dashboard (Goal 10): reassign or cancel a queued ticket, the "cancelled"
 // status, the history and timeline text of those events, and the "stopped (session released)"
 // worker state. The broker API: POST /api/tickets/:id/reassign {worker, force?} and
-// POST /api/tickets/:id/cancel {reason}, each 200 {ticket} or 409 {error, conflicts?, suggestion?};
-// /api/overview workers carry state ("online" | "stopped" | "offline") and stopped_at.
+// POST /api/tickets/:id/cancel {reason}, each 200 with the ticket or 409 {error, conflicts?, suggestion?}
+// (docs/leases.md). A cancelled ticket is acknowledged, has no result, and its lease is released with
+// reason "cancelled". list_workers, /api/overview workers and the SSE presence worker carry state
+// ("online" | "stopped" | "offline") and stopped_at; counts.cancelled_today counts today's cancels.
 // app.js mounts this module through a few marked hooks ("g10 admin"); everything else lives here.
 // Every broker value is text: the DOM is built with textContent only.
 
@@ -110,7 +112,7 @@ export function reassignFollowUp(conflict, worker) {
   return holder && holder !== worker ? holder : null;
 }
 
-/** The ticket from a 200 {ticket} (or a bare ticket, as POST /api/tickets returns). */
+/** The ticket from a 200: the broker answers with the bare ticket; {ticket} is accepted too. */
 export const ticketOf = data => (data && typeof data === "object" && data.ticket && typeof data.ticket === "object" ? data.ticket : data);
 
 /** History and timeline text for ticket_reassigned and ticket_cancelled, or null for other kinds. */

@@ -1239,7 +1239,7 @@ describe("API", () => {
   test("GET /api/overview", async () => {
     const { status, data } = await call("/api/overview");
     expect(status).toBe(200);
-    expect(Object.keys(data.counts).sort()).toEqual(["awaiting_ack", "done_today", "failed_today", "queued", "running"]);
+    expect(Object.keys(data.counts).sort()).toEqual(["awaiting_ack", "cancelled_today", "done_today", "failed_today", "queued", "running"]);
     for (const worker of data.workers) {
       // g10 admin: state ("online" | "stopped" | "offline") and stopped_at (ISO or null).
       expect(Object.keys(worker).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "leases", "online", "queue_depth",
@@ -1650,7 +1650,7 @@ describe("API", () => {
   }, 10000);
 
   // g10 admin: the Goal 10 contract as the mock implements it (dashboard/tickets-admin.js calls these).
-  test("POST /api/tickets/:id/reassign and /cancel: 200 {ticket}, 409 {error, conflicts?, suggestion?}, events, stopped workers", async () => {
+  test("POST /api/tickets/:id/reassign and /cancel: 200 ticket, 409 {error, conflicts?, suggestion?}, events, stopped workers", async () => {
     const admin: any = await import(join(dashboard, "tickets-admin.js"));
     const post = (path: string, body: unknown) => call(path, { method: "POST", body });
     const asError = (r: { status: number; data: Json }) => ({ status: r.status, message: r.data.error, data: r.data });
@@ -1675,23 +1675,27 @@ describe("API", () => {
     expect([unavailable.status, unavailable.data]).toEqual([409, { error: "worker unavailable: Out of credits" }]);
     expect(admin.adminConflict(asError(unavailable))).toMatchObject({ unavailable: true, conflict: null, status: false });
     expect((await post("/api/tickets/ingress-notes/reassign", { worker: "worker2-codex" })).status).toBe(409);
-    expect((await post("/api/tickets/ingress-notes/reassign", { worker: "nobody" })).status).toBe(400);
+    expect([(await post("/api/tickets/ingress-notes/reassign", { worker: "nobody" })).data, (await post("/api/tickets/missing/reassign", { worker: "master" })).status])
+      .toEqual([{ error: "Unknown worker ID" }, 400]);
     expect((await post("/api/tickets/missing/reassign", { worker: "C" })).status).toBe(404);
     expect((await call("/api/tickets/ingress-notes/reassign", { method: "POST", body: { worker: "C" }, csrf: false })).status).toBe(403);
     // OK: to the holder, as suggested.
     const moved = await post("/api/tickets/ingress-notes/reassign", admin.reassignBody("C"));
     expect(moved.status).toBe(200);
-    expect(Object.keys(moved.data)).toEqual(["ticket"]);
-    expectTicket(moved.data.ticket);
-    expect(moved.data.ticket).toMatchObject({ id: "ingress-notes", worker: "C", status: "queued" });
+    // As the broker (operate's result): the bare ticket; tickets-admin.js ticketOf also takes {ticket}.
+    expectTicket(moved.data);
+    expect(admin.ticketOf(moved.data)).toMatchObject({ id: "ingress-notes", worker: "C", status: "queued" });
     let events = (await call("/api/events?ticket_id=ingress-notes&kind=ticket_reassigned")).data.events;
     expect(events[0]).toMatchObject({ actor: "operator", data: { ticket: "ingress-notes", from: "worker2-codex", to: "C", forced: false } });
     expect(admin.ticketEventText(events[0])).toBe("operator reassigned ingress-notes from worker2-codex to C");
     // Forced onto a worker at its quota.
     const forced = await post("/api/tickets/docs-ops/reassign", admin.reassignBody("quota-6", true));
-    expect([forced.status, forced.data.ticket.worker]).toEqual([200, "quota-6"]);
+    expect([forced.status, forced.data.worker]).toEqual([200, "quota-6"]);
     events = (await call("/api/events?ticket_id=docs-ops&kind=ticket_reassigned")).data.events;
     expect(admin.ticketEventText(events[0])).toBe("operator reassigned docs-ops from docs-3 to quota-6 (forced)");
+    // The availability override is audited as assign_forced, as the broker does.
+    events = (await call("/api/events?ticket_id=docs-ops&kind=assign_forced")).data.events;
+    expect(events[0].data).toMatchObject({ worker: "quota-6", by: "operator" });
     // Only a queued ticket: a running one keeps Stop.
     const { id: runningId } = (await call("/api/tickets?status=running")).data.tickets[0];
     const running = await post(`/api/tickets/${runningId}/reassign`, { worker: "worker1" });
@@ -1701,13 +1705,18 @@ describe("API", () => {
     for (const reason of [undefined, "", "   ", "x".repeat(501)]) expect((await post("/api/tickets/review-pr-44/cancel", { reason })).status).toBe(400);
     const cancelled = await post("/api/tickets/review-pr-44/cancel", admin.cancelBody("  Duplicate of review-pr-41 ").body);
     expect(cancelled.status).toBe(200);
-    expectTicket(cancelled.data.ticket);
-    expect(cancelled.data.ticket).toMatchObject({ id: "review-pr-44", status: "cancelled", worker: "review-4" });
-    expect(iso(cancelled.data.ticket.finished_at) && cancelled.data.ticket.finished_at !== null).toBe(true);
+    expectTicket(cancelled.data);
+    // Cancelled counts as acknowledged, without a result.
+    expect(cancelled.data).toMatchObject({ id: "review-pr-44", status: "cancelled", worker: "review-4", acknowledged: 1, result: null });
+    expect(iso(cancelled.data.finished_at) && cancelled.data.finished_at !== null && cancelled.data.acked_at !== null).toBe(true);
+    expect(admin.needsAck(cancelled.data)).toBe(false);
+    expect((await call("/api/overview")).data.counts.cancelled_today).toBe(1);
     events = (await call("/api/events?ticket_id=review-pr-44&kind=ticket_cancelled")).data.events;
     expect(events[0].data).toEqual({ ticket: "review-pr-44", worker: "review-4", reason: "Duplicate of review-pr-41", by: "operator" });
     expect(admin.ticketEventText(events[0])).toBe("operator cancelled review-pr-44 (review-4): Duplicate of review-pr-41");
     expect((await call("/api/tickets/review-pr-44")).data.ticket.lease).toMatchObject({ active: false, reason: "cancelled" });
+    events = (await call("/api/events?ticket_id=review-pr-44&kind=lease_released")).data.events;
+    expect(events[0].data).toEqual({ ticket: "review-pr-44", worker: "review-4", reason: "cancelled" });
     expect((await call("/api/leases")).data.leases.map((l: Json) => l.ticket)).not.toContain("review-pr-44");
     const again = await post("/api/tickets/review-pr-44/cancel", { reason: "again" });
     expect([again.status, again.data]).toEqual([409, { error: "ticket review-pr-44 is cancelled; use Stop for a running ticket" }]);
@@ -1738,7 +1747,9 @@ describe("API", () => {
     await call("/api/actors/C/reset-session", { method: "POST" });
     await seen(/event: presence\ndata: .*"id":"C"/);
     const presence = JSON.parse(text.match(/event: presence\ndata: (.*)\n/)![1]);
-    expect(Object.keys(presence).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session", "usage"]);
+    // As the broker's presence push (a Worker): availability, state and stopped_at, no leases or queue_depth.
+    expect(Object.keys(presence).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session",
+      "state", "stopped_at", "usage", ...availabilityKeys].sort());
     abort.abort();
   });
 });

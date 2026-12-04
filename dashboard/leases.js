@@ -134,12 +134,13 @@ export function leaseEventText(event, name = id => id) {
   return null;
 }
 
-/** A ticket's lease state: "active", "released (acked) at <time>" or "released by <who> at <time>". */
+/** A ticket's lease state: "active", "released (acked) at <time>", "released (ticket cancelled) at <time>" or "released by <who> at <time>". */
 export function leaseStateText(lease, name = id => id, when = value => String(value)) {
   if (!lease) return null;
   if (lease.active) return "active";
   const at = lease.released_at ? ` at ${when(lease.released_at)}` : "";
   if (lease.reason === "acked") return `released (acked)${at}`;
+  if (lease.reason === "cancelled") return `released (ticket cancelled)${at}`; // g10 admin
   if (lease.reason === "released") return `released by ${lease.released_by ? name(lease.released_by) : "the coordinator"}${at}`;
   // Not released but inactive: its ticket was acknowledged.
   return `inactive (ticket acknowledged)`;

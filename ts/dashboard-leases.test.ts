@@ -83,6 +83,7 @@ describe("leases.js helpers", () => {
     expect(leaseStateText({ active: false, reason: "released", released_by: "operator", released_at: "T" }, name, when))
       .toBe("released by operator at @T");
     expect(leaseStateText({ active: false, reason: "released", released_by: "A", released_at: "T" }, name, when)).toBe("released by master at @T");
+    expect(leaseStateText({ active: false, reason: "cancelled", released_by: "operator", released_at: "T" }, name, when)).toBe("released (ticket cancelled) at @T");
     expect(leaseStateText({ active: false, reason: null, released_at: null }, name, when)).toBe("inactive (ticket acknowledged)");
     expect(leaseStateText(null)).toBeNull();
   });

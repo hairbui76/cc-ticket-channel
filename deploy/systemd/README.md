@@ -58,35 +58,80 @@ Goal 9 has no migration, no plugin change (the plugin stays 0.10.0) and no unit 
 
 ## Goal 10 deploy order (reassign, cancel, worker state)
 
-Goal 10 has **migration 11** and no unit change. See [docs/leases.md](../../docs/leases.md#api) for
-`reassign_task` and `cancel_task`.
+Goal 10 has **migration 11**, **plugin 0.11.0** and adapter changes, but no unit change. See
+[docs/leases.md](../../docs/leases.md#api) for `reassign_task` and `cancel_task`. Do the steps in
+this order.
 
 1. **Broker: stop it before migration 11 runs.** Migration 11 replaces the CHECK constraints on
-   `tickets.status` and `ticket_leases.release_reason` (it adds `cancelled`). No old broker may
-   serve the database while it runs or after it: an old broker does not know `cancelled`. There is
-   a single broker, so a normal restart is enough: it stops the old process, then the new one
-   migrates at start. Do not start the new broker beside a running old one. Check:
+   `tickets.status` and `ticket_leases.release_reason` to add `cancelled`. No old broker may
+   serve the database while it runs or after it, because an old broker does not know `cancelled`.
+   There is a single broker, so a normal restart is enough: it stops the old process, then the new
+   one migrates at start. Do not start the new broker beside a running old one. Check:
    - `SELECT max(version) FROM schema_migrations` returns 11;
-   - `SELECT count(*) FROM tickets WHERE status = 'cancelled'` returns 0.
-2. **Plugin.** `channel.py` gains the coordinator tools `reassign_task` and `cancel_task` and
-   their instructions (the plugin version is whatever the Goal 10 release sets). Restart the
-   coordinator's Claude Code session, or reconnect `plugin:ticket-channel:watcher` with `/mcp`.
-   The adapters did not change for this: running workers need no restart, but update
-   `~/ctc-runtime` to the same commit as usual.
-3. **Post-checks** with throwaway ticket IDs:
-   - **Reassign:** assign a test ticket to one worker and reassign it to another; the History shows
-     `ticket_reassigned`;
-   - **Cancel:** cancel a queued test ticket; it shows `cancelled`, and the Overview counts it in
-     `cancelled_today`. Its ID cannot be assigned again: use a new ID for new work;
-   - **Worker state:** `list_workers` and `/api/overview` workers carry `state` and `stopped_at`.
-     After `systemctl --user stop` of a worker unit, its state is `stopped` with `stopped_at` set;
-     after the start, `online`;
+   - `SELECT count(*) FROM tickets WHERE status = 'cancelled'` returns 0;
+   - the broker log has no migration error, and the dashboard loads.
+   The dashboard files are served by the broker, so **Reassign…**, **Cancel ticket…**, the
+   **Cancelled** chip and the stopped worker state come with it.
+2. **Plugin 0.11.0 on master.** Master is the only Claude Code watcher. `channel.py` gains the
+   coordinator tools `reassign_task` and `cancel_task` and their instructions. Update the plugin
+   (`/plugin marketplace update cc-ticket-channel`, then update `ticket-channel@cc-ticket-channel`),
+   then reconnect `plugin:ticket-channel:watcher` with `/mcp`, or restart that session. `/plugin`
+   shows 0.11.0, and the coordinator's tools include `reassign_task` and `cancel_task`. The remote
+   `/mcp` endpoint is part of the broker: after step 1 its `initialize` reports `0.11.0`.
+3. **Runtime and adapters on each worker VM, while idle.** The adapters changed. They now track
+   each agent's process tree (`ts/proc-tree.ts`), so a stop also ends the agent's escaped
+   descendants. Update `~/ctc-runtime` to the same commit and run
+   `bun install --frozen-lockfile`. Then restart each adapter unit, one actor at a time:
+   - **Idle first:** on the dashboard, check that the actor has no running ticket. If it has one,
+     let it finish. A restart stops the running ticket as "worker stopped".
+   - **Restart:** `systemctl --user restart ticket-codex@<actor>` (likewise `ticket-gemini@` and
+     `ticket-claude-worker@`). The clean stop releases the pin, and the new process pins a fresh
+     session without an operator reset.
+   - **Check:** the worker card shows "Stopped (session released)" briefly, then online again.
+4. **Post-checks** with throwaway ticket IDs:
+   - **Reassign:** assign a test ticket with no paths to a busy worker, so it stays queued, and
+     reassign it to another worker from the ticket detail. History shows `ticket_reassigned`, and
+     the new worker runs it. A ticket with `paths` that overlap another worker's lease gets a 409
+     with the conflicts. Do not force on production unless the operator asks for it;
+   - **Cancel:** cancel a queued test ticket with a reason. It shows the `cancelled` pill and no
+     Acknowledge button, the **Cancelled** chip counts it as today, and History shows
+     `ticket_cancelled` (plus `lease_released (cancelled)` when it had paths). Its ID cannot be
+     assigned again, so use a new ID for new work;
+   - **Coordinator:** `list_workers` gives each worker `state` and `stopped_at`. A
+     `reassign_task` or `cancel_task` on a running ticket is refused with 409;
+   - **Worker state:** after `systemctl --user stop` of one idle worker unit, its card and
+     `/api/overview` show `state: "stopped"` with `stopped_at`, live, and no `worker_offline`
+     notice is sent. After `systemctl --user start`, it is `online` again;
+   - **No leftovers:** after that stop, no agent process is left without its adapter. Each
+     adapter marks its agents with `CLAUDE_WORKER_SESSION_TAG` in their environment. This prints
+     the marked processes whose parent is neither marked nor an adapter, so it prints nothing
+     when all is well. A running adapter's own agents, such as an idle Codex App Server, are
+     not listed:
+
+     ```sh
+     marked() { tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | grep -q '^CLAUDE_WORKER_SESSION_TAG='; }
+     for p in $(pgrep -u "$USER" .); do
+       marked "$p" || continue
+       parent=$(ps -o ppid= -p "$p" | tr -d ' ')
+       marked "$parent" && continue
+       ps -o args= -p "$parent" | grep -q -- '-worker' && continue
+       ps -o pid=,ppid=,args= -p "$p"
+     done
+     ```
    - **Notifier:** after the broker restart, no `worker_offline` notice arrives for workers that
-     reconnected (nothing is evaluated in the first 90 s), and an outage that was already announced
-     before the restart is not announced again.
-4. **Rollback.** Stop the broker, deploy the previous broker commit, then start it. Leave
-   migration 11 and its constraints in place. Tickets cancelled in between stay `cancelled`
-   (acknowledged, leases released); the older code does not know that status.
+     reconnected (nothing is evaluated in the first 90 s), and an outage that was already
+     announced before the restart is not announced again.
+5. **Rollback.**
+   - **Broker:** stop the broker, deploy the previous broker commit, then start it. Leave migration
+     11 and its constraints in place; never revert them by hand. Tickets cancelled in between stay
+     `cancelled` (acknowledged, leases released with reason `cancelled`). The older code does not
+     know that status: they may show oddly in its dashboard and lists, but they are finished and
+     need nothing. Do not edit them.
+   - **Plugin:** going back to 0.10.0 only removes `reassign_task` and `cancel_task` from the
+     coordinator's tools. Reconnect with `/mcp`.
+   - **Adapters:** the previous runtime commit works against either broker. Restart the units
+     while idle, as in step 3.
+   - **Upgrading again:** the new broker sees migration 11 as done and starts without migrating.
 
 **Notifier behaviour (Goal 10).** The broker refreshes each connected watcher's `last_seen` every
 60 s (one batched `UPDATE`), so `worker_offline` counts from `last_seen` again and its notice key
@@ -104,7 +149,7 @@ copy all of them together with `requirements.txt`, then check:
 PLUGIN_DIR=/path/to/installed/ticket-channel   # the directory that holds .claude-plugin/plugin.json
 ls "$PLUGIN_DIR"/channel.py "$PLUGIN_DIR"/statusline.py "$PLUGIN_DIR"/oauth.py \
    "$PLUGIN_DIR"/quota_probe.py "$PLUGIN_DIR"/requirements.txt
-grep '"version"' "$PLUGIN_DIR"/.claude-plugin/plugin.json   # "0.10.0"
+grep '"version"' "$PLUGIN_DIR"/.claude-plugin/plugin.json   # "0.11.0"
 ```
 
 ## Prepare a VM

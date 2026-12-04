@@ -437,7 +437,8 @@ function broadcast(type, data) {
 }
 const emit = event => broadcast("event", eventView(event));
 const emitMessage = message => broadcast("message", messageView(message));
-const emitPresence = id => broadcast("presence", workerView(id));
+// As the broker: the SSE presence worker carries availability, state and stopped_at (not leases or queue_depth).
+const emitPresence = id => broadcast("presence", { ...workerView(id), ...availability(id), ...workerState(id) });
 setInterval(() => { for (const response of streams) response.write(": ping\n\n"); }, 25_000).unref();
 
 function record(kind, actor, ticket, data) {
@@ -533,10 +534,11 @@ function reassignConflicts(ticket, worker) {
     .sort((a, b) => a.seq - b.seq).map(t => ({ actor: t.worker, ticket: t.id, paths: t.lease.paths, status: t.status }));
 }
 
+/** As the broker's reassign_task: 400 for the worker and force first, then 404, 409 not queued, same worker, availability, leases. */
 function reassign(id, { worker, force }) {
-  const ticket = queuedTicket(id);
-  if (typeof worker !== "string" || !workerIds.includes(worker)) throw new HttpError(400, "Unknown worker");
+  if (typeof worker !== "string" || !workerIds.includes(worker)) throw new HttpError(400, "Unknown worker ID");
   if (force !== undefined && typeof force !== "boolean") throw new HttpError(400, "force must be a boolean");
+  const ticket = queuedTicket(id);
   if (worker === ticket.worker) throw new HttpError(409, `ticket ${id} is already assigned to ${worker}`);
   const status = availability(worker);
   if (!status.available && force !== true) throw new HttpError(409, `worker unavailable: ${status.reason}`);
@@ -552,7 +554,9 @@ function reassign(id, { worker, force }) {
   }
   const from = ticket.worker;
   ticket.worker = worker;
-  record("ticket_reassigned", "operator", id, { ticket: id, from, to: worker, forced: force === true });
+  // forced is true only when force overrode something (availability or a lease), as the broker records it.
+  record("ticket_reassigned", "operator", id, { ticket: id, from, to: worker, forced: !status.available || conflicts.length > 0 });
+  if (!status.available) record("assign_forced", "operator", id, { worker, reason: status.reason, by: "operator" });
   if (conflicts.length) record("lease_forced", "operator", id, { ticket: id, worker, conflicts });
   emitPresence(from);
   emitPresence(worker);
@@ -560,14 +564,17 @@ function reassign(id, { worker, force }) {
   return ticket;
 }
 
+/** As the broker's cancel_task: cancelled counts as acknowledged, has no result, and its lease is released ("cancelled"). */
 function cancelTicket(id, { reason }) {
+  if (typeof reason !== "string" || !reason.trim() || [...reason].length > 500) throw new HttpError(400, "Invalid or missing text field");
   const ticket = queuedTicket(id);
-  const text = typeof reason === "string" ? reason.trim() : "";
-  if (!text || text.length > 500) throw new HttpError(400, "Expected a reason of 1 to 500 characters");
   ticket.status = "cancelled";
-  ticket.finished_at = Date.now();
-  releaseLease(ticket, "operator", "cancelled");
-  record("ticket_cancelled", "operator", id, { ticket: id, worker: ticket.worker, reason: text, by: "operator" });
+  ticket.finished_at = ticket.acked_at = Date.now();
+  ticket.acknowledged = 1;
+  record("ticket_cancelled", "operator", id, { ticket: id, worker: ticket.worker, reason, by: "operator" });
+  if (releaseLease(ticket, "operator", "cancelled")) {
+    record("lease_released", "operator", id, { ticket: id, worker: ticket.worker, reason: "cancelled" });
+  }
   emitPresence(ticket.worker);
   return ticket;
 }
@@ -725,6 +732,7 @@ function overview() {
     running: all.filter(t => t.status === "running").length,
     done_today: all.filter(t => t.status === "done" && t.finished_at >= today).length,
     failed_today: all.filter(t => t.status === "failed" && t.finished_at >= today).length,
+    cancelled_today: all.filter(t => t.status === "cancelled" && t.finished_at >= today).length, // g10 admin
     awaiting_ack: all.filter(t => ["done", "failed"].includes(t.status) && !t.acknowledged).length,
   };
   const attention = [];
@@ -1320,9 +1328,9 @@ async function api(request, response, url) {
   match = path.match(/^\/api\/tickets\/([^/]+)\/ack$/);
   if (match && method === "POST") return send(response, 200, ticketView(acknowledge(decodeURIComponent(match[1]))));
   match = path.match(/^\/api\/tickets\/([^/]+)\/reassign$/); // g10 admin
-  if (match && method === "POST") return send(response, 200, { ticket: ticketView(reassign(decodeURIComponent(match[1]), await readJson(request))) });
+  if (match && method === "POST") return send(response, 200, ticketView(reassign(decodeURIComponent(match[1]), await readJson(request))));
   match = path.match(/^\/api\/tickets\/([^/]+)\/cancel$/); // g10 admin
-  if (match && method === "POST") return send(response, 200, { ticket: ticketView(cancelTicket(decodeURIComponent(match[1]), await readJson(request))) });
+  if (match && method === "POST") return send(response, 200, ticketView(cancelTicket(decodeURIComponent(match[1]), await readJson(request))));
   match = path.match(/^\/api\/tickets\/([^/]+)\/release-lease$/);
   if (match && method === "POST") {
     const ticket = tickets.get(decodeURIComponent(match[1]));

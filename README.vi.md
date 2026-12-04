@@ -61,7 +61,7 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.10.0 cho bản này).
+**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.11.0 cho bản này).
 
 **Các file của plugin.** `channel.py` import `statusline.py`, `oauth.py` và `quota_probe.py` từ chính thư mục của nó, nên thư mục plugin đã cài (thư mục chứa `.claude-plugin/plugin.json`) phải có `statusline.py` cạnh `channel.py`, cùng hai file kia và `requirements.txt`. Cài qua marketplace sẽ chép cả repo. Nếu chép tay file vào thư mục plugin thì chép đủ tất cả: thiếu `statusline.py` thì watcher dừng ngay khi khởi động với `ModuleNotFoundError: No module named 'statusline'` và `/mcp` báo lỗi. Cũng chính `statusline.py` này là lệnh status line để đếm token ([Token usage](#token-usage)).
 
@@ -205,6 +205,15 @@ Một ticket có thể khai báo các file nó sẽ sửa: `assign_task` nhận 
 - **Vẫn được phép:** worker đang giữ lease được nhận ticket tiếp nối. `force: true` vẫn giao và được ghi lại thành sự kiện `lease_forced`.
 - **Giải phóng:** dùng `release_lease`, hoặc nút **Release** trên dashboard, để giải phóng lease sau khi merge. Tab **Leases** liệt kê các lease đang hiệu lực, và thẻ worker hiện lease cùng hàng đợi của từng worker.
 - **Tài liệu:** chính sách, quy tắc glob và mọi trường API có trong [docs/leases.md](docs/leases.md) (tiếng Anh). Migration 10 thêm bảng `ticket_leases`.
+
+## Giao lại hoặc hủy ticket đang chờ
+
+Plugin 0.11.0 cho coordinator hai tool mới. Trong chi tiết ticket, dashboard có hai thao tác tương ứng: **Reassign…** và **Cancel ticket…**.
+- **`reassign_task {id, worker, force?}`** chuyển một ticket đang chờ sang một worker khác đang sẵn sàng. Lease file đi theo ticket và được kiểm tra 409 như `assign_task`. `force: true` bỏ qua các kiểm tra đó và được ghi lại. Sự kiện là `ticket_reassigned`.
+- **`cancel_task {id, reason}`** kết thúc một ticket đang chờ với trạng thái `cancelled`. Ticket đã hủy là trạng thái cuối, được tính là đã acknowledge, không có kết quả, và lease của nó được giải phóng. Không dùng lại được ID của nó. Sự kiện là `ticket_cancelled`, và Overview đếm `cancelled_today`.
+- **Ticket đang chạy** bị từ chối với 409: hãy dùng **Stop** trong Chat.
+- **Trạng thái worker:** `list_workers`, `/api/overview` và luồng sự kiện của dashboard cho mỗi worker `state` (`online`, `stopped` hoặc `offline`) và `stopped_at`. Worker đã dừng sạch và giải phóng phiên hiện "Stopped (session released)" và không bị báo offline.
+- **Migration 11** thêm trạng thái `cancelled`. Hãy dừng broker trước khi nó chạy; xem [runbook Goal 10](deploy/systemd/README.md#goal-10-deploy-order-reassign-cancel-worker-state) (tiếng Anh).
 
 ## Mức dùng gói trên dashboard
 

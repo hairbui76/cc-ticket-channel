@@ -28,7 +28,7 @@ const STATUSES = [
   { value: "awaiting_ack", label: "Awaiting ack", count: c => c.awaiting_ack },
   { value: "done", label: "Done", count: c => c.done_today, suffix: " today" },
   { value: "failed", label: "Failed", count: c => c.failed_today, suffix: " today" },
-  { value: "cancelled", label: "Cancelled" }, // g10 admin
+  { value: "cancelled", label: "Cancelled", count: c => c.cancelled_today, suffix: " today" }, // g10 admin
 ];
 const REASONS = { failed: "Failed", awaiting_ack: "Awaiting ack", long_running: "Long running", worker_offline: "Worker offline" };
 
@@ -888,6 +888,7 @@ function timelineItems(detail) {
       finished: `Finished as ${d.status ?? "?"}`,
       acked: `Acknowledged by ${name(event.actor)}`,
       stop: `Operator asked ${name(d.worker ?? detail.ticket.worker)} to stop`,
+      assign_forced: `Forced onto ${name(d.worker ?? detail.ticket.worker)} by ${name(d.by ?? event.actor)}: ${d.reason ?? "?"}`, // g10 admin: a forced reassign
     }[event.kind] ?? leasesUI.eventText(event) ?? adminUI.eventText(event) ?? `${event.kind} (${name(event.actor)})`; // g8 leases: eventText
     items.push({ at: event.at, kind: event.kind, status: d.status, text });
   }
@@ -937,7 +938,8 @@ function renderDetail() {
     h("div", { class: "actions" },
       needsAck(ticket) ? h("button", { class: "button primary small", type: "button", text: "Acknowledge", // g10 admin: needsAck
         onClick: event => acknowledge(ticket.id, event.currentTarget) }) : null,
-      finished && ticket.acknowledged ? h("span", { class: "muted small" }, "Acknowledged ", timeElement(ticket.acked_at)) : null,
+      ticket.status === "cancelled" ? h("span", { class: "muted small" }, "Cancelled ", timeElement(ticket.finished_at)) // g10 admin: no ack
+        : finished && ticket.acknowledged ? h("span", { class: "muted small" }, "Acknowledged ", timeElement(ticket.acked_at)) : null,
       ...adminUI.detailButtons(ticket), // g10 admin: Reassign… and Cancel ticket… on a queued ticket
       h("button", { class: "button small", type: "button", text: "Retry as new ticket",
         onClick: () => openTicketDialog({ id: retryId(ticket.id), worker: ticket.worker, body: ticket.body }) }),
