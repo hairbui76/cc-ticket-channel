@@ -881,3 +881,67 @@ dialog p { margin: 0; }
   from { transform: translateX(-100%); }
   to { transform: translateX(0); }
 }
+
+/* Token statistics and operator price editor */
+.token-toolbar { margin: 0; }
+.token-toolbar h2 { font-size: 1.15rem; }
+.token-kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
+.token-kpi { display: grid; align-content: start; gap: 2px; overflow-wrap: anywhere; }
+.token-kpi strong { font-size: 1.45rem; font-variant-numeric: tabular-nums; }
+.token-legend { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0; }
+.token-series { min-width: 0; overflow-wrap: anywhere; }
+.token-series svg { flex: none; }
+.token-series[aria-pressed="false"] { text-decoration: line-through; color: var(--ink-2); }
+.token-chart { border: 1px solid var(--line); border-radius: 6px; }
+.token-chart svg { display: block; }
+.token-chart-grid { stroke: var(--line); stroke-width: 1px; }
+.token-axis { fill: var(--ink-2); font-size: 11px; }
+.token-day-hit { cursor: crosshair; }
+.token-day-hit:focus-visible { outline-offset: -2px; }
+.token-chart-card summary { cursor: pointer; display: list-item; margin-top: 6px; color: var(--accent); }
+.token-table :is(th, td), .token-breakdown :is(th, td) { white-space: nowrap; }
+.token-breakdown tbody th { padding: 10px 12px; text-align: left; font-weight: 550; }
+.token-footnote { margin: 8px 0 0; }
+.token-top-tickets { margin: 0; padding-inline-start: 24px; }
+.token-top-tickets li { padding-block: 2px; }
+.token-top-tickets a { display: inline-flex; align-items: center; overflow-wrap: anywhere; }
+.token-top-tickets li > span { margin-inline-start: 10px; }
+.token-idle { border-top: 1px solid var(--line); padding-top: 8px; margin: 8px 0 0; }
+.token-detail-values {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; margin: 8px 0 0;
+  font-size: 0.9rem; font-variant-numeric: tabular-nums;
+}
+.token-detail-values dd { margin: 0; text-align: right; }
+.settings-links { display: flex; flex-wrap: wrap; gap: 4px; }
+.settings-links a { text-decoration: none; }
+.settings-links a[aria-current="page"] { background: var(--accent-soft); color: var(--ink); }
+#token-price-fields, .token-price-row { margin: 0; min-width: 0; padding: 0; border: 0; }
+.token-price-row { border-top: 1px solid var(--line); padding-block: 8px 12px; }
+.token-price-row legend { font-weight: 650; max-width: 100%; overflow-wrap: anywhere; }
+.token-price-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr)); gap: 8px; margin-bottom: 8px; }
+.token-price-grid label { min-width: 0; }
+.token-price-grid label span { display: block; margin-bottom: 3px; }
+.token-price-grid input { min-width: 0; }
+
+@media (width < 720px) {
+  #app .token-kpis { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; }
+  #app .token-kpi { grid-column: span 2; min-height: 64px; padding: 6px 8px; }
+  #app .token-kpi-money { grid-column: span 3; }
+  #app .token-kpi strong { font-size: 1.18rem; }
+  #app .token-top-tickets a { min-height: 44px; min-width: 44px; }
+  #worker-cards { grid-auto-rows: auto; }
+  #worker-cards .availability { grid-template-rows: auto; }
+  #worker-cards .availability:not(:has(.availability-badge, .availability-note:not(:empty))),
+  #worker-cards .availability-note:empty,
+  #worker-cards .availability-line:not(:has(.availability-badge)) { display: none; }
+  #worker-cards .usage-body { min-height: 0; align-items: start; }
+}
+@media (max-width: 640px) {
+  .ticket-table td.cell-tokens { grid-column: 2; justify-self: end; }
+  .ticket-table td.cell-tokens::after { content: " tokens"; }
+  .ticket-table td.cell-tokens.no-tokens { display: none; }
+}
+@media (max-width: 520px) {
+  .token-price-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .token-price-grid label:first-child { grid-column: 1 / -1; }
+}

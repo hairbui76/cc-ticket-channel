@@ -9,6 +9,7 @@ import {
   modelConfigChange, modelConfigOptions, modelConfigSelection, modelConfigStatus,
   isAutonomous, notificationSettingsFromForm, telegramChatType, telegramCountdown, telegramErrorText, telegramFailureText, telegramPairingHref, telegramRecipientLabel,
   dashboardSection, drawerFocusTarget, drawerSwipe, mobileDrawerState,
+  formatTokens, formatTokenMoney, pivotTokenDays, ticketTokenMoney, tokenSeriesColor, tokenShare,
 } from "./logic.js";
 
 const $ = id => document.getElementById(id);
@@ -410,6 +411,7 @@ function openStream() {
   stream.addEventListener("message", message => onMessage(JSON.parse(message.data)));
   stream.addEventListener("presence", message => onPresence(JSON.parse(message.data)));
   stream.addEventListener("usage", message => onUsage(JSON.parse(message.data)));
+  stream.addEventListener("tokens", refreshTokensSoon);
 }
 
 const refreshOverviewSoon = debounce(() => loadOverview().catch(fail), 400);
@@ -537,7 +539,9 @@ async function refreshAll() {
   if (state.view === "tickets") tasks.push(loadTickets(true));
   if (state.tickets.selected) tasks.push(loadDetail(state.tickets.selected));
   if (state.view === "history") tasks.push(loadHistory(true));
-  if (state.view === "settings") {
+  if (state.view === "usage") tasks.push(loadTokens());
+  if (state.view === "settings" && !$("settings-prices").hidden) tasks.push(loadTokenPrices());
+  else if (state.view === "settings") {
     tasks.push(loadNotifications());
     if ($("notification-log").open) tasks.push(loadNotificationLog());
   }
@@ -554,7 +558,15 @@ function route() {
   const { id: view, label } = dashboardSection(location.hash);
   const [, ...rest] = location.hash.replace(/^#/, "").split("/");
   const argument = rest.length ? decodeURIComponent(rest.join("/")) : null;
-  if (state.view === "settings" && view !== "settings") leaveNotificationSettings();
+  const prices = view === "settings" && argument === "prices";
+  if (state.view === "settings" && (view !== "settings" || prices)) leaveNotificationSettings();
+  if (state.view === "usage" && view !== "usage") { tokenView.request++; hideTooltip(); }
+  $("settings-prices").hidden = !prices;
+  $("settings-notifications").hidden = prices;
+  for (const [id, selected] of [["settings-prices-link", prices], ["settings-notifications-link", !prices]]) {
+    if (selected) $(id).setAttribute("aria-current", "page");
+    else $(id).removeAttribute("aria-current");
+  }
   state.view = view;
   $("mobile-title").textContent = `Ticket broker · ${label}`;
   if (MOBILE.matches) {
@@ -579,7 +591,10 @@ function route() {
     selectPeer(argument).catch(fail);
   } else if (state.view === "history") {
     loadHistory(true).catch(fail);
+  } else if (state.view === "usage") {
+    loadTokens();
   } else if (state.view === "settings") {
+    if (prices) { loadTokenPrices(); return; }
     if (notifications.data) renderTelegramPairing();
     loadNotifications();
     if ($("notification-log").open) loadNotificationLog();
@@ -803,6 +818,9 @@ function renderTickets() {
       h("td", { class: "cell-status" }, statusPill(ticket.status)),
       h("td", { class: "cell-assigned num hide-narrow" }, ticket.created_at ? timeElement(ticket.created_at) : "—"),
       h("td", { class: "cell-duration num hide-narrow", text: duration(ticket.claimed_at, ticket.finished_at) }),
+      h("td", { class: `cell-tokens num${ticket.tokens ? "" : " no-tokens"}`,
+        "aria-label": ticket.tokens ? `${formatTokens(ticket.tokens.total)} tokens` : undefined,
+        title: ticket.tokens ? `${formatTokens(ticket.tokens.total)} tokens` : undefined, text: formatTokens(ticket.tokens?.total, true) }),
       // A queued or running ticket has no result line on the phone card (the table keeps "—").
       h("td", { class: hasResult(ticket) ? "result-cell" : "result-cell no-result" }, resultCell(ticket)));
   }));
@@ -882,6 +900,7 @@ function renderDetail() {
         h("div", { class: "detail-meta" }, statusPill(ticket.status), h("span", {}, "Worker ", h("strong", { text: name(ticket.worker) })),
           ticket.created_at ? h("span", {}, "Assigned ", timeElement(ticket.created_at)) : h("span", { text: "Legacy ticket, no times" }))),
       h("button", { class: "button ghost small", type: "button", "aria-label": "Close details", text: "Close", onClick: () => go("#tickets") })),
+    ticketTokenBreakdown(ticket.tokens),
     h("section", {}, h("h4", { text: "Body" }), h("pre", { class: "box", text: ticket.body })),
     finished ? h("section", {}, h("h4", { text: "Result" }), h("pre", { class: "box", text: ticket.result ?? "(none)" })) : null,
     h("section", {}, h("h4", { text: "Timeline" }), timeline.length
@@ -1882,7 +1901,7 @@ const notifications = {
   data: null, request: 0, logRequest: 0, poll: null, clock: null, expired: false, busy: false, draft: false,
 };
 
-const settingsVisible = () => state.view === "settings" && !$("app").hidden;
+const settingsVisible = () => state.view === "settings" && !$("app").hidden && !$("settings-notifications").hidden;
 const notificationForm = $("notification-settings-form");
 const notificationField = name => notificationForm.elements.namedItem(name);
 
@@ -2206,6 +2225,335 @@ async function loadNotificationLog() {
 
 $("notification-log").addEventListener("toggle", event => {
   if (settingsVisible() && event.currentTarget.open) loadNotificationLog();
+});
+
+// ------------------------------------------------------------------ token statistics
+
+const TOKEN_COLUMNS = [
+  ["input", "Input"], ["cached_input", "Cached read"], ["cache_creation", "Cache write"],
+  ["output", "Output"], ["reasoning", "Reasoning"], ["total", "Total"],
+];
+const TOKEN_RANGES = { "24h": "Last 24 hours", "7d": "Last 7 days", "30d": "Last 30 days", all: "All time" };
+const PRICE_MISSING = "No list price is set for those models.";
+const tokenZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+const tokenView = { request: 0, chart: null, breakdown: null, ascending: false, hiddenSeries: { actor: new Set(), model: new Set() } };
+
+const tokenLabel = (key, by) => key == null ? (by === "actor" ? "Unknown worker" : "Unknown model")
+  : by === "actor" ? name(key) : key;
+
+function tokenMoneyNode(value) {
+  return value == null
+    ? h("span", { text: "—", title: PRICE_MISSING, role: "img", "aria-label": PRICE_MISSING })
+    : h("span", { text: formatTokenMoney(value) });
+}
+
+function ticketTokenBreakdown(tokens) {
+  if (!tokens) return null;
+  const cost = ticketTokenMoney(tokens);
+  return h("section", { class: "ticket-tokens", "aria-label": "Ticket token usage" },
+    h("h4", { text: "Token usage" }),
+    h("dl", { class: "token-detail-values" },
+      ...TOKEN_COLUMNS.map(([key, label]) => [h("dt", { text: label }), h("dd", { text: formatTokens(tokens[key]) })]),
+      h("dt", { text: cost.label }), h("dd", {}, tokenMoneyNode(cost.value))));
+}
+
+function renderTokenKpis({ totals, kpi, range }) {
+  const tiles = [["Tokens today", kpi.today], ["Tokens · 7 days", kpi.d7], ["Tokens · 30 days", kpi.d30]];
+  const cards = tiles.map(([label, value]) => h("div", { class: "card token-kpi" },
+    h("span", { class: "muted small", text: label }), h("strong", { text: formatTokens(value, true), title: formatTokens(value) })));
+  for (const [label, value] of [["Spent (API key)", totals.spent_usd], ["API-equivalent (estimate)", totals.api_equivalent_usd]]) {
+    cards.push(h("div", { class: "card token-kpi token-kpi-money" }, h("span", { class: "muted small", text: label }),
+      h("strong", {}, tokenMoneyNode(value)), h("span", { class: "muted small", text: TOKEN_RANGES[range] ?? "" })));
+  }
+  $("token-kpis").replaceChildren(...cards);
+}
+
+function tokenChartTable(days, visible, by) {
+  const head = h("thead", {}, h("tr", {}, ["Day", ...visible.map(key => tokenLabel(key, by)), "Total shown"].map(text => h("th", { scope: "col", text }))));
+  const rows = days.map(day => h("tr", {}, h("th", { scope: "row", text: day.day }),
+    ...visible.map(key => h("td", { class: "num", text: formatTokens(day.values.get(key) ?? 0) })),
+    h("td", { class: "num", text: formatTokens(visible.reduce((sum, key) => sum + (day.values.get(key) ?? 0), 0)) })));
+  return h("table", { class: "table token-table" },
+    h("caption", { class: "sr-only", text: "Daily tokens for visible series" }),
+    head, h("tbody", {}, rows));
+}
+
+function showTokenTooltip(anchor, day, segment, by) {
+  const tooltip = $("tooltip");
+  const label = segment ? tokenLabel(segment.key, by) : "No visible tokens";
+  tooltip.replaceChildren(h("div", { class: "tt-title", text: day.day }),
+    h("div", { class: "tt-row", text: `${label} · ${formatTokens(segment?.value ?? 0)} tokens` }),
+    h("div", { class: "tt-row", text: `Day total · ${formatTokens(day.total)} tokens` }));
+  tooltip.hidden = false;
+  const anchorBox = anchor.getBoundingClientRect();
+  const box = tooltip.getBoundingClientRect();
+  tooltip.style.left = `${Math.min(innerWidth - box.width - 8, Math.max(8, anchorBox.left + (anchorBox.width - box.width) / 2))}px`;
+  tooltip.style.top = `${Math.max(8, Math.min(innerHeight - box.height - 8, anchorBox.top + 8))}px`;
+}
+
+function tokenDayHit(chart, day, segments, by, x, y, width, height) {
+  const label = segment => `${day.day}. ${segment ? `${tokenLabel(segment.key, by)}, ${formatTokens(segment.value)} tokens.` : "No visible tokens."} Day total ${formatTokens(day.total)} tokens.`;
+  const hit = svg("rect", { class: "token-day-hit", x, y, width, height, fill: "transparent",
+    tabindex: 0, role: "img", "aria-label": label(segments[0]), "data-token-day": day.day });
+  let index = 0;
+  const reveal = () => {
+    hit.setAttribute("aria-label", label(segments[index]));
+    showTokenTooltip(hit, day, segments[index], by);
+  };
+  hit.addEventListener("focus", reveal);
+  hit.addEventListener("blur", hideTooltip);
+  hit.addEventListener("click", reveal);
+  hit.addEventListener("pointerleave", () => { if (document.activeElement !== hit) hideTooltip(); });
+  hit.addEventListener("pointermove", event => {
+    const bounds = hit.getBoundingClientRect();
+    const chartY = y + (event.clientY - bounds.top) * height / bounds.height;
+    const hovered = segments.findIndex(segment => chartY >= segment.top && chartY <= segment.bottom);
+    if (hovered >= 0) index = hovered;
+    reveal();
+  });
+  hit.addEventListener("keydown", event => {
+    if (event.key === "Escape") hideTooltip();
+    if (!["ArrowUp", "ArrowDown"].includes(event.key) || !segments.length) return;
+    event.preventDefault();
+    index = (index + (event.key === "ArrowUp" ? 1 : -1) + segments.length) % segments.length;
+    reveal();
+  });
+  chart.append(hit);
+}
+
+function renderTokenChart() {
+  const data = tokenView.chart;
+  if (!data) return;
+  const by = data.by ?? $("token-by").value;
+  const hidden = tokenView.hiddenSeries[by];
+  const { series, days } = pivotTokenDays(data.rows);
+  const visible = series.filter(key => !hidden.has(key));
+  const legend = $("token-legend");
+  const legendFocus = legend.contains(document.activeElement) ? document.activeElement.dataset.tokenSeries : null;
+  legend.replaceChildren(...series.map(key => h("button", {
+    class: "button ghost small token-series", type: "button", "aria-pressed": String(!hidden.has(key)),
+    dataset: { tokenSeries: key ?? "" },
+    onClick: () => { if (hidden.has(key)) hidden.delete(key); else hidden.add(key); renderTokenChart(); },
+  }, svg("svg", { width: 12, height: 12, "aria-hidden": "true", viewBox: "0 0 12 12" }), tokenLabel(key, by))));
+  [...legend.children].forEach((button, i) => {
+    button.querySelector("svg").append(svg("rect", { width: 12, height: 12, rx: 2, fill: tokenSeriesColor(series[i]) }));
+    if (button.dataset.tokenSeries === legendFocus) button.focus({ preventScroll: true });
+  });
+
+  const container = $("token-chart");
+  const scroll = container.scrollLeft;
+  const activeDay = container.contains(document.activeElement) ? document.activeElement.dataset.tokenDay : null;
+  hideTooltip();
+  $("token-chart-table").replaceChildren(tokenChartTable(days, visible, by));
+  if (!days.length || !visible.length) {
+    container.replaceChildren(h("p", { class: "empty", text: days.length ? "Choose a series to show in the chart." : "No tokens in this range." }));
+    return;
+  }
+
+  const height = 230, top = 12, bottom = height - 28, left = 58, right = 8;
+  const width = Math.max(container.clientWidth, 360, left + days.length * 46 + right);
+  const step = (width - left - right) / days.length;
+  const barWidth = Math.min(64, step - 16);
+  const peak = Math.max(1, ...days.map(day => visible.reduce((sum, key) => sum + (day.values.get(key) ?? 0), 0)));
+  const scale = 10 ** Math.floor(Math.log10(peak / 4));
+  const tick = [1, 2, 2.5, 5, 10].find(value => value * scale * 4 >= peak) * scale;
+  const max = tick * 4;
+  const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, width, height, role: "group", "aria-label": "Stacked daily token bars" });
+  chart.style.minWidth = `${width}px`;
+  for (let index = 0; index <= 4; index++) {
+    const y = bottom - (bottom - top) * index / 4;
+    chart.append(svg("line", { x1: left, x2: width - right, y1: y, y2: y, class: "token-chart-grid" }));
+    const text = svg("text", { x: left - 6, y: y + 4, "text-anchor": "end", class: "token-axis" });
+    text.textContent = formatTokens(tick * index, true);
+    chart.append(text);
+  }
+  chart.append(svg("line", { x1: left, x2: left, y1: top, y2: bottom, class: "token-chart-grid" }));
+  days.forEach((day, index) => {
+    const x = left + index * step;
+    let y = bottom;
+    const segments = [];
+    for (const key of visible) {
+      const value = day.values.get(key) ?? 0;
+      if (!value) continue;
+      const size = value / max * (bottom - top);
+      chart.append(svg("rect", { x: x + (step - barWidth) / 2, y: y - size, width: barWidth, height: size,
+        fill: tokenSeriesColor(key), "data-token-series": key ?? "", "aria-hidden": "true" }));
+      segments.push({ key, value, top: y - size, bottom: y });
+      y -= size;
+    }
+    const text = svg("text", { x: x + step / 2, y: height - 10, "text-anchor": "middle", class: "token-axis" });
+    text.textContent = day.day.slice(5);
+    chart.append(text);
+    tokenDayHit(chart, day, segments, by, x, top, step, bottom - top);
+  });
+  container.replaceChildren(chart);
+  container.scrollLeft = scroll;
+  if (activeDay) [...chart.querySelectorAll(".token-day-hit")].find(hit => hit.dataset.tokenDay === activeDay)?.focus({ preventScroll: true });
+}
+
+function renderTokenBreakdown() {
+  const data = tokenView.breakdown;
+  if (!data) return;
+  $("token-group-heading").textContent = { actor: "Worker", account: "Account", model: "Model" }[data.group];
+  $("token-total-heading").setAttribute("aria-sort", tokenView.ascending ? "ascending" : "descending");
+  $("token-sort").textContent = tokenView.ascending ? "Total ↑" : "Total ↓";
+  const rows = [...data.rows].sort((a, b) => tokenView.ascending ? a.total - b.total : b.total - a.total);
+  $("token-breakdown-rows").replaceChildren(...(rows.length ? rows.map(row => h("tr", {},
+    h("th", { scope: "row", text: row.label ?? row.key ?? "Unknown" }),
+    ...TOKEN_COLUMNS.map(([key]) => h("td", { class: "num", text: formatTokens(row[key]) })),
+    h("td", { class: "num", text: tokenShare(row.total, data.totals.total) }),
+    h("td", { class: "num" }, tokenMoneyNode(row.spent_usd)),
+    h("td", { class: "num" }, tokenMoneyNode(row.api_equivalent_usd))))
+    : [h("tr", {}, h("td", { colspan: 10, class: "empty", text: "No tokens in this range." }))]));
+}
+
+function renderTokenTickets(data) {
+  const tickets = data.rows.filter(row => row.key != null).sort((a, b) => b.total - a.total).slice(0, 20);
+  $("token-tickets").replaceChildren(...(tickets.length ? tickets.map(row => h("li", {},
+    h("a", { href: `#tickets/${encodeURIComponent(row.key)}`, text: row.key }),
+    h("span", { class: "num", text: formatTokens(row.total), title: "Tokens" })))
+    : [h("li", { class: "muted", text: "No ticket-attributed tokens in this range." })]));
+  const idle = data.rows.find(row => row.key == null);
+  $("token-idle").hidden = false;
+  $("token-idle").textContent = idle ? `Chat/idle · ${formatTokens(idle.total)} tokens` : "Chat/idle · —";
+}
+
+async function loadTokens() {
+  const request = ++tokenView.request;
+  const range = $("token-range").value;
+  const by = $("token-by").value;
+  const group = $("token-group").value;
+  $("view-usage").setAttribute("aria-busy", "true");
+  const read = (group, by) => api(`/api/tokens${query({ range, group, by, tz: tokenZone })}`);
+  try {
+    const [chart, breakdown, tickets] = await Promise.all([read("day", by), read(group), read("ticket")]);
+    if (request !== tokenView.request || state.view !== "usage" || $("app").hidden) return;
+    $("token-load-error").hidden = true;
+    tokenView.breakdown = breakdown;
+    tokenView.chart = chart;
+    renderTokenKpis(breakdown);
+    renderTokenChart();
+    renderTokenBreakdown();
+    renderTokenTickets(tickets);
+  } catch (error) {
+    if (request !== tokenView.request || state.view !== "usage" || $("app").hidden) return;
+    $("token-load-error").textContent = error.message;
+    $("token-load-error").hidden = false;
+  } finally {
+    if (request === tokenView.request) $("view-usage").setAttribute("aria-busy", "false");
+  }
+}
+
+for (const id of ["token-range", "token-by", "token-group"]) $(id).addEventListener("change", loadTokens);
+$("token-sort").addEventListener("click", () => { tokenView.ascending = !tokenView.ascending; renderTokenBreakdown(); });
+$("token-chart").addEventListener("scroll", hideTooltip, { passive: true });
+window.addEventListener("resize", debounce(() => { if (state.view === "usage") renderTokenChart(); }, 120));
+
+const refreshTokensSoon = debounce(() => {
+  if (state.view === "usage") loadTokens();
+  if (state.view === "tickets") {
+    refreshTicketsSoon();
+    if (state.tickets.selected) loadDetail(state.tickets.selected).catch(fail);
+  }
+}, 350);
+
+// ------------------------------------------------------------------ token prices
+
+const PRICE_FIELDS = [
+  ["input", "Input"], ["output", "Output"], ["cache_read", "Cache read"],
+  ["cache_write", "Cache write 5m"], ["cache_write_1h", "Cache write 1h"],
+];
+const priceEditor = { loaded: false, loading: false, saving: false };
+
+function priceControl(name, label, value, type = "number") {
+  const input = h("input", { name, type, min: type === "number" ? "0" : undefined, step: "any",
+    maxlength: type === "text" ? 101 : undefined, autocomplete: "off" });
+  input.value = value ?? "";
+  return h("label", {}, h("span", { text: label }), input);
+}
+
+function priceRow(price = {}) {
+  const remove = h("button", { class: "button danger small", type: "button", text: "Remove price", onClick: () => {
+    remove.closest(".token-price-row").remove();
+    $("token-price-add").focus();
+  } });
+  return h("fieldset", { class: "token-price-row" }, h("legend", { text: price.model ?? "New price" }),
+    h("div", { class: "token-price-grid" },
+      priceControl("model", "Model or prefix*", price.model, "text"),
+      ...PRICE_FIELDS.map(([field, label]) => priceControl(field, label, price[field])),
+      priceControl("threshold_tokens", "Long context threshold", price.long_context?.threshold_tokens),
+      priceControl("long_input", "Long context input", price.long_context?.input),
+      priceControl("long_output", "Long context output", price.long_context?.output)),
+    remove);
+}
+
+function readPriceRows() {
+  return [...$("token-price-rows").children].map((fieldset, index) => {
+    const field = name => fieldset.elements.namedItem(name);
+    const model = field("model").value.trim();
+    const row = { model };
+    const read = (key, label, required = false) => {
+      const input = field(key);
+      if (!input.value && !required && !input.validity.badInput) return null;
+      const value = input.valueAsNumber;
+      if (!Number.isFinite(value) || value < 0) throw new Error(`Row ${index + 1}: ${label} must be a non-negative number.`);
+      return value;
+    };
+    if (!model) throw new Error(`Row ${index + 1}: Enter a model or prefix.`);
+    for (const [key, label] of PRICE_FIELDS) {
+      const value = read(key, label, key === "input" || key === "output");
+      if (value !== null || key === "cache_read") row[key] = value;
+    }
+    if (["threshold_tokens", "long_input", "long_output"].some(key => field(key).value || field(key).validity.badInput)) {
+      const threshold = read("threshold_tokens", "Long context threshold", true);
+      if (!Number.isInteger(threshold) || threshold < 1) throw new Error(`Row ${index + 1}: Long context threshold must be a positive integer.`);
+      row.long_context = { threshold_tokens: threshold, input: read("long_input", "Long context input", true),
+        output: read("long_output", "Long context output", true) };
+    }
+    return row;
+  });
+}
+
+async function loadTokenPrices(force = false) {
+  if (priceEditor.loading || (priceEditor.loaded && !force)) return;
+  priceEditor.loading = true;
+  try {
+    const data = await api("/api/token-prices");
+    $("token-price-rows").replaceChildren(...(Array.isArray(data) ? data : data.prices ?? data.rows).map(priceRow));
+    priceEditor.loaded = true;
+    $("token-price-error").textContent = "";
+  } catch (error) {
+    $("token-price-error").textContent = error.message;
+  } finally {
+    priceEditor.loading = false;
+    $("token-price-fields").disabled = !priceEditor.loaded || priceEditor.saving;
+  }
+}
+
+$("token-price-add").addEventListener("click", () => {
+  const row = priceRow();
+  $("token-price-rows").append(row);
+  row.elements.namedItem("model").focus();
+});
+
+$("token-price-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (!priceEditor.loaded || priceEditor.saving) return;
+  const error = $("token-price-error");
+  error.textContent = "";
+  try {
+    const prices = readPriceRows();
+    priceEditor.saving = true;
+    $("token-price-fields").disabled = true;
+    await api("/api/token-prices", { method: "PUT", body: { prices } });
+    await loadTokenPrices(true);
+    if (!error.textContent) toast("Prices saved");
+  } catch (caught) {
+    error.textContent = caught.message;
+  } finally {
+    priceEditor.saving = false;
+    $("token-price-fields").disabled = !priceEditor.loaded;
+  }
 });
 
 // ------------------------------------------------------------------ mobile navigation

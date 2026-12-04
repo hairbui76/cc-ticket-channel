@@ -250,7 +250,7 @@ addMessage(coordinatorId, "operator", "note", "Operator messaged docs-3 on docs-
 
 const ticketView = t => ({ seq: t.seq, id: t.id, worker: t.worker, body: t.body, status: t.status, result: t.result,
   acknowledged: t.acknowledged, created_at: iso(t.created_at), claimed_at: iso(t.claimed_at),
-  finished_at: iso(t.finished_at), acked_at: iso(t.acked_at) });
+  finished_at: iso(t.finished_at), acked_at: iso(t.acked_at), tokens: ticketTokens(t.id) });
 const eventView = e => ({ ...e, at: iso(e.at) });
 const messageView = m => ({ ...m, at: iso(m.at), delivered_at: iso(m.delivered_at) });
 /** As the broker: a watcher's presence, or for an /mcp pin, active while seen in the last 5 minutes. */
@@ -857,6 +857,208 @@ function setMockModelConfig(actor, { model, effort }) {
   return modelConfigView(actor);
 }
 
+// ---------------------------------------------------------------- token usage and prices
+
+const TOKEN_SEEDS = [
+  { model: "claude-opus-5-5", input: 4, output: 20, cache_read: 0.20 },
+  { model: "claude-sonnet-5-5", input: 2, output: 10, cache_read: 0.10 },
+  { model: "claude-haiku-5-5", input: 0.10, output: 0.50, cache_read: null,
+    long_context: { threshold_tokens: 100000, input: 0.50, output: 2.50 } },
+  { model: "claude-fable-5-2", input: 8, output: 40, cache_read: 0.20 },
+];
+let tokenPrices = structuredClone(TOKEN_SEEDS);
+const TOKEN_ALIASES = {
+  opus: "claude-opus-5-5", "opus[1m]": "claude-opus-5-5", sonnet: "claude-sonnet-5-5",
+  "sonnet[1m]": "claude-sonnet-5-5", haiku: "claude-haiku-5-5", fable: "claude-fable-5-2", "fable[1m]": "claude-fable-5-2",
+};
+const TOKEN_COUNT_FIELDS = ["input", "cached_input", "cache_creation", "output", "reasoning"];
+const TOKEN_TOTAL_FIELDS = ["input", "cached_input", "cache_creation", "output"];
+const TOKEN_PROFILES = [
+  [coordinatorId, "coordinator-api@example.com", "api_key", ["claude-opus-5-5"]],
+  ["worker1", "claude-team@example.com", "subscription", ["claude-sonnet-5-5", "claude-fable-5-2"]],
+  ["worker2", "claude-team@example.com", "subscription", ["claude-haiku-5-5", "claude-sonnet-5-5"]],
+  ["worker1-codex", "codex-builds@example.com", "subscription", ["gpt-6.1"]],
+  ["worker2-codex", "codex-team@example.com", "subscription", ["gpt-6.2"]],
+  ["master-codex", "master@example.com", "subscription", ["gpt-6.2-codex"]],
+  ["worker1-gemini", "gemini@example.com", null, ["gemini-3-pro", "claude-opus-5-5-high"]],
+];
+const tokenEvents = [];
+
+function mockToken(profile, date, seed, ticket = null) {
+  const [actor, account, billing, models] = profile;
+  const model = models[seed % models.length];
+  const input = 26000 + (seed * 9117) % 147000;
+  const cached_input = model === "claude-haiku-5-5" ? 0 : 11000 + (seed * 11479) % 103000;
+  const cache_creation = (seed * 1211) % 19000;
+  const output = 2800 + (seed * 2039) % 14000;
+  const reasoning = model.startsWith("gpt") ? Math.floor(output * 0.22) : null;
+  const cost_source = billing === "api_key" ? "client" : null;
+  const sample = { actor, account, billing, model, at: date, ticket_id: ticket, input, cached_input, cache_creation, output,
+    reasoning, cache_creation_1h: Math.floor(cache_creation / 4), cost_source, cost_usd: null,
+    total: input + cached_input + cache_creation + output };
+  tokenEvents.push(sample);
+  if (cost_source === "client") {
+    tokenEvents.push({ ...sample, input: 0, cached_input: 0, cache_creation: 0, cache_creation_1h: 0, output: 0, reasoning: null,
+      total: 0, cost_usd: (85 + (seed * 17) % 320) / 100 });
+  }
+}
+
+for (let day = 0; day < 36; day++) {
+  TOKEN_PROFILES.forEach((profile, index) => {
+    if (day < 9 || (day + index) % 3 === 0) {
+      mockToken(profile, start - day * 24 * HOUR - (index + 1) * 3 * MINUTE, day * 7 + index);
+    }
+  });
+}
+mockToken(TOKEN_PROFILES[0], start, 173);
+mockToken(TOKEN_PROFILES[1], start, 174);
+const workerProfiles = [
+  ["B", "builds@example.com", "subscription", ["gpt-6.2-codex"]],
+  ["C", "owner@example.com", "subscription", ["claude-sonnet-5-5"]],
+];
+let tokenSeed = 97;
+for (const ticket of tickets.values()) {
+  const profile = workerProfiles.find(([actor]) => actor === ticket.worker);
+  if (profile && ticket.claimed_at) mockToken(profile, ticket.claimed_at + 1000, tokenSeed++, ticket.id);
+}
+const apiTicket = fixture("usage-pricing-review", coordinatorId, "Review the token-price settings", "done",
+  { created: 22, claimed: 20, finished: 15, acked: 14, result: "Reviewed the mock price list." });
+mockToken(TOKEN_PROFILES[0], apiTicket.claimed_at + MINUTE, 153, apiTicket.id);
+
+if (simulate) setInterval(() => {
+  mockToken(TOKEN_PROFILES[3], Date.now(), tokenSeed++);
+  broadcast("tokens", {});
+}, 12_000).unref();
+
+function matchedTokenPrice(model) {
+  if (!model) return null;
+  const id = TOKEN_ALIASES[model] ?? model;
+  const base = id.replace(/-(?:minimal|low|medium|high)$/, "");
+  return tokenPrices.find(row => row.model === id)
+    ?? tokenPrices.find(row => row.model === base)
+    ?? tokenPrices.filter(row => row.model.endsWith("*") && base.startsWith(row.model.slice(0, -1)))
+      .sort((a, b) => b.model.length - a.model.length)[0];
+}
+
+function pricedTokenEvent(event) {
+  if (event.cost_source === "client" && event.billing === "api_key") return event.cost_usd;
+  const price = matchedTokenPrice(event.model);
+  if (!price || (event.cached_input && price.cache_read == null)) return null;
+  const { input, cached_input, cache_creation, cache_creation_1h, output } = event;
+  const tier = price.long_context && input + cached_input + cache_creation > price.long_context.threshold_tokens ? price.long_context : price;
+  const shortWrite = price.cache_write ?? tier.input * 1.25;
+  const longWrite = price.cache_write_1h ?? tier.input * 2;
+  return (input * tier.input + cached_input * (price.cache_read ?? 0) + (cache_creation - cache_creation_1h) * shortWrite
+    + cache_creation_1h * longWrite + output * tier.output) / 1_000_000;
+}
+
+function tokenTotals(events) {
+  const counts = Object.fromEntries(TOKEN_COUNT_FIELDS.map(field => [field, 0]));
+  let spent_usd = null;
+  let api_equivalent_usd = null;
+  let total = 0;
+  for (const event of events) {
+    for (const field of TOKEN_COUNT_FIELDS) counts[field] += event[field] ?? 0;
+    total += event.total;
+    const cost = pricedTokenEvent(event);
+    if (cost === null) continue;
+    if (event.billing === "api_key") spent_usd = (spent_usd ?? 0) + cost;
+    else api_equivalent_usd = (api_equivalent_usd ?? 0) + cost;
+  }
+  return { ...counts, total, events: events.length, spent_usd, api_equivalent_usd };
+}
+
+function ticketTokens(ticket) {
+  const events = tokenEvents.filter(event => event.ticket_id === ticket);
+  if (!events.length) return null;
+  const { events: _count, ...tokens } = tokenTotals(events);
+  return tokens;
+}
+
+function tokensView(query) {
+  const range = query.get("range") ?? "7d";
+  const group = query.get("group") ?? "actor";
+  const by = query.get("by") ?? "actor";
+  const tz = query.get("tz") ?? "UTC";
+  const rangeDays = { "24h": 1, "7d": 7, "30d": 30, all: Infinity };
+  const keys = { actor: "actor", account: "account", model: "model", ticket: "ticket_id" };
+  if (!Object.hasOwn(rangeDays, range) || (!Object.hasOwn(keys, group) && group !== "day") || !["actor", "model"].includes(by)) {
+    throw new HttpError(400, "Invalid token range or grouping");
+  }
+  let date;
+  try { date = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }); }
+  catch { throw new HttpError(400, "Invalid time zone"); }
+  const now = Date.now();
+  const dayKey = ms => date.format(ms);
+  const recent = days => tokenEvents.filter(event => event.at >= now - days * 24 * HOUR && event.at <= now);
+  const events = recent(rangeDays[range]);
+  const totals = tokenTotals(events);
+  const buckets = new Map();
+  const append = (bucket, key, payload) => {
+    if (!bucket.has(key)) bucket.set(key, []);
+    bucket.get(key).push(payload);
+  };
+  let rows;
+  if (group === "day") {
+    for (const event of events) {
+      const day = dayKey(event.at);
+      if (!buckets.has(day)) buckets.set(day, new Map());
+      append(buckets.get(day), event[by], event);
+    }
+    rows = [...buckets].sort(([a], [b]) => a.localeCompare(b)).flatMap(([day, series]) => [...series].map(([key, events]) => {
+      const { total, spent_usd, api_equivalent_usd } = tokenTotals(events);
+      return { day, key, total, spent_usd, api_equivalent_usd };
+    }));
+  } else {
+    for (const event of events) append(buckets, event[keys[group]], event);
+    rows = [...buckets].map(([key, bucket]) => {
+      const metrics = tokenTotals(bucket);
+      return { key, label: key ?? (group === "ticket" ? "chat/idle" : "Unknown"), ...metrics,
+        share: totals.total ? metrics.total / totals.total : 0 };
+    }).sort((a, b) => b.total - a.total);
+    if (group === "ticket") {
+      const idle = rows.find(row => row.key === null);
+      rows = [...rows.filter(row => row.key !== null).slice(0, idle ? 49 : 50), ...(idle ? [idle] : [])].sort((a, b) => b.total - a.total);
+    }
+  }
+  const kpi = {};
+  for (const [label, bucket] of [["today", tokenEvents.filter(event => event.at <= now && dayKey(event.at) === dayKey(now))],
+    ["d7", recent(7)], ["d30", recent(30)]]) {
+    const { total, spent_usd, api_equivalent_usd } = tokenTotals(bucket);
+    kpi[label] = total;
+    kpi[`spent_${label}`] = spent_usd;
+    kpi[`api_equivalent_${label}`] = api_equivalent_usd;
+  }
+  return { range, group, by: group === "day" ? by : null, tz, from: range === "all" ? null : iso(now - rangeDays[range] * 24 * HOUR), to: iso(now),
+    totals, kpi, rows };
+}
+
+function saveMockTokenPrices(prices) {
+  if (!Array.isArray(prices)) throw new HttpError(400, "Expected a prices array");
+  const seen = new Set();
+  const amount = (value, label) => {
+    if (!Number.isFinite(value) || value < 0) throw new HttpError(400, `${label} must be a non-negative number`);
+    return value;
+  };
+  const normalized = prices.map(row => {
+    const model = typeof row?.model === "string" ? row.model.trim() : "";
+    if (!model || model.length > 101 || !/^[^*\p{C}]+\*?$/u.test(model)) throw new HttpError(400, "Invalid model or prefix");
+    if (seen.has(model)) throw new HttpError(400, `Duplicate price for ${model}`);
+    seen.add(model);
+    const price = { model, input: amount(row.input, "Input price"), output: amount(row.output, "Output price"),
+      cache_read: row.cache_read == null ? null : amount(row.cache_read, "Cache read price") };
+    for (const field of ["cache_write", "cache_write_1h"]) if (row[field] != null) price[field] = amount(row[field], field);
+    if (row.long_context != null) {
+      const { threshold_tokens, input, output } = row.long_context;
+      if (!Number.isInteger(threshold_tokens) || threshold_tokens < 1) throw new HttpError(400, "Invalid long-context threshold");
+      price.long_context = { threshold_tokens, input: amount(input, "Long context input"), output: amount(output, "Long context output") };
+    }
+    return price;
+  });
+  tokenPrices = normalized;
+  return tokenPrices;
+}
+
 async function api(request, response, url) {
   const { pathname: path, searchParams: query } = url;
   const method = request.method;
@@ -884,6 +1086,9 @@ async function api(request, response, url) {
   if (path === "/api/notifications" || path.startsWith("/api/notifications/")) return notificationApi(request, response, url);
   if (path === "/api/me" && method === "GET") return send(response, 200, { actor: coordinatorId, label: coordinatorLabel });
   if (path === "/api/model-config" && method === "GET") return send(response, 200, Object.keys(actors).map(modelConfigView));
+  if (path === "/api/tokens" && method === "GET") return send(response, 200, tokensView(query));
+  if (path === "/api/token-prices" && method === "GET") return send(response, 200, tokenPrices);
+  if (path === "/api/token-prices" && method === "PUT") return send(response, 200, saveMockTokenPrices((await readJson(request)).prices));
   if (path === "/api/overview" && method === "GET") return send(response, 200, overview());
   if (path === "/api/tickets" && method === "GET") return send(response, 200, listTickets(query));
   if (path === "/api/tickets" && method === "POST") return send(response, 200, ticketView(assign(await readJson(request))));
