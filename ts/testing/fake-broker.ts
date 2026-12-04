@@ -21,6 +21,8 @@ export class FakeBroker {
   readonly calls: Recorded[] = [];
   /** Every POST /v1/usage, kept apart from tool calls. */
   readonly usage: Recorded[] = [];
+  /** Every POST /v1/model-config, kept apart from tool calls. */
+  readonly modelConfigs: Recorded[] = [];
   /** When set, answers POST /v1/usage instead of {ok: true}. */
   usageHandler?: (body: Record<string, unknown>) => Answer | Promise<Answer>;
   readonly connections: Connection[] = [];
@@ -58,6 +60,12 @@ export class FakeBroker {
         this.notify();
         const custom = await this.usageHandler?.(body);
         return Response.json(custom?.json ?? { ok: true }, { status: custom?.status ?? 200 });
+      }
+      if (url.pathname === "/v1/model-config" && request.method === "POST") {
+        const body = await request.json() as Record<string, unknown>;
+        this.modelConfigs.push({ tool: "model-config", body, headers: pick(request), at: performance.now() });
+        this.notify();
+        return Response.json({ ok: true });
       }
       const match = url.pathname.match(/^\/v1\/tools\/([a-z_]+)$/);
       if (!match || request.method !== "POST") return Response.json({ error: "not found" }, { status: 404 });

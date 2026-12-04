@@ -8,7 +8,8 @@ import { parseArgs } from "node:util";
 import WebSocket from "ws";
 import { accountLabel, codexAccount } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
-import { AppServerExited, CodexSession, type Outcome } from "./codex-app-server";
+import { AppServerExited, CodexSession, modelConfigText, type ModelCatalog, type ModelOption,
+  type ModelSelection, type Outcome } from "./codex-app-server";
 import { parseSandbox, SANDBOX_USAGE, sandboxOptions, type SandboxConfig } from "./codex-sandbox";
 import { UsageReporter, type UsageBody } from "./codex-usage";
 
@@ -86,6 +87,17 @@ type Options = {
 const SESSION_ID = randomUUID();
 const IDLE_REPLY = "No running turn to steer; assign a ticket instead.";
 const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+const modelRequestId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const MODEL_POLL_MS = 60_000;
+const NO_MODEL_OVERRIDE: ModelSelection = { model: null, effort: null };
+type ModelConfigReport = {
+  current: ModelSelection;
+  models: ModelOption[];
+  applies: "next_turn";
+  applied_request_id: string | null;
+  observed_at: string;
+};
+type RequestedModel = { selection: ModelSelection; requestId: string };
 
 /** A claimed ticket. Operator steers wait in `steers` until its turn starts; `stop` skips or interrupts it. */
 type Job = { id: string; stop: boolean; started: boolean; steers: string[]; ended?: SessionEnd };
@@ -185,6 +197,18 @@ class Worker {
   exitCode?: number;
   private abort = new AbortController();
   private signal = this.abort.signal;
+  private modelCatalog?: ModelCatalog;
+  private modelOverride = NO_MODEL_OVERRIDE;
+  private appliedModelRequest: string | null = null;
+  private modelConnection?: WebSocket;
+  private modelDiscovery?: Promise<void>;
+  private modelDiscoveryFailed = false;
+  private modelWork = Promise.resolve();
+  private pendingModelPush?: Promise<void>;
+  private deferredModel?: RequestedModel;
+  private modelPosts = Promise.resolve();
+  private lastModelReport?: string;
+  private modelPostFailed = false;
   /** Called once, when the first WebSocket connection opens. */
   onFirstConnect?: () => void;
   /** A live broker request for fresh account usage. */
@@ -195,6 +219,7 @@ class Worker {
   constructor(private options: Options, private session: CodexSession, external: AbortSignal) {
     if (external.aborted) this.abort.abort();
     else external.addEventListener("abort", () => this.abort.abort(), { once: true });
+    session.onAccountChanged = () => this.refreshModels();
   }
 
   private headers(key: string) {
@@ -254,22 +279,121 @@ class Worker {
    * sent once the session ended, and a pinned-out 409 ends it as any other broker call does.
    */
   async postUsage(body: UsageBody): Promise<void> {
+    await this.postReport("usage", body);
+  }
+
+  private async postReport(path: "usage" | "model-config", body: UsageBody | ModelConfigReport): Promise<void> {
     if (this.ended || this.signal.aborted) return;
     const key = await this.options.credential.get();
     if (this.ended || this.signal.aborted) return;
-    const response = await fetch(new URL("v1/usage", this.options.broker), {
+    const response = await fetch(new URL(`v1/${path}`, this.options.broker), {
       method: "POST", headers: { ...this.headers(key), "content-type": "application/json" },
       body: JSON.stringify(body), redirect: "error", unix: this.options.socket,
       signal: AbortSignal.any([this.signal, AbortSignal.timeout(15000)]),
     });
     if (response.status === 401) this.options.credential.invalidate(key);
-    if (response.ok) {
+    if (response.ok || (path === "model-config" && response.status === 404)) {
       await response.body?.cancel();
       return;
     }
     const error = brokerError(await response.text());
     if (response.status === 409 && error.includes(PINNED)) this.endSession("pinned", error);
     throw new Error(`broker returned HTTP ${response.status}: ${error}`);
+  }
+
+  private validModelOverride(selection: ModelSelection): boolean {
+    const models = this.modelCatalog?.models ?? [];
+    const { model, effort } = selection;
+    if (model !== null && !models.some(entry => entry.option.id === model)) return false;
+    if (effort === null) return true;
+    const { current } = this.session.resolveModel(this.modelCatalog, selection);
+    return models.some(entry => entry.option.id === current.model && entry.option.efforts.includes(effort));
+  }
+
+  /** Catalog reads and pushes are ordered. A slow report to the broker never holds up a turn. */
+  private queueModelWork(step: () => void | Promise<void>): Promise<void> {
+    this.modelWork = this.modelWork.then(async () => {
+      if (!this.ended && !this.signal.aborted) await step();
+    }).catch(() => report("Could not process Codex model configuration."));
+    return this.modelWork;
+  }
+
+  private refreshModels(force = false) {
+    const socket = this.modelConnection;
+    if (!socket || (!force && this.modelDiscovery)) return;
+    const pending = this.queueModelWork(async () => {
+      if (this.modelConnection !== socket) return;
+      try {
+        const catalog = await this.session.readModelCatalog(this.modelCatalog);
+        if (this.modelConnection !== socket) return;
+        this.modelCatalog = catalog;
+        this.modelDiscoveryFailed = false;
+        if (!this.validModelOverride(this.modelOverride)) {
+          report("The active model override is no longer in the Codex catalog. Using the client defaults.");
+          this.modelOverride = NO_MODEL_OVERRIDE;
+          this.appliedModelRequest = null;
+        }
+        if (this.deferredModel) {
+          const request = this.deferredModel;
+          this.deferredModel = undefined;
+          this.applyModelOverride(request);
+        }
+      } catch {
+        if (!this.modelDiscoveryFailed) report("Could not refresh the Codex model catalog.");
+        this.modelDiscoveryFailed = true;
+      }
+      if (this.modelConnection === socket) this.publishModels(force);
+    });
+    this.modelDiscovery = pending;
+    void pending.then(() => { if (this.modelDiscovery === pending) this.modelDiscovery = undefined; });
+  }
+
+  private applyModelOverride(request: RequestedModel) {
+    const { selection, requestId } = request;
+    this.deferredModel = undefined;
+    if (!this.modelCatalog && (selection.model !== null || selection.effort !== null)) {
+      this.deferredModel = request;
+    } else if (!this.validModelOverride(selection)) {
+      report("Ignoring invalid model configuration from the broker.");
+    } else {
+      this.modelOverride = selection;
+      this.appliedModelRequest = requestId;
+    }
+  }
+
+  private applyModelPush(event: Record<string, unknown>) {
+    const pending = this.queueModelWork(() => {
+      const model = modelConfigText(event.model);
+      const effort = modelConfigText(event.effort);
+      if ((event.model !== null && model === null) || (event.effort !== null && effort === null)
+          || typeof event.request_id !== "string" || !modelRequestId.test(event.request_id)) {
+        report("Ignoring invalid model configuration from the broker.");
+      } else {
+        this.applyModelOverride({ selection: { model, effort }, requestId: event.request_id });
+      }
+      this.publishModels(true);
+    });
+    this.pendingModelPush = pending;
+    void pending.then(() => { if (this.pendingModelPush === pending) this.pendingModelPush = undefined; });
+  }
+
+  private publishModels(force: boolean) {
+    const current = this.modelOverride.model !== null || this.modelOverride.effort !== null
+      ? this.modelOverride
+      : this.session.resolveModel(this.modelCatalog, NO_MODEL_OVERRIDE).current;
+    const data = { current, models: this.modelCatalog?.models.map(entry => entry.option) ?? [],
+      applies: "next_turn" as const, applied_request_id: this.appliedModelRequest };
+    const key = JSON.stringify(data);
+    const observed_at = new Date().toISOString();
+    this.modelPosts = this.modelPosts.then(async () => {
+      if (!force && key === this.lastModelReport) return;
+      await this.postReport("model-config", { ...data, observed_at });
+      this.lastModelReport = key;
+      this.modelPostFailed = false;
+    }).catch(() => {
+      if (!this.modelPostFailed && !this.ended && !this.signal.aborted) report("Could not report Codex model configuration.");
+      this.modelPostFailed = true;
+    });
   }
 
   private async reply(body: string, ticket?: string): Promise<void> {
@@ -307,8 +431,10 @@ class Worker {
         let outcome: Outcome | undefined;
         try {
           await this.session.compactIfNeeded();
+          while (!job.stop && this.pendingModelPush) await this.pendingModelPush;
           if (!job.stop) {
-            await this.session.startTurn(id, claim.body, cwd);
+            const { params } = this.session.resolveModel(this.modelCatalog, this.modelOverride);
+            await this.session.startTurn(id, claim.body, cwd, params);
             job.started = true;
             if (job.stop) await this.interruptFor(job);
             else this.serialize(() => this.flushSteers(job));
@@ -447,6 +573,10 @@ class Worker {
     }
     // After the App Server dies the worker accepts no new ticket or operator work.
     if (!this.session.alive) return;
+    if (event.kind === "model_config") {
+      this.applyModelPush(event);
+      return;
+    }
     if (event.kind === "message" || event.kind === "stop") {
       this.consumeOperator(event);
       return;
@@ -474,7 +604,7 @@ class Worker {
     const socketPath = this.options.socket;
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(url, {
-        headers: { ...this.headers(key), "X-Ticket-Capabilities": "usage-refresh",
+        headers: { ...this.headers(key), "X-Ticket-Capabilities": "usage-refresh, model-config",
           ...this.options.account ? { "X-Ticket-Account": this.options.account } : {} },
         handshakeTimeout: 15000, maxPayload: 65536,
         ...(socketPath ? { createConnection: () => createConnection(socketPath) } : {}),
@@ -482,12 +612,16 @@ class Worker {
       const stop = () => ws.terminate();
       this.signal.addEventListener("abort", stop, { once: true });
       let heartbeat: ReturnType<typeof setInterval> | undefined;
+      let modelPoll: ReturnType<typeof setInterval> | undefined;
       let waitingForPong = false;
       ws.on("open", () => {
         report(`Connected as ${this.options.actor}`);
         const first = this.onFirstConnect;
         this.onFirstConnect = undefined;
         first?.();
+        this.modelConnection = ws;
+        this.refreshModels(true);
+        modelPoll = setInterval(() => this.refreshModels(), MODEL_POLL_MS);
         heartbeat = setInterval(() => {
           if (ws.readyState !== WebSocket.OPEN) return;
           if (waitingForPong) ws.terminate();
@@ -526,6 +660,8 @@ class Worker {
       ws.on("close", code => {
         if (code === CLOSE_SESSION_RESET) this.endSession("reset");
         clearInterval(heartbeat);
+        clearInterval(modelPoll);
+        if (this.modelConnection === ws) this.modelConnection = undefined;
         this.signal.removeEventListener("abort", stop);
         resolve();
       });

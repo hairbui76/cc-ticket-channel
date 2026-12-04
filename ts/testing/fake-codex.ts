@@ -36,6 +36,18 @@ const startDelay = Number(process.env.FAKE_CODEX_START_DELAY ?? 800);
 const compactDelay = Number(process.env.FAKE_CODEX_COMPACT_DELAY ?? 0);
 const accountMode = process.env.FAKE_CODEX_ACCOUNT ?? "chatgpt";
 const rateStep = Number(process.env.FAKE_CODEX_RATE_STEP ?? 0);
+const modelDelay = Number(process.env.FAKE_CODEX_MODEL_DELAY ?? 0);
+let failModelList = process.env.FAKE_CODEX_FAIL_MODEL_LIST === "once";
+const configuredModel = process.env.FAKE_CODEX_USE_CATALOG_DEFAULT ? null : "base-model";
+const configuredEffort = configuredModel ? "low" : null;
+const baseModel = { id: "base", model: "base-model", displayName: "Base", description: "", hidden: false, isDefault: true,
+  supportedReasoningEfforts: ["low", "medium", "high"].map(reasoningEffort => ({ reasoningEffort, description: "" })),
+  defaultReasoningEffort: "medium" };
+const alternateModel = { id: "alternate", model: "alternate-model", displayName: "Alternate", description: "", hidden: false,
+  isDefault: false, supportedReasoningEfforts: ["medium", "high"].map(reasoningEffort => ({ reasoningEffort, description: "" })),
+  defaultReasoningEffort: "medium" };
+let models = [baseModel, alternateModel, { id: "plain", model: "plain-model", displayName: "Plain", description: "", hidden: false,
+  isDefault: false, supportedReasoningEfforts: [], defaultReasoningEffort: "none" }];
 let rateReads = 0;
 const RESETS = 1_800_000_000;
 
@@ -71,13 +83,13 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
   else if (method === "thread/start") {
     thread = `thread-${pid}`;
     appendFileSync(threads, thread + "\n");
-    reply({ thread: { id: thread } });
+    reply({ thread: { id: thread }, model: "base-model", reasoningEffort: configuredEffort ?? "medium", modelProvider: "openai" });
   } else if (method === "thread/resume") {
     const known = existsSync(threads) && readFileSync(threads, "utf8").split("\n").includes(params.threadId);
     if (!known) fail(`no rollout found for thread id ${params.threadId}`);
     else {
       thread = params.threadId;
-      reply({ thread: { id: thread } });
+      reply({ thread: { id: thread }, model: "base-model", reasoningEffort: configuredEffort ?? "medium", modelProvider: "openai" });
     }
   } else if (method === "turn/start") {
     if (params.threadId !== thread) { fail("unknown thread"); continue; }
@@ -116,6 +128,17 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       note("compaction/completed");
       send({ method: "turn/completed", params: { threadId: thread, turn: { id: compact, status: "completed", items: [] } } });
     }, compactDelay);
+  } else if (method === "config/read") {
+    reply({ config: { model: configuredModel, model_reasoning_effort: configuredEffort }, origins: {} });
+  } else if (method === "model/list") {
+    if (failModelList) {
+      failModelList = false;
+      fail("model/list temporarily unavailable");
+      continue;
+    }
+    const answer = () => reply({ data: models, nextCursor: null });
+    if (modelDelay) setTimeout(answer, modelDelay);
+    else answer();
   } else if (method.startsWith("account/") && accountMode === "fail") {
     fail(`${method} is unavailable`);
   } else if (method === "account/read") {
@@ -153,6 +176,10 @@ function rateUpdate(used: number) {
 }
 
 function after(body: string) {
+  if (body.includes("new-catalog")) {
+    models = [...models, { ...alternateModel, id: "new", model: "new-model", displayName: "New" }];
+    send({ method: "account/updated", params: { authMode: "chatgpt", planType: "pro" } });
+  }
   if (!running) return;
   if (body.includes("nocredits")) return failTurn("Your workspace is out of credits. Add credits to continue.", "other");
   if (body.includes("quotafail")) {

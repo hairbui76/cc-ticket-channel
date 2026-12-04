@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import { isObject } from "./auth";
+import { isObject, storableText } from "./auth";
 import { DEFAULT_SANDBOX, describeSandbox, threadSandbox, turnSandbox, type SandboxConfig } from "./codex-sandbox";
 
 type Process = ChildProcessByStdio<Writable, Readable, null>;
@@ -15,6 +15,10 @@ export type Outcome = {
   status: "done" | "failed"; result: string; interrupted?: boolean; completed?: boolean;
   failure?: { message: string; codexErrorInfo: unknown };
 };
+export type ModelSelection = { model: string | null; effort: string | null };
+export type ModelOption = { id: string; label: string; efforts: string[]; default_effort: string | null };
+type CatalogEntry = { option: ModelOption; slug: string; isDefault: boolean; defaultEffort: string | null };
+export type ModelCatalog = { models: CatalogEntry[]; configured: ModelSelection };
 type RpcMessage = Record<string, unknown>;
 type Pending = { method: string; resolve: (value: RpcMessage) => void; reject: (error: Error) => void; timer?: ReturnType<typeof setTimeout> };
 type Turn = {
@@ -31,6 +35,34 @@ const DEVELOPER_INSTRUCTIONS = "Handle each broker ticket in the assigned worksp
 /** Compact before the next ticket once the last request used this share of the context window. */
 const COMPACT_AT = 0.8;
 const INTERRUPT_GRACE = 60_000;
+const MODEL_LIST_LIMIT = 100;
+const MODEL_DISCOVERY_TIMEOUT = 5000;
+
+export function modelConfigText(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 && [...value].length <= 100
+    && storableText(value) && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value) ? value : null;
+}
+
+/** Normalize the 0.173 model/list catalog, preserving the preset ID and the turn/start slug. */
+function catalogEntries(data: unknown[]): CatalogEntry[] {
+  const models = new Map<string, CatalogEntry>();
+  for (const item of data.slice(0, MODEL_LIST_LIMIT)) {
+    if (!isObject(item) || item.hidden === true) continue;
+    const id = modelConfigText(item.id);
+    const slug = modelConfigText(item.model);
+    if (!id || !slug || models.has(id)) continue;
+    const supported = Array.isArray(item.supportedReasoningEfforts) ? item.supportedReasoningEfforts : [];
+    const efforts = [...new Set(supported.filter(isObject).map(entry => modelConfigText(entry.reasoningEffort))
+      .filter((effort): effort is string => effort !== null))].slice(0, 10);
+    const defaultEffort = modelConfigText(item.defaultReasoningEffort);
+    models.set(id, {
+      slug, isDefault: item.isDefault === true, defaultEffort,
+      option: { id, label: modelConfigText(item.displayName) ?? id, efforts,
+        default_effort: defaultEffort && efforts.includes(defaultEffort) ? defaultEffort : null },
+    });
+  }
+  return [...models.values()];
+}
 
 /** The App Server process ended. The worker exits instead of starting another session. */
 export class AppServerExited extends Error {}
@@ -89,6 +121,8 @@ export class CodexSession {
   private turns = new Map<string, Turn>();
   private dead?: AppServerExited;
   private thread = "";
+  private threadModel: ModelSelection = { model: null, effort: null };
+  private threadProvider: string | null = null;
   /** False until the thread ID is in the thread file; it is written once the first turn has started. */
   private saved = false;
   private active?: { turnId: string; ticket: string };
@@ -100,6 +134,7 @@ export class CodexSession {
   private sandbox: SandboxConfig;
   /** Receives account/rateLimits/updated notifications (account-wide, without a thread ID). */
   onRateLimits?: (params: RpcMessage) => void;
+  onAccountChanged?: () => void;
 
   private constructor(private child: Process, private options: SessionOptions) {
     this.log = options.log ?? (() => {});
@@ -155,7 +190,7 @@ export class CodexSession {
     const settings = { cwd, ...threadSandbox(this.sandbox), developerInstructions: DEVELOPER_INSTRUCTIONS };
     if (saved) {
       try {
-        this.thread = id(object((await this.call("thread/resume", { threadId: saved, ...settings, excludeTurns: true })).thread).id);
+        this.recordThread(await this.call("thread/resume", { threadId: saved, ...settings, excludeTurns: true }));
       } catch (error) {
         if (error instanceof AppServerExited) throw error;
         throw new Error(`Cannot resume Codex thread ${saved} from ${threadFile}: `
@@ -169,9 +204,46 @@ export class CodexSession {
     } else {
       // The thread file is written only after the first turn starts, so a resume never points at a
       // thread whose rollout may not have been written yet.
-      this.thread = id(object((await this.call("thread/start", settings)).thread).id);
+      this.recordThread(await this.call("thread/start", settings));
       this.log(`Started Codex thread ${this.thread}`);
     }
+  }
+
+  private recordThread(result: RpcMessage) {
+    this.thread = id(object(result.thread).id);
+    this.threadModel = { model: modelConfigText(result.model), effort: modelConfigText(result.reasoningEffort) };
+    this.threadProvider = modelConfigText(result.modelProvider);
+  }
+
+  async readModelCatalog(previous?: ModelCatalog): Promise<ModelCatalog> {
+    const timeout = Math.min(this.rpcTimeout, MODEL_DISCOVERY_TIMEOUT);
+    const [list, config] = await Promise.allSettled([
+      this.call("model/list", { limit: MODEL_LIST_LIMIT, ...(this.threadProvider ? { modelProvider: this.threadProvider } : {}) }, timeout),
+      this.call("config/read", { cwd: this.options.cwd }, timeout),
+    ]);
+    if (list.status === "rejected" || !Array.isArray(list.value.data)) throw new Error("Codex model/list is unavailable");
+    const configured = config.status === "fulfilled" && isObject(config.value.config)
+      ? { model: modelConfigText(config.value.config.model), effort: modelConfigText(config.value.config.model_reasoning_effort) }
+      : previous?.configured ?? { model: null, effort: null };
+    return { models: catalogEntries(list.value.data), configured };
+  }
+
+  resolveModel(catalog: ModelCatalog | undefined, override: ModelSelection) {
+    const models = catalog?.models ?? [];
+    const defaultModel = catalog?.configured.model ?? models.find(entry => entry.isDefault)?.slug ?? this.threadModel.model;
+    const entry = override.model === null
+      ? models.find(entry => entry.slug === defaultModel || entry.option.id === defaultModel)
+      : models.find(entry => entry.option.id === override.model);
+    const model = entry?.slug ?? defaultModel;
+    if (entry && !entry.option.efforts.length) {
+      // The App Server supplies "none" for models without reasoning. Send that catalog default
+      // to clear a sticky effort from the previous turn, while reporting no dashboard setting.
+      return { current: { model: entry.option.id, effort: null }, params: { model, effort: entry.defaultEffort } };
+    }
+    const baselineEffort = model === this.threadModel.model ? this.threadModel.effort : null;
+    const effort = [override.effort, catalog?.configured.effort, entry?.option.default_effort, baselineEffort]
+      .find(value => typeof value === "string" && (!entry || entry.option.efforts.includes(value))) ?? null;
+    return { current: { model: entry?.option.id ?? defaultModel, effort }, params: { model, effort } };
   }
 
   private async send(message: RpcMessage) {
@@ -239,6 +311,10 @@ export class CodexSession {
       try { this.onRateLimits?.(params); } catch { /* usage must not affect tickets */ }
       return;
     }
+    if (method === "account/updated") {
+      this.onAccountChanged?.();
+      return;
+    }
     if (!isObject(params) || params.threadId !== this.thread || !this.thread) return;
     if (method === "item/completed" && typeof params.turnId === "string") {
       const item = params.item;
@@ -302,11 +378,11 @@ export class CodexSession {
   }
 
   /** Starts one ticket as a new turn on the session's thread and returns the turn ID. */
-  async startTurn(ticket: string, body: string, cwd: string): Promise<string> {
+  async startTurn(ticket: string, body: string, cwd: string, model?: ModelSelection): Promise<string> {
     if (this.active) throw new Error(`Ticket ${this.active.ticket} is still running`);
     this.turns.clear();
     const turnId = id(object((await this.call("turn/start", {
-      threadId: this.thread, cwd, ...turnSandbox(this.sandbox, cwd),
+      threadId: this.thread, cwd, ...turnSandbox(this.sandbox, cwd), ...model,
       input: [{ type: "text", text: `Ticket ${ticket}\n\n${body}`, text_elements: [] }],
     })).turn).id);
     this.active = { turnId, ticket };
