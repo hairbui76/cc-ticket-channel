@@ -442,8 +442,9 @@ export class Broker {
    * runs in that job's transaction (a savepoint) and its pushes go out when that job commits.
    * The fan-outs run one after the other on one chain, in commit order (the hooks fire in commit
    * order), so WebSocket and SSE pushes never overtake an earlier commit's. Nothing awaits the
-   * chain inside a job, and a fan-out never awaits a transaction (whose own fan-out would queue
-   * behind it).
+   * chain inside a job, and a fan-out never awaits a queue job: the delivered_at write of a message
+   * it sent (and its retries) runs off the chain, so a slow one holds up neither a later commit's
+   * response nor its pushes. The commit's own caller still waits for its first attempt.
    */
   async transaction<T>(fn: (ctx: Ctx) => Promise<T>, label = "transaction", caller = "broker"): Promise<T> {
     let flushed: Promise<void> | undefined;
@@ -458,9 +459,10 @@ export class Broker {
   }
 
   private chainFlush(out: Push[]): Promise<void> {
-    const next = this.flushTail.then(() => this.flush(out));
+    const deliveries: Promise<void>[] = [];
+    const next = this.flushTail.then(() => this.flush(out, deliveries));
     this.flushTail = this.track(next);
-    return this.flushTail;
+    return this.flushTail.then(() => Promise.all(deliveries)).then(() => {});
   }
 
   /**
@@ -511,7 +513,8 @@ export class Broker {
     }
   }
 
-  private async flush(out: Push[]) {
+  /** deliveries collects the delivered_at writes started for the messages sent (off the chain). */
+  private async flush(out: Push[], deliveries: Promise<void>[] = []) {
     for (const push of out) {
       try {
         if (push.type === "ticket") {
@@ -522,13 +525,15 @@ export class Broker {
           this.stream("event", push.event);
         } else if (push.type === "message") {
           const watcher = this.connected.get(push.message.peer);
-          let delivery: Delivered | undefined;
+          let recording: Promise<void> | undefined;
           if (watcher && push.message.sender !== push.message.peer) {
             if (watcher.data.replaying) this.live(watcher, { type: "message", message: push.message });
-            else delivery = await this.deliver(watcher, push.message);
+            else if (this.sendMessage(watcher, push.message)) recording = this.recordDelivery(push.message);
           }
-          // A delivered_at update waiting for a full queue streams the message once it lands.
-          if (delivery !== "retrying") this.stream("message", push.message);
+          // A sent message streams once its delivered_at write ends (or its retry lands), off the
+          // chain; such an SSE can arrive after a later commit's (the dashboard keeps the newest).
+          if (recording) deliveries.push(this.track(recording));
+          else this.stream("message", push.message);
         } else if (push.type === "stop") {
           const watcher = this.connected.get(push.worker);
           if (watcher) this.live(watcher, { type: "event", event: { kind: "stop", ticket_id: push.ticket_id, message_id: push.message_id } });
@@ -583,13 +588,7 @@ export class Broker {
    * streams the message (SSE) once it lands.
    */
   private async deliver(ws: ServerWebSocket<Watcher>, message: Message): Promise<Delivered> {
-    if (ws.data.sent.has(message.id)) return "not_sent";
-    const sent = this.send(ws, {
-      kind: "message", message_id: message.id, peer: message.peer, sender: message.sender, body: message.body,
-      ticket_id: message.ticket_id, note: message.kind === "note", at: message.at,
-    });
-    if (!sent) return "not_sent";
-    ws.data.sent.add(message.id);
+    if (!this.sendMessage(ws, message)) return "not_sent";
     try {
       await this.markDelivered(message);
       return "delivered";
@@ -598,6 +597,32 @@ export class Broker {
       this.retryDelivery(message);
       return "retrying";
     }
+  }
+
+  /** Send one operator message to a watcher, once per socket. False when it was not sent now. */
+  private sendMessage(ws: ServerWebSocket<Watcher>, message: Message): boolean {
+    if (ws.data.sent.has(message.id)) return false;
+    const sent = this.send(ws, {
+      kind: "message", message_id: message.id, peer: message.peer, sender: message.sender, body: message.body,
+      ticket_id: message.ticket_id, note: message.kind === "note", at: message.at,
+    });
+    if (sent) ws.data.sent.add(message.id);
+    return sent;
+  }
+
+  /**
+   * Record delivered_at for a message a live push sent, then stream it (SSE). A full queue hands it
+   * to the retry list, which streams it once it lands; another failure is logged and the message
+   * streams without delivered_at (it replays on the next connect).
+   */
+  private async recordDelivery(message: Message): Promise<void> {
+    try {
+      await this.markDelivered(message);
+    } catch (error) {
+      if (this.retriable(error)) { this.retryDelivery(message); return; }
+      console.error(`Ticket broker delivered_at of message ${message.id} failed`, error instanceof Error ? error.name : "Unknown error");
+    }
+    this.stream("message", message);
   }
 
   private async markDelivered(message: Message): Promise<boolean> {

@@ -15,6 +15,8 @@ const FORM_TTL = 10 * 60 * 1000;
 const CLIENT_IDLE = 90 * 24 * 60 * 60 * 1000;
 const UNUSED_CLIENT_TTL = 24 * 60 * 60 * 1000;
 const MAX_CLIENTS = 500;
+/** A full client table runs the purge job before refusing, at most this often. */
+const FULL_PURGE_EVERY_MS = 60 * 1000;
 const AUTH_METHODS = ["none", "client_secret_post", "client_secret_basic"];
 const GRANT_TYPES = ["authorization_code", "refresh_token"];
 const NO_STORE = { "cache-control": "no-store", pragma: "no-cache" };
@@ -64,9 +66,11 @@ export class PublicWriteLimited extends RequestError {
  * so they are bounded before it: at most `max` of them in flight or waiting in the queue at once,
  * and per client address a token bucket. Beyond either, run() rejects at once with
  * PublicWriteLimited (429) and nothing is queued, so anonymous traffic can neither fill the queue
- * nor delay the broker's own writes by more than `max` jobs. The address is the socket's peer;
- * behind a reverse proxy all clients share the proxy's bucket (the in-flight bound is what protects
- * the queue). Without an address (a Unix socket, in-process callers) only the in-flight bound applies.
+ * nor delay the broker's own writes by more than `max` jobs. The address is the client's: the
+ * socket's peer, or behind a --trusted-proxy the address it forwards (ts/dashboard.ts,
+ * forwardedClient); behind an untrusted reverse proxy all clients share the proxy's bucket (the
+ * in-flight bound is what protects the queue). Without an address (a Unix socket, in-process
+ * callers) only the in-flight bound applies.
  */
 export class PublicWriteGate {
   private inFlight = 0;
@@ -124,8 +128,9 @@ class OAuthError extends Error {
   }
 }
 
-/** The client table is full: refused before any queue job (purge() frees idle and unused clients hourly). */
-const registrationFull = () => new OAuthError(503, "temporarily_unavailable", "Client registration limit reached; try again later", 3600);
+/** The client table is full, also after a purge (which a full table runs at most once a minute). */
+const registrationFull = () => new OAuthError(503, "temporarily_unavailable", "Client registration limit reached; try again later",
+  FULL_PURGE_EVERY_MS / 1000);
 
 /** Returned (not thrown) from a grant transaction, so the work done before the failure commits. */
 const grantError = (description: string) => new OAuthError(400, "invalid_grant", description);
@@ -192,6 +197,26 @@ export class OAuthServer {
     await this.queue.run("oauth_purge", "oauth", tx => this.purgeIn(tx, now));
   }
 
+  /** When a full table last started the purge job, and that job while it runs (shared by all callers). */
+  private fullPurgeAt = -Infinity;
+  private fullPurge: Promise<void> | null = null;
+
+  /**
+   * A registration found the table full: run the purge job, at most once a minute (a caller within
+   * the minute waits for the running one, or for nothing). A failed purge (a full queue, shutdown)
+   * only leaves the table full.
+   */
+  private purgeWhenFull(): Promise<void> {
+    if (this.fullPurge) return this.fullPurge;
+    const now = Date.now();
+    if (now - this.fullPurgeAt < FULL_PURGE_EVERY_MS) return Promise.resolve();
+    this.fullPurgeAt = now;
+    this.fullPurge = this.purge(now)
+      .catch(error => console.error("OAuth purge for a full client table failed", error instanceof Error ? error.name : "Unknown error"))
+      .finally(() => { this.fullPurge = null; });
+    return this.fullPurge;
+  }
+
   private async purgeIn(db: Db, now: number) {
     await db`DELETE FROM oauth_codes WHERE expires_at<${now}`;
     await db`DELETE FROM oauth_tokens WHERE expires_at<${now}`;
@@ -220,7 +245,8 @@ export class OAuthServer {
 
   /**
    * Handle an OAuth or metadata request, or return undefined when the path is not ours. ip is the
-   * client's address (the socket peer), for the per-address limits of the public writes.
+   * client's address (the socket peer, or the one a trusted proxy forwards), for the per-address
+   * limits of the public writes.
    */
   async handle(request: Request, url: URL, ip?: string | null): Promise<Response | undefined> {
     const path = url.pathname;
@@ -329,10 +355,14 @@ export class OAuthServer {
     const clientId = "tc_" + newSecret();
     const secret = method === "none" ? undefined : newSecret();
     const clientName = typeof name === "string" ? name.trim() || null : null;
-    // A full table is answered from a plain read, so anonymous registrations cannot queue jobs
-    // that only fail (the hourly purge frees idle and unused clients).
+    // A full table is answered from plain reads, so anonymous registrations cannot queue jobs that
+    // only fail: it first runs the purge job (at most once a minute; it frees idle and unused
+    // clients, as the hourly purge does), then refuses if the table is still full.
     const count = async (db: Db) => Number((await db`SELECT count(*) AS n FROM oauth_clients`)[0].n);
-    if (await count(this.db) >= MAX_CLIENTS) throw registrationFull();
+    if (await count(this.db) >= MAX_CLIENTS) {
+      await this.purgeWhenFull();
+      if (await count(this.db) >= MAX_CLIENTS) throw registrationFull();
+    }
     // One job: the limit check, the purge it may need and the insert cannot interleave with another registration.
     await this.gate.run("register", ip, () => this.queue.run("oauth_register", "oauth", async tx => {
       if (await count(tx) >= MAX_CLIENTS) {

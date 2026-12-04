@@ -1753,3 +1753,58 @@ describe("API", () => {
     abort.abort();
   });
 });
+
+// Wiring review round 2, item 5: a message whose delivered_at write was retried streams (SSE) out
+// of commit order. The dashboard keeps the newest message per conversation and its thread in id
+// order, and a late copy of a known message only updates it.
+describe("late message events", () => {
+  const message = (id: number, extra: Record<string, unknown> = {}) =>
+    ({ id, peer: "B", sender: "operator", kind: "chat", body: `m${id}`, ticket_id: null, at: `2026-12-04T10:00:0${id % 10}.000Z`, delivered_at: null, ...extra });
+
+  test("logic.js: an older message never replaces the conversation's last one; a thread stays in id order", async () => {
+    const logic = await import(join(dashboard, "logic.js"));
+    expect(logic.newerMessage(null, message(5))).toBe(true);
+    expect(logic.newerMessage(message(5), message(6))).toBe(true);
+    expect(logic.newerMessage(message(6), message(5))).toBe(false);
+    // The same message again (its delivered_at landed): it replaces the preview.
+    expect(logic.newerMessage(message(6), message(6, { delivered_at: "2026-12-04T10:00:09.000Z" }))).toBe(true);
+    const items: any[] = [message(1), message(3)];
+    expect(logic.mergeMessage(items, message(4))).toBe("added");
+    expect(logic.mergeMessage(items, message(2))).toBe("added");
+    expect(items.map((m: any) => m.id)).toEqual([1, 2, 3, 4]);
+    expect(logic.mergeMessage(items, message(3, { delivered_at: "2026-12-04T10:00:09.000Z" }))).toBe("updated");
+    expect(items.map((m: any) => m.id)).toEqual([1, 2, 3, 4]);
+    expect((items[2] as any).delivered_at).toBe("2026-12-04T10:00:09.000Z");
+  });
+
+  test("app.js: onMessage applies a late event through newerMessage and mergeMessage", () => {
+    const app = readFileSync(join(dashboard, "app.js"), "utf8");
+    const start = app.indexOf("function onMessage(message) {");
+    const body = app.slice(start, app.indexOf("\n}\n", start));
+    expect(body).toContain("mergeMessage(thread.items, message)");
+    expect(body).toContain("newerMessage(conversation.last, message)");
+    expect(body).not.toContain("if (conversation) conversation.last = message;");
+    expect(body).not.toContain("thread.items.push(message)");
+  });
+
+  test("app.js in a stub page: a late older message keeps the newer preview and is placed in order", async () => {
+    // onMessage and what it touches, evaluated from app.js with stubbed rendering.
+    const app = readFileSync(join(dashboard, "app.js"), "utf8");
+    const start = app.indexOf("function onMessage(message) {");
+    const source = app.slice(start, app.indexOf("\n}\n", start) + 2);
+    const logic = await import(join(dashboard, "logic.js"));
+    const state: any = { view: "overview", chat: { peer: null, threads: new Map([["B", { items: [message(1), message(3)] }]]), unread: {} },
+      conversations: [{ peer: "B", last: message(3) }], tickets: { selected: null } };
+    const onMessage = new Function("state", "markUpdated", "markRead", "renderUnread", "renderChat", "loadDetail", "fail", "document",
+      "newerMessage", "mergeMessage", `${source}; return onMessage;`)(state, () => {}, () => {}, () => {}, () => {},
+      async () => {}, () => {}, { visibilityState: "visible" }, logic.newerMessage, logic.mergeMessage);
+    onMessage(message(2, { delivered_at: "2026-12-04T10:00:09.000Z" }));
+    expect(state.conversations[0].last.id).toBe(3);
+    expect(state.chat.threads.get("B").items.map((m: any) => m.id)).toEqual([1, 2, 3]);
+    onMessage(message(3, { delivered_at: "2026-12-04T10:00:09.000Z" }));
+    expect(state.conversations[0].last.delivered_at).toBe("2026-12-04T10:00:09.000Z");
+    expect(state.chat.threads.get("B").items.find((m: any) => m.id === 3).delivered_at).toBe("2026-12-04T10:00:09.000Z");
+    onMessage(message(4));
+    expect(state.conversations[0].last.id).toBe(4);
+  });
+});

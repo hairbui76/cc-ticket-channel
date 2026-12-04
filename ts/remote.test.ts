@@ -703,3 +703,91 @@ describe("coordinator master (serve --coordinator master)", () => {
     expect(codexTools.result.tools.map((t: any) => t.name)).not.toContain("assign_task");
   });
 });
+
+// Wiring review round 2: the per-address limits of the public writes (PublicWriteGate) use the
+// client address: the socket peer, or behind a --trusted-proxy the right-most X-Forwarded-For entry
+// that is not itself a trusted proxy. Each test failed before its fix.
+describe("public-write client address (--trusted-proxy)", () => {
+  const pdir = mkdtempSync(join(tmpdir(), "ticket-proxy-"));
+  const pkeys = join(pdir, "keys");
+  let pdb = "";
+  const brokers: Awaited<ReturnType<typeof startBroker>>[] = [];
+  beforeAll(async () => {
+    provision(pkeys, ["B"], false);
+    pdb = await createTestDatabase("proxy");
+  });
+  afterAll(async () => {
+    for (const b of brokers) await b.stop();
+    if (pdb) await dropTestDatabase(pdb);
+    rmSync(pdir, { recursive: true, force: true });
+  });
+  async function proxied(...trusted: string[]) {
+    const b = await startBroker(pkeys, pdb, pdir, ["--public-url", "{base}", ...trusted.flatMap(ip => ["--trusted-proxy", ip])]);
+    brokers.push(b);
+    return b.base;
+  }
+  /** One registration; chunked sends the body without Content-Length (Transfer-Encoding: chunked). */
+  function registerAt(at: string, forwarded?: string, chunked = false) {
+    const body = JSON.stringify({ redirect_uris: [redirectUri] });
+    const headers: Record<string, string> = { "content-type": "application/json", ...(forwarded ? { "x-forwarded-for": forwarded } : {}) };
+    const stream = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new TextEncoder().encode(body)); c.close(); } });
+    return fetch(at + "/oauth/register", { method: "POST", headers, body: chunked ? stream : body }).then(r => r.status);
+  }
+  /** The registration bucket's burst is 20 per address: 20 are admitted, the 21st gets 429. */
+  async function burst(send: (i: number) => Promise<number>) {
+    const statuses: number[] = [];
+    for (let i = 0; i < 21; i++) statuses.push(await send(i));
+    return statuses;
+  }
+  const admittedThenLimited = [...Array(20).fill(201), 429];
+
+  test("forwardedClient: the peer unless it is trusted; then the right-most untrusted entry; malformed falls back", async () => {
+    const { forwardedClient, trustedProxies } = await import("./dashboard");
+    const trusted = trustedProxies(["10.19.46.1", "127.0.0.1"]);
+    expect(forwardedClient("203.0.113.5", "198.51.100.1", trusted)).toBe("203.0.113.5");
+    expect(forwardedClient("203.0.113.5", null, trusted)).toBe("203.0.113.5");
+    expect(forwardedClient("10.19.46.1", "198.51.100.1, 203.0.113.9", trusted)).toBe("203.0.113.9");
+    expect(forwardedClient("10.19.46.1", "198.51.100.1, 203.0.113.9, 127.0.0.1", trusted)).toBe("203.0.113.9");
+    expect(forwardedClient("::ffff:10.19.46.1", "203.0.113.9", trusted)).toBe("203.0.113.9");
+    expect(forwardedClient("10.19.46.1", "2001:DB8::1", trusted)).toBe("2001:db8::1");
+    expect(forwardedClient("10.19.46.1", "::ffff:203.0.113.9", trusted)).toBe("203.0.113.9");
+    for (const bad of ["", " ", "nope", "203.0.113.9, ", "203.0.113.9,,198.51.100.1", "203.0.113.9:443", "unknown", "1.2.3.4.5"]) {
+      expect(forwardedClient("10.19.46.1", bad, trusted)).toBe("10.19.46.1");
+    }
+    // Every entry trusted: the left-most one (the farthest hop known).
+    expect(forwardedClient("10.19.46.1", "127.0.0.1, 10.19.46.1", trusted)).toBe("127.0.0.1");
+    expect(forwardedClient(undefined, "203.0.113.9", trusted)).toBeUndefined();
+    expect(forwardedClient("10.19.46.1", "203.0.113.9", trustedProxies([]))).toBe("10.19.46.1");
+    expect(() => trustedProxies(["10.19.46.0/24"])).toThrow("--trusted-proxy");
+    expect(() => trustedProxies(["proxy.example"])).toThrow("--trusted-proxy");
+  });
+
+  test("a chunked request keeps its address: the 21st chunked registration from one peer gets 429", async () => {
+    const at = await proxied();
+    expect(await burst(() => registerAt(at, undefined, true))).toEqual(admittedThenLimited);
+  });
+
+  test("a spoofed X-Forwarded-For from an untrusted peer is ignored", async () => {
+    const at = await proxied("10.19.46.1");
+    expect(await burst(i => registerAt(at, `198.51.100.${i}`))).toEqual(admittedThenLimited);
+    expect(await registerAt(at, "198.51.100.99", true)).toBe(429);
+  });
+
+  test("a trusted peer with a chain: the right-most untrusted entry is the client (chunked too)", async () => {
+    const at = await proxied("127.0.0.1", "10.19.46.1");
+    // The left part of the chain is the client's to forge; only 203.0.113.40 counts.
+    expect(await burst(i => registerAt(at, `198.51.100.${i}, 203.0.113.40, 10.19.46.1`, i % 2 === 1))).toEqual(admittedThenLimited);
+    expect(await registerAt(at, "203.0.113.40")).toBe(429);
+    expect(await registerAt(at, "203.0.113.41, 10.19.46.1", true)).toBe(201);
+    expect(await registerAt(at, "203.0.113.42")).toBe(201);
+  });
+
+  test("a malformed X-Forwarded-For from a trusted peer falls back to the peer", async () => {
+    const at = await proxied("127.0.0.1");
+    const bad = ["not-an-ip", "203.0.113.60,,", "203.0.113.60:80", ""];
+    expect(await burst(i => registerAt(at, bad[i % bad.length] || " "))).toEqual(admittedThenLimited);
+    // Without the header the peer (127.0.0.1) is the client too: the same, exhausted bucket.
+    expect(await registerAt(at)).toBe(429);
+    expect(await registerAt(at, "203.0.113.61")).toBe(201);
+  });
+});

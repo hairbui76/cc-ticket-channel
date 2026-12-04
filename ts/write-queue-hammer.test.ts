@@ -457,7 +457,7 @@ describe("wiring review round 1", () => {
     expect(limited.status).toBe(429);
     expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
     expect((await register("203.0.113.8")).status).toBe(201);
-    // A full client table is answered from a plain read: no queue job.
+    // A full client table is answered from plain reads: no registration job (round 2: one purge job first).
     const now = Date.now();
     await sql`INSERT INTO oauth_clients(client_id,secret_digest,auth_method,redirect_uris,client_name,created_at,last_used_at)
       SELECT 'tc_fill_' || g, NULL, 'none', '["https://client.example/cb"]', NULL, ${now}, ${now} FROM generate_series(1, 500) g`;
@@ -622,4 +622,135 @@ describe("wiring review round 1", () => {
     await Promise.all([one, two]);
     expect(order).toEqual(["first", "second"]);
   });
+});
+
+// Review round 2 of the wiring (706e9b0). Each test failed before its fix.
+describe("wiring review round 2", () => {
+  test("item 2: a full table of stale unused clients still admits a new registration (purged first, at most once a minute)", async () => {
+    await sql`DELETE FROM oauth_clients`;
+    const queue = new WriteQueue(sql);
+    const oauth = new OAuthServer(sql, auth, "https://broker.example", new SignInLimiter(), queue, new PublicWriteGate());
+    const register = (ip: string) => {
+      const request = new Request("https://broker.example/oauth/register", { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: ["https://client.example/cb"] }) });
+      return oauth.handle(request, new URL(request.url), ip).then(r => r!);
+    };
+    const fill = (prefix: string, at: number) => sql`INSERT INTO oauth_clients(client_id,secret_digest,auth_method,redirect_uris,client_name,created_at,last_used_at)
+      SELECT ${prefix} || g, NULL, 'none', '["https://client.example/cb"]', NULL, ${at}, ${at} FROM generate_series(1, 500) g`;
+    // 500 clients registered two days ago that never signed in: production purged them and admitted.
+    await fill("tc_stale_", Date.now() - 2 * 24 * 3600e3);
+    const admitted = await register("203.0.113.20");
+    expect(admitted.status).toBe(201);
+    const ids = (await sql`SELECT client_id FROM oauth_clients`).map((r: any) => r.client_id);
+    expect(ids).toEqual([((await admitted.json()) as any).client_id]);
+    expect(queue.stats().labels.oauth_purge.count).toBe(1);
+    // Full of live clients: refused, and within the minute no second purge job is queued.
+    await fill("tc_live_", Date.now());
+    for (const ip of ["203.0.113.21", "203.0.113.22"]) {
+      const refused = await register(ip);
+      expect(refused.status).toBe(503);
+      expect(Number(refused.headers.get("retry-after"))).toBeLessThanOrEqual(60);
+    }
+    expect(queue.stats().labels.oauth_purge.count).toBe(1);
+    expect(queue.stats().labels.oauth_register.count).toBe(1);
+    await sql`DELETE FROM oauth_clients`;
+  });
+
+  test("item 4: a stuck delivered_at write does not delay a later commit's response or a stop event", async () => {
+    const queue = new WriteQueue(sql);
+    const broker = new Broker(sql, auth, undefined, { queue });
+    const run = queue.run.bind(queue);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let stuck = 0;
+    // The first delivered_at write hangs (as if its job waited behind a slow one), outside any job.
+    queue.run = ((label: string, caller: string, job: any) => label === "deliver" && stuck++ === 0
+      ? held.then(() => run(label, caller, job)) : run(label, caller, job)) as typeof queue.run;
+    const within = <T>(promise: Promise<T>, ms: number) =>
+      Promise.race([promise.then(value => ({ value })), Bun.sleep(ms).then(() => "timed out" as const)]);
+    const sessions = { D: crypto.randomUUID(), E: crypto.randomUUID() };
+    await sql`DELETE FROM actor_sessions WHERE actor IN ('D','E')`;
+    await broker.pin("D", sessions.D, "channel");
+    await broker.pin("E", sessions.E, "codex");
+    const t = fresh("stuck");
+    await broker.dispatch(A, "assign_task", { id: t, worker: "E", body: t, force: true });
+    await broker.dispatch({ actor: "E" }, "claim_task", { id: t }, sessions.E);
+    const d = fakeSocket("D", sessions.D);
+    d.data.replaying = false;
+    const e = fakeSocket("E", sessions.E);
+    e.data.client = "codex-worker";
+    e.data.replaying = false;
+    broker.connected.set("D", d as any);
+    broker.connected.set("E", e as any);
+    const streamed: any[] = [];
+    broker.subscribe((kind, data: any) => { if (kind === "message") streamed.push(data); });
+    try {
+      const first = broker.operatorMessage("D", `stuck ${fresh("m")}`, undefined);
+      await until(() => d.sent.some(m => m.kind === "message"), "the message reaches D");
+      // A later commit answers at once.
+      const later = await within(broker.dispatch(A, "assign_task", { id: fresh("later"), worker: "C", body: "x", force: true }), 1500);
+      expect(later).not.toBe("timed out");
+      // And a stop reaches the worker at once.
+      const stopped = await within(broker.stop("E", t), 1500);
+      expect(stopped).toEqual({ value: { ok: true, delivered: "stop" } });
+      await until(() => e.sent.some(m => m.kind === "stop" && m.ticket_id === t), "the stop event", 1500);
+      // The later operator message to D streams before the stuck one has landed.
+      const { message: second } = await broker.operatorMessage("D", `second ${fresh("m")}`, undefined);
+      expect(streamed.map(m => m.id)).toContain(second.id);
+      expect(second.delivered_at).not.toBeNull();
+      release();
+      const { message } = await first;
+      expect(message.delivered_at).not.toBeNull();
+      await until(() => streamed.some(m => m.id === message.id && m.delivered_at), "the stuck message's SSE once it lands");
+    } finally {
+      release();
+      queue.run = run as typeof queue.run;
+      broker.connected.delete("D");
+      broker.connected.delete("E");
+      await sql`UPDATE tickets SET status='cancelled', acknowledged=true WHERE id=${t}`;
+    }
+  });
+
+  test("item 6: shutdown force-closes the connections before Telegram stops, and bounds Telegram to 3 s", async () => {
+    const { FakeTelegram } = await import("./testing/fake-telegram");
+    const fake = new FakeTelegram();
+    const botToken = `${100000 + Math.floor(Math.random() * 1e6)}:AA${crypto.randomUUID().replaceAll("-", "")}`;
+    fake.addBot(botToken, 777101, "ShutdownTestBot");
+    const db = await createTestDatabase("wqtg");
+    const broker = await startBroker(keys, db, dir, [], { TICKET_TELEGRAM_API: fake.base });
+    try {
+      const signIn = await fetch(`${broker.base}/api/session`, { method: "POST",
+        headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokenA }) });
+      const cookie = signIn.headers.get("set-cookie")!.split(";")[0];
+      const api = async (method: string, path: string, body?: unknown) => {
+        const r = await fetch(broker.base + path, { method, headers: { cookie, "x-ticket-dashboard": "1", "content-type": "application/json" },
+          body: body === undefined ? undefined : JSON.stringify(body) });
+        expect(r.status).toBe(200);
+        return r.json() as any;
+      };
+      await api("PUT", "/api/notifications/token", { token: botToken });
+      const pairing = await api("POST", "/api/notifications/pairing");
+      // The "connected" reply of the pairing hangs: Telegram's poll loop is busy in a send.
+      fake.always.set("sendMessage", { status: 200, body: { ok: true, result: {} }, delayMs: 60_000 });
+      fake.pushMessage(`/start ${new URL(pairing.url).searchParams.get("start")}`, { id: 4243, type: "private", first_name: "Owner" });
+      await until(() => fake.sent().length > 0, "the connected reply is in flight", 10_000);
+      const workerB = readFileSync(join(keys, "B.token"), "utf8").trim();
+      const ws = new WebSocket(broker.base.replace("http:", "ws:") + "/v1/events",
+        { headers: { authorization: `Bearer ${workerB}`, "x-ticket-session": crypto.randomUUID() } } as any);
+      await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+      const closed = new Promise<number>(resolve => { ws.onclose = () => resolve(performance.now()); });
+      const exited = broker.child.exited.then(code => ({ code, at: performance.now() }));
+      const signalled = performance.now();
+      broker.child.kill("SIGTERM");
+      const closedAt = await Promise.race([closed, Bun.sleep(8000).then(() => Infinity)]);
+      expect(closedAt - signalled).toBeLessThan(2500);
+      const exit = await Promise.race([exited, Bun.sleep(10_000).then(() => ({ code: -1, at: Infinity }))]);
+      expect(exit.code).toBe(0);
+      expect(exit.at - signalled).toBeLessThan(6000);
+    } finally {
+      if (broker.child.exitCode === null) await broker.stop();
+      fake.stop();
+      await dropTestDatabase(db);
+    }
+  }, 40_000);
 });

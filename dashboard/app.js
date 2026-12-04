@@ -3,7 +3,7 @@
 
 import {
   ACCOUNTS_REFRESH_INTERVALS, NOTIFICATION_EVENTS, NOTIFICATION_LIMITS, NOTIFICATION_MINUTES, SEVERITY_WORDS, TAGS, actorTag, arrangeWorkers, availabilityBadge, canAssign, cardMeta, clientLabel, defaultPeer, displayName, duration as span,
-  firstLine, hasResult, isStale, limitName, meterLabel, presenceText, quotaOf, resetText, resolveTheme, severity,
+  firstLine, hasResult, isStale, limitName, mergeMessage, meterLabel, newerMessage, presenceText, quotaOf, resetText, resolveTheme, severity,
   accountTags, accountsRefreshChoice, accountsRefreshLabel, accountsViewChoice, createAccountsRefreshScheduler, radioMenuTarget,
   sortAccounts, tagCounts, themeChoice, usageMeters, usageStat, WORKER_FILTERS, workerFilter, workerSort,
   modelConfigChange, modelConfigOptions, modelConfigSelection, modelConfigStatus, subagentsText,
@@ -456,12 +456,14 @@ function onEvent(event) {
 
 function onMessage(message) {
   markUpdated();
+  // A message whose delivered_at write was retried streams late: it updates its copy, takes its
+  // place by id in the thread, and never replaces a newer message as the conversation's last.
   const thread = state.chat.threads.get(message.peer);
-  if (thread && !thread.items.some(m => m.id === message.id)) thread.items.push(message);
+  const added = thread ? mergeMessage(thread.items, message) === "added" : true;
   const conversation = state.conversations.find(c => c.peer === message.peer);
-  if (conversation) conversation.last = message;
+  if (conversation && newerMessage(conversation.last, message)) conversation.last = message;
   const viewing = state.view === "chat" && state.chat.peer === message.peer && document.visibilityState === "visible";
-  if (message.sender !== "operator") {
+  if (message.sender !== "operator" && added) {
     if (viewing) markRead(message.peer, message.id);
     else state.chat.unread[message.peer] = (state.chat.unread[message.peer] ?? 0) + 1;
   }
