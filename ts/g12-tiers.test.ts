@@ -28,7 +28,8 @@ let cookie = "";
 const databases: string[] = [];
 const fakeServer = { timeout() {} } as any;
 
-// B: a Claude worker; C: a Codex worker; G: a Gemini (agy) worker; D: never connected.
+// B: a Claude worker; C: a Codex worker; G: a Gemini (agy) worker; D: never connected; E: a Claude
+// worker that never reports its models; F: a Codex worker whose report offers xhigh (connected by their tests).
 const CLAUDE_MODELS = ["claude-sonnet-5-5", "claude-opus-5-5"].map(id =>
   ({ id, label: id, efforts: ["low", "medium", "high", "xhigh", "max"], default_effort: "medium" }))
   .concat([{ id: "claude-haiku-5-5", label: "Haiku", efforts: ["low", "medium"], default_effort: "low" }]);
@@ -84,7 +85,7 @@ async function api(method: string, path: string, body?: unknown) {
 }
 
 beforeAll(async () => {
-  provision(keys, ["B", "C", "G", "D"], false);
+  provision(keys, ["B", "C", "G", "D", "E", "F"], false);
   auth = new Auth(keys);
   dbUrl = await createTestDatabase("g12tiers");
   sql = connect(dbUrl, 10);
@@ -305,13 +306,13 @@ describe("claim: the run and the effective columns", () => {
 
   test("reassign keeps the requested fields; the claim re-resolves for the new worker's kind", async () => {
     // Claude-only effort and model, moved to Codex: the model is not reported there (the tier decides)
-    // and max is no Codex effort (the chosen model's default effort).
+    // and max is no Codex effort (the tier's effort instead).
     const id = nextId("move");
     await assign({ id, worker: "B", body: "x", tier: "L", model: "claude-sonnet-5-5", effort: "max" });
     const moved: any = await broker.dispatch(A, "reassign_task", { id, worker: "C" });
     expect(moved).toMatchObject({ worker: "C", tier: "L" });
     expect(await stored(id)).toMatchObject({ tier: "L", req_model: "claude-sonnet-5-5", req_effort: "max" });
-    expect((await claim("C", id)).run).toEqual({ model: "gpt-5.5-sol", effort: "medium", tier: "L", source: "tier" });
+    expect((await claim("C", id)).run).toEqual({ model: "gpt-5.5-sol", effort: "high", tier: "L", source: "tier" });
     // And to Gemini: a tier only.
     const other = nextId("move");
     await assign({ id: other, worker: "C", body: "x", tier: "M", effort: "high" });
@@ -322,6 +323,73 @@ describe("claim: the run and the effective columns", () => {
     await assign({ id: back, worker: "C", body: "x", tier: "S" });
     await broker.dispatch(A, "reassign_task", { id: back, worker: "B" });
     expect((await claim("B", back)).run).toEqual({ model: "claude-sonnet-5-5", effort: "medium", tier: "S", source: "tier" });
+  });
+
+  test("claim drops an explicit model the claiming worker's report does not list, or any without a report; the claimed event says so", async () => {
+    const claimed = async (id: string) =>
+      (await sql`SELECT data FROM events WHERE kind='claimed' AND ticket_id=${id} ORDER BY id DESC LIMIT 1`)[0].data;
+    // Assign stays permissive without a report: D never reported, so any model is accepted.
+    const id = nextId("drop");
+    await assign({ id, worker: "D", body: "x", tier: "S", model: "claude-bogus-9", force: true });
+    // Moved to E, a Claude worker without a report: the model is dropped, the tier decides.
+    await connectWorker("E", "claude", "claude-worker");
+    await broker.dispatch(A, "reassign_task", { id, worker: "E" });
+    expect((await claim("E", id)).run).toEqual({ model: "claude-sonnet-5-5", effort: "medium", tier: "S", source: "tier" });
+    expect(await stored(id)).toMatchObject({ req_model: "claude-bogus-9", model: "claude-sonnet-5-5", model_source: "tier" });
+    expect(await claimed(id)).toEqual({ model_dropped: "claude-bogus-9", reason: "E has not reported its models" });
+    // Without a tier: the worker's default.
+    const bare = nextId("drop");
+    await assign({ id: bare, worker: "E", body: "x", model: "claude-bogus-9" });
+    expect((await claim("E", bare)).run).toEqual({ model: null, effort: null, tier: null, source: "default" });
+    expect(await stored(bare)).toMatchObject({ model: null, model_source: "default" });
+    expect(await claimed(bare)).toEqual({ model_dropped: "claude-bogus-9", reason: "E has not reported its models" });
+    // With a report that does not list it (moved from D to B): dropped too, and said so.
+    const listed = nextId("drop");
+    await assign({ id: listed, worker: "D", body: "x", tier: "L", model: "gpt-5.3-codex", force: true });
+    await broker.dispatch(A, "reassign_task", { id: listed, worker: "B" });
+    expect((await claim("B", listed)).run).toEqual({ model: "claude-opus-5-5", effort: "high", tier: "L", source: "tier" });
+    expect(await claimed(listed)).toEqual({ model_dropped: "gpt-5.3-codex", reason: "not in B's model report" });
+    // A model the report lists is kept, and the claimed event carries nothing.
+    const kept = nextId("drop");
+    await assign({ id: kept, worker: "B", body: "x", model: "claude-haiku-5-5" });
+    expect((await claim("B", kept)).run).toMatchObject({ model: "claude-haiku-5-5", source: "explicit" });
+    expect(await claimed(kept)).toEqual({});
+    // Without the capability nothing is resolved, so nothing is dropped either.
+    const plain = nextId("drop");
+    await assign({ id: plain, worker: "E", body: "x", model: "claude-bogus-9" });
+    expect((await claim("E", plain, [])).run).toBeNull();
+    expect(await claimed(plain)).toEqual({});
+  });
+
+  test("the effort is checked against the chosen (or current) model and the kind, falling back to the tier's, then default_effort, then null", async () => {
+    // F: Codex whose report (wrongly) offers xhigh, also as the default effort.
+    await connectWorker("F", "codex", "codex-worker");
+    await broker.reportModelConfig("F", report([
+      { id: "gpt-5.5-sol", label: "GPT-5.5 Sol", efforts: ["high", "xhigh"], default_effort: "xhigh" },
+      { id: "gpt-5.3-codex", label: "GPT-5.3-Codex", efforts: ["low", "medium", "xhigh"], default_effort: "low" },
+    ], { model: "gpt-5.5-sol", effort: "xhigh" }), sessions.F);
+    const moved = async (fields: Record<string, unknown>, from = "B") => {
+      const id = nextId("effort");
+      await assign({ id, worker: from, body: "x", ...fields, ...(from === "D" ? { force: true } : {}) });
+      await broker.dispatch(A, "reassign_task", { id, worker: "F" });
+      return { run: (await claim("F", id)).run, columns: await stored(id) };
+    };
+    // Tier S's medium is not offered by gpt-5.5-sol; its default xhigh is no Codex effort: null.
+    expect((await moved({ tier: "S" })).run).toEqual({ model: "gpt-5.5-sol", effort: null, tier: "S", source: "tier" });
+    // An explicit max (Claude's) falls back to the tier's high, which the model offers.
+    expect((await moved({ tier: "L", effort: "max" })).run).toEqual({ model: "gpt-5.5-sol", effort: "high", tier: "L", source: "tier" });
+    // An explicit model whose offered efforts lack the tier's: its default_effort when the kind has it.
+    expect((await moved({ tier: "L", model: "gpt-5.3-codex", effort: "xhigh" }, "D")).run)
+      .toEqual({ model: "gpt-5.3-codex", effort: "low", tier: "L", source: "explicit" });
+    // Effort only: checked against the model F runs now (gpt-5.5-sol offers no low): null.
+    expect((await moved({ effort: "low" })).run).toEqual({ model: null, effort: null, tier: null, source: "default" });
+    // ... and kept when that model offers it.
+    expect((await moved({ effort: "high" })).run).toEqual({ model: null, effort: "high", tier: null, source: "explicit" });
+    // Nothing asked: F's own default, never a forwarded xhigh.
+    for (const fields of [{ tier: "S" }, { tier: "M" }, { tier: "L", effort: "xhigh" }, { effort: "xhigh" }, {}]) {
+      const { run } = await moved(fields);
+      expect({ fields, effort: run.effort }).not.toEqual({ fields, effort: "xhigh" });
+    }
   });
 
   test("finish_task's model and effort overwrite the effective ones; a bad one is a 400", async () => {
@@ -578,5 +646,36 @@ describe("sandbox", () => {
     expect(notices).toHaveLength(2);
     notifier.stop();
     again.stop();
+  });
+
+  test("sandbox_off: not again after a restart whose delivery-log lookback no longer has it; only Claude workers count", async () => {
+    const off = (models: unknown[]) => report(models, { model: null, effort: null }, { sandbox: "off", sandbox_by: "env" });
+    const notifier = (into: Notice[]) => new Notifier({ sql, broker, publicUrl: null, startedAt: Date.now() - 600_000,
+      settings: async () => normalizeNotifySettings({}),
+      deliver: async notice => { if (notice.event === "sandbox_off") into.push(notice); return { sent: 1, failed: 0 }; } });
+    // A fresh session of B (notices are once per session start).
+    await broker.releaseSession("B", sessions.B, "stop");
+    broker.connected.delete("B");
+    await Bun.sleep(5);
+    const session = await connectWorker("B", "claude", "claude-worker");
+    // A Codex or Gemini report saying "off" is no Claude session sandbox: ignored.
+    await broker.reportModelConfig("C", off(CODEX_MODELS), sessions.C);
+    await broker.reportModelConfig("G", off(GEMINI_MODELS), sessions.G);
+    await broker.reportModelConfig("B", off(CLAUDE_MODELS), session);
+    const first: Notice[] = [];
+    const one = notifier(first);
+    await one.tick();
+    expect(first.map(n => n.key)).toEqual([`sandbox_off:B:${session.slice(0, 8)}`]);
+    one.stop();
+    // A restart whose delivery log no longer reaches back that far (empty lastSent): the same session is not announced again.
+    const restarted: Notice[] = [];
+    const two = notifier(restarted);
+    await two.tick();
+    await two.tick();
+    expect(restarted).toEqual([]);
+    two.stop();
+    for (const [actor, models] of [["B", CLAUDE_MODELS], ["C", CODEX_MODELS], ["G", GEMINI_MODELS]] as const) {
+      await broker.reportModelConfig(actor, report(models as unknown[], { model: null, effort: null }, { sandbox: "on" }), sessions[actor]);
+    }
   });
 });

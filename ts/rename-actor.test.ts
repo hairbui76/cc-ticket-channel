@@ -88,7 +88,7 @@ async function seed(sql: SQL) {
   const report = (actor: string) => ({ current: { model: "opus", effort: null }, models: [], applies: "restart",
     applied_request_id: null, observed_at: "2026-12-04T00:00:00.000Z", note: actor });
   await sql`INSERT INTO model_config_desired(actor,model,effort,request_id,updated_by) VALUES
-    ('A','opus','high','req-a','operator'), ('B',null,'low','req-b','operator')`;
+    ('A','opus','high','req-a','operator'), ('B',null,'low','req-b','A')`;
   await sql`INSERT INTO model_config_reports(actor,data) VALUES ('A',${report("A")}), ('worker1-gemini',${report("worker1-gemini")})`;
   // Token events: the actor column changes, the ticket references stay (and keep pointing at the same tickets).
   await sql`INSERT INTO token_events(actor,key,at,model,input,output,total,ticket_id,account,billing) VALUES
@@ -177,7 +177,8 @@ describe("rename-actor", () => {
     const before = await columns(11), after = await columns(12);
     const added = [...after].filter(c => !before.has(c)).sort();
     expect(added).toEqual(["model_tiers.effort", "model_tiers.kind", "model_tiers.model", "model_tiers.tier", "model_tiers.updated_at",
-      "tickets.effort", "tickets.model", "tickets.model_source", "tickets.req_effort", "tickets.req_model", "tickets.tier"]);
+      "notify_settings.extra_events",
+      "tickets.effort", "tickets.model", "tickets.model_source", "tickets.req_effort", "tickets.req_model", "tickets.tier"].sort());
     const actorColumns = new Set(ACTOR_COLUMNS.map(c => `${c.table}.${c.column}`));
     for (const column of added) {
       expect(actorColumns.has(column)).toBe(false);
@@ -216,11 +217,11 @@ describe("rename-actor", () => {
     expect(counts).toEqual({
       "tickets.worker": 1, "events.actor": 13, "messages.peer": 3, "messages.sender": 1, "actor_sessions.actor": 1, "released_sessions.actor": 1,
       "actor_usage.actor": 1, "usage_samples.actor": 2, "oauth_codes.actor": 1, "oauth_tokens.actor": 2,
-      "model_config_desired.actor": 1, "model_config_reports.actor": 1, "token_events.actor": 2,
+      "model_config_desired.actor": 1, "model_config_desired.updated_by": 1, "model_config_reports.actor": 1, "token_events.actor": 2,
       "ticket_leases.actor": 1, "ticket_leases.released_by": 1,
       "events.data.worker": 2, "events.data.peer": 2, "events.data.sender": 1, "events.data.actor": 2,
       "events.data.from": 1, "events.data.to": 1, "events.data.by": 3,
-      "events.data.conflicts.actor": 1, total: 45 });
+      "events.data.conflicts.actor": 1, total: 46 });
     expect(run.stdout.split("\n")[0]).toBe("Renamed A to master");
     // Spot checks on what must stay: master-codex, B, free text, digests and the dashboard session.
     expect(after.tickets.find(t => t.id === "t-mc")!.worker).toBe("master-codex");
@@ -237,7 +238,9 @@ describe("rename-actor", () => {
     expect(after.actor_sessions.map(s => s.actor).sort()).toEqual(["B", "master", "master-codex", "worker1-gemini"]);
     expect(after.released_sessions.map(s => [s.actor, s.session_id, s.stopped]))
       .toEqual([["master", "released-a", false], ["B", "released-b", true]]);
-    expect(after.model_config_desired.map(r => [r.actor, r.model, r.effort])).toEqual([["master", "opus", "high"], ["B", null, "low"]]);
+    // Who set a desired config: the coordinator's ID is renamed too ("operator" is no actor and stays).
+    expect(after.model_config_desired.map(r => [r.actor, r.model, r.effort, r.updated_by]))
+      .toEqual([["master", "opus", "high", "operator"], ["B", null, "low", "master"]]);
     expect(after.model_config_reports.map(r => r.actor)).toEqual(["master", "worker1-gemini"]);
     expect(after.token_events.map(r => [r.actor, r.key, r.ticket_id])).toEqual([["master", "A:1", null], ["master", "A:2", "t-b"],
       ["B", "B:1", "t-b"], ["master-codex", "A", "t-mc"]]);
@@ -261,7 +264,7 @@ describe("rename-actor", () => {
     const once = await snapshot(db.url);
     const again = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
     expect(again).toMatchObject({ code: 0, stderr: "" });
-    expect(again.stdout.trim()).toBe("already renamed: no rows name A, 45 name master; nothing changed");
+    expect(again.stdout.trim()).toBe("already renamed: no rows name A, 46 name master; nothing changed");
     expect(await snapshot(db.url)).toEqual(once);
     // An empty database has nothing to rename.
     const empty = await database("empty");
@@ -282,7 +285,7 @@ describe("rename-actor", () => {
       const before = await snapshot(db.url);
       const run = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
       expect({ label, code: run.code, stdout: run.stdout }).toEqual({ label, code: 1, stdout: "" });
-      expect(run.stderr).toMatch(/^rename-actor: refused, nothing changed: master already has rows \(.+ 1\) while A has 45; refusing to merge two actors\n$/);
+      expect(run.stderr).toMatch(/^rename-actor: refused, nothing changed: master already has rows \(.+ 1\) while A has 46; refusing to merge two actors\n$/);
       noSecret(run, db.url);
       expect(await snapshot(db.url)).toEqual(before);
     }
@@ -326,7 +329,7 @@ describe("rename-actor", () => {
     const run = cli(["--database-url-file", db.file, "--from", "A", "--to", "master", "--dry-run"]);
     expect(run.code).toBe(0);
     expect(run.stdout.split("\n")[0]).toBe("Dry run (rolled back): would rename A to master");
-    expect(run.stdout).toMatch(/total\s+45/);
+    expect(run.stdout).toMatch(/total\s+46/);
     expect(await snapshot(db.url)).toEqual(before);
   }, 60000);
 

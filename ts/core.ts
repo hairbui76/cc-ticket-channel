@@ -842,8 +842,9 @@ export class Broker {
         if (!current || current.worker !== actor) throw missing();
         return { claimed_now: false, status: current.status, run: null };
       }
-      const run = await this.claimRun(ctx, actor, id, claimed);
-      await this.event(ctx, "claimed", by, id);
+      const { run, dropped } = await this.claimRun(ctx, actor, id, claimed);
+      // An explicit model the claim dropped (resolveRun) is logged on the claimed event.
+      await this.event(ctx, "claimed", by, id, dropped ? { model_dropped: dropped.model, reason: dropped.reason } : {});
       return { claimed_now: true, status: "running", body: claimed.body, run };
     }
     const { status } = args;
@@ -886,19 +887,23 @@ export class Broker {
    * "ticket-model" gets effective() from its pin kind, the tier mapping and its last model report
    * (resolveRun); any other gets null and source 'default'. The ticket stores the effective model,
    * effort and source; a field the run leaves to the client is filled with what the worker reports
-   * it runs now (the effort only when the model is the client's own too), else null.
+   * it runs now (the effort only when the model is the client's own too), else null. `dropped` is
+   * the explicit model resolveRun dropped (not in the worker's report, or no report), if any.
    */
   private async claimRun(ctx: Ctx, actor: string, id: string,
-                         stored: { tier: string | null; req_model: string | null; req_effort: string | null }): Promise<Run | null> {
+                         stored: { tier: string | null; req_model: string | null; req_effort: string | null }):
+                         Promise<{ run: Run | null; dropped: { model: string; reason: string } | null }> {
     const { db } = ctx;
     const [reportRow] = await db`SELECT data FROM model_config_reports WHERE actor=${actor}`;
     const report = reportRow ? reportRow.data as ModelConfigReport : null;
     let run: Run | null = null;
+    let dropped: { model: string; reason: string } | null = null;
     let model: string | null = null, effort: string | null = null;
     if (ctx.capabilities?.has(TICKET_MODEL)) {
       const [pin] = await db`SELECT kind FROM actor_sessions WHERE actor=${actor}`;
-      const result = resolveRun(pin?.kind ?? null, stored, (await readTierMapping(db)).mapping, report);
+      const result = resolveRun(pin?.kind ?? null, stored, (await readTierMapping(db)).mapping, report, actor);
       run = { model: result.model, effort: result.effort, tier: result.tier, source: result.source };
+      dropped = result.dropped;
       model = result.model;
       effort = result.effort;
     }
@@ -908,7 +913,7 @@ export class Broker {
       effort ??= report?.current.effort ?? null;
     }
     await db`UPDATE tickets SET model=${model}, effort=${effort}, model_source=${source} WHERE id=${id}`;
-    return run;
+    return { run, dropped };
   }
 
   /**
