@@ -14,7 +14,7 @@ let server: ReturnType<typeof Bun.spawn> | undefined;
 
 beforeAll(async () => {
   server = Bun.spawn(["bun", "dashboard/dev/mock-server.mjs", "--port", "0", "--token", TOKEN, "--no-simulate"],
-    { cwd: root, env: { ...process.env, MOCK_COORDINATOR: "master", TICKET_COORDINATOR_LABEL: "" }, stdout: "pipe", stderr: "inherit" });
+    { cwd: root, env: { ...process.env, MOCK_COORDINATOR: "master", TICKET_COORDINATOR_LABEL: "", MOCK_TELEGRAM_FILE: "" }, stdout: "pipe", stderr: "inherit" });
   const reader = (server.stdout as ReadableStream<Uint8Array>).getReader();
   let text = "";
   while (!text.includes("\n")) {
@@ -108,7 +108,7 @@ describe("static UI", () => {
   });
 
   test("index.html loads its assets from the same origin", async () => {
-    const assets = [...index.matchAll(/(?:src|href)="([^"#][^"]*)"/g)].map(match => match[1]);
+    const assets = [...index.matchAll(/(?:src|href)="([^"#][^"]*)"/g)].map(match => match[1]).filter(ref => ref !== "https://t.me/BotFather");
     expect(assets.sort()).toEqual(["app.css", "app.js", "favicon.svg", "theme.js"]);
     const types: Record<string, string> = { "app.css": "text/css", "app.js": "text/javascript", "favicon.svg": "image/svg+xml",
       "theme.js": "text/javascript" };
@@ -136,7 +136,7 @@ describe("static UI", () => {
     for (const text of [logic, theme]) expect(text).not.toMatch(/https?:\/\/|innerHTML|eval\(|new Function/);
     expect(index).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/);
     expect(index).not.toMatch(/\sstyle=|<style|\son[a-z]+=/i);
-    for (const text of [index, app, css]) expect(text).not.toMatch(/https?:\/\/(?!www\.w3\.org\/2000\/svg)/);
+    for (const text of [index.replace('href="https://t.me/BotFather"', ""), app, css]) expect(text).not.toMatch(/https?:\/\/(?!www\.w3\.org\/2000\/svg)/);
     expect(css).not.toMatch(/@import|url\(/);
     expect(app).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function|setAttribute\("style"/);
   });
@@ -147,7 +147,7 @@ describe("static UI", () => {
     const used = new Set([...app.matchAll(/\$\("([^"]+)"\)/g)].map(match => match[1]));
     const created = new Set(["detail-message", "detail-title"]);
     for (const id of used) if (!created.has(id)) expect(ids.has(id) ? id : `missing #${id}`).toBe(id);
-    for (const tab of ["overview", "tickets", "workers", "chat", "history"]) expect(ids.has(`view-${tab}`)).toBe(true);
+    for (const tab of ["overview", "tickets", "workers", "chat", "history", "settings"]) expect(ids.has(`view-${tab}`)).toBe(true);
   });
 
   // No browser here: these pin the CSS and UI rules that a real-browser check found missing.
@@ -663,10 +663,70 @@ describe("static UI", () => {
       .toEqual(["light", "dark", "dark", "light"]);
   });
 
+  test("notification settings submit the secret in the request only and open Telegram safely", () => {
+    expect(index).toMatch(/data-tab="history">History<\/a>\s*<a href="#settings" data-tab="settings">Settings<\/a>/);
+    expect(index).toMatch(/<input id="telegram-token" type="password" autocomplete="off" spellcheck="false" required>/);
+    expect(index).toMatch(/href="https:\/\/t.me\/BotFather"[^>]*rel="noopener noreferrer"/);
+    expect(app).toMatch(/const token = input.value.trim\(\);\s*input.value = "";/);
+    for (const id of ["telegram-open", "telegram-group"]) {
+      expect(index).toMatch(new RegExp(`id="${id}"[^>]*rel="noopener noreferrer"`));
+    }
+    expect(app).toMatch(/api\("\/api\/notifications\/token", \{ method: "PUT", body: \{ token \} \}\)/);
+    expect(app).toMatch(/api\("\/api\/notifications\/token", \{ method: "DELETE" \}\)/);
+    expect(app).toMatch(/api\("\/api\/notifications\/settings", \{ method: "PUT", body: \{ settings \} \}\)/);
+    expect(app).toMatch(/api\("\/api\/notifications\/pairing", \{ method: "POST" \}\)/);
+    expect(app).toMatch(/api\("\/api\/notifications\/test", \{ method: "POST" \}\)/);
+    expect(app).not.toMatch(/innerHTML|console\./);
+  });
+
+  test("logic.js: Telegram countdown, recipient labels and safe pairing links", async () => {
+    const { telegramCountdown, telegramChatType, telegramRecipientLabel, telegramPairingHref, telegramErrorText } =
+      await import(join(dashboard, "logic.js"));
+    const now = Date.parse("2026-12-04T11:00:00Z");
+    expect(telegramCountdown("2026-12-04T11:10:00Z", now)).toBe("10:00");
+    expect(telegramCountdown("2026-12-04T11:00:09.200Z", now)).toBe("0:10");
+    expect(telegramCountdown("2026-12-04T11:00:00Z", now)).toBeNull();
+    expect(telegramCountdown("invalid", now)).toBeNull();
+    expect(telegramRecipientLabel({ title: "Ops", chat_type: "supergroup" })).toBe("Ops");
+    expect(telegramRecipientLabel({ title: "", chat_type: "private" })).toBe("Private chat");
+    expect(telegramChatType("supergroup")).toBe("Group");
+    expect(telegramPairingHref("https://t.me/test_bot?start=code", "start")).toBe("https://t.me/test_bot?start=code");
+    for (const url of ["javascript:alert(1)", "https://t.me.invalid/test_bot?start=code", "https://x@t.me/test_bot?start=code",
+      "http://t.me/test_bot?start=code", "https://t.me/test_bot?startgroup=code", "https://t.me/test_bot?start="]) {
+      expect(telegramPairingHref(url, "start")).toBeNull();
+    }
+    expect(telegramErrorText("Invalid abc, retry abc", "abc")).toBe("Invalid [redacted], retry [redacted]");
+    expect(telegramErrorText("Request failed for 123456:TEST")).toBe("Request failed for [redacted]");
+  });
+
+  test("logic.js: notification settings form serializes all events and enforces integer ranges", async () => {
+    const { notificationSettingsFromForm, normalizeNotificationSettings } = await import(join(dashboard, "logic.js"));
+    const fields = new URLSearchParams({ ticket_failed: "on", worker_offline: "on", long_running_minutes: "10080",
+      unacked_result_minutes: "1", worker_offline_minutes: "5", cooldown_minutes: "1440", max_per_minute: "60" });
+    expect(notificationSettingsFromForm(fields)).toEqual({
+      events: {
+        ticket_failed: { enabled: true }, operator_message: { enabled: false }, worker_availability: { enabled: false },
+        assign_forced: { enabled: false }, long_running: { enabled: false, minutes: 10080 },
+        unacked_result: { enabled: false, minutes: 1 }, worker_offline: { enabled: true, minutes: 5 },
+      }, cooldown_minutes: 1440, max_per_minute: 60,
+    });
+    for (const [key, badValue] of [["long_running_minutes", "10081"], ["unacked_result_minutes", "0"], ["worker_offline_minutes", "1.5"],
+      ["cooldown_minutes", "1441"], ["max_per_minute", "61"], ["max_per_minute", ""]]) {
+      const invalid = new URLSearchParams(fields);
+      invalid.set(key, badValue);
+      expect(() => notificationSettingsFromForm(invalid)).toThrow(/whole number/);
+    }
+    expect(normalizeNotificationSettings({ events: { long_running: { enabled: false } } }))
+      .toMatchObject({ events: { long_running: { enabled: false, minutes: 60 }, worker_offline: { enabled: true, minutes: 5 } },
+        cooldown_minutes: 30, max_per_minute: 20 });
+    expect(() => normalizeNotificationSettings({ max_per_minute: "2" })).toThrow(/whole number/);
+  });
+
   test("the UI only calls endpoints covered by these tests", () => {
     const paths = new Set([...app.matchAll(/[`"](\/api\/[a-z/-]*)/g)].map(match => match[1].replace(/\/$/, "")));
     expect([...paths].sort()).toEqual(["/api/accounts", "/api/actors", "/api/conversations", "/api/events", "/api/info", "/api/me", "/api/messages",
-      "/api/overview", "/api/session", "/api/sessions", "/api/stream", "/api/tickets", "/api/workers"]);
+      "/api/notifications", "/api/notifications/log", "/api/notifications/pairing", "/api/notifications/recipients",
+      "/api/notifications/settings", "/api/notifications/test", "/api/notifications/token", "/api/overview", "/api/session", "/api/sessions", "/api/stream", "/api/tickets", "/api/workers"]);
   });
 });
 
@@ -928,6 +988,52 @@ describe("API", () => {
     expect((await call("/api/events?kind=session_reset")).data.events[0].data).toMatchObject({ actor: "B", failed_tickets: ["dashboard-ui"] });
     expect((await call("/api/actors/nobody/reset-session", { method: "POST" })).status).toBe(404);
   });
+
+  test("notifications mock implements token, pairing, recipients, settings, test and delivery log", async () => {
+    const base = "/api/notifications";
+    const secret = "123456:TEST";
+    expect((await call(base, { auth: false })).status).toBe(401);
+    expect((await call(base + "/pairing", { method: "POST" })).status).toBe(409);
+    expect((await call(base + "/token", { method: "PUT", body: { token: secret }, csrf: false })).status).toBe(403);
+    expect((await call(base + "/token", { method: "PUT", body: { token: "invalid" } })).status).toBe(400);
+    const saved = await call(base + "/token", { method: "PUT", body: { token: secret } });
+    expect(saved.status).toBe(200);
+    expect(saved.data).toMatchObject({ telegram: { configured: true, source: "dashboard", token_hint: "••••TEST", polling: true },
+      recipients: [], pairing: null, settings: { cooldown_minutes: 30, max_per_minute: 20 } });
+    expect(JSON.stringify(saved.data)).not.toContain(secret);
+    const first = await call(base + "/pairing", { method: "POST" });
+    const replacement = await call(base + "/pairing", { method: "POST" });
+    expect(first.status).toBe(200);
+    expect(replacement.status).toBe(200);
+    expect(first.data.url).not.toBe(replacement.data.url);
+    expect(replacement.data.url).toMatch(/^https:\/\/t.me\/\w+\?start=/);
+    expect(replacement.data.group_url).toMatch(/^https:\/\/t.me\/\w+\?startgroup=/);
+    expect(iso(replacement.data.expires_at)).toBe(true);
+    expect((await call(base)).data.pairing).toEqual(replacement.data);
+    expect((await call(base + "/settings", { method: "PUT", body: { settings: { max_per_minute: 61 } } })).status).toBe(400);
+    const normalized = await call(base + "/settings", { method: "PUT", body: { settings: { cooldown_minutes: 12 } } });
+    expect(normalized.data).toMatchObject({ cooldown_minutes: 12, max_per_minute: 20, events: { long_running: { minutes: 60 } } });
+    const deadline = Date.now() + 7000;
+    let view = (await call(base)).data;
+    while (view.pairing && Date.now() < deadline) {
+      await Bun.sleep(100);
+      view = (await call(base)).data;
+    }
+    expect(view.pairing).toBeNull();
+    expect(view.recipients).toHaveLength(1);
+    expect(view.recipients[0]).toMatchObject({ title: expect.any(String), source: "dashboard", added_at: expect.any(String) });
+    expect((await call(base + "/test", { method: "POST" })).data).toEqual({ sent: 1, failed: 0 });
+    const log = await call(base + "/log?limit=50");
+    expect(log.data.length).toBeGreaterThan(1);
+    expect(log.data[0]).toMatchObject({ event: "test", ok: true, attempts: 1, recipient_id: view.recipients[0].id, error: null });
+    expect(JSON.stringify(log.data)).not.toContain(secret);
+    expect((await call(`${base}/recipients/${view.recipients[0].id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await call(base)).data.recipients).toEqual([]);
+    expect((await call(base + "/pairing", { method: "POST" })).status).toBe(200);
+    expect((await call(base + "/token", { method: "DELETE" })).status).toBe(200);
+    expect((await call(base)).data).toMatchObject({ telegram: { configured: false, source: null, token_hint: null },
+      recipients: [], pairing: null });
+  }, 10000);
 
   test("GET /api/stream sends messages, events and presence", async () => {
     const abort = new AbortController();

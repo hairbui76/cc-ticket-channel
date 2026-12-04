@@ -570,7 +570,7 @@ dialog p { margin: 0; }
   .thread { max-height: none; min-height: 70vh; }
   .summary { max-width: 24ch; }
   .back-to-list { display: inline-flex !important; }
-  /* All five tabs fit at 360-390 px; if a font is wider they wrap rather than scroll. */
+  /* Tabs wrap at phone widths when they need another row. */
   .tabs { gap: 0; justify-content: space-between; }
   .tabs a { padding: 10px 5px; font-size: 0.9rem; gap: 4px; flex: 0 1 auto; }
   .tabs .badge { min-width: 18px; height: 18px; padding: 0 5px; }
@@ -605,4 +605,67 @@ dialog p { margin: 0; }
   .pill, .chip[aria-pressed="true"], .kpi { border: 1px solid CanvasText; }
   .chart .done, .chart .failed { fill: CanvasText; }
   .chart .failed { fill: GrayText; }
+}
+
+/* Notification settings */
+.notifications-title { font-size: 1.2rem; }
+.notifications-stack :where(p, h4) { margin: 0; }
+#view-settings .form-error { margin-block: 0; overflow-wrap: anywhere; }
+#view-settings .form-error:not(:empty) { margin-block-start: 4px; }
+.notifications-stack { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 12px; }
+.notifications-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.notifications-stack h4, .notification-event > div > label { font-size: 0.95rem; font-weight: 650; }
+.telegram-steps { margin: 0; padding-inline-start: 1.4em; }
+.telegram-steps li + li { margin-block-start: 4px; }
+.telegram-token-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.telegram-facts {
+  display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 0; overflow-wrap: anywhere;
+}
+.telegram-facts dt { color: var(--ink-2); }
+.telegram-facts dd { margin: 0; }
+#view-settings a.button { text-decoration: none; }
+#telegram-open { min-height: 42px; }
+.notification-expired { color: var(--warn); }
+.notification-status { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+.notification-status::before { content: none; }
+.notification-status-icon { flex: none; }
+.notification-recipient {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 12px;
+  padding: 8px 0; overflow-wrap: anywhere;
+}
+.notification-recipient strong { display: block; }
+#notification-fields { min-width: 0; margin: 0; padding: 0; border: 0; }
+.notification-event {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 16px;
+  padding: 10px 0; border-bottom: 1px solid var(--line);
+}
+.notification-event > div > label { display: flex; align-items: center; gap: 8px; }
+.notification-event .small { margin-inline-start: 44px; }
+.notification-switch {
+  appearance: none; display: inline-grid; align-items: center; flex: none;
+  width: 36px; height: 20px; min-height: 0; padding: 2px;
+  margin: 0; border-radius: 999px; border-color: var(--ink-2); color: var(--ink-2); background: var(--surface-2);
+  cursor: pointer;
+}
+.notification-switch::before { content: ""; width: 12px; height: 12px; background: currentColor; border-radius: 50%; }
+.notification-switch:checked { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); }
+.notification-switch:checked::before { justify-self: end; }
+.notification-switch:disabled { cursor: default; }
+.notification-number { width: min(180px, 100%); }
+.notification-number span { display: block; margin-block-end: 4px; }
+.notification-number input { max-width: 100%; }
+.notification-limits { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+#notification-log summary { cursor: pointer; font-weight: 650; }
+#notification-log[open] summary { margin-block-end: 4px; }
+.notification-deliveries { width: 100%; text-align: start; }
+.notification-deliveries th, .notification-deliveries td { text-align: start; padding-block: 5px; }
+.notification-deliveries :is(th, td):first-child { white-space: nowrap; }
+.notification-deliveries td:last-child { min-width: 10ch; overflow-wrap: anywhere; }
+@media (max-width: 840px) {
+  .notifications-cards { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 520px) {
+  .notification-event { grid-template-columns: minmax(0, 1fr); }
+  .notification-limits { flex-direction: column; }
+  .notification-event .notification-number { margin-inline-start: 44px; }
 }

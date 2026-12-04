@@ -266,3 +266,92 @@ export function sortAccounts(rows) {
     return byQuota(-1)(x, y) || (a.account === null) - (b.account === null) || byName(x, y);
   });
 }
+
+// ---------------------------------------------------------------- Telegram notifications
+
+export const NOTIFICATION_EVENTS = [
+  { id: "ticket_failed", label: "Ticket failed", description: "A worker reports a failed ticket." },
+  { id: "operator_message", label: "Operator message", description: "An operator sends a message to a worker." },
+  { id: "worker_availability", label: "Worker availability", description: "A worker’s availability changes." },
+  { id: "assign_forced", label: "Forced assignment", description: "An operator assigns a ticket to an unavailable worker." },
+  { id: "long_running", label: "Long-running ticket", description: "A ticket stays running past the threshold.", minutes: 60 },
+  { id: "unacked_result", label: "Unacknowledged result", description: "A finished result remains unacknowledged past the threshold.", minutes: 30 },
+  { id: "worker_offline", label: "Worker offline", description: "A worker stays offline past the threshold.", minutes: 5 },
+];
+export const NOTIFICATION_MINUTES = { min: 1, max: 10080 };
+export const NOTIFICATION_LIMITS = [
+  { id: "cooldown_minutes", label: "Cooldown (minutes)", min: 1, max: 1440, defaultValue: 30 },
+  { id: "max_per_minute", label: "Maximum per minute", min: 1, max: 60, defaultValue: 20 },
+];
+
+function settingsObject(value, label) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} must be an object.`);
+  return value;
+}
+
+function settingsInteger(value, label, { min, max }) {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${label} must be a whole number from ${min} to ${max}.`);
+  }
+  return value;
+}
+
+/** Fill in omitted settings with the contract defaults and validate supplied values. */
+export function normalizeNotificationSettings(settings) {
+  const input = settingsObject(settings, "Settings");
+  const events = input.events === undefined ? {} : settingsObject(input.events, "Events");
+  const normalized = { events: {} };
+  for (const { id, label, minutes } of NOTIFICATION_EVENTS) {
+    const event = events[id] === undefined ? {} : settingsObject(events[id], label);
+    const { enabled = true, minutes: threshold = minutes } = event;
+    if (typeof enabled !== "boolean") throw new Error(`${label} must be on or off.`);
+    normalized.events[id] = { enabled };
+    if (minutes !== undefined) normalized.events[id].minutes = settingsInteger(threshold, `${label} threshold (minutes)`, NOTIFICATION_MINUTES);
+  }
+  for (const limit of NOTIFICATION_LIMITS) {
+    const value = input[limit.id] === undefined ? limit.defaultValue : input[limit.id];
+    normalized[limit.id] = settingsInteger(value, limit.label, limit);
+  }
+  return normalized;
+}
+
+/** FormData-compatible reader. An absent checkbox is off; blank numbers fail the range check. */
+export function notificationSettingsFromForm(fields) {
+  const events = {};
+  for (const { id, minutes } of NOTIFICATION_EVENTS) {
+    events[id] = { enabled: fields.has(id) };
+    if (minutes !== undefined) events[id].minutes = Number(fields.get(`${id}_minutes`));
+  }
+  return normalizeNotificationSettings({ events,
+    ...Object.fromEntries(NOTIFICATION_LIMITS.map(({ id }) => [id, Number(fields.get(id))])) });
+}
+
+export function telegramCountdown(expiresAt, now = Date.now()) {
+  const seconds = Math.ceil((Date.parse(expiresAt) - now) / 1000);
+  return seconds > 0 ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}` : null;
+}
+
+export function telegramChatType(type) {
+  if (type === "private") return "Private";
+  if (type === "group" || type === "supergroup") return "Group";
+  return "Telegram";
+}
+
+export const telegramRecipientLabel = recipient => recipient.title?.trim() || `${telegramChatType(recipient.chat_type)} chat`;
+
+/** Accept only the expected Telegram deep link and retain just its pairing code. */
+export function telegramPairingHref(value, parameter) {
+  let url;
+  try { url = new URL(value); } catch { return null; }
+  const code = url.searchParams.get(parameter);
+  if (url.protocol !== "https:" || url.host !== "t.me" || url.username || url.password
+      || !/^\/[A-Za-z0-9_]+$/.test(url.pathname) || !code) return null;
+  url.search = new URLSearchParams([[parameter, code]]).toString();
+  url.hash = "";
+  return url.href;
+}
+
+export function telegramErrorText(message, submittedToken = "") {
+  const text = submittedToken ? String(message).replaceAll(submittedToken, "[redacted]") : String(message);
+  return text.replace(/\b\d{5,}:[A-Za-z0-9_-]+/g, "[redacted]");
+}

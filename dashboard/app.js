@@ -2,9 +2,10 @@
 // Every value from the broker is untrusted text: DOM is built with textContent, never parsed as HTML.
 
 import {
-  SEVERITY_WORDS, TAGS, actorTag, arrangeWorkers, availabilityBadge, canAssign, cardMeta, clientLabel, defaultPeer, displayName, duration as span,
+  NOTIFICATION_EVENTS, NOTIFICATION_LIMITS, NOTIFICATION_MINUTES, SEVERITY_WORDS, TAGS, actorTag, arrangeWorkers, availabilityBadge, canAssign, cardMeta, clientLabel, defaultPeer, displayName, duration as span,
   firstLine, hasResult, isStale, limitName, meterLabel, presenceText, quotaOf, resetText, resolveTheme, severity,
   accountTags, accountsViewChoice, sortAccounts, tagCounts, themeChoice, themeMenuTarget, usageMeters, usageStat, workerFilter, workerSort,
+  notificationSettingsFromForm, telegramChatType, telegramCountdown, telegramErrorText, telegramPairingHref, telegramRecipientLabel,
 } from "./logic.js";
 
 const $ = id => document.getElementById(id);
@@ -276,6 +277,7 @@ function fail(error) {
 // ------------------------------------------------------------------ sign-in
 
 function showSignin() {
+  leaveNotificationSettings();
   closeStream();
   $("app").hidden = true;
   const { actor, label } = state.me;
@@ -491,6 +493,10 @@ async function refreshAll() {
   if (state.view === "tickets") tasks.push(loadTickets(true));
   if (state.tickets.selected) tasks.push(loadDetail(state.tickets.selected));
   if (state.view === "history") tasks.push(loadHistory(true));
+  if (state.view === "settings") {
+    tasks.push(loadNotifications());
+    if ($("notification-log").open) tasks.push(loadNotificationLog());
+  }
   if (state.chat.peer) tasks.push(loadThread(state.chat.peer, true));
   await Promise.all(tasks);
   renderCurrent();
@@ -503,7 +509,8 @@ $("refresh").addEventListener("click", () => refreshAll().then(() => toast("Refr
 function route() {
   const [view = "overview", ...rest] = location.hash.replace(/^#/, "").split("/");
   const argument = rest.length ? decodeURIComponent(rest.join("/")) : null;
-  state.view = ["overview", "tickets", "workers", "chat", "history"].includes(view) ? view : "overview";
+  if (state.view === "settings" && view !== "settings") leaveNotificationSettings();
+  state.view = ["overview", "tickets", "workers", "chat", "history", "settings"].includes(view) ? view : "overview";
   for (const link of document.querySelectorAll(".tabs a")) {
     if (link.dataset.tab === state.view) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
@@ -522,6 +529,10 @@ function route() {
     selectPeer(argument).catch(fail);
   } else if (state.view === "history") {
     loadHistory(true).catch(fail);
+  } else if (state.view === "settings") {
+    if (notifications.data) renderTelegramPairing();
+    loadNotifications();
+    if ($("notification-log").open) loadNotificationLog();
   } else if (state.view === "workers") {
     loadRecent().then(renderWorkers).catch(fail);
     renderWorkers();
@@ -1582,10 +1593,339 @@ $("history-ticket").addEventListener("input", debounce(event => {
 $("history-filters").addEventListener("submit", event => event.preventDefault());
 $("history-more").addEventListener("click", () => loadHistory(false).catch(fail));
 
+// ------------------------------------------------------------------ notification settings
+
+const notifications = {
+  data: null, request: 0, logRequest: 0, poll: null, clock: null, expired: false, busy: false, draft: false,
+};
+
+const settingsVisible = () => state.view === "settings" && !$("app").hidden;
+const notificationForm = $("notification-settings-form");
+const notificationField = name => notificationForm.elements.namedItem(name);
+
+function notificationStatus(status, icon, text) {
+  return h("span", { class: "pill notification-status", dataset: { status } },
+    h("span", { class: "notification-status-icon", "aria-hidden": "true", text: icon }), h("span", { text }));
+}
+
+function notificationNumber(name, label, range, accessibleLabel = label) {
+  return h("label", { class: "notification-number" }, h("span", { text: label }),
+    h("input", { type: "number", name, min: range.min, max: range.max, step: 1, required: true, "aria-label": accessibleLabel }));
+}
+
+$("notification-events").replaceChildren(...NOTIFICATION_EVENTS.map(({ id, label, description, minutes }) =>
+  h("div", { class: "notification-event" },
+    h("div", {},
+      h("label", {},
+        h("input", { type: "checkbox", role: "switch", class: "notification-switch", name: id, "aria-describedby": `notify-${id}-description` }),
+        label),
+      h("p", { id: `notify-${id}-description`, class: "muted small", text: description })),
+    minutes === undefined ? null : notificationNumber(`${id}_minutes`, "Threshold (minutes)", NOTIFICATION_MINUTES, `${label} threshold (minutes)`))));
+$("notification-limits").replaceChildren(...NOTIFICATION_LIMITS.map(limit => notificationNumber(limit.id, limit.label, limit)));
+
+function setNotificationFields(settings) {
+  for (const { id, minutes } of NOTIFICATION_EVENTS) {
+    notificationField(id).checked = settings.events[id].enabled;
+    if (minutes !== undefined) notificationField(`${id}_minutes`).value = settings.events[id].minutes;
+  }
+  for (const { id } of NOTIFICATION_LIMITS) notificationField(id).value = settings[id];
+}
+
+function notificationError(id, message = "") {
+  const element = $(id);
+  element.textContent = message;
+  element.hidden = !message;
+}
+
+function renderNotificationButtons() {
+  const data = notifications.data;
+  $("telegram-connect").disabled = !data?.telegram.configured;
+  $("telegram-remove").disabled = data?.telegram.source === "file";
+  $("telegram-test").disabled = !data?.recipients.length;
+}
+
+function renderTelegramRecipients(recipients) {
+  $("telegram-recipients-empty").hidden = recipients.length > 0;
+  $("telegram-recipients").replaceChildren(...recipients.map(recipient => {
+    const label = telegramRecipientLabel(recipient);
+    return h("li", { class: "notification-recipient" },
+      h("div", {},
+        h("strong", { text: label }),
+        h("span", { class: "small muted" }, telegramChatType(recipient.chat_type), " · ",
+          recipient.source === "file" ? "File (from --telegram-config)" : "Dashboard", " · Added ",
+          timeElement(recipient.added_at, absolute(recipient.added_at)))),
+      h("button", { class: "button danger small", type: "button", disabled: recipient.source === "file",
+        "aria-label": `Disconnect ${label}`, title: recipient.source === "file" ? "This recipient is managed by --telegram-config" : null,
+        text: "Disconnect", onClick: event => disconnectTelegramRecipient(recipient, event.currentTarget) }));
+  }));
+}
+
+function updatePairingCountdown() {
+  const remaining = telegramCountdown(notifications.data?.pairing?.expires_at);
+  $("telegram-countdown").textContent = remaining ? `${remaining} remaining` : "";
+  return remaining;
+}
+
+function renderTelegramPairing() {
+  const pairing = notifications.data?.pairing;
+  const remaining = updatePairingCountdown();
+  if (pairing && !remaining) notifications.expired = true;
+
+  const panel = $("telegram-pairing");
+  const wasFocused = panel.contains(document.activeElement);
+  const url = remaining && telegramPairingHref(pairing.url, "start");
+  const group = remaining && telegramPairingHref(pairing.group_url, "startgroup");
+  for (const [id, href] of [["telegram-open", url], ["telegram-group", group]]) {
+    const link = $(id);
+    link.hidden = !href;
+    if (href) link.href = href;
+    else link.removeAttribute("href");
+  }
+  const copyValue = $("telegram-copy-value");
+  if (!url || copyValue.value !== url) {
+    copyValue.value = "";
+    copyValue.hidden = true;
+  }
+  panel.hidden = !url;
+  $("telegram-link-expired").hidden = !notifications.expired;
+  $("telegram-connect").textContent = notifications.expired || url ? "Create new link" : "Connect Telegram";
+  if (panel.hidden && wasFocused && settingsVisible()) $("telegram-connect").focus();
+}
+
+function stopPairingTimers() {
+  clearTimeout(notifications.poll);
+  clearInterval(notifications.clock);
+}
+
+function schedulePairingTimers() {
+  stopPairingTimers();
+  if (!settingsVisible() || document.hidden || notifications.busy || !updatePairingCountdown()) return;
+  notifications.poll = setTimeout(loadNotifications, 3000);
+  notifications.clock = setInterval(() => {
+    if (updatePairingCountdown()) return;
+    stopPairingTimers();
+    renderTelegramPairing();
+  }, 1000);
+}
+
+function leaveNotificationSettings() {
+  stopPairingTimers();
+  notifications.request++;
+  notifications.logRequest++;
+  $("telegram-token").value = "";
+}
+
+function applyNotificationData(data) {
+  const previous = notifications.data;
+  const connected = previous?.pairing && data.recipients.find(row =>
+    !previous.recipients.some(old => String(old.id) === String(row.id)));
+  if (connected) data = { ...data, pairing: null };
+  if (connected || data.pairing || !data.telegram.configured) notifications.expired = false;
+  else if (previous?.pairing && !telegramCountdown(previous.pairing.expires_at)) notifications.expired = true;
+
+  notifications.data = data;
+  const { telegram } = data;
+  const fromFile = telegram.source === "file";
+  $("notifications-content").hidden = false;
+  $("telegram-setup").hidden = telegram.configured;
+  $("telegram-configured").hidden = !telegram.configured;
+  $("telegram-remove").hidden = !telegram.configured;
+  $("telegram-username").textContent = telegram.bot_username ? `@${telegram.bot_username.replace(/^@/, "")}` : "—";
+  $("telegram-token-hint").textContent = telegram.token_hint ?? "—";
+  $("telegram-source").textContent = fromFile ? "File (from --telegram-config)" : "Dashboard";
+  $("telegram-status").replaceChildren(telegram.last_error
+    ? notificationStatus("failed", "!", `Polling error: ${telegramErrorText(telegram.last_error)}`)
+    : telegram.polling ? notificationStatus("done", "✓", "Polling") : notificationStatus("queued", "○", "Polling stopped"));
+  $("telegram-file-note").hidden = !fromFile;
+  $("notification-settings-file").hidden = !fromFile;
+  $("notification-fields").disabled = fromFile;
+  if (fromFile || !notifications.draft) setNotificationFields(data.settings);
+  if (JSON.stringify(previous?.recipients) !== JSON.stringify(data.recipients)) renderTelegramRecipients(data.recipients);
+  renderNotificationButtons();
+  renderTelegramPairing();
+  if (connected && settingsVisible()) toast(`Connected: ${telegramRecipientLabel(connected)}`);
+}
+
+async function loadNotifications() {
+  if (!settingsVisible() || notifications.busy) return;
+  const request = ++notifications.request;
+  $("notifications-loading").hidden = !!notifications.data;
+  try {
+    const data = await api("/api/notifications");
+    if (request === notifications.request && settingsVisible()) {
+      notificationError("notifications-error");
+      applyNotificationData(data);
+    }
+  } catch (error) {
+    if (request === notifications.request && settingsVisible()) notificationError("notifications-error", telegramErrorText(error.message));
+  } finally {
+    if (request === notifications.request) {
+      $("notifications-loading").hidden = true;
+      schedulePairingTimers();
+    }
+  }
+}
+
+async function changeNotifications(button, errorId, action, submittedToken) {
+  if (notifications.busy) return false;
+  notifications.busy = true;
+  notifications.request++;
+  stopPairingTimers();
+  button.disabled = true;
+  notificationError(errorId);
+  try {
+    await action();
+    return true;
+  } catch (error) {
+    if (settingsVisible()) notificationError(errorId, telegramErrorText(error.message, submittedToken));
+    return false;
+  } finally {
+    notifications.busy = false;
+    button.disabled = false;
+    renderNotificationButtons();
+    renderTelegramPairing();
+    schedulePairingTimers();
+  }
+}
+
+$("telegram-token-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const input = $("telegram-token");
+  const token = input.value.trim();
+  input.value = "";
+  if (!token) {
+    notificationError("telegram-token-error", "Enter your bot token.");
+    input.focus();
+    return;
+  }
+  const saved = await changeNotifications($("telegram-token-save"), "telegram-token-error", async () => {
+    const data = await api("/api/notifications/token", { method: "PUT", body: { token } });
+    applyNotificationData(data);
+  }, token);
+  if (settingsVisible()) (saved ? $("telegram-connect") : input).focus();
+});
+
+$("telegram-connect").addEventListener("click", async event => {
+  const created = await changeNotifications(event.currentTarget, "notifications-error", async () => {
+    const pairing = await api("/api/notifications/pairing", { method: "POST" });
+    if (!telegramPairingHref(pairing.url, "start")) throw new Error("The broker returned an invalid Telegram link.");
+    applyNotificationData({ ...notifications.data, pairing });
+  });
+  if (settingsVisible()) (created ? $("telegram-open") : $("telegram-connect")).focus();
+});
+
+$("telegram-copy").addEventListener("click", async () => {
+  const href = $("telegram-open").getAttribute("href");
+  if (!href) return;
+  try {
+    await navigator.clipboard.writeText(href);
+    if (settingsVisible()) toast("Telegram link copied");
+  } catch {
+    if (!settingsVisible() || $("telegram-open").getAttribute("href") !== href) return;
+    const input = $("telegram-copy-value");
+    input.value = href;
+    input.hidden = false;
+    input.focus();
+    input.select();
+  }
+});
+
+$("telegram-remove").addEventListener("click", async event => {
+  const button = event.currentTarget;
+  if (!await confirmDialog("Remove Telegram bot?", "This removes the bot token and disconnects the dashboard’s Telegram recipients.", "Remove bot")) return;
+  const removed = await changeNotifications(button, "notifications-error", async () => {
+    await api("/api/notifications/token", { method: "DELETE" });
+    applyNotificationData(await api("/api/notifications"));
+  });
+  if (settingsVisible()) (removed ? $("telegram-token") : button).focus();
+});
+
+async function disconnectTelegramRecipient(recipient, button) {
+  const title = telegramRecipientLabel(recipient);
+  if (!await confirmDialog(`Disconnect ${title}?`, "This chat will stop receiving notifications from the dashboard.", "Disconnect")) return;
+  const removed = await changeNotifications(button, "notifications-error", async () => {
+    await api(`/api/notifications/recipients/${encodeURIComponent(recipient.id)}`, { method: "DELETE" });
+    applyNotificationData(await api("/api/notifications"));
+  });
+  if (settingsVisible()) (removed ? $("telegram-connect") : button).focus();
+}
+
+notificationForm.addEventListener("input", () => { notifications.draft = true; });
+notificationForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const fields = $("notification-fields");
+  if (fields.disabled || notifications.busy) return;
+  let settings;
+  try {
+    settings = notificationSettingsFromForm(new FormData(notificationForm));
+  } catch (error) {
+    notificationError("notification-settings-error", error.message);
+    notificationForm.querySelector(":invalid")?.focus();
+    return;
+  }
+  fields.disabled = true;
+  const button = $("notification-settings-save");
+  try {
+    const saved = await changeNotifications(button, "notification-settings-error", async () => {
+      const normalized = await api("/api/notifications/settings", { method: "PUT", body: { settings } });
+      notifications.draft = false;
+      notifications.data.settings = normalized;
+      setNotificationFields(normalized);
+    });
+    if (saved && settingsVisible()) toast("Notification settings saved");
+  } finally {
+    fields.disabled = notifications.data?.telegram.source === "file";
+    if (settingsVisible()) button.focus();
+  }
+});
+
+$("telegram-test").addEventListener("click", async event => {
+  const button = event.currentTarget;
+  await changeNotifications(button, "notifications-error", async () => {
+    const { sent, failed } = await api("/api/notifications/test", { method: "POST" });
+    if (settingsVisible()) {
+      toast(`Sent to ${sent} ${sent === 1 ? "chat" : "chats"}, ${failed} failed`, failed ? "error" : "info");
+      if ($("notification-log").open) loadNotificationLog();
+    }
+  });
+  if (settingsVisible()) button.focus();
+});
+
+async function loadNotificationLog() {
+  const request = ++notifications.logRequest;
+  const message = $("notification-log-message");
+  message.textContent = "Loading deliveries…";
+  try {
+    const log = await api("/api/notifications/log?limit=50");
+    if (!settingsVisible() || request !== notifications.logRequest) return;
+    const rows = [...log].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 20);
+    $("notification-log-rows").replaceChildren(...rows.map(row => h("tr", {},
+      h("td", {}, timeElement(row.at, absolute(row.at))),
+      h("td", { text: NOTIFICATION_EVENTS.find(event => event.id === row.event)?.label ?? (row.event === "test" ? "Test notification" : row.event) }),
+      h("td", {}, row.ok ? notificationStatus("done", "✓", "OK") : notificationStatus("failed", "!", "Failed")),
+      h("td", { class: "num", text: row.attempts }),
+      h("td", { text: row.error ? telegramErrorText(row.error) : "—" }))));
+    $("notification-log-table").hidden = !rows.length;
+    message.textContent = rows.length ? "" : "No deliveries yet.";
+  } catch (error) {
+    if (settingsVisible() && request === notifications.logRequest) message.textContent = telegramErrorText(error.message);
+  }
+}
+
+$("notification-log").addEventListener("toggle", event => {
+  if (settingsVisible() && event.currentTarget.open) loadNotificationLog();
+});
+
 // ------------------------------------------------------------------ start
 
 $("thread-back")?.addEventListener("click", () => go("#chat"));
 document.addEventListener("visibilitychange", () => {
+  if (settingsVisible()) {
+    if (document.hidden) {
+      stopPairingTimers();
+      notifications.request++;
+    } else loadNotifications();
+  }
   if (document.visibilityState === "visible" && state.view === "chat" && state.chat.peer) {
     markRead(state.chat.peer, state.chat.threads.get(state.chat.peer)?.items.at(-1)?.id ?? 0);
     renderUnread();

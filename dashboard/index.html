@@ -67,6 +67,7 @@
       <a href="#workers" data-tab="workers">Workers</a>
       <a href="#chat" data-tab="chat">Chat <span id="chat-unread" class="badge" hidden></span></a>
       <a href="#history" data-tab="history">History</a>
+      <a href="#settings" data-tab="settings">Settings</a>
     </nav>
 
     <main id="main" tabindex="-1">
@@ -196,6 +197,92 @@
           </table>
           <p id="history-empty" class="empty" hidden>No events match these filters.</p>
           <button id="history-more" class="button ghost more" type="button" hidden>Load older events</button>
+        </div>
+      </section>
+
+      <section id="view-settings" class="view" aria-labelledby="h-settings" hidden>
+        <h2 id="h-settings" class="sr-only">Settings</h2>
+        <h3 id="h-notifications" class="notifications-title">Notifications</h3>
+        <p id="notifications-loading" class="muted" role="status">Loading notifications…</p>
+        <p id="notifications-error" class="form-error" role="alert" hidden></p>
+        <div id="notifications-content" class="notifications-stack" hidden>
+          <div class="grid-2 notifications-cards">
+            <section class="card notifications-stack" aria-labelledby="h-telegram">
+              <h4 id="h-telegram">Telegram bot</h4>
+              <div id="telegram-setup" class="notifications-stack">
+                <ol class="telegram-steps">
+                  <li>Create a bot with <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather</a>.</li>
+                  <li>Paste your bot token below and save it.</li>
+                  <li>Choose <strong>Connect Telegram</strong>, then open the link and send <code>/start</code>.</li>
+                </ol>
+                <form id="telegram-token-form" class="notifications-stack" method="post">
+                  <label for="telegram-token">Bot token</label>
+                  <div class="telegram-token-controls">
+                    <input id="telegram-token" type="password" autocomplete="off" spellcheck="false" required>
+                    <button id="telegram-token-save" class="button primary" type="submit">Save</button>
+                  </div>
+                  <p id="telegram-token-error" class="form-error" role="alert"></p>
+                </form>
+              </div>
+              <div id="telegram-configured" class="notifications-stack" hidden>
+                <dl class="telegram-facts">
+                  <dt>Bot</dt><dd id="telegram-username"></dd>
+                  <dt>Token</dt><dd id="telegram-token-hint"></dd>
+                  <dt>Source</dt><dd id="telegram-source"></dd>
+                </dl>
+                <div id="telegram-status"></div>
+                <p id="telegram-file-note" class="muted small" hidden>Remove the token from --telegram-config to disconnect this bot.</p>
+              </div>
+              <div class="actions">
+                <button id="telegram-connect" class="button primary" type="button" disabled>Connect Telegram</button>
+                <button id="telegram-remove" class="button danger" type="button" aria-describedby="telegram-file-note" hidden>Remove bot</button>
+              </div>
+              <p id="telegram-link-expired" class="notification-expired small" role="status" hidden>Link expired</p>
+              <div id="telegram-pairing" class="notifications-stack" hidden>
+                <div class="actions">
+                  <a id="telegram-open" class="button primary" target="_blank" rel="noopener noreferrer">Open Telegram</a>
+                  <a id="telegram-group" class="button" target="_blank" rel="noopener noreferrer">Add to a group</a>
+                  <button id="telegram-copy" class="button" type="button">Copy</button>
+                </div>
+                <input id="telegram-copy-value" type="text" aria-label="Telegram pairing link" readonly hidden>
+                <p id="telegram-countdown" class="muted small" role="timer"></p>
+              </div>
+            </section>
+            <section class="card notifications-stack" aria-labelledby="h-recipients">
+              <h4 id="h-recipients">Recipients</h4>
+              <p id="telegram-recipients-empty" class="muted">Use Connect Telegram in step 3 to add a private chat or group.</p>
+              <ul id="telegram-recipients" class="list"></ul>
+              <div class="actions">
+                <button id="telegram-test" class="button" type="button" disabled>Send test notification</button>
+              </div>
+            </section>
+          </div>
+
+          <section class="card notifications-stack" aria-labelledby="h-events">
+            <h4 id="h-events">Notification events</h4>
+            <p id="notification-settings-file" class="muted small" hidden>These settings are read-only while Telegram is configured from --telegram-config.</p>
+            <form id="notification-settings-form" novalidate>
+              <fieldset id="notification-fields" class="notifications-stack" aria-labelledby="h-events">
+                <div id="notification-events"></div>
+                <div id="notification-limits" class="notification-limits"></div>
+                <div class="actions">
+                  <button id="notification-settings-save" class="button primary" type="submit">Save settings</button>
+                </div>
+              </fieldset>
+              <p id="notification-settings-error" class="form-error" role="alert"></p>
+            </form>
+          </section>
+
+          <details id="notification-log" class="card notifications-stack">
+            <summary>Recent deliveries</summary>
+            <p id="notification-log-message" class="muted small" role="status"></p>
+            <div id="notification-log-table" class="table-scroll" hidden>
+              <table class="mini-table notification-deliveries">
+                <thead><tr><th scope="col">Time</th><th scope="col">Event</th><th scope="col">Status</th><th scope="col">Attempts</th><th scope="col">Error</th></tr></thead>
+                <tbody id="notification-log-rows"></tbody>
+              </table>
+            </div>
+          </details>
         </div>
       </section>
     </main>
