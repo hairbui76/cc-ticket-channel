@@ -39,6 +39,7 @@ let tokens: Record<string, string> = {};
 let cookie = "";
 const stops: (() => Promise<unknown>)[] = [];
 
+// Setup waits carry their own deadline: bun's default 5 s hook timeout kills `broker init` on a busy machine.
 beforeAll(async () => {
   const init = Bun.spawnSync(["bun", "ts/broker.ts", "init", "--keys", keys,
     "--worker", "B", "--worker", "C", "--worker", "X", "--worker", "M", "--worker", "Y", "--worker", "Q",
@@ -55,7 +56,7 @@ beforeAll(async () => {
     headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.A }) });
   expect(r.status).toBe(200);
   cookie = r.headers.get("set-cookie")!.split(";")[0];
-});
+}, 60_000);
 afterAll(async () => {
   for (const stop of stops.splice(0).reverse()) await stop();
   await broker?.stop();
@@ -75,13 +76,21 @@ async function api(method: string, path: string, body?: unknown, expected = 200)
   return data;
 }
 
+/** Poll until fn returns a truthy value. A throw (a value read before it exists, a reset socket) counts as
+ *  "not yet"; at the deadline it fails naming what it waited for and the last error, never a bare TypeError. */
 async function until<T>(fn: () => Promise<T | undefined | null | false> | T | undefined | null | false,
                         what: string, ms = 20000): Promise<T> {
   const end = Date.now() + ms;
+  let last: unknown;
   while (true) {
-    const value = await fn();
-    if (value) return value;
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
+    try {
+      const value = await fn();
+      if (value) return value;
+      last = undefined;
+    } catch (error) { last = error; }
+    if (Date.now() > end) {
+      throw new Error(`Timed out after ${ms} ms waiting for ${what}` + (last ? `; last error: ${last instanceof Error ? last.message : last}` : ""));
+    }
     await Bun.sleep(50);
   }
 }
@@ -124,10 +133,11 @@ async function channel(actor: string, env: Record<string, string> = {}) {
   })();
   let sequence = 0;
   const send = (message: Json) => { child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n"); child.stdin.flush(); };
-  async function rpc(method: string, params: Json = {}): Promise<Json> {
+  // initialize waits for `uv run` and Python to start, which takes far longer on a busy machine.
+  async function rpc(method: string, params: Json = {}, ms = method === "initialize" ? 90_000 : 30_000): Promise<Json> {
     const id = ++sequence;
     const answer = new Promise<Json>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`${actor} ${method} timed out`)), 30000);
+      const timer = setTimeout(() => reject(new Error(`${actor} ${method}: channel.py gave no answer within ${ms} ms`)), ms);
       responses.set(id, message => { clearTimeout(timer); resolve(message); });
     });
     send({ id, method, params });
@@ -215,10 +225,14 @@ async function stream() {
 describe("operator chat end to end", () => {
   let a: Awaited<ReturnType<typeof channel>>;
   let b: Awaited<ReturnType<typeof channel>>;
+  // Every test here uses A and B. Started in a hook, a slow start fails once with its own message instead of
+  // leaving a and b unset ("undefined is not an object (evaluating 'a.next')") for every later test.
+  beforeAll(async () => {
+    [a, b] = await Promise.all([channel("A"), channel("B")]);
+  }, 120_000);
 
   test("message to a Claude watcher, its reply, SSE, and the note to A", async () => {
     const sse = await stream();
-    [a, b] = await Promise.all([channel("A"), channel("B")]);
     await Promise.all([online("A"), online("B")]);
     await api("POST", "/api/tickets", { id: "chat-1", worker: "B", body: "Summarize the docs" });
     await b.next(n => n.meta.event === "assigned" && n.meta.ticket_id === "chat-1", "assigned");
@@ -486,7 +500,7 @@ describe("coordinator master end to end", () => {
       headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.master }) });
     expect(r.status).toBe(200);
     cookie = r.headers.get("set-cookie")!.split(";")[0];
-  });
+  }, 60_000);
   afterAll(async () => {
     for (const stop of stops.splice(0).reverse()) await stop();
     await master?.stop();
@@ -653,7 +667,8 @@ describe("model config end to end", () => {
     expect(c.K.reported.current).toEqual({ model: "alternate", effort: "high" });
     await api("POST", "/api/tickets", { id: "mc-codex", worker: "K", body: "quick", force: true });
     await until(async () => (await api("GET", "/api/tickets/mc-codex")).ticket.status === "done", "mc-codex done", 20000);
-    const turn = codexRequests("turn/start").at(-1)!;
+    const turn = await until(() => codexRequests("turn/start").find(r => r.params.input[0].text === "Ticket mc-codex\n\nquick"),
+      "the mc-codex turn/start");
     expect(turn.params).toMatchObject({ model: "alternate-model", effort: "high" });
 
     // Claude: written atomically with a backup, other keys kept, then "restart".
@@ -903,7 +918,8 @@ describe("claude worker end to end", () => {
     expect(alive(logged("start")[3].pid)).toBe(false);
 
     // Model config: next_turn with the hard and bulk subagents.
-    const config = (await api("GET", "/api/model-config")).find((row: any) => row.actor === "CL");
+    const config = await until(async () => (await api("GET", "/api/model-config")).find((row: any) => row.actor === "CL" && row.reported),
+      "CL's model report");
     expect(config.reported).toMatchObject({ applies: "next_turn", subagents: [{ role: "hard", model: "opus", effort: "high" },
       { role: "bulk", model: "sonnet", effort: "high" }] });
 
@@ -952,7 +968,9 @@ describe("clean stop end to end: Codex and Gemini workers", () => {
     const worker = codexWorker("CX", subagents);
     await until(async () => (await pin("CX"))?.online && (await pin("CX")).kind === "codex", "CX online as a codex session");
     const first = (await pin("CX")).session_id_short;
-    const config = (await api("GET", "/api/model-config")).find((row: any) => row.actor === "CX");
+    // Online is the pin; the model report is a separate message that can land a while later under load.
+    const config = await until(async () => (await api("GET", "/api/model-config")).find((row: any) => row.actor === "CX" && row.reported),
+      "CX's model report");
     expect(config.reported.applies).toBe("next_turn");
     expect(config.reported.subagents).toEqual([{ role: "sol", model: "gpt-6.2-sol", effort: "medium" },
       { role: "terra", model: "gpt-6.1-terra", effort: "high" }]);
