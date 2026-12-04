@@ -2,8 +2,8 @@ import type { Server } from "bun";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision } from "./auth";
-import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, parseReleaseBody, sessionId, sessionKind,
-  startWriteQueueMetrics } from "./core";
+import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, parseReleaseBody, pinAccessMcp, pinAccessV1,
+  sessionId, sessionKind, startWriteQueueMetrics } from "./core";
 import { Dashboard, clientAddress, forwardedClient, trustedProxies } from "./dashboard";
 import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
 import { handleMcp } from "./mcp";
@@ -92,7 +92,10 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   const tokensEvent = Number(process.env.TICKET_TOKENS_EVENT_MS);
   // The process's single write queue (ts/write-queue.ts): every broker write, one transaction at a
   // time. Reads (and startup migrate() above) stay outside it.
-  const queue = new WriteQueue(sql);
+  // TICKET_WRITE_QUEUE_LIMIT lowers the queue's waiting-job limit, for tests only (1..999): a test
+  // can then fill the queue with two blocked jobs.
+  const queueLimit = Number(process.env.TICKET_WRITE_QUEUE_LIMIT);
+  const queue = new WriteQueue(sql, Number.isInteger(queueLimit) && queueLimit >= 1 && queueLimit < 1000 ? { limit: queueLimit } : {});
   const stopMetrics = startWriteQueueMetrics(queue);
   const broker = new Broker(sql, auth, undefined, {
     queue,
@@ -162,7 +165,10 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         const found = credentials instanceof Promise ? await credentials : credentials;
         identity = { ...found, session: isStatic ? "mcp:static" : "mcp:external" };
       }
-      await broker.pin(identity.actor, identity.session!, "mcp");
+      // Only a pure read (initialize, tools/list, a read tool) may be admitted by the cold pin
+      // check; the body is read from a copy, handleMcp parses the same bytes.
+      const access = pinAccessMcp(await request.clone().json().catch(() => undefined));
+      await broker.pin(identity.actor, identity.session!, "mcp", access);
       return await handleMcp(request, identity, dispatch, cors,
         { coordinator: auth.coordinator, label: remote.coordinatorLabel ?? auth.coordinator });
     } catch (error) {
@@ -231,7 +237,9 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       const session = v1Session(request.headers);
       if (release) return Response.json(await broker.releaseSession(identity.actor, session, parseReleaseBody(await request.text())));
       const client = clientKind(request.headers.get("x-ticket-client"));
-      await broker.pin(identity.actor, session, sessionKind(client));
+      // Only a read tool may be admitted by the cold pin check; the WebSocket upgrade, the reports
+      // and every other tool take the queued pin.
+      await broker.pin(identity.actor, session, sessionKind(client), pinAccessV1(tool ? tool[1] : undefined));
       if (isSocket) {
         if (broker.connected.has(identity.actor)) throw new RequestError(409, "This identity already has a watcher");
         broker.connected.set(identity.actor, null);
