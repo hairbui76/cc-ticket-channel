@@ -2,7 +2,7 @@
 // session per ticket, chat to the right session, stop, timeout, no orphans, the clean stop with
 // its release call, token events, blocked on a rate limit, and the model flags.
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
@@ -16,12 +16,12 @@ afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await st
 
 type Logged = { pid: number; event: string; args?: string[]; text?: string; env?: string[]; configDir?: string | null; oauth?: boolean };
 
-function setup() {
+function setup(sessionPrelude = "") {
   const dir = mkdtempSync(join(tmpdir(), "ticket-claude-"));
   const broker = new FakeBroker();
   const releases = broker.releases;
   const claude = join(dir, "fake-claude");
-  writeFileSync(claude, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-claude.ts")}" "$@"\n`);
+  writeFileSync(claude, `#!/bin/sh\n${sessionPrelude}\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-claude.ts")}" "$@"\n`);
   chmodSync(claude, 0o700);
   writeFileSync(join(dir, "B.token"), "test-token-B\n");
   const log = join(dir, "claude.log");
@@ -34,7 +34,7 @@ function setup() {
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_") && name !== "ANTHROPIC_API_KEY"));
     const worker = Bun.spawn(["bun", "ts/claude-worker.ts", "--actor", "B", "--broker", broker.url, "--token-file", join(dir, "B.token"),
       "--cwd", dir, "--claude", claude, "--state-dir", join(dir, "state"), "--stop-grace", "1", ...extra.args ?? []],
-      { cwd: root, stdout: "inherit", stderr: "pipe", env: { ...env, FAKE_CLAUDE_LOG: log, FAKE_CLAUDE_GRANDCHILD: grandchild,
+      { cwd: root, stdout: "inherit", stderr: "pipe", env: { ...env, HOME: dir, FAKE_CLAUDE_LOG: log, FAKE_CLAUDE_GRANDCHILD: grandchild,
         FAKE_CLAUDE_SLOW_MS: "60000", CLAUDE_CODE_OAUTH_TOKEN: "fake-oauth-token-value", TICKET_ACCOUNT: "claude@example.test", ...extra.env } });
     let stderr = "";
     const collected = (async () => {
@@ -54,6 +54,38 @@ function setup() {
   }
   const sessionOf = (entry: Logged) => entry.args![entry.args!.indexOf("--session-id") + 1];
   return { dir, broker, releases, log, grandchild, logged, start, finished, alive, until, sessionOf };
+}
+
+const escapingChildren = (scrubEnvironment: boolean) => `
+setsid ${scrubEnvironment ? 'env -i PATH="$PATH" ' : ""}sh -c '
+  trap "" TERM
+  echo "$$" > detached.pid
+  exec sleep 300
+' </dev/null >/dev/null 2>&1 &
+(
+  timeout 300 sh -c '
+    echo "$$" > loop.pid
+    while :; do sleep 1; done
+  ' </dev/null >/dev/null 2>&1 &
+  echo "$!" > timeout.pid
+)
+while [ ! -s detached.pid ] || [ ! -s loop.pid ]; do sleep .01; done
+`;
+
+function procFields(pid: number): string[] {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  } catch { return []; }
+}
+
+// Every process in this fixture starts in its unique workspace. Use that to detect (and, if an
+// assertion fails, kill) even an unrecorded child of the loop, without relying on the session tag.
+function fixtureProcesses(dir: string): number[] {
+  return readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(Number).filter(pid => {
+    try { return readlinkSync(`/proc/${pid}/cwd`) === dir; }
+    catch { return false; } // Exited, a zombie, or inaccessible.
+  });
 }
 
 describe("claude-headless (pure)", () => {
@@ -295,6 +327,50 @@ describe("claude worker", () => {
     await until(() => existsSync(grandchild), "the grandchild pid");
     await until(() => !alive(Number(readFileSync(grandchild, "utf8"))), "the quick ticket's grandchild to be killed", 5000);
   }, 60000);
+
+  for (const end of ["stop", "timeout", "clean exit"]) {
+    test.skipIf(process.platform !== "linux")(`escaped descendants are cleaned up on ${end}`, async () => {
+      // The detached child clears its environment on stop, so only the ancestry walk can find it.
+      const { dir, broker, start, finished, logged, until } = setup(escapingChildren(end === "stop"));
+      cleanup.push(async () => {
+        let remaining = fixtureProcesses(dir);
+        for (let attempt = 0; remaining.length && attempt < 20; attempt++) {
+          for (const pid of remaining) {
+            try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+          }
+          await Bun.sleep(25);
+          remaining = fixtureProcesses(dir);
+        }
+        expect(remaining).toEqual([]);
+      });
+      const { worker } = start({ args: ["--timeout", "2"] });
+      await broker.connected();
+      const assigned = performance.now();
+      broker.assign("B", "escape", end === "clean exit" ? "quick" : "slow");
+      const result = finished("escape");
+      let deadline = assigned + 2000 + 1000 + 2000; // timeout + stop grace + 2 s
+      if (end !== "clean exit") {
+        await until(() => logged("start").length > 0, "the fixture to start", 2000);
+        const sessionPid = logged("start")[0].pid;
+        const detached = Number(readFileSync(join(dir, "detached.pid"), "utf8"));
+        const timeout = Number(readFileSync(join(dir, "timeout.pid"), "utf8"));
+        const loop = Number(readFileSync(join(dir, "loop.pid"), "utf8"));
+        expect(procFields(detached)[3]).toBe(String(detached)); // A separate session (setsid).
+        expect(Number(procFields(timeout)[1])).toBeGreaterThan(0);
+        expect(Number(procFields(timeout)[1])).not.toBe(sessionPid); // Reparented before cancellation.
+        expect(procFields(loop)[2]).toBe(String(timeout)); // timeout leads a separate process group.
+        if (end === "stop") {
+          deadline = performance.now() + 1000 + 2000;
+          broker.stopTicket("escape");
+        }
+      }
+      expect(await result).toMatchObject(end === "clean exit" ? { status: "done", result: "Done: quick" }
+        : { status: "failed", result: end === "stop" ? "Stopped by operator" : expect.stringContaining("Timed out after 2 s") });
+      await until(() => fixtureProcesses(dir).length === 0, "all fixture descendants to exit", deadline - performance.now());
+      expect(performance.now()).toBeLessThan(deadline);
+      expect(worker.exitCode).toBeNull();
+    }, 25000);
+  }
 
   test("SIGTERM: the running ticket fails as \"worker stopped\", the session is released, nothing is left, exit 0", async () => {
     const { broker, releases, grandchild, logged, start, finished, alive, until } = setup();

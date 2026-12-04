@@ -3,10 +3,10 @@
 // 1. a new session per ticket; operator chat during a ticket goes to that session (stream-json
 //    input); chat while idle starts a fresh chat-only session, kept for follow-ups until it has
 //    been idle for --chat-idle seconds (default 1800) or a ticket starts;
-// 2. SIGTERM/SIGINT: stop claiming, cancel the running session (grace, then SIGKILL of its process
-//    group), report the ticket failed "worker stopped", POST /v1/session/release (best effort, 5 s),
+// 2. SIGTERM/SIGINT: stop claiming, cancel the running session (grace, then SIGKILL of its tree),
+//    report the ticket failed "worker stopped", POST /v1/session/release (best effort, 5 s),
 //    exit 0. A reset (close 4000) exits 3 and a pinned-out 409 exits 4, as for Codex;
-// 3. every session runs in its own process group, killed when its ticket or chat ends;
+// 3. every session runs in its own process group. On Linux cleanup also reaches escaped descendants;
 // 4/5. model config: applies "next_turn" (each new session starts with the desired model and
 //    effort), with the Opus and Sonnet subagents reported and passed to every session.
 // Auth for Claude Code is the CLAUDE_CODE_OAUTH_TOKEN the launcher sets: it is passed through to the
@@ -14,7 +14,7 @@
 // CLAUDE_CONFIG_DIR = a worker-owned directory (--claude-home, default <state-dir>/claude-worker-home)
 // whose settings.json the worker writes, so no session loads the user's plugins, hooks or status line.
 import { randomUUID } from "node:crypto";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -23,7 +23,7 @@ import { parseArgs } from "node:util";
 import WebSocket from "ws";
 import { accountLabel, fileAccount } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
-import { ClaudeProcess, ClaudeUsage, type ModelOption, type Totals, type TurnResult, addTotals, claudeModels, headlessArgs,
+import { ClaudeProcess, ClaudeUsage, type Exit, type ModelOption, type Totals, type TurnResult, addTotals, claudeModels, headlessArgs,
   prepareClaudeHome, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
 import { DEFAULT_QUOTA_TTL_MINUTES } from "./gemini-usage";
 import { type Billing, TokenQueue } from "./token-queue";
@@ -43,7 +43,7 @@ export type Options = {
   account?: string;
   /** Milliseconds: an idle chat session is dropped after this long without a message. */
   chatIdle: number;
-  /** Milliseconds between SIGINT and SIGKILL when a session is cancelled. */
+  /** Grace in milliseconds before a cancelled session is forcibly killed. */
   grace: number;
   usageHeartbeat: number;
   quotaTtl: number;
@@ -63,10 +63,132 @@ export const EXIT_PINNED_ELSEWHERE = 4;
 const STOPPED = "worker stopped";
 
 type SessionEnd = "reset" | "pinned";
-type Job = { id: string; process?: ClaudeProcess; stop: boolean; timedOut: boolean; ended?: SessionEnd };
-type Chat = { process: ClaudeProcess; timer?: ReturnType<typeof setTimeout> };
+type Job = { id: string; process?: ClaudeSession; stop: boolean; timedOut: boolean; ended?: SessionEnd };
+type Chat = { process: ClaudeSession; timer?: ReturnType<typeof setTimeout> };
 
 const report = (message: string) => console.error(`[ticket-claude] ${message}`);
+
+const SESSION_TAG = "CLAUDE_WORKER_SESSION_TAG";
+type ProcStat = { parent: number; started: number; state: string };
+
+function procStat(pid: number): ProcStat | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    // The comm field can contain spaces and closing parentheses.
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return { state: fields[0], parent: Number(fields[1]), started: Number(fields[19]) };
+  } catch { return undefined; } // The process exited or its proc entry is inaccessible.
+}
+
+class ClaudeSession extends ClaudeProcess {
+  private known = new Map<number, number>();
+  private readonly marker: Buffer;
+  private readonly uid = process.geteuid?.();
+  private stopping?: Promise<Exit>;
+  private killing?: Promise<void>;
+
+  constructor(sessionId: string, command: string, args: string[], cwd: string, env: Record<string, string>) {
+    super(sessionId, command, args, cwd, { ...env, [SESSION_TAG]: sessionId }, report);
+    this.marker = Buffer.from(`\0${SESSION_TAG}=${sessionId}\0`);
+    const pid = this.pid;
+    const root = pid !== undefined && process.platform === "linux" ? procStat(pid) : undefined;
+    if (pid !== undefined && root) this.known.set(pid, root.started);
+  }
+
+  private tagged(pid: number): boolean {
+    try {
+      const dir = `/proc/${pid}`;
+      if (statSync(dir).uid !== this.uid) return false;
+      const env = readFileSync(`${dir}/environ`);
+      const marker = this.marker.subarray(1);
+      return env.subarray(0, marker.length).equals(marker) || env.includes(this.marker);
+    } catch { return false; }
+  }
+
+  private members(): Map<number, ProcStat> {
+    const processes = new Map<number, ProcStat>();
+    const children = new Map<number, number[]>();
+    const members = new Map<number, ProcStat>();
+    for (const name of readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue;
+      const pid = Number(name);
+      if (pid === process.pid) continue;
+      const info = procStat(pid);
+      if (!info) continue;
+      processes.set(pid, info);
+      const siblings = children.get(info.parent);
+      if (siblings) siblings.push(pid);
+      else children.set(info.parent, [pid]);
+      // A tagged process may have been reparented before the first scan. Keep identities of
+      // processes we find so later scans still reach them if they exec with a scrubbed environment.
+      if (this.known.get(pid) === info.started || (this.tagged(pid) && procStat(pid)?.started === info.started)) {
+        members.set(pid, info);
+      }
+    }
+    for (const [pid, parent] of members) {
+      for (const child of children.get(pid) ?? []) {
+        const info = processes.get(child)!;
+        if (!members.has(child) && info.started >= parent.started) members.set(child, info);
+      }
+    }
+    this.known = new Map(Array.from(members, ([pid, info]) => [pid, info.started]));
+    for (const [pid, info] of members) if (info.state === "Z" || info.state === "X") members.delete(pid);
+    return members;
+  }
+
+  private signalTree(signal: "SIGTERM" | "SIGKILL"): number {
+    const members = this.members();
+    for (const [pid, info] of members) {
+      // A PID from the scan may have been recycled before we get to it.
+      if (procStat(pid)?.started !== info.started) continue;
+      try { process.kill(pid, signal); } catch { /* exited or not signalable */ }
+    }
+    return members.size;
+  }
+
+  override stop(graceMs: number): Promise<Exit> {
+    return this.stopping ??= process.platform === "linux" ? this.stopTree(graceMs) : super.stop(graceMs);
+  }
+
+  private async stopTree(graceMs: number): Promise<Exit> {
+    this.endInput();
+    this.signalTree("SIGTERM");
+    const deadline = performance.now() + graceMs;
+    const timer = new AbortController();
+    await Promise.race([this.exited, sleep(graceMs, undefined, { signal: timer.signal }).catch(() => {})]);
+    timer.abort();
+    // The leader can exit promptly while another member is still using its grace period.
+    if (performance.now() < deadline && this.members().size) await sleep(Math.max(0, deadline - performance.now()));
+    await this.forceCleanup();
+    return this.exited;
+  }
+
+  /** Clean up after a normal exit, or wait for the already-running stop to finish. */
+  async cleanup() {
+    if (this.stopping) await this.stopping;
+    else await this.forceCleanup();
+  }
+
+  private forceCleanup() {
+    return this.killing ??= this.killTree();
+  }
+
+  private async killTree() {
+    if (process.platform !== "linux") {
+      super.kill();
+      return;
+    }
+    const deadline = performance.now() + 500;
+    // Re-scan after SIGKILL for forks that happened during the grace or while sending signals.
+    while (this.signalTree("SIGKILL")) {
+      if (performance.now() >= deadline) {
+        report("Some Claude session processes are still present after SIGKILL.");
+        return;
+      }
+      await sleep(25);
+    }
+  }
+}
 
 function brokerError(text: string) {
   try {
@@ -303,11 +425,10 @@ export class Worker {
   // ---------- sessions ----------
 
   /** Start a fresh session; ticket null for chat. Its tokens, usage and cost flow to the broker. */
-  private startSession(ticket: string | null): ClaudeProcess {
+  private startSession(ticket: string | null): ClaudeSession {
     const sessionId = randomUUID();
     const args = headlessArgs({ sessionId, model: this.desired.model, effort: this.desired.effort, extra: this.options.extra });
-    const process = new ClaudeProcess(sessionId, this.options.claude, args, this.options.cwd,
-      sessionEnv(this.env, this.options.claudeHome), report);
+    const process = new ClaudeSession(sessionId, this.options.claude, args, this.options.cwd, sessionEnv(this.env, this.options.claudeHome));
     // Per-message events by model, so that the session's remainder never counts them again.
     const reported = new Map<string, Totals>();
     void process.exited.then(() => {
@@ -366,7 +487,7 @@ export class Worker {
     const timer = setTimeout(() => { job.timedOut = true; void process.stop(this.options.grace); }, this.options.timeout * 1000);
     let exit;
     try { exit = await process.exited; }
-    finally { clearTimeout(timer); process.kill(); }
+    finally { clearTimeout(timer); await process.cleanup(); }
     this.job = undefined;
     const last = process.results.at(-1);
     if (job.ended) {
@@ -448,7 +569,10 @@ export class Worker {
         void this.reply(result.text.trim() || (result.isError ? "The chat session reported an error." : "(no answer)"))
           .catch(() => report(`Could not deliver the chat answer to message ${messageId}`));
       };
-      void process.exited.then(() => { process.kill(); if (this.chat === current) { clearTimeout(current.timer); this.chat = undefined; } });
+      void process.exited.then(async () => {
+        await process.cleanup();
+        if (this.chat === current) { clearTimeout(current.timer); this.chat = undefined; }
+      });
     }
     clearTimeout(chat.timer);
     const current = chat;
@@ -655,8 +779,8 @@ export class Worker {
       await this.processing;
       await this.serial;
       // Nothing a session started outlives the worker.
-      this.job?.process?.kill();
-      this.chat?.process.kill();
+      await this.job?.process?.cleanup();
+      await this.chat?.process.cleanup();
     }
   }
 
