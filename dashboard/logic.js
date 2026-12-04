@@ -34,3 +34,25 @@ export function cardMeta(ticket, relative, now = Date.now()) {
 
 /** Only finished tickets have a result or an ack state to show. */
 export const hasResult = ticket => ticket.status === "done" || ticket.status === "failed";
+
+export const CLIENTS = { "codex-worker": "Codex worker", "claude-channel": "Claude Code", mcp: "MCP", unknown: "Unknown client" };
+export const clientLabel = client => CLIENTS[client] ?? "Not connected yet";
+
+/** The UI name of an actor: the coordinator label for A, the ID for everyone else. */
+export const displayName = (id, label) => (id === "A" && label ? label : id);
+
+/**
+ * One line of presence. An actor pinned through /mcp has no live connection, so it shows as
+ * active while its pin was seen recently (the broker decides the window and sets client "mcp").
+ */
+export function presenceText(status, relative) {
+  if (status?.online && status.client === "mcp") return `Active via MCP · seen ${relative(status.last_seen)}`;
+  if (status?.online) return `Online via ${clientLabel(status.client)}`;
+  return status?.last_seen ? `Offline · last seen ${relative(status.last_seen)}` : "Offline";
+}
+
+/** Theme choices: no stored (or an unknown) value means light. */
+export const THEMES = ["light", "dark", "system"];
+export const themeChoice = stored => (THEMES.includes(stored) ? stored : "light");
+/** The data-theme value for a choice; "system" follows prefers-color-scheme. */
+export const resolveTheme = (choice, prefersDark) => (choice === "dark" || (choice === "system" && prefersDark) ? "dark" : "light");

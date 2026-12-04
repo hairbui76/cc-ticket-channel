@@ -39,6 +39,10 @@ reassign operations, and push to remote `/mcp` clients.
 - Schema migrations run at startup from an ordered list inside the code, recorded in a
   `schema_migrations(version int primary key, applied_at timestamptz)` table.
 - Tests read `TEST_DATABASE_URL`, and each test file uses its own throwaway database or schema.
+- `serve` takes `--coordinator-label NAME` (env `TICKET_COORDINATOR_LABEL`, default `A`): the
+  name the dashboard and the `/mcp` coordinator instructions show for A. It is 1 to 40
+  characters on one line and must not equal another actor's ID (case-insensitive). The actor ID
+  stays `A` in tokens, OAuth grants, the protocol, database rows and every API field.
 
 ## 2. Schema (PostgreSQL)
 
@@ -124,8 +128,16 @@ integers (`bigint`).
   - pushes the message to dashboard SSE subscribers.
 - **WebSocket `/v1/events`.**
   - A client may send the header `X-Ticket-Client: claude-channel` or `codex-worker`. Anything
-    else counts as `unknown`. The broker keeps `{online, client, last_seen}` per actor in memory
-    and writes `presence` events on connect and disconnect.
+    else counts as `unknown`. The broker keeps `{online, client, last_seen, account}` per actor in
+    memory and writes `presence` events on connect and disconnect.
+  - A client may also send `X-Ticket-Account: <text>` on the upgrade: the account it is signed in
+    with, usually an email. It must be 1..200 printable characters that pass the storable-text
+    rules (surrounding spaces are trimmed; UTF-8 bytes are decoded). An invalid value is ignored
+    (treated as absent), never an error. Each connect of the pinned session stores the value, or
+    null when none was sent, in `actor_sessions.account` (migration 2).
+    Clients send it on every (re)connect upgrade only, never on `/v1/tools/*` calls, and never send
+    a token or key in it; the two clients in this repository send printable ASCII only (an email
+    address or "API key") and omit the header when they have no valid label.
   - Existing events are unchanged: `{id, worker, status, kind: assigned|recover|result}`.
   - New event `message`:
     `{kind:"message", message_id, peer, sender, body, ticket_id|null, note:boolean, at}`.
@@ -147,8 +159,10 @@ integers (`bigint`).
   - It sets the cookie
     `tc_session=<value>; HttpOnly; SameSite=Strict; Path=/; Secure (when --public-url is https)`.
   - Failures share the global sign-in failure limiter.
-  - It returns `{actor:"A"}`.
-- `DELETE /api/session` signs out. `GET /api/me` returns `{actor}` or 401.
+  - It returns `{actor:"A", label}`, where `label` is the coordinator label (section 1).
+- `DELETE /api/session` signs out. `GET /api/me` returns `{actor:"A", label}` or 401.
+- `GET /api/info` needs no session and returns `{coordinator:{actor:"A", label}}`, so the sign-in
+  page can name the coordinator.
 - Every other `/api/*` call needs the session cookie. Every non-GET call also needs the header
   `X-Ticket-Dashboard: 1` (CSRF). This includes the sign-in `POST /api/session` and the sign-out
   `DELETE /api/session`, so the UI must send the header on them too; without it the broker
@@ -161,7 +175,9 @@ cursor.
 
 - `GET /api/overview` returns
   `{ counts:{queued,running,done_today,failed_today,awaiting_ack}, workers:[Worker], attention:[{ticket_id,worker,reason,detail}], throughput:[{hour,done,failed}] }`.
-  - `Worker` is `{id, online, client, current_ticket|null, last_seen|null}`.
+  - `Worker` is `{id, online, client, current_ticket|null, last_seen|null, session|null, account|null}`.
+    `account` is the pin's stored account, else the last one the broker saw for the actor.
+  - `client` is `claude-channel`, `codex-worker`, `unknown`, `mcp` or null (see **Presence**).
   - `reason` is `failed` (not acknowledged), `awaiting_ack`, `long_running` (running for 30
     minutes or more) or `worker_offline` (queued for an offline worker).
   - `throughput` has 12 hourly buckets ending with the current hour, which is partial (so work
@@ -179,8 +195,9 @@ cursor.
 - `POST /api/tickets/:id/ack` runs the same path as `ack_result` and returns the Ticket.
 - `GET /api/events?kind=&ticket_id=&actor=&limit=&before_id=` returns
   `{events:[Event], next_before_id|null}`, newest first.
-- `GET /api/conversations` returns `[{peer, online, client, last:Message|null}]` for A and every
-  worker.
+- `GET /api/conversations` returns
+  `[{peer, online, client, last_seen|null, account|null, last:Message|null}]` for A and every
+  worker, with the same presence and account as `Worker`.
 - `GET /api/messages?peer=&limit=&before_id=` returns `{messages:[Message], next_before_id|null}`.
   Within a page the messages run oldest to newest; the cursor goes back in time.
 - `POST /api/messages` takes `{peer, body, ticket_id?}` (body 1..12000).
@@ -206,6 +223,40 @@ cursor.
 - `Event` = `{id,at,kind,actor,ticket_id,data}`
 - `Message` = `{id,at,peer,sender,kind,body,ticket_id,delivered_at}`
 - All times are ISO 8601 strings or null.
+
+**Presence.** An actor is online while it has a connected `/v1/events` watcher (`client` is the
+watcher's kind). `/mcp` is stateless, so an actor whose pin has kind `mcp` (for example A used
+from Claude Desktop) is online with `client:"mcp"` while the pin's `last_seen_at` is within the
+last 5 minutes. Every authenticated `/mcp` request refreshes `last_seen_at`, at most once per 30 s
+per actor. `/mcp` activity writes no `presence` events rows; the SSE stream gets a `presence`
+Worker when such an actor becomes active and when its 5 minutes run out. `last_seen` is the
+later of the broker's memory and the pin's `last_seen_at` (the pin's alone for `mcp`), so it
+survives a restart. `GET /api/sessions` and `Worker.session` report `online` the same way.
+Messages to an `mcp` actor stay queued: `/mcp` clients are never pushed anything.
+
+**Display.** The UI names A by the coordinator label everywhere it shows an actor: the header
+("Signed in as <label>"), sign-in text, conversations and the chat thread title, worker cards,
+history actor and details, ticket timelines ("Assigned by <label>"), filters, notes, toasts and
+confirmations. Requests and filter values keep the ID `A`. An `mcp` actor shows as "Active via
+MCP · seen <relative>"; an offline actor as "Offline · last seen <relative>". The account shows
+under the name on each worker card and in the chat thread header, on one line with an ellipsis
+and the full value in a `title` attribute, or "—" when unknown.
+
+**Cards.** Card grids (Workers, Overview tiles) use equal-height rows (`grid-auto-rows: 1fr`,
+stretched items); the Workers grid uses `repeat(auto-fill, minmax(min(280px, 100%), 1fr))` so the
+last row keeps the same card width. Every worker card, the coordinator's included, has the same
+one-line sections in this order: header (name, kind), account, status, current ticket, counts,
+session pin box, actions (pinned to the bottom). The coordinator's counts are "awaiting ack" and
+"assigned today", and its current ticket is "—". The pin box has the session id and kind on line
+1, pinned and seen on line 2 and **Reset session** at its top right; without a pin it reads "No
+session pinned" at the same size.
+
+**Theme.** The header has a Light / Dark / System control (a labelled group of buttons with
+`aria-pressed`). No stored choice means light. The choice is kept in `localStorage` (`tc-theme`,
+read and written inside try/catch) and applied as `data-theme="light|dark"` on `<html>`, first by
+`theme.js` (a classic script in `<head>`, before the first paint) and then by `app.js`; System
+follows `prefers-color-scheme` live. Text colours keep at least 4.5:1 contrast in both themes.
+The header and tab bar never scroll: they wrap, and their overflow stays visible.
 
 **Static UI.** Files in the repo folder `dashboard/` are served at `/dashboard/` with
 `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'`. `/dashboard`
@@ -301,7 +352,9 @@ replacement session is allowed only when the owner presses **Reset session** in 
   - Queued tickets stay queued for the next session.
   - It returns `{ok:true, actor, failed_tickets:[ids]}`. The dashboard confirmation says that
     running tickets will be marked failed, and the toast lists them.
-- `GET /api/sessions` returns `[{actor, session_id_short, kind, pinned_at, last_seen_at, online}]`.
+- `GET /api/sessions` returns
+  `[{actor, session_id_short, kind, pinned_at, last_seen_at, online, account|null}]`, where
+  `account` is the `X-Ticket-Account` the pinned session sent on its last connect (section 3).
   The overview's `Worker` also gains `session` (the same object, or null). The dashboard shows
   the pin for A and every worker, with a **Reset session** button behind a confirmation.
 

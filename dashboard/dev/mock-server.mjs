@@ -3,9 +3,13 @@
 // in-memory fixtures and serves dashboard/ at /dashboard/. Runs on Bun or Node 18+:
 //
 //   bun dashboard/dev/mock-server.mjs [--port 8780] [--host 127.0.0.1] [--token mock-a-token] [--no-simulate]
+//                                     [--coordinator-label master]
 //
 // Sign in with the token (default "mock-a-token"). With simulation on, workers answer chat
-// messages and newly assigned tickets are claimed and finished after a few seconds.
+// messages and newly assigned tickets are claimed and finished after a few seconds. Coordinator A
+// is shown as "master" (the broker's --coordinator-label defaults to "A") and works through /mcp,
+// so it is "Active via MCP" while its pin was seen in the last 5 minutes; the simulation uses it
+// every two minutes.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -18,7 +22,9 @@ const { values: options } = parseArgs({ options: {
   host: { type: "string", default: "127.0.0.1" },
   token: { type: "string", default: process.env.MOCK_A_TOKEN ?? "mock-a-token" },
   "no-simulate": { type: "boolean", default: false },
+  "coordinator-label": { type: "string", default: process.env.TICKET_COORDINATOR_LABEL ?? "master" },
 } });
+const coordinatorLabel = options["coordinator-label"].trim() || "A";
 const simulate = !options["no-simulate"];
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const CSP = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'";
@@ -28,6 +34,7 @@ const TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
+const MCP_ACTIVE = 5 * MINUTE;
 
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -40,20 +47,36 @@ const digest = value => createHash("sha256").update(value).digest("hex");
 
 const start = Date.now();
 const actors = {
-  A: { online: true, client: "claude-channel", last_seen: start },
-  B: { online: true, client: "codex-worker", last_seen: start },
-  C: { online: true, client: "claude-channel", last_seen: start },
-  "docs-3": { online: false, client: "claude-channel", last_seen: start - 5 * HOUR },
-  "review-4": { online: true, client: "codex-worker", last_seen: start },
+  // account: what the watcher sent as X-Ticket-Account (A works through /mcp, which sends none).
+  A: { online: false, client: null, last_seen: start - 2 * MINUTE, account: null },
+  B: { online: true, client: "codex-worker", last_seen: start, account: "builds@example.com" },
+  C: { online: true, client: "claude-channel", last_seen: start, account: "owner@example.com" },
+  "docs-3": { online: false, client: "claude-channel", last_seen: start - 5 * HOUR,
+    account: "documentation-team.shared-workspace.long-address@docs.example.com" },
+  "review-4": { online: true, client: "codex-worker", last_seen: start, account: null },
+  "master-codex": { online: true, client: "codex-worker", last_seen: start, account: "master@example.com" },
 };
 const workerIds = Object.keys(actors).filter(id => id !== "A");
 const pins = new Map([
-  ["A", { session: randomUUID(), kind: "channel", pinned_at: start - 3 * 24 * HOUR, last_seen_at: start }],
+  ["A", { session: "mcp:static", kind: "mcp", pinned_at: start - 3 * 24 * HOUR, last_seen_at: start - 2 * MINUTE }],
   ["B", { session: randomUUID(), kind: "codex", pinned_at: start - 2 * 24 * HOUR, last_seen_at: start }],
   ["C", { session: randomUUID(), kind: "channel", pinned_at: start - 26 * HOUR, last_seen_at: start }],
   ["docs-3", { session: randomUUID(), kind: "channel", pinned_at: start - 4 * 24 * HOUR, last_seen_at: start - 5 * HOUR }],
   ["review-4", { session: randomUUID(), kind: "codex", pinned_at: start - 9 * HOUR, last_seen_at: start }],
+  ["master-codex", { session: randomUUID(), kind: "codex", pinned_at: start - 6 * HOUR, last_seen_at: start }],
 ]);
+// Each pin stores the account its session reported on its last connect.
+for (const [id, pin] of pins) pin.account = actors[id].account ?? null;
+if (simulate) {
+  // A's Claude Desktop calls /mcp now and then; each call refreshes the pin's last_seen_at.
+  setInterval(() => {
+    const pin = pins.get("A");
+    if (pin?.kind !== "mcp") return;
+    const wasActive = presence("A").online;
+    pin.last_seen_at = Date.now();
+    if (!wasActive) emitPresence("A");
+  }, 2 * MINUTE).unref();
+}
 
 let seq = 0;
 let eventId = 0;
@@ -147,14 +170,26 @@ const ticketView = t => ({ seq: t.seq, id: t.id, worker: t.worker, body: t.body,
   finished_at: iso(t.finished_at), acked_at: iso(t.acked_at) });
 const eventView = e => ({ ...e, at: iso(e.at) });
 const messageView = m => ({ ...m, at: iso(m.at), delivered_at: iso(m.delivered_at) });
+/** As the broker: a watcher's presence, or for an /mcp pin, active while seen in the last 5 minutes. */
+function presence(id) {
+  const pin = pins.get(id);
+  if (pin?.kind === "mcp" && !actors[id].online) {
+    const online = Date.now() - pin.last_seen_at < MCP_ACTIVE;
+    return { online, client: online ? "mcp" : actors[id].client ?? null, last_seen: iso(Math.max(pin.last_seen_at, actors[id].last_seen ?? 0)),
+      account: pin.account ?? null };
+  }
+  // As the broker: the pin's account (stored on each connect), else the last one reported.
+  return { online: actors[id].online, client: actors[id].client ?? null, last_seen: iso(actors[id].last_seen),
+    account: pin ? pin.account ?? null : actors[id].account ?? null };
+}
 function sessionView(actor) {
   const pin = pins.get(actor);
   if (!pin) return null;
-  return { actor, session_id_short: pin.session.slice(0, 8), kind: pin.kind,
-    pinned_at: iso(pin.pinned_at), last_seen_at: iso(pin.last_seen_at), online: actors[actor].online };
+  const short = pin.session.startsWith("mcp:") ? `mcp:${pin.session.slice(4, 12)}` : pin.session.slice(0, 8);
+  return { actor, session_id_short: short, kind: pin.kind,
+    pinned_at: iso(pin.pinned_at), last_seen_at: iso(pin.last_seen_at), online: presence(actor).online, account: pin.account ?? null };
 }
-const workerView = id => ({ id, online: actors[id].online, client: actors[id].client ?? null,
-  current_ticket: actors[id].current ?? null, last_seen: iso(actors[id].last_seen), session: sessionView(id) });
+const workerView = id => ({ id, ...presence(id), current_ticket: actors[id].current ?? null, session: sessionView(id) });
 
 // ---------------------------------------------------------------- live stream
 
@@ -316,20 +351,25 @@ function resetSession(actor) {
   }
   if (actors[actor].current && failed.some(t => t.id === actors[actor].current)) actors[actor].current = null;
   const failedTickets = failed.map(t => t.id);
-  record("session_reset", "operator", null, { actor, session_id_short: pin ? pin.session.slice(0, 8) : null, failed_tickets: failedTickets });
+  record("session_reset", "operator", null, { actor, session_id_short: pin ? sessionView(actor)?.session_id_short ?? null : null,
+    failed_tickets: failedTickets });
   if (actors[actor].online) {
     actors[actor].online = false;
-    if (actor !== "A") emitPresence(actor);
+    emitPresence(actor);
   }
   if (simulate) {
-    // The same watcher reconnects with a new session after a moment and pins it.
+    // The client starts again with a new session after a moment and pins it. /mcp activity
+    // writes no presence row, a watcher's connect does.
     setTimeout(() => {
-      pins.set(actor, { session: randomUUID(), kind: actor === "A" || actors[actor].client === "claude-channel" ? "channel" : "codex",
-        pinned_at: Date.now(), last_seen_at: Date.now() });
-      actors[actor].online = true;
-      actors[actor].last_seen = Date.now();
-      record("presence", actor, null, { worker: actor, online: true, client: actors[actor].client });
-      if (actor !== "A") emitPresence(actor);
+      const mcp = pin?.kind === "mcp";
+      pins.set(actor, { session: mcp ? "mcp:static" : randomUUID(), kind: mcp ? "mcp" : actors[actor].client === "claude-channel" ? "channel" : "codex",
+        pinned_at: Date.now(), last_seen_at: Date.now(), account: mcp ? null : actors[actor].account });
+      if (!mcp) {
+        actors[actor].online = true;
+        actors[actor].last_seen = Date.now();
+        record("presence", actor, null, { worker: actor, online: true, client: actors[actor].client });
+      }
+      emitPresence(actor);
     }, 3000).unref();
   }
   return { ok: true, actor, failed_tickets: failedTickets };
@@ -382,7 +422,7 @@ function overview() {
     } else if (t.status === "running" && t.claimed_at != null && now - t.claimed_at >= 30 * MINUTE) {
       attention.push({ ticket_id: t.id, worker: t.worker, reason: "long_running",
         detail: `Running for ${Math.floor((now - t.claimed_at) / MINUTE)} minutes` });
-    } else if (t.status === "queued" && !actors[t.worker].online) {
+    } else if (t.status === "queued" && !presence(t.worker).online) {
       attention.push({ ticket_id: t.id, worker: t.worker, reason: "worker_offline", detail: `${t.worker} is offline` });
     }
   }
@@ -437,7 +477,8 @@ function listMessages(query) {
 function conversations() {
   return Object.keys(actors).map(peer => {
     const last = messages.filter(m => m.peer === peer).at(-1);
-    return { peer, online: actors[peer].online, client: actors[peer].client ?? null, last: last ? messageView(last) : null };
+    const { online, client, last_seen, account } = presence(peer);
+    return { peer, online, client, last_seen, account, last: last ? messageView(last) : null };
   });
 }
 
@@ -504,20 +545,21 @@ async function api(request, response, url) {
     const { token } = await readJson(request);
     if (typeof token !== "string" || digest(token.trim()) !== keyDigest) {
       failures.push(now);
-      throw new HttpError(401, "Only the coordinator (A) token can sign in");
+      throw new HttpError(401, "That token was not accepted");
     }
     const value = randomBytes(32).toString("base64url");
     sessions.set(digest(value), { key: keyDigest, until: now + 30 * 24 * HOUR });
-    return send(response, 200, { actor: "A" },
+    return send(response, 200, { actor: "A", label: coordinatorLabel },
       { "set-cookie": `tc_session=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${30 * 24 * 3600}` });
   }
+  if (path === "/api/info" && method === "GET") return send(response, 200, { coordinator: { actor: "A", label: coordinatorLabel } });
   if (!signedIn(request)) throw new HttpError(401, "Sign in first");
   if (method !== "GET" && request.headers["x-ticket-dashboard"] !== "1") throw new HttpError(403, "Missing X-Ticket-Dashboard header");
   if (path === "/api/session" && method === "DELETE") {
     sessions.delete(digest(cookies(request).tc_session));
     return send(response, 200, { ok: true }, { "set-cookie": "tc_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" });
   }
-  if (path === "/api/me" && method === "GET") return send(response, 200, { actor: "A" });
+  if (path === "/api/me" && method === "GET") return send(response, 200, { actor: "A", label: coordinatorLabel });
   if (path === "/api/overview" && method === "GET") return send(response, 200, overview());
   if (path === "/api/tickets" && method === "GET") return send(response, 200, listTickets(query));
   if (path === "/api/tickets" && method === "POST") return send(response, 200, ticketView(assign(await readJson(request))));

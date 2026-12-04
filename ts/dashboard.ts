@@ -52,7 +52,7 @@ function cookieValue(request: Request, name: string): string | null {
   return null;
 }
 
-export type DashboardOptions = { pingMs?: number; backlog?: number };
+export type DashboardOptions = { pingMs?: number; backlog?: number; coordinatorLabel?: string };
 
 export class Dashboard {
   private streams = 0;
@@ -61,12 +61,15 @@ export class Dashboard {
   private readonly root: string | undefined;
   private readonly pingMs: number;
   private readonly backlog: number;
+  /** Display name for actor A in the UI; the API keeps the ID A in every other field. */
+  private readonly label: string;
 
   constructor(private broker: Broker, private limiter: SignInLimiter, private secure: boolean,
               root = join(import.meta.dir, "..", "dashboard"), options: DashboardOptions = {}) {
     this.root = existsSync(root) ? realpathSync(root) : undefined;
     this.pingMs = options.pingMs ?? PING_MS;
     this.backlog = options.backlog ?? STREAM_BACKLOG;
+    this.label = options.coordinatorLabel ?? coordinator;
   }
 
   private get sql() { return this.broker.sql; }
@@ -128,8 +131,10 @@ export class Dashboard {
     await this.sql`INSERT INTO dashboard_sessions(session_digest,key_digest,expires_at)
       VALUES (${digest(value)},${key.keyDigest},${new Date(Date.now() + SESSION_TTL)})`;
     await this.sql`DELETE FROM dashboard_sessions WHERE expires_at <= now()`;
-    return Response.json({ actor: coordinator }, { headers: { "set-cookie": this.cookie(value, SESSION_TTL / 1000), "cache-control": "no-store" } });
+    return Response.json(this.me(), { headers: { "set-cookie": this.cookie(value, SESSION_TTL / 1000), "cache-control": "no-store" } });
   }
+
+  private me() { return { actor: coordinator, label: this.label }; }
 
   private async json(request: Request): Promise<Record<string, unknown>> {
     let body: unknown;
@@ -148,6 +153,10 @@ export class Dashboard {
     }
     for (const [key, value] of url.searchParams) {
       if (!storableText(key) || !storableText(value)) throw new RequestError(400, "Invalid query text");
+    }
+    // Public: the sign-in page names the coordinator before anyone signs in.
+    if (path === "/api/info" && method === "GET") {
+      return Response.json({ coordinator: this.me() }, { headers: { "cache-control": "no-store" } });
     }
     if (path === "/api/session") {
       if (method === "POST") return await this.signIn(request);
@@ -172,7 +181,7 @@ export class Dashboard {
 
   private async route(method: string, path: string, params: URLSearchParams, request: Request): Promise<unknown> {
     const get = method === "GET", post = method === "POST";
-    if (path === "/api/me" && get) return { actor: coordinator };
+    if (path === "/api/me" && get) return this.me();
     if (path === "/api/overview" && get) return this.overview();
     if (path === "/api/tickets" && get) return this.tickets(params);
     if (path === "/api/tickets" && post) {
@@ -317,12 +326,11 @@ export class Dashboard {
   }
 
   private async conversations() {
-    const peers = [coordinator, ...this.broker.workers];
+    const actors = await this.broker.workerList([coordinator, ...this.broker.workers]);
     const result = [];
-    for (const peer of peers) {
+    for (const { id: peer, online, client, last_seen, account } of actors) {
       const [last] = await this.sql`SELECT * FROM messages WHERE peer=${peer} ORDER BY id DESC LIMIT 1`;
-      const presence = this.broker.presenceOf(peer);
-      result.push({ peer, online: presence.online, client: presence.client, last: last ? messageRow(last) : null });
+      result.push({ peer, online, client, last_seen, account, last: last ? messageRow(last) : null });
     }
     return result;
   }

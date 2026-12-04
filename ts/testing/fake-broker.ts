@@ -7,7 +7,7 @@ export type Connection = { headers: Record<string, string>; socket: ServerWebSoc
 type Answer = { status?: number; json: unknown } | undefined;
 type Handler = (tool: string, body: Record<string, unknown>) => Answer | Promise<Answer>;
 
-const headerNames = ["authorization", "x-ticket-actor", "x-ticket-client", "x-ticket-session"];
+const headerNames = ["authorization", "x-ticket-actor", "x-ticket-client", "x-ticket-session", "x-ticket-account"];
 
 function pick(request: Request) {
   return Object.fromEntries(headerNames.flatMap(name => {

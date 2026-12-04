@@ -1,4 +1,9 @@
 /* Ticket broker dashboard. System fonts only (CSP default-src 'self'). */
+/*
+ * Themes: <html data-theme="light|dark">, set by theme.js before paint and by the header control
+ * (Light / Dark / System, default light). Text pairs keep at least 4.5:1 in both themes
+ * (dashboard.test.ts checks them).
+ */
 :root {
   color-scheme: light;
   --page: #f4f5f7;
@@ -13,6 +18,7 @@
   --accent-soft: #e5eefb;
   --focus: #1d5fc2;
   --danger: #b3261e;         /* 6.3:1 on white */
+  --danger-ink: #ffffff;
   --danger-soft: #fdeceb;
   --ok: #17672b;
   --ok-soft: #e4f3e7;
@@ -38,40 +44,39 @@
   color: var(--ink);
   background: var(--page);
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --page: #0f1113;
-    --surface: #17191c;
-    --surface-2: #202328;
-    --ink: #eceef1;
-    --ink-2: #a3abb5;        /* 7.6:1 on surface */
-    --line: #2c3036;
-    --line-strong: #474d56;
-    --accent: #6aa5f5;
-    --accent-ink: #0b1220;
-    --accent-soft: #19283d;
-    --focus: #8ab8f7;
-    --danger: #f2827a;
-    --danger-soft: #3a1b19;
-    --ok: #6fcf86;
-    --ok-soft: #15301d;
-    --warn: #f3c56a;
-    --warn-soft: #362812;
-    --info: #8ab8f7;
-    --info-soft: #19283d;
-    --idle: #b5bcc5;
-    --idle-soft: #262a30;
-    --online: #4cc26d;
-    --offline: #78818c;
-    --series-done: #338ced;
-    --series-failed: #e76624;
-    --grid: #2a2d31;
-    --axis: #474747;
-    --bubble-op: #2b5ea8;
-    --bubble-op-ink: #ffffff;
-    --shadow: none;
-  }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0f1113;
+  --surface: #17191c;
+  --surface-2: #202328;
+  --ink: #eceef1;
+  --ink-2: #a3abb5;        /* 7.6:1 on surface */
+  --line: #2c3036;
+  --line-strong: #474d56;
+  --accent: #6aa5f5;
+  --accent-ink: #0b1220;
+  --accent-soft: #19283d;
+  --focus: #8ab8f7;
+  --danger: #f2827a;
+  --danger-ink: #1a0b0a;
+  --danger-soft: #3a1b19;
+  --ok: #6fcf86;
+  --ok-soft: #15301d;
+  --warn: #f3c56a;
+  --warn-soft: #362812;
+  --info: #8ab8f7;
+  --info-soft: #19283d;
+  --idle: #b5bcc5;
+  --idle-soft: #262a30;
+  --online: #4cc26d;
+  --offline: #78818c;
+  --series-done: #338ced;
+  --series-failed: #e76624;
+  --grid: #2a2d31;
+  --axis: #474747;
+  --bubble-op: #2b5ea8;
+  --bubble-op-ink: #ffffff;
+  --shadow: none;
 }
 
 * { box-sizing: border-box; }
@@ -132,17 +137,30 @@ label { font-weight: 550; font-size: 0.9rem; }
 
 /* Layout */
 .app { max-width: 1320px; margin: 0 auto; padding: 0 16px 40px; }
-.topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 14px 0 10px; }
+/* Header and tabs never scroll: they wrap instead (overflow stays visible on both axes). */
+.topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 14px 0 10px; overflow: visible; }
 .brand { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; }
 .brand-name { font-weight: 700; font-size: 1.1rem; }
 .topbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .actor-chip { color: var(--ink-2); font-size: 0.9rem; padding: 0 6px; }
 .actor-chip strong { color: var(--ink); }
+.theme-switch { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 8px; padding: 2px; gap: 2px; background: var(--surface); }
+.theme-option {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 30px; min-width: 32px;
+  padding: 3px 9px; border: 0; border-radius: 6px; background: transparent; color: var(--ink-2); font: inherit;
+  font-size: 0.86rem; font-weight: 550; cursor: pointer;
+}
+.theme-option:hover { background: var(--surface-2); color: var(--ink); }
+.theme-option[aria-pressed="true"] { background: var(--accent-soft); color: var(--ink); box-shadow: inset 0 0 0 1px var(--accent); }
 .live { display: inline-flex; align-items: center; gap: 6px; font-size: 0.85rem; color: var(--ink-2); }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--offline); display: inline-block; flex: none; }
 .live[data-state="live"] .dot, .dot.on { background: var(--online); }
 .live[data-state="down"] .dot { background: var(--danger); }
-.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); overflow-x: auto; margin-bottom: 16px; }
+/*
+ * No overflow-x: auto here: it turns overflow-y into auto as well, and the 1px underline overlap
+ * below then showed a vertical scrollbar with arrows (classic Windows scrollbars). Tabs wrap.
+ */
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--line); overflow: visible; margin-bottom: 16px; }
 .tabs a {
   padding: 10px 14px; color: var(--ink-2); text-decoration: none; font-weight: 550; white-space: nowrap;
   border-bottom: 2px solid transparent; margin-bottom: -1px; display: inline-flex; align-items: center; gap: 6px;
@@ -161,16 +179,17 @@ label { font-weight: 550; font-size: 0.9rem; }
  * longest unwrapped line inside it, which pushed cards past the viewport on phones and the
  * conversation list under the thread panel.
  */
-.view, .list, .detail, .worker-card, .pin, .composer, .ticket-message, .thread, .bubbles,
+.view, .list, .detail, .composer, .ticket-message, .thread, .bubbles,
 .timeline, .signin-card, dialog form { grid-template-columns: minmax(0, 1fr); }
 .view > *, .card, .conversations, .thread, .list > li { min-width: 0; }
 .grid-2 { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); }
 .empty { color: var(--ink-2); padding: 18px; text-align: center; margin: 0; }
 
 /* KPI tiles */
-.kpis { display: grid; gap: 12px; grid-template-columns: repeat(5, minmax(0, 1fr)); }
+/* Tiles in a row share one height (every row as tall as the tallest) and keep content at the top. */
+.kpis { display: grid; gap: 12px; grid-template-columns: repeat(5, minmax(0, 1fr)); grid-auto-rows: 1fr; align-items: stretch; }
 .kpi {
-  text-align: left; display: grid; gap: 2px; padding: 14px 16px; border-radius: var(--radius); border: 1px solid var(--line);
+  text-align: left; display: grid; gap: 2px; align-content: start; padding: 14px 16px; border-radius: var(--radius); border: 1px solid var(--line);
   background: var(--surface); color: var(--ink); font: inherit; cursor: pointer; box-shadow: var(--shadow);
 }
 .kpi:hover { border-color: var(--line-strong); background: var(--surface-2); }
@@ -261,7 +280,8 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 .chip .count { font-variant-numeric: tabular-nums; opacity: 0.85; margin-left: 4px; }
 .split { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); align-items: start; }
 .split.open { grid-template-columns: minmax(0, 1.35fr) minmax(320px, 1fr); }
-.table-wrap { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); overflow-x: auto; box-shadow: var(--shadow); }
+/* Wide tables scroll sideways only; the wrapper grows with its rows, so it never scrolls vertically. */
+.table-wrap { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); overflow-x: auto; overflow-y: hidden; box-shadow: var(--shadow); }
 .table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
 .table th { text-align: left; font-size: 0.8rem; color: var(--ink-2); font-weight: 600; padding: 10px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 .table td { padding: 9px 12px; border-top: 1px solid var(--line); vertical-align: top; }
@@ -303,18 +323,45 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 .ticket-message textarea { min-height: 64px; }
 
 /* Workers */
-.cards { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); }
-.worker-card { display: grid; gap: 10px; align-content: start; }
-.worker-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
-.worker-head h3 { font-size: 1.05rem; display: flex; align-items: center; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
-.facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0; font-size: 0.9rem; }
+/*
+ * Worker cards: auto-fill columns of 280 px or more (empty tracks keep the last row from
+ * stretching), every row as tall as the tallest card. Each card is a flex column whose sections
+ * are one line each, in the same order on every card, with the actions pinned to the bottom.
+ */
+.cards {
+  display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
+  grid-auto-rows: 1fr; align-items: stretch;
+}
+.worker-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.worker-card > .actions { margin-top: auto; }
+.worker-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.worker-head h3 { font-size: 1.05rem; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.worker-name, .worker-kind { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.worker-kind { flex: none; max-width: 55%; }
+/* One line, cut with an ellipsis; the title attribute holds the full value. */
+.account { margin: 0; color: var(--ink-2); font-size: 0.86rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.worker-card > .account { margin-top: -6px; }
+.facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; margin: 0; font-size: 0.9rem; }
 .facts dt { color: var(--ink-2); }
-.facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-.pin { border: 1px dashed var(--line-strong); border-radius: 8px; padding: 8px 10px; display: grid; gap: 4px; font-size: 0.88rem; }
-.pin-row > * { min-width: 0; overflow-wrap: anywhere; }
-.pin-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.counts { display: flex; gap: 12px; flex-wrap: wrap; font-size: 0.88rem; color: var(--ink-2); }
-.counts strong { color: var(--ink); font-variant-numeric: tabular-nums; }
+.facts dd { margin: 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.facts .tag { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }
+/* Counts: the number over its label, four equal columns (two wide ones for the coordinator). */
+.counts { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.counts li { display: grid; min-width: 0; }
+.counts.two li { grid-column: span 2; }
+.counts strong { color: var(--ink); font-variant-numeric: tabular-nums; font-size: 1.05rem; line-height: 1.2; }
+.counts span { color: var(--ink-2); font-size: 0.8rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Pin box: id and kind on line 1, pinned and seen on line 2, Reset session at the top right. */
+.pin {
+  border: 1px dashed var(--line-strong); border-radius: 8px; padding: 8px 10px; font-size: 0.88rem;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "id reset" "seen seen";
+  align-items: center; gap: 4px 8px;
+}
+.pin-id { grid-area: id; min-height: 30px; display: flex; align-items: center; gap: 4px; min-width: 0; white-space: nowrap; overflow: hidden; }
+.pin-id code { overflow: hidden; text-overflow: ellipsis; }
+.pin-reset { grid-area: reset; }
+.pin-seen { grid-area: seen; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pin.empty .pin-id { color: var(--ink-2); }
 
 /* Chat */
 .chat { display: grid; gap: 16px; grid-template-columns: 260px minmax(0, 1fr); min-height: 520px; }
@@ -324,6 +371,7 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 .thread-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
 .thread-head h3 { margin: 0; overflow-wrap: anywhere; }
 .thread-head p { margin: 2px 0 0; }
+.thread-head .account { max-width: 100%; }
 .thread-scroll { overflow-y: auto; padding: 12px 16px; min-height: 0; }
 .bubbles { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
 .bubble { max-width: min(560px, 85%); padding: 8px 12px; border-radius: 12px; background: var(--surface-2); justify-self: start; }
@@ -351,7 +399,7 @@ dialog p { margin: 0; }
   position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 30; background: var(--ink); color: var(--surface);
   padding: 10px 16px; border-radius: 10px; font-size: 0.92rem; box-shadow: 0 8px 24px rgb(0 0 0 / 0.25); max-width: calc(100vw - 32px);
 }
-.toast[data-tone="error"] { background: var(--danger); color: #fff; }
+.toast[data-tone="error"] { background: var(--danger); color: var(--danger-ink); }
 
 /* Narrow screens */
 .back-to-list { display: none !important; }
@@ -370,6 +418,8 @@ dialog p { margin: 0; }
   .hide-narrow { display: none; }
   .label-wide { display: none; }
   .actor-chip { display: none; }
+  .topbar-actions .button { padding: 6px 10px; }
+  .theme-option { padding: 3px 7px; }
   .chat { grid-template-columns: minmax(0, 1fr); }
   .chat.has-peer .conversations { display: none; }
   .chat:not(.has-peer) .thread { display: none; }
@@ -377,7 +427,7 @@ dialog p { margin: 0; }
   .summary { max-width: 24ch; }
   .back-to-list { display: inline-flex !important; }
   /* All five tabs fit at 360-390 px; if a font is wider they wrap rather than scroll. */
-  .tabs { overflow-x: visible; flex-wrap: wrap; gap: 0; justify-content: space-between; }
+  .tabs { gap: 0; justify-content: space-between; }
   .tabs a { padding: 10px 5px; font-size: 0.9rem; gap: 4px; flex: 0 1 auto; }
   .tabs .badge { min-width: 18px; height: 18px; padding: 0 5px; }
 }

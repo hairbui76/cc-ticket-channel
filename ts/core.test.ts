@@ -1,6 +1,6 @@
 // In-process tests for broker internals that a subprocess cannot reach deterministically: SSE
 // session expiry and slow consumers, Code Mode connection use, replay ordering, presence ordering
-// and audit throttling. Runs against its own throwaway PostgreSQL database.
+// audit throttling and /mcp presence. Runs against its own throwaway PostgreSQL database.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,7 +20,7 @@ let auth: Auth;
 let tokenA = "";
 
 beforeAll(async () => {
-  provision(keys, ["B", "C", "D", "E"], false);
+  provision(keys, ["B", "C", "D", "E", "F"], false);
   tokenA = readFileSync(join(keys, "A.token"), "utf8").trim();
   auth = new Auth(keys);
   dbUrl = await createTestDatabase("inproc");
@@ -38,7 +38,7 @@ const fakeServer = { timeout() {} } as any;
 /** A stand-in for Bun's ServerWebSocket that records what it is sent. */
 function fakeSocket(actor: string, session = crypto.randomUUID(), client: Watcher["client"] = "claude-channel") {
   const ws = {
-    data: { actor, session, client, sent: new Set<number>(), replaying: true, backlog: [] } as Watcher,
+    data: { actor, session, client, account: null, sent: new Set<number>(), replaying: true, backlog: [] } as Watcher,
     readyState: 1,
     sent: [] as any[],
     closeCode: undefined as number | undefined,
@@ -230,5 +230,58 @@ describe("audit throttling", () => {
       return rows.length === 5 && rows;
     }, "trailing presence row");
     expect(all[4].data).toEqual({ worker: "E", online: false, client: "claude-channel", suppressed: 8 });
+  });
+});
+
+describe("/mcp presence", () => {
+  const presenceRows = async (actor: string) => (await sql`SELECT id FROM events WHERE kind='presence' AND actor=${actor}`).length;
+  const lastSeenAt = async (actor: string) =>
+    ((await sql`SELECT last_seen_at FROM actor_sessions WHERE actor=${actor}`)[0].last_seen_at as Date).getTime();
+
+  test("an /mcp pin is online with client mcp within the window, then offline with last_seen; no presence rows", async () => {
+    const broker = new Broker(sql, auth, undefined, { mcpActiveMs: 400, mcpTouchMs: 150 });
+    const pushes: any[] = [];
+    broker.subscribe((kind, data) => { if (kind === "presence") pushes.push(data); });
+    await broker.pin("F", "mcp:static", "mcp");
+    const [active] = await broker.workerList(["F"]);
+    expect(active).toMatchObject({ id: "F", online: true, client: "mcp", session: { kind: "mcp", online: true } });
+    expect(active.last_seen).toBe(active.session!.last_seen_at);
+    expect((await broker.sessions()).find(s => s.actor === "F")?.online).toBe(true);
+    // Becoming active is pushed to the dashboard stream once, and expiring is pushed too.
+    await until(() => pushes.length === 1, "presence push on activity");
+    expect(pushes[0]).toMatchObject({ id: "F", online: true, client: "mcp" });
+    const expired = await until(() => pushes.length === 2 && pushes[1], "presence push on expiry", 3000);
+    expect(expired).toMatchObject({ id: "F", online: false, last_seen: active.last_seen, session: { online: false } });
+    const [offline] = await broker.workerList(["F"]);
+    expect(offline).toMatchObject({ online: false, last_seen: active.last_seen });
+    expect(await presenceRows("F")).toBe(0);
+    await broker.resetSession("F");
+  });
+
+  test("last_seen_at is written at most once per touch interval; a reset clears the throttle", async () => {
+    const broker = new Broker(sql, auth, undefined, { mcpActiveMs: 60_000, mcpTouchMs: 300 });
+    await broker.pin("F", "mcp:static", "mcp");
+    const first = await lastSeenAt("F");
+    await Bun.sleep(20);
+    for (let i = 0; i < 5; i++) await broker.pin("F", "mcp:static", "mcp");
+    expect(await lastSeenAt("F")).toBe(first);
+    await Bun.sleep(320);
+    await broker.pin("F", "mcp:static", "mcp");
+    expect(await lastSeenAt("F")).toBeGreaterThan(first);
+    // Another session is still checked against the database while the throttle holds.
+    await expect(broker.pin("F", "mcp:other-family", "mcp")).rejects.toThrow("pinned to another session");
+    // After a reset the next session pins at once, and the old one is refused.
+    await broker.resetSession("F");
+    await broker.pin("F", "mcp:other-family", "mcp");
+    await expect(broker.pin("F", "mcp:static", "mcp")).rejects.toThrow("pinned to another session");
+    expect(await presenceRows("F")).toBe(0);
+    await broker.resetSession("F");
+  });
+
+  test("a watcher pin is not treated as /mcp activity", async () => {
+    const broker = new Broker(sql, auth, undefined, { mcpActiveMs: 60_000 });
+    await broker.pin("F", crypto.randomUUID(), "channel");
+    expect((await broker.workerList(["F"]))[0]).toMatchObject({ online: false, client: null });
+    await broker.resetSession("F");
   });
 });

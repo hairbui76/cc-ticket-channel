@@ -2,7 +2,7 @@
 // and the reply tool. Set TICKET_PYTHON to a Python with requirements.txt installed to skip uv.
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
 
@@ -18,12 +18,26 @@ afterEach(async () => {
   for (const step of cleanup.splice(0).reverse()) await step();
 });
 
-async function launch(actor: string, options: { codeMode?: boolean; prepare?: (broker: FakeBroker) => void; connect?: boolean } = {}) {
+type Options = { codeMode?: boolean; prepare?: (broker: FakeBroker) => void; connect?: boolean;
+  /** Extra environment; undefined removes a variable. */
+  env?: Record<string, string | undefined> };
+
+/** A fresh HOME, with ~/.claude.json when given. uv keeps using the real cache and Pythons. */
+function fakeHome(claude?: unknown): Record<string, string> {
+  const dir = mkdtempSync(join(tmpdir(), "ticket-home-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  if (claude !== undefined) writeFileSync(join(dir, ".claude.json"), JSON.stringify(claude));
+  return { HOME: dir, UV_CACHE_DIR: process.env.UV_CACHE_DIR ?? join(homedir(), ".cache", "uv"),
+    UV_PYTHON_INSTALL_DIR: process.env.UV_PYTHON_INSTALL_DIR ?? join(homedir(), ".local", "share", "uv", "python") };
+}
+
+async function launch(actor: string, options: Options = {}) {
   const dir = mkdtempSync(join(tmpdir(), "ticket-channel-"));
   const broker = new FakeBroker();
   options.prepare?.(broker);
   writeFileSync(join(dir, "token"), `token-${actor}\n`);
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
+  const env = Object.fromEntries(Object.entries({ ...process.env, ...options.env })
+    .filter(([name, value]) => value !== undefined && (!name.startsWith("TICKET_") || options.env?.[name] !== undefined)));
   const child = Bun.spawn([...python, "channel.py", "--actor", actor, "--broker", broker.url,
     "--token-file", join(dir, "token"), ...(options.codeMode ? ["--code-mode"] : [])],
     { cwd: root, env, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
@@ -204,4 +218,51 @@ describe("channel.py", () => {
     expect(await tool("list_tasks")).toEqual({ ok: true });
     expect(broker.upgrades).toHaveLength(1);
   }, 60000);
+
+  describe("X-Ticket-Account", () => {
+    test("sends TICKET_ACCOUNT on every upgrade, including a reconnect, and never on tool calls", async () => {
+      const { broker, tool } = await launch("B", { env: { ...fakeHome({ oauthAccount: { emailAddress: "file@example.com" } }),
+        TICKET_ACCOUNT: "  ops@example.com ", ANTHROPIC_API_KEY: "sk-ant-secret-1" } });
+      expect(broker.connections[0].headers["x-ticket-account"]).toBe("ops@example.com");
+      await tool("list_tasks");
+      expect((await broker.call("list_tasks")).headers["x-ticket-account"]).toBeUndefined();
+      broker.closeAll(1011, "restart");
+      await broker.until(() => broker.upgrades.length >= 2 && broker.connections.length > 0, 15000, "a reconnect");
+      expect(broker.upgrades.map(headers => headers["x-ticket-account"])).toEqual(["ops@example.com", "ops@example.com"]);
+      expect(broker.connections[0].headers["x-ticket-account"]).toBe("ops@example.com");
+    }, 60000);
+
+    test("takes the email from ~/.claude.json before API-key mode", async () => {
+      const { broker } = await launch("B", { env: { ...fakeHome({ oauthAccount: { emailAddress: "dev@example.com",
+        accountUuid: "u-1" }, primaryApiKey: "sk-ant-secret-2" }), TICKET_ACCOUNT: "", ANTHROPIC_API_KEY: "sk-ant-secret-3" } });
+      expect(broker.connections[0].headers["x-ticket-account"]).toBe("dev@example.com");
+    }, 60000);
+
+    test("says \"API key\" when only ANTHROPIC_API_KEY is set, never the key", async () => {
+      const { broker } = await launch("B", { env: { ...fakeHome({ numStartups: 3 }), ANTHROPIC_API_KEY: "sk-ant-secret-4" } });
+      const headers = broker.connections[0].headers;
+      expect(headers["x-ticket-account"]).toBe("API key");
+      expect(JSON.stringify(broker.upgrades)).not.toContain("sk-ant-secret-4");
+    }, 60000);
+
+    test("sends no header when no account is known", async () => {
+      const { broker } = await launch("B", { env: { ...fakeHome(), ANTHROPIC_API_KEY: undefined } });
+      expect(broker.connections[0].headers).not.toHaveProperty("x-ticket-account");
+    }, 60000);
+
+    test("omits an over-long or bad value", async () => {
+      const long = await launch("B", { env: { ...fakeHome(), TICKET_ACCOUNT: "a".repeat(201), ANTHROPIC_API_KEY: "sk-ant-secret-5" } });
+      expect(long.broker.connections[0].headers).not.toHaveProperty("x-ticket-account");
+      const bad = await launch("B", { env: { ...fakeHome({ oauthAccount: { emailAddress: "evil@example.com\u0007" } }),
+        ANTHROPIC_API_KEY: "sk-ant-secret-6" } });
+      expect(bad.broker.connections[0].headers).not.toHaveProperty("x-ticket-account");
+      const unicode = await launch("B", { env: { ...fakeHome({ oauthAccount: { emailAddress: "ünï@example.com" } }) } });
+      expect(unicode.broker.connections[0].headers).not.toHaveProperty("x-ticket-account");
+    }, 90000);
+
+    test("an exactly 200-character value is sent", async () => {
+      const { broker } = await launch("B", { env: { ...fakeHome(), TICKET_ACCOUNT: "b".repeat(200) } });
+      expect(broker.connections[0].headers["x-ticket-account"]).toBe("b".repeat(200));
+    }, 60000);
+  });
 });

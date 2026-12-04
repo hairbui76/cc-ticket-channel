@@ -18,6 +18,23 @@ export function storableText(value: string): boolean {
   return !value.includes("\0") && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(value);
 }
 
+/**
+ * The coordinator's display name (--coordinator-label). Only the dashboard and the /mcp
+ * instructions show it; the actor ID stays A everywhere else. It must not name another actor.
+ */
+export function coordinatorLabel(value: string | undefined, actors: Iterable<string>): string {
+  const label = (value ?? "").trim() || coordinator;
+  if ([...label].length > 40 || !storableText(label) || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(label)) {
+    throw new Error("--coordinator-label expects a name of 1 to 40 characters on one line");
+  }
+  for (const actor of actors) {
+    if (actor !== coordinator && actor.toLowerCase() === label.toLowerCase()) {
+      throw new Error("--coordinator-label must not be another actor's ID");
+    }
+  }
+  return label;
+}
+
 export class RequestError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }

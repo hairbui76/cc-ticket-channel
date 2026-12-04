@@ -13,7 +13,8 @@ let cookie = "";
 let server: ReturnType<typeof Bun.spawn> | undefined;
 
 beforeAll(async () => {
-  server = Bun.spawn(["bun", "dashboard/dev/mock-server.mjs", "--port", "0", "--token", TOKEN, "--no-simulate"],
+  server = Bun.spawn(["bun", "dashboard/dev/mock-server.mjs", "--port", "0", "--token", TOKEN, "--no-simulate",
+    "--coordinator-label", "master"],
     { cwd: root, stdout: "pipe", stderr: "inherit" });
   const reader = (server.stdout as ReadableStream<Uint8Array>).getReader();
   let text = "";
@@ -69,7 +70,8 @@ function expectEvent(event: Json) {
   expect(iso(event.at)).toBe(true);
 }
 function expectSession(session: Json) {
-  expect(Object.keys(session).sort()).toEqual(["actor", "kind", "last_seen_at", "online", "pinned_at", "session_id_short"]);
+  expect(Object.keys(session).sort()).toEqual(["account", "actor", "kind", "last_seen_at", "online", "pinned_at", "session_id_short"]);
+  expect(session.account === null || typeof session.account === "string").toBe(true);
   expect(["channel", "codex", "mcp"]).toContain(session.kind);
 }
 
@@ -90,8 +92,9 @@ describe("static UI", () => {
 
   test("index.html loads its assets from the same origin", async () => {
     const assets = [...index.matchAll(/(?:src|href)="([^"#][^"]*)"/g)].map(match => match[1]);
-    expect(assets.sort()).toEqual(["app.css", "app.js", "favicon.svg"]);
-    const types: Record<string, string> = { "app.css": "text/css", "app.js": "text/javascript", "favicon.svg": "image/svg+xml" };
+    expect(assets.sort()).toEqual(["app.css", "app.js", "favicon.svg", "theme.js"]);
+    const types: Record<string, string> = { "app.css": "text/css", "app.js": "text/javascript", "favicon.svg": "image/svg+xml",
+      "theme.js": "text/javascript" };
     for (const asset of assets) {
       const response = await call(`/dashboard/${asset}`, { auth: false });
       expect(response.status).toBe(200);
@@ -112,7 +115,8 @@ describe("static UI", () => {
   test("nothing the CSP would block, and no remote resources", () => {
     const css = readFileSync(join(dashboard, "app.css"), "utf8");
     const logic = readFileSync(join(dashboard, "logic.js"), "utf8");
-    expect(logic).not.toMatch(/https?:\/\/|innerHTML|eval\(|new Function/);
+    const theme = readFileSync(join(dashboard, "theme.js"), "utf8");
+    for (const text of [logic, theme]) expect(text).not.toMatch(/https?:\/\/|innerHTML|eval\(|new Function/);
     expect(index).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/);
     expect(index).not.toMatch(/\sstyle=|<style|\son[a-z]+=/i);
     for (const text of [index, app, css]) expect(text).not.toMatch(/https?:\/\/(?!www\.w3\.org\/2000\/svg)/);
@@ -147,13 +151,156 @@ describe("static UI", () => {
     const phone = css.slice(css.indexOf("@media (max-width: 640px)"));
     expect(phone).toContain(".ticket-table tr");
     expect(phone).toContain("grid-template-columns: minmax(0, 1fr) auto");
-    const narrow = css.slice(css.indexOf("@media (max-width: 720px)"), css.indexOf("@media (max-width: 640px)"));
-    expect(narrow).toMatch(/\.tabs \{[^}]*flex-wrap: wrap/);
-    expect(narrow).toMatch(/\.tabs \{[^}]*overflow-x: visible/);
+    expect(rule(".tabs")?.[2]).toContain("flex-wrap: wrap");
     expect(index).toContain('class="table ticket-table"');
     for (const cell of ["cell-ticket", "cell-worker", "cell-status", "cell-assigned", "cell-duration", "ticket-meta narrow-only"]) {
       expect(app).toContain(cell);
     }
+  });
+
+  test("no scrollbar on the header or tabs: they wrap and never scroll", () => {
+    const css = readFileSync(join(dashboard, "app.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    // Every rule (in any media block) whose selector names a header or tab bar element.
+    const header = /\.(tabs|topbar|topbar-actions|brand|brand-name|live|actor-chip|theme-switch|theme-option)\b/;
+    const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m => header.test(m[1]));
+    expect(rules.length).toBeGreaterThan(5);
+    for (const [, selector, body] of rules) {
+      expect(`${selector.trim()} { ${body.trim()} }`).not.toMatch(/overflow(-y|-x)?\s*:\s*(auto|scroll)/);
+      expect(`${selector.trim()} { ${body.trim()} }`).not.toMatch(/max-height\s*:/);
+    }
+    // The bars themselves have no fixed height to overflow.
+    for (const container of [".tabs", ".topbar", ".topbar-actions", ".brand", ".theme-switch"]) {
+      for (const m of rules.filter(r => r[1].trim() === container)) expect(m[2]).not.toMatch(/(^|[^-])height\s*:/);
+    }
+    const tabs = rules.find(m => m[1].trim() === ".tabs")![2];
+    expect(tabs).toContain("overflow: visible");
+    expect(tabs).toContain("flex-wrap: wrap");
+    expect(rules.find(m => m[1].trim() === ".topbar")![2]).toContain("flex-wrap: wrap");
+    // Other containers scroll only on the axis they mean to: tables sideways, never vertically.
+    expect(css).toMatch(/\.table-wrap \{[^}]*overflow-x: auto; overflow-y: hidden/);
+    const vertical = [...css.matchAll(/([^{}]+)\{([^{}]*overflow(?:-y)?\s*:\s*auto[^{}]*)\}/g)].map(m => m[1].trim());
+    expect(vertical.sort()).toEqual([".box", ".detail", ".thread-scroll"]);
+  });
+
+  test("theme: Light / Dark / System control, light by default, 4.5:1 text contrast in both themes", async () => {
+    const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    const theme = readFileSync(join(dashboard, "theme.js"), "utf8");
+    // The control: a labelled group of three toggle buttons, each with a name, in the header.
+    expect(index).toContain('<html lang="en" data-theme="light">');
+    expect(index).toMatch(/<script src="theme\.js"><\/script>[\s\S]*<\/head>/);
+    const group = index.match(/<div class="theme-switch" role="group" aria-label="Theme">([\s\S]*?)<\/div>/)?.[1] ?? "";
+    const buttons = [...group.matchAll(/<button type="button" class="theme-option" data-theme-choice="(\w+)" aria-pressed="(true|false)" aria-label="(\w+)"/g)];
+    expect(buttons.map(b => [b[1], b[2], b[3]])).toEqual([["light", "true", "Light"], ["dark", "false", "Dark"], ["system", "false", "System"]]);
+    expect(index.indexOf("theme-switch")).toBeLessThan(index.indexOf('id="new-ticket"'));
+    expect(index.indexOf("theme-switch")).toBeGreaterThan(index.indexOf('class="topbar-actions"'));
+    // Persisted in localStorage behind try/catch; System follows prefers-color-scheme live.
+    expect(app).toMatch(/try \{ return themeChoice\(localStorage\.getItem\(THEME_KEY\)\); \} catch/);
+    expect(app).toMatch(/try \{ localStorage\.setItem\(THEME_KEY, theme\); \} catch/);
+    expect(app).toContain('prefersDark.addEventListener("change"');
+    expect(app).toContain("document.documentElement.dataset.theme = resolveTheme(theme, prefersDark.matches)");
+    expect(theme).toContain('localStorage.getItem("tc-theme")');
+    expect(theme).toMatch(/try \{/);
+    // Dark colours apply only through data-theme, never by the media query alone.
+    expect(css).not.toContain("prefers-color-scheme");
+    expect(css).toContain(':root[data-theme="dark"] {');
+    // theme.js resolves exactly like logic.js.
+    const logic = await import(join(dashboard, "logic.js"));
+    for (const stored of [null, "", "light", "dark", "system", "blue"]) {
+      for (const prefersDark of [false, true]) {
+        const store = new Map(stored === null ? [] : [["tc-theme", stored]]);
+        const documentElement = { dataset: {} as Record<string, string> };
+        new Function("localStorage", "window", "document", theme)(
+          { getItem: (key: string) => store.get(key) ?? null }, { matchMedia: () => ({ matches: prefersDark }) }, { documentElement });
+        expect(documentElement.dataset.theme).toBe(logic.resolveTheme(logic.themeChoice(stored), prefersDark));
+      }
+    }
+    // Blocked storage falls back to light.
+    const blocked = { dataset: {} as Record<string, string> };
+    new Function("localStorage", "window", "document", theme)(
+      { getItem: () => { throw new Error("blocked"); } }, { matchMedia: () => ({ matches: true }) }, { documentElement: blocked });
+    expect(blocked.dataset.theme).toBe("light");
+    // WCAG contrast of every text colour on the backgrounds it is used on.
+    const block = (selector: string) => {
+      const start = css.indexOf(selector + " {");
+      const body = css.slice(start, css.indexOf("\n}", start));
+      return Object.fromEntries([...body.matchAll(/--([\w-]+):\s*(#[0-9a-f]{6})/gi)].map(m => [m[1], m[2]]));
+    };
+    const light = block(":root");
+    const dark = { ...light, ...block(':root[data-theme="dark"]') };
+    const luminance = (hex: string) => {
+      const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255)
+        .map(v => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const ratio = (a: string, b: string) => {
+      const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+      return (hi + 0.05) / (lo + 0.05);
+    };
+    const pairs = [["ink", "page"], ["ink", "surface"], ["ink", "surface-2"], ["ink", "accent-soft"], ["ink-2", "page"],
+      ["ink-2", "surface"], ["ink-2", "surface-2"], ["ink-2", "accent-soft"], ["accent", "surface"], ["accent", "page"],
+      ["accent-ink", "accent"], ["danger", "surface"], ["danger", "danger-soft"], ["danger-ink", "danger"], ["ok", "ok-soft"],
+      ["info", "info-soft"], ["warn", "warn-soft"], ["idle", "idle-soft"], ["bubble-op-ink", "bubble-op"], ["surface", "ink"]];
+    for (const [name, palette] of [["light", light], ["dark", dark]] as const) {
+      for (const [fg, bg] of pairs) {
+        expect(palette[fg] && palette[bg] ? `${name} --${fg} on --${bg}` : `missing ${fg}/${bg}`).toBe(`${name} --${fg} on --${bg}`);
+        expect({ pair: `${name} --${fg} on --${bg}`, ok: ratio(palette[fg], palette[bg]) >= 4.5 })
+          .toEqual({ pair: `${name} --${fg} on --${bg}`, ok: true });
+      }
+    }
+    expect(css).toContain('.toast[data-tone="error"] { background: var(--danger); color: var(--danger-ink); }');
+  });
+
+  test("the coordinator is shown by its label everywhere in the UI", () => {
+    // One helper names actors; A stays the ID in every request and comparison.
+    expect(app).toContain("const name = id => displayName(id, state.me.label);");
+    for (const use of ['$("actor").textContent = name(me.actor)', "name(conversation.peer)", "`${name(peer)} (coordinator)`",
+      'h("span", { class: "worker-name", text: name(id) })', 'h("td", { text: name(event.actor) })', "by ${name(event.actor)}", "Note to ${name(\"A\")}",
+      "name(message.sender)", "text: name(a)", "${name(\"A\")} also gets a note", "Talk to coordinator ${name(\"A\")}",
+      "coordinator ${state.me.label}", "setCoordinator(info?.coordinator)"]) {
+      expect(app.includes(use) ? use : `missing: ${use}`).toBe(use);
+    }
+    // No user-facing text names "A" literally any more.
+    expect(app).not.toMatch(/"[^"]*\bA (also|got|gets)\b[^"]*"|coordinator A\b|A token|\(A\) token|"A \(coordinator\)"/);
+    expect(index).toContain('coordinator <strong class="coordinator-name">A</strong>');
+    expect(index).not.toContain(">A token<");
+  });
+
+  test("worker cards: same size, same sections in the same order, aligned pin box and actions", () => {
+    const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    const rule = (selector: string) => css.match(new RegExp(`(?:^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\{([^}]*)\\}`))?.[1] ?? "";
+    // Grid: auto-fill tracks of at least 280 px (the last row keeps the same width), every row
+    // as tall as the tallest card, cards stretched.
+    expect(rule(".cards")).toContain("grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr))");
+    expect(rule(".cards")).toContain("grid-auto-rows: 1fr");
+    expect(rule(".cards")).toContain("align-items: stretch");
+    expect(rule(".worker-card")).toContain("display: flex; flex-direction: column");
+    expect(rule(".worker-card > .actions")).toContain("margin-top: auto");
+    // The pin box: id and kind on line 1, pinned/seen on line 2, Reset session at the top right.
+    expect(rule(".pin")).toContain(`grid-template-areas: "id reset" "seen seen"`);
+    expect(rule(".pin-reset")).toContain("grid-area: reset");
+    expect(rule(".pin-id")).toContain("min-height: 30px"); // as tall as the button, so empty boxes match
+    for (const one of [".account", ".pin-seen", ".worker-name, .worker-kind"]) expect(rule(one)).toContain("text-overflow: ellipsis");
+    expect(rule(".facts dd")).toContain("white-space: nowrap");
+    expect(rule(".counts")).toContain("grid-template-columns: repeat(4, minmax(0, 1fr))");
+    expect(rule(".counts.two li")).toContain("grid-column: span 2");
+    // Overview tiles line up the same way.
+    expect(rule(".kpis")).toContain("grid-auto-rows: 1fr");
+    // Every card, the coordinator's included, builds the same sections in this order.
+    const card = app.slice(app.indexOf("function workerCard("), app.indexOf("async function resetSession("));
+    const order = ['class: "worker-head"', "accountLine(", 'h("dt", { text: "Status" })', 'h("dt", { text: "Current" })',
+      'h("ul", { class: `counts', 'class: session ? "pin" : "pin empty"', 'class: "pin-id"', "pin-reset", 'class: "pin-seen', 'h("div", { class: "actions" }'];
+    const positions = order.map(part => card.indexOf(part));
+    expect(positions.every(p => p > 0) ? positions : order.filter((_, i) => positions[i] < 0)).toEqual([...positions].sort((a, b) => a - b));
+    expect(card).toContain('"awaiting ack"');
+    expect(card).toContain('"assigned today"');
+    expect(card).toContain('"No session pinned"');
+    // No section is left out for the coordinator (only the Assign button is).
+    expect(card).not.toMatch(/coordinator \? null : h\("(dt|dd|div|ul)"/);
+    // The account line: "—" when unknown, the full value in the title; also in the thread header.
+    expect(app).toContain('title: account ?? "No account reported"');
+    expect(app).toContain('account ?? "—"');
+    expect(index).toContain('<p id="thread-account" class="account" hidden></p>');
+    expect(app).toContain('accountElement.title = account ?? "No account reported"');
   });
 
   test("wording and navigation fixes in the UI", () => {
@@ -204,14 +351,39 @@ describe("static UI", () => {
     expect(["done", "failed"].map(status => logic.hasResult({ status }))).toEqual([true, true]);
   });
 
+  test("logic.js: display names, presence text and theme choice", async () => {
+    const logic = await import(join(dashboard, "logic.js"));
+    expect(logic.displayName("A", "master")).toBe("master");
+    expect(logic.displayName("master-codex", "master")).toBe("master-codex");
+    expect(logic.displayName("B", "master")).toBe("B");
+    expect(logic.displayName("A", "")).toBe("A");
+    const relative = (value: string) => `rel(${value})`;
+    expect(logic.presenceText({ online: true, client: "mcp", last_seen: "t1" }, relative)).toBe("Active via MCP · seen rel(t1)");
+    expect(logic.presenceText({ online: true, client: "codex-worker", last_seen: "t1" }, relative)).toBe("Online via Codex worker");
+    expect(logic.presenceText({ online: false, client: "mcp", last_seen: "t2" }, relative)).toBe("Offline · last seen rel(t2)");
+    expect(logic.presenceText({ online: false, client: null, last_seen: null }, relative)).toBe("Offline");
+    expect(logic.presenceText(undefined, relative)).toBe("Offline");
+    expect(logic.clientLabel("mcp")).toBe("MCP");
+    expect(logic.clientLabel(null)).toBe("Not connected yet");
+    expect([null, "", "light", "dark", "system", "auto"].map(logic.themeChoice)).toEqual(["light", "light", "light", "dark", "system", "light"]);
+    expect([["light", true], ["dark", false], ["system", true], ["system", false]].map(([c, d]) => logic.resolveTheme(c, d)))
+      .toEqual(["light", "dark", "dark", "light"]);
+  });
+
   test("the UI only calls endpoints covered by these tests", () => {
     const paths = new Set([...app.matchAll(/[`"](\/api\/[a-z/-]*)/g)].map(match => match[1].replace(/\/$/, "")));
-    expect([...paths].sort()).toEqual(["/api/actors", "/api/conversations", "/api/events", "/api/me", "/api/messages",
+    expect([...paths].sort()).toEqual(["/api/actors", "/api/conversations", "/api/events", "/api/info", "/api/me", "/api/messages",
       "/api/overview", "/api/session", "/api/sessions", "/api/stream", "/api/tickets", "/api/workers"]);
   });
 });
 
 describe("authentication", () => {
+  test("GET /api/info names the coordinator before sign-in", async () => {
+    const info = await call("/api/info", { auth: false });
+    expect(info.status).toBe(200);
+    expect(info.data).toEqual({ coordinator: { actor: "A", label: "master" } });
+  });
+
   test("rejects calls without a session and tokens other than A", async () => {
     expect((await call("/api/me", { auth: false })).status).toBe(401);
     expect((await call("/api/overview", { auth: false })).data).toEqual({ error: expect.any(String) });
@@ -222,11 +394,11 @@ describe("authentication", () => {
 
   test("signs in with the A token and sets a strict HttpOnly cookie", async () => {
     const response = await signIn();
-    expect(response.data).toEqual({ actor: "A" });
+    expect(response.data).toEqual({ actor: "A", label: "master" });
     const set = response.headers.get("set-cookie")!;
     expect(set).toMatch(/^tc_session=[A-Za-z0-9_-]{40,};/);
     for (const flag of ["HttpOnly", "SameSite=Strict", "Path=/"]) expect(set).toContain(flag);
-    expect((await call("/api/me")).data).toEqual({ actor: "A" });
+    expect((await call("/api/me")).data).toEqual({ actor: "A", label: "master" });
   });
 
   test("non-GET calls need the CSRF header", async () => {
@@ -251,7 +423,7 @@ describe("API", () => {
     expect(status).toBe(200);
     expect(Object.keys(data.counts).sort()).toEqual(["awaiting_ack", "done_today", "failed_today", "queued", "running"]);
     for (const worker of data.workers) {
-      expect(Object.keys(worker).sort()).toEqual(["client", "current_ticket", "id", "last_seen", "online", "session"]);
+      expect(Object.keys(worker).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session"]);
       if (worker.session) expectSession(worker.session);
     }
     expect(data.workers.map((w: Json) => w.id)).not.toContain("A");
@@ -335,11 +507,22 @@ describe("API", () => {
 
   test("GET /api/conversations and GET /api/messages", async () => {
     const conversations = (await call("/api/conversations")).data;
-    expect(conversations.map((c: Json) => c.peer)).toEqual(["A", "B", "C", "docs-3", "review-4"]);
+    expect(conversations.map((c: Json) => c.peer)).toEqual(["A", "B", "C", "docs-3", "review-4", "master-codex"]);
     for (const c of conversations) {
-      expect(Object.keys(c).sort()).toEqual(["client", "last", "online", "peer"]);
+      expect(Object.keys(c).sort()).toEqual(["account", "client", "last", "last_seen", "online", "peer"]);
+      expect(iso(c.last_seen)).toBe(true);
       if (c.last) expectMessage(c.last);
     }
+    // A works through /mcp (seen 2 minutes ago): active, with client "mcp", and its pin says so.
+    expect(conversations[0]).toMatchObject({ peer: "A", online: true, client: "mcp" });
+    expect((await call("/api/sessions")).data.find((p: Json) => p.actor === "A")).toMatchObject({ kind: "mcp", online: true,
+      session_id_short: "mcp:static" });
+    expect((await call("/api/overview")).data.workers.find((w: Json) => w.id === "master-codex"))
+      .toMatchObject({ online: true, client: "codex-worker", account: "master@example.com" });
+    // Accounts: what each watcher reported, null when unknown, the same on every endpoint.
+    expect(conversations.find((c: Json) => c.peer === "C").account).toBe("owner@example.com");
+    expect(conversations.find((c: Json) => c.peer === "A").account).toBeNull();
+    expect((await call("/api/sessions")).data.find((p: Json) => p.actor === "B").account).toBe("builds@example.com");
     const first = (await call("/api/messages?peer=A&limit=2")).data;
     expect(first.messages).toHaveLength(2);
     first.messages.forEach(expectMessage);
@@ -422,7 +605,7 @@ describe("API", () => {
     await call("/api/actors/C/reset-session", { method: "POST" });
     await seen(/event: presence\ndata: .*"id":"C"/);
     const presence = JSON.parse(text.match(/event: presence\ndata: (.*)\n/)![1]);
-    expect(Object.keys(presence).sort()).toEqual(["client", "current_ticket", "id", "last_seen", "online", "session"]);
+    expect(Object.keys(presence).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session"]);
     abort.abort();
   });
 });

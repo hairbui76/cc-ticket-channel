@@ -146,6 +146,82 @@ test("TICKET_PUBLIC_URL enables the OAuth server like --public-url", async () =>
   finally { await none.stop(); }
 });
 
+describe("coordinator label", () => {
+  test("defaults to A: /api/info, /api/me and the /mcp instructions", async () => {
+    expect(await (await fetch(base + "/api/info")).json()).toEqual({ coordinator: { actor: "A", label: "A" } });
+    expect(await (await fetch(base + "/api/me", { headers: { cookie } })).json()).toEqual({ actor: "A", label: "A" });
+    const init = await (await mcp(tokens.A, "initialize", {})).json() as any;
+    expect(init.result.instructions).toStartWith("You are coordinator A of a ticket broker.");
+  });
+
+  test("--coordinator-label and TICKET_COORDINATOR_LABEL rename A in the UI and /mcp only", async () => {
+    await stop();
+    try {
+      for (const [extra, env] of [[["--coordinator-label", "master"], {}], [[], { TICKET_COORDINATOR_LABEL: "master" }]] as const) {
+        const other = await startBroker(keys, dbUrl, dir, [...extra], { ...env });
+        try {
+          expect(await (await fetch(other.base + "/api/info")).json()).toEqual({ coordinator: { actor: "A", label: "master" } });
+          const signIn = await fetch(other.base + "/api/session", { method: "POST",
+            headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.A }) });
+          expect(await signIn.json()).toEqual({ actor: "A", label: "master" });
+          const own = signIn.headers.get("set-cookie")!.split(";")[0];
+          expect(await (await fetch(other.base + "/api/me", { headers: { cookie: own } })).json()).toEqual({ actor: "A", label: "master" });
+          await fetch(other.base + "/api/actors/A/reset-session", { method: "POST", headers: { cookie: own, "x-ticket-dashboard": "1" } });
+          const init = await (await fetch(other.base + "/mcp", { method: "POST",
+            headers: { "content-type": "application/json", authorization: "Bearer " + tokens.A },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) })).json() as any;
+          expect(init.result.instructions).toStartWith("You are coordinator master (actor A) of a ticket broker.");
+          // The protocol keeps the ID: the pin, the conversations and tools still say A.
+          const sessions = await (await fetch(other.base + "/api/sessions", { headers: { cookie: own } })).json() as any[];
+          expect(sessions.map(s => s.actor)).toContain("A");
+          await fetch(other.base + "/api/actors/A/reset-session", { method: "POST", headers: { cookie: own, "x-ticket-dashboard": "1" } });
+        } finally { await other.stop(); }
+      }
+      // A label that names another actor, or spans lines, is refused at startup.
+      for (const label of ["b", "two\nlines", "x".repeat(41)]) {
+        await expect(startBroker(keys, dbUrl, dir, ["--coordinator-label", label])).rejects.toThrow("Broker did not start");
+      }
+    } finally {
+      await start();
+      const signIn = await fetch(base + "/api/session", { method: "POST",
+        headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.A }) });
+      cookie = signIn.headers.get("set-cookie")!.split(";")[0];
+    }
+  });
+});
+
+describe("/mcp presence", () => {
+  const dashboard = async (path: string) => (await fetch(base + path, { headers: { cookie } })).json() as Promise<any>;
+
+  test("an actor used through /mcp is online with client mcp; no presence rows; last_seen_at is throttled", async () => {
+    const offline = (await dashboard("/api/conversations")).find((c: any) => c.peer === "A");
+    expect(offline).toMatchObject({ online: false });
+    expect((await mcp(tokens.A, "ping")).status).toBe(200);
+    expect((await mcp(tokens.B, "ping")).status).toBe(200);
+    const a = (await dashboard("/api/conversations")).find((c: any) => c.peer === "A");
+    const seen: string = a.last_seen;
+    expect(typeof seen).toBe("string");
+    expect(a).toMatchObject({ online: true, client: "mcp" });
+    const pin = (await dashboard("/api/sessions")).find((s: any) => s.actor === "A");
+    expect(pin).toMatchObject({ kind: "mcp", online: true, last_seen_at: seen });
+    const b = (await dashboard("/api/overview")).workers.find((w: any) => w.id === "B");
+    expect(b).toMatchObject({ online: true, client: "mcp", session: { kind: "mcp", online: true } });
+    // B is online, so its queued ticket is not flagged as waiting for an offline worker.
+    expect((await call(tokens.A, "assign_task", { id: "mcp-presence-1", worker: "B", body: "x" })).isError).toBeUndefined();
+    const attention = (await dashboard("/api/overview")).attention.filter((i: any) => i.ticket_id === "mcp-presence-1");
+    expect(attention).toEqual([]);
+    expect((await call(tokens.B, "claim_task", { id: "mcp-presence-1" })).structuredContent.claimed_now).toBe(true);
+    await call(tokens.B, "finish_task", { id: "mcp-presence-1", status: "done", result: "ok" });
+    await call(tokens.A, "ack_result", { id: "mcp-presence-1" });
+    // More requests within 30 s do not move last_seen_at.
+    await Bun.sleep(20);
+    for (let i = 0; i < 3; i++) expect((await mcp(tokens.A, "ping")).status).toBe(200);
+    expect((await dashboard("/api/sessions")).find((s: any) => s.actor === "A").last_seen_at).toBe(seen);
+    expect((await dashboard("/api/events?kind=presence&actor=A")).events).toEqual([]);
+    expect((await dashboard("/api/events?kind=presence&actor=B")).events).toEqual([]);
+  });
+});
+
 describe("/mcp with static bearer tokens", () => {
   test("401 challenge points at resource metadata", async () => {
     const r = await mcp(undefined, "initialize", {});
