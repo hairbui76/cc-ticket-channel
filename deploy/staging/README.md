@@ -74,7 +74,15 @@ usage was wrong. Timeouts: `STAGING_ONLINE_SECONDS` (120), `STAGING_TICKET_SECON
 
 - A temp dir from `mktemp -d` (mode 700) for the keys, the database URL, logs, the workspace and the
   adapter's state (thread, session or state dir), all passed explicitly. Nothing is written in
-  `~/.ticket-channel`.
+  `~/.ticket-channel`. It lies in `$TMPDIR` (or `/tmp`), except for `claude`: its worker runs the
+  sessions in the bubblewrap sandbox, where `/tmp` is empty and `~/staging` is hidden, so its temp dir
+  lies in `~/.cache/ticket-staging/` (the run is sandboxed like production; `worker.log` names it).
+- The staging database URL and the throwaway tokens lie in `<temp dir>/state/secrets`, inside the
+  worker's `--state-dir`, which the Claude sandbox hides from its sessions. For claude, every session
+  starts through a small wrapper (`<temp dir>/bin/claude-session`) that tests, inside the sandbox,
+  whether a canary file there, the database URL file or the key dir exists (existence only, nothing is
+  read), and the check fails when a session could see them: `PASS: the staged session could not see
+  the staging secrets`.
 - A `tc_test_*` database created from `TEST_DATABASE_URL` and dropped at the end.
 - The real CLI's own login and data when `--fake` is not given (`~/.codex`, the agy data, or the
   Claude token from `--env-file`, with the sessions in their own `CLAUDE_CONFIG_DIR` in the temp dir).
@@ -93,3 +101,50 @@ usage was wrong. Timeouts: `STAGING_ONLINE_SECONDS` (120), `STAGING_TICKET_SECON
   changes `~/.claude`, `~/.codex` or the agy settings.
 - It never passes a `TICKET_*` variable from your shell to the broker or the adapter.
 - It never prints a token, a key or a database URL.
+
+## Claude session sandbox
+
+`sandbox-check.ts` is the staging step for the Claude worker's session sandbox (Goal 11 b,
+`ts/claude-sandbox.ts`, [deploy/systemd/README.md](../systemd/README.md#claude-session-sandbox-goal-11-b)).
+Run it on each worker VM, as the account the unit runs as, before deploying a worker with the sandbox:
+
+```sh
+cd ~/ctc-runtime
+bun deploy/staging/sandbox-check.ts --cwd /absolute/project/dir \
+    [--state-dir DIR] [--claude-home DIR] [--token-file FILE] [--hide PATH]... [--bwrap PATH]
+```
+
+Defaults follow the worker: `--cwd` `$TICKET_CWD` (else the current directory), `--state-dir`
+`~/.ticket-channel`, `--claude-home` `<state-dir>/claude-worker-home` (it must exist: start the worker
+once, or pass it), `--token-file` `$TICKET_TOKEN_FILE`.
+
+1. `INFO:` the bwrap version, whether `/etc/apparmor.d/bwrap` exists and
+   `kernel.apparmor_restrict_unprivileged_userns`.
+2. `PASS:`/`FAIL:` the worker's own preflight. On `FAIL` the worker would exit 5; the reason names the
+   path or bwrap's error (for example `setting up uid map: Permission denied` without the profile).
+   The preflight proves the masks with **canary files only**: it creates a file with a random name
+   (`.ticket-sandbox-canary-<random>-…`) in every hidden directory, next to every hidden file (masked the same
+   way), in the system tmp dirs, the working directory and the config dir, checks inside the sandbox
+   that each canary is invisible, readable and empty (a read error fails), readable or writable as it
+   should be, that the probe exits 0, and removes every canary
+   again, also when the check fails. Before it places new ones it deletes the canaries a killed check
+   left behind: in those directories, only entries whose name starts with `.ticket-sandbox-canary-`
+   and that are regular files or empty directories owned by the worker's uid (lstat, never through a
+   symlink). It never opens or reads any other file but `~/.ssh/config` (for the github.com
+   `IdentityFile`); building the layout only resolves and lstats each listed path, and lists the names
+   in the home directory, the working directory and git dirs (and in the canary directories, to find
+   stale canaries). A lookup error fails the check.
+3. The layout: pinned directories, hidden directories and files, the config dir bound back in, the
+   files kept in `~/.ssh`, the read-only paths and the placeholders.
+4. From inside the real sandbox: whether this script's pid is visible in `/proc` (it must not be),
+   whether the probe runs in its own pid namespace, and the names of the environment variables.
+   Nothing is listed, `/proc` included.
+
+It prints paths and variable names only: never a file's contents or an environment value. It leaves
+no canary behind; the placeholders of missing startup files stay on the host as empty files or
+directories (see deploy/systemd/README.md), and on the first run it creates `sandbox-empty` in the
+state dir. It refuses (exit 1) while `~/.bash_profile` is missing but `~/.profile` or `~/.bash_login`
+exists: create `~/.bash_profile` first. Review the layout: a private path that is not hidden there
+(a database URL outside `~/.config/ticket-test`, a key outside `~/.ssh`) is visible to every
+session; add it with `--hide`. Exit
+status: 0 when the sandbox works, 1 when it does not, 2 on a usage error.

@@ -32,7 +32,8 @@ test.each(["codex", "claude-worker", "gemini"])("ticket-%s user service configur
     Type: "exec",
     Restart: "on-failure",
     RestartSec: "10",
-    RestartPreventExitStatus: "3 4",
+    // The Claude worker also exits 5 when its session sandbox is unavailable (ts/claude-sandbox.ts).
+    RestartPreventExitStatus: kind === "claude-worker" ? "3 4 5" : "3 4",
     KillMode: "mixed",
     KillSignal: "SIGTERM",
     TimeoutStopSec: "30",
@@ -41,4 +42,14 @@ test.each(["codex", "claude-worker", "gemini"])("ticket-%s user service configur
     StandardError: "journal",
   });
   expect(unit.Install).toEqual({ WantedBy: "default.target" });
+});
+
+test("the Claude unit sets TICKET_CLAUDE_SANDBOX=on itself, so a manager environment cannot turn the sandbox off", () => {
+  // systemd: Environment= overrides the manager's environment (environment.d, set-environment);
+  // EnvironmentFile= (the actor's env file) overrides Environment=, and stays the operator's switch.
+  const service = readUnit("claude-worker").Service;
+  expect(service.Environment.split(" ")).toContain("TICKET_CLAUDE_SANDBOX=on");
+  expect(service.EnvironmentFile).toBe("%h/.config/ticket-channel/%i.env");
+  expect(service.ExecStart).not.toContain("--no-sandbox");
+  for (const kind of ["codex", "gemini"]) expect(readUnit(kind).Service.Environment).not.toContain("TICKET_CLAUDE_SANDBOX");
 });

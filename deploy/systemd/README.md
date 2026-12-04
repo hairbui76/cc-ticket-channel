@@ -80,7 +80,21 @@ this order.
    `/mcp` endpoint is part of the broker: after step 1 its `initialize` reports `0.11.0`.
 3. **Runtime and adapters on each worker VM, while idle.** The adapters changed in two ways:
    - **Process tree:** they track each agent's process tree (`ts/proc-tree.ts`), so a stop also
-     ends the agent's escaped descendants;
+     ends the agent's escaped descendants. From Goal 11 on, each adapter makes itself a child
+     subreaper (`prctl(PR_SET_CHILD_SUBREAPER)`), so a process an agent detaches with `setsid`,
+     `nohup` or a double fork is reparented to the adapter, and the tree is a walk down the parent
+     links from the adapter (`/proc/<pid>/task/*/children` and `stat` only). No adapter reads another
+     process's `/proc/<pid>/environ`. If the prctl fails, the adapter logs it once and goes on with
+     the walk alone. The adapter never signals a process unless it is provably part of an agent's
+     tree: every process the adapter spawns is registered with its kind (an agent session, or a
+     helper such as `agy usage`), and an orphan the adapter adopted counts as an agent's only if a
+     scan saw it in that agent's tree before (a sweep runs every second while an agent runs, at every
+     stop, and in the Claude worker at every turn result), or if it is still in the session the
+     agent's leader created while that leader holds its pid. Anything else (a helper and its
+     children, or a process that left the session before any scan saw it) is left alone, logged once
+     as `[proc-tree] Leaving pid N (comm) alone: ... cannot be attributed to a session`. Every zombie
+     child of the adapter that Bun did not spawn itself (a registered pid, or one Bun holds a pidfd
+     for) is reaped, so repeated cancels leave no zombies behind;
    - **Release reason:** they send `POST /v1/session/release` with `{"reason": "stop"}` on a clean
      stop (SIGTERM or SIGINT, exit 0) and `{"reason": "crash"}` after a crash or fatal error (Codex:
      its App Server died; Gemini: a fatal error). Claude releases only on a signal, so always as
@@ -189,6 +203,183 @@ announced again, and its back-online notice still comes when the worker returns 
 - **/mcp presence:** the activity window is measured with `clock_timestamp()`, so an assignment that
   waited on a lock does not count an /mcp pin that expired meanwhile.
 
+## Claude session sandbox (Goal 11 b)
+
+From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every
+headless `claude -p` session inside [bubblewrap](https://github.com/containers/bubblewrap)
+(`/usr/bin/bwrap`). The session keeps the host filesystem (`--bind / /`), so it works in the project
+as before, but it cannot read the other agents' credentials, and it cannot change anything that later
+runs **outside** the sandbox (at a login, in a unit, in another agent's git):
+
+- **Hidden** (empty tmpfs): `~/.claude`, `~/.codex`, `~/.gemini`, `~/.ticket-channel`, the worker's
+  `--state-dir`, `~/.config/ticket-channel` (the env files with the tokens), `~/.config/rclone`,
+  `~/.gnupg`, `~/.cache/claude`, `~/.cache/claude-cli-nodejs`, `~/.cache/antigravity`,
+  `~/.cache/rclone`, `~/agy-staging`, `~/staging`. `~/.claude`, `~/.codex`, `~/.gemini`, `~/.gnupg`
+  and `~/.config/ticket-channel` are masked even when they do not exist (bwrap then leaves an empty
+  directory there on the host), so a session cannot create another agent's config; the others only
+  when they exist.
+- **Hidden** (an empty read-only file, `sandbox-empty` in the state dir, bound on them): every
+  `~/.claude.json*` that exists when the session starts (the config, `~/.claude.json.backup` and backups
+  such as `~/.claude.json.bak-20261204`), `~/.google_authenticator`, `~/.bash_history`, `~/.viminfo`, and
+  `TICKET_TOKEN_FILE` when it lies outside the hidden directories. (A bind of `/dev/null` would be
+  unreadable inside, as bwrap mounts it `nodev`; the empty file reads as empty, which the preflight
+  proves.)
+- **`~/.ssh`** is an empty read-only tmpfs (also when it does not exist) that holds only
+  `~/.ssh/config`, `~/.ssh/known_hosts` and the GitHub push key pair, all read-only. The key is the
+  `IdentityFile` of the `Host` block in `~/.ssh/config` that names `github.com` as a pattern or as its
+  `HostName` (plus its `.pub`, and that block's `UserKnownHostsFile`). `~/.ssh/config` is the one file
+  the layout reads; global options, `Match` blocks and `Include` are not followed. Every other key
+  (`ticket_tunnel`, `id_*`, `authorized_keys`, ...) is invisible.
+- **Bound back in, read-write:** the sessions' `CLAUDE_CONFIG_DIR`
+  (`~/.ticket-channel/claude-worker-home` by default).
+- **Startup files, read-only:** `~/.bashrc`, `~/.bash_profile`, `~/.bash_login`, `~/.profile`,
+  `~/.bash_logout`, `~/.zshenv`, `~/.zprofile`, `~/.zshrc`, `~/.zlogin`, `~/.zlogout`,
+  `~/.pam_environment`, `~/.xprofile`, `~/.xsessionrc`, `~/.gitconfig`, `~/.bunfig.toml`,
+  `~/.config/.bunfig.toml`, `~/.npmrc`, and the directories `~/.config/environment.d`,
+  `~/.config/autostart`, `~/.config/git`, `~/.config/systemd`. A missing one gets a read-only
+  placeholder (the empty file, or an empty read-only tmpfs for a directory). bwrap creates the mount
+  point, so **the placeholder stays on the host** as an empty file (mode 444) or an empty directory,
+  and from then on it is bound read-only like the others. An empty file there changes nothing for
+  these programs, with one exception: bash reads only the first of `~/.bash_profile`, `~/.bash_login`
+  and `~/.profile` that exists and is readable, so an empty `~/.bash_profile` would hide the other two
+  from login shells. The worker therefore **refuses to start** (exit 5) when `~/.bash_profile` is
+  missing but `~/.bash_login` or `~/.profile` is readable, and also when `~/.bash_profile` exists but
+  is not readable while `~/.bash_login` is missing and `~/.profile` is readable (the empty
+  `~/.bash_login` placeholder would hide `~/.profile`). Create it once before enabling the sandbox:
+  `printf '%s\n' '[ -f ~/.profile ] && . ~/.profile' > ~/.bash_profile` (same behaviour for bash).
+- **Git, read-only:** in the working directory, in `HOME`, and in every directory directly below
+  either of them that holds a `.git` directory (names and lstat only): the common git dir's `hooks/`,
+  `info/`, `config` and `config.worktree` (placeholders when missing), each existing
+  `worktrees/<name>/commondir` and `config.worktree`, and the `.git` pointer file of every worktree
+  found there. The Codex workers run git outside any sandbox in these repos, so a planted hook or
+  `core.hooksPath`, `core.fsmonitor`, `core.sshCommand` or alias would be cross-agent code execution.
+  A `.git` that is a symbolic link fails closed. Sessions get `branch.autoSetupMerge=false` and
+  `push.autoSetupRemote=false` (`GIT_CONFIG_COUNT`/`KEY`/`VALUE`), so `git worktree add -b x origin/y`
+  writes no config. **Sessions push without `-u`:** with `-u` the push still lands, git reports that it
+  could not write the config, and no upstream is recorded. Fetch, worktree add, commit and push work
+  as before (tested against a local bare remote in `ts/claude-sandbox.test.ts`).
+- **Pinned:** every directory between `HOME` (or the working directory) and a protected or hidden path
+  is bound onto itself (`~/.config`, `~/.cache`, `~/.bun`, `~/<repo>`, `~/<repo>/.git`,
+  `.git/worktrees/<name>`, a worktree's directory, ...). A mount point cannot be renamed or removed, so
+  a session cannot `mv ~/.config` aside and recreate it with its own `environment.d`. A protected path
+  reached through a symbolic link (`~/.config` or `~/.bashrc` as a link) cannot be pinned: the worker
+  refuses to start. A missing pinned directory becomes an empty tmpfs. Inside the sandbox the pinned
+  directories also cannot be removed or renamed (`git worktree remove` of a worktree that existed when
+  the session started fails).
+- **Read-only:** `~/.local` (the `claude` binary), `~/.bun/bin`, `~/ctc-runtime` and
+  `~/.config/ticket-test`.
+- **Readable on purpose:** `~/.config/ticket-test` holds the URL of the TEST database, which the test
+  suites need; it is no production credential. The session's own Claude credential
+  (`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`) is in its environment, because claude needs it.
+- **Namespaces:** own PID (a fresh `/proc`: the worker and its environment are out of sight), IPC,
+  UTS and cgroup; fresh `/dev`, empty `/tmp`, `/var/tmp`, `/dev/shm` and `/run/user` (no D-Bus or
+  systemd user socket). The session dies with the worker (`--die-with-parent`).
+- **Spawn:** each session is `bwrap <args> -- claude -p ...` (`sandboxArgs()` then the usual
+  `headlessArgs()`), with the allow-listed environment below plus the session tag
+  `CLAUDE_WORKER_SESSION_TAG` (never read back from `/proc`). On a stop or timeout the worker sends
+  SIGTERM to the session's processes but **not** to the two `bwrap` processes (`ts/proc-tree.ts`): a
+  TERM to bwrap would kill the whole sandbox at once and skip the session's grace. When the session
+  exits, bwrap and every leftover in its pid namespace go with it; after the grace, the SIGKILL sweep
+  also kills bwrap.
+- **Environment:** an allow-list: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TZ`,
+  `TERM`, `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, the proxy variables,
+  `NODE_EXTRA_CA_CERTS`, plus `CLAUDE_CONFIG_DIR`, `TMPDIR=/tmp`, `DISABLE_AUTOUPDATER=1` and the git
+  settings above. No `TICKET_*`, `SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`,
+  `GIT_CONFIG_*` of the worker or other token or key.
+- **Fail closed:** any lookup error while building the layout (a path that cannot be resolved, a
+  directory that cannot be listed) stops the session (and the worker at its preflight, exit 5) instead
+  of dropping a mask. Paths are looked up with lstat (existence and type only).
+
+**Residual risks** (known, not covered):
+
+- *Shared workspaces.* Everything else in the home directory stays visible and writable (other
+  checkouts and worktrees, `~/work`, `~/.cache`, `~/.bun/install/cache`, ...). A file that another
+  agent runs on purpose (package scripts, tests, a Makefile in a shared checkout, a poisoned package
+  cache) is still a path to code execution outside the sandbox; only what git and the shell run on
+  their own is protected. Repos deeper than one level below `HOME` or the working directory, linked
+  checkouts, bare repos and submodules (`.git/modules`) are not protected, and neither are worktrees a
+  session creates itself (until the next session starts) or an `include.path` in a protected git
+  config that points to a writable file.
+- *Hard links and bind aliases.* A hidden file that also has a hard link, or a hidden directory that
+  is also reachable through another mount or bind of the same data, is visible through that other
+  name. Masks act on paths, not on inodes.
+- *Missing hidden files.* A missing `~/.claude.json` is not masked (a placeholder would block the
+  operator's first `claude` login on the host), and neither are editor and tool configs outside the
+  lists above (`~/.vimrc`, `~/.tmux.conf`, ...).
+
+The **unit sets `TICKET_CLAUDE_SANDBOX=on`** in its `Environment=` line, so a manager environment
+(`~/.config/environment.d`, `systemctl --user set-environment`) cannot turn the sandbox off. Only the
+actor's env file (`EnvironmentFile=` overrides `Environment=`) or `--no-sandbox` on `ExecStart` can.
+
+Check what a session sees on each VM with the staging step
+([deploy/staging/README.md](../staging/README.md#claude-session-sandbox)).
+
+**Prerequisite: the AppArmor profile for bwrap.** Ubuntu 24.04 sets
+`kernel.apparmor_restrict_unprivileged_userns=1`, so an unconfined program may not create the user
+namespace bwrap needs. bwrap works only with a local profile `/etc/apparmor.d/bwrap` that allows
+`userns` for `/usr/bin/bwrap` (the one the Codex sandbox already uses); a copy of bwrap elsewhere fails
+with `setting up uid map: Permission denied`. systemd's own sandboxing of user units
+(`PrivateUsers=`, `ProtectHome=`, ...) fails silently for the same reason, so the units do not use it.
+Check, as `ubuntu`:
+
+```sh
+ls -l /usr/bin/bwrap /etc/apparmor.d/bwrap
+bwrap --bind / / --unshare-pid --proc /proc -- true; echo "exit $?"   # must print exit 0
+```
+
+If the profile is missing, install it as root (`/etc/apparmor.d/bwrap`, then
+`apparmor_parser -r /etc/apparmor.d/bwrap`) before deploying the worker:
+
+```
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/bwrap>
+}
+```
+
+**Preflight and exit 5.** At start, before it asks the broker anything, the worker runs the real
+sandbox around a small probe (exit codes only) that uses canary files only: the worker creates a
+random-named `.ticket-sandbox-canary-*` file in every existing hidden directory, next to every hidden
+file (masked the same way), in the system tmp dirs, the project and the config dir, then checks inside
+the sandbox that the hidden canaries are invisible, or readable and empty (a read error is a failure,
+not zero bytes), the project's is readable, the config dir is writable (and the write reaches the
+host), the read-only directories (with `~/.ssh` and the placeholder directories) are not, the
+environment is filtered and the worker is not in the sandbox's `/proc`. The probe must exit 0 as well
+as print its report. It removes every canary again, also on a failure, and never opens, reads or lists
+a real secret (it lists names only: in `HOME`, the working directory and git dirs for the layout, and
+in the canary directories for the stale sweep below; it reads `~/.ssh/config` only). It also refuses a
+`claude` binary that lies in a hidden path. When any of that fails it logs the reason and exits **5**
+(`EXIT_SANDBOX_UNAVAILABLE`) without connecting or claiming. The unit does not retry it
+(`RestartPreventExitStatus=3 4 5`): fix bwrap or the profile, then `systemctl --user start` the instance.
+
+**Stale canaries.** A worker killed during its preflight can leave canaries behind. The next preflight
+first deletes them: entries whose name starts with `.ticket-sandbox-canary-`, owned by the worker's uid,
+and only regular files or empty directories (lstat, never following a link). It runs in every canary
+directory, including the shared `/tmp`, `/var/tmp` and `/dev/shm`. Each VM runs one Claude worker per
+uid, so no other preflight's live canaries are in the way; should two run at once, the other one's check
+fails and it exits 5, so run them one at a time.
+
+**`--no-sandbox`.** `TICKET_CLAUDE_SANDBOX=off` in the actor's env file (the launcher passes it
+through; any value other than `on` or `off` exits 2), or `--no-sandbox` on the worker's command line,
+runs sessions without the sandbox, as before Goal 11 (no preflight, the old environment minus
+`TICKET_*`). These are the only two ways: a broken sandbox never falls back to them. Sessions then see
+the whole home directory, including the other agents' logins, so the worker says so:
+
+- the start log reads `Claude sandbox: off (--no-sandbox)` (or `TICKET_CLAUDE_SANDBOX=off`), and every
+  session logs `WARNING: Claude session <id> runs WITHOUT the sandbox`;
+- its model-config report carries `"sandbox": "off"` and `"sandbox_by": "flag"` or `"env"` (with the
+  sandbox on: `"sandbox": "on"`). The broker does not keep these fields yet, so the dashboard card does
+  not show them yet;
+- once per worker start (its first connection, not on reconnects) it writes a chat reply to the
+  operator, `WARNING: the Claude session sandbox is off on <actor> ...`, on the worker's dashboard
+  chat. It is no Telegram notice: workers have no notice path yet.
+
+Use it only to get a worker back while bwrap is being fixed, and remove it afterwards.
+
 ## Plugin files
 
 `channel.py` imports `statusline.py`, `oauth.py` and `quota_probe.py` from its own directory. A
@@ -293,6 +484,7 @@ resolve from the launcher's starting directory, so use absolute paths in the env
 | `TICKET_RUNTIME` | All | Checkout containing the Bun scripts. Defaults to `$HOME/ctc-runtime` |
 | `TICKET_TIMEOUT` | All | Optional ticket timeout in seconds, passed as `--timeout` |
 | `CLAUDE_CODE_OAUTH_TOKEN` | Claude | Required: the existing login's OAuth token (or `ANTHROPIC_API_KEY` for an API key) |
+| `TICKET_CLAUDE_SANDBOX` | Claude | Optional, `on` (default) or `off`: runs sessions without the bubblewrap sandbox ([Claude session sandbox](#claude-session-sandbox-goal-11-b)) |
 | `TICKET_CODEX_SANDBOX` | Codex | Optional sandbox choice consumed by `codex-worker` |
 | `TICKET_AGENT_PROFILE` | Gemini | Agent profile, `agy` by default or `gemini` |
 | `TICKET_AGENT_CMD` | Gemini | Optional adapter command override. Passed through as one environment value |
@@ -316,6 +508,8 @@ the adapter, which stops cleanly within the unit's 30 s `TimeoutStopSec`.
 - **Exit 3** (the operator reset the pin) and **exit 4** (pinned by another session) are not retried
   (`RestartPreventExitStatus=3 4`). Resolve the pin on the dashboard, then
   `systemctl --user start` the instance.
+- **Exit 5** (Claude worker only: the session sandbox is on but bwrap does not work) is not retried
+  either (`RestartPreventExitStatus=3 4 5`). See [Claude session sandbox](#claude-session-sandbox-goal-11-b).
 - `KillMode=mixed`: SIGTERM goes to the adapter only; whatever is left after 30 s is killed.
 
 ## Cut over one actor

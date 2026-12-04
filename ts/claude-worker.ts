@@ -13,8 +13,14 @@
 // sessions and never read, printed or changed here; nothing ever logs in or out. Sessions run with
 // CLAUDE_CONFIG_DIR = a worker-owned directory (--claude-home, default <state-dir>/claude-worker-home)
 // whose settings.json the worker writes, so no session loads the user's plugins, hooks or status line.
+// Goal 11 b: every session runs inside the bubblewrap sandbox of ts/claude-sandbox.ts
+// (`bwrap <sandboxArgs> -- claude -p ...` with the allow-listed sessionEnvAllow() environment).
+// Before it connects, the worker proves the sandbox with preflight() and exits 5
+// (EXIT_SANDBOX_UNAVAILABLE) when it does not work. Only --no-sandbox or TICKET_CLAUDE_SANDBOX=off run
+// sessions unsandboxed: then every session logs a WARNING, the model-config report carries
+// sandbox "off" with sandbox_by, and one chat reply per start tells the operator.
 import { randomUUID } from "node:crypto";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +31,8 @@ import { accountLabel, fileAccount } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { ClaudeProcess, ClaudeUsage, type Exit, type ModelOption, type Totals, type TurnResult, addTotals, claudeModels, headlessArgs,
   prepareClaudeHome, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
+import { EXIT_SANDBOX_UNAVAILABLE, SANDBOX_USAGE, type SandboxPaths, type SandboxSwitch, describeSandbox, preflight, sandboxArgs,
+  sandboxEnabled, sandboxLayout, sandboxOptions, sessionEnvAllow, within } from "./claude-sandbox";
 import { DEFAULT_QUOTA_TTL_MINUTES } from "./gemini-usage";
 import { ProcTree } from "./proc-tree";
 import { type Billing, TokenQueue } from "./token-queue";
@@ -50,6 +58,9 @@ export type Options = {
   quotaTtl: number;
   /** Extra arguments for every session (--claude-arg, repeatable). */
   extra: string[];
+  /** Whether sessions run in the bubblewrap sandbox (sandboxEnabled), and its paths. */
+  sandbox: SandboxSwitch;
+  sandboxPaths: SandboxPaths;
 };
 
 const SESSION_ID = randomUUID();
@@ -61,6 +72,7 @@ const CLOSE_SESSION_RESET = 4000;
 const PINNED = "pinned to another session";
 export const EXIT_SESSION_RESET = 3;
 export const EXIT_PINNED_ELSEWHERE = 4;
+export { EXIT_SANDBOX_UNAVAILABLE };
 const STOPPED = "worker stopped";
 
 type SessionEnd = "reset" | "pinned";
@@ -90,6 +102,11 @@ class ClaudeSession extends ClaudeProcess {
     return this.exited;
   }
 
+  /** Record the session's process tree now (ProcTree.observe). */
+  observe() {
+    if (process.platform === "linux") this.tree.observe();
+  }
+
   /** Clean up after a normal exit, or wait for the already-running stop to finish. */
   async cleanup() {
     if (this.stopping) await this.stopping;
@@ -116,6 +133,43 @@ export function sessionEnv(env: Record<string, string | undefined>, claudeHome: 
     entry[1] !== undefined && !entry[0].startsWith("TICKET_") && entry[0] !== "CLAUDECODE")), CLAUDE_CONFIG_DIR: claudeHome };
 }
 
+/** How a session is spawned: the command, its argv and its environment (before ProcTree's marker). */
+export type SessionCommand = { command: string; args: string[]; env: Record<string, string> };
+
+/**
+ * Sandbox on: `bwrap <sandboxArgs(paths)> -- <claude> <args>` with the allow-listed environment
+ * (sessionEnvAllow). Off: claude itself with sessionEnv. sandboxArgs reads the layout again for every
+ * session (a new ~/.claude.json backup is masked too) and throws when it cannot protect it.
+ */
+export function sessionCommand(options: Pick<Options, "claude" | "claudeHome" | "sandbox" | "sandboxPaths">, args: string[],
+                               env: Record<string, string | undefined>): SessionCommand {
+  if (!options.sandbox.enabled) return { command: options.claude, args, env: sessionEnv(env, options.claudeHome) };
+  const [command, ...wrapper] = sandboxArgs(options.sandboxPaths);
+  return { command, args: [...wrapper, options.claude, ...args], env: sessionEnvAllow(env, options.claudeHome) };
+}
+
+/** The model-config report's sandbox fields: "on", or "off" with the switch that turned it off. */
+export function sandboxReport(state: SandboxSwitch): { sandbox: "on" } | { sandbox: "off"; sandbox_by: "flag" | "env" } {
+  return state.enabled ? { sandbox: "on" } : { sandbox: "off", sandbox_by: state.by };
+}
+
+const switchName = (state: SandboxSwitch) => state.enabled ? "" : state.by === "flag" ? "--no-sandbox" : "TICKET_CLAUDE_SANDBOX=off";
+
+/**
+ * Before connecting: when the sandbox is on, the real sandbox must pass preflight() (canaries only) and
+ * the Claude CLI must not lie in a hidden path. Returns the reason it cannot run, or undefined.
+ */
+export function sandboxPreflight(options: Pick<Options, "claude" | "sandbox" | "sandboxPaths">,
+                                 env: Record<string, string | undefined> = process.env): string | undefined {
+  if (!options.sandbox.enabled) return undefined;
+  const check = preflight(options.sandboxPaths, env);
+  if (!check.ok) return check.reason;
+  const layout = sandboxLayout(options.sandboxPaths);
+  const claude = existsSync(options.claude) ? realpathSync(options.claude) : options.claude;
+  const hidden = [...layout.maskedDirs, ...layout.maskedFiles].find(mask => within(claude, mask) || within(options.claude, mask));
+  return hidden ? `the Claude CLI ${options.claude} lies inside the hidden path ${hidden}` : undefined;
+}
+
 /** Subscription unless Claude Code runs on an API key (ANTHROPIC_API_KEY). */
 export function claudeBilling(env: Record<string, string | undefined> = process.env): Billing {
   return env.ANTHROPIC_API_KEY ? "api_key" : "subscription";
@@ -136,13 +190,15 @@ function config(): Options | undefined {
     "stop-grace": { type: "string", default: "5" },
     "usage-heartbeat": { type: "string", default: "900" },
     "claude-arg": { type: "string", multiple: true },
+    ...sandboxOptions,
     help: { type: "boolean" },
   } });
   if (values.help) {
     console.log("Usage: bun ts/claude-worker.ts --actor ID --cwd PROJECT [--broker URL] [--token-file PATH] [--socket PATH] "
       + "[--claude COMMAND] [--timeout SECONDS] [--chat-idle SECONDS] [--stop-grace SECONDS] [--state-dir DIR] [--claude-home DIR] "
-      + "[--usage-heartbeat SECONDS] [--claude-arg ARG ...]\n"
-      + "Claude Code authenticates with CLAUDE_CODE_OAUTH_TOKEN (or ANTHROPIC_API_KEY) from the environment.");
+      + `[--usage-heartbeat SECONDS] [--claude-arg ARG ...] ${SANDBOX_USAGE}\n`
+      + "Claude Code authenticates with CLAUDE_CODE_OAUTH_TOKEN (or ANTHROPIC_API_KEY) from the environment.\n"
+      + "Sessions run in a bubblewrap sandbox; --no-sandbox or TICKET_CLAUDE_SANDBOX=off runs them without it.");
     return;
   }
   const { actor } = values;
@@ -164,7 +220,9 @@ function config(): Options | undefined {
   if (!values.cwd || !statSync(values.cwd).isDirectory() || !claude) {
     throw new Error("Provide an existing --cwd and an installed Claude Code CLI (--claude)");
   }
-  const key = readFileSync(values["token-file"] ?? join(homedir(), ".ticket-channel", actor + ".token"), "ascii").trim();
+  const sandbox = sandboxEnabled(values, env);
+  const tokenFile = values["token-file"] ?? join(homedir(), ".ticket-channel", actor + ".token");
+  const key = readFileSync(tokenFile, "ascii").trim();
   if (!/^[!-~]+$/.test(key)) throw new Error("Expected a nonempty Bearer token");
   if (env.TICKET_ACCOUNT && !accountLabel(env.TICKET_ACCOUNT)) {
     report("TICKET_ACCOUNT is not 1..200 printable ASCII characters; not sending X-Ticket-Account");
@@ -172,8 +230,10 @@ function config(): Options | undefined {
   const ttl = Number(env.TICKET_CLAUDE_QUOTA_TTL_MINUTES ?? DEFAULT_QUOTA_TTL_MINUTES);
   if (!Number.isFinite(ttl) || ttl <= 0 || ttl > 7 * 1440) throw new Error("TICKET_CLAUDE_QUOTA_TTL_MINUTES must be 1..10080 minutes");
   const stateDir = values["state-dir"] ?? join(homedir(), ".ticket-channel");
-  return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, claude, key, stateDir,
-    claudeHome: prepareClaudeHome(values["claude-home"] ?? join(stateDir, "claude-worker-home")),
+  const cwd = realpathSync(values.cwd);
+  const claudeHome = prepareClaudeHome(values["claude-home"] ?? join(stateDir, "claude-worker-home"));
+  return { actor, broker, socket: values.socket, cwd, timeout, claude, key, stateDir, claudeHome,
+    sandbox, sandboxPaths: { home: homedir(), claudeHome, stateDir, tokenFile, cwd },
     account: env.TICKET_ACCOUNT ? accountLabel(env.TICKET_ACCOUNT) : fileAccount(env, actor, report),
     chatIdle: seconds("chat-idle", values["chat-idle"], 86400), grace: seconds("stop-grace", values["stop-grace"], 60),
     usageHeartbeat: seconds("usage-heartbeat", values["usage-heartbeat"], 86400), quotaTtl: ttl * 60_000,
@@ -214,6 +274,8 @@ export class Worker {
   private readonly billing: Billing;
   /** The last cumulative cost seen per session (API-key billing only), in micro-USD. */
   private costs = new Map<string, number>();
+  /** Sandbox off: the operator is told once per worker start (the first connection), not per reconnect. */
+  private sandboxOffNoticeSent = false;
 
   constructor(private options: Options, private env: Record<string, string | undefined> = process.env) {
     this.billing = claudeBilling(env);
@@ -302,7 +364,7 @@ export class Worker {
   modelReport() {
     return { current: { model: this.desired.model ?? this.lastModel, effort: this.desired.effort },
       models: this.models, applies: "next_turn" as const, applied_request_id: this.appliedRequest,
-      subagents: subagentReport(), observed_at: new Date().toISOString() };
+      subagents: subagentReport(), ...sandboxReport(this.options.sandbox), observed_at: new Date().toISOString() };
   }
 
   private reportModels() {
@@ -332,11 +394,27 @@ export class Worker {
 
   // ---------- sessions ----------
 
-  /** Start a fresh session; ticket null for chat. Its tokens, usage and cost flow to the broker. */
+  /** The sandbox is off: tell the operator once per worker start (an existing path: a chat reply). */
+  private noticeSandboxOff() {
+    if (this.options.sandbox.enabled || this.sandboxOffNoticeSent) return;
+    this.sandboxOffNoticeSent = true;
+    void this.reply(`WARNING: the Claude session sandbox is off on ${this.options.actor} (${switchName(this.options.sandbox)}). `
+      + "Its sessions see the whole home directory, including the other agents' logins. Turn it back on once bwrap works "
+      + "(deploy/systemd/README.md, Claude session sandbox).").catch(() => report("Could not send the sandbox-off notice."));
+  }
+
+  /**
+   * Start a fresh session; ticket null for chat. Its tokens, usage and cost flow to the broker. Throws
+   * when the sandbox cannot be set up for it (sandboxArgs).
+   */
   private startSession(ticket: string | null): ClaudeSession {
     const sessionId = randomUUID();
     const args = headlessArgs({ sessionId, model: this.desired.model, effort: this.desired.effort, extra: this.options.extra });
-    const process = new ClaudeSession(sessionId, this.options.claude, args, this.options.cwd, sessionEnv(this.env, this.options.claudeHome));
+    const spawn = sessionCommand(this.options, args, this.env);
+    if (!this.options.sandbox.enabled) {
+      report(`WARNING: Claude session ${sessionId} runs WITHOUT the sandbox (${switchName(this.options.sandbox)}): it sees the whole home directory.`);
+    }
+    const process = new ClaudeSession(sessionId, spawn.command, spawn.args, this.options.cwd, spawn.env);
     // Per-message events by model, so that the session's remainder never counts them again.
     const reported = new Map<string, Totals>();
     void process.exited.then(() => {
@@ -360,6 +438,9 @@ export class Worker {
       }
     };
     process.onResult = result => {
+      // The session is alive while it reports a turn: record its tree now, so what the turn left running
+      // (a background job, a detached child) stays the session's once the session exits.
+      process.observe();
       if (!result.isError && this.usage.succeeded()) this.reportUsage(true);
       this.recordCost(sessionId, result, ticket);
     };
@@ -382,7 +463,16 @@ export class Worker {
     const job: Job = { id, stop: false, timedOut: false };
     this.job = job;
     this.dropChat("a ticket started");
-    const process = this.startSession(id);
+    let process: ClaudeSession;
+    try {
+      process = this.startSession(id);
+    } catch (error) {
+      this.job = undefined;
+      const reason = error instanceof Error ? error.message : "error";
+      report(`Ticket ${id}: cannot start the sandboxed session: ${reason}`);
+      await this.finish(id, "failed", `Could not start the Claude session in its sandbox: ${reason}. The worker took no action.`);
+      return;
+    }
     job.process = process;
     // A turn's result ends the ticket once nothing more is queued: closing stdin lets Claude Code
     // finish what it already read (a chat message just sent included) and exit.
@@ -467,7 +557,13 @@ export class Worker {
     if (this.stopping) return this.reply("This worker is stopping; message not delivered.", ticket);
     let chat = this.chat;
     if (!chat || !chat.process.accepting) {
-      const process = this.startSession(null);
+      let process: ClaudeSession;
+      try {
+        process = this.startSession(null);
+      } catch (error) {
+        report(`Chat: cannot start the sandboxed session: ${error instanceof Error ? error.message : "error"}`);
+        return this.reply("Could not start a Claude session in its sandbox; message not delivered. See the worker's log.", ticket);
+      }
       chat = { process };
       this.chat = chat;
       const current = chat;
@@ -560,6 +656,7 @@ export class Worker {
         this.tokens.start();
         this.reportModels();
         this.reportUsage(true);
+        this.noticeSandboxOff();
         ping = setInterval(() => {
           if (ws.readyState !== WebSocket.OPEN) return;
           if (waiting) ws.terminate();
@@ -723,7 +820,21 @@ async function checkWorkerRole(options: Options) {
 if (import.meta.main) {
   try {
     const options = config();
+    // Fail closed, before anything reaches the broker: no role check, no connection, no claim.
+    let unavailable: string | undefined;
     if (options) {
+      try {
+        report(describeSandbox(options.sandbox, options.sandbox.enabled ? options.sandboxPaths : undefined));
+        unavailable = sandboxPreflight(options);
+      } catch (error) {
+        unavailable = error instanceof Error ? error.message : "the sandbox check failed";
+      }
+    }
+    if (unavailable !== undefined) {
+      report(`Claude sandbox unavailable: ${unavailable}. Not connecting (exit ${EXIT_SANDBOX_UNAVAILABLE}); `
+        + "fix bwrap or its AppArmor profile (deploy/systemd/README.md), or run with TICKET_CLAUDE_SANDBOX=off.");
+      process.exitCode = EXIT_SANDBOX_UNAVAILABLE;
+    } else if (options) {
       await checkWorkerRole(options);
       const worker = new Worker(options);
       const stop = () => { void worker.shutdown(); };
