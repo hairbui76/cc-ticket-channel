@@ -696,12 +696,19 @@ describe("claude worker: ask_master (Goal 12)", () => {
   const relayScript = join(root, "ts", "ask-relay.ts");
   type RelayEntry = { server: { type: string; command: string; args: string[]; env: Record<string, string>; timeout: number };
     environ: string[]; results: { content: { text: string }[]; isError?: boolean }[] };
-  /** The fake broker's ask_master: question IDs from `first` up (or a notice and no question). */
-  function askOps(broker: FakeBroker, first: number, notice?: string) {
+  /**
+   * The fake broker's ask_master, in the broker's reply shape: question IDs from `first` up, master "notified" (or
+   * "unavailable" with a note), or a refusal (status and body).
+   */
+  function askOps(broker: FakeBroker, first: number, mode: { note?: string; refuse?: { status: number; json: unknown } } = {}) {
     let next = first;
-    broker.handler = tool => tool !== "ask_master" ? undefined
-      : notice ? { json: { notice } } : { json: { question_id: next++, wait_until: new Date(Date.now() + 900_000).toISOString() } };
+    broker.handler = (tool, body) => tool !== "ask_master" ? undefined : mode.refuse ? mode.refuse
+      : { json: { question_id: next++, ticket_id: body.ticket_id, wait_until: new Date(Date.now() + Number(body.wait_seconds) * 1000).toISOString(),
+        ...(mode.note ? { master: "unavailable", note: mode.note } : { master: "notified" }) } };
   }
+  /** The question_delivered reports, as [question_id, how]. */
+  const deliveries = (broker: FakeBroker) => broker.calls.filter(call => call.tool === "question_delivered")
+    .map(call => [call.body.question_id, call.body.how]);
   const answer = (broker: FakeBroker, question_id: number, ticket_id: string, body: string) =>
     broker.push({ kind: "answer", question_id, ticket_id, body });
   const askDirOf = (dir: string, session: string) => join(dir, "state", "ask", askSessionName(session));
@@ -772,11 +779,13 @@ describe("claude worker: ask_master (Goal 12)", () => {
     if (sandbox) expect(entry.envNames!.filter(name => name.startsWith("TICKET_"))).toEqual([]);
     expect(readFileSync(log, "utf8")).not.toContain("test-token-B");
     for (const call of broker.calls) expect(JSON.stringify(call.body)).not.toContain(server.env.TICKET_ASK_NONCE);
+    // The answer resolved the waiting call: reported live, once.
+    expect(deliveries(broker)).toEqual([[7, "live"]]);
     // The ticket is over: the bridge closed and removed its directory.
     expect(existsSync(askDir)).toBe(false);
   }, 40000);
 
-  test("a wait without an answer gives the fixed text; the late answer goes to the still-running session; after it ends nothing is injected", async () => {
+  test("a wait without an answer gives the fixed text; the late answer goes to the still-running session (late); after it ends nothing is injected (attached); a replay is ignored", async () => {
     const { broker, logged, start, finished, until } = setup();
     askOps(broker, 9);
     const { worker, stderr } = start({ env: { FAKE_CLAUDE_SLOW_MS: "4000" } });
@@ -787,22 +796,25 @@ describe("claude worker: ask_master (Goal 12)", () => {
     answer(broker, 9, "a2", "late body");
     expect(await finished("a2")).toMatchObject({ status: "done", result: `Done: ${LATE_ANSWER_PREFIX} (question 9):\nlate body` });
     expect(logged("message").map(entry => entry.text)).toEqual(["askmaster wait=1 slow", "Late answer from master (question 9):\nlate body"]);
-    // After the session ended: a replay, a new answer for that ticket, one for another ticket: none is delivered.
+    // After the session ended: a replay, a new answer for that ticket, one for another ticket: none is injected;
+    // the replay is not reported again, the other two are reported attached.
     answer(broker, 9, "a2", "late body");
     answer(broker, 10, "a2", "after the end");
     answer(broker, 11, "other", "not ours");
-    await Bun.sleep(600);
+    await broker.until(() => deliveries(broker).length === 3, 5000, "three delivery reports");
+    await Bun.sleep(300);
     expect(logged("message")).toHaveLength(2);
     expect(logged("start")).toHaveLength(1);
+    expect(deliveries(broker)).toEqual([[9, "late"], [10, "attached"], [11, "attached"]]);
     worker.kill("SIGTERM");
     expect(await worker.exited).toBe(0);
     const text = await stderr();
     expect(text).toContain("Ticket a2: late answer to question 9 sent to its session");
-    expect(text).toContain("Answer to question 10: ticket a2's session is not running here; not delivered.");
-    expect(text).toContain("Answer to question 11: ticket other's session is not running here; not delivered.");
+    expect(text).toContain("Answer to question 10: ticket a2's session is not running here; attached, not injected.");
+    expect(text).toContain("Answer to question 11: ticket other's session is not running here; attached, not injected.");
   }, 40000);
 
-  test("check_answer waits for the answer push to a question of this session; a notice from the broker is the tool's error", async () => {
+  test("check_answer waits for the answer push (live); master unavailable returns at once with the note; a refusal is the tool's error, not retried", async () => {
     const { broker, logged, start, finished, until } = setup();
     askOps(broker, 12);
     start();
@@ -813,12 +825,34 @@ describe("claude worker: ask_master (Goal 12)", () => {
     expect((await finished("a3")).status).toBe("done");
     const relay = logged("relay")[0] as unknown as RelayEntry;
     expect(relay.results.map(result => result.content[0].text)).toEqual([timeoutText("12"), "Answer from master (question 12):\nchecked"]);
-    // Master cannot receive questions: the broker records none and says why.
-    askOps(broker, 0, "master is offline; proceed conservatively");
-    broker.assign("B", "a4", "askmaster wait=5");
+    expect(deliveries(broker)).toEqual([[12, "live"]]);
+    // Master cannot take questions: the question is stored, but the call does not wait (asked with 60 s).
+    askOps(broker, 13, { note: "Master cannot receive questions right now; do not wait." });
+    broker.assign("B", "a4", "askmaster wait=60");
+    const started = performance.now();
     expect((await finished("a4")).status).toBe("done");
-    expect(logged("asked")[1].text).toBe("could not reach master: master is offline; proceed conservatively");
-  }, 40000);
+    expect(performance.now() - started).toBeLessThan(20000);
+    expect(logged("asked")[1].text).toBe(`${timeoutText("13")}\nMaster cannot receive questions right now; do not wait.`);
+    // Refusals: the broker's message (429: and retry_after), called once each.
+    const refusals: [number, unknown, string][] = [
+      [409, { error: "ticket a5 already has an open question", question_id: 13 }, "could not ask master: ticket a5 already has an open question"],
+      [403, { error: "Worker only" }, "could not ask master: Worker only"],
+      [404, { error: "Ticket not found" }, "could not ask master: Ticket not found"],
+      [429, { error: "ask_master: too many questions", retry_after: 17 }, "could not ask master: ask_master: too many questions (retry after 17 s)"],
+      [429, { error: "ask_master: at most one question per 30 s; try again in 12 s", retry_after: 12 },
+        "could not ask master: ask_master: at most one question per 30 s; try again in 12 s"],
+    ];
+    for (const [index, [status, json, expected]] of refusals.entries()) {
+      askOps(broker, 0, { refuse: { status, json } });
+      const before = broker.calls.filter(call => call.tool === "ask_master").length;
+      broker.assign("B", `r${index}`, "askmaster wait=5");
+      expect((await finished(`r${index}`)).status).toBe("done");
+      expect(logged("asked")[2 + index].text).toBe(expected);
+      expect(broker.calls.filter(call => call.tool === "ask_master").length).toBe(before + 1);
+    }
+    const results = logged("relay").slice(2).map(entry => (entry as unknown as RelayEntry).results[0]);
+    expect(results.every(result => result.isError === true)).toBe(true);
+  }, 60000);
 
   for (const end of ["stop", "timeout"] as const) test(`the bridge closes when the ticket ${end === "stop" ? "is stopped" : "times out"}`, async () => {
     const { dir, broker, logged, start, finished, until, sessionOf } = setup();

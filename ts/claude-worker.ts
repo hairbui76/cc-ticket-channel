@@ -29,10 +29,12 @@
 // (--mcp-config; bun ts/ask-relay.ts with TICKET_ASK_SOCKET and TICKET_ASK_NONCE). Inside the sandbox the
 // session's ask directory is bound read-only to /run/user/<uid>/ticket-ask. The bridge's ask callback calls the
 // broker op ask_master {ticket_id, body, wait_seconds} and waits for the broker's {kind: "answer"} push with the
-// returned question_id (or the wait); check waits for an answer to a question of this session. An answer that
-// comes after its wait, while the session still takes input, is sent to it as a user message ("Late answer
-// from master (question N): ..."); once the session ends it is not delivered (it stays with the ticket on the
-// broker). The bridge's job ends when the ticket ends, stops or times out; chat sessions get no relay.
+// returned question_id (or the wait; none when the reply says master "unavailable": the note comes back at once);
+// check waits for an answer to a question of this session. An answer that comes after its wait, while the session
+// still takes input, is sent to it as a user message ("Late answer from master (question N): ..."); once the session
+// ends it is attached (not injected). Each delivery is reported once with question_delivered (live, late or
+// attached); a replay of a delivered answer is ignored. The questions and answers are the shared AskDesk's
+// (ts/ask-bridge.ts). The bridge's job ends when the ticket ends, stops or times out; chat sessions get no relay.
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -42,7 +44,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import WebSocket from "ws";
 import { accountLabel, fileAccount } from "./account";
-import { AskBridge, type AskOutcome, MAX_WAIT_SECONDS } from "./ask-bridge";
+import { AskBridge, AskDesk, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askRefusal } from "./ask-bridge";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { ClaudeProcess, ClaudeUsage, type Exit, type ModelOption, type Totals, type TurnResult, addTotals, claudeModels, headlessArgs,
   prepareClaudeHome, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
@@ -95,16 +97,10 @@ export { EXIT_SANDBOX_UNAVAILABLE };
 const STOPPED = "worker stopped";
 
 type SessionEnd = "reset" | "pinned";
-/** A ticket session's ask_master state (Goal 12). */
+/** A ticket session's ask_master bridge (Goal 12); its questions and answers are the worker's AskDesk's. */
 type Ask = {
   bridge: AskBridge;
   ticket: string;
-  /** The question IDs this session asked (the broker's answers to ask_master). */
-  questions: Set<string>;
-  /** Answers pushed for this ticket, by question ID (a replayed one is ignored). */
-  answers: Map<string, string>;
-  /** A call waiting for the answer to this question. */
-  waiters: Map<string, (answer: string | null) => void>;
   closed: boolean;
 };
 type Job = { id: string; process?: ClaudeSession; stop: boolean; timedOut: boolean; ended?: SessionEnd; ask?: Ask };
@@ -183,11 +179,10 @@ export function sessionCommand(options: Pick<Options, "claude" | "claudeHome" | 
   return { command, args: [...wrapper, options.claude, ...args], env: sessionEnvAllow(env, options.claudeHome) };
 }
 
-/** The relay's per-call timeout in the session's MCP config: the longest ask_master wait plus a minute. */
-export const RELAY_TIMEOUT_MS = (MAX_WAIT_SECONDS + 60) * 1000;
-/** A late answer reaches the session as a user message that starts with this. */
-export const LATE_ANSWER_PREFIX = "Late answer from master";
-const questionId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+// RELAY_TIMEOUT_MS is the relay's per-call "timeout" in the session's MCP config (ms): the longest ask_master wait
+// plus a minute, 960000. Claude Code (2.1.336) treats it as a hard wall-clock limit per call that progress
+// notifications do not extend; it ignores values under 1000.
+export { LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS };
 
 /** A session's ask directory name: 16 hex digits of its session ID (a short socket path, 64 bits). */
 export const askSessionName = (sessionId: string) => sessionId.replace(/-/g, "").slice(0, 16);
@@ -380,8 +375,12 @@ export class Worker {
       "X-Ticket-Client": CLIENT, "X-Ticket-Session": SESSION_ID, "X-Ticket-Capabilities": CAPABILITIES };
   }
 
-  /** A broker tool call, retried on network and server errors until the worker is told to quit. */
-  private async operation(tool: string, payload: Record<string, unknown>, once = false): Promise<Record<string, unknown>> {
+  /**
+   * A broker tool call, retried on network and server errors until the worker is told to quit. refuse: the op's own
+   * error for a refusal (its status and body), thrown as is and never retried (ask_master: askRefusal).
+   */
+  private async operation(tool: string, payload: Record<string, unknown>, once = false,
+                          refuse?: (status: number, text: string) => Error | undefined): Promise<Record<string, unknown>> {
     let delay = 1000;
     while (true) {
       if (this.ended) throw new RequestError(409, `Session ended (${this.ended}); not calling the broker`);
@@ -393,11 +392,14 @@ export class Worker {
           signal: AbortSignal.any([this.signal, AbortSignal.timeout(once ? 5000 : 15000)]),
         });
         if (!response.ok) {
-          const error = brokerError(await response.text());
+          const text = await response.text();
+          const error = brokerError(text);
           if (response.status === 409 && error.includes(PINNED)) {
             this.endSession("pinned", error);
             throw new RequestError(409, error);
           }
+          const refused = refuse?.(response.status, text);
+          if (refused) throw refused;
           if (![408, 429].includes(response.status) && response.status < 500) throw new RequestError(response.status, error);
           throw new Error(`Broker returned HTTP ${response.status}`);
         }
@@ -405,7 +407,7 @@ export class Worker {
         if (!isObject(data)) throw new Error("Invalid broker response");
         return data;
       } catch (error) {
-        if (error instanceof RequestError || once) throw error;
+        if (error instanceof RequestError || error instanceof AskRefused || once) throw error;
         if (this.signal.aborted) throw error;
         report(`${tool} interrupted. Retrying.`);
       }
@@ -656,21 +658,30 @@ export class Worker {
   // ---------- ask_master (Goal 12) ----------
 
   /**
+   * The worker's ask_master state (ts/ask-bridge.ts, shared with the Codex worker): the running ticket's questions,
+   * the answer pushes and their question_delivered reports. A late answer goes to the still-running ticket session
+   * as a user message.
+   */
+  private readonly desk = new AskDesk({ log: report,
+    askMaster: payload => this.operation("ask_master", payload, true, askRefusal),
+    delivered: payload => this.operation("question_delivered", payload),
+    inject: (ticket, text) => {
+      const job = this.job;
+      return job?.id === ticket && !job.stop && !job.timedOut && job.ask?.closed !== true && job.process?.send(text) === true;
+    } });
+
+  /**
    * The ticket session's ask bridge, listening and running the ticket (its ID, timeout and start). When it
    * cannot be set up, the session runs without ask_master (logged): the tool is an aid, not a requirement.
    */
   private async openAsk(ticket: string, sessionId: string, startedAt: number): Promise<Ask | undefined> {
     let bridge: AskBridge | undefined;
+    this.desk.begin(ticket);
     try {
-      // The callbacks run only once the bridge listens, after state is set.
-      let state: Ask | undefined;
-      bridge = new AskBridge({ stateDir: resolve(this.options.stateDir), session: askSessionName(sessionId),
-        ask: (ticketId, question, wait, signal) => this.askMaster(state!, ticketId, question, wait, signal),
-        check: (id, wait, signal) => this.checkAnswer(state!, id, wait, signal) });
-      state = { bridge, ticket, questions: new Set(), answers: new Map(), waiters: new Map(), closed: false };
+      bridge = new AskBridge({ stateDir: resolve(this.options.stateDir), session: askSessionName(sessionId), ...this.desk.callbacks });
       await bridge.listen();
       bridge.startJob({ ticketId: ticket, timeoutSeconds: this.options.timeout, startedAt });
-      return state;
+      return { bridge, ticket, closed: false };
     } catch (error) {
       report(`Ticket ${ticket}: ask_master is not available in this session: ${error instanceof Error ? error.message : "error"}`);
       await bridge?.close().catch(() => {});
@@ -680,88 +691,11 @@ export class Worker {
 
   /** The ticket is over: wake any waiting call, stop the bridge and remove its socket directory. */
   private async closeAsk(job: Job) {
+    this.desk.end();
     const state = job.ask;
     if (!state || state.closed) return;
     state.closed = true;
-    for (const done of [...state.waiters.values()]) done(null);
     try { await state.bridge.close(); } catch { report(`Ticket ${job.id}: could not close its ask bridge.`); }
-  }
-
-  /** The bridge's ask: the broker op ask_master, then the answer push for its question_id, or the wait. */
-  private async askMaster(state: Ask, ticket: string, question: string, wait: number, signal: AbortSignal): Promise<AskOutcome> {
-    const answer = await this.operation("ask_master", { ticket_id: ticket, body: question, wait_seconds: wait }, true);
-    const raw = answer.question_id;
-    const id = typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : typeof raw === "string" ? raw : "";
-    if (!questionId.test(id)) {
-      // No question was recorded: the broker's notice says why (master cannot receive it).
-      const notice = [answer.notice, answer.error, answer.message].find(value => typeof value === "string" && value.trim());
-      throw new Error(typeof notice === "string" ? notice.trim() : "master cannot receive the question now");
-    }
-    report(`Ticket ${ticket}: asked master (question ${id})`);
-    if (state.closed) return { question_id: id, answer: null };
-    state.questions.add(id);
-    const until = typeof answer.wait_until === "string" ? Date.parse(answer.wait_until) : NaN;
-    const ms = Math.min(wait * 1000, Number.isFinite(until) ? until - Date.now() : Infinity);
-    return { question_id: id, answer: await this.waitAnswer(state, id, ms, signal) };
-  }
-
-  /** The bridge's check: only for a question this session asked. */
-  private async checkAnswer(state: Ask, id: string, wait: number, signal: AbortSignal): Promise<AskOutcome> {
-    if (!state.questions.has(id)) throw new Error(`question ${id} was not asked in this ticket's session`);
-    return { question_id: id, answer: await this.waitAnswer(state, id, wait * 1000, signal) };
-  }
-
-  /** The answer already pushed, or the next push for id within ms; null when none comes or the call ends. */
-  private waitAnswer(state: Ask, id: string, ms: number, signal: AbortSignal): Promise<string | null> {
-    const known = state.answers.get(id);
-    if (known !== undefined) return Promise.resolve(known);
-    if (!(ms > 0) || state.closed || signal.aborted) return Promise.resolve(null);
-    return new Promise(resolve => {
-      const done = (answer: string | null) => {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", aborted);
-        if (state.waiters.get(id) === done) state.waiters.delete(id);
-        resolve(answer);
-      };
-      const aborted = () => done(null);
-      const timer = setTimeout(aborted, ms);
-      signal.addEventListener("abort", aborted, { once: true });
-      state.waiters.set(id, done);
-    });
-  }
-
-  /**
-   * A pushed {kind: "answer", question_id, ticket_id, body}: wakes the call waiting for it; a late one (no call
-   * waits) goes to the still-running session as a user message. A replay of an answer already seen, or an answer
-   * for a ticket whose session is not running here, is not delivered (it stays with the ticket on the broker).
-   */
-  private onAnswer(event: Record<string, unknown>) {
-    const raw = event.question_id;
-    const id = typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : typeof raw === "string" ? raw : "";
-    const ticket = event.ticket_id;
-    if (!questionId.test(id) || typeof ticket !== "string" || !ticketId.test(ticket) || typeof event.body !== "string" || !event.body.trim()) {
-      report("Ignoring an invalid answer from the broker.");
-      return;
-    }
-    const job = this.job;
-    const state = job?.ask;
-    if (!job || !state || state.closed || state.ticket !== ticket) {
-      report(`Answer to question ${id}: ticket ${ticket}'s session is not running here; not delivered.`);
-      return;
-    }
-    if (state.answers.has(id)) return;
-    state.answers.set(id, event.body);
-    const waiting = state.waiters.get(id);
-    if (waiting) {
-      report(`Ticket ${ticket}: master answered question ${id}`);
-      waiting(event.body);
-      return;
-    }
-    // Not (yet) a question of this session: kept, in case its ask_master call has not returned yet.
-    if (!state.questions.has(id)) return;
-    const sent = !job.stop && !job.timedOut && job.process?.send(`${LATE_ANSWER_PREFIX} (question ${id}):\n${event.body}`) === true;
-    report(sent ? `Ticket ${ticket}: late answer to question ${id} sent to its session`
-      : `Ticket ${ticket}: late answer to question ${id} not delivered: its session is ending`);
   }
 
   // ---------- operator chat and stop ----------
@@ -837,7 +771,7 @@ export class Worker {
     if (!isObject(event) || this.ended) return;
     if (event.kind === "usage_refresh") return this.reportUsage(true);
     if (event.kind === "model_config") return this.applyModelPush(event);
-    if (event.kind === "answer") return this.onAnswer(event);
+    if (event.kind === "answer") return void this.desk.answer(event).catch(() => {});
     if (event.kind === "stop" && typeof event.ticket_id === "string" && ticketId.test(event.ticket_id)) {
       const ticket = event.ticket_id;
       report(`Operator asked to stop ticket ${ticket}`);

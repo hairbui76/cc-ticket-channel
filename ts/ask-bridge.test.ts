@@ -4,7 +4,8 @@ import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  AskBridge, CALLBACK_GRACE_MS, FRAME_LIMIT, STOP_TEXT, timeoutText, type AskCallbacks, type AskOutcome,
+  AskBridge, AskCore, AskDesk, AskRefused, CALLBACK_GRACE_MS, FRAME_LIMIT, MAX_WAIT_SECONDS, RELAY_MARGIN_SECONDS, RELAY_TIMEOUT_MS,
+  STOP_TEXT, askRefusal, lateAnswerText, timeoutText, toolRequest, type AskCallbacks, type AskOutcome, type DeliveredHow,
 } from "./ask-bridge";
 import { ASK_MASTER_DESCRIPTION } from "./ask-relay";
 
@@ -343,5 +344,229 @@ describe("ask relay", () => {
       unconfigured.child.stdin.end();
       await unconfigured.child.exited;
     }
+  });
+});
+
+describe("AskCore (socket-less, for App Server dynamic tools)", () => {
+  test("applies the same budget and texts without a socket", async () => {
+    const { calls, callbacks } = fakeCallbacks(call => ({ question_id: 5, answer: call.op === "ask" ? null : "Yes" }));
+    const core = new AskCore(callbacks);
+    expect(await core.handle({ op: "ask", question: "q" })).toEqual({ ok: false, error: "no ticket is running in this session" });
+    // A Codex ticket of 30 minutes: at most 10 minutes of waiting in total.
+    core.startJob({ ticketId: "t-1", timeoutSeconds: 1800 });
+    expect(await core.handle({ op: "ask", question: " q ", wait_seconds: 900 }))
+      .toEqual({ ok: true, answered: false, question_id: "5", text: timeoutText("5") });
+    expect(calls[0]).toMatchObject({ op: "ask", ticketId: "t-1", question: "q", wait: 600 });
+    expect(await core.handle({ op: "check", question_id: 5 })).toEqual({ ok: true, answered: true, question_id: "5",
+      text: "Answer from master (question 5):\nYes" });
+    core.shut();
+    expect(await core.handle({ op: "check", question_id: 5 })).toEqual({ ok: false, error: STOP_TEXT });
+  });
+
+  test("endJob() answers a waiting call with the stop text", async () => {
+    const { callbacks } = fakeCallbacks(call => new Promise(resolve => call.signal.addEventListener("abort",
+      () => resolve({ question_id: 1, answer: null }))));
+    const core = new AskCore(callbacks);
+    core.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
+    const pending = core.handle({ op: "ask", question: "q", wait_seconds: 60 });
+    await Bun.sleep(20);
+    core.endJob();
+    expect(await pending).toEqual({ ok: false, error: STOP_TEXT });
+  });
+
+  test("toolRequest takes only the tool's own arguments", () => {
+    expect(toolRequest("ask_master", { question: "q", wait_seconds: 5, extra: "x", nonce: "n" }))
+      .toEqual({ op: "ask", question: "q", wait_seconds: 5 });
+    expect(toolRequest("check_answer", { question_id: 3, op: "ask" })).toEqual({ op: "check", question_id: 3 });
+    expect(toolRequest("shell", { command: "ls" })).toBeNull();
+  });
+
+  test("an AskBridge closes its socket even after shut()", async () => {
+    const { bridge } = await makeBridge(() => ({ question_id: 1, answer: null }));
+    bridge.shut();
+    await bridge.close();
+    expect(existsSync(bridge.socketPath)).toBe(false);
+  });
+});
+
+describe("the relay's per-call timeout", () => {
+  test("960000 ms: the longest wait (900 s) plus the 60 s margin; no computed wait (plus the callback grace) reaches it", async () => {
+    expect(MAX_WAIT_SECONDS).toBe(900);
+    expect(RELAY_TIMEOUT_MS).toBe(960_000);
+    expect(RELAY_TIMEOUT_MS).toBeGreaterThanOrEqual(1000);
+    const limit = RELAY_TIMEOUT_MS / 1000 - RELAY_MARGIN_SECONDS;
+    const { calls, callbacks } = fakeCallbacks(() => ({ question_id: 1, answer: "a" }));
+    let now = 1_000_000;
+    const core = new AskCore({ ...callbacks, now: () => now });
+    for (const timeoutSeconds of [1, 60, 600, 1800, 2700, 7200, 86_400, 10_000_000]) {
+      for (const wait of [undefined, 0, 1, 299, 300, 600, 899, 900, 901, 960, 5000, 1e9]) {
+        now += 10_000_000_000; // a fresh deadline each time
+        core.startJob({ ticketId: `t-${timeoutSeconds}-${wait}`, timeoutSeconds, startedAt: now });
+        const response = await core.handle({ op: "ask", question: "q", ...(wait === undefined ? {} : { wait_seconds: wait }) });
+        expect(response.ok).toBe(true);
+        const given = calls.at(-1)!.wait;
+        expect(Number.isInteger(given) && given >= 0).toBe(true);
+        expect(given).toBeLessThanOrEqual(limit);
+        expect(given + CALLBACK_GRACE_MS / 1000).toBeLessThan(RELAY_TIMEOUT_MS / 1000);
+      }
+    }
+  });
+});
+
+describe("AskDesk: the broker contract (reply, answer pushes, question_delivered)", () => {
+  type Reported = { question_id: number | string; how: DeliveredHow };
+  function makeDesk(options: { reply?: (payload: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>;
+    inject?: (ticket: string, text: string) => boolean | Promise<boolean>; delivered?: (payload: Reported) => Promise<unknown> } = {}) {
+    const asked: Record<string, unknown>[] = [];
+    const reported: Reported[] = [];
+    const injected: [string, string][] = [];
+    const logs: string[] = [];
+    let next = 41;
+    const desk = new AskDesk({
+      askMaster: async payload => {
+        asked.push(payload);
+        return options.reply ? options.reply(payload) : { question_id: ++next, ticket_id: payload.ticket_id,
+          wait_until: new Date(Date.now() + payload.wait_seconds * 1000).toISOString(), master: "notified" };
+      },
+      delivered: payload => { reported.push(payload); return options.delivered ? options.delivered(payload) : Promise.resolve({}); },
+      inject: (ticket, text) => { injected.push([ticket, text]); return options.inject ? options.inject(ticket, text) : true; },
+      log: message => logs.push(message),
+    });
+    const core = new AskCore(desk.callbacks);
+    const start = (ticket = "t-1") => { desk.begin(ticket); core.startJob({ ticketId: ticket, timeoutSeconds: 3600 }); };
+    return { desk, core, start, asked, reported, injected, logs };
+  }
+  const push = (desk: AskDesk, question_id: number, body: string, ticket_id = "t-1") => desk.answer({ kind: "answer", question_id, ticket_id, body });
+  const settle = () => Bun.sleep(10);
+
+  test("live: the push resolves the waiting call; reported once, with the numeric question_id; a replay is ignored", async () => {
+    const { desk, core, start, asked, reported, injected } = makeDesk();
+    start();
+    const pending = core.handle({ op: "ask", question: "which branch?", wait_seconds: 30 });
+    await settle();
+    expect(asked).toEqual([{ ticket_id: "t-1", body: "which branch?", wait_seconds: 30 }]);
+    await push(desk, 42, "main");
+    expect(await pending).toEqual({ ok: true, answered: true, question_id: "42", text: "Answer from master (question 42):\nmain" });
+    await push(desk, 42, "main");
+    await settle();
+    expect(reported).toEqual([{ question_id: 42, how: "live" }]);
+    expect(desk.deliveredHow("42")).toBe("live");
+    expect(injected).toEqual([]);
+    // check_answer on it later reads the known answer and reports nothing more.
+    expect((await core.handle({ op: "check", question_id: 42 })).ok).toBe(true);
+    await settle();
+    expect(reported).toHaveLength(1);
+  });
+
+  test("master unavailable: no wait, the fixed text with the note at once; a later answer is injected (late)", async () => {
+    const note = "Master cannot receive questions right now; do not wait.";
+    const { desk, core, start, reported, injected } = makeDesk({ reply: payload => ({ question_id: 7, ticket_id: payload.ticket_id,
+      wait_until: new Date(Date.now() + 900_000).toISOString(), master: "unavailable", note }) });
+    start();
+    const started = performance.now();
+    expect(await core.handle({ op: "ask", question: "q", wait_seconds: 900 }))
+      .toEqual({ ok: true, answered: false, question_id: "7", text: `${timeoutText("7")}\n${note}` });
+    expect(performance.now() - started).toBeLessThan(1000);
+    await push(desk, 7, "later");
+    expect(injected).toEqual([["t-1", lateAnswerText("7", "later")]]);
+    await settle();
+    expect(reported).toEqual([{ question_id: 7, how: "late" }]);
+    // A replay of the late answer is not injected again.
+    await push(desk, 7, "later");
+    expect(injected).toHaveLength(1);
+  });
+
+  test("late but the session cannot take it: attached; after the ticket ended: attached; held for its reply: live", async () => {
+    let take = false;
+    const { desk, core, start, reported, injected } = makeDesk({ inject: () => take });
+    start();
+    expect((await core.handle({ op: "ask", question: "q", wait_seconds: 0 })).ok).toBe(true);
+    await push(desk, 42, "too late");
+    expect(injected).toHaveLength(1);
+    // An answer pushed before ask_master's reply comes back is held, then returned by the call (live).
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const held = makeDesk({ reply: async payload => { await gate; return { question_id: 9, ticket_id: payload.ticket_id,
+      wait_until: new Date(Date.now() + 60_000).toISOString(), master: "notified" }; } });
+    held.start();
+    const pending = held.core.handle({ op: "ask", question: "q", wait_seconds: 60 });
+    await settle();
+    await push(held.desk, 9, "early");
+    release();
+    expect(await pending).toMatchObject({ ok: true, answered: true, text: "Answer from master (question 9):\nearly" });
+    await settle();
+    expect(held.reported).toEqual([{ question_id: 9, how: "live" }]);
+    // Ended: nothing injected, attached; another ticket's answer: attached too.
+    desk.end();
+    core.endJob();
+    take = true;
+    await push(desk, 50, "after the end");
+    await push(desk, 51, "other ticket", "t-2");
+    await settle();
+    expect(injected).toHaveLength(1);
+    expect(reported).toEqual([{ question_id: 42, how: "attached" }, { question_id: 50, how: "attached" }, { question_id: 51, how: "attached" }]);
+  });
+
+  test("an answer held for a reply that never registers it is attached when the ticket ends", async () => {
+    const { desk, start, reported } = makeDesk();
+    start();
+    await push(desk, 77, "unclaimed");
+    await settle();
+    expect(reported).toEqual([]);
+    desk.end();
+    await settle();
+    expect(reported).toEqual([{ question_id: 77, how: "attached" }]);
+  });
+
+  test("a report the broker did not take goes again on the replay (never the injection); a 4xx is final", async () => {
+    let fail: unknown = new Error("Broker returned HTTP 503");
+    const { desk, core, start, reported, injected } = makeDesk({ delivered: () => fail ? Promise.reject(fail) : Promise.resolve({}) });
+    start();
+    expect((await core.handle({ op: "ask", question: "q", wait_seconds: 0 })).ok).toBe(true);
+    await push(desk, 42, "late");
+    await settle();
+    expect(reported).toEqual([{ question_id: 42, how: "late" }]);
+    fail = undefined;
+    await push(desk, 42, "late");
+    await settle();
+    expect(reported).toEqual([{ question_id: 42, how: "late" }, { question_id: 42, how: "late" }]);
+    await push(desk, 42, "late");
+    await settle();
+    expect(reported).toHaveLength(2);
+    expect(injected).toHaveLength(1);
+    // 404 (not the caller's question): final, not sent again.
+    fail = Object.assign(new Error("Question not found"), { status: 404 });
+    await push(desk, 60, "x", "t-9");
+    await settle();
+    await push(desk, 60, "x", "t-9");
+    await settle();
+    expect(reported.filter(entry => entry.question_id === 60)).toHaveLength(1);
+  });
+
+  test("a refusal is 'could not ask master: <message>' and is not retried; 429 carries retry_after", async () => {
+    const refusals: [number, string, string][] = [
+      [409, JSON.stringify({ error: "ticket t-1 already has an open question", question_id: 3 }), "could not ask master: ticket t-1 already has an open question"],
+      [403, JSON.stringify({ error: "Worker only" }), "could not ask master: Worker only"],
+      [404, JSON.stringify({ error: "Ticket not found" }), "could not ask master: Ticket not found"],
+      [429, JSON.stringify({ error: "ask_master: at most 12 questions per hour; try again in 99 s", retry_after: 99 }),
+        "could not ask master: ask_master: at most 12 questions per hour; try again in 99 s"],
+      [429, JSON.stringify({ error: "slow down", retry_after: 5 }), "could not ask master: slow down (retry after 5 s)"],
+      [409, "not json", "could not ask master: the broker answered HTTP 409"],
+    ];
+    for (const [status, text, expected] of refusals) {
+      const refusal = askRefusal(status, text)!;
+      expect(refusal).toBeInstanceOf(AskRefused);
+      const { core, start, asked } = makeDesk({ reply: () => { throw refusal; } });
+      start();
+      expect(await core.handle({ op: "ask", question: "q", wait_seconds: 30 })).toEqual({ ok: false, error: expected });
+      expect(asked).toHaveLength(1);
+    }
+    expect(askRefusal(429, JSON.stringify({ error: "x", retry_after: 7 }))!.retryAfter).toBe(7);
+    expect(askRefusal(500, "{}")).toBeUndefined();
+    expect(askRefusal(401, "{}")).toBeUndefined();
+    // Any other failure stays "could not reach master".
+    const { core, start } = makeDesk({ reply: () => { throw new Error("Broker returned HTTP 502"); } });
+    start();
+    expect(await core.handle({ op: "ask", question: "q" })).toEqual({ ok: false, error: "could not reach master: Broker returned HTTP 502" });
   });
 });
