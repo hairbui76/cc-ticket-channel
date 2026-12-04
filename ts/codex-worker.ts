@@ -9,6 +9,7 @@ import WebSocket from "ws";
 import { accountLabel, codexAccount } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { AppServerExited, CodexSession, type Outcome } from "./codex-app-server";
+import { parseSandbox, SANDBOX_USAGE, sandboxOptions, type SandboxConfig } from "./codex-sandbox";
 import { UsageReporter, type UsageBody } from "./codex-usage";
 
 type Credential = {
@@ -77,6 +78,8 @@ type Options = {
   /** Milliseconds between account/rateLimits/read polls, and before unchanged usage is reported again. */
   usagePoll: number;
   usageHeartbeat: number;
+  /** Codex sandbox for the thread and every turn (--sandbox, TICKET_CODEX_SANDBOX). */
+  sandbox: SandboxConfig;
 };
 
 /** One session ID per worker process, sent on the WebSocket and on every tool call. */
@@ -118,9 +121,11 @@ function config(): Options | undefined {
     "usage-poll": { type: "string", default: "300" },
     "usage-heartbeat": { type: "string", default: "900" },
     timeout: { type: "string", default: "1800" }, help: { type: "boolean" },
+    // No defaults: parseSandbox falls back to TICKET_CODEX_SANDBOX, then workspace.
+    ...sandboxOptions,
   } });
   if (values.help) {
-    console.log("Usage: bun run codex-worker --actor ID --cwd PROJECT [--broker URL] [--token-file PATH | --oauth-config PATH] [--socket PATH] [--codex COMMAND] [--timeout SECONDS] [--thread-file PATH] [--rpc-timeout SECONDS] [--usage-poll SECONDS] [--usage-heartbeat SECONDS]");
+    console.log("Usage: bun run codex-worker --actor ID --cwd PROJECT [--broker URL] [--token-file PATH | --oauth-config PATH] [--socket PATH] [--codex COMMAND] [--timeout SECONDS] [--thread-file PATH] [--rpc-timeout SECONDS] [--usage-poll SECONDS] [--usage-heartbeat SECONDS] " + SANDBOX_USAGE);
     return;
   }
   const { actor } = values;
@@ -158,12 +163,13 @@ function config(): Options | undefined {
     credential = { renewable: false, get: async () => key, invalidate() {} };
   }
   const threadFile = values["thread-file"] ?? join(homedir(), ".ticket-channel", actor + ".thread");
+  const sandbox = parseSandbox(values);
   if (process.env.TICKET_ACCOUNT && !accountLabel(process.env.TICKET_ACCOUNT)) {
     report("TICKET_ACCOUNT is not 1..200 printable ASCII characters; not sending X-Ticket-Account");
   }
   return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, codex, threadFile,
     rpcTimeout: rpcTimeout * 1000, credential, account: codexAccount(actor, process.env, report),
-    usagePoll: usagePoll * 1000, usageHeartbeat: usageHeartbeat * 1000 };
+    usagePoll: usagePoll * 1000, usageHeartbeat: usageHeartbeat * 1000, sandbox };
 }
 
 class Worker {
@@ -601,7 +607,7 @@ try {
     let session: CodexSession | undefined;
     try {
       session = await CodexSession.start({ command: options.codex, cwd: options.cwd, threadFile: options.threadFile, log: report,
-        rpcTimeout: options.rpcTimeout });
+        rpcTimeout: options.rpcTimeout, sandbox: options.sandbox });
       const running = session;
       // Shutting down ends the App Server at once, so a running turn does not hold the exit.
       abort.signal.addEventListener("abort", () => { void running.close(); }, { once: true });
