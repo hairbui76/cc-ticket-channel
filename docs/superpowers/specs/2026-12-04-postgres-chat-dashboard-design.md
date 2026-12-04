@@ -560,6 +560,22 @@ session). It is **not** an MCP tool and not reachable from Code Mode. The body i
   - It runs at most once per 10 s for all sessions together; otherwise it returns 429
     `{"error":"usage refresh limited","retry_after": seconds}` with a `Retry-After` header.
   - It writes no event, only one log line per refresh that asked anyone.
+  - A report counts when it is stored, and an `observed_at` equal to the stored one is stored. So
+    the Claude watcher re-sending an unchanged status line file counts as an answer.
+  - Clients: `channel.py` and the Codex worker send the capability. Each starts at most one refresh
+    per 5 s.
+    - The Claude watcher re-sends its status line file at once (forced, even when unchanged). Its
+      Fable probe runs on a refresh only if the last probe attempt is more than 5 minutes old and no
+      probe is in flight, with a 3 s timeout.
+    - The Codex worker calls `account/rateLimits/read` (and `account/usage/read` for an API key)
+      with a 4 s budget. If no fresh data comes back it sends nothing, and the worker stays pending.
+  - `channel.py` ignores event kinds it does not know (logged once per kind), so later kinds never
+    reach Claude as a task.
+- **Dashboard (C1, C2).** The tabs row shows the live connection and the latest update time,
+  aligned to the tab baseline. On narrow screens it moves under the tabs. Overview > Accounts has
+  Refresh (`POST /api/usage/refresh`) with a menu for an automatic interval: off (default), 10 s,
+  30 s, 1, 5, 10 or 30 min. The interval is saved in `localStorage` and paused while the tab is
+  hidden. A 429 is not shown as an error: the page reloads what the broker already has.
 
 **Availability** (`ts/availability.ts`). The owner's rule: never assign new work to a worker that
 is out of credits or has a quota window at 100%. The broker computes, for each worker,

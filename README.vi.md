@@ -100,7 +100,12 @@ Cả hai client báo mức dùng gói của tài khoản qua `POST /v1/usage`, v
 
 Lỗi khi báo mức dùng chỉ được ghi log một lần cho mỗi loại và không ảnh hưởng đến ticket.
 
-**Làm mới.** Nút Refresh ở Overview > Accounts yêu cầu các worker gửi số liệu mới. Nó gọi `POST /api/usage/refresh`, gửi sự kiện `usage_refresh` tới mọi worker đang kết nối mà client đã khai báo `X-Ticket-Capabilities: usage-refresh` khi kết nối. Broker chờ tối đa 5 giây để nhận báo cáo của các worker đó, rồi trả về `{requested, reported, pending}`, trong đó `pending` là các worker chưa trả lời kịp. Client không khai báo khả năng này không bao giờ nhận sự kiện, và coordinator không bao giờ bị hỏi. Mỗi 10 giây chỉ làm mới được một lần cho toàn hệ thống (nếu không sẽ nhận 429 kèm `retry_after`), và việc làm mới không thêm gì vào History.
+**Trạng thái và Refresh trên dashboard.** Hàng tab hiển thị trạng thái kết nối trực tiếp và thời điểm cập nhật gần nhất; trên điện thoại phần này nằm dưới các tab. Nút **Refresh** ở Overview > Accounts yêu cầu các worker gửi số liệu mới ngay. Menu của nút đặt chu kỳ làm mới tự động (Off, 10s, 30s, 1m, 5m, 10m hoặc 30m; mặc định tắt, lưu trong trình duyệt, tạm dừng khi tab bị ẩn).
+
+- Nút này gọi `POST /api/usage/refresh`. Broker gửi `{"kind": "usage_refresh", "request_id": "…"}` tới mọi worker đang kết nối mà client đã gửi `X-Ticket-Capabilities: usage-refresh` khi kết nối (`channel.py` và Codex worker ở phiên bản này có gửi). Broker không bao giờ gửi sự kiện này cho coordinator hay cho client cũ, vì client cũ sẽ hiểu nhầm một sự kiện lạ thành một task.
+- Broker chờ tối đa 5 giây để mỗi worker được hỏi lưu một báo cáo, rồi trả về `{requested, reported, pending}`. `pending` là các worker chưa trả lời kịp. Báo cáo có `observed_at` bằng với báo cáo đã lưu vẫn được tính, nên status line không đổi vẫn tính là đã trả lời.
+- Mỗi 10 giây chỉ làm mới được một lần cho tất cả mọi người (nếu không sẽ nhận 429 kèm `retry_after`), và việc làm mới không thêm gì vào History.
+- **Cách các client trả lời.** Watcher của Claude gửi lại file status line ngay. Nó cũng chạy lần dò Fable, nhưng chỉ khi lần dò gần nhất đã cách hơn 5 phút, với thời hạn 3 giây, nên việc làm mới không bao giờ thêm quá một lần dò mỗi 5 phút. Codex worker gọi `account/rateLimits/read` với thời hạn 4 giây. Nếu lệnh đó lỗi thì nó không gửi gì, và worker hiện là pending. Mỗi client bắt đầu tối đa một lần làm mới mỗi 5 giây.
 
 ## Worker sẵn sàng hay không
 
@@ -121,17 +126,22 @@ Broker có thể gửi tin nhắn Telegram khi có việc cần bạn chú ý. C
 
 Trên cùng trang đó bạn có thể kết nối nhiều chat, gỡ một chat và gửi tin thử. Nhật ký gửi liệt kê các lần gửi gần đây, số lần thử và lỗi.
 
-| Sự kiện | Gửi khi | Mặc định |
-|---|---|---|
-| `ticket_failed` | một ticket thất bại | bật |
-| `operator_message` | một worker hoặc coordinator nhắn cho bạn | bật |
-| `worker_availability` | một worker không sẵn sàng nữa (hết credit, hết quota) | bật |
-| `assign_forced` | một ticket bị ép giao cho worker không sẵn sàng | bật |
-| `long_running` | một ticket chạy quá N phút | bật, 60 phút |
-| `unacked_result` | một kết quả chờ xác nhận quá N phút | bật, 30 phút |
-| `worker_offline` | một worker offline liên tục N phút | bật, 5 phút |
+| Sự kiện | Gửi khi | Tin nhắn | Mặc định |
+|---|---|---|---|
+| `ticket_failed` | một ticket kết thúc với trạng thái failed | ❌ Ticket t1 failed on B: dòng đầu của kết quả | bật |
+| `operator_message` | coordinator trả lời bạn (tool `reply` của nó) | 💬 A: dòng đầu của câu trả lời | bật |
+| `worker_availability` | một worker không sẵn sàng nữa (hết credit, lỗi thanh toán, bị giới hạn tốc độ, quota 100%), và lần nữa khi nó sẵn sàng lại | ⛔ B unavailable: out of credits · ⏳ B quota reached until 14:20 UTC · ✅ B available again | bật |
+| `assign_forced` | một ticket bị ép giao cho worker không sẵn sàng | ⚠️ Forced assignment: t2 to C by A (offline) | bật |
+| `long_running` | một ticket đã chạy N phút kể từ khi được nhận (một lần cho mỗi lần nhận) | 🐢 Ticket t3 running for 61 min on B | bật, 60 phút |
+| `unacked_result` | một kết quả đã chờ xác nhận N phút (một lần cho mỗi kết quả) | 📭 Result of t4 (done) not acked for 31 min | bật, 30 phút |
+| `worker_offline` | một worker còn ticket queued hoặc running đã mất kết nối N phút, kể cả khi phiên của nó vẫn được ghim; khi nó kết nối lại sau đó thì có thông báo đã online lại | 📴 B offline for 6 min with 1 queued, 0 running · 🔌 B back online | bật, 5 phút |
 
-Cùng một thông báo chỉ được gửi tối đa một lần mỗi 30 phút (`cooldown_minutes`), và mỗi phút gửi tối đa 20 thông báo (`max_per_minute`); vượt quá thì broker gửi một tin tóm tắt. Tin nhắn là văn bản thuần, kèm link tới ticket hoặc chat trên dashboard khi `serve` có `--public-url`.
+- Lần đầu broker thấy một worker là mốc ban đầu của worker đó, nên khởi động lại không thông báo lại những trạng thái đã có từ trước.
+- Mỗi thông báo gắn với một điều kiện (ví dụ lần thất bại của ticket này, hoặc đợt offline này của worker). Cùng một điều kiện chỉ được gửi tối đa một lần mỗi `cooldown_minutes` (30). Khi khởi động, broker đọc lại các lần gửi thành công từ nhật ký gửi, nên khởi động lại không gửi lặp.
+- Mỗi phút gửi tối đa `max_per_minute` (20) thông báo. Thông báo vượt giới hạn bị bỏ, và một phút sau có một tin tóm tắt 📦 cho biết số lượng.
+- Nếu Telegram không nhận thông báo cho chat nào (Telegram bị lỗi), thông báo được thử lại mỗi 5 phút cho tới khi hết thời gian cooldown. Khi chưa có bot hoặc chưa có chat thì không ghi nhận gì, nên ticket chạy lâu hay worker offline vẫn được thông báo khi có chat kết nối.
+- Tin nhắn là văn bản thuần. Khi có `--public-url`, mỗi tin kết thúc bằng một link: `<public-url>/dashboard/#tickets/<id>`, `#chat/<coordinator>` hoặc `#workers`. Không có `--public-url` thì không có link.
+- Dòng đầu được cắt ngắn. Giá trị biến môi trường, thông tin Bearer, API key, JWT, bot token và các chuỗi dài giống token khác được thay bằng `[redacted]`.
 
 Broker chỉ đọc update của Telegram khi đang có link kết nối còn hạn (long polling, không dùng webhook), nên lúc khác nó không tranh với chương trình khác dùng cùng bot. Việc gửi được thử lại (lỗi mạng, 5xx, 429 theo `retry_after`) tối đa 4 lần và không bao giờ làm chậm thao tác ticket. Chat nào chặn hoặc gỡ bot sẽ hiện ở mục lỗi gần nhất của trang.
 

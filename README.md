@@ -104,7 +104,12 @@ Both clients report how much of the account's plan is used, through `POST /v1/us
 
 Usage errors are logged once per kind and never affect tickets.
 
-**Refresh.** The Refresh button on Overview > Accounts asks the workers for fresh numbers. It calls `POST /api/usage/refresh`, which sends a `usage_refresh` event to every connected worker whose client declared `X-Ticket-Capabilities: usage-refresh` when it connected. It waits up to 5 s for their reports and returns `{requested, reported, pending}`, where `pending` lists the workers that did not answer in time. Clients without the capability are never sent the event, and the coordinator is never asked. Refreshes run at most once per 10 s overall (429 with `retry_after` otherwise) and add nothing to History.
+**Status and Refresh on the dashboard.** The tabs row shows the live connection and the time of the latest update; on a phone it moves under the tabs. **Refresh** on Overview > Accounts asks the workers for fresh numbers now, and its menu sets an automatic interval (Off, 10s, 30s, 1m, 5m, 10m or 30m; off by default, saved in the browser, paused while the tab is hidden).
+
+- The button calls `POST /api/usage/refresh`. The broker sends `{"kind": "usage_refresh", "request_id": "…"}` to every connected worker whose client sent `X-Ticket-Capabilities: usage-refresh` when it connected (this version of `channel.py` and the Codex worker do). It never sends it to the coordinator or to older clients, which would mistake an unknown event for a task.
+- The broker waits up to 5 s for each asked worker to store a report and returns `{requested, reported, pending}`. `pending` lists the workers that did not answer in time. A report with the same `observed_at` as the stored one counts, so a status line that did not change still answers.
+- Refreshes run at most once per 10 s for everyone together (otherwise 429 with `retry_after`) and add nothing to History.
+- **How the clients answer.** The Claude watcher re-sends its status line file at once. It also runs the Fable probe, but only when the last probe attempt is more than 5 minutes old, with a 3 s timeout, so refreshes never add more than one probe per 5 minutes. The Codex worker calls `account/rateLimits/read` with a 4 s timeout. When that fails it sends nothing, and the worker shows as pending. Each client starts at most one refresh every 5 s.
 
 ## Worker availability
 
@@ -125,17 +130,22 @@ The broker can send a Telegram message when something needs your attention. You 
 
 You can connect several chats, remove one, and send a test message from the same page. The delivery log lists the last sends with their attempts and errors.
 
-| Event | Sent when | Default |
-|---|---|---|
-| `ticket_failed` | a ticket fails | on |
-| `operator_message` | a worker or the coordinator writes to you | on |
-| `worker_availability` | a worker becomes unavailable (out of credits, quota) | on |
-| `assign_forced` | a ticket is forced onto an unavailable worker | on |
-| `long_running` | a ticket runs longer than N minutes | on, 60 min |
-| `unacked_result` | a result waits for acknowledgement longer than N minutes | on, 30 min |
-| `worker_offline` | a worker stays offline for N minutes | on, 5 min |
+| Event | Sent when | Message | Default |
+|---|---|---|---|
+| `ticket_failed` | a ticket finishes as failed | ❌ Ticket t1 failed on B: first line of the result | on |
+| `operator_message` | the coordinator replies to you (its `reply` tool) | 💬 A: first line of the reply | on |
+| `worker_availability` | a worker becomes unavailable (out of credits, billing, rate limited, quota at 100%), and again when it is available | ⛔ B unavailable: out of credits · ⏳ B quota reached until 14:20 UTC · ✅ B available again | on |
+| `assign_forced` | a ticket is forced onto an unavailable worker | ⚠️ Forced assignment: t2 to C by A (offline) | on |
+| `long_running` | a ticket has been running for N minutes since it was claimed (once per claim) | 🐢 Ticket t3 running for 61 min on B | on, 60 min |
+| `unacked_result` | a result has waited N minutes for acknowledgement (once per result) | 📭 Result of t4 (done) not acked for 31 min | on, 30 min |
+| `worker_offline` | a worker with queued or running tickets has not been connected for N minutes, even while its session is still pinned; when it reconnects after that, a back-online notice | 📴 B offline for 6 min with 1 queued, 0 running · 🔌 B back online | on, 5 min |
 
-The same notice is sent at most once per 30 minutes (`cooldown_minutes`), and at most 20 notices go out per minute (`max_per_minute`); beyond that the broker sends one summary. Messages are plain text with a link to the ticket or chat on the dashboard when `serve` has `--public-url`.
+- The first time the broker sees a worker sets its baseline, so a restart does not re-announce states that already held.
+- Each notice names its condition (for example this ticket's failure, or this worker's offline period). The same condition is sent at most once per `cooldown_minutes` (30). Successful sends are read back from the delivery log at start, so a restart does not repeat them.
+- At most `max_per_minute` (20) notices go out per minute. Notices over the cap are dropped, and a minute later one 📦 summary says how many.
+- If Telegram took a notice for no chat (it is down), the notice is tried again every 5 minutes until its cooldown has passed. With no bot or no chats nothing is recorded, so a long-running ticket or an offline worker is still announced once a chat is connected.
+- Messages are plain text. With `--public-url`, each ends with a link: `<public-url>/dashboard/#tickets/<id>`, `#chat/<coordinator>` or `#workers`. Without it there is no link.
+- First lines are cut to a short length. Environment values, Bearer credentials, API keys, JWTs, bot tokens and other long token-like strings are replaced with `[redacted]`.
 
 The broker reads Telegram's updates only while a connect link is active (long polling, no webhook), so it does not compete with other programs that use the same bot the rest of the time. Sends are retried (network errors, 5xx, 429 with its `retry_after`) up to 4 times and never hold up a ticket operation. A chat that blocked or removed the bot shows up as the page's last error.
 

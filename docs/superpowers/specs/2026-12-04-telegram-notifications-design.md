@@ -38,12 +38,52 @@ secrets out of the database.
   - `recentKeys(sinceMs)` maps each key to its last successful send at or after `sinceMs` (epoch
     ms), read from the delivery log, so the cooldown survives a restart.
   - Until integration it takes a `normalizeSettings` option (default: a JSON-object check).
-- Integration wires `deliver = n => tg.sendNotice(n)`, `settings = () => tg.settings()`,
-  `lastSent = await tg.recentKeys(Date.now() - cooldown)` and
-  `normalizeSettings = normalizeNotifySettings`.
+- `broker.ts` wires them together:
+  - `deliver = n => tg.sendNotice(n)`;
+  - `settings = () => tg.settings()`;
+  - `lastSent = await tg.recentKeys(Date.now() - 7 days)`;
+  - `normalizeSettings = normalizeNotifySettings`;
+  - the `--public-url` and `--coordinator-label`.
+
+  The notifier starts after the Telegram service and stops before it.
+- `TICKET_NOTIFY_MINUTE_MS` (tests only, 200..59999) shortens the notifier's minute. Scans run every
+  half minute and wake-ups after a tenth of one (at most 1 s).
 - Deep links: the dashboard is served at `/dashboard/`, so links are
   `<public-url>/dashboard/#tickets/<id>` and `<public-url>/dashboard/#chat/<actor>`. With no
   `--public-url` the text has no link.
+
+## 2a. Notifier rules (`ts/notify.ts`)
+
+The notifier scans every 30 s, and 1 s after a relevant bus event (presence, usage, a finished
+or `assign_forced` event, a coordinator message). It starts at the current event and message ids,
+so it sends no backlog. A worker's first observation is its baseline.
+
+| Event | Rule | Key | Text |
+|---|---|---|---|
+| `ticket_failed` | a `finished` event with status failed | `failed:<id>:<finished_at>` | `❌ Ticket <id> failed on <worker>: <first line>` + `#tickets/<id>` |
+| `assign_forced` | an `assign_forced` event | `forced:<event id>` | `⚠️ Forced assignment: <id> to <worker> by <by> (<reason>)` + `#tickets/<id>` |
+| `operator_message` | a message the coordinator sent in its own conversation (the `reply` tool: the coordinator writing to the operator) | `msg:<id>` | `💬 <coordinator label>: <first line>` + `#chat/<coordinator>` |
+| `worker_availability` | a worker's availability kind changes to credits, billing, rate_limit (⛔) or quota (⏳, with the reset time in UTC), and from such a kind back to ok (✅); offline does not count | `avail:<worker>:<kind>:<since or until>` | `⛔ <w> unavailable: out of credits` / `⏳ <w> quota reached until 14:20 UTC` / `✅ <w> available again` + `#workers` |
+| `long_running` | running for over N minutes since `claimed_at`, once per claim | `long:<id>:<claimed_at>` | `🐢 Ticket <id> running for <m> min on <worker>` + `#tickets/<id>` |
+| `unacked_result` | done or failed and not acknowledged for over N minutes, once per result | `unacked:<id>:<finished_at>` | `📭 Result of <id> (<status>) not acked for <m> min` + `#tickets/<id>` |
+| `worker_offline` | not connected (`online` false in `list_workers`), **even while its session is pinned**, for over N minutes, with queued or running tickets; once per offline period. The period starts at the last time it was seen. If that notice went out, reconnecting sends a back-online notice. | `offline:<w>:<since>`, `online:<w>:<since>` | `📴 <w> offline for <m> min with <q> queued, <r> running` / `🔌 <w> back online` + `#workers` |
+
+- **Cooldown.** A key is sent at most once per `cooldown_minutes`. Keys of successful sends from
+  the last 7 days of the delivery log are loaded at start.
+- **Cap.** At most `max_per_minute` notices go out in any 60 s. Notices over the cap are dropped and
+  counted. A minute after the first one, a single `📦 <n> more notifications suppressed (limit
+  <max>/min)` goes out, outside the cap, with the dashboard link.
+- **Delivery outcome**, from `sendNotice`'s counts:
+  - Any `sent > 0` records the key now.
+  - `{sent: 0, failed: 0}` (no bot or no recipients) records nothing and does not count toward the
+    cap. A timed condition (long running, unacked, offline) fires again once a recipient exists.
+  - `sent: 0, failed > 0`, or a throw, means Telegram is down. The notice is retried every 5
+    minutes, until `max(cooldown, 15 min)` after its first failure. At most 100 notices wait.
+    Retries go before new notices and count toward the cap. A retry of a timed condition that
+    ended (the worker came back, for example) is dropped.
+- **Texts** are plain text of at most 1000 characters. First lines are cut to a short length.
+  Environment values, Bearer credentials, sk-/pk-/rk- keys, JWTs, bot tokens and runs of 40 or more
+  token characters are redacted.
 
 ## 3. Storage (migration 4)
 
