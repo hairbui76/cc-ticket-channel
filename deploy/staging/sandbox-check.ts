@@ -62,15 +62,20 @@ console.log("PASS: preflight (canaries in the hidden paths invisible, working di
 
 const layout = sandboxLayout(paths);
 console.log("\nLayout:");
+for (const dir of layout.pins) console.log(`  pinned (not movable)   ${dir}`);
 for (const dir of layout.maskedDirs) console.log(`  hidden (empty tmpfs)   ${dir}`);
-for (const file of layout.maskedFiles) console.log(`  hidden (/dev/null)     ${file}`);
+for (const file of layout.maskedFiles) console.log(`  hidden (empty file)    ${file}`);
 console.log(`  read-write (config)    ${layout.claudeHome}`);
+for (const { path } of layout.ssh.kept) console.log(`  read-only in ~/.ssh    ${path}`);
 for (const path of layout.readOnly) console.log(`  read-only              ${path}`);
+for (const path of [...layout.placeholderFiles, ...layout.placeholderDirs]) console.log(`  placeholder (ro)       ${path}`);
 console.log(`  working directory      ${layout.cwd}`);
 
-// Inside the sandbox: the number of processes and the environment variable NAMES. Only /proc is listed.
+// Inside the sandbox: whether the known pids are visible (this script's and the sandbox's own init),
+// and the environment variable NAMES. Nothing is listed: /proc is never read beyond these two pids.
 const LIST = `
-echo "processes visible in /proc: $(ls /proc | grep -c '^[0-9][0-9]*$')"
+if [ -e /proc/${process.pid} ]; then echo "this script (pid ${process.pid}) visible in /proc: YES"; else echo "this script (pid ${process.pid}) visible in /proc: no"; fi
+if [ -e /proc/1 ] && [ "$$" -lt 10 ]; then echo "own pid namespace: yes (the probe is pid $$)"; else echo "own pid namespace: NO (the probe is pid $$)"; fi
 echo "environment variable names: $(awk 'BEGIN { for (k in ENVIRON) printf "%s ", k }')"
 `;
 const args = sandboxArgs(paths);
@@ -81,6 +86,10 @@ console.log("\nInside the sandbox:");
 process.stdout.write(listing.stdout ?? "");
 if (listing.status !== 0) {
   console.log(`FAIL: the listing exited ${listing.status ?? listing.signal}`);
+  process.exit(1);
+}
+if (/visible in \/proc: YES|own pid namespace: NO/.test(listing.stdout ?? "")) {
+  console.log("FAIL: the sandbox does not hide the host's processes");
   process.exit(1);
 }
 console.log("\nReview the layout above: a private path that is not hidden there needs --hide (or a new mask).");

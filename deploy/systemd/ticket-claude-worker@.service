@@ -3,7 +3,10 @@ Description=Ticket Channel Claude worker (%i)
 
 [Service]
 Type=exec
-Environment=TICKET_ACTOR=%i PATH=%h/.local/bin:%h/.bun/bin:%h/.local/node/bin:/usr/local/bin:/usr/bin:/bin
+# TICKET_CLAUDE_SANDBOX=on here, not only by default: a manager environment (~/.config/environment.d,
+# systemctl --user set-environment) cannot turn the session sandbox off. Only the actor's env file
+# (EnvironmentFile overrides Environment) or --no-sandbox on ExecStart can.
+Environment=TICKET_ACTOR=%i PATH=%h/.local/bin:%h/.bun/bin:%h/.local/node/bin:/usr/local/bin:/usr/bin:/bin TICKET_CLAUDE_SANDBOX=on
 EnvironmentFile=%h/.config/ticket-channel/%i.env
 ExecStart=%h/.local/bin/ticket-claude-worker ${TICKET_CWD}
 Restart=on-failure

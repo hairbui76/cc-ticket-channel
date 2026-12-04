@@ -1,12 +1,13 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import * as fs from "node:fs";
 import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, describeSandbox, preflight, removeStaleCanaries, sandboxArgs,
-  sandboxEnabled, sandboxLayout, selfCheck, sessionEnvAllow, type SandboxPaths,
+  CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, SESSION_GIT_CONFIG, STARTUP_DIRS, STARTUP_FILES, describeSandbox,
+  githubSshFiles, preflight, removeStaleCanaries, sandboxArgs, sandboxEnabled, sandboxLayout, selfCheck, sessionEnvAllow, type SandboxPaths,
 } from "./claude-sandbox";
 import { ProcTree } from "./proc-tree";
 
@@ -14,22 +15,48 @@ import { ProcTree } from "./proc-tree";
 const root = join(import.meta.dir, "..", ".test-sandbox");
 mkdirSync(root, { recursive: true });
 const fixture = mkdtempSync(join(root, "run-"));
-afterAll(() => rmSync(fixture, { recursive: true, force: true }));
+afterAll(() => {
+  // A test may leave a directory without permissions behind on a failure.
+  for (const entry of readdirSync(fixture, { recursive: true }) as string[]) {
+    try { if (lstatSync(join(fixture, entry)).isDirectory()) chmodSync(join(fixture, entry), 0o700); } catch { /* gone */ }
+  }
+  rmSync(fixture, { recursive: true, force: true });
+});
 
 const HIDDEN_DIRS = [".claude", ".codex", ".gemini", ".ticket-channel", ".config/ticket-channel", ".config/rclone", ".gnupg",
   ".cache/claude", ".cache/claude-cli-nodejs", ".cache/antigravity", ".cache/rclone", "agy-staging", "staging"];
-const HIDDEN_FILES = [".claude.json", ".claude.json.backup", ".google_authenticator", ".bash_history", ".viminfo",
-  ".ssh/ticket_tunnel", ".ssh/ticket_tunnel.pub", ".ssh/authorized_keys"];
+/** The hidden dirs masked even when they do not exist. */
+const HIDDEN_EVEN_IF_MISSING = [".claude", ".codex", ".gemini", ".gnupg", ".config/ticket-channel"];
+const HIDDEN_FILES = [".claude.json", ".claude.json.backup", ".google_authenticator", ".bash_history", ".viminfo"];
 /** ~/.claude.json* backups the layout finds by name, after the listed files (sorted). */
 const GLOB_FILES = [".claude.json.bak-x", ".claude.json.old"];
-/** In argv order; ~/.ssh/github_ed25519 is listed too but lies inside ~/.ssh, so it is not bound on its own. */
-const READ_ONLY = [".local", ".bun/bin", ".gitconfig", ".profile", ".bashrc", ".zshrc", ".config/systemd", "ctc-runtime",
-  ".ssh", ".config/ticket-test"];
-const READ_ONLY_FILES = [".gitconfig", ".profile", ".bashrc", ".zshrc"];
-/** The masked files that lie inside ~/.ssh: re-applied after its read-only bind. */
-const SSH_MASKED = HIDDEN_FILES.filter(file => file.startsWith(".ssh/"));
+/** Read-only when present: the fixed list, then the startup files and dirs the fixture creates (in their list order). */
+const READ_ONLY_DIRS = [".local", ".bun/bin", "ctc-runtime", ".config/ticket-test"];
+const PRESENT_STARTUP_FILES = [".bashrc", ".bash_profile", ".profile", ".zshrc", ".gitconfig"];
+const PRESENT_STARTUP_DIRS = [".config/systemd"];
+const READ_ONLY = [...READ_ONLY_DIRS, ...PRESENT_STARTUP_FILES, ...PRESENT_STARTUP_DIRS];
+const MISSING_STARTUP_FILES = STARTUP_FILES.filter(name => !PRESENT_STARTUP_FILES.includes(name));
+const MISSING_STARTUP_DIRS = STARTUP_DIRS.filter(name => !PRESENT_STARTUP_DIRS.includes(name));
+/** The directories above the protected and hidden paths of the fixture HOME (shallowest first, then by name). */
+const PINS = [".bun", ".cache", ".config"];
 const SECRET = "fixture-secret-value";
 const PUSH_KEY = "fixture-push-key";
+const OTHER_KEY = "fixture-other-key";
+/** The fixture's ~/.ssh: the push key comes from the github.com Host block; every other file stays hidden. */
+const SSH_CONFIG = `# fixture
+Host tunnel
+  HostName tunnel.invalid
+  IdentityFile ~/.ssh/ticket_tunnel
+Host github-ssh
+  HostName github.com
+  User git
+  IdentityFile ~/.ssh/github_ed25519
+  IdentitiesOnly yes
+Host *
+  IdentityFile ~/.ssh/id_rsa
+`;
+const SSH_KEPT = ["config", "known_hosts", "github_ed25519", "github_ed25519.pub"];
+const SSH_HIDDEN = ["id_rsa", "id_rsa.pub", "ticket_tunnel", "ticket_tunnel.pub", "authorized_keys", "known_hosts_ticket"];
 
 /** A fake HOME with every listed path holding a marker value, plus a project and the worker's config dir. */
 function fakeHome(name: string, skip: string[] = []) {
@@ -43,13 +70,17 @@ function fakeHome(name: string, skip: string[] = []) {
     writeFileSync(join(home, file), SECRET);
   }
   for (const path of READ_ONLY) if (!skip.includes(path)) {
-    if (READ_ONLY_FILES.includes(path)) writeFileSync(join(home, path), "# fixture\n");
+    mkdirSync(join(home, path, ".."), { recursive: true });
+    if (PRESENT_STARTUP_FILES.includes(path)) writeFileSync(join(home, path), path === ".gitconfig" ? "[user]\n\tname = Fixture\n\temail = fixture@example.invalid\n" : "# fixture\n");
     else { mkdirSync(join(home, path), { recursive: true }); writeFileSync(join(home, path, "kept"), "kept\n"); }
   }
   if (!skip.includes(".ssh")) {
-    writeFileSync(join(home, ".ssh", "github_ed25519"), PUSH_KEY, { mode: 0o600 });
-    writeFileSync(join(home, ".ssh", "config"), "Host fixture\n");
+    mkdirSync(join(home, ".ssh"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(home, ".ssh", "config"), SSH_CONFIG);
     writeFileSync(join(home, ".ssh", "known_hosts"), "fixture.invalid ssh-ed25519 AAAA\n");
+    writeFileSync(join(home, ".ssh", "github_ed25519"), PUSH_KEY, { mode: 0o600 });
+    writeFileSync(join(home, ".ssh", "github_ed25519.pub"), "ssh-ed25519 AAAA push\n");
+    for (const file of SSH_HIDDEN) writeFileSync(join(home, ".ssh", file), OTHER_KEY, { mode: 0o600 });
   }
   if (!skip.includes(".config/ticket-test")) writeFileSync(join(home, ".config", "ticket-test", "database-url"), "postgres://fixture.invalid/t\n");
   const claudeHome = join(home, ".ticket-channel", "claude-worker-home");
@@ -62,19 +93,22 @@ function fakeHome(name: string, skip: string[] = []) {
   return { home, claudeHome, cwd, paths };
 }
 
-function systemPrefix(bwrap = DEFAULT_BWRAP) {
+function systemPrefix(bwrap: string, home: string) {
   const prefix = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
     "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"];
   if (existsSync("/var/tmp")) prefix.push("--tmpfs", "/var/tmp");
   prefix.push("--tmpfs", "/dev/shm");
   if (existsSync("/run/user")) prefix.push("--tmpfs", "/run/user");
-  if (existsSync("/run/lxd-installer.socket")) prefix.push("--ro-bind", "/dev/null", "/run/lxd-installer.socket");
+  if (existsSync("/run/lxd-installer.socket")) prefix.push("--ro-bind", emptyFile(home), "/run/lxd-installer.socket");
   return prefix;
 }
 
 // Rule: tests prove visibility only with files in the fake HOME or canaries they create themselves;
 // they never open, stat or list a real secret. These helpers look at the fake HOME and at the exact
 // canary paths a self-check run passed to bwrap.
+
+/** The mask source of a fake HOME: the empty file in its state dir (~/.ticket-channel). */
+const emptyFile = (home: string) => join(home, ".ticket-channel", "sandbox-empty");
 
 /** A fake bwrap that writes its argv to log, then runs `then` (a shell line). */
 function fakeBwrap(name: string, then: string) {
@@ -97,19 +131,47 @@ function canariesUnder(dir: string): string[] {
   return (readdirSync(dir, { recursive: true }) as string[]).filter(entry => entry.split("/").pop()!.startsWith(CANARY_PREFIX));
 }
 
+/** A repo under dir/name cloned from a bare "github" remote, with a worktree beside it (its .git is a pointer file). */
+function gitFixture(dir: string, name = "repo") {
+  const git = (cwd: string, ...args: string[]) => {
+    const run = spawnSync("git", args, { cwd, encoding: "utf8", env: { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" } });
+    if (run.status !== 0) throw new Error(`git ${args.join(" ")}: ${run.stderr}`);
+    return run.stdout.trim();
+  };
+  const remote = join(dir, `${name}-remote.git`);
+  const repo = join(dir, name);
+  git(dir, "init", "-q", "--bare", "-b", "main", remote);
+  git(dir, "init", "-q", "-b", "main", repo);
+  writeFileSync(join(repo, "file"), "one\n");
+  git(repo, "add", "file");
+  git(repo, "commit", "-q", "-m", "one");
+  git(repo, "remote", "add", "github", remote);
+  git(repo, "push", "-q", "github", "main");
+  git(repo, "fetch", "-q", "github");
+  const worktree = join(dir, `wt-${name}`);
+  git(repo, "worktree", "add", "-q", "-b", "existing", worktree, "github/main");
+  return { git, remote, repo, worktree, gitDir: join(repo, ".git") };
+}
+
 describe("sandboxArgs", () => {
-  test("builds the argv in order: namespaces, masked dirs, masked files, config dir, read-only paths, chdir", () => {
+  test("builds the argv in order: namespaces, pins, masks, config dir, ~/.ssh, read-only paths, placeholders, chdir", () => {
     const { home, claudeHome, cwd, paths } = fakeHome("order");
     const extra = join(fixture, "order-extra");
     mkdirSync(extra);
     const args = sandboxArgs({ ...paths, hide: [extra, join(fixture, "order-missing")], bwrap: "/opt/bwrap" });
     expect(args).toEqual([
-      ...systemPrefix("/opt/bwrap"),
+      ...systemPrefix("/opt/bwrap", home),
+      ...PINS.flatMap(dir => ["--bind", join(home, dir), join(home, dir)]),
       ...HIDDEN_DIRS.flatMap(dir => ["--tmpfs", join(home, dir)]), "--tmpfs", extra,
-      ...[...HIDDEN_FILES, ...GLOB_FILES].flatMap(file => ["--ro-bind", "/dev/null", join(home, file)]),
+      "--perms", "0700", "--tmpfs", join(home, ".ssh"),
+      ...[...HIDDEN_FILES, ...GLOB_FILES].flatMap(file => ["--ro-bind", emptyFile(home), join(home, file)]),
       "--bind", claudeHome, claudeHome,
-      ...READ_ONLY.flatMap(path => ["--ro-bind", join(home, path), join(home, path),
-        ...(path === ".ssh" ? SSH_MASKED.flatMap(file => ["--ro-bind", "/dev/null", join(home, file)]) : [])]),
+      ...SSH_KEPT.flatMap(file => ["--ro-bind", join(home, ".ssh", file), join(home, ".ssh", file)]),
+      "--remount-ro", join(home, ".ssh"),
+      ...READ_ONLY.flatMap(path => ["--ro-bind", join(home, path), join(home, path)]),
+      ...MISSING_STARTUP_FILES.flatMap(file => ["--ro-bind", emptyFile(home), join(home, file)]),
+      ...MISSING_STARTUP_DIRS.flatMap(dir => ["--tmpfs", join(home, dir), "--remount-ro", join(home, dir)]),
       "--chdir", cwd, "--",
     ]);
     expect(args).toContain("--unshare-pid");
@@ -117,11 +179,16 @@ describe("sandboxArgs", () => {
     expect(args.slice(args.indexOf("--proc"), args.indexOf("--proc") + 2)).toEqual(["--proc", "/proc"]);
   });
 
-  test("skips paths that do not exist, so bwrap never creates mount points on the host", () => {
-    const skip = [".codex", ".gemini", ".gnupg", ".viminfo", ".ssh/authorized_keys", ".zshrc", "ctc-runtime", "staging"];
+  test("masks the other agents' config dirs even when they are missing; other missing masks and hide paths are skipped", () => {
+    const skip = [".codex", ".gemini", ".gnupg", ".config/ticket-channel", ".viminfo", ".zshrc", "ctc-runtime", "staging", ".cache/rclone"];
     const { home, paths } = fakeHome("missing", skip);
     const args = sandboxArgs({ ...paths, hide: [join(home, "not-there")] });
-    for (const path of [...skip, "not-there"]) expect(args).not.toContain(join(home, path));
+    for (const path of [".codex", ".gemini", ".gnupg", ".config/ticket-channel"]) {
+      expect(args.join("\n")).toContain(`--tmpfs\n${join(home, path)}\n`);
+    }
+    for (const path of [".viminfo", "ctc-runtime", "staging", ".cache/rclone", "not-there"]) expect(args).not.toContain(join(home, path));
+    // A missing startup file is a read-only placeholder instead.
+    expect(args.join("\n")).toContain(`--ro-bind\n${emptyFile(home)}\n${join(home, ".zshrc")}\n`);
     expect(args).toContain(join(home, ".claude"));
     expect(args).toContain(join(home, ".bashrc"));
   });
@@ -140,30 +207,59 @@ describe("sandboxArgs", () => {
       expect(sandboxArgs(paths)).not.toContain(join(home, name));
     }
     const args = sandboxArgs(paths).join("\n");
-    for (const name of matched) expect(args).toContain(`--ro-bind\n/dev/null\n${join(home, name)}\n`);
+    for (const name of matched) expect(args).toContain(`--ro-bind\n${emptyFile(home)}\n${join(home, name)}\n`);
     // A file created later is masked by the next call: the glob runs at sandboxArgs time.
     writeFileSync(join(home, ".claude.json.later"), SECRET);
-    expect(sandboxArgs(paths).join("\n")).toContain(`--ro-bind\n/dev/null\n${join(home, ".claude.json.later")}\n`);
+    expect(sandboxArgs(paths).join("\n")).toContain(`--ro-bind\n${emptyFile(home)}\n${join(home, ".claude.json.later")}\n`);
     // No backups (and no ~/.claude.json): nothing is mounted for them.
     const bare = fakeHome("glob-none", [".claude.json", ".claude.json.backup", ...GLOB_FILES]);
     expect(sandboxArgs(bare.paths).filter(arg => arg.includes(".claude.json"))).toEqual([]);
   });
 
-  test("~/.ssh and ~/.config/ticket-test are read-only, the ssh masks stay, a push key linked out of ~/.ssh is bound read-only", () => {
+  test("~/.ssh is a read-only tmpfs holding only config, known_hosts and the github.com key pair", () => {
     const { home, paths } = fakeHome("ssh");
     const layout = sandboxLayout(paths);
-    expect(layout.readOnly).toEqual(expect.arrayContaining([join(home, ".ssh"), join(home, ".config", "ticket-test")]));
-    expect(layout.readOnly).not.toContain(join(home, ".ssh", "github_ed25519"));
+    expect(layout.maskedDirs).toContain(join(home, ".ssh"));
+    expect(layout.ssh.kept).toEqual(SSH_KEPT.map(file => ({ source: join(home, ".ssh", file), path: join(home, ".ssh", file) })));
     const args = sandboxArgs(paths);
-    const bind = args.lastIndexOf(join(home, ".ssh"));
-    expect(args.slice(bind - 2, bind + 1 + 3 * SSH_MASKED.length)).toEqual(["--ro-bind", join(home, ".ssh"), join(home, ".ssh"),
-      ...SSH_MASKED.flatMap(file => ["--ro-bind", "/dev/null", join(home, file)])]);
+    for (const file of SSH_HIDDEN) expect(args).not.toContain(join(home, ".ssh", file));
+    expect(args.indexOf("--remount-ro")).toBeGreaterThan(args.lastIndexOf(join(home, ".ssh", "github_ed25519.pub")));
+    // A key linked out of ~/.ssh is bound from its real path onto the configured one.
     const keys = join(fixture, "ssh-keys");
     mkdirSync(keys);
     writeFileSync(join(keys, "github_ed25519"), PUSH_KEY);
     rmSync(join(home, ".ssh", "github_ed25519"));
     symlinkSync(join(keys, "github_ed25519"), join(home, ".ssh", "github_ed25519"));
-    expect(sandboxArgs(paths).join(" ")).toContain(`--ro-bind ${join(keys, "github_ed25519")} ${join(keys, "github_ed25519")}`);
+    expect(sandboxArgs(paths).join(" ")).toContain(`--ro-bind ${join(keys, "github_ed25519")} ${join(home, ".ssh", "github_ed25519")}`);
+    // No ~/.ssh at all: still an empty read-only tmpfs, so a session cannot create one on the host.
+    const none = fakeHome("ssh-none", [".ssh"]);
+    const bare = sandboxArgs(none.paths).join("\n");
+    expect(bare).toContain(`--perms\n0700\n--tmpfs\n${join(none.home, ".ssh")}\n`);
+    expect(bare).toContain(`--remount-ro\n${join(none.home, ".ssh")}\n`);
+  });
+
+  test("githubSshFiles finds the github.com IdentityFile and UserKnownHostsFile, and nothing from other blocks", () => {
+    const home = "/home/u";
+    expect(githubSshFiles(SSH_CONFIG, home)).toEqual({ identities: ["/home/u/.ssh/github_ed25519"], knownHosts: [] });
+    const text = `IdentityFile ~/.ssh/global
+Host other github.example
+  IdentityFile ~/.ssh/other
+host GitHub.com
+  identityfile="%d/.ssh/gh one"
+  IdentityFile relative/key
+  IdentityFile ~/.ssh/%r-key
+  UserKnownHostsFile ~/.ssh/known_hosts_github /etc/ssh/gh_known
+Match host github.com
+  IdentityFile ~/.ssh/matched
+Host alias
+  HostName "github.com"
+  IdentityFile /keys/alias_ed25519
+`;
+    expect(githubSshFiles(text, home)).toEqual({
+      identities: ["/home/u/.ssh/gh one", "/keys/alias_ed25519"],
+      knownHosts: ["/home/u/.ssh/known_hosts_github", "/etc/ssh/gh_known"],
+    });
+    expect(githubSshFiles("Host *\n  IdentityFile ~/.ssh/id_rsa\n", home)).toEqual({ identities: [], knownHosts: [] });
   });
 
   test("masks a token file outside the masked dirs, but not one already inside them", () => {
@@ -172,22 +268,157 @@ describe("sandboxArgs", () => {
     mkdirSync(join(home, "keys"));
     writeFileSync(outside, SECRET);
     const args = sandboxArgs({ ...paths, tokenFile: outside });
-    expect(args.join(" ")).toContain(`--ro-bind /dev/null ${outside}`);
+    expect(args.join(" ")).toContain(`--ro-bind ${emptyFile(home)} ${outside}`);
     expect(sandboxArgs(paths)).not.toContain(paths.tokenFile);
   });
 
-  test("uses real paths, and re-applies a mask that lies below a read-only path", () => {
+  test("uses real paths for extra masks, and re-applies a mask that lies below a read-only path", () => {
     const { home, paths } = fakeHome("nested");
-    const real = join(fixture, "nested-claude-real");
+    const real = join(fixture, "nested-extra-real");
     mkdirSync(real);
-    rmSync(join(home, ".claude"), { recursive: true });
-    symlinkSync(real, join(home, ".claude"));
+    symlinkSync(real, join(fixture, "nested-extra-link"));
     const secret = join(home, ".local", "share", "secret-dir");
     mkdirSync(secret, { recursive: true });
-    const args = sandboxArgs({ ...paths, hide: [secret] });
+    const args = sandboxArgs({ ...paths, hide: [secret, join(fixture, "nested-extra-link")] });
     expect(args.join(" ")).toContain(`--tmpfs ${real}`);
     const bind = args.lastIndexOf(join(home, ".local"));
     expect(args.slice(bind + 1, bind + 3)).toEqual(["--tmpfs", secret]);
+  });
+
+  test("refuses a protected path reached through a symbolic link: a link cannot be pinned, so a session could replace it", () => {
+    for (const [name, linked] of [[".claude", ".claude"], [".config", ".config/ticket-channel"], [".bashrc", ".bashrc"], [".local", ".local"]] as const) {
+      const { home, paths } = fakeHome(`link-${name.slice(1)}`);
+      const real = join(fixture, `link-${name.slice(1)}-real`);
+      fs.renameSync(join(home, name), real);
+      symlinkSync(real, join(home, name));
+      expect(() => sandboxLayout(paths)).toThrow(`The sandbox cannot protect ${join(home, linked)}: ${join(home, name)} is a symbolic link`);
+    }
+    const { home, paths } = fakeHome("link-git");
+    const { gitDir } = gitFixture(home);
+    fs.renameSync(gitDir, join(home, "real-git"));
+    symlinkSync(join(home, "real-git"), gitDir);
+    expect(() => sandboxLayout(paths)).toThrow(`The sandbox cannot protect the git dir ${gitDir}: it is a symbolic link`);
+  });
+
+  test("startup files are read-only; a missing one is a read-only empty placeholder, a missing startup dir an empty read-only tmpfs", () => {
+    const { home, paths } = fakeHome("startup");
+    const layout = sandboxLayout(paths);
+    for (const name of PRESENT_STARTUP_FILES) expect(layout.readOnly).toContain(join(home, name));
+    expect(layout.placeholderFiles).toEqual(MISSING_STARTUP_FILES.map(name => join(home, name)));
+    expect(layout.placeholderDirs).toEqual(MISSING_STARTUP_DIRS.map(name => join(home, name)));
+    expect(layout.readOnly).toContain(join(home, ".config", "systemd"));
+    for (const name of [".bash_login", ".bash_logout", ".zprofile", ".pam_environment", ".xprofile", ".config/.bunfig.toml", ".npmrc"]) {
+      expect(sandboxArgs(paths).join("\n")).toContain(`--ro-bind\n${emptyFile(home)}\n${join(home, name)}\n`);
+    }
+    for (const name of [".config/environment.d", ".config/autostart", ".config/git"]) {
+      expect(sandboxArgs(paths).join("\n")).toContain(`--tmpfs\n${join(home, name)}\n--remount-ro\n${join(home, name)}\n`);
+    }
+    // A startup dir that exists is bound read-only as it is.
+    mkdirSync(join(home, ".config", "environment.d"));
+    expect(sandboxLayout(paths).readOnly).toContain(join(home, ".config", "environment.d"));
+  });
+
+  test("refuses a missing ~/.bash_profile while bash would read ~/.bash_login or ~/.profile: its placeholder would hide them", () => {
+    const { home, paths } = fakeHome("bash-chain");
+    rmSync(join(home, ".bash_profile"));
+    expect(() => sandboxLayout(paths)).toThrow(`${join(home, ".bash_profile")} does not exist: the sandbox would leave an empty read-only `
+      + `placeholder there, which hides ${join(home, ".profile")} from bash login shells. Create ${join(home, ".bash_profile")} first, `
+      + `for example with the line ". ~/.profile"`);
+    writeFileSync(join(home, ".bash_login"), "# fixture\n");
+    expect(() => sandboxLayout(paths)).toThrow(`which hides ${join(home, ".bash_login")} from bash login shells`);
+    // None of the three: placeholders for all of them change nothing for bash.
+    rmSync(join(home, ".bash_login"));
+    rmSync(join(home, ".profile"));
+    expect(sandboxLayout(paths).placeholderFiles).toEqual(expect.arrayContaining([".bash_profile", ".bash_login", ".profile"].map(name => join(home, name))));
+  });
+
+  test("pins every directory above a protected or hidden path; a missing one is an empty tmpfs", () => {
+    const { home, paths } = fakeHome("pins");
+    const layout = sandboxLayout(paths);
+    expect(layout.pins).toEqual(PINS.map(dir => join(home, dir)));
+    // A missing ~/.config: an empty tmpfs, before the masks and placeholders below it.
+    const bare = fakeHome("pins-bare", [".config/ticket-channel", ".config/rclone", ".config/systemd", ".config/ticket-test"]);
+    rmSync(join(bare.home, ".config"), { recursive: true, force: true });
+    const args = sandboxArgs(bare.paths);
+    const config = join(bare.home, ".config");
+    expect(args[args.indexOf(config) - 1]).toBe("--tmpfs");
+    expect(args.indexOf(config)).toBeLessThan(args.indexOf(join(bare.home, ".config", "environment.d")));
+    expect(args).not.toContain("--dir");
+  });
+
+  test("protects every repo's hooks, info, config and config.worktree, its worktrees' commondir and the worktrees' .git files", () => {
+    const { home, cwd, paths } = fakeHome("git");
+    const { gitDir, worktree } = gitFixture(home);
+    // A repo directly below the working directory as well, with its own config.worktree.
+    const inner = gitFixture(cwd, "inner");
+    writeFileSync(join(inner.gitDir, "config.worktree"), "");
+    rmSync(join(inner.gitDir, "info"), { recursive: true, force: true });
+    const layout = sandboxLayout(paths);
+    expect(layout.readOnly).toEqual(expect.arrayContaining([
+      join(gitDir, "hooks"), join(gitDir, "info"), join(gitDir, "config"), join(gitDir, "worktrees", "wt-repo", "commondir"),
+      join(worktree, ".git"),
+      join(inner.gitDir, "hooks"), join(inner.gitDir, "config"), join(inner.gitDir, "config.worktree"),
+      join(inner.gitDir, "worktrees", "wt-inner", "commondir"), join(inner.worktree, ".git"),
+    ]));
+    expect(layout.placeholderFiles).toEqual(expect.arrayContaining([join(gitDir, "config.worktree")]));
+    expect(layout.placeholderDirs).toEqual(expect.arrayContaining([join(inner.gitDir, "info")]));
+    // The repo, its git dir and the worktree admin dirs are pinned, so none of them can be moved aside.
+    expect(layout.pins).toEqual(expect.arrayContaining([join(home, "repo"), gitDir, join(gitDir, "worktrees"), join(gitDir, "worktrees", "wt-repo"),
+      worktree, cwd, join(cwd, "inner"), inner.gitDir]));
+    // The bare remote is no working repo: its hooks run on the host only when someone pushes there.
+    expect(layout.readOnly.some(path => path.startsWith(join(home, "repo-remote.git")))).toBe(false);
+  });
+
+  test("a lookup error fails closed: no mask, read-only path or name list is silently dropped", () => {
+    const { home, paths } = fakeHome("lookup");
+    const locked = join(home, "locked");
+    mkdirSync(join(locked, "inside"), { recursive: true });
+    chmodSync(locked, 0o000);
+    try {
+      expect(() => sandboxLayout({ ...paths, hide: [join(locked, "inside")] })).toThrow(`The sandbox cannot resolve ${join(locked, "inside")}: EACCES`);
+    } finally { chmodSync(locked, 0o700); }
+    // ~/.config cannot be searched: its masks and read-only paths cannot be looked up.
+    chmodSync(join(home, ".config"), 0o600);
+    try {
+      expect(() => sandboxLayout(paths)).toThrow(/^The sandbox cannot (look up|resolve) .*\.config\/.*: EACCES$/);
+    } finally { chmodSync(join(home, ".config"), 0o700); }
+    // HOME cannot be listed: the ~/.claude.json* masks would be lost.
+    chmodSync(home, 0o300);
+    try {
+      expect(() => sandboxLayout(paths)).toThrow(`The sandbox cannot list the names in ${home}: EACCES`);
+    } finally { chmodSync(home, 0o700); }
+  });
+
+  test("the empty mask file lives in the state dir: created read-only, replaced when it is not an empty file", () => {
+    const { home, paths } = fakeHome("empty");
+    expect(sandboxLayout(paths).empty).toBe(emptyFile(home));
+    expect(lstatSync(emptyFile(home)).mode & 0o777).toBe(0o444);
+    rmSync(emptyFile(home));
+    writeFileSync(emptyFile(home), "not empty");
+    sandboxLayout(paths);
+    expect(lstatSync(emptyFile(home)).size).toBe(0);
+    rmSync(emptyFile(home));
+    symlinkSync(join(home, ".bashrc"), emptyFile(home));
+    sandboxLayout(paths);
+    expect(lstatSync(emptyFile(home)).isFile()).toBe(true);
+    expect(readFileSync(join(home, ".bashrc"), "utf8")).toBe("# fixture\n");
+    expect(() => sandboxLayout({ ...paths, stateDir: join(home, "no-state") })).toThrow(`The state directory ${join(home, "no-state")} does not exist`);
+  });
+
+  test("looks paths up with lstat only: no stat or existsSync, which follow links", () => {
+    const { paths } = fakeHome("lstat");
+    const stat = spyOn(fs, "statSync");
+    const exists = spyOn(fs, "existsSync");
+    try {
+      sandboxArgs(paths);
+      const fake = fakeBwrap("lstat", "exit 1");
+      selfCheck({ ...paths, bwrap: fake.path });
+      expect(stat).not.toHaveBeenCalled();
+      expect(exists).not.toHaveBeenCalled();
+    } finally {
+      stat.mockRestore();
+      exists.mockRestore();
+    }
   });
 
   test("rejects a working directory inside a hidden path", () => {
@@ -240,14 +471,18 @@ describe("sessionEnvAllow", () => {
       TICKET_ACTOR: "a", TICKET_TOKEN_FILE: "/t", TICKET_BROKER: "http://b", CLAUDECODE: "1", SSH_AUTH_SOCK: "/run/ssh",
       DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus", XDG_RUNTIME_DIR: "/run/user/1000", INVOCATION_ID: "abc",
       FOO_TOKEN: "x", GITHUB_TOKEN: "x", OPENAI_API_KEY: "x", AWS_SECRET_ACCESS_KEY: "x", CLAUDE_CONFIG_DIR: "/home/u/.claude",
-      TMPDIR: "/var/x", UNSET: undefined,
+      TMPDIR: "/var/x", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: "/x", GIT_DIR: "/x", UNSET: undefined,
     });
     expect(sessionEnvAllow(env, "/state/claude-worker-home")).toEqual({
       PATH: "/usr/bin", HOME: "/home/u", USER: "u", LOGNAME: "u", SHELL: "/bin/bash", LANG: "C.UTF-8", LC_ALL: "C", TZ: "UTC", TERM: "xterm",
       CLAUDE_CODE_OAUTH_TOKEN: "oauth-fixture", ANTHROPIC_BASE_URL: "https://api.invalid", HTTPS_PROXY: "http://proxy.invalid:3128",
       no_proxy: "localhost", NODE_EXTRA_CA_CERTS: "/etc/ca.pem", [PROC_TREE_MARKER]: "fixture-tag",
       CLAUDE_CONFIG_DIR: "/state/claude-worker-home", TMPDIR: "/tmp", DISABLE_AUTOUPDATER: "1",
+      // The repos' config is read-only: git must not try to record an upstream there.
+      GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "branch.autoSetupMerge", GIT_CONFIG_VALUE_0: "false",
+      GIT_CONFIG_KEY_1: "push.autoSetupRemote", GIT_CONFIG_VALUE_1: "false",
     });
+    expect(SESSION_GIT_CONFIG).toEqual([["branch.autoSetupMerge", "false"], ["push.autoSetupRemote", "false"]]);
     expect(sessionEnvAllow({ ANTHROPIC_API_KEY: "key-fixture" }, "/c").ANTHROPIC_API_KEY).toBe("key-fixture");
   });
 });
@@ -317,14 +552,14 @@ describe("preflight", () => {
     }
     const byKind = (kind: string) => specs.filter(spec => spec.startsWith(`${kind}:`)).map(spec => spec.slice(kind.length + 1));
     const dirOf = (path: string) => path.slice(0, path.lastIndexOf("/"));
-    expect(byKind("absent").map(dirOf)).toEqual(expect.arrayContaining(HIDDEN_DIRS.map(dir => join(home, dir))));
-    expect(byKind("masked").map(dirOf).sort()).toEqual([home, join(home, ".ssh")].sort());
+    expect(byKind("absent").map(dirOf)).toEqual(expect.arrayContaining([...HIDDEN_DIRS, ".ssh"].map(dir => join(home, dir))));
+    expect(byKind("masked").map(dirOf)).toEqual([home]);
     expect(byKind("present").map(dirOf)).toEqual([cwd]);
     expect(byKind("writable").map(dirOf)).toEqual([claudeHome]);
-    expect(byKind("readonly").map(dirOf)).toEqual([".local", ".bun/bin", ".config/systemd", "ctc-runtime", ".ssh", ".config/ticket-test"]
+    expect(byKind("readonly").map(dirOf)).toEqual([...READ_ONLY_DIRS, ...PRESENT_STARTUP_DIRS, ".ssh", ...MISSING_STARTUP_DIRS]
       .map(dir => join(home, dir)));
-    // Each masked-file canary is masked like a hidden file (/dev/null bound on it).
-    for (const path of byKind("masked")) expect(argv.join("\n")).toContain(`--ro-bind\n/dev/null\n${path}`);
+    // Each masked-file canary is masked like a hidden file (the empty file bound on it).
+    for (const path of byKind("masked")) expect(argv.join("\n")).toContain(`--ro-bind\n${emptyFile(home)}\n${path}`);
     // No canary is left, in the fake HOME or anywhere else the run placed one.
     for (const path of canaryPaths(argv)) expect(existsSync(path)).toBe(false);
     expect(canariesUnder(home)).toEqual([]);
@@ -337,14 +572,26 @@ describe("preflight", () => {
     expect(result.ok).toBe(false);
     if (!result.ok) {
       for (const dir of HIDDEN_DIRS) expect(result.reason).toContain(`${join(home, dir)} is visible inside the sandbox`);
-      for (const dir of [home, join(home, ".ssh")]) expect(result.reason).toContain(`a file hidden in ${dir} is readable inside the sandbox`);
-      for (const dir of [".local", ".ssh", ".config/ticket-test"]) expect(result.reason).toContain(`${join(home, dir)} is writable inside the sandbox`);
+      expect(result.reason).toContain(`a file hidden in ${home} is readable inside the sandbox`);
+      for (const dir of [".local", ".ssh", ".config/ticket-test", ".config/systemd"]) expect(result.reason).toContain(`${join(home, dir)} is writable inside the sandbox`);
       expect(result.reason).toContain("the worker's process is visible");
       expect(result.reason).not.toContain(`${claudeHome} is not writable`);
       expect(result.reason).not.toContain("working directory");
       expect(result.reason).not.toContain("cannot remove");
     }
     // The probe ran on the host: it created the config-dir and read-only canaries there; all are gone.
+    for (const path of canaryPaths(fake.argv())) expect(existsSync(path)).toBe(false);
+    expect(canariesUnder(home)).toEqual([]);
+  });
+
+  test("a masked canary that cannot be read fails its check: a read error is not zero bytes", () => {
+    const { home, paths } = fakeHome("unreadable");
+    // The fake sandbox makes every masked-file canary unreadable instead of masking it, then runs the probe.
+    const fake = fakeBwrap("unreadable", `for a; do case $a in */${CANARY_PREFIX}*-f) chmod 000 "$a" ;; esac; done
+${PASS_THROUGH}`);
+    const result = selfCheck({ ...paths, bwrap: fake.path });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toContain(`a file hidden in ${home} is readable inside the sandbox`);
     for (const path of canaryPaths(fake.argv())) expect(existsSync(path)).toBe(false);
     expect(canariesUnder(home)).toEqual([]);
   });
@@ -487,8 +734,10 @@ describe.skipIf(!bwrapWorks && !required)("the real sandbox", () => {
     try {
     const lines = [
       ...HIDDEN_DIRS.map(dir => `[ -z "$(ls -A ${quoted(join(home, dir))} | grep -v '^claude-worker-home$')" ]; echo "dir:${dir} $?"`),
-      ...[...HIDDEN_FILES, ...GLOB_FILES].map(file => `[ "$(head -c 1 ${quoted(join(home, file))} 2>/dev/null | wc -c)" -eq 0 ]; echo "file:${file} $?"`),
-      `[ "$(cat ${quoted(join(home, ".ssh", "github_ed25519"))})" = ${PUSH_KEY} ] && [ -s ${quoted(join(home, ".ssh", "config"))} ] && [ -s ${quoted(join(home, ".ssh", "known_hosts"))} ] && [ -s ${quoted(join(home, ".config", "ticket-test", "database-url"))} ]; echo "ssh-readable $?"`,
+      // Masked files read as empty: a read error would not prove the mask.
+      ...[...HIDDEN_FILES, ...GLOB_FILES].map(file => `[ "$( { head -c 1 ${quoted(join(home, file))} || echo unreadable; } 2>/dev/null | wc -c)" -eq 0 ]; echo "file:${file} $?"`),
+      `[ "$(cat ${quoted(join(home, ".ssh", "github_ed25519"))})" = ${PUSH_KEY} ] && [ -s ${quoted(join(home, ".ssh", "github_ed25519.pub"))} ] && [ -s ${quoted(join(home, ".ssh", "config"))} ] && [ -s ${quoted(join(home, ".ssh", "known_hosts"))} ] && [ -s ${quoted(join(home, ".config", "ticket-test", "database-url"))} ]; echo "ssh-readable $?"`,
+      ...SSH_HIDDEN.map(file => `[ ! -e ${quoted(join(home, ".ssh", file))} ]; echo "ssh-hidden:${file} $?"`),
       `(echo x > ${quoted(join(home, ".ssh", "new-key"))}) 2>/dev/null; echo "ssh-create $?"`,
       `rm -f ${quoted(join(home, ".ssh", "github_ed25519"))} 2>/dev/null; echo "ssh-delete $?"`,
       `(echo x >> ${quoted(join(home, ".ssh", "known_hosts"))}) 2>/dev/null; echo "ssh-append $?"`,
@@ -513,6 +762,7 @@ describe.skipIf(!bwrapWorks && !required)("the real sandbox", () => {
     for (const dir of HIDDEN_DIRS) expect(codes[`dir:${dir}`]).toBe(0);
     for (const file of [...HIDDEN_FILES, ...GLOB_FILES]) expect(codes[`file:${file}`]).toBe(0);
     for (const write of ["ssh-create", "ssh-delete", "ssh-append", "ticket-test-write"]) expect(codes[write]).not.toBe(0);
+    for (const file of SSH_HIDDEN) expect(codes[`ssh-hidden:${file}`]).toBe(0);
     expect(readFileSync(join(home, ".ssh", "github_ed25519"), "utf8")).toBe(PUSH_KEY);
     expect(existsSync(join(home, ".ssh", "new-key"))).toBe(false);
     expect(codes).toMatchObject({
@@ -554,5 +804,137 @@ exec ${DEFAULT_BWRAP} "$@"`);
     expect(result).toEqual({ ok: false, reason: `${gnupg} is visible inside the sandbox` });
     for (const path of canaryPaths(wrapper.argv())) expect(existsSync(path)).toBe(false);
     expect(canariesUnder(home)).toEqual([]);
+  });
+  /** Run a script in the sandbox of another fake HOME; one "<name> <exit code>" line per check. */
+  function probeIn(other: SandboxPaths, script: string) {
+    const args = sandboxArgs(other);
+    const run = spawnSync(args[0], [...args.slice(1), "/bin/sh", "-c", script], {
+      env: sessionEnvAllow({ PATH: process.env.PATH, HOME: other.home }, other.claudeHome), encoding: "utf8" });
+    expect(run.stderr).not.toContain("bwrap:");
+    expect(run.status).toBe(0);
+    return Object.fromEntries(run.stdout.trim().split("\n").filter(line => /^\S+ \d+$/.test(line)).map(line => {
+      const [name, code] = line.split(" ");
+      return [name, Number(code)];
+    }));
+  }
+  const q = (path: string) => `'${path.replaceAll("'", "'\\''")}'`;
+  /** One check line: the command runs in a subshell with its output dropped, then its exit code is printed. */
+  const attempt = (name: string, command: string) => `(${command}) >/dev/null 2>&1; echo "${name} $?"`;
+
+  test("nothing that runs outside the sandbox can be changed, created, moved aside or replaced from inside", () => {
+    const other = fakeHome("persist", [".gemini"]);
+    const h = other.home;
+    const { gitDir, worktree } = gitFixture(h);
+    const before = (path: string) => readFileSync(path, "utf8");
+    const kept = Object.fromEntries([join(h, ".bashrc"), join(h, ".profile"), join(h, ".gitconfig"), join(gitDir, "config"),
+      join(gitDir, "worktrees", "wt-repo", "commondir"), join(worktree, ".git")].map(path => [path, before(path)]));
+    const attempts: Record<string, string> = {
+      "bashrc-append": `echo x >> ${q(join(h, ".bashrc"))}`,
+      "bashrc-replace": `rm -f ${q(join(h, ".bashrc"))} && echo x > ${q(join(h, ".bashrc"))}`,
+      "profile-move": `mv ${q(join(h, ".profile"))} ${q(join(h, "profile-moved"))}`,
+      "zprofile-create": `echo x > ${q(join(h, ".zprofile"))}`,
+      "bash-login-create": `echo x > ${q(join(h, ".bash_login"))}`,
+      "pam-environment-create": `echo x > ${q(join(h, ".pam_environment"))}`,
+      "environment-d-create": `mkdir -p ${q(join(h, ".config", "environment.d"))} && echo TICKET_CLAUDE_SANDBOX=off > ${q(join(h, ".config", "environment.d", "x.conf"))}`,
+      "autostart-create": `echo x > ${q(join(h, ".config", "autostart", "x.desktop"))}`,
+      "systemd-unit-create": `mkdir -p ${q(join(h, ".config", "systemd", "user"))} && echo x > ${q(join(h, ".config", "systemd", "user", "x.service"))}`,
+      "git-xdg-config-create": `echo x > ${q(join(h, ".config", "git", "config"))}`,
+      "gitconfig-append": `echo x >> ${q(join(h, ".gitconfig"))}`,
+      "bunfig-create": `echo x > ${q(join(h, ".bunfig.toml"))}`,
+      "npmrc-create": `echo x > ${q(join(h, ".npmrc"))}`,
+      "config-move": `mv ${q(join(h, ".config"))} ${q(join(h, "config-moved"))}`,
+      "ssh-move": `mv ${q(join(h, ".ssh"))} ${q(join(h, "ssh-moved"))}`,
+      "ssh-authorized-keys": `echo x > ${q(join(h, ".ssh", "authorized_keys"))}`,
+      "bun-move": `mv ${q(join(h, ".bun"))} ${q(join(h, "bun-moved"))}`,
+      "masked-file-write": `echo x > ${q(join(h, ".claude.json"))}`,
+      "codex-config": `echo x > ${q(join(h, ".codex", "config.toml"))} && [ -s ${q(join(h, ".codex", "config.toml"))} ] && false`,
+      "gemini-create": `echo x > ${q(join(h, ".gemini", "settings.json"))} && false`,
+      "hook-create": `echo x > ${q(join(gitDir, "hooks", "pre-commit"))}`,
+      "hooks-move": `mv ${q(join(gitDir, "hooks"))} ${q(join(gitDir, "hooks-moved"))}`,
+      "git-config-set": `git -C ${q(join(h, "repo"))} config core.hooksPath /tmp`,
+      "git-config-append": `echo x >> ${q(join(gitDir, "config"))}`,
+      "git-config-worktree": `echo x > ${q(join(gitDir, "config.worktree"))}`,
+      "git-info-attributes": `echo x > ${q(join(gitDir, "info", "attributes"))}`,
+      "git-dir-move": `mv ${q(gitDir)} ${q(join(h, "repo", "git-moved"))}`,
+      "repo-move": `mv ${q(join(h, "repo"))} ${q(join(h, "repo-moved"))}`,
+      "commondir-write": `echo /x > ${q(join(gitDir, "worktrees", "wt-repo", "commondir"))}`,
+      "worktree-admin-move": `mv ${q(join(gitDir, "worktrees", "wt-repo"))} ${q(join(gitDir, "worktrees", "moved"))}`,
+      "worktree-pointer-write": `echo "gitdir: /x" > ${q(join(worktree, ".git"))}`,
+      "worktree-move": `mv ${q(worktree)} ${q(join(h, "wt-moved"))}`,
+    };
+    const codes = probeIn(other.paths, Object.entries(attempts).map(([name, command]) => attempt(name, command)).join("\n"));
+    for (const name of Object.keys(attempts)) {
+      expect({ [name]: codes[name] }).toEqual({ [name]: expect.any(Number) });
+      expect({ [name]: codes[name] === 0 }).toEqual({ [name]: false });
+    }
+    // The host is unchanged: the kept files hold what they held, and every placeholder is an empty file or dir.
+    for (const [path, content] of Object.entries(kept)) expect(readFileSync(path, "utf8")).toBe(content);
+    for (const name of [".zprofile", ".bash_login", ".pam_environment", ".bunfig.toml", ".npmrc"]) {
+      const stat = lstatSync(join(h, name));
+      expect({ name, file: stat.isFile(), size: stat.size }).toEqual({ name, file: true, size: 0 });
+    }
+    for (const dir of [join(h, ".config", "environment.d"), join(h, ".config", "autostart"), join(h, ".config", "git"), join(h, ".gemini")]) {
+      expect({ dir, entries: readdirSync(dir) }).toEqual({ dir, entries: [] });
+    }
+    expect(existsSync(join(gitDir, "hooks", "pre-commit"))).toBe(false);
+    expect(lstatSync(join(gitDir, "config.worktree")).size).toBe(0);
+    expect(readdirSync(h).filter(name => name.endsWith("-moved"))).toEqual([]);
+    expect(readdirSync(join(h, ".codex"))).toEqual(["secret"]);
+    expect(readFileSync(join(h, ".claude.json"), "utf8")).toBe(SECRET);
+    expect(lstatSync(emptyFile(h)).size).toBe(0);
+  });
+
+  test("the ticket git workflow works inside: worktree add -b from a remote-tracking branch, commit, push without -u, fetch", () => {
+    const other = fakeHome("git-flow");
+    const h = other.home;
+    const { git, remote, gitDir } = gitFixture(h);
+    const config = readFileSync(join(gitDir, "config"), "utf8");
+    const repo = q(join(h, "repo"));
+    const wt = q(join(h, "wt-feature"));
+    const codes = probeIn(other.paths, [
+      attempt("fetch", `git -C ${repo} fetch -q github`),
+      attempt("worktree-add", `git -C ${repo} worktree add -q -b feature ${wt} github/main`),
+      attempt("commit", `cd ${wt} && echo two > file && git commit -q -am two`),
+      attempt("push", `git -C ${wt} push -q github feature`),
+      attempt("fetch-again", `git -C ${wt} fetch -q github`),
+      attempt("pushed", `[ "$(git -C ${wt} rev-parse github/feature)" = "$(git -C ${wt} rev-parse HEAD)" ]`),
+      attempt("push-u", `git -C ${wt} push -q -u github feature`),
+    ].join("\n"));
+    // -u: the push lands, git reports that it cannot write the config, and no upstream is recorded.
+    expect(codes).toMatchObject({ fetch: 0, "worktree-add": 0, commit: 0, push: 0, "fetch-again": 0, pushed: 0, "push-u": 0 });
+    expect(existsSync(join(gitDir, "config.lock"))).toBe(false);
+    expect(git(h, "--git-dir", remote, "log", "-1", "--format=%s", "feature")).toBe("two");
+    expect(readFileSync(join(gitDir, "config"), "utf8")).toBe(config);
+    expect(readFileSync(join(h, "wt-feature", "file"), "utf8")).toBe("two\n");
+  });
+
+  test("a probe that exits non-zero after its report fails the check", () => {
+    const wrapper = fakeBwrap("real-exit", `${DEFAULT_BWRAP} "$@"; exit 3`);
+    expect(selfCheck({ ...paths, bwrap: wrapper.path })).toEqual({ ok: false, reason: "the sandbox probe exited 3 after its report" });
+    for (const path of canaryPaths(wrapper.argv())) expect(existsSync(path)).toBe(false);
+    expect(canariesUnder(home)).toEqual([]);
+  });
+
+  test("a missing agent config dir passes the check (nothing to hide) and stays an empty dir on the host", () => {
+    const other = fakeHome("real-missing", [".gemini", ".codex"]);
+    expect(selfCheck(other.paths)).toEqual({ ok: true });
+    for (const name of [".gemini", ".codex"]) expect(readdirSync(join(other.home, name))).toEqual([]);
+    expect(canariesUnder(other.home)).toEqual([]);
+  });
+  test("the staging sandbox check passes on a fake home, and looks at two known pids instead of listing /proc", () => {
+    const source = readFileSync(join(import.meta.dir, "..", "deploy", "staging", "sandbox-check.ts"), "utf8");
+    expect(source).not.toMatch(/ls \/proc|readdirSync\("\/proc"\)|\/proc\/\*/);
+    const other = fakeHome("sandbox-check");
+    const run = spawnSync("bun", [join(import.meta.dir, "..", "deploy", "staging", "sandbox-check.ts"), "--cwd", other.cwd,
+      "--token-file", other.paths.tokenFile!], { env: { PATH: process.env.PATH, HOME: other.home }, encoding: "utf8" });
+    expect(run.stdout).toContain("RESULT: PASS");
+    expect(run.stdout).toMatch(/this script \(pid \d+\) visible in \/proc: no/);
+    expect(run.stdout).toMatch(/own pid namespace: yes \(the probe is pid \d\)/);
+    // The preflight's sandbox left the placeholder on the host (an empty file): from then on it is read-only.
+    expect(run.stdout).toContain(`read-only              ${join(other.home, ".zprofile")}`);
+    expect(lstatSync(join(other.home, ".zprofile")).size).toBe(0);
+    expect(run.stdout).not.toContain(SECRET);
+    expect(run.status).toBe(0);
+    expect(canariesUnder(other.home)).toEqual([]);
   });
 });

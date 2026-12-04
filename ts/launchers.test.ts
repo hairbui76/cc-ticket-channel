@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -161,3 +161,49 @@ for (const launcher of Object.keys(command) as Launcher[]) {
     });
   });
 }
+
+// ---------- the Claude staging check (deploy/staging/staging-check.sh claude --fake) ----------
+
+const stagingRoot = join(import.meta.dir, "..");
+const bwrapWorks = Bun.spawnSync(["/usr/bin/bwrap", "--bind", "/", "/", "--unshare-pid", "--proc", "/proc", "--", "true"]).exitCode === 0;
+const stagingReady = Boolean(process.env.TEST_DATABASE_URL) && bwrapWorks && process.platform === "linux";
+
+describe.skipIf(!stagingReady)("the Claude staging check", () => {
+  /**
+   * One fake run under a throwaway HOME in the worktree (its temp dir must not lie in /tmp, which is
+   * empty inside the sandbox), with no production URL file to compare and a PATH without /tmp entries.
+   */
+  function stagingRun(script: string) {
+    const home = mkdtempSync(join(stagingRoot, ".test-sandbox", "staging-home-"));
+    try {
+      const path = (process.env.PATH ?? "").split(":").filter(dir => dir && !dir.startsWith("/tmp/")).join(":");
+      const run = Bun.spawnSync(["bash", script, "claude", "--fake"], {
+        cwd: stagingRoot,
+        env: { PATH: path, HOME: home, TEST_DATABASE_URL: process.env.TEST_DATABASE_URL, STAGING_PROD_URL_FILES: "",
+          STAGING_ONLINE_SECONDS: "60", STAGING_TICKET_SECONDS: "60" },
+      });
+      return { code: run.exitCode, out: run.stdout.toString() + run.stderr.toString() };
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  }
+
+  test("the staged session cannot see the staging database URL and tokens: a canary there stays hidden", () => {
+    const { code, out } = stagingRun(join(stagingRoot, "deploy", "staging", "staging-check.sh"));
+    expect(out).toContain("PASS: the staged session could not see the staging secrets (canary, database URL, tokens; 1 session start(s))");
+    expect(out).toContain("RESULT: PASS (claude, fake)");
+    expect(code).toBe(0);
+    expect(out).not.toContain(process.env.TEST_DATABASE_URL!);
+  }, 120_000);
+
+  test("control: with the secrets outside the hidden state dir, as before, the check sees them and fails", () => {
+    const original = join(stagingRoot, "deploy", "staging", "staging-check.sh");
+    const control = join(stagingRoot, "deploy", "staging", ".staging-check-control.sh");
+    const text = readFileSync(original, "utf8");
+    expect(text).toContain('SECRETS="$T/state/secrets"');
+    writeFileSync(control, text.replace('SECRETS="$T/state/secrets"', 'SECRETS="$T/secrets"'), { mode: 0o700 });
+    try {
+      const { code, out } = stagingRun(control);
+      expect(out).toContain("FAIL: a staged session could see the staging secrets");
+      expect(code).toBe(1);
+    } finally { rmSync(control, { force: true }); }
+  }, 120_000);
+});

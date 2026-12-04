@@ -413,8 +413,10 @@ describe("claude worker", () => {
 
   for (const sandbox of [true, false]) for (const end of ["stop", "timeout", "clean exit"]) {
     test.skipIf(process.platform !== "linux")(`escaped descendants are cleaned up on ${end} (sandbox ${sandbox ? "on" : "off"})`, async () => {
-      // The detached child clears its environment on stop, so only the ancestry walk can find it.
-      const { dir, broker, start, finished, logged, until } = setup(escapingChildren(end === "stop"));
+      // The detached child clears its environment: nothing is read back from /proc/<pid>/environ anyway.
+      // Unsandboxed, the worker is a child subreaper (ts/proc-tree.ts), so the escaped processes are
+      // reparented to it and its ancestry walk finds them; sandboxed, bwrap's pid namespace holds them.
+      const { dir, broker, start, finished, logged, until } = setup(escapingChildren(true));
       cleanup.push(async () => {
         let remaining = fixtureProcesses(dir);
         for (let attempt = 0; remaining.length && attempt < 20; attempt++) {
@@ -446,6 +448,7 @@ describe("claude worker", () => {
         expect(procFields(detached)[3]).toBe(String(detached)); // A separate session (setsid).
         expect(Number(procFields(timeout)[1])).toBeGreaterThan(0);
         expect(Number(procFields(timeout)[1])).not.toBe(sessionPid); // Reparented before cancellation.
+        if (!sandbox) expect(Number(procFields(timeout)[1])).toBe(worker.pid); // To the worker, the child subreaper.
         expect(procFields(loop)[2]).toBe(String(timeout)); // timeout leads a separate process group.
         if (end === "stop") {
           deadline = performance.now() + 1000 + 2000;
@@ -637,6 +640,9 @@ describe("claude worker sandbox (Goal 11 b)", () => {
     const project = canary(dir, "c");
     const config = canary(paths.claudeHome, "k");
     writeFileSync(probeList, [hiddenDir, stateDir, project, config, paths.tokenFile].join("\n") + "\n");
+    // The argv the worker builds for the next session. Computed now: the session's own bwrap then
+    // leaves its placeholders on the host, and from then on they are read-only paths of the layout.
+    const sessionArgs = sandboxArgs(paths);
     try {
       broker.assign("B", "sb1", "slow");
       await until(() => logged("start").length === 1, "the session");
@@ -650,7 +656,7 @@ describe("claude worker sandbox (Goal 11 b)", () => {
       const outer = statFields(init).parent;
       expect(statFields(outer)).toEqual({ comm: "bwrap", parent: worker.pid });
       const argv = readFileSync(`/proc/${outer}/cmdline`, "utf8").split("\0").slice(0, -1);
-      expect(argv).toEqual([...sandboxArgs(paths), claude, ...entry.args!]);
+      expect(argv).toEqual([...sessionArgs, claude, ...entry.args!]);
       expect(argv).toContain("--die-with-parent");
       expect(argv).toEqual(expect.arrayContaining(["--tmpfs", realpathSync(paths.stateDir)]));
       // The environment: exactly sessionEnvAllow() plus ProcTree's marker (and what sh itself sets).
@@ -662,7 +668,7 @@ describe("claude worker sandbox (Goal 11 b)", () => {
       expect(entry.envNames).toContain(PROC_TREE_MARKER);
       expect(entry.configDir).toBe(realpathSync(paths.claudeHome));
       expect(entry.oauth).toBe(true);
-      // What the session sees: hidden dirs empty, the token file /dev/null, the project and its config dir as they are.
+      // What the session sees: hidden dirs empty, the token file an empty file, the project and its config dir as they are.
       expect(entry.probe).toEqual([
         { path: hiddenDir, exists: false, empty: true },
         { path: stateDir, exists: false, empty: true },

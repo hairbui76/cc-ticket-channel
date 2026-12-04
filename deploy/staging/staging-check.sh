@@ -154,6 +154,15 @@ T=$(mktemp -d "$TMP_PARENT/staging-check.XXXXXX") || refuse "cannot create a tem
 chmod 700 "$T"
 mkdir -p "$T/work" "$T/state" "$T/bin"
 umask 077
+# The staging database URL and the throwaway tokens live in the worker's --state-dir, which the Claude
+# worker's sandbox hides from its sessions (ts/claude-sandbox.ts): a staged session cannot read them.
+# A canary there proves it on every claude run (the CLI wrapper below looks for it inside the session).
+SECRETS="$T/state/secrets"
+KEYS="$SECRETS/keys"
+DB_URL_FILE="$SECRETS/database-url"
+mkdir -p "$SECRETS"
+SECRETS_CANARY="$SECRETS/.ticket-sandbox-canary-staging"
+od -An -tx1 -N16 /dev/urandom | tr -d ' \n' >"$SECRETS_CANARY"
 BASE=""
 BROKER_PID=""
 WORKER_JOB=""
@@ -250,8 +259,20 @@ leftovers() {
         done
     fi
     for pid in "${!found[@]}"; do
-        [ "$pid" != "$$" ] && [ "$pid" != "${BROKER_PID:-0}" ] && kill -0 "$pid" 2>/dev/null && printf '%s\n' "$pid"
+        [ "$pid" != "$$" ] && [ "$pid" != "${BROKER_PID:-0}" ] && kill -0 "$pid" 2>/dev/null || continue
+        # A zombie runs nothing and holds no files; it waits for its parent (systemd, or whatever
+        # subreaper adopted it) to reap it, so it is not an escaped process. kill -0 succeeds on it.
+        [ "$(proc_state "$pid")" = Z ] && continue
+        printf '%s\n' "$pid"
     done
+}
+
+# The state letter of a pid (R, S, Z, ...), empty if it is gone.
+proc_state() {
+    local stat
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
+    stat=${stat##*) }
+    printf '%s' "${stat%% *}"
 }
 
 # shellcheck disable=SC2317,SC2329  # runs from the EXIT trap (SC2317 in shellcheck 0.9, SC2329 later)
@@ -275,7 +296,7 @@ cleanup() {
     [ -z "$WORKER_JOB" ] || wait "$WORKER_JOB" 2>/dev/null
     [ -z "$BROKER_PID" ] || wait "$BROKER_PID" 2>/dev/null
     if [ "$DB_CREATED" = 1 ]; then
-        (cd "$ROOT" && bun "$PROBE" db-drop "$T/database-url" 2>&1 | redact) || warn "could not drop the throwaway database"
+        (cd "$ROOT" && bun "$PROBE" db-drop "$DB_URL_FILE" 2>&1 | redact) || warn "could not drop the throwaway database"
     fi
     if [ "$KEEP" = 1 ]; then
         info "kept $T (logs: broker.log, worker.log)"
@@ -288,7 +309,7 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
 probe() {
-    (cd "$ROOT" && STAGING_BASE=$BASE STAGING_COORD_TOKEN_FILE=$T/keys/$COORD.token STAGING_DB_URL_FILE=$T/database-url \
+    (cd "$ROOT" && STAGING_BASE=$BASE STAGING_COORD_TOKEN_FILE=$KEYS/$COORD.token STAGING_DB_URL_FILE=$DB_URL_FILE \
         exec bun "$PROBE" "$@")
 }
 
@@ -316,17 +337,17 @@ printf 'INFO: staging check of %s (%s) as %s\n' "$ADAPTER" "$([ "$FAKE" = 1 ] &&
 
 # ---------------------------------------------------------------- throwaway database, tokens, broker
 
-if ! created=$(cd "$ROOT" && bun "$PROBE" db-create "$T/database-url" 2>"$T/db.err"); then
+if ! created=$(cd "$ROOT" && bun "$PROBE" db-create "$DB_URL_FILE" 2>"$T/db.err"); then
     redact <"$T/db.err" >&2
     refuse "could not create the throwaway database (does TEST_DATABASE_URL name a role that may CREATE DATABASE?)"
 fi
 DB_CREATED=1
 pass "throwaway database ready (${created#created })"
 
-(cd "$ROOT" && bun ts/broker.ts init --keys "$T/keys" --coordinator "$COORD" --worker "$ACTOR") >"$T/init.log" 2>&1 \
+(cd "$ROOT" && bun ts/broker.ts init --keys "$KEYS" --coordinator "$COORD" --worker "$ACTOR") >"$T/init.log" 2>&1 \
     || { fail "could not create the throwaway tokens"; show_tail init "$T/init.log"; exit 1; }
-COORD_TOKEN=$(tr -d '\n' <"$T/keys/$COORD.token")
-WORKER_TOKEN=$(tr -d '\n' <"$T/keys/$ACTOR.token")
+COORD_TOKEN=$(tr -d '\n' <"$KEYS/$COORD.token")
+WORKER_TOKEN=$(tr -d '\n' <"$KEYS/$ACTOR.token")
 pass "throwaway coordinator ($COORD) and worker ($ACTOR) tokens created"
 
 free_port() {
@@ -346,8 +367,8 @@ for _ in 1 2 3 4 5; do
     PORT=$(free_port) || { fail "no free port found"; exit 1; }
     [ "$PORT" != 8765 ] || continue
     : >"$T/broker.log"
-    (cd "$ROOT" && unset TEST_DATABASE_URL && exec bun ts/broker.ts serve --keys "$T/keys" --coordinator "$COORD" \
-        --database-url-file "$T/database-url" --host 127.0.0.1 --port "$PORT") >"$T/broker.log" 2>&1 &
+    (cd "$ROOT" && unset TEST_DATABASE_URL && exec bun ts/broker.ts serve --keys "$KEYS" --coordinator "$COORD" \
+        --database-url-file "$DB_URL_FILE" --host 127.0.0.1 --port "$PORT") >"$T/broker.log" 2>&1 &
     BROKER_PID=$!
     for _ in $(seq 1 100); do
         grep -q Listening "$T/broker.log" 2>/dev/null && break
@@ -373,15 +394,15 @@ pass "throwaway broker listening on 127.0.0.1:$PORT (never 8765)"
 WORK_ENV=()
 case $ADAPTER in
     claude)
-        WORKER_ARGS=(ts/claude-worker.ts --actor "$ACTOR" --broker "$BASE" --token-file "$T/keys/$ACTOR.token" --cwd "$T/work"
+        WORKER_ARGS=(ts/claude-worker.ts --actor "$ACTOR" --broker "$BASE" --token-file "$KEYS/$ACTOR.token" --cwd "$T/work"
             --state-dir "$T/state" --timeout "$WORKER_TIMEOUT" --stop-grace 5)
         ;;
     codex)
-        WORKER_ARGS=(ts/codex-worker.ts --actor "$ACTOR" --broker "$BASE" --token-file "$T/keys/$ACTOR.token" --cwd "$T/work"
+        WORKER_ARGS=(ts/codex-worker.ts --actor "$ACTOR" --broker "$BASE" --token-file "$KEYS/$ACTOR.token" --cwd "$T/work"
             --timeout "$WORKER_TIMEOUT" --thread-file "$T/state/$ACTOR.thread")
         ;;
     gemini)
-        WORKER_ARGS=(ts/gemini-worker.ts --actor "$ACTOR" --broker "$BASE" --token-file "$T/keys/$ACTOR.token" --cwd "$T/work"
+        WORKER_ARGS=(ts/gemini-worker.ts --actor "$ACTOR" --broker "$BASE" --token-file "$KEYS/$ACTOR.token" --cwd "$T/work"
             --timeout "$WORKER_TIMEOUT" --session-file "$T/state/$ACTOR.session")
         WORK_ENV+=(TICKET_AGENT_PROFILE=agy)
         ;;
@@ -406,7 +427,14 @@ if [ "$FAKE" = 1 ]; then
 else
     [ "$ADAPTER" != claude ] || WORK_ENV+=(CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_TOKEN")
 fi
-[ "$ADAPTER" != claude ] || WORKER_ARGS+=(--claude "$CLI_PATH")
+if [ "$ADAPTER" = claude ]; then
+    # Every session starts through this wrapper, inside the sandbox: it records whether the staging
+    # secrets are in sight (existence tests only, nothing is read), then runs the CLI.
+    printf '#!/bin/sh\nif [ -e "%s" ] || [ -e "%s" ] || [ -e "%s" ]; then v=VISIBLE; else v=hidden; fi\necho "$v" >>"%s"\nexec "%s" "$@"\n' \
+        "$SECRETS_CANARY" "$DB_URL_FILE" "$KEYS" "$T/session-secrets.log" "$CLI_PATH" >"$T/bin/claude-session"
+    chmod 700 "$T/bin/claude-session"
+    WORKER_ARGS+=(--claude "$T/bin/claude-session")
+fi
 [ "$ADAPTER" != codex ] || WORKER_ARGS+=(--codex "$CLI_PATH")
 # A label for the dashboard so no account file or login file is read for it.
 WORK_ENV+=(TICKET_ACCOUNT="$ACTOR@example.test")
@@ -518,6 +546,16 @@ if [ -n "$MODEL_ID" ]; then
     fi
 fi
 
+if [ "$ADAPTER" = claude ]; then
+    if [ ! -s "$T/session-secrets.log" ]; then
+        fail "no staged session reported on the staging secrets (the session wrapper did not run)"
+    elif grep -qv '^hidden$' "$T/session-secrets.log"; then
+        fail "a staged session could see the staging secrets (database URL, tokens, canary) in $SECRETS"
+    else
+        pass "the staged session could not see the staging secrets (canary, database URL, tokens; $(wc -l <"$T/session-secrets.log") session start(s))"
+    fi
+fi
+
 if [ -n "$(find "$T/work" -mindepth 1 -print -quit)" ]; then
     warn "the workspace is not empty: the ticket said to edit nothing ($(find "$T/work" -mindepth 1 | wc -l) entries)"
 else
@@ -565,7 +603,7 @@ done
 if [ -z "${left// /}" ]; then
     pass "no orphan processes (${#TRACKED[@]} child processes seen)"
 else
-    fail "orphan processes remain: $(for pid in $left; do printf '%s(%s) ' "$pid" "$(ps -o comm= -p "$pid" 2>/dev/null)"; done)"
+    fail "orphan processes remain: $(for pid in $left; do printf '%s(%s) ' "$pid" "$(ps -o comm=,stat=,ppid= -p "$pid" 2>/dev/null | awk '{ print $1 " " $2 " ppid " $3 }')"; done)"
 fi
 
 if [ "$FAILS" != 0 ]; then

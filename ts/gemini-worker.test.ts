@@ -247,12 +247,18 @@ describe("gemini worker", () => {
     const agent = join(dir, "bin", "agy");
     writeFileSync(agent, readFileSync(agent, "utf8").replace("#!/bin/sh\n", `#!/bin/sh
 if [ "$1" = acp ]; then
-  sh -c 'setsid sleep 120 </dev/null >/dev/null 2>&1 & echo "$!"' > orphan.pid
+  sh -c 'setsid env -i sleep 120 </dev/null >/dev/null 2>&1 & echo "$!"' > orphan.pid
 fi
 `));
     const pidFile = join(work, "orphan.pid");
     const orphan = () => readlinkSync(`/proc/${Number(readFileSync(pidFile, "utf8"))}/cwd`);
-    start(30, { program: false, args: ["--profile", "agy"] });
+    // The orphan drops its environment and its parent exits at once: only the worker as child subreaper
+    // (ts/proc-tree.ts) still has it, as its own child.
+    const parentOfOrphan = () => {
+      const stat = readFileSync(`/proc/${Number(readFileSync(pidFile, "utf8"))}/stat`, "utf8");
+      return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+    };
+    const { worker } = start(30, { program: false, args: ["--profile", "agy"] });
     cleanup.push(() => {
       try { if (orphan() === work) process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL"); }
       catch { /* the fixture is gone */ }
@@ -261,6 +267,7 @@ fi
     broker.assign(ACTOR, "orphan", "hold");
     await until(() => requests("session/prompt").length === 1, "the prompt");
     expect(orphan()).toBe(work);
+    await until(() => parentOfOrphan() === worker.pid, "the orphan to be reparented to the worker");
     broker.stopTicket("orphan");
     expect((await finished("orphan")).body).toMatchObject({ status: "failed", result: "Stopped by operator" });
     expect(() => orphan()).toThrow();

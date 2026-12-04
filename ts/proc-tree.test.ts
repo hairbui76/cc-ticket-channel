@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ProcTree } from "./proc-tree";
+import { isSubreaper, ProcTree } from "./proc-tree";
 
 test.skipIf(process.platform !== "linux")("stop finds a setsid grandchild and a reparented loop, leaving an unrelated process alive", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ticket-proc-tree-"));
@@ -19,7 +19,7 @@ test.skipIf(process.platform !== "linux")("stop finds a setsid grandchild and a 
       while :; do sleep 1; done
     '
     exec sleep 120
-  `], { cwd: dir, env: tree.env(process.env) });
+  `], { cwd: dir, env: tree.env(process.env), detached: true } as Parameters<typeof Bun.spawn>[1]); // As every root is spawned.
   tree.attach(root.pid);
 
   const fixturePids = () => readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(Number).filter(pid => {
@@ -121,5 +121,110 @@ while :; do sleep 0.05; done
     expect(alive(stubborn.bwrapPid) || alive(stubborn.sessionPid)).toBe(false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** The state letter of a pid (Z for a zombie), or undefined once it is gone. */
+function stateOf(pid: number): string | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2)[0];
+  } catch { return undefined; }
+}
+const running = (pid: number) => { const state = stateOf(pid); return state !== undefined && state !== "Z"; };
+async function waitFor(test: () => boolean, what: string, ms = 3000) {
+  const deadline = performance.now() + ms;
+  while (!test()) {
+    if (performance.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    await Bun.sleep(10);
+  }
+}
+
+test("never reads /proc/<pid>/environ", () => {
+  // The old ProcTree matched any same-uid process whose /proc/<pid>/environ held its tag.
+  expect(readFileSync(join(import.meta.dir, "proc-tree.ts"), "utf8")).not.toMatch(/\/environ\b/);
+});
+
+test.skipIf(process.platform !== "linux")("a process outside the tree that carries the same tag survives stop", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ticket-proc-tree-tag-"));
+  const tree = new ProcTree(() => {}, "shared-tag");
+  // Started before the tree, detached and orphaned at once: it carries the tree's tag in its environment.
+  const outsider = Bun.spawn(["sh", "-c", 'setsid sh -c \'echo "$$" > outsider.pid; exec sleep 120\' </dev/null >/dev/null 2>&1 &'],
+    { cwd: dir, env: tree.env(process.env) });
+  await outsider.exited;
+  await waitFor(() => existsSync(join(dir, "outsider.pid")) && readFileSync(join(dir, "outsider.pid"), "utf8").trim() !== "", "the outsider");
+  const pid = Number(readFileSync(join(dir, "outsider.pid"), "utf8"));
+  await Bun.sleep(20);
+  const root = Bun.spawn(["sleep", "120"], { env: tree.env(process.env), detached: true } as Parameters<typeof Bun.spawn>[1]);
+  tree.attach(root.pid);
+  try {
+    expect(running(pid)).toBe(true);
+    await tree.stop(100, root.exited);
+    await root.exited;
+    expect(running(pid)).toBe(true);
+  } finally {
+    try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    root.kill("SIGKILL");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform !== "linux")("the worker is a child subreaper: an immediate double fork with a scrubbed environment is found and reaped", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ticket-proc-tree-reaper-"));
+  const tree = new ProcTree();
+  expect(isSubreaper()).toBe(true);
+  // setsid -f: the forking parent exits at once, before any scan; env -i drops every marker; the
+  // second one (nohup-like, no setsid) keeps the session's id.
+  const root = Bun.spawn(["sh", "-c", `
+    setsid -f env -i sh -c 'echo "$$" > leader.pid; exec sleep 120' </dev/null >/dev/null 2>&1
+    sh -c 'env -i sh -c "echo \\$\\$ > member.pid; exec sleep 120" </dev/null >/dev/null 2>&1 &'
+    exec sleep 120
+  `], { cwd: dir, env: tree.env(process.env), detached: true } as Parameters<typeof Bun.spawn>[1]);
+  tree.attach(root.pid);
+  const pidFrom = (name: string) => existsSync(join(dir, name)) ? Number(readFileSync(join(dir, name), "utf8")) : 0;
+  const parentOf = (pid: number) => {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+  };
+  try {
+    await waitFor(() => pidFrom("leader.pid") > 0 && pidFrom("member.pid") > 0, "the escaped processes");
+    const leader = pidFrom("leader.pid");
+    const member = pidFrom("member.pid");
+    // Both were reparented to this process (the subreaper), not to init.
+    await waitFor(() => parentOf(leader) === process.pid && parentOf(member) === process.pid, "the reparenting");
+    await tree.stop(100, root.exited);
+    await root.exited;
+    expect(running(leader)).toBe(false);
+    expect(running(member)).toBe(false);
+    // The orphan outside the worker's and the leader's sessions is reaped (no zombie left); the session
+    // leader may be one Bun spawned itself, so it is never reaped here.
+    expect(stateOf(member)).toBeUndefined();
+  } finally {
+    for (const name of ["leader.pid", "member.pid"]) if (pidFrom(name)) try { process.kill(pidFrom(name), "SIGKILL"); } catch { /* gone */ }
+    root.kill("SIGKILL");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform !== "linux")("a child of the worker it spawned itself (its own session, or a detached one started before the tree) is never taken", async () => {
+  const tree = new ProcTree();
+  const helper = Bun.spawn(["sleep", "120"]);
+  const detachedHelper = Bun.spawn(["sleep", "120"], { detached: true } as Parameters<typeof Bun.spawn>[1]);
+  await Bun.sleep(20);
+  const root = Bun.spawn(["sleep", "120"], { env: tree.env(process.env), detached: true } as Parameters<typeof Bun.spawn>[1]);
+  tree.attach(root.pid);
+  try {
+    await tree.stop(100, root.exited);
+    expect(running(helper.pid)).toBe(true);
+    expect(running(detachedHelper.pid)).toBe(true);
+    // Bun still owns their exit status: it reports them normally.
+    helper.kill("SIGKILL");
+    detachedHelper.kill("SIGKILL");
+    expect(await helper.exited).not.toBe(0);
+    expect(await detachedHelper.exited).not.toBe(0);
+  } finally {
+    helper.kill("SIGKILL");
+    detachedHelper.kill("SIGKILL");
+    root.kill("SIGKILL");
   }
 });

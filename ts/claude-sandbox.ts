@@ -1,28 +1,47 @@
 // The Claude worker's session sandbox (Goal 11 b): every headless `claude -p` session runs inside
 // bubblewrap. The host filesystem stays visible (`--bind / /`) so the session works in the project as
-// before, but the credentials and state of the other agents and of the worker itself are masked:
-// - private directories become empty tmpfs mounts, private files become /dev/null;
+// before, but the credentials and state of the other agents and of the worker itself are masked, and
+// nothing that runs later OUTSIDE the sandbox can be changed from inside it:
+// - private directories become empty tmpfs mounts, private files an empty read-only file; the other agents'
+//   config dirs (~/.claude, ~/.codex, ~/.gemini, ~/.gnupg, ~/.config/ticket-channel) are masked even
+//   when they do not exist yet, so a session cannot create them on the host;
 // - the worker's own CLAUDE_CONFIG_DIR is bound back in (it lies inside the masked ~/.ticket-channel);
-// - every existing ~/.claude.json* (the config and its backups, found by name) becomes /dev/null;
-// - the shell setup, ~/.local (the claude binary), ~/.config/systemd, the runtime, ~/.ssh (the push key,
-//   config and known_hosts) and ~/.config/ticket-test (the test DB URL) are read-only;
+// - every existing ~/.claude.json* (the config and its backups, found by name) is masked like a file;
+// - ~/.ssh is an empty read-only tmpfs that holds only ~/.ssh/config, known_hosts and the GitHub push
+//   key pair (the IdentityFile of the github.com Host block in ~/.ssh/config), all read-only;
+// - every shell and login startup file (STARTUP_FILES, STARTUP_DIRS: ~/.bashrc, ~/.profile,
+//   ~/.config/environment.d, ~/.gitconfig, ...) is read-only; a missing one gets a read-only placeholder
+//   (the empty file, or an empty read-only tmpfs for a directory). bwrap leaves that placeholder on the host
+//   as an empty file or directory, so a session can never create the real one;
+// - in every git repository directly under HOME or the working directory (and in those two), the
+//   common git dir's hooks/, info/, config and config.worktree are read-only, as are each worktree's
+//   commondir and config.worktree and the .git pointer files of worktrees there: the Codex workers run
+//   git outside any sandbox in these repos;
+// - every directory between HOME (or the working directory) and a protected path is bound onto itself
+//   ("pinned"): a mount point cannot be renamed or removed, so a session cannot move ~/.config or
+//   ~/repo/.git aside and recreate it with its own content. A protected path reached through a
+//   symbolic link cannot be pinned: the layout refuses it (fail closed);
+// - ~/.local (the claude binary), ~/.bun/bin, ~/ctc-runtime and ~/.config/ticket-test are read-only;
 // - new PID, IPC, UTS and cgroup namespaces, a fresh /proc, /dev and /tmp; /run/user is empty;
 // - an allow-listed environment (sessionEnvAllow): no TICKET_*, no agent sockets, no other secrets.
+// Readable on purpose: ~/.config/ticket-test (the TEST database URL, for the test suites) and the
+// session's own Claude credential (claude needs it). Every lookup error fails closed: a path the layout
+// cannot inspect stops the session instead of losing its mask.
 // systemd user-unit sandboxing fails silently on these VMs (AppArmor restricts unprivileged user
 // namespaces); bwrap works only with the AppArmor profile /etc/apparmor.d/bwrap (see
 // deploy/systemd/README.md). preflight() checks the real sandbox before the worker takes tickets, with
-// canary files it creates and removes itself (selfCheck): it never opens, reads or lists a real secret
-// (the layout only lists the names in HOME, to find ~/.claude.json*, and the stale-canary sweep only
-// the names in the canary directories, keeping those with CANARY_PREFIX).
+// canary files it creates and removes itself (selfCheck): it never opens, reads or lists a real secret.
+// The layout lists names only (in HOME, the working directory and git dirs) and lstats paths; the one
+// file it reads is ~/.ssh/config, for the github.com IdentityFile.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { accessSync, constants, lstatSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, type Stats, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /** The worker exits with this status when the sandbox is required but does not work (not retried by systemd). */
 export const EXIT_SANDBOX_UNAVAILABLE = 5;
 export const DEFAULT_BWRAP = "/usr/bin/bwrap";
-/** ProcTree's marker variable (ts/proc-tree.ts): it must reach the session so stop() finds its processes. */
+/** ProcTree's session tag variable (ts/proc-tree.ts); it is passed to the session as before. */
 export const PROC_TREE_MARKER = "CLAUDE_WORKER_SESSION_TAG";
 
 /** Directories under HOME that become empty tmpfs mounts, then the state dir. */
@@ -34,21 +53,47 @@ const HIDDEN_HOME_DIRS_AFTER_STATE = [
   ".cache/claude", ".cache/claude-cli-nodejs", ".cache/antigravity", ".cache/rclone",
   "agy-staging", "staging",
 ] as const;
-/** Files under HOME replaced by /dev/null. */
+/**
+ * Hidden dirs masked even when they do not exist (bwrap then leaves an empty directory on the host):
+ * the other agents' configs can run commands (hooks, notify, MCP servers, pinentry), and the env files
+ * in ~/.config/ticket-channel configure the units.
+ */
+const HIDDEN_EVEN_IF_MISSING = new Set<string>([".claude", ".codex", ".gemini", ".gnupg", ".config/ticket-channel"]);
+/** Files under HOME masked by the empty file (EMPTY_FILE). */
 const HIDDEN_HOME_FILES = [
   ".claude.json", ".claude.json.backup", ".google_authenticator", ".bash_history", ".viminfo",
-  ".ssh/ticket_tunnel", ".ssh/ticket_tunnel.pub", ".ssh/authorized_keys",
 ] as const;
-/** Every entry in HOME whose name starts with this is replaced by /dev/null (~/.claude.json and its backups). */
+/** Every entry in HOME whose name starts with this is masked (~/.claude.json and its backups). */
 const HIDDEN_HOME_PREFIX = ".claude.json";
-/** Paths under HOME a session needs but must not change. */
-const READ_ONLY_HOME = [
-  ".local", ".bun/bin", ".gitconfig", ".profile", ".bashrc", ".zshrc", ".config/systemd", "ctc-runtime",
-  ".ssh", ".ssh/github_ed25519", ".config/ticket-test",
+/** ~/.ssh: an empty read-only tmpfs (also when missing) holding only SSH_KEPT and the GitHub key pair. */
+const SSH_DIR = ".ssh";
+const SSH_KEPT = ["config", "known_hosts"] as const;
+/** Paths under HOME a session needs but must not change (only when they exist). */
+const READ_ONLY_HOME = [".local", ".bun/bin", "ctc-runtime", ".config/ticket-test"] as const;
+/**
+ * Shell, login and tool startup files: read-only, or a read-only empty placeholder when missing.
+ * They run (or configure what runs) outside the sandbox: at the next login, in the units' manager
+ * environment, in git, bun and npm.
+ */
+export const STARTUP_FILES = [
+  ".bashrc", ".bash_profile", ".bash_login", ".profile", ".bash_logout",
+  ".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout",
+  ".pam_environment", ".xprofile", ".xsessionrc",
+  ".gitconfig", ".bunfig.toml", ".config/.bunfig.toml", ".npmrc",
 ] as const;
+/** Startup directories: read-only, or an empty read-only tmpfs when missing. */
+export const STARTUP_DIRS = [".config/environment.d", ".config/autostart", ".config/git", ".config/systemd"] as const;
+/** bash runs the first of these that exists for a login shell. */
+const BASH_LOGIN_CHAIN = [".bash_profile", ".bash_login", ".profile"] as const;
 const LXD_INSTALLER_SOCKET = "/run/lxd-installer.socket";
 /** The system directories sandboxArgs() mounts an empty tmpfs on. */
 const SANDBOX_TMPFS = ["/tmp", "/var/tmp", "/dev/shm", "/run/user"] as const;
+/**
+ * Git settings for every session (GIT_CONFIG_COUNT/KEY/VALUE): the repos' config is read-only, so
+ * `git worktree add -b x origin/y` and `git push` must not try to record an upstream there. Sessions
+ * push without -u.
+ */
+export const SESSION_GIT_CONFIG = [["branch.autoSetupMerge", "false"], ["push.autoSetupRemote", "false"]] as const;
 
 export type SandboxPaths = {
   /** The worker's HOME (the real one; the session keeps it as HOME). */
@@ -61,27 +106,70 @@ export type SandboxPaths = {
   tokenFile?: string;
   /** The session's working directory. */
   cwd: string;
-  /** Extra paths to mask (directories become empty, files /dev/null). */
+  /** Extra paths to mask (directories become empty, files the empty file). */
   hide?: string[];
   /** The bwrap binary, /usr/bin/bwrap by default. */
   bwrap?: string;
 };
 
+/**
+ * The empty read-only file in the state dir that masks hidden files and fills placeholders. A bind of
+ * /dev/null cannot be opened inside the sandbox (bwrap mounts it nodev), so a mask of it would only be
+ * unreadable; this one reads as empty, which the preflight can prove. The state dir is hidden from the
+ * sessions, so none can change it.
+ */
+export const EMPTY_FILE = "sandbox-empty";
+
 /** What a session sees: the masks, the paths bound back in, and the read-only ones (all real paths). */
 export type SandboxLayout = {
+  /** The mask source: EMPTY_FILE in the state dir (an empty regular file, mode 0444). */
+  empty: string;
   maskedDirs: string[];
   maskedFiles: string[];
   claudeHome: string;
+  /** ~/.ssh (a read-only tmpfs) and the files bound into it: source (real path) onto path. */
+  ssh: { dir: string; kept: { source: string; path: string }[] };
   readOnly: string[];
+  /** Missing protected files: the empty file bound read-only (bwrap leaves an empty file on the host). */
+  placeholderFiles: string[];
+  /** Missing protected directories: an empty read-only tmpfs (bwrap leaves an empty directory on the host). */
+  placeholderDirs: string[];
+  /**
+   * Directories bound onto themselves, shallowest first, so that nothing below them can be moved aside
+   * (a missing one is an empty tmpfs).
+   */
+  pins: string[];
   cwd: string;
 };
 
-/** The real path of an existing file or directory, or undefined. Never follows into its contents. */
-function existing(path: string): string | undefined {
-  try { return realpathSync(path); } catch { return undefined; }
+const MISSING = new Set(["ENOENT", "ENOTDIR"]);
+const codeOf = (error: unknown) => (error as NodeJS.ErrnoException).code ?? "error";
+
+/** lstat (never follows a link): undefined when the path does not exist, an Error naming it on any other failure. */
+function lstatOrMissing(path: string): Stats | undefined {
+  try { return lstatSync(path); } catch (error) {
+    if (MISSING.has(codeOf(error))) return undefined;
+    throw new Error(`The sandbox cannot look up ${path}: ${codeOf(error)}`);
+  }
 }
 
-const isDir = (path: string) => statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+/** The real path of an existing path, or undefined when it does not exist; any other error fails closed. */
+function existing(path: string): string | undefined {
+  try { return realpathSync(path); } catch (error) {
+    if (MISSING.has(codeOf(error))) return undefined;
+    throw new Error(`The sandbox cannot resolve ${path}: ${codeOf(error)}`);
+  }
+}
+
+/** A directory, not a link to one (lstat: existence and type only). */
+const isDir = (path: string) => lstatOrMissing(path)?.isDirectory() === true;
+
+/** The entry names in dir (names only: nothing is opened); fails closed. */
+function names(dir: string): string[] {
+  try { return readdirSync(dir); } catch (error) {
+    throw new Error(`The sandbox cannot list the names in ${dir}: ${codeOf(error)}`);
+  }
+}
 
 /** path is base or lies below it. */
 export function within(path: string, base: string): boolean {
@@ -92,44 +180,188 @@ function unique(paths: string[]): string[] {
   return paths.filter((path, index) => paths.indexOf(path) === index);
 }
 
+const defined = <T>(value: T | undefined): value is T => value !== undefined;
+
+/** The directories strictly between base and path (shallowest first); [] when path is not below base. */
+function between(base: string, path: string): string[] {
+  if (path === base || !within(path, base)) return [];
+  const parts = relative(base, path).split(sep);
+  return parts.slice(0, -1).map((_, index) => join(base, ...parts.slice(0, index + 1)));
+}
+
+/**
+ * Check that path can be protected from base down: no component below base (the path included) is a
+ * symbolic link, since a link cannot be made a mount point and a session could replace it. Returns the
+ * path's lstat, or undefined when it (or a directory above it) does not exist.
+ */
+function protectable(base: string, path: string): Stats | undefined {
+  for (const component of [...between(base, path), path]) {
+    const stat = lstatOrMissing(component);
+    if (!stat) return undefined;
+    if (stat.isSymbolicLink()) throw new Error(`The sandbox cannot protect ${path}: ${component} is a symbolic link`);
+  }
+  return lstatOrMissing(path);
+}
+
+/**
+ * EMPTY_FILE in the state dir: created (mode 0444) when missing, and replaced when it is anything but an
+ * empty regular file of this uid with one link. Fails closed.
+ */
+function emptyFile(stateDir: string): string {
+  const path = join(stateDir, EMPTY_FILE);
+  const good = (stat: Stats | undefined) => stat !== undefined && stat.isFile() && stat.size === 0 && stat.nlink === 1
+    && (process.getuid === undefined || stat.uid === process.getuid());
+  try {
+    const stat = lstatOrMissing(path);
+    if (good(stat)) return path;
+    if (stat) unlinkSync(path);
+    writeFileSync(path, "", { flag: "wx", mode: 0o444 });
+  } catch (error) {
+    throw new Error(`The sandbox cannot prepare its empty mask file ${path}: ${error instanceof Error && error.message.startsWith("The sandbox") ? error.message : codeOf(error)}`);
+  }
+  if (!good(lstatOrMissing(path))) throw new Error(`The sandbox cannot prepare its empty mask file ${path}`);
+  return path;
+}
+
 /** The names in HOME that start with HIDDEN_HOME_PREFIX, sorted (names only: nothing is opened). */
 function prefixedHomeEntries(home: string): string[] {
-  let names: string[];
-  try { names = readdirSync(home); } catch { return []; }
-  return names.filter(name => name.startsWith(HIDDEN_HOME_PREFIX)).sort();
+  return names(home).filter(name => name.startsWith(HIDDEN_HOME_PREFIX)).sort();
+}
+
+/** Expand ~ and %d (HOME) in an ssh_config path; undefined for any other token or a relative path. */
+function sshPath(value: string, home: string): string | undefined {
+  const unquoted = value.replace(/^"(.*)"$/, "$1");
+  const expanded = unquoted.replace(/^~(?=\/|$)/, home).replace(/%d/g, home);
+  if (/%[^%]/.test(expanded.replace(/%%/g, ""))) return undefined;
+  const path = expanded.replace(/%%/g, "%");
+  return isAbsolute(path) ? resolve(path) : undefined;
+}
+
+/**
+ * The github.com IdentityFile(s) and UserKnownHostsFile(s) in ssh_config text: from the Host blocks
+ * that name github.com as a pattern or as their HostName (case ignored). Global options, Match blocks
+ * and Include are not followed.
+ */
+export function githubSshFiles(text: string, home: string): { identities: string[]; knownHosts: string[] } {
+  type Block = { patterns: string[]; hostName?: string; identities: string[]; knownHosts: string[] };
+  const blocks: Block[] = [];
+  let current: Block | undefined;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const match = /^(\S+?)(?:\s*=\s*|\s+)(.+)$/.exec(line);
+    if (!match) continue;
+    const key = match[1].toLowerCase();
+    const values = match[2].trim().split(/\s+/);
+    if (key === "host") blocks.push(current = { patterns: values.map(value => value.toLowerCase()), identities: [], knownHosts: [] });
+    else if (key === "match") current = undefined;
+    else if (!current) continue;
+    else if (key === "hostname") current.hostName ??= values[0].replace(/^"(.*)"$/, "$1").toLowerCase();
+    else if (key === "identityfile") current.identities.push(match[2].trim());
+    else if (key === "userknownhostsfile") current.knownHosts.push(...values);
+  }
+  const github = blocks.filter(block => block.patterns.includes("github.com") || block.hostName === "github.com");
+  const paths = (values: string[]) => unique(values.map(value => sshPath(value, home)).filter(defined));
+  return { identities: paths(github.flatMap(block => block.identities)), knownHosts: paths(github.flatMap(block => block.knownHosts)) };
+}
+
+/** The git common dirs (and worktree pointer files) a layout protects: see protectGit(). */
+type GitTargets = { readOnly: string[]; placeholderFiles: string[]; placeholderDirs: string[] };
+
+/**
+ * In root and in each directory directly below it (names only, lstat only): a `.git` directory is a
+ * common git dir: its hooks/ and info/ (directories), config and config.worktree (files) are protected
+ * (a placeholder when missing), and so is each existing worktrees/<name>/config.worktree and commondir.
+ * A `.git` file (a worktree's pointer to its git dir) is protected as it is. A `.git` link fails closed.
+ */
+function gitTargets(root: string, skip: (path: string) => boolean): GitTargets {
+  const targets: GitTargets = { readOnly: [], placeholderFiles: [], placeholderDirs: [] };
+  const candidates = [root, ...names(root).map(name => join(root, name)).filter(path => !skip(path) && isDir(path))];
+  for (const dir of candidates) {
+    const git = join(dir, ".git");
+    const stat = lstatOrMissing(git);
+    if (!stat || skip(git)) continue;
+    if (stat.isSymbolicLink()) throw new Error(`The sandbox cannot protect the git dir ${git}: it is a symbolic link`);
+    if (stat.isFile()) { targets.readOnly.push(git); continue; }
+    if (!stat.isDirectory()) continue;
+    for (const name of ["hooks", "info"]) (isDir(join(git, name)) ? targets.readOnly : targets.placeholderDirs).push(join(git, name));
+    for (const name of ["config", "config.worktree"]) (lstatOrMissing(join(git, name)) ? targets.readOnly : targets.placeholderFiles).push(join(git, name));
+    if (!isDir(join(git, "worktrees"))) continue;
+    for (const name of names(join(git, "worktrees"))) {
+      for (const file of ["config.worktree", "commondir"]) {
+        const path = join(git, "worktrees", name, file);
+        if (lstatOrMissing(path)) targets.readOnly.push(path);
+      }
+    }
+  }
+  return targets;
 }
 
 /**
  * Resolve the layout and refuse the ones the masks cannot protect. Throws an Error that names the path
- * (never a file's contents).
+ * (never a file's contents). Every lookup error fails closed.
  */
 export function sandboxLayout(paths: SandboxPaths): SandboxLayout {
-  const home = resolve(paths.home);
+  const home = existing(resolve(paths.home));
+  if (!home || !isDir(home)) throw new Error(`The home directory ${paths.home} does not exist`);
   for (const entry of paths.hide ?? []) {
     if (!isAbsolute(entry)) throw new Error(`Sandbox hide path must be absolute: ${entry}`);
   }
+  const homeDirs = [...HIDDEN_HOME_DIRS, "", ...HIDDEN_HOME_DIRS_AFTER_STATE];
+  // The built-in masks under HOME must not be reached through a link; the missing ones that matter
+  // are masked all the same (their mount point becomes an empty directory on the host).
+  const stateDir = existing(resolve(paths.stateDir));
+  if (!stateDir || !isDir(stateDir)) throw new Error(`The state directory ${paths.stateDir} does not exist`);
+  const empty = join(stateDir, EMPTY_FILE);
   const masks = unique([
-    ...HIDDEN_HOME_DIRS.map(name => join(home, name)),
-    resolve(paths.stateDir),
-    ...HIDDEN_HOME_DIRS_AFTER_STATE.map(name => join(home, name)),
-    ...(paths.hide ?? []).map(entry => resolve(entry)),
-  ].map(existing).filter((path): path is string => path !== undefined));
+    ...homeDirs.flatMap(name => {
+      if (name === "") return [stateDir];
+      const path = join(home, name);
+      const stat = protectable(home, path);
+      return stat ? [path] : HIDDEN_EVEN_IF_MISSING.has(name) ? [path] : [];
+    }),
+    ...(paths.hide ?? []).map(entry => existing(resolve(entry))).filter(defined),
+  ]);
   for (const mask of masks) {
-    if (mask === "/" || mask === existing(home)) throw new Error(`The sandbox cannot hide ${mask === "/" ? "/" : "the home directory"}`);
+    if (mask === "/" || mask === home) throw new Error(`The sandbox cannot hide ${mask === "/" ? "/" : "the home directory"}`);
   }
-  // Directories become tmpfs; a listed directory that is a file (or the reverse) is masked by type.
-  const maskedDirs = masks.filter(isDir);
-  const fileMasks = masks.filter(path => !isDir(path));
+  // Directories (and the missing ones) become tmpfs; a listed directory that is a file is masked as a file.
+  const isFileMask = (path: string) => { const stat = lstatOrMissing(path); return stat !== undefined && !stat.isDirectory(); };
+  const maskedDirs = masks.filter(path => !isFileMask(path));
+  const fileMasks = masks.filter(isFileMask);
   const files = unique([
     ...fileMasks,
-    ...unique([...HIDDEN_HOME_FILES, ...prefixedHomeEntries(home)]).map(name => existing(join(home, name)))
-      .filter((path): path is string => path !== undefined),
+    ...unique([...HIDDEN_HOME_FILES, ...prefixedHomeEntries(home)]).map(name => existing(join(home, name))).filter(defined),
   ]);
-  const extraDirs = files.filter(isDir);
-  maskedDirs.push(...extraDirs.filter(path => !maskedDirs.includes(path)));
+  maskedDirs.push(...files.filter(path => isDir(path) && !maskedDirs.includes(path)));
   const maskedFiles = files.filter(path => !isDir(path));
   const token = paths.tokenFile === undefined ? undefined : existing(paths.tokenFile);
   if (token && !maskedDirs.some(dir => within(token, dir)) && !maskedFiles.includes(token)) maskedFiles.push(token);
+
+  // ~/.ssh: a tmpfs (also when missing) with config, known_hosts and the GitHub key pair bound in.
+  const sshDir = join(home, SSH_DIR);
+  const sshStat = protectable(home, sshDir);
+  if (sshStat && !sshStat.isDirectory()) throw new Error(`The sandbox cannot protect ${sshDir}: it is not a directory`);
+  const kept: { source: string; path: string }[] = [];
+  const keep = (path: string) => {
+    if (kept.some(entry => entry.path === path)) return;
+    const stat = lstatOrMissing(path);
+    if (!stat) return;
+    const source = existing(path);
+    if (source && !isDir(source)) kept.push({ source, path });
+  };
+  if (sshStat) {
+    for (const name of SSH_KEPT) keep(join(sshDir, name));
+    const config = join(sshDir, "config");
+    if (lstatOrMissing(config)?.isFile()) {
+      let text: string;
+      try { text = readFileSync(config, "utf8"); } catch (error) { throw new Error(`The sandbox cannot read ${config}: ${codeOf(error)}`); }
+      const github = githubSshFiles(text, home);
+      for (const key of github.identities) { keep(key); keep(`${key}.pub`); }
+      for (const file of github.knownHosts) keep(file);
+    }
+  }
+  if (!maskedDirs.includes(sshDir)) maskedDirs.push(sshDir);
 
   const claudeHome = existing(paths.claudeHome);
   if (!claudeHome || !isDir(claudeHome)) throw new Error(`The Claude config directory ${paths.claudeHome} does not exist`);
@@ -145,26 +377,81 @@ export function sandboxLayout(paths: SandboxPaths): SandboxLayout {
   if (emptied) throw new Error(`The working directory ${cwd} lies inside ${emptied}, which is empty inside the sandbox`);
   // claudeHome is meant to lie inside ~/.ticket-channel or the state dir; any other mask is an error,
   // and so is a mask below it (binding it back in would expose that mask again).
-  const reexposed = unique([existing(join(home, ".ticket-channel")), existing(resolve(paths.stateDir))]
-    .filter((path): path is string => path !== undefined));
+  const reexposed = unique([existing(join(home, ".ticket-channel")), stateDir].filter(defined));
+  if (!within(empty, stateDir) || hidden.every(mask => !within(empty, mask))) throw new Error(`The empty mask file ${empty} is not hidden`);
   const covering = hidden.find(mask => within(claudeHome, mask) && !(reexposed.includes(mask) && claudeHome !== mask));
   if (covering) throw new Error(`The Claude config directory ${claudeHome} lies inside the hidden path ${covering}`);
   const below = hidden.find(mask => mask !== claudeHome && within(mask, claudeHome));
   if (below) throw new Error(`The Claude config directory ${claudeHome} contains the hidden path ${below}`);
   if (token && within(token, claudeHome)) throw new Error(`The token file ${token} lies inside the Claude config directory ${claudeHome}`);
-  if (within(existing(home) ?? home, claudeHome)) throw new Error("The Claude config directory must not contain the home directory");
+  if (within(home, claudeHome)) throw new Error("The Claude config directory must not contain the home directory");
 
-  // A read-only path inside a mask would expose it again: skip it; so is one inside another read-only
-  // path (~/.ssh/github_ed25519 is listed for the case where it is a link out of ~/.ssh).
-  const candidates = unique(READ_ONLY_HOME.map(name => existing(join(home, name)))
-    .filter((path): path is string => path !== undefined && !inside(path)));
-  const readOnly = candidates.filter(path => !candidates.some(other => other !== path && within(path, other)));
-  return { maskedDirs, maskedFiles, claudeHome, readOnly, cwd };
+  // An empty ~/.bash_profile placeholder would hide ~/.bash_login or ~/.profile from bash login shells.
+  const chain = BASH_LOGIN_CHAIN.map(name => ({ name, stat: protectable(home, join(home, name)) }));
+  const read = chain.find(entry => entry.stat);
+  if (read && read.name !== chain[0].name) {
+    throw new Error(`${join(home, chain[0].name)} does not exist: the sandbox would leave an empty read-only placeholder there, `
+      + `which hides ${join(home, read.name)} from bash login shells. Create ${join(home, chain[0].name)} first, `
+      + `for example with the line ". ~/${read.name}" (deploy/systemd/README.md, Claude session sandbox)`);
+  }
+
+  // Read-only paths and placeholders. A path inside a mask stays hidden (binding it would expose it);
+  // one inside another read-only path is covered by it.
+  const readOnly: string[] = [];
+  const placeholderFiles: string[] = [];
+  const placeholderDirs: string[] = [];
+  const pinBases = new Map<string, string>();
+  const protect = (base: string, path: string, kind: "file" | "dir" | "optional") => {
+    if (inside(path)) return;
+    const stat = protectable(base, path);
+    if (stat) {
+      if (kind === "dir" && !stat.isDirectory()) throw new Error(`The sandbox cannot protect ${path}: it is not a directory`);
+      if (kind === "file" && stat.isDirectory()) throw new Error(`The sandbox cannot protect ${path}: it is a directory`);
+      readOnly.push(path);
+    } else if (kind === "file") placeholderFiles.push(path);
+    else if (kind === "dir") placeholderDirs.push(path);
+    else return;
+    pinBases.set(path, base);
+  };
+  for (const name of READ_ONLY_HOME) protect(home, join(home, name), "optional");
+  for (const name of STARTUP_FILES) protect(home, join(home, name), "file");
+  for (const name of STARTUP_DIRS) protect(home, join(home, name), "dir");
+  // Git: the repos directly under the working directory and HOME, and those two themselves.
+  const covered = (path: string) => inside(path) !== undefined || readOnly.some(other => other !== path && within(path, other));
+  for (const root of unique([cwd, home])) {
+    const git = gitTargets(root, covered);
+    const base = within(root, home) ? home : root;
+    for (const path of git.readOnly) protect(base, path, "optional");
+    for (const path of git.placeholderFiles) protect(base, path, "file");
+    for (const path of git.placeholderDirs) protect(base, path, "dir");
+  }
+  const finalReadOnly = unique(readOnly).filter(path => !readOnly.some(other => other !== path && within(path, other)));
+  const finalFiles = unique(placeholderFiles).filter(path => !covered(path));
+  const finalDirs = unique(placeholderDirs).filter(path => !covered(path));
+
+  // Pins: every directory between a protected path (or a mask under HOME) and its base, unless it is
+  // itself a mount point of the layout or lies inside a mask or a read-only path.
+  const mounted = new Set([...maskedDirs, ...maskedFiles, claudeHome, ...finalReadOnly, ...finalFiles, ...finalDirs]);
+  const pinned = unique([
+    ...[...finalReadOnly, ...finalFiles, ...finalDirs].flatMap(path => between(pinBases.get(path) ?? home, path)),
+    ...hidden.filter(mask => within(mask, home)).flatMap(mask => between(home, mask)),
+  ]).filter(dir => !mounted.has(dir) && !inside(dir) && !finalReadOnly.some(path => within(dir, path)));
+  for (const dir of pinned) if (lstatOrMissing(dir)?.isSymbolicLink()) throw new Error(`The sandbox cannot pin ${dir}: it is a symbolic link`);
+  const pins = pinned.sort((a, b) => a.split("/").length - b.split("/").length || (a < b ? -1 : a > b ? 1 : 0));
+
+  if (within(empty, claudeHome)) throw new Error(`The empty mask file ${empty} lies inside the Claude config directory ${claudeHome}`);
+  // Last, once every check passed: a refused layout leaves nothing behind.
+  emptyFile(stateDir);
+  return { empty, maskedDirs, maskedFiles, claudeHome, ssh: { dir: sshDir, kept }, readOnly: finalReadOnly,
+    placeholderFiles: finalFiles, placeholderDirs: finalDirs, pins, cwd };
 }
 
 /**
- * The bwrap argv up to and including `--`; append the command and its arguments. Only existing paths
- * are mounted on: with `--bind / /`, bwrap would create a missing mount point on the host.
+ * The bwrap argv up to and including `--`; append the command and its arguments. The order matters:
+ * bwrap binds from the host's view, so the pins come first, then the masks on top of them, the config
+ * dir, ~/.ssh's kept files, the read-only paths (re-applying a mask below one) and the placeholders.
+ * A missing pinned directory is an empty tmpfs; placeholders and masks of missing paths leave an empty
+ * file or directory on the host (the mount point bwrap creates).
  */
 export function sandboxArgs(paths: SandboxPaths): string[] {
   const layout = sandboxLayout(paths);
@@ -173,20 +460,33 @@ export function sandboxArgs(paths: SandboxPaths): string[] {
     "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
     "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
   ];
-  for (const dir of ["/var/tmp", "/dev/shm", "/run/user"]) if (dir === "/dev/shm" || isDir(dir)) args.push("--tmpfs", dir);
-  if (existsSync(LXD_INSTALLER_SOCKET)) args.push("--ro-bind", "/dev/null", LXD_INSTALLER_SOCKET);
+  for (const dir of ["/var/tmp", "/dev/shm", "/run/user"]) {
+    const real = existing(dir);
+    if (dir === "/dev/shm" || (real && isDir(real))) args.push("--tmpfs", dir === "/dev/shm" ? dir : real!);
+  }
+  if (lstatOrMissing(LXD_INSTALLER_SOCKET)) args.push("--ro-bind", layout.empty, LXD_INSTALLER_SOCKET);
+  for (const dir of layout.pins) {
+    // A missing one becomes an empty tmpfs: whatever a session writes there never reaches the host.
+    if (lstatOrMissing(dir)) args.push("--bind", dir, dir);
+    else args.push("--tmpfs", dir);
+  }
   const mask = (path: string, out: string[]) => {
-    if (layout.maskedDirs.includes(path)) out.push("--tmpfs", path);
-    else out.push("--ro-bind", "/dev/null", path);
+    if (path === layout.ssh.dir) out.push("--perms", "0700", "--tmpfs", path);
+    else if (layout.maskedDirs.includes(path)) out.push("--tmpfs", path);
+    else out.push("--ro-bind", layout.empty, path);
   };
   for (const dir of layout.maskedDirs) mask(dir, args);
   for (const file of layout.maskedFiles) mask(file, args);
   args.push("--bind", layout.claudeHome, layout.claudeHome);
+  for (const { source, path } of layout.ssh.kept) args.push("--ro-bind", source, path);
+  args.push("--remount-ro", layout.ssh.dir);
   for (const path of layout.readOnly) {
     args.push("--ro-bind", path, path);
     // bwrap binds from the host view, so a mask below a read-only path must be applied again.
     for (const hidden of [...layout.maskedDirs, ...layout.maskedFiles]) if (hidden !== path && within(hidden, path)) mask(hidden, args);
   }
+  for (const file of layout.placeholderFiles) args.push("--ro-bind", layout.empty, file);
+  for (const dir of layout.placeholderDirs) args.push("--tmpfs", dir, "--remount-ro", dir);
   args.push("--chdir", layout.cwd, "--");
   return args;
 }
@@ -200,13 +500,16 @@ const KEEP = new Set([
 
 /**
  * The session's environment, an allow-list: PATH, HOME, the user and locale, the Claude credential,
- * the proxy and CA settings and ProcTree's marker. Everything else (TICKET_*, CLAUDECODE, SSH_AUTH_SOCK,
- * DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR, INVOCATION_ID, other tokens and keys) is dropped.
+ * the proxy and CA settings and ProcTree's marker, plus the session git settings (SESSION_GIT_CONFIG).
+ * Everything else (TICKET_*, CLAUDECODE, SSH_AUTH_SOCK, DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR,
+ * INVOCATION_ID, GIT_CONFIG_*, other tokens and keys) is dropped.
  */
 export function sessionEnvAllow(env: Record<string, string | undefined>, claudeHome: string): Record<string, string> {
   const kept = Object.entries(env).filter((entry): entry is [string, string] =>
     entry[1] !== undefined && (KEEP.has(entry[0]) || entry[0].startsWith("LC_")));
-  return { ...Object.fromEntries(kept), CLAUDE_CONFIG_DIR: claudeHome, TMPDIR: "/tmp", DISABLE_AUTOUPDATER: "1" };
+  const git = Object.fromEntries([["GIT_CONFIG_COUNT", String(SESSION_GIT_CONFIG.length)],
+    ...SESSION_GIT_CONFIG.flatMap(([key, value], index) => [[`GIT_CONFIG_KEY_${index}`, key], [`GIT_CONFIG_VALUE_${index}`, value]])]);
+  return { ...Object.fromEntries(kept), CLAUDE_CONFIG_DIR: claudeHome, TMPDIR: "/tmp", DISABLE_AUTOUPDATER: "1", ...git };
 }
 
 /** parseArgs option spec for claude-worker.ts to spread into its options. */
@@ -243,7 +546,8 @@ type Check = { kind: "absent" | "masked" | "present" | "writable" | "readonly" |
 
 // Inside the sandbox: the probe opens, creates and tests canaries only, and never prints a path's
 // contents or an environment value, only check numbers. noclobber (set -C): it never truncates a file.
-// The writes run in a subshell: a failed redirection of the special builtin ":" exits dash.
+// The writes run in a subshell: a failed redirection of the special builtin ":" exits dash. A masked
+// canary passes only when it can be read and is empty: a read error is a failure, not zero bytes.
 const PROBE = `
 set -C
 token=$1; shift
@@ -252,7 +556,7 @@ for spec; do
   i=$((i+1)); kind=\${spec%%:*}; p=\${spec#*:}
   case $kind in
     absent) if [ -e "$p" ] || [ -L "$p" ]; then failed="$failed $i"; fi ;;
-    masked) [ "$(head -c 1 -- "$p" 2>/dev/null | wc -c)" -eq 0 ] || failed="$failed $i" ;;
+    masked) [ "$( { head -c 1 -- "$p" || echo unreadable; } 2>/dev/null | wc -c)" -eq 0 ] || failed="$failed $i" ;;
     present) [ "$(head -c 64 -- "$p" 2>/dev/null)" = "$token" ] || failed="$failed $i" ;;
     writable) (: > "$p") 2>/dev/null || failed="$failed $i" ;;
     readonly) if (: > "$p") 2>/dev/null; then failed="$failed $i"; fi ;;
@@ -264,6 +568,7 @@ for spec; do
   esac
 done
 echo "SANDBOX-PROBE:$failed"
+exit 0
 `;
 
 function bwrapMissing(bwrap: string): string | undefined {
@@ -286,8 +591,13 @@ function systemTmpDirs(): string[] {
 function canaryDirs(layout: SandboxLayout): string[] {
   return unique([
     ...layout.maskedDirs, ...systemTmpDirs(), ...layout.maskedFiles.map(file => dirname(file)),
-    layout.cwd, layout.claudeHome, ...layout.readOnly.filter(isDir),
+    layout.cwd, layout.claudeHome, ...readOnlyDirs(layout),
   ]);
+}
+
+/** The read-only directories a probe checks: the existing ones, ~/.ssh and the placeholder dirs. */
+function readOnlyDirs(layout: SandboxLayout): string[] {
+  return unique([...layout.readOnly.filter(isDir), layout.ssh.dir, ...layout.placeholderDirs]);
 }
 
 /**
@@ -365,11 +675,19 @@ class Canaries {
   }
 }
 
+/** A canary is still there (lstat; a failed lookup counts as gone). */
+function present(path: string): boolean {
+  try { return lstatSync(path, { throwIfNoEntry: false }) !== undefined; } catch { return false; }
+}
+
 /** Place the canaries, run the probe in the real sandbox and compare. Throws on a canary error. */
 function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<string, string | undefined>, canaries: Canaries): SandboxCheck {
   const checks: Check[] = [];
-  // A canary in every hidden directory and every system tmpfs: it must not be seen inside.
-  for (const dir of layout.maskedDirs) checks.push({ kind: "absent", path: canaries.place(dir, "-d"), label: `${dir} is visible inside the sandbox` });
+  // A canary in every hidden directory and every system tmpfs: it must not be seen inside. A hidden
+  // directory that does not exist yet has nothing to hide (the mask still keeps it from being created).
+  for (const dir of layout.maskedDirs.filter(dir => lstatSync(dir, { throwIfNoEntry: false }) !== undefined)) {
+    checks.push({ kind: "absent", path: canaries.place(dir, "-d"), label: `${dir} is visible inside the sandbox` });
+  }
   for (const dir of systemTmpDirs()) {
     const path = canaries.tryPlace(dir, "-d");
     if (path) checks.push({ kind: "absent", path, label: `${dir} is visible inside the sandbox` });
@@ -382,7 +700,7 @@ function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<st
   checks.push({ kind: "present", path: canaries.place(layout.cwd, "-c"), label: `the working directory ${layout.cwd} is not readable inside the sandbox` });
   const written = canaries.reserve(layout.claudeHome, "-w");
   checks.push({ kind: "writable", path: written, label: `the Claude config directory ${layout.claudeHome} is not writable inside the sandbox` });
-  for (const dir of layout.readOnly.filter(isDir)) {
+  for (const dir of readOnlyDirs(layout)) {
     checks.push({ kind: "readonly", path: canaries.reserve(dir, "-r"), label: `${dir} is writable inside the sandbox` });
   }
   checks.push(
@@ -400,6 +718,10 @@ function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<st
     return { ok: false, reason: code === "ETIMEDOUT" ? "the sandbox probe timed out after 20 s" : `cannot run ${args[0]}: ${code ?? "error"}` };
   }
   const line = (result.stdout ?? "").split("\n").find(text => text.startsWith("SANDBOX-PROBE:"));
+  if (line !== undefined && result.status !== 0) {
+    // The marker alone is not enough: bwrap or the probe failed after printing it.
+    return { ok: false, reason: `the sandbox probe exited ${result.status ?? result.signal} after its report` };
+  }
   if (line === undefined) {
     // bwrap's own error, such as "setting up uid map: Permission denied" without the AppArmor profile.
     const detail = (result.stderr ?? "").split("\n").find(text => text.trim())?.trim().slice(0, 200);
@@ -409,9 +731,9 @@ function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<st
   const failed = line.slice("SANDBOX-PROBE:".length).trim().split(/\s+/).filter(Boolean).map(Number);
   const reasons = failed.map(index => checks[index - 1]?.label ?? `probe check ${index} failed`);
   // Outside: the canaries are still visible, and the write inside reached the real config dir.
-  const vanished = canaries.placed.filter(path => !existsSync(path));
+  const vanished = canaries.placed.filter(path => !present(path));
   if (vanished.length) reasons.push(`the sandbox canaries ${vanished.join(", ")} disappeared from the host`);
-  if (!failed.includes(checks.findIndex(check => check.path === written) + 1) && !existsSync(written)) {
+  if (!failed.includes(checks.findIndex(check => check.path === written) + 1) && !present(written)) {
     reasons.push(`a write to the Claude config directory ${layout.claudeHome} inside the sandbox did not reach the host`);
   }
   return reasons.length ? { ok: false, reason: reasons.join("; ") } : { ok: true };

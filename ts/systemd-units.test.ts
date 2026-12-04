@@ -43,3 +43,13 @@ test.each(["codex", "claude-worker", "gemini"])("ticket-%s user service configur
   });
   expect(unit.Install).toEqual({ WantedBy: "default.target" });
 });
+
+test("the Claude unit sets TICKET_CLAUDE_SANDBOX=on itself, so a manager environment cannot turn the sandbox off", () => {
+  // systemd: Environment= overrides the manager's environment (environment.d, set-environment);
+  // EnvironmentFile= (the actor's env file) overrides Environment=, and stays the operator's switch.
+  const service = readUnit("claude-worker").Service;
+  expect(service.Environment.split(" ")).toContain("TICKET_CLAUDE_SANDBOX=on");
+  expect(service.EnvironmentFile).toBe("%h/.config/ticket-channel/%i.env");
+  expect(service.ExecStart).not.toContain("--no-sandbox");
+  for (const kind of ["codex", "gemini"]) expect(readUnit(kind).Service.Environment).not.toContain("TICKET_CLAUDE_SANDBOX");
+});
