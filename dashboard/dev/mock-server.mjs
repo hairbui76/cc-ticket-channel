@@ -56,6 +56,9 @@ const actors = {
     account: "documentation-team.shared-workspace.long-address@docs.example.com" },
   "review-4": { online: true, client: "codex-worker", last_seen: start, account: "builds@example.com" },
   "master-codex": { online: true, client: "codex-worker", last_seen: start, account: "master@example.com" },
+  "credits-5": { online: true, client: "codex-worker", last_seen: start, account: "credits@example.com", outOfCredits: true },
+  "quota-6": { online: true, client: "claude-channel", last_seen: start, account: "quota@example.com" },
+  "fable-7": { online: true, client: "claude-channel", last_seen: start, account: "fable@example.com" },
 };
 const workerIds = Object.keys(actors).filter(id => id !== coordinatorId);
 const pins = new Map([
@@ -65,6 +68,9 @@ const pins = new Map([
   ["docs-3", { session: randomUUID(), kind: "channel", pinned_at: start - 4 * 24 * HOUR, last_seen_at: start - 5 * HOUR }],
   ["review-4", { session: randomUUID(), kind: "codex", pinned_at: start - 9 * HOUR, last_seen_at: start }],
   ["master-codex", { session: randomUUID(), kind: "codex", pinned_at: start - 6 * HOUR, last_seen_at: start }],
+  ["credits-5", { session: randomUUID(), kind: "codex", pinned_at: start, last_seen_at: start }],
+  ["quota-6", { session: randomUUID(), kind: "channel", pinned_at: start, last_seen_at: start }],
+  ["fable-7", { session: randomUUID(), kind: "channel", pinned_at: start, last_seen_at: start }],
 ]);
 // Usage reports (POST /v1/usage, spec section 8): the latest per actor, and samples for charts.
 const ago = ms => iso(start - ms);
@@ -85,6 +91,10 @@ const usage = {
   // An API key with a monthly budget: a spend ring.
   "master-codex": { source: "codex-app-server", plan: null, windows: [], spend: { used_usd: 12.4, limit_usd: 50, period: "month" },
     tokens: { input: 900000, output: 300000, total: 1200000, period: "month" }, observed_at: ago(5 * MINUTE) },
+  "quota-6": { source: "claude-statusline", plan: "max", windows: [window("five_hour", "5 hours", 100, 2 * HOUR, 300)],
+    spend: null, tokens: null, observed_at: ago(MINUTE) },
+  "fable-7": { source: "claude-statusline", plan: "max", windows: [window("five_hour", "5 hours", 25, 2 * HOUR, 300),
+    window("seven_day_fable", "7 days · Fable", 100, 2 * 24 * HOUR, 10080)], spend: null, tokens: null, observed_at: ago(MINUTE) },
   // An API key without a limit: a stat figure instead of a ring.
   [coordinatorId]: { source: "claude-statusline", plan: null, windows: [], spend: { used_usd: 3.42, limit_usd: null, period: "session" },
     tokens: null, observed_at: ago(4 * MINUTE) },
@@ -244,6 +254,30 @@ function sessionView(actor) {
 }
 const workerView = id => ({ id, ...presence(id), current_ticket: actors[id].current ?? null, session: sessionView(id), usage: usageView(id) });
 
+/** Assignment rules for the in-memory availability fixtures. */
+function availability(id) {
+  const actor = actors[id];
+  const report = usage[id];
+  const now = Date.now();
+  const stale = report && now - Date.parse(report.observed_at) > 30 * MINUTE;
+  const full = (report?.windows ?? []).filter(w => w.used_percent >= 100 && (!w.resets_at || Date.parse(w.resets_at) > now));
+  const warnings = [];
+  if (stale) warnings.push("Usage report is stale");
+  if (full.some(w => w.id === "seven_day_fable")) warnings.push("Fable quota is at 100%");
+  const quota = full.find(w => w.id !== "seven_day_fable");
+  if (!presence(id).online) {
+    return { available: false, reason: "Offline", kind: "offline", until: null, since: iso(actor.last_seen), warnings };
+  }
+  if (actor.outOfCredits) {
+    return { available: false, reason: "Out of credits", kind: "credits", until: null, since: iso(start), warnings };
+  }
+  if (quota) {
+    return { available: false, reason: `Quota reached (${quota.label})`, kind: "quota", until: quota.resets_at,
+      since: report.observed_at, warnings };
+  }
+  return { available: true, reason: null, kind: "ok", until: null, since: null, warnings };
+}
+
 /** As the broker: one row per account (an actor without one gets its own row if it reported). */
 function accountsView() {
   const rows = new Map();
@@ -258,8 +292,13 @@ function accountsView() {
   }
   return [...rows.values()]
     .sort((a, b) => (a.account === null) - (b.account === null) || (a.account ?? a.actors[0]).localeCompare(b.account ?? b.actors[0]))
-    .map(row => ({ account: row.account, actors: row.actors, usage: row.latest ? usageView(row.latest) : null,
-      observed_at: row.latest ? usage[row.latest].observed_at : null }));
+    .map(row => {
+      const statuses = row.actors.map(availability);
+      const status = statuses.find(entry => entry.available) ?? statuses[0];
+      const warnings = [...new Set(statuses.flatMap(entry => entry.warnings))];
+      return { account: row.account, actors: row.actors, usage: row.latest ? usageView(row.latest) : null,
+        observed_at: row.latest ? usage[row.latest].observed_at : null, ...status, warnings };
+    });
 }
 
 function usageHistory(query) {
@@ -327,7 +366,7 @@ function claim(ticket) {
   }, 8000).unref();
 }
 
-function assign({ id, worker, body }) {
+function assign({ id, worker, body, force }) {
   if (typeof id !== "string" || !ID.test(id)) throw new HttpError(400, "Expected a ticket ID of letters, digits, dot, underscore or dash");
   if (typeof worker !== "string" || !workerIds.includes(worker)) throw new HttpError(400, "Unknown worker");
   if (typeof body !== "string" || !body.trim() || body.length > 8000) throw new HttpError(400, "Expected a body of 1 to 8000 characters");
@@ -336,6 +375,8 @@ function assign({ id, worker, body }) {
     if (existing.worker === worker && existing.body === body) return existing;
     throw new HttpError(409, "Ticket ID already used for another assignment");
   }
+  const status = availability(worker);
+  if (!status.available && force !== true) throw new HttpError(409, `worker unavailable: ${status.reason}`);
   const ticket = { seq: ++seq, id, worker, body, status: "queued", result: null, acknowledged: 0,
     created_at: Date.now(), claimed_at: null, finished_at: null, acked_at: null };
   tickets.set(id, ticket);
@@ -520,7 +561,7 @@ function overview() {
     throughput.push({ hour: iso(from), done: inHour.filter(t => t.status === "done").length,
       failed: inHour.filter(t => t.status === "failed").length });
   }
-  return { counts, workers: workerIds.map(workerView), attention, throughput };
+  return { counts, workers: workerIds.map(id => ({ ...workerView(id), ...availability(id) })), attention, throughput };
 }
 
 function listTickets(query) {

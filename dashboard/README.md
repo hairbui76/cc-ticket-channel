@@ -19,6 +19,14 @@ uses is specified in `docs/superpowers/specs/2026-12-04-postgres-chat-dashboard-
 - Live updates come from `EventSource('/api/stream')`. After a disconnect the page reconnects and
   reloads what it shows.
 
+- Workers and Accounts show assignment blocks from `/api/overview` and `/api/accounts`. Quota
+  reset times use the browser's time zone. Worker presence shows when a worker is offline.
+  Fable quota and stale usage warnings appear as muted notes.
+- The New ticket picker keeps unavailable workers selectable and shows the broker's reason.
+  Checking **Send anyway** enables assignment and adds `force: true` to the request. If a worker
+  becomes unavailable after the dialog opens, the broker's 409 response shows the reason and
+  offers the same override.
+
 ## Run it against the mock server
 
 `dev/mock-server.mjs` implements the dashboard API with in-memory fixtures and serves this folder.
@@ -58,6 +66,10 @@ none ("—"). B and review-4 share an account. Usage fixtures (spec section 8) c
 (master-codex), a stat figure without a limit (the coordinator) and no report at all (review-4); with
 simulation on, B's 5-hour window fills up every 20 s.
 
+For availability checks, `credits-5` is out of credits, `quota-6` has reached its quota and resets
+about two hours after startup, and `fable-7` can still receive tickets with its Fable window at 100%.
+The mock returns 409 for an unavailable worker unless the request includes `force: true`.
+
 The fixtures include `master-codex`, an offline worker with a queued ticket and a pending message, a
 long-running ticket, failed and unacknowledged results, and a legacy ticket without timestamps.
 
@@ -66,7 +78,7 @@ long-running ticket, failed and unacknowledged results, and a legacy ticket with
 `ts/dashboard.test.ts` starts the mock server with `MOCK_COORDINATOR=master` and runs these checks:
 
 - the static files load under the CSP and nothing the CSP would block is used;
-- every element `app.js` looks up exists;
+- every element `app.js` looks up exists, and availability badges and assignment overrides are wired up;
 - every API endpoint the UI calls answers with the shapes from the spec, including sign-in, CSRF,
   stop, reset session and the SSE stream.
 
