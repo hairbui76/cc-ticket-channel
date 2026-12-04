@@ -239,7 +239,7 @@ describe("operator chat end to end", () => {
 
     const sent = await api("POST", "/api/messages", { peer: "B", body: "Please keep it short", ticket_id: "chat-1" });
     const message = await b.next(n => n.meta.event === "message", "operator message");
-    expect(message.content).toBe("Operator message about ticket chat-1: Please keep it short — answer with the reply tool");
+    expect(message.content).toBe('Operator message about ticket "chat-1": "Please keep it short" — answer with the reply tool');
     expect(message.meta).toEqual({ event: "message", message_id: String(sent.message.id), sender: "operator",
       note: "false", ticket_id: "chat-1" });
     await until(async () => (await thread("B")).find(m => m.id === sent.message.id)?.delivered_at, "delivered_at for B");
@@ -256,7 +256,7 @@ describe("operator chat end to end", () => {
     expect(b.notifications.filter(n => n.meta.event === "message")).toEqual([]);
 
     const note = await a.next(n => n.meta.event === "message", "operator note");
-    expect(note.content).toBe("Operator note: Operator messaged B on chat-1: Please keep it short");
+    expect(note.content).toBe('Operator note: "Operator messaged B on chat-1: Please keep it short"');
     expect(note.meta).toMatchObject({ event: "message", message_id: String(sent.note.id), sender: "operator", note: "true" });
     expect((await thread("A")).find(m => m.id === sent.note.id)).toMatchObject({ kind: "note", sender: "operator", peer: "A" });
     const detail = await api("GET", "/api/tickets/chat-1");
@@ -268,9 +268,9 @@ describe("operator chat end to end", () => {
     await b.tool("claim_task", { id: "chat-1" });
     expect(await api("POST", "/api/workers/B/stop", { ticket_id: "chat-1" })).toEqual({ ok: true, delivered: "message" });
     const stop = await b.next(n => n.meta.event === "message", "stop message");
-    expect(stop.content).toBe("Operator message about ticket chat-1: Operator asks you to stop work on chat-1 — answer with the reply tool");
+    expect(stop.content).toBe('Operator message about ticket "chat-1": "Operator asks you to stop work on chat-1" — answer with the reply tool');
     const note = await a.next(n => n.meta.event === "message", "stop note");
-    expect(note.content).toBe("Operator note: Operator asked B to stop work on chat-1");
+    expect(note.content).toBe('Operator note: "Operator asked B to stop work on chat-1"');
     expect((await events("ticket_id=chat-1&kind=stop"))[0]).toMatchObject({ actor: "operator", data: { worker: "B" } });
     await b.tool("finish_task", { id: "chat-1", status: "failed", result: "Stopped as asked" });
     await a.next(n => n.meta.event === "result" && n.meta.ticket_id === "chat-1", "result for A");
@@ -289,7 +289,7 @@ describe("operator chat end to end", () => {
     const c = await channel("C");
     await until(() => c.notifications.length >= 2, "C replays");
     expect(c.notifications[0].meta).toMatchObject({ event: "assigned", ticket_id: "off-1" });
-    expect(c.notifications[1].content).toBe("Operator message: Read this when you are back — answer with the reply tool");
+    expect(c.notifications[1].content).toBe('Operator message: "Read this when you are back" — answer with the reply tool');
     expect(c.notifications[1].meta.message_id).toBe(String(sent.message.id));
     expect(c.notifications[1].meta.ticket_id).toBeUndefined();
     await until(async () => (await thread("C")).find(m => m.id === sent.message.id).delivered_at, "delivered_at for C");
@@ -328,7 +328,7 @@ describe("operator chat end to end", () => {
     await until(async () => (await thread("X")).find(m => m.sender === "X" && m.body === "Steer delivered to the running turn."),
       "steer reply");
     expect((await thread("X")).find(m => m.id === steer.message.id).delivered_at).toBeString();
-    await a.next(n => n.content === "Operator note: Operator messaged X on cx-1: Also update the changelog", "steer note");
+    await a.next(n => n.content === 'Operator note: "Operator messaged X on cx-1: Also update the changelog"', "steer note");
 
     expect(await api("POST", "/api/workers/X/stop", { ticket_id: "cx-1" })).toEqual({ ok: true, delivered: "stop" });
     const [interrupt] = await until(() => codexRequests("turn/interrupt").length > 0 && codexRequests("turn/interrupt"), "turn/interrupt");
@@ -442,7 +442,7 @@ describe("operator chat end to end", () => {
     expect((await third.tool("list_tasks", {})).tasks).toBeArray();
     await api("POST", "/api/messages", { peer: "B", body: "Welcome back" });
     expect((await third.next(n => n.meta.event === "message", "message to the new watcher")).content)
-      .toBe("Operator message: Welcome back \u2014 answer with the reply tool");
+      .toBe('Operator message: "Welcome back" \u2014 answer with the reply tool');
     await Promise.all([second.stop(), b.stop()]);
   }, 90000);
 
@@ -552,7 +552,7 @@ describe("coordinator master end to end", () => {
     expect((await lead.tool("ack_result", { id: "mc-1" })).acknowledged).toBe(1);
     // Operator chat to a worker reaches master's watcher as a note.
     await api("POST", "/api/messages", { peer: "B", body: "Thanks", ticket_id: "mc-1" });
-    await lead.next(n => n.content === "Operator note: Operator messaged B on mc-1: Thanks", "note for master");
+    await lead.next(n => n.content === 'Operator note: "Operator messaged B on mc-1: Thanks"', "note for master");
   }, 90000);
 });
 
