@@ -794,6 +794,8 @@ dialog p { margin: 0; }
   }
   #app a.button, #app summary { min-inline-size: 44px; min-block-size: 44px; }
   #app summary { align-content: center; }
+  /* A .tag button is now 44px tall: keep its ID centred instead of at the top. */
+  button.tag { align-items: center; }
   #app :is(input:not([type="checkbox"]), textarea), dialog :is(input:not([type="checkbox"]), textarea) { font-size: 16px; }
   .mobile-only { display: revert; }
   .mobile-bar {

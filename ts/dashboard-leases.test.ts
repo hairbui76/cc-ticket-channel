@@ -278,6 +278,18 @@ describe("security review fixes (g8-int-b)", () => {
     }
   });
 
+  test("5c. on phones a 44px .tag button centres its ID; the desktop .tag rule is unchanged", () => {
+    const css = read("app.css");
+    const start = css.indexOf("@media (width < 720px) {\n  #app { padding-block-start");
+    const phone = css.slice(start, css.indexOf("\n}\n", start));
+    expect(start).toBeGreaterThan(0);
+    expect(phone).toContain("min-block-size: 44px");
+    expect(phone).toContain("button.tag { align-items: center; }");
+    const base = css.slice(css.indexOf("\n.tag {"), css.indexOf("}", css.indexOf("\n.tag {")));
+    expect(base).toContain("display: inline-flex");
+    expect(base).not.toContain("align-items");
+  });
+
   test("6. lease_forced text skips null or broken conflict entries; a missing status shows as unknown", () => {
     expect(leaseEventText({ kind: "lease_forced", actor: "operator", data: { worker: "C", conflicts: [null, { ticket: "x" }, c("B")] } }))
       .toBe("C: forced past B's lease on t1");
