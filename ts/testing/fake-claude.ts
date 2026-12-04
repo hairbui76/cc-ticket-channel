@@ -79,10 +79,12 @@ async function askThroughRelay(text: string): Promise<string[]> {
   const texts = [String(asked.result?.content?.[0]?.text ?? JSON.stringify(asked.error ?? null))];
   const results = [asked.result ?? null];
   log({ event: "asked", text: texts[0] });
-  if (text.includes("check") && asked.result?.structuredContent?.question_id !== undefined) {
+  // The question id as a real agent finds it: in the result's text, "(question N)".
+  const questionId = /\(question (\d+)\)/.exec(texts[0])?.[1];
+  if (text.includes("check") && questionId !== undefined) {
     const checkWait = Number(/\bcheckwait=(\d+)/.exec(text)?.[1] ?? 20);
     const checked = await rpc("tools/call", { name: "check_answer",
-      arguments: { question_id: asked.result.structuredContent.question_id, wait_seconds: checkWait } });
+      arguments: { question_id: questionId, wait_seconds: checkWait } });
     texts.push(String(checked.result?.content?.[0]?.text ?? JSON.stringify(checked.error ?? null)));
     results.push(checked.result ?? null);
   }

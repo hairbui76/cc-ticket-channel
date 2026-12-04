@@ -1276,8 +1276,7 @@ describe("agy worker: ask_master (Goal 12)", () => {
     // The relay ignored agy's toolSummary; its environment has the socket and nonce only (no token, no other TICKET_*).
     const relay = requests("relay")[0].params as RelayEntry;
     expect(relay.server).toEqual(server);
-    expect(relay.results).toEqual([{ content: [{ type: "text", text: "Answer from master (question 7):\nuse main" }],
-      structuredContent: { question_id: "7", answered: true } }] as any);
+    expect(relay.results).toEqual([{ content: [{ type: "text", text: "Answer from master (question 7):\nuse main" }] }] as any);
     expect(relay.environ.filter(entry => entry.startsWith("TICKET_")).map(entry => entry.split("=")[0]).sort())
       .toEqual(["TICKET_ASK_NONCE", "TICKET_ASK_SOCKET"]);
     expect(relay.environ.some(entry => entry.includes("test-token-G"))).toBe(false);

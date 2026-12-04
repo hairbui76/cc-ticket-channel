@@ -326,7 +326,7 @@ describe("ask relay", () => {
       const call = await relay.rpc(3, "tools/call", { name: "ask_master", arguments: { question: "which branch?", wait_seconds: 60 } });
       expect(call.result.isError).toBeUndefined();
       expect(call.result.content[0].text).toBe("Answer from master (question 31):\nuse main for which branch?");
-      expect(call.result.structuredContent).toEqual({ question_id: "31", answered: true });
+      expect(call.result.structuredContent).toBeUndefined();
       expect(calls[0]).toMatchObject({ op: "ask", ticketId: "t-9", question: "which branch?", wait: 60 });
 
       const unknown = await relay.rpc(4, "tools/call", { name: "assign_task", arguments: {} });
@@ -361,7 +361,7 @@ describe("ask relay", () => {
       await relay.rpc(1, "initialize", { protocolVersion: "2025-06-18" });
       const asked = await relay.rpc(2, "tools/call", { name: "ask_master",
         arguments: { question: "which branch?", wait_seconds: 30, toolSummary: "Asking master", other: { nested: true } } });
-      expect(asked.result).toEqual({ content: [{ type: "text", text: "answer to ask" }], structuredContent: { question_id: "5", answered: true } });
+      expect(asked.result).toEqual({ content: [{ type: "text", text: "answer to ask" }] });
       const checked = await relay.rpc(3, "tools/call", { name: "check_answer", arguments: { question_id: 5, toolSummary: "Checking" } });
       expect(checked.result.isError).toBeUndefined();
       expect(checked.result.content[0].text).toBe("answer to check");

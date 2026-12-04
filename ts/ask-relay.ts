@@ -26,7 +26,9 @@ export const TOOLS = [
 ];
 
 type Bridge = { socket: string; nonce: string };
-type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean; structuredContent?: unknown };
+// No structuredContent (and no outputSchema): Claude Code shows the model a result's structuredContent instead of its
+// text when both are present, so the agent would see only {question_id, answered} and not master's answer.
+type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 
 /** Send one request line to the bridge and read its one response line. */
 export function callBridge(bridge: Bridge, request: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -70,8 +72,7 @@ async function callTool(bridge: Bridge | null, name: string, args: Record<string
   try {
     const response = await callBridge(bridge, request);
     if (response.ok !== true) return error(typeof response.error === "string" ? response.error : "the ask bridge refused the call");
-    return { content: [{ type: "text", text: String(response.text) }],
-      structuredContent: { question_id: response.question_id, answered: response.answered === true } };
+    return { content: [{ type: "text", text: String(response.text) }] };
   } catch (e) {
     return error((e as Error).message);
   }
