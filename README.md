@@ -24,7 +24,7 @@ docker compose up -d
 
 Run `init` once. Repeat `--worker` for each ID you want. With no worker flags, it creates `B` and `C` for compatibility. Copy only each actor's `data/keys/<id>.token` to their private token file. Docker publishes port 8765 to the host loopback interface. PostgreSQL 16 runs as the `db` service with its data in the `pgdata` volume. It is not published, and only the broker reaches it through `data/database-url`. History is kept forever, so back up that volume, for example with `docker compose exec db pg_dump -U ticket tickets`.
 
-For remote MCP with OAuth and a `Secure` dashboard cookie, set the public URL before starting: `TICKET_PUBLIC_URL=https://tickets.example.com docker compose up -d`. The broker also accepts `--public-url`. The dashboard is at `/dashboard/`, and only the `A` token signs in.
+For remote MCP with OAuth and a `Secure` dashboard cookie, set the public URL before starting: `TICKET_PUBLIC_URL=https://tickets.example.com docker compose up -d`. The broker also accepts `--public-url`. The dashboard is at `/dashboard/`, and only the `A` token signs in. To show coordinator `A` under another name in the dashboard and the `/mcp` instructions, set `TICKET_COORDINATOR_LABEL=master` (or pass `--coordinator-label master`); the actor ID stays `A` everywhere else.
 
 To bring tickets and OAuth grants over from the old SQLite store, stop the old broker, copy its file to `data/tickets.sqlite3` and run the migration once. It is safe to repeat.
 

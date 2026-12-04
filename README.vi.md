@@ -24,7 +24,7 @@ docker compose up -d
 
 Chạy `init` một lần. Mỗi cờ `--worker` tạo một worker ID. Nếu bỏ các cờ này, broker tạo B và C. Gửi cho mỗi agent riêng file token của họ từ `data/keys/`. Broker dùng cổng 8765 trên loopback. PostgreSQL 16 chạy trong service `db`, dữ liệu nằm trong volume `pgdata`. Database không mở ra ngoài, chỉ broker kết nối tới qua `data/database-url`. Lịch sử được giữ vĩnh viễn, nên hãy sao lưu volume này, ví dụ `docker compose exec db pg_dump -U ticket tickets`.
 
-Để dùng remote MCP với OAuth và cookie dashboard `Secure`, đặt URL công khai trước khi chạy: `TICKET_PUBLIC_URL=https://tickets.example.com docker compose up -d`. Broker cũng nhận cờ `--public-url`. Dashboard nằm ở `/dashboard/`, chỉ token của `A` đăng nhập được.
+Để dùng remote MCP với OAuth và cookie dashboard `Secure`, đặt URL công khai trước khi chạy: `TICKET_PUBLIC_URL=https://tickets.example.com docker compose up -d`. Broker cũng nhận cờ `--public-url`. Dashboard nằm ở `/dashboard/`, chỉ token của `A` đăng nhập được. Để dashboard và hướng dẫn `/mcp` gọi coordinator `A` bằng tên khác, đặt `TICKET_COORDINATOR_LABEL=master` (hoặc dùng cờ `--coordinator-label master`); ID của actor vẫn là `A` ở mọi chỗ khác.
 
 Để chuyển ticket và OAuth grant từ store SQLite cũ, dừng broker cũ, chép file vào `data/tickets.sqlite3` rồi chạy migration một lần. Chạy lại vẫn an toàn.
 

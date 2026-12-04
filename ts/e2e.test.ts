@@ -364,7 +364,9 @@ describe("operator chat end to end", () => {
     expect(rejected.data.kind).toBe("channel");
     await expect(watcher.tool("list_tasks", {})).rejects.toThrow("not the pinned one");
     expect(watcher.stderr()).not.toContain("retry in");
-    expect(await pin("M")).toMatchObject({ kind: "mcp", session_id_short: "mcp:static", online: false });
+    // The pin is untouched. /mcp has no connection, so M counts as online (client "mcp") while
+    // its pin was seen in the last 5 minutes; the rejected watcher does not change that.
+    expect(await pin("M")).toMatchObject({ kind: "mcp", session_id_short: "mcp:static", online: true });
     // The remote connector keeps working on its pinned session.
     const again = await fetch(base + "/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
       headers: { authorization: "Bearer " + tokens.M, "content-type": "application/json" } });

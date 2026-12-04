@@ -365,12 +365,12 @@ describe("dashboard API", () => {
     expect(noCsrf.status).toBe(403);
     const ok = await fetch(base + "/api/session", { method: "POST",
       headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.A }) });
-    expect(await ok.json()).toEqual({ actor: "A" });
+    expect(await ok.json()).toEqual({ actor: "A", label: "A" });
     const setCookie = ok.headers.get("set-cookie")!;
     expect(setCookie).toMatch(/^tc_session=[A-Za-z0-9_-]{43}; HttpOnly; SameSite=Strict; Path=\//);
     expect(setCookie).not.toContain("Secure");
     const own = setCookie.split(";")[0];
-    expect(await (await fetch(base + "/api/me", { headers: { cookie: own } })).json()).toEqual({ actor: "A" });
+    expect(await (await fetch(base + "/api/me", { headers: { cookie: own } })).json()).toEqual({ actor: "A", label: "A" });
     expect((await fetch(base + "/api/me")).status).toBe(401);
     expect((await fetch(base + "/api/me", { headers: { cookie: "tc_session=" + "x".repeat(43) } })).status).toBe(401);
     // Non-GET calls need the CSRF header even with a valid cookie.

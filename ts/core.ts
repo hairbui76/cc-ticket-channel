@@ -12,12 +12,18 @@ import {
 export const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 export const sessionId = /^[A-Za-z0-9-]{8,64}$/;
 export const MESSAGE_MAX = 12000;
+/** An actor pinned to an /mcp session counts as online this long after its last request. */
+export const MCP_ACTIVE_MS = 5 * 60 * 1000;
+/** /mcp requests refresh the pin's last_seen_at at most this often. */
+export const MCP_TOUCH_MS = 30 * 1000;
+
 export const RESET_RESULT = "Session reset by operator: the session that claimed this ticket was replaced. "
   + "Inspect the workspace before retrying.";
 
 type EventRow = { id: string; worker: string; status: Status };
 export type Delivery = EventRow & { kind: "assigned" | "recover" | "result" };
-export type ClientKind = "claude-channel" | "codex-worker" | "unknown";
+/** "mcp" is never sent by a client: it marks an actor recently active through the stateless /mcp. */
+export type ClientKind = "claude-channel" | "codex-worker" | "mcp" | "unknown";
 export type Watcher = Identity & {
   client: ClientKind;
   session: string;
@@ -137,10 +143,18 @@ export class Broker {
   private presenceChains = new Map<string, Promise<void>>();
   private presenceAudit: AuditThrottle;
   private rejectionAudit: AuditThrottle;
+  /** The last /mcp pin write per actor, which throttles last_seen_at updates. */
+  private mcpSeen = new Map<string, { session: string; at: number }>();
+  /** Pushes the presence change when an /mcp actor's activity window runs out. */
+  private mcpExpiry = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly mcpActiveMs: number;
+  private readonly mcpTouchMs: number;
 
   constructor(readonly sql: Sql, readonly auth: Auth, private engine = new CodeEngine(),
-              options: { auditWindowMs?: number } = {}) {
+              options: { auditWindowMs?: number; mcpActiveMs?: number; mcpTouchMs?: number } = {}) {
     const window = options.auditWindowMs ?? AUDIT_WINDOW_MS;
+    this.mcpActiveMs = options.mcpActiveMs ?? MCP_ACTIVE_MS;
+    this.mcpTouchMs = options.mcpTouchMs ?? MCP_TOUCH_MS;
     // A connect and a disconnect pass at once; a flapping client is coalesced.
     this.presenceAudit = new AuditThrottle(window, 4);
     this.rejectionAudit = new AuditThrottle(window, 1);
@@ -429,11 +443,20 @@ export class Broker {
    * survives disconnects and restarts, and only a dashboard reset removes it.
    */
   async pin(actor: string, session: string, kind: "channel" | "codex" | "mcp") {
+    const now = Date.now();
+    const seen = kind === "mcp" ? this.mcpSeen.get(actor) : undefined;
+    const same = seen?.session === session;
+    // /mcp is stateless and called per tool use: refresh last_seen_at at most every mcpTouchMs.
+    // A reset clears mcpSeen, so a replaced session still meets the database check below.
+    if (same && now - seen!.at < this.mcpTouchMs) return;
     const rows = await this.sql`INSERT INTO actor_sessions(actor,session_id,kind) VALUES (${actor},${session},${kind})
       ON CONFLICT (actor) DO UPDATE SET last_seen_at=now() WHERE actor_sessions.session_id=EXCLUDED.session_id
       RETURNING actor`;
     this.touch(actor);
-    if (rows.length) return;
+    if (rows.length) {
+      if (kind === "mcp") this.mcpActive(actor, session, now, same && now - seen!.at < this.mcpActiveMs);
+      return;
+    }
     await this.rejectionAudit.submit(`${actor}\n${session}`, suppressed => this.audit("session_rejected", actor,
       { session_id_short: shortSession(session), kind, ...(suppressed ? { suppressed } : {}) }));
     throw new RequestError(409, `${actor} is pinned to another session; reset it from the dashboard`);
@@ -446,6 +469,7 @@ export class Broker {
    */
   async resetSession(actor: string) {
     if (!this.auth.actors.has(actor)) throw new RequestError(404, "Unknown actor");
+    this.forgetMcp(actor);
     const failed = await this.transaction(async ctx => {
       const [removed] = await ctx.db`DELETE FROM actor_sessions WHERE actor=${actor} RETURNING session_id`;
       const rows = await ctx.db.unsafe(`UPDATE tickets SET status='failed', result=$2, finished_at=now()
@@ -461,7 +485,30 @@ export class Broker {
       return ids;
     });
     this.connected.get(actor)?.close(4000, "Session reset by operator");
+    this.forgetMcp(actor);
     return { ok: true, actor, failed_tickets: failed };
+  }
+
+  /**
+   * Record /mcp activity. No presence audit row is written (it would be one per window per
+   * actor); the dashboard stream hears when the actor becomes active and when the window ends.
+   */
+  private mcpActive(actor: string, session: string, at: number, wasActive: boolean) {
+    this.mcpSeen.set(actor, { session, at });
+    clearTimeout(this.mcpExpiry.get(actor));
+    const timer = setTimeout(() => {
+      this.mcpExpiry.delete(actor);
+      this.flush([{ type: "presence", actor }]).catch(() => console.error("Ticket broker presence push failed"));
+    }, this.mcpActiveMs + 1000);
+    timer.unref?.();
+    this.mcpExpiry.set(actor, timer);
+    if (!wasActive) this.flush([{ type: "presence", actor }]).catch(() => console.error("Ticket broker presence push failed"));
+  }
+
+  private forgetMcp(actor: string) {
+    this.mcpSeen.delete(actor);
+    clearTimeout(this.mcpExpiry.get(actor));
+    this.mcpExpiry.delete(actor);
   }
 
   async sessions(): Promise<SessionInfo[]> {
@@ -471,7 +518,13 @@ export class Broker {
 
   private sessionInfo(row: any): SessionInfo {
     return { actor: row.actor, session_id_short: shortSession(row.session_id), kind: row.kind,
-      pinned_at: iso(row.pinned_at)!, last_seen_at: iso(row.last_seen_at)!, online: !!this.connected.get(row.actor) };
+      pinned_at: iso(row.pinned_at)!, last_seen_at: iso(row.last_seen_at)!,
+      online: !!this.connected.get(row.actor) || this.mcpRecent(row.kind, row.last_seen_at) };
+  }
+
+  /** An /mcp pin seen within the activity window: the actor counts as online with client "mcp". */
+  private mcpRecent(kind: string, lastSeen: Date | string | null): boolean {
+    return kind === "mcp" && lastSeen !== null && Date.now() - new Date(lastSeen).getTime() < this.mcpActiveMs;
   }
 
   touch(actor: string) {
@@ -479,9 +532,21 @@ export class Broker {
     this.presence.set(actor, { ...current, last_seen: new Date().toISOString() });
   }
 
-  presenceOf(actor: string): Presence {
+  /**
+   * Live presence: a connected watcher, or else an /mcp pin seen within the activity window.
+   * last_seen is the later of this process's memory and the pin's last_seen_at (the pin alone
+   * for /mcp), so it survives a broker restart.
+   */
+  presenceOf(actor: string, pin: SessionInfo | null = null): Presence {
     const current = this.presence.get(actor) ?? { online: false, client: null, last_seen: null };
-    return { ...current, online: !!this.connected.get(actor) };
+    const lastSeen = [current.last_seen, pin?.last_seen_at ?? null].filter((v): v is string => !!v).sort().at(-1) ?? null;
+    if (this.connected.get(actor)) return { ...current, online: true, last_seen: lastSeen };
+    // An /mcp actor's last activity is its pin's last_seen_at, the value the window is measured on.
+    if (pin?.kind === "mcp") {
+      const online = this.mcpRecent(pin.kind, pin.last_seen_at);
+      return { online, client: online ? "mcp" : current.client, last_seen: pin.last_seen_at };
+    }
+    return { ...current, online: false, last_seen: lastSeen };
   }
 
   /** The dashboard's Worker shape for one actor (A included, for presence events). */
@@ -495,7 +560,7 @@ export class Broker {
     const current = new Map<string, string>(running.map((r: any) => [r.worker, r.id]));
     const pins = new Map<string, SessionInfo>((await this.sql`SELECT * FROM actor_sessions`).map((r: any) => [r.actor, this.sessionInfo(r)]));
     return ids.map(id => {
-      const p = this.presenceOf(id);
+      const p = this.presenceOf(id, pins.get(id) ?? null);
       return { id, online: p.online, client: p.client, current_ticket: current.get(id) ?? null,
         last_seen: p.last_seen, session: pins.get(id) ?? null };
     });

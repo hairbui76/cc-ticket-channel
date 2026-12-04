@@ -1,7 +1,10 @@
 // Ticket broker dashboard. Vanilla ES module, no build step, served under CSP default-src 'self'.
 // Every value from the broker is untrusted text: DOM is built with textContent, never parsed as HTML.
 
-import { cardMeta, defaultPeer, duration as span, firstLine, hasResult } from "./logic.js";
+import {
+  cardMeta, clientLabel, defaultPeer, displayName, duration as span, firstLine, hasResult, presenceText,
+  resolveTheme, themeChoice,
+} from "./logic.js";
 
 const $ = id => document.getElementById(id);
 /** Duration for the table: "—" when the ticket never started. */
@@ -17,9 +20,10 @@ const STATUSES = [
   { value: "failed", label: "Failed", count: c => c.failed_today, suffix: " today" },
 ];
 const REASONS = { failed: "Failed", awaiting_ack: "Awaiting ack", long_running: "Long running", worker_offline: "Worker offline" };
-const CLIENTS = { "codex-worker": "Codex worker", "claude-channel": "Claude Code", unknown: "Unknown client" };
 
 const state = {
+  /** The coordinator: actor ID A, shown by its label (broker --coordinator-label). */
+  me: { actor: "A", label: "A" },
   view: "overview",
   overview: null,
   sessions: [],
@@ -40,7 +44,7 @@ function h(tag, props = {}, ...children) {
   for (const [key, value] of Object.entries(props)) {
     if (value === undefined || value === null || value === false) continue;
     if (key === "class") element.className = value;
-    else if (key === "text") element.textContent = value;
+    else if (key === "text") element.textContent = String(value);
     else if (key === "dataset") Object.assign(element.dataset, value);
     else if (key.startsWith("on")) element.addEventListener(key.slice(2).toLowerCase(), value);
     else if (value === true) element.setAttribute(key, "");
@@ -92,9 +96,42 @@ function dot(online, label) {
   return h("span", { class: online ? "dot on" : "dot", role: "img", "aria-label": label ?? (online ? "Online" : "Offline") });
 }
 
-function clientLabel(client) {
-  return CLIENTS[client] ?? "Not connected yet";
+/** The UI name of an actor: the coordinator label for A. IDs stay A in every request. */
+const name = id => displayName(id, state.me.label);
+
+function setCoordinator(info) {
+  if (typeof info?.label === "string" && info.label) state.me.label = info.label;
+  for (const element of document.querySelectorAll(".coordinator-name")) element.textContent = state.me.label;
 }
+
+// ------------------------------------------------------------------ theme
+
+const THEME_KEY = "tc-theme";
+const prefersDark = window.matchMedia("(prefers-color-scheme: dark)");
+const themeButtons = [...document.querySelectorAll("[data-theme-choice]")];
+
+function storedTheme() {
+  try { return themeChoice(localStorage.getItem(THEME_KEY)); } catch { return "light"; }
+}
+
+let theme = storedTheme();
+
+function applyTheme() {
+  document.documentElement.dataset.theme = resolveTheme(theme, prefersDark.matches);
+  for (const button of themeButtons) button.setAttribute("aria-pressed", String(button.dataset.themeChoice === theme));
+}
+
+for (const button of themeButtons) {
+  button.addEventListener("click", () => {
+    theme = themeChoice(button.dataset.themeChoice);
+    try { localStorage.setItem(THEME_KEY, theme); } catch { /* not persisted */ }
+    applyTheme();
+  });
+}
+// "System" follows the OS setting live; another tab's choice applies here too.
+prefersDark.addEventListener("change", () => { if (theme === "system") applyTheme(); });
+window.addEventListener("storage", event => { if (event.key === THEME_KEY) { theme = storedTheme(); applyTheme(); } });
+applyTheme();
 
 let toastTimer;
 function toast(message, tone = "info") {
@@ -175,7 +212,7 @@ $("signin-form").addEventListener("submit", async event => {
   const input = $("signin-token");
   const token = input.value.trim();
   const error = $("signin-error");
-  if (!token) { error.textContent = "Paste the A token."; input.focus(); return; }
+  if (!token) { error.textContent = `Paste the token of coordinator ${state.me.label}.`; input.focus(); return; }
   error.textContent = "";
   const button = event.submitter ?? event.target.querySelector("button");
   button.disabled = true;
@@ -184,7 +221,7 @@ $("signin-form").addEventListener("submit", async event => {
     input.value = "";
     await startApp(me);
   } catch (caught) {
-    error.textContent = caught.status === 401 ? "That token was not accepted. Only the coordinator (A) token can sign in."
+    error.textContent = caught.status === 401 ? `That token was not accepted. Only the token of coordinator ${state.me.label} can sign in.`
       : caught.status === 429 ? "Too many attempts. Wait a minute and try again." : caught.message;
     input.select();
   } finally {
@@ -198,7 +235,8 @@ $("signout").addEventListener("click", async () => {
 });
 
 async function startApp(me) {
-  $("actor").textContent = me.actor;
+  setCoordinator(me);
+  $("actor").textContent = name(me.actor);
   $("signin").hidden = true;
   $("app").hidden = false;
   await refreshAll();
@@ -295,7 +333,7 @@ function onPresence(worker) {
     else state.overview.workers.push(worker);
   }
   const conversation = state.conversations.find(c => c.peer === worker.id);
-  if (conversation) Object.assign(conversation, { online: worker.online, client: worker.client });
+  if (conversation) Object.assign(conversation, { online: worker.online, client: worker.client, last_seen: worker.last_seen });
   if (worker.session !== undefined) {
     state.sessions = state.sessions.filter(s => s.actor !== worker.id);
     if (worker.session) state.sessions.push(worker.session);
@@ -423,18 +461,18 @@ function renderOverview() {
     h("button", { class: "row-button", type: "button", onClick: () => go(`#tickets/${encodeURIComponent(item.ticket_id)}`) },
       statusPill(item.reason, REASONS[item.reason] ?? item.reason),
       h("span", { class: "row-main" },
-        h("span", { class: "row-title" }, item.ticket_id, h("span", { class: "muted small", text: item.worker })),
+        h("span", { class: "row-title" }, item.ticket_id, h("span", { class: "muted small", text: name(item.worker) })),
         h("span", { class: "row-sub", text: item.detail || "" }))))) : [h("li", { class: "empty", text: "Nothing needs attention." })]));
 
   renderChart($("chart"), data.throughput);
   $("overview-workers").replaceChildren(...data.workers.map(worker => h("li", {},
     h("button", { class: "row-button", type: "button", onClick: () => go(`#chat/${encodeURIComponent(worker.id)}`),
-      "aria-label": `${worker.id}, ${worker.online ? "online" : "offline"}. Open chat.` },
-      dot(worker.online),
+      "aria-label": `${name(worker.id)}, ${presenceText(worker, relative)}. Open chat.` },
+      dot(worker.online, presenceText(worker, relative)),
       h("span", { class: "row-main" },
-        h("span", { class: "row-title" }, worker.id, h("span", { class: "muted small", text: clientLabel(worker.client) })),
+        h("span", { class: "row-title" }, name(worker.id), h("span", { class: "muted small", text: clientLabel(worker.client) })),
         h("span", { class: "row-sub" }, worker.current_ticket ? `Running ${worker.current_ticket}`
-          : worker.online ? "Idle" : `Offline, last seen ${relative(worker.last_seen)}`)),
+          : worker.online && worker.client !== "mcp" ? "Idle" : presenceText(worker, relative))),
       worker.current_ticket ? statusPill("running", "Running") : null))));
 }
 
@@ -481,8 +519,8 @@ function renderChart(container, rows) {
       label.textContent = hour.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       chart.append(label);
     }
-    const name = `${hour.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}: ${row.done} done, ${row.failed} failed`;
-    const hit = svg("rect", { class: "hit", x: left + band * index, y: top, width: band, height: base - top, tabindex: 0, role: "img", "aria-label": name });
+    const label = `${hour.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}: ${row.done} done, ${row.failed} failed`;
+    const hit = svg("rect", { class: "hit", x: left + band * index, y: top, width: band, height: base - top, tabindex: 0, role: "img", "aria-label": label });
     const show = event => showTooltip(event, hour, row, hit);
     hit.addEventListener("pointermove", show);
     hit.addEventListener("focus", show);
@@ -525,13 +563,13 @@ function fillWorkerSelects() {
   for (const [id, first] of [["ticket-worker", "All workers"], ["ticket-assignee", null]]) {
     const select = $(id);
     const current = select.value;
-    select.replaceChildren(...(first ? [h("option", { value: "", text: first })] : []), ...workers.map(w => h("option", { value: w, text: w })));
+    select.replaceChildren(...(first ? [h("option", { value: "", text: first })] : []), ...workers.map(w => h("option", { value: w, text: name(w) })));
     if (workers.includes(current) || current === "") select.value = current;
   }
   $("ticket-worker").value = state.tickets.worker;
   const actor = $("history-actor");
   const chosen = actor.value;
-  actor.replaceChildren(h("option", { value: "", text: "All actors" }), ...["A", "operator", ...workers].map(a => h("option", { value: a, text: a })));
+  actor.replaceChildren(h("option", { value: "", text: "All actors" }), ...["A", "operator", ...workers].map(a => h("option", { value: a, text: name(a) })));
   actor.value = chosen;
 }
 
@@ -580,8 +618,8 @@ function renderTickets() {
         dataset: { ticket: ticket.id }, onClick: event => { event.stopPropagation(); open(); } }),
         h("span", { class: "summary", title: firstLine(ticket.body), text: firstLine(ticket.body) }),
         // Shown only as a card on phones, where the worker, assigned and duration columns are hidden.
-        h("span", { class: "ticket-meta narrow-only", text: cardMeta(ticket, relative) })),
-      h("td", { class: "cell-worker", text: ticket.worker }),
+        h("span", { class: "ticket-meta narrow-only", text: cardMeta({ ...ticket, worker: name(ticket.worker) }, relative) })),
+      h("td", { class: "cell-worker", text: name(ticket.worker) }),
       h("td", { class: "cell-status" }, statusPill(ticket.status)),
       h("td", { class: "cell-assigned num hide-narrow" }, ticket.created_at ? timeElement(ticket.created_at) : "—"),
       h("td", { class: "cell-duration num hide-narrow", text: duration(ticket.claimed_at, ticket.finished_at) }),
@@ -622,17 +660,17 @@ function timelineItems(detail) {
     if (event.kind === "message" || event.kind === "note") continue;
     const d = event.data ?? {};
     const text = {
-      assigned: `Assigned to ${d.worker ?? detail.ticket.worker} by ${event.actor}`,
-      claimed: `Claimed by ${event.actor}`,
+      assigned: `Assigned to ${name(d.worker ?? detail.ticket.worker)} by ${name(event.actor)}`,
+      claimed: `Claimed by ${name(event.actor)}`,
       finished: `Finished as ${d.status ?? "?"}`,
-      acked: `Acknowledged by ${event.actor}`,
-      stop: `Operator asked ${d.worker ?? detail.ticket.worker} to stop`,
-    }[event.kind] ?? `${event.kind} (${event.actor})`;
+      acked: `Acknowledged by ${name(event.actor)}`,
+      stop: `Operator asked ${name(d.worker ?? detail.ticket.worker)} to stop`,
+    }[event.kind] ?? `${event.kind} (${name(event.actor)})`;
     items.push({ at: event.at, kind: event.kind, status: d.status, text });
   }
   for (const message of detail.messages) {
     if (message.kind === "note") continue;
-    const who = message.sender === "operator" ? `Operator to ${message.peer}` : `${message.sender} replied`;
+    const who = message.sender === "operator" ? `Operator to ${name(message.peer)}` : `${name(message.sender)} replied`;
     items.push({ at: message.at, kind: "message", text: `${who}: ${message.body}` });
   }
   return items.sort((a, b) => (a.at ?? "").localeCompare(b.at ?? ""));
@@ -650,7 +688,7 @@ function renderDetail() {
   const finished = ticket.status === "done" || ticket.status === "failed";
   const worker = state.overview?.workers.find(w => w.id === ticket.worker);
   const draft = t.drafts[ticket.id] ?? "";
-  const body = h("textarea", { id: "detail-message", rows: 3, maxlength: 12000, placeholder: `Message ${ticket.worker} about ${ticket.id}`,
+  const body = h("textarea", { id: "detail-message", rows: 3, maxlength: 12000, placeholder: `Message ${name(ticket.worker)} about ${ticket.id}`,
     onInput: event => { t.drafts[ticket.id] = event.target.value; } });
   body.value = draft;
   const send = h("button", { class: "button primary small", type: "submit", text: sendLabel(worker) });
@@ -661,7 +699,7 @@ function renderDetail() {
         h("button", { class: "button ghost small stacked-only", type: "button", text: "\u2190 Back to list",
           onClick: () => { t.returnTo = ticket.id; go("#tickets"); } }),
         h("h3", { id: "detail-title", tabindex: "-1", text: ticket.id }),
-        h("div", { class: "detail-meta" }, statusPill(ticket.status), h("span", {}, "Worker ", h("strong", { text: ticket.worker })),
+        h("div", { class: "detail-meta" }, statusPill(ticket.status), h("span", {}, "Worker ", h("strong", { text: name(ticket.worker) })),
           ticket.created_at ? h("span", {}, "Assigned ", timeElement(ticket.created_at)) : h("span", { text: "Legacy ticket, no times" }))),
       h("button", { class: "button ghost small", type: "button", "aria-label": "Close details", text: "Close", onClick: () => go("#tickets") })),
     h("section", {}, h("h4", { text: "Body" }), h("pre", { class: "box", text: ticket.body })),
@@ -676,12 +714,12 @@ function renderDetail() {
       finished && ticket.acknowledged ? h("span", { class: "muted small" }, "Acknowledged ", timeElement(ticket.acked_at)) : null,
       h("button", { class: "button small", type: "button", text: "Retry as new ticket",
         onClick: () => openTicketDialog({ id: retryId(ticket.id), worker: ticket.worker, body: ticket.body }) }),
-      h("button", { class: "button ghost small", type: "button", text: `Chat with ${ticket.worker}`,
+      h("button", { class: "button ghost small", type: "button", text: `Chat with ${name(ticket.worker)}`,
         onClick: () => go(`#chat/${encodeURIComponent(ticket.worker)}`) })),
     h("form", { class: "ticket-message", onSubmit: event => sendTicketMessage(event, ticket, body, send) },
-      h("label", { for: "detail-message", text: `Message ${ticket.worker} about this ticket` }),
+      h("label", { for: "detail-message", text: `Message ${name(ticket.worker)} about this ticket` }),
       body,
-      h("div", { class: "composer-row" }, h("span", { class: "muted small", text: "A also gets a note." }), send)));
+      h("div", { class: "composer-row" }, h("span", { class: "muted small", text: `${name("A")} also gets a note.` }), send)));
   if (t.reveal) {
     t.reveal = false;
     // On narrow screens the detail sits below a long list: bring it into view and focus its heading.
@@ -717,7 +755,7 @@ async function sendTicketMessage(event, ticket, textarea, button) {
     await postMessage(ticket.worker, text, ticket.id);
     state.tickets.drafts[ticket.id] = "";
     textarea.value = "";
-    toast(`Sent to ${ticket.worker}; A got a note`);
+    toast(`Sent to ${name(ticket.worker)}; ${name("A")} got a note`);
   } catch (error) { fail(error); }
   finally { button.disabled = false; }
 }
@@ -761,7 +799,7 @@ $("ticket-form").addEventListener("submit", async event => {
   try {
     const ticket = await api("/api/tickets", { method: "POST", body: { id, worker, body } });
     $("ticket-dialog").close();
-    toast(`Assigned ${ticket.id} to ${ticket.worker}`);
+    toast(`Assigned ${ticket.id} to ${name(ticket.worker)}`);
     loadOverview().catch(fail);
     go(`#tickets/${encodeURIComponent(ticket.id)}`);
   } catch (caught) {
@@ -776,7 +814,8 @@ $("ticket-form").addEventListener("submit", async event => {
 function actorStatus(id) {
   if (id === "A") {
     const conversation = state.conversations.find(c => c.peer === "A");
-    return { id: "A", online: conversation?.online ?? false, client: conversation?.client ?? null, current_ticket: null, last_seen: null };
+    return { id: "A", online: conversation?.online ?? false, client: conversation?.client ?? null, current_ticket: null,
+      last_seen: conversation?.last_seen ?? null };
   }
   return state.overview?.workers.find(w => w.id === id);
 }
@@ -794,10 +833,10 @@ function workerCard(id, worker) {
   const coordinator = id === "A";
   return h("article", { class: "card worker-card", "aria-labelledby": `worker-${id}` },
     h("div", { class: "worker-head" },
-      h("h3", { id: `worker-${id}` }, dot(worker?.online), id),
-      h("span", { class: "muted small", text: coordinator ? "Coordinator" : clientLabel(worker?.client) })),
+      h("h3", { id: `worker-${id}` }, dot(worker?.online, presenceText(worker, relative)), name(id)),
+      h("span", { class: "muted small", text: coordinator ? (name(id) === id ? "Coordinator" : `Coordinator (actor ${id})`) : clientLabel(worker?.client) })),
     h("dl", { class: "facts" },
-      h("dt", { text: "Status" }), h("dd", { text: worker?.online ? `Online via ${clientLabel(worker.client)}` : `Offline${worker?.last_seen ? `, last seen ${relative(worker.last_seen)}` : ""}` }),
+      h("dt", { text: "Status" }), h("dd", { text: presenceText(worker, relative) }),
       coordinator ? null : h("dt", { text: "Current" }),
       coordinator ? null : h("dd", {}, worker?.current_ticket
         ? h("button", { class: "tag", type: "button", text: worker.current_ticket, onClick: () => go(`#tickets/${encodeURIComponent(worker.current_ticket)}`) })
@@ -820,17 +859,18 @@ function workerCard(id, worker) {
 
 async function resetSession(actor) {
   const running = actor === "A" ? null : actorStatus(actor)?.current_ticket;
-  const ok = await confirmDialog(`Reset ${actor}'s session?`,
-    `This removes the session pin for ${actor} and closes its live connection. The next session to connect becomes the pinned one. `
-      + `Any ticket ${actor} is running is marked failed, because the replaced session can no longer report it`
+  const who = name(actor);
+  const ok = await confirmDialog(`Reset ${who}'s session?`,
+    `This removes the session pin for ${who} and closes its live connection. The next session to connect becomes the pinned one. `
+      + `Any ticket ${who} is running is marked failed, because the replaced session can no longer report it`
       + `${running ? ` (now running: ${running})` : ""}; queued tickets wait for the next session. `
-      + `Do this only when you mean to replace ${actor}'s session.`,
+      + `Do this only when you mean to replace ${who}'s session.`,
     "Reset session");
   if (!ok) return;
   try {
     const result = await api(`/api/actors/${encodeURIComponent(actor)}/reset-session`, { method: "POST" });
     const failed = result?.failed_tickets ?? [];
-    toast(failed.length ? `Reset ${actor}'s session; marked failed: ${failed.join(", ")}` : `Reset the session pin for ${actor}`);
+    toast(failed.length ? `Reset ${who}'s session; marked failed: ${failed.join(", ")}` : `Reset the session pin for ${who}`);
     await Promise.all([loadSessions(), loadOverview(), loadConversations()]);
     if (failed.length && state.view === "tickets") await loadTickets(true);
     renderCurrent();
@@ -888,9 +928,18 @@ async function selectPeer(peer) {
 
 function chatMode(status) {
   if (!status) return "send";
-  if (!status.online) return "queue";
+  // /mcp clients are never pushed messages: they wait for a watcher like an offline actor's.
+  if (!status.online || status.client === "mcp") return "queue";
   if (status.client === "codex-worker" && status.current_ticket) return "steer";
   return "send";
+}
+
+/** The small text beside a conversation's name: role or client, and presence when not plainly online. */
+function conversationLabel(conversation) {
+  const parts = conversation.peer === "A" ? ["Coordinator"] : [];
+  if (conversation.online && conversation.client !== "mcp") { if (conversation.peer !== "A") parts.push(clientLabel(conversation.client)); }
+  else parts.push(presenceText(conversation, relative));
+  return parts.join(" · ");
 }
 
 function sendLabel(status) {
@@ -906,10 +955,10 @@ function renderChat({ scroll = false } = {}) {
     return h("li", {}, h("button", {
       class: "row-button", type: "button", "aria-current": String(conversation.peer === peer),
       onClick: () => go(`#chat/${encodeURIComponent(conversation.peer)}`),
-    }, dot(conversation.online),
+    }, dot(conversation.online, presenceText(conversation, relative)),
     h("span", { class: "row-main" },
-      h("span", { class: "row-title" }, conversation.peer,
-        h("span", { class: "muted small", text: conversation.peer === "A" ? "Coordinator" : clientLabel(conversation.client) })),
+      h("span", { class: "row-title" }, name(conversation.peer),
+        h("span", { class: "muted small", text: conversationLabel(conversation) })),
       h("span", { class: "row-sub", text: last ? `${last.kind === "note" ? "Note: " : last.sender === "operator" ? "You: " : ""}${firstLine(last.body)}` : "No messages yet" })),
     unread ? h("span", { class: "badge", "aria-label": `${unread} unread`, text: unread }) : null));
   }));
@@ -918,7 +967,7 @@ function renderChat({ scroll = false } = {}) {
   const hint = $("thread-hint");
   if (!peer) {
     $("thread-title").textContent = "Choose a conversation";
-    $("thread-sub").textContent = "Talk to coordinator A or any worker.";
+    $("thread-sub").textContent = `Talk to coordinator ${name("A")} or any worker.`;
     $("thread").replaceChildren();
     $("thread-more").hidden = true;
     stop.hidden = true;
@@ -930,8 +979,9 @@ function renderChat({ scroll = false } = {}) {
   const conversation = state.conversations.find(c => c.peer === peer);
   const online = status?.online ?? conversation?.online ?? false;
   const client = status?.client ?? conversation?.client ?? null;
-  $("thread-title").textContent = peer === "A" ? "A (coordinator)" : peer;
-  $("thread-sub").textContent = `${online ? "Online" : "Offline"} · ${peer === "A" ? "Coordinator" : clientLabel(client)}`
+  const last_seen = status?.last_seen ?? conversation?.last_seen ?? null;
+  $("thread-title").textContent = peer === "A" ? `${name(peer)} (coordinator)` : peer;
+  $("thread-sub").textContent = (peer === "A" ? "Coordinator · " : "") + presenceText({ online, client, last_seen }, relative)
     + (status?.current_ticket ? ` · running ${status.current_ticket}` : "");
   const codex = client === "codex-worker";
   stop.hidden = !(codex && online && status?.current_ticket);
@@ -939,14 +989,17 @@ function renderChat({ scroll = false } = {}) {
   const mode = chatMode({ ...status, online, client });
   if (!online) {
     hint.hidden = false;
-    hint.replaceChildren(h("span", { text: `${peer} is offline. Messages are queued and delivered when it connects.` }));
+    hint.replaceChildren(h("span", { text: `${name(peer)} is offline. Messages are queued and delivered when it connects.` }));
+  } else if (client === "mcp") {
+    hint.hidden = false;
+    hint.replaceChildren(h("span", { text: `${name(peer)} is active via MCP, which is not sent messages. They stay queued until a watcher connects for it.` }));
   } else if (codex && !status?.current_ticket) {
     hint.hidden = false;
     hint.replaceChildren(h("span", { text: `${peer} is an idle Codex worker. It can only be steered during a ticket; assign one to give it work.` }),
       h("button", { class: "button small", type: "button", text: "Assign a ticket", onClick: () => openTicketDialog({ worker: peer }) }));
   } else if (peer !== "A") {
     hint.hidden = false;
-    hint.replaceChildren(h("span", { text: mode === "steer" ? "Messages steer the running turn. A also gets a note." : "A also gets a note of each message." }));
+    hint.replaceChildren(h("span", { text: mode === "steer" ? `Messages steer the running turn. ${name("A")} also gets a note.` : `${name("A")} also gets a note of each message.` }));
   } else {
     hint.hidden = true;
   }
@@ -973,7 +1026,7 @@ function renderChat({ scroll = false } = {}) {
 
 function bubble(message) {
   const kind = message.kind === "note" ? "note" : message.sender === "operator" ? "operator" : "actor";
-  const who = kind === "note" ? "Note" : kind === "operator" ? "You" : message.sender;
+  const who = kind === "note" ? "Note" : kind === "operator" ? "You" : name(message.sender);
   return h("li", { class: `bubble ${kind}` },
     h("div", { class: "bubble-text", text: message.body }),
     h("div", { class: "bubble-meta" },
@@ -1034,7 +1087,7 @@ $("thread-stop").addEventListener("click", async () => {
   const ticket = actorStatus(peer)?.current_ticket;
   if (!ticket) return;
   const ok = await confirmDialog(`Stop ${peer}?`,
-    `This interrupts the running turn of ${ticket}. The worker reports the ticket as failed ("Stopped by operator"), and A gets a note.`, "Stop turn");
+    `This interrupts the running turn of ${ticket}. The worker reports the ticket as failed ("Stopped by operator"), and ${name("A")} gets a note.`, "Stop turn");
   if (!ok) return;
   try {
     const result = await api(`/api/workers/${encodeURIComponent(peer)}/stop`, { method: "POST", body: { ticket_id: ticket } });
@@ -1049,14 +1102,14 @@ $("thread-stop").addEventListener("click", async () => {
 function eventDetails(event) {
   const d = event.data ?? {};
   switch (event.kind) {
-    case "assigned": return `To ${d.worker}: ${firstLine(d.body)}`;
+    case "assigned": return `To ${name(d.worker)}: ${firstLine(d.body)}`;
     case "finished": return `${d.status}: ${firstLine(d.result)}`;
     // An actor's reply is stored in its own conversation (sender = peer); it goes to the operator.
-    case "message": return d.sender === d.peer ? `${d.sender} → operator (reply)` : `${d.sender} → ${d.peer}`;
-    case "note": return `Note to A (message ${d.message_id})`;
-    case "stop": return `Stop requested for ${d.worker}`;
-    case "presence": return `${d.worker ?? event.actor} ${d.online ? "connected" : "disconnected"}${d.client ? ` (${clientLabel(d.client)})` : ""}`;
-    case "session_reset": return `Session pin removed${d.actor ? ` for ${d.actor}` : ""}`;
+    case "message": return d.sender === d.peer ? `${name(d.sender)} → operator (reply)` : `${name(d.sender)} → ${name(d.peer)}`;
+    case "note": return `Note to ${name("A")} (message ${d.message_id})`;
+    case "stop": return `Stop requested for ${name(d.worker)}`;
+    case "presence": return `${name(d.worker ?? event.actor)} ${d.online ? "connected" : "disconnected"}${d.client ? ` (${clientLabel(d.client)})` : ""}`;
+    case "session_reset": return `Session pin removed${d.actor ? ` for ${name(d.actor)}` : ""}`;
     case "claimed": case "acked": return "";
     default: return Object.keys(d).length ? JSON.stringify(d) : "";
   }
@@ -1078,7 +1131,7 @@ function renderHistory() {
   $("history-rows").replaceChildren(...f.items.map(event => h("tr", {},
     h("td", { class: "num" }, timeElement(event.at, absolute(event.at))),
     h("td", {}, h("span", { class: "pill", dataset: { status: event.kind === "finished" ? event.data?.status : event.kind }, text: event.kind })),
-    h("td", { text: event.actor }),
+    h("td", { text: name(event.actor) }),
     h("td", {}, event.ticket_id ? h("button", { class: "tag", type: "button", text: event.ticket_id,
       onClick: () => go(`#tickets/${encodeURIComponent(event.ticket_id)}`) }) : "—"),
     h("td", {}, h("span", { class: "summary", title: eventDetails(event), text: eventDetails(event) })))));
@@ -1108,9 +1161,11 @@ document.addEventListener("visibilitychange", () => {
     renderChat();
   }
 });
-setInterval(() => { if (state.view === "tickets" || state.view === "workers") renderCurrent(); }, 60000);
+// Relative times ("seen 2 min ago") and the /mcp activity window age on every view.
+setInterval(() => { if (!$("app").hidden) renderCurrent(); }, 60000);
 
 (async () => {
+  api("/api/info").then(info => setCoordinator(info?.coordinator)).catch(() => { /* the sign-in text keeps "A" */ });
   try {
     const me = await api("/api/me");
     await startApp(me);

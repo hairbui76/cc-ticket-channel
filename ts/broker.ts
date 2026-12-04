@@ -1,6 +1,6 @@
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { Auth, Identity, RequestError, SignInLimiter, provision } from "./auth";
+import { Auth, Identity, RequestError, SignInLimiter, coordinatorLabel, provision } from "./auth";
 import { Broker, type Watcher, clientKind, sessionId } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, databaseUrl, migrate } from "./db";
@@ -8,7 +8,7 @@ import { handleMcp } from "./mcp";
 import { migrateSqlite } from "./migrate-sqlite";
 import { OAuthServer, SCOPE, validPublicUrl } from "./oauth";
 
-type RemoteOptions = { publicUrl?: string; allowOrigins: string[] };
+type RemoteOptions = { publicUrl?: string; allowOrigins: string[]; coordinatorLabel?: string };
 
 /** The per-process session id that /v1 clients send on every request. */
 function v1Session(headers: Headers): string {
@@ -30,7 +30,8 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     await oauth.purge();
     setInterval(() => oauth.purge().catch(() => console.error("OAuth purge failed")), 60 * 60 * 1000).unref();
   }
-  const dashboard = new Dashboard(broker, limiter, remote.publicUrl?.startsWith("https:") ?? false);
+  const dashboard = new Dashboard(broker, limiter, remote.publicUrl?.startsWith("https:") ?? false, undefined,
+    { coordinatorLabel: remote.coordinatorLabel });
   const allowedOrigins = new Set([...(oauth ? [oauth.issuer] : []), ...remote.allowOrigins]);
   const dispatch = (identity: Identity, op: string, args: unknown) => broker.dispatch(identity, op, args);
 
@@ -69,7 +70,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         identity = { ...found, session: isStatic ? "mcp:static" : "mcp:external" };
       }
       await broker.pin(identity.actor, identity.session!, "mcp");
-      return await handleMcp(request, identity, dispatch, cors);
+      return await handleMcp(request, identity, dispatch, cors, remote.coordinatorLabel);
     } catch (error) {
       if (error instanceof RequestError && error.status === 401) return challenge(error.message, cors);
       if (error instanceof RequestError) return Response.json({ error: error.message }, { status: error.status, headers: cors });
@@ -148,15 +149,18 @@ const { values } = parseArgs({ args, options: {
   host: { type: "string", default: "127.0.0.1" }, port: { type: "string", default: "8765" },
   socket: { type: "string" }, help: { type: "boolean" },
   "public-url": { type: "string" }, "mcp-allow-origin": { type: "string", multiple: true },
+  "coordinator-label": { type: "string" },
 } });
 if (values.help || !command || command === "help" || command === "--help") {
   console.log("Usage:\n"
     + "  ticket-broker-ts init|add-worker --keys PATH [--worker ID]\n"
     + "  ticket-broker-ts serve --keys PATH [--database-url-file PATH] [--host HOST] [--port PORT] [--socket PATH]\n"
     + "                   [--oauth-config PATH] [--public-url URL] [--mcp-allow-origin ORIGIN]\n"
+    + "                   [--coordinator-label NAME]\n"
     + "  ticket-broker-ts migrate-sqlite --db OLD.sqlite3 [--database-url-file PATH]\n"
     + "The database URL comes from --database-url-file or TICKET_DATABASE_URL, and the public URL from\n"
-    + "--public-url or TICKET_PUBLIC_URL.");
+    + "--public-url or TICKET_PUBLIC_URL. --coordinator-label (or TICKET_COORDINATOR_LABEL, default A) is the\n"
+    + "name the dashboard and the /mcp instructions show for coordinator A.");
 } else if (command === "init" || command === "add-worker") {
   const workers = values.worker ?? (command === "init" ? ["B", "C"] : []);
   if (!values.keys || !workers.length) throw new Error("Specify --keys and at least one worker");
@@ -175,8 +179,9 @@ if (values.help || !command || command === "help" || command === "--help") {
   // TICKET_PUBLIC_URL lets Compose set the public URL optionally; an empty value means none.
   const publicUrlValue = values["public-url"] ?? (process.env.TICKET_PUBLIC_URL?.trim() || undefined);
   const publicUrl = publicUrlValue ? validPublicUrl(publicUrlValue) : undefined;
+  const label = coordinatorLabel(values["coordinator-label"] ?? process.env.TICKET_COORDINATOR_LABEL, auth.actors);
   await serve(auth, url, values.socket ? { unix: values.socket } : { hostname: values.host, port },
-    { publicUrl, allowOrigins });
+    { publicUrl, allowOrigins, coordinatorLabel: label });
 } else if (command === "migrate-sqlite") {
   if (!values.db) throw new Error("Specify --db OLD.sqlite3");
   const summary = await migrateSqlite(values.db, databaseUrl(values["database-url-file"]));

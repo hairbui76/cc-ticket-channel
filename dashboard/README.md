@@ -6,8 +6,14 @@ uses is specified in `docs/superpowers/specs/2026-12-04-postgres-chat-dashboard-
 (sections 4 and 7).
 
 - `index.html`, `app.css` and `app.js` are plain HTML, CSS and an ES module. `logic.js` holds the
-  pure helpers `app.js` imports (default conversation, phone card text), which the tests run
-  directly. There is no build step, no CDN, no inline script or style, and only system fonts.
+  pure helpers `app.js` imports (default conversation, phone card text, display names, presence
+  text, theme choice), which the tests run directly. `theme.js` is a small classic script in
+  `<head>` that applies the stored theme before the first paint. There is no build step, no CDN,
+  no inline script or style, and only system fonts.
+- The header has a Light / Dark / System theme control; light is the default. The choice is kept
+  in `localStorage` as `tc-theme`.
+- Coordinator A is shown by the broker's `--coordinator-label` (from `/api/me`, and `/api/info`
+  before sign-in). Requests keep the ID `A`.
 - Only the coordinator (A) token signs in. The page calls `POST /api/session` once and then relies
   on the `tc_session` cookie. Every non-GET call sends `X-Ticket-Dashboard: 1`.
 - Live updates come from `EventSource('/api/stream')`. After a disconnect the page reconnects and
@@ -31,15 +37,17 @@ Open the printed URL and sign in with `mock-a-token`. Options:
 | `--host H` | `127.0.0.1` | Listen address |
 | `--token T` | `mock-a-token` (or `$MOCK_A_TOKEN`) | The A token the sign-in accepts |
 | `--no-simulate` | off | Turn off simulated activity |
+| `--coordinator-label NAME` | `master` (or `$TICKET_COORDINATOR_LABEL`) | The name shown for A |
 
 With simulation on, the mock behaves like a small live system:
 
 - workers answer chat messages (a Codex worker answers like `ts/codex-worker.ts`);
 - new tickets are claimed after 2 s and finished after 8 s;
 - a stop to a Codex worker fails the ticket with "Stopped by operator";
-- a reset session reconnects with a new pin after 3 s.
+- a reset session reconnects with a new pin after 3 s;
+- A works through `/mcp`: it shows as "Active via MCP" and is "used" every two minutes.
 
-The fixtures include an offline worker with a queued ticket and a pending message, a
+The fixtures include `master-codex`, an offline worker with a queued ticket and a pending message, a
 long-running ticket, failed and unacknowledged results, and a legacy ticket without timestamps.
 
 ## Tests

@@ -1,12 +1,13 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="light">
   <title>Ticket broker</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="app.css">
+  <script src="theme.js"></script>
   <script type="module" src="app.js"></script>
 </head>
 <body>
@@ -16,8 +17,8 @@
   <main id="signin" class="signin" hidden>
     <form id="signin-form" class="signin-card" novalidate>
       <h1>Ticket broker</h1>
-      <p class="muted">Sign in with the coordinator token (<code>A.token</code>). It is sent once and never stored in the browser.</p>
-      <label for="signin-token">A token</label>
+      <p class="muted">Sign in with the token of coordinator <strong class="coordinator-name">A</strong> (<code>A.token</code>). It is sent once and never stored in the browser.</p>
+      <label for="signin-token">Coordinator token</label>
       <input id="signin-token" name="token" type="password" autocomplete="current-password" spellcheck="false" required>
       <p id="signin-error" class="form-error" role="alert"></p>
       <button class="button primary" type="submit">Sign in</button>
@@ -36,6 +37,20 @@
           <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M12 1.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span class="label-wide">Refresh</span>
         </button>
+        <div class="theme-switch" role="group" aria-label="Theme">
+          <button type="button" class="theme-option" data-theme-choice="light" aria-pressed="true" aria-label="Light" title="Light theme">
+            <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 1v1.6M8 13.4V15M1 8h1.6M13.4 8H15M3 3l1.1 1.1M11.9 11.9 13 13M3 13l1.1-1.1M11.9 4.1 13 3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            <span class="label-wide">Light</span>
+          </button>
+          <button type="button" class="theme-option" data-theme-choice="dark" aria-pressed="false" aria-label="Dark" title="Dark theme">
+            <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M13.5 9.6A5.6 5.6 0 0 1 6.4 2.5a5.6 5.6 0 1 0 7.1 7.1Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+            <span class="label-wide">Dark</span>
+          </button>
+          <button type="button" class="theme-option" data-theme-choice="system" aria-pressed="false" aria-label="System" title="Follow the system theme">
+            <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><rect x="1.8" y="2.5" width="12.4" height="8.5" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M5.5 14h5M8 11v3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            <span class="label-wide">System</span>
+          </button>
+        </div>
         <span class="actor-chip" title="Signed-in actor">Signed in as <strong id="actor">A</strong></span>
         <button id="signout" class="button ghost" type="button">Sign out</button>
         <button id="new-ticket" class="button primary" type="button">New ticket</button>
