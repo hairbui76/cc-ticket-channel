@@ -384,6 +384,8 @@ describe("Notifier triggers", () => {
   });
 
   test("worker_offline: a broker restart with a 3 s reconnect sends nothing (the startup grace)", async () => {
+    // C (as the coordinator would be) was connected too: both were last seen when the broker went away.
+    await pin("C");
     await pin("B");
     await assign("rs-1", "B"); await claim("rs-1", "B");
     const before = (await broker.worker("B")).last_seen!;
@@ -406,24 +408,24 @@ describe("Notifier triggers", () => {
   // Goal 9 timed an outage across a restart from the broker start (last_seen could be hours old on
   // a long-connected worker). With the heartbeat last_seen is a liveness signal: the period starts
   // there, and the key is the same in every broker process.
-  test("worker_offline: a real outage across a restart is timed from last_seen, after the startup grace", async () => {
+  // The outage began before this process (B was last seen 10 min before the start, C later): it
+  // is judged at the first scan, not after the startup grace.
+  test("worker_offline: a real outage across a restart is timed from last_seen, and judged at once", async () => {
     await pin("B");
     await assign("ro-1", "B"); await claim("ro-1", "B");
     const before = (await broker.worker("B")).last_seen!;
+    broker = new Broker(sql, auth);
+    await pin("C");
+    await seenAt("C", Date.parse(before) + 9 * MIN);
     broker = new Broker(sql, auth);
     const startedAt = Date.parse(before) + 10 * MIN;
     const t = setup({ settings: { events: { worker_offline: { minutes: 5 }, long_running: { enabled: false } } }, startedAt });
     t.clock.at = startedAt;
     await t.notifier.tick();
-    t.clock.at = startedAt + MIN; // still within the 90 s grace
-    await t.notifier.tick();
-    expect(t.sent).toEqual([]);
-    t.clock.at = startedAt + 2 * MIN;
-    await t.notifier.tick();
     t.clock.at = startedAt + 60 * MIN;
     await t.notifier.tick();
     expect(t.sent).toEqual([{ key: `offline:B:${before}`, event: "worker_offline", severity: "error",
-      text: `🔴 📴 B offline for 12 min with 0 queued, 1 running\n${URL_}/dashboard/#workers` }]);
+      text: `🔴 📴 B offline for 10 min with 0 queued, 1 running\n${URL_}/dashboard/#workers` }]);
   });
 
   test("worker_offline: a flapping worker (down 2 min, up, down 2 min; threshold 5) sends nothing", async () => {
@@ -953,6 +955,8 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
   }
 
   test("a restart with a 3 s reconnect gives no notice, even with a 1 min threshold and 2 min of downtime", async () => {
+    // C was connected too: the same heartbeat is the last sighting of both (the broker went away).
+    await pin("C");
     await pin("B");
     await assign("g-1", "B"); await claim("g-1", "B");
     await broker.heartbeat();
@@ -982,17 +986,17 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     expect((await sql`SELECT last_seen_at FROM actor_sessions WHERE actor='B'`)[0].last_seen_at.toISOString()).toBe(down);
     const T = Date.parse(down);
     const run = processes();
-    // Restarts at +1, +3 and +5.5 min, each scanned within its grace only; then past the grace.
+    // Restarts at +1, +3 and +5.5 min, each scanned within its grace only: B was down before each
+    // start, so the grace does not hold it back; it is reported once the threshold has passed.
     for (const at of [T + MIN, T + 3 * MIN, T + 5.5 * MIN]) {
       run.restart(at);
       await run.tickAt(at);
       await run.tickAt(at + MIN);
     }
-    expect(run.all).toEqual([]);
     await run.tickAt(T + 7.5 * MIN);
     await run.tickAt(T + 8 * MIN);
     expect(run.all.map(n => [n.key, n.text.split("\n")[0]])).toEqual([
-      [`offline:B:${down}`, "🔴 📴 B offline for 7 min with 0 queued, 1 running"]]);
+      [`offline:B:${down}`, "🔴 📴 B offline for 5 min with 0 queued, 1 running"]]);
     // Two more restarts while B is still down: the same key, already delivered, is not sent again.
     for (const at of [T + 9 * MIN, T + 20 * MIN]) {
       run.restart(at);
@@ -1034,7 +1038,7 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     expect((await broker.worker("B")).state).toBe("offline");
     broker.connected.set("B", fakeSocket("B", session));
     expect(await broker.worker("B")).toMatchObject({ state: "online", stopped_at: null });
-    await broker.releaseSession("B", session);
+    await broker.releaseSession("B", session, "stop");
     broker.connected.delete("B");
     const [{ released_at }] = await sql`SELECT released_at FROM released_sessions WHERE actor='B' AND stopped`;
     expect(await broker.worker("B")).toMatchObject({ online: false, state: "stopped", stopped_at: released_at.toISOString() });
@@ -1081,18 +1085,108 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     expect(c.last_seen).toBe((await sql`SELECT last_seen_at FROM actor_sessions WHERE actor='C'`)[0].last_seen_at.toISOString());
   });
 
+  /** Restarts `gap` ms apart from `first`, each scanned every `scan` ms until the next; when the first offline notice went out. */
+  async function restartLoop(run: ReturnType<typeof processes>, first: number, count: number, gap: number, scan: number) {
+    let reportedAt: number | undefined;
+    for (let i = 0; i < count; i++) {
+      const start = first + i * gap;
+      run.restart(start);
+      for (let at = start; at < start + gap; at += scan) {
+        await run.tickAt(at);
+        if (reportedAt === undefined && run.all.some(n => n.key.startsWith("offline:"))) reportedAt = at;
+      }
+    }
+    return reportedAt;
+  }
+  const oneMinute = { events: { worker_offline: { minutes: 1 }, long_running: { enabled: false } } };
+
+  test("finding 4: an outage spanning 5 restarts 30 s apart is reported once, within threshold plus one scan", async () => {
+    await pin("B");
+    await assign("g-7", "B");
+    await broker.closed(broker.connected.get("B")!);
+    const down = (await broker.worker("B")).last_seen!;
+    const T = Date.parse(down);
+    const run = processes();
+    const restart = run.restart.bind(run);
+    run.restart = (at: number) => { const t = restart(at); t.settings.value = oneMinute; return t; };
+    const reportedAt = await restartLoop(run, T + 30_000, 5, 30_000, 10_000);
+    expect(run.all.map(n => n.key)).toEqual([`offline:B:${down}`]);
+    expect(reportedAt! - T).toBeLessThanOrEqual(MIN + 10_000);
+  });
+
+  test("finding 4: a worker whose pin was reset keeps its outage clock across restarts", async () => {
+    await pin("B");
+    await assign("g-8", "B");
+    await broker.closed(broker.connected.get("B")!);
+    const down = (await sql`SELECT last_seen_at FROM actor_sessions WHERE actor='B'`)[0].last_seen_at.toISOString();
+    await broker.resetSession("B");
+    expect((await sql`SELECT count(*)::int AS n FROM actor_sessions WHERE actor='B'`)[0].n).toBe(0);
+    const T = Date.parse(down);
+    // Restarts 30 s apart (a restart loop): reported once, from the reset pin's last_seen.
+    const run = processes();
+    const restart = run.restart.bind(run);
+    run.restart = (at: number) => { const t = restart(at); t.settings.value = oneMinute; return t; };
+    const reportedAt = await restartLoop(run, T + 30_000, 5, 30_000, 10_000);
+    expect(run.all.map(n => n.key)).toEqual([`offline:B:${down}`]);
+    expect(reportedAt! - T).toBeLessThanOrEqual(MIN + 10_000);
+    // Restarts 2 min apart (each past its grace) with a 3 min threshold: the clock does not start again.
+    await assign("g-9", "B", true);
+    const again = processes();
+    const restart2 = again.restart.bind(again);
+    again.restart = (at: number) => { const t = restart2(at); t.settings.value = { events: { worker_offline: { minutes: 3 }, long_running: { enabled: false } } }; return t; };
+    await restartLoop(again, T + 2 * MIN, 3, 2 * MIN, 30_000);
+    expect(again.all.map(n => n.key)).toEqual([`offline:B:${down}`]);
+  });
+
+  test("finding 6: a recovery within the startup grace still gets its back-online notice", async () => {
+    await pin("B");
+    await assign("g-10", "B");
+    await broker.closed(broker.connected.get("B")!);
+    const down = (await broker.worker("B")).last_seen!;
+    const T = Date.parse(down);
+    const run = processes();
+    run.restart(T - MIN);
+    await run.tickAt(T + 6 * MIN);
+    expect(run.all.map(n => n.key)).toEqual([`offline:B:${down}`]);
+    // The broker restarts; B reconnects 10 s later, within the grace.
+    run.restart(T + 7 * MIN);
+    await run.tickAt(T + 7 * MIN);
+    await pin("B");
+    await run.tickAt(T + 7 * MIN + 10_000);
+    await run.tickAt(T + 7 * MIN + 60_000);
+    await run.tickAt(T + 10 * MIN);
+    expect(run.all.map(n => n.key)).toEqual([`offline:B:${down}`, `online:B:${down}`]);
+  });
+
+  test("finding 6: an outage whose queue is empty for a while is not announced twice", async () => {
+    await pin("B");
+    await assign("g-11", "B");
+    await broker.closed(broker.connected.get("B")!);
+    const T = Date.parse((await broker.worker("B")).last_seen!);
+    const run = processes();
+    run.restart(T - MIN);
+    await run.tickAt(T + 6 * MIN);
+    expect(run.all).toHaveLength(1);
+    // The queue is empty for longer than the 30 min cooldown, then B gets work again: still the same outage.
+    await broker.dispatch(A, "cancel_task", { id: "g-11", reason: "moved" });
+    for (let at = T + 7 * MIN; at <= T + 45 * MIN; at += 2 * MIN) await run.tickAt(at);
+    await assign("g-12", "B", true);
+    for (let at = T + 46 * MIN; at <= T + 60 * MIN; at += 2 * MIN) await run.tickAt(at);
+    expect(run.all).toHaveLength(1);
+  });
+
   test("without an injected clock the rules run on the database's now(), with the grace from the first scan", async () => {
     await pin("B");
     await assign("g-6", "B");
     await broker.closed(broker.connected.get("B")!);
-    // Seen 1 s ago by the database's clock; threshold 5 "minutes" of 100 ms, grace 150 ms.
-    await sql`UPDATE actor_sessions SET last_seen_at = now() - interval '1 second' WHERE actor='B'`;
+    // Seen just now by the database's clock; threshold 5 "minutes" of 100 ms, grace 150 ms.
+    await sql`UPDATE actor_sessions SET last_seen_at = now() WHERE actor='B'`;
     broker = new Broker(sql, auth);
     const t = setup({ settings: { events: { worker_offline: { minutes: 5 }, long_running: { enabled: false }, unacked_result: { enabled: false } } },
       clock: false, minuteMs: 100 });
     await t.notifier.tick();
     expect(t.sent).toEqual([]);
-    await Bun.sleep(200);
+    await Bun.sleep(700);
     await t.notifier.tick();
     const seen = (await broker.worker("B")).last_seen!;
     expect(t.sent.map(n => n.key)).toEqual([`offline:B:${seen}`]);

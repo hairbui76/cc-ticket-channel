@@ -822,13 +822,13 @@ behaviour; both default off. The Claude worker has no reuse mode.
 - a dashboard stop sends it `{kind: "stop", ticket_id, message_id: null}`, not an operator message;
 - it may steer, so operator chat during a ticket goes into that ticket's session.
 
-**`POST /v1/session/release`.** Same bearer, `X-Ticket-Session` and pin rules as the other /v1 routes; no body.
+**`POST /v1/session/release`.** Same bearer, `X-Ticket-Session` and pin rules as the other /v1 routes. The body is `{reason: "stop" | "crash"}` (or empty): `"stop"` only for a deliberate clean shutdown (SIGTERM, SIGINT or an operator stop, after which the worker exits 0); `"crash"` for a crash or fatal error (the worker exits non-zero). No reason counts as `"crash"`; another value is 400.
 - It releases the actor's pin only if the pin is this session (otherwise 409).
 - In the same transaction, the actor's running tickets are marked failed "worker stopped (session released)" with `finished` events and result pushes, as a reset does.
-- It records the session in `released_sessions` and writes the audit event `session_released` `{actor, session_id_short, failed_tickets}`.
+- It records the session in `released_sessions` (`stopped` only for `"stop"`) and writes the audit event `session_released` `{actor, session_id_short, failed_tickets, reason}`.
 - It closes that session's WebSocket (close code 4000) and answers `{released: true}`.
 - Afterwards the released session ID is refused (409 "session ended") on every route, even after a broker restart. Another session ID pins normally, without an operator reset.
-- Until a new session pins the actor, `list_workers` and the overview report it as `state: "stopped"` with `stopped_at` (section 13), and the notifier sends no `worker_offline` for it: a clean stop is not an outage.
+- After a `"stop"`, until a new session pins the actor, `list_workers` and the overview report it as `state: "stopped"` with `stopped_at` (section 13), and the notifier sends no `worker_offline` for it: a clean stop is not an outage. After a `"crash"` the pin is free all the same (a restart needs no reset), but the state stays `offline` and `worker_offline` fires as for any outage.
 
 **Clean stop (adapters).** On SIGTERM or SIGINT an adapter:
 1. stops claiming;
@@ -890,6 +890,6 @@ The full reference is [docs/leases.md](../../leases.md). In short:
   - `stopped_at`: the time of that release (ISO) when `state` is `"stopped"`, else null.
   Every online presence begins with a pin, and a pin clears `released_sessions.stopped`, so "a release row with `stopped`" is exactly "released after the last online presence". The session's own disconnect right after its release does not count as presence.
 - **Overview counts** add `cancelled_today` (cancelled since local midnight, like `done_today`).
-- **Notifier** (`worker_offline`; the rules are in the [notifications design](2026-12-04-telegram-notifications-design.md#2a-notifier-rules-tsnotifyts)): it counts from `last_seen`, kept fresh by the heartbeat; the key is `offline:<worker>:<last_seen>`, so it is the same after a broker restart; nothing is evaluated in the first 90 s after the broker starts; a stopped worker is never reported.
+- **Notifier** (`worker_offline`; the rules are in the [notifications design](2026-12-04-telegram-notifications-design.md#2a-notifier-rules-tsnotifyts)): it counts from `last_seen`, kept fresh by the heartbeat; the key is `offline:<worker>:<last_seen>`, so it is the same after a broker restart; within the first 90 s after the broker starts only workers whose outage began before it are judged; a stopped worker is never reported.
 - **Migration 11** replaces the CHECKs on `tickets.status` (adds `cancelled`) and `ticket_leases.release_reason` (adds `cancelled`). Stop the broker before it runs (a normal restart of the single broker).
 - **rename-actor** (schema 11) renames `from`/`to` in `ticket_reassigned` events and `by` in `ticket_cancelled`, `assign_forced` and `model_config_set` events only.

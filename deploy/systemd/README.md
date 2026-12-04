@@ -135,7 +135,8 @@ this order.
 
 **Notifier behaviour (Goal 10).** The broker refreshes each connected watcher's `last_seen` every
 60 s (one batched `UPDATE`), so `worker_offline` counts from `last_seen` again and its notice key
-is the same after a restart. A cleanly stopped worker (`state: "stopped"`) is never reported.
+is the same after a restart. A cleanly stopped worker (`state: "stopped"`) is never reported. A
+worker that crashed (it exits non-zero) still frees its pin, but stays `offline` and is reported.
 
 ## Plugin files
 

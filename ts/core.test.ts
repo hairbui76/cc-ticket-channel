@@ -601,7 +601,7 @@ test("a clean stop survives broker reconstruction: state stopped, no offline ala
   const broker = new Broker(sql, auth);
   await broker.pin("F", old, "claude");
   await broker.dispatch({ actor: "A" }, "assign_task", { id: "release-notification", worker: "F", body: "queued", force: true });
-  await broker.releaseSession("F", old);
+  await broker.releaseSession("F", old, "stop");
 
   const next = new Broker(sql, auth);
   expect(await next.worker("F")).toMatchObject({ online: false, session: null });
@@ -657,4 +657,259 @@ describe("reassign_task and cancel_task (in process)", () => {
       broker.connected.delete(actor);
     }
   });
+});
+
+describe("g10/c review fixes", () => {
+  /** Wait until `n` lock requests are waiting (an advisory lock or a row lock). */
+  async function waiting(n: number, what: string) {
+    await until(async () => {
+      const [{ count }] = await sql`SELECT count(*)::int AS count FROM pg_locks WHERE NOT granted`;
+      return count >= n;
+    }, what);
+  }
+  /** An open transaction on its own reserved connection; commit() ends it. */
+  async function holder() {
+    const conn = await sql.reserve();
+    await conn`BEGIN`;
+    return { conn, async commit() { await conn`COMMIT`; conn.release(); } };
+  }
+  const LEASE_LOCK = 7210364115;
+  const fresh = (prefix: string) => `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+
+  test("finding 1: only a release with reason 'stop' marks stopped; a crash release (or none given) stays offline and alerts", async () => {
+    await sql`DELETE FROM actor_sessions WHERE actor='E'`;
+    await sql`DELETE FROM released_sessions WHERE actor='E'`;
+    const broker = new Broker(sql, auth);
+    const crash = crypto.randomUUID();
+    await broker.pin("E", crash, "codex");
+    const ticket = fresh("r1");
+    await broker.dispatch({ actor: "A" }, "assign_task", { id: ticket, worker: "E", body: "queued", force: true });
+    await broker.releaseSession("E", crash, "crash");
+    // The pin is gone (a restart needs no reset) but the state is offline, not stopped.
+    expect(await broker.worker("E")).toMatchObject({ online: false, session: null, state: "offline", stopped_at: null });
+    expect((await sql`SELECT stopped FROM released_sessions WHERE actor='E' AND session_id=${crash}`)[0].stopped).toBe(false);
+    await expect(broker.pin("E", crash, "codex")).rejects.toMatchObject({ status: 409, message: "session ended" });
+    const notices: string[] = [];
+    const notifier = new Notifier({ sql, broker, publicUrl: null, now: () => Date.now() + 120_000, startedAt: Date.now() - 600_000,
+      settings: async () => normalizeNotifySettings({ events: { worker_offline: { enabled: true, minutes: 1 } } }),
+      deliver: async notice => { notices.push(notice.key); return { sent: 1, failed: 0 }; } });
+    await notifier.tick();
+    expect(notices.some(key => key.startsWith("offline:E:"))).toBe(true);
+    // A release that names no reason counts as a crash too.
+    const unnamed = crypto.randomUUID();
+    await broker.pin("E", unnamed, "codex");
+    await broker.releaseSession("E", unnamed);
+    expect(await broker.worker("E")).toMatchObject({ state: "offline", stopped_at: null });
+    // A deliberate stop: stopped.
+    const clean = crypto.randomUUID();
+    await broker.pin("E", clean, "codex");
+    await broker.releaseSession("E", clean, "stop");
+    expect(await broker.worker("E")).toMatchObject({ state: "stopped" });
+    await broker.dispatch({ actor: "A" }, "cancel_task", { id: ticket, reason: "test done" });
+  });
+
+  test("finding 2: an assign_task retry that races a reassignment does not touch the moved lease", async () => {
+    const broker = new Broker(sql, auth);
+    const own = fresh("r2-own"), moved = fresh("r2-moved");
+    // E holds own (e/**); moved (m/**) is queued for E too.
+    await broker.dispatch({ actor: "A" }, "assign_task", { id: own, worker: "E", body: "own", paths: [`${own}/**`], force: true });
+    await broker.dispatch({ actor: "A" }, "assign_task", { id: moved, worker: "E", body: "moved", paths: [`${moved}/**`], force: true });
+    // A reassignment of `moved` to F holds the lease lock while A retries the assignment to E with more paths.
+    const reassign = await holder();
+    await reassign.conn`SELECT pg_advisory_xact_lock(${LEASE_LOCK})`;
+    const retry = broker.dispatch({ actor: "A" }, "assign_task",
+      { id: moved, worker: "E", body: "moved", paths: [`${moved}/**`, `${own}/**`] });
+    const settled = retry.then(() => "ok", error => error);
+    await waiting(1, "the retry waits for the lease lock");
+    await reassign.conn`UPDATE tickets SET worker='F' WHERE id=${moved}`;
+    await reassign.conn`UPDATE ticket_leases SET actor='F' WHERE ticket_id=${moved}`;
+    await reassign.commit();
+    const outcome = await settled;
+    expect(outcome).toMatchObject({ status: 409 });
+    // F's lease keeps its paths: no overlap with E's own lease was written.
+    expect((await sql`SELECT actor, paths FROM ticket_leases WHERE ticket_id=${moved}`)[0]).toEqual({ actor: "F", paths: [`${moved}/**`] });
+    for (const id of [own, moved]) await broker.dispatch({ actor: "A" }, "cancel_task", { id, reason: "test done" });
+  });
+
+  test("finding 3: finish_task from the old assignee cannot finish the new worker's ticket", async () => {
+    const broker = new Broker(sql, auth);
+    const id = fresh("r3");
+    await broker.dispatch({ actor: "A" }, "assign_task", { id, worker: "E", body: "x", force: true });
+    // The reassignment to F and F's claim commit while E's finish is under way: after its lookup, before its update.
+    const lookup = (broker as any).lookup.bind(broker);
+    let raced = false;
+    (broker as any).lookup = async (db: any, ticket: string) => {
+      const row = await lookup(db, ticket);
+      if (!raced && ticket === id) {
+        raced = true;
+        await sql`UPDATE tickets SET worker='F', status='running', claimed_at=now() WHERE id=${id}`;
+      }
+      return row;
+    };
+    const finish = broker.dispatch({ actor: "E" }, "finish_task", { id, status: "done", result: "E's stale result" })
+      .then(() => "ok", error => error);
+    const outcome = await finish;
+    expect(outcome).toMatchObject({ status: 409 });
+    expect((await sql`SELECT worker, status, result FROM tickets WHERE id=${id}`)[0]).toEqual({ worker: "F", status: "running", result: null });
+    await broker.dispatch({ actor: "F" }, "finish_task", { id, status: "done", result: "ok" });
+    await broker.dispatch({ actor: "A" }, "ack_result", { id });
+  });
+
+  /** A broker with E and F pinned and connected (fake sockets). */
+  async function connectedPair(options: { heartbeatTimeoutMs?: number } = {}) {
+    await sql`DELETE FROM actor_sessions WHERE actor IN ('E','F')`;
+    const broker = new Broker(sql, auth, undefined, options);
+    const sessions = { E: crypto.randomUUID(), F: crypto.randomUUID() };
+    for (const actor of ["E", "F"] as const) {
+      await broker.pin(actor, sessions[actor], "channel");
+      broker.connected.set(actor, fakeSocket(actor, sessions[actor]) as any);
+    }
+    return { broker, sessions };
+  }
+
+  test("finding 5: heartbeats never overlap and time out under a DB stall", async () => {
+    const { broker } = await connectedPair({ heartbeatTimeoutMs: 1500 });
+    // A DB stall: the pin rows are locked. Ticks every 50 ms must not pile up statements.
+    const stall = await holder();
+    await stall.conn`SELECT 1 FROM actor_sessions WHERE actor IN ('E','F') FOR UPDATE`;
+    const errors: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
+    try {
+      broker.startHeartbeat(50);
+      await Bun.sleep(600);
+      // Observed on a separate pool: overlapping beats would take every connection of the broker's.
+      const observer = connect(dbUrl, 1);
+      const [{ count }] = await observer`SELECT count(*)::int AS count FROM pg_stat_activity
+        WHERE query LIKE '%UPDATE actor_sessions s SET last_seen_at%' AND state = 'active' AND pid <> pg_backend_pid()`;
+      await observer.close();
+      expect(count).toBe(1);
+      // The statement timeout ends the stalled beat.
+      await until(() => errors.some(line => line.includes("heartbeat failed")), "the stalled heartbeat times out", 4000);
+    } finally {
+      console.error = original;
+      broker.stopHeartbeat();
+      await stall.commit();
+    }
+    broker.connected.clear();
+  }, 15000);
+
+  test("finding 5: a pin transaction that started before a heartbeat does not move last_seen back", async () => {
+    const { broker, sessions } = await connectedPair();
+    const gate = await holder();
+    await gate.conn`SELECT pg_advisory_xact_lock(7210364, hashtext('E'))`;
+    const pin = broker.pin("E", sessions.E, "channel");
+    await waiting(1, "the pin waits for the session lock");
+    await Bun.sleep(50);
+    expect(await broker.heartbeat()).toBe(2);
+    const [{ last_seen_at: beat }] = await sql`SELECT last_seen_at FROM actor_sessions WHERE actor='E'`;
+    await gate.commit();
+    await pin;
+    const [{ last_seen_at: after }] = await sql`SELECT last_seen_at FROM actor_sessions WHERE actor='E'`;
+    expect(after.getTime()).toBeGreaterThanOrEqual(beat.getTime());
+    broker.connected.clear();
+  });
+
+  test("finding 5: a late disconnect write records the disconnect's time and never moves last_seen back", async () => {
+    const { broker, sessions } = await connectedPair();
+    const late = await holder();
+    await late.conn`SELECT 1 FROM actor_sessions WHERE actor='F' FOR UPDATE`;
+    // A heartbeat stalls on the locked row; F's disconnect is queued behind it.
+    const beat = broker.heartbeat().catch(() => 0);
+    await waiting(1, "the heartbeat waits");
+    const ws = broker.connected.get("F")!;
+    const [{ now: closedAt }] = await sql`SELECT now() AS now`;
+    const closed = broker.closed(ws as any);
+    await Bun.sleep(1500);
+    await late.commit();
+    await beat;
+    await closed;
+    const [{ last_seen_at: f }] = await sql`SELECT last_seen_at FROM actor_sessions WHERE actor='F'`;
+    expect(f.getTime() - closedAt.getTime()).toBeLessThan(1000);
+    // Never backwards: a later stored last_seen stays.
+    const ahead = new Date(Date.now() + 3_600_000);
+    await sql`UPDATE actor_sessions SET last_seen_at=${ahead} WHERE actor='F'`;
+    broker.connected.set("F", fakeSocket("F", sessions.F) as any);
+    await broker.closed(broker.connected.get("F") as any);
+    expect((await sql`SELECT last_seen_at FROM actor_sessions WHERE actor='F'`)[0].last_seen_at.getTime()).toBe(ahead.getTime());
+    broker.connected.clear();
+  }, 10000);
+
+  test("finding 5: a delayed disconnect write does not fake a recovery (no back-online notice)", async () => {
+    await sql`DELETE FROM actor_sessions WHERE actor='E'`;
+    const broker = new Broker(sql, auth);
+    const session = crypto.randomUUID();
+    await broker.pin("E", session, "channel");
+    const ws = fakeSocket("E", session);
+    broker.connected.set("E", ws as any);
+    await broker.opened(ws as any);
+    const id = fresh("r5");
+    await broker.dispatch({ actor: "A" }, "assign_task", { id, worker: "E", body: "x", force: true });
+    await broker.heartbeat();
+    const notices: string[] = [];
+    let at = Date.now();
+    const notifier = new Notifier({ sql, broker, publicUrl: null, now: () => at, startedAt: at - 600_000,
+      settings: async () => normalizeNotifySettings({ events: { worker_offline: { enabled: true, minutes: 1 } } }),
+      deliver: async notice => { notices.push(notice.key); return { sent: 1, failed: 0 }; } });
+    // E disconnects while the DB stalls its row: the disconnect write is delayed.
+    const stall = await holder();
+    await stall.conn`SELECT 1 FROM actor_sessions WHERE actor='E' FOR UPDATE`;
+    const closed = broker.closed(ws as any);
+    await waiting(1, "the disconnect write waits");
+    await Bun.sleep(300);
+    at += 120_000;
+    await notifier.tick();
+    await stall.commit();
+    await closed;
+    at += 60_000;
+    await notifier.tick();
+    at += 60_000;
+    await notifier.tick();
+    expect(notices.filter(key => key.startsWith("online:E:"))).toEqual([]);
+    expect(notices.filter(key => key.startsWith("offline:E:"))).toHaveLength(1);
+    await broker.dispatch({ actor: "A" }, "cancel_task", { id, reason: "test done" });
+  });
+
+  test("finding 7: /mcp presence is measured on the database clock, not the process clock", async () => {
+    await sql`DELETE FROM actor_sessions WHERE actor='E'`;
+    const broker = new Broker(sql, auth, undefined, { mcpActiveMs: 60_000 });
+    await broker.pin("E", crypto.randomUUID(), "mcp");
+    expect((await broker.worker("E")).online).toBe(true);
+    // The broker's process clock runs 10 min ahead of the database's.
+    const realNow = Date.now;
+    Date.now = () => realNow() + 600_000;
+    try {
+      const fresh = new Broker(sql, auth, undefined, { mcpActiveMs: 60_000 });
+      expect((await fresh.worker("E")).online).toBe(true);
+      expect((await fresh.sessions()).find(s => s.actor === "E")!.online).toBe(true);
+    } finally {
+      Date.now = realNow;
+    }
+    await sql`UPDATE actor_sessions SET last_seen_at = now() - interval '2 minutes' WHERE actor='E'`;
+    expect((await new Broker(sql, auth, undefined, { mcpActiveMs: 60_000 }).worker("E")).online).toBe(false);
+    await sql`DELETE FROM actor_sessions WHERE actor='E'`;
+  });
+
+  test("finding 8: a batch that cancels then reassigns and a concurrent reassignment do not deadlock", async () => {
+    const broker = new Broker(sql, auth);
+    const x = fresh("r8x"), y = fresh("r8y");
+    for (const id of [x, y]) await broker.dispatch({ actor: "A" }, "assign_task", { id, worker: "E", body: id, force: true });
+    const gate = await holder();
+    await gate.conn`SELECT pg_advisory_xact_lock(${LEASE_LOCK})`;
+    // The reassignment of x waits for the lease lock first; then the batch cancels x and reassigns y.
+    const single = broker.dispatch({ actor: "A" }, "reassign_task", { id: x, worker: "F", force: true })
+      .then(() => "ok", error => error);
+    await waiting(1, "the reassignment waits");
+    const batch = broker.dispatch({ actor: "A" }, "execute", { code:
+      `ticket.call("cancel_task", {id: "${x}", reason: "dup"}); ticket.call("reassign_task", {id: "${y}", worker: "F", force: true})` })
+      .then(() => "ok", error => error);
+    await waiting(2, "the batch waits");
+    await gate.commit();
+    const outcomes = await Promise.all([single, batch]);
+    for (const outcome of outcomes) expect(String(outcome?.message ?? outcome)).not.toContain("deadlock");
+    expect(outcomes).toEqual(["ok", "ok"]);
+    const rows = await sql`SELECT id, worker, status FROM tickets WHERE id IN (${x}, ${y}) ORDER BY id`;
+    expect(rows.map((r: any) => [r.id, r.worker, r.status])).toEqual([[x, "F", "cancelled"], [y, "F", "queued"]].sort());
+    await broker.dispatch({ actor: "A" }, "cancel_task", { id: y, reason: "test done" });
+  }, 15000);
 });

@@ -382,6 +382,8 @@ describe("claude worker", () => {
     expect(await finished("q1")).toMatchObject({ status: "failed", result: "worker stopped" });
     expect(await worker.exited).toBe(0);
     expect(releases).toHaveLength(1);
+    // A deliberate stop: the broker records the worker as stopped (no worker_offline).
+    expect(releases[0].body).toEqual({ reason: "stop" });
     expect(releases[0].headers).toMatchObject({ "x-ticket-client": "claude-worker",
       "x-ticket-session": broker.calls[0].headers["x-ticket-session"], authorization: "Bearer test-token-B" });
     expect(alive(logged("start")[0].pid)).toBe(false);
