@@ -1779,4 +1779,215 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     await run.tickAt(S + 5 * MIN + 30_000);
     expect(offlineKeys(run.all)).toEqual([`offline:B:${down}`, `offline:D:${new Date(S).toISOString()}`]);
   });
+
+  // ---------- goal 13 (b) and the LOW overlap ----------
+
+  /**
+   * The broker's own reconnect and disconnect of the actor's watcher (opened, closed), neither
+   * awaited: their presence writes stay queued behind whatever is pending.
+   */
+  function flap(actor: string) {
+    const ws = fakeSocket(actor, sessions.get(actor)!);
+    void broker.opened(ws);
+    void broker.closed(ws);
+    expect(broker.connected.has(actor)).toBe(false);
+  }
+  /** A presence write of the actor that waits for its gate (a stalled heartbeat or pool). */
+  function stall(actor: string) {
+    const stuck = gate();
+    (broker as any).chainPresence(actor, () => stuck.promise);
+    return stuck;
+  }
+  async function settled(actor: string) {
+    for (let i = 0; i < 200 && broker.presencePending(actor); i++) await Bun.sleep(5);
+    expect(broker.presencePending(actor)).toBe(false);
+  }
+  /** A deliver that records every attempt; its outcome is set by the test. */
+  function attempts() {
+    const outcome = { value: { sent: 0, failed: 1 } };
+    const all: Notice[] = [];
+    return { outcome, all, deliver: async (n: Notice) => { all.push(n); return outcome.value; } };
+  }
+  const sinceOf = (key: string) => Date.parse(key.split(":").slice(2).join(":"));
+  /**
+   * Needs the broker's record of the latest live watcher disconnect (Broker.lastDisconnect, the
+   * ts/core.ts part of Goal 13 (b)): a todo until that lands, an ordinary test after.
+   */
+  const withDisconnectRecord = typeof (Broker.prototype as any).lastDisconnect === "function" ? test : test.todo;
+
+  test("g13 (b): a failed offline alert whose retry falls due after a reconnect and a disconnect between scans is not sent with the old age", async () => {
+    await pin("B");
+    await assign("g13b-1", "B");
+    const d = attempts();
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } }, deliver: d.deliver });
+    await t.notifier.tick();
+    const since = Date.parse((await broker.worker("B")).last_seen!);
+    disconnect("B");
+    t.clock.at = since + 6 * MIN;
+    await t.notifier.tick();
+    const old = `offline:B:${new Date(since).toISOString()}`;
+    expect(d.all.map(n => n.key)).toEqual([old]);
+    expect((t.notifier as any).retries.size).toBe(1);
+    // Before the retry is due B reconnects and goes away again; both writes wait behind a stalled one.
+    const stuck = stall("B");
+    flap("B");
+    d.outcome.value = { sent: 1, failed: 0 };
+    t.clock.at = since + 11 * MIN + 1000;
+    await t.notifier.tick();
+    expect(broker.presencePending("B")).toBe(true);
+    expect(d.all.map(n => n.key)).toEqual([old]);
+    expect((t.notifier as any).retries.size).toBe(0);
+    t.clock.at += 30_000;
+    await t.notifier.tick();
+    expect(d.all.map(n => n.key)).toEqual([old]);
+    // The writes land (with the time they landed): the new outage is timed from them, no back-online.
+    stuck.open();
+    await settled("B");
+    const again = since + 11 * MIN;
+    await seenAt("B", again);
+    t.clock.at = again + 4 * MIN;
+    await t.notifier.tick();
+    expect(d.all.map(n => n.key)).toEqual([old]);
+    t.clock.at = again + 6 * MIN;
+    await t.notifier.tick();
+    expect(d.all.map(n => n.key)).toEqual([old, `offline:B:${new Date(again).toISOString()}`]);
+    expect(d.all[1].text).toContain("offline for 6 min");
+  });
+
+  withDisconnectRecord("g13 (b): past the pending bound, with the old writes stuck: no retry of the old alert, one alert with the second disconnect's age; an old write landing late neither rolls the start back nor ends the outage", async () => {
+    await pin("B");
+    await assign("g13b-2", "B");
+    const d = attempts();
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } }, deliver: d.deliver });
+    (t.notifier as any).pendingMaxMs = 200;
+    const t0 = t.clock.at;
+    await t.notifier.tick();
+    // B's first disconnect write is stalled; once it commits, the rest of its job stalls again.
+    const commit = gate(), finish = gate(), committed = gate();
+    (broker as any).chainPresence("B", async () => {
+      await commit.promise;
+      await seenAt("B", t0 + 30_000);
+      committed.open();
+      await finish.promise;
+    });
+    disconnect("B"); await seenAt("B", t0);
+    t.clock.at = t0 + 6 * MIN;
+    await t.notifier.tick();
+    await Bun.sleep(250);
+    await t.notifier.tick();
+    const old = `offline:B:${new Date(t0).toISOString()}`;
+    expect(d.all.map(n => n.key)).toEqual([old]);
+    // A second outage between scans: B reconnects and disconnects (the broker's callbacks).
+    flap("B");
+    d.outcome.value = { sent: 1, failed: 0 };
+    const adopted = t0 + 11 * MIN + 1000;
+    t.clock.at = adopted;
+    await t.notifier.tick();
+    expect(d.all.map(n => n.key)).toEqual([old]);
+    // The old write commits its own (earlier) time; the chain stays pending.
+    commit.open();
+    await committed.promise;
+    for (let i = 0; i < 9; i++) { t.clock.at += 30_000; await t.notifier.tick(); }
+    expect(broker.presencePending("B")).toBe(true);
+    expect(d.all.map(n => n.key)).toEqual([old]);
+    t.clock.at = adopted + 5 * MIN + 30_000;
+    await t.notifier.tick();
+    expect(d.all).toHaveLength(2);
+    const fresh = d.all[1].key;
+    expect(fresh.startsWith("offline:B:")).toBe(true);
+    expect(sinceOf(fresh)).toBeGreaterThan(adopted - 5000);
+    expect(sinceOf(fresh)).toBeLessThanOrEqual(adopted);
+    expect(d.all[1].text).toContain("offline for 5 min");
+    // Every older write lands, the last one later than the new start: no recovery, no duplicate.
+    finish.open();
+    await settled("B");
+    await seenAt("B", sinceOf(fresh) + 30_000);
+    for (let i = 0; i < 4; i++) { t.clock.at += MIN; await t.notifier.tick(); }
+    expect(d.all.map(n => n.key)).toEqual([old, fresh]);
+    // A real reconnect: back online for the alert that went out.
+    await pin("B");
+    t.clock.at += MIN;
+    await t.notifier.tick();
+    expect(d.all.map(n => n.key)).toEqual([old, fresh, `online:B:${new Date(sinceOf(fresh)).toISOString()}`]);
+  });
+
+  withDisconnectRecord("g13 (b): an old alert that went out gets one back-online for the observed reconnect, then the new outage its own alert; settling writes add nothing", async () => {
+    await pin("B");
+    await assign("g13b-3", "B");
+    const d = attempts();
+    d.outcome.value = { sent: 1, failed: 0 };
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } }, deliver: d.deliver });
+    await t.notifier.tick();
+    const since = Date.parse((await broker.worker("B")).last_seen!);
+    disconnect("B");
+    t.clock.at = since + 6 * MIN;
+    await t.notifier.tick();
+    const old = `offline:B:${new Date(since).toISOString()}`;
+    expect(d.all.map(n => n.key)).toEqual([old]);
+    const stuck = stall("B");
+    flap("B");
+    // Within the bound nothing is judged; past it the reconnect is seen.
+    t.clock.at += 30_000;
+    await t.notifier.tick();
+    expect(d.all.map(n => n.key)).toEqual([old]);
+    (t.notifier as any).pendingMaxMs = 200;
+    await Bun.sleep(250);
+    const adopted = t.clock.at += 30_000;
+    await t.notifier.tick();
+    expect(d.all.map(n => n.key)).toEqual([old, `online:B:${new Date(since).toISOString()}`]);
+    t.clock.at = adopted + 4 * MIN;
+    await t.notifier.tick();
+    expect(d.all).toHaveLength(2);
+    t.clock.at = adopted + 5 * MIN + 30_000;
+    await t.notifier.tick();
+    expect(d.all).toHaveLength(3);
+    const fresh = d.all[2].key;
+    expect(sinceOf(fresh)).toBeGreaterThan(adopted - 5000);
+    expect(sinceOf(fresh)).toBeLessThanOrEqual(adopted);
+    stuck.open();
+    await settled("B");
+    await seenAt("B", sinceOf(fresh) + 10_000);
+    for (let i = 0; i < 4; i++) { t.clock.at += MIN; await t.notifier.tick(); }
+    expect(d.all).toHaveLength(3);
+  });
+
+  withDisconnectRecord("g13 LOW: overlapping writes (a disconnect stuck, then a reconnect and a disconnect) time a new alert from the second disconnect; no back-online without an old alert", async () => {
+    await pin("B");
+    await assign("g13b-4", "B");
+    const d = attempts();
+    d.outcome.value = { sent: 1, failed: 0 };
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } }, deliver: d.deliver });
+    (t.notifier as any).pendingMaxMs = 200;
+    const t0 = t.clock.at;
+    await t.notifier.tick();
+    const before = (await broker.worker("B")).last_seen!;
+    // B's disconnect (the broker's close) waits behind a stalled write; it reconnects and goes away again.
+    const stuck = stall("B");
+    void broker.closed(broker.connected.get("B")!);
+    flap("B");
+    await Bun.sleep(250);
+    const adopted = t.clock.at = t0 + 4 * MIN;
+    await t.notifier.tick();
+    t.clock.at = t0 + 6 * MIN;
+    await t.notifier.tick();
+    // Without the overlap known it would be offline since its last sighting before the first disconnect.
+    expect(d.all.map(n => n.key)).not.toContain(`offline:B:${before}`);
+    expect(d.all).toEqual([]);
+    t.clock.at = adopted + 5 * MIN + 30_000;
+    await t.notifier.tick();
+    expect(d.all).toHaveLength(1);
+    const fresh = d.all[0].key;
+    expect(sinceOf(fresh)).toBeGreaterThan(adopted - 5000);
+    expect(sinceOf(fresh)).toBeLessThanOrEqual(adopted);
+    // The stuck writes land (the connect's commit later than the new start): no recovery, no rollback.
+    stuck.open();
+    await settled("B");
+    await seenAt("B", sinceOf(fresh) + 20_000);
+    for (let i = 0; i < 4; i++) { t.clock.at += MIN; await t.notifier.tick(); }
+    expect(d.all.map(n => n.key)).toEqual([fresh]);
+    await pin("B");
+    t.clock.at += MIN;
+    await t.notifier.tick();
+    expect(d.all.map(n => n.key)).toEqual([fresh, `online:B:${new Date(sinceOf(fresh)).toISOString()}`]);
+  });
 });

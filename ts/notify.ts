@@ -281,6 +281,8 @@ export type NotifierOptions = {
 };
 
 type AvailState = { kind: string; since: string | null; until: string | null };
+/** A live watcher's disconnect as the broker recorded it (Broker.lastDisconnect): performance.now(), its write's presence sequence, queued behind a pending write. */
+type DisconnectRecord = { at: number; seq: number; overlap: boolean };
 
 export class Notifier {
   private readonly sql: Sql;
@@ -323,6 +325,21 @@ export class Notifier {
    * judgement: the worker was seen again), a later last_seen is that late write's, not a sighting.
    */
   private judgedAtSeq = new Map<string, number>();
+  /**
+   * Per worker with an offline period of this process, the broker's presence sequence when the
+   * period was first judged. A sequence beyond it means the worker was seen since (a pin, or a
+   * reconnect: an offline actor's sequence moves only then), even before any later last_seen is
+   * visible.
+   */
+  private periodSeqs = new Map<string, number>();
+  /**
+   * Per offline notice (offline:<worker>:<since>) made or waiting for a retry, the worker and the
+   * presence sequence its condition was judged at. Checked again just before each delivery: a
+   * notice whose sequence moved (the worker was seen since) is dropped and judged anew.
+   */
+  private noticeSeqs = new Map<string, { name: string; seq: number }>();
+  /** performance.now() when this scan's clock was read: converts the broker's monotonic disconnect times. */
+  private scanPerf = 0;
   /**
    * Per never-seen worker with work, the oldest current assignment to it (this scan's): the
    * latest assigned or ticket_reassigned event of each of its queued or running tickets, else the
@@ -495,6 +512,7 @@ export class Notifier {
     try { settings = this.lastSettings = normalizeNotifySettings(await this.options.settings()); }
     catch (error) { this.fail("settings", error); }
     const now = await this.clock();
+    this.scanPerf = performance.now();
     this.startedAt ??= now;
     await this.flushSummary(settings, now);
     const notices: Notice[] = [];
@@ -589,7 +607,21 @@ export class Notifier {
   }
 
   private async scanWorkers(settings: NotifySettings, now: number): Promise<Notice[]> {
-    const workers = await this.broker.workerList(this.broker.workers, now);
+    // The presence sequences before the read: a write that starts during it moves them, and the
+    // read is taken again (a fresh snapshot) when that happened to a worker it shows offline, at
+    // most twice (a busy pinned session moves its sequence with every request). Every judgement
+    // and its notice carries the sequence taken before the read it used, so any later move is
+    // caught before delivery.
+    const ids = this.broker.workers;
+    const sequences = () => new Map(ids.map(id => [id, this.broker.presenceSeq(id)]));
+    let seqs = sequences();
+    let workers = await this.broker.workerList(ids, now);
+    for (let i = 0; i < 2; i++) {
+      const after = sequences();
+      if (workers.every(w => w.online || after.get(w.id) === seqs.get(w.id))) break;
+      seqs = after;
+      workers = await this.broker.workerList(ids, now);
+    }
     const counts = new Map<string, { queued: number; running: number }>();
     for (const row of await this.sql`SELECT worker, status, count(*)::int AS n FROM tickets
         WHERE status IN ('queued', 'running') GROUP BY worker, status`) {
@@ -616,6 +648,7 @@ export class Notifier {
         this.gracedUnseen.delete(name);
         this.unseenFloor.delete(name);
         this.judgedAtSeq.delete(name);
+        this.periodSeqs.delete(name);
         continue;
       }
       // A disconnect write still pending (behind a stalled heartbeat or DB) leaves last_seen
@@ -630,7 +663,7 @@ export class Notifier {
       // A never-seen worker within this process's reconnect window (see RECONNECT_WINDOW_MS).
       const reconnecting = !worker.online && Number.isNaN(this.sighting(worker)) && now - (this.startedAt ?? now) < this.reconnectMs;
       notices.push(...this.offline(worker, rule, work, now, suppressed,
-        waiting ? "waiting" : pendingMs !== null ? "overdue" : "settled", this.broker.presenceSeq(name), reconnecting));
+        waiting ? "waiting" : pendingMs !== null ? "overdue" : "settled", seqs.get(name) ?? 0, reconnecting));
       // Offline (not connected and not pinned) never changes the availability state.
       if (worker.kind === "offline") continue;
       const previous = this.availState.get(name);
@@ -893,16 +926,23 @@ export class Notifier {
     // The current period: this process's, else the one announced before this process (so a
     // recovery seen first within the startup grace, or at the first scan, still gets its notice).
     const stored = this.offlineSince.get(name) ?? this.loggedOffline.get(name);
+    const current = this.offlineSince.get(name);
+    const periodSeq = this.periodSeqs.get(name);
     if (stored !== undefined && (worker.online || (sighting && from! > Date.parse(stored)))) {
-      this.offlineSince.delete(name);
-      this.floating.delete(name);
-      this.gracedUnseen.delete(name);
-      this.loggedOffline.delete(name);
-      this.judgedAtSeq.delete(name);
-      const sent = this.offlineSent.delete(`offline:${name}:${stored}`);
-      if (sent && rule.enabled) {
-        notices.push({ key: `online:${name}:${stored}`, event: "worker_offline", severity: "info",
-          text: compose("info", `🔌 ${name} back online`, this.link("#workers")) });
+      this.endPeriod(name, stored, rule, notices);
+    } else if (!worker.online && current !== undefined && periodSeq !== undefined && seq > periodSeq) {
+      // Seen since this period was judged, with no later last_seen visible yet (its writes are
+      // stuck past the bound, or failed). A real socket transition (the watcher's disconnect
+      // recorded after the period was judged) ends it: back online if its notice went out, and the
+      // new outage starts at that disconnect. A move without one (a pin, or no record) leaves the
+      // period as it is; its stale notices are dropped before delivery (see send).
+      const restart = this.disconnectStart(name, seq, now, current, false);
+      if (restart !== undefined) {
+        this.endPeriod(name, current, rule, notices);
+        this.retries.delete(`offline:${name}:${current}`);
+        this.offlineSince.set(name, restart);
+        this.judgedAtSeq.set(name, seq);
+        this.periodSeqs.set(name, seq);
       }
     }
     if (worker.online) this.judgedAtSeq.delete(name);
@@ -913,8 +953,20 @@ export class Notifier {
       const start = this.periodStart(worker, now);
       since = start.since;
       if (start.floating) this.floating.add(name); else this.floating.delete(name);
+      // The LOW overlap: a disconnect queued behind earlier presence writes that are still pending
+      // past the bound. The persisted last_seen can still describe an earlier connection (an older
+      // write landed, the reconnect's has not): the outage starts at that disconnect instead. Older
+      // writes landing later are no sighting (judgedAtSeq), so they neither move nor end it.
+      const overlap = presence === "overdue" ? this.disconnectStart(name, seq, now, since, true) : undefined;
+      if (overlap !== undefined) {
+        since = overlap;
+        this.floating.delete(name);
+        this.judgedAtSeq.set(name, seq);
+        this.periodSeqs.set(name, seq);
+      }
     }
     this.offlineSince.set(name, since);
+    if (!this.periodSeqs.has(name)) this.periodSeqs.set(name, seq);
     // Judged past the bound while its write is pending: the first such judgement of the period
     // keeps its sequence (a later one could already include a reconnect not yet visible).
     if (presence === "overdue" && !this.judgedAtSeq.has(name)) this.judgedAtSeq.set(name, seq);
@@ -928,10 +980,41 @@ export class Notifier {
     this.active.add(key);
     if (this.handled.has(key)) return notices;
     this.handled.add(key);
+    this.noticeSeqs.set(key, { name, seq });
     const minutes = Math.floor((now - Date.parse(since)) / this.minuteMs);
     notices.push({ key, event: "worker_offline", severity: "error",
       text: compose("error", `📴 ${name} offline for ${minutes} min with ${queued} queued, ${running} running`, this.link("#workers")) });
     return notices;
+  }
+
+  /** The end of the worker's offline period that began at `stored`: a back-online notice if its offline notice went out. */
+  private endPeriod(name: string, stored: string, rule: NotifySettings["events"]["worker_offline"], notices: Notice[]) {
+    this.offlineSince.delete(name);
+    this.floating.delete(name);
+    this.gracedUnseen.delete(name);
+    this.loggedOffline.delete(name);
+    this.judgedAtSeq.delete(name);
+    this.periodSeqs.delete(name);
+    const sent = this.offlineSent.delete(`offline:${name}:${stored}`);
+    if (sent && rule.enabled) {
+      notices.push({ key: `online:${name}:${stored}`, event: "worker_offline", severity: "info",
+        text: compose("info", `🔌 ${name} back online`, this.link("#workers")) });
+    }
+  }
+
+  /**
+   * The start of an outage at the worker's latest live watcher disconnect (the broker's record,
+   * Broker.lastDisconnect), in this scan's clock: only when that disconnect is the latest presence
+   * write of the worker as of this judgement (seq: nothing seen since), only when queued behind
+   * an earlier pending write if `overlapOnly`, and only when later than `after` (a start is never
+   * moved back). Undefined otherwise, and with a broker that keeps no such record.
+   */
+  private disconnectStart(name: string, seq: number, now: number, after: string, overlapOnly: boolean): string | undefined {
+    const broker = this.broker as Broker & { lastDisconnect?: (actor: string) => DisconnectRecord | null };
+    const record = typeof broker.lastDisconnect === "function" ? broker.lastDisconnect(name) : null;
+    if (!record || record.seq !== seq || (overlapOnly && !record.overlap)) return undefined;
+    const at = Math.min(now, now - (this.scanPerf - record.at));
+    return at > Date.parse(after) ? new Date(at).toISOString() : undefined;
   }
 
   private async scanTickets(settings: NotifySettings, now: number): Promise<Notice[]> {
@@ -1048,6 +1131,18 @@ export class Notifier {
       this.handled.delete(notice.key);
       return;
     }
+    // An offline notice (or its retry) whose worker was seen since it was judged (its presence
+    // sequence moved: a pin, a heartbeat, a reconnect or a disconnect) is stale: dropped, and the
+    // next scan judges the worker anew from a fresh snapshot. Nothing awaits between here and the
+    // delivery.
+    const judged = this.noticeSeqs.get(notice.key);
+    if (judged && this.broker.presenceSeq(judged.name) !== judged.seq) {
+      this.noticeSeqs.delete(notice.key);
+      this.retries.delete(notice.key);
+      this.handled.delete(notice.key);
+      this.wake(this.wakeMs);
+      return;
+    }
     const last = this.lastSent.get(notice.key);
     if (last !== undefined && now - last < settings.cooldown_minutes * this.minuteMs) return;
     this.sentTimes = this.sentTimes.filter(at => now - at < this.minuteMs);
@@ -1141,5 +1236,7 @@ export class Notifier {
     for (const [key, at] of this.lastSent) if (now - at >= keep) this.lastSent.delete(key);
     for (const id of this.seenEvents) if (id <= this.eventCursor - LOOKBACK_IDS) this.seenEvents.delete(id);
     for (const id of this.seenMessages) if (id <= this.messageCursor - LOOKBACK_IDS) this.seenMessages.delete(id);
+    // A notice's judged sequence is kept only while it waits for a retry.
+    for (const key of this.noticeSeqs.keys()) if (!this.retries.has(key)) this.noticeSeqs.delete(key);
   }
 }
