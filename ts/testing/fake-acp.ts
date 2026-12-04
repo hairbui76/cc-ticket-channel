@@ -270,7 +270,7 @@ async function askMaster(id: unknown, sessionId: string, ticket: string, text: s
         note("asked", { text: texts[0] });
         if (await Promise.race([cancel, Bun.sleep(Number(checkAfter))]) === "cancelled") return reply(id, { stopReason: "cancelled" });
         const checked = await rpc("tools/call", { name: "check_answer",
-          arguments: { question_id: asked.result?.structuredContent?.question_id, wait_seconds: 0 } });
+          arguments: { question_id: /\(question (\d+)\)/.exec(texts[0])?.[1], wait_seconds: 0 } });
         if (checked === "cancelled") return reply(id, { stopReason: "cancelled" });
         texts.push(String(checked.result?.content?.[0]?.text ?? JSON.stringify(checked.error ?? null)));
         note("checked", { text: texts.at(-1) });
