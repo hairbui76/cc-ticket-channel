@@ -1,6 +1,6 @@
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { Auth, Identity, RequestError, SignInLimiter, coordinatorLabel, provision } from "./auth";
+import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision } from "./auth";
 import { Broker, type Watcher, accountHeader, clientKind, sessionId } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, databaseUrl, migrate } from "./db";
@@ -71,7 +71,8 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         identity = { ...found, session: isStatic ? "mcp:static" : "mcp:external" };
       }
       await broker.pin(identity.actor, identity.session!, "mcp");
-      return await handleMcp(request, identity, dispatch, cors, remote.coordinatorLabel);
+      return await handleMcp(request, identity, dispatch, cors,
+        { coordinator: auth.coordinator, label: remote.coordinatorLabel ?? auth.coordinator });
     } catch (error) {
       if (error instanceof RequestError && error.status === 401) return challenge(error.message, cors);
       if (error instanceof RequestError) return Response.json({ error: error.message }, { status: error.status, headers: cors });
@@ -92,6 +93,15 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         if (url.pathname === "/mcp") return await mcpRoute(request);
         const page = await dashboard.handle(request, url, server);
         if (page) return page;
+        // Who am I: needs only the bearer key (no session header, no pin), so a client can learn
+        // its role and the coordinator's ID before it connects. Older brokers answer 404.
+        if (url.pathname === "/v1/me") {
+          if (request.method !== "GET") throw new RequestError(405, "Use GET");
+          const found = auth.identify(request.headers);
+          const { actor } = found instanceof Promise ? await found : found;
+          return Response.json({ actor, coordinator: auth.coordinator, label: remote.coordinatorLabel ?? auth.coordinator,
+            role: auth.roleOf(actor) }, { headers: { "cache-control": "no-store" } });
+        }
         const isSocket = request.method === "GET" && url.pathname === "/v1/events";
         const tool = request.method === "POST" && /^\/v1\/tools\/([a-z_]+)$/.exec(url.pathname);
         // Usage reports share /v1's auth, session header and pin rules, but are no tool.
@@ -154,18 +164,20 @@ const { values } = parseArgs({ args, options: {
   host: { type: "string", default: "127.0.0.1" }, port: { type: "string", default: "8765" },
   socket: { type: "string" }, help: { type: "boolean" },
   "public-url": { type: "string" }, "mcp-allow-origin": { type: "string", multiple: true },
-  "coordinator-label": { type: "string" },
+  "coordinator-label": { type: "string" }, coordinator: { type: "string" },
 } });
 if (values.help || !command || command === "help" || command === "--help") {
   console.log("Usage:\n"
     + "  ticket-broker-ts init|add-worker --keys PATH [--worker ID]\n"
     + "  ticket-broker-ts serve --keys PATH [--database-url-file PATH] [--host HOST] [--port PORT] [--socket PATH]\n"
     + "                   [--oauth-config PATH] [--public-url URL] [--mcp-allow-origin ORIGIN]\n"
-    + "                   [--coordinator-label NAME]\n"
+    + "                   [--coordinator ID] [--coordinator-label NAME]\n"
     + "  ticket-broker-ts migrate-sqlite --db OLD.sqlite3 [--database-url-file PATH]\n"
     + "The database URL comes from --database-url-file or TICKET_DATABASE_URL, and the public URL from\n"
-    + "--public-url or TICKET_PUBLIC_URL. --coordinator-label (or TICKET_COORDINATOR_LABEL, default A) is the\n"
-    + "name the dashboard and the /mcp instructions show for coordinator A.");
+    + "--public-url or TICKET_PUBLIC_URL. --coordinator (or TICKET_COORDINATOR, default A) is the coordinator's\n"
+    + "actor ID; <keys>/<ID>.token must exist and every other actor is a worker. --coordinator-label (or\n"
+    + "TICKET_COORDINATOR_LABEL, default the coordinator ID) is the name the dashboard and the /mcp\n"
+    + "instructions show for it.");
 } else if (command === "init" || command === "add-worker") {
   const workers = values.worker ?? (command === "init" ? ["B", "C"] : []);
   if (!values.keys || !workers.length) throw new Error("Specify --keys and at least one worker");
@@ -173,7 +185,7 @@ if (values.help || !command || command === "help" || command === "--help") {
 } else if (command === "serve") {
   if (values.db) throw new Error("--db was removed from serve; use --database-url-file (see migrate-sqlite)");
   const url = databaseUrl(values["database-url-file"]);
-  const auth = new Auth(values.keys, values["oauth-config"]);
+  const auth = new Auth(values.keys, values["oauth-config"], coordinatorId(values.coordinator ?? process.env.TICKET_COORDINATOR));
   const port = Number(values.port);
   if (!/^\d+$/.test(values.port) || port < 0 || port > 65535) throw new Error("Invalid port");
   if (values.socket && lstatSync(values.socket, { throwIfNoEntry: false })) throw new Error("Socket path already exists");
@@ -184,7 +196,7 @@ if (values.help || !command || command === "help" || command === "--help") {
   // TICKET_PUBLIC_URL lets Compose set the public URL optionally; an empty value means none.
   const publicUrlValue = values["public-url"] ?? (process.env.TICKET_PUBLIC_URL?.trim() || undefined);
   const publicUrl = publicUrlValue ? validPublicUrl(publicUrlValue) : undefined;
-  const label = coordinatorLabel(values["coordinator-label"] ?? process.env.TICKET_COORDINATOR_LABEL, auth.actors);
+  const label = coordinatorLabel(values["coordinator-label"] ?? process.env.TICKET_COORDINATOR_LABEL, auth.actors, auth.coordinator);
   await serve(auth, url, values.socket ? { unix: values.socket } : { hostname: values.host, port },
     { publicUrl, allowOrigins, coordinatorLabel: label });
 } else if (command === "migrate-sqlite") {

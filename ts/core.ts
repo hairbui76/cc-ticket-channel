@@ -2,7 +2,7 @@
 // watcher presence and the one-session-per-actor pin. Every state change runs in one transaction
 // that also writes its events row; WebSocket and SSE pushes happen only after the commit.
 import type { ServerWebSocket } from "bun";
-import { Auth, Identity, RequestError, coordinator, isObject, storableText } from "./auth";
+import { Auth, Identity, RequestError, isObject, storableText } from "./auth";
 import { CodeEngine } from "./code-mode";
 import { SAMPLE_EVERY_MS, type Usage, type UsageReport } from "./usage";
 import {
@@ -188,7 +188,7 @@ export class Broker {
     this.rejectionAudit = new AuditThrottle(window, 1);
   }
 
-  get workers() { return [...this.auth.actors].filter(id => id !== coordinator).sort(); }
+  get workers() { return [...this.auth.actors].filter(id => id !== this.auth.coordinator).sort(); }
 
   // ---------- transactions and post-commit fan-out ----------
 
@@ -223,7 +223,7 @@ export class Broker {
       try {
         if (push.type === "ticket") {
           const { delivery: event } = push;
-          const watcher = this.connected.get(event.kind === "result" ? coordinator : event.worker);
+          const watcher = this.connected.get(event.kind === "result" ? this.auth.coordinator : event.worker);
           if (watcher) this.live(watcher, { type: "event", event, ticketKey: `${event.id}:${event.kind}` });
         } else if (push.type === "event") {
           this.stream("event", push.event);
@@ -297,7 +297,7 @@ export class Broker {
    */
   async operate(ctx: Ctx, actor: string, op: string, args: unknown, by = actor): Promise<unknown> {
     const { db } = ctx;
-    const lead = actor === coordinator;
+    const lead = actor === this.auth.coordinator;
     if (!isObject(args)) throw new RequestError(400, "Expected a JSON object");
     if (!allTools.has(op)) throw new RequestError(404, "Unknown operation");
     if (op === "list_workers") {
@@ -326,7 +326,7 @@ export class Broker {
     if (op === "assign_task") {
       if (!lead) throw new RequestError(403, "Coordinator only");
       const { worker } = args;
-      if (typeof worker !== "string" || worker === coordinator || !this.auth.actors.has(worker)) {
+      if (typeof worker !== "string" || worker === this.auth.coordinator || !this.auth.actors.has(worker)) {
         throw new RequestError(400, "Unknown worker ID");
       }
       const body = requiredText(args, "body", 8000);
@@ -414,7 +414,7 @@ export class Broker {
 
   /** A system note in A's thread, also pushed to A's watcher. */
   private async note(ctx: Ctx, body: string, ticket: string | null) {
-    const note = await this.insertMessage(ctx, coordinator, "operator", "note", body, ticket);
+    const note = await this.insertMessage(ctx, this.auth.coordinator, "operator", "note", body, ticket);
     await this.event(ctx, "note", "operator", ticket, { message_id: note.id });
     return note;
   }
@@ -425,7 +425,7 @@ export class Broker {
       const ticket = await this.optionalTicket(ctx.db, ticketValue);
       const message = await this.insertMessage(ctx, peer, "operator", "chat", body, ticket);
       await this.event(ctx, "message", "operator", ticket, { message_id: message.id, peer, sender: "operator" });
-      const note = peer === coordinator ? null
+      const note = peer === this.auth.coordinator ? null
         : await this.note(ctx, `Operator messaged ${peer}${ticket ? ` on ${ticket}` : ""}: ${body}`, ticket);
       return { message, note };
     });
@@ -457,7 +457,7 @@ export class Broker {
     }
     if (op !== "execute") return this.transaction(ctx => this.operate(ctx, identity.actor, op, args));
     const source = CodeEngine.check(isObject(args) ? args.code : undefined);
-    const operations = identity.actor === coordinator ? aTools : workerTools;
+    const operations = identity.actor === this.auth.coordinator ? aTools : workerTools;
     // The whole script runs in one transaction: any failure rolls back every call. The engine
     // opens it only once an interpreter is free.
     let ctx: Ctx | undefined;
@@ -687,7 +687,7 @@ export class Broker {
       // Ticket replays first, then pending operator messages oldest first, then live pushes that
       // arrived meanwhile (minus any the replay already covered).
       const replayed = new Set<string>();
-      const rows: EventRow[] = actor === coordinator
+      const rows: EventRow[] = actor === this.auth.coordinator
         ? await this.sql`SELECT id,worker,status FROM tickets WHERE status IN ('done','failed') AND NOT acknowledged ORDER BY seq`
         : await this.sql`SELECT id,worker,status FROM tickets WHERE worker=${actor} AND status IN ('queued','running') ORDER BY seq`;
       for (const row of rows) {

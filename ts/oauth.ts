@@ -384,7 +384,7 @@ button.primary{background:var(--accent);border-color:var(--accent);color:#fff}@m
       value === null ? "" : `<input type="hidden" name="${name}" value="${escapeHtml(value)}">`;
     const inner = `<h1>Connect to Ticket Channel</h1>
 <p><strong>${escapeHtml(name)}</strong> wants to use this ticket broker. It will return to <strong>${escapeHtml(host)}</strong>.</p>
-<p class="small">Paste the actor token you want it to act as (for example the contents of <code>A.token</code>). The token is checked here and is not shared with the application.</p>
+<p class="small">Paste the actor token you want it to act as (for example the contents of <code>${escapeHtml(this.auth.coordinator)}.token</code>). The token is checked here and is not shared with the application.</p>
 ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
 <form method="post" action="/oauth/authorize">
 ${hidden("client_id", authz.client_id)}${hidden("redirect_uri", authz.redirect_uri)}${hidden("state", authz.state)}
