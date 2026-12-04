@@ -1,0 +1,309 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  AskBridge, CALLBACK_GRACE_MS, FRAME_LIMIT, STOP_TEXT, timeoutText, type AskCallbacks, type AskOutcome,
+} from "./ask-bridge";
+import { ASK_MASTER_DESCRIPTION } from "./ask-relay";
+
+const dirs: string[] = [];
+const bridges: AskBridge[] = [];
+afterEach(async () => {
+  for (const bridge of bridges.splice(0)) await bridge.close();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+type Call = { op: "ask" | "check"; ticketId?: string; question?: string; questionId?: string; wait: number; signal: AbortSignal };
+function fakeCallbacks(answer: (call: Call) => Promise<AskOutcome> | AskOutcome) {
+  const calls: Call[] = [];
+  const callbacks: AskCallbacks = {
+    ask: async (ticketId, question, wait, signal) => {
+      const call: Call = { op: "ask", ticketId, question, wait, signal };
+      calls.push(call);
+      return answer(call);
+    },
+    check: async (questionId, wait, signal) => {
+      const call: Call = { op: "check", questionId, wait, signal };
+      calls.push(call);
+      return answer(call);
+    },
+  };
+  return { calls, callbacks };
+}
+
+async function makeBridge(answer: (call: Call) => Promise<AskOutcome> | AskOutcome, now?: () => number) {
+  const stateDir = mkdtempSync(join(tmpdir(), "ask-"));
+  dirs.push(stateDir);
+  const { calls, callbacks } = fakeCallbacks(answer);
+  const bridge = new AskBridge({ stateDir, session: "w1", ...callbacks, now });
+  bridges.push(bridge);
+  await bridge.listen();
+  return { bridge, calls, stateDir };
+}
+
+/** Send raw bytes on a fresh connection and read the first response line. */
+function rawExchange(path: string, payload: string | Buffer): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const socket = createConnection(path);
+    let buffer = "";
+    socket.on("connect", () => socket.write(payload));
+    socket.on("data", chunk => {
+      buffer += chunk.toString();
+      const newline = buffer.indexOf("\n");
+      if (newline >= 0) { socket.destroy(); resolve(JSON.parse(buffer.slice(0, newline))); }
+    });
+    socket.on("error", reject);
+    socket.on("close", () => reject(new Error("closed without a response")));
+  });
+}
+const request = (bridge: AskBridge, body: Record<string, unknown>) =>
+  rawExchange(bridge.socketPath, JSON.stringify({ nonce: bridge.nonce, ...body }) + "\n");
+
+describe("ask bridge", () => {
+  test("the socket directory is 0700 and close() removes the socket and the directory", async () => {
+    const { bridge, stateDir } = await makeBridge(() => ({ question_id: 1, answer: null }));
+    expect(bridge.socketPath).toBe(join(stateDir, "ask", "w1", "s"));
+    expect(statSync(join(stateDir, "ask", "w1")).mode & 0o777).toBe(0o700);
+    expect(statSync(join(stateDir, "ask")).mode & 0o777).toBe(0o700);
+    expect(statSync(bridge.socketPath).isSocket()).toBe(true);
+    expect(bridge.nonce).toMatch(/^[0-9a-f]{32}$/);
+    expect(bridge.env()).toEqual({ TICKET_ASK_SOCKET: bridge.socketPath, TICKET_ASK_NONCE: bridge.nonce });
+    await bridge.close();
+    expect(existsSync(bridge.socketPath)).toBe(false);
+    expect(existsSync(join(stateDir, "ask", "w1"))).toBe(false);
+  });
+
+  test("a wrong or missing nonce is refused and the callback is not called", async () => {
+    const { bridge, calls } = await makeBridge(() => ({ question_id: 1, answer: "yes" }));
+    bridge.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
+    const wrong = bridge.nonce.slice(0, -1) + (bridge.nonce.endsWith("0") ? "1" : "0");
+    for (const nonce of [wrong, undefined, "", "short", bridge.nonce + "00", 12]) {
+      const response = await rawExchange(bridge.socketPath, JSON.stringify({ nonce, op: "ask", question: "q?" }) + "\n");
+      expect(response).toEqual({ ok: false, error: "refused: wrong or missing nonce" });
+    }
+    expect(calls).toHaveLength(0);
+    expect((await request(bridge, { op: "ask", question: "q?" })).ok).toBe(true);
+  });
+
+  test("an oversize frame is refused, with or without a newline", async () => {
+    const { bridge, calls } = await makeBridge(() => ({ question_id: 1, answer: "yes" }));
+    bridge.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
+    const big = JSON.stringify({ nonce: bridge.nonce, op: "ask", question: "x".repeat(FRAME_LIMIT) });
+    expect(await rawExchange(bridge.socketPath, big + "\n")).toEqual({ ok: false, error: `frame too large (limit ${FRAME_LIMIT} bytes)` });
+    expect(await rawExchange(bridge.socketPath, big)).toEqual({ ok: false, error: `frame too large (limit ${FRAME_LIMIT} bytes)` });
+    expect(calls).toHaveLength(0);
+    // Just under the limit is fine.
+    const fits = JSON.stringify({ nonce: bridge.nonce, op: "ask", question: "y".repeat(3000) });
+    expect((await rawExchange(bridge.socketPath, fits + "\n")).ok).toBe(true);
+  });
+
+  test("a second concurrent call is refused while one is in flight", async () => {
+    let release: (outcome: AskOutcome) => void = () => {};
+    const { bridge, calls } = await makeBridge(call =>
+      call.op === "ask" ? new Promise<AskOutcome>(resolve => { release = resolve; }) : { question_id: "7", answer: null });
+    bridge.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
+    const first = request(bridge, { op: "ask", question: "which branch?" });
+    while (calls.length === 0) await Bun.sleep(5);
+    expect(await request(bridge, { op: "check", question_id: 7 })).toEqual({
+      ok: false, error: "another ask_master or check_answer call is in flight; wait for it" });
+    release({ question_id: 7, answer: "main" });
+    expect(await first).toEqual({ ok: true, answered: true, question_id: "7", text: "Answer from master (question 7):\nmain" });
+    expect(calls).toHaveLength(1);
+    // Free again afterwards.
+    expect((await request(bridge, { op: "check", question_id: 7 })).ok).toBe(true);
+  });
+
+  test("the bridge fills the ticket ID and refuses calls without a running ticket", async () => {
+    const { bridge, calls } = await makeBridge(() => ({ question_id: 3, answer: null }));
+    expect(await request(bridge, { op: "ask", question: "q?" })).toEqual({ ok: false, error: "no ticket is running in this session" });
+    bridge.startJob({ ticketId: "t-42", timeoutSeconds: 3600 });
+    await request(bridge, { op: "ask", question: "  q?  ", ticket_id: "other" });
+    expect(calls[0]).toMatchObject({ op: "ask", ticketId: "t-42", question: "q?" });
+    await request(bridge, { op: "check", question_id: "3" });
+    expect(calls[1]).toMatchObject({ op: "check", questionId: "3" });
+    for (const bad of [{ op: "ask" }, { op: "ask", question: " " }, { op: "check", question_id: "../x" },
+      { op: "check", question_id: -1 }, { op: "nope" }, { op: "ask", question: "q", wait_seconds: -1 },
+      { op: "ask", question: "q", wait_seconds: "5" }]) {
+      expect((await request(bridge, bad)).ok).toBe(false);
+    }
+    expect(calls).toHaveLength(2);
+  });
+
+  test("the wait budget: default 300 s, at most 900 s, the per-ticket total and the deadline", async () => {
+    let clock = 1_000_000;
+    // The fake master spends the whole granted wait without answering.
+    const { bridge, calls } = await makeBridge(call => { clock += call.wait * 1000; return { question_id: calls.length, answer: null }; },
+      () => clock);
+    const waits = () => calls.map(call => call.wait);
+    // 3 h ticket: total min(30 min, 1 h) = 1800 s.
+    bridge.startJob({ ticketId: "t-1", timeoutSeconds: 3 * 3600 });
+    await request(bridge, { op: "ask", question: "a" });
+    await request(bridge, { op: "check", question_id: 1, wait_seconds: 5000 });
+    await request(bridge, { op: "check", question_id: 1, wait_seconds: 900 });
+    await request(bridge, { op: "check", question_id: 1, wait_seconds: 900 });
+    expect(waits()).toEqual([300, 900, 600, 0]);
+
+    // 30 min ticket: total 600 s, then the deadline (start + 30 min - 5 min) caps it.
+    calls.length = 0;
+    clock = 2_000_000;
+    bridge.startJob({ ticketId: "t-2", timeoutSeconds: 1800 });
+    await request(bridge, { op: "ask", question: "a", wait_seconds: 120 });
+    await request(bridge, { op: "check", question_id: 1, wait_seconds: 900 });
+    await request(bridge, { op: "check", question_id: 1 });
+    expect(waits()).toEqual([120, 480, 0]);
+
+    // Started 21 min ago on a 30 min timeout: 4 min until deadline - 5 min.
+    calls.length = 0;
+    clock = 3_000_000;
+    bridge.startJob({ ticketId: "t-3", timeoutSeconds: 1800, startedAt: clock - 21 * 60_000 });
+    await request(bridge, { op: "ask", question: "a", wait_seconds: 900 });
+    expect(waits()).toEqual([240]);
+    // Past deadline - 5 min: the question is still recorded, with no wait.
+    clock += 10 * 60_000;
+    await request(bridge, { op: "ask", question: "b" });
+    expect(waits()).toEqual([240, 0]);
+
+    // Only the time actually spent counts: an early answer leaves the budget.
+    calls.length = 0;
+    const quick = await makeBridge(() => ({ question_id: 9, answer: "ok" }), () => clock);
+    quick.bridge.startJob({ ticketId: "t-4", timeoutSeconds: 900 });
+    for (let i = 0; i < 3; i++) await request(quick.bridge, { op: "check", question_id: 9 });
+    expect(quick.calls.map(call => call.wait)).toEqual([300, 300, 300]);
+  });
+
+  test("no answer within the wait gives the fixed timeout text", async () => {
+    const { bridge } = await makeBridge(() => ({ question_id: 12, answer: null }));
+    bridge.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
+    const response = await request(bridge, { op: "ask", question: "q?", wait_seconds: 0 });
+    expect(response).toEqual({ ok: true, answered: false, question_id: "12", text: timeoutText("12") });
+    expect(timeoutText("12")).toBe("No answer from master yet (question 12). Proceed conservatively: take the "
+      + "reversible, in-scope option, and report the question and your choice in your final result. A later "
+      + "answer will arrive as a message.");
+  });
+
+  test("a callback that outlives its wait is abandoned: check gets the timeout text", async () => {
+    const { bridge, calls } = await makeBridge(call => new Promise<AskOutcome>(() => {}));
+    bridge.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
+    const started = Date.now();
+    const response = await request(bridge, { op: "check", question_id: "5", wait_seconds: 0 });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(CALLBACK_GRACE_MS - 50);
+    expect(response).toEqual({ ok: true, answered: false, question_id: "5", text: timeoutText("5") });
+    expect(calls[0].signal.aborted).toBe(true);
+  }, 15000);
+
+  test("close() wakes a waiting call with the stop text and aborts the callback", async () => {
+    const { bridge, calls } = await makeBridge(() => new Promise<AskOutcome>(() => {}));
+    bridge.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
+    const waiting = request(bridge, { op: "ask", question: "q?", wait_seconds: 900 });
+    while (calls.length === 0) await Bun.sleep(5);
+    await bridge.close();
+    expect(await waiting).toEqual({ ok: false, error: STOP_TEXT });
+    expect(calls[0].signal.aborted).toBe(true);
+    expect(existsSync(bridge.dir)).toBe(false);
+  });
+
+  test("endJob() wakes a waiting call too", async () => {
+    const { bridge, calls } = await makeBridge(() => new Promise<AskOutcome>(() => {}));
+    bridge.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
+    const waiting = request(bridge, { op: "ask", question: "q?" });
+    while (calls.length === 0) await Bun.sleep(5);
+    bridge.endJob();
+    expect(await waiting).toEqual({ ok: false, error: STOP_TEXT });
+  });
+
+  test("a callback error is reported without detail beyond 200 characters", async () => {
+    const { bridge } = await makeBridge(() => { throw new Error("broker said no " + "z".repeat(500)); });
+    bridge.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
+    const response = await request(bridge, { op: "ask", question: "q?" });
+    expect(response.ok).toBe(false);
+    expect(String(response.error)).toStartWith("could not reach master: broker said no");
+    expect(String(response.error).length).toBeLessThanOrEqual("could not reach master: ".length + 200);
+  });
+
+  test("invalid session names are refused", () => {
+    for (const session of ["", "..", "a/b", ".hidden"]) {
+      expect(() => new AskBridge({ stateDir: tmpdir(), session, ask: async () => ({ question_id: 1, answer: null }),
+        check: async () => ({ question_id: 1, answer: null }) })).toThrow();
+    }
+  });
+});
+
+describe("ask relay", () => {
+  /** Spawn the relay and speak newline-delimited JSON-RPC to it. */
+  function spawnRelay(env: Record<string, string>) {
+    const child = Bun.spawn(["bun", join(import.meta.dir, "ask-relay.ts")], {
+      stdin: "pipe", stdout: "pipe", stderr: "inherit",
+      env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", ...env },
+    });
+    const reader = child.stdout.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const send = (message: unknown) => { child.stdin.write(JSON.stringify(message) + "\n"); child.stdin.flush(); };
+    const next = async (): Promise<Record<string, any>> => {
+      for (;;) {
+        const newline = buffer.indexOf("\n");
+        if (newline >= 0) { const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1); return JSON.parse(line); }
+        const { value, done } = await reader.read();
+        if (done) throw new Error("relay exited");
+        buffer += decoder.decode(value, { stream: true });
+      }
+    };
+    const rpc = async (id: number, method: string, params?: unknown) => { send({ jsonrpc: "2.0", id, method, params }); return next(); };
+    return { child, send, next, rpc };
+  }
+
+  test("end to end: handshake, tools/list, ask_master answered by the fake callback", async () => {
+    const { bridge, calls } = await makeBridge(call => ({ question_id: 31, answer: `use main for ${call.question}` }));
+    bridge.startJob({ ticketId: "t-9", timeoutSeconds: 3600 });
+    const relay = spawnRelay(bridge.env());
+    try {
+      const init = await relay.rpc(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {},
+        clientInfo: { name: "test", version: "0" } });
+      expect(init.result.protocolVersion).toBe("2025-06-18");
+      expect(init.result.capabilities.tools).toBeDefined();
+      relay.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+      const list = await relay.rpc(2, "tools/list");
+      expect(list.result.tools.map((tool: { name: string }) => tool.name)).toEqual(["ask_master", "check_answer"]);
+      expect(list.result.tools[0].description).toBe(ASK_MASTER_DESCRIPTION);
+      expect(ASK_MASTER_DESCRIPTION).toBe("Ask one specific blocking question about this ticket; not for status or permission outside scope.");
+
+      const call = await relay.rpc(3, "tools/call", { name: "ask_master", arguments: { question: "which branch?", wait_seconds: 60 } });
+      expect(call.result.isError).toBeUndefined();
+      expect(call.result.content[0].text).toBe("Answer from master (question 31):\nuse main for which branch?");
+      expect(call.result.structuredContent).toEqual({ question_id: "31", answered: true });
+      expect(calls[0]).toMatchObject({ op: "ask", ticketId: "t-9", question: "which branch?", wait: 60 });
+
+      const unknown = await relay.rpc(4, "tools/call", { name: "assign_task", arguments: {} });
+      expect(unknown.error.code).toBe(-32602);
+      expect((await relay.rpc(5, "nope")).error.code).toBe(-32601);
+    } finally {
+      relay.child.stdin.end();
+      await relay.child.exited;
+    }
+  });
+
+  test("a bridge refusal is a tool error, and a relay with a wrong nonce is refused", async () => {
+    const { bridge, calls } = await makeBridge(() => ({ question_id: 2, answer: null }));
+    bridge.startJob({ ticketId: "t-9", timeoutSeconds: 3600 });
+    const relay = spawnRelay({ TICKET_ASK_SOCKET: bridge.socketPath, TICKET_ASK_NONCE: "0".repeat(32) });
+    try {
+      await relay.rpc(1, "initialize", { protocolVersion: "2025-11-25" });
+      const call = await relay.rpc(2, "tools/call", { name: "check_answer", arguments: { question_id: 2 } });
+      expect(call.result).toEqual({ content: [{ type: "text", text: "refused: wrong or missing nonce" }], isError: true });
+      expect(calls).toHaveLength(0);
+    } finally {
+      relay.child.stdin.end();
+      await relay.child.exited;
+    }
+    const unconfigured = spawnRelay({});
+    try {
+      const call = await unconfigured.rpc(1, "tools/call", { name: "ask_master", arguments: { question: "q" } });
+      expect(call.result.isError).toBe(true);
+    } finally {
+      unconfigured.child.stdin.end();
+      await unconfigured.child.exited;
+    }
+  });
+});
