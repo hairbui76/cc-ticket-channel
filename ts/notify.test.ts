@@ -46,7 +46,9 @@ type Setup = {
 };
 
 function setup(options: { publicUrl?: string | null; settings?: unknown; lastSent?: Map<string, number>;
-  deliver?: (n: Notice) => Promise<unknown>; env?: Record<string, string>; coordinatorLabel?: string } = {}): Setup {
+  deliver?: (n: Notice) => Promise<unknown>; env?: Record<string, string>; coordinatorLabel?: string;
+  /** The broker's start; by default a day ago, so presence from before the notifier counts. */
+  startedAt?: number } = {}): Setup {
   const sent: Notice[] = [];
   const logs: string[] = [];
   const clock = { at: Date.now() };
@@ -57,7 +59,7 @@ function setup(options: { publicUrl?: string | null; settings?: unknown; lastSen
     settings: async () => settings.value as NotifySettings,
     deliver: options.deliver ?? (async n => { sent.push(n); return { sent: 1, failed: 0 }; }),
     now: () => clock.at, lastSent, env: options.env ?? {}, log: line => logs.push(line),
-    coordinatorLabel: options.coordinatorLabel,
+    coordinatorLabel: options.coordinatorLabel, startedAt: options.startedAt ?? clock.at - 24 * 60 * MIN,
   });
   return { notifier, sent, logs, clock, settings, lastSent };
 }
@@ -101,6 +103,13 @@ async function usage(actor: string, extra: Record<string, unknown>) {
   await broker.reportUsage(actor, parseUsage({ source: "codex-app-server", observed_at: new Date(observed).toISOString(), ...extra }));
 }
 async function ticketRow(id: string) { return (await sql`SELECT * FROM tickets WHERE id=${id}`)[0]; }
+/** The broker last saw the actor at `at` (the test clock), in its memory and the pin, as a connect or disconnect records. */
+async function seenAt(actor: string, at: number) {
+  const presence = (broker as any).presence as Map<string, { last_seen: string | null }>;
+  const current = presence.get(actor) ?? { online: false, client: null, last_seen: null, account: null };
+  presence.set(actor, { ...current, last_seen: new Date(at).toISOString() });
+  await sql`UPDATE actor_sessions SET last_seen_at=${new Date(at)} WHERE actor=${actor}`;
+}
 
 describe("normalizeNotifySettings", () => {
   test("defaults for nothing or an empty object, and a fresh copy each time", () => {
@@ -368,6 +377,79 @@ describe("Notifier triggers", () => {
     await t.notifier.tick();
     expect(t.sent.map(n => n.key.split(":")[0])).toEqual(["offline", "online", "offline"]);
     expect(t.sent[2].key).not.toBe(t.sent[0].key);
+  });
+
+  test("worker_offline: a broker restart with a 3 s reconnect sends nothing (no offline time from before the start)", async () => {
+    await pin("B");
+    await assign("rs-1", "B"); await claim("rs-1", "B");
+    const before = (await broker.worker("B")).last_seen!;
+    // The broker restarts 10 min after B was last seen: the new process does not know B is connected.
+    broker = new Broker(sql, auth);
+    const startedAt = Date.parse(before) + 10 * MIN;
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } }, startedAt });
+    t.clock.at = startedAt;
+    expect((await broker.worker("B")).online).toBe(false);
+    await t.notifier.tick();
+    t.clock.at += 3000;
+    await pin("B");
+    await t.notifier.tick();
+    t.clock.at += 60 * MIN;
+    await t.notifier.tick();
+    expect(t.sent).toEqual([]);
+  });
+
+  test("worker_offline: a real outage after a restart sends one notice, timed from the broker start", async () => {
+    await pin("B");
+    await assign("ro-1", "B"); await claim("ro-1", "B");
+    const before = (await broker.worker("B")).last_seen!;
+    broker = new Broker(sql, auth);
+    const startedAt = Date.parse(before) + 10 * MIN;
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } }, startedAt });
+    t.clock.at = startedAt;
+    await t.notifier.tick();
+    t.clock.at = startedAt + 4 * MIN;
+    await t.notifier.tick();
+    expect(t.sent).toEqual([]);
+    t.clock.at = startedAt + 6 * MIN;
+    await t.notifier.tick();
+    t.clock.at = startedAt + 7 * MIN;
+    await t.notifier.tick();
+    t.clock.at = startedAt + 60 * MIN;
+    await t.notifier.tick();
+    expect(t.sent).toEqual([{ key: `offline:B:${new Date(startedAt).toISOString()}`, event: "worker_offline", severity: "error",
+      text: `🔴 📴 B offline for 6 min with 0 queued, 1 running\n${URL_}/dashboard/#workers` }]);
+  });
+
+  test("worker_offline: a flapping worker (down 2 min, up, down 2 min; threshold 5) sends nothing", async () => {
+    await pin("B");
+    await assign("fl-1", "B"); await claim("fl-1", "B");
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } } });
+    const t0 = t.clock.at;
+    await t.notifier.tick();
+    // Each scan sees each state.
+    disconnect("B"); await seenAt("B", t0);
+    t.clock.at = t0 + 2 * MIN;
+    await t.notifier.tick();
+    await pin("B"); await seenAt("B", t.clock.at);
+    await t.notifier.tick();
+    disconnect("B"); await seenAt("B", t.clock.at);
+    t.clock.at += 2 * MIN;
+    await t.notifier.tick();
+    // A reconnect that no scan saw (between two scans) also resets the timer: down 3 min more.
+    t.clock.at += 1000;
+    const last = t.clock.at;
+    await pin("B"); await seenAt("B", last);
+    disconnect("B"); await seenAt("B", last);
+    t.clock.at = last + 3 * MIN;
+    await t.notifier.tick();
+    // 7 min after the first disconnect, offline nearly all the time but never for 5 min at a stretch.
+    expect(t.clock.at - t0).toBeGreaterThan(5 * MIN);
+    expect(t.sent).toEqual([]);
+    // Staying down past the threshold from the last reconnect fires once.
+    t.clock.at = last + 5 * MIN + 1000;
+    await t.notifier.tick();
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.text.split("\n")[0])).toEqual(["🔴 📴 B offline for 5 min with 0 queued, 1 running"]);
   });
 
   test("worker_availability: a baseline first, then unavailable and available again; offline is not this event", async () => {
