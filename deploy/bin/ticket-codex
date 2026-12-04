@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'ticket-codex: %s\n' "$1" >&2
+    exit 2
+}
+
+[ -n "${TICKET_ACTOR:-}" ] || fail "TICKET_ACTOR is required"
+[ -n "${TICKET_BROKER:-}" ] || fail "TICKET_BROKER is required"
+[ -n "${TICKET_TOKEN_FILE:-}" ] || fail "TICKET_TOKEN_FILE is required"
+
+DIR=${1:-${TICKET_CWD:-}}
+[ -n "$DIR" ] || fail "Provide a project directory as argument 1 or TICKET_CWD"
+
+TICKET_COORDINATOR=${TICKET_COORDINATOR:-master}
+if [ -z "${TICKET_RUNTIME:-}" ]; then
+    [ -n "${HOME:-}" ] || fail "Set HOME or TICKET_RUNTIME"
+    TICKET_RUNTIME=$HOME/ctc-runtime
+fi
+
+# Keep paths relative to the caller's directory when moving to the runtime.
+case "$DIR" in /*) ;; *) DIR=$PWD/$DIR ;; esac
+case "$TICKET_TOKEN_FILE" in /*) ;; *) TICKET_TOKEN_FILE=$PWD/$TICKET_TOKEN_FILE ;; esac
+case "$TICKET_RUNTIME" in /*) ;; *) TICKET_RUNTIME=$PWD/$TICKET_RUNTIME ;; esac
+[ -d "$DIR" ] || fail "The project directory does not exist"
+[ -f "$TICKET_TOKEN_FILE" ] && [ -r "$TICKET_TOKEN_FILE" ] || fail "TICKET_TOKEN_FILE must name a readable file"
+[ -d "$TICKET_RUNTIME" ] && [ -x "$TICKET_RUNTIME" ] || fail "TICKET_RUNTIME must name an accessible directory"
+export TICKET_COORDINATOR TICKET_RUNTIME TICKET_TOKEN_FILE
+
+set --
+if [ -n "${TICKET_TIMEOUT:-}" ]; then
+    set -- --timeout "$TICKET_TIMEOUT"
+fi
+CDPATH= cd "$TICKET_RUNTIME" && exec bun run codex-worker --cwd "$DIR" "$@"
