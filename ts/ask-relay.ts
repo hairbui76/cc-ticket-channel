@@ -8,6 +8,8 @@ export const RELAY_VERSION = "0.1.0";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 /** A response line from the bridge carries master's answer; it is read up to this many bytes. */
 const RESPONSE_LIMIT = 64 * 1024;
+/** The broker's question limit (characters), as ts/ask-bridge.ts QUESTION_LIMIT; the bridge refuses a longer one. */
+export const QUESTION_MAX = 2000;
 const WAIT = { type: "integer", minimum: 0, maximum: 900,
   description: "Seconds to wait for the answer (default 300, at most 900; the ticket's wait budget may shorten it)." };
 
@@ -16,7 +18,7 @@ export const ASK_MASTER_DESCRIPTION
 export const TOOLS = [
   { name: "ask_master", description: ASK_MASTER_DESCRIPTION,
     inputSchema: { type: "object", additionalProperties: false, required: ["question"],
-      properties: { question: { type: "string", minLength: 1, maxLength: 4000 }, wait_seconds: WAIT } } },
+      properties: { question: { type: "string", minLength: 1, maxLength: QUESTION_MAX }, wait_seconds: WAIT } } },
   { name: "check_answer",
     description: "Wait for or read master's answer to an earlier ask_master question, by its question_id.",
     inputSchema: { type: "object", additionalProperties: false, required: ["question_id"],

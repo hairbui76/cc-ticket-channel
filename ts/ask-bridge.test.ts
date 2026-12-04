@@ -5,9 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   AskBridge, AskCore, AskDesk, AskRefused, CALLBACK_GRACE_MS, FRAME_LIMIT, MAX_WAIT_SECONDS, RELAY_MARGIN_SECONDS, RELAY_TIMEOUT_MS,
-  STOP_TEXT, askRefusal, lateAnswerText, timeoutText, toolRequest, type AskCallbacks, type AskOutcome, type DeliveredHow,
+  QUESTION_LIMIT, STOP_TEXT, askRefusal, lateAnswerText, timeoutText, toolRequest, type AskCallbacks, type AskOutcome, type DeliveredHow,
 } from "./ask-bridge";
-import { ASK_MASTER_DESCRIPTION } from "./ask-relay";
+import { ASK_MASTER_DESCRIPTION, QUESTION_MAX, TOOLS } from "./ask-relay";
+import { QUESTION_BODY_MAX } from "./questions";
 
 const dirs: string[] = [];
 const bridges: AskBridge[] = [];
@@ -95,8 +96,9 @@ describe("ask bridge", () => {
     expect(await rawExchange(bridge.socketPath, big + "\n")).toEqual({ ok: false, error: `frame too large (limit ${FRAME_LIMIT} bytes)` });
     expect(await rawExchange(bridge.socketPath, big)).toEqual({ ok: false, error: `frame too large (limit ${FRAME_LIMIT} bytes)` });
     expect(calls).toHaveLength(0);
-    // Just under the limit is fine.
-    const fits = JSON.stringify({ nonce: bridge.nonce, op: "ask", question: "y".repeat(3000) });
+    // The longest question (2000 four-byte characters) still fits in a frame.
+    const fits = JSON.stringify({ nonce: bridge.nonce, op: "ask", question: "\u{1F600}".repeat(2000) });
+    expect(Buffer.byteLength(fits) + 1).toBeLessThanOrEqual(FRAME_LIMIT);
     expect((await rawExchange(bridge.socketPath, fits + "\n")).ok).toBe(true);
   });
 
@@ -568,5 +570,26 @@ describe("AskDesk: the broker contract (reply, answer pushes, question_delivered
     const { core, start } = makeDesk({ reply: () => { throw new Error("Broker returned HTTP 502"); } });
     start();
     expect(await core.handle({ op: "ask", question: "q" })).toEqual({ ok: false, error: "could not reach master: Broker returned HTTP 502" });
+  });
+
+  test("the question limit is the broker's 2000 characters (code points); a longer one is refused without a broker call", async () => {
+    expect(QUESTION_LIMIT).toBe(2000);
+    expect(QUESTION_LIMIT).toBe(QUESTION_BODY_MAX);
+    expect(QUESTION_MAX).toBe(QUESTION_LIMIT);
+    expect(TOOLS.find(tool => tool.name === "ask_master")!.inputSchema.properties.question).toMatchObject({ maxLength: 2000 });
+    const { core, desk, start, asked } = makeDesk();
+    start();
+    const error = { ok: false as const, error: "question is longer than 2000 characters" };
+    expect(await core.handle({ op: "ask", question: "x".repeat(2001), wait_seconds: 0 })).toEqual(error);
+    // Counted in code points, as the broker counts: 2001 emoji are refused, 2000 (4000 UTF-16 units) are not.
+    expect(await core.handle({ op: "ask", question: "\u{1F600}".repeat(2001), wait_seconds: 0 })).toEqual(error);
+    expect(asked).toHaveLength(0);
+    // AskDesk refuses it too (a caller that skips AskCore): a refusal, still no broker call.
+    const signal = new AbortController().signal;
+    await expect(desk.callbacks.ask("t-1", "x".repeat(2001), 0, signal)).rejects.toThrow("question is longer than 2000 characters");
+    expect(asked).toHaveLength(0);
+    expect((await core.handle({ op: "ask", question: "x".repeat(2000), wait_seconds: 0 })).ok).toBe(true);
+    expect((await core.handle({ op: "ask", question: "\u{1F600}".repeat(2000), wait_seconds: 0 })).ok).toBe(true);
+    expect(asked.map(payload => [...String(payload.body)].length)).toEqual([2000, 2000]);
   });
 });

@@ -12,8 +12,13 @@ import { join } from "node:path";
 
 /** A request or response line is at most this many bytes, newline included. */
 export const FRAME_LIMIT = 8 * 1024;
-/** A question is at most this many characters (the frame limit bounds it in bytes too). */
-export const QUESTION_LIMIT = 4000;
+/**
+ * A question is at most this many characters (Unicode code points, as the broker counts its 2000-character body
+ * limit, QUESTION_BODY_MAX in ts/questions.ts); the frame limit bounds it in bytes too.
+ */
+export const QUESTION_LIMIT = 2000;
+/** The question is longer than QUESTION_LIMIT characters (code points). */
+export const questionTooLong = (question: string) => [...question].length > QUESTION_LIMIT;
 export const DEFAULT_WAIT_SECONDS = 300;
 export const MAX_WAIT_SECONDS = 900;
 /** The per-ticket total is min(TOTAL_WAIT_CAP_SECONDS, ticket timeout / 3). */
@@ -150,7 +155,7 @@ export class AskCore {
         return { ok: false, error: "question must be a non-empty string" };
       }
       question = message.question.trim();
-      if (question.length > QUESTION_LIMIT) return { ok: false, error: `question is longer than ${QUESTION_LIMIT} characters` };
+      if (questionTooLong(question)) return { ok: false, error: `question is longer than ${QUESTION_LIMIT} characters` };
     } else {
       const id = message.question_id;
       questionId = typeof id === "number" && Number.isSafeInteger(id) && id >= 0 ? String(id) : typeof id === "string" ? id : "";
@@ -443,6 +448,8 @@ export class AskDesk {
   private async ask(ticket: string, question: string, wait: number, signal: AbortSignal): Promise<AskOutcome> {
     const state = this.state;
     if (!state || state.closed || state.ticket !== ticket) throw new Error("no ticket is running in this session");
+    // The broker refuses a longer body (400): refused here, without a broker call.
+    if (questionTooLong(question)) throw new AskRefused(400, `question is longer than ${QUESTION_LIMIT} characters`);
     const reply = await this.options.askMaster({ ticket_id: ticket, body: question, wait_seconds: wait });
     const id = askId(reply.question_id);
     if (!id) throw new Error("the broker's ask_master reply has no question_id");

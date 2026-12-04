@@ -13,14 +13,26 @@
 // - Usage is the session's token counts (source "gemini") plus `agy usage` windows and a blocked
 //   state on quota, rate-limit and billing errors. Desired model/effort is applied to every new
 //   session (session/set_config_option or session/set_model) before its prompt.
-import { randomUUID } from "node:crypto";
+// Goal 12 ask_master (agy profile only, and not with --reuse-session): the worker declares "ask-master". Every
+// ticket session gets its own AskBridge (ts/ask-bridge.ts; socket <state-dir>/ask/<16 random hex>/s, directories
+// 0700, a per-session nonce) and session/new passes the ask-relay as the stdio MCP server "ticket" ({name, command:
+// the worker's bun, args: [<runtime>/ts/ask-relay.ts], env: [TICKET_ASK_SOCKET, TICKET_ASK_NONCE]}); agy runs
+// unsandboxed, so the relay gets the host socket path. agy names the tool mcp_ticket_ask_master and adds a
+// toolSummary argument, which the relay ignores. The broker side is the shared AskDesk: ask_master, the {kind:
+// "answer"} pushes and question_delivered. ACP cannot add input to a running prompt, so an answer that comes after
+// its wait while the ticket still runs is queued like operator chat and sent as the next prompt of the same
+// session ("Late answer from master (question N): ...", reported late, at the moment it is sent); one that cannot
+// be sent any more (the ticket ended, was stopped or timed out first) is attached. The bridge's job ends when
+// the ticket ends, stops or times out. Idle chat sessions get no relay.
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import WebSocket from "ws";
+import { AskBridge, AskDesk, AskRefused, askRefusal } from "./ask-bridge";
 import { AcpConnection, AcpError, AcpExited, ACP_PROTOCOL_VERSION, METHOD_NOT_FOUND } from "./acp-client";
 import { accountLabel, fileAccount } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
@@ -59,12 +71,45 @@ export type Options = {
   restartMax: number;
   /** Milliseconds between runs of the profile's usage command (TICKET_AGENT_USAGE_SECONDS). */
   agentUsageInterval: number;
+  /** The worker's state directory (--state-dir, default ~/.ticket-channel); the ask sockets live in <stateDir>/ask. */
+  stateDir: string;
+  /** The bun that runs the ticket sessions' ask-relay (the worker's own). */
+  bun: string;
+  /** The ask-relay script, <runtime>/ts/ask-relay.ts. */
+  relay: string;
 };
 
 /** One session ID per worker process, sent on the WebSocket and on every tool call. */
 const SESSION_ID = randomUUID();
 const CLIENT = "gemini-worker";
-const CAPABILITIES = "usage-refresh,model-config";
+/**
+ * The X-Ticket-Capabilities the worker declares: "ask-master" (Goal 12) only when its ticket sessions get the relay
+ * (askEnabled).
+ */
+export function workerCapabilities(options: Pick<Options, "profile" | "reuseSession">): string {
+  return askEnabled(options) ? "usage-refresh,model-config,ask-master" : "usage-refresh,model-config";
+}
+
+/**
+ * Ticket sessions get ask_master: the profile's agent honours ACP session/new mcpServers (agy, verified with
+ * agy 1.5.x), and each ticket has a session of its own (not --reuse-session, whose single session keeps the
+ * servers it was created with).
+ */
+export function askEnabled(options: Pick<Options, "profile" | "reuseSession">): boolean {
+  return options.profile.askMaster && !options.reuseSession;
+}
+
+/** An ACP stdio MCP server for session/new (env as name/value pairs). */
+export type McpServer = { name: string; command: string; args: string[]; env: { name: string; value: string }[] };
+
+/**
+ * session/new's mcpServers for a ticket session: the ask-relay as "ticket", run by the worker's bun, with the
+ * bridge's host socket path and nonce and nothing else (no broker token, no other TICKET_* setting).
+ */
+export function askMcpServers(options: Pick<Options, "bun" | "relay">, bridge: { socketPath: string; nonce: string }): McpServer[] {
+  return [{ name: "ticket", command: options.bun, args: [options.relay],
+    env: [{ name: "TICKET_ASK_SOCKET", value: bridge.socketPath }, { name: "TICKET_ASK_NONCE", value: bridge.nonce }] }];
+}
 const SHUTDOWN_GRACE_MS = 5000;
 const PROCESS_TERM_GRACE_MS = 500;
 const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
@@ -131,6 +176,11 @@ export type AgentProfile = {
   usageCommand: string[] | null;
   /** A command that lists models, used only when ACP advertises none (parsed by parseModelList), or null. */
   modelsCommand: string[] | null;
+  /**
+   * Ticket sessions get ask_master through session/new mcpServers (Goal 12). Only where that was verified with the
+   * real agent: agy. Gemini CLI documents ACP mcpServers too, but it was not tried, so it stays off there.
+   */
+  askMaster: boolean;
 };
 
 export const PROFILES: Record<ProfileName, AgentProfile> = {
@@ -142,6 +192,7 @@ export const PROFILES: Record<ProfileName, AgentProfile> = {
     identity: googleAccount,
     classify: classifyGeminiError, retryHint: agentRetryHintMs,
     usageCommand: null, modelsCommand: null,
+    askMaster: false,
   },
   agy: {
     // Antigravity CLI (agy 1.5.24): `agy acp` serves ACP over stdio. --dangerously-skip-permissions
@@ -156,6 +207,8 @@ export const PROFILES: Record<ProfileName, AgentProfile> = {
     classify: classifyGeminiError, retryHint: agentRetryHintMs,
     usageCommand: ["agy", "usage"],
     modelsCommand: ["agy", "models"],
+    // The g12-q4 probe: agy honours session/new mcpServers and calls the tool as mcp_ticket_ask_master.
+    askMaster: true,
   },
 };
 
@@ -533,14 +586,14 @@ export class GeminiSession {
   }
 
   /**
-   * Create a fresh ACP session in the running agent process and apply the desired model/effort
-   * before any prompt runs. With --reuse-session, returns the single long-lived session.
+   * Create a fresh ACP session in the running agent process (with these MCP servers) and apply the
+   * desired model/effort before any prompt runs. With --reuse-session, returns the single long-lived session.
    */
-  async newSession(): Promise<{ sessionId: string; conn: AcpConnection }> {
+  async newSession(mcpServers: McpServer[] = []): Promise<{ sessionId: string; conn: AcpConnection }> {
     const conn = this.conn;
     if (!conn?.alive || !this.sessionId) throw new AcpExited(`${this.label} is not running (${this.lastError})`);
     if (this.options.reuseSession) return { sessionId: this.sessionId, conn };
-    const response = await conn.request<Json>("session/new", { cwd: this.options.cwd, mcpServers: [] }, this.options.rpcTimeout);
+    const response = await conn.request<Json>("session/new", { cwd: this.options.cwd, mcpServers }, this.options.rpcTimeout);
     if (typeof response?.sessionId !== "string" || !/^[A-Za-z0-9_-]{1,200}$/.test(response.sessionId)) {
       throw new Error("session/new returned no valid sessionId");
     }
@@ -1009,7 +1062,15 @@ export class GeminiSession {
 
 // ---------------------------------------------------------------- the broker side
 
-type Job = { id: string; stop: boolean; stopping: boolean; started: boolean; sessionId?: string; chats: string[]; ended?: SessionEnd; deadline: number };
+/**
+ * What waits for the next prompt of a ticket session: an operator message, or master's late answer (sent(true) when
+ * it is sent as a prompt, sent(false) when the ticket ended first).
+ */
+type Queued = { kind: "operator"; text: string } | { kind: "answer"; text: string; sent: (ok: boolean) => void };
+/** A ticket session's ask_master bridge (Goal 12); its questions and answers are the worker's AskDesk's. */
+type Ask = { bridge: AskBridge; closed: boolean };
+type Job = { id: string; stop: boolean; stopping: boolean; started: boolean; sessionId?: string; chats: Queued[]; ended?: SessionEnd;
+  deadline: number; ask?: Ask };
 type IdleChat = { sessionId: string; conn: AcpConnection; lastActiveAt: number; generation: number };
 /** A prompt's end as a ticket result. `usable`: the session can take the next prompt (no error, timeout or stop). */
 type Result = { status: "done" | "failed"; result: string; stopped?: boolean; usable?: boolean };
@@ -1072,7 +1133,12 @@ export class Worker {
       "X-Ticket-Client": CLIENT, "X-Ticket-Session": SESSION_ID };
   }
 
-  private async operation(tool: string, payload: Record<string, unknown>, extraSignal?: AbortSignal): Promise<Record<string, unknown>> {
+  /**
+   * A broker tool call, retried on network and server errors. mode.once: one attempt (5 s); mode.refuse: the op's own
+   * error for a refusal (its status and body), thrown as is and never retried (ask_master: askRefusal).
+   */
+  private async operation(tool: string, payload: Record<string, unknown>, extraSignal?: AbortSignal,
+                          mode: { once?: boolean; refuse?: (status: number, text: string) => Error | undefined } = {}): Promise<Record<string, unknown>> {
     let delay = 1000;
     const subject = typeof payload.id === "string" ? payload.id : typeof payload.ticket_id === "string" ? payload.ticket_id : "the operator";
     const opSignal = extraSignal ? AbortSignal.any([this.signal, extraSignal]) : this.signal;
@@ -1083,15 +1149,18 @@ export class Worker {
         const response = await fetch(new URL("v1/tools/" + tool, this.options.broker), {
           method: "POST", headers: { ...this.headers(this.options.key), "content-type": "application/json" },
           body: JSON.stringify(payload), redirect: "error", unix: this.options.socket,
-          signal: AbortSignal.any([opSignal, AbortSignal.timeout(15000)]),
+          signal: AbortSignal.any([opSignal, AbortSignal.timeout(mode.once ? 5000 : 15000)]),
         });
         if (!response.ok) {
-          if (response.status === 409) {
-            const error = brokerError(await response.text());
-            if (error.includes(PINNED)) {
+          if (response.status === 409 || mode.refuse) {
+            const text = await response.text();
+            const error = brokerError(text);
+            if (response.status === 409 && error.includes(PINNED)) {
               this.endSession("pinned", error);
               throw new RequestError(409, `Broker returned HTTP 409: ${error}`);
             }
+            const refused = mode.refuse?.(response.status, text);
+            if (refused) throw refused;
           } else {
             await response.body?.cancel();
           }
@@ -1104,8 +1173,9 @@ export class Worker {
         if (!isObject(data)) throw new Error("Invalid broker response");
         return data;
       } catch (error) {
-        if (error instanceof RequestError) throw error;
+        if (error instanceof RequestError || error instanceof AskRefused) throw error;
         opSignal.throwIfAborted();
+        if (mode.once) throw error;
         report(`${tool} for ${subject} interrupted. Retrying.`);
       }
       await sleep(delay, undefined, { signal: opSignal });
@@ -1384,6 +1454,8 @@ export class Worker {
   private async processQueue() {
     while (this.queue.length && !this.signal.aborted && !this.stopping) {
       const id = this.queue.shift()!;
+      let current: Job | undefined;
+      let askTimer: ReturnType<typeof setTimeout> | undefined;
       try {
         const claim = await this.operation("claim_task", { id }, this.claimAbort.signal);
         if (claim.claimed_now !== true || typeof claim.body !== "string") {
@@ -1403,6 +1475,7 @@ export class Worker {
         this.idleChat = undefined;
         const job: Job = { id, stop: false, stopping: false, started: false, chats: [], deadline: Date.now() + this.options.timeout * 1000 };
         this.job = job;
+        current = job;
         if (this.idleChatRun) await this.idleChatRun;
         let result: Result | undefined;
         if (job.stopping || this.stopping) {
@@ -1412,9 +1485,14 @@ export class Worker {
             result = { status: "failed", result: `${this.label} is not ready (${this.session.lastError}). The ticket was not started.` };
           }
         } else if (!job.stop && !job.stopping && !job.ended) {
+          if (askEnabled(this.options)) {
+            job.ask = await this.openAsk(id, job.deadline - this.options.timeout * 1000);
+            // A waiting ask_master call ends at the ticket's deadline (the prompt is cancelled then).
+            if (job.ask) askTimer = setTimeout(() => job.ask?.bridge.endJob(), Math.max(0, job.deadline - Date.now()));
+          }
           let ticketSessionId = "";
           try {
-            ({ sessionId: ticketSessionId } = await this.session.newSession());
+            ({ sessionId: ticketSessionId } = await this.session.newSession(job.ask ? askMcpServers(this.options, job.ask.bridge) : []));
           } catch (error) {
             if (!job.stopping && !this.stopping) {
               const message = error instanceof Error ? error.message : "could not start session";
@@ -1426,17 +1504,27 @@ export class Worker {
             job.started = true;
             report(`Running ticket ${id} in ${this.label} session ${ticketSessionId}`);
             result = await this.runPrompt(job, ticketSessionId, `Ticket ${id}\n\n${claim.body}\n\n---\n${INSTRUCTIONS}`, id);
-            // Operator messages that came during the prompt: the next prompts of the same session, while
-            // it can take them. The ticket's result is the last prompt's.
+            // Operator messages and master's late answers that came during the prompt: the next prompts of the
+            // same session, while it can take them. The ticket's result is the last prompt's.
             while (result.usable && job.chats.length && !job.stop && !job.stopping && !job.ended && Date.now() < job.deadline) {
-              const message = job.chats.shift()!;
-              report(`Sending the operator's message as the next prompt of ticket ${id}`);
-              result = await this.runPrompt(job, ticketSessionId, `Message from the operator about ticket ${id}:\n\n${message}`, null);
+              const next = job.chats.shift()!;
+              if (next.kind === "answer") {
+                next.sent(true);
+                report(`Sending master's late answer as the next prompt of ticket ${id}`);
+                result = await this.runPrompt(job, ticketSessionId, next.text, id);
+              } else {
+                report(`Sending the operator's message as the next prompt of ticket ${id}`);
+                result = await this.runPrompt(job, ticketSessionId, `Message from the operator about ticket ${id}:\n\n${next.text}`, null);
+              }
             }
           }
         }
         this.job = undefined;
         const undelivered = job.chats.splice(0);
+        // Late answers that could not be sent any more are attached (AskDesk reports them).
+        for (const item of undelivered) if (item.kind === "answer") item.sent(false);
+        clearTimeout(askTimer);
+        await this.closeAsk(job);
         if (job.ended) {
           report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
         } else if (job.stopping || this.stopping) {
@@ -1451,16 +1539,68 @@ export class Worker {
           await this.finish(id, result!.status, result!.result);
         }
         if (!job.stopping && !this.stopping && !job.ended) {
-          for (const _ of undelivered) await this.reply(`Ticket ${id} ended before your message could be sent as a prompt; not delivered.`, id);
+          for (const item of undelivered) {
+            if (item.kind === "operator") await this.reply(`Ticket ${id} ended before your message could be sent as a prompt; not delivered.`, id);
+          }
         }
       } catch (error) {
         if (this.signal.aborted || this.stopping) break;
         report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);
       } finally {
+        clearTimeout(askTimer);
+        if (current) {
+          for (const item of current.chats.splice(0)) if (item.kind === "answer") item.sent(false);
+          await this.closeAsk(current);
+        }
         this.pending.delete(id);
         if (this.job?.id === id) this.job = undefined;
       }
     }
+  }
+
+  // ---------- ask_master (Goal 12) ----------
+
+  /**
+   * The worker's ask_master state (ts/ask-bridge.ts, shared with the Claude worker): the running ticket's questions,
+   * the answer pushes and their question_delivered reports. A late answer is queued as the next prompt of the
+   * still-running ticket session; the promise settles when it is sent (late) or the ticket ended first (attached).
+   */
+  private readonly desk = new AskDesk({ log: report,
+    askMaster: payload => this.operation("ask_master", payload, undefined, { once: true, refuse: askRefusal }),
+    delivered: payload => this.operation("question_delivered", payload),
+    inject: (ticket, text) => {
+      const job = this.job;
+      if (job?.id !== ticket || !job.started || job.stop || job.stopping || job.ended || !job.ask || job.ask.closed
+          || Date.now() >= job.deadline) return false;
+      return new Promise<boolean>(resolve => job.chats.push({ kind: "answer", text, sent: resolve }));
+    } });
+
+  /**
+   * The ticket session's ask bridge, listening and running the ticket (its ID, timeout and start). When it cannot
+   * be set up, the session runs without ask_master (logged): the tool is an aid, not a requirement.
+   */
+  private async openAsk(ticket: string, startedAt: number): Promise<Ask | undefined> {
+    let bridge: AskBridge | undefined;
+    this.desk.begin(ticket);
+    try {
+      bridge = new AskBridge({ stateDir: resolve(this.options.stateDir), session: randomBytes(8).toString("hex"), ...this.desk.callbacks });
+      await bridge.listen();
+      bridge.startJob({ ticketId: ticket, timeoutSeconds: this.options.timeout, startedAt });
+      return { bridge, closed: false };
+    } catch (error) {
+      report(`Ticket ${ticket}: ask_master is not available in this session: ${error instanceof Error ? error.message : "error"}`);
+      await bridge?.close().catch(() => {});
+      return undefined;
+    }
+  }
+
+  /** The ticket is over: wake any waiting call, stop the bridge and remove its socket directory. */
+  private async closeAsk(job: Job) {
+    this.desk.end();
+    const state = job.ask;
+    if (!state || state.closed) return;
+    state.closed = true;
+    try { await state.bridge.close(); } catch { report(`Ticket ${job.id}: could not close its ask bridge.`); }
   }
 
   /**
@@ -1474,7 +1614,7 @@ export class Worker {
     if (job) {
       if (ticket && ticket !== job.id) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to send it to.`, ticket);
       if (job.stop || job.stopping) return this.reply(`Ticket ${job.id} is being stopped; message not delivered.`, job.id);
-      job.chats.push(body);
+      job.chats.push({ kind: "operator", text: body });
       await this.reply(`Queued for ticket ${job.id}: ${this.label} cannot take input during a prompt, so your message is sent as the `
         + "next prompt in the same session when the current one ends.", job.id);
       return;
@@ -1591,6 +1731,7 @@ export class Worker {
     }
     if (job.stop) return;
     job.stop = true;
+    job.ask?.bridge.endJob();
     if (job.started) this.session.cancelPrompt();
   }
 
@@ -1637,6 +1778,10 @@ export class Worker {
       this.consumeOperator(event);
       return;
     }
+    if (event.kind === "answer") {
+      void this.desk.answer(event).catch(() => {});
+      return;
+    }
     if (event.worker !== this.options.actor || typeof event.id !== "string"
         || !ticketId.test(event.id) || this.pending.has(event.id)) return;
     if (event.kind === "recover") {
@@ -1659,7 +1804,7 @@ export class Worker {
     const socketPath = this.options.socket;
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(url, {
-        headers: { ...this.headers(this.options.key), "X-Ticket-Capabilities": CAPABILITIES,
+        headers: { ...this.headers(this.options.key), "X-Ticket-Capabilities": workerCapabilities(this.options),
           ...this.options.account ? { "X-Ticket-Account": this.options.account } : {} },
         handshakeTimeout: 15000, maxPayload: 65536,
         ...(socketPath ? { createConnection: () => createConnection(socketPath) } : {}),
@@ -1737,6 +1882,7 @@ export class Worker {
     if (job) {
       job.ended = kind;
       job.stop = true;
+      job.ask?.bridge.endJob();
       if (job.started && this.session.running) this.session.cancelPrompt(Math.min(SHUTDOWN_GRACE_MS, this.options.cancelGrace));
     }
     void this.stop();
@@ -1760,7 +1906,10 @@ export class Worker {
       this.idleChat = undefined;
       this.session.stopRestarting();
       const graceMs = Math.min(SHUTDOWN_GRACE_MS, this.options.cancelGrace);
-      if (this.job) this.job.stopping = true;
+      if (this.job) {
+        this.job.stopping = true;
+        this.job.ask?.bridge.endJob();
+      }
       if (this.session.running) this.session.cancelPrompt(graceMs);
       const settled = Promise.allSettled([this.processing, this.chat]);
       const limit = new AbortController();
@@ -1821,6 +1970,7 @@ function config(): Options | undefined {
     // Older form: the program for the profile's command (its arguments stay).
     gemini: { type: "string" },
     "session-file": { type: "string" },
+    "state-dir": { type: "string" },
     "reuse-session": { type: "boolean", default: false },
     "chat-idle": { type: "string", default: "1800" },
     "rpc-timeout": { type: "string", default: "120" },
@@ -1833,11 +1983,13 @@ function config(): Options | undefined {
     console.log("Usage: bun run gemini-worker --actor ID --cwd PROJECT [--profile gemini|agy] [--agent-cmd \"PROGRAM ARGS\"] "
       + "[--broker URL] [--token-file PATH] [--socket PATH] [--gemini PROGRAM] [--timeout SECONDS] [--session-file PATH] "
       + "[--reuse-session] [--chat-idle SECONDS] [--rpc-timeout SECONDS] [--usage-heartbeat SECONDS] [--cancel-grace SECONDS] "
-      + "[--restart-max SECONDS]\n"
+      + "[--restart-max SECONDS] [--state-dir DIR]\n"
       + "--profile (TICKET_AGENT_PROFILE, default agy) picks the agent: agy runs `agy acp --dangerously-skip-permissions "
       + "--disable-telemetry` (usage from `agy usage` every TICKET_AGENT_USAGE_SECONDS, default 300), gemini runs `gemini --acp "
       + "--approval-mode yolo --skip-trust`. --agent-cmd (TICKET_AGENT_CMD) replaces that command, split like argv (quotes, no shell).\n"
-      + "By default each ticket runs in a fresh ACP session (session/new); --reuse-session keeps the old single session across tickets.");
+      + "By default each ticket runs in a fresh ACP session (session/new); --reuse-session keeps the old single session across tickets.\n"
+      + "With agy (and without --reuse-session) each ticket session gets ask_master (the ask-relay MCP server \"ticket\"); its socket "
+      + "is in <state-dir>/ask (default ~/.ticket-channel).");
     return;
   }
   const { actor } = values;
@@ -1878,7 +2030,8 @@ function config(): Options | undefined {
     reuseSession: values["reuse-session"] === true, chatIdleMs: chatIdle * 1000,
     rpcTimeout: rpcTimeout * 1000, key, account: agentAccount(actor, profile, process.env, report),
     usageHeartbeat: usageHeartbeat * 1000, cancelGrace: cancelGrace * 1000, restartMax: restartMax * 1000,
-    agentUsageInterval: agentUsageInterval * 1000 };
+    agentUsageInterval: agentUsageInterval * 1000, stateDir: values["state-dir"] ?? join(homedir(), ".ticket-channel"),
+    bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts") };
 }
 
 /** Refuse to run as the coordinator (GET /v1/me; a broker without it answers 404 and its coordinator is A). */
