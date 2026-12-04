@@ -408,6 +408,12 @@ export function telegramPairingHref(value, parameter) {
   return url.href;
 }
 
+/** The inline message for a failed notifications request: a 502 means the broker could not reach Telegram. */
+export function telegramFailureText(status, message, submittedToken = "") {
+  if (status === 502) return "Telegram could not be reached from the broker. Check the broker’s internet access and try again.";
+  return telegramErrorText(message, submittedToken);
+}
+
 export function telegramErrorText(message, submittedToken = "") {
   const text = submittedToken ? String(message).replaceAll(submittedToken, "[redacted]") : String(message);
   return text.replace(/\b\d{5,}:[A-Za-z0-9_-]+/g, "[redacted]");

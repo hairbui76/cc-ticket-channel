@@ -6,7 +6,7 @@ import {
   firstLine, hasResult, isStale, limitName, meterLabel, presenceText, quotaOf, resetText, resolveTheme, severity,
   accountTags, accountsRefreshChoice, accountsRefreshLabel, accountsViewChoice, createAccountsRefreshScheduler, radioMenuTarget,
   sortAccounts, tagCounts, themeChoice, usageMeters, usageStat, workerFilter, workerSort,
-  notificationSettingsFromForm, telegramChatType, telegramCountdown, telegramErrorText, telegramPairingHref, telegramRecipientLabel,
+  notificationSettingsFromForm, telegramChatType, telegramCountdown, telegramErrorText, telegramFailureText, telegramPairingHref, telegramRecipientLabel,
 } from "./logic.js";
 
 const $ = id => document.getElementById(id);
@@ -1780,6 +1780,8 @@ function renderTelegramPairing() {
   }
   panel.hidden = !url;
   $("telegram-link-expired").hidden = !notifications.expired;
+  // Polling with no link known here: a link made before the broker restarted is still active.
+  $("telegram-resumed").hidden = !!url || !notifications.data?.telegram.polling;
   $("telegram-connect").textContent = notifications.expired || url ? "Create new link" : "Connect Telegram";
   if (panel.hidden && wasFocused && settingsVisible()) $("telegram-connect").focus();
 }
@@ -1791,8 +1793,13 @@ function stopPairingTimers() {
 
 function schedulePairingTimers() {
   stopPairingTimers();
-  if (!settingsVisible() || document.hidden || notifications.busy || !updatePairingCountdown()) return;
+  if (!settingsVisible() || document.hidden || notifications.busy) return;
+  const counting = updatePairingCountdown();
+  // The broker may still poll for a link this page has not seen (it was made before a restart):
+  // keep reloading so a chat that uses it shows up.
+  if (!counting && !notifications.data?.telegram.polling) return;
   notifications.poll = setTimeout(loadNotifications, 3000);
+  if (!counting) return;
   notifications.clock = setInterval(() => {
     if (updatePairingCountdown()) return;
     stopPairingTimers();
@@ -1809,7 +1816,7 @@ function leaveNotificationSettings() {
 
 function applyNotificationData(data) {
   const previous = notifications.data;
-  const connected = previous?.pairing && data.recipients.find(row =>
+  const connected = (previous?.pairing || previous?.telegram.polling) && data.recipients.find(row =>
     !previous.recipients.some(old => String(old.id) === String(row.id)));
   if (connected) data = { ...data, pairing: null };
   if (connected || data.pairing || !data.telegram.configured) notifications.expired = false;
@@ -1818,6 +1825,8 @@ function applyNotificationData(data) {
   notifications.data = data;
   const { telegram } = data;
   const fromFile = telegram.source === "file";
+  // The settings are read-only when the file sets them, whatever the token's source.
+  const settingsFromFile = data.settings_source === "file";
   $("notifications-content").hidden = false;
   $("telegram-setup").hidden = telegram.configured;
   $("telegram-configured").hidden = !telegram.configured;
@@ -1826,12 +1835,12 @@ function applyNotificationData(data) {
   $("telegram-token-hint").textContent = telegram.token_hint ?? "—";
   $("telegram-source").textContent = fromFile ? "File (from --telegram-config)" : "Dashboard";
   $("telegram-status").replaceChildren(telegram.last_error
-    ? notificationStatus("failed", "!", `Polling error: ${telegramErrorText(telegram.last_error)}`)
+    ? notificationStatus("failed", "!", `Last error: ${telegramErrorText(telegram.last_error)}`)
     : telegram.polling ? notificationStatus("done", "✓", "Polling") : notificationStatus("queued", "○", "Polling stopped"));
   $("telegram-file-note").hidden = !fromFile;
-  $("notification-settings-file").hidden = !fromFile;
-  $("notification-fields").disabled = fromFile;
-  if (fromFile || !notifications.draft) setNotificationFields(data.settings);
+  $("notification-settings-file").hidden = !settingsFromFile;
+  $("notification-fields").disabled = settingsFromFile;
+  if (settingsFromFile || !notifications.draft) setNotificationFields(data.settings);
   if (JSON.stringify(previous?.recipients) !== JSON.stringify(data.recipients)) renderTelegramRecipients(data.recipients);
   renderNotificationButtons();
   renderTelegramPairing();
@@ -1869,7 +1878,7 @@ async function changeNotifications(button, errorId, action, submittedToken) {
     await action();
     return true;
   } catch (error) {
-    if (settingsVisible()) notificationError(errorId, telegramErrorText(error.message, submittedToken));
+    if (settingsVisible()) notificationError(errorId, telegramFailureText(error.status, error.message, submittedToken));
     return false;
   } finally {
     notifications.busy = false;
@@ -1966,7 +1975,7 @@ notificationForm.addEventListener("submit", async event => {
     });
     if (saved && settingsVisible()) toast("Notification settings saved");
   } finally {
-    fields.disabled = notifications.data?.telegram.source === "file";
+    fields.disabled = notifications.data?.settings_source === "file";
     if (settingsVisible()) button.focus();
   }
 });

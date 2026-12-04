@@ -680,7 +680,7 @@ describe("static UI", () => {
   });
 
   test("logic.js: Telegram countdown, recipient labels and safe pairing links", async () => {
-    const { telegramCountdown, telegramChatType, telegramRecipientLabel, telegramPairingHref, telegramErrorText } =
+    const { telegramCountdown, telegramChatType, telegramRecipientLabel, telegramPairingHref, telegramErrorText, telegramFailureText } =
       await import(join(dashboard, "logic.js"));
     const now = Date.parse("2026-12-04T11:00:00Z");
     expect(telegramCountdown("2026-12-04T11:10:00Z", now)).toBe("10:00");
@@ -697,6 +697,19 @@ describe("static UI", () => {
     }
     expect(telegramErrorText("Invalid abc, retry abc", "abc")).toBe("Invalid [redacted], retry [redacted]");
     expect(telegramErrorText("Request failed for 123456:TEST")).toBe("Request failed for [redacted]");
+    // PUT token answers 502 when the broker cannot reach Telegram: a clear message, not the raw error.
+    expect(telegramFailureText(502, "Could not check the token with Telegram: getMe: timed out"))
+      .toBe("Telegram could not be reached from the broker. Check the broker’s internet access and try again.");
+    expect(telegramFailureText(400, "Telegram rejected 123456:SECRET", "123456:SECRET")).toBe("Telegram rejected [redacted]");
+  });
+
+  test("app.js: file settings are read-only by settings_source; a broker still polling keeps the page reloading", () => {
+    const app = readFileSync(join(dashboard, "app.js"), "utf8");
+    expect(app).toContain(`const settingsFromFile = data.settings_source === "file";`);
+    expect(app).toContain(`$("notification-fields").disabled = settingsFromFile;`);
+    expect(app).not.toMatch(/fields\.disabled = .*telegram\.source/);
+    expect(app).toContain("if (!counting && !notifications.data?.telegram.polling) return;");
+    expect(readFileSync(join(dashboard, "index.html"), "utf8")).toContain(`id="telegram-resumed"`);
   });
 
   test("logic.js: notification settings form serializes all events and enforces integer ranges", async () => {

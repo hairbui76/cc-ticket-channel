@@ -254,6 +254,7 @@
                 <button id="telegram-remove" class="button danger" type="button" aria-describedby="telegram-file-note" hidden>Remove bot</button>
               </div>
               <p id="telegram-link-expired" class="notification-expired small" role="status" hidden>Link expired</p>
+              <p id="telegram-resumed" class="muted small" role="status" hidden>A connect link from before the broker restarted is still active, and new chats that use it appear here. Create a new link to see it again.</p>
               <div id="telegram-pairing" class="notifications-stack" hidden>
                 <div class="actions">
                   <a id="telegram-open" class="button primary" target="_blank" rel="noopener noreferrer">Open Telegram</a>
@@ -276,7 +277,7 @@
 
           <section class="card notifications-stack" aria-labelledby="h-events">
             <h4 id="h-events">Notification events</h4>
-            <p id="notification-settings-file" class="muted small" hidden>These settings are read-only while Telegram is configured from --telegram-config.</p>
+            <p id="notification-settings-file" class="muted small" hidden>These settings are read-only: they come from --telegram-config.</p>
             <form id="notification-settings-form" novalidate>
               <fieldset id="notification-fields" class="notifications-stack" aria-labelledby="h-events">
                 <div id="notification-events"></div>
