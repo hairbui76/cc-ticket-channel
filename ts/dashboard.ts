@@ -9,6 +9,7 @@ import { RequestError, SignInLimiter, actorId, digest, isObject, storableText } 
 import { Broker, MESSAGE_MAX, requiredText, ticketId } from "./core";
 import { TICKET_COLUMNS, eventRow, iso, messageRow, ticketRow } from "./db";
 import { usageRow } from "./core";
+import { availability } from "./availability";
 
 const COOKIE = "tc_session";
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
@@ -191,7 +192,8 @@ export class Dashboard {
     if (path === "/api/tickets" && post) {
       const body = await this.json(request);
       return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "assign_task",
-        { id: body.id, worker: body.worker, body: body.body }, "operator"));
+        { id: body.id, worker: body.worker, body: body.body, ...(body.force === undefined ? {} : { force: body.force }) },
+        "operator"));
     }
     let m = /^\/api\/tickets\/([^/]+)$/.exec(path);
     if (m && get) return this.ticket(segment(m[1]));
@@ -347,6 +349,7 @@ export class Dashboard {
    * usage (nothing says it shares an account), and none otherwise.
    */
   private async accounts() {
+    const now = Date.now();
     const actors = [this.broker.auth.coordinator, ...this.broker.workers];
     const pins = new Map<string, string | null>((await this.sql`SELECT actor, account FROM actor_sessions`)
       .map((r: any) => [r.actor, r.account ?? null]));
@@ -367,7 +370,9 @@ export class Dashboard {
       .sort((a, b) => (a.account === null ? 1 : 0) - (b.account === null ? 1 : 0)
         || (a.account ?? a.actors[0]).localeCompare(b.account ?? b.actors[0]))
       .map(row => ({ account: row.account, actors: row.actors,
-        usage: row.latest ? usageRow(row.latest) : null, observed_at: row.latest ? iso(row.latest.observed_at) : null }));
+        usage: row.latest ? usageRow(row.latest) : null, observed_at: row.latest ? iso(row.latest.observed_at) : null,
+        // Judged from the freshest report only: an account has no connection of its own.
+        ...availability({ online: true, pinned: true, usage: row.latest ? usageRow(row.latest) : null }, now) }));
   }
 
   /**

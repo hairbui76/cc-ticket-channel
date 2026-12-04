@@ -19,6 +19,11 @@ export type UsageData = {
   windows: UsageWindow[];
   spend: { used_usd: number | null; limit_usd: number | null; period: "session" | "month" | "day" | null } | null;
   tokens: { input: number | null; output: number | null; total: number | null; period: "session" | "day" | "month" | null } | null;
+  /**
+   * Set while the client cannot work (out of credits, a billing problem, quota or rate limit). Each
+   * report is a full snapshot: the client sends it until it clears; absent or null means not blocked.
+   */
+  blocked: { reason: "credits" | "billing" | "quota" | "rate_limit"; message: string; since: string } | null;
 };
 export type UsageReport = { observed_at: string; data: UsageData };
 /** What Worker, /api/sessions items and /api/accounts carry: the data plus its two times. */
@@ -27,6 +32,7 @@ export type Usage = UsageData & { observed_at: string; received_at: string };
 const SOURCES = ["claude-statusline", "codex-app-server"] as const;
 const SPEND_PERIODS = ["session", "month", "day"] as const;
 const TOKEN_PERIODS = ["session", "day", "month"] as const;
+const BLOCKED_REASONS = ["credits", "billing", "quota", "rate_limit"] as const;
 
 const bad = (field: string) => new RequestError(400, `Invalid usage field: ${field}`);
 
@@ -103,12 +109,22 @@ export function parseUsage(body: unknown, now = Date.now()): UsageReport {
       period: nullable(value.period, v => oneOf(v, "tokens.period", TOKEN_PERIODS)),
     };
   });
+  const blocked = nullable(body.blocked, value => {
+    if (!isObject(value)) throw bad("blocked");
+    const since = isoTime(value.since, "blocked.since");
+    if (Date.parse(since) > now + FUTURE_SLACK_MS) throw bad("blocked.since");
+    return {
+      reason: oneOf(value.reason, "blocked.reason", BLOCKED_REASONS),
+      message: text(value.message, "blocked.message", 300),
+      since,
+    };
+  });
   return {
     observed_at,
     data: {
       source: oneOf(body.source, "source", SOURCES),
       plan: nullable(body.plan, v => text(v, "plan", 64)),
-      windows, spend, tokens,
+      windows, spend, tokens, blocked,
     },
   };
 }

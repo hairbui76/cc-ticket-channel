@@ -125,6 +125,8 @@ describe("channel.py", () => {
       identity: { actor: "master", coordinator: "master", label, role: "coordinator" },
     });
     expect(init.instructions).toStartWith(`You are coordinator ${label}.`);
+    expect(init.instructions).toContain("Check each worker's available and reason in list_workers before assign_task");
+    expect(init.instructions).toContain("use force only on the operator's explicit instruction");
     const tools = (await rpc("tools/list")).tools as Json[];
     expect(tools.map(entry => entry.name).sort()).toEqual([
       "ack_result", "assign_task", "get_task", "list_tasks", "list_workers", "reply",
@@ -398,16 +400,27 @@ describe("channel.py", () => {
     }
 
     /** A fake Anthropic API: answers /v1/messages with Fable rate-limit headers and records each request. */
+    /** mode: "allowed", "rejected-5h" (a general limit: 429) or "rejected-fable" (only the Fable claim: 429). */
     function fakeApi(utilization = "0.01") {
       const requests: { authorization: string | null; body: Json }[] = [];
+      const api = { requests, url: "", mode: "allowed" as "allowed" | "rejected-5h" | "rejected-fable" };
       const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async request => {
         requests.push({ authorization: request.headers.get("authorization"), body: await request.json() as Json });
-        return Response.json({ type: "message" }, { headers: {
+        const headers: Record<string, string> = {
           "anthropic-ratelimit-unified-5h-utilization": "0.4", "anthropic-ratelimit-unified-7d-utilization": "0.16",
-          "anthropic-ratelimit-unified-7d_oi-utilization": utilization, "anthropic-ratelimit-unified-7d_oi-reset": "1796684400" } });
+          "anthropic-ratelimit-unified-7d_oi-utilization": utilization, "anthropic-ratelimit-unified-7d_oi-reset": "1796684400",
+          "anthropic-ratelimit-unified-status": "allowed" };
+        if (api.mode === "rejected-5h") Object.assign(headers, { "anthropic-ratelimit-unified-5h-utilization": "1.0",
+          "anthropic-ratelimit-unified-5h-status": "rejected", "anthropic-ratelimit-unified-status": "rejected",
+          "anthropic-ratelimit-unified-representative-claim": "five_hour" });
+        if (api.mode === "rejected-fable") Object.assign(headers, { "anthropic-ratelimit-unified-7d_oi-status": "rejected",
+          "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-representative-claim": "7d_oi" });
+        return api.mode === "allowed" ? Response.json({ type: "message" }, { headers })
+          : Response.json({ type: "error", error: { type: "rate_limit_error" } }, { status: 429, headers });
       } });
       cleanup.push(() => server.stop(true));
-      return { requests, url: `http://127.0.0.1:${server.port}/v1/messages` };
+      api.url = `http://127.0.0.1:${server.port}/v1/messages`;
+      return api;
     }
     const secret = "sk-ant-oat01-channel-test-secret";
     function probeEnv(api: { url: string }, token: string | null = secret) {
@@ -425,7 +438,7 @@ describe("channel.py", () => {
       const { broker, stderr } = await launch("B", { env: { ...file.env, ...probeEnv(api) } });
       await broker.until(() => broker.usage.some(entry => (entry.body.windows as Json[]).length === 2), 15000, "a merged report");
       const merged = broker.usage.find(entry => (entry.body.windows as Json[]).length === 2)!;
-      expect(merged.body).toEqual({ ...sample(42), windows: [...sample(42).windows, fable] });
+      expect(merged.body).toEqual({ ...sample(42), windows: [...sample(42).windows, fable], blocked: null });
       expect(api.requests[0].authorization).toBe(`Bearer ${secret}`);
       expect(api.requests[0].body.model).toBe("claude-fable-5-2");
       // The probe's result is merged into later reports too.
@@ -441,7 +454,7 @@ describe("channel.py", () => {
       const { broker } = await launch("B", { env: { ...usageFile().env, ...probeEnv(api) } });
       await broker.until(() => broker.usage.length === 1, 15000, "a probe-only report");
       expect(broker.usage[0].body).toEqual({ source: "claude-statusline", plan: null, observed_at: expect.any(String),
-        windows: [{ ...fable, used_percent: 25 }], spend: null, tokens: null });
+        windows: [{ ...fable, used_percent: 25 }], spend: null, tokens: null, blocked: null });
 
       const idle = fakeApi();
       const quiet = await launch("B", { env: { ...usageFile(sample(5)).env, ...probeEnv(idle, null) } });
@@ -452,12 +465,53 @@ describe("channel.py", () => {
       expect(quiet.stderr()).not.toContain("Fable probe");
     }, 60000);
 
+    test("a probe rejected on a general limit sends blocked; a later probe with headroom clears it", async () => {
+      const api = fakeApi();
+      api.mode = "rejected-5h";
+      const file = usageFile(sample(42));
+      const { broker, stderr } = await launch("B", { env: { ...file.env, ...probeEnv(api) } });
+      await broker.until(() => broker.usage.some(entry => entry.body.blocked), 15000, "a blocked report");
+      const blocked = broker.usage.find(entry => entry.body.blocked)!.body;
+      expect(blocked.blocked).toEqual({ reason: "quota", message: "Claude 5h limit reached", since: expect.stringMatching(/Z$/) });
+      expect(blocked.windows).toEqual([...sample(42).windows, fable]);
+      // The probe backs off after the 429 (0.5 s doubled); then it answers with headroom.
+      api.mode = "allowed";
+      await broker.until(() => broker.usage.at(-1)!.body.blocked === null && api.requests.length >= 2, 15000, "the cleared report");
+      expect(stderr()).not.toContain(secret);
+    }, 60000);
+
+    test("a status line showing headroom after the block clears it too", async () => {
+      const api = fakeApi();
+      api.mode = "rejected-5h";
+      const file = usageFile(sample(42));
+      const { broker } = await launch("B", { env: { ...file.env, ...probeEnv(api), TICKET_FABLE_PROBE_SECONDS: "600" } });
+      await broker.until(() => broker.usage.some(entry => entry.body.blocked), 15000, "a blocked report");
+      // The next probe is far away; a newer status line with both general windows below 100% clears the block.
+      await Bun.sleep(1100);
+      writeFileSync(file.path, JSON.stringify({ ...sample(43), observed_at: new Date().toISOString().replace(/\.\d{3}Z$/, "Z") }));
+      await broker.until(() => broker.usage.at(-1)!.body.blocked === null, 15000, "the cleared report");
+      expect(api.requests).toHaveLength(1);
+    }, 60000);
+
+    test("a Fable-only rejection reports the Fable window at 100% and no blocked", async () => {
+      const api = fakeApi("0.98");
+      api.mode = "rejected-fable";
+      const file = usageFile(sample(42));
+      const { broker } = await launch("B", { env: { ...file.env, ...probeEnv(api) } });
+      await broker.until(() => broker.usage.some(entry => (entry.body.windows as Json[]).length === 2), 15000, "a merged report");
+      const report = broker.usage.find(entry => (entry.body.windows as Json[]).length === 2)!.body;
+      expect(report.windows).toEqual([...sample(42).windows, { ...fable, used_percent: 100 }]);
+      expect(report.blocked).toBeNull();
+      await Bun.sleep(1500);
+      expect(broker.usage.every(entry => entry.body.blocked === null)).toBe(true);
+    }, 60000);
+
     test("posts the usage file after connecting, again only when it changes", async () => {
       const file = usageFile(sample(42));
       const { broker, tool } = await launch("B", { env: file.env });
       await broker.until(() => broker.usage.length === 1, 10000, "a usage report");
       const [first] = broker.usage;
-      expect(first.body).toEqual(sample(42));
+      expect(first.body).toEqual({ ...sample(42), blocked: null });
       expect(first.headers["x-ticket-client"]).toBe("claude-channel");
       expect(first.headers["x-ticket-session"]).toBe(broker.connections[0].headers["x-ticket-session"]);
       expect(first.headers.authorization).toBe("Bearer token-B");
@@ -465,7 +519,7 @@ describe("channel.py", () => {
       expect(broker.usage).toHaveLength(1);
       writeFileSync(file.path, JSON.stringify(sample(43)));
       await broker.until(() => broker.usage.length === 2, 10000, "a second usage report");
-      expect(broker.usage[1].body).toEqual(sample(43));
+      expect(broker.usage[1].body).toEqual({ ...sample(43), blocked: null });
       // Usage is not a tool: tool calls are unaffected.
       expect(await tool("list_tasks")).toEqual({ ok: true });
       expect(broker.calls.map(call => call.tool)).toEqual(["list_tasks"]);
@@ -521,4 +575,18 @@ describe("channel.py", () => {
       await expect(tool("list_tasks")).rejects.toThrow("is not the pinned one");
     }, 60000);
   });
+
+  test("assign_task takes force, in the direct tool and in Code Mode", async () => {
+    const direct = await launch("A");
+    const assign = ((await direct.rpc("tools/list")).tools as Json[]).find(entry => entry.name === "assign_task")!;
+    expect(assign.inputSchema.properties.force).toEqual({ type: "boolean", description: expect.stringContaining("operator's explicit instruction") });
+    expect(assign.inputSchema.properties.force.description).toContain("list_workers shows the worker unavailable");
+    expect(assign.inputSchema.required).toEqual(["id", "worker", "body"]);
+    await direct.tool("assign_task", { id: "t1", worker: "B", body: "go", force: true });
+    expect((await direct.broker.call("assign_task")).body).toEqual({ id: "t1", worker: "B", body: "go", force: true });
+    const code = await launch("A", { codeMode: true });
+    const found = await code.tool("search_tools", { query: "assign" });
+    expect(found.operations.find((entry: Json) => entry.name === "assign_task").inputSchema.properties.force.type).toBe("boolean");
+  }, 60000);
 });
+

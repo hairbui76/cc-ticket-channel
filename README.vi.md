@@ -100,6 +100,15 @@ Cả hai client báo mức dùng gói của tài khoản qua `POST /v1/usage`, v
 
 Lỗi khi báo mức dùng chỉ được ghi log một lần cho mỗi loại và không ảnh hưởng đến ticket.
 
+## Worker sẵn sàng hay không
+
+Broker không bao giờ giao việc mới cho worker không làm được. Một worker **không sẵn sàng** khi nó offline (không kết nối và không có phiên được ghim), khi client báo nó bị chặn, hoặc khi một cửa sổ quota không phải Fable đạt 100% và chưa tới giờ reset. Cửa sổ đã qua giờ reset được coi là đã reset. Cửa sổ Fable đạt 100%, dữ liệu mức dùng cũ hơn 6 giờ và chưa có báo cáo mức dùng chỉ là cảnh báo.
+
+- **Bị chặn.** Báo cáo mức dùng có thể kèm `"blocked": {"reason": "credits" | "billing" | "quota" | "rate_limit", "message", "since"}`, gửi trong mọi báo cáo cho tới khi hết chặn. Worker Codex đặt nó khi một turn thất bại vì hết credit, lỗi thanh toán, quota hoặc rate limit; credit và thanh toán chỉ hết chặn khi một turn hoàn thành, còn quota và rate limit cũng hết chặn khi mọi cửa sổ trở lại dưới 100%. Watcher Claude đặt `quota` khi lần dò Fable bị từ chối 429 chung, và gỡ khi lần dò thành công hoặc status line còn dư; từ chối riêng cho model Fable chỉ thành cửa sổ Fable ở 100%, không phải chặn.
+- **`list_workers`** cho biết mỗi worker `available`, `reason` (ví dụ `out of credits since 2026-12-04T04:17Z` hoặc `quota five_hour 100% until 2026-12-04T06:31Z`), `kind`, `until`, `since`, `warnings` và tóm tắt mức dùng. Hãy xem `available` và `reason` trước khi giao việc.
+- **`assign_task`** từ chối ticket mới cho worker không sẵn sàng với `409 worker unavailable: <reason>`. `force: true` vẫn giao và ghi sự kiện `assign_forced` kèm người đã ép; chỉ dùng khi operator yêu cầu rõ ràng. Giao lại ticket đã có và ticket đang chạy không bị ảnh hưởng. Giao cho worker chưa từng kết nối cũng bị từ chối, trừ khi ép.
+- **Dashboard.** Thẻ worker và thẻ Accounts hiện nhãn ("Unavailable: out of credits", "Quota reached until 14:20") và các cảnh báo. Trong form New ticket, worker không sẵn sàng bị làm mờ kèm lý do; chọn nó sẽ hiện **Send anyway**, gửi `force: true` (`POST /api/tickets`). Các lần ép giao hiện là `assign_forced` trong History.
+
 ## Endpoint MCP từ xa
 
 Broker cũng có thể tự làm MCP server tại `https://<host>/mcp` (Streamable HTTP, trả JSON). Client kết nối bằng URL và không cần cài gì trên máy. Chạy `serve` với `--public-url https://<host>` để bật máy chủ OAuth tích hợp. Không có cờ này, `/mcp` chỉ nhận bearer token tĩnh.

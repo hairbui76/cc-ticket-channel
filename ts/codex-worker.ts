@@ -187,6 +187,8 @@ class Worker {
   private signal = this.abort.signal;
   /** Called once, when the first WebSocket connection opens. */
   onFirstConnect?: () => void;
+  /** Called with every turn's outcome, for the usage reporter's blocked state. */
+  onOutcome?: (outcome: Outcome) => void;
 
   constructor(private options: Options, private session: CodexSession, external: AbortSignal) {
     if (external.aborted) this.abort.abort();
@@ -287,6 +289,12 @@ class Worker {
           report(`Ticket ${id} was already claimed or finished`);
           continue;
         }
+        // The session may have ended while the claim was in flight: start nothing then (the broker
+        // fails the actor's running tickets itself on a reset).
+        if (this.ended) {
+          report(`Ticket ${id} not started: this worker's session ${this.ended === "reset" ? "was reset" : "is pinned out"}`);
+          break;
+        }
         if (!this.session.alive) {
           await this.finish(id, "failed", "Codex App Server exited before the ticket started. The worker stopped and does not respawn it.");
           break;
@@ -310,10 +318,14 @@ class Worker {
             await this.finish(id, "failed", `${error.message}. The worker stopped and does not respawn it; inspect the workspace before retrying.`);
             break;
           }
-          outcome = { status: "failed", result: `Codex App Server error: ${error instanceof Error ? error.message : "request failed"}. `
-            + "Inspect the workspace before retrying." };
+          const message = error instanceof Error ? error.message : "request failed";
+          outcome = { status: "failed", result: `Codex App Server error: ${message}. Inspect the workspace before retrying.`,
+            failure: { message, codexErrorInfo: null } };
         }
         this.job = undefined;
+        if (outcome) {
+          try { this.onOutcome?.(outcome); } catch { /* usage must not affect tickets */ }
+        }
         const undelivered = job.steers.splice(0);
         if (job.ended) {
           // No finish_task: the broker fails the actor's running tickets itself when the pin is reset.
@@ -617,6 +629,11 @@ try {
         pollMs: options.usagePoll, heartbeatMs: options.usageHeartbeat });
       running.onRateLimits = params => usage.updated(params);
       worker.onFirstConnect = () => usage.start();
+      // Out of credits, billing or quota: report blocked at once; a completed turn clears it.
+      worker.onOutcome = outcome => {
+        if (outcome.failure) usage.turnFailed(outcome.failure.message, outcome.failure.codexErrorInfo);
+        else if (outcome.completed) usage.turnCompleted();
+      };
       abort.signal.addEventListener("abort", () => usage.stop(), { once: true });
       let crashed = false;
       session.exited.then(error => {

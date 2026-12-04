@@ -219,9 +219,11 @@ for line in sys.stdin:
                 url = "http://" + line.removeprefix("Listening on ")
                 lead = await Peer.launch(self.coordinator, url, files[self.coordinator], stack)
                 claude = await Peer.launch("C", url, files["C"], stack)
+                # The Codex worker B starts later, so it is offline now: queuing its tickets takes force.
                 for name, actor in (("already-running", "B"), ("codex-review", "B"),
                                     ("codex-error", "B"), ("claude-task", "C")):
-                    await lead.tool("assign_task", id=name, worker=actor, body="Review documentation")
+                    await lead.tool("assign_task", id=name, worker=actor, body="Review documentation",
+                                    **({"force": True} if actor == "B" else {}))
                 http = await stack.enter_async_context(aiohttp.ClientSession())
                 async with http.post(url + "/v1/tools/claim_task", json={"id": "already-running"},
                                      headers={"Authorization": "Bearer " + files["B"].read_text().strip(),
@@ -288,7 +290,10 @@ for line in sys.stdin:
                                  {"list_tasks","get_task","claim_task","finish_task","reply"})
                 await a.tool("assign_task", id="one", worker="B", body="Review document")
                 self.assertEqual((await b.event())["ticket_id"], "one")
-                await a.tool("assign_task", id="two", worker="C", body="Summarize text")
+                # C has not started yet (offline): the first assignment needs force; the retry answers as before.
+                with self.assertRaisesRegex(ValueError, "409: worker unavailable: offline"):
+                    await a.tool("assign_task", id="two", worker="C", body="Summarize text")
+                await a.tool("assign_task", id="two", worker="C", body="Summarize text", force=True)
                 await a.tool("assign_task", id="two", worker="C", body="Summarize text")
                 with self.assertRaisesRegex(ValueError, "409"):
                     await a.tool("assign_task", id="two", worker="B", body="Something else")

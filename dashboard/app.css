@@ -249,6 +249,13 @@ label { font-weight: 550; font-size: 0.9rem; }
 .pill[data-status="done"] { background: var(--ok-soft); color: var(--ok); }
 .pill[data-status="failed"], .pill[data-status="critical"] { background: var(--danger-soft); color: var(--danger); }
 .pill[data-status="awaiting_ack"], .pill[data-status="long_running"], .pill[data-status="worker_offline"] { background: var(--warn-soft); color: var(--warn); }
+.pill[data-status="quota"] { background: var(--warn-soft); color: var(--warn); }
+.availability { display: grid; grid-template-rows: 1.5rem 1.2rem; min-width: 0; }
+.availability-line { display: flex; align-items: center; min-width: 0; }
+.availability-badge { max-width: 100%; min-width: 0; }
+.availability-badge::before { content: none; }
+.availability-label, .availability-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.availability-note { margin: 0; }
 .tag {
   display: inline-flex; padding: 0 7px; border-radius: 6px; border: 1px solid var(--line-strong); font-size: 0.78rem;
   color: var(--ink-2); background: transparent; font-family: ui-monospace, Menlo, Consolas, monospace; cursor: pointer;
@@ -471,6 +478,7 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 .accounts-card summary { cursor: pointer; color: var(--accent); }
 .table-scroll { overflow-x: auto; overflow-y: hidden; }
 .accounts-table th, .accounts-table td { text-align: left; white-space: nowrap; }
+.accounts-table .availability-badge { flex: none; max-width: none; }
 
 /* Chat */
 .chat { display: grid; gap: 16px; grid-template-columns: 260px minmax(0, 1fr); min-height: 520px; }
@@ -503,6 +511,12 @@ dialog::backdrop { background: rgb(10 12 15 / 0.45); }
 dialog form { display: grid; gap: 8px; }
 dialog h2 { font-size: 1.15rem; margin-bottom: 6px; }
 dialog p { margin: 0; }
+#ticket-assignee.unavailable, #ticket-assignee option.unavailable { color: var(--ink-2); }
+#ticket-assignee option:not(.unavailable) { color: var(--ink); }
+#ticket-availability { display: grid; gap: 6px; }
+#ticket-availability-reason { color: var(--danger); overflow-wrap: anywhere; }
+.ticket-override { display: flex; align-items: center; gap: 8px; width: fit-content; min-height: 28px; }
+.ticket-override input { width: 1.1rem; height: 1.1rem; min-height: 0; margin: 0; accent-color: var(--accent); }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
 .toast {
   position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 30; background: var(--ink); color: var(--surface);

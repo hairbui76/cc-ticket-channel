@@ -2,7 +2,7 @@
 // Every value from the broker is untrusted text: DOM is built with textContent, never parsed as HTML.
 
 import {
-  SEVERITY_WORDS, TAGS, actorTag, arrangeWorkers, cardMeta, clientLabel, defaultPeer, displayName, duration as span,
+  SEVERITY_WORDS, TAGS, actorTag, arrangeWorkers, availabilityBadge, canAssign, cardMeta, clientLabel, defaultPeer, displayName, duration as span,
   firstLine, hasResult, isStale, limitName, meterLabel, presenceText, quotaOf, resetText, resolveTheme, severity,
   accountTags, accountsViewChoice, sortAccounts, tagCounts, themeChoice, usageMeters, usageStat, workerFilter, workerSort,
 } from "./logic.js";
@@ -93,6 +93,18 @@ function timeElement(value, text) {
 
 function statusPill(status, label) {
   return h("span", { class: "pill", dataset: { status } }, label ?? status.replace("_", " "));
+}
+
+function availabilityStatus(entry, showOffline = false) {
+  const badge = availabilityBadge(entry);
+  const label = badge?.label ?? (showOffline && entry?.kind === "offline" ? "Offline" : "");
+  const warnings = entry?.warnings?.join(" · ");
+  return h("div", { class: "availability" },
+    h("div", { class: "availability-line" }, badge
+      ? h("span", { class: "pill availability-badge", dataset: { status: badge.status }, title: label },
+        h("span", { "aria-hidden": "true", text: badge.icon }), h("span", { class: "availability-label", text: badge.label }))
+      : h("span", { class: "muted small", text: label })),
+    h("p", { class: "availability-note muted small", title: warnings, text: warnings }));
 }
 
 function dot(online, label) {
@@ -341,7 +353,7 @@ function onPresence(worker) {
   markUpdated();
   if (state.overview && worker.id !== state.me.actor) {
     const index = state.overview.workers.findIndex(w => w.id === worker.id);
-    if (index >= 0) state.overview.workers[index] = worker;
+    if (index >= 0) state.overview.workers[index] = { ...state.overview.workers[index], ...worker };
     else state.overview.workers.push(worker);
   }
   const conversation = state.conversations.find(c => c.peer === worker.id);
@@ -351,6 +363,8 @@ function onPresence(worker) {
     state.sessions = state.sessions.filter(s => s.actor !== worker.id);
     if (worker.session) state.sessions.push(worker.session);
   }
+  refreshOverviewSoon();
+  refreshAccountsSoon();
   renderCurrent();
 }
 
@@ -365,6 +379,7 @@ function onUsage({ actor, usage }) {
   if (conversation) conversation.usage = usage;
   const session = state.sessions.find(s => s.actor === actor);
   if (session) session.usage = usage;
+  refreshOverviewSoon();
   refreshAccountsSoon();
   if (state.view === "workers" || state.view === "overview") renderCurrent();
 }
@@ -593,13 +608,10 @@ function hideTooltip() { $("tooltip").hidden = true; }
 
 function fillWorkerSelects() {
   const workers = state.overview?.workers.map(w => w.id) ?? [];
-  for (const [id, first] of [["ticket-worker", "All workers"], ["ticket-assignee", null]]) {
-    const select = $(id);
-    const current = select.value;
-    select.replaceChildren(...(first ? [h("option", { value: "", text: first })] : []), ...workers.map(w => h("option", { value: w, text: name(w) })));
-    if (workers.includes(current) || current === "") select.value = current;
-  }
+  $("ticket-worker").replaceChildren(h("option", { value: "", text: "All workers" }),
+    ...workers.map(id => h("option", { value: id, text: name(id) })));
   $("ticket-worker").value = state.tickets.worker;
+  fillTicketAssignees();
   const actor = $("history-actor");
   const chosen = actor.value;
   actor.replaceChildren(h("option", { value: "", text: "All actors" }), ...[state.me.actor, "operator", ...workers].map(a => h("option", { value: a, text: name(a) })));
@@ -795,14 +807,57 @@ async function sendTicketMessage(event, ticket, textarea, button) {
 
 // ------------------------------------------------------------------ new ticket
 
+const UNAVAILABLE_ERROR = "worker unavailable:";
+let assignmentConflict = null;
+let assigningTicket = false;
+
+function assignmentEntry(id) {
+  return assignmentConflict?.id === id ? assignmentConflict : actorStatus(id);
+}
+
+function assignmentReason(entry) {
+  return entry.reason || availabilityBadge(entry)?.label || (entry.kind === "offline" ? "Offline" : "Unavailable");
+}
+
+function fillTicketAssignees() {
+  const picker = $("ticket-assignee");
+  const current = picker.value;
+  picker.replaceChildren(...(state.overview?.workers ?? []).map(worker => {
+    const entry = assignmentEntry(worker.id);
+    if (canAssign(entry)) return h("option", { value: worker.id, text: name(worker.id) });
+    return h("option", { value: worker.id, class: "unavailable", text: `${name(worker.id)} — ${assignmentReason(entry)}` });
+  }));
+  picker.value = current;
+  updateTicketAssignment();
+}
+
+function updateTicketAssignment() {
+  const picker = $("ticket-assignee");
+  const entry = assignmentEntry(picker.value);
+  const unavailable = entry?.available === false;
+  const force = $("ticket-force");
+  const reason = unavailable ? assignmentReason(entry) : "";
+  const reasonLine = $("ticket-availability-reason");
+  if (reasonLine.textContent !== reason) reasonLine.textContent = reason;
+  $("ticket-availability").hidden = !unavailable;
+  picker.classList.toggle("unavailable", unavailable);
+  if (!unavailable) force.checked = false;
+  force.disabled = picker.disabled = $("ticket-cancel").disabled = assigningTicket;
+  $("ticket-submit").disabled = assigningTicket || !canAssign(entry, force.checked);
+}
+
 function openTicketDialog({ id = "", worker = "", body = "" } = {}) {
-  fillWorkerSelects();
+  assignmentConflict = null;
+  $("ticket-force").checked = false;
+  fillTicketAssignees();
+  const picker = $("ticket-assignee");
   $("ticket-id").value = id;
-  $("ticket-assignee").value = worker || $("ticket-assignee").options[0]?.value || "";
+  picker.value = worker || picker.options[0]?.value || "";
   $("ticket-body").value = body;
   $("ticket-error").textContent = "";
   for (const field of ["ticket-id", "ticket-body"]) delete $(field).dataset.touched;
   updateBodyCount();
+  updateTicketAssignment();
   $("ticket-dialog").showModal();
   $(id ? "ticket-body" : "ticket-id").focus();
 }
@@ -813,7 +868,15 @@ function updateBodyCount() {
 
 $("new-ticket").addEventListener("click", () => openTicketDialog());
 $("ticket-cancel").addEventListener("click", () => $("ticket-dialog").close());
+$("ticket-dialog").addEventListener("cancel", event => { if (assigningTicket) event.preventDefault(); });
 $("ticket-body").addEventListener("input", updateBodyCount);
+$("ticket-force").addEventListener("change", updateTicketAssignment);
+$("ticket-assignee").addEventListener("change", () => {
+  assignmentConflict = null;
+  $("ticket-force").checked = false;
+  $("ticket-error").textContent = "";
+  fillTicketAssignees();
+});
 for (const field of ["ticket-id", "ticket-body"]) $(field).addEventListener("blur", event => { event.target.dataset.touched = "1"; });
 
 $("ticket-form").addEventListener("submit", async event => {
@@ -826,19 +889,31 @@ $("ticket-form").addEventListener("submit", async event => {
   if (!TICKET_ID.test(id)) { error.textContent = "Use 1 to 80 letters, digits, dots, dashes or underscores, starting with a letter or digit."; $("ticket-id").focus(); return; }
   if (!worker) { error.textContent = "Choose a worker."; $("ticket-assignee").focus(); return; }
   if (!body.trim() || body.length > 8000) { error.textContent = "Write instructions of 1 to 8000 characters."; $("ticket-body").focus(); return; }
+  const force = $("ticket-force").checked;
+  if (assigningTicket || !canAssign(assignmentEntry(worker), force)) return;
   error.textContent = "";
-  const submit = $("ticket-submit");
-  submit.disabled = true;
+  assigningTicket = true;
+  updateTicketAssignment();
+  let unavailableResponse = false;
   try {
-    const ticket = await api("/api/tickets", { method: "POST", body: { id, worker, body } });
+    const ticket = await api("/api/tickets", { method: "POST", body: { id, worker, body, ...(force ? { force: true } : {}) } });
     $("ticket-dialog").close();
     toast(`Assigned ${ticket.id} to ${name(ticket.worker)}`);
     loadOverview().catch(fail);
     go(`#tickets/${encodeURIComponent(ticket.id)}`);
   } catch (caught) {
-    error.textContent = caught.message;
+    if (caught.status === 409 && caught.message.startsWith(UNAVAILABLE_ERROR)) {
+      unavailableResponse = true;
+      assignmentConflict = { id: worker, available: false, reason: caught.message.slice(UNAVAILABLE_ERROR.length).trim() };
+      $("ticket-force").checked = false;
+      fillTicketAssignees();
+    } else {
+      error.textContent = caught.message;
+    }
   } finally {
-    submit.disabled = false;
+    assigningTicket = false;
+    updateTicketAssignment();
+    if (unavailableResponse) $("ticket-force").focus();
   }
 });
 
@@ -928,7 +1003,8 @@ function accountLine(account) {
 
 /**
  * Every card has the same sections in the same order, each one line tall, so cards in a row
- * line up: header, account, status, current ticket, counts, session pin box, actions (bottom).
+ * line up: header, account, status, current ticket, availability, counts, usage, session pin box,
+ * actions (bottom).
  */
 function workerCard(id, worker, entry = actorTag(id, worker, null)) {
   const session = state.sessions.find(s => s.actor === id) ?? null;
@@ -957,6 +1033,7 @@ function workerCard(id, worker, entry = actorTag(id, worker, null)) {
         ? h("button", { class: "tag", type: "button", text: current, title: current, dataset: { focusKey: "current" },
           onClick: () => go(`#tickets/${encodeURIComponent(current)}`) })
         : "Idle")),
+    availabilityStatus(worker),
     h("ul", { class: `counts ${coordinator ? "two" : "four"}`, "aria-label": coordinator ? "Coordinator tickets" : "Recent tickets" },
       counts.map(([value, label]) => h("li", {}, h("strong", { text: value }), h("span", { text: label })))),
     usageSection(worker?.usage ?? null, 3),
@@ -1095,6 +1172,7 @@ function accountCard(row) {
         tags.map(tag => tagChip({ tag, inferred: false })),
         row.actors.map(actor => h("button", { class: "tag", type: "button", text: name(actor), "aria-label": `${name(actor)}: open chat`,
           onClick: () => go(`#chat/${encodeURIComponent(actor)}`) })))),
+    availabilityStatus(row, true),
     h("div", { class: "account-card-usage" }, usageBody(row.usage, 4, true)),
     h("p", { class: "usage-updated", title: row.observed_at ? absolute(row.observed_at) : "",
       text: row.usage ? updatedText(row.observed_at) : "" }));
@@ -1118,20 +1196,22 @@ function renderAccounts() {
         h("span", { class: "account-name", title: row.account ?? "No account reported", text: row.account ?? "Unknown account" }),
         h("span", { class: "account-actors" }, row.actors.map(actor => h("button", { class: "tag", type: "button", text: name(actor),
           onClick: () => go(`#chat/${encodeURIComponent(actor)}`) }))),
+        availabilityStatus(row, true),
         h("span", { class: "usage-updated", title: row.observed_at ? absolute(row.observed_at) : "",
           text: row.usage ? updatedText(row.observed_at) : "" })),
       h("div", { class: "account-usage" }, usageBody(row.usage, 4)));
   }));
   const table = h("table", { class: "mini-table accounts-table" },
-    h("thead", {}, h("tr", {}, ["Account", "Actors", "Meter", "Used", "Resets", "Updated"].map(text => h("th", { scope: "col", text })))),
+    h("thead", {}, h("tr", {}, ["Account", "Actors", "Availability", "Meter", "Used", "Resets", "Updated"].map(text => h("th", { scope: "col", text })))),
     h("tbody", {}, rows.flatMap(row => {
       const meters = usageMeters(row.usage, 4);
       const stat = usageStat(row.usage);
       const lines = meters.length ? meters.map(m => [limitName(m), `${Math.round(m.percent)}%${m.caption ? ` (${m.caption}${m.period ? ` ${m.period}` : ""})` : ""}`,
         m.resets_at ? absolute(m.resets_at) : "—"])
         : [[stat ? "Usage" : "—", stat ? `${stat.value} ${stat.unit}` : "No usage reported yet", "—"]];
-      return lines.map(([meter, used, resets]) => h("tr", {},
+      return lines.map(([meter, used, resets], index) => h("tr", {},
         h("td", { text: row.account ?? "Unknown account" }), h("td", { text: row.actors.map(name).join(", ") }),
+        index === 0 ? h("td", { rowspan: lines.length }, availabilityStatus(row, true)) : null,
         h("td", { text: meter }), h("td", { text: used }), h("td", { text: resets }),
         h("td", { text: row.usage ? updatedText(row.observed_at) : "—" })));
     })));
@@ -1399,6 +1479,7 @@ function eventDetails(event) {
     case "stop": return `Stop requested for ${name(d.worker)}`;
     case "presence": return `${name(d.worker ?? event.actor)} ${d.online ? "connected" : "disconnected"}${d.client ? ` (${clientLabel(d.client)})` : ""}`;
     case "session_reset": return `Session pin removed${d.actor ? ` for ${name(d.actor)}` : ""}`;
+    case "assign_forced": return `Forced onto ${name(d.worker)} by ${name(d.by)}: ${d.reason}`;
     case "claimed": case "acked": return "";
     default: return Object.keys(d).length ? JSON.stringify(d) : "";
   }

@@ -29,8 +29,11 @@ FRESH_FOR = 6 * 3600
 TIMEOUT = 20
 SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude."
 UTILIZATION = re.compile(r"anthropic-ratelimit-unified-([a-z0-9_]+)-utilization")
-# The status line already reports these two claims as five_hour and seven_day.
+# The status line already reports these two claims as five_hour and seven_day. They are also the
+# general limits: a rejection on one of them makes the whole worker unavailable.
 STATUS_LINE_CLAIMS = {"5h", "7d"}
+GENERAL_CLAIMS = {"5h": "5h", "7d": "7d", "five_hour": "5h", "seven_day": "7d"}
+STATUS = re.compile(r"anthropic-ratelimit-unified-([a-z0-9_]+)-status")
 TOKEN = re.compile(r"[!-~]{1,4096}")
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
@@ -69,10 +72,32 @@ def window_for(claim, utilization, reset):
             "resets_at": iso(reset), "window_minutes": claim_minutes(claim)}
 
 
+def rejections(headers):
+    """(general, specific): the rejected claims. General means 5h or 7d, or the overall status when no
+    model-specific claim explains it; a model-specific rejection (such as the Fable claim 7d_oi)
+    only affects work for that model, so it never makes the worker unavailable."""
+    lowered = {name.lower(): value.strip().lower() for name, value in headers.items()}
+    rejected = [match.group(1) for name, value in lowered.items()
+                if value == "rejected" and (match := STATUS.fullmatch(name))]
+    general = [GENERAL_CLAIMS[claim] for claim in rejected if claim in GENERAL_CLAIMS]
+    specific = [claim for claim in rejected if claim not in GENERAL_CLAIMS]
+    if lowered.get("anthropic-ratelimit-unified-status") == "rejected" and not general:
+        representative = lowered.get("anthropic-ratelimit-unified-representative-claim", "")
+        if representative in GENERAL_CLAIMS:
+            general.append(GENERAL_CLAIMS[representative])
+        elif not specific and not representative:
+            general.append("unified")
+        elif representative and representative not in specific:
+            specific.append(representative)
+    return sorted(set(general)), sorted(set(specific))
+
+
 def windows_from_headers(headers):
     """Usage windows for every anthropic-ratelimit-unified-<claim>-utilization header whose claim
-    the status line does not already report. The Fable claim (7d_oi) comes first."""
+    the status line does not already report. The Fable claim (7d_oi) comes first. A model-specific
+    claim whose status is rejected reads 100%, whatever its utilization header says."""
     lowered = {name.lower(): value for name, value in headers.items()}
+    _, specific = rejections(headers)
     windows = []
     for name, value in lowered.items():
         match = UTILIZATION.fullmatch(name)
@@ -85,6 +110,8 @@ def windows_from_headers(headers):
         if not math.isfinite(utilization):
             continue
         claim = match.group(1)
+        if claim in specific:
+            utilization = 1.0
         windows.append(window_for(claim, utilization, lowered.get(f"anthropic-ratelimit-unified-{claim}-reset")))
     return sorted(windows, key=lambda window: (window["id"] != "seven_day_fable", window["id"]))
 
@@ -109,6 +136,8 @@ class QuotaProbe:
         self.delay = interval
         self.result = []
         self.result_at = None
+        # {"reason": "quota", "message", "since"} while a general Claude limit is rejected, else None.
+        self.blocked = None
         # Wall-clock time of the latest result, for a report that holds only the probe's windows.
         self.observed_at = None
         self.requests = 0
@@ -137,6 +166,16 @@ class QuotaProbe:
         if self.result_at is None or self.clock() - self.result_at > FRESH_FOR:
             return []
         return [dict(window) for window in self.result]
+
+    def blocked_state(self):
+        """The blocked state from the latest probe, or None (also once that probe is 6 hours old)."""
+        if self.blocked is None or self.result_at is None or self.clock() - self.result_at > FRESH_FOR:
+            return None
+        return dict(self.blocked)
+
+    def clear_blocked(self):
+        """The status line shows headroom again."""
+        self.blocked = None
 
     def warn_once(self, kind, message):
         if kind not in self.warned:
@@ -172,12 +211,20 @@ class QuotaProbe:
             async with http.post(self.url, json=body, headers=headers, allow_redirects=False,
                                  timeout=aiohttp.ClientTimeout(total=self.timeout)) as response:
                 windows = windows_from_headers(response.headers)
+                general, _ = rejections(response.headers)
+                answered = any(name.lower().startswith("anthropic-ratelimit-unified-") for name in response.headers)
                 status = response.status
                 await response.read()
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as exc:
             return self.fail(type(exc).__name__)
         # A 429 can carry the headers too (a limit that is used up), so keep what came back.
-        if windows or status == 200:
+        if general:
+            claim = general[0]
+            self.blocked = {"reason": "quota", "message": f"Claude {claim} limit reached",
+                            "since": (self.blocked or {}).get("since") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        elif answered or status == 200:
+            self.blocked = None
+        if windows or status == 200 or general:
             self.result, self.result_at = windows, self.clock()
             self.observed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if status != 200:
