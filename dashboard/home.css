@@ -1,0 +1,71 @@
+/* Goal 9 home: the header home links, the app icon in the bars and the Overview token usage card (home.js). */
+:root {
+  /* The usage card's one series: the validated categorical palette's first slot (logic.js TOKEN_PALETTE),
+     its own step per theme, each checked against that theme's card surface. */
+  --home-usage-series: #257de0;
+}
+:root[data-theme="dark"] { --home-usage-series: #338ced; }
+
+/* Home links: the brand text keeps its size; the icon has fixed dimensions, so nothing shifts. */
+.brand-link {
+  display: inline-flex; align-items: center; gap: 8px; color: var(--ink); text-decoration: none;
+  border-radius: 6px; min-height: 32px;
+}
+.brand-link:hover .brand-name { text-decoration: underline; text-underline-offset: 3px; }
+.app-icon { display: block; flex: none; border-radius: 6px; }
+.drawer-brand { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.mobile-home { display: none; }
+
+@media (width < 720px) {
+  .mobile-home {
+    display: inline-grid; place-items: center; flex: none; inline-size: 44px; block-size: 44px; border-radius: 8px;
+  }
+  .mobile-home .app-icon { inline-size: 28px; block-size: 28px; }
+  /* The section name sits beside the icon; it ellipsizes when the bar is tight. */
+  .mobile-bar .mobile-title { padding-inline-start: 2px; }
+}
+
+/* Overview: token usage */
+.home-usage-link { font-size: 0.9rem; font-weight: 550; text-decoration: none; white-space: nowrap; }
+.home-usage-link:hover { text-decoration: underline; }
+.home-usage-body {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 360px); gap: 12px 24px; align-items: start; margin-top: 6px;
+}
+.home-usage-figures {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 16px; margin: 0; align-content: start;
+}
+.home-usage-figure:nth-child(n + 3) dt { margin-top: 8px; }
+/* Each figure spans two rows of the list's grid, so values line up when a label wraps. */
+.home-usage-figure { display: grid; grid-template-rows: subgrid; grid-row: span 2; gap: 2px; min-width: 0; }
+.home-usage-figure dt { color: var(--ink-2); font-size: 0.85rem; overflow-wrap: anywhere; }
+.home-usage-figure dd { margin: 0; font-size: 1.3rem; font-weight: 650; color: var(--ink); }
+.home-usage-note { white-space: nowrap; }
+.home-usage-chart { margin: 0; min-width: 0; }
+.home-usage-chart figcaption { margin-bottom: 2px; }
+.home-usage-plot { min-width: 0; }
+.home-usage-plot svg { display: block; overflow: visible; }
+.home-usage-bar { fill: var(--home-usage-series); pointer-events: none; }
+.home-usage-grid { stroke: var(--grid); stroke-width: 1; pointer-events: none; }
+.home-usage-baseline { stroke: var(--axis); stroke-width: 1; pointer-events: none; }
+.home-usage-tick { fill: var(--ink-2); font-size: 11px; font-variant-numeric: tabular-nums; pointer-events: none; }
+.home-usage-hit { fill: transparent; cursor: default; outline: none; }
+.home-usage-hit:hover, .home-usage-hit:focus { fill: var(--surface-2); }
+.home-usage-hit:focus-visible { stroke: var(--focus); stroke-width: 2; }
+.tooltip .key.home-usage-key { background: var(--home-usage-series); height: 8px; width: 8px; border-radius: 2px; }
+.home-usage-table { margin-top: 4px; font-size: 0.88rem; }
+.home-usage-table summary { cursor: pointer; color: var(--accent); }
+
+@media (max-width: 1000px) {
+  .home-usage-body { grid-template-columns: minmax(0, 1fr); }
+}
+@media (min-width: 1001px) {
+  .home-usage-figures { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .home-usage-figure:nth-child(n + 3) dt { margin-top: 0; }
+}
+@media (width < 720px) {
+  .home-usage-figure dd { font-size: 1.15rem; }
+  .home-usage-link { display: inline-flex; align-items: center; gap: 0.3em; min-block-size: 44px; }
+}
+@media (forced-colors: active) {
+  .home-usage-bar { fill: CanvasText; }
+}

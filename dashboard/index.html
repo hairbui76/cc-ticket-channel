@@ -5,9 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light">
   <title>Ticket broker</title>
+  <link rel="icon" href="favicon-32.png" sizes="32x32" type="image/png"><!-- g9 home: icons, manifest, theme-color -->
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#17191c" media="(prefers-color-scheme: dark)">
   <link rel="stylesheet" href="app.css">
   <link rel="stylesheet" href="leases.css"><!-- g8 leases -->
+  <link rel="stylesheet" href="home.css"><!-- g9 home -->
   <script src="theme.js"></script>
   <script type="module" src="app.js"></script>
 </head>
@@ -31,13 +37,14 @@
       <button id="drawer-toggle" class="button ghost icon-button" type="button" aria-label="Open dashboard menu" aria-expanded="false" aria-controls="mobile-drawer">
         <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20"><path d="M3 5h14M3 10h14M3 15h14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
       </button>
-      <span id="mobile-title" class="mobile-title">Ticket broker · Overview</span>
+      <a id="mobile-home" class="mobile-home" href="#overview" aria-label="Ticket broker, Overview" data-home-link><img class="app-icon" src="favicon.svg" width="28" height="28" alt=""></a><!-- g9 home -->
+      <span id="mobile-title" class="mobile-title">Overview</span>
       <span id="mobile-live" class="mobile-live" role="img" aria-label="Connecting" title="Connecting"><span class="dot" aria-hidden="true"></span></span>
       <div id="mobile-actions" class="mobile-actions"></div>
     </header>
     <header class="topbar">
       <div class="brand">
-        <span class="brand-name">Ticket broker</span>
+        <a class="brand-link" href="#overview" aria-label="Ticket broker, go to Overview" data-home-link><img class="app-icon" src="favicon.svg" width="24" height="24" alt=""><span class="brand-name">Ticket broker</span></a><!-- g9 home -->
       </div>
       <div class="topbar-actions">
         <button id="refresh" class="button ghost" type="button" aria-label="Refresh">
@@ -98,6 +105,15 @@
             <div id="chart" class="chart"></div>
           </section>
         </div>
+        <!-- g9 home: token usage, filled by home.js -->
+        <section id="overview-usage" class="card home-usage" aria-labelledby="h-overview-usage">
+          <div class="section-head">
+            <h3 id="h-overview-usage">Token usage</h3>
+            <a class="home-usage-link" href="#usage">View usage <span aria-hidden="true">→</span></a>
+          </div>
+          <p id="overview-usage-error" class="form-error" role="status" hidden></p>
+          <div id="overview-usage-body" class="home-usage-body" aria-busy="false"></div>
+        </section>
         <section class="card" aria-labelledby="h-accounts">
           <div class="section-head">
             <h3 id="h-accounts">Accounts</h3>
@@ -414,7 +430,7 @@
 
   <dialog id="mobile-drawer" class="mobile-drawer" role="dialog" aria-modal="true" aria-label="Dashboard menu" hidden>
     <div class="drawer-head">
-      <strong>Ticket broker</strong>
+      <span class="drawer-brand"><img class="app-icon" src="favicon.svg" width="24" height="24" alt=""><strong>Ticket broker</strong></span><!-- g9 home -->
       <button id="drawer-close" class="button ghost icon-button" type="button" aria-label="Close dashboard menu">
         <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20"><path d="m5 5 10 10M15 5 5 15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
       </button>

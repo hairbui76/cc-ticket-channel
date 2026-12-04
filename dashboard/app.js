@@ -13,6 +13,7 @@ import {
   EVENT_SEVERITIES, NOTIFICATION_LEVELS, NOTIFICATION_MINIMUMS, OTHER_TOKEN_SERIES, notificationEventMuted,
 } from "./logic.js";
 import { createLeasesUI } from "./leases.js"; // g8 leases
+import { createHomeUI } from "./home.js"; // g9 home
 
 const $ = id => document.getElementById(id);
 /** Duration for the table: "—" when the ticket never started. */
@@ -310,6 +311,8 @@ const leasesUI = createLeasesUI({ h, $, api, toast, confirmDialog, go, name, abs
   refreshOverview: () => refreshOverviewSoon(), reloadDetail: id => loadDetail(id),
   isAssigning: () => assigningTicket, setAssigning: busy => { assigningTicket = busy; updateTicketAssignment(); },
   onAssigned: ticket => { $("ticket-dialog").close(); toast(`Assigned ${ticket.id} to ${name(ticket.worker)}`); loadOverview().catch(fail); go(`#tickets/${encodeURIComponent(ticket.id)}`); } });
+// g9 home: the Overview token usage card, home links and theme-color live in home.js.
+const homeUI = createHomeUI({ h, svg, $, api, hideTooltip, visible: () => state.view === "overview" && !$("app").hidden });
 
 // ------------------------------------------------------------------ sign-in
 
@@ -422,6 +425,7 @@ function openStream() {
   stream.addEventListener("presence", message => onPresence(JSON.parse(message.data)));
   stream.addEventListener("usage", message => onUsage(JSON.parse(message.data)));
   stream.addEventListener("tokens", refreshTokensSoon);
+  stream.addEventListener("tokens", homeUI.refreshSoon); // g9 home
 }
 
 const refreshOverviewSoon = debounce(() => loadOverview().catch(fail), 400);
@@ -545,6 +549,7 @@ async function loadAccounts() {
 }
 
 async function refreshAll() {
+  homeUI.invalidate(); // g9 home
   await Promise.all([loadOverview(), loadSessions(), loadConversations(), loadRecent(), loadAccounts(), loadModelConfigs()]);
   const tasks = [];
   if (state.view === "tickets") tasks.push(loadTickets(true));
@@ -579,7 +584,7 @@ function route() {
     else $(id).removeAttribute("aria-current");
   }
   state.view = view;
-  $("mobile-title").textContent = `Ticket broker · ${label}`;
+  $("mobile-title").textContent = label; // g9 home: the app icon beside it links to Overview
   if (MOBILE.matches) {
     setMobileDrawer("nav");
     window.scrollTo(0, 0);
@@ -664,6 +669,7 @@ function renderOverview() {
 
   renderChart($("chart"), data.throughput);
   renderAccounts();
+  homeUI.show(); // g9 home
   $("overview-workers").replaceChildren(...data.workers.map(worker => h("li", {},
     h("button", { class: "row-button", type: "button", onClick: () => go(`#chat/${encodeURIComponent(worker.id)}`),
       "aria-label": `${name(worker.id)}, ${presenceText(worker, relative)}. Open chat.` },
@@ -1368,7 +1374,7 @@ async function refreshAccountsUsage() {
       if (caught.status !== 429) error = caught;
     }
     if ($("app").hidden) return;
-    const reads = await Promise.allSettled([loadAccounts(), loadOverview()]);
+    const reads = await Promise.allSettled([loadAccounts(), loadOverview(), homeUI.invalidate()]); // g9 home: never rejects
     if (state.view === "overview") renderAccounts();
     error ??= reads.find(result => result.status === "rejected" && result.reason.status !== 429)?.reason;
     const note = $("accounts-refresh-error");
