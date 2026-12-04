@@ -532,10 +532,15 @@ describe("static UI", () => {
   });
 
   test("logic.js: Gemini client and session identities, filter matching and counts", async () => {
-    const { actorTag, clientLabel, workerFilter, workerMatchesFilter, arrangeWorkers, accountTags, tagCounts } =
+    const { actorTag, clientLabel, workerFilter, workerMatchesFilter, arrangeWorkers, accountTags, tagCounts, isAutonomous } =
       await import(join(dashboard, "logic.js"));
     expect(clientLabel("gemini-worker")).toBe("Gemini worker");
+    // Both autonomous clients take stop and chat during a ticket; the others do not.
+    expect(["codex-worker", "gemini-worker", "claude-channel", "mcp", null].map(isAutonomous)).toEqual([true, true, false, false, false]);
     expect(actorTag("worker-1", { client: "gemini-worker" }, null)).toEqual({ tag: "gemini", inferred: false });
+    // The broker sends client "gemini-worker" and the pin's session kind "gemini".
+    expect(actorTag("worker-1", null, { kind: "gemini" })).toEqual({ tag: "gemini", inferred: false });
+    expect(actorTag("worker-1", { session: { kind: "gemini" } }, null)).toEqual({ tag: "gemini", inferred: false });
     expect(actorTag("worker-1", { client: null }, { kind: "gemini" })).toEqual({ tag: "gemini", inferred: false });
     expect(actorTag("worker1-gemini", null, null)).toEqual({ tag: "gemini", inferred: true });
     const gemini = { id: "worker1-gemini", name: "Gemini", tag: "gemini", quota: null };

@@ -36,6 +36,9 @@ export function cardMeta(ticket, relative, now = Date.now()) {
 export const hasResult = ticket => ticket.status === "done" || ticket.status === "failed";
 
 export const CLIENTS = { "codex-worker": "Codex worker", "gemini-worker": "Gemini worker", "claude-channel": "Claude Code", mcp: "MCP", unknown: "Unknown client" };
+/** Clients that run tickets on their own: they take stop, and chat during a ticket (Codex steers the turn, Gemini queues the next prompt). */
+export const AUTONOMOUS_CLIENTS = new Set(["codex-worker", "gemini-worker"]);
+export const isAutonomous = client => AUTONOMOUS_CLIENTS.has(client);
 export const clientLabel = client => CLIENTS[client] ?? "Not connected yet";
 
 /** The UI name of an actor: the coordinator label when available, otherwise the actor ID. */

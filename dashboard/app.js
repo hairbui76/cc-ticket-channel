@@ -7,7 +7,7 @@ import {
   accountTags, accountsRefreshChoice, accountsRefreshLabel, accountsViewChoice, createAccountsRefreshScheduler, radioMenuTarget,
   sortAccounts, tagCounts, themeChoice, usageMeters, usageStat, WORKER_FILTERS, workerFilter, workerSort,
   modelConfigChange, modelConfigOptions, modelConfigSelection, modelConfigStatus,
-  notificationSettingsFromForm, telegramChatType, telegramCountdown, telegramErrorText, telegramFailureText, telegramPairingHref, telegramRecipientLabel,
+  isAutonomous, notificationSettingsFromForm, telegramChatType, telegramCountdown, telegramErrorText, telegramFailureText, telegramPairingHref, telegramRecipientLabel,
 } from "./logic.js";
 
 const $ = id => document.getElementById(id);
@@ -1612,7 +1612,7 @@ function chatMode(status) {
   if (!status) return "send";
   // /mcp clients are never pushed messages: they wait for a watcher like an offline actor's.
   if (!status.online || status.client === "mcp") return "queue";
-  if (status.client === "codex-worker" && status.current_ticket) return "steer";
+  if (isAutonomous(status.client) && status.current_ticket) return "steer";
   return "send";
 }
 
@@ -1625,7 +1625,10 @@ function conversationLabel(conversation) {
 }
 
 function sendLabel(status) {
-  return { send: "Send", queue: "Queue", steer: "Steer" }[chatMode(status)];
+  const mode = chatMode(status);
+  // Gemini cannot take input during a prompt: the message becomes the ticket's next prompt.
+  if (mode === "steer" && status.client === "gemini-worker") return "Queue next";
+  return { send: "Send", queue: "Queue", steer: "Steer" }[mode];
 }
 
 function renderChat({ scroll = false } = {}) {
@@ -1671,10 +1674,11 @@ function renderChat({ scroll = false } = {}) {
   accountElement.hidden = false;
   accountElement.title = account ?? "No account reported";
   accountElement.replaceChildren(h("span", { class: "sr-only", text: "Account: " }), account ?? "—");
-  const codex = client === "codex-worker";
-  const canStop = codex || client === "gemini-worker";
-  stop.hidden = !(canStop && online && status?.current_ticket);
-  stop.textContent = status?.current_ticket ? `Stop turn (${status.current_ticket})` : "Stop turn";
+  const autonomous = isAutonomous(client);
+  const gemini = client === "gemini-worker";
+  stop.hidden = !(autonomous && online && status?.current_ticket);
+  const stopWord = gemini ? "Stop prompt" : "Stop turn";
+  stop.textContent = status?.current_ticket ? `${stopWord} (${status.current_ticket})` : stopWord;
   const mode = chatMode({ ...status, online, client });
   if (!online) {
     hint.hidden = false;
@@ -1682,13 +1686,18 @@ function renderChat({ scroll = false } = {}) {
   } else if (client === "mcp") {
     hint.hidden = false;
     hint.replaceChildren(h("span", { text: `${name(peer)} is active via MCP, which is not sent messages. They stay queued until a watcher connects for it.` }));
-  } else if (codex && !status?.current_ticket) {
+  } else if (autonomous && !status?.current_ticket) {
     hint.hidden = false;
-    hint.replaceChildren(h("span", { text: `${peer} is an idle Codex worker. It can only be steered during a ticket; assign one to give it work.` }),
+    hint.replaceChildren(h("span", { text: gemini
+      ? `${peer} is an idle Gemini worker. During a ticket, messages are sent as its next prompt; assign one to give it work.`
+      : `${peer} is an idle Codex worker. It can only be steered during a ticket; assign one to give it work.` }),
       h("button", { class: "button small", type: "button", text: "Assign a ticket", onClick: () => openTicketDialog({ worker: peer }) }));
   } else if (peer !== state.me.actor) {
     hint.hidden = false;
-    hint.replaceChildren(h("span", { text: mode === "steer" ? `Messages steer the running turn. ${name(state.me.actor)} also gets a note.` : `${name(state.me.actor)} also gets a note of each message.` }));
+    hint.replaceChildren(h("span", { text: mode === "steer"
+      ? (gemini ? `Messages are queued and sent as the next prompt of the running ticket. ${name(state.me.actor)} also gets a note.`
+        : `Messages steer the running turn. ${name(state.me.actor)} also gets a note.`)
+      : `${name(state.me.actor)} also gets a note of each message.` }));
   } else {
     hint.hidden = true;
   }
@@ -1775,8 +1784,10 @@ $("thread-stop").addEventListener("click", async () => {
   const peer = state.chat.peer;
   const ticket = actorStatus(peer)?.current_ticket;
   if (!ticket) return;
+  const gemini = actorStatus(peer)?.client === "gemini-worker";
   const ok = await confirmDialog(`Stop ${peer}?`,
-    `This interrupts the running turn of ${ticket}. The worker reports the ticket as failed ("Stopped by operator"), and ${name(state.me.actor)} gets a note.`, "Stop turn");
+    `This ${gemini ? "cancels the running prompt" : "interrupts the running turn"} of ${ticket}. The worker reports the ticket as failed ("Stopped by operator"), and ${name(state.me.actor)} gets a note.`,
+    gemini ? "Stop prompt" : "Stop turn");
   if (!ok) return;
   try {
     const result = await api(`/api/workers/${encodeURIComponent(peer)}/stop`, { method: "POST", body: { ticket_id: ticket } });
