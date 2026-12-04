@@ -187,6 +187,8 @@ class Worker {
   private signal = this.abort.signal;
   /** Called once, when the first WebSocket connection opens. */
   onFirstConnect?: () => void;
+  /** A live broker request for fresh account usage. */
+  onUsageRefresh?: () => void;
   /** Called with every turn's outcome, for the usage reporter's blocked state. */
   onOutcome?: (outcome: Outcome) => void;
 
@@ -438,8 +440,13 @@ class Worker {
   private consume(ws: WebSocket, message: WebSocket.RawData) {
     let event: unknown;
     try { event = JSON.parse(message.toString()); } catch { return; }
-    // After the App Server died the worker only reports what it holds; it accepts nothing new.
-    if (!isObject(event) || !this.session.alive || this.ended) return;
+    if (!isObject(event) || this.ended) return;
+    if (event.kind === "usage_refresh") {
+      if (typeof event.request_id === "string") this.onUsageRefresh?.();
+      return;
+    }
+    // After the App Server dies the worker accepts no new ticket or operator work.
+    if (!this.session.alive) return;
     if (event.kind === "message" || event.kind === "stop") {
       this.consumeOperator(event);
       return;
@@ -467,7 +474,8 @@ class Worker {
     const socketPath = this.options.socket;
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(url, {
-        headers: { ...this.headers(key), ...this.options.account ? { "X-Ticket-Account": this.options.account } : {} },
+        headers: { ...this.headers(key), "X-Ticket-Capabilities": "usage-refresh",
+          ...this.options.account ? { "X-Ticket-Account": this.options.account } : {} },
         handshakeTimeout: 15000, maxPayload: 65536,
         ...(socketPath ? { createConnection: () => createConnection(socketPath) } : {}),
       });
@@ -629,6 +637,7 @@ try {
         pollMs: options.usagePoll, heartbeatMs: options.usageHeartbeat });
       running.onRateLimits = params => usage.updated(params);
       worker.onFirstConnect = () => usage.start();
+      worker.onUsageRefresh = () => usage.refresh();
       // Out of credits, billing or quota: report blocked at once; a completed turn clears it.
       worker.onOutcome = outcome => {
         if (outcome.failure) usage.turnFailed(outcome.failure.message, outcome.failure.codexErrorInfo);

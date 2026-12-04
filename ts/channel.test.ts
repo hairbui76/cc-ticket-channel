@@ -182,6 +182,15 @@ describe("channel.py", () => {
     });
   }, 60000);
 
+  test("ignores an unknown event kind even with a ticket ID, and logs it once", async () => {
+    const { broker, notification, stderr } = await launch("B");
+    for (const id of ["t1", "t2"]) broker.push({ kind: "future_kind", id, worker: "B" });
+    broker.message("B", "Still listening");
+    expect((await notification()).content).toContain("Still listening");
+    expect(broker.calls).toEqual([]);
+    expect(stderr().match(/ignoring unknown broker event kind 'future_kind'/g)).toHaveLength(1);
+  }, 60000);
+
   test("a 404 from /v1/me falls back to coordinator A, including operator notes", async () => {
     const { broker, init, rpc, notification } = await launch("A");
     expect(init.instructions).toStartWith("You are coordinator A.");
@@ -523,6 +532,47 @@ describe("channel.py", () => {
       // Usage is not a tool: tool calls are unaffected.
       expect(await tool("list_tasks")).toEqual({ ok: true });
       expect(broker.calls.map(call => call.tool)).toEqual(["list_tasks"]);
+    }, 60000);
+
+    test("usage refresh reads the status line promptly and sends no channel notification or probe when disabled", async () => {
+      const api = fakeApi();
+      const file = usageFile(sample(42));
+      const { broker, notification } = await launch("B", {
+        env: { ...file.env, ...probeEnv(api), TICKET_FABLE_PROBE_SECONDS: "0", TICKET_USAGE_INTERVAL: "600" },
+      });
+      expect(broker.upgrades[0]["x-ticket-capabilities"]).toBe("usage-refresh");
+      writeFileSync(file.path, JSON.stringify(sample(73)));
+      broker.refreshUsage("first");
+      await broker.until(() => broker.usage.length === 1, 3000, "the immediate report");
+      for (let i = 0; i < 4; i++) broker.refreshUsage(`request-${i}`);
+      broker.message("B", "Still listening");
+      expect((await notification()).content).toContain("Still listening");
+      expect(broker.usage[0].body).toEqual({ ...sample(73), blocked: null });
+      expect(broker.usage[0].headers).not.toHaveProperty("x-ticket-capabilities");
+      // Explicit requests can resend the same file, preserving when its numbers were observed.
+      await broker.until(() => broker.usage.length >= 2, 7000, "the coalesced follow-up");
+      expect(broker.usage[1].at - broker.usage[0].at).toBeGreaterThan(4800);
+      await Bun.sleep(5100);
+      expect(broker.usage.map(entry => entry.body)).toEqual([
+        { ...sample(73), blocked: null }, { ...sample(73), blocked: null },
+      ]);
+      expect(api.requests).toHaveLength(0);
+      expect(broker.calls).toEqual([]);
+    }, 60000);
+
+    test("usage refresh includes a recent probe's blocked state without probing again", async () => {
+      const api = fakeApi("0.25");
+      api.mode = "rejected-5h";
+      const file = usageFile(sample(42));
+      const { broker } = await launch("B", {
+        env: { ...file.env, ...probeEnv(api), TICKET_FABLE_PROBE_SECONDS: "600" },
+      });
+      await broker.until(() => broker.usage.some(entry => entry.body.blocked), 10000, "the initial blocked report");
+      const before = broker.usage.length;
+      broker.refreshUsage("keep-block");
+      await broker.until(() => broker.usage.length > before, 3000, "the requested blocked report");
+      expect(broker.usage.at(-1)!.body).toEqual(broker.usage[before - 1].body);
+      expect(api.requests).toHaveLength(1);
     }, 60000);
 
     test("logs a failing report once, keeps working and retries until it is accepted", async () => {

@@ -578,6 +578,56 @@ describe("codex worker", () => {
       { id: "secondary", label: "7 days", used_percent: 4, resets_at: iso(1_800_086_400), window_minutes: 10080 }];
     const fast = (poll: number, heartbeat = 600) => ["--usage-poll", String(poll), "--usage-heartbeat", String(heartbeat)];
 
+    test("advertises usage refresh and reads and posts unchanged limits without starting a turn", async () => {
+      const { broker, requests, start } = setup();
+      start(30, { args: fast(600) });
+      await broker.until(() => broker.usage.length === 1, 5000, "the initial usage report");
+      expect(broker.upgrades[0]["x-ticket-capabilities"]).toBe("usage-refresh");
+      await Bun.sleep(15);
+      broker.push({ kind: "new_event", id: "ignore-me", worker: "B", ticket_id: "ignore-me", message_id: 999 });
+      broker.refreshUsage("read-now");
+      await broker.until(() => broker.usage.length === 2, 4000, "the requested usage report");
+      const [first, refresh] = broker.usage;
+      expect(refresh.body).toEqual({ ...first.body, observed_at: expect.any(String) });
+      expect(Date.parse(String(refresh.body.observed_at))).toBeGreaterThan(Date.parse(String(first.body.observed_at)));
+      expect(refresh.headers).not.toHaveProperty("x-ticket-capabilities");
+      expect(requests("account/rateLimits/read").map(entry => entry.params)).toEqual([
+        { excludeResetCreditDetails: true }, { excludeResetCreditDetails: true },
+      ]);
+      expect(requests("turn/start")).toHaveLength(0);
+      expect(broker.calls).toEqual([]);
+    }, 15000);
+
+    test("coalesces a burst of five usage refreshes while a running ticket completes normally", async () => {
+      const { broker, requests, start, until } = setup();
+      start(30, { args: fast(600), env: { FAKE_CODEX_RATE_STEP: "5" } });
+      await broker.until(() => broker.usage.length === 1, 5000, "the initial usage report");
+      broker.assign("B", "t1", "hold");
+      await until(() => requests("turn/start").length === 1, "the running ticket");
+
+      const post = Promise.withResolvers<void>();
+      broker.usageHandler = async () => { await post.promise; return { json: { ok: true } }; };
+      broker.refreshUsage("first");
+      await broker.until(() => broker.usage.length === 2, 4000, "the in-flight report");
+      for (let i = 0; i < 4; i++) broker.refreshUsage(`queued-${i}`);
+      try {
+        broker.message("B", "finish normally", { ticket_id: "t1" });
+        const finished = await broker.call("finish_task", call => call.body.id === "t1", 3000);
+        expect(finished.body.status).toBe("done");
+        expect(broker.usage).toHaveLength(2);
+      } finally {
+        post.resolve();
+      }
+
+      await broker.until(() => broker.usage.length >= 3, 7000, "the coalesced follow-up");
+      expect(broker.usage[2].at - broker.usage[1].at).toBeGreaterThan(4800);
+      await Bun.sleep(5100);
+      expect(broker.usage.map(entry => entry.body.windows)).toEqual([windows(10), windows(15), windows(20)]);
+      expect(requests("account/rateLimits/read")).toHaveLength(3);
+      expect(requests("turn/start")).toHaveLength(1);
+      expect(requests("turn/interrupt")).toHaveLength(0);
+    }, 18000);
+
     test("reports the mapped rate limits after connecting, and polling repeats nothing unchanged", async () => {
       const { broker, requests, start, until } = setup();
       start(30, { args: fast(0.2) });

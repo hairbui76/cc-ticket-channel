@@ -21,10 +21,12 @@ export type UsageBody = {
 
 /** The part of CodexSession the reporter uses. */
 export type UsageSource = {
-  call(method: string, params: Json): Promise<Json>;
+  call(method: string, params: Json, timeout?: number): Promise<Json>;
   readonly threadId: string;
 };
 
+const REFRESH_INTERVAL_MS = 5000;
+const REFRESH_READ_TIMEOUT_MS = 4000;
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 const count = (value: unknown) => finite(value) && value >= 0 ? Math.floor(value) : null;
 
@@ -149,6 +151,9 @@ export class UsageReporter {
   private sentKey?: string;
   private sentAt = 0;
   private timer?: ReturnType<typeof setInterval>;
+  private refreshTimer?: ReturnType<typeof setTimeout>;
+  private refreshPending = false;
+  private refreshStartedAt = -Infinity;
   private logged = new Set<string>();
   private stopped = false;
   /** Updates before start() are merged but not reported: reporting begins once the broker connected. */
@@ -184,6 +189,27 @@ export class UsageReporter {
   stop() {
     this.stopped = true;
     clearInterval(this.timer);
+    clearTimeout(this.refreshTimer);
+  }
+
+  /** Queue one explicit refresh, with at least five seconds between starts. */
+  refresh() {
+    if (!this.started || this.stopped || this.refreshPending) return;
+    this.refreshPending = true;
+    this.scheduleRefresh();
+  }
+
+  private scheduleRefresh() {
+    const wait = this.refreshStartedAt + REFRESH_INTERVAL_MS - performance.now();
+    if (wait > 0) {
+      this.refreshTimer = setTimeout(() => this.scheduleRefresh(), wait);
+      return;
+    }
+    this.enqueue(async () => {
+      this.refreshPending = false;
+      this.refreshStartedAt = performance.now();
+      await this.read(true);
+    });
   }
 
   /** Handles an account/rateLimits/updated notification. */
@@ -249,10 +275,12 @@ export class UsageReporter {
     this.queue = this.queue.then(() => this.stopped ? undefined : step()).catch(error => this.problem("internal", error));
   }
 
-  private async read() {
+  private async read(refresh = false) {
+    const deadline = refresh ? performance.now() + REFRESH_READ_TIMEOUT_MS : undefined;
+    const remaining = () => deadline === undefined ? undefined : Math.max(1, deadline - performance.now());
     let fresh = false;
     try {
-      const response = await this.source.call("account/rateLimits/read", { excludeResetCreditDetails: true });
+      const response = await this.source.call("account/rateLimits/read", { excludeResetCreditDetails: true }, remaining());
       if (isObject(response.rateLimits)) {
         this.snapshot = response.rateLimits;
         this.plan = plan(response.rateLimits.planType) ?? this.plan;
@@ -265,7 +293,7 @@ export class UsageReporter {
     if (this.apiKey) {
       try {
         const thread = this.source.threadId;
-        this.extra = apiKeyUsage(await this.source.call("account/usage/read", thread ? { threadId: thread } : {}));
+        this.extra = apiKeyUsage(await this.source.call("account/usage/read", thread ? { threadId: thread } : {}, remaining()));
         fresh = true;
         this.logged.delete("account/usage/read");
       } catch (error) {
@@ -275,16 +303,20 @@ export class UsageReporter {
     if (fresh) {
       this.observedAt = new Date();
       this.clearIfHeadroom();
+      this.logged.delete("refresh");
+    } else if (refresh) {
+      this.problem("refresh", new Error("App Server did not return fresh usage data"));
+      return;
     }
-    await this.report();
+    await this.report(refresh);
   }
 
-  private async report() {
+  private async report(force = false) {
     const body = this.body();
     if (!body || this.stopped || !this.started) return;
     const { observed_at: _, ...data } = body;
     const key = JSON.stringify(data);
-    if (key === this.sentKey && Date.now() - this.sentAt < this.heartbeatMs) return;
+    if (!force && key === this.sentKey && Date.now() - this.sentAt < this.heartbeatMs) return;
     try {
       await this.options.post(body);
       this.sentKey = key;

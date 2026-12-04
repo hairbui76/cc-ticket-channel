@@ -1,6 +1,7 @@
 // Mapping of Codex App Server usage shapes to the /v1/usage contract.
 import { describe, expect, test } from "bun:test";
-import { apiKeyUsage, classifyFailure, cleanMessage, mergeSnapshot, usageWindow, windowLabel } from "./codex-usage";
+import { apiKeyUsage, classifyFailure, cleanMessage, mergeSnapshot, UsageReporter, usageWindow, windowLabel,
+  type UsageBody } from "./codex-usage";
 
 describe("codex usage mapping", () => {
   test("labels windows from their length in minutes", () => {
@@ -62,5 +63,35 @@ describe("codex usage mapping", () => {
     // Format characters (zero-width space, BOM, soft hyphen) would make the broker reject the report.
     expect(cleanMessage("out\u200bof\ufeffcredits\u00ad now", {})).toBe("out of credits now");
   });
+});
+
+test("an unavailable usage read leaves cached observations alone and skips the refresh", async () => {
+  let reads = 0;
+  const posts: UsageBody[] = [];
+  const initial = Promise.withResolvers<void>();
+  const skipped = Promise.withResolvers<string>();
+  const reporter = new UsageReporter({
+    threadId: "thread",
+    async call(method) {
+      if (method === "account/read") return { account: { type: "chatgpt", planType: "pro" } };
+      if (++reads > 1) throw new Error("App Server unavailable");
+      return { rateLimits: { primary: { usedPercent: 10 } } };
+    },
+  }, {
+    async post(body) { posts.push(body); initial.resolve(); },
+    log(message) { if (message.includes("refresh")) skipped.resolve(message); },
+  });
+
+  reporter.start();
+  try {
+    await initial.promise;
+    reporter.refresh();
+    expect(await skipped.promise).toContain("App Server");
+    expect(reads).toBe(2);
+    expect(posts).toHaveLength(1);
+    expect(reporter.body()).toEqual(posts[0]);
+  } finally {
+    reporter.stop();
+  }
 });
 

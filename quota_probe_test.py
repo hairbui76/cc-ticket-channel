@@ -9,6 +9,7 @@ import contextlib
 import io
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -197,6 +198,35 @@ class Probe(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(probe.windows(), [])
         self.assertEqual(self.stderr.getvalue(), "")
 
+    async def test_refresh_waits_until_the_last_probe_is_over_five_minutes_old(self):
+        self.token_path.write_text(TOKEN)
+        clock = Clock()
+        async with FakeApi() as api, aiohttp.ClientSession() as http:
+            probe = self.probe(api.url, clock=clock)
+            await probe.probe_once(http)
+            clock.now += 299
+            await probe.refresh()
+            self.assertEqual(len(api.requests), 1)
+            clock.now += 2
+            api.headers["Anthropic-Ratelimit-Unified-7d_oi-Utilization"] = "0.23"
+            await probe.refresh()
+            self.assertEqual(len(api.requests), 2)
+            self.assertEqual(probe.windows()[0]["used_percent"], 23)
+
+    async def test_refresh_respects_backoff_after_a_failed_probe(self):
+        self.token_path.write_text(TOKEN)
+        clock = Clock()
+        async with FakeApi() as api, aiohttp.ClientSession() as http:
+            probe = self.probe(api.url, clock=clock)
+            api.status, api.headers = 429, {}
+            self.assertEqual(await probe.probe_once(http), 1800)
+            clock.now += 301
+            await probe.refresh()
+            self.assertEqual(len(api.requests), 1)
+            clock.now += 1500
+            await probe.refresh()
+            self.assertEqual(len(api.requests), 2)
+
     async def test_a_malformed_token_file_is_reported_once_without_its_contents(self):
         self.token_path.write_text(f"{TOKEN} extra words\n")
         async with FakeApi() as api, aiohttp.ClientSession() as http:
@@ -315,7 +345,7 @@ class Probe(unittest.IsolatedAsyncioTestCase):
     async def test_run_probes_on_the_interval_until_stopped(self):
         self.token_path.write_text(TOKEN)
         async with FakeApi() as api:
-            probe = self.probe(api.url, interval=0.05)
+            probe = self.probe(api.url, interval=0.05, clock=time.monotonic)
             stop = asyncio.Event()
             task = asyncio.create_task(probe.run(stop.is_set))
             while len(api.requests) < 3:

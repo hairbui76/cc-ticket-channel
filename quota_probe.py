@@ -2,7 +2,8 @@
 
 Claude Code's status line input only has the 5-hour and 7-day windows. The API reports the other
 limits only in the rate-limit headers of a request to such a model, so the watcher sends a tiny
-request (about 34 input tokens and 1 output token) at most every 15 minutes and reads them.
+request (about 34 input tokens and 1 output token) every 15 minutes by default and reads them.
+A requested refresh can probe once the last attempt is over five minutes old.
 
 The setup token comes from a file (Claude Code does not pass CLAUDE_CODE_OAUTH_TOKEN to the
 watcher). It is read before every probe, sent only in that request's Authorization header, and
@@ -24,6 +25,8 @@ DEFAULT_URL = "https://api.anthropic.com/v1/messages"
 DEFAULT_MODEL = "claude-fable-5-2"
 DEFAULT_INTERVAL = 900
 MAX_DELAY = 6 * 3600
+REFRESH_MIN_AGE = 5 * 60
+REFRESH_TIMEOUT = 3
 # A probe result is merged into usage reports until it is this old.
 FRESH_FOR = 6 * 3600
 TIMEOUT = 20
@@ -142,6 +145,10 @@ class QuotaProbe:
         self.observed_at = None
         self.requests = 0
         self.warned = set()
+        self.last_attempt_at = -math.inf
+        self.next_poll_at = -math.inf
+        self.retry_at = -math.inf
+        self.in_flight = False
 
     @classmethod
     def from_env(cls, env=os.environ):
@@ -198,18 +205,37 @@ class QuotaProbe:
             return None
         return text
 
-    async def probe_once(self, http):
+    async def refresh(self):
+        """Try an on-demand probe without interrupting or duplicating a scheduled one."""
+        async with aiohttp.ClientSession() as http:
+            await self.probe_once(http, refresh=True)
+
+    async def probe_once(self, http, *, refresh=False):
         """One probe when a token is available. Returns the seconds until the next one."""
+        now = self.clock()
+        if self.in_flight or (refresh and (now - self.last_attempt_at <= REFRESH_MIN_AGE or now < self.retry_at)):
+            return self.interval
         token = self.token()
         if token is None:
             return self.interval
+        self.in_flight = True
+        self.last_attempt_at = now
+        timeout = min(self.timeout, REFRESH_TIMEOUT) if refresh else self.timeout
+        try:
+            delay = await self._request(http, token, timeout)
+            self.next_poll_at = self.clock() + delay
+            return delay
+        finally:
+            self.in_flight = False
+
+    async def _request(self, http, token, timeout):
         self.requests += 1
         headers = {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
                    "anthropic-version": "2023-06-01", "content-type": "application/json"}
         body = {"model": self.model, "max_tokens": 1, "system": SYSTEM, "messages": [{"role": "user", "content": "hi"}]}
         try:
             async with http.post(self.url, json=body, headers=headers, allow_redirects=False,
-                                 timeout=aiohttp.ClientTimeout(total=self.timeout)) as response:
+                                 timeout=aiohttp.ClientTimeout(total=timeout)) as response:
                 windows = windows_from_headers(response.headers)
                 general, _ = rejections(response.headers)
                 answered = any(name.lower().startswith("anthropic-ratelimit-unified-") for name in response.headers)
@@ -230,10 +256,12 @@ class QuotaProbe:
         if status != 200:
             return self.fail(f"HTTP {status}")
         self.delay = self.interval
+        self.retry_at = -math.inf
         return self.interval
 
     def fail(self, what):
         self.delay = min(self.delay * 2, MAX_DELAY)
+        self.retry_at = self.clock() + self.delay
         log(f"{what}; next probe in {duration(self.delay)}")
         return self.delay
 
@@ -241,5 +269,9 @@ class QuotaProbe:
         """Probes until stopped() is true or the task is cancelled."""
         async with aiohttp.ClientSession() as http:
             while not stopped():
+                remaining = self.next_poll_at - self.clock()
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
+                    continue
                 delay = await self.probe_once(http)
                 await asyncio.sleep(delay)
