@@ -3,10 +3,10 @@
 // 1. a new session per ticket; operator chat during a ticket goes to that session (stream-json
 //    input); chat while idle starts a fresh chat-only session, kept for follow-ups until it has
 //    been idle for --chat-idle seconds (default 1800) or a ticket starts;
-// 2. SIGTERM/SIGINT: stop claiming, cancel the running session (grace, then SIGKILL of its process
-//    group), report the ticket failed "worker stopped", POST /v1/session/release (best effort, 5 s),
+// 2. SIGTERM/SIGINT: stop claiming, cancel the running session (grace, then SIGKILL of its tree),
+//    report the ticket failed "worker stopped", POST /v1/session/release (best effort, 5 s),
 //    exit 0. A reset (close 4000) exits 3 and a pinned-out 409 exits 4, as for Codex;
-// 3. every session runs in its own process group, killed when its ticket or chat ends;
+// 3. every session runs in its own process group. On Linux cleanup also reaches escaped descendants;
 // 4/5. model config: applies "next_turn" (each new session starts with the desired model and
 //    effort), with the Opus and Sonnet subagents reported and passed to every session.
 // Auth for Claude Code is the CLAUDE_CODE_OAUTH_TOKEN the launcher sets: it is passed through to the
@@ -23,9 +23,10 @@ import { parseArgs } from "node:util";
 import WebSocket from "ws";
 import { accountLabel, fileAccount } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
-import { ClaudeProcess, ClaudeUsage, type ModelOption, type Totals, type TurnResult, addTotals, claudeModels, headlessArgs,
+import { ClaudeProcess, ClaudeUsage, type Exit, type ModelOption, type Totals, type TurnResult, addTotals, claudeModels, headlessArgs,
   prepareClaudeHome, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
 import { DEFAULT_QUOTA_TTL_MINUTES } from "./gemini-usage";
+import { ProcTree } from "./proc-tree";
 import { type Billing, TokenQueue } from "./token-queue";
 
 export type Options = {
@@ -43,7 +44,7 @@ export type Options = {
   account?: string;
   /** Milliseconds: an idle chat session is dropped after this long without a message. */
   chatIdle: number;
-  /** Milliseconds between SIGINT and SIGKILL when a session is cancelled. */
+  /** Grace in milliseconds before a cancelled session is forcibly killed. */
   grace: number;
   usageHeartbeat: number;
   quotaTtl: number;
@@ -63,10 +64,39 @@ export const EXIT_PINNED_ELSEWHERE = 4;
 const STOPPED = "worker stopped";
 
 type SessionEnd = "reset" | "pinned";
-type Job = { id: string; process?: ClaudeProcess; stop: boolean; timedOut: boolean; ended?: SessionEnd };
-type Chat = { process: ClaudeProcess; timer?: ReturnType<typeof setTimeout> };
+type Job = { id: string; process?: ClaudeSession; stop: boolean; timedOut: boolean; ended?: SessionEnd };
+type Chat = { process: ClaudeSession; timer?: ReturnType<typeof setTimeout> };
 
 const report = (message: string) => console.error(`[ticket-claude] ${message}`);
+
+class ClaudeSession extends ClaudeProcess {
+  private readonly tree: ProcTree;
+  private stopping?: Promise<Exit>;
+
+  constructor(sessionId: string, command: string, args: string[], cwd: string, env: Record<string, string>) {
+    const tree = new ProcTree(() => report("Some Claude session processes are still present after SIGKILL."), sessionId);
+    super(sessionId, command, args, cwd, tree.env(env), report);
+    this.tree = tree;
+    tree.attach(this.pid);
+  }
+
+  override stop(graceMs: number): Promise<Exit> {
+    return this.stopping ??= process.platform === "linux" ? this.stopTree(graceMs) : super.stop(graceMs);
+  }
+
+  private async stopTree(graceMs: number): Promise<Exit> {
+    this.endInput();
+    await this.tree.stop(graceMs, this.exited);
+    return this.exited;
+  }
+
+  /** Clean up after a normal exit, or wait for the already-running stop to finish. */
+  async cleanup() {
+    if (this.stopping) await this.stopping;
+    else if (process.platform === "linux") await this.tree.cleanup();
+    else super.kill();
+  }
+}
 
 function brokerError(text: string) {
   try {
@@ -303,11 +333,10 @@ export class Worker {
   // ---------- sessions ----------
 
   /** Start a fresh session; ticket null for chat. Its tokens, usage and cost flow to the broker. */
-  private startSession(ticket: string | null): ClaudeProcess {
+  private startSession(ticket: string | null): ClaudeSession {
     const sessionId = randomUUID();
     const args = headlessArgs({ sessionId, model: this.desired.model, effort: this.desired.effort, extra: this.options.extra });
-    const process = new ClaudeProcess(sessionId, this.options.claude, args, this.options.cwd,
-      sessionEnv(this.env, this.options.claudeHome), report);
+    const process = new ClaudeSession(sessionId, this.options.claude, args, this.options.cwd, sessionEnv(this.env, this.options.claudeHome));
     // Per-message events by model, so that the session's remainder never counts them again.
     const reported = new Map<string, Totals>();
     void process.exited.then(() => {
@@ -366,7 +395,7 @@ export class Worker {
     const timer = setTimeout(() => { job.timedOut = true; void process.stop(this.options.grace); }, this.options.timeout * 1000);
     let exit;
     try { exit = await process.exited; }
-    finally { clearTimeout(timer); process.kill(); }
+    finally { clearTimeout(timer); await process.cleanup(); }
     this.job = undefined;
     const last = process.results.at(-1);
     if (job.ended) {
@@ -448,7 +477,10 @@ export class Worker {
         void this.reply(result.text.trim() || (result.isError ? "The chat session reported an error." : "(no answer)"))
           .catch(() => report(`Could not deliver the chat answer to message ${messageId}`));
       };
-      void process.exited.then(() => { process.kill(); if (this.chat === current) { clearTimeout(current.timer); this.chat = undefined; } });
+      void process.exited.then(async () => {
+        await process.cleanup();
+        if (this.chat === current) { clearTimeout(current.timer); this.chat = undefined; }
+      });
     }
     clearTimeout(chat.timer);
     const current = chat;
@@ -655,8 +687,8 @@ export class Worker {
       await this.processing;
       await this.serial;
       // Nothing a session started outlives the worker.
-      this.job?.process?.kill();
-      this.chat?.process.kill();
+      await this.job?.process?.cleanup();
+      await this.chat?.process.cleanup();
     }
   }
 

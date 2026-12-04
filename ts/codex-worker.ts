@@ -104,7 +104,7 @@ type ModelConfigReport = {
 type RequestedModel = { selection: ModelSelection; requestId: string };
 
 /** A claimed ticket. Operator steers wait in `steers` until its turn starts; `stop` skips or interrupts it. */
-type Job = { id: string; stop: boolean; started: boolean; steers: string[]; ended?: SessionEnd };
+type Job = { id: string; stop: boolean; started: boolean; steers: string[]; stopRequest: AbortController; ended?: SessionEnd };
 type SessionEnd = "reset" | "pinned";
 
 /** The broker closes the WebSocket with this code when the operator resets the worker's session pin. */
@@ -458,7 +458,7 @@ class Worker {
           await this.finish(id, "failed", "Codex App Server exited before the ticket started. The worker stopped and does not respawn it.");
           break;
         }
-        const job: Job = { id, stop: false, started: false, steers: [] };
+        const job: Job = { id, stop: false, started: false, steers: [], stopRequest: new AbortController() };
         this.job = job;
         const { cwd, timeout } = this.options;
         let outcome: Outcome | undefined;
@@ -473,9 +473,10 @@ class Worker {
             const turn = await this.session.startTurn(id, claim.body, cwd, params, () => job.stop || this.stopping);
             if (turn) {
               job.started = true;
-              if (job.stop) await this.interruptFor(job);
-              else this.serialize(() => this.flushSteers(job));
-              outcome = await this.session.finishTurn(timeout);
+              if (!job.stop) this.serialize(() => this.flushSteers(job));
+              outcome = await this.session.finishTurn(timeout, {
+                signal: job.stopRequest.signal, onInterruptError: error => this.reportInterruptFailure(job, error),
+              });
             }
           }
         } catch (error) {
@@ -539,16 +540,9 @@ class Worker {
     while (job.steers.length && !job.stop) await this.steer(job, job.steers.shift()!);
   }
 
-  /** Interrupts the job's turn. A failure is reported only while that turn is still running. */
-  private async interruptFor(job: Job) {
-    try {
-      await this.session.interrupt();
-    } catch (error) {
-      if (error instanceof AppServerExited) throw error;
-      if (this.session.activeTicket !== job.id) return; // the turn just ended; processQueue reports it
-      await this.reply(`Could not interrupt ticket ${job.id}: ${error instanceof Error ? error.message : "request failed"}. `
-        + "It will be reported as stopped when the turn ends.", job.id);
-    }
+  private reportInterruptFailure(job: Job, error: unknown) {
+    void this.reply(`Could not interrupt ticket ${job.id}: ${error instanceof Error ? error.message : "request failed"}. `
+      + "It will be reported as stopped when the turn ends.", job.id).catch(() => {});
   }
 
   /** Operator chat follows the running ticket or stays in a separate idle context. */
@@ -606,7 +600,7 @@ class Worker {
     }
     if (job.stop) return;
     job.stop = true;
-    if (job.started) await this.interruptFor(job);
+    job.stopRequest.abort();
   }
 
   /** Runs chat and stop handling one at a time, in arrival order. */

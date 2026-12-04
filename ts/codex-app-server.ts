@@ -7,6 +7,7 @@ import type { Readable, Writable } from "node:stream";
 import { isObject, storableText } from "./auth";
 import { DEFAULT_SANDBOX, describeSandbox, threadSandbox, turnSandbox, type SandboxConfig } from "./codex-sandbox";
 import { codexTokenDelta, codexTokenTotals, ZERO_CODEX_TOKENS, type CodexTokenTotals } from "./codex-usage";
+import { ProcTree } from "./proc-tree";
 import { tokenModel, type TokenEvent } from "./token-queue";
 
 type Process = ChildProcessByStdio<Writable, Readable, null>;
@@ -62,6 +63,7 @@ const DEVELOPER_INSTRUCTIONS = "Handle each broker ticket in the assigned worksp
 /** Compact before the next ticket once the last request used this share of the context window. */
 const COMPACT_AT = 0.8;
 const INTERRUPT_GRACE = 60_000;
+const PROCESS_TERM_GRACE = 500;
 const MODEL_LIST_LIMIT = 100;
 const MODEL_DISCOVERY_TIMEOUT = 5000;
 
@@ -156,7 +158,7 @@ export class CodexSession {
   private threadProvider: string | null = null;
   /** False until the thread ID is in the thread file; it is written once the first turn has started. */
   private saved = false;
-  private active?: { turnId: string; ticket: string | null; selection: ModelSelection };
+  private active?: { turnId: string; ticket: string | null; selection: ModelSelection; interrupt?: Promise<boolean> };
   private closing?: Promise<void>;
   private roles: SubagentModel[] = [];
   private persistentRoles?: Set<SubagentModel["role"]>;
@@ -174,14 +176,14 @@ export class CodexSession {
   onAccountChanged?: () => void;
   onTokens?: (event: TokenEvent) => void;
 
-  private constructor(private child: Process, private options: SessionOptions) {
+  private constructor(private child: Process, private options: SessionOptions, private tree: ProcTree) {
     this.log = options.log ?? (() => {});
     this.rpcTimeout = options.rpcTimeout ?? 60_000;
     this.compactTimeout = options.compactTimeout ?? 10 * 60_000;
     this.sandbox = options.sandbox ?? DEFAULT_SANDBOX;
     let launchError: Error | undefined;
     child.on("error", error => { launchError = error; });
-    child.once("exit", () => this.killGroup());
+    child.once("exit", () => { void this.cleanupTree(); });
     child.stdin.on("error", () => {});
     const reader = createInterface({ input: child.stdout, crlfDelay: Infinity });
     reader.on("line", line => this.handle(line));
@@ -209,11 +211,13 @@ export class CodexSession {
     // On Linux the kernel also kills the App Server if the adapter cannot run its shutdown handler.
     const setpriv = process.platform === "linux" ? Bun.which("setpriv") : undefined;
     if (process.platform === "linux" && !setpriv) throw new Error("Codex worker requires setpriv from util-linux");
+    const tree = new ProcTree(() => options.log?.("Some App Server processes are still present after SIGKILL."));
     const child = spawn(setpriv ?? options.command, setpriv ? ["--pdeathsig", "KILL", "--", options.command, ...args] : args, {
       cwd: options.cwd, stdio: ["pipe", "pipe", "inherit"], detached: process.platform !== "win32",
-      env: Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_"))),
+      env: tree.env(Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")))),
     });
-    const session = new CodexSession(child, options);
+    tree.attach(child.pid);
+    const session = new CodexSession(child, options, tree);
     const stop = () => { void session.close(); };
     options.signal?.addEventListener("abort", stop, { once: true });
     try {
@@ -486,12 +490,19 @@ export class CodexSession {
     }
   }
 
-  private waitFor(turnId: string, milliseconds: number): Promise<boolean> {
+  private waitFor(turnId: string, milliseconds: number, signal?: AbortSignal): Promise<boolean> {
     const turn = this.turn(turnId);
-    if (turn.completed || this.dead) return Promise.resolve(Boolean(turn.completed));
+    if (turn.completed || this.dead || signal?.aborted) return Promise.resolve(Boolean(turn.completed));
     return new Promise(resolve => {
-      const timer = setTimeout(() => { turn.done = undefined; resolve(false); }, milliseconds);
-      turn.done = () => { clearTimeout(timer); turn.done = undefined; resolve(Boolean(turn.completed)); };
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", done);
+        turn.done = undefined;
+        resolve(Boolean(turn.completed));
+      };
+      const timer = setTimeout(done, milliseconds);
+      turn.done = done;
+      signal?.addEventListener("abort", done, { once: true });
     });
   }
 
@@ -553,25 +564,25 @@ export class CodexSession {
     return turnId;
   }
 
-  /** Waits for the running turn to end. On timeout it interrupts the turn. Throws AppServerExited if the process dies. */
-  async finishTurn(seconds: number): Promise<Outcome> {
+  /** Wait for completion, interrupt on stop or timeout, and tear down an unresponsive server. */
+  async finishTurn(seconds: number, stop?: { signal: AbortSignal; onInterruptError: (error: unknown) => void }): Promise<Outcome> {
     const active = this.active;
     if (!active) throw new Error("No turn is running");
     const { turnId } = active;
     let timedOut = false;
     try {
-      if (!await this.waitFor(turnId, seconds * 1000)) {
+      if (!await this.waitFor(turnId, seconds * 1000, stop?.signal)) {
         if (this.dead) throw this.dead;
-        timedOut = true;
+        timedOut = !stop?.signal.aborted;
         try { await this.interrupt(); }
         catch (error) {
           if (error instanceof AppServerExited) throw error;
-          // The turn may have completed just now; the wait below tells.
-          this.log(`Interrupt after timeout failed: ${error instanceof Error ? error.message : "request failed"}`);
+          if (timedOut) this.log(`Interrupt after timeout failed: ${error instanceof Error ? error.message : "request failed"}`);
+          else if (!this.turns.get(turnId)?.completed) stop?.onInterruptError(error);
         }
         if (!await this.waitFor(turnId, INTERRUPT_GRACE)) {
           if (this.dead) throw this.dead;
-          this.killGroup();
+          await this.stopTree();
           throw await this.exited;
         }
       }
@@ -600,6 +611,7 @@ export class CodexSession {
       }
       return { status: turn.answer.trimStart().startsWith("BLOCKED:") ? "failed" : "done", completed: true, result: turn.answer };
     } finally {
+      if ((timedOut || stop?.signal.aborted) && !this.closing) await this.tree.cleanDescendants(PROCESS_TERM_GRACE);
       this.active = undefined;
       this.turns.delete(turnId);
       if (active.ticket !== null && !this.closing) await this.dropThread();
@@ -620,8 +632,17 @@ export class CodexSession {
   async interrupt(): Promise<boolean> {
     const active = this.active;
     if (!active) return false;
-    await this.call("turn/interrupt", { threadId: this.thread, turnId: active.turnId });
-    return true;
+    return active.interrupt ??= this.call("turn/interrupt", { threadId: this.thread, turnId: active.turnId }).then(() => true);
+  }
+
+  private async stopTree() {
+    if (process.platform === "linux") await this.tree.stop(PROCESS_TERM_GRACE, this.exited);
+    else this.killGroup();
+  }
+
+  private async cleanupTree() {
+    if (process.platform === "linux") await this.tree.cleanup();
+    else this.killGroup();
   }
 
   private killGroup() {
@@ -648,9 +669,10 @@ export class CodexSession {
   private async closeProcess() {
     if (!this.dead) {
       this.child.stdin.end();
-      const kill = setTimeout(() => this.killGroup(), 5000);
+      const kill = setTimeout(() => { void this.stopTree(); }, 5000);
       try { await this.exited; } finally { clearTimeout(kill); }
     }
+    if (process.platform === "linux") await this.tree.cleanup();
     if (this.roleConfigDir) rmSync(this.roleConfigDir, { recursive: true, force: true });
   }
 }
