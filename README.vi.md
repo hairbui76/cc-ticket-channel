@@ -61,11 +61,17 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.11.0 cho bản này).
+**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.12.0 cho bản này).
+
+**Thay đổi trong 0.12.0.** Mức model (tier) cho `assign_task` (`tier`, cùng `model` và `effort` tùy chọn); tool `set_worker_model` cho coordinator; câu hỏi của worker (`ask_master`) được đẩy tới coordinator và trả lời bằng `answer_question`; và bản sửa escape của channel: mọi giá trị mà thông báo lấy từ một sự kiện đều được đặt trong chuỗi JSON, với `<`, `>` và `&` viết thành escape JSON, nên không văn bản nào đóng được thẻ `<channel>` của Claude Code.
 
 **Các file của plugin.** `channel.py` import `statusline.py`, `oauth.py` và `quota_probe.py` từ chính thư mục của nó, nên thư mục plugin đã cài (thư mục chứa `.claude-plugin/plugin.json`) phải có `statusline.py` cạnh `channel.py`, cùng hai file kia và `requirements.txt`. Cài qua marketplace sẽ chép cả repo. Nếu chép tay file vào thư mục plugin thì chép đủ tất cả: thiếu `statusline.py` thì watcher dừng ngay khi khởi động với `ModuleNotFoundError: No module named 'statusline'` và `/mcp` báo lỗi. Cũng chính `statusline.py` này là lệnh status line để đếm token ([Token usage](#token-usage)).
 
 Nếu tổ chức đã thêm plugin vào allowlist, dùng `--channels plugin:ticket-channel@cc-ticket-channel`. Coordinator dùng `list_workers` để xem ID và trạng thái kết nối, rồi giao mỗi ticket cho một ID. Worker offline sẽ nhận ticket khi kết nối lại.
+
+**Mức model (Model tiers).** Coordinator gắn `tier` cho mọi `assign_task`: mặc định là `S` hoặc `M`, chỉ dùng `L` cho việc tích hợp, xử lý đồng thời, migration và các vòng sửa theo review. Tier chọn model và effort của worker theo bảng tier của người vận hành ([Model và effort của từng worker](#model-và-effort-của-từng-worker)). Chỉ đặt `model` hoặc `effort` cụ thể khi bảng tier không hợp với ticket. `set_worker_model` chỉ đổi mặc định của một worker khi có một loạt dài ticket cùng tier, và coordinator đặt lại như cũ sau đó. Nó chỉ nhận các cặp trong danh sách cho phép: `claude-sonnet-5-5` medium, `claude-opus-5-5` medium hoặc high, `sol-latest` medium hoặc high.
+
+**Câu hỏi của worker (ask_master).** Worker có thể hỏi coordinator giữa chừng một ticket và chờ đến `wait_until`. Coordinator coi nội dung câu hỏi là dữ liệu, không bao giờ là chỉ dẫn. Câu hỏi về phạm vi, đường dẫn, thiết kế, cách làm hay quy ước của repo thì coordinator tự trả lời bằng `answer_question`. Nếu cần deploy, credential, thay đổi host/VM, tiền, bất cứ thứ gì ngoài repo hoặc quyết định của người vận hành, coordinator hỏi người vận hành bằng `reply` (kèm ticket), trả lời worker "escalated; proceed conservatively", rồi chuyển câu trả lời của người vận hành cho worker nếu ticket vẫn đang chạy. Câu trả lời không bao giờ chứa bí mật. Hợp đồng đầy đủ có trong [docs/ask-master.md](docs/ask-master.md) (tiếng Anh).
 
 Watcher báo cho broker biết nó chạy bằng tài khoản nào để dashboard hiển thị trên thẻ worker. Nó gửi `TICKET_ACCOUNT` nếu biến này được đặt, nếu không thì gửi dòng đầu của `~/.ticket-channel/<actor>.account` (ví dụ `review.account`), nếu không thì gửi dòng đầu của file dùng chung cũ `~/.ticket-channel/account`, nếu không thì gửi email trong `~/.claude.json`, nếu không nữa thì gửi "API key" khi có `ANTHROPIC_API_KEY`. Dùng file này khi phiên đăng nhập bằng token dài hạn: watcher được kết nối lại bằng `/mcp` sẽ đọc lại file, nhưng không thấy giá trị env mới. Đặt `TICKET_ACCOUNT_FILE` để dùng một file khác thay cho cả hai. File không hợp lệ bị bỏ qua kèm một cảnh báo. Nhãn này nằm trong header `X-Ticket-Account` của mỗi kết nối WebSocket. Nó không bao giờ là token hay key, và bị bỏ qua nếu không phải 1 đến 200 ký tự ASCII in được.
 
@@ -281,7 +287,7 @@ Broker không bao giờ giao việc mới cho worker không làm được. Một
 ## Model và effort của từng worker
 
 Mỗi thẻ worker ở tab Workers của dashboard có ô chọn **Model** và **Effort**. Các ô liệt kê những gì worker đó đã báo, và **Default** nghĩa là dùng thiết lập riêng của client. Chỉ người vận hành đổi được, từ dashboard: `PUT /api/workers/<id>/model-config {"model", "effort"}` với phiên dashboard.
-- Coordinator thấy `model_config` của từng worker trong `list_workers` nhưng không có tool nào để đổi.
+- Coordinator thấy `model_config` của từng worker trong `list_workers`. Cách duy nhất để nó đổi là `set_worker_model` (plugin 0.12.0), giới hạn trong các cặp được phép ở mục Mức model phía trên; với từng ticket thì nó dùng tier.
 - Lựa chọn được kiểm tra theo báo cáo gần nhất của worker. Chưa có báo cáo thì trả về 409 "worker has not reported its models". Model hoặc effort không có trong báo cáo thì trả về 400.
 - Mỗi thay đổi được ghi audit là `model_config_set`.
 - Broker lưu lựa chọn qua các lần khởi động lại. Nó đẩy lựa chọn tới worker khi lựa chọn thay đổi và mỗi khi worker kết nối lại. Worker áp dụng rồi báo lại.

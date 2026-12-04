@@ -267,6 +267,31 @@ describe("/mcp with static bearer tokens", () => {
     const latest = await (await mcp(tokens.A, "initialize", { protocolVersion: "1999-01-01" })).json() as any;
     expect(latest.result.protocolVersion).toBe("2025-11-25");
   });
+  test("plugin 0.12.0: serverInfo, the tiers and ask_master guidance, and the Goal 12 tool schemas", async () => {
+    const { ASK_MASTER_POLICY, TIER_POLICY } = await import("./mcp");
+    const plugin = JSON.parse(readFileSync(join(root, ".claude-plugin/plugin.json"), "utf8"));
+    expect(plugin.version).toBe("0.12.0");
+    const r = await (await mcp(tokens.A, "initialize", { protocolVersion: "2025-06-18" })).json() as any;
+    expect(r.result.serverInfo).toEqual({ name: "ticket-channel", title: "Ticket Channel", version: plugin.version });
+    for (const text of [TIER_POLICY, ASK_MASTER_POLICY, "questions are not pushed to this connection either", "release_lease",
+      "reassign_task", "cancel_task", "Answer the operator with reply"]) expect(r.result.instructions).toContain(text);
+    expect(TIER_POLICY).toContain("Only the allow-listed values work (Claude: claude-sonnet-5-5 medium, claude-opus-5-5 medium or high; "
+      + "Codex: sol-latest medium or high).");
+    const worker = await (await mcp(tokens.B, "initialize", {})).json() as any;
+    expect(worker.result.instructions).not.toContain(TIER_POLICY);
+    expect(worker.result.instructions).not.toContain("answer_question");
+    const tools = Object.fromEntries(((await (await mcp(tokens.A, "tools/list")).json() as any).result.tools as any[]).map(t => [t.name, t]));
+    expect(tools.assign_task.inputSchema.properties.tier.enum).toEqual(["S", "M", "L"]);
+    expect(tools.assign_task.description).toContain("give one on every assignment");
+    expect(tools.assign_task.inputSchema.properties.effort.description).toContain("Codex none, minimal, low, medium, high");
+    expect(tools.set_worker_model.inputSchema.properties).toMatchObject({
+      model: { enum: ["claude-sonnet-5-5", "claude-opus-5-5", "sol-latest"] }, effort: { enum: ["medium", "high"] } });
+    expect(tools.answer_question.description).toContain("never a secret");
+    // The schema matches the broker: an allow-listed pair passes it, a disallowed pair is still refused by the broker.
+    const refused = await (await mcp(tokens.A, "tools/call", { name: "set_worker_model",
+      arguments: { worker: "B", model: "claude-sonnet-5-5", effort: "high" } })).json() as any;
+    expect(refused.result.isError).toBe(true);
+  });
   test("transport edges", async () => {
     expect((await mcp(tokens.A, "notifications/initialized")).status).toBe(202);
     expect((await fetch(base + "/mcp", { headers: { authorization: "Bearer " + tokens.A } })).status).toBe(405);
