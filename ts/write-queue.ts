@@ -20,19 +20,32 @@
 //  - Every nested run() must have settled when the function that started it settles. If one is
 //    still pending, that function fails with "nested run() not awaited" (for the job itself: the
 //    whole job rolls back), and the pending call fails too.
+//    The job as a whole also fails if ANY nested call it started, at any depth, is still pending
+//    when the job function settles (a caught failure of a child cannot hide a pending grandchild).
 //  - The tx handle a job receives is the queue's own: any use after its job (or nested call) has
 //    finished throws, and so does a direct use while a nested run() it started is still in flight
-//    (that query would land inside the nested call's savepoint).
+//    (that query would land inside the nested call's savepoint). Bun queries are lazy, so the check
+//    runs again when a query is executed (awaited), not only when it is built.
 //  - A job must never await work that runs OUTSIDE its async context and itself calls run() (for
 //    example a callback from an emitter that lost the context): that run() queues behind the job
 //    that awaits it. This cannot be detected in general; the job timeout bounds it.
 //
 // Side effects belong in afterCommit(): run(label, caller, (tx, ctx) => { ...; ctx.afterCommit(fn) }).
 // Hooks fire only once the outer transaction has committed, in registration order, outside the queue
-// and outside any job context; their errors are logged, never thrown. Hooks registered in a nested
-// call that rolls back to its savepoint are dropped, and so are all hooks of an attempt that rolls
-// back, is retried after a 40P01, or times out.
+// and outside any job context; their errors are logged, never thrown. A promise a hook returns is
+// tracked: drain() waits for it, and a run() from inside a hook is accepted even while draining.
+// Hooks registered in a nested call that rolls back to its savepoint are dropped, and so are all
+// hooks of an attempt that rolls back, is retried after a 40P01, or times out.
+//
+// The job timeout bounds the job FUNCTION only. On expiry the job's context dies, its running query
+// is cancelled and the transaction is rolled back. The queue moves on only once that transaction is
+// over: the rollback finished, or (if it did not within timeoutGraceMs) the job's backend was
+// terminated from a separate connection and has left pg_stat_activity. If even that fails, the queue
+// stays blocked and refuses new work with a 503: there are never two writers. run() of a timed-out
+// job also waits (within the same grace) for the job function itself to settle. Once COMMIT has been
+// sent there is no queue-side limit: the server's statement_timeout bounds it.
 import { AsyncLocalStorage } from "node:async_hooks";
+import { SQL } from "bun";
 import { RequestError } from "./auth";
 import type { Db, Sql } from "./db";
 
@@ -49,16 +62,20 @@ export class WriteQueueClosed extends RequestError {
 }
 
 /**
- * 503: the job ran longer than jobTimeoutMs and was rolled back. `outcomeUnknown` is true only in the
- * rare case where the time ran out while COMMIT itself was in progress and the database did not
- * answer within the grace period: the write may or may not have been saved.
+ * 503: the job function ran longer than jobTimeoutMs and its transaction was rolled back (or its
+ * backend terminated), so nothing was saved. `outcomeUnknown` is always false and kept only for
+ * compatibility: a timeout never hits a COMMIT, so the outcome is always known.
  */
 export class WriteQueueTimeout extends RequestError {
-  constructor(readonly ms: number, readonly outcomeUnknown = false) {
-    super(503, outcomeUnknown
-      ? `The broker could not confirm this write within ${ms} ms; it may or may not have been saved.`
-      : `The broker could not finish this write within ${ms} ms, so it was not saved. Try again shortly.`);
+  readonly outcomeUnknown = false as const;
+  constructor(readonly ms: number) {
+    super(503, `The broker could not finish this write within ${ms} ms, so it was not saved. Try again shortly.`);
   }
+}
+
+/** 503: a timed-out job's transaction could not be ended, so the queue refuses work rather than run a second writer. */
+export class WriteQueueBlocked extends RequestError {
+  constructor() { super(503, "The broker cannot accept writes right now: a stuck write is being cleared. Try again later."); }
 }
 
 /** drain({ timeoutMs }) ran out of time before the queue was idle. The queue stays closed. */
@@ -68,7 +85,7 @@ export class WriteQueueDrainTimeout extends Error {
   }
 }
 
-/** A post-commit side effect. Its return value is ignored; a returned promise is not awaited, but its rejection is logged. */
+/** A post-commit side effect. A returned promise is not awaited by run(), but drain() waits for it and its rejection is logged. */
 export type AfterCommit = () => unknown;
 export type JobContext = {
   /** Run `fn` after the outer transaction commits (see the top of this file). */
@@ -85,21 +102,25 @@ export type WriteQueueOptions = {
   /** Run time above which a job is logged as slow. Default 500 ms. */
   slowMs?: number;
   /**
-   * Longest a job may run (from its start, including a 40P01 retry) before it fails with
-   * WriteQueueTimeout, is rolled back and the next job starts. 0 disables. Default 30 000 ms.
+   * Longest a job may take from its start (the wait for a connection, a 40P01 retry and the job
+   * function) until its function has settled; after that it fails with WriteQueueTimeout and is
+   * rolled back. COMMIT is not covered. 0 disables. Default 30 000 ms.
    */
   jobTimeoutMs?: number;
   /**
-   * After a timeout, how long to wait for the database to finish the rollback (running queries are
-   * cancelled) before abandoning that transaction and starting the next job anyway. Default 5000 ms.
+   * After a timeout, how long to wait for the rollback (its running query is cancelled) and for the
+   * job function to settle. A transaction still open then is ended by terminating its backend from
+   * a separate connection. Default 5000 ms.
    */
   timeoutGraceMs?: number;
   /** Samples kept per label for p50/p95/max. Default 512. */
   window?: number;
   /** Delay before the one retry of a job that failed with 40P01, drawn from [min, max] ms. */
   retryJitterMs?: [number, number];
-  /** Warning sink (server log; it may name labels and callers). Default console.warn. */
-  log?: (message: string) => void;
+  /** Log sink (server log; it may name labels and callers). Default console.warn, console.error for "error". */
+  log?: (message: string, level?: "warn" | "error") => void;
+  /** Opens the short-lived connection that terminates a stuck backend. Default: `sql`'s options, max 1. */
+  connectAdmin?: () => Sql;
   /** Clock in milliseconds, for stats. Default performance.now. Timeouts use real timers. */
   now?: () => number;
 };
@@ -148,18 +169,29 @@ export type WriteQueueStats = WriteQueuePublicStats & {
 const MAX_LABELS = 64;
 const OTHER = "other";
 const DEFAULTS = { limit: 1000, slowMs: 500, jobTimeoutMs: 30_000, timeoutGraceMs: 5000, window: 512 } as const;
+/** While blocked by a transaction it could not end: how often to log an ERROR and try again. */
+const BLOCKED_RETRY_MS = 10_000;
+/** How long one terminate attempt (connect, terminate, wait for the backend to leave) may take. */
+const KILL_MS = 5000;
 
 type Pending = {
   label: string; caller: string; job: WriteJob<unknown>; queuedAt: number;
   resolve: (value: unknown) => void; reject: (error: unknown) => void;
 };
 type Outcome = { ok: true; value: unknown; hooks: AfterCommit[] } | { ok: false; error: unknown };
+type Settled = { ok: true; value: unknown } | { ok: false; error: unknown };
 
 /** One attempt of one top-level job: one transaction. */
 type Attempt = {
   label: string; caller: string;
   raw: Db | null;
+  /** The backend running this transaction, recorded right after BEGIN. */
+  pid: number | null;
   phase: "connecting" | "running" | "committing" | "done";
+  /** Settles when the job function has settled (null until it started). */
+  fnDone: Promise<void> | null;
+  /** Nested run() calls of this attempt at any depth that have not settled yet. */
+  inflight: Set<Promise<unknown>>;
   savepoints: number;
   /** Queries issued through this attempt's handles, cancelled if the job times out. */
   queries: Set<{ cancel(): unknown }>;
@@ -188,10 +220,15 @@ type JobRun = {
   timedOut: WriteQueueTimeout | null;
   /** Rejects with timedOut when the job's time runs out. */
   expired: Promise<never>;
-  /** Rejects with timedOut once the grace period after the timeout has passed. */
-  abandoned: Promise<never>;
+  /** Resolves once timeoutGraceMs have passed since the timeout. */
+  graceOver: Promise<void>;
   expire: (error: WriteQueueTimeout) => void;
-  abandon: (error: WriteQueueTimeout) => void;
+  endGrace: () => void;
+  /** performance.now() by which the job function must have settled. */
+  deadline: number;
+  /** The job clock, armed while a job function (or the 40P01 retry pause) runs. */
+  timer?: ReturnType<typeof setTimeout>;
+  graceTimer?: ReturnType<typeof setTimeout>;
 };
 
 /** Postgres SQLSTATE of a Bun SQL error (Bun puts it in errno; other drivers use code). */
@@ -233,6 +270,14 @@ export class WriteQueue {
   private current: { label: string; caller: string; startedAt: number } | null = null;
   private closing = false;
   private readonly context = new AsyncLocalStorage<Frame>();
+  /** Set inside afterCommit hooks: a run() from there is follow-up work drain() accepts and waits for. */
+  private readonly followUp = new AsyncLocalStorage<true>();
+  /** Promises returned by afterCommit hooks and not settled yet. */
+  private readonly hookWork = new Set<Promise<void>>();
+  /** Set while a timed-out job's transaction could not be ended: new work is refused. */
+  private blocked = false;
+  /** A drain() found the queue idle: from now on even hooks' follow-up jobs are refused. */
+  private sealed = false;
   private readonly labels = new Map<string, LabelState>();
   private readonly limit: number;
   private readonly slowMs: number;
@@ -240,8 +285,9 @@ export class WriteQueue {
   private readonly graceMs: number;
   private readonly window: number;
   private readonly jitter: [number, number];
-  private readonly log: (message: string) => void;
+  private readonly log: (message: string, level?: "warn" | "error") => void;
   private readonly now: () => number;
+  private readonly connectAdmin: () => Sql;
   private totals = { completed: 0, failed: 0, retries: 0, rejected: 0, slow: 0, timeouts: 0, nested: 0, maxDepth: 0 };
   private idle: (() => void)[] = [];
 
@@ -252,10 +298,12 @@ export class WriteQueue {
     this.graceMs = options.timeoutGraceMs ?? DEFAULTS.timeoutGraceMs;
     this.window = options.window ?? DEFAULTS.window;
     this.jitter = options.retryJitterMs ?? [20, 80];
-    const log = options.log ?? (message => console.warn(message));
+    const log = options.log ?? ((message, level) => level === "error" ? console.error(message) : console.warn(message));
     // A failing log sink must never strand a job's caller.
-    this.log = message => { try { log(message); } catch {} };
+    this.log = (message, level) => { try { if (level) log(message, level); else log(message); } catch {} };
     this.now = options.now ?? (() => performance.now());
+    this.connectAdmin = options.connectAdmin
+      ?? (() => new SQL({ ...(sql as unknown as { options: Record<string, unknown> }).options, max: 1 }) as Sql);
   }
 
   /**
@@ -263,14 +311,18 @@ export class WriteQueue {
    * `label` names the operation (for stats), `caller` who asked (for the server log). Resolves with
    * the job's value after COMMIT (and after its afterCommit hooks were invoked); rejects with the
    * job's error after ROLLBACK. Rejects at once with WriteQueueFull (503) when `limit` jobs are
-   * already waiting, or WriteQueueClosed (503) after drain(); with WriteQueueTimeout (503) when it
-   * ran past jobTimeoutMs. Called from inside a running job, it runs inline in that job's
-   * transaction, in a savepoint, after the caller's earlier nested calls (see the top of this file).
+   * already waiting, WriteQueueClosed (503) after drain() (unless called from an afterCommit hook),
+   * or WriteQueueBlocked (503) while a timed-out transaction could not be ended; with
+   * WriteQueueTimeout (503) when its function ran past jobTimeoutMs, and then only after the
+   * function itself has settled (or timeoutGraceMs passed). Called from inside a running job, it
+   * runs inline in that job's transaction, in a savepoint, after the caller's earlier nested calls
+   * (see the top of this file).
    */
   run<T>(label: string, caller: string, job: WriteJob<T>): Promise<T> {
     const frame = this.context.getStore();
     if (frame && this.alive(frame)) return this.nested(frame, label, job);
-    if (this.closing) { this.totals.rejected++; return Promise.reject(new WriteQueueClosed()); }
+    if (this.blocked) { this.totals.rejected++; return Promise.reject(new WriteQueueBlocked()); }
+    if (this.closing && (this.sealed || !this.followUp.getStore())) { this.totals.rejected++; return Promise.reject(new WriteQueueClosed()); }
     if (this.depth >= this.limit) { this.totals.rejected++; return Promise.reject(new WriteQueueFull(this.limit)); }
     return new Promise<T>((resolve, reject) => {
       this.pending.push({ label, caller, job: job as WriteJob<unknown>, queuedAt: this.now(),
@@ -290,11 +342,13 @@ export class WriteQueue {
   }
 
   /**
-   * Refuse new jobs from now on and resolve once the queue is empty. By default the jobs already
-   * accepted still run (each caller was promised its write); with `abandonPending` they are rejected
-   * with WriteQueueClosed and only the running job is waited for. With `timeoutMs`, rejects with
-   * WriteQueueDrainTimeout if the queue is not idle by then (the queue stays closed). Idempotent.
-   * Called from inside a job it rejects at once (it would wait for itself).
+   * Refuse new jobs from now on and resolve once no job is running, none is waiting and no promise
+   * returned by an afterCommit hook is outstanding (a hook may still queue follow-up jobs; they run
+   * and are waited for too). By default the jobs already accepted still run (each caller was
+   * promised its write); with `abandonPending` the ones waiting now are rejected with
+   * WriteQueueClosed. With `timeoutMs`, rejects with WriteQueueDrainTimeout if the queue is not idle
+   * by then (the queue stays closed). Idempotent. Called from inside a job it rejects at once (it
+   * would wait for itself).
    */
   async drain(options: { abandonPending?: boolean; timeoutMs?: number } = {}): Promise<void> {
     if (this.inJob) throw new Error("write-queue: drain() called from inside a job would wait for that job forever");
@@ -307,8 +361,12 @@ export class WriteQueue {
       }
       this.compact();
     }
-    if (!this.current && this.depth === 0) return;
-    const idle = new Promise<void>(resolve => this.idle.push(resolve));
+    const busy = () => this.current !== null || this.depth > 0 || this.hookWork.size > 0;
+    if (!busy()) { this.sealed = true; return; }
+    const idle = (async () => {
+      while (busy()) await new Promise<void>(resolve => this.idle.push(resolve));
+      this.sealed = true;
+    })();
     if (options.timeoutMs === undefined) return idle;
     const ms = options.timeoutMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -355,10 +413,17 @@ export class WriteQueue {
         this.fire(item, outcome.hooks);
         item.resolve(outcome.value);
       } else item.reject(outcome.error);
-      if (this.depth > 0) this.pump();
-      else for (const resolve of this.idle.splice(0)) resolve();
+      this.pump();
+      this.wake();
     });
-    void this.context.exit(() => this.execute(item, startedAt)).then(finish, error => finish({ ok: false, error }));
+    // Neither the job nor anything it schedules inherits the context of whoever called run().
+    void this.followUp.exit(() => this.context.exit(() => this.execute(item, startedAt)))
+      .then(finish, error => finish({ ok: false, error }));
+  }
+
+  /** Let drain() re-check. */
+  private wake() {
+    for (const resolve of this.idle.splice(0)) resolve();
   }
 
   private compact() {
@@ -371,12 +436,7 @@ export class WriteQueue {
     const state = this.label(item.label);
     state.wait.add(startedAt - item.queuedAt);
     const run = this.jobRun(item);
-    let graceTimer: ReturnType<typeof setTimeout> | undefined;
-    const timeoutMs = this.jobTimeoutMs;
-    const timer = timeoutMs > 0 && Number.isFinite(timeoutMs) ? setTimeout(() => {
-      this.expire(run, timeoutMs);
-      graceTimer = setTimeout(() => run.abandon(run.timedOut!), this.graceMs);
-    }, Math.min(timeoutMs, 2 ** 31 - 1)) : undefined;
+    this.arm(run);
 
     let outcome: Outcome;
     let retried = false;
@@ -390,6 +450,7 @@ export class WriteQueue {
             retried = true;
             state.retries++; this.totals.retries++;
             this.log(`write-queue: deadlock (40P01) in ${item.label} for ${item.caller}; retrying once`);
+            this.arm(run); // the retry still counts against the job's time
             const [min, max] = this.jitter;
             await Promise.race([Bun.sleep(min + Math.random() * Math.max(0, max - min)), run.expired]).catch(noop);
             if (!run.timedOut) continue;
@@ -399,9 +460,19 @@ export class WriteQueue {
         }
         break;
       }
+      // A timed-out job is reported (and the queue moves on) only once its function has settled, so
+      // no caller sees it finished while its code still runs. Bounded by the same grace.
+      const fnDone = run.attempt?.fnDone;
+      if (run.timedOut && fnDone) {
+        const done = await Promise.race([fnDone.then(() => true), run.graceOver.then(() => false)]);
+        if (!done) {
+          this.log(`write-queue: timed-out job ${item.label} for ${item.caller} is still running `
+            + `${this.graceMs} ms after its timeout; its transaction is over, the queue moves on`);
+        }
+      }
     } finally {
-      clearTimeout(timer);
-      clearTimeout(graceTimer);
+      this.disarm(run);
+      clearTimeout(run.graceTimer);
     }
     const ran = this.now() - startedAt;
     state.run.add(ran);
@@ -419,81 +490,160 @@ export class WriteQueue {
   }
 
   private jobRun(item: Pending): JobRun {
-    let expire!: (error: WriteQueueTimeout) => void, abandon!: (error: WriteQueueTimeout) => void;
+    let expire!: (error: WriteQueueTimeout) => void, endGrace!: () => void;
     const expired = new Promise<never>((_, reject) => { expire = reject; });
-    const abandoned = new Promise<never>((_, reject) => { abandon = reject; });
-    expired.catch(noop); abandoned.catch(noop);
-    return { item, attempt: null, timedOut: null, expired, abandoned, expire, abandon };
+    expired.catch(noop);
+    const graceOver = new Promise<void>(resolve => { endGrace = resolve; });
+    return { item, attempt: null, timedOut: null, deadline: performance.now() + this.jobTimeoutMs,
+      expired, graceOver, expire, endGrace };
   }
 
-  /** The job's time is up: kill its context, cancel its queries, make the begin callback throw. */
+  /** Run the job clock (until disarm()); it never covers a COMMIT. */
+  private arm(run: JobRun) {
+    if (run.timer !== undefined || run.timedOut || !(this.jobTimeoutMs > 0 && Number.isFinite(this.jobTimeoutMs))) return;
+    const left = Math.max(0, run.deadline - performance.now());
+    run.timer = setTimeout(() => { run.timer = undefined; this.expire(run, this.jobTimeoutMs); }, Math.min(left, 2 ** 31 - 1));
+  }
+
+  private disarm(run: JobRun) {
+    clearTimeout(run.timer);
+    run.timer = undefined;
+  }
+
+  /** The job function's time is up: kill its context, cancel its queries, make it roll back; the grace starts. */
   private expire(run: JobRun, ms: number) {
     const attempt = run.attempt;
-    const committing = attempt?.phase === "committing";
-    run.timedOut = new WriteQueueTimeout(ms, committing);
-    this.log(committing
-      ? `write-queue: job ${run.item.label} for ${run.item.caller} timed out after ${ms} ms during COMMIT`
-      : `write-queue: job ${run.item.label} for ${run.item.caller} timed out after ${ms} ms; rolled back`);
-    if (attempt) {
+    run.timedOut = new WriteQueueTimeout(ms);
+    this.log(`write-queue: job ${run.item.label} for ${run.item.caller} timed out after ${ms} ms; rolling back`);
+    if (attempt && attempt.phase !== "done") {
       attempt.top.active = false;
-      if (!committing) for (const query of attempt.queries) { try { query.cancel(); } catch {} }
+      for (const query of attempt.queries) { try { query.cancel(); } catch {} }
     }
+    run.graceTimer = setTimeout(run.endGrace, this.graceMs);
     run.expire(run.timedOut);
   }
 
   /** One transaction. Resolves after COMMIT with the value and the hooks to fire. */
   private async attempt(run: JobRun): Promise<{ value: unknown; hooks: AfterCommit[] }> {
-    const attempt: Attempt = { label: run.item.label, caller: run.item.caller, raw: null, phase: "connecting",
-      savepoints: 0, queries: new Set(), broken: null, top: null as unknown as Frame };
+    const attempt: Attempt = { label: run.item.label, caller: run.item.caller, raw: null, pid: null,
+      phase: "connecting", fnDone: null, inflight: new Set(), savepoints: 0, queries: new Set(), broken: null,
+      top: null as unknown as Frame };
     const top = attempt.top = this.frame(attempt, null);
     run.attempt = attempt;
-    const begun = this.sql.begin(async raw => {
+    const begun: Promise<Settled> = this.sql.begin(async raw => {
       if (run.timedOut) throw run.timedOut; // the time ran out while waiting for a connection
       attempt.raw = raw;
+      // The backend that runs this transaction: a stuck one is terminated by its pid.
+      [{ pid: attempt.pid }] = await raw`SELECT pg_backend_pid() AS pid`;
+      if (run.timedOut) throw run.timedOut;
       top.handle = this.handle(top);
       attempt.phase = "running";
+      const fn = this.context.run(top, async () => run.item.job(top.handle!, top.ctx));
+      attempt.fnDone = fn.then(noop, noop);
       let value: unknown;
       try {
-        value = await Promise.race([this.context.run(top, () => run.item.job(top.handle!, top.ctx)), run.expired]);
+        value = await Promise.race([fn, run.expired]);
       } finally {
+        if (!run.timedOut) this.disarm(run); // the function settled in time: COMMIT has no queue-side limit
         top.active = false;
         this.settled(top, run.item.label);
       }
       if (run.timedOut) throw run.timedOut;
-      if (top.pending.size) throw this.notAwaited(run.item.label, top.pending.size);
+      if (attempt.inflight.size) throw this.notAwaited(run.item.label, attempt.inflight.size);
       if (attempt.broken) throw attempt.broken.error;
       attempt.phase = "committing";
       return value;
-    }).finally(() => { attempt.phase = "done"; attempt.queries.clear(); });
+    }).then(value => ({ ok: true as const, value }), error => ({ ok: false as const, error }))
+      .finally(() => { attempt.phase = "done"; attempt.queries.clear(); });
 
-    let value: unknown;
-    try {
-      value = await Promise.race([begun, run.abandoned]);
-    } catch (error) {
-      if (error === run.timedOut && attempt.phase !== "done") {
-        // The database did not finish within the grace period: move on without it.
-        this.log(`write-queue: job ${run.item.label} for ${run.item.caller} did not finish its `
-          + `${run.timedOut!.outcomeUnknown ? "COMMIT" : "rollback"} within ${this.graceMs} ms; abandoned`);
-        begun.then(
-          () => this.log(`write-queue: abandoned job ${run.item.label} for ${run.item.caller} committed after all`),
-          noop);
-        throw error;
-      }
-      // A timeout while the job was running wins over whatever the rollback reported.
-      if (run.timedOut && !run.timedOut.outcomeUnknown) throw run.timedOut;
-      throw error;
+    const result = await Promise.race([begun, run.graceOver.then(() => null)]);
+    if (run.timedOut) {
+      // After ROLLBACK, Bun rejects with the callback's own error: anything else leaves it unconfirmed.
+      // Without a pid the job function never ran, so that transaction holds no locks and writes nothing.
+      const rolledBack = result !== null && !result.ok && result.error === run.timedOut;
+      if (!rolledBack && attempt.pid !== null) await this.endStuck(run, attempt, begun, result === null);
+      throw run.timedOut;
     }
-    // Committed. (Also when the time ran out during COMMIT but the database confirmed within the grace.)
-    return { value, hooks: top.hooks };
+    if (!result!.ok) throw result!.error;
+    return { value: result!.value, hooks: top.hooks };
   }
 
-  /** Fire a committed job's hooks, in order, outside any job context. Never throws. */
+  /**
+   * A timed-out transaction did not roll back in time (or its rollback is unconfirmed): terminate its
+   * backend from a separate connection. Returns only once that transaction is gone. Until then the
+   * queue is blocked (new work gets WriteQueueBlocked) and logs an ERROR every BLOCKED_RETRY_MS.
+   */
+  private async endStuck(run: JobRun, attempt: Attempt, begun: Promise<Settled>, late: boolean) {
+    const { label, caller } = run.item;
+    let settled = false, rolledBack = false;
+    void begun.then(result => { settled = true; rolledBack = !result.ok && result.error === run.timedOut; });
+    this.log(`write-queue: the rollback of timed-out job ${label} for ${caller} `
+      + `${late ? `did not finish within ${this.graceMs} ms` : "was not confirmed"}; terminating backend pid ${attempt.pid}`);
+    for (;;) {
+      if (rolledBack) break;
+      if (await this.kill(attempt)) {
+        this.log(`write-queue: backend pid ${attempt.pid} of job ${label} for ${caller} terminated; its transaction is gone`);
+        break;
+      }
+      if (rolledBack) break;
+      this.blocked = true;
+      this.log(`write-queue: ERROR: could not end the transaction of timed-out job ${label} for ${caller} `
+        + `(backend pid ${attempt.pid}); the queue is blocked and refuses new writes until it is gone`, "error");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const retry = new Promise<void>(resolve => { timer = setTimeout(resolve, BLOCKED_RETRY_MS); });
+      (timer as { unref?: () => void } | undefined)?.unref?.();
+      await (settled ? retry : Promise.race([retry, begun]));
+      clearTimeout(timer);
+    }
+    if (this.blocked) {
+      this.blocked = false;
+      this.log(`write-queue: the transaction of job ${label} for ${caller} is gone; the queue runs again`, "error");
+    }
+  }
+
+  /**
+   * Terminate the attempt's backend from a separate short-lived connection, and wait until it has
+   * left pg_stat_activity: true once it is gone. Only called while that connection is still held by
+   * the unfinished transaction (or broken), so the pid can only be that backend. Never throws.
+   */
+  private async kill(attempt: Attempt): Promise<boolean> {
+    const pid = attempt.pid;
+    let admin: Sql | undefined, timer: ReturnType<typeof setTimeout> | undefined, stopped = false;
+    const work = (async () => {
+      admin = this.connectAdmin();
+      // false: no such backend any more (it is checked below). Another role's backend: an error.
+      await admin`SELECT pg_terminate_backend(${pid}::int) AS ok`;
+      while (!stopped) {
+        const [{ n }] = await admin`SELECT count(*)::int AS n FROM pg_stat_activity WHERE pid = ${pid}::int`;
+        if (n === 0) return true;
+        await Bun.sleep(10);
+      }
+      return false;
+    })();
+    try {
+      return await Promise.race([work, new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), KILL_MS); })]);
+    } catch (error) {
+      this.log(`write-queue: terminating backend pid ${pid} failed: ${message(error)}`, "error");
+      return false;
+    } finally {
+      stopped = true;
+      clearTimeout(timer);
+      work.catch(noop);
+      void (admin as Sql | undefined)?.close({ timeout: 0 }).catch(noop);
+    }
+  }
+
+  /** Fire a committed job's hooks, in order, outside any job context; track the promises they return. Never throws. */
   private fire(item: Pending, hooks: AfterCommit[]) {
     const failed = (error: unknown) => this.log(`write-queue: afterCommit hook of ${item.label} for ${item.caller} failed: ${message(error)}`);
     for (const hook of hooks) {
       try {
-        const result = hook();
-        if (result && typeof (result as Promise<unknown>).then === "function") (result as Promise<unknown>).then(undefined, failed);
+        const result = this.followUp.run(true, hook);
+        if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+          const work = Promise.resolve(result as PromiseLike<unknown>).then(noop, failed);
+          this.hookWork.add(work);
+          void work.then(() => { this.hookWork.delete(work); this.wake(); });
+        }
       } catch (error) { failed(error); }
     }
   }
@@ -512,11 +662,13 @@ export class WriteQueue {
         return await this.savepoint(parent, label, job);
       } finally {
         parent.pending.delete(self.promise!);
+        parent.attempt.inflight.delete(self.promise!);
         release();
       }
     })();
     self.promise = promise;
     parent.pending.add(promise);
+    parent.attempt.inflight.add(promise);
     return promise;
   }
 
@@ -555,8 +707,10 @@ export class WriteQueue {
 
   /** A frame's function settled: nested calls it left pending will fail; nobody may be left with an unhandled rejection. */
   private settled(frame: Frame, label: string) {
-    for (const promise of frame.pending) promise.catch(noop);
-    if (frame.pending.size) this.log(`write-queue: ${label} for ${frame.attempt.caller} returned with ${frame.pending.size} nested run() call(s) still pending`);
+    // For the job itself, every nested call of the job counts, at any depth.
+    const left = frame.parent ? frame.pending : frame.attempt.inflight;
+    for (const promise of left) promise.catch(noop);
+    if (left.size) this.log(`write-queue: ${label} for ${frame.attempt.caller} returned with ${left.size} nested run() call(s) still pending`);
   }
 
   private notAwaited(label: string, pending: number, finished = false): Error {
@@ -592,7 +746,27 @@ export class WriteQueue {
     const queries = frame.attempt.queries;
     const guard = () => this.guard(frame);
     const track = (result: unknown) => {
-      if (result && typeof (result as { cancel?: unknown }).cancel === "function") queries.add(result as { cancel(): unknown });
+      if (!result || typeof (result as { cancel?: unknown }).cancel !== "function") return result;
+      queries.add(result as { cancel(): unknown });
+      // Bun queries are lazy: they run when first awaited (then) or execute()d, possibly after the
+      // scope that built them has ended. Check the scope again at that moment; on failure the query
+      // never runs. Patched on the query itself, so it stays a real Query (fragments, instanceof).
+      const query = result as Record<"then" | "execute", unknown>;
+      let started = false;
+      for (const key of ["then", "execute"] as const) {
+        const original = query[key];
+        if (typeof original !== "function") continue;
+        Object.defineProperty(query, key, { configurable: true, writable: true, value: function (this: unknown, ...args: unknown[]) {
+          if (!started) {
+            try { guard(); } catch (error) {
+              if (key === "execute") throw error;
+              return Promise.reject(error).then(args[0] as never, args[1] as never);
+            }
+            started = true;
+          }
+          return Reflect.apply(original, this, args);
+        } });
+      }
       return result;
     };
     return new Proxy(raw, {
