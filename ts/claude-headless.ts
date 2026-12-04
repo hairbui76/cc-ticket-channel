@@ -1,0 +1,419 @@
+// One headless Claude Code session: `claude -p` with stream-json input and output, run in its own
+// process group so that the session and everything it starts can be cancelled and killed together.
+// Also the pure pieces the Claude worker needs from the stream: token events, usage windows, the
+// blocked state, and the model list it reports.
+//
+// Verified against the installed Claude Code 2.1.336 (`claude --help`, the bundle's schemas and one
+// captured headless run, see ts/testing/fixtures/claude-stream.jsonl):
+// - `-p --input-format stream-json --output-format stream-json --verbose`: stdin takes one JSON line
+//   per user message, {"type":"user","message":{"role":"user","content":"..."}}; the process keeps
+//   reading until stdin closes, then exits after the last turn.
+// - `--session-id <uuid>` names the session (it shows in every message's session_id); `--model`
+//   (alias or full name) and `--effort low|medium|high|xhigh|max` set the session's model.
+// - `--dangerously-skip-permissions` gives permissionMode "bypassPermissions" in the init message.
+// - `--agents <json>`: {"name": {description, prompt, model?, effort?, tools?, ...}} (the bundle's
+//   agent schema: description and prompt required, model optional, effort a level name or integer).
+// - Output lines: {"type":"system","subtype":"init",session_id,model,...}; {"type":"assistant",
+//   message:{id, model, stop_reason, usage}, session_id, error?, is_api_error_message?};
+//   {"type":"rate_limit_event", rate_limit_info:{status allowed|allowed_warning|rejected, resetsAt
+//   (epoch s), rateLimitType, utilization (0..1), unifiedWindows:{five_hour, seven_day, ...}}};
+//   {"type":"result", subtype, is_error, result, api_error, total_cost_usd, usage, modelUsage,
+//   queued_turn_count, ...}. A failed run can still say subtype "success": is_error decides.
+// - assistant.error is one of authentication_failed, oauth_org_not_allowed, account_on_hold,
+//   verification_required, billing_error, rate_limit, overloaded, invalid_request,
+//   model_not_found, server_error, unknown, max_output_tokens, cloud_credential_error.
+import { type ChildProcess, spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { isObject } from "./auth";
+import { cleanMessage } from "./codex-usage";
+import { DEFAULT_QUOTA_TTL_MINUTES, RATE_LIMIT_CLEARS_MS, type ReportedWindow } from "./gemini-usage";
+import { type TokenEvent, tokenCount } from "./token-queue";
+
+// ---------- models (the same catalog and aliases channel.py reports for Claude Code 2.1.336) ----------
+
+const PERSISTED_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
+/** id: [label, number of effort levels, default effort]. */
+const CATALOG: Record<string, [string, number, string | null]> = {
+  "claude-opus-4-5": ["Opus 4.5", 0, null], "claude-opus-4-6": ["Opus 4.6", 3, "high"],
+  "claude-opus-4-7": ["Opus 4.7", 4, "xhigh"], "claude-opus-4-8": ["Opus 4.8", 4, "high"],
+  "claude-opus-5": ["Opus 5", 4, "high"], "claude-opus-5-5": ["Opus 5.5", 4, "medium"],
+  "claude-sonnet-4-5": ["Sonnet 4.5", 0, null], "claude-sonnet-4-6": ["Sonnet 4.6", 3, "high"],
+  "claude-sonnet-5": ["Sonnet 5", 4, "high"], "claude-sonnet-5-5": ["Sonnet 5.5", 4, "medium"],
+  "claude-haiku-4-5": ["Haiku 4.5", 0, null], "claude-haiku-5-5": ["Haiku 5.5", 4, "medium"],
+  "claude-fable-5": ["Fable 5", 4, "high"], "claude-fable-5-1": ["Fable 5.1", 4, "high"],
+  "claude-fable-5-2": ["Fable 5.2", 4, "medium"],
+};
+/** alias: [label, family]. */
+const ALIASES: Record<string, [string, string]> = {
+  "sonnet": ["Sonnet", "sonnet"], "opus": ["Opus", "opus"], "haiku": ["Haiku", "haiku"], "fable": ["Fable", "fable"],
+  "best": ["Best", "opus"], "sonnet[1m]": ["Sonnet (1M context)", "sonnet"], "opus[1m]": ["Opus (1M context)", "opus"],
+  "fable[1m]": ["Fable (1M context)", "fable"], "opusplan": ["Opus Plan", "sonnet"], "opusplan[1m]": ["Opus Plan (1M context)", "sonnet"],
+};
+const FAMILY_TARGETS: Record<string, string> = { opus: "claude-opus-5-5", sonnet: "claude-sonnet-5-5", haiku: "claude-haiku-5-5",
+  fable: "claude-fable-5-2" };
+
+export type ModelOption = { id: string; label: string; efforts: string[]; default_effort: string | null };
+
+/** The aliases, then the catalog IDs, each with its efforts (as reported by channel.py). */
+export function claudeModels(): ModelOption[] {
+  const entry = (id: string, label: string, key: string): ModelOption => {
+    const [, levels, fallback] = CATALOG[key] ?? [label, 0, null];
+    return { id, label, efforts: PERSISTED_EFFORTS.slice(0, levels) as string[], default_effort: fallback };
+  };
+  return [
+    ...Object.entries(ALIASES).map(([alias, [label, family]]) => entry(alias, label, FAMILY_TARGETS[family])),
+    ...Object.entries(CATALOG).map(([id, [label]]) => entry(id, label, id)),
+  ];
+}
+
+/** Contract 5: Opus at effort high for hard work, Sonnet at effort high for bulk reading and review. */
+export const SUBAGENTS = [
+  { role: "hard", model: "opus", effort: "high",
+    description: "Hard work: difficult debugging, design decisions and tricky code that needs the strongest model.",
+    prompt: "You handle the hardest part of a ticket: think it through, change the code carefully, verify it, and report "
+      + "exactly what you did and what you checked." },
+  { role: "bulk", model: "sonnet", effort: "high",
+    description: "Bulk reading and review: searching and reading many files, summarizing, and reviewing changes.",
+    prompt: "You read, search and review for the main session: report the relevant findings concisely with file paths "
+      + "and line numbers; do not change files unless asked." },
+] as const;
+
+/** The model_config report's subagents field. */
+export const subagentReport = () => SUBAGENTS.map(({ role, model, effort }) => ({ role, model, effort }));
+
+/** The --agents JSON for every session. */
+export function agentsJson(): string {
+  return JSON.stringify(Object.fromEntries(SUBAGENTS.map(({ role, model, effort, description, prompt }) =>
+    [role, { description, prompt, model, effort }])));
+}
+
+export type SessionSpec = { sessionId: string; model: string | null; effort: string | null; extra?: string[] };
+
+/** The argv after the command: one fresh session, streaming JSON both ways, no permission prompts. */
+export function headlessArgs(spec: SessionSpec): string[] {
+  return ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+    "--session-id", spec.sessionId,
+    ...(spec.model ? ["--model", spec.model] : []), ...(spec.effort ? ["--effort", spec.effort] : []),
+    "--dangerously-skip-permissions", "--agents", agentsJson(),
+    // Only MCP servers the launcher names: the user's own (the ticket-channel watcher among them)
+    // must not start inside a worker's session.
+    "--strict-mcp-config",
+    ...(spec.extra ?? [])];
+}
+
+// ---------- stream-json: tokens, usage windows, blocked ----------
+
+/**
+ * The /v1/tokens event of one finished assistant message (stop_reason set, not an API error
+ * message): key <session>:<message id>; input = input_tokens, cached_input =
+ * cache_read_input_tokens, cache_creation = cache_creation_input_tokens (its 1-hour part from
+ * cache_creation.ephemeral_1h_input_tokens), output = output_tokens, reasoning null (not given).
+ */
+export function tokenEventOf(line: Record<string, unknown>, session: string, ticket: string | null): TokenEvent | null {
+  if (line.type !== "assistant" || line.is_api_error_message === true || line.error) return null;
+  // A subagent's message (forwarded with parent_tool_use_id) is counted by remainderEvents instead.
+  if (typeof line.parent_tool_use_id === "string" && line.parent_tool_use_id) return null;
+  const message = line.message;
+  if (!isObject(message) || !message.stop_reason || typeof message.id !== "string" || !message.id) return null;
+  const usage = message.usage;
+  if (!isObject(usage)) return null;
+  const counts = { input: tokenCount(usage.input_tokens), cached_input: tokenCount(usage.cache_read_input_tokens),
+    cache_creation: tokenCount(usage.cache_creation_input_tokens), output: tokenCount(usage.output_tokens), reasoning: null };
+  if (counts.input === null && counts.cached_input === null && counts.cache_creation === null && counts.output === null) return null;
+  const key = `${session}:${message.id}`;
+  if (!/^[\x20-\x7e]{1,200}$/.test(key)) return null;
+  const model = typeof message.model === "string" && message.model !== "<synthetic>" && /^[\x21-\x7e]{1,100}$/.test(message.model)
+    ? message.model : null;
+  const stamp = typeof line.timestamp === "string" && !Number.isNaN(Date.parse(line.timestamp))
+    ? new Date(line.timestamp).toISOString() : new Date().toISOString();
+  const event: TokenEvent = { key, at: stamp, model, ...counts, ticket_id: ticket };
+  const split = usage.cache_creation;
+  const hour = isObject(split) ? tokenCount(split.ephemeral_1h_input_tokens) : null;
+  if (hour !== null && counts.cache_creation !== null && hour <= counts.cache_creation) event.cache_creation_1h = hour;
+  return event;
+}
+
+const WINDOWS: Record<string, [string, number]> = { five_hour: ["5 hours", 300], seven_day: ["7 days", 10080],
+  seven_day_overage_included: ["7 days (incl. overage)", 10080] };
+
+/** Usage windows from a rate_limit_event's unifiedWindows (utilization 0..1 becomes a percentage). */
+export function rateLimitWindows(info: unknown): ReportedWindow[] {
+  if (!isObject(info) || !isObject(info.unifiedWindows)) return [];
+  const windows: ReportedWindow[] = [];
+  for (const [id, [label, minutes]] of Object.entries(WINDOWS)) {
+    const window = info.unifiedWindows[id];
+    if (!isObject(window) || typeof window.utilization !== "number" || !Number.isFinite(window.utilization)) continue;
+    const resets = typeof window.resetsAt === "number" && Number.isFinite(window.resetsAt) ? new Date(window.resetsAt * 1000).toISOString() : null;
+    windows.push({ id, label, used_percent: Math.min(100, Math.max(0, Math.round(window.utilization * 10000) / 100)),
+      resets_at: resets, window_minutes: minutes });
+  }
+  return windows;
+}
+
+export type BlockReason = "quota" | "rate_limit" | "billing";
+export type Blocked = { reason: BlockReason; message: string; since: string };
+
+/** The block an assistant error means: rate_limit (a quota when a window was rejected), billing, or none. */
+export function classifyClaudeError(error: unknown, rejectedWindow: boolean): BlockReason | undefined {
+  if (error === "rate_limit") return rejectedWindow ? "quota" : "rate_limit";
+  if (error === "billing_error" || error === "account_on_hold") return "billing";
+  return undefined;
+}
+
+/**
+ * The worker's usage report: windows from the latest rate_limit_event, and a blocked state set by a
+ * rate-limit, quota or billing error (or a rejected window). A quota or rate limit clears by itself
+ * at the window's reset time, else after the quota TTL (quota) or RATE_LIMIT_CLEARS_MS; billing
+ * clears only after a turn that worked.
+ */
+export class ClaudeUsage {
+  windows: ReportedWindow[] = [];
+  blocked: Blocked | null = null;
+  clearsAt: number | undefined;
+  private rejectedUntil: number | undefined;
+  private observedAt: Date;
+
+  constructor(private now: () => number = Date.now, private quotaTtlMs = DEFAULT_QUOTA_TTL_MINUTES * 60_000,
+              private env: Record<string, string | undefined> = process.env) {
+    this.observedAt = new Date(now());
+  }
+
+  /** A rate_limit_event; true when the report changed. */
+  rateLimit(info: unknown): boolean {
+    if (!isObject(info)) return false;
+    const before = this.key();
+    const windows = rateLimitWindows(info);
+    if (windows.length) this.windows = windows;
+    const resets = typeof info.resetsAt === "number" ? info.resetsAt * 1000 : undefined;
+    if (info.status === "rejected") {
+      this.rejectedUntil = resets ?? this.now() + this.quotaTtlMs;
+      this.block("quota", `Claude usage limit reached (${typeof info.rateLimitType === "string" ? info.rateLimitType : "limit"})`,
+        this.rejectedUntil);
+    } else if (info.status === "allowed" || info.status === "allowed_warning") {
+      this.rejectedUntil = undefined;
+      if (this.blocked && this.blocked.reason !== "billing") this.clear();
+    }
+    if (this.key() !== before) this.observedAt = new Date(this.now());
+    return this.key() !== before;
+  }
+
+  /** An assistant message with an error; returns the block reason, if it blocks. */
+  failed(error: unknown, text: string): BlockReason | undefined {
+    const rejected = this.rejectedUntil !== undefined && this.rejectedUntil > this.now();
+    const reason = classifyClaudeError(error, rejected);
+    if (!reason) return;
+    const until = reason === "billing" ? undefined
+      : reason === "quota" ? this.rejectedUntil ?? this.now() + this.quotaTtlMs : this.now() + RATE_LIMIT_CLEARS_MS;
+    this.block(reason, text || String(error), until);
+    return reason;
+  }
+
+  /** A turn that worked clears any block. */
+  succeeded(): boolean {
+    if (!this.blocked) return false;
+    this.clear();
+    return true;
+  }
+
+  /** Clears a quota or rate-limit block whose time has come; true when it cleared. */
+  expire(): boolean {
+    if (this.blocked && this.clearsAt !== undefined && this.now() >= this.clearsAt) {
+      this.clear();
+      return true;
+    }
+    return false;
+  }
+
+  private block(reason: BlockReason, message: string, until: number | undefined) {
+    const since = this.blocked?.reason === reason ? this.blocked.since : new Date(this.now()).toISOString();
+    this.blocked = { reason, message: [...cleanMessage(message, this.env)].slice(0, 300).join("") || reason, since };
+    this.clearsAt = until;
+    this.observedAt = new Date(this.now());
+  }
+
+  private clear() {
+    this.blocked = null;
+    this.clearsAt = undefined;
+    this.observedAt = new Date(this.now());
+  }
+
+  private key() { return JSON.stringify([this.windows, this.blocked]); }
+
+  /** POST /v1/usage body (source claude-statusline: the windows are the status line's). */
+  body() {
+    this.expire();
+    return { source: "claude-statusline" as const, plan: null, observed_at: this.observedAt.toISOString(),
+      windows: this.windows, spend: null, tokens: null, blocked: this.blocked };
+  }
+}
+
+/**
+ * The rest of a session's tokens: result.modelUsage (verified in 2.1.336: per model, cumulative for
+ * the whole query() call, covering the same calls as total_cost_usd, subagents and auxiliary calls
+ * included) minus what was already reported per message, one event per model keyed
+ * <session>:rest:<model>. Every session is one fresh process, so its last result holds the whole
+ * session. A model is matched by its modelUsage key or canonicalModel; each field is clamped at 0,
+ * so nothing is counted twice; a model with nothing left gives no event.
+ */
+export function remainderEvents(modelUsage: unknown, reported: ReadonlyMap<string, Totals>, session: string,
+                                ticket: string | null, at = new Date().toISOString()): TokenEvent[] {
+  if (!isObject(modelUsage)) return [];
+  const events: TokenEvent[] = [];
+  const used = new Set<string>();
+  for (const [key, value] of Object.entries(modelUsage)) {
+    if (!isObject(value)) continue;
+    const canonical = typeof value.canonicalModel === "string" ? value.canonicalModel : null;
+    const name = reported.has(key) ? key : canonical !== null && reported.has(canonical) ? canonical : key;
+    const seen = used.has(name) ? undefined : reported.get(name);
+    used.add(name);
+    const left = (total: unknown, already: number) => {
+      const count = tokenCount(total);
+      return count === null ? null : Math.max(0, count - already);
+    };
+    const counts = { input: left(value.inputTokens, seen?.input ?? 0), cached_input: left(value.cacheReadInputTokens, seen?.cached_input ?? 0),
+      cache_creation: left(value.cacheCreationInputTokens, seen?.cache_creation ?? 0), output: left(value.outputTokens, seen?.output ?? 0) };
+    if (![counts.input, counts.cached_input, counts.cache_creation, counts.output].some(count => count)) continue;
+    const model = /^[\x21-\x7e]{1,100}$/.test(name) ? name : null;
+    const eventKey = `${session}:rest:${model ?? "unknown"}`;
+    if (!/^[\x20-\x7e]{1,200}$/.test(eventKey)) continue;
+    const event: TokenEvent = { key: eventKey, at, model, ...counts, reasoning: null, ticket_id: ticket };
+    const hour = left(value.cacheCreationEphemeral1hInputTokens, seen?.cache_creation_1h ?? 0);
+    if (hour !== null && counts.cache_creation !== null && hour <= counts.cache_creation) event.cache_creation_1h = hour;
+    events.push(event);
+  }
+  return events;
+}
+
+/** Per-model sums of the events already reported for a session. */
+export type Totals = { input: number; cached_input: number; cache_creation: number; cache_creation_1h: number; output: number };
+export function addTotals(map: Map<string, Totals>, event: TokenEvent) {
+  const key = event.model ?? "unknown";
+  const totals = map.get(key) ?? { input: 0, cached_input: 0, cache_creation: 0, cache_creation_1h: 0, output: 0 };
+  totals.input += event.input ?? 0;
+  totals.cached_input += event.cached_input ?? 0;
+  totals.cache_creation += event.cache_creation ?? 0;
+  totals.cache_creation_1h += event.cache_creation_1h ?? 0;
+  totals.output += event.output ?? 0;
+  map.set(key, totals);
+}
+
+// ---------- the sessions' own Claude Code configuration ----------
+
+/**
+ * The settings.json every session reads (CLAUDE_CONFIG_DIR/settings.json). Nothing is copied from
+ * the user's settings: no enabledPlugins (no plugin is installed in this directory either), no
+ * hooks, no statusLine, no permissions (--dangerously-skip-permissions) and no env (the worker's
+ * environment is passed as is). The model and effort come from the flags. The only key is
+ * attribution, empty, so commits and PRs made in a ticket carry no attribution lines.
+ */
+export const GENERATED_SETTINGS = { attribution: { commit: "", pr: "" } };
+
+/**
+ * Create the sessions' CLAUDE_CONFIG_DIR (mode 0700) and write its settings.json (0600). It must not
+ * be the user's own ~/.claude or the home directory. No credentials are written: Claude Code takes
+ * CLAUDE_CODE_OAUTH_TOKEN from the environment before any stored login (verified in 2.1.336).
+ */
+export function prepareClaudeHome(dir: string, home = homedir()): string {
+  const target = resolve(dir);
+  const forbidden = [join(home, ".claude"), home].map(path => existsSync(path) ? realpathSync(path) : resolve(path));
+  mkdirSync(target, { recursive: true, mode: 0o700 });
+  const real = realpathSync(target);
+  if (forbidden.includes(real)) throw new Error("The Claude worker's config directory must not be ~/.claude or the home directory");
+  chmodSync(real, 0o700);
+  const settings = join(real, "settings.json");
+  const temporary = `${settings}.${process.pid}.tmp`;
+  writeFileSync(temporary, JSON.stringify(GENERATED_SETTINGS, null, 2) + "\n", { mode: 0o600 });
+  renameSync(temporary, settings);
+  return real;
+}
+
+// ---------- the process ----------
+
+export type TurnResult = { text: string; isError: boolean; apiError: string | null; costUsd: number | null; modelUsage: unknown };
+export type Exit = { code: number | null; signal: NodeJS.Signals | null };
+
+/**
+ * One `claude -p` session. Its process leads its own process group (detached), so stop() and
+ * kill() reach every child it starts; kill() is also called after a normal exit, so nothing it
+ * left behind outlives the session (contract 3).
+ */
+export class ClaudeProcess {
+  readonly child: ChildProcess;
+  readonly exited: Promise<Exit>;
+  /** The session's model, from its init message. */
+  model: string | null = null;
+  results: TurnResult[] = [];
+  private inputOpen = true;
+  private done = false;
+  onLine?: (line: Record<string, unknown>) => void;
+  onResult?: (result: TurnResult, line: Record<string, unknown>) => void;
+
+  constructor(readonly sessionId: string, command: string, args: string[], cwd: string, env: Record<string, string | undefined>,
+              private log: (message: string) => void = () => {}) {
+    this.child = spawn(command, args, { cwd, env, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+    this.child.stdin!.on("error", () => { this.inputOpen = false; });
+    this.exited = new Promise(resolve => {
+      this.child.once("error", () => { this.done = true; resolve({ code: null, signal: null }); });
+      this.child.once("exit", (code, signal) => { this.done = true; resolve({ code, signal }); });
+    });
+    // stderr is drained and dropped: it may carry paths or account details.
+    this.child.stderr!.resume();
+    const lines = createInterface({ input: this.child.stdout!, crlfDelay: Infinity });
+    lines.on("line", text => {
+      let line: unknown;
+      try { line = JSON.parse(text); } catch { return; }
+      if (!isObject(line)) return;
+      if (line.type === "system" && line.subtype === "init" && typeof line.model === "string") this.model = line.model;
+      try { this.onLine?.(line); } catch { this.log("A stream handler failed."); }
+      if (line.type === "result") {
+        const result: TurnResult = { text: typeof line.result === "string" ? line.result : "",
+          isError: line.is_error === true, apiError: typeof line.api_error === "string" ? line.api_error : null,
+          costUsd: typeof line.total_cost_usd === "number" && Number.isFinite(line.total_cost_usd) ? line.total_cost_usd : null,
+          modelUsage: line.modelUsage ?? null };
+        this.results.push(result);
+        try { this.onResult?.(result, line); } catch { this.log("A result handler failed."); }
+      }
+    });
+  }
+
+  get pid() { return this.child.pid; }
+  get alive() { return !this.done; }
+  get accepting() { return this.inputOpen && !this.done; }
+
+  /** One user message; false when the session no longer takes input. */
+  send(text: string): boolean {
+    if (!this.accepting) return false;
+    this.child.stdin!.write(JSON.stringify({ type: "user", message: { role: "user", content: text } }) + "\n");
+    return true;
+  }
+
+  /** No more input: the session finishes its queued turns and exits. */
+  endInput() {
+    if (!this.inputOpen) return;
+    this.inputOpen = false;
+    this.child.stdin!.end();
+  }
+
+  private signal(signal: NodeJS.Signals) {
+    const pid = this.child.pid;
+    if (pid === undefined) return;
+    try { process.kill(-pid, signal); } catch { /* the group is gone */ }
+  }
+
+  /** Cancel: SIGINT to the group, SIGTERM after half the grace, SIGKILL after the grace; resolves on exit. */
+  async stop(graceMs: number): Promise<Exit> {
+    this.inputOpen = false;
+    this.signal("SIGINT");
+    const timers = [setTimeout(() => this.signal("SIGTERM"), graceMs / 2), setTimeout(() => this.signal("SIGKILL"), graceMs)];
+    try { return await this.exited; } finally { for (const timer of timers) clearTimeout(timer); this.kill(); }
+  }
+
+  /** SIGKILL the whole process group (the session and anything it left running). */
+  kill() {
+    this.inputOpen = false;
+    this.signal("SIGKILL");
+  }
+}

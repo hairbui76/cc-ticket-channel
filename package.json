@@ -6,6 +6,7 @@
     "broker": "bun ts/broker.ts",
     "typecheck": "tsc --noEmit",
     "codex-worker": "bun ts/codex-worker.ts",
+    "claude-worker": "bun ts/claude-worker.ts",
     "gemini-worker": "bun ts/gemini-worker.ts"
   },
   "dependencies": {

@@ -1,0 +1,681 @@
+// Claude worker: runs each ticket in a fresh headless Claude Code session (ts/claude-headless.ts)
+// and holds the broker pin like the Codex worker. Goal 7 contract:
+// 1. a new session per ticket; operator chat during a ticket goes to that session (stream-json
+//    input); chat while idle starts a fresh chat-only session, kept for follow-ups until it has
+//    been idle for --chat-idle seconds (default 1800) or a ticket starts;
+// 2. SIGTERM/SIGINT: stop claiming, cancel the running session (grace, then SIGKILL of its process
+//    group), report the ticket failed "worker stopped", POST /v1/session/release (best effort, 5 s),
+//    exit 0. A reset (close 4000) exits 3 and a pinned-out 409 exits 4, as for Codex;
+// 3. every session runs in its own process group, killed when its ticket or chat ends;
+// 4/5. model config: applies "next_turn" (each new session starts with the desired model and
+//    effort), with the Opus and Sonnet subagents reported and passed to every session.
+// Auth for Claude Code is the CLAUDE_CODE_OAUTH_TOKEN the launcher sets: it is passed through to the
+// sessions and never read, printed or changed here; nothing ever logs in or out. Sessions run with
+// CLAUDE_CONFIG_DIR = a worker-owned directory (--claude-home, default <state-dir>/claude-worker-home)
+// whose settings.json the worker writes, so no session loads the user's plugins, hooks or status line.
+import { randomUUID } from "node:crypto";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { createConnection } from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { parseArgs } from "node:util";
+import WebSocket from "ws";
+import { accountLabel, fileAccount } from "./account";
+import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
+import { ClaudeProcess, ClaudeUsage, type ModelOption, type Totals, type TurnResult, addTotals, claudeModels, headlessArgs,
+  prepareClaudeHome, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
+import { DEFAULT_QUOTA_TTL_MINUTES } from "./gemini-usage";
+import { type Billing, TokenQueue } from "./token-queue";
+
+export type Options = {
+  actor: string;
+  broker: URL;
+  socket?: string;
+  cwd: string;
+  /** Seconds a ticket may run. */
+  timeout: number;
+  claude: string;
+  key: string;
+  stateDir: string;
+  /** The sessions' CLAUDE_CONFIG_DIR (prepareClaudeHome), never the user's ~/.claude. */
+  claudeHome: string;
+  account?: string;
+  /** Milliseconds: an idle chat session is dropped after this long without a message. */
+  chatIdle: number;
+  /** Milliseconds between SIGINT and SIGKILL when a session is cancelled. */
+  grace: number;
+  usageHeartbeat: number;
+  quotaTtl: number;
+  /** Extra arguments for every session (--claude-arg, repeatable). */
+  extra: string[];
+};
+
+const SESSION_ID = randomUUID();
+const CLIENT = "claude-worker";
+const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+const modelRequestId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+/** The broker closes the WebSocket with this code when the operator resets the worker's session pin. */
+const CLOSE_SESSION_RESET = 4000;
+const PINNED = "pinned to another session";
+export const EXIT_SESSION_RESET = 3;
+export const EXIT_PINNED_ELSEWHERE = 4;
+/** The broker sends a stop to non-autonomous clients as this operator message (until it knows claude-worker). */
+const STOP_MESSAGE = /^Operator asks you to stop work on ([A-Za-z0-9][A-Za-z0-9._-]{0,79})$/;
+const STOPPED = "worker stopped";
+
+type SessionEnd = "reset" | "pinned";
+type Job = { id: string; process?: ClaudeProcess; stop: boolean; timedOut: boolean; ended?: SessionEnd };
+type Chat = { process: ClaudeProcess; timer?: ReturnType<typeof setTimeout> };
+
+const report = (message: string) => console.error(`[ticket-claude] ${message}`);
+
+function brokerError(text: string) {
+  try {
+    const data: unknown = JSON.parse(text);
+    if (isObject(data) && typeof data.error === "string") return data.error;
+  } catch { /* not JSON */ }
+  return text.slice(0, 200);
+}
+
+/**
+ * The sessions' environment: the worker's own without the broker settings (TICKET_*), and with
+ * CLAUDE_CONFIG_DIR set to the worker-owned config directory, so no session reads the user's
+ * ~/.claude (its plugins, hooks, status line or stored login).
+ */
+export function sessionEnv(env: Record<string, string | undefined>, claudeHome: string): Record<string, string> {
+  return { ...Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] =>
+    entry[1] !== undefined && !entry[0].startsWith("TICKET_") && entry[0] !== "CLAUDECODE")), CLAUDE_CONFIG_DIR: claudeHome };
+}
+
+/** Subscription unless Claude Code runs on an API key (ANTHROPIC_API_KEY). */
+export function claudeBilling(env: Record<string, string | undefined> = process.env): Billing {
+  return env.ANTHROPIC_API_KEY ? "api_key" : "subscription";
+}
+
+function config(): Options | undefined {
+  const env = process.env;
+  const { values } = parseArgs({ args: Bun.argv.slice(2), options: {
+    actor: { type: "string", default: env.TICKET_ACTOR },
+    broker: { type: "string", default: env.TICKET_BROKER ?? "http://127.0.0.1:8765" },
+    "token-file": { type: "string", default: env.TICKET_TOKEN_FILE },
+    socket: { type: "string", default: env.TICKET_SOCKET },
+    cwd: { type: "string" }, claude: { type: "string", default: "claude" },
+    "state-dir": { type: "string" },
+    "claude-home": { type: "string" },
+    timeout: { type: "string", default: "1800" },
+    "chat-idle": { type: "string", default: "1800" },
+    "stop-grace": { type: "string", default: "5" },
+    "usage-heartbeat": { type: "string", default: "900" },
+    "claude-arg": { type: "string", multiple: true },
+    help: { type: "boolean" },
+  } });
+  if (values.help) {
+    console.log("Usage: bun ts/claude-worker.ts --actor ID --cwd PROJECT [--broker URL] [--token-file PATH] [--socket PATH] "
+      + "[--claude COMMAND] [--timeout SECONDS] [--chat-idle SECONDS] [--stop-grace SECONDS] [--state-dir DIR] [--claude-home DIR] "
+      + "[--usage-heartbeat SECONDS] [--claude-arg ARG ...]\n"
+      + "Claude Code authenticates with CLAUDE_CODE_OAUTH_TOKEN (or ANTHROPIC_API_KEY) from the environment.");
+    return;
+  }
+  const { actor } = values;
+  if (!actor || !actorId.test(actor)) throw new Error("Set a registered worker ID, for example B");
+  const broker = new URL(values.socket ? "http://localhost" : values.broker);
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(broker.hostname);
+  if ((broker.protocol !== "https:" && !(broker.protocol === "http:" && loopback)) ||
+      broker.username || broker.password || broker.search || broker.hash) {
+    throw new Error("Use a local HTTP or remote HTTPS broker without credentials, query or fragment");
+  }
+  broker.pathname = broker.pathname.replace(/\/+$/, "") + "/";
+  const seconds = (name: string, value: string | undefined, max: number) => {
+    const number = Number(value);
+    if (!Number.isFinite(number) || number <= 0 || number > max) throw new Error(`Expected --${name} between 0 and ${max} seconds`);
+    return number * 1000;
+  };
+  const timeout = seconds("timeout", values.timeout, 2_147_483) / 1000;
+  const claude = Bun.which(values.claude);
+  if (!values.cwd || !statSync(values.cwd).isDirectory() || !claude) {
+    throw new Error("Provide an existing --cwd and an installed Claude Code CLI (--claude)");
+  }
+  const key = readFileSync(values["token-file"] ?? join(homedir(), ".ticket-channel", actor + ".token"), "ascii").trim();
+  if (!/^[!-~]+$/.test(key)) throw new Error("Expected a nonempty Bearer token");
+  if (env.TICKET_ACCOUNT && !accountLabel(env.TICKET_ACCOUNT)) {
+    report("TICKET_ACCOUNT is not 1..200 printable ASCII characters; not sending X-Ticket-Account");
+  }
+  const ttl = Number(env.TICKET_CLAUDE_QUOTA_TTL_MINUTES ?? DEFAULT_QUOTA_TTL_MINUTES);
+  if (!Number.isFinite(ttl) || ttl <= 0 || ttl > 7 * 1440) throw new Error("TICKET_CLAUDE_QUOTA_TTL_MINUTES must be 1..10080 minutes");
+  const stateDir = values["state-dir"] ?? join(homedir(), ".ticket-channel");
+  return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, claude, key, stateDir,
+    claudeHome: prepareClaudeHome(values["claude-home"] ?? join(stateDir, "claude-worker-home")),
+    account: env.TICKET_ACCOUNT ? accountLabel(env.TICKET_ACCOUNT) : fileAccount(env, actor, report),
+    chatIdle: seconds("chat-idle", values["chat-idle"], 86400), grace: seconds("stop-grace", values["stop-grace"], 60),
+    usageHeartbeat: seconds("usage-heartbeat", values["usage-heartbeat"], 86400), quotaTtl: ttl * 60_000,
+    extra: values["claude-arg"] ?? [] };
+}
+
+export class Worker {
+  private queue: string[] = [];
+  private pending = new Set<string>();
+  private processing?: Promise<void>;
+  private serial: Promise<void> = Promise.resolve();
+  private seenMessages = new Set<string>();
+  private job?: Job;
+  private chat?: Chat;
+  private ended?: SessionEnd;
+  /** Set on SIGTERM/SIGINT: claim nothing more, finish the running ticket as "worker stopped". */
+  private stopping = false;
+  exitCode = 0;
+  private abort = new AbortController();
+  private signal = this.abort.signal;
+  private readonly tokens: TokenQueue;
+  readonly usage: ClaudeUsage;
+  private readonly models: ModelOption[] = claudeModels();
+  private desired: { model: string | null; effort: string | null } = { model: null, effort: null };
+  private appliedRequest: string | null = null;
+  private lastModel: string | null = null;
+  private usageSent?: string;
+  private heartbeat?: ReturnType<typeof setInterval>;
+  private ws?: WebSocket;
+  private readonly billing: Billing;
+  /** The last cumulative cost seen per session (API-key billing only), in micro-USD. */
+  private costs = new Map<string, number>();
+
+  constructor(private options: Options, private env: Record<string, string | undefined> = process.env) {
+    this.billing = claudeBilling(env);
+    this.usage = new ClaudeUsage(Date.now, options.quotaTtl, env);
+    this.tokens = new TokenQueue({
+      broker: options.broker, socket: options.socket, billing: this.billing,
+      costSource: this.billing === "api_key" ? "client" : null, log: report,
+      state: { path: join(options.stateDir, `${options.actor}.claude-worker`), actor: options.actor, account: options.account },
+      authorize: () => ({ headers: this.headers() }),
+      onPinned: () => this.endSession("pinned"),
+    });
+  }
+
+  private headers() {
+    return { Authorization: "Bearer " + this.options.key, "X-Ticket-Actor": this.options.actor,
+      "X-Ticket-Client": CLIENT, "X-Ticket-Session": SESSION_ID };
+  }
+
+  /** A broker tool call, retried on network and server errors until the worker is told to quit. */
+  private async operation(tool: string, payload: Record<string, unknown>, once = false): Promise<Record<string, unknown>> {
+    let delay = 1000;
+    while (true) {
+      if (this.ended) throw new RequestError(409, `Session ended (${this.ended}); not calling the broker`);
+      if (this.signal.aborted) throw new Error("worker exiting");
+      try {
+        const response = await fetch(new URL("v1/tools/" + tool, this.options.broker), {
+          method: "POST", headers: { ...this.headers(), "content-type": "application/json" },
+          body: JSON.stringify(payload), redirect: "error", unix: this.options.socket,
+          signal: AbortSignal.any([this.signal, AbortSignal.timeout(once ? 5000 : 15000)]),
+        });
+        if (!response.ok) {
+          const error = brokerError(await response.text());
+          if (response.status === 409 && error.includes(PINNED)) {
+            this.endSession("pinned", error);
+            throw new RequestError(409, error);
+          }
+          if (![408, 429].includes(response.status) && response.status < 500) throw new RequestError(response.status, error);
+          throw new Error(`Broker returned HTTP ${response.status}`);
+        }
+        const data: unknown = await response.json();
+        if (!isObject(data)) throw new Error("Invalid broker response");
+        return data;
+      } catch (error) {
+        if (error instanceof RequestError || once) throw error;
+        if (this.signal.aborted) throw error;
+        report(`${tool} interrupted. Retrying.`);
+      }
+      await sleep(delay, undefined, { signal: this.signal });
+      delay = Math.min(delay * 2, 20000);
+    }
+  }
+
+  private async post(path: "usage" | "model-config" | "session/release", body: unknown): Promise<number> {
+    if (this.ended) return 0;
+    const response = await fetch(new URL(`v1/${path}`, this.options.broker), {
+      method: "POST", headers: { ...this.headers(), "content-type": "application/json" }, body: JSON.stringify(body),
+      redirect: "error", unix: this.options.socket, signal: AbortSignal.timeout(path === "session/release" ? 5000 : 15000),
+    });
+    const text = await response.text();
+    if (response.status === 409 && brokerError(text).includes(PINNED)) this.endSession("pinned", brokerError(text));
+    return response.status;
+  }
+
+  private reply(body: string, ticket?: string) {
+    if (this.ended) return Promise.resolve();
+    return this.operation("reply", ticket ? { body, ticket_id: ticket } : { body }, this.stopping).then(() => {});
+  }
+
+  private async finish(id: string, status: "done" | "failed", result: string) {
+    const text = Array.from(result.trim() || (status === "done" ? "Done." : "Failed.")).slice(0, 12000).join("");
+    await this.operation("finish_task", { id, status, result: text }, this.stopping);
+    report(`Reported ticket ${id} as ${status}`);
+  }
+
+  // ---------- usage and model config ----------
+
+  private reportUsage(force = false) {
+    const body = this.usage.body();
+    const key = JSON.stringify({ ...body, observed_at: null });
+    if (!force && key === this.usageSent) return;
+    this.usageSent = key;
+    this.post("usage", body).catch(() => { this.usageSent = undefined; });
+  }
+
+  /** The model-config report: what the next session starts with, the models, and the subagents. */
+  modelReport() {
+    return { current: { model: this.desired.model ?? this.lastModel, effort: this.desired.effort },
+      models: this.models, applies: "next_turn" as const, applied_request_id: this.appliedRequest,
+      subagents: subagentReport(), observed_at: new Date().toISOString() };
+  }
+
+  private reportModels() {
+    this.post("model-config", this.modelReport()).catch(() => report("Could not report the model configuration."));
+  }
+
+  private validChoice(model: string | null, effort: string | null): boolean {
+    if (model !== null && !this.models.some(entry => entry.id === model)) return false;
+    if (effort === null) return true;
+    return model === null ? this.models.some(entry => entry.efforts.includes(effort))
+      : this.models.find(entry => entry.id === model)!.efforts.includes(effort);
+  }
+
+  private applyModelPush(event: Record<string, unknown>) {
+    const text = (value: unknown) => typeof value === "string" && /^[\x20-\x7e]{1,100}$/.test(value) ? value : null;
+    const model = text(event.model), effort = text(event.effort);
+    if ((event.model !== null && model === null) || (event.effort !== null && effort === null)
+        || typeof event.request_id !== "string" || !modelRequestId.test(event.request_id) || !this.validChoice(model, effort)) {
+      report("Ignoring invalid model configuration from the broker.");
+    } else {
+      this.desired = { model, effort };
+      this.appliedRequest = event.request_id;
+      report(`Next sessions use model ${model ?? "default"}, effort ${effort ?? "default"}`);
+    }
+    this.reportModels();
+  }
+
+  // ---------- sessions ----------
+
+  /** Start a fresh session; ticket null for chat. Its tokens, usage and cost flow to the broker. */
+  private startSession(ticket: string | null): ClaudeProcess {
+    const sessionId = randomUUID();
+    const args = headlessArgs({ sessionId, model: this.desired.model, effort: this.desired.effort, extra: this.options.extra });
+    const process = new ClaudeProcess(sessionId, this.options.claude, args, this.options.cwd,
+      sessionEnv(this.env, this.options.claudeHome), report);
+    // Per-message events by model, so that the session's remainder never counts them again.
+    const reported = new Map<string, Totals>();
+    void process.exited.then(() => {
+      for (const event of remainderEvents(process.results.at(-1)?.modelUsage, reported, sessionId, ticket)) this.tokens.enqueue(event);
+    });
+    process.onLine = line => {
+      if (line.type === "system" && line.subtype === "init" && typeof line.model === "string" && line.model !== this.lastModel) {
+        this.lastModel = line.model;
+        this.reportModels();
+      }
+      if (line.type === "rate_limit_event" && this.usage.rateLimit(line.rate_limit_info)) this.reportUsage(true);
+      if (line.type === "assistant" && line.error) {
+        const message = isObject(line.message) && Array.isArray(line.message.content)
+          ? line.message.content.map(part => isObject(part) && typeof part.text === "string" ? part.text : "").join(" ") : "";
+        if (this.usage.failed(line.error, message)) this.reportUsage(true);
+      }
+      const event = tokenEventOf(line, sessionId, ticket);
+      if (event) {
+        addTotals(reported, event);
+        this.tokens.enqueue(event);
+      }
+    };
+    process.onResult = result => {
+      if (!result.isError && this.usage.succeeded()) this.reportUsage(true);
+      this.recordCost(sessionId, result, ticket);
+    };
+    return process;
+  }
+
+  /** API-key billing: the session's cumulative total_cost_usd, sent as deltas (contract amendment B). */
+  private recordCost(session: string, result: TurnResult, ticket: string | null) {
+    if (this.billing !== "api_key" || result.costUsd === null) return;
+    const micros = Math.round(result.costUsd * 1_000_000);
+    const last = this.costs.get(session) ?? 0;
+    if (micros <= last) return;
+    this.costs.set(session, micros);
+    this.tokens.enqueue({ key: `${session}:cost:${micros}`, at: new Date().toISOString(), model: null, input: null,
+      cached_input: null, cache_creation: null, output: null, reasoning: null, cost_usd: (micros - last) / 1_000_000, ticket_id: ticket });
+  }
+
+  /** Runs one ticket in its own session and reports it. */
+  private async runTicket(id: string, body: string) {
+    const job: Job = { id, stop: false, timedOut: false };
+    this.job = job;
+    this.dropChat("a ticket started");
+    const process = this.startSession(id);
+    job.process = process;
+    // A turn's result ends the ticket once nothing more is queued: closing stdin lets Claude Code
+    // finish what it already read (a chat message just sent included) and exit.
+    process.onResult = (original => (result: TurnResult, line: Record<string, unknown>) => {
+      original?.(result, line);
+      const queued = typeof line.queued_turn_count === "number" ? line.queued_turn_count : 0;
+      if (queued <= 0) process.endInput();
+    })(process.onResult);
+    process.send(body);
+    const timer = setTimeout(() => { job.timedOut = true; void process.stop(this.options.grace); }, this.options.timeout * 1000);
+    let exit;
+    try { exit = await process.exited; }
+    finally { clearTimeout(timer); process.kill(); }
+    this.job = undefined;
+    const last = process.results.at(-1);
+    if (job.ended) {
+      report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
+    } else if (this.stopping && job.stop) {
+      await this.finish(id, "failed", STOPPED);
+    } else if (job.stop) {
+      await this.finish(id, "failed", "Stopped by operator");
+      await this.reply(`Stopped ticket ${id}: its Claude session was cancelled and the ticket reported as failed.`, id);
+    } else if (job.timedOut) {
+      await this.finish(id, "failed", `Timed out after ${this.options.timeout} s; the Claude session was killed. `
+        + "Inspect the workspace before retrying.");
+    } else if (last && !last.isError) {
+      await this.finish(id, "done", last.text);
+    } else if (last) {
+      await this.finish(id, "failed", `Claude Code error${last.apiError ? ` (${last.apiError})` : ""}: ${last.text || "no result"}. `
+        + "Inspect the workspace before retrying.");
+    } else {
+      await this.finish(id, "failed", `Claude Code exited (${exit.signal ?? `code ${exit.code}`}) without a result. `
+        + "Inspect the workspace before retrying.");
+    }
+  }
+
+  private async processQueue() {
+    while (this.queue.length && !this.signal.aborted && !this.stopping && !this.ended) {
+      const id = this.queue.shift()!;
+      try {
+        const claim = await this.operation("claim_task", { id });
+        if (claim.claimed_now !== true || typeof claim.body !== "string") {
+          report(`Ticket ${id} was already claimed or finished`);
+          continue;
+        }
+        if (this.ended) break;
+        if (this.stopping) {
+          await this.finish(id, "failed", STOPPED);
+          break;
+        }
+        await this.runTicket(id, claim.body);
+      } catch (error) {
+        if (this.signal.aborted) break;
+        report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);
+      } finally {
+        this.pending.delete(id);
+      }
+    }
+  }
+
+  // ---------- operator chat and stop ----------
+
+  private dropChat(why: string) {
+    const chat = this.chat;
+    if (!chat) return;
+    this.chat = undefined;
+    clearTimeout(chat.timer);
+    chat.process.endInput();
+    // A chat session that is answering is cancelled; an idle one exits on its own (or is killed).
+    void chat.process.stop(this.options.grace);
+    report(`Chat session dropped: ${why}`);
+  }
+
+  private async onMessage(body: string, ticket: string | undefined, messageId: string) {
+    const job = this.job;
+    if (job) {
+      if (ticket && ticket !== job.id) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to deliver.`, ticket);
+      if (job.stop) return this.reply(`Ticket ${job.id} is being stopped; message not delivered.`, job.id);
+      return this.reply(job.process?.send(body) ? `Message delivered to ticket ${job.id}'s session.`
+        : `Ticket ${job.id} is finishing; message not delivered.`, job.id);
+    }
+    if (this.stopping) return this.reply("This worker is stopping; message not delivered.", ticket);
+    let chat = this.chat;
+    if (!chat || !chat.process.accepting) {
+      const process = this.startSession(null);
+      chat = { process };
+      this.chat = chat;
+      const current = chat;
+      const original = process.onResult;
+      process.onResult = (result, line) => {
+        original?.(result, line);
+        void this.reply(result.text.trim() || (result.isError ? "The chat session reported an error." : "(no answer)"))
+          .catch(() => report(`Could not deliver the chat answer to message ${messageId}`));
+      };
+      void process.exited.then(() => { process.kill(); if (this.chat === current) { clearTimeout(current.timer); this.chat = undefined; } });
+    }
+    clearTimeout(chat.timer);
+    const current = chat;
+    chat.timer = setTimeout(() => { if (this.chat === current) this.dropChat("idle"); }, this.options.chatIdle);
+    if (!chat.process.send(body)) await this.reply("The chat session ended; message not delivered.", ticket);
+  }
+
+  private async onStop(ticket: string) {
+    const job = this.job;
+    if (job?.id !== ticket) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to stop.`, ticket);
+    if (job.stop) return;
+    job.stop = true;
+    report(`Stopping ticket ${ticket}`);
+    await job.process?.stop(this.options.grace);
+  }
+
+  private serialize(task: () => Promise<void>) {
+    this.serial = this.serial.then(task).catch(error => {
+      if (!this.signal.aborted) report(`Operator request: ${error instanceof Error ? error.message : "failed"}`);
+    });
+  }
+
+  private consume(ws: WebSocket, data: WebSocket.RawData) {
+    let event: unknown;
+    try { event = JSON.parse(data.toString()); } catch { return; }
+    if (!isObject(event) || this.ended) return;
+    if (event.kind === "usage_refresh") return this.reportUsage(true);
+    if (event.kind === "model_config") return this.applyModelPush(event);
+    if (event.kind === "stop" && typeof event.ticket_id === "string" && ticketId.test(event.ticket_id)) {
+      const ticket = event.ticket_id;
+      report(`Operator asked to stop ticket ${ticket}`);
+      // A stop must not wait behind a chat message, so it bypasses the queue.
+      void this.onStop(ticket).catch(() => {});
+      return;
+    }
+    if (event.kind === "message") {
+      const messageId = typeof event.message_id === "number" || typeof event.message_id === "string" ? String(event.message_id) : undefined;
+      if (!messageId || this.seenMessages.has(messageId)) return;
+      this.seenMessages.add(messageId);
+      if (this.seenMessages.size > 1024) this.seenMessages.delete(this.seenMessages.values().next().value!);
+      if (event.peer !== this.options.actor || event.sender !== "operator" || event.note === true || typeof event.body !== "string") return;
+      const ticket = typeof event.ticket_id === "string" && ticketId.test(event.ticket_id) ? event.ticket_id : undefined;
+      const stop = STOP_MESSAGE.exec(event.body);
+      if (stop) {
+        void this.onStop(stop[1]).catch(() => {});
+        return;
+      }
+      const body = event.body;
+      report(`Operator message ${messageId}${ticket ? ` about ticket ${ticket}` : ""}`);
+      this.serialize(() => this.onMessage(body, ticket, messageId));
+      return;
+    }
+    if (event.worker !== this.options.actor || typeof event.id !== "string" || !ticketId.test(event.id) || this.pending.has(event.id)) return;
+    if (event.kind === "recover") {
+      report(`Ticket ${event.id} was already claimed by an earlier session. Inspect its workspace before retrying.`);
+    } else if (event.kind === "assigned" && !this.stopping) {
+      if (this.queue.length >= 128) return ws.close(1013, "Reconnect to replay queued events");
+      this.pending.add(event.id);
+      this.queue.push(event.id);
+      this.processing ??= this.processQueue().finally(() => { this.processing = undefined; });
+    }
+  }
+
+  private async connect(): Promise<void> {
+    const url = new URL("v1/events", this.options.broker);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    const socketPath = this.options.socket;
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(url, {
+        headers: { ...this.headers(), "X-Ticket-Capabilities": "usage-refresh, model-config",
+          ...this.options.account ? { "X-Ticket-Account": this.options.account } : {} },
+        handshakeTimeout: 15000, maxPayload: 65536,
+        ...(socketPath ? { createConnection: () => createConnection(socketPath) } : {}),
+      });
+      this.ws = ws;
+      const stop = () => ws.terminate();
+      this.signal.addEventListener("abort", stop, { once: true });
+      let ping: ReturnType<typeof setInterval> | undefined;
+      let waiting = false;
+      ws.on("open", () => {
+        report(`Connected as ${this.options.actor}`);
+        this.tokens.start();
+        this.reportModels();
+        this.reportUsage(true);
+        ping = setInterval(() => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          if (waiting) ws.terminate();
+          else { waiting = true; ws.ping(); }
+        }, 20000);
+      });
+      ws.on("pong", () => { waiting = false; });
+      ws.on("message", data => this.consume(ws, data));
+      ws.on("unexpected-response", (_request, response) => {
+        const status = response.statusCode;
+        let text = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk: string) => { if (text.length < 4096) text += chunk; });
+        response.once("end", () => {
+          if (status === 409 && brokerError(text).includes(PINNED)) this.endSession("pinned", brokerError(text));
+          ws.terminate();
+          reject(new Error(`Broker connection returned HTTP ${status}`));
+        });
+      });
+      ws.on("error", reject);
+      ws.on("close", code => {
+        if (code === CLOSE_SESSION_RESET) this.endSession("reset");
+        clearInterval(ping);
+        if (this.ws === ws) this.ws = undefined;
+        this.signal.removeEventListener("abort", stop);
+        resolve();
+      });
+    });
+  }
+
+  /** The broker ended this session (reset or pinned out): cancel everything, call nothing, exit 3 or 4. */
+  private endSession(kind: SessionEnd, detail?: string) {
+    if (this.ended) return;
+    this.ended = kind;
+    this.tokens.stop(true);
+    this.exitCode = kind === "reset" ? EXIT_SESSION_RESET : EXIT_PINNED_ELSEWHERE;
+    report(kind === "reset"
+      ? "Session was reset by the operator. Not reconnecting; restart the worker to pin a new session."
+      : `${detail ?? `${this.options.actor} is ${PINNED}`}. Not retrying; reset the session from the dashboard, then restart the worker.`);
+    this.queue.length = 0;
+    if (this.job) {
+      this.job.ended = kind;
+      this.job.stop = true;
+      void this.job.process?.stop(this.options.grace);
+    }
+    this.dropChat("the session ended");
+    void this.drain().then(() => this.abort.abort());
+  }
+
+  /** Waits (at most 20 s) for the running ticket and operator requests to settle. */
+  private async drain() {
+    const limit = new AbortController();
+    await Promise.race([Promise.allSettled([this.processing, this.serial]),
+      sleep(20000, undefined, { signal: limit.signal }).catch(() => {})]);
+    limit.abort();
+  }
+
+  /**
+   * SIGTERM/SIGINT (contract 2): claim nothing more, cancel the running session, report its ticket
+   * failed "worker stopped", release the pin (best effort, 5 s), and exit 0.
+   */
+  async shutdown() {
+    if (this.stopping || this.ended) return;
+    this.stopping = true;
+    report("Stopping: no new tickets.");
+    this.queue.length = 0;
+    if (this.job) {
+      this.job.stop = true;
+      void this.job.process?.stop(this.options.grace);
+    }
+    this.dropChat("the worker is stopping");
+    await this.drain();
+    this.tokens.stop();
+    try {
+      const status = await this.post("session/release", {});
+      report(status === 200 ? "Released the session." : `Session release answered HTTP ${status}.`);
+    } catch {
+      report("Could not release the session.");
+    }
+    this.abort.abort();
+  }
+
+  async run() {
+    this.heartbeat = setInterval(() => {
+      if (this.usage.expire()) this.reportUsage(true);
+      else this.reportUsage();
+    }, Math.min(this.options.usageHeartbeat, 60_000));
+    let delay = 1000;
+    try {
+      while (!this.signal.aborted && !this.ended) {
+        const started = performance.now();
+        try { await this.connect(); }
+        catch (error) { if (!this.signal.aborted) report(error instanceof Error ? error.message : "Broker disconnected"); }
+        if (performance.now() - started > 20000) delay = 1000;
+        if (this.ended || this.signal.aborted) break;
+        try { await sleep(delay, undefined, { signal: this.signal }); } catch { break; }
+        delay = Math.min(delay * 2, 20000);
+      }
+    } finally {
+      clearInterval(this.heartbeat);
+      await this.processing;
+      await this.serial;
+      // Nothing a session started outlives the worker.
+      this.job?.process?.kill();
+      this.chat?.process.kill();
+    }
+  }
+
+  get signalled() { return this.signal; }
+}
+
+/** Refuse to run as the coordinator (GET /v1/me); start anyway when the broker cannot be asked. */
+async function checkWorkerRole(options: Options) {
+  let coordinator = DEFAULT_COORDINATOR;
+  let role: unknown;
+  try {
+    const response = await fetch(new URL("v1/me", options.broker), {
+      headers: { Authorization: "Bearer " + options.key, "X-Ticket-Actor": options.actor }, redirect: "error",
+      unix: options.socket, signal: AbortSignal.timeout(15000),
+    });
+    if (response.ok) {
+      const data: unknown = await response.json();
+      if (isObject(data) && typeof data.coordinator === "string") ({ coordinator, role } = data);
+    } else {
+      await response.body?.cancel();
+      if (response.status !== 404) return report(`Could not check this worker's role (HTTP ${response.status}); starting anyway.`);
+    }
+  } catch {
+    return report("Could not reach the broker to check this worker's role; starting anyway.");
+  }
+  if (role === "coordinator" || options.actor === coordinator) {
+    throw new Error(`${options.actor} is the broker's coordinator; a Claude worker must run as a worker`);
+  }
+}
+
+if (import.meta.main) {
+  try {
+    const options = config();
+    if (options) {
+      await checkWorkerRole(options);
+      const worker = new Worker(options);
+      const stop = () => { void worker.shutdown(); };
+      process.once("SIGINT", stop);
+      process.once("SIGTERM", stop);
+      await worker.run();
+      process.exitCode = worker.exitCode;
+    }
+  } catch (error) {
+    report(error instanceof Error ? error.message : "Worker failed");
+    process.exitCode = 1;
+  }
+}
