@@ -578,7 +578,7 @@ describe("usage refresh end to end", () => {
       await until(async () => (await usageOf("S"))?.source === "codex-app-server", "S's first report");
       const sessions = await api("GET", "/api/sessions");
       expect(sessions.find((p: any) => p.actor === "R").capabilities).toEqual(["model-config", "usage-refresh"]);
-      expect(sessions.find((p: any) => p.actor === "S").capabilities).toEqual(["model-config", "usage-refresh"]);
+      expect(sessions.find((p: any) => p.actor === "S").capabilities).toEqual(["ask-master", "model-config", "ticket-model", "usage-refresh"]);
       expect(sessions.find((p: any) => p.actor === "O").capabilities).toEqual([]);
       const receivedR = (await usageOf("R")).received_at;
       const readsBefore = codexRequests("account/rateLimits/read").length;

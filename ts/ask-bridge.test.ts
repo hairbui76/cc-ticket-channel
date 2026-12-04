@@ -4,7 +4,7 @@ import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  AskBridge, CALLBACK_GRACE_MS, FRAME_LIMIT, STOP_TEXT, timeoutText, type AskCallbacks, type AskOutcome,
+  AskBridge, AskCore, CALLBACK_GRACE_MS, FRAME_LIMIT, STOP_TEXT, timeoutText, toolRequest, type AskCallbacks, type AskOutcome,
 } from "./ask-bridge";
 import { ASK_MASTER_DESCRIPTION } from "./ask-relay";
 
@@ -305,5 +305,47 @@ describe("ask relay", () => {
       unconfigured.child.stdin.end();
       await unconfigured.child.exited;
     }
+  });
+});
+
+describe("AskCore (socket-less, for App Server dynamic tools)", () => {
+  test("applies the same budget and texts without a socket", async () => {
+    const { calls, callbacks } = fakeCallbacks(call => ({ question_id: 5, answer: call.op === "ask" ? null : "Yes" }));
+    const core = new AskCore(callbacks);
+    expect(await core.handle({ op: "ask", question: "q" })).toEqual({ ok: false, error: "no ticket is running in this session" });
+    // A Codex ticket of 30 minutes: at most 10 minutes of waiting in total.
+    core.startJob({ ticketId: "t-1", timeoutSeconds: 1800 });
+    expect(await core.handle({ op: "ask", question: " q ", wait_seconds: 900 }))
+      .toEqual({ ok: true, answered: false, question_id: "5", text: timeoutText("5") });
+    expect(calls[0]).toMatchObject({ op: "ask", ticketId: "t-1", question: "q", wait: 600 });
+    expect(await core.handle({ op: "check", question_id: 5 })).toEqual({ ok: true, answered: true, question_id: "5",
+      text: "Answer from master (question 5):\nYes" });
+    core.shut();
+    expect(await core.handle({ op: "check", question_id: 5 })).toEqual({ ok: false, error: STOP_TEXT });
+  });
+
+  test("endJob() answers a waiting call with the stop text", async () => {
+    const { callbacks } = fakeCallbacks(call => new Promise(resolve => call.signal.addEventListener("abort",
+      () => resolve({ question_id: 1, answer: null }))));
+    const core = new AskCore(callbacks);
+    core.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
+    const pending = core.handle({ op: "ask", question: "q", wait_seconds: 60 });
+    await Bun.sleep(20);
+    core.endJob();
+    expect(await pending).toEqual({ ok: false, error: STOP_TEXT });
+  });
+
+  test("toolRequest takes only the tool's own arguments", () => {
+    expect(toolRequest("ask_master", { question: "q", wait_seconds: 5, extra: "x", nonce: "n" }))
+      .toEqual({ op: "ask", question: "q", wait_seconds: 5 });
+    expect(toolRequest("check_answer", { question_id: 3, op: "ask" })).toEqual({ op: "check", question_id: 3 });
+    expect(toolRequest("shell", { command: "ls" })).toBeNull();
+  });
+
+  test("an AskBridge closes its socket even after shut()", async () => {
+    const { bridge } = await makeBridge(() => ({ question_id: 1, answer: null }));
+    bridge.shut();
+    await bridge.close();
+    expect(existsSync(bridge.socketPath)).toBe(false);
   });
 });

@@ -1,7 +1,8 @@
-// The adapter side of ask_master (Goal 12): a per-session Unix socket that the agent's ask-relay MCP server
-// (ts/ask-relay.ts) talks to. The bridge fills in the running ticket, enforces the wait budget and calls an
-// injected callback, which becomes the broker op. Only a question, a question ID and an answer pass through it:
-// never a secret or the broker token. The relay proves itself with a per-session 128-bit nonce.
+// The adapter side of ask_master (Goal 12). AskCore is the socket-less part: it fills in the running ticket,
+// enforces the wait budget and calls an injected callback, which becomes the broker op; the Codex worker calls it
+// in process for its App Server dynamic tools. AskBridge adds a per-session Unix socket that the agent's ask-relay
+// MCP server (ts/ask-relay.ts) talks to; the relay proves itself with a per-session 128-bit nonce. Only a
+// question, a question ID and an answer pass through either: never a secret or the broker token.
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, rmSync, rmdirSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
@@ -39,12 +40,14 @@ export type AskCallbacks = {
   /** Read or wait up to waitSeconds for the answer to an earlier question. */
   check(questionId: string, waitSeconds: number, signal: AbortSignal): Promise<AskOutcome>;
 };
-export type AskBridgeOptions = AskCallbacks & {
+export type AskCoreOptions = AskCallbacks & {
+  /** The clock in ms, for tests. */
+  now?: () => number;
+};
+export type AskBridgeOptions = AskCoreOptions & {
   stateDir: string;
   /** The worker session's name; the socket is <stateDir>/ask/<session>/s. */
   session: string;
-  /** The clock in ms, for tests. */
-  now?: () => number;
 };
 /** The running ticket: its ID, its timeout and when it started (ms, default now). */
 export type AskJob = { ticketId: string; timeoutSeconds: number; startedAt?: number };
@@ -60,56 +63,34 @@ export type AskResponse =
 
 type Running = { ticketId: string; deadline: number; totalMs: number };
 
-export class AskBridge {
-  readonly socketPath: string;
-  readonly dir: string;
-  /** 128-bit random, hex; the relay must send it with every request. */
-  readonly nonce: string;
-  private readonly nonceBytes: Buffer;
+/**
+ * The bridge request for a call of the ask_master or check_answer tool, or null for another tool. Only the
+ * tool's own arguments (question or question_id, and wait_seconds) are taken; any other argument is ignored.
+ */
+export function toolRequest(tool: string, args: Record<string, unknown>): Record<string, unknown> | null {
+  const wait = args.wait_seconds === undefined ? {} : { wait_seconds: args.wait_seconds };
+  if (tool === "ask_master") return { op: "ask", question: args.question, ...wait };
+  if (tool === "check_answer") return { op: "check", question_id: args.question_id, ...wait };
+  return null;
+}
+
+/**
+ * The socket-less part of ask_master: the running ticket, the wait budget and one call at a time. handle() takes
+ * an already authenticated request ({op: "ask", question, wait_seconds?} or {op: "check", question_id,
+ * wait_seconds?}) and gives the answer text the agent sees.
+ */
+export class AskCore {
   private readonly now: () => number;
   private readonly callbacks: AskCallbacks;
-  private server: Server | null = null;
-  private readonly sockets = new Set<Socket>();
   private job: Running | null = null;
   /** Wait time spent per ticket (ms), kept across a restart of the same ticket in this session. */
   private readonly used = new Map<string, number>();
   private inFlight: { abort: (reason: string) => void } | null = null;
-  /** Requests being handled, so close() can let their answers out before ending the connections. */
-  private readonly handling = new Set<Promise<void>>();
-  private closed = false;
+  protected closed = false;
 
-  constructor(options: AskBridgeOptions) {
-    if (!SESSION.test(options.session)) throw new Error("ask bridge: invalid session name");
-    this.dir = join(options.stateDir, "ask", options.session);
-    this.socketPath = join(this.dir, "s");
-    if (Buffer.byteLength(this.socketPath) > SOCKET_PATH_LIMIT) {
-      throw new Error(`ask bridge: socket path is longer than ${SOCKET_PATH_LIMIT} bytes: ${this.socketPath}`);
-    }
-    this.nonceBytes = randomBytes(16);
-    this.nonce = this.nonceBytes.toString("hex");
+  constructor(options: AskCoreOptions) {
     this.now = options.now ?? Date.now;
     this.callbacks = { ask: options.ask, check: options.check };
-  }
-
-  /** The environment for the relay (TICKET_ASK_SOCKET and TICKET_ASK_NONCE). */
-  env(): { TICKET_ASK_SOCKET: string; TICKET_ASK_NONCE: string } {
-    return { TICKET_ASK_SOCKET: this.socketPath, TICKET_ASK_NONCE: this.nonce };
-  }
-
-  /** Create the 0700 directory and listen on the socket. */
-  async listen(): Promise<void> {
-    if (this.closed) throw new Error("ask bridge: closed");
-    if (this.server) return;
-    mkdirSync(join(this.dir, "..", ".."), { recursive: true, mode: 0o700 });
-    for (const dir of [join(this.dir, ".."), this.dir]) privateDir(dir);
-    try { unlinkSync(this.socketPath); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    const server = createServer(socket => this.connection(socket));
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(this.socketPath, () => { server.off("error", reject); resolve(); });
-    });
-    this.server = server;
   }
 
   /** The ticket now running in this session; requests are refused while there is none. */
@@ -132,72 +113,10 @@ export class AskBridge {
     this.inFlight?.abort(STOP_TEXT);
   }
 
-  /** Wake any waiting call with STOP_TEXT, stop listening and remove the socket and its directory. */
-  async close(): Promise<void> {
-    if (this.closed) return;
+  /** No more requests: a waiting call is answered with STOP_TEXT, later ones are refused. */
+  shut(): void {
     this.closed = true;
-    this.job = null;
-    this.inFlight?.abort(STOP_TEXT);
-    const server = this.server;
-    this.server = null;
-    // Let the stop answer reach the relay before the connections go.
-    await Promise.allSettled([...this.handling]);
-    for (const socket of this.sockets) socket.end();
-    if (server) await new Promise<void>(resolve => server.close(() => resolve()));
-    for (const socket of this.sockets) socket.destroy();
-    this.sockets.clear();
-    try { unlinkSync(this.socketPath); } catch {}
-    try { rmdirSync(this.dir); } catch {
-      try { rmSync(this.dir, { recursive: true, force: true }); } catch {}
-    }
-  }
-
-  private connection(socket: Socket): void {
-    this.sockets.add(socket);
-    socket.on("close", () => this.sockets.delete(socket));
-    socket.on("error", () => {});
-    let buffer = Buffer.alloc(0);
-    let dead = false;
-    const send = (response: AskResponse) => {
-      if (!socket.destroyed && socket.writable) socket.write(JSON.stringify(response) + "\n");
-    };
-    const refuse = (error: string) => { dead = true; send({ ok: false, error }); socket.end(); };
-    socket.on("data", (chunk: Buffer) => {
-      if (dead) return;
-      buffer = Buffer.concat([buffer, chunk]);
-      for (;;) {
-        const newline = buffer.indexOf(0x0a);
-        if (newline < 0) {
-          if (buffer.length >= FRAME_LIMIT) refuse(`frame too large (limit ${FRAME_LIMIT} bytes)`);
-          return;
-        }
-        if (newline + 1 > FRAME_LIMIT) return refuse(`frame too large (limit ${FRAME_LIMIT} bytes)`);
-        const line = buffer.subarray(0, newline).toString("utf8");
-        buffer = buffer.subarray(newline + 1);
-        if (line.trim() === "") continue;
-        let message: unknown;
-        try { message = JSON.parse(line); }
-        catch { return refuse("invalid JSON"); }
-        if (!this.nonceOk(message)) return refuse("refused: wrong or missing nonce");
-        const task: Promise<void> = this.handle(message as Record<string, unknown>)
-          .then(send, () => send({ ok: false, error: "internal error" }))
-          .finally(() => this.handling.delete(task));
-        this.handling.add(task);
-      }
-    });
-  }
-
-  private nonceOk(message: unknown): boolean {
-    if (typeof message !== "object" || message === null || Array.isArray(message)) return false;
-    const nonce = (message as Record<string, unknown>).nonce;
-    if (typeof nonce !== "string") return false;
-    const given = Buffer.from(nonce, "utf8");
-    // Compare in constant time; a length mismatch still does one comparison of equal-length buffers.
-    if (given.length !== this.nonceBytes.length * 2) {
-      timingSafeEqual(this.nonceBytes, this.nonceBytes);
-      return false;
-    }
-    return timingSafeEqual(given, Buffer.from(this.nonce, "utf8"));
+    this.endJob();
   }
 
   /** Handle one authenticated request. */
@@ -273,6 +192,121 @@ export class AskBridge {
     const totalLeft = (job.totalMs - (this.used.get(job.ticketId) ?? 0)) / 1000;
     const deadlineLeft = (job.deadline - DEADLINE_MARGIN_SECONDS * 1000 - this.now()) / 1000;
     return Math.max(0, Math.floor(Math.min(asked, totalLeft, deadlineLeft)));
+  }
+}
+
+/** AskCore behind a per-session Unix socket for the ask-relay MCP server. */
+export class AskBridge extends AskCore {
+  readonly socketPath: string;
+  readonly dir: string;
+  /** 128-bit random, hex; the relay must send it with every request. */
+  readonly nonce: string;
+  private readonly nonceBytes: Buffer;
+  private server: Server | null = null;
+  private readonly sockets = new Set<Socket>();
+  /** Requests being handled, so close() can let their answers out before ending the connections. */
+  private readonly handling = new Set<Promise<void>>();
+  /** close() ran (shut() alone leaves the socket listening). */
+  private closedSocket = false;
+
+  constructor(options: AskBridgeOptions) {
+    super(options);
+    if (!SESSION.test(options.session)) throw new Error("ask bridge: invalid session name");
+    this.dir = join(options.stateDir, "ask", options.session);
+    this.socketPath = join(this.dir, "s");
+    if (Buffer.byteLength(this.socketPath) > SOCKET_PATH_LIMIT) {
+      throw new Error(`ask bridge: socket path is longer than ${SOCKET_PATH_LIMIT} bytes: ${this.socketPath}`);
+    }
+    this.nonceBytes = randomBytes(16);
+    this.nonce = this.nonceBytes.toString("hex");
+  }
+
+  /** The environment for the relay (TICKET_ASK_SOCKET and TICKET_ASK_NONCE). */
+  env(): { TICKET_ASK_SOCKET: string; TICKET_ASK_NONCE: string } {
+    return { TICKET_ASK_SOCKET: this.socketPath, TICKET_ASK_NONCE: this.nonce };
+  }
+
+  /** Create the 0700 directory and listen on the socket. */
+  async listen(): Promise<void> {
+    if (this.closed) throw new Error("ask bridge: closed");
+    if (this.server) return;
+    mkdirSync(join(this.dir, "..", ".."), { recursive: true, mode: 0o700 });
+    for (const dir of [join(this.dir, ".."), this.dir]) privateDir(dir);
+    try { unlinkSync(this.socketPath); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    const server = createServer(socket => this.connection(socket));
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(this.socketPath, () => { server.off("error", reject); resolve(); });
+    });
+    this.server = server;
+  }
+
+  /** Wake any waiting call with STOP_TEXT, stop listening and remove the socket and its directory. */
+  async close(): Promise<void> {
+    if (this.closedSocket) return;
+    this.closedSocket = true;
+    this.shut();
+    const server = this.server;
+    this.server = null;
+    // Let the stop answer reach the relay before the connections go.
+    await Promise.allSettled([...this.handling]);
+    for (const socket of this.sockets) socket.end();
+    if (server) await new Promise<void>(resolve => server.close(() => resolve()));
+    for (const socket of this.sockets) socket.destroy();
+    this.sockets.clear();
+    try { unlinkSync(this.socketPath); } catch {}
+    try { rmdirSync(this.dir); } catch {
+      try { rmSync(this.dir, { recursive: true, force: true }); } catch {}
+    }
+  }
+
+  private connection(socket: Socket): void {
+    this.sockets.add(socket);
+    socket.on("close", () => this.sockets.delete(socket));
+    socket.on("error", () => {});
+    let buffer = Buffer.alloc(0);
+    let dead = false;
+    const send = (response: AskResponse) => {
+      if (!socket.destroyed && socket.writable) socket.write(JSON.stringify(response) + "\n");
+    };
+    const refuse = (error: string) => { dead = true; send({ ok: false, error }); socket.end(); };
+    socket.on("data", (chunk: Buffer) => {
+      if (dead) return;
+      buffer = Buffer.concat([buffer, chunk]);
+      for (;;) {
+        const newline = buffer.indexOf(0x0a);
+        if (newline < 0) {
+          if (buffer.length >= FRAME_LIMIT) refuse(`frame too large (limit ${FRAME_LIMIT} bytes)`);
+          return;
+        }
+        if (newline + 1 > FRAME_LIMIT) return refuse(`frame too large (limit ${FRAME_LIMIT} bytes)`);
+        const line = buffer.subarray(0, newline).toString("utf8");
+        buffer = buffer.subarray(newline + 1);
+        if (line.trim() === "") continue;
+        let message: unknown;
+        try { message = JSON.parse(line); }
+        catch { return refuse("invalid JSON"); }
+        if (!this.nonceOk(message)) return refuse("refused: wrong or missing nonce");
+        const task: Promise<void> = this.handle(message as Record<string, unknown>)
+          .then(send, () => send({ ok: false, error: "internal error" }))
+          .finally(() => this.handling.delete(task));
+        this.handling.add(task);
+      }
+    });
+  }
+
+  private nonceOk(message: unknown): boolean {
+    if (typeof message !== "object" || message === null || Array.isArray(message)) return false;
+    const nonce = (message as Record<string, unknown>).nonce;
+    if (typeof nonce !== "string") return false;
+    const given = Buffer.from(nonce, "utf8");
+    // Compare in constant time; a length mismatch still does one comparison of equal-length buffers.
+    if (given.length !== this.nonceBytes.length * 2) {
+      timingSafeEqual(this.nonceBytes, this.nonceBytes);
+      return false;
+    }
+    return timingSafeEqual(given, Buffer.from(this.nonce, "utf8"));
   }
 }
 

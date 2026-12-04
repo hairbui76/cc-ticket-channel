@@ -14,6 +14,15 @@
 //   headroomfail - sends account/rateLimits/updated with primary at 60%, then fails with an ordinary error
 //   plainfail   - the turn fails with an ordinary error (internalServerError)
 //   secretfail  - fails with a credits message that holds a token, a Bearer header and $FAKE_CODEX_SECRET
+//   ask[:N]     - sends the server request item/tool/call for ask_master (question "Which database?",
+//                 wait_seconds N when given, plus an unknown argument); with "check" it then calls
+//                 check_answer for the question ID in the answer text. Each client response is logged as
+//                 "client/response". The turn then completes with "Tool said: <text>", or with "hold"
+//                 keeps running (turn/steer with "finish" ends it)
+//   toolcall:NAME - sends item/tool/call for the tool NAME and answers with its response
+//   approval    - sends the server request item/commandExecution/requestApproval and answers with its response
+// Dynamic tools (experimental API): $FAKE_CODEX_REFUSE is "experimental" (initialize with
+// capabilities.experimentalApi fails) or "dynamicTools" (thread/start with dynamicTools fails).
 // Account methods: $FAKE_CODEX_ACCOUNT is "chatgpt" (default, plan "pro"), "apikey" or "fail" (every
 // account/* request fails). account/rateLimits/read reports primary 300 min and secondary 10080 min
 // windows; primary starts at 10% and grows by $FAKE_CODEX_RATE_STEP (default 0) on every read.
@@ -34,6 +43,15 @@ let turns = 0;
 let threadStarts = 0;
 let thread = "";
 let running: { id: string; ticket: string; body: string } | undefined;
+const refuse = process.env.FAKE_CODEX_REFUSE ?? "";
+let serverRequests = 0;
+const responseWaiters = new Map<string, (message: Record<string, any>) => void>();
+/** Sends a server request and resolves with the client's response (logged as "client/response"). */
+function serverRequest(method: string, params: Record<string, unknown>): Promise<Record<string, any>> {
+  const id = `srv-${++serverRequests}`;
+  send({ id, method, params });
+  return new Promise(resolve => responseWaiters.set(id, resolve));
+}
 const startDelay = Number(process.env.FAKE_CODEX_START_DELAY ?? 800);
 const compactDelay = Number(process.env.FAKE_CODEX_COMPACT_DELAY ?? 0);
 const accountMode = process.env.FAKE_CODEX_ACCOUNT ?? "chatgpt";
@@ -100,12 +118,24 @@ function complete(status: string, answer?: string) {
 for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
   const message = JSON.parse(line);
   const { id, method, params } = message;
+  if (method === undefined && id !== undefined) {
+    note("client/response", { id, ...("result" in message ? { result: message.result } : {}), ...("error" in message ? { error: message.error } : {}) });
+    const waiter = responseWaiters.get(id);
+    responseWaiters.delete(id);
+    waiter?.(message);
+    continue;
+  }
   appendFileSync(log, JSON.stringify({ pid, method, params }) + "\n");
   if (id === undefined) continue;
   const reply = (result: unknown) => send({ id, result });
   const fail = (text: string) => send({ id, error: { code: -32600, message: text } });
-  if (method === "initialize") reply({ userAgent: "fake" });
-  else if (method === "thread/start") {
+  if (method === "initialize") {
+    if (refuse === "experimental" && params?.capabilities?.experimentalApi) fail("experimentalApi is not supported");
+    else reply({ userAgent: "fake" });
+  }
+  else if (method === "thread/start" && refuse === "dynamicTools" && params.dynamicTools) {
+    fail("Invalid params: unknown field `dynamicTools`");
+  } else if (method === "thread/start") {
     const count = ++threadStarts;
     thread = count === 1 ? `thread-${pid}` : `thread-${pid}-${count}`;
     for (const [role, definition] of Object.entries(params.config?.agents ?? {})) {
@@ -216,7 +246,35 @@ function rateUpdate(used: number) {
     primary: { usedPercent: used, windowDurationMins: 300, resetsAt: RESETS + 120 }, secondary: null, planType: null } } });
 }
 
+/** Runs the ask/toolcall/approval keywords of a ticket body against the client. */
+async function tools(body: string, turn: { id: string; ticket: string }) {
+  const context = { threadId: thread, turnId: turn.id };
+  const ask = /\bask(?::([0-9]+))?/.exec(body);
+  const named = /\btoolcall:([A-Za-z_]+)/.exec(body);
+  let text = "";
+  if (body.includes("approval")) {
+    const response = await serverRequest("item/commandExecution/requestApproval", { ...context, itemId: "item-1", command: "ls" });
+    text = JSON.stringify(response.error ?? response.result);
+  } else if (named) {
+    const response = await serverRequest("item/tool/call", { ...context, callId: "call-x", tool: named[1], arguments: {} });
+    text = response.result?.contentItems?.[0]?.text ?? JSON.stringify(response.error);
+  } else if (ask) {
+    const args: Record<string, unknown> = { question: "Which database?", unknown_argument: "ignored" };
+    if (ask[1] !== undefined) args.wait_seconds = Number(ask[1]);
+    const response = await serverRequest("item/tool/call", { ...context, callId: "call-1", tool: "ask_master", arguments: args });
+    text = response.result?.contentItems?.[0]?.text ?? JSON.stringify(response.error);
+    const question = /question ([A-Za-z0-9._-]+)/.exec(text)?.[1];
+    if (body.includes("check") && question) {
+      const checked = await serverRequest("item/tool/call", { ...context, callId: "call-2", tool: "check_answer",
+        arguments: { question_id: question, wait_seconds: 0 } });
+      text = checked.result?.contentItems?.[0]?.text ?? JSON.stringify(checked.error);
+    }
+  } else return;
+  if (running?.id === turn.id && !body.includes("hold")) complete("completed", `Tool said: ${text}`);
+}
+
 function after(body: string) {
+  if (running && (/\bask\b|\bask:|toolcall:|approval/.test(body))) void tools(body, running);
   if (body.includes("new-catalog")) {
     models = [...models, { ...alternateModel, id: "new", model: "new-model", displayName: "New" }];
     if (subagentFixtures.length) models.push(familyModel("gpt-6.11-sol"));
