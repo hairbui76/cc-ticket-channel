@@ -16,14 +16,19 @@
 //   die         - exits (code 3) while the prompt runs
 //   anything else is echoed: "Echo: <text>"
 // $FAKE_ACP_NO_LOAD=1 turns loadSession off; $FAKE_ACP_NO_SET_MODEL=1 makes session/set_model
-// "method not found". The model comes from -m/--model, else "auto".
+// "method not found"; $FAKE_ACP_NO_MODELS=1 leaves `models` out of session/new and load;
+// $FAKE_ACP_UNKNOWN=1 sends an unknown notification and an unknown session/update kind with every
+// prompt. The model comes from -m/--model, else "auto". It runs as `--acp` (Gemini) or with the
+// `acp` subcommand (agy). Without "yolo" in its arguments it asks session/request_permission before
+// every tool call, as an agent without a YOLO mode would, and answers "Denied" when refused.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const log = process.env.FAKE_ACP_LOG!;
 const store = log + ".sessions";
 const args = Bun.argv.slice(2);
-if (!args.includes("--acp")) process.exit(64);
+if (!args.includes("--acp") && args[0] !== "acp") process.exit(64);
+const yolo = args.includes("yolo");
 // The worker must not pass its broker settings (token file, broker URL) to the agent.
 if (Object.keys(process.env).some(name => name.startsWith("TICKET_"))) process.exit(65);
 
@@ -62,7 +67,7 @@ function ask(method: string, params: Record<string, unknown>): Promise<any> {
   return new Promise(resolve => { waiting.set(id, resolve); send({ id, method, params }); });
 }
 const usage = { inputTokens: 10, outputTokens: 5, totalTokens: 15 };
-const models = () => ({ availableModels: MODELS, currentModelId: model });
+const models = () => (process.env.FAKE_ACP_NO_MODELS === "1" ? undefined : { availableModels: MODELS, currentModelId: model });
 const modes = { availableModes: [{ id: "default", name: "Default" }, { id: "yolo", name: "YOLO" }],
   currentModeId: args.includes("yolo") ? "yolo" : "default" };
 
@@ -73,12 +78,26 @@ async function prompt(id: unknown, params: any) {
   save(sessionId, text);
   const ticket = /^Ticket (\S+)/.exec(text)?.[1] ?? "chat";
   const has = (word: string) => new RegExp(`\\b${word}\\b`).test(text);
-  const done = (answer: string) => {
+  const done = async (answer: string) => {
     chunk(sessionId, "Working");
+    if (!yolo) {
+      const permission = await ask("session/request_permission", { sessionId,
+        toolCall: { toolCallId: "t1", title: "Read file", kind: "read", status: "pending" },
+        options: [{ optionId: "deny", name: "Deny", kind: "reject_once" }, { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+          { optionId: "allow-always", name: "Always allow", kind: "allow_always" }] });
+      if (permission?.outcome?.outcome !== "selected" || !String(permission.outcome.optionId).startsWith("allow")) {
+        chunk(sessionId, "Denied");
+        return reply(id, { stopReason: "end_turn", usage });
+      }
+    }
     update(sessionId, { sessionUpdate: "tool_call", toolCallId: "t1", title: "Read file", kind: "read", status: "completed" });
     chunk(sessionId, answer);
     reply(id, { stopReason: "end_turn", usage, _meta: { quota: { token_count: { input_tokens: 10, output_tokens: 5 } } } });
   };
+  if (process.env.FAKE_ACP_UNKNOWN === "1") {
+    send({ method: "_fake/telemetry", params: { sessionId, value: 1 } });
+    update(sessionId, { sessionUpdate: "brand_new_kind", detail: "ignored" });
+  }
   if (has("die")) { chunk(sessionId, "About to crash"); setTimeout(() => process.exit(3), 50); return; }
   if (has("quotaretry")) {
     return send({ id, error: { code: 429, message: "You exceeded your current quota. RESOURCE_EXHAUSTED. Please retry in 1.2s.",

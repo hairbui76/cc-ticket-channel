@@ -1,5 +1,7 @@
-// The Gemini worker: one persistent `gemini --acp` child (Agent Client Protocol over stdio) and one
-// ACP session for the worker's life, resumed with session/load after a restart. Each ticket is a
+// The ACP agent worker (Gemini CLI or Antigravity `agy`): one persistent ACP agent child (Agent
+// Client Protocol over stdio) and one ACP session for the worker's life, resumed with session/load
+// after a restart when the agent offers it. Everything agent-specific lives in PROFILES; the rest
+// speaks standard ACP and detects features (loadSession, models, session/set_model). Each ticket is a
 // prompt in that session. It mirrors ts/codex-worker.ts for the broker side: the same /v1 tool
 // calls, session pin, stop, reset and pinned-out handling. Differences:
 // - ACP cannot add input to a running prompt, so operator chat during a ticket is queued and sent
@@ -18,7 +20,8 @@ import WebSocket from "ws";
 import { AcpConnection, AcpError, AcpExited, ACP_PROTOCOL_VERSION, METHOD_NOT_FOUND } from "./acp-client";
 import { accountLabel, fileAccount } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
-import { DEFAULT_QUOTA_TTL_MINUTES, GeminiUsage, type GeminiUsageBody } from "./gemini-usage";
+import { DEFAULT_QUOTA_TTL_MINUTES, GeminiUsage, classifyGeminiError, retryHintMs, type GeminiBlockReason,
+  type GeminiUsageBody } from "./gemini-usage";
 
 type Json = Record<string, unknown>;
 
@@ -29,7 +32,9 @@ export type Options = {
   cwd: string;
   /** Seconds a ticket may run (all its prompts together). */
   timeout: number;
-  gemini: string;
+  /** The agent's program and arguments: the profile's default, or --agent-cmd. */
+  command: string[];
+  profile: AgentProfile;
   sessionFile: string;
   /** Milliseconds to wait for initialize, session/new, session/load and set_model. */
   rpcTimeout: number;
@@ -78,22 +83,119 @@ function label(value: unknown): string | undefined {
 
 // ---------------------------------------------------------------- identity
 
+type Env = Record<string, string | undefined>;
+
 /**
- * The worker's account label: TICKET_ACCOUNT, else the Google account Gemini CLI signed in with (the
- * `active` email in $GEMINI_CLI_HOME/.gemini/google_accounts.json, default ~/.gemini; the file holds
- * emails only, no token), else $TICKET_ACCOUNT_FILE or ~/.ticket-channel/<actor>.account. Nothing
- * read here is logged.
+ * The Google account Gemini CLI signed in with: the `active` email in
+ * $GEMINI_CLI_HOME/.gemini/google_accounts.json (default ~/.gemini). That file holds emails only.
  */
-export function geminiAccount(actor: string, env: Record<string, string | undefined> = process.env,
-  warn: (message: string) => void = () => {}): string | undefined {
-  if (env.TICKET_ACCOUNT) return accountLabel(env.TICKET_ACCOUNT);
+export function googleAccount(env: Env): string | undefined {
   try {
     const accounts: unknown = JSON.parse(readFileSync(join(env.GEMINI_CLI_HOME || homedir(), ".gemini", "google_accounts.json"), "utf8"));
-    const active = isObject(accounts) ? accountLabel(accounts.active) : undefined;
-    if (active) return active;
-  } catch { /* not signed in with Google, or unreadable: fall back */ }
-  return fileAccount(env, actor, warn);
+    return isObject(accounts) ? accountLabel(accounts.active) : undefined;
+  } catch { return; /* not signed in with Google, or unreadable */ }
 }
+
+// ---------------------------------------------------------------- agent profiles
+
+export type ProfileName = "gemini" | "agy";
+/** The only place for agent-specific details; everything else is standard ACP. */
+export type AgentProfile = {
+  name: ProfileName;
+  /** For logs and ticket results. */
+  label: string;
+  /** The default program and arguments (--agent-cmd replaces them). */
+  command: string[];
+  /** Arguments that start the agent on a model, used when it has no session/set_model; null when unknown. */
+  modelArgs: ((model: string) => string[]) | null;
+  /** The signed-in account for the dashboard, never a token; undefined when not known. */
+  identity: (env: Env) => string | undefined;
+  /** Which failed prompts block the worker, and the retry hint in an error. */
+  classify: (code: number | null, message: string) => GeminiBlockReason | undefined;
+  retryHint: (message: string, data?: unknown) => number | undefined;
+};
+
+export const PROFILES: Record<ProfileName, AgentProfile> = {
+  gemini: {
+    name: "gemini", label: "Gemini CLI",
+    // YOLO approves tools; --skip-trust trusts the folder for this run (a headless CLI refuses an untrusted one).
+    command: ["gemini", "--acp", "--approval-mode", "yolo", "--skip-trust"],
+    modelArgs: model => ["-m", model],
+    identity: googleAccount,
+    classify: classifyGeminiError, retryHint: retryHintMs,
+  },
+  agy: {
+    // Antigravity CLI: `agy acp` serves ACP over stdio. Unverified here: no yolo flag is assumed
+    // (permissions are answered through session/request_permission), its identity file is unknown,
+    // and its errors are assumed to be Google API errors like Gemini's.
+    name: "agy", label: "Antigravity (agy)",
+    command: ["agy", "acp"],
+    modelArgs: null,
+    identity: () => undefined,
+    classify: classifyGeminiError, retryHint: retryHintMs,
+  },
+};
+
+/** --profile / TICKET_AGENT_PROFILE (default gemini). */
+export function agentProfile(name: string | undefined): AgentProfile {
+  const key = (name ?? "gemini").trim() || "gemini";
+  if (!Object.hasOwn(PROFILES, key)) throw new Error(`Unknown agent profile ${key.slice(0, 40)}; use ${Object.keys(PROFILES).join(" or ")}`);
+  return PROFILES[key as ProfileName];
+}
+
+/**
+ * Split --agent-cmd like a shell splits argv, without a shell: whitespace separates arguments,
+ * '...' is literal, "..." allows \" \\ \$ and \` escapes, and a backslash outside quotes escapes the
+ * next character. Throws on an unterminated quote or an empty command.
+ */
+export function splitCommand(text: string): string[] {
+  const args: string[] = [];
+  let current = "";
+  let started = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote === "'") {
+      if (c === "'") quote = null; else current += c;
+    } else if (quote === '"') {
+      if (c === '"') quote = null;
+      else if (c === "\\" && i + 1 < text.length && /["\\$`]/.test(text[i + 1])) current += text[++i];
+      else current += c;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+      started = true;
+    } else if (c === "\\") {
+      if (i + 1 < text.length) current += text[++i];
+      started = true;
+    } else if (/\s/.test(c)) {
+      if (started) args.push(current);
+      current = "";
+      started = false;
+    } else {
+      current += c;
+      started = true;
+    }
+  }
+  if (quote) throw new Error("--agent-cmd has an unterminated quote");
+  if (started) args.push(current);
+  if (!args.length || !args[0]) throw new Error("--agent-cmd is empty");
+  return args;
+}
+
+/**
+ * The worker's account label: TICKET_ACCOUNT, else the profile's signed-in identity (Gemini: the
+ * Google account; agy: unknown), else $TICKET_ACCOUNT_FILE or ~/.ticket-channel/<actor>.account.
+ * Nothing read here is logged.
+ */
+export function agentAccount(actor: string, profile: AgentProfile, env: Env = process.env,
+  warn: (message: string) => void = () => {}): string | undefined {
+  if (env.TICKET_ACCOUNT) return accountLabel(env.TICKET_ACCOUNT);
+  return profile.identity(env) ?? fileAccount(env, actor, warn);
+}
+
+/** The Gemini profile's account (kept for callers from before the profiles). */
+export const geminiAccount = (actor: string, env: Env = process.env, warn: (message: string) => void = () => {}) =>
+  agentAccount(actor, PROFILES.gemini, env, warn);
 
 // ---------------------------------------------------------------- the ACP session
 
@@ -127,20 +229,25 @@ function writeSessionId(path: string, id: string) {
   renameSync(temporary, path);
 }
 
-/** The allow option of a session/request_permission request: allow_once, else allow_always. */
+/** The allow option of a session/request_permission request, by kind: allow_always, else allow_once. */
 export function allowOption(options: unknown): string | undefined {
   if (!Array.isArray(options)) return;
   const valid = options.filter((o): o is Json => isObject(o) && typeof o.optionId === "string");
-  return (valid.find(o => o.kind === "allow_once") ?? valid.find(o => o.kind === "allow_always"))?.optionId as string | undefined;
+  return (valid.find(o => o.kind === "allow_always") ?? valid.find(o => o.kind === "allow_once"))?.optionId as string | undefined;
 }
+
+/** session/update kinds of ACP protocol 1; others are logged once and ignored. */
+const KNOWN_UPDATES = new Set(["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update",
+  "plan", "available_commands_update", "current_mode_update", "config_option_update", "session_info_update", "usage_update"]);
 
 type Collector = { segment: string; transcript: string };
 
 /**
- * One `gemini --acp` child at a time, restarted with backoff when it exits, and one ACP session
- * kept across restarts (session/load when the agent supports it). Tool permissions are granted:
- * the child runs with --approval-mode yolo, and any session/request_permission that still comes
- * (an untrusted folder turns YOLO off) is answered with the allow option.
+ * One ACP agent child at a time, restarted with backoff when it exits, and one ACP session kept
+ * across restarts (session/load when initialize says loadSession). Tool permissions are granted by
+ * answering every session/request_permission with its allow option (the Gemini profile also starts
+ * the CLI in YOLO mode). Models come from the session's `models`; session/set_model is used while
+ * the agent has it, else the model applies on a new session (the profile's model arguments).
  */
 export class GeminiSession {
   private conn?: AcpConnection;
@@ -162,13 +269,25 @@ export class GeminiSession {
   running = false;
   /** A model change that needs a restart came while a prompt ran: restart when it ends. */
   private restartPending = false;
+  /** True once a session started: its models (possibly none) are known and can be reported. */
+  modelsKnown = false;
+  /** Unknown notifications, update kinds and agent requests already logged (each once). */
+  private unknown = new Set<string>();
   /** Called when the model list or the current model changed (a new session, a restart). */
   onModels?: () => void;
   /** Called whenever a new child is ready. */
   onReady?: () => void;
 
-  constructor(private options: Pick<Options, "gemini" | "cwd" | "sessionFile" | "rpcTimeout" | "cancelGrace" | "restartMax">,
+  constructor(private options: Pick<Options, "command" | "profile" | "cwd" | "sessionFile" | "rpcTimeout" | "cancelGrace" | "restartMax">,
               private log: (message: string) => void = report) {}
+
+  private get label() { return this.options.profile.label; }
+
+  private logOnce(key: string, message: string) {
+    if (this.unknown.has(key)) return;
+    this.unknown.add(key);
+    this.log(message);
+  }
 
   get ready() { return !!this.conn?.alive && !!this.sessionId; }
   get id() { return this.sessionId; }
@@ -180,9 +299,10 @@ export class GeminiSession {
   }
 
   private args(): string[] {
-    const args = ["--acp", "--approval-mode", "yolo", "--skip-trust"];
-    // Without session/set_model, the chosen model reaches a new child as -m.
-    if (!this.setModelSupported && this.desired) args.push("-m", this.desired);
+    const args = this.options.command.slice(1);
+    // Without session/set_model, the chosen model reaches a new child through the profile's model arguments.
+    const modelArgs = this.options.profile.modelArgs;
+    if (!this.setModelSupported && this.desired && modelArgs) args.push(...modelArgs(this.desired));
     return args;
   }
 
@@ -199,11 +319,11 @@ export class GeminiSession {
         const exited = await this.conn!.exited;
         if (this.closing) break;
         this.lastError = exited.message;
-        this.log(`${exited.message}. Restarting Gemini CLI.`);
+        this.log(`${exited.message}. Restarting ${this.label}.`);
       } catch (error) {
         if (this.closing) break;
         this.lastError = error instanceof Error ? error.message : "start failed";
-        this.log(`Gemini CLI did not start: ${this.lastError}`);
+        this.log(`${this.label} did not start: ${this.lastError}`);
         this.conn?.kill();
       }
       this.sessionId = undefined;
@@ -219,7 +339,7 @@ export class GeminiSession {
 
   private async launch() {
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
-    const conn = AcpConnection.spawn(this.options.gemini, this.args(), {
+    const conn = AcpConnection.spawn(this.options.command[0], this.args(), {
       cwd: this.options.cwd, env, log: this.log,
       onRequest: (method, params) => this.agentRequest(method, params),
       onNotification: (method, params) => this.notification(method, params),
@@ -229,20 +349,21 @@ export class GeminiSession {
     const init = await conn.request<Json>("initialize", {
       protocolVersion: ACP_PROTOCOL_VERSION,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-      clientInfo: { name: "ticket-gemini-worker", version: "1" },
+      clientInfo: { name: "ticket-acp-worker", version: "1" },
     }, timeout);
     const capabilities = isObject(init?.agentCapabilities) ? init.agentCapabilities : {};
     this.loadSupported = capabilities.loadSession === true;
     const saved = readSessionId(this.options.sessionFile);
     let response: Json | undefined;
+    if (saved && !this.loadSupported) this.log(`${this.label} has no session/load: starting a new session instead of ${saved}`);
     if (saved && this.loadSupported) {
       try {
         response = await conn.request<Json>("session/load", { sessionId: saved, cwd: this.options.cwd, mcpServers: [] }, timeout);
         this.sessionId = saved;
-        this.log(`Resumed Gemini session ${saved} (pid ${conn.pid})`);
+        this.log(`Resumed ${this.label} session ${saved} (pid ${conn.pid})`);
       } catch (error) {
         if (error instanceof AcpExited) throw error;
-        this.log(`Cannot resume Gemini session ${saved} (${error instanceof Error ? error.message : "error"}); starting a new one`);
+        this.log(`Cannot resume ${this.label} session ${saved} (${error instanceof Error ? error.message : "error"}); starting a new one`);
       }
     }
     if (!this.sessionId) {
@@ -252,7 +373,7 @@ export class GeminiSession {
       }
       this.sessionId = response.sessionId;
       writeSessionId(this.options.sessionFile, this.sessionId);
-      this.log(`Started Gemini session ${this.sessionId} (pid ${conn.pid})`);
+      this.log(`Started ${this.label} session ${this.sessionId} (pid ${conn.pid})`);
     }
     this.takeModels(response);
     // A restarted child starts on the CLI's default: put the operator's choice back.
@@ -264,7 +385,14 @@ export class GeminiSession {
 
   private takeModels(response: Json | undefined) {
     const state = isObject(response?.models) ? response.models : undefined;
-    if (!state) return;
+    const first = !this.modelsKnown;
+    this.modelsKnown = true;
+    if (!state) {
+      // An agent that advertises no models: report none (the broker shows the worker as unable to switch).
+      if (first) this.log(`${this.label} advertises no models`);
+      if (first) { try { this.onModels?.(); } catch { /* reporting must not affect the session */ } }
+      return;
+    }
     const before = JSON.stringify([this.models, this.currentModel]);
     const list = Array.isArray(state.availableModels) ? state.availableModels : [];
     this.models = list.flatMap(m => {
@@ -290,14 +418,22 @@ export class GeminiSession {
       return { outcome: { outcome: "selected", optionId } };
     }
     // No fs or terminal capability is advertised, so the agent should not ask for them.
+    this.logOnce(`request:${method}`, `${this.label} asked for ${label(method) ?? "an unknown method"}; answering method not found`);
     throw new AcpError(METHOD_NOT_FOUND, `Method not found: ${method}`);
   }
 
   private notification(method: string, params: Json) {
-    if (method !== "session/update" || params.sessionId !== this.sessionId || !this.collector) return;
+    if (method !== "session/update") {
+      this.logOnce(`notification:${method}`, `Ignoring the unknown ${this.label} notification ${label(method) ?? "?"}`);
+      return;
+    }
     const update = isObject(params.update) ? params.update : undefined;
-    if (!update) return;
-    const kind = update.sessionUpdate;
+    const kind = update?.sessionUpdate;
+    if (typeof kind !== "string" || !KNOWN_UPDATES.has(kind)) {
+      this.logOnce(`update:${String(kind)}`, `Ignoring the unknown session/update kind ${label(kind) ?? "?"}`);
+      return;
+    }
+    if (params.sessionId !== this.sessionId || !this.collector || !update) return;
     if (kind === "agent_message_chunk") {
       const content = isObject(update.content) ? update.content : undefined;
       if (content?.type !== "text" || typeof content.text !== "string") return;
@@ -333,7 +469,7 @@ export class GeminiSession {
   async prompt(text: string, timeoutMs: number): Promise<PromptOutcome> {
     const conn = this.conn;
     const sessionId = this.sessionId;
-    if (!conn?.alive || !sessionId) throw new AcpExited(`Gemini CLI is not running (${this.lastError})`);
+    if (!conn?.alive || !sessionId) throw new AcpExited(`${this.label} is not running (${this.lastError})`);
     if (this.running) throw new Error("A prompt is already running");
     const collector: Collector = { segment: "", transcript: "" };
     this.collector = collector;
@@ -354,7 +490,7 @@ export class GeminiSession {
       const grace = new Promise<"grace">(resolve => { graceTimer = setTimeout(() => resolve("grace"), this.options.cancelGrace); });
       const late = await Promise.race([request.catch(() => ({ stopReason: "cancelled" })), grace]).finally(() => clearTimeout(graceTimer));
       if (late === "grace") {
-        this.log("The cancelled prompt did not end; killing Gemini CLI");
+        this.log(`The cancelled prompt did not end; killing ${this.label}`);
         conn.kill();
         request.catch(() => {});
         return { stopReason: "cancelled", text: collector.transcript.trim(), timedOut: true };
@@ -376,8 +512,10 @@ export class GeminiSession {
   }
 
   /**
-   * The operator's model: null means the CLI's own default. "live" when session/set_model took it;
-   * "restart" when the agent has no set_model (the child is restarted with -m once no prompt runs).
+   * The operator's model: null means the agent's own default. "live" when session/set_model took
+   * it; "restart" when the agent has no set_model: the child is restarted (once no prompt runs) with
+   * the profile's model arguments. Without those (agy) the agent cannot be switched: the current
+   * model stays what the agent reports, so the broker keeps the change pending.
    */
   async setModel(model: string | null): Promise<"live" | "restart"> {
     this.desired = model;
@@ -389,11 +527,15 @@ export class GeminiSession {
       } catch (error) {
         if (!(error instanceof AcpError && error.code === METHOD_NOT_FOUND)) throw error;
         this.setModelSupported = false;
-        this.log("Gemini CLI has no session/set_model; the model applies after a restart");
+        this.log(`${this.label} has no session/set_model; the model applies on a new session`);
       }
     }
     if (!this.setModelSupported) {
-      // Saved now; the new child starts with -m (or the CLI default for null).
+      if (!this.options.profile.modelArgs) {
+        this.logOnce("no-model-switch", `${this.label} has neither session/set_model nor a model argument; its model cannot be changed`);
+        return "restart";
+      }
+      // Saved now; the new child starts on it (or on the agent's default for null).
       this.currentModel = model ?? this.cliDefault;
       if (this.running) this.restartPending = true;
       else await this.restart();
@@ -454,6 +596,8 @@ export class Worker {
     session.onModels = () => this.queueModels(null);
     session.onReady = () => this.queueModels(null);
   }
+
+  private get label() { return this.options.profile.label; }
 
   private headers(key: string) {
     return { Authorization: "Bearer " + key, "X-Ticket-Actor": this.options.actor,
@@ -542,7 +686,7 @@ export class Worker {
     if (at === undefined) return;
     this.unblockTimer = setTimeout(() => {
       if (this.usage.expire()) {
-        report("The Gemini block has expired; reporting the worker available again");
+        report("The block has expired; reporting the worker available again");
         void this.postUsage(true);
       }
     }, Math.min(Math.max(0, at - Date.now()) + 50, 2_147_483_647));
@@ -562,7 +706,7 @@ export class Worker {
   /** Report models and the current model, one report at a time, in order. */
   private queueModels(appliedRequestId: string | null, force = false) {
     this.models = this.models.then(async () => {
-      if (!this.connected || !this.session.models.length) return;
+      if (!this.connected || !this.session.modelsKnown) return;
       const body = this.modelReport(appliedRequestId);
       const { observed_at: _, ...data } = body;
       const key = JSON.stringify(data);
@@ -577,11 +721,11 @@ export class Worker {
     const requestId = typeof event.request_id === "string" ? event.request_id.slice(0, 100) : null;
     const model = typeof event.model === "string" ? event.model : event.model === null ? null : undefined;
     if (model === undefined || !requestId) return;
-    if (event.effort !== null && event.effort !== undefined) report(`Ignoring effort ${String(event.effort).slice(0, 40)}: Gemini has no effort setting`);
+    if (event.effort !== null && event.effort !== undefined) report(`Ignoring effort ${String(event.effort).slice(0, 40)}: the agent has no effort setting`);
     this.models = this.models.then(async () => {
       // A config pushed while the CLI starts is applied once a session is ready.
       if (!await this.session.whenReady(this.options.rpcTimeout)) {
-        report(`Model ${model ?? "default"} not applied: Gemini CLI is not ready (${this.session.lastError})`);
+        report(`Model ${model ?? "default"} not applied: ${this.label} is not ready (${this.session.lastError})`);
         return;
       }
       try {
@@ -611,29 +755,29 @@ export class Worker {
       outcome = await this.session.prompt(text, remaining);
     } catch (error) {
       if (error instanceof AcpExited) {
-        return { status: "failed", result: `${error.message} while ticket ${job.id} ran. Gemini CLI is restarted and the session resumed; inspect the workspace before retrying.` };
+        return { status: "failed", result: `${error.message} while ticket ${job.id} ran. ${this.label} is restarted and the session resumed when it can be; inspect the workspace before retrying.` };
       }
       const code = error instanceof AcpError ? error.code : null;
       const message = error instanceof Error ? error.message : "request failed";
       const blocked = this.usage.promptFailed(code, message, error instanceof AcpError ? error.data : undefined);
       void this.postUsage();
       this.scheduleUnblock();
-      return { status: "failed", result: `Gemini CLI error${code !== null ? ` ${code}` : ""}: ${message}${blocked ? ` (worker blocked: ${blocked})` : ""}. Inspect the workspace before retrying.` };
+      return { status: "failed", result: `${this.label} error${code !== null ? ` ${code}` : ""}: ${message}${blocked ? ` (worker blocked: ${blocked})` : ""}. Inspect the workspace before retrying.` };
     }
     if (outcome.stopReason !== "cancelled" || outcome.usage) {
       this.usage.promptSucceeded(outcome.usage);
       void this.postUsage();
     }
     if (outcome.timedOut) {
-      return { status: "failed", stopped: true, result: `Gemini timed out after ${this.options.timeout} seconds; the prompt was cancelled. Inspect the workspace before retrying.`
+      return { status: "failed", stopped: true, result: `${this.label} timed out after ${this.options.timeout} seconds; the prompt was cancelled. Inspect the workspace before retrying.`
         + (outcome.text ? `\n\nPartial answer:\n${outcome.text}` : "") };
     }
     if (outcome.stopReason === "cancelled") return { status: "failed", stopped: true, result: "Stopped by operator" };
-    if (outcome.stopReason === "refusal") return { status: "failed", usable: true, result: `Gemini refused the request.${outcome.text ? `\n\n${outcome.text}` : ""}` };
+    if (outcome.stopReason === "refusal") return { status: "failed", usable: true, result: `${this.label} refused the request.${outcome.text ? `\n\n${outcome.text}` : ""}` };
     if (outcome.stopReason !== "end_turn") {
-      return { status: "failed", usable: true, result: `Gemini stopped early (${outcome.stopReason}).${outcome.text ? `\n\n${outcome.text}` : ""}` };
+      return { status: "failed", usable: true, result: `${this.label} stopped early (${outcome.stopReason}).${outcome.text ? `\n\n${outcome.text}` : ""}` };
     }
-    if (!outcome.text) return { status: "failed", usable: true, result: `Gemini ended ticket ${job.id} without a final response.` };
+    if (!outcome.text) return { status: "failed", usable: true, result: `${this.label} ended ticket ${job.id} without a final response.` };
     return { status: outcome.text.trimStart().startsWith("BLOCKED:") ? "failed" : "done", usable: true, result: outcome.text };
   }
 
@@ -655,10 +799,10 @@ export class Worker {
         this.job = job;
         let result: Result | undefined;
         if (!await this.session.whenReady(this.options.rpcTimeout)) {
-          result = { status: "failed", result: `Gemini CLI is not ready (${this.session.lastError}). The ticket was not started.` };
+          result = { status: "failed", result: `${this.label} is not ready (${this.session.lastError}). The ticket was not started.` };
         } else if (!job.stop && !job.ended) {
           job.started = true;
-          report(`Running ticket ${id} in Gemini session ${this.session.id}`);
+          report(`Running ticket ${id} in ${this.label} session ${this.session.id}`);
           result = await this.runPrompt(job, `Ticket ${id}\n\n${claim.body}\n\n---\n${INSTRUCTIONS}`);
           // Operator messages that came during the prompt: the next prompts of the same session, while
           // it can take them. The ticket's result is the last prompt's.
@@ -699,7 +843,7 @@ export class Worker {
     if (ticket && ticket !== job.id) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to send it to.`, ticket);
     if (job.stop) return this.reply(`Ticket ${job.id} is being stopped; message not delivered.`, job.id);
     job.chats.push(body);
-    await this.reply(`Queued for ticket ${job.id}: Gemini cannot take input during a prompt, so your message is sent as the `
+    await this.reply(`Queued for ticket ${job.id}: ${this.label} cannot take input during a prompt, so your message is sent as the `
       + "next prompt in the same session when the current one ends.", job.id);
   }
 
@@ -898,7 +1042,11 @@ function config(): Options | undefined {
     broker: { type: "string", default: process.env.TICKET_BROKER ?? "http://127.0.0.1:8765" },
     "token-file": { type: "string", default: process.env.TICKET_TOKEN_FILE },
     socket: { type: "string", default: process.env.TICKET_SOCKET },
-    cwd: { type: "string" }, gemini: { type: "string", default: "gemini" },
+    cwd: { type: "string" },
+    profile: { type: "string", default: process.env.TICKET_AGENT_PROFILE },
+    "agent-cmd": { type: "string", default: process.env.TICKET_AGENT_CMD },
+    // Older form: the program for the profile's command (its arguments stay).
+    gemini: { type: "string" },
     "session-file": { type: "string" },
     "rpc-timeout": { type: "string", default: "120" },
     "usage-heartbeat": { type: "string", default: "900" },
@@ -907,9 +1055,11 @@ function config(): Options | undefined {
     timeout: { type: "string", default: "1800" }, help: { type: "boolean" },
   } });
   if (values.help) {
-    console.log("Usage: bun run gemini-worker --actor ID --cwd PROJECT [--broker URL] [--token-file PATH] [--socket PATH] "
-      + "[--gemini COMMAND] [--timeout SECONDS] [--session-file PATH] [--rpc-timeout SECONDS] [--usage-heartbeat SECONDS] "
-      + "[--cancel-grace SECONDS] [--restart-max SECONDS]");
+    console.log("Usage: bun run gemini-worker --actor ID --cwd PROJECT [--profile gemini|agy] [--agent-cmd \"PROGRAM ARGS\"] "
+      + "[--broker URL] [--token-file PATH] [--socket PATH] [--gemini PROGRAM] [--timeout SECONDS] [--session-file PATH] "
+      + "[--rpc-timeout SECONDS] [--usage-heartbeat SECONDS] [--cancel-grace SECONDS] [--restart-max SECONDS]\n"
+      + "--profile (TICKET_AGENT_PROFILE, default gemini) picks the agent: gemini runs `gemini --acp --approval-mode yolo "
+      + "--skip-trust`, agy runs `agy acp`. --agent-cmd (TICKET_AGENT_CMD) replaces that command, split like argv (quotes, no shell).");
     return;
   }
   const { actor } = values;
@@ -921,7 +1071,10 @@ function config(): Options | undefined {
     throw new Error("Use a local HTTP or remote HTTPS broker without credentials, query or fragment");
   }
   broker.pathname = broker.pathname.replace(/\/+$/, "") + "/";
-  const gemini = Bun.which(values.gemini);
+  const profile = agentProfile(values.profile);
+  const command = values["agent-cmd"] !== undefined ? splitCommand(values["agent-cmd"])
+    : values.gemini ? [values.gemini, ...profile.command.slice(1)] : [...profile.command];
+  const program = Bun.which(command[0]);
   const seconds = (name: string, value: string, max: number) => {
     const n = Number(value);
     if (!Number.isFinite(n) || n <= 0 || n > max) throw new Error(`Expected --${name} between 0 and ${max} seconds`);
@@ -932,17 +1085,17 @@ function config(): Options | undefined {
   const usageHeartbeat = seconds("usage-heartbeat", values["usage-heartbeat"], 86400);
   const cancelGrace = seconds("cancel-grace", values["cancel-grace"], 3600);
   const restartMax = seconds("restart-max", values["restart-max"], 3600);
-  if (!values.cwd || !statSync(values.cwd).isDirectory() || !gemini) {
-    throw new Error("Provide an existing --cwd and an installed Gemini CLI (--gemini)");
-  }
+  if (!values.cwd || !statSync(values.cwd).isDirectory()) throw new Error("Provide an existing --cwd");
+  if (!program) throw new Error(`${profile.label} not found: ${command[0].slice(0, 200)} (set --agent-cmd or --profile)`);
+  command[0] = program;
   const key = readFileSync(values["token-file"] ?? join(homedir(), ".ticket-channel", actor + ".token"), "ascii").trim();
   if (!/^[!-~]+$/.test(key)) throw new Error("Expected a nonempty Bearer token");
   if (process.env.TICKET_ACCOUNT && !accountLabel(process.env.TICKET_ACCOUNT)) {
     report("TICKET_ACCOUNT is not 1..200 printable ASCII characters; not sending X-Ticket-Account");
   }
-  return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, gemini,
+  return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, command, profile,
     sessionFile: values["session-file"] ?? join(homedir(), ".ticket-channel", actor + ".session"),
-    rpcTimeout: rpcTimeout * 1000, key, account: geminiAccount(actor, process.env, report),
+    rpcTimeout: rpcTimeout * 1000, key, account: agentAccount(actor, profile, process.env, report),
     usageHeartbeat: usageHeartbeat * 1000, cancelGrace: cancelGrace * 1000, restartMax: restartMax * 1000 };
 }
 
@@ -970,7 +1123,7 @@ async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "sock
     return;
   }
   if (role === "coordinator" || options.actor === coordinator) {
-    throw new Error(`${options.actor} is the broker's coordinator; a Gemini worker must run as a worker`);
+    throw new Error(`${options.actor} is the broker's coordinator; an ACP agent worker must run as a worker`);
   }
 }
 
@@ -986,13 +1139,14 @@ if (import.meta.main) {
       const session = new GeminiSession(options);
       const ttl = Number(process.env.TICKET_GEMINI_QUOTA_TTL_MINUTES ?? DEFAULT_QUOTA_TTL_MINUTES);
       if (!Number.isFinite(ttl) || ttl <= 0 || ttl > 7 * 1440) throw new Error("TICKET_GEMINI_QUOTA_TTL_MINUTES must be 1..10080 minutes");
-      const usage = new GeminiUsage(Date.now, process.env, ttl);
+      const usage = new GeminiUsage(Date.now, process.env, ttl, options.profile);
+      report(`Agent: ${options.profile.label} (profile ${options.profile.name}), command ${options.command.map(a => JSON.stringify(a)).join(" ")}`);
       try {
         const worker = new Worker(options, session, usage, abort.signal);
         session.start();
         await worker.run();
         if (worker.exitCode) {
-          report("Closing Gemini CLI.");
+          report(`Closing ${options.profile.label}.`);
           process.exitCode = worker.exitCode;
         }
       } finally {

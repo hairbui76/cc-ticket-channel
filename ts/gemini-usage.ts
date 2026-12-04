@@ -63,10 +63,16 @@ export class GeminiUsage {
   private observedAt = new Date();
 
   private quotaTtlMs: number;
+  private classify: (code: number | null, message: string) => GeminiBlockReason | undefined;
+  private retryHint: (message: string, data?: unknown) => number | undefined;
 
+  /** `agent` brings the profile's error classifier and retry-hint parser (default: Gemini's). */
   constructor(private now: () => number = Date.now, private env: Record<string, string | undefined> = process.env,
-              quotaTtlMinutes = DEFAULT_QUOTA_TTL_MINUTES) {
+              quotaTtlMinutes = DEFAULT_QUOTA_TTL_MINUTES,
+              agent: { classify?: GeminiUsage["classify"]; retryHint?: GeminiUsage["retryHint"] } = {}) {
     this.quotaTtlMs = quotaTtlMinutes * 60_000;
+    this.classify = agent.classify ?? classifyGeminiError;
+    this.retryHint = agent.retryHint ?? retryHintMs;
   }
 
   /** Adds a prompt's usage (PromptResponse.usage); a prompt that ran clears any block. */
@@ -89,12 +95,12 @@ export class GeminiUsage {
    * RATE_LIMIT_CLEARS_MS (rate limit). Billing clears only after a successful prompt or a restart.
    */
   promptFailed(code: number | null, message: string, data?: unknown): GeminiBlockReason | undefined {
-    const reason = classifyGeminiError(code, message);
+    const reason = this.classify(code, message);
     if (reason) {
       const now = this.now();
       const since = this.blocked?.reason === reason ? this.blocked.since : new Date(now).toISOString();
-      this.blocked = { reason, message: cleanMessage(message, this.env).replace(/^Codex reported a blocking error$/, "Gemini reported a blocking error"), since };
-      const hint = retryHintMs(message, data);
+      this.blocked = { reason, message: cleanMessage(message, this.env).replace(/^Codex reported a blocking error$/, "The agent reported a blocking error"), since };
+      const hint = this.retryHint(message, data);
       this.clearsAt = reason === "billing" ? undefined
         : now + (hint ?? (reason === "quota" ? this.quotaTtlMs : RATE_LIMIT_CLEARS_MS));
       this.observedAt = new Date(now);

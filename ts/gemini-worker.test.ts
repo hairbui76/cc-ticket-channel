@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GeminiUsage, RATE_LIMIT_CLEARS_MS, classifyGeminiError, retryHintMs } from "./gemini-usage";
-import { allowOption, geminiAccount } from "./gemini-worker";
+import { PROFILES, agentAccount, agentProfile, allowOption, geminiAccount, splitCommand } from "./gemini-worker";
 import { FakeBroker } from "./testing/fake-broker";
 
 const root = join(import.meta.dir, "..");
@@ -39,12 +39,21 @@ function setup() {
     ? readFileSync(log, "utf8").split("\n").flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } })
       .filter(entry => !method || entry.method === method)
     : [];
-  function start(timeout = 30, extra: { args?: string[]; env?: Record<string, string> } = {}) {
+  // `gemini` and `agy` on PATH run the fake, so each profile's own default command can be used.
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  for (const name of ["gemini", "agy"]) {
+    writeFileSync(join(bin, name), `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-acp.ts")}" "$@"\n`);
+    chmodSync(join(bin, name), 0o700);
+  }
+  const pathWithShims = `${bin}:${process.env.PATH}`;
+  /** extra.program false: no --gemini, the profile's (or --agent-cmd's) command is used, with the shims on PATH. */
+  function start(timeout = 30, extra: { args?: string[]; env?: Record<string, string>; program?: false } = {}) {
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
     const worker = Bun.spawn(["bun", "ts/gemini-worker.ts", "--actor", ACTOR, "--broker", broker.url,
-      "--token-file", join(dir, "token"), "--cwd", work, "--gemini", gemini, "--timeout", String(timeout),
+      "--token-file", join(dir, "token"), "--cwd", work, ...(extra.program === false ? [] : ["--gemini", gemini]), "--timeout", String(timeout),
       "--session-file", sessionFile, "--rpc-timeout", "10", "--restart-max", "1", ...extra.args ?? []],
-      { cwd: root, env: { ...env, FAKE_ACP_LOG: log, GEMINI_CLI_HOME: home, TICKET_ACCOUNT_FILE: join(dir, "none.account"), ...extra.env },
+      { cwd: root, env: { ...env, PATH: pathWithShims, FAKE_ACP_LOG: log, GEMINI_CLI_HOME: home, TICKET_ACCOUNT_FILE: join(dir, "none.account"), ...extra.env },
         stdout: "inherit", stderr: "pipe" });
     let stderr = "";
     const collected = (async () => {
@@ -61,7 +70,7 @@ function setup() {
     }
   }
   const finished = (id: string) => broker.call("finish_task", call => call.body.id === id, 20000);
-  return { dir, work, home, broker, log, requests, start, until, sessionFile, finished };
+  return { dir, work, home, broker, log, requests, start, until, sessionFile, finished, gemini };
 }
 
 describe("gemini worker", () => {
@@ -123,14 +132,14 @@ describe("gemini worker", () => {
     expect(results.b3).toEqual(["done", "Done b3 with auto"]);
   }, 30000);
 
-  test("auto-approves session/request_permission with the allow option", async () => {
+  test("auto-approves session/request_permission with the allow option (allow_always first)", async () => {
     const { broker, requests, start, finished } = setup();
     const { partial } = start();
     await broker.connected();
     broker.assign(ACTOR, "p1", "permission");
     const done = await finished("p1");
-    expect(done.body).toMatchObject({ status: "done", result: "Permission once" });
-    expect(requests("response").map(r => r.params)).toEqual([{ outcome: { outcome: "selected", optionId: "once" } }]);
+    expect(done.body).toMatchObject({ status: "done", result: "Permission always" });
+    expect(requests("response").map(r => r.params)).toEqual([{ outcome: { outcome: "selected", optionId: "always" } }]);
     expect(partial()).toContain("Approved Write file");
   }, 30000);
 
@@ -156,10 +165,10 @@ describe("gemini worker", () => {
     broker.assign(ACTOR, "h1", "hold");
     const held = await finished("h1");
     expect(held.body.status).toBe("failed");
-    expect(held.body.result).toStartWith("Gemini timed out after 1 seconds; the prompt was cancelled.");
+    expect(held.body.result).toStartWith("Gemini CLI timed out after 1 seconds; the prompt was cancelled.");
     expect(requests("session/cancel")).toHaveLength(1);
     broker.assign(ACTOR, "n1", "never");
-    expect((await finished("n1")).body.result).toStartWith("Gemini timed out after 1 seconds");
+    expect((await finished("n1")).body.result).toStartWith("Gemini CLI timed out after 1 seconds");
     // The agent that ignored the cancel was killed; a new one resumes the same session.
     await until(() => requests("initialize").length === 2, "a restarted agent");
     const first = requests("session/new")[0];
@@ -179,7 +188,7 @@ describe("gemini worker", () => {
     await until(() => requests("session/prompt").length === 1, "the prompt");
     broker.message(ACTOR, "please also say hi", { ticket_id: "c1" });
     const queued = await broker.call("reply", c => c.body.ticket_id === "c1");
-    expect(queued.body.body).toStartWith("Queued for ticket c1: Gemini cannot take input during a prompt");
+    expect(queued.body.body).toStartWith("Queued for ticket c1: Gemini CLI cannot take input during a prompt");
     const done = await finished("c1");
     const prompts = requests("session/prompt");
     expect(prompts).toHaveLength(2);
@@ -434,8 +443,118 @@ describe("gemini worker", () => {
     broker.me = { json: { actor: ACTOR, coordinator: ACTOR, label: ACTOR, role: "coordinator" } };
     const { worker, stderr } = start();
     expect(await worker.exited).toBe(1);
-    expect(await stderr()).toContain("a Gemini worker must run as a worker");
+    expect(await stderr()).toContain("an ACP agent worker must run as a worker");
   }, 30000);
+});
+
+/** setup(), for tests that read the worker's log while it runs (start(...).partial). */
+function setupWithLog() {
+  const context = setup();
+  let last: ReturnType<typeof context.start> | undefined;
+  return { ...context, start: (...args: Parameters<typeof context.start>) => (last = context.start(...args)), partial: () => last?.partial() ?? "" };
+}
+
+describe("agent profiles", () => {
+  test("the gemini profile spawns `gemini --acp --approval-mode yolo --skip-trust` and reads the Google account", async () => {
+    const { broker, requests, start, finished } = setup();
+    start(30, { program: false, args: ["--profile", "gemini"] });
+    await broker.connected();
+    broker.assign(ACTOR, "pg1", "quick");
+    expect((await finished("pg1")).body).toMatchObject({ status: "done", result: "Done pg1 with auto" });
+    expect(requests("initialize")[0].args).toEqual(["--acp", "--approval-mode", "yolo", "--skip-trust"]);
+    // YOLO: no permission round trip for the tool call.
+    expect(requests("response")).toEqual([]);
+    expect(broker.connections[0].headers["x-ticket-account"]).toBe(EMAIL);
+  }, 30000);
+
+  test("the agy profile spawns `agy acp`; without YOLO every tool call is approved through request_permission; no account guessed", async () => {
+    const { broker, requests, start, finished, partial } = setupWithLog();
+    start(30, { program: false, env: { TICKET_AGENT_PROFILE: "agy" } });
+    await broker.connected();
+    broker.assign(ACTOR, "pa1", "quick");
+    expect((await finished("pa1")).body).toMatchObject({ status: "done", result: "Done pa1 with auto" });
+    expect(requests("initialize")[0].args).toEqual(["acp"]);
+    expect(requests("response").map(r => r.params)).toEqual([{ outcome: { outcome: "selected", optionId: "allow-always" } }]);
+    // google_accounts.json exists in this home, but agy does not read it.
+    expect(broker.connections[0].headers["x-ticket-account"]).toBeUndefined();
+    expect(partial()).toContain("Agent: Antigravity (agy) (profile agy)");
+    expect(partial()).toContain("Approved Read file");
+  }, 30000);
+
+  test("--agent-cmd: argv with quotes, no shell; TICKET_AGENT_CMD works the same; an empty command is refused", async () => {
+    const { broker, requests, start, finished, gemini } = setup();
+    start(30, { program: false, args: ["--agent-cmd", `'${gemini}' acp --flag 'two words' "say \\"hi\\"" $HOME;echo`] });
+    await broker.connected();
+    broker.assign(ACTOR, "ac1", "quick");
+    await finished("ac1");
+    expect(requests("initialize")[0].args).toEqual(["acp", "--flag", "two words", 'say "hi"', "$HOME;echo"]);
+    const empty = setup();
+    const refused = empty.start(30, { program: false, env: { TICKET_AGENT_CMD: "   " } });
+    expect(await refused.worker.exited).toBe(1);
+    expect(await refused.stderr()).toContain("--agent-cmd is empty");
+    const unknown = setup();
+    const bad = unknown.start(30, { program: false, args: ["--profile", "claude"] });
+    expect(await bad.worker.exited).toBe(1);
+    expect(await bad.stderr()).toContain("Unknown agent profile claude; use gemini or agy");
+  }, 40000);
+
+  test("an agent without loadSession starts a new session each time; without set_model or a model argument (agy) the model stays pending", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    const env = { TICKET_AGENT_PROFILE: "agy", FAKE_ACP_NO_LOAD: "1", FAKE_ACP_NO_SET_MODEL: "1" };
+    const first = start(30, { program: false, env });
+    await broker.connected();
+    await until(() => broker.modelConfigs.length >= 1, "the model report");
+    broker.push({ kind: "model_config", model: "gemini-2.5-pro", effort: null, request_id: "req-agy" });
+    await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "req-agy"), "acknowledged");
+    // Reported as restart, but the agent still runs its own model: the broker keeps it pending.
+    expect(broker.modelConfigs.find(m => m.body.applied_request_id === "req-agy")!.body)
+      .toMatchObject({ applies: "restart", current: { model: "auto", effort: null } });
+    expect(requests("initialize")).toHaveLength(1);
+    expect(first.partial()).toContain("has neither session/set_model nor a model argument");
+    first.worker.kill("SIGTERM");
+    await first.worker.exited;
+    const second = start(30, { program: false, env });
+    await broker.until(() => broker.connections.length === 1, 15000, "a reconnect");
+    broker.assign(ACTOR, "nl1", "quick");
+    await finished("nl1");
+    expect(requests("session/load")).toEqual([]);
+    expect(requests("session/new")).toHaveLength(2);
+    expect(second.partial()).toContain("has no session/load: starting a new session");
+  }, 40000);
+
+  test("an agent that advertises no models reports models []", async () => {
+    const { broker, start, until } = setup();
+    start(30, { env: { FAKE_ACP_NO_MODELS: "1" } });
+    await broker.connected();
+    await until(() => broker.modelConfigs.length >= 1, "the model report");
+    expect(broker.modelConfigs[0].body).toMatchObject({ models: [], current: { model: null, effort: null } });
+  }, 30000);
+
+  test("unknown notifications and update kinds are ignored, logged once", async () => {
+    const { broker, start, finished, partial } = setupWithLog();
+    start(30, { env: { FAKE_ACP_UNKNOWN: "1" } });
+    await broker.connected();
+    broker.assign(ACTOR, "un1", "quick");
+    broker.assign(ACTOR, "un2", "quick");
+    expect((await finished("un2")).body).toMatchObject({ status: "done", result: "Done un2 with auto" });
+    expect((await finished("un1")).body.status).toBe("done");
+    const log = partial();
+    expect(log.split("Ignoring the unknown Gemini CLI notification _fake/telemetry").length - 1).toBe(1);
+    expect(log.split("Ignoring the unknown session/update kind brand_new_kind").length - 1).toBe(1);
+  }, 30000);
+
+  for (const profile of ["gemini", "agy"]) {
+    test(`the quota block TTL works under the ${profile} profile`, async () => {
+      const { broker, start, finished, until } = setup();
+      start(30, { program: false, env: { TICKET_AGENT_PROFILE: profile, TICKET_GEMINI_QUOTA_TTL_MINUTES: "0.02" } });
+      await broker.connected();
+      broker.assign(ACTOR, "tt1", "quota");
+      await finished("tt1");
+      await until(() => broker.usage.some(u => (u.body.blocked as any)?.reason === "quota"), "blocked quota");
+      await until(() => broker.usage.at(-1)!.body.blocked === null, "cleared by the TTL", 5000);
+      expect(broker.usage.at(-1)!.body.source).toBe("gemini");
+    }, 30000);
+  }
 });
 
 describe("gemini helpers", () => {
@@ -507,8 +626,30 @@ describe("gemini helpers", () => {
     expect(usage.body().blocked).toBeNull();
   });
 
-  test("allowOption picks allow_once, then allow_always, never a reject", () => {
-    expect(allowOption([{ optionId: "r", kind: "reject_once" }, { optionId: "a", kind: "allow_always" }, { optionId: "o", kind: "allow_once" }])).toBe("o");
+  test("splitCommand: argv quoting without a shell", () => {
+    expect(splitCommand("agy acp")).toEqual(["agy", "acp"]);
+    expect(splitCommand(`  /opt/my agent/bin --x 'a b' "c \\"d\\"" e\\ f ''  `)).toEqual(["/opt/my", "agent/bin", "--x", "a b", 'c "d"', "e f", ""]);
+    expect(splitCommand(`"/opt/my agent/bin" acp`)).toEqual(["/opt/my agent/bin", "acp"]);
+    expect(() => splitCommand("")).toThrow("--agent-cmd is empty");
+    expect(() => splitCommand("''")).toThrow("--agent-cmd is empty");
+    expect(() => splitCommand("agy 'acp")).toThrow("unterminated quote");
+  });
+
+  test("profiles: the exact defaults; agentProfile refuses unknown names", () => {
+    expect(PROFILES.gemini.command).toEqual(["gemini", "--acp", "--approval-mode", "yolo", "--skip-trust"]);
+    expect(PROFILES.agy.command).toEqual(["agy", "acp"]);
+    expect(PROFILES.gemini.modelArgs!("m")).toEqual(["-m", "m"]);
+    expect(PROFILES.agy.modelArgs).toBeNull();
+    expect(agentProfile(undefined).name).toBe("gemini");
+    expect(agentProfile("agy").name).toBe("agy");
+    expect(() => agentProfile("toString")).toThrow("Unknown agent profile");
+    expect(agentAccount("a", PROFILES.agy, { TICKET_ACCOUNT_FILE: "/nonexistent" })).toBeUndefined();
+    expect(agentAccount("a", PROFILES.agy, { TICKET_ACCOUNT: "set@example.test" })).toBe("set@example.test");
+  });
+
+  test("allowOption picks allow_always, then allow_once, by kind (never by label), never a reject", () => {
+    expect(allowOption([{ optionId: "r", kind: "reject_once" }, { optionId: "o", kind: "allow_once" }, { optionId: "a", kind: "allow_always" }])).toBe("a");
+    expect(allowOption([{ optionId: "r", kind: "reject_once" }, { optionId: "o", name: "Always allow", kind: "allow_once" }])).toBe("o");
     expect(allowOption([{ optionId: "r", kind: "reject_always" }, { optionId: "a", kind: "allow_always" }])).toBe("a");
     expect(allowOption([{ optionId: "r", kind: "reject_once" }])).toBeUndefined();
     expect(allowOption("nope")).toBeUndefined();

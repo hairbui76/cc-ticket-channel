@@ -21,7 +21,8 @@ function setup(env: Record<string, string> = {}) {
   const notifications: { method: string; params: any }[] = [];
   const asked: { method: string; params: any }[] = [];
   function spawn(onRequest?: (method: string, params: any) => unknown) {
-    const conn = AcpConnection.spawn(agent, ["--acp"], {
+    // YOLO, as the Gemini profile starts it: tool calls need no permission round trip here.
+    const conn = AcpConnection.spawn(agent, ["--acp", "--approval-mode", "yolo"], {
       cwd: dir, env: { PATH: process.env.PATH, HOME: process.env.HOME, FAKE_ACP_LOG: log, ...env },
       onNotification: (method, params) => notifications.push({ method, params }),
       onRequest: onRequest && ((method, params) => { asked.push({ method, params }); return onRequest(method, params); }),
