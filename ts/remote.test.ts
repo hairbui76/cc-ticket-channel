@@ -285,8 +285,8 @@ describe("/mcp with static bearer tokens", () => {
   });
   test("tools are filtered by role", async () => {
     const names = async (t: string) => ((await (await mcp(t, "tools/list")).json()) as any).result.tools.map((x: any) => x.name).sort();
-    expect(await names(tokens.A)).toEqual(["ack_result", "assign_task", "execute", "get_task", "list_tasks", "list_workers",
-      "release_lease", "reply"]);
+    expect(await names(tokens.A)).toEqual(["ack_result", "assign_task", "cancel_task", "execute", "get_task", "list_tasks", "list_workers",
+      "reassign_task", "release_lease", "reply"]);
     expect(await names(tokens.B)).toEqual(["claim_task", "execute", "finish_task", "get_task", "list_tasks", "reply"]);
     const denied = await (await mcp(tokens.B, "tools/call", { name: "assign_task", arguments: {} })).json() as any;
     expect(denied.error.code).toBe(-32602);
@@ -299,6 +299,20 @@ describe("/mcp with static bearer tokens", () => {
     expect(bad.content[0].text).toBe("Unknown worker ID");
     const batch = await call(tokens.A, "execute", { code: 'ticket.call("list_workers", {}); ticket.call("list_tasks", {limit: 1})' });
     expect(batch.structuredContent.results).toHaveLength(2);
+  });
+  test("reassign_task and cancel_task: queued only, errors as tool errors, results as structured content", async () => {
+    // C is offline (never connected): a reassignment to it is refused unless forced.
+    await call(tokens.A, "assign_task", { id: "mcp-g10-1", worker: "B", body: "x", force: true });
+    expect(await call(tokens.A, "reassign_task", { id: "mcp-g10-1", worker: "C" }))
+      .toEqual({ content: [{ type: "text", text: "worker unavailable: offline" }], isError: true });
+    const moved = await call(tokens.A, "reassign_task", { id: "mcp-g10-1", worker: "C", force: true });
+    expect(moved.structuredContent).toMatchObject({ id: "mcp-g10-1", worker: "C", status: "queued" });
+    const cancelled = await call(tokens.A, "cancel_task", { id: "mcp-g10-1", reason: "plans changed" });
+    expect(cancelled.structuredContent).toMatchObject({ id: "mcp-g10-1", status: "cancelled", acknowledged: 1, result: null });
+    expect(await call(tokens.A, "cancel_task", { id: "mcp-g10-1", reason: "again" })).toEqual({ content: [{ type: "text",
+      text: "ticket mcp-g10-1 is cancelled; use Stop for a running ticket" }], isError: true });
+    const denied = await (await mcp(tokens.B, "tools/call", { name: "cancel_task", arguments: { id: "mcp-g10-1", reason: "x" } })).json() as any;
+    expect(denied.error.code).toBe(-32602);
   });
   test("full ticket round trip and WebSocket push", async () => {
     const ws = new WebSocket(base.replace("http", "ws") + "/v1/events",

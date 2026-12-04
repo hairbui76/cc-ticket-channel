@@ -31,11 +31,11 @@ export const ACTOR_COLUMNS: readonly { table: string; column: string }[] = [
 ];
 
 /**
- * The top-level events.data keys that hold an actor ID: worker (assigned, stop, presence),
- * peer and sender (message) and actor (session_reset, session_released). Other keys hold text, ticket IDs, numbers
- * or flags.
+ * The top-level events.data keys that hold an actor ID: worker (assigned, stop, presence, ticket_cancelled),
+ * peer and sender (message), actor (session_reset, session_released), from and to (ticket_reassigned) and by
+ * (ticket_cancelled, assign_forced, model_config_set). Other keys hold text, ticket IDs, numbers or flags.
  */
-export const EVENT_DATA_KEYS = ["worker", "peer", "sender", "actor"] as const;
+export const EVENT_DATA_KEYS = ["worker", "peer", "sender", "actor", "from", "to", "by"] as const;
 
 /** A lease_forced event's data.conflicts holds [{actor, ticket, paths, status}]: each actor is renamed too. */
 const CONFLICTS = "events.data.conflicts.actor";

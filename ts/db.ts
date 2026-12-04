@@ -255,6 +255,24 @@ CREATE TABLE ticket_leases (
 CREATE INDEX ticket_leases_active ON ticket_leases(actor) WHERE released_at IS NULL;
 `,
   },
+  {
+    // Goal 10: the coordinator (or the operator) cancels a queued ticket. "cancelled" is a terminal
+    // status that counts as acknowledged and has no result; its lease is released as "cancelled".
+    // The old CHECKs are found by their definition (as in migration 5), not by a generated name.
+    version: 11,
+    sql: `
+DO $$ DECLARE c record; BEGIN
+  FOR c IN SELECT conrelid::regclass AS tbl, conname FROM pg_constraint
+    WHERE contype = 'c' AND ((conrelid = 'tickets'::regclass AND pg_get_constraintdef(oid) LIKE '%''queued''%')
+      OR (conrelid = 'ticket_leases'::regclass AND pg_get_constraintdef(oid) LIKE '%''acked''%')) LOOP
+    EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', c.tbl, c.conname);
+  END LOOP;
+END $$;
+ALTER TABLE tickets ADD CONSTRAINT tickets_status_check CHECK (status IN ('queued','running','done','failed','cancelled'));
+ALTER TABLE ticket_leases ADD CONSTRAINT ticket_leases_release_reason_check
+  CHECK (release_reason IN ('acked','released','cancelled'));
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */
@@ -308,7 +326,8 @@ export async function migrate(sql: Sql) {
 export const iso = (value: unknown): string | null =>
   value instanceof Date ? value.toISOString() : value == null ? null : new Date(String(value)).toISOString();
 
-export type Status = "queued" | "running" | "done" | "failed";
+/** "cancelled" (migration 11) is terminal and counts as acknowledged; it never has a result. */
+export type Status = "queued" | "running" | "done" | "failed" | "cancelled";
 export type Ticket = {
   seq: number; id: string; worker: string; body: string; status: Status; result: string | null;
   acknowledged: number; created_at: string | null; claimed_at: string | null;

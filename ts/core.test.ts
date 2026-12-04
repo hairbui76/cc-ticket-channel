@@ -626,3 +626,35 @@ test("a clean stop survives broker reconstruction and suppresses offline alarms 
   expect(notices.some(key => key.startsWith("offline:F:"))).toBe(true);
   await expect(next.pin("F", old, "claude")).rejects.toMatchObject({ status: 409, message: "session ended" });
 });
+
+describe("reassign_task and cancel_task (in process)", () => {
+  test("a reassignment pushes 'assigned' to the new worker only, after commit; a rolled-back batch pushes nothing", async () => {
+    const broker = new Broker(sql, auth);
+    const sockets = Object.fromEntries(["A", "E", "F"].map(actor => [actor, fakeSocket(actor)]));
+    for (const [actor, ws] of Object.entries(sockets)) {
+      broker.connected.set(actor, ws as any);
+      await broker.opened(ws as any);
+    }
+    const id = `g10-${crypto.randomUUID().slice(0, 8)}`;
+    await broker.dispatch({ actor: "A" }, "assign_task", { id, worker: "E", body: "x" });
+    await broker.dispatch({ actor: "A" }, "reassign_task", { id, worker: "F" });
+    expect(sockets.F.sent.filter(e => e.id === id)).toEqual([{ id, worker: "F", status: "queued", kind: "assigned" }]);
+    expect(sockets.E.sent.filter(e => e.id === id)).toEqual([{ id, worker: "E", status: "queued", kind: "assigned" }]);
+    // A batch whose second call fails: no push, nothing changed.
+    const other = `${id}-b`;
+    await broker.dispatch({ actor: "A" }, "assign_task", { id: other, worker: "E", body: "y" });
+    await expect(broker.dispatch({ actor: "A" }, "execute", { code:
+      `ticket.call("reassign_task", {id: "${other}", worker: "F"}); ticket.call("cancel_task", {id: "${other}-missing", reason: "x"})` }))
+      .rejects.toThrow("Ticket not found");
+    expect(sockets.F.sent.some(e => e.id === other)).toBe(false);
+    expect((await sql`SELECT worker FROM tickets WHERE id=${other}`)[0].worker).toBe("E");
+    // A cancel pushes nothing to anyone (no result for A).
+    const before = Object.fromEntries(Object.entries(sockets).map(([actor, ws]) => [actor, ws.sent.length]));
+    await broker.dispatch({ actor: "A" }, "cancel_task", { id: other, reason: "not needed" });
+    expect(Object.fromEntries(Object.entries(sockets).map(([actor, ws]) => [actor, ws.sent.length]))).toEqual(before);
+    for (const [actor, ws] of Object.entries(sockets)) {
+      ws.close(1000);
+      broker.connected.delete(actor);
+    }
+  });
+});

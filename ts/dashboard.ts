@@ -223,6 +223,21 @@ export class Dashboard {
       const id = segment(m[1]);
       return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "release_lease", { id }, "operator"));
     }
+    // The operator reassigns or cancels a queued ticket, through the coordinator's reassign_task and cancel_task.
+    m = /^\/api\/tickets\/([^/]+)\/reassign$/.exec(path);
+    if (m && post) {
+      const id = segment(m[1]);
+      const body = await this.json(request);
+      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "reassign_task",
+        { id, worker: body.worker, ...(body.force === undefined ? {} : { force: body.force }) }, "operator"));
+    }
+    m = /^\/api\/tickets\/([^/]+)\/cancel$/.exec(path);
+    if (m && post) {
+      const id = segment(m[1]);
+      const body = await this.json(request);
+      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "cancel_task",
+        { id, reason: body.reason }, "operator"));
+    }
     if (path === "/api/events" && get) return this.events(params);
     // File leases (ts/leases.ts): the active ones, oldest ticket first.
     if (path === "/api/leases" && get) return { leases: await activeLeases(this.sql) };
@@ -361,7 +376,7 @@ export class Dashboard {
     const status = params.get("status");
     if (status) {
       if (status === "awaiting_ack") q.where.push("status IN ('done','failed') AND NOT acknowledged");
-      else if (["queued", "running", "done", "failed"].includes(status)) q.where.push(`status=${q.p(status)}`);
+      else if (["queued", "running", "done", "failed", "cancelled"].includes(status)) q.where.push(`status=${q.p(status)}`);
       else throw new RequestError(400, "Invalid status");
     }
     const worker = params.get("worker");
