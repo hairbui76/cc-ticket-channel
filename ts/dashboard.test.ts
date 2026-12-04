@@ -178,7 +178,7 @@ describe("static UI", () => {
   test("no scrollbar on the header or tabs: they wrap and never scroll", () => {
     const css = readFileSync(join(dashboard, "app.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
     // Every rule (in any media block) whose selector names a header or tab bar element.
-    const header = /\.(tabs|topbar|topbar-actions|brand|brand-name|live|actor-chip|theme-switch|theme-option)\b/;
+    const header = /\.(tabs|topbar|topbar-actions|brand|brand-name|live|actor-chip|theme-control|theme-toggle)\b/;
     const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m => header.test(m[1]));
     expect(rules.length).toBeGreaterThan(5);
     for (const [, selector, body] of rules) {
@@ -186,30 +186,63 @@ describe("static UI", () => {
       expect(`${selector.trim()} { ${body.trim()} }`).not.toMatch(/max-height\s*:/);
     }
     // The bars themselves have no fixed height to overflow.
-    for (const container of [".tabs", ".topbar", ".topbar-actions", ".brand", ".theme-switch"]) {
+    for (const container of [".tabs", ".topbar", ".topbar-actions", ".brand", ".theme-control"]) {
       for (const m of rules.filter(r => r[1].trim() === container)) expect(m[2]).not.toMatch(/(^|[^-])height\s*:/);
     }
     const tabs = rules.find(m => m[1].trim() === ".tabs")![2];
     expect(tabs).toContain("overflow: visible");
     expect(tabs).toContain("flex-wrap: wrap");
     expect(rules.find(m => m[1].trim() === ".topbar")![2]).toContain("flex-wrap: wrap");
+    const actions = rules.find(m => m[1].trim() === ".topbar-actions")![2];
+    expect(actions).toContain("flex-wrap: wrap");
+    expect(actions).toContain("justify-content: flex-end");
+    expect(actions).toContain("margin-inline-start: auto");
+    expect(css).toMatch(/\.theme-control \{[^}]*position: relative/);
+    expect(css).toMatch(/\.theme-toggle \{[^}]*inline-size: 36px[^}]*min-block-size: 36px/);
+    expect(css).toMatch(/\.theme-menu \{[^}]*position: absolute[^}]*inset-inline-end: 0[^}]*inline-size: min\(/);
+    expect(css).toMatch(/:focus-visible \{[^}]*outline: 2px solid var\(--focus\)/);
+    expect(css).not.toMatch(/\.theme-switch|\.theme-option/);
     // Other containers scroll only on the axis they mean to: tables sideways, never vertically.
     expect(css).toMatch(/\.table-wrap \{[^}]*overflow-x: auto; overflow-y: hidden/);
     const vertical = [...css.matchAll(/([^{}]+)\{([^{}]*overflow(?:-y)?\s*:\s*auto[^{}]*)\}/g)].map(m => m[1].trim());
     expect(vertical.sort()).toEqual([".box", ".detail", ".thread-scroll"]);
   });
 
-  test("theme: Light / Dark / System control, light by default, 4.5:1 text contrast in both themes", async () => {
+  test("theme button controls one menu with three radio items and a visible check mark", () => {
+    const header = index.match(/<header class="topbar">([\s\S]*?)<\/header>/)?.[1] ?? "";
+    const trigger = header.match(/<button[^>]*id="theme-toggle"[^>]*>/)?.[0] ?? "";
+    expect(trigger).toContain('type="button"');
+    expect(trigger).toContain('aria-label="Theme: Light"');
+    expect(trigger).toContain('title="Theme: Light"');
+    expect(trigger).toContain('aria-haspopup="menu"');
+    expect(trigger).toContain('aria-expanded="false"');
+    expect(trigger).toContain('aria-controls="theme-menu"');
+    expect(header.indexOf('id="theme-toggle"')).toBeGreaterThan(header.indexOf('id="new-ticket"'));
+    expect(header).not.toContain("theme-switch");
+    expect(header).not.toMatch(/\son[a-z]+=/i);
+    const menu = header.match(/<div id="theme-menu"[^>]* role="menu" aria-label="Theme" hidden>([\s\S]*?)<\/div>/)?.[1] ?? "";
+    const items = [...menu.matchAll(/<button[^>]*role="menuitemradio" data-theme-choice="(\w+)" aria-checked="(true|false)" tabindex="-1">([\s\S]*?)<\/button>/g)];
+    expect(items.map(item => [item[1], item[2]])).toEqual([["light", "true"], ["dark", "false"], ["system", "false"]]);
+    for (const [, choice, , markup] of items) {
+      expect(markup).toMatch(/<svg aria-hidden="true"[^>]*>/);
+      expect(markup).toContain(`<span class="theme-label">${choice[0].toUpperCase() + choice.slice(1)}</span>`);
+      expect(markup).toContain('<span class="theme-check" aria-hidden="true">✓</span>');
+    }
+    const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    expect(css).toMatch(/\.theme-check \{[^}]*visibility: hidden/);
+    expect(css).toMatch(/\.theme-item\[aria-checked="true"\] \.theme-check \{[^}]*visibility: visible/);
+    expect(app).toContain('themeToggle.setAttribute("aria-expanded", "true")');
+    expect(app).toContain('themeToggle.setAttribute("aria-expanded", "false")');
+    expect(app).toContain('item.setAttribute("aria-checked", String(item.dataset.themeChoice === theme))');
+  });
+
+  test("theme choice persists, applies before paint, and has sufficient contrast in both themes", async () => {
     const css = readFileSync(join(dashboard, "app.css"), "utf8");
     const theme = readFileSync(join(dashboard, "theme.js"), "utf8");
-    // The control: a labelled group of three toggle buttons, each with a name, in the header.
     expect(index).toContain('<html lang="en" data-theme="light">');
     expect(index).toMatch(/<script src="theme\.js"><\/script>[\s\S]*<\/head>/);
-    const group = index.match(/<div class="theme-switch" role="group" aria-label="Theme">([\s\S]*?)<\/div>/)?.[1] ?? "";
-    const buttons = [...group.matchAll(/<button type="button" class="theme-option" data-theme-choice="(\w+)" aria-pressed="(true|false)" aria-label="(\w+)"/g)];
-    expect(buttons.map(b => [b[1], b[2], b[3]])).toEqual([["light", "true", "Light"], ["dark", "false", "Dark"], ["system", "false", "System"]]);
-    expect(index.indexOf("theme-switch")).toBeLessThan(index.indexOf('id="new-ticket"'));
-    expect(index.indexOf("theme-switch")).toBeGreaterThan(index.indexOf('class="topbar-actions"'));
+    expect(app).toContain('const THEME_KEY = "tc-theme";');
+    expect(app).toContain('window.addEventListener("storage"');
     // Persisted in localStorage behind try/catch; System follows prefers-color-scheme live.
     expect(app).toMatch(/try \{ return themeChoice\(localStorage\.getItem\(THEME_KEY\)\); \} catch/);
     expect(app).toMatch(/try \{ localStorage\.setItem\(THEME_KEY, theme\); \} catch/);
@@ -598,6 +631,16 @@ describe("static UI", () => {
       finished_at: "2026-12-04T11:30:00Z" }, relative, now)).toBe("worker2 · legacy ticket · 1 h 30 min");
     expect(["queued", "running"].map(status => logic.hasResult({ status }))).toEqual([false, false]);
     expect(["done", "failed"].map(status => logic.hasResult({ status }))).toEqual([true, true]);
+  });
+
+  test("logic.js: theme menu navigation wraps and supports Home and End", async () => {
+    const { themeMenuTarget } = await import(join(dashboard, "logic.js"));
+    const choices = ["light", "dark", "system"];
+    expect(choices.map(choice => themeMenuTarget(choice, "ArrowDown"))).toEqual(["dark", "system", "light"]);
+    expect(choices.map(choice => themeMenuTarget(choice, "ArrowUp"))).toEqual(["system", "light", "dark"]);
+    expect(choices.map(choice => themeMenuTarget(choice, "Home"))).toEqual(["light", "light", "light"]);
+    expect(choices.map(choice => themeMenuTarget(choice, "End"))).toEqual(["system", "system", "system"]);
+    expect(themeMenuTarget("dark", "Tab")).toBeNull();
   });
 
   test("logic.js: display names, presence text and theme choice", async () => {

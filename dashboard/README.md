@@ -10,8 +10,8 @@ uses is specified in `docs/superpowers/specs/2026-12-04-postgres-chat-dashboard-
   text, theme choice), which the tests run directly. `theme.js` is a small classic script in
   `<head>` that applies the stored theme before the first paint. There is no build step, no CDN,
   no inline script or style, and only system fonts.
-- The header has a Light / Dark / System theme control; light is the default. The choice is kept
-  in `localStorage` as `tc-theme`.
+- The theme button at the right end of the header opens a menu with Light, Dark and System.
+  Light is the default. The choice is kept in `localStorage` as `tc-theme`.
 - The dashboard reads the coordinator's actor ID and label from `/api/info` before sign-in and
   `/api/me` after sign-in. It displays the label and uses the actor ID in requests.
 - Only the coordinator token signs in. The page exchanges it for the `tc_session` cookie with

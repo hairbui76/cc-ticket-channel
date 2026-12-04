@@ -83,6 +83,16 @@ export const themeChoice = stored => (THEMES.includes(stored) ? stored : "light"
 /** The data-theme value for a choice; "system" follows prefers-color-scheme. */
 export const resolveTheme = (choice, prefersDark) => (choice === "dark" || (choice === "system" && prefersDark) ? "dark" : "light");
 
+/** The next theme menu item for a navigation key, or null for other keys. */
+export function themeMenuTarget(choice, key) {
+  const index = THEMES.indexOf(themeChoice(choice));
+  if (key === "ArrowDown") return THEMES[(index + 1) % THEMES.length];
+  if (key === "ArrowUp") return THEMES[(index + THEMES.length - 1) % THEMES.length];
+  if (key === "Home") return THEMES[0];
+  if (key === "End") return THEMES.at(-1);
+  return null;
+}
+
 // ---------------------------------------------------------------- usage (spec section 8)
 
 /** Reports older than this look muted and read "stale". */
