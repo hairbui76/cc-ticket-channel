@@ -7,8 +7,10 @@
 // item/tool/call requests go to an in-process AskCore (ts/ask-bridge.ts: the same wait budget and texts as the
 // Claude worker's bridge) whose ask callback is the broker op ask_master {ticket_id, body, wait_seconds}; the
 // answer comes as the broker's {kind: "answer"} push. A late answer (no call waits for it) is steered into the
-// ticket's running turn. When the App Server refuses the experimental API or dynamic tools, the threads get the
-// ask-relay MCP server instead (config.mcp_servers.ticket, an AskBridge socket under the thread file's directory).
+// ticket's running turn. The questions, answers and delivery reports (question_delivered: live, late or attached;
+// master "unavailable": no wait) are the shared AskDesk's. When the App Server refuses the experimental API or
+// dynamic tools, the threads get the ask-relay MCP server instead (config.mcp_servers.ticket, an AskBridge socket
+// under the thread file's directory).
 import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -19,7 +21,7 @@ import { parseArgs } from "node:util";
 import WebSocket from "ws";
 import { accountLabel, codexAccount } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
-import { AskBridge, AskCore, type AskOutcome, MAX_WAIT_SECONDS, toolRequest } from "./ask-bridge";
+import { AskBridge, AskCore, AskDesk, type AskDeskOptions, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askRefusal, toolRequest } from "./ask-bridge";
 import { TOOLS } from "./ask-relay";
 import { AppServerExited, CodexSession, modelConfigText, ticketRunSelection, type McpServerConfig, type ModelCatalog, type ModelOption,
   type ModelSelection, type Outcome, type SessionTools, type SubagentModel } from "./codex-app-server";
@@ -121,44 +123,32 @@ type RequestedModel = { selection: ModelSelection; requestId: string };
 
 /** The X-Ticket-Capabilities on the watcher's upgrade and on tool calls (not on usage or model reports). */
 export const CAPABILITIES = "usage-refresh, model-config, ticket-model, ask-master";
-/** A late answer reaches the running turn as a steer that starts with this. */
-export const LATE_ANSWER_PREFIX = "Late answer from master";
-const questionId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+export { LATE_ANSWER_PREFIX };
 /** The relay's per-call timeout in the MCP fallback: the longest ask_master wait plus a minute. */
-const RELAY_TIMEOUT_SECONDS = MAX_WAIT_SECONDS + 60;
-
-/** A ticket's ask_master state: its questions, the answers pushed for it and the calls waiting for one. */
-type TicketAsk = {
-  ticket: string;
-  questions: Set<string>;
-  answers: Map<string, string>;
-  waiters: Map<string, (answer: string | null) => void>;
-  closed: boolean;
-};
-
-const answerId = (raw: unknown) =>
-  typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : typeof raw === "string" ? raw : "";
+const RELAY_TIMEOUT_SECONDS = RELAY_TIMEOUT_MS / 1000;
 
 /**
  * ask_master for the session's threads (Goal 12). One AskCore per worker process runs the ticket that is
- * running now (startJob per ticket, so its wait budget is per ticket); the per-ticket state ends with the
- * ticket. In the MCP fallback the core is an AskBridge whose socket the relay reaches.
+ * running now (startJob per ticket, so its wait budget is per ticket); the ticket's questions, answers and
+ * delivery reports live in an AskDesk (ts/ask-bridge.ts, shared with the Claude worker). In the MCP fallback the
+ * core is an AskBridge whose socket the relay reaches.
  */
 class AskHub {
   private core: AskCore;
   private bridge?: AskBridge;
   private job?: { ticketId: string; timeoutSeconds: number; startedAt: number };
-  private state?: TicketAsk;
-  /** The broker call (set by the worker): ask_master, with no retry. */
-  broker?: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  readonly desk: AskDesk;
+  /** Set by the worker: ask_master (no retry; a refusal is AskRefused), question_delivered and the late answer's steer. */
+  link?: Pick<AskDeskOptions, "askMaster" | "delivered" | "inject">;
 
   constructor(private options: Pick<Options, "threadFile" | "bun" | "relay">) {
-    this.core = this.callbacks(callbacks => new AskCore(callbacks));
-  }
-
-  private callbacks<T>(make: (callbacks: { ask: AskHub["ask"]; check: AskHub["check"] }) => T): T {
-    return make({ ask: (ticket, question, wait, signal) => this.ask(ticket, question, wait, signal),
-      check: (id, wait, signal) => this.check(id, wait, signal) });
+    const linked = () => {
+      if (!this.link) throw new Error("no ticket is running in this session");
+      return this.link;
+    };
+    this.desk = new AskDesk({ log: report, askMaster: payload => linked().askMaster(payload),
+      delivered: payload => linked().delivered(payload), inject: (ticket, text) => linked().inject(ticket, text) });
+    this.core = new AskCore(this.desk.callbacks);
   }
 
   /** The App Server's tools: the relay's ask_master and check_answer, answered in process. */
@@ -177,8 +167,8 @@ class AskHub {
 
   /** The MCP fallback: an AskBridge socket under the thread file's directory, and the relay that reaches it. */
   private async fallback(): Promise<McpServerConfig> {
-    const bridge = this.callbacks(callbacks => new AskBridge({ ...callbacks,
-      stateDir: resolve(dirname(this.options.threadFile)), session: randomUUID().replace(/-/g, "").slice(0, 16) }));
+    const bridge = new AskBridge({ ...this.desk.callbacks,
+      stateDir: resolve(dirname(this.options.threadFile)), session: randomUUID().replace(/-/g, "").slice(0, 16) });
     await bridge.listen();
     this.core.shut();
     this.core = this.bridge = bridge;
@@ -190,7 +180,7 @@ class AskHub {
   begin(ticketId: string, timeoutSeconds: number, startedAt: number) {
     this.end();
     this.job = { ticketId, timeoutSeconds, startedAt };
-    this.state = { ticket: ticketId, questions: new Set(), answers: new Map(), waiters: new Map(), closed: false };
+    this.desk.begin(ticketId);
     this.core.startJob(this.job);
   }
 
@@ -198,10 +188,7 @@ class AskHub {
   end() {
     this.job = undefined;
     this.core.endJob();
-    const state = this.state;
-    if (!state || state.closed) return;
-    state.closed = true;
-    for (const done of [...state.waiters.values()]) done(null);
+    this.desk.end();
   }
 
   /** The worker is exiting. */
@@ -211,77 +198,9 @@ class AskHub {
     else this.core.shut();
   }
 
-  private async ask(ticket: string, question: string, wait: number, signal: AbortSignal): Promise<AskOutcome> {
-    const state = this.state;
-    if (!this.broker || !state || state.ticket !== ticket) throw new Error("no ticket is running in this session");
-    const answer = await this.broker({ ticket_id: ticket, body: question, wait_seconds: wait });
-    const id = answerId(answer.question_id);
-    if (!questionId.test(id)) {
-      // No question was recorded: the broker's notice says why (master cannot receive it).
-      const notice = [answer.notice, answer.error, answer.message].find(value => typeof value === "string" && value.trim());
-      throw new Error(typeof notice === "string" ? notice.trim() : "master cannot receive the question now");
-    }
-    report(`Ticket ${ticket}: asked master (question ${id})`);
-    if (state.closed) return { question_id: id, answer: null };
-    state.questions.add(id);
-    const until = typeof answer.wait_until === "string" ? Date.parse(answer.wait_until) : NaN;
-    const ms = Math.min(wait * 1000, Number.isFinite(until) ? until - Date.now() : Infinity);
-    return { question_id: id, answer: await this.waitAnswer(state, id, ms, signal) };
-  }
-
-  private async check(id: string, wait: number, signal: AbortSignal): Promise<AskOutcome> {
-    const state = this.state;
-    if (!state || !state.questions.has(id)) throw new Error(`question ${id} was not asked in this ticket's session`);
-    return { question_id: id, answer: await this.waitAnswer(state, id, wait * 1000, signal) };
-  }
-
-  /** The answer already pushed, or the next push for id within ms; null when none comes or the call ends. */
-  private waitAnswer(state: TicketAsk, id: string, ms: number, signal: AbortSignal): Promise<string | null> {
-    const known = state.answers.get(id);
-    if (known !== undefined) return Promise.resolve(known);
-    if (!(ms > 0) || state.closed || signal.aborted) return Promise.resolve(null);
-    return new Promise(resolve => {
-      const done = (answer: string | null) => {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", aborted);
-        if (state.waiters.get(id) === done) state.waiters.delete(id);
-        resolve(answer);
-      };
-      const aborted = () => done(null);
-      const timer = setTimeout(aborted, ms);
-      signal.addEventListener("abort", aborted, { once: true });
-      state.waiters.set(id, done);
-    });
-  }
-
-  /**
-   * A pushed {kind: "answer", question_id, ticket_id, body}: wakes the call waiting for it; a late one (a question
-   * of this ticket that no call waits for) is returned for the worker to steer into the running turn. A replay, or
-   * an answer for a ticket that is not running here, is not delivered (it stays with the ticket on the broker).
-   */
-  answer(event: Record<string, unknown>): { ticket: string; text: string } | null {
-    const id = answerId(event.question_id);
-    const ticket = event.ticket_id;
-    if (!questionId.test(id) || typeof ticket !== "string" || !ticketId.test(ticket) || typeof event.body !== "string" || !event.body.trim()) {
-      report("Ignoring an invalid answer from the broker.");
-      return null;
-    }
-    const state = this.state;
-    if (!state || state.closed || state.ticket !== ticket) {
-      report(`Answer to question ${id}: ticket ${ticket} is not running here; not delivered.`);
-      return null;
-    }
-    if (state.answers.has(id)) return null;
-    state.answers.set(id, event.body);
-    const waiting = state.waiters.get(id);
-    if (waiting) {
-      report(`Ticket ${ticket}: master answered question ${id}`);
-      waiting(event.body);
-      return null;
-    }
-    // Not (yet) a question of this ticket: kept, in case its ask_master call has not returned yet.
-    if (!state.questions.has(id)) return null;
-    return { ticket, text: `${LATE_ANSWER_PREFIX} (question ${id}):\n${event.body}` };
+  /** A pushed {kind: "answer"}: live, late (steered) or attached, reported with question_delivered (AskDesk). */
+  answer(event: Record<string, unknown>): Promise<void> {
+    return this.desk.answer(event);
   }
 }
 
@@ -420,7 +339,8 @@ class Worker {
   onOutcome?: (outcome: Outcome) => void;
 
   constructor(private options: Options, private session: CodexSession, external: AbortSignal, private ask?: AskHub) {
-    if (ask) ask.broker = payload => this.operation("ask_master", payload, true);
+    if (ask) ask.link = { askMaster: payload => this.operation("ask_master", payload, true, askRefusal),
+      delivered: payload => this.operation("question_delivered", payload), inject: (ticket, text) => this.lateAnswer(ticket, text) };
     this.tokens = new TokenQueue({
       broker: options.broker, socket: options.socket, billing: codexTokenBilling(), log: report,
       state: { path: options.threadFile, actor: options.actor, account: options.account },
@@ -445,8 +365,12 @@ class Worker {
     };
   }
 
-  /** A broker tool call, retried on network and server errors; once: a single try with a 5 s timeout. */
-  private async operation(tool: string, payload: Record<string, unknown>, once = false): Promise<Record<string, unknown>> {
+  /**
+   * A broker tool call, retried on network and server errors; once: a single try with a 5 s timeout. refuse: the op's
+   * own error for a refusal (its status and body), thrown as is and never retried (ask_master: askRefusal).
+   */
+  private async operation(tool: string, payload: Record<string, unknown>, once = false,
+                          refuse?: (status: number, text: string) => Error | undefined): Promise<Record<string, unknown>> {
     let delay = 1000;
     const subject = typeof payload.id === "string" ? payload.id : typeof payload.ticket_id === "string" ? payload.ticket_id : "the operator";
     while (true) {
@@ -465,12 +389,15 @@ class Worker {
         });
         if (response.status === 401) this.options.credential.invalidate(key);
         if (!response.ok) {
-          if (response.status === 409) {
-            const error = brokerError(await response.text());
-            if (error.includes(PINNED)) {
+          if (response.status === 409 || refuse) {
+            const text = await response.text();
+            const error = brokerError(text);
+            if (response.status === 409 && error.includes(PINNED)) {
               this.endSession("pinned", error);
               throw new RequestError(409, `Broker returned HTTP 409: ${error}`);
             }
+            const refused = refuse?.(response.status, text);
+            if (refused) throw refused;
           } else {
             await response.body?.cancel();
           }
@@ -484,7 +411,7 @@ class Worker {
         if (!isObject(data)) throw new Error("Invalid broker response");
         return data;
       } catch (error) {
-        if (error instanceof RequestError || this.stopping || this.ended || once) throw error;
+        if (error instanceof RequestError || error instanceof AskRefused || this.stopping || this.ended || once) throw error;
         this.signal.throwIfAborted();
         report(`${tool} for ${subject} interrupted. Retrying.`);
       }
@@ -801,12 +728,10 @@ class Worker {
     job.stopRequest.abort();
   }
 
-  /** A late answer (Goal 12 ask_master) goes into the ticket's running turn as a steer. */
-  private async lateAnswer(ticket: string, text: string) {
-    let sent = false;
-    try { sent = this.job?.id === ticket && !this.job.stop && this.session.activeTicket === ticket && await this.session.steer(text); }
-    catch (error) { if (error instanceof AppServerExited) throw error; }
-    report(sent ? `Ticket ${ticket}: late answer sent to its running turn` : `Ticket ${ticket}: late answer not delivered: its turn is not running`);
+  /** A late answer (Goal 12 ask_master) goes into the ticket's running turn as a steer: true when it was steered. */
+  private async lateAnswer(ticket: string, text: string): Promise<boolean> {
+    try { return this.job?.id === ticket && !this.job.stop && this.session.activeTicket === ticket && await this.session.steer(text); }
+    catch { return false; }
   }
 
   /** Runs chat and stop handling one at a time, in arrival order. */
@@ -853,8 +778,7 @@ class Worker {
       return;
     }
     if (event.kind === "answer") {
-      const late = this.ask?.answer(event);
-      if (late) void this.lateAnswer(late.ticket, late.text).catch(() => {});
+      void this.ask?.answer(event).catch(() => {});
       return;
     }
     if (event.kind === "message" || event.kind === "stop") {

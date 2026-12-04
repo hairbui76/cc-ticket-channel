@@ -3,6 +3,8 @@
 // in process for its App Server dynamic tools. AskBridge adds a per-session Unix socket that the agent's ask-relay
 // MCP server (ts/ask-relay.ts) talks to; the relay proves itself with a per-session 128-bit nonce. Only a
 // question, a question ID and an answer pass through either: never a secret or the broker token.
+// AskDesk is the broker side both workers share: ask_master's reply (master notified or unavailable), refusals,
+// the answer pushes and the question_delivered reports (live, late, attached). Contract: docs/ask-master.md.
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, rmSync, rmdirSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
@@ -26,14 +28,27 @@ const SESSION = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /** sun_path is 108 bytes on Linux, including the terminating NUL. */
 const SOCKET_PATH_LIMIT = 107;
 
+/**
+ * The relay's per-call wall-clock limit (Claude's MCP server "timeout", Codex's tool_timeout_sec): the longest wait plus
+ * this margin. Claude Code 2.1.336 treats it as a hard limit that progress notifications do not extend.
+ */
+export const RELAY_MARGIN_SECONDS = 60;
+export const RELAY_TIMEOUT_MS = (MAX_WAIT_SECONDS + RELAY_MARGIN_SECONDS) * 1000;
+/** A late answer reaches the session (a user message, a steer) as a text that starts with this. */
+export const LATE_ANSWER_PREFIX = "Late answer from master";
+export const lateAnswerText = (questionId: string, body: string) => `${LATE_ANSWER_PREFIX} (question ${questionId}):\n${body}`;
+
 /** The fixed answer when master has not answered within the wait. */
 export function timeoutText(questionId: string): string {
   return `No answer from master yet (question ${questionId}). Proceed conservatively: take the reversible, in-scope `
     + "option, and report the question and your choice in your final result. A later answer will arrive as a message.";
 }
 
-/** What the broker op reports: the question's ID and its answer, or null while there is none. */
-export type AskOutcome = { question_id: string | number; answer: string | null };
+/**
+ * What the broker op reports: the question's ID and its answer, or null while there is none. note: master could not
+ * take the question (the broker's master "unavailable" and its note); the call did not wait.
+ */
+export type AskOutcome = { question_id: string | number; answer: string | null; note?: string };
 export type AskCallbacks = {
   /** Record the question for the ticket and wait up to waitSeconds (0 = do not wait) for master's answer. */
   ask(ticketId: string, question: string, waitSeconds: number, signal: AbortSignal): Promise<AskOutcome>;
@@ -174,9 +189,11 @@ export class AskCore {
       if (typeof outcome.answer === "string" && outcome.answer !== "") {
         return { ok: true, answered: true, question_id: id, text: `Answer from master (question ${id}):\n${outcome.answer}` };
       }
-      return { ok: true, answered: false, question_id: id, text: timeoutText(id) };
+      const note = typeof outcome.note === "string" && outcome.note.trim() ? `\n${outcome.note.trim()}` : "";
+      return { ok: true, answered: false, question_id: id, text: timeoutText(id) + note };
     } catch (error) {
       if (stopped) return { ok: false, error: stopped };
+      if (error instanceof AskRefused) return { ok: false, error: `could not ask master: ${error.message.slice(0, 300)}` };
       const detail = error instanceof Error ? error.message : String(error);
       return { ok: false, error: `could not reach master: ${detail.slice(0, 200)}` };
     } finally {
@@ -320,4 +337,214 @@ function privateDir(dir: string): void {
     throw new Error(`ask bridge: ${dir} belongs to another user`);
   }
   chmodSync(dir, 0o700);
+}
+
+// ---------- the broker side of the adapter: ask_master's reply, the answer pushes, question_delivered ----------
+
+/** How an answer reached the session (question_delivered's how). */
+export type DeliveredHow = "live" | "late" | "attached";
+
+/**
+ * ask_master refused by the broker (400, 403, 404, 409 with its message; 429 with retry_after). The agent sees
+ * "could not ask master: <message>"; nothing retries it.
+ */
+export class AskRefused extends Error {
+  constructor(readonly status: number, message: string, readonly retryAfter?: number) { super(message); }
+}
+
+/** The AskRefused for a refused ask_master (status and raw body), or undefined for any other status. */
+export function askRefusal(status: number, text: string): AskRefused | undefined {
+  if (![400, 403, 404, 409, 429].includes(status)) return undefined;
+  let body: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) body = parsed as Record<string, unknown>;
+  } catch { /* not JSON */ }
+  const retry = status === 429 && typeof body.retry_after === "number" && Number.isFinite(body.retry_after) ? body.retry_after : undefined;
+  let message = typeof body.error === "string" && body.error.trim() ? body.error.trim() : `the broker answered HTTP ${status}`;
+  if (retry !== undefined && !message.includes(`${retry} s`)) message += ` (retry after ${retry} s)`;
+  return new AskRefused(status, message, retry);
+}
+
+export type AskDeskOptions = {
+  /** The broker op ask_master, called once (no retry); a refusal rejects with AskRefused (askRefusal). */
+  askMaster(payload: { ticket_id: string; body: string; wait_seconds: number }): Promise<Record<string, unknown>>;
+  /** The broker op question_delivered; the broker keeps the first report. */
+  delivered(payload: { question_id: number | string; how: DeliveredHow }): Promise<unknown>;
+  /** Put a late answer into the ticket's still-running session: true when it took it. */
+  inject(ticket: string, text: string): boolean | Promise<boolean>;
+  log(message: string): void;
+};
+
+type TicketAsk = {
+  ticket: string;
+  /** The question IDs ask_master returned in this ticket. */
+  questions: Set<string>;
+  /** Answers pushed for this ticket, by question ID; one held here waits for its ask_master reply. */
+  answers: Map<string, string>;
+  /** A call waiting for the answer to this question. */
+  waiters: Map<string, (answer: string | null) => void>;
+  /** Late answers being injected right now. */
+  injecting: Set<string>;
+  closed: boolean;
+};
+type Delivery = { how: DeliveredHow; reported: boolean; sending: boolean };
+
+/** At most this many delivered question IDs are remembered (a replay of an older one is reported again: harmless). */
+const DELIVERED_LIMIT = 1024;
+const askId = (raw: unknown): string => {
+  const id = typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : typeof raw === "string" ? raw : "";
+  return QUESTION_ID.test(id) ? id : "";
+};
+
+/**
+ * The adapter's ask_master state, shared by the Claude and Codex workers: the running ticket's questions, the
+ * broker's answer pushes and the delivery reports. Its callbacks are the AskCore's (or AskBridge's) ask and check.
+ *
+ * - ask: ask_master's reply is {question_id, ticket_id, wait_until, master: "notified" | "unavailable", note?}. With
+ *   "unavailable" the call does not wait: it returns at once, with the note.
+ * - An answer reaches the session live (a waiting ask or check call), late (injected into the still-running session
+ *   after the wait) or is attached (the ticket's session is over: nothing is injected). Each is reported once with
+ *   question_delivered {question_id, how}; until then the broker replays it on every reconnect. A replay of an answer
+ *   already delivered is ignored (only a report that did not reach the broker is sent again).
+ */
+export class AskDesk {
+  private state?: TicketAsk;
+  private readonly deliveries = new Map<string, Delivery>();
+
+  constructor(private readonly options: AskDeskOptions) {}
+
+  /** The AskCore callbacks. */
+  get callbacks(): AskCallbacks {
+    return { ask: (ticket, question, wait, signal) => this.ask(ticket, question, wait, signal),
+      check: (id, wait, signal) => this.check(id, wait, signal) };
+  }
+
+  /** The ticket started running in this session. */
+  begin(ticket: string): void {
+    this.end();
+    this.state = { ticket, questions: new Set(), answers: new Map(), waiters: new Map(), injecting: new Set(), closed: false };
+  }
+
+  /** The ticket's session is over: a waiting call gets no answer; an answer held and not delivered is attached. */
+  end(): void {
+    const state = this.state;
+    if (!state || state.closed) return;
+    state.closed = true;
+    for (const done of [...state.waiters.values()]) done(null);
+    for (const id of state.answers.keys()) if (!state.injecting.has(id)) this.deliver(id, "attached");
+  }
+
+  /** How the answer to this question was delivered, or undefined (for tests and logs). */
+  deliveredHow(questionId: string): DeliveredHow | undefined {
+    return this.deliveries.get(questionId)?.how;
+  }
+
+  private async ask(ticket: string, question: string, wait: number, signal: AbortSignal): Promise<AskOutcome> {
+    const state = this.state;
+    if (!state || state.closed || state.ticket !== ticket) throw new Error("no ticket is running in this session");
+    const reply = await this.options.askMaster({ ticket_id: ticket, body: question, wait_seconds: wait });
+    const id = askId(reply.question_id);
+    if (!id) throw new Error("the broker's ask_master reply has no question_id");
+    const unavailable = reply.master === "unavailable";
+    const note = !unavailable ? undefined
+      : typeof reply.note === "string" && reply.note.trim() ? reply.note.trim() : "Master cannot receive questions right now.";
+    this.options.log(`Ticket ${ticket}: asked master (question ${id}${unavailable ? "; master is unavailable, not waiting" : ""})`);
+    if (state.closed) return { question_id: id, answer: null, ...(note ? { note } : {}) };
+    state.questions.add(id);
+    const until = typeof reply.wait_until === "string" ? Date.parse(reply.wait_until) : NaN;
+    const ms = unavailable ? 0 : Math.min(wait * 1000, Number.isFinite(until) ? until - Date.now() : Infinity);
+    const answer = await this.waitAnswer(state, id, ms, signal);
+    if (answer !== null) this.deliver(id, "live");
+    return { question_id: id, answer, ...(answer === null && note ? { note } : {}) };
+  }
+
+  private async check(id: string, wait: number, signal: AbortSignal): Promise<AskOutcome> {
+    const state = this.state;
+    if (!state || !state.questions.has(id)) throw new Error(`question ${id} was not asked in this ticket's session`);
+    const answer = await this.waitAnswer(state, id, wait * 1000, signal);
+    if (answer !== null) this.deliver(id, "live");
+    return { question_id: id, answer };
+  }
+
+  /** The answer already pushed, or the next push for id within ms; null when none comes or the call ends. */
+  private waitAnswer(state: TicketAsk, id: string, ms: number, signal: AbortSignal): Promise<string | null> {
+    const known = state.answers.get(id);
+    if (known !== undefined) return Promise.resolve(known);
+    if (!(ms > 0) || state.closed || signal.aborted) return Promise.resolve(null);
+    return new Promise(resolve => {
+      const done = (answer: string | null) => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", aborted);
+        if (state.waiters.get(id) === done) state.waiters.delete(id);
+        resolve(answer);
+      };
+      const aborted = () => done(null);
+      const timer = setTimeout(aborted, ms);
+      signal.addEventListener("abort", aborted, { once: true });
+      state.waiters.set(id, done);
+    });
+  }
+
+  /** A pushed {kind: "answer", question_id, ticket_id, body}. */
+  async answer(event: Record<string, unknown>): Promise<void> {
+    const id = askId(event.question_id);
+    const ticket = event.ticket_id;
+    if (!id || typeof ticket !== "string" || !QUESTION_ID.test(ticket) || typeof event.body !== "string" || !event.body.trim()) {
+      this.options.log("Ignoring an invalid answer from the broker.");
+      return;
+    }
+    const seen = this.deliveries.get(id);
+    if (seen) {
+      // A replay: delivered already; only a report the broker did not take goes again.
+      if (!seen.reported) this.report(id);
+      return;
+    }
+    const state = this.state;
+    if (!state || state.closed || state.ticket !== ticket) {
+      this.options.log(`Answer to question ${id}: ticket ${ticket}'s session is not running here; attached, not injected.`);
+      this.deliver(id, "attached");
+      return;
+    }
+    if (state.answers.has(id)) return;
+    state.answers.set(id, event.body);
+    const waiting = state.waiters.get(id);
+    if (waiting) {
+      this.options.log(`Ticket ${ticket}: master answered question ${id}`);
+      this.deliver(id, "live");
+      waiting(event.body);
+      return;
+    }
+    // Not (yet) a question of this ticket: held for its ask_master reply (attached when the ticket ends first).
+    if (!state.questions.has(id)) return;
+    state.injecting.add(id);
+    let sent = false;
+    try { sent = await this.options.inject(ticket, lateAnswerText(id, event.body)) === true; }
+    catch { sent = false; }
+    finally { state.injecting.delete(id); }
+    this.options.log(sent ? `Ticket ${ticket}: late answer to question ${id} sent to its session`
+      : `Ticket ${ticket}: late answer to question ${id} not injected: its session is ending; attached`);
+    this.deliver(id, sent ? "late" : "attached");
+  }
+
+  /** Record the delivery (the first one counts) and report it. */
+  private deliver(id: string, how: DeliveredHow): void {
+    if (this.deliveries.has(id)) return;
+    this.deliveries.set(id, { how, reported: false, sending: false });
+    if (this.deliveries.size > DELIVERED_LIMIT) this.deliveries.delete(this.deliveries.keys().next().value!);
+    this.report(id);
+  }
+
+  /** question_delivered; a refusal (4xx) is final, another failure is retried when the answer is replayed. */
+  private report(id: string): void {
+    const delivery = this.deliveries.get(id);
+    if (!delivery || delivery.reported || delivery.sending) return;
+    delivery.sending = true;
+    const question_id = /^\d+$/.test(id) && Number.isSafeInteger(Number(id)) ? Number(id) : id;
+    this.options.delivered({ question_id, how: delivery.how }).then(() => { delivery.reported = true; }, error => {
+      const status = (error as { status?: unknown } | null)?.status;
+      if (typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 429) delivery.reported = true;
+      this.options.log(`Could not report question ${id} as delivered (${delivery.how}): ${error instanceof Error ? error.message : "error"}`);
+    }).finally(() => { delivery.sending = false; });
+  }
 }

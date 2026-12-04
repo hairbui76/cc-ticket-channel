@@ -1369,14 +1369,22 @@ describe("Goal 12: per-ticket model tiers", () => {
 });
 
 describe("Goal 12: ask_master as App Server dynamic tools", () => {
-  /** The broker answers ask_master with question 7; delay holds the answer back (ms). */
-  function askBroker(broker: FakeBroker, delay = 0) {
-    broker.handler = async tool => {
+  /**
+   * The broker answers ask_master with question 7 in its reply shape (master "notified", or "unavailable" with a note),
+   * or refuses it; delay holds the answer back (ms).
+   */
+  function askBroker(broker: FakeBroker, delay = 0, mode: { note?: string; refuse?: { status: number; json: unknown } } = {}) {
+    broker.handler = async (tool, body) => {
       if (tool !== "ask_master") return undefined;
       if (delay) await Bun.sleep(delay);
-      return { json: { question_id: 7, status: "open" } };
+      if (mode.refuse) return mode.refuse;
+      return { json: { question_id: 7, ticket_id: body.ticket_id, wait_until: new Date(Date.now() + Number(body.wait_seconds) * 1000).toISOString(),
+        ...(mode.note ? { master: "unavailable", note: mode.note } : { master: "notified" }) } };
     };
   }
+  /** The question_delivered reports, as [question_id, how]. */
+  const deliveries = (broker: FakeBroker) => broker.calls.filter(call => call.tool === "question_delivered")
+    .map(call => [call.body.question_id, call.body.how]);
   const toolResponses = (requests: (method?: string) => Logged[]) =>
     requests("client/response").map(entry => entry.params.result).filter(Boolean);
 
@@ -1398,6 +1406,7 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
     expect(toolResponses(requests)).toEqual([{ success: true,
       contentItems: [{ type: "inputText", text: "Answer from master (question 7):\nUse Postgres" }] }]);
     expect(readFileSync(log, "utf8")).not.toContain("test-token-B");
+    expect(deliveries(broker)).toEqual([[7, "live"]]);
   }, 30000);
 
   test("no answer within the wait gives the fixed timeout text; check_answer then reads a pushed answer", async () => {
@@ -1428,13 +1437,34 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
     await until(() => requests("turn/steer").length === 1, "the late answer's steer");
     expect(requests("turn/steer")[0].params.input).toEqual([{ type: "text",
       text: "Late answer from master (question 7):\nUse Postgres", text_elements: [] }]);
-    // A replay of the same answer is not steered again, and one for another ticket is not delivered.
+    // A replay of the same answer is not steered again, and one for another ticket is not delivered (attached).
     broker.push({ kind: "answer", question_id: 7, ticket_id: "a1", body: "Use Postgres" });
     broker.push({ kind: "answer", question_id: 8, ticket_id: "other", body: "No" });
     broker.message("B", "finish now");
     const finished = await broker.call("finish_task");
     expect(finished.body).toMatchObject({ id: "a1", status: "done", result: "Finished after steer: finish now" });
     expect(requests("turn/steer")).toHaveLength(2);
+    expect(deliveries(broker)).toEqual([[7, "late"], [8, "attached"]]);
+  }, 30000);
+
+  test("master unavailable: the call returns at once with the note; a refusal is the tool's error, not retried", async () => {
+    const note = "Master cannot receive questions right now; do not wait.";
+    const { broker, requests, start, until } = setup();
+    askBroker(broker, 0, { note });
+    start(1800);
+    await broker.connected();
+    broker.assign("B", "u1", "ask:600");
+    const finished = await broker.call("finish_task");
+    expect(finished.body.result).toBe(`Tool said: ${timeoutText("7")}\n${note}`);
+    expect(finished.at - broker.calls.find(call => call.tool === "ask_master")!.at).toBeLessThan(5000);
+    askBroker(broker, 0, { refuse: { status: 429, json: { error: "ask_master: at most one question per 30 s; try again in 12 s", retry_after: 12 } } });
+    broker.assign("B", "u2", "ask:60");
+    await until(() => toolResponses(requests).length === 2, "the refusal");
+    expect(toolResponses(requests)[1]).toEqual({ success: false, contentItems: [{ type: "inputText",
+      text: "could not ask master: ask_master: at most one question per 30 s; try again in 12 s" }] });
+    await broker.call("finish_task", call => call.body.id === "u2");
+    expect(broker.calls.filter(call => call.tool === "ask_master")).toHaveLength(2);
+    expect(deliveries(broker)).toEqual([]);
   }, 30000);
 
   test("a stop answers a waiting call with the stop text", async () => {
