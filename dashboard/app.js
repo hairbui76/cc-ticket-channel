@@ -2596,7 +2596,8 @@ function priceRow(price = {}) {
       ...PRICE_FIELDS.map(([field, label]) => priceControl(field, label, price[field])),
       priceControl("threshold_tokens", "Long context threshold", price.long_context?.threshold_tokens),
       priceControl("long_input", "Long context input", price.long_context?.input),
-      priceControl("long_output", "Long context output", price.long_context?.output)),
+      priceControl("long_output", "Long context output", price.long_context?.output),
+      priceControl("long_cache_read", "Long context cache read", price.long_context?.cache_read)),
     remove);
 }
 
@@ -2617,11 +2618,13 @@ function readPriceRows() {
       const value = read(key, label, key === "input" || key === "output");
       if (value !== null || key === "cache_read") row[key] = value;
     }
-    if (["threshold_tokens", "long_input", "long_output"].some(key => field(key).value || field(key).validity.badInput)) {
+    if (["threshold_tokens", "long_input", "long_output", "long_cache_read"].some(key => field(key).value || field(key).validity.badInput)) {
       const threshold = read("threshold_tokens", "Long context threshold", true);
       if (!Number.isInteger(threshold) || threshold < 1) throw new Error(`Row ${index + 1}: Long context threshold must be a positive integer.`);
       row.long_context = { threshold_tokens: threshold, input: read("long_input", "Long context input", true),
         output: read("long_output", "Long context output", true) };
+      const longCacheRead = read("long_cache_read", "Long context cache read");
+      if (longCacheRead !== null) row.long_context.cache_read = longCacheRead;
     }
     return row;
   });

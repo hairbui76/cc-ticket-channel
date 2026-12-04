@@ -214,6 +214,18 @@ UPDATE notify_settings SET settings = settings || '{"severities":{"error":true,"
   WHERE settings->'severities' IS NULL;
 `,
   },
+  {
+    // Long-context cache reads (a token_prices tier rate) and Claude Haiku 5.5's cache read prices,
+    // approved by the owner from https://platform.claude.com/docs/en/about-claude/pricing: $0.01
+    // per million tokens, $0.05 over 100K. Seeded only while the row's cache_read is still empty,
+    // so an operator's edit is never overwritten.
+    version: 8,
+    sql: `
+ALTER TABLE token_prices ADD COLUMN lc_cache_read double precision CHECK (lc_cache_read IS NULL OR lc_threshold IS NOT NULL);
+UPDATE token_prices SET cache_read = 0.01, lc_cache_read = CASE WHEN lc_threshold IS NOT NULL THEN 0.05 END
+  WHERE model = 'claude-haiku-5-5' AND cache_read IS NULL;
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */

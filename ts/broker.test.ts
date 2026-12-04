@@ -1621,13 +1621,14 @@ test("body limits accept fully escaped long results and chat on MCP, /v1 and the
   expect((await chunkedSignIn({ token: tokens.A, padding: " ".repeat(129 * 1024) })).status).toBe(413);
 });
 
-test("the price PUT accepts 200 maximum-length model rows with complete long-context tiers", async () => {
+test("the price PUT accepts 200 maximum-length model rows with complete long-context tiers (with their cache reads)", async () => {
   const saved = (await api("GET", "/api/token-prices")).prices;
   const prices = Array.from({ length: 200 }, (_, i) => ({ model: "🚀".repeat(97) + String(i).padStart(3, "0"),
     input: 10000, output: 10000, cache_read: 10000, cache_write: 10000, cache_write_1h: 10000,
-    long_context: { threshold_tokens: 100000, input: 10000, output: 10000 } }));
+    long_context: { threshold_tokens: 100000, input: 10000, output: 10000, cache_read: 10000 } }));
   const body = escapedJson({ prices });
   expect(Buffer.byteLength(body)).toBeGreaterThan(256 * 1024);
+  expect(Buffer.byteLength(body)).toBeLessThan(384 * 1024);
   try {
     const response = await fetch(base + "/api/token-prices", { method: "PUT",
       headers: { cookie, "x-ticket-dashboard": "1", "content-type": "application/json" }, body });

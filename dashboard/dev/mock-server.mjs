@@ -891,8 +891,8 @@ function setMockModelConfig(actor, { model, effort }) {
 const TOKEN_SEEDS = [
   { model: "claude-opus-5-5", input: 4, output: 20, cache_read: 0.20 },
   { model: "claude-sonnet-5-5", input: 2, output: 10, cache_read: 0.10 },
-  { model: "claude-haiku-5-5", input: 0.10, output: 0.50, cache_read: null,
-    long_context: { threshold_tokens: 100000, input: 0.50, output: 2.50 } },
+  { model: "claude-haiku-5-5", input: 0.10, output: 0.50, cache_read: 0.01,
+    long_context: { threshold_tokens: 100000, input: 0.50, output: 2.50, cache_read: 0.05 } },
   { model: "claude-fable-5-2", input: 8, output: 40, cache_read: 0.20 },
   ...[
     ["gpt-6.2-astra", 8, 40, 0.40, 16, 60], ["gpt-6.2-sol", 2, 10, 0.10, 4, 15],
@@ -989,12 +989,14 @@ function matchedTokenPrice(model) {
 function pricedTokenEvent(event) {
   if (event.cost_source === "client" && event.billing === "api_key") return event.cost_usd;
   const price = matchedTokenPrice(event.model);
-  if (!price || (event.cached_input && price.cache_read == null)) return null;
+  if (!price) return null;
   const { input, cached_input, cache_creation, cache_creation_1h, output } = event;
   const tier = price.long_context && input + cached_input + cache_creation > price.long_context.threshold_tokens ? price.long_context : price;
+  const cacheRead = tier.cache_read ?? price.cache_read;
+  if (cached_input && cacheRead == null) return null;
   const shortWrite = price.cache_write ?? tier.input * 1.25;
   const longWrite = price.cache_write_1h ?? tier.input * 2;
-  return (input * tier.input + cached_input * (price.cache_read ?? 0) + (cache_creation - cache_creation_1h) * shortWrite
+  return (input * tier.input + cached_input * (cacheRead ?? 0) + (cache_creation - cache_creation_1h) * shortWrite
     + cache_creation_1h * longWrite + output * tier.output) / 1_000_000;
 }
 
@@ -1103,12 +1105,13 @@ function saveMockTokenPrices(body) {
     const price = { model, input: amount(row.input, "Input price"), output: amount(row.output, "Output price"), long_context: null };
     for (const field of optional) price[field] = row[field] == null ? null : amount(row[field], field);
     if (row.long_context != null) {
-      if (!object(row.long_context) || Object.keys(row.long_context).some(key => !["threshold_tokens", "input", "output"].includes(key))) {
+      if (!object(row.long_context) || Object.keys(row.long_context).some(key => !["threshold_tokens", "input", "output", "cache_read"].includes(key))) {
         throw new HttpError(400, "Invalid long-context tier");
       }
       const { threshold_tokens, input, output } = row.long_context;
       if (!Number.isSafeInteger(threshold_tokens) || threshold_tokens < 1 || threshold_tokens > 1e9) throw new HttpError(400, "Invalid long-context threshold");
       price.long_context = { threshold_tokens, input: amount(input, "Long context input"), output: amount(output, "Long context output") };
+      if (row.long_context.cache_read != null) price.long_context.cache_read = amount(row.long_context.cache_read, "Long context cache read");
     }
     return price;
   });

@@ -66,7 +66,7 @@ in one transaction:
 - **Stop the broker first.** It refuses (changing nothing) when a broker holds `BROKER_LOCK`;
   when other clients are connected (unless `--ignore-other-connections`); when it cannot lock
   the 11 tables it writes within a 5 s `lock_timeout`; when the schema is not the one it knows
-  (maximum migration 6, and no unknown actor-like column); and when the new ID already has rows
+  (maximum migration 8, and no unknown actor-like column); and when the new ID already has rows
   while the old one has some (it never merges two actors).
 - `--dry-run` prints the per-column counts and rolls back. A second run says "already renamed".
 - Exit status: 0 renamed, already renamed or nothing to do; 1 refused or failed; 2 usage error.
@@ -753,8 +753,10 @@ long-context tier, with the initial rates supplied by migration 6.
 - **`GET /api/token-prices`** returns `{prices, updated_at}`. **`PUT /api/token-prices`** replaces
   the rows from `{prices: [...]}` and returns the same envelope. Each row includes the model,
   input and output rates, optional `cache_read`, `cache_write`, `cache_write_1h`, and an optional
-  `long_context: {threshold_tokens, input, output}`. The long-context threshold includes cache reads
-  and writes. These routes use the dashboard session and PUT requires `X-Ticket-Dashboard: 1`.
+  `long_context: {threshold_tokens, input, output, cache_read?}`. The long-context threshold includes
+  cache reads and writes. Over it, the tier's input and output rates apply, and its `cache_read` when
+  set (else the row's). Migration 8 adds the column (`lc_cache_read`) and sets Haiku 5.5's cache
+  reads to 0.01 and 0.05 only while that row's `cache_read` is still null. These routes use the dashboard session and PUT requires `X-Ticket-Dashboard: 1`.
 - **Ticket reads** in the dashboard list and detail and coordinator `get_task` include `tokens`
   with counts, `total`, `spent_usd` and `api_equivalent_usd`, or null for a ticket without token events.
   **SSE `tokens`** carries `{actors, tickets}` after new inserts, at most every five seconds.

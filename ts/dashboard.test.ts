@@ -1122,7 +1122,7 @@ describe("API", () => {
     const prices = priceView.prices;
     expect(prices.map((row: Json) => row.model)).toContain("gemini-4-neon");
     expect(prices.find((row: Json) => row.model === "claude-haiku-5-5")).toMatchObject({
-      cache_read: null, cache_write: null, cache_write_1h: null, long_context: { threshold_tokens: 100000, input: 0.5, output: 2.5 },
+      cache_read: 0.01, cache_write: null, cache_write_1h: null, long_context: { threshold_tokens: 100000, input: 0.5, output: 2.5, cache_read: 0.05 },
     });
     const put = (prices: Json[], csrf = true) => call("/api/token-prices", { method: "PUT", body: { prices }, csrf });
     expect((await put(prices, false)).status).toBe(403);

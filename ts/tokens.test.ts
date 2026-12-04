@@ -3,7 +3,7 @@
 // side (/v1/tokens, /api/tokens, /api/token-prices, the SSE event) is in broker.test.ts.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { RequestError } from "./auth";
-import { connect, migrate, type Sql } from "./db";
+import { connect, migrate, migrations, type Sql } from "./db";
 import { createTestDatabase, dropTestDatabase } from "./testing";
 import {
   type PriceRow, COUNT_MAX, MODEL_ALIASES, insertTokens, matchPrice, parsePrices, parseStatsQuery, parseTokens, readPrices,
@@ -116,6 +116,10 @@ describe("parsePrices and parseStatsQuery", () => {
       { model: "gpt-*", input: 2, output: 10, cache_read: 0.1, cache_write: null, cache_write_1h: null, long_context: long },
       { model: "gpt-6.1-sol", input: 2, output: 10, cache_read: 0.1, cache_write: 2.5, cache_write_1h: 4, long_context: null }]);
     expect(parsePrices({ prices: [row({ cache_read: null, long_context: null })] })[0]).toMatchObject({ cache_read: null, long_context: null });
+    // The tier's cache_read is optional: kept when set, left out when absent or null.
+    expect(parsePrices({ prices: [row({ long_context: { ...long, cache_read: 0.05 } })] })[0].long_context)
+      .toEqual({ ...long, cache_read: 0.05 });
+    expect(parsePrices({ prices: [row({ long_context: { ...long, cache_read: null } })] })[0].long_context).toEqual(long);
     expect(parsePrices({ prices: [] })).toEqual([]);
     expect(parsePrices({ prices: Array.from({ length: 200 }, (_, i) => row({ model: `m${i}` })) })).toHaveLength(200);
     const invalid: unknown[] = [
@@ -128,6 +132,8 @@ describe("parsePrices and parseStatsQuery", () => {
       { prices: [row({ long_context: 5 })] }, { prices: [row({ long_context: { ...long, threshold_tokens: 0 } })] },
       { prices: [row({ long_context: { ...long, threshold_tokens: 1.5 } })] }, { prices: [row({ long_context: { ...long, input: null } })] },
       { prices: [row({ long_context: { ...long, extra: 1 } })] }, { prices: [row({ long_context: { threshold_tokens: 10 } })] },
+      { prices: [row({ long_context: { ...long, cache_read: "0.05" } })] }, { prices: [row({ long_context: { ...long, cache_read: -1 } })] },
+      { prices: [row({ long_context: { ...long, cache_read: 10000.01 } })] },
       { prices: [row(), row({ input: 2 })] },
     ];
     for (const body of invalid) expect({ body, status: status(() => parsePrices(body)) }).toEqual({ body, status: 400 });
@@ -197,23 +203,69 @@ describe("storage and statistics", () => {
     sql.begin(tx => insertTokens(tx, actor, account, parseTokens(batch, Date.parse("2100-01-01T00:00:00Z"))));
   const prices = (rows: PriceRow[]) => sql.begin(tx => writePrices(tx, rows));
 
+  test("migration 8 seeds Haiku's cache reads only while cache_read is empty; an operator's edit stays; a rerun is a no-op", async () => {
+    const at7 = async (name: string, edit: (db: Sql) => Promise<unknown>) => {
+      const url = await createTestDatabase(name);
+      const db = connect(url, 2);
+      await db.begin(async tx => {
+        await tx`CREATE TABLE schema_migrations (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`;
+        for (const m of migrations.filter(m => m.version <= 7)) {
+          await tx.unsafe(m.sql);
+          await tx`INSERT INTO schema_migrations(version) VALUES (${m.version})`;
+        }
+      });
+      await edit(db);
+      await migrate(db);
+      const before = (await readPrices(db)).prices;
+      await migrate(db);
+      expect((await readPrices(db)).prices).toEqual(before);
+      return { db, url, haiku: before.find(p => p.model === "claude-haiku-5-5"), before };
+    };
+    const runs = [
+      // Untouched: both rates seeded.
+      await at7("m8_seed", async () => {}),
+      // The operator set a cache read: nothing changes, and no tier rate is added.
+      await at7("m8_edit", db => db`UPDATE token_prices SET cache_read = 0.02 WHERE model = 'claude-haiku-5-5'`),
+      // The operator removed the tier: the row's cache read only.
+      await at7("m8_notier", db => db`UPDATE token_prices SET lc_threshold = NULL, lc_input = NULL, lc_output = NULL WHERE model = 'claude-haiku-5-5'`),
+      // The operator deleted the row: it stays deleted.
+      await at7("m8_gone", db => db`DELETE FROM token_prices WHERE model = 'claude-haiku-5-5'`),
+    ];
+    try {
+      expect(runs.map(r => r.haiku)).toEqual([
+        full("claude-haiku-5-5", { input: 0.1, output: 0.5, cache_read: 0.01, long_context: { threshold_tokens: 100000, input: 0.5, output: 2.5, cache_read: 0.05 } }),
+        full("claude-haiku-5-5", { input: 0.1, output: 0.5, cache_read: 0.02, long_context: { threshold_tokens: 100000, input: 0.5, output: 2.5 } }),
+        full("claude-haiku-5-5", { input: 0.1, output: 0.5, cache_read: 0.01 }),
+        undefined,
+      ]);
+      // No other row changed.
+      for (const r of runs) expect(r.before.filter(p => p.model !== "claude-haiku-5-5")).toEqual(seeded.prices.filter(p => p.model !== "claude-haiku-5-5"));
+      // A tier cache read needs a tier.
+      await expect(runs[0].db`INSERT INTO token_prices(model,input,output,lc_cache_read) VALUES ('x',1,1,0.1)`).rejects.toThrow();
+    } finally {
+      for (const r of runs) { await r.db.close(); await dropTestDatabase(r.url); }
+    }
+  }, 60000);
+
   test("migration 6: the table, its unique key and indexes", async () => {
     const indexes = (await sql`SELECT indexname FROM pg_indexes WHERE tablename IN ('token_events','tickets','token_prices')`)
       .map((r: any) => r.indexname).sort();
     expect(indexes).toEqual(expect.arrayContaining(["token_events_actor_at", "token_events_actor_key_key", "token_events_at",
       "token_events_ticket", "tickets_worker_claimed", "token_prices_pkey"]));
-    expect((await sql`SELECT max(version)::int AS v FROM schema_migrations`)[0].v).toBe(6);
+    expect((await sql`SELECT max(version)::int AS v FROM schema_migrations`)[0].v).toBe(Math.max(...migrations.map(m => m.version)));
     await expect(sql`INSERT INTO token_events(actor,key,at,total,billing) VALUES ('B','k',now(),0,'free')`).rejects.toThrow();
     await expect(sql`INSERT INTO token_events(actor,key,at,total,cost_source) VALUES ('B','k',now(),0,'server')`).rejects.toThrow();
     await expect(sql`INSERT INTO token_prices(model,input,output,lc_threshold) VALUES ('x',1,1,10)`).rejects.toThrow();
   });
 
-  test("migration 6 seeds the owner's Claude prices and the official OpenAI and Gemini ones; nothing else", async () => {
+  test("migrations 6 and 8 seed the owner's Claude prices and the official OpenAI and Gemini ones; nothing else", async () => {
     const byModel = Object.fromEntries(seeded.prices.map(p => [p.model, p]));
     expect(byModel["claude-opus-5-5"]).toEqual(full("claude-opus-5-5", { input: 4, output: 20, cache_read: 0.2 }));
     expect(byModel["claude-sonnet-5-5"]).toEqual(full("claude-sonnet-5-5", { input: 2, output: 10, cache_read: 0.1 }));
-    expect(byModel["claude-haiku-5-5"]).toEqual(full("claude-haiku-5-5", { input: 0.1, output: 0.5,
-      long_context: { threshold_tokens: 100000, input: 0.5, output: 2.5 } }));
+    expect(byModel["claude-haiku-5-5"]).toEqual(full("claude-haiku-5-5", { input: 0.1, output: 0.5, cache_read: 0.01,
+      long_context: { threshold_tokens: 100000, input: 0.5, output: 2.5, cache_read: 0.05 } }));
+    // Only Haiku has a long-context cache read.
+    expect(seeded.prices.filter(p => p.long_context?.cache_read !== undefined).map(p => p.model)).toEqual(["claude-haiku-5-5"]);
     expect(byModel["claude-fable-5-2"]).toEqual(full("claude-fable-5-2", { input: 8, output: 40, cache_read: 0.2 }));
     expect(byModel["gpt-6.1-sol"]).toEqual(full("gpt-6.1-sol", { input: 2, output: 10, cache_read: 0.1,
       long_context: { threshold_tokens: 272000, input: 4, output: 15 } }));
@@ -344,6 +396,14 @@ describe("storage and statistics", () => {
       .toBeCloseTo(0.05 * 0.5 + 0.050001 * 0.5 * 1.25 + 2.5, 9);
     expect(await priced(tiered, [{ input: 100_000, output: 1_000_000 }, { input: 100_001, output: 1_000_000 }]))
       .toBeCloseTo(0.01 + 0.5 + 0.100001 * 0.5 + 2.5, 9);
+    // The tier's own cache_read prices the cache reads of a long event; a short event keeps the row's.
+    const haiku = full("m", { input: 0.1, output: 0.5, cache_read: 0.01,
+      long_context: { threshold_tokens: 100_000, input: 0.5, output: 2.5, cache_read: 0.05 } });
+    expect(await priced(haiku, [{ input: 10_000, cached_input: 1_000_000 }])).toBeCloseTo(0.005 + 0.05, 9);
+    expect(await priced(haiku, [{ input: 1000, cached_input: 50_000 }])).toBeCloseTo(0.0001 + 0.0005, 9);
+    // A tier without its own cache_read uses the row's for long events too.
+    expect(await priced({ ...haiku, long_context: { threshold_tokens: 100_000, input: 0.5, output: 2.5 } },
+      [{ input: 10_000, cached_input: 1_000_000 }])).toBeCloseTo(0.005 + 0.01, 9);
     // A cache read with no cache_read price: that event has no price (never invented); without reads it does.
     expect(await priced(tiered, [{ input: 1000, cached_input: 1000 }])).toBeNull();
     expect(await priced(tiered, [{ input: 90_000 }, { input: 1000, cached_input: 1000 }])).toBeCloseTo(0.009, 9);

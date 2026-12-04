@@ -177,8 +177,11 @@ export async function insertTokens(db: Db, actor: string, account: string | null
 
 // ---------- prices ----------
 
-/** USD per million tokens. A long_context tier applies when one event's prompt is over its threshold. */
-export type LongContext = { threshold_tokens: number; input: number; output: number };
+/**
+ * USD per million tokens. A long_context tier applies when one event's prompt is over its
+ * threshold; its optional cache_read prices the cache reads of such an event (else the row's).
+ */
+export type LongContext = { threshold_tokens: number; input: number; output: number; cache_read?: number };
 export type PriceRow = {
   model: string; input: number; output: number; cache_read: number | null; cache_write: number | null;
   cache_write_1h: number | null; long_context: LongContext | null;
@@ -237,7 +240,7 @@ function rate(value: unknown, field: string): number {
 /**
  * The PUT /api/token-prices body: {prices: [...]}, at most 200 rows with unique models. A row is
  * {model, input, output, cache_read?, cache_write?, cache_write_1h?, long_context?:
- * {threshold_tokens, input, output}}: USD per million tokens, 0..10000, the optional ones null
+ * {threshold_tokens, input, output, cache_read?}}: USD per million tokens, 0..10000, the optional ones null
  * when absent. Unknown fields are refused, since a typo would silently price nothing.
  */
 export function parsePrices(body: unknown): PriceRow[] {
@@ -256,16 +259,17 @@ export function parsePrices(body: unknown): PriceRow[] {
     let long: LongContext | null = null;
     if (!absent(row.long_context)) {
       const lc = row.long_context;
-      if (!isObject(lc)) throw new RequestError(400, `${at("long_context")} must be {threshold_tokens, input, output} or null`);
+      if (!isObject(lc)) throw new RequestError(400, `${at("long_context")} must be {threshold_tokens, input, output, cache_read?} or null`);
       for (const key of Object.keys(lc)) {
-        if (!["threshold_tokens", "input", "output"].includes(key)) throw new RequestError(400, `Unknown field: ${at("long_context")}.${key}`);
+        if (!["threshold_tokens", "input", "output", "cache_read"].includes(key)) throw new RequestError(400, `Unknown field: ${at("long_context")}.${key}`);
       }
       if (typeof lc.threshold_tokens !== "number" || !Number.isSafeInteger(lc.threshold_tokens) || lc.threshold_tokens < 1
           || lc.threshold_tokens > THRESHOLD_MAX) {
         throw new RequestError(400, `${at("long_context")}.threshold_tokens must be a whole number of tokens, 1..${THRESHOLD_MAX}`);
       }
       long = { threshold_tokens: lc.threshold_tokens, input: rate(lc.input, `${at("long_context")}.input`),
-        output: rate(lc.output, `${at("long_context")}.output`) };
+        output: rate(lc.output, `${at("long_context")}.output`),
+        ...(absent(lc.cache_read) ? {} : { cache_read: rate(lc.cache_read, `${at("long_context")}.cache_read`) }) };
     }
     const optional = Object.fromEntries(OPTIONAL_RATES.map(name => [name, absent(row[name]) ? null : rate(row[name], at(name))]));
     return { model: row.model, input: rate(row.input, at("input")), output: rate(row.output, at("output")),
@@ -282,7 +286,8 @@ export function parsePrices(body: unknown): PriceRow[] {
 function priceRow(r: any): PriceRow {
   return { model: r.model, input: r.input, output: r.output, cache_read: r.cache_read ?? null, cache_write: r.cache_write ?? null,
     cache_write_1h: r.cache_write_1h ?? null,
-    long_context: r.lc_threshold === null ? null : { threshold_tokens: Number(r.lc_threshold), input: r.lc_input, output: r.lc_output } };
+    long_context: r.lc_threshold === null ? null : { threshold_tokens: Number(r.lc_threshold), input: r.lc_input, output: r.lc_output,
+      ...(r.lc_cache_read === null || r.lc_cache_read === undefined ? {} : { cache_read: r.lc_cache_read }) } };
 }
 
 export async function readPrices(db: Db): Promise<{ prices: PriceRow[]; updated_at: string | null }> {
@@ -299,10 +304,10 @@ export async function writePrices(db: Db, rows: PriceRow[]) {
   if (!rows.length) return;
   const flat = rows.map(r => ({ model: r.model, input: r.input, output: r.output, cache_read: r.cache_read, cache_write: r.cache_write,
     cache_write_1h: r.cache_write_1h, lc_threshold: r.long_context?.threshold_tokens ?? null, lc_input: r.long_context?.input ?? null,
-    lc_output: r.long_context?.output ?? null }));
-  await db.unsafe(`INSERT INTO token_prices(model,input,output,cache_read,cache_write,cache_write_1h,lc_threshold,lc_input,lc_output)
+    lc_output: r.long_context?.output ?? null, lc_cache_read: r.long_context?.cache_read ?? null }));
+  await db.unsafe(`INSERT INTO token_prices(model,input,output,cache_read,cache_write,cache_write_1h,lc_threshold,lc_input,lc_output,lc_cache_read)
     SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS x(model text, input float8, output float8, cache_read float8,
-      cache_write float8, cache_write_1h float8, lc_threshold bigint, lc_input float8, lc_output float8)`, [JSON.stringify(flat)]);
+      cache_write float8, cache_write_1h float8, lc_threshold bigint, lc_input float8, lc_output float8, lc_cache_read float8)`, [JSON.stringify(flat)]);
 }
 
 // ---------- aggregation ----------
@@ -328,7 +333,8 @@ async function priceMap(db: Db, where: string, params: unknown[]): Promise<strin
     const row = matchPrice(model, prices);
     if (row) map.push({ model, input: row.input, output: row.output, cache_read: row.cache_read, cache_write: row.cache_write,
       cache_write_1h: row.cache_write_1h, lc_threshold: row.long_context?.threshold_tokens ?? null,
-      lc_input: row.long_context?.input ?? null, lc_output: row.long_context?.output ?? null });
+      lc_input: row.long_context?.input ?? null, lc_output: row.long_context?.output ?? null,
+      lc_cache_read: row.long_context?.cache_read ?? null });
   }
   return JSON.stringify(map);
 }
@@ -340,7 +346,8 @@ const SUMS = [...COUNTS.map(name => `sum(coalesce(${name},0))::float8 AS ${name}
  * Sums per key (SQL expressions, k0, k1, ... in the result), with the money. Each event is
  * priced on its own, since a long-context tier depends on the event's prompt size: input +
  * cached_input + cache_creation over the row's threshold switches input and output to the tier's
- * rates (cache reads keep cache_read; default cache write prices follow the tier's input).
+ * rates, and cache reads to the tier's cache_read when it has one (else the row's); default cache
+ * write prices follow the tier's input.
  * `prices` is priceMap's JSON; params come first, it is the last parameter.
  */
 async function aggregate(db: Db, keys: string[], where: string, params: unknown[], prices: string, tail = ""): Promise<any[]> {
@@ -350,7 +357,7 @@ async function aggregate(db: Db, keys: string[], where: string, params: unknown[
   const rows = await db.unsafe(`
     WITH pm AS (
       SELECT * FROM jsonb_to_recordset(${p}::text::jsonb) AS x(model text, input float8, output float8, cache_read float8,
-        cache_write float8, cache_write_1h float8, lc_threshold float8, lc_input float8, lc_output float8)
+        cache_write float8, cache_write_1h float8, lc_threshold float8, lc_input float8, lc_output float8, lc_cache_read float8)
     ), base AS (
       SELECT ${select}, model, billing = 'api_key' AS paid, cost_source = 'client' AS client, cost_usd,
         input, cached_input, cache_creation, cache_creation_1h, output, reasoning, total
@@ -358,7 +365,7 @@ async function aggregate(db: Db, keys: string[], where: string, params: unknown[
     ), ev AS (
       SELECT b.*, CASE WHEN pm.model IS NULL THEN NULL ELSE (
           coalesce(b.input, 0) * r.input_rate + coalesce(b.output, 0) * r.output_rate
-          + CASE WHEN coalesce(b.cached_input, 0) = 0 THEN 0 ELSE b.cached_input * pm.cache_read END
+          + CASE WHEN coalesce(b.cached_input, 0) = 0 THEN 0 ELSE b.cached_input * r.cache_read_rate END
           + (coalesce(b.cache_creation, 0) - r.hour) * coalesce(pm.cache_write, ${CACHE_WRITE_FACTOR} * r.input_rate)
           + r.hour * coalesce(pm.cache_write_1h, ${CACHE_WRITE_1H_FACTOR} * r.input_rate)
         ) / 1e6 END AS priced
@@ -370,6 +377,7 @@ async function aggregate(db: Db, keys: string[], where: string, params: unknown[
       CROSS JOIN LATERAL (
         SELECT CASE WHEN t.long THEN pm.lc_input ELSE pm.input END AS input_rate,
                CASE WHEN t.long THEN pm.lc_output ELSE pm.output END AS output_rate,
+               CASE WHEN t.long AND pm.lc_cache_read IS NOT NULL THEN pm.lc_cache_read ELSE pm.cache_read END AS cache_read_rate,
                least(coalesce(b.cache_creation_1h, 0), coalesce(b.cache_creation, 0)) AS hour
       ) r
     )
