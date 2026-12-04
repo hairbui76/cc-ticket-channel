@@ -42,7 +42,7 @@ async function runOneTurn(fake: ReturnType<typeof recorder>, sandbox?: SandboxCo
       log: line => lines.push(line), ...(sandbox ? { sandbox } : {}) });
     try {
       await session.startTurn("t1", "do it", fake.cwd);
-      expect(await session.finishTurn(30)).toEqual({ status: "done", completed: true, result: "recorded" });
+      expect(await session.finishTurn(30)).toEqual({ status: "done", completed: true, result: "recorded", ran: { model: null, effort: null } });
     } finally {
       await session.close();
     }

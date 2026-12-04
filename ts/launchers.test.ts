@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 const fixture = mkdtempSync(join(tmpdir(), "ticket-launchers-"));
@@ -170,11 +170,14 @@ const stagingReady = Boolean(process.env.TEST_DATABASE_URL) && bwrapWorks && pro
 
 describe.skipIf(!stagingReady)("the Claude staging check", () => {
   /**
-   * One fake run under a throwaway HOME in the worktree (its temp dir must not lie in /tmp, which is
-   * empty inside the sandbox), with no production URL file to compare and a PATH without /tmp entries.
+   * One fake run under a throwaway HOME (its temp dir must not lie in /tmp, which is empty inside the
+   * sandbox), with no production URL file to compare and a PATH without /tmp entries. The HOME is a short
+   * directory right under the real home: the worker's ask_master canary socket
+   * (<HOME>/.cache/ticket-staging/staging-check.XXXXXX/state/ask/canary-XXXXXXXX/s) must stay within 107
+   * bytes, which a HOME inside the worktree's .test-sandbox exceeds.
    */
   function stagingRun(script: string) {
-    const home = mkdtempSync(join(stagingRoot, ".test-sandbox", "staging-home-"));
+    const home = mkdtempSync(join(homedir(), ".tsb-"));
     try {
       const path = (process.env.PATH ?? "").split(":").filter(dir => dir && !dir.startsWith("/tmp/")).join(":");
       const run = Bun.spawnSync(["bash", script, "claude", "--fake"], {
