@@ -27,6 +27,9 @@ SESSION = str(uuid.uuid4())
 # The broker closes a watcher's WebSocket with this code when the operator resets its session pin.
 CLOSE_SESSION_RESET = 4000
 PINNED = "pinned to another session"
+# X-Ticket-Account: a display label for the signed-in account, sent on WebSocket upgrades only.
+# Header values stay ASCII, so the client sends 1..200 printable ASCII characters or nothing.
+ACCOUNT_LABEL = re.compile(r"[\x20-\x7e]{1,200}")
 
 
 def tool(name, roles, description, properties, required=()):
@@ -95,6 +98,33 @@ CODE_TOOLS = {
 }
 
 
+def account_label(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value if ACCOUNT_LABEL.fullmatch(value) else None
+
+
+def detect_account():
+    """The account label for X-Ticket-Account, or None. Never a token or key."""
+    if os.getenv("TICKET_ACCOUNT"):
+        label = account_label(os.environ["TICKET_ACCOUNT"])
+        if label is None:
+            print("[ticket-channel] TICKET_ACCOUNT is not 1..200 printable ASCII characters; "
+                  "not sending X-Ticket-Account", file=sys.stderr, flush=True)
+        return label
+    try:
+        data = json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8"))
+        email = (data.get("oauthAccount") or {}).get("emailAddress")
+        if email:
+            return account_label(email)
+    except FileNotFoundError:
+        pass
+    except Exception:
+        return None
+    return "API key" if os.getenv("ANTHROPIC_API_KEY") else None
+
+
 async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
     instructions = (
         "You are coordinator A. Use list_workers to discover IDs, then assign each stable ticket ID to one named worker. "
@@ -124,6 +154,7 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
     role = "A" if actor == "A" else "worker"
     allowed = {name: spec for name, (roles, spec) in TOOLS.items() if roles in ("all", role)}
     ready = asyncio.Event()
+    account = detect_account()
 
     async def initialized(_):
         ready.set()
@@ -146,6 +177,9 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
         def headers(token):
             return {"Authorization": f"Bearer {token}", "X-Ticket-Actor": actor,
                     "X-Ticket-Client": "claude-channel", "X-Ticket-Session": SESSION}
+
+        def upgrade_headers(token):
+            return {**headers(token), "X-Ticket-Account": account} if account else headers(token)
 
         # Set once the broker ends this session (reset or pinned elsewhere). It is final for the process:
         # reconnecting with the same session ID would re-pin it, and every rejected attempt is audited.
@@ -215,7 +249,7 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                 try:
                     token = await tokens.get() if tokens else key
                     # A dedicated broker hostname should route directly to this endpoint.
-                    async with http.ws_connect(f"{base}/v1/events", heartbeat=20, headers=headers(token)) as ws:
+                    async with http.ws_connect(f"{base}/v1/events", heartbeat=20, headers=upgrade_headers(token)) as ws:
                         retry = 1
                         async for message in ws:
                             if message.type != aiohttp.WSMsgType.TEXT:

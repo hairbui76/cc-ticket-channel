@@ -449,4 +449,75 @@ describe("codex worker", () => {
     expect(broker.calls.map(call => call.tool)).toEqual(["claim_task"]);
     expect(broker.upgrades).toHaveLength(1);
   }, 30000);
+
+  describe("X-Ticket-Account", () => {
+    const idToken = (claims: unknown) => ["e30", Buffer.from(JSON.stringify(claims)).toString("base64url"), "c2ln"].join(".");
+    /** A fresh CODEX_HOME (and HOME, so ~/.codex is not read), with auth.json when given. */
+    function codexHome(dir: string, auth?: unknown): Record<string, string> {
+      const home = join(dir, "codex-home");
+      mkdirSync(home, { recursive: true });
+      if (auth !== undefined) writeFileSync(join(home, "auth.json"), JSON.stringify(auth));
+      return { HOME: dir, CODEX_HOME: home, OPENAI_API_KEY: "" };
+    }
+    async function account(env: (dir: string) => Record<string, string>) {
+      const { broker, dir, start } = setup();
+      const { worker, stderr } = start(30, { env: env(dir) });
+      await broker.connected();
+      /** Stops the worker and returns everything it logged. */
+      const log = async () => { worker.kill(); await worker.exited; return stderr(); };
+      return { broker, headers: broker.connections[0].headers, log };
+    }
+    const chatgpt = (email: unknown) => ({ auth_mode: "chatgpt", OPENAI_API_KEY: null, tokens: {
+      id_token: idToken({ email, sub: "user-1" }), access_token: "access-secret", refresh_token: "refresh-secret", account_id: "acc-1" } });
+
+    test("sends TICKET_ACCOUNT on every upgrade, including a reconnect, and never on tool calls", async () => {
+      const { broker } = await account(dir => ({ ...codexHome(dir, chatgpt("file@example.com")), TICKET_ACCOUNT: " ops@example.com " }));
+      expect(broker.connections[0].headers["x-ticket-account"]).toBe("ops@example.com");
+      broker.assign("B", "t1", "quick");
+      await broker.call("finish_task");
+      for (const call of broker.calls) expect(call.headers["x-ticket-account"]).toBeUndefined();
+      broker.closeAll(1011, "restart");
+      await broker.until(() => broker.upgrades.length >= 2 && broker.connections.length > 0, 15000, "a reconnect");
+      expect(broker.upgrades.map(headers => headers["x-ticket-account"])).toEqual(["ops@example.com", "ops@example.com"]);
+    }, 30000);
+
+    test("takes the email claim of the id_token in $CODEX_HOME/auth.json, never a token", async () => {
+      const auth = chatgpt("dev@example.com");
+      const { broker, headers, log } = await account(dir => codexHome(dir, auth));
+      expect(headers["x-ticket-account"]).toBe("dev@example.com");
+      broker.assign("B", "t1", "quick");
+      await broker.call("finish_task");
+      const seen = JSON.stringify(broker.upgrades) + JSON.stringify(broker.calls) + await log();
+      for (const secret of [auth.tokens.id_token, "access-secret", "refresh-secret"]) expect(seen).not.toContain(secret);
+    }, 30000);
+
+    test("says \"API key\" in API-key mode, never the key", async () => {
+      const mode = await account(dir => codexHome(dir, { auth_mode: "apikey", OPENAI_API_KEY: "sk-secret-1", tokens: null }));
+      expect(mode.headers["x-ticket-account"]).toBe("API key");
+      expect(JSON.stringify(mode.broker.upgrades)).not.toContain("sk-secret-1");
+      const legacy = await account(dir => codexHome(dir, { OPENAI_API_KEY: "sk-secret-2" }));
+      expect(legacy.headers["x-ticket-account"]).toBe("API key");
+      const env = await account(dir => ({ ...codexHome(dir, { tokens: null }), OPENAI_API_KEY: "sk-secret-3" }));
+      expect(env.headers["x-ticket-account"]).toBe("API key");
+    }, 60000);
+
+    test("sends no header when no account is known", async () => {
+      const missing = await account(dir => codexHome(dir));
+      expect(missing.headers).not.toHaveProperty("x-ticket-account");
+      const noEmail = await account(dir => codexHome(dir, { auth_mode: "chatgpt", tokens: { id_token: idToken({ sub: "user-1" }) } }));
+      expect(noEmail.headers).not.toHaveProperty("x-ticket-account");
+    }, 60000);
+
+    test("omits an over-long or bad value", async () => {
+      const long = await account(dir => ({ ...codexHome(dir, chatgpt("dev@example.com")), TICKET_ACCOUNT: "a".repeat(201) }));
+      expect(long.headers).not.toHaveProperty("x-ticket-account");
+      expect(await long.log()).toContain("TICKET_ACCOUNT is not 1..200 printable ASCII characters");
+      const control = await account(dir => codexHome(dir, chatgpt("evil@example.com\r\nX-Other: 1")));
+      expect(control.headers).not.toHaveProperty("x-ticket-account");
+      const garbage = await account(dir => codexHome(dir, { auth_mode: "chatgpt", tokens: { id_token: "not-a-jwt" } }));
+      expect(garbage.headers).not.toHaveProperty("x-ticket-account");
+      const notJson = await account(dir => { const env = codexHome(dir); writeFileSync(join(env.CODEX_HOME, "auth.json"), "{oops"); return env; });
+      expect(notJson.headers).not.toHaveProperty("x-ticket-account");
+    }, 60000);
+  });
 });

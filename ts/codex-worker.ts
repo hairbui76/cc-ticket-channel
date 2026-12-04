@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import WebSocket from "ws";
+import { accountLabel, codexAccount } from "./account";
 import { actorId, coordinator, isObject, RequestError } from "./auth";
 import { AppServerExited, CodexSession, type Outcome } from "./codex-app-server";
 
@@ -70,6 +71,8 @@ type Options = {
   threadFile: string;
   rpcTimeout: number;
   credential: Credential;
+  /** Sent as X-Ticket-Account on every WebSocket upgrade, never on tool calls. */
+  account?: string;
 };
 
 /** One session ID per worker process, sent on the WebSocket and on every tool call. */
@@ -143,8 +146,11 @@ function config(): Options | undefined {
     credential = { renewable: false, get: async () => key, invalidate() {} };
   }
   const threadFile = values["thread-file"] ?? join(homedir(), ".ticket-channel", actor + ".thread");
+  if (process.env.TICKET_ACCOUNT && !accountLabel(process.env.TICKET_ACCOUNT)) {
+    report("TICKET_ACCOUNT is not 1..200 printable ASCII characters; not sending X-Ticket-Account");
+  }
   return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, codex, threadFile,
-    rpcTimeout: rpcTimeout * 1000, credential };
+    rpcTimeout: rpcTimeout * 1000, credential, account: codexAccount() };
 }
 
 class Worker {
@@ -405,7 +411,8 @@ class Worker {
     const socketPath = this.options.socket;
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(url, {
-        headers: this.headers(key), handshakeTimeout: 15000, maxPayload: 65536,
+        headers: { ...this.headers(key), ...this.options.account ? { "X-Ticket-Account": this.options.account } : {} },
+        handshakeTimeout: 15000, maxPayload: 65536,
         ...(socketPath ? { createConnection: () => createConnection(socketPath) } : {}),
       });
       const stop = () => ws.terminate();
