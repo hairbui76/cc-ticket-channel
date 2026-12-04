@@ -16,6 +16,9 @@ uses is specified in `docs/superpowers/specs/2026-12-04-postgres-chat-dashboard-
   `/api/me` after sign-in. It displays the label and uses the actor ID in requests.
 - Only the coordinator token signs in. The page exchanges it for the `tc_session` cookie with
   `POST /api/session`. Every non-GET call sends `X-Ticket-Dashboard: 1`.
+- The tabs show the live connection and the latest update time. Under **Overview → Accounts**,
+  **Refresh** requests fresh usage reports. Use its menu to choose a refresh interval. The interval
+  is off by default and pauses while the browser tab is hidden.
 - Live updates come from `EventSource('/api/stream')`. After a disconnect the page reconnects and
   reloads what it shows.
 
@@ -27,6 +30,17 @@ uses is specified in `docs/superpowers/specs/2026-12-04-postgres-chat-dashboard-
   becomes unavailable after the dialog opens, the broker's 409 response shows the reason and
   offers the same override.
 
+## Telegram notifications
+
+Open **Settings → Notifications**. Create a bot with **@BotFather**, save its bot token, then choose
+**Connect Telegram**. Open the private link and send `/start`, or use **Add to a group**. The link
+expires after 10 minutes and is replaced when you create a new one. The page checks for a new chat
+while the link is active.
+
+After connecting a chat you can send a test notification, change which events get sent, or expand
+**Recent deliveries** to see the latest results. A bot and recipients supplied by
+`--telegram-config` are managed in that file.
+
 ## Run it against the mock server
 
 `dev/mock-server.mjs` implements the dashboard API with in-memory fixtures and serves this folder.
@@ -37,7 +51,10 @@ bun dashboard/dev/mock-server.mjs            # or: node dashboard/dev/mock-serve
 # Listening on http://127.0.0.1:8780/dashboard/
 ```
 
-Open the printed URL and sign in with `mock-a-token`. The default coordinator ID and label are
+Open the printed URL and sign in with `mock-a-token`. The mock accepts the Telegram test token
+`123456:TEST`. Pairing adds a mock chat after about five seconds, and test notifications are
+recorded in memory. Accounts refresh updates the mock usage after 1.5 seconds, with a shared
+10-second limit between requests. The default coordinator ID and label are
 `A`. To use `master` for both, run:
 
 ```sh
@@ -50,7 +67,8 @@ MOCK_COORDINATOR=master bun dashboard/dev/mock-server.mjs
 | `--port N` | `8780` | Port; `0` picks a free one |
 | `--host H` | `127.0.0.1` | Listen address |
 | `--token T` | `mock-a-token` (or `$MOCK_A_TOKEN`) | The coordinator token the sign-in accepts |
-| `--no-simulate` | off | Turn off simulated activity |
+| `--no-simulate` | off | Turn off simulated worker activity |
+| `MOCK_TELEGRAM_FILE=1` | off | Show a file-configured bot and group recipient |
 | `--coordinator-label NAME` | Coordinator ID (or `$TICKET_COORDINATOR_LABEL`) | Coordinator display name |
 
 With simulation on, the mock behaves like a small live system:

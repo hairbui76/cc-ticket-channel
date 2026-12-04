@@ -176,21 +176,22 @@ label { font-weight: 550; font-size: 0.9rem; }
 .theme-control { position: relative; flex: none; }
 .theme-toggle { inline-size: 36px; min-block-size: 36px; padding: 0; }
 .theme-toggle[aria-expanded="true"] { background: var(--surface-2); }
-.theme-menu {
+.radio-menu {
   position: absolute; z-index: 5; inset-block-start: calc(100% + 6px); inset-inline-end: 0;
   inline-size: min(11rem, calc(100vw - 20px)); padding: 4px; border: 1px solid var(--line-strong);
-  border-radius: 8px; background: var(--surface); box-shadow: var(--shadow);
+  border-radius: 8px; background: var(--surface); box-shadow: var(--shadow); overflow-y: auto;
 }
-.theme-item {
+.radio-menu[data-placement="above"] { inset-block-start: auto; inset-block-end: calc(100% + 6px); }
+.radio-menu-item {
   display: grid; grid-template-columns: 16px minmax(0, 1fr) 16px; align-items: center; gap: 8px;
   width: 100%; min-height: 36px; padding: 6px 10px; border: 0; border-radius: 5px;
   background: var(--surface); color: var(--ink); font: inherit; font-size: 0.9rem; text-align: start; cursor: pointer;
 }
-.theme-item:hover, .theme-item:focus-visible { background: var(--surface-2); }
-.theme-item:focus-visible { outline-offset: -2px; }
-.theme-item[aria-checked="true"] { background: var(--accent-soft); }
-.theme-check { visibility: hidden; font-weight: 700; text-align: center; }
-.theme-item[aria-checked="true"] .theme-check { visibility: visible; }
+.radio-menu-item:hover, .radio-menu-item:focus-visible { background: var(--surface-2); }
+.radio-menu-item:focus-visible { outline-offset: -2px; }
+.radio-menu-item[aria-checked="true"] { background: var(--accent-soft); }
+.menu-check { visibility: hidden; font-weight: 700; text-align: center; }
+.radio-menu-item[aria-checked="true"] .menu-check { visibility: visible; }
 /* A card's title row with a control at its right (the Accounts Cards | Table toggle). */
 .section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
 .card > .section-head h3 { margin: 0; }
@@ -202,13 +203,19 @@ label { font-weight: 550; font-size: 0.9rem; }
  * No overflow-x: auto here: it turns overflow-y into auto as well, and the 1px underline overlap
  * below then showed a vertical scrollbar with arrows (classic Windows scrollbars). Tabs wrap.
  */
-.tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--line); overflow: visible; margin-bottom: 16px; }
+.tabs { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px; border-bottom: 1px solid var(--line); overflow: visible; margin-bottom: 16px; }
 .tabs a {
   padding: 10px 14px; color: var(--ink-2); text-decoration: none; font-weight: 550; white-space: nowrap;
   border-bottom: 2px solid transparent; margin-bottom: -1px; display: inline-flex; align-items: center; gap: 6px;
 }
 .tabs a:hover { color: var(--ink); }
 .tabs a[aria-current="page"] { color: var(--ink); border-bottom-color: var(--accent); }
+.tabs-status {
+  display: flex; align-items: baseline; gap: 12px; margin-inline-start: auto;
+  font-variant-numeric: tabular-nums; font-size: 0.9rem; white-space: nowrap;
+}
+.tabs-status .live { align-items: baseline; font: inherit; }
+.tabs-status .dot { align-self: center; }
 .badge {
   min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: var(--accent); color: var(--accent-ink);
   font-size: 0.75rem; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;
@@ -570,10 +577,15 @@ dialog p { margin: 0; }
   .thread { max-height: none; min-height: 70vh; }
   .summary { max-width: 24ch; }
   .back-to-list { display: inline-flex !important; }
-  /* All five tabs fit at 360-390 px; if a font is wider they wrap rather than scroll. */
+  /* Tabs wrap at phone widths when they need another row. */
   .tabs { gap: 0; justify-content: space-between; }
-  .tabs a { padding: 10px 5px; font-size: 0.9rem; gap: 4px; flex: 0 1 auto; }
+  .tabs a { padding: 10px 4px; font-size: 0.85rem; gap: 3px; flex: 0 1 auto; }
+  .tabs-status { flex-basis: 100%; justify-content: flex-end; padding: 3px 4px 6px; }
   .tabs .badge { min-width: 18px; height: 18px; padding: 0 5px; }
+}
+@media (max-width: 420px) {
+  .tabs a { padding-inline: 1px; font-size: 0.8rem; gap: 2px; }
+  .tabs .badge { min-width: 16px; padding-inline: 4px; }
 }
 /* Tickets as cards: id and status, summary, "worker · assigned · duration", then result. */
 @media (max-width: 640px) {
@@ -605,4 +617,90 @@ dialog p { margin: 0; }
   .pill, .chip[aria-pressed="true"], .kpi { border: 1px solid CanvasText; }
   .chart .done, .chart .failed { fill: CanvasText; }
   .chart .failed { fill: GrayText; }
+}
+
+/* Accounts refresh */
+.accounts-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.accounts-refresh { position: relative; display: inline-flex; }
+.accounts-refresh > .button:focus-visible { z-index: 1; }
+#accounts-refresh-now { border-start-end-radius: 0; border-end-end-radius: 0; }
+#accounts-refresh-now[aria-busy="true"] { background: var(--surface-2); cursor: wait; }
+#accounts-refresh-toggle {
+  margin-inline-start: -1px; padding-inline: 9px; border-start-start-radius: 0; border-end-start-radius: 0;
+}
+#accounts-refresh-toggle[aria-expanded="true"] { background: var(--surface-2); }
+.accounts-refresh-menu { inline-size: 7.5rem; }
+.accounts-refresh-menu .radio-menu-item { grid-template-columns: minmax(0, 1fr) 16px; }
+#accounts-refresh-error { overflow-wrap: anywhere; }
+@keyframes accounts-refresh-spin {
+  to { transform: rotate(1turn); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  #accounts-refresh-now[aria-busy="true"] svg { animation: accounts-refresh-spin 900ms linear infinite; }
+}
+@media (max-width: 520px) {
+  .accounts-controls { flex-basis: 100%; }
+}
+
+/* Notification settings */
+.notifications-title { font-size: 1.2rem; }
+.notifications-stack :where(p, h4) { margin: 0; }
+#view-settings .form-error { margin-block: 0; overflow-wrap: anywhere; }
+#view-settings .form-error:not(:empty) { margin-block-start: 4px; }
+.notifications-stack { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 12px; }
+.notifications-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.notifications-stack h4, .notification-event > div > label { font-size: 0.95rem; font-weight: 650; }
+.telegram-steps { margin: 0; padding-inline-start: 1.4em; }
+.telegram-steps li + li { margin-block-start: 4px; }
+.telegram-token-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.telegram-facts {
+  display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 0; overflow-wrap: anywhere;
+}
+.telegram-facts dt { color: var(--ink-2); }
+.telegram-facts dd { margin: 0; }
+#view-settings a.button { text-decoration: none; }
+#telegram-open { min-height: 42px; }
+.notification-expired { color: var(--warn); }
+.notification-status { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+.notification-status::before { content: none; }
+.notification-status-icon { flex: none; }
+.notification-recipient {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 12px;
+  padding: 8px 0; overflow-wrap: anywhere;
+}
+.notification-recipient strong { display: block; }
+#notification-fields { min-width: 0; margin: 0; padding: 0; border: 0; }
+.notification-event {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 16px;
+  padding: 10px 0; border-bottom: 1px solid var(--line);
+}
+.notification-event > div > label { display: flex; align-items: center; gap: 8px; }
+.notification-event .small { margin-inline-start: 44px; }
+.notification-switch {
+  appearance: none; display: inline-grid; align-items: center; flex: none;
+  width: 36px; height: 20px; min-height: 0; padding: 2px;
+  margin: 0; border-radius: 999px; border-color: var(--ink-2); color: var(--ink-2); background: var(--surface-2);
+  cursor: pointer;
+}
+.notification-switch::before { content: ""; width: 12px; height: 12px; background: currentColor; border-radius: 50%; }
+.notification-switch:checked { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); }
+.notification-switch:checked::before { justify-self: end; }
+.notification-switch:disabled { cursor: default; }
+.notification-number { width: min(180px, 100%); }
+.notification-number span { display: block; margin-block-end: 4px; }
+.notification-number input { max-width: 100%; }
+.notification-limits { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+#notification-log summary { cursor: pointer; font-weight: 650; }
+#notification-log[open] summary { margin-block-end: 4px; }
+.notification-deliveries { width: 100%; text-align: start; }
+.notification-deliveries th, .notification-deliveries td { text-align: start; padding-block: 5px; }
+.notification-deliveries :is(th, td):first-child { white-space: nowrap; }
+.notification-deliveries td:last-child { min-width: 10ch; overflow-wrap: anywhere; }
+@media (max-width: 840px) {
+  .notifications-cards { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 520px) {
+  .notification-event { grid-template-columns: minmax(0, 1fr); }
+  .notification-limits { flex-direction: column; }
+  .notification-event .notification-number { margin-inline-start: 44px; }
 }

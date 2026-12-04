@@ -16,6 +16,7 @@ import { createServer } from "node:http";
 import { dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { normalizeNotificationSettings } from "../logic.js";
 
 const { values: options } = parseArgs({ options: {
   port: { type: "string", default: "8780" },
@@ -115,16 +116,33 @@ for (const [actor, value] of Object.entries(usage)) {
   }
 }
 const usageView = actor => (usage[actor] ? { ...usage[actor] } : null);
+function publishUsage(actor) {
+  const value = usage[actor];
+  const first = value.windows[0];
+  if (first) first.used_percent = Math.min(100, first.used_percent + 1);
+  else if (value.spend?.limit_usd) value.spend.used_usd += 0.25;
+  value.observed_at = value.received_at = iso(Date.now());
+  const { observed_at, received_at, ...data } = value;
+  samples.push({ id: ++sampleId, actor, account: actors[actor].account, observed_at, data: structuredClone(data) });
+  broadcast("usage", { actor, account: actors[actor].account, usage: usageView(actor) });
+}
 if (simulate) {
   // B keeps working: its 5-hour window fills up a little every 20 seconds.
-  setInterval(() => {
-    const value = usage.B;
-    value.windows[0].used_percent = Math.min(100, value.windows[0].used_percent + 1);
-    value.observed_at = value.received_at = iso(Date.now());
-    const { observed_at, received_at, ...data } = value;
-    samples.push({ id: ++sampleId, actor: "B", account: actors.B.account, observed_at, data: structuredClone(data) });
-    broadcast("usage", { actor: "B", account: actors.B.account, usage: usageView("B") });
-  }, 20_000).unref();
+  setInterval(() => publishUsage("B"), 20_000).unref();
+}
+
+let lastUsageRefresh = -Infinity;
+async function refreshUsage(response) {
+  const now = Date.now();
+  const retryAfter = Math.ceil((lastUsageRefresh + 10_000 - now) / 1000);
+  if (retryAfter > 0) return send(response, 429, { error: "usage refresh limited", retry_after: retryAfter });
+
+  lastUsageRefresh = now;
+  const requested = workerIds.filter(id => usage[id] && presence(id).online);
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  const pending = requested.filter(id => id === "C" || !presence(id).online);
+  for (const id of requested) if (!pending.includes(id)) publishUsage(id);
+  return send(response, 200, { requested: requested.length, reported: requested.length - pending.length, pending });
 }
 
 // Each pin stores the account its session reported on its last connect.
@@ -660,6 +678,105 @@ async function serveStatic(response, path) {
   response.end(content);
 }
 
+// ---------------------------------------------------------------- Telegram notifications
+
+const telegramFromFile = process.env.MOCK_TELEGRAM_FILE === "1";
+const mockBotUsername = "ticket_channel_test_bot";
+let telegramSource = telegramFromFile ? "file" : null;
+let telegramSettings = normalizeNotificationSettings({});
+let currentPairing = null;
+let nextTelegramRecipient = 100;
+const telegramRecipients = telegramFromFile
+  ? [{ id: "file-1", title: "Operations", chat_type: "group", source: "file", added_at: ago(HOUR) }]
+  : [];
+const telegramLog = [
+  { at: ago(5 * MINUTE), event: "ticket_failed", key: "example-failure", recipient_id: "file-1", ok: true, attempts: 1, error: null },
+  { at: ago(12 * MINUTE), event: "worker_offline", key: "example-offline", recipient_id: "file-1", ok: false, attempts: 3, error: "Telegram chat not reachable" },
+];
+
+function notificationView() {
+  return {
+    telegram: {
+      configured: telegramSource !== null, bot_username: telegramSource ? mockBotUsername : null,
+      token_hint: telegramSource === "file" ? "••••FILE" : telegramSource ? "••••TEST" : null,
+      source: telegramSource, polling: telegramSource !== null, last_error: null,
+    },
+    recipients: telegramRecipients,
+    settings: telegramSettings,
+    pairing: currentPairing && Date.parse(currentPairing.expires_at) > Date.now() ? currentPairing : null,
+  };
+}
+
+function createPairing() {
+  if (!telegramSource) throw new HttpError(409, "Save a bot token first.");
+  const code = randomBytes(18).toString("base64url");
+  const pairing = {
+    url: `https://t.me/${mockBotUsername}?start=${code}`,
+    group_url: `https://t.me/${mockBotUsername}?startgroup=${code}`,
+    expires_at: iso(Date.now() + 10 * MINUTE),
+  };
+  currentPairing = pairing;
+  setTimeout(() => {
+    if (currentPairing !== pairing || Date.parse(pairing.expires_at) <= Date.now()) return;
+    const id = String(++nextTelegramRecipient);
+    const group = nextTelegramRecipient % 2 === 0;
+    telegramRecipients.push({ id, title: group ? "Mock group" : "Mock private chat",
+      chat_type: group ? "group" : "private", source: "dashboard", added_at: iso(Date.now()) });
+    currentPairing = null;
+  }, 5000).unref();
+  return pairing;
+}
+
+function testNotification() {
+  const at = iso(Date.now());
+  const key = randomUUID();
+  for (const recipient of telegramRecipients) {
+    telegramLog.unshift({ at, event: "test", key, recipient_id: recipient.id, ok: true, attempts: 1, error: null });
+  }
+  return { sent: telegramRecipients.length, failed: 0 };
+}
+
+async function notificationApi(request, response, { pathname: path, searchParams }) {
+  const { method } = request;
+  if (path === "/api/notifications" && method === "GET") return send(response, 200, notificationView());
+  if (path === "/api/notifications/token" && method === "PUT") {
+    if (telegramFromFile) throw new HttpError(409, "The bot is configured from --telegram-config.");
+    if ((await readJson(request)).token !== "123456:TEST") throw new HttpError(400, "Telegram rejected the bot token.");
+    telegramSource = "dashboard";
+    currentPairing = null;
+    return send(response, 200, notificationView());
+  }
+  if (path === "/api/notifications/token" && method === "DELETE") {
+    if (telegramFromFile) throw new HttpError(409, "The bot is configured from --telegram-config.");
+    telegramSource = null;
+    currentPairing = null;
+    telegramRecipients.splice(0);
+    return send(response, 200, { ok: true });
+  }
+  if (path === "/api/notifications/pairing" && method === "POST") return send(response, 200, createPairing());
+
+  const match = path.match(/^\/api\/notifications\/recipients\/([^/]+)$/);
+  if (match && method === "DELETE") {
+    const index = telegramRecipients.findIndex(recipient => recipient.id === decodeURIComponent(match[1]));
+    if (index < 0) throw new HttpError(404, "Telegram recipient not found.");
+    if (telegramRecipients[index].source === "file") throw new HttpError(409, "This recipient is configured from --telegram-config.");
+    telegramRecipients.splice(index, 1);
+    return send(response, 200, { ok: true });
+  }
+  if (path === "/api/notifications/settings" && method === "PUT") {
+    if (telegramFromFile) throw new HttpError(409, "Notification settings are configured from --telegram-config.");
+    const { settings } = await readJson(request);
+    try { telegramSettings = normalizeNotificationSettings(settings); }
+    catch (error) { throw new HttpError(400, error.message); }
+    return send(response, 200, telegramSettings);
+  }
+  if (path === "/api/notifications/test" && method === "POST") return send(response, 200, testNotification());
+  if (path === "/api/notifications/log" && method === "GET") {
+    return send(response, 200, telegramLog.slice(0, limitOf(searchParams)));
+  }
+  throw new HttpError(404, "Not found");
+}
+
 async function api(request, response, url) {
   const { pathname: path, searchParams: query } = url;
   const method = request.method;
@@ -684,6 +801,7 @@ async function api(request, response, url) {
     sessions.delete(digest(cookies(request).tc_session));
     return send(response, 200, { ok: true }, { "set-cookie": "tc_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" });
   }
+  if (path === "/api/notifications" || path.startsWith("/api/notifications/")) return notificationApi(request, response, url);
   if (path === "/api/me" && method === "GET") return send(response, 200, { actor: coordinatorId, label: coordinatorLabel });
   if (path === "/api/overview" && method === "GET") return send(response, 200, overview());
   if (path === "/api/tickets" && method === "GET") return send(response, 200, listTickets(query));
@@ -707,6 +825,7 @@ async function api(request, response, url) {
   match = path.match(/^\/api\/actors\/([^/]+)\/reset-session$/);
   if (match && method === "POST") return send(response, 200, resetSession(decodeURIComponent(match[1])));
   if (path === "/api/accounts" && method === "GET") return send(response, 200, accountsView());
+  if (path === "/api/usage/refresh" && method === "POST") return refreshUsage(response);
   if (path === "/api/usage/history" && method === "GET") return send(response, 200, usageHistory(query));
   if (path === "/api/sessions" && method === "GET") {
     return send(response, 200, Object.keys(actors).map(sessionView).filter(Boolean));

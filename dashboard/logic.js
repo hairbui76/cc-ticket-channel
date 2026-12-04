@@ -83,14 +83,71 @@ export const themeChoice = stored => (THEMES.includes(stored) ? stored : "light"
 /** The data-theme value for a choice; "system" follows prefers-color-scheme. */
 export const resolveTheme = (choice, prefersDark) => (choice === "dark" || (choice === "system" && prefersDark) ? "dark" : "light");
 
-/** The next theme menu item for a navigation key, or null for other keys. */
-export function themeMenuTarget(choice, key) {
-  const index = THEMES.indexOf(themeChoice(choice));
-  if (key === "ArrowDown") return THEMES[(index + 1) % THEMES.length];
-  if (key === "ArrowUp") return THEMES[(index + THEMES.length - 1) % THEMES.length];
-  if (key === "Home") return THEMES[0];
-  if (key === "End") return THEMES.at(-1);
+/** The next option for a radio menu navigation key. */
+export function radioMenuTarget(items, current, key) {
+  const index = items.indexOf(current);
+  if (key === "ArrowDown") return items[(index + 1) % items.length];
+  if (key === "ArrowUp") return items[index <= 0 ? items.length - 1 : index - 1];
+  if (key === "Home") return items[0];
+  if (key === "End") return items.at(-1);
   return null;
+}
+
+export const ACCOUNTS_REFRESH_INTERVALS = {
+  off: 0, "10s": 10_000, "30s": 30_000, "1m": 60_000, "5m": 300_000, "10m": 600_000, "30m": 1_800_000,
+};
+
+export const accountsRefreshChoice = stored =>
+  typeof stored === "string" && Object.hasOwn(ACCOUNTS_REFRESH_INTERVALS, stored) ? stored : "off";
+export const accountsRefreshLabel = choice => accountsRefreshChoice(choice) === "off" ? "Off" : choice;
+
+/** Null pauses the timer. Zero starts one refresh immediately on resuming. */
+export function accountsRefreshDelay(dueAt, now, hidden, running) {
+  return dueAt === null || hidden || running ? null : Math.max(0, dueAt - now);
+}
+
+export function createAccountsRefreshScheduler(refresh, {
+  now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, onError = () => {},
+} = {}) {
+  let hidden = false;
+  let running = false;
+  let interval = 0;
+  let dueAt = null;
+  let timer = null;
+
+  function schedule() {
+    if (timer !== null) clearTimer(timer);
+    timer = null;
+    const delay = accountsRefreshDelay(dueAt, now(), hidden, running);
+    if (delay === 0) refreshNow().catch(onError);
+    else if (delay !== null) timer = setTimer(schedule, delay);
+  }
+
+  async function refreshNow() {
+    if (running || hidden) return;
+    running = true;
+    schedule();
+    try {
+      await refresh();
+    } finally {
+      running = false;
+      dueAt = interval ? now() + interval : null;
+      schedule();
+    }
+  }
+
+  return {
+    refreshNow,
+    setDelay(delay) {
+      interval = delay;
+      dueAt = interval ? now() + interval : null;
+      schedule();
+    },
+    setHidden(value) {
+      hidden = value;
+      schedule();
+    },
+  };
 }
 
 // ---------------------------------------------------------------- usage (spec section 8)
@@ -265,4 +322,93 @@ export function sortAccounts(rows) {
     const x = key(a), y = key(b);
     return byQuota(-1)(x, y) || (a.account === null) - (b.account === null) || byName(x, y);
   });
+}
+
+// ---------------------------------------------------------------- Telegram notifications
+
+export const NOTIFICATION_EVENTS = [
+  { id: "ticket_failed", label: "Ticket failed", description: "A worker reports a failed ticket." },
+  { id: "operator_message", label: "Operator message", description: "An operator sends a message to a worker." },
+  { id: "worker_availability", label: "Worker availability", description: "A worker’s availability changes." },
+  { id: "assign_forced", label: "Forced assignment", description: "An operator assigns a ticket to an unavailable worker." },
+  { id: "long_running", label: "Long-running ticket", description: "A ticket stays running past the threshold.", minutes: 60 },
+  { id: "unacked_result", label: "Unacknowledged result", description: "A finished result remains unacknowledged past the threshold.", minutes: 30 },
+  { id: "worker_offline", label: "Worker offline", description: "A worker stays offline past the threshold.", minutes: 5 },
+];
+export const NOTIFICATION_MINUTES = { min: 1, max: 10080 };
+export const NOTIFICATION_LIMITS = [
+  { id: "cooldown_minutes", label: "Cooldown (minutes)", min: 1, max: 1440, defaultValue: 30 },
+  { id: "max_per_minute", label: "Maximum per minute", min: 1, max: 60, defaultValue: 20 },
+];
+
+function settingsObject(value, label) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} must be an object.`);
+  return value;
+}
+
+function settingsInteger(value, label, { min, max }) {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${label} must be a whole number from ${min} to ${max}.`);
+  }
+  return value;
+}
+
+/** Fill in omitted settings with the contract defaults and validate supplied values. */
+export function normalizeNotificationSettings(settings) {
+  const input = settingsObject(settings, "Settings");
+  const events = input.events === undefined ? {} : settingsObject(input.events, "Events");
+  const normalized = { events: {} };
+  for (const { id, label, minutes } of NOTIFICATION_EVENTS) {
+    const event = events[id] === undefined ? {} : settingsObject(events[id], label);
+    const { enabled = true, minutes: threshold = minutes } = event;
+    if (typeof enabled !== "boolean") throw new Error(`${label} must be on or off.`);
+    normalized.events[id] = { enabled };
+    if (minutes !== undefined) normalized.events[id].minutes = settingsInteger(threshold, `${label} threshold (minutes)`, NOTIFICATION_MINUTES);
+  }
+  for (const limit of NOTIFICATION_LIMITS) {
+    const value = input[limit.id] === undefined ? limit.defaultValue : input[limit.id];
+    normalized[limit.id] = settingsInteger(value, limit.label, limit);
+  }
+  return normalized;
+}
+
+/** FormData-compatible reader. An absent checkbox is off; blank numbers fail the range check. */
+export function notificationSettingsFromForm(fields) {
+  const events = {};
+  for (const { id, minutes } of NOTIFICATION_EVENTS) {
+    events[id] = { enabled: fields.has(id) };
+    if (minutes !== undefined) events[id].minutes = Number(fields.get(`${id}_minutes`));
+  }
+  return normalizeNotificationSettings({ events,
+    ...Object.fromEntries(NOTIFICATION_LIMITS.map(({ id }) => [id, Number(fields.get(id))])) });
+}
+
+export function telegramCountdown(expiresAt, now = Date.now()) {
+  const seconds = Math.ceil((Date.parse(expiresAt) - now) / 1000);
+  return seconds > 0 ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}` : null;
+}
+
+export function telegramChatType(type) {
+  if (type === "private") return "Private";
+  if (type === "group" || type === "supergroup") return "Group";
+  return "Telegram";
+}
+
+export const telegramRecipientLabel = recipient => recipient.title?.trim() || `${telegramChatType(recipient.chat_type)} chat`;
+
+/** Accept only the expected Telegram deep link and retain just its pairing code. */
+export function telegramPairingHref(value, parameter) {
+  let url;
+  try { url = new URL(value); } catch { return null; }
+  const code = url.searchParams.get(parameter);
+  if (url.protocol !== "https:" || url.host !== "t.me" || url.username || url.password
+      || !/^\/[A-Za-z0-9_]+$/.test(url.pathname) || !code) return null;
+  url.search = new URLSearchParams([[parameter, code]]).toString();
+  url.hash = "";
+  return url.href;
+}
+
+export function telegramErrorText(message, submittedToken = "") {
+  const text = submittedToken ? String(message).replaceAll(submittedToken, "[redacted]") : String(message);
+  return text.replace(/\b\d{5,}:[A-Za-z0-9_-]+/g, "[redacted]");
 }

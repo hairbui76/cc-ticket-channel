@@ -14,7 +14,7 @@ let server: ReturnType<typeof Bun.spawn> | undefined;
 
 beforeAll(async () => {
   server = Bun.spawn(["bun", "dashboard/dev/mock-server.mjs", "--port", "0", "--token", TOKEN, "--no-simulate"],
-    { cwd: root, env: { ...process.env, MOCK_COORDINATOR: "master", TICKET_COORDINATOR_LABEL: "" }, stdout: "pipe", stderr: "inherit" });
+    { cwd: root, env: { ...process.env, MOCK_COORDINATOR: "master", TICKET_COORDINATOR_LABEL: "", MOCK_TELEGRAM_FILE: "" }, stdout: "pipe", stderr: "inherit" });
   const reader = (server.stdout as ReadableStream<Uint8Array>).getReader();
   let text = "";
   while (!text.includes("\n")) {
@@ -108,7 +108,7 @@ describe("static UI", () => {
   });
 
   test("index.html loads its assets from the same origin", async () => {
-    const assets = [...index.matchAll(/(?:src|href)="([^"#][^"]*)"/g)].map(match => match[1]);
+    const assets = [...index.matchAll(/(?:src|href)="([^"#][^"]*)"/g)].map(match => match[1]).filter(ref => ref !== "https://t.me/BotFather");
     expect(assets.sort()).toEqual(["app.css", "app.js", "favicon.svg", "theme.js"]);
     const types: Record<string, string> = { "app.css": "text/css", "app.js": "text/javascript", "favicon.svg": "image/svg+xml",
       "theme.js": "text/javascript" };
@@ -136,7 +136,7 @@ describe("static UI", () => {
     for (const text of [logic, theme]) expect(text).not.toMatch(/https?:\/\/|innerHTML|eval\(|new Function/);
     expect(index).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/);
     expect(index).not.toMatch(/\sstyle=|<style|\son[a-z]+=/i);
-    for (const text of [index, app, css]) expect(text).not.toMatch(/https?:\/\/(?!www\.w3\.org\/2000\/svg)/);
+    for (const text of [index.replace('href="https://t.me/BotFather"', ""), app, css]) expect(text).not.toMatch(/https?:\/\/(?!www\.w3\.org\/2000\/svg)/);
     expect(css).not.toMatch(/@import|url\(/);
     expect(app).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function|setAttribute\("style"/);
   });
@@ -147,7 +147,7 @@ describe("static UI", () => {
     const used = new Set([...app.matchAll(/\$\("([^"]+)"\)/g)].map(match => match[1]));
     const created = new Set(["detail-message", "detail-title"]);
     for (const id of used) if (!created.has(id)) expect(ids.has(id) ? id : `missing #${id}`).toBe(id);
-    for (const tab of ["overview", "tickets", "workers", "chat", "history"]) expect(ids.has(`view-${tab}`)).toBe(true);
+    for (const tab of ["overview", "tickets", "workers", "chat", "history", "settings"]) expect(ids.has(`view-${tab}`)).toBe(true);
   });
 
   // No browser here: these pin the CSS and UI rules that a real-browser check found missing.
@@ -164,7 +164,7 @@ describe("static UI", () => {
     expect(sub).toContain("-webkit-line-clamp: 2");
     expect(sub).toContain("overflow-wrap: anywhere");
     expect(sub).not.toContain("nowrap");
-    // Phones: tickets become cards below 640 px and the five tabs wrap instead of scrolling.
+    // Phones: tickets become cards below 640 px and the tabs wrap instead of scrolling.
     const phone = css.slice(css.indexOf("@media (max-width: 640px)"));
     expect(phone).toContain(".ticket-table tr");
     expect(phone).toContain("grid-template-columns: minmax(0, 1fr) auto");
@@ -199,13 +199,13 @@ describe("static UI", () => {
     expect(actions).toContain("margin-inline-start: auto");
     expect(css).toMatch(/\.theme-control \{[^}]*position: relative/);
     expect(css).toMatch(/\.theme-toggle \{[^}]*inline-size: 36px[^}]*min-block-size: 36px/);
-    expect(css).toMatch(/\.theme-menu \{[^}]*position: absolute[^}]*inset-inline-end: 0[^}]*inline-size: min\(/);
+    expect(css).toMatch(/\.radio-menu \{[^}]*position: absolute[^}]*inset-inline-end: 0[^}]*inline-size: min\(/);
     expect(css).toMatch(/:focus-visible \{[^}]*outline: 2px solid var\(--focus\)/);
     expect(css).not.toMatch(/\.theme-switch|\.theme-option/);
     // Other containers scroll only on the axis they mean to: tables sideways, never vertically.
     expect(css).toMatch(/\.table-wrap \{[^}]*overflow-x: auto; overflow-y: hidden/);
     const vertical = [...css.matchAll(/([^{}]+)\{([^{}]*overflow(?:-y)?\s*:\s*auto[^{}]*)\}/g)].map(m => m[1].trim());
-    expect(vertical.sort()).toEqual([".box", ".detail", ".thread-scroll"]);
+    expect(vertical.sort()).toEqual([".box", ".detail", ".radio-menu", ".thread-scroll"]);
   });
 
   test("theme button controls one menu with three radio items and a visible check mark", () => {
@@ -226,13 +226,13 @@ describe("static UI", () => {
     for (const [, choice, , markup] of items) {
       expect(markup).toMatch(/<svg aria-hidden="true"[^>]*>/);
       expect(markup).toContain(`<span class="theme-label">${choice[0].toUpperCase() + choice.slice(1)}</span>`);
-      expect(markup).toContain('<span class="theme-check" aria-hidden="true">✓</span>');
+      expect(markup).toContain('<span class="menu-check" aria-hidden="true">✓</span>');
     }
     const css = readFileSync(join(dashboard, "app.css"), "utf8");
-    expect(css).toMatch(/\.theme-check \{[^}]*visibility: hidden/);
-    expect(css).toMatch(/\.theme-item\[aria-checked="true"\] \.theme-check \{[^}]*visibility: visible/);
-    expect(app).toContain('themeToggle.setAttribute("aria-expanded", "true")');
-    expect(app).toContain('themeToggle.setAttribute("aria-expanded", "false")');
+    expect(css).toMatch(/\.menu-check \{[^}]*visibility: hidden/);
+    expect(css).toMatch(/\.radio-menu-item\[aria-checked="true"\] \.menu-check \{[^}]*visibility: visible/);
+    expect(app).toContain('toggle.setAttribute("aria-expanded", "true")');
+    expect(app).toContain('toggle.setAttribute("aria-expanded", "false")');
     expect(app).toContain('item.setAttribute("aria-checked", String(item.dataset.themeChoice === theme))');
   });
 
@@ -634,13 +634,13 @@ describe("static UI", () => {
   });
 
   test("logic.js: theme menu navigation wraps and supports Home and End", async () => {
-    const { themeMenuTarget } = await import(join(dashboard, "logic.js"));
+    const { radioMenuTarget } = await import(join(dashboard, "logic.js"));
     const choices = ["light", "dark", "system"];
-    expect(choices.map(choice => themeMenuTarget(choice, "ArrowDown"))).toEqual(["dark", "system", "light"]);
-    expect(choices.map(choice => themeMenuTarget(choice, "ArrowUp"))).toEqual(["system", "light", "dark"]);
-    expect(choices.map(choice => themeMenuTarget(choice, "Home"))).toEqual(["light", "light", "light"]);
-    expect(choices.map(choice => themeMenuTarget(choice, "End"))).toEqual(["system", "system", "system"]);
-    expect(themeMenuTarget("dark", "Tab")).toBeNull();
+    expect(choices.map(choice => radioMenuTarget(choices, choice, "ArrowDown"))).toEqual(["dark", "system", "light"]);
+    expect(choices.map(choice => radioMenuTarget(choices, choice, "ArrowUp"))).toEqual(["system", "light", "dark"]);
+    expect(choices.map(choice => radioMenuTarget(choices, choice, "Home"))).toEqual(["light", "light", "light"]);
+    expect(choices.map(choice => radioMenuTarget(choices, choice, "End"))).toEqual(["system", "system", "system"]);
+    expect(radioMenuTarget(choices, "dark", "Tab")).toBeNull();
   });
 
   test("logic.js: display names, presence text and theme choice", async () => {
@@ -663,10 +663,152 @@ describe("static UI", () => {
       .toEqual(["light", "dark", "dark", "light"]);
   });
 
+  test("notification settings submit the secret in the request only and open Telegram safely", () => {
+    expect(index).toMatch(/data-tab="history">History<\/a>\s*<a href="#settings" data-tab="settings">Settings<\/a>/);
+    expect(index).toMatch(/<input id="telegram-token" type="password" autocomplete="off" spellcheck="false" required>/);
+    expect(index).toMatch(/href="https:\/\/t.me\/BotFather"[^>]*rel="noopener noreferrer"/);
+    expect(app).toMatch(/const token = input.value.trim\(\);\s*input.value = "";/);
+    for (const id of ["telegram-open", "telegram-group"]) {
+      expect(index).toMatch(new RegExp(`id="${id}"[^>]*rel="noopener noreferrer"`));
+    }
+    expect(app).toMatch(/api\("\/api\/notifications\/token", \{ method: "PUT", body: \{ token \} \}\)/);
+    expect(app).toMatch(/api\("\/api\/notifications\/token", \{ method: "DELETE" \}\)/);
+    expect(app).toMatch(/api\("\/api\/notifications\/settings", \{ method: "PUT", body: \{ settings \} \}\)/);
+    expect(app).toMatch(/api\("\/api\/notifications\/pairing", \{ method: "POST" \}\)/);
+    expect(app).toMatch(/api\("\/api\/notifications\/test", \{ method: "POST" \}\)/);
+    expect(app).not.toMatch(/innerHTML|console\./);
+  });
+
+  test("logic.js: Telegram countdown, recipient labels and safe pairing links", async () => {
+    const { telegramCountdown, telegramChatType, telegramRecipientLabel, telegramPairingHref, telegramErrorText } =
+      await import(join(dashboard, "logic.js"));
+    const now = Date.parse("2026-12-04T11:00:00Z");
+    expect(telegramCountdown("2026-12-04T11:10:00Z", now)).toBe("10:00");
+    expect(telegramCountdown("2026-12-04T11:00:09.200Z", now)).toBe("0:10");
+    expect(telegramCountdown("2026-12-04T11:00:00Z", now)).toBeNull();
+    expect(telegramCountdown("invalid", now)).toBeNull();
+    expect(telegramRecipientLabel({ title: "Ops", chat_type: "supergroup" })).toBe("Ops");
+    expect(telegramRecipientLabel({ title: "", chat_type: "private" })).toBe("Private chat");
+    expect(telegramChatType("supergroup")).toBe("Group");
+    expect(telegramPairingHref("https://t.me/test_bot?start=code", "start")).toBe("https://t.me/test_bot?start=code");
+    for (const url of ["javascript:alert(1)", "https://t.me.invalid/test_bot?start=code", "https://x@t.me/test_bot?start=code",
+      "http://t.me/test_bot?start=code", "https://t.me/test_bot?startgroup=code", "https://t.me/test_bot?start="]) {
+      expect(telegramPairingHref(url, "start")).toBeNull();
+    }
+    expect(telegramErrorText("Invalid abc, retry abc", "abc")).toBe("Invalid [redacted], retry [redacted]");
+    expect(telegramErrorText("Request failed for 123456:TEST")).toBe("Request failed for [redacted]");
+  });
+
+  test("logic.js: notification settings form serializes all events and enforces integer ranges", async () => {
+    const { notificationSettingsFromForm, normalizeNotificationSettings } = await import(join(dashboard, "logic.js"));
+    const fields = new URLSearchParams({ ticket_failed: "on", worker_offline: "on", long_running_minutes: "10080",
+      unacked_result_minutes: "1", worker_offline_minutes: "5", cooldown_minutes: "1440", max_per_minute: "60" });
+    expect(notificationSettingsFromForm(fields)).toEqual({
+      events: {
+        ticket_failed: { enabled: true }, operator_message: { enabled: false }, worker_availability: { enabled: false },
+        assign_forced: { enabled: false }, long_running: { enabled: false, minutes: 10080 },
+        unacked_result: { enabled: false, minutes: 1 }, worker_offline: { enabled: true, minutes: 5 },
+      }, cooldown_minutes: 1440, max_per_minute: 60,
+    });
+    for (const [key, badValue] of [["long_running_minutes", "10081"], ["unacked_result_minutes", "0"], ["worker_offline_minutes", "1.5"],
+      ["cooldown_minutes", "1441"], ["max_per_minute", "61"], ["max_per_minute", ""]]) {
+      const invalid = new URLSearchParams(fields);
+      invalid.set(key, badValue);
+      expect(() => notificationSettingsFromForm(invalid)).toThrow(/whole number/);
+    }
+    expect(normalizeNotificationSettings({ events: { long_running: { enabled: false } } }))
+      .toMatchObject({ events: { long_running: { enabled: false, minutes: 60 }, worker_offline: { enabled: true, minutes: 5 } },
+        cooldown_minutes: 30, max_per_minute: 20 });
+    expect(() => normalizeNotificationSettings({ max_per_minute: "2" })).toThrow(/whole number/);
+  });
+
+  test("tab status places the timestamp beside the connection live region", () => {
+    const nav = index.match(/<nav class="tabs"[^>]*>([\s\S]*?)<\/nav>/)?.[1] ?? "";
+    expect(nav.indexOf('class="tabs-status"')).toBeGreaterThan(nav.indexOf('data-tab="settings"'));
+    expect(nav).toMatch(/<span id="live" class="live" role="status" aria-live="polite">[\s\S]*?<\/span>\s*<span id="updated" class="muted" hidden>Updated <time id="updated-time"><\/time>/);
+    expect(index.match(/<header[\s\S]*?<\/header>/)?.[0]).not.toMatch(/id="(?:live|updated)"/);
+    const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    expect(css).toMatch(/\.tabs-status \{[^}]*align-items: baseline[^}]*margin-inline-start: auto[^}]*font-variant-numeric: tabular-nums/);
+    expect(css).toMatch(/@media \(max-width: 720px\)[\s\S]*?\.tabs-status \{[^}]*flex-basis: 100%/);
+  });
+
+  test("Accounts refresh uses the authenticated POST, rereads data and exposes the interval menu", () => {
+    expect(app).toContain('const ACCOUNTS_REFRESH_KEY = "tc-accounts-refresh";');
+    expect(app).toMatch(/try \{ return accountsRefreshChoice\(localStorage.getItem\(ACCOUNTS_REFRESH_KEY\)\); \} catch/);
+    expect(app).toMatch(/try \{ localStorage.setItem\(ACCOUNTS_REFRESH_KEY, choice\); \} catch/);
+    expect(index).toMatch(/id="accounts-refresh-toggle"[^>]*aria-haspopup="menu" aria-expanded="false" aria-controls="accounts-refresh-menu"/);
+    expect(index).toMatch(/id="accounts-refresh-menu"[^>]*role="menu"/);
+    expect(app).toContain('role: "menuitemradio"');
+    expect(app).toContain('state.accounts = await api("/api/accounts")');
+    expect(app).toContain('state.overview = await api("/api/overview")');
+    expect(app).toMatch(/await api\("\/api\/usage\/refresh", \{ method: "POST" \}\);[\s\S]*?Promise.allSettled\(\[loadAccounts\(\), loadOverview\(\)\]\)/);
+  });
+
+  test("logic.js: Accounts refresh choices, labels, and visible or overdue delays", async () => {
+    const { ACCOUNTS_REFRESH_INTERVALS, accountsRefreshChoice, accountsRefreshLabel, accountsRefreshDelay } =
+      await import(join(dashboard, "logic.js"));
+    expect(Object.entries(ACCOUNTS_REFRESH_INTERVALS)).toEqual([
+      ["off", 0], ["10s", 10000], ["30s", 30000], ["1m", 60000], ["5m", 300000], ["10m", 600000], ["30m", 1800000],
+    ]);
+    expect([null, "", "30s", "1m", "60s", "toString"].map(accountsRefreshChoice)).toEqual(["off", "off", "30s", "1m", "off", "off"]);
+    expect(["off", "30s", "1m"].map(accountsRefreshLabel)).toEqual(["Off", "30s", "1m"]);
+    expect(accountsRefreshDelay(null, 200, false, false)).toBeNull();
+    expect(accountsRefreshDelay(300, 200, false, false)).toBe(100);
+    expect(accountsRefreshDelay(100, 200, false, false)).toBe(0);
+    expect(accountsRefreshDelay(100, 200, true, false)).toBeNull();
+    expect(accountsRefreshDelay(100, 200, false, true)).toBeNull();
+  });
+
+  test("Accounts refresh scheduler never overlaps and starts once when visible and overdue", async () => {
+    const { createAccountsRefreshScheduler } = await import(join(dashboard, "logic.js"));
+    let now = 0;
+    let last = 0;
+    const timers = new Map<number, { at: number; callback: () => void }>();
+    const runs: Array<{ started: number; finish: () => void }> = [];
+    const scheduler = createAccountsRefreshScheduler(() => new Promise<void>(finish => runs.push({ started: now, finish })), {
+      now: () => now,
+      setTimer: (callback: () => void, delay: number) => {
+        timers.set(++last, { at: now + delay, callback });
+        return last;
+      },
+      clearTimer: (id: number) => { timers.delete(id); },
+    });
+    function advance(to: number) {
+      now = to;
+      for (const [id, { at, callback }] of [...timers]) if (at <= now && timers.delete(id)) callback();
+    }
+    scheduler.setDelay(10000);
+    expect(runs).toHaveLength(0);
+    advance(10000);
+    expect(runs.map(run => run.started)).toEqual([10000]);
+    advance(25000);
+    await scheduler.refreshNow();
+    expect(runs).toHaveLength(1);
+    expect(timers.size).toBe(0);
+    runs[0].finish();
+    await Promise.resolve();
+    expect([...timers.values()].map(timer => timer.at)).toEqual([35000]);
+    scheduler.setHidden(true);
+    advance(40000);
+    expect(timers.size).toBe(0);
+    expect(runs).toHaveLength(1);
+    scheduler.setHidden(false);
+    expect(runs.map(run => run.started)).toEqual([10000, 40000]);
+    scheduler.setHidden(false);
+    expect(runs).toHaveLength(2);
+    runs[1].finish();
+    await Promise.resolve();
+    scheduler.setDelay(0);
+    expect(timers.size).toBe(0);
+    advance(60000);
+    expect(runs).toHaveLength(2);
+  });
+
   test("the UI only calls endpoints covered by these tests", () => {
     const paths = new Set([...app.matchAll(/[`"](\/api\/[a-z/-]*)/g)].map(match => match[1].replace(/\/$/, "")));
     expect([...paths].sort()).toEqual(["/api/accounts", "/api/actors", "/api/conversations", "/api/events", "/api/info", "/api/me", "/api/messages",
-      "/api/overview", "/api/session", "/api/sessions", "/api/stream", "/api/tickets", "/api/workers"]);
+      "/api/notifications", "/api/notifications/log", "/api/notifications/pairing", "/api/notifications/recipients",
+      "/api/notifications/settings", "/api/notifications/test", "/api/notifications/token", "/api/overview", "/api/session", "/api/sessions", "/api/stream", "/api/tickets", "/api/usage/refresh", "/api/workers"]);
   });
 });
 
@@ -905,6 +1047,32 @@ describe("API", () => {
     expect((await call("/api/usage/history?since=nope")).status).toBe(400);
   });
 
+  test("POST /api/usage/refresh waits for reports, updates usage and enforces the shared limit", async () => {
+    const path = "/api/usage/refresh";
+    expect((await call(path, { method: "POST", auth: false })).status).toBe(401);
+    expect((await call(path, { method: "POST", csrf: false })).status).toBe(403);
+    const account = async () => (await call("/api/accounts")).data.find((a: Json) => a.account === "builds@example.com");
+    const previous = await account();
+    const started = Date.now();
+    const refreshed = await call(path, { method: "POST" });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1000);
+    expect(refreshed.status).toBe(200);
+    const { requested, reported, pending } = refreshed.data;
+    expect(requested).toBe(reported + pending.length);
+    expect(reported).toBeGreaterThan(0);
+    expect(pending).toContain("C");
+    const fresh = await account();
+    expect(Date.parse(fresh.observed_at)).toBeGreaterThan(Date.parse(previous.observed_at));
+    expect(fresh.usage.windows[0].used_percent).not.toBe(previous.usage.windows[0].used_percent);
+    const overview = (await call("/api/overview")).data;
+    expect(overview.workers.find((worker: Json) => worker.id === "B").usage.observed_at).toBe(fresh.observed_at);
+    const limited = await call(path, { method: "POST" });
+    expect(limited.status).toBe(429);
+    expect(limited.data.error).toBe("usage refresh limited");
+    expect(limited.data.retry_after).toBeGreaterThan(0);
+    expect(limited.data.retry_after).toBeLessThanOrEqual(10);
+  });
+
   test("GET /api/sessions and POST /api/actors/:id/reset-session", async () => {
     const sessions = (await call("/api/sessions")).data;
     expect(sessions.map((s: Json) => s.actor)).toContain("master");
@@ -928,6 +1096,52 @@ describe("API", () => {
     expect((await call("/api/events?kind=session_reset")).data.events[0].data).toMatchObject({ actor: "B", failed_tickets: ["dashboard-ui"] });
     expect((await call("/api/actors/nobody/reset-session", { method: "POST" })).status).toBe(404);
   });
+
+  test("notifications mock implements token, pairing, recipients, settings, test and delivery log", async () => {
+    const base = "/api/notifications";
+    const secret = "123456:TEST";
+    expect((await call(base, { auth: false })).status).toBe(401);
+    expect((await call(base + "/pairing", { method: "POST" })).status).toBe(409);
+    expect((await call(base + "/token", { method: "PUT", body: { token: secret }, csrf: false })).status).toBe(403);
+    expect((await call(base + "/token", { method: "PUT", body: { token: "invalid" } })).status).toBe(400);
+    const saved = await call(base + "/token", { method: "PUT", body: { token: secret } });
+    expect(saved.status).toBe(200);
+    expect(saved.data).toMatchObject({ telegram: { configured: true, source: "dashboard", token_hint: "••••TEST", polling: true },
+      recipients: [], pairing: null, settings: { cooldown_minutes: 30, max_per_minute: 20 } });
+    expect(JSON.stringify(saved.data)).not.toContain(secret);
+    const first = await call(base + "/pairing", { method: "POST" });
+    const replacement = await call(base + "/pairing", { method: "POST" });
+    expect(first.status).toBe(200);
+    expect(replacement.status).toBe(200);
+    expect(first.data.url).not.toBe(replacement.data.url);
+    expect(replacement.data.url).toMatch(/^https:\/\/t.me\/\w+\?start=/);
+    expect(replacement.data.group_url).toMatch(/^https:\/\/t.me\/\w+\?startgroup=/);
+    expect(iso(replacement.data.expires_at)).toBe(true);
+    expect((await call(base)).data.pairing).toEqual(replacement.data);
+    expect((await call(base + "/settings", { method: "PUT", body: { settings: { max_per_minute: 61 } } })).status).toBe(400);
+    const normalized = await call(base + "/settings", { method: "PUT", body: { settings: { cooldown_minutes: 12 } } });
+    expect(normalized.data).toMatchObject({ cooldown_minutes: 12, max_per_minute: 20, events: { long_running: { minutes: 60 } } });
+    const deadline = Date.now() + 7000;
+    let view = (await call(base)).data;
+    while (view.pairing && Date.now() < deadline) {
+      await Bun.sleep(100);
+      view = (await call(base)).data;
+    }
+    expect(view.pairing).toBeNull();
+    expect(view.recipients).toHaveLength(1);
+    expect(view.recipients[0]).toMatchObject({ title: expect.any(String), source: "dashboard", added_at: expect.any(String) });
+    expect((await call(base + "/test", { method: "POST" })).data).toEqual({ sent: 1, failed: 0 });
+    const log = await call(base + "/log?limit=50");
+    expect(log.data.length).toBeGreaterThan(1);
+    expect(log.data[0]).toMatchObject({ event: "test", ok: true, attempts: 1, recipient_id: view.recipients[0].id, error: null });
+    expect(JSON.stringify(log.data)).not.toContain(secret);
+    expect((await call(`${base}/recipients/${view.recipients[0].id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await call(base)).data.recipients).toEqual([]);
+    expect((await call(base + "/pairing", { method: "POST" })).status).toBe(200);
+    expect((await call(base + "/token", { method: "DELETE" })).status).toBe(200);
+    expect((await call(base)).data).toMatchObject({ telegram: { configured: false, source: null, token_hint: null },
+      recipients: [], pairing: null });
+  }, 10000);
 
   test("GET /api/stream sends messages, events and presence", async () => {
     const abort = new AbortController();
