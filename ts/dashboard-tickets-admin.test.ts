@@ -236,6 +236,8 @@ describe("hooks", () => {
   test("index.html: the stylesheet, the history kinds and both dialogs with every element the module looks up", () => {
     expect(index).toContain('<link rel="stylesheet" href="tickets-admin.css"><!-- g10 admin -->');
     expect(index).toContain("<option>ticket_reassigned</option><option>ticket_cancelled</option><!-- g10 admin -->");
+    // session_released carries the release reason (clean stop or crash): the operator can filter to it.
+    expect(index).toContain("<option>session_reset</option><option>session_released</option><option>session_rejected</option>");
     const ids = new Set([...index.matchAll(/\sid="([^"]+)"/g)].map(match => match[1]));
     const used = new Set([...source.matchAll(/\$\("([^"]+)"\)/g)].map(match => match[1]));
     expect(used.size).toBeGreaterThan(10);
