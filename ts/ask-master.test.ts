@@ -14,7 +14,7 @@ import { Dashboard } from "./dashboard";
 import { connect, migrate, migrations, type Sql } from "./db";
 import { toolsFor } from "./mcp";
 import { type Notice, Notifier, normalizeNotifySettings } from "./notify";
-import { MASTER_UNAVAILABLE, QuestionError } from "./questions";
+import { MASTER_UNAVAILABLE, QuestionError, answerEvent, questionEvent, questionRow } from "./questions";
 import { createTestDatabase, dropTestDatabase } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-ask-"));
@@ -210,8 +210,8 @@ describe("ask_master: who may ask, and the checks", () => {
       [() => ask("B", { ticket_id: id, body: "   " }), 400, "Invalid or missing text field"],
       [() => ask("B", { ticket_id: id, body: "x".repeat(2001) }), 400, "Invalid or missing text field"],
       [() => ask("B", { ticket_id: id, body: "nul \u0000" }), 400, "NUL"],
-      [() => ask("B", { ticket_id: id, body: "?", wait_seconds: 29 }), 400, "wait_seconds must be an integer 30..1800"],
-      [() => ask("B", { ticket_id: id, body: "?", wait_seconds: 1801 }), 400, "wait_seconds"],
+      [() => ask("B", { ticket_id: id, body: "?", wait_seconds: -1 }), 400, "wait_seconds must be an integer 0..900"],
+      [() => ask("B", { ticket_id: id, body: "?", wait_seconds: 901 }), 400, "wait_seconds must be an integer 0..900"],
       [() => ask("B", { ticket_id: id, body: "?", wait_seconds: 60.5 }), 400, "wait_seconds"],
       [() => ask("B", { ticket_id: id, body: "?", wait_seconds: "60" }), 400, "wait_seconds"],
     ];
@@ -229,11 +229,19 @@ describe("ask_master: who may ask, and the checks", () => {
     const row = await question(asked.question_id);
     expect(row).toMatchObject({ ticket_id: id, worker: "B", status: "open", answer: null, delivered_at: null });
     expect(Date.parse(asked.wait_until) - row.asked_at.getTime()).toBe(120_000);
-    // The default wait is 600 s.
+    // The default wait is 300 s.
     await answer({ question_id: asked.question_id, body: "ok" });
     await age("B", 31);
     const plain = await ask("B", { ticket_id: id, body: "and?" });
-    expect(Date.parse(plain.wait_until) - (await question(plain.question_id)).asked_at.getTime()).toBe(600_000);
+    expect(Date.parse(plain.wait_until) - (await question(plain.question_id)).asked_at.getTime()).toBe(300_000);
+    // 0 means "do not wait" (wait_until = asked_at), 900 is the longest wait.
+    for (const seconds of [0, 900]) {
+      const [open] = await sql`SELECT id FROM ticket_questions WHERE ticket_id=${id} AND status='open'`;
+      await answer({ question_id: Number(open.id), body: "ok" });
+      await age("B", 31);
+      const bounded = await ask("B", { ticket_id: id, body: `wait ${seconds}?`, wait_seconds: seconds });
+      expect(Date.parse(bounded.wait_until) - (await question(bounded.question_id)).asked_at.getTime()).toBe(seconds * 1000);
+    }
     const [event] = await sql`SELECT actor, data FROM events WHERE kind='question_asked' AND ticket_id=${id} ORDER BY id LIMIT 1`;
     expect(event.actor).toBe("B");
     expect(event.data).toEqual({ question_id: asked.question_id, worker: "B", body: "y".repeat(2000), wait_until: asked.wait_until,
@@ -514,6 +522,147 @@ describe("closing open questions", () => {
   });
 });
 
+describe("get_task's questions", () => {
+  test("a worker sees only its own questions on its ticket; the coordinator sees all", async () => {
+    const id = await running("B");
+    await age("B", 3600);
+    const own = await ask("B", { ticket_id: id, body: "mine?" });
+    // Another worker's question on the same ticket (as an earlier owner's would be).
+    const [foreign] = await sql`INSERT INTO ticket_questions(ticket_id,worker,body,wait_until,status)
+      VALUES (${id},'C','not yours',now(),'closed') RETURNING id`;
+    expect((await getTask("B", id)).questions.map((q: any) => q.id)).toEqual([own.question_id]);
+    expect((await getTask("A", id)).questions.map((q: any) => q.id)).toEqual([own.question_id, Number(foreign.id)]);
+    await broker.dispatch({ actor: "B" }, "finish_task", { id, status: "done", result: "ok" }, sessions.B);
+  });
+
+  test("the ownership check and the questions come from one snapshot: a reassignment in between shows the old owner nothing", async () => {
+    const id = nextId("snap");
+    await broker.dispatch(A, "assign_task", { id, worker: "B", body: "work", force: true });
+    // Right after get_task's first read of the ticket, the ticket moves to C, which claims it and asks.
+    const original = (broker as any).sql;
+    let fired = false;
+    const after = async (text: string) => {
+      if (fired || !/FROM tickets\b/.test(text)) return;
+      fired = true;
+      await original`UPDATE tickets SET worker='C', status='running', claimed_at=now() WHERE id=${id}`;
+      await original`INSERT INTO ticket_questions(ticket_id,worker,body,wait_until) VALUES (${id},'C','the new owner asks',now())`;
+    };
+    (broker as any).sql = new Proxy(original, {
+      apply: async (target, self, args) => {
+        const rows = await Reflect.apply(target, self, args);
+        if (Array.isArray(args[0])) await after(args[0].join("?"));
+        return rows;
+      },
+      get: (target, prop) => prop === "unsafe"
+        ? async (text: string, ...rest: unknown[]) => { const rows = await target.unsafe(text, ...rest); await after(text); return rows; }
+        : Reflect.get(target, prop),
+    });
+    let seen: any;
+    try { seen = await getTask("B", id); } finally { (broker as any).sql = original; }
+    expect(fired).toBe(true);
+    expect(seen).toMatchObject({ id, worker: "B", status: "queued", questions: [] });
+    expect((await getTask("A", id)).questions.map((q: any) => q.body)).toEqual(["the new owner asks"]);
+    await broker.dispatch({ actor: "C" }, "finish_task", { id, status: "done", result: "ok" }, sessions.C);
+  });
+});
+
+describe("question and answer pushes: once per socket, and only while still current", () => {
+  const flush = (pushes: unknown[]) => (broker as any).flush(pushes);
+
+  test("a fan-out delayed past the replay sends nothing the socket already got (questions and answers)", async () => {
+    const id = await running("B");
+    await age("B", 3600);
+    broker.connected.delete("A");
+    const asked = await ask("B", { ticket_id: id, body: "once?" });
+    const master = await reconnect("A", "claude-channel", ["usage-refresh", "model-config", "questions"]);
+    expect(kinds(master, "question").map(e => e.question_id)).toEqual([asked.question_id]);
+    expect(master.data.replaying).toBe(false);
+    // The ask's post-commit fan-out, delayed past the replay, twice.
+    const pushed = questionEvent(questionRow(await question(asked.question_id)));
+    await flush([{ type: "question", event: pushed }, { type: "question", event: pushed }]);
+    expect(kinds(master, "question")).toHaveLength(1);
+    // The answer: replayed on the worker's reconnect, then its delayed fan-out (twice) sends nothing more.
+    broker.connected.delete("B");
+    await answer({ question_id: asked.question_id, body: "yes" });
+    const worker = await reconnect("B", "claude-worker", ASK);
+    expect(kinds(worker, "answer").map(e => e.question_id)).toEqual([asked.question_id]);
+    const reply = answerEvent(questionRow(await question(asked.question_id)));
+    await flush([{ type: "answer", worker: "B", event: reply }, { type: "answer", worker: "B", event: reply }]);
+    expect(kinds(worker, "answer")).toHaveLength(1);
+    // A live socket (no replay) gets a repeated fan-out once too.
+    await age("B", 3600);
+    const second = await ask("B", { ticket_id: id, body: "and once more?" });
+    const again = questionEvent(questionRow(await question(second.question_id)));
+    await flush([{ type: "question", event: again }]);
+    expect(kinds(master, "question").map(e => e.question_id)).toEqual([asked.question_id, second.question_id]);
+    await broker.dispatch({ actor: "B" }, "finish_task", { id, status: "done", result: "ok" }, sessions.B);
+  });
+
+  test("the backlog skips a question closed and an answer reported delivered after it was queued", async () => {
+    const id = await running("C");
+    await age("C", 3600);
+    const asked = await ask("C", { ticket_id: id, body: "closed before the backlog drains?" });
+    const pushed = questionEvent(questionRow(await question(asked.question_id)));
+    const racing = fakeSocket("A", sessions.A, "claude-channel", ["usage-refresh", "model-config", "questions"], true);
+    (broker as any).live(racing, { type: "event", event: pushed, ticketKey: `question:${asked.question_id}` });
+    await broker.dispatch({ actor: "C" }, "finish_task", { id, status: "done", result: "ok" }, sessions.C);
+    broker.connected.delete("A");
+    await broker.opened(racing as any);
+    expect(kinds(racing, "question")).toEqual([]);
+    sockets.A = racing;
+
+    const other = await running("C");
+    await age("C", 3600);
+    const second = await ask("C", { ticket_id: other, body: "delivered before the backlog drains?" });
+    await answer({ question_id: second.question_id, body: "yes" });
+    const reply = answerEvent(questionRow(await question(second.question_id)));
+    const worker = fakeSocket("C", sessions.C, "codex-worker", ASK, true);
+    (broker as any).live(worker, { type: "event", event: reply, ticketKey: `answer:${second.question_id}` });
+    await delivered("C", { question_id: second.question_id, how: "live" });
+    broker.connected.delete("C");
+    await broker.opened(worker as any);
+    expect(kinds(worker, "answer")).toEqual([]);
+    sockets.C = worker;
+    await broker.dispatch({ actor: "C" }, "finish_task", { id: other, status: "done", result: "ok" }, sessions.C);
+  });
+
+  test("an operator message whose delivery another path records between the replay's read and its write does not stall the socket", async () => {
+    const id = await running("C");
+    await age("C", 3600);
+    const asked = await ask("C", { ticket_id: id, body: "stall?" });
+    broker.connected.delete("C");
+    await answer({ question_id: asked.question_id, body: "no" });
+    const { message } = await broker.operatorMessage("C", "hello", id);
+    // The previous socket's post-commit write lands after the replay read the message as pending.
+    const markDelivered = (broker as any).markDelivered;
+    (broker as any).markDelivered = async function (this: unknown, pending: { id: number }) {
+      (broker as any).markDelivered = markDelivered;
+      await sql`UPDATE messages SET delivered_at=now() WHERE id=${pending.id}`;
+      return markDelivered.call(this, pending);
+    };
+    const ws = await reconnect("C", "codex-worker", ASK);
+    expect(kinds(ws, "message").map(m => m.message_id)).toEqual([message.id]);
+    // The replay went on (the answer) and ended: live pushes are sent at once, not held.
+    expect(kinds(ws, "answer").map(e => e.question_id)).toEqual([asked.question_id]);
+    expect(ws.data.replaying).toBe(false);
+    const later = await broker.operatorMessage("C", "still there?", id);
+    expect(kinds(ws, "message").map(m => m.message_id)).toEqual([message.id, later.message.id]);
+    await broker.dispatch({ actor: "C" }, "finish_task", { id, status: "done", result: "ok" }, sessions.C);
+  });
+});
+
+describe("a pending stop", () => {
+  test("ask_master is refused (409) on a ticket the operator asked to stop", async () => {
+    const id = await running("C");
+    await age("C", 3600);
+    await broker.stop("C", id);
+    expect(await refused(ask("C", { ticket_id: id, body: "may I go on?" })))
+      .toMatchObject({ status: 409, message: `ticket ${id} has a pending stop; ask_master is refused` });
+    expect((await sql`SELECT count(*)::int AS n FROM ticket_questions WHERE ticket_id=${id}`)[0].n).toBe(0);
+    await broker.dispatch({ actor: "C" }, "finish_task", { id, status: "failed", result: "stopped" }, sessions.C);
+  });
+});
+
 describe("the worker_question notice", () => {
   test("only when master cannot take the question, or it is open 10 min while the ticket runs; otherwise silent", async () => {
     let clock = Date.now();
@@ -575,5 +724,44 @@ describe("the worker_question notice", () => {
     expect(notices.map(n => n.key)).toEqual([`question:${q3.question_id}`, `question:${q1.question_id}`]);
     expect([q4, q5].every(q => q.question_id > 0)).toBe(true);
     notifier.stop();
+  });
+
+  test("once per question, recorded durably: not again after a rule toggle past the cooldown, nor after a restart", async () => {
+    let clock = Date.now();
+    const notices: Notice[] = [];
+    let enabled = true;
+    const make = () => new Notifier({ sql, broker, publicUrl: null, startedAt: Date.now() - 600_000, now: () => clock,
+      lastSent: new Map(), settings: async () => normalizeNotifySettings({ events: { worker_question: { enabled } } }),
+      deliver: async notice => { if (notice.event === "worker_question") notices.push(notice); return { sent: 1, failed: 0 }; } });
+    const notifier = make();
+    await notifier.tick();
+    const master = sockets.A;
+    broker.connected.delete("A");
+    const id = await running("H");
+    await age("H", 3600);
+    const asked = await ask("H", { ticket_id: id, body: "Once only?" });
+    broker.connected.set("A", master as any);
+    const key = `question:${asked.question_id}`;
+    const mine = () => notices.filter(n => n.key === key);
+    await notifier.tick();
+    expect(mine()).toHaveLength(1);
+    expect((await question(asked.question_id)).notified_at).toBeInstanceOf(Date);
+    // The rule off for a scan, then on again once the 30 min cooldown has passed.
+    enabled = false;
+    clock += 60_000;
+    await notifier.tick();
+    enabled = true;
+    clock += 31 * 60_000;
+    await notifier.tick();
+    expect(mine()).toHaveLength(1);
+    // A restart whose delivery log no longer has the key; also once the 10 minutes have passed.
+    notifier.stop();
+    const restarted = make();
+    await restarted.tick();
+    clock += 20 * 60_000;
+    await restarted.tick();
+    expect(mine()).toHaveLength(1);
+    restarted.stop();
+    await broker.dispatch({ actor: "H" }, "finish_task", { id, status: "done", result: "ok" }, sessions.H);
   });
 });

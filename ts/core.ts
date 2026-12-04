@@ -94,12 +94,17 @@ export type Watcher = Identity & {
   replaying: boolean;
   backlog: Backlog[];
 };
-/** ticketKey: the replay's dedupe key (<ticket>:<kind>, question:<id>, answer:<id>), so the backlog never repeats a replayed push. */
+/**
+ * ticketKey: the replay's dedupe key (<ticket>:<kind>, question:<id>, answer:<id>), so the backlog never
+ * repeats a replayed push; question and answer pushes are also sent at most once per socket (pushedOnce).
+ */
 type Backlog = { type: "event"; event: unknown; ticketKey?: string } | { type: "message"; message: Message };
 /** What deliver() did with an operator message (see deliver). */
 type Delivered = "not_sent" | "delivered" | "retrying";
 /** A socket whose backlog grows past this during replay is closed and replays again on reconnect. */
 const MAX_BACKLOG = 1000;
+/** The keys of question and answer pushes (Backlog.ticketKey), sent at most once per socket. */
+const onceKey = /^(question|answer):(\d+)$/;
 export const AUDIT_WINDOW_MS = 60_000;
 
 /**
@@ -432,6 +437,12 @@ export class Broker {
   private readonly criticalRetryMs: number;
   /** delivered_at updates refused by a full queue, by message id, until they land (retryDelivery). */
   private deliveryRetries = new Map<number, { message: Message; delay: number; timer?: ReturnType<typeof setTimeout> }>();
+  /**
+   * Per socket, for its whole life, the question and answer pushes already sent on it (question:<id>,
+   * answer:<id>): the connect replay, its backlog and any later (possibly delayed) post-commit fan-out
+   * send each at most once on one socket. A new socket (a reconnect) starts empty and replays.
+   */
+  private pushedOnce = new WeakMap<ServerWebSocket<Watcher>, Set<string>>();
 
   constructor(readonly sql: Sql, readonly auth: Auth, private engine = new CodeEngine(),
               options: { auditWindowMs?: number; mcpActiveMs?: number; mcpTouchMs?: number;
@@ -597,8 +608,41 @@ export class Broker {
       if (ws.data.backlog.length >= MAX_BACKLOG) ws.close(1013, "Reconnect to replay queued events");
       else ws.data.backlog.push(item);
     } else if (item.type === "event") {
-      this.send(ws, item.event);
+      this.sendOnce(ws, item.event, item.ticketKey);
     }
+  }
+
+  /** The set of question and answer pushes sent on this socket (pushedOnce). */
+  private pushedOn(ws: ServerWebSocket<Watcher>): Set<string> {
+    let pushed = this.pushedOnce.get(ws);
+    if (!pushed) this.pushedOnce.set(ws, pushed = new Set());
+    return pushed;
+  }
+
+  /**
+   * Send an event; a question or answer push (key question:<id> or answer:<id>) only once per socket.
+   * True when it was sent now or had been sent before.
+   */
+  private sendOnce(ws: ServerWebSocket<Watcher>, event: unknown, key?: string): boolean {
+    if (!key || !onceKey.test(key)) return this.send(ws, event);
+    const pushed = this.pushedOn(ws);
+    if (pushed.has(key)) return true;
+    if (!this.send(ws, event)) return false;
+    pushed.add(key);
+    return true;
+  }
+
+  /**
+   * Whether a question or answer push held in a backlog is still current when the backlog drains: the
+   * question is still open on a running ticket, the answer not yet reported delivered.
+   */
+  private async stillCurrent(key: string): Promise<boolean> {
+    const [, kind, id] = onceKey.exec(key)!;
+    const [row] = kind === "question"
+      ? await this.sql`SELECT 1 FROM ticket_questions q JOIN tickets t ON t.id = q.ticket_id
+          WHERE q.id = ${Number(id)} AND q.status = 'open' AND t.status = 'running'`
+      : await this.sql`SELECT 1 FROM ticket_questions WHERE id = ${Number(id)} AND status = 'answered' AND delivered_at IS NULL`;
+    return !!row;
   }
 
   send(ws: ServerWebSocket<Watcher>, event: unknown) {
@@ -839,12 +883,11 @@ export class Broker {
       if (!lead) throw new RequestError(403, "Coordinator only");
       return op === "reassign_task" ? this.reassign(ctx, id, args, by) : this.cancel(ctx, id, args, by);
     }
+    if (op === "get_task") return this.getTask(db, id, lead ? null : actor);
     // The coordinator's ticket writes take the lease lock before any ticket row (one lock order).
     if (lead && (op === "ack_result" || op === "release_lease")) await leaseLock(db);
     const row = await this.lookup(db, id);
     if (!row || (!lead && row.worker !== actor)) throw missing();
-    // The coordinator also sees the ticket's token usage (null when none was reported). Both see its questions.
-    if (op === "get_task") return { ...(lead ? (await withTokens(db, [row]))[0] : row), questions: await this.questionsOf(db, id) };
     if (op === "ack_result") {
       if (!lead) throw new RequestError(403, "Coordinator only");
       if (row.status !== "done" && row.status !== "failed") throw new RequestError(409, "No result yet");
@@ -911,9 +954,20 @@ export class Broker {
 
   // ---------- ask_master ----------
 
-  /** A ticket's questions, oldest first (get_task). */
-  private async questionsOf(db: Db, ticket: string): Promise<Question[]> {
-    return (await db`SELECT * FROM ticket_questions WHERE ticket_id=${ticket} ORDER BY id`).map(questionRow);
+  /**
+   * get_task: the ticket with its questions, oldest first. One statement, so the ownership check and
+   * the questions come from the same snapshot (a reassignment cannot commit between them). A worker
+   * (viewer: its ID) sees only its own questions; the coordinator (viewer null) sees all of them and
+   * the ticket's token usage (null when none was reported).
+   */
+  private async getTask(db: Db, id: string, viewer: string | null) {
+    const [found] = await db.unsafe(`SELECT ${TICKET_COLUMNS}, (SELECT coalesce(json_agg(q ORDER BY q.id), '[]'::json)
+        FROM ticket_questions q WHERE q.ticket_id = tickets.id AND ($2::text IS NULL OR q.worker = $2)) AS questions
+      FROM tickets WHERE id=$1`, [id, viewer]);
+    if (!found || (viewer !== null && found.worker !== viewer)) throw missing();
+    const row = ticketRow(found);
+    const questions = (found.questions as unknown[]).map(questionRow);
+    return { ...(viewer === null ? (await withTokens(db, [row]))[0] : row), questions };
   }
 
   /** Whether master can take a question now: a connected coordinator watcher that declared QUESTIONS. */
@@ -943,6 +997,11 @@ export class Broker {
     const [row] = await db`SELECT worker, status FROM tickets WHERE id=${ticket} FOR NO KEY UPDATE`;
     if (!row || row.worker !== actor) throw missing();
     if (row.status !== "running") throw new RequestError(409, `ticket ${ticket} is ${row.status}; ask_master needs a running ticket`);
+    // The operator's Stop (a stop event; it closed any open question) holds until the worker ends the
+    // ticket: no new question meanwhile. A ticket runs once, so any stop event on it is this run's.
+    // Stop takes the same row lock, so the two are serialized.
+    const [stopped] = await db`SELECT 1 FROM events WHERE ticket_id=${ticket} AND kind='stop' LIMIT 1`;
+    if (stopped) throw new RequestError(409, `ticket ${ticket} has a pending stop; ask_master is refused`);
     const [open] = await db`SELECT id FROM ticket_questions WHERE ticket_id=${ticket} AND status='open'`;
     if (open) {
       throw new QuestionError(409, `question ${open.id} is still open on ticket ${ticket}; wait for its answer`,
@@ -2063,12 +2122,15 @@ export class Broker {
         if (!open()) return;
         const message = messageRow(row);
         const delivery = await this.deliver(ws, message);
-        if (delivery === "not_sent") return;
-        // "retrying": sent; the retry list records delivered_at and streams it once it lands.
-        if (delivery === "delivered") {
-          if (!message.delivered_at) return;
-          this.stream("message", message);
+        // Not sent: the send failed (the socket is closing) or it was already sent on this socket.
+        if (delivery === "not_sent") {
+          if (!open()) return;
+          continue;
         }
+        // "retrying": sent; the retry list records delivered_at and streams it once it lands.
+        // "delivered" without delivered_at: another path recorded it between this replay's read and
+        // its write (and streams it); the replay goes on.
+        if (delivery === "delivered" && message.delivered_at) this.stream("message", message);
       }
       // The desired model config, if any, for a session that applies it; a change during the
       // replay follows from the backlog (the same request_id twice is harmless).
@@ -2093,25 +2155,34 @@ export class Broker {
       for (const row of questions) {
         const question = questionRow(row);
         const coordinator = actor === this.auth.coordinator;
-        replayed.add(`${coordinator ? "question" : "answer"}:${question.id}`);
-        if (!open() || !this.send(ws, coordinator ? questionEvent(question) : answerEvent(question))) return;
+        const key = `${coordinator ? "question" : "answer"}:${question.id}`;
+        replayed.add(key);
+        if (!open() || !this.sendOnce(ws, coordinator ? questionEvent(question) : answerEvent(question), key)) return;
       }
       while (ws.data.backlog.length) {
         if (!open()) return;
         const item = ws.data.backlog.shift()!;
         if (item.type === "event") {
-          if (item.ticketKey && replayed.has(item.ticketKey)) continue;
-          if (!this.send(ws, item.event)) return;
+          const key = item.ticketKey;
+          if (key && replayed.has(key)) continue;
+          // A question or answer held meanwhile: once per socket, and only while still current (a
+          // question closed or an answer reported delivered since it was queued is not sent).
+          if (key && onceKey.test(key) && (this.pushedOn(ws).has(key) || !await this.stillCurrent(key))) continue;
+          if (!open() || !this.sendOnce(ws, item.event, key)) return;
         } else if (await this.deliver(ws, item.message) === "delivered" && item.message.delivered_at) {
           this.stream("message", item.message);
         }
       }
-      ws.data.replaying = false;
     } catch (error) {
       console.error("Ticket broker replay failed", error instanceof Error ? error.name : "Unknown error");
       ws.close(1011, "Replay failed");
     } finally {
-      if (ws.data.replaying) ws.data.backlog = [];
+      // The replay always ends here, also when it stopped early (a closed socket, an error): live
+      // pushes go out directly again. What it did not finish (its backlog) replays on reconnect.
+      if (ws.data.replaying) {
+        ws.data.backlog = [];
+        ws.data.replaying = false;
+      }
     }
   }
 

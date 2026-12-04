@@ -313,7 +313,8 @@ ALTER TABLE notify_settings ADD COLUMN extra_events jsonb NOT NULL DEFAULT '{}':
     // one open per ticket (the partial unique index), and its answer by the coordinator or the
     // operator (answered_by: the coordinator's ID or the word "operator"). delivered_at and
     // delivered_how are set when the worker's adapter reports how the answer reached its session
-    // (live: while it waited; late: after wait_until; attached: to a later turn). worker and
+    // (live: while it waited; late: after wait_until; attached: to a later turn). notified_at: when
+    // the worker_question notice went out (ts/notify.ts), so no process sends it twice. worker and
     // answered_by name actors (rename-actor covers both).
     version: 13,
     sql: `
@@ -328,6 +329,7 @@ CREATE TABLE ticket_questions (
   answer text, answered_by text, answered_at timestamptz,
   delivered_at timestamptz,
   delivered_how text CHECK (delivered_how IN ('live','late','attached')),
+  notified_at timestamptz,
   CHECK ((status = 'answered') = (answer IS NOT NULL)),
   CHECK ((answer IS NULL) = (answered_by IS NULL) AND (answer IS NULL) = (answered_at IS NULL)),
   CHECK ((delivered_at IS NULL) = (delivered_how IS NULL)),

@@ -212,7 +212,7 @@ describe("rename-actor", () => {
     };
     const before = await columns(12), after = await columns(13);
     const added = [...after].filter(c => !before.has(c)).sort();
-    expect(added).toEqual(["answer", "answered_at", "answered_by", "asked_at", "body", "delivered_at", "delivered_how", "id",
+    expect(added).toEqual(["answer", "answered_at", "answered_by", "asked_at", "body", "delivered_at", "delivered_how", "id", "notified_at",
       "status", "ticket_id", "wait_until", "worker"].map(c => `ticket_questions.${c}`).sort());
     const actorColumns = new Set(ACTOR_COLUMNS.map(c => `${c.table}.${c.column}`));
     expect(added.filter(c => actorColumns.has(c))).toEqual(["ticket_questions.answered_by", "ticket_questions.worker"]);

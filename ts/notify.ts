@@ -296,6 +296,12 @@ export class Notifier {
    * time limit): a session that runs on past the delivery log's lookback is not announced again.
    */
   private sandboxSent = new Set<string>();
+  /**
+   * worker_question keys this process sent (question:<id>). The database records each too
+   * (ticket_questions.notified_at, see recordQuestion), which the scan reads: no process sends a
+   * question's notice twice, whatever the rule toggles, the cooldown or the delivery log say.
+   */
+  private questionSent = new Set<string>();
   /** Per worker, the outage period that a previous process already gave its startup grace (offline_grace events). */
   private priorGraces = new Map<string, { since: string; seen: boolean }>();
   /**
@@ -689,6 +695,23 @@ export class Notifier {
     }
   }
 
+  /**
+   * A sent worker_question notice, recorded as ticket_questions.notified_at (one write of the
+   * broker's queue); the scan skips a question that has it. A failed write is logged: this process
+   * still never sends it again (questionSent), a later one may once more, the lesser harm.
+   */
+  private async recordQuestion(key: string) {
+    this.questionSent.add(key);
+    const match = /^question:(\d+)$/.exec(key);
+    if (!match) return;
+    try {
+      await this.broker.queue.run("question_notified", "notifier", tx =>
+        tx`UPDATE ticket_questions SET notified_at=now() WHERE id=${Number(match[1])} AND notified_at IS NULL`);
+    } catch (error) {
+      this.fail("question record", error);
+    }
+  }
+
   /** A key whose notice went out (this process or the delivery log). */
   private announced(key: string): boolean {
     return this.lastSent.has(key) || this.offlineSent.has(key);
@@ -850,7 +873,9 @@ export class Notifier {
    * not take it when it was asked (question_asked data.master_state "offline" or "incapable": the
    * coordinator was not connected, or its client does not take questions), or because it is still
    * unanswered QUESTION_NOTICE_MINUTES after it was asked. One notice per question (key
-   * question:<id>); none for a question that is answered or closed first. It names the worker, the
+   * question:<id>), ever: a sent one is recorded (notified_at, see recordQuestion) and never sent
+   * again, also after the rule was off a while or a restart. None for a question that is answered
+   * or closed first. It names the worker, the
    * ticket and the question's first QUESTION_EXCERPT characters, and the question id the operator
    * answers with (POST /api/questions/<id>/answer).
    */
@@ -861,12 +886,12 @@ export class Notifier {
     for (const row of await this.sql`SELECT q.id, q.ticket_id, q.worker, q.body, q.asked_at, e.data->>'master_state' AS master
         FROM ticket_questions q JOIN tickets t ON t.id = q.ticket_id
         LEFT JOIN events e ON e.kind = 'question_asked' AND e.ticket_id = q.ticket_id AND e.data->>'question_id' = q.id::text
-        WHERE q.status = 'open' AND t.status = 'running' ORDER BY q.id`) {
+        WHERE q.status = 'open' AND t.status = 'running' AND q.notified_at IS NULL ORDER BY q.id`) {
       const unreachable = row.master === "offline" || row.master === "incapable";
       if (!unreachable && !(new Date(row.asked_at) < before)) continue;
       const key = `question:${row.id}`;
       this.active.add(key);
-      if (this.handled.has(key)) continue;
+      if (this.handled.has(key) || this.questionSent.has(key)) continue;
       this.handled.add(key);
       const why = row.master === "offline" ? `${this.coordinatorLabel} is offline`
         : row.master === "incapable" ? `${this.coordinatorLabel} cannot receive questions`
@@ -918,6 +943,7 @@ export class Notifier {
       this.lastSent.set(notice.key, now);
       if (notice.key.startsWith("offline:")) this.offlineSent.add(notice.key);
       if (notice.event === "sandbox_off") await this.recordSandbox(notice.key);
+      if (notice.event === "worker_question") await this.recordQuestion(notice.key);
     } else if (outcome === "none") {
       // No bot or no recipients: nothing went out, so neither the cap nor the cooldown counts it,
       // and a timed condition may fire once recipients exist.

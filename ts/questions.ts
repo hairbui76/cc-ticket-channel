@@ -18,10 +18,10 @@ export const QUESTIONS_PER_TICKET = 5;
 export const QUESTIONS_PER_HOUR = 12;
 /** A worker's questions are at least this far apart (any ticket). */
 export const QUESTION_SPACING_SECONDS = 30;
-/** wait_seconds: how long the worker means to wait for the answer (wait_until = asked_at + it). */
-export const WAIT_DEFAULT_SECONDS = 600;
-export const WAIT_MIN_SECONDS = 30;
-export const WAIT_MAX_SECONDS = 1800;
+/** wait_seconds: how long the worker means to wait for the answer (wait_until = asked_at + it); 0 = do not wait. */
+export const WAIT_DEFAULT_SECONDS = 300;
+export const WAIT_MIN_SECONDS = 0;
+export const WAIT_MAX_SECONDS = 900;
 /** The worker_question notice for a question master could take: once it is unanswered this long. */
 export const QUESTION_NOTICE_MINUTES = 10;
 export const DELIVERED_HOW = ["live", "late", "attached"] as const;
@@ -36,6 +36,8 @@ export type Question = {
   id: number; ticket_id: string; worker: string; body: string; asked_at: string; wait_until: string;
   status: "open" | "answered" | "closed"; answer: string | null; answered_by: string | null; answered_at: string | null;
   delivered_at: string | null; delivered_how: DeliveredHow | null;
+  /** When the worker_question notice about it went out, or null. */
+  notified_at: string | null;
 };
 
 export function questionRow(row: any): Question {
@@ -43,7 +45,7 @@ export function questionRow(row: any): Question {
     id: Number(row.id), ticket_id: row.ticket_id, worker: row.worker, body: row.body,
     asked_at: iso(row.asked_at)!, wait_until: iso(row.wait_until)!, status: row.status,
     answer: row.answer ?? null, answered_by: row.answered_by ?? null, answered_at: iso(row.answered_at),
-    delivered_at: iso(row.delivered_at), delivered_how: row.delivered_how ?? null,
+    delivered_at: iso(row.delivered_at), delivered_how: row.delivered_how ?? null, notified_at: iso(row.notified_at),
   };
 }
 
@@ -64,7 +66,7 @@ export class QuestionError extends RequestError {
   constructor(status: number, message: string, readonly extra: Record<string, unknown>) { super(status, message); }
 }
 
-/** wait_seconds: absent means WAIT_DEFAULT_SECONDS, else an integer WAIT_MIN_SECONDS..WAIT_MAX_SECONDS. */
+/** wait_seconds: absent means WAIT_DEFAULT_SECONDS, else an integer WAIT_MIN_SECONDS..WAIT_MAX_SECONDS (0: the worker does not wait). */
 export function waitSeconds(value: unknown): number {
   if (value === undefined || value === null) return WAIT_DEFAULT_SECONDS;
   if (typeof value !== "number" || !Number.isInteger(value) || value < WAIT_MIN_SECONDS || value > WAIT_MAX_SECONDS) {
