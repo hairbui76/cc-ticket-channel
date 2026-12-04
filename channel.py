@@ -116,7 +116,24 @@ def usage_seconds(text):
     return value if 0.05 <= value <= 3600 else 60.0
 
 
-def detect_account():
+def read_account_file(path):
+    """The first line of an account file if it is a valid label. A missing file is skipped quietly;
+    an unreadable or invalid one is skipped with a warning that does not repeat its contents."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        print(f"[ticket-channel] cannot read {path} ({type(exc).__name__}); ignoring it", file=sys.stderr, flush=True)
+        return None
+    label = account_label(lines[0] if lines else "")
+    if label is None:
+        print(f"[ticket-channel] {path} does not start with 1..200 printable ASCII characters; ignoring it",
+              file=sys.stderr, flush=True)
+    return label
+
+
+def detect_account(actor):
     """The account label for X-Ticket-Account, or None. Never a token or key."""
     if os.getenv("TICKET_ACCOUNT"):
         label = account_label(os.environ["TICKET_ACCOUNT"])
@@ -124,20 +141,18 @@ def detect_account():
             print("[ticket-channel] TICKET_ACCOUNT is not 1..200 printable ASCII characters; "
                   "not sending X-Ticket-Account", file=sys.stderr, flush=True)
         return label
-    # A file can change without restarting Claude Code; a reconnected watcher reads it again.
-    account_file = Path(os.getenv("TICKET_ACCOUNT_FILE") or Path.home() / ".ticket-channel" / "account").expanduser()
-    try:
-        lines = account_file.read_text(encoding="utf-8", errors="replace").splitlines()
-        label = account_label(lines[0] if lines else "")
+    # A file can change without restarting Claude Code; a reconnected watcher reads it again. The
+    # default is per actor, since a Codex worker on the same machine has its own account. The shared
+    # ~/.ticket-channel/account is a legacy fallback that only this watcher reads.
+    if os.getenv("TICKET_ACCOUNT_FILE"):
+        files = [Path(os.environ["TICKET_ACCOUNT_FILE"]).expanduser()]
+    else:
+        folder = Path.home() / ".ticket-channel"
+        files = [folder / f"{actor}.account", folder / "account"]
+    for path in files:
+        label = read_account_file(path)
         if label:
             return label
-        print(f"[ticket-channel] {account_file} does not start with 1..200 printable ASCII characters; ignoring it",
-              file=sys.stderr, flush=True)
-    except FileNotFoundError:
-        pass
-    except OSError as exc:
-        print(f"[ticket-channel] cannot read {account_file} ({type(exc).__name__}); ignoring it",
-              file=sys.stderr, flush=True)
     try:
         data = json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8"))
         email = (data.get("oauthAccount") or {}).get("emailAddress")
@@ -179,7 +194,7 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
     role = "A" if actor == "A" else "worker"
     allowed = {name: spec for name, (roles, spec) in TOOLS.items() if roles in ("all", role)}
     ready = asyncio.Event()
-    account = detect_account()
+    account = detect_account(actor)
 
     async def initialized(_):
         ready.set()

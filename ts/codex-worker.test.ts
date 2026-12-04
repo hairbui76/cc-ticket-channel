@@ -508,31 +508,50 @@ describe("codex worker", () => {
       expect(noEmail.headers).not.toHaveProperty("x-ticket-account");
     }, 60000);
 
-    test("uses the account file after TICKET_ACCOUNT and before auth.json", async () => {
+    test("uses ~/.ticket-channel/B.account after TICKET_ACCOUNT and before auth.json", async () => {
       const writeAccount = (dir: string, name: string, text: string) => {
         mkdirSync(join(dir, ".ticket-channel"), { recursive: true });
         writeFileSync(join(dir, ".ticket-channel", name), text);
       };
-      const file = await account(dir => { writeAccount(dir, "account", " file@example.com \nmore\n"); return codexHome(dir, chatgpt("dev@example.com")); });
+      const file = await account(dir => {
+        writeAccount(dir, "B.account", " file@example.com \nmore\n");
+        writeAccount(dir, "account", "claude@example.com\n");
+        return codexHome(dir, chatgpt("dev@example.com"));
+      });
       expect(file.headers["x-ticket-account"]).toBe("file@example.com");
       const custom = await account(dir => {
         writeAccount(dir, "other", "custom@example.com");
         return { ...codexHome(dir, { auth_mode: "apikey" }), TICKET_ACCOUNT_FILE: join(dir, ".ticket-channel", "other") };
       });
       expect(custom.headers["x-ticket-account"]).toBe("custom@example.com");
-      const env = await account(dir => { writeAccount(dir, "account", "file@example.com"); return { ...codexHome(dir), TICKET_ACCOUNT: "env@example.com" }; });
+      const env = await account(dir => { writeAccount(dir, "B.account", "file@example.com"); return { ...codexHome(dir), TICKET_ACCOUNT: "env@example.com" }; });
       expect(env.headers["x-ticket-account"]).toBe("env@example.com");
+    }, 60000);
+
+    test("never reads the shared ~/.ticket-channel/account, which belongs to the Claude watcher", async () => {
+      const writeShared = (dir: string) => {
+        mkdirSync(join(dir, ".ticket-channel"), { recursive: true });
+        writeFileSync(join(dir, ".ticket-channel", "account"), "claude@example.com\n");
+        writeFileSync(join(dir, ".ticket-channel", "C.account"), "other-actor@example.com\n");
+      };
+      const email = await account(dir => { writeShared(dir); return codexHome(dir, chatgpt("codex@example.com")); });
+      expect(email.headers["x-ticket-account"]).toBe("codex@example.com");
+      const apiKey = await account(dir => { writeShared(dir); return codexHome(dir, { auth_mode: "apikey" }); });
+      expect(apiKey.headers["x-ticket-account"]).toBe("API key");
+      const nothing = await account(dir => { writeShared(dir); return codexHome(dir); });
+      expect(nothing.headers).not.toHaveProperty("x-ticket-account");
+      expect(await nothing.log()).not.toContain("claude@example.com");
     }, 60000);
 
     test("an invalid or missing account file falls through to auth.json", async () => {
       const bad = await account(dir => {
         mkdirSync(join(dir, ".ticket-channel"));
-        writeFileSync(join(dir, ".ticket-channel", "account"), "secret\tvalue\n");
+        writeFileSync(join(dir, ".ticket-channel", "B.account"), "secret\tvalue\n");
         return codexHome(dir, chatgpt("dev@example.com"));
       });
       expect(bad.headers["x-ticket-account"]).toBe("dev@example.com");
       const log = await bad.log();
-      expect(log).toMatch(/\.ticket-channel\/account does not start with 1\.\.200 printable ASCII characters; ignoring it/);
+      expect(log).toMatch(/\.ticket-channel\/B\.account does not start with 1\.\.200 printable ASCII characters; ignoring it/);
       expect(log).not.toContain("secret");
       const missing = await account(dir => ({ ...codexHome(dir, { auth_mode: "apikey" }), TICKET_ACCOUNT_FILE: join(dir, "nope") }));
       expect(missing.headers["x-ticket-account"]).toBe("API key");
