@@ -100,6 +100,12 @@ this order.
      (crash, offline)". That is expected. Because the
      worker is idle and back within the threshold, no `worker_offline` notice is sent. From now on
      a restart shows "Stopped (session released)" briefly, and History says "(clean stop)".
+   - **Mixed versions:** until every adapter runs the new version, an **old** adapter's clean stop
+     (its release has an empty body) counts as a crash. So restart **all** adapters onto the new
+     version, each while idle, in one go; do not leave old adapters running. One false
+     `worker_offline` ("offline") notice per old adapter is still possible, when its worker has
+     queued work and does not come back within the threshold (for example a unit that fails to
+     start). It needs nothing beyond getting the unit running; the back-online notice follows.
 4. **Post-checks** with throwaway ticket IDs:
    - **Reassign:** assign a test ticket with no paths to a busy worker, so it stays queued, and
      reassign it to another worker from the ticket detail. History shows `ticket_reassigned`, and
@@ -158,12 +164,30 @@ reported like any outage.
 
 **The startup grace rule.** For 90 s after the broker starts, `worker_offline` is not judged for
 a worker that may still be reconnecting: one never seen, one last seen within 10 s before the start
-or later, or one last seen within 10 s of the last other actor (the broker went down under them
-all). A worker last seen earlier on its own was already down before this broker started: it is
-judged at once, so a restart loop cannot keep postponing its notice. The outage clock survives
-restarts (an operator reset keeps the removed pin's `last_seen_at` in its `session_reset` event),
-an outage announced before the restart is not announced again, and its back-online notice still
-comes when the worker returns within the grace.
+or later, one last seen within 10 s of the last other actor (the broker went down under them
+all), or one that is the only actor ever seen (a lone watcher). A worker last seen well apart from
+another actor was already down before this broker started: it is judged at once. Each outage
+period gets the grace **once**: the broker records it as an `offline_grace` event (data `actor`,
+`since`: the period's start, its `last_seen`), and a later start judges the same period at once.
+So a restart loop cannot keep postponing a notice: it comes at most one grace plus one scan after
+the threshold. The outage clock survives restarts (an operator reset keeps the removed pin's
+`last_seen_at` in its `session_reset` event), an outage announced before the restart is not
+announced again, and its back-online notice still comes when the worker returns within the grace.
+`offline_grace` rows appear in History (as raw data); they need nothing.
+
+**Goal 11 hardening (no migration, no unit change).**
+- **Lock order:** every transaction that can lock more than one ticket row (every Code Mode batch,
+  of the coordinator or a worker, at its start; every coordinator ticket write; a reset or release
+  that fails a worker's running tickets) takes the lease lock before its first ticket row. Batches
+  therefore take turns; a single `claim_task` or `finish_task` does not wait for that lock.
+- **Disconnects:** the disconnect write has the heartbeat's 15 s statement timeout. The notifier
+  waits for a pending disconnect write at most 30 s, then judges the outage from the last
+  `last_seen` it has; the late write landing afterwards is not taken for a reconnect.
+- **Retries:** a notice whose event is switched off is neither sent nor retried. A failed
+  `worker_offline` notice is retried only while its outage lasts with work queued; an outage whose
+  notice went out stays announced while it lasts.
+- **/mcp presence:** the activity window is measured with `clock_timestamp()`, so an assignment that
+  waited on a lock does not count an /mcp pin that expired meanwhile.
 
 ## Plugin files
 

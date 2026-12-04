@@ -125,11 +125,18 @@ const BLOCKED_KINDS = new Set(["credits", "billing", "quota", "rate_limit"]);
 /**
  * No worker_offline evaluation this long after the broker starts (scaled with minuteMs), so
  * reconnecting workers are not reported, except for workers last seen more than
- * STARTUP_GRACE_MARGIN_MS before the start and not together with the other actors (see
- * mayReconnect): their outage began before this process and is judged at once.
+ * STARTUP_GRACE_MARGIN_MS before the start and apart from another actor's last sighting (see
+ * mayReconnect): their outage began before this process and is judged at once. An outage period
+ * gets this grace once: it is recorded (an offline_grace event), and a later start judges the
+ * same period at once, so a restart loop cannot keep hiding it.
  */
 export const STARTUP_GRACE_MS = 90_000;
 export const STARTUP_GRACE_MARGIN_MS = 10_000;
+/**
+ * A worker whose presence write (a disconnect) is pending is not judged until it lands, but at
+ * most this long (scaled with minuteMs): a write that never lands must not hide an outage.
+ */
+export const PRESENCE_PENDING_MAX_MS = 30_000;
 
 /** The worker and the period start of an offline:<worker>:<ISO time> key. */
 function offlineKey(key: string): { name: string; since: string } | null {
@@ -209,6 +216,8 @@ export type NotifierOptions = {
   env?: Record<string, string | undefined>;
   /** When this broker process started (default: the database's now() at the first scan, at broker start). */
   startedAt?: number;
+  /** How long a pending presence write holds back the judgement of an outage (default PRESENCE_PENDING_MAX_MS, scaled). */
+  presencePendingMaxMs?: number;
   log?: (line: string) => void;
 };
 
@@ -229,6 +238,15 @@ export class Notifier {
   private startedAt?: number;
   private readonly graceMs: number;
   private readonly graceMarginMs: number;
+  private readonly pendingMaxMs: number;
+  /** Per worker, the outage period that a previous process already gave its startup grace (offline_grace events). */
+  private priorGraces = new Map<string, { since: string; seen: boolean }>();
+  /** Outage periods (<worker>\n<since>) this process gave its grace, recorded once each. */
+  private gracesGiven = new Set<string>();
+  /** Workers judged while their presence write was still pending (past pendingMaxMs). */
+  private judgedPending = new Set<string>();
+  /** Per worker, a last_seen that a late presence write set after the outage was judged: not a sighting. */
+  private lateSeen = new Map<string, number>();
   private initialized = false;
   private eventFloor = 0;
   private eventCursor = 0;
@@ -238,8 +256,10 @@ export class Notifier {
   private seenMessages = new Set<number>();
   /** Keys of timed conditions already handled while the condition lasts (once per claim, finish, offline period). */
   private handled = new Set<string>();
-  /** Timed condition keys that hold in the current scan. */
+  /** Timed condition keys that hold in the current scan (only these are retried). */
   private active = new Set<string>();
+  /** Handled keys kept for the current scan although their condition does not hold now (an announced outage). */
+  private held = new Set<string>();
   /** The last non-offline availability per worker; absent until the first observation (the baseline). */
   private availState = new Map<string, AvailState>();
   /** The start of each disconnected worker's current offline period. */
@@ -278,6 +298,7 @@ export class Notifier {
     this.startedAt = options.startedAt;
     this.graceMs = STARTUP_GRACE_MS / MINUTE_MS * this.minuteMs;
     this.graceMarginMs = STARTUP_GRACE_MARGIN_MS / MINUTE_MS * this.minuteMs;
+    this.pendingMaxMs = options.presencePendingMaxMs ?? PRESENCE_PENDING_MAX_MS / MINUTE_MS * this.minuteMs;
   }
 
   /** The time of a scan: the injected clock, else the database's now() (the clock last_seen is written with). */
@@ -351,6 +372,12 @@ export class Notifier {
       if ((this.loggedOffline.get(name) ?? "") < since) this.loggedOffline.set(name, since);
     }
     for (const [name, since] of this.loggedOffline) this.offlineSent.add(`offline:${name}:${since}`);
+    // The latest outage period per worker that an earlier process already gave its startup grace.
+    for (const row of await this.sql`SELECT DISTINCT ON (data->>'actor') data->>'actor' AS actor, data->>'since' AS since,
+        coalesce((data->>'seen')::boolean, true) AS seen
+        FROM events WHERE kind = 'offline_grace' ORDER BY data->>'actor', id DESC`) {
+      if (row.actor && row.since) this.priorGraces.set(row.actor, { since: row.since, seen: row.seen });
+    }
     // Before any watcher reconnects to this process (the first scan runs before the broker listens).
     for (const worker of await this.broker.workerList([this.coordinator, ...this.broker.workers])) {
       if (worker.last_seen) this.seenAtStart.set(worker.id, Date.parse(worker.last_seen));
@@ -368,6 +395,7 @@ export class Notifier {
     await this.flushSummary(settings, now);
     const notices: Notice[] = [];
     this.active.clear();
+    this.held.clear();
     let failed = false;
     const steps: [string, () => Promise<Notice[]>][] = [
       ["events", () => this.scanEvents(settings)],
@@ -380,7 +408,7 @@ export class Notifier {
     }
     // Conditions that ended (finished, acked, back online) or are switched off are forgotten; the
     // cooldown still holds their keys. After a failed step nothing is forgotten.
-    if (!failed) for (const key of this.handled) if (!this.active.has(key)) this.handled.delete(key);
+    if (!failed) for (const key of this.handled) if (!this.active.has(key) && !this.held.has(key)) this.handled.delete(key);
     // Offline notices of periods that no longer exist (from the delivery log) are forgotten once evaluated.
     if (!failed && !this.inGrace(now)) {
       for (const key of this.offlineSent) {
@@ -460,8 +488,8 @@ export class Notifier {
     const notices: Notice[] = [];
     const rule = settings.events.worker_offline;
     const grace = this.inGrace(now);
-    // Within the startup grace, offline conditions already handled (the delivery log) stay handled.
-    if (grace) for (const key of this.handled) if (key.startsWith("offline:")) this.active.add(key);
+    // Within the startup grace, offline periods already announced (the delivery log) stay handled.
+    if (grace) for (const key of this.handled) if (key.startsWith("offline:") && this.announced(key)) this.held.add(key);
     for (const worker of workers) {
       const name = worker.id;
       if (name === this.coordinator) continue;
@@ -471,9 +499,17 @@ export class Notifier {
         const stored = this.offlineSince.get(name);
         if (stored !== undefined) this.offlineSent.delete(`offline:${name}:${stored}`);
         this.offlineSince.delete(name);
+        this.lateSeen.delete(name);
+        this.judgedPending.delete(name);
         continue;
       }
-      notices.push(...this.offline(worker, rule, counts.get(name) ?? { queued: 0, running: 0 }, now, grace && this.mayReconnect(worker)));
+      // A disconnect write still pending (behind a stalled heartbeat or DB) leaves last_seen
+      // unsettled: the worker is judged once it landed, or once it has been pending pendingMaxMs.
+      const pendingMs = worker.online ? null : this.broker.presencePendingMs(name);
+      const waiting = pendingMs !== null && pendingMs < this.pendingMaxMs;
+      const suppressed = grace && !worker.online && !waiting && this.mayReconnect(worker) && await this.graceAllowed(worker, now);
+      notices.push(...this.offline(worker, rule, counts.get(name) ?? { queued: 0, running: 0 }, now, suppressed,
+        waiting ? "waiting" : pendingMs !== null ? "overdue" : "settled"));
       // Offline (not connected and not pinned) never changes the availability state.
       if (worker.kind === "offline") continue;
       const previous = this.availState.get(name);
@@ -510,10 +546,53 @@ export class Notifier {
     if (Number.isNaN(seen) || seen >= (this.startedAt ?? 0) - this.graceMarginMs) return true;
     // Last seen at about the time the last other actor was seen before this process (the same
     // batched heartbeat, or the disconnects of a shutdown): the broker went away, not the worker.
-    // Otherwise (seen well before or after the others, or no other actor) the outage is the worker's.
+    // No other actor was ever seen (a lone watcher): nothing tells, so it may be reconnecting too.
+    // Otherwise (seen well before or after another actor) the outage is the worker's.
     let others = -Infinity;
     for (const [id, at] of this.seenAtStart) if (id !== worker.id && at > others) others = at;
-    return Math.abs(seen - others) <= this.graceMarginMs;
+    return others === -Infinity || Math.abs(seen - others) <= this.graceMarginMs;
+  }
+
+  /**
+   * The start of the worker's offline period as far as its sightings tell: its last_seen, else the
+   * period last announced for it, else one that an earlier process gave its grace while it was
+   * never seen, else the broker's start. seen: whether it comes from a sighting.
+   */
+  private periodStart(worker: Worker, now: number): { since: string; seen: boolean } {
+    const seenAt = worker.last_seen ?? (worker.kind === "offline" ? worker.since : null);
+    const seen = seenAt ? Date.parse(seenAt) : NaN;
+    if (!Number.isNaN(seen)) return { since: new Date(seen).toISOString(), seen: true };
+    const prior = this.priorGraces.get(worker.id);
+    return { seen: false, since: this.loggedOffline.get(worker.id) ?? (prior && !prior.seen ? prior.since : undefined)
+      ?? new Date(Math.min(this.startedAt ?? now, now)).toISOString() };
+  }
+
+  /**
+   * Whether the worker's current outage period may still get the startup grace: not when an
+   * earlier process already gave it (the restart loop case: the same period is judged at once).
+   * A grace given is recorded once per period as an offline_grace event, before it is relied on.
+   */
+  private async graceAllowed(worker: Worker, now: number): Promise<boolean> {
+    const start = this.periodStart(worker, now);
+    const since = this.offlineSince.get(worker.id) ?? start.since;
+    const seen = start.seen;
+    if (this.priorGraces.get(worker.id)?.since === since) return false;
+    const id = `${worker.id}\n${since}`;
+    if (!this.gracesGiven.has(id)) {
+      this.gracesGiven.add(id);
+      try {
+        await this.sql`INSERT INTO events(kind,actor,ticket_id,data)
+          VALUES ('offline_grace', ${worker.id}, NULL, ${{ actor: worker.id, since, seen }})`;
+      } catch (error) {
+        this.fail("grace record", error);
+      }
+    }
+    return true;
+  }
+
+  /** A key whose notice went out (this process or the delivery log). */
+  private announced(key: string): boolean {
+    return this.lastSent.has(key) || this.offlineSent.has(key);
   }
 
   /** Within the startup grace after the broker's start (when no worker_offline is evaluated). */
@@ -530,7 +609,10 @@ export class Notifier {
    * broker's heartbeat keeps at most a minute old while it is connected and a disconnect sets, all
    * in database time (a pin reset keeps it in its event); the notice key offline:<worker>:<last_seen>
    * is therefore the same after a broker restart, and the delivery log keeps it from being sent
-   * twice. A disconnect whose write is still pending is judged once it landed. A worker never seen
+   * twice. A disconnect whose write is still pending is judged once it landed, or once it has been
+   * pending pendingMaxMs; a later last_seen that the late write then sets is not a reconnect. A
+   * period whose notice went out stays handled while it lasts (also with an empty queue or the rule
+   * off); one whose notice failed is retried only while its condition holds. A worker never seen
    * (no pin, nothing recorded) continues the period last announced for it, else is offline since the
    * broker start (the grace still lets it reconnect first). Being seen again ends the period: a scan
    * that finds it connected, or a last_seen later than the period's start (a reconnect between scans). An ended period sends a
@@ -538,41 +620,55 @@ export class Notifier {
    * period and its timer from zero.
    */
   private offline(worker: Worker, rule: NotifySettings["events"]["worker_offline"],
-                  { queued, running }: { queued: number; running: number }, now: number, suppressed = false): Notice[] {
+                  { queued, running }: { queued: number; running: number }, now: number, suppressed = false,
+                  presence: "settled" | "waiting" | "overdue" = "settled"): Notice[] {
     const name = worker.id;
     const notices: Notice[] = [];
+    const work = rule.enabled && queued + running > 0;
     // A disconnect write still queued or running (behind a stalled heartbeat): last_seen is not
     // settled, and the write landing later must not look like a reconnect. Judged next scan.
-    if (!worker.online && this.broker.presencePending(name)) {
+    if (presence === "waiting") {
       const pending = this.offlineSince.get(name);
-      if (pending !== undefined && this.handled.has(`offline:${name}:${pending}`)) this.active.add(`offline:${name}:${pending}`);
+      const key = `offline:${name}:${pending}`;
+      if (pending !== undefined && this.handled.has(key)) {
+        if (this.announced(key)) this.held.add(key);
+        else if (work) this.active.add(key);
+      }
       return notices;
     }
-    // The current period: this process's, else the one announced before this process (so a
-    // recovery seen first within the startup grace, or at the first scan, still gets its notice).
-    const stored = this.offlineSince.get(name) ?? this.loggedOffline.get(name);
     const seenAt = worker.last_seen ?? (worker.kind === "offline" ? worker.since : null);
     const seen = seenAt ? Date.parse(seenAt) : NaN;
     const from = Number.isNaN(seen) ? undefined : seen;
-    if (stored !== undefined && (worker.online || (from !== undefined && from > Date.parse(stored)))) {
+    // Judged past the bound while the write was pending: once it lands, the last_seen it set is not a sighting.
+    if (presence === "overdue") this.judgedPending.add(name);
+    else if (this.judgedPending.delete(name) && !worker.online && from !== undefined) this.lateSeen.set(name, from);
+    const late = this.lateSeen.get(name);
+    // The current period: this process's, else the one announced before this process (so a
+    // recovery seen first within the startup grace, or at the first scan, still gets its notice).
+    const stored = this.offlineSince.get(name) ?? this.loggedOffline.get(name);
+    if (stored !== undefined && (worker.online
+        || (from !== undefined && from > Date.parse(stored) && (late === undefined || from > late)))) {
       this.offlineSince.delete(name);
       this.loggedOffline.delete(name);
+      this.lateSeen.delete(name);
+      this.judgedPending.delete(name);
       const sent = this.offlineSent.delete(`offline:${name}:${stored}`);
       if (sent && rule.enabled) {
         notices.push({ key: `online:${name}:${stored}`, event: "worker_offline", severity: "info",
           text: compose("info", `🔌 ${name} back online`, this.link("#workers")) });
       }
     }
+    if (worker.online) { this.lateSeen.delete(name); this.judgedPending.delete(name); }
     // Within the startup grace a worker that may be reconnecting is not judged yet.
     if (worker.online || suppressed) return notices;
-    const since = this.offlineSince.get(name)
-      ?? (from !== undefined ? new Date(from).toISOString()
-        : this.loggedOffline.get(name) ?? new Date(Math.min(this.startedAt ?? now, now)).toISOString());
+    const since = this.offlineSince.get(name) ?? this.periodStart(worker, now).since;
     this.offlineSince.set(name, since);
     const key = `offline:${name}:${since}`;
-    // An announced period stays handled while it lasts, also while its queue is empty for a while.
-    if (this.handled.has(key)) this.active.add(key);
-    if (!rule.enabled || queued + running === 0 || now - Date.parse(since) <= rule.minutes * this.minuteMs) return notices;
+    // An announced period stays handled while it lasts, also while its queue is empty for a while
+    // or the rule is off. A notice that never went out is handled (and retried) only while its
+    // condition holds: it fires anew when the condition returns.
+    if (this.handled.has(key) && this.announced(key)) this.held.add(key);
+    if (!work || now - Date.parse(since) <= rule.minutes * this.minuteMs) return notices;
     this.active.add(key);
     if (this.handled.has(key)) return notices;
     this.handled.add(key);
@@ -623,6 +719,13 @@ export class Notifier {
     // Its severity switched off: not sent, not recorded, not counted toward the cap; a timed
     // condition may fire once the severity is switched on again.
     if (!settings.severities[notice.severity]) {
+      this.retries.delete(notice.key);
+      this.handled.delete(notice.key);
+      return;
+    }
+    // Its event switched off since the notice was made (a retry): not sent, and not retried.
+    const rule = (settings.events as Record<string, { enabled: boolean } | undefined>)[notice.event];
+    if (rule && !rule.enabled) {
       this.retries.delete(notice.key);
       this.handled.delete(notice.key);
       return;

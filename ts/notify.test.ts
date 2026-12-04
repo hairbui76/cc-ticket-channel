@@ -1191,4 +1191,147 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     const seen = (await broker.worker("B")).last_seen!;
     expect(t.sent.map(n => n.key)).toEqual([`offline:B:${seen}`]);
   });
+
+  // ---------- goal 11 ----------
+
+  test("item 2: a restart loop of 10 at 60 s with a worker dead from the start (the other actor's last sighting beside it) gives one notice within threshold plus one interval", async () => {
+    // B and C were connected; the same heartbeat is the last sighting of both, and neither comes back.
+    await pin("C"); await pin("B");
+    await assign("g11-1", "B");
+    await broker.heartbeat();
+    const down = (await broker.worker("B")).last_seen!;
+    expect((await broker.worker("C")).last_seen).toBe(down);
+    const T = Date.parse(down);
+    const run = processes();
+    // Each process lives 60 s (less than the 90 s grace), scanned every 30 s (the default interval).
+    const reportedAt = await restartLoop(run, T + 30_000, 10, MIN, 30_000);
+    expect(run.all.map(n => n.key)).toEqual([`offline:B:${down}`]);
+    expect(reportedAt! - T).toBeLessThanOrEqual(5 * MIN + 30_000);
+    // The grace given once is recorded per worker and outage period.
+    const graces = await sql`SELECT data FROM events WHERE kind='offline_grace' AND data->>'actor'='B'`;
+    expect(graces.map((r: any) => r.data.since)).toEqual([down]);
+  });
+
+  test("item 2: a lone watcher that reconnects within the grace gives no notice, even after a long broker outage", async () => {
+    await pin("B");
+    await assign("g11-2", "B"); await claim("g11-2", "B");
+    await broker.heartbeat();
+    const seen = Date.parse((await broker.worker("B")).last_seen!);
+    const run = processes();
+    // The broker crashed (no disconnect write) and is down for 10 min; B is the only actor ever seen.
+    const start = seen + 10 * MIN;
+    run.restart(start);
+    await run.tickAt(start);
+    await run.tickAt(start + 20_000);
+    await pin("B");
+    await run.tickAt(start + 30_000);
+    for (let at = start + MIN; at <= start + 30 * MIN; at += MIN) {
+      await broker.heartbeat();
+      await run.tickAt(at);
+    }
+    expect(run.all).toEqual([]);
+  });
+
+  test("item 2: one grace per outage period: a restart after the graced one judges at once; a new period gets a grace again", async () => {
+    await pin("B");
+    await assign("g11-3", "B");
+    await broker.heartbeat();
+    const down = (await broker.worker("B")).last_seen!;
+    const T = Date.parse(down);
+    const run = processes();
+    // The first start 10 min later grants the grace (B may be reconnecting).
+    run.restart(T + 10 * MIN);
+    await run.tickAt(T + 10 * MIN);
+    expect(run.all).toEqual([]);
+    // The broker restarts within that grace: the same period is judged at once.
+    run.restart(T + 11 * MIN);
+    await run.tickAt(T + 11 * MIN);
+    expect(run.all.map(n => n.key)).toEqual([`offline:B:${down}`]);
+    // B comes back and goes again; a broker outage follows: a new period, a new grace.
+    await pin("B"); await broker.heartbeat();
+    await run.tickAt(T + 12 * MIN);
+    const again = (await broker.worker("B")).last_seen!;
+    disconnect("B");
+    run.restart(Date.parse(again) + 30 * MIN);
+    await run.tickAt(Date.parse(again) + 30 * MIN);
+    expect(run.all.map(n => n.key.split(":")[0])).toEqual(["offline", "online"]);
+  });
+
+  test("item 3: the notifier stops waiting for a pending disconnect write after the bound; the late write is not a recovery", async () => {
+    await pin("B");
+    await assign("g11-4", "B");
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } } });
+    (t.notifier as any).pendingMaxMs = 200;
+    const t0 = t.clock.at;
+    await t.notifier.tick();
+    // B disconnects; its disconnect write never lands (a stalled pool).
+    let land!: () => void;
+    (broker as any).chainPresence("B", () => new Promise<void>(resolve => { land = resolve; }));
+    disconnect("B"); await seenAt("B", t0);
+    t.clock.at = t0 + 6 * MIN;
+    await t.notifier.tick();
+    expect(t.sent).toEqual([]);
+    await Bun.sleep(250);
+    expect(broker.presencePending("B")).toBe(true);
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.key)).toEqual([`offline:B:${new Date(t0).toISOString()}`]);
+    // The write lands late with the disconnect's (later) time: still the same outage.
+    await seenAt("B", t0 + 30_000);
+    land();
+    await Bun.sleep(10);
+    expect(broker.presencePending("B")).toBe(false);
+    for (let i = 0; i < 3; i++) { t.clock.at += MIN; await t.notifier.tick(); }
+    expect(t.sent.map(n => n.key.split(":")[0])).toEqual(["offline"]);
+    // A real reconnect ends the period with its back-online notice.
+    await pin("B");
+    t.clock.at += MIN;
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.key.split(":")[0])).toEqual(["offline", "online"]);
+  });
+
+  test("item 4: a failed offline notice is not retried once the queue is empty; it fires again when work returns", async () => {
+    await pin("B");
+    await assign("g11-5", "B");
+    const outcome = { value: { sent: 0, failed: 1 } };
+    const delivered: Notice[] = [];
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } },
+      deliver: async n => { if (outcome.value.sent) delivered.push(n); return outcome.value; } });
+    await t.notifier.tick();
+    disconnect("B");
+    t.clock.at += 6 * MIN;
+    await t.notifier.tick();
+    expect((t.notifier as any).retries.size).toBe(1);
+    await broker.dispatch(A, "cancel_task", { id: "g11-5", reason: "moved" });
+    outcome.value = { sent: 1, failed: 0 };
+    t.clock.at += 6 * MIN;
+    await t.notifier.tick();
+    expect(delivered).toEqual([]);
+    expect((t.notifier as any).retries.size).toBe(0);
+    // The outage still lasts and B gets work again: the notice that never went out is due again.
+    await assign("g11-6", "B", true);
+    t.clock.at += 1000;
+    await t.notifier.tick();
+    expect(delivered.map(n => n.key.split(":")[0])).toEqual(["offline"]);
+  });
+
+  test("item 4: a disabled rule sends no retry (worker_offline and ticket_failed)", async () => {
+    await pin("B");
+    await assign("g11-7", "B");
+    const outcome = { value: { sent: 0, failed: 1 } };
+    const delivered: Notice[] = [];
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 }, unacked_result: { enabled: false } } },
+      deliver: async n => { if (outcome.value.sent) delivered.push(n); return outcome.value; } });
+    await t.notifier.tick();
+    await fail("g11-8", "B", "broken");
+    disconnect("B");
+    t.clock.at += 6 * MIN;
+    await t.notifier.tick();
+    expect([...(t.notifier as any).retries.keys()].map((k: string) => k.split(":")[0]).sort()).toEqual(["failed", "offline"]);
+    t.settings.value = { events: { worker_offline: { enabled: false }, ticket_failed: { enabled: false }, unacked_result: { enabled: false } } };
+    outcome.value = { sent: 1, failed: 0 };
+    t.clock.at += 6 * MIN;
+    await t.notifier.tick();
+    expect(delivered).toEqual([]);
+    expect((t.notifier as any).retries.size).toBe(0);
+  });
 });

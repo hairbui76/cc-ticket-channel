@@ -913,3 +913,119 @@ describe("g10/c review fixes", () => {
     await broker.dispatch({ actor: "A" }, "cancel_task", { id: y, reason: "test done" });
   }, 15000);
 });
+
+describe("g11 hardening", () => {
+  const fresh = (prefix: string) => `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+
+  // Item 1: a coordinator batch that retries two assignments (Y then X) holds Y's row lock while a
+  // worker batch claims X then Y. Each side's first operation runs, both wait at a barrier until
+  // the other's first operation has run (or 500 ms), then both take the second row.
+  for (const [label, coordinatorFirst] of [["Y then X against X then Y", "y"], ["X then Y against Y then X", "x"]] as const) {
+    test(`item 1: a coordinator retry batch (${label}) and a worker claim batch in the opposite order do not deadlock`, async () => {
+      const broker = new Broker(sql, auth);
+      const x = fresh("g11x"), y = fresh("g11y");
+      for (const id of [x, y]) await broker.dispatch({ actor: "A" }, "assign_task", { id, worker: "E", body: id, force: true });
+      const [first, second] = coordinatorFirst === "y" ? [y, x] : [x, y];
+      const operate = broker.operate.bind(broker);
+      const started = new Set<unknown>();
+      let release!: () => void;
+      const both = new Promise<void>(resolve => { release = resolve; });
+      broker.operate = async (...args: Parameters<Broker["operate"]>) => {
+        const result = await operate(...args);
+        if (!started.has(args[0])) {
+          started.add(args[0]);
+          if (started.size === 2) release();
+          await Promise.race([both, Bun.sleep(500)]);
+        }
+        return result;
+      };
+      const retry = (id: string) => `ticket.call("assign_task", {id: "${id}", worker: "E", body: "${id}"})`;
+      const coordinator = broker.dispatch({ actor: "A" }, "execute", { code: `${retry(first)}; ${retry(second)}` })
+        .then(() => "ok", error => error);
+      await until(() => started.size === 1, "the coordinator's first retry ran");
+      const worker = broker.dispatch({ actor: "E" }, "execute", { code:
+        `ticket.call("claim_task", {id: "${second}"}); ticket.call("claim_task", {id: "${first}"})` })
+        .then(() => "ok", error => error);
+      const outcomes = await Promise.all([coordinator, worker]);
+      for (const outcome of outcomes) expect(String(outcome?.message ?? outcome)).not.toContain("deadlock");
+      expect(outcomes).toEqual(["ok", "ok"]);
+      expect((await sql`SELECT status FROM tickets WHERE id IN (${x}, ${y})`).map((r: any) => r.status)).toEqual(["running", "running"]);
+      broker.operate = operate;
+      for (const id of [x, y]) await broker.dispatch({ actor: "E" }, "finish_task", { id, status: "done", result: "ok" });
+      for (const id of [x, y]) await broker.dispatch({ actor: "A" }, "ack_result", { id });
+    }, 15000);
+  }
+
+  test("item 1: a session release (it fails the worker's running tickets) waits for a coordinator batch instead of deadlocking", async () => {
+    await sql`DELETE FROM actor_sessions WHERE actor='E'`;
+    const broker = new Broker(sql, auth);
+    const session = crypto.randomUUID();
+    await broker.pin("E", session, "codex");
+    const x = fresh("g11rx"), y = fresh("g11ry");
+    for (const id of [x, y]) {
+      await broker.dispatch({ actor: "A" }, "assign_task", { id, worker: "E", body: id, force: true });
+      await broker.dispatch({ actor: "E" }, "claim_task", { id });
+    }
+    // The batch retries y, then (after the release has started) x; the release locks every running ticket of E.
+    const operate = broker.operate.bind(broker);
+    let gate!: () => void;
+    const opened = new Promise<void>(resolve => { gate = resolve; });
+    let calls = 0;
+    broker.operate = async (...args: Parameters<Broker["operate"]>) => {
+      const result = await operate(...args);
+      if (++calls === 1) { gate(); await Bun.sleep(500); }
+      return result;
+    };
+    const retry = (id: string) => `ticket.call("assign_task", {id: "${id}", worker: "E", body: "${id}"})`;
+    const batch = broker.dispatch({ actor: "A" }, "execute", { code: `${retry(y)}; ${retry(x)}` }).then(() => "ok", error => error);
+    await opened;
+    const release = broker.releaseSession("E", session, "crash").then(() => "ok", error => error);
+    const outcomes = await Promise.all([batch, release]);
+    for (const outcome of outcomes) expect(String(outcome?.message ?? outcome)).not.toContain("deadlock");
+    expect(outcomes).toEqual(["ok", "ok"]);
+    broker.operate = operate;
+    for (const id of [x, y]) await broker.dispatch({ actor: "A" }, "ack_result", { id });
+  }, 15000);
+
+  test("item 5: assign_task delayed inside its transaction does not admit expired /mcp presence", async () => {
+    await sql`DELETE FROM actor_sessions WHERE actor='E'`;
+    const broker = new Broker(sql, auth, undefined, { mcpActiveMs: 1000 });
+    await broker.pin("E", crypto.randomUUID(), "mcp");
+    // The transaction starts while E is active, then waits (as on a lock) past the activity window.
+    // (A pinned actor stays available either way; the recency decides whether it counts as online.)
+    const [before, after] = await broker.transaction(async ctx => {
+      const [first] = await (broker as any).pinRows(ctx.db, "E");
+      await Bun.sleep(1300);
+      const [row] = await (broker as any).pinRows(ctx.db, "E");
+      return [first.mcp_recent, row.mcp_recent];
+    });
+    expect([before, after]).toEqual([true, false]);
+    await sql`DELETE FROM actor_sessions WHERE actor='E'`;
+  });
+
+  test("item 3: a disconnect write blocked on its row times out, so the presence chain is not pending forever", async () => {
+    await sql`DELETE FROM actor_sessions WHERE actor='E'`;
+    const broker = new Broker(sql, auth, undefined, { heartbeatTimeoutMs: 300 });
+    const session = crypto.randomUUID();
+    await broker.pin("E", session, "channel");
+    const ws = fakeSocket("E", session);
+    broker.connected.set("E", ws as any);
+    const conn = await sql.reserve();
+    await conn`BEGIN`;
+    await conn`SELECT 1 FROM actor_sessions WHERE actor='E' FOR UPDATE`;
+    const errors: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
+    try {
+      const closed = broker.closed(ws as any);
+      expect(broker.presencePending("E")).toBe(true);
+      await until(() => !broker.presencePending("E"), "the blocked disconnect write times out", 3000);
+      await closed;
+      expect(errors.some(line => line.includes("presence failed"))).toBe(true);
+    } finally {
+      console.error = original;
+      await conn`ROLLBACK`;
+      conn.release();
+    }
+  }, 10000);
+});
