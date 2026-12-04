@@ -38,8 +38,8 @@ export const hasResult = ticket => ticket.status === "done" || ticket.status ===
 export const CLIENTS = { "codex-worker": "Codex worker", "claude-channel": "Claude Code", mcp: "MCP", unknown: "Unknown client" };
 export const clientLabel = client => CLIENTS[client] ?? "Not connected yet";
 
-/** The UI name of an actor: the coordinator label for A, the ID for everyone else. */
-export const displayName = (id, label) => (id === "A" && label ? label : id);
+/** The UI name of an actor: the coordinator label when available, otherwise the actor ID. */
+export const displayName = (id, coordinatorId, label) => (id === coordinatorId && label ? label : id);
 
 /**
  * One line of presence. An actor pinned through /mcp has no live connection, so it shows as
@@ -194,11 +194,11 @@ function byQuota(direction) {
 }
 
 /**
- * Filter and order worker cards. entries: [{id, name, tag, quota, coordinator}]. The coordinator
+ * Filter and order worker cards. entries: [{id, name, tag, quota}]. The coordinator
  * stays first whatever the sort, unless the filter excludes its tag. "all" shows every tag; the
  * Claude and Codex filters show only that tag.
  */
-export function arrangeWorkers(entries, filter = "all", sort = "tag") {
+export function arrangeWorkers(entries, coordinatorId, filter = "all", sort = "tag") {
   const shown = entries.filter(e => filter === "all" || e.tag === filter);
   const compare = {
     tag: (a, b) => (TAG_ORDER[a.tag] ?? 3) - (TAG_ORDER[b.tag] ?? 3) || byQuota(-1)(a, b) || byName(a, b),
@@ -206,7 +206,7 @@ export function arrangeWorkers(entries, filter = "all", sort = "tag") {
     "quota-asc": (a, b) => byQuota(1)(a, b) || byName(a, b),
     name: byName,
   }[workerSort(sort)];
-  return [...shown.filter(e => e.coordinator), ...shown.filter(e => !e.coordinator).sort(compare)];
+  return [...shown.filter(e => e.id === coordinatorId), ...shown.filter(e => e.id !== coordinatorId).sort(compare)];
 }
 
 /** Counts for the filter chips. */

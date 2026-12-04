@@ -2,12 +2,12 @@
 // docs/superpowers/specs/2026-12-04-postgres-chat-dashboard-design.md (sections 4 and 7) with
 // in-memory fixtures and serves dashboard/ at /dashboard/. Runs on Bun or Node 18+:
 //
-//   bun dashboard/dev/mock-server.mjs [--port 8780] [--host 127.0.0.1] [--token mock-a-token] [--no-simulate]
+//   [MOCK_COORDINATOR=master] bun dashboard/dev/mock-server.mjs [--port 8780] [--host 127.0.0.1] [--token mock-a-token] [--no-simulate]
 //                                     [--coordinator-label master]
 //
 // Sign in with the token (default "mock-a-token"). With simulation on, workers answer chat
-// messages and newly assigned tickets are claimed and finished after a few seconds. Coordinator A
-// is shown as "master" (the broker's --coordinator-label defaults to "A") and works through /mcp,
+// messages and newly assigned tickets are claimed and finished after a few seconds. The coordinator
+// defaults to actor "A" and works through /mcp,
 // so it is "Active via MCP" while its pin was seen in the last 5 minutes; the simulation uses it
 // every two minutes.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -22,9 +22,10 @@ const { values: options } = parseArgs({ options: {
   host: { type: "string", default: "127.0.0.1" },
   token: { type: "string", default: process.env.MOCK_A_TOKEN ?? "mock-a-token" },
   "no-simulate": { type: "boolean", default: false },
-  "coordinator-label": { type: "string", default: process.env.TICKET_COORDINATOR_LABEL ?? "master" },
+  "coordinator-label": { type: "string", default: process.env.TICKET_COORDINATOR_LABEL ?? "" },
 } });
-const coordinatorLabel = options["coordinator-label"].trim() || "A";
+const coordinatorId = process.env.MOCK_COORDINATOR?.trim() || "A";
+const coordinatorLabel = options["coordinator-label"].trim() || coordinatorId;
 const simulate = !options["no-simulate"];
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const CSP = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'";
@@ -47,8 +48,8 @@ const digest = value => createHash("sha256").update(value).digest("hex");
 
 const start = Date.now();
 const actors = {
-  // account: what the watcher sent as X-Ticket-Account (A works through /mcp, which sends none).
-  A: { online: false, client: null, last_seen: start - 2 * MINUTE, account: null },
+  // account: what the watcher sent as X-Ticket-Account (the coordinator works through /mcp, which sends none).
+  [coordinatorId]: { online: false, client: null, last_seen: start - 2 * MINUTE, account: null },
   B: { online: true, client: "codex-worker", last_seen: start, account: "builds@example.com" },
   C: { online: true, client: "claude-channel", last_seen: start, account: "owner@example.com" },
   "docs-3": { online: false, client: "claude-channel", last_seen: start - 5 * HOUR,
@@ -56,9 +57,9 @@ const actors = {
   "review-4": { online: true, client: "codex-worker", last_seen: start, account: "builds@example.com" },
   "master-codex": { online: true, client: "codex-worker", last_seen: start, account: "master@example.com" },
 };
-const workerIds = Object.keys(actors).filter(id => id !== "A");
+const workerIds = Object.keys(actors).filter(id => id !== coordinatorId);
 const pins = new Map([
-  ["A", { session: "mcp:static", kind: "mcp", pinned_at: start - 3 * 24 * HOUR, last_seen_at: start - 2 * MINUTE }],
+  [coordinatorId, { session: "mcp:static", kind: "mcp", pinned_at: start - 3 * 24 * HOUR, last_seen_at: start - 2 * MINUTE }],
   ["B", { session: randomUUID(), kind: "codex", pinned_at: start - 2 * 24 * HOUR, last_seen_at: start }],
   ["C", { session: randomUUID(), kind: "channel", pinned_at: start - 26 * HOUR, last_seen_at: start }],
   ["docs-3", { session: randomUUID(), kind: "channel", pinned_at: start - 4 * 24 * HOUR, last_seen_at: start - 5 * HOUR }],
@@ -85,7 +86,7 @@ const usage = {
   "master-codex": { source: "codex-app-server", plan: null, windows: [], spend: { used_usd: 12.4, limit_usd: 50, period: "month" },
     tokens: { input: 900000, output: 300000, total: 1200000, period: "month" }, observed_at: ago(5 * MINUTE) },
   // An API key without a limit: a stat figure instead of a ring.
-  A: { source: "claude-statusline", plan: null, windows: [], spend: { used_usd: 3.42, limit_usd: null, period: "session" },
+  [coordinatorId]: { source: "claude-statusline", plan: null, windows: [], spend: { used_usd: 3.42, limit_usd: null, period: "session" },
     tokens: null, observed_at: ago(4 * MINUTE) },
 };
 for (const value of Object.values(usage)) value.received_at = value.observed_at;
@@ -119,13 +120,13 @@ if (simulate) {
 // Each pin stores the account its session reported on its last connect.
 for (const [id, pin] of pins) pin.account = actors[id].account ?? null;
 if (simulate) {
-  // A's Claude Desktop calls /mcp now and then; each call refreshes the pin's last_seen_at.
+  // The coordinator's Claude Desktop calls /mcp now and then; each call refreshes the pin's last_seen_at.
   setInterval(() => {
-    const pin = pins.get("A");
+    const pin = pins.get(coordinatorId);
     if (pin?.kind !== "mcp") return;
-    const wasActive = presence("A").online;
+    const wasActive = presence(coordinatorId).online;
     pin.last_seen_at = Date.now();
-    if (!wasActive) emitPresence("A");
+    if (!wasActive) emitPresence(coordinatorId);
   }, 2 * MINUTE).unref();
 }
 
@@ -157,10 +158,10 @@ function fixture(id, worker, body, status, { created, claimed, finished, acked, 
   const ticket = { seq: ++seq, id, worker, body, status, result: result ?? null, acknowledged: acked != null ? 1 : 0,
     created_at: at(created), claimed_at: at(claimed), finished_at: at(finished), acked_at: at(acked) };
   tickets.set(id, ticket);
-  if (ticket.created_at != null) addEvent("assigned", "A", id, { worker, body }, ticket.created_at);
+  if (ticket.created_at != null) addEvent("assigned", coordinatorId, id, { worker, body }, ticket.created_at);
   if (ticket.claimed_at != null) addEvent("claimed", worker, id, {}, ticket.claimed_at);
   if (ticket.finished_at != null) addEvent("finished", worker, id, { status, result: ticket.result }, ticket.finished_at);
-  if (ticket.acked_at != null) addEvent("acked", "A", id, {}, ticket.acked_at);
+  if (ticket.acked_at != null) addEvent("acked", coordinatorId, id, {}, ticket.acked_at);
   return ticket;
 }
 
@@ -204,15 +205,15 @@ fixture("review-pr-44", "review-4", "Review pull request 44", "queued", { create
 actors.B.current = "dashboard-ui";
 actors.C.current = "ssl-renew";
 
-addMessage("A", "operator", "chat", "Morning. Please keep B on the dashboard and give C the certificate work.", null, start - 60 * MINUTE);
-addMessage("A", "A", "chat", "Done: dashboard-ui is on B and ssl-renew on C. pg-migrate finished, waiting for your ack.", null, start - 58 * MINUTE);
+addMessage(coordinatorId, "operator", "chat", "Morning. Please keep B on the dashboard and give C the certificate work.", null, start - 60 * MINUTE);
+addMessage(coordinatorId, coordinatorId, "chat", "Done: dashboard-ui is on B and ssl-renew on C. pg-migrate finished, waiting for your ack.", null, start - 58 * MINUTE);
 addMessage("B", "operator", "chat", "Use system fonts only; the CSP is self.", "dashboard-ui", start - 30 * MINUTE);
 addMessage("B", "B", "chat", "Steer delivered to the running turn.", "dashboard-ui", start - 30 * MINUTE + 4000);
-addMessage("A", "operator", "note", "Operator messaged B on dashboard-ui: Use system fonts only; the CSP is self.", "dashboard-ui", start - 30 * MINUTE);
+addMessage(coordinatorId, "operator", "note", "Operator messaged B on dashboard-ui: Use system fonts only; the CSP is self.", "dashboard-ui", start - 30 * MINUTE);
 addMessage("C", "operator", "chat", "Which ingress controller does staging use?", "ssl-renew", start - 6 * MINUTE);
 addMessage("C", "C", "chat", "ingress-nginx 1.12. I will check the annotations before renewing.", "ssl-renew", start - 5 * MINUTE);
 addMessage("docs-3", "operator", "chat", "When you are back, start with docs-ops.", "docs-ops", start - 15 * MINUTE, false);
-addMessage("A", "operator", "note", "Operator messaged docs-3 on docs-ops: When you are back, start with docs-ops.", "docs-ops", start - 15 * MINUTE);
+addMessage(coordinatorId, "operator", "note", "Operator messaged docs-3 on docs-ops: When you are back, start with docs-ops.", "docs-ops", start - 15 * MINUTE);
 
 // ---------------------------------------------------------------- shapes
 
@@ -338,7 +339,7 @@ function assign({ id, worker, body }) {
   const ticket = { seq: ++seq, id, worker, body, status: "queued", result: null, acknowledged: 0,
     created_at: Date.now(), claimed_at: null, finished_at: null, acked_at: null };
   tickets.set(id, ticket);
-  record("assigned", "A", id, { worker, body });
+  record("assigned", coordinatorId, id, { worker, body });
   if (simulate) setTimeout(() => claim(ticket), 2000).unref();
   return ticket;
 }
@@ -350,7 +351,7 @@ function acknowledge(id) {
   if (!ticket.acknowledged) {
     ticket.acknowledged = 1;
     ticket.acked_at = Date.now();
-    record("acked", "A", id, {});
+    record("acked", coordinatorId, id, {});
   }
   return ticket;
 }
@@ -375,7 +376,7 @@ function simulateReply(peer, ticket) {
     let body;
     if (actor.client === "codex-worker") {
       body = actor.current ? "Steer delivered to the running turn." : "No running turn to steer; assign a ticket instead.";
-    } else if (peer === "A") {
+    } else if (peer === coordinatorId) {
       body = "Understood. I will update the plan and tell the workers.";
     } else {
       body = "Got it. I will take that into account.";
@@ -390,8 +391,8 @@ function postMessage({ peer, body, ticket_id }) {
   const ticket = optionalTicket(ticket_id);
   const message = say(peer, "operator", "chat", text, ticket);
   let note = null;
-  if (peer !== "A") {
-    note = say("A", "operator", "note", `Operator messaged ${peer}${ticket ? ` on ${ticket}` : ""}: ${text}`, ticket);
+  if (peer !== coordinatorId) {
+    note = say(coordinatorId, "operator", "note", `Operator messaged ${peer}${ticket ? ` on ${ticket}` : ""}: ${text}`, ticket);
   }
   simulateReply(peer, ticket);
   return { message: messageView(message), note: note && messageView(note) };
@@ -406,7 +407,7 @@ function stop(worker, { ticket_id }) {
   const codex = actors[worker].online && actors[worker].client === "codex-worker";
   if (!codex) say(worker, "operator", "chat", `Operator asks you to stop work on ${ticket.id}`, ticket.id);
   record("stop", "operator", ticket.id, { worker });
-  say("A", "operator", "note", `Operator stopped ${worker} on ${ticket.id}`, ticket.id);
+  say(coordinatorId, "operator", "note", `Operator stopped ${worker} on ${ticket.id}`, ticket.id);
   if (codex && simulate) {
     setTimeout(() => {
       if (ticket.status !== "running") return;
@@ -632,17 +633,17 @@ async function api(request, response, url) {
     }
     const value = randomBytes(32).toString("base64url");
     sessions.set(digest(value), { key: keyDigest, until: now + 30 * 24 * HOUR });
-    return send(response, 200, { actor: "A", label: coordinatorLabel },
+    return send(response, 200, { actor: coordinatorId, label: coordinatorLabel },
       { "set-cookie": `tc_session=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${30 * 24 * 3600}` });
   }
-  if (path === "/api/info" && method === "GET") return send(response, 200, { coordinator: { actor: "A", label: coordinatorLabel } });
+  if (path === "/api/info" && method === "GET") return send(response, 200, { coordinator: { actor: coordinatorId, label: coordinatorLabel } });
   if (!signedIn(request)) throw new HttpError(401, "Sign in first");
   if (method !== "GET" && request.headers["x-ticket-dashboard"] !== "1") throw new HttpError(403, "Missing X-Ticket-Dashboard header");
   if (path === "/api/session" && method === "DELETE") {
     sessions.delete(digest(cookies(request).tc_session));
     return send(response, 200, { ok: true }, { "set-cookie": "tc_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" });
   }
-  if (path === "/api/me" && method === "GET") return send(response, 200, { actor: "A", label: coordinatorLabel });
+  if (path === "/api/me" && method === "GET") return send(response, 200, { actor: coordinatorId, label: coordinatorLabel });
   if (path === "/api/overview" && method === "GET") return send(response, 200, overview());
   if (path === "/api/tickets" && method === "GET") return send(response, 200, listTickets(query));
   if (path === "/api/tickets" && method === "POST") return send(response, 200, ticketView(assign(await readJson(request))));

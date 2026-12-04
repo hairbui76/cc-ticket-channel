@@ -12,10 +12,10 @@ uses is specified in `docs/superpowers/specs/2026-12-04-postgres-chat-dashboard-
   no inline script or style, and only system fonts.
 - The header has a Light / Dark / System theme control; light is the default. The choice is kept
   in `localStorage` as `tc-theme`.
-- Coordinator A is shown by the broker's `--coordinator-label` (from `/api/me`, and `/api/info`
-  before sign-in). Requests keep the ID `A`.
-- Only the coordinator (A) token signs in. The page calls `POST /api/session` once and then relies
-  on the `tc_session` cookie. Every non-GET call sends `X-Ticket-Dashboard: 1`.
+- The dashboard reads the coordinator's actor ID and label from `/api/info` before sign-in and
+  `/api/me` after sign-in. It displays the label and uses the actor ID in requests.
+- Only the coordinator token signs in. The page exchanges it for the `tc_session` cookie with
+  `POST /api/session`. Every non-GET call sends `X-Ticket-Dashboard: 1`.
 - Live updates come from `EventSource('/api/stream')`. After a disconnect the page reconnects and
   reloads what it shows.
 
@@ -29,15 +29,21 @@ bun dashboard/dev/mock-server.mjs            # or: node dashboard/dev/mock-serve
 # Listening on http://127.0.0.1:8780/dashboard/
 ```
 
-Open the printed URL and sign in with `mock-a-token`. Options:
+Open the printed URL and sign in with `mock-a-token`. The default coordinator ID and label are
+`A`. To use `master` for both, run:
 
-| Option | Default | Meaning |
+```sh
+MOCK_COORDINATOR=master bun dashboard/dev/mock-server.mjs
+```
+
+| Option or variable | Default | Meaning |
 |---|---|---|
+| `MOCK_COORDINATOR` | `A` | Coordinator actor ID |
 | `--port N` | `8780` | Port; `0` picks a free one |
 | `--host H` | `127.0.0.1` | Listen address |
-| `--token T` | `mock-a-token` (or `$MOCK_A_TOKEN`) | The A token the sign-in accepts |
+| `--token T` | `mock-a-token` (or `$MOCK_A_TOKEN`) | The coordinator token the sign-in accepts |
 | `--no-simulate` | off | Turn off simulated activity |
-| `--coordinator-label NAME` | `master` (or `$TICKET_COORDINATOR_LABEL`) | The name shown for A |
+| `--coordinator-label NAME` | Coordinator ID (or `$TICKET_COORDINATOR_LABEL`) | Coordinator display name |
 
 With simulation on, the mock behaves like a small live system:
 
@@ -45,11 +51,11 @@ With simulation on, the mock behaves like a small live system:
 - new tickets are claimed after 2 s and finished after 8 s;
 - a stop to a Codex worker fails the ticket with "Stopped by operator";
 - a reset session reconnects with a new pin after 3 s;
-- A works through `/mcp`: it shows as "Active via MCP" and is "used" every two minutes.
-Workers report accounts (`X-Ticket-Account`); one is long, to show the ellipsis, and A has
+- the coordinator works through `/mcp`: it shows as "Active via MCP" and is "used" every two minutes.
+Workers report accounts (`X-Ticket-Account`); one is long, to show the ellipsis, and the coordinator has
 none ("—"). B and review-4 share an account. Usage fixtures (spec section 8) cover a normal and a
 "High" window (B), "Near limit" (C), a stale report (docs-3), an API key with a budget ring
-(master-codex), a stat figure without a limit (A) and no report at all (review-4); with
+(master-codex), a stat figure without a limit (the coordinator) and no report at all (review-4); with
 simulation on, B's 5-hour window fills up every 20 s.
 
 The fixtures include `master-codex`, an offline worker with a queued ticket and a pending message, a
@@ -57,7 +63,7 @@ long-running ticket, failed and unacknowledged results, and a legacy ticket with
 
 ## Tests
 
-`ts/dashboard.test.ts` starts the mock server and runs these checks:
+`ts/dashboard.test.ts` starts the mock server with `MOCK_COORDINATOR=master` and runs these checks:
 
 - the static files load under the CSP and nothing the CSP would block is used;
 - every element `app.js` looks up exists;
