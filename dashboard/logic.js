@@ -35,7 +35,7 @@ export function cardMeta(ticket, relative, now = Date.now()) {
 /** Only finished tickets have a result or an ack state to show. */
 export const hasResult = ticket => ticket.status === "done" || ticket.status === "failed";
 
-export const CLIENTS = { "codex-worker": "Codex worker", "claude-channel": "Claude Code", mcp: "MCP", unknown: "Unknown client" };
+export const CLIENTS = { "codex-worker": "Codex worker", "gemini-worker": "Gemini worker", "claude-channel": "Claude Code", mcp: "MCP", unknown: "Unknown client" };
 export const clientLabel = client => CLIENTS[client] ?? "Not connected yet";
 
 /** The UI name of an actor: the coordinator label when available, otherwise the actor ID. */
@@ -241,23 +241,26 @@ export function meterLabel(meter, formatTime, formatDay, now = Date.now()) {
 
 // ---------------------------------------------------------------- workers: tags, filter, sort
 
-export const TAGS = { claude: "Claude", codex: "Codex", mcp: "MCP" };
-const TAG_ORDER = { claude: 0, codex: 1, mcp: 2 };
+export const TAGS = { claude: "Claude", codex: "Codex", gemini: "Gemini", mcp: "MCP" };
+const TAG_ORDER = { claude: 0, codex: 1, gemini: 2, mcp: 3 };
 
 /**
  * An actor's tag: from its live or last client, else its pin's kind, else inferred from the id
- * ("codex" in it means Codex, otherwise Claude). {tag, inferred}.
+ * (Codex or Gemini in the id, otherwise Claude). {tag, inferred}.
  */
 export function actorTag(id, worker, session) {
   const client = worker?.client;
   if (client === "claude-channel") return { tag: "claude", inferred: false };
   if (client === "codex-worker") return { tag: "codex", inferred: false };
+  if (client === "gemini-worker") return { tag: "gemini", inferred: false };
   if (client === "mcp") return { tag: "mcp", inferred: false };
   const kind = session?.kind ?? worker?.session?.kind;
   if (kind === "channel") return { tag: "claude", inferred: false };
   if (kind === "codex") return { tag: "codex", inferred: false };
+  if (kind === "gemini") return { tag: "gemini", inferred: false };
   if (kind === "mcp") return { tag: "mcp", inferred: false };
-  return { tag: /codex/i.test(id) ? "codex" : "claude", inferred: true };
+  const tag = /codex/i.test(id) ? "codex" : /gemini/i.test(id) ? "gemini" : "claude";
+  return { tag, inferred: true };
 }
 
 /**
@@ -272,7 +275,8 @@ export function quotaOf(usage) {
   return null;
 }
 
-export const WORKER_FILTERS = ["all", "claude", "codex"];
+export const WORKER_FILTERS = ["all", "claude", "codex", "gemini"];
+export const workerMatchesFilter = (entry, filter) => filter === "all" || entry.tag === filter;
 export const WORKER_SORTS = ["tag", "quota-desc", "quota-asc", "name"];
 export const workerFilter = stored => (WORKER_FILTERS.includes(stored) ? stored : "all");
 export const workerSort = stored => (WORKER_SORTS.includes(stored) ? stored : "tag");
@@ -289,10 +293,10 @@ function byQuota(direction) {
 /**
  * Filter and order worker cards. entries: [{id, name, tag, quota}]. The coordinator
  * stays first whatever the sort, unless the filter excludes its tag. "all" shows every tag; the
- * Claude and Codex filters show only that tag.
+ * Claude, Codex and Gemini filters show only that tag.
  */
 export function arrangeWorkers(entries, coordinatorId, filter = "all", sort = "tag") {
-  const shown = entries.filter(e => filter === "all" || e.tag === filter);
+  const shown = entries.filter(entry => workerMatchesFilter(entry, filter));
   const compare = {
     tag: (a, b) => (TAG_ORDER[a.tag] ?? 3) - (TAG_ORDER[b.tag] ?? 3) || byQuota(-1)(a, b) || byName(a, b),
     "quota-desc": (a, b) => byQuota(-1)(a, b) || byName(a, b),
@@ -304,7 +308,47 @@ export function arrangeWorkers(entries, coordinatorId, filter = "all", sort = "t
 
 /** Counts for the filter chips. */
 export function tagCounts(entries) {
-  return { all: entries.length, claude: entries.filter(e => e.tag === "claude").length, codex: entries.filter(e => e.tag === "codex").length };
+  return Object.fromEntries(WORKER_FILTERS.map(filter => [filter, entries.filter(entry => workerMatchesFilter(entry, filter)).length]));
+}
+
+// ---------------------------------------------------------------- worker model settings
+
+/** An explicit null in a saved choice still means "use the client setting". */
+export function modelConfigSelection(entry) {
+  const { model = null, effort = null } = entry?.desired ?? entry?.reported?.current ?? {};
+  return { model, effort };
+}
+
+function reportedModel(entry, id) {
+  return entry?.reported?.models?.find(model => model.id === id);
+}
+
+export function modelConfigOptions(entry, selection = modelConfigSelection(entry)) {
+  const models = [{ value: "", label: "Default (client setting)" },
+    ...(entry?.reported?.models ?? []).map(model => ({ value: model.id, label: model.label }))];
+  const efforts = [{ value: "", label: "Default" },
+    ...(reportedModel(entry, selection.model)?.efforts ?? []).map(effort => ({ value: effort, label: effort }))];
+  return { models, efforts };
+}
+
+export function modelConfigChange(entry, field, value) {
+  if (field === "effort") return { model: modelConfigSelection(entry).model, effort: value };
+  // Preserve a compatible saved effort. The previous model's reported default is not an override.
+  const effort = entry.desired?.effort ?? null;
+  return { model: value, effort: reportedModel(entry, value)?.efforts.includes(effort) ? effort : null };
+}
+
+export function modelConfigStatus(entry) {
+  const current = entry?.reported?.current;
+  const model = reportedModel(entry, current?.model)?.label ?? current?.model ?? "Default (client setting)";
+  const summary = current?.effort ? `${model} · effort ${current.effort}` : model;
+  switch (entry?.status) {
+    case "pending": return current ? `Applying… (was ${summary})` : "Applying…";
+    case "restart": return "Saved · applies when the session restarts";
+    case "unsupported": return "Update this worker's plugin to change its model";
+    case "offline": return "Applies when the worker reconnects";
+    default: return current ? `Model: ${summary}` : "Waiting for this worker to report its models";
+  }
 }
 
 /** The Accounts section's view: "cards" (default) or "table". */

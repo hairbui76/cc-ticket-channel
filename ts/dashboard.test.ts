@@ -89,7 +89,7 @@ function expectSession(session: Json) {
   expect(Object.keys(session).sort()).toEqual(["account", "actor", "kind", "last_seen_at", "online", "pinned_at", "session_id_short", "usage"]);
   if (session.usage) expectUsage(session.usage);
   expect(session.account === null || typeof session.account === "string").toBe(true);
-  expect(["channel", "codex", "mcp"]).toContain(session.kind);
+  expect(["channel", "codex", "gemini", "mcp"]).toContain(session.kind);
 }
 
 describe("static UI", () => {
@@ -290,7 +290,8 @@ describe("static UI", () => {
       ["ink-2", "surface"], ["ink-2", "surface-2"], ["ink-2", "accent-soft"], ["accent", "surface"], ["accent", "page"],
       ["accent-ink", "accent"], ["danger", "surface"], ["danger", "danger-soft"], ["danger-ink", "danger"], ["ok", "ok-soft"],
       ["info", "info-soft"], ["warn", "warn-soft"], ["idle", "idle-soft"], ["bubble-op-ink", "bubble-op"], ["surface", "ink"],
-      ["tag-claude", "tag-claude-soft"], ["tag-codex", "tag-codex-soft"], ["tag-claude", "surface"], ["tag-codex", "surface"]];
+      ["tag-claude", "tag-claude-soft"], ["tag-codex", "tag-codex-soft"], ["tag-gemini", "tag-gemini-soft"],
+      ["tag-claude", "surface"], ["tag-codex", "surface"], ["tag-gemini", "surface"]];
     for (const [name, palette] of [["light", light], ["dark", dark]] as const) {
       for (const [fg, bg] of pairs) {
         expect(palette[fg] && palette[bg] ? `${name} --${fg} on --${bg}` : `missing ${fg}/${bg}`).toBe(`${name} --${fg} on --${bg}`);
@@ -520,7 +521,7 @@ describe("static UI", () => {
     expect(ids("codex", "bogus")).toEqual(["B", "master-codex"]);
     const claudeCoordinator = entries.map(x => x.id === "master" ? { ...x, tag: "claude" } : x);
     expect(logic.arrangeWorkers(claudeCoordinator, "master", "claude", "quota-asc").map((x: any) => x.id)).toEqual(["master", "alpha", "docs-3", "C", "zeta"]);
-    expect(logic.tagCounts(entries)).toEqual({ all: 8, claude: 4, codex: 2 });
+    expect(logic.tagCounts(entries)).toEqual({ all: 8, claude: 4, codex: 2, gemini: 0 });
     expect([null, "claude", "codex", "mcp", "all"].map(logic.workerFilter)).toEqual(["all", "claude", "codex", "all", "all"]);
     expect([null, "tag", "quota-desc", "quota-asc", "name", "x"].map(logic.workerSort)).toEqual(["tag", "tag", "quota-desc", "quota-asc", "name", "tag"]);
     // Accounts: quota descending, rows without usage last, then by account.
@@ -528,6 +529,76 @@ describe("static UI", () => {
     const sorted = logic.sortAccounts([row("b@x", "B", { windows: [w(42)] }), row(null, "A", { windows: [], spend: { used_usd: 3, limit_usd: null } }),
       row("c@x", "C", { windows: [w(93), w(35)] }), row("m@x", "M", { windows: [], spend: { used_usd: 12.4, limit_usd: 50 } }), row("a@x", "R", null)]);
     expect(sorted.map((r: any) => r.account)).toEqual(["c@x", "b@x", "m@x", "a@x", null]);
+  });
+
+  test("logic.js: Gemini client and session identities, filter matching and counts", async () => {
+    const { actorTag, clientLabel, workerFilter, workerMatchesFilter, arrangeWorkers, accountTags, tagCounts } =
+      await import(join(dashboard, "logic.js"));
+    expect(clientLabel("gemini-worker")).toBe("Gemini worker");
+    expect(actorTag("worker-1", { client: "gemini-worker" }, null)).toEqual({ tag: "gemini", inferred: false });
+    expect(actorTag("worker-1", { client: null }, { kind: "gemini" })).toEqual({ tag: "gemini", inferred: false });
+    expect(actorTag("worker1-gemini", null, null)).toEqual({ tag: "gemini", inferred: true });
+    const gemini = { id: "worker1-gemini", name: "Gemini", tag: "gemini", quota: null };
+    const codex = { id: "B", name: "B", tag: "codex", quota: null };
+    expect(workerFilter("gemini")).toBe("gemini");
+    expect(workerMatchesFilter(gemini, "gemini")).toBe(true);
+    expect(workerMatchesFilter(codex, "gemini")).toBe(false);
+    expect(workerMatchesFilter(gemini, "all")).toBe(true);
+    expect(arrangeWorkers([codex, gemini], "master", "gemini")).toEqual([gemini]);
+    expect(tagCounts([codex, gemini])).toEqual({ all: 2, claude: 0, codex: 1, gemini: 1 });
+    expect(accountTags(["gemini", "codex", "gemini"])).toEqual(["codex", "gemini"]);
+  });
+
+  test("logic.js: model settings pick desired values, keep explicit defaults, and constrain effort", async () => {
+    const { modelConfigSelection, modelConfigOptions, modelConfigChange } = await import(join(dashboard, "logic.js"));
+    const entry = {
+      desired: null,
+      reported: { current: { model: "large", effort: "high" }, models: [
+        { id: "large", label: "Large", efforts: ["medium", "high"], default_effort: "medium" },
+        { id: "small", label: "Small", efforts: [], default_effort: null },
+        { id: "other", label: "Other", efforts: ["high"], default_effort: "high" },
+      ] },
+    };
+    expect(modelConfigSelection(entry)).toEqual({ model: "large", effort: "high" });
+    expect(modelConfigSelection({ ...entry, desired: { model: "small", effort: null } })).toEqual({ model: "small", effort: null });
+    expect(modelConfigSelection({ ...entry, desired: { model: null, effort: null } })).toEqual({ model: null, effort: null });
+    expect(modelConfigOptions(entry)).toEqual({
+      models: [{ value: "", label: "Default (client setting)" }, { value: "large", label: "Large" },
+        { value: "small", label: "Small" }, { value: "other", label: "Other" }],
+      efforts: [{ value: "", label: "Default" }, { value: "medium", label: "medium" }, { value: "high", label: "high" }],
+    });
+    expect(modelConfigOptions({ ...entry, desired: { model: "small", effort: null } }).efforts).toEqual([{ value: "", label: "Default" }]);
+    expect(modelConfigOptions({ ...entry, desired: { model: null, effort: null } }).efforts).toEqual([{ value: "", label: "Default" }]);
+    expect(modelConfigChange(entry, "effort", "medium")).toEqual({ model: "large", effort: "medium" });
+    expect(modelConfigChange(entry, "model", "other")).toEqual({ model: "other", effort: null });
+    const override = { ...entry, desired: { model: "large", effort: "high" } };
+    expect(modelConfigChange(override, "model", "other")).toEqual({ model: "other", effort: "high" });
+    expect(modelConfigChange(override, "model", "small")).toEqual({ model: "small", effort: null });
+    expect(modelConfigChange(override, "model", null)).toEqual({ model: null, effort: null });
+  });
+
+  test("logic.js: model status uses the reported current model and broker status", async () => {
+    const { modelConfigStatus } = await import(join(dashboard, "logic.js"));
+    const reported = { current: { model: "large", effort: "high" }, models: [{ id: "large", label: "Large" }] };
+    expect(modelConfigStatus({ status: "in_sync", reported })).toBe("Model: Large · effort high");
+    expect(modelConfigStatus({ status: "pending", reported })).toBe("Applying… (was Large · effort high)");
+    expect(modelConfigStatus({ status: "restart", reported })).toBe("Saved · applies when the session restarts");
+    expect(modelConfigStatus({ status: "unsupported" })).toBe("Update this worker's plugin to change its model");
+    expect(modelConfigStatus({ status: "offline", reported })).toBe("Applies when the worker reconnects");
+    expect(modelConfigStatus({ status: "in_sync", reported: null })).toBe("Waiting for this worker to report its models");
+  });
+
+  test("worker cards wire labelled selects and send model changes as PUTs", () => {
+    const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    expect(app).toContain('api("/api/model-config")');
+    expect(app).toContain('api(`/api/workers/${encodeURIComponent(id)}/model-config`, { method: "PUT", body: change })');
+    expect(app).toMatch(/modelConfigField\(id, "model", "Model"\)/);
+    expect(app).toMatch(/modelConfigField\(id, "effort", "Effort"\)/);
+    expect(app).toContain('onChange: event => saveModelConfig');
+    expect(app).toContain('modelConfigControls(id),');
+    expect(app).not.toMatch(/innerHTML/);
+    expect(css).toMatch(/\.tag-chip\[data-tag="gemini"\] \{ background: var\(--tag-gemini-soft\); color: var\(--tag-gemini\);/);
+    expect(css).toMatch(/@media \(prefers-reduced-motion: no-preference\)[\s\S]*?\.model-config-status\[data-state="pending"\]/);
   });
 
   test("workers toolbar and tag chips are wired up", () => {
@@ -819,7 +890,7 @@ describe("static UI", () => {
 
   test("the UI only calls endpoints covered by these tests", () => {
     const paths = new Set([...app.matchAll(/[`"](\/api\/[a-z/-]*)/g)].map(match => match[1].replace(/\/$/, "")));
-    expect([...paths].sort()).toEqual(["/api/accounts", "/api/actors", "/api/conversations", "/api/events", "/api/info", "/api/me", "/api/messages",
+    expect([...paths].sort()).toEqual(["/api/accounts", "/api/actors", "/api/conversations", "/api/events", "/api/info", "/api/me", "/api/messages", "/api/model-config",
       "/api/notifications", "/api/notifications/log", "/api/notifications/pairing", "/api/notifications/recipients",
       "/api/notifications/settings", "/api/notifications/test", "/api/notifications/token", "/api/overview", "/api/session", "/api/sessions", "/api/stream", "/api/tickets", "/api/usage/refresh", "/api/workers"]);
   });
@@ -981,9 +1052,52 @@ describe("API", () => {
     for (const e of (await call("/api/events?ticket_id=dashboard-ui")).data.events) expect(e.ticket_id).toBe("dashboard-ui");
   });
 
+  test("model config covers configured, unsupported, offline and Gemini workers", async () => {
+    const getRows = async () => (await call("/api/model-config")).data;
+    const row = (rows: Json[], actor: string) => rows.find(entry => entry.actor === actor);
+    const update = (actor: string, body: object) => call(`/api/workers/${actor}/model-config`, { method: "PUT", body });
+    expect((await call("/api/model-config", { auth: false })).status).toBe(401);
+    expect((await call("/api/workers/B/model-config", { method: "PUT", csrf: false, body: {} })).status).toBe(403);
+    const initial = await getRows();
+    const master = row(initial, "master");
+    expect(master).toMatchObject({ desired: null, reported: { current: { model: "opus", effort: "high" } } });
+    expect(row(initial, "B")).toMatchObject({ status: "in_sync", reported: { applies: "next_turn" } });
+    expect(row(initial, "review-4")).toMatchObject({ status: "unsupported", reported: null });
+    expect(row(initial, "docs-3")).toMatchObject({ status: "offline", reported: { applies: "restart" } });
+    expect(row(initial, "worker1-gemini")).toMatchObject({ kind: "gemini", status: "in_sync", reported: { applies: "live" } });
+    const noReport = await update("review-4", { model: "gpt-5.4", effort: "high" });
+    expect(noReport.status).toBe(409);
+    expect(noReport.data.error).toBe("worker has not reported its models");
+    expect((await update("B", { model: "unknown", effort: null })).status).toBe(400);
+    expect((await update("worker1-gemini", { model: "gemini-2.5-flash", effort: "high" })).status).toBe(400);
+    expect((await update("docs-3", { model: "opus", effort: "high" })).status).toBe(200);
+    expect((await update("B", { model: "gpt-5.3-codex", effort: "minimal" })).status).toBe(200);
+    expect((await update("C", { model: "opus", effort: "high" })).status).toBe(200);
+    expect((await update("worker1-gemini", { model: "gemini-2.5-flash", effort: null })).status).toBe(200);
+    const waiting = await getRows();
+    expect(row(waiting, "B")).toMatchObject({ status: "pending", desired: { model: "gpt-5.3-codex", effort: "minimal" },
+      reported: { current: { model: "gpt-5.4" }, applied_request_id: null } });
+    expect(row(waiting, "docs-3")).toMatchObject({ status: "offline", desired: { model: "opus" } });
+    const deadline = Date.now() + 4500;
+    let applied = waiting;
+    while (applied.some((item: Json) => item.status === "pending") && Date.now() < deadline) {
+      await Bun.sleep(100);
+      applied = await getRows();
+    }
+    expect(row(applied, "B")).toMatchObject({ status: "in_sync", reported: { current: { model: "gpt-5.3-codex", effort: "minimal" },
+      applied_request_id: expect.any(String) } });
+    expect(row(applied, "C")).toMatchObject({ status: "restart" });
+    expect(row(applied, "worker1-gemini")).toMatchObject({ status: "in_sync", reported: { current: { model: "gemini-2.5-flash" } } });
+    expect(row(applied, "master")).toEqual(master);
+    const events = (await call("/api/events?kind=model_config_set")).data.events;
+    expect(events.find((event: Json) => event.data.actor === "B")).toMatchObject({
+      kind: "model_config_set", data: { actor: "B", model: "gpt-5.3-codex", effort: "minimal", by: "operator" },
+    });
+  }, 6000);
+
   test("GET /api/conversations and GET /api/messages", async () => {
     const conversations = (await call("/api/conversations")).data;
-    expect(conversations.map((c: Json) => c.peer)).toEqual(["master", "B", "C", "docs-3", "review-4", "master-codex", "credits-5", "quota-6", "fable-7"]);
+    expect(conversations.map((c: Json) => c.peer)).toEqual(["master", "B", "C", "docs-3", "review-4", "master-codex", "credits-5", "quota-6", "fable-7", "worker1-gemini"]);
     for (const c of conversations) {
       expect(Object.keys(c).sort()).toEqual(["account", "client", "last", "last_seen", "online", "peer", "usage"]);
       expect(iso(c.last_seen)).toBe(true);

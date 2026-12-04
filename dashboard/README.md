@@ -30,6 +30,16 @@ uses is specified in `docs/superpowers/specs/2026-12-04-postgres-chat-dashboard-
   becomes unavailable after the dialog opens, the broker's 409 response shows the reason and
   offers the same override.
 
+## Worker models
+
+The Workers tab filters by Claude, Codex or Gemini. A card’s **Model** and **Effort** controls use
+the choices reported by that worker. Choose **Default** to use the client setting. A new model
+keeps a saved effort only when the model supports it. The card shows when a change is applying,
+waiting for a reconnect or saved for the next session.
+
+The mock includes Codex, Claude and Gemini model reports, an older worker without model controls,
+and an offline worker with saved choices. Online changes take about two seconds to apply.
+
 ## Telegram notifications
 
 Open **Settings → Notifications**. Create a bot with **@BotFather**, save its bot token, then choose
