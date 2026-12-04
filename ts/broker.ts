@@ -96,7 +96,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   const minute = Number(process.env.TICKET_NOTIFY_MINUTE_MS);
   const scaled = Number.isInteger(minute) && minute >= 200 && minute < 60_000
     ? { minuteMs: minute, intervalMs: minute / 2, wakeMs: Math.min(1000, minute / 10) } : {};
-  const notifier = new Notifier({ sql, broker, publicUrl: remote.publicUrl ?? null, coordinatorLabel: remote.coordinatorLabel,
+  const notifier = new Notifier({ sql, broker: broker.forNotifications(), publicUrl: remote.publicUrl ?? null, coordinatorLabel: remote.coordinatorLabel,
     settings: () => telegram.settings(), deliver: notice => telegram.sendNotice(notice),
     lastSent: await telegram.recentKeys(Date.now() - 7 * 24 * 3600e3), ...scaled });
   await notifier.start();
@@ -181,10 +181,12 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         const modelConfig = request.method === "POST" && url.pathname === "/v1/model-config";
         // And token events (ts/tokens.ts), from workers and the coordinator alike.
         const tokens = request.method === "POST" && url.pathname === "/v1/tokens";
-        if (!isSocket && !tool && !usage && !modelConfig && !tokens) throw new RequestError(404, "Unknown endpoint");
+        const release = request.method === "POST" && url.pathname === "/v1/session/release";
+        if (!isSocket && !tool && !usage && !modelConfig && !tokens && !release) throw new RequestError(404, "Unknown endpoint");
         const credentials = auth.identify(request.headers);
         const identity = credentials instanceof Promise ? await credentials : credentials;
         const session = v1Session(request.headers);
+        if (release) return Response.json(await broker.releaseSession(identity.actor, session));
         const client = clientKind(request.headers.get("x-ticket-client"));
         await broker.pin(identity.actor, session, sessionKind(client));
         if (isSocket) {
@@ -196,13 +198,13 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
           broker.connected.delete(identity.actor);
           throw new RequestError(400, "Expected a WebSocket upgrade");
         }
-        if (usage) return Response.json(await broker.reportUsage(identity.actor, await readUsage(request)));
-        if (modelConfig) return Response.json(await broker.reportModelConfig(identity.actor, await readModelConfig(request)));
-        if (tokens) return Response.json(await broker.reportTokens(identity.actor, await readTokens(request)));
+        if (usage) return Response.json(await broker.reportUsage(identity.actor, await readUsage(request), session));
+        if (modelConfig) return Response.json(await broker.reportModelConfig(identity.actor, await readModelConfig(request), session));
+        if (tokens) return Response.json(await broker.reportTokens(identity.actor, await readTokens(request), session));
         let args: unknown;
         try { args = await request.json(); }
         catch { throw new RequestError(400, "Invalid JSON"); }
-        return Response.json(await broker.dispatch({ ...identity, session }, tool ? tool[1] : "", args));
+        return Response.json(await broker.dispatch(identity, tool ? tool[1] : "", args, session));
       } catch (error) {
         if (error instanceof RequestError) return Response.json({ error: error.message }, { status: error.status });
         console.error("Ticket broker request failed", error instanceof Error ? error.name : "Unknown error");

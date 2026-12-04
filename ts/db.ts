@@ -226,6 +226,19 @@ UPDATE token_prices SET cache_read = 0.01, lc_cache_read = CASE WHEN lc_threshol
   WHERE model = 'claude-haiku-5-5' AND cache_read IS NULL;
 `,
   },
+  {
+    // A released /v1 session cannot pin again, including after a broker restart. The current
+    // clean stop stays quiet for notifications until a fresh session pins the actor.
+    version: 9,
+    sql: `
+ALTER TABLE actor_sessions DROP CONSTRAINT actor_sessions_kind_check;
+ALTER TABLE actor_sessions ADD CONSTRAINT actor_sessions_kind_check CHECK (kind IN ('channel','codex','gemini','claude','mcp'));
+CREATE TABLE released_sessions (
+  actor text NOT NULL, session_id text NOT NULL, released_at timestamptz NOT NULL DEFAULT now(),
+  stopped boolean NOT NULL DEFAULT true, PRIMARY KEY (actor, session_id));
+CREATE UNIQUE INDEX released_sessions_stopped ON released_sessions(actor) WHERE stopped;
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */

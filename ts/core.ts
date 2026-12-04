@@ -26,25 +26,30 @@ export const MCP_TOUCH_MS = 30 * 1000;
 
 export const RESET_RESULT = "Session reset by operator: the session that claimed this ticket was replaced. "
   + "Inspect the workspace before retrying.";
+const RELEASE_RESULT = "worker stopped (session released)";
 
 type EventRow = { id: string; worker: string; status: Status };
 export type Delivery = EventRow & { kind: "assigned" | "recover" | "result" };
-/** "mcp" is never sent by a client: it marks an actor recently active through the stateless /mcp. */
-export type ClientKind = "claude-channel" | "codex-worker" | "gemini-worker" | "mcp" | "unknown";
-/** actor_sessions.kind: what pinned the actor. */
-export type SessionKind = "channel" | "codex" | "gemini" | "mcp";
+/** Worker.client and Conversation.client expose this client identifier. "mcp" marks recent stateless activity. */
+export type ClientKind = "claude-channel" | "claude-worker" | "codex-worker" | "gemini-worker" | "mcp" | "unknown";
+/** Worker.session.kind and /api/sessions use the pin kind. A first pin by "claude-worker" is "claude". */
+export type SessionKind = "channel" | "codex" | "gemini" | "claude" | "mcp";
 
-/**
- * Autonomous workers (Codex, Gemini) run tickets without a person at the keyboard: a stop is an
- * event they act on, not an operator message. Every special case for them goes through here.
- */
+const autonomousClients = { "codex-worker": "codex", "gemini-worker": "gemini", "claude-worker": "claude" } as const;
+
+function autonomousKind(client: ClientKind | null | undefined) {
+  return client && Object.hasOwn(autonomousClients, client)
+    ? autonomousClients[client as keyof typeof autonomousClients] : undefined;
+}
+
+/** Autonomous clients handle stop events directly. Their operator chat carries the ticket ID when supplied. */
 export function autonomous(client: ClientKind | null | undefined): boolean {
-  return client === "codex-worker" || client === "gemini-worker";
+  return autonomousKind(client) !== undefined;
 }
 
 /** The pin kind a /v1 client gets: its own for autonomous workers, otherwise "channel". */
 export function sessionKind(client: ClientKind): Exclude<SessionKind, "mcp"> {
-  return client === "codex-worker" ? "codex" : client === "gemini-worker" ? "gemini" : "channel";
+  return autonomousKind(client) ?? "channel";
 }
 export type Watcher = Identity & {
   client: ClientKind;
@@ -121,7 +126,7 @@ export class AuditThrottle {
 }
 export type Presence = { online: boolean; client: ClientKind | null; last_seen: string | null; account: string | null };
 export type SessionInfo = {
-  actor: string; session_id_short: string; kind: string; pinned_at: string; last_seen_at: string; online: boolean;
+  actor: string; session_id_short: string; kind: SessionKind; pinned_at: string; last_seen_at: string; online: boolean;
   account: string | null; usage: Usage | null;
   /** What the pinned session's connected watcher declared in X-Ticket-Capabilities (sorted; [] when not connected). */
   capabilities: string[];
@@ -134,7 +139,7 @@ export type Worker = {
 } & Availability;
 /** GET /api/model-config items. kind is the pin's session kind (null when not pinned). */
 export type ModelConfigView = {
-  actor: string; kind: string | null; desired: DesiredConfig | null;
+  actor: string; kind: SessionKind | null; desired: DesiredConfig | null;
   reported: (ModelConfigReport & { received_at: string }) | null; status: ModelConfigStatus;
 };
 /** The push a capable session gets on every change and on (re)connect while a desired config exists. */
@@ -165,6 +170,7 @@ type Push =
   | { type: "message"; message: Message }
   | { type: "stop"; worker: string; ticket_id: string; message_id: number | null }
   | { type: "presence"; actor: string }
+  | { type: "release"; actor: string; session: string }
   | { type: "usage"; actor: string; account: string | null; usage: Usage }
   | { type: "model_config"; actor: string; event: ModelConfigEvent }
   | { type: "tokens"; actor: string; tickets: string[] };
@@ -244,7 +250,8 @@ export class RefreshLimited extends RequestError {
 }
 
 export function clientKind(value: string | null): ClientKind {
-  return value === "claude-channel" || value === "codex-worker" || value === "gemini-worker" ? value : "unknown";
+  if (value === "claude-channel" || (value !== null && Object.hasOwn(autonomousClients, value))) return value as ClientKind;
+  return "unknown";
 }
 
 export class Broker {
@@ -343,6 +350,8 @@ export class Broker {
           this.stream("usage", { actor: push.actor, account: push.account, usage: push.usage });
         } else if (push.type === "tokens") {
           this.tokensChanged(push.actor, push.tickets);
+        } else if (push.type === "release") {
+          await this.closeReleasedWatcher(push.actor, push.session);
         } else {
           this.stream("presence", await this.worker(push.actor));
         }
@@ -551,7 +560,7 @@ export class Broker {
     });
   }
 
-  /** Stop a running ticket: a stop event for an autonomous worker (Codex, Gemini), otherwise an operator message. */
+  /** Stop a running ticket: a stop event for an autonomous worker, otherwise an operator message. */
   async stop(worker: string, ticket: string) {
     return this.transaction(async ctx => {
       const [row] = await ctx.db`SELECT status FROM tickets WHERE id=${ticket} AND worker=${worker} FOR UPDATE`;
@@ -571,11 +580,11 @@ export class Broker {
   }
 
   /** The single write path for /v1/tools/* and MCP tools/call. */
-  async dispatch(identity: Identity, op: string, args: unknown): Promise<unknown> {
+  async dispatch(identity: Identity, op: string, args: unknown, session?: string): Promise<unknown> {
     if (identity.expires !== undefined && identity.expires <= Date.now()) {
       throw new RequestError(401, "Access token expired");
     }
-    if (op !== "execute") return this.transaction(ctx => this.operate(ctx, identity.actor, op, args));
+    if (op !== "execute") return this.sessionTransaction(identity.actor, session, ctx => this.operate(ctx, identity.actor, op, args));
     const source = CodeEngine.check(isObject(args) ? args.code : undefined);
     const operations = identity.actor === this.auth.coordinator ? aTools : workerTools;
     // The whole script runs in one transaction: any failure rolls back every call. The engine
@@ -583,14 +592,35 @@ export class Broker {
     let ctx: Ctx | undefined;
     return this.engine.run(source, operations,
       (name, callArgs) => this.operate(ctx!, identity.actor, name, callArgs),
-      body => this.transaction(open => { ctx = open; return body(); }));
+      body => this.sessionTransaction(identity.actor, session, open => { ctx = open; return body(); }));
   }
 
   // ---------- sessions and presence ----------
 
+  /** Hold the pin through a /v1 operation, even if parsing or interpreter admission took time. */
+  private sessionTransaction<T>(actor: string, session: string | undefined, fn: (ctx: Ctx) => Promise<T>): Promise<T> {
+    return this.transaction(async ctx => {
+      if (session !== undefined) {
+        const [pin] = await ctx.db`SELECT actor FROM actor_sessions WHERE actor=${actor} AND session_id=${session} FOR KEY SHARE`;
+        if (!pin) throw new RequestError(409, "session ended");
+      }
+      return fn(ctx);
+    });
+  }
+
+  /** Serialize pin changes even when there is no pin row to lock. */
+  private async lockSession(db: Db, actor: string): Promise<void> {
+    await db`SELECT pg_advisory_xact_lock(7210364, hashtext(${actor}))`;
+  }
+
+  private async sessionReleased(db: Db, actor: string, session: string): Promise<boolean> {
+    const [row] = await db`SELECT 1 FROM released_sessions WHERE actor=${actor} AND session_id=${session}`;
+    return !!row;
+  }
+
   /**
    * Pin the actor to this session on first access; reject any other session with 409. The pin
-   * survives disconnects and restarts, and only a dashboard reset removes it.
+   * survives disconnects and restarts until a dashboard reset or the owning session's release.
    */
   async pin(actor: string, session: string, kind: SessionKind) {
     const now = Date.now();
@@ -599,11 +629,18 @@ export class Broker {
     // /mcp is stateless and called per tool use: refresh last_seen_at at most every mcpTouchMs.
     // A reset clears mcpSeen, so a replaced session still meets the database check below.
     if (same && now - seen!.at < this.mcpTouchMs) return;
-    const rows = await this.sql`INSERT INTO actor_sessions(actor,session_id,kind) VALUES (${actor},${session},${kind})
-      ON CONFLICT (actor) DO UPDATE SET last_seen_at=now() WHERE actor_sessions.session_id=EXCLUDED.session_id
-      RETURNING actor`;
+    const pinned = await this.sql.begin(async db => {
+      await this.lockSession(db, actor);
+      if (await this.sessionReleased(db, actor, session)) throw new RequestError(409, "session ended");
+      const rows = await db`INSERT INTO actor_sessions(actor,session_id,kind) VALUES (${actor},${session},${kind})
+        ON CONFLICT (actor) DO UPDATE SET last_seen_at=now() WHERE actor_sessions.session_id=EXCLUDED.session_id
+        RETURNING actor`;
+      if (!rows.length) return false;
+      await db`UPDATE released_sessions SET stopped=false WHERE actor=${actor} AND stopped`;
+      return true;
+    });
     this.touch(actor);
-    if (rows.length) {
+    if (pinned) {
       if (kind === "mcp") this.mcpActive(actor, session, now, same && now - seen!.at < this.mcpActiveMs);
       return;
     }
@@ -612,24 +649,26 @@ export class Broker {
     throw new RequestError(409, `${actor} is pinned to another session; reset it from the dashboard`);
   }
 
-  /**
-   * Remove the actor's pin. The old session must not call again (that would re-pin it), so its
-   * running tickets are orphaned: they fail in the same transaction, with finished events and
-   * result pushes to A exactly like a normal finish. Queued tickets wait for the next session.
-   */
+  /** Fail running tickets with the same result delivery as a worker's normal finish. */
+  private async failRunningTickets(ctx: Ctx, actor: string, by: string, result: string): Promise<string[]> {
+    const rows = await ctx.db.unsafe(`UPDATE tickets SET status='failed', result=$2, finished_at=now()
+      WHERE worker=$1 AND status='running' RETURNING ${TICKET_COLUMNS}`, [actor, result]);
+    const tickets: Ticket[] = rows.map(ticketRow).sort((a: Ticket, b: Ticket) => a.seq - b.seq);
+    for (const ticket of tickets) {
+      await this.event(ctx, "finished", by, ticket.id, { status: "failed", result });
+      ctx.out.push({ type: "ticket", delivery: delivery({ id: ticket.id, worker: actor, status: "failed" }) });
+    }
+    return tickets.map(ticket => ticket.id);
+  }
+
+  /** Remove the pin by operator order. Queued tickets wait for the next session. */
   async resetSession(actor: string) {
     if (!this.auth.actors.has(actor)) throw new RequestError(404, "Unknown actor");
     this.forgetMcp(actor);
     const failed = await this.transaction(async ctx => {
+      await this.lockSession(ctx.db, actor);
       const [removed] = await ctx.db`DELETE FROM actor_sessions WHERE actor=${actor} RETURNING session_id`;
-      const rows = await ctx.db.unsafe(`UPDATE tickets SET status='failed', result=$2, finished_at=now()
-        WHERE worker=$1 AND status='running' RETURNING ${TICKET_COLUMNS}`, [actor, RESET_RESULT]);
-      const tickets = rows.map(ticketRow).sort((a: Ticket, b: Ticket) => a.seq - b.seq);
-      for (const ticket of tickets) {
-        await this.event(ctx, "finished", "operator", ticket.id, { status: "failed", result: RESET_RESULT });
-        ctx.out.push({ type: "ticket", delivery: delivery({ id: ticket.id, worker: actor, status: "failed" }) });
-      }
-      const ids = tickets.map((ticket: Ticket) => ticket.id);
+      const ids = await this.failRunningTickets(ctx, actor, "operator", RESET_RESULT);
       await this.event(ctx, "session_reset", "operator", null,
         { actor, session_id_short: removed ? shortSession(removed.session_id) : null, failed_tickets: ids });
       return ids;
@@ -637,6 +676,52 @@ export class Broker {
     this.connected.get(actor)?.close(4000, "Session reset by operator");
     this.forgetMcp(actor);
     return { ok: true, actor, failed_tickets: failed };
+  }
+
+  /** An authenticated /v1 session can release only its own existing pin. */
+  async releaseSession(actor: string, session: string): Promise<{ released: true }> {
+    return this.transaction(async ctx => {
+      await this.lockSession(ctx.db, actor);
+      if (await this.sessionReleased(ctx.db, actor, session)) throw new RequestError(409, "session ended");
+      const [removed] = await ctx.db`DELETE FROM actor_sessions WHERE actor=${actor} AND session_id=${session} RETURNING actor`;
+      if (!removed) throw new RequestError(409, "Session does not own the actor's pin");
+      await ctx.db`INSERT INTO released_sessions(actor,session_id) VALUES (${actor},${session})`;
+      const failed = await this.failRunningTickets(ctx, actor, actor, RELEASE_RESULT);
+      await this.event(ctx, "session_released", actor, null,
+        { actor, session_id_short: shortSession(session), failed_tickets: failed });
+      ctx.out.unshift({ type: "release", actor, session });
+      return { released: true as const };
+    });
+  }
+
+  private async closeReleasedWatcher(actor: string, session: string) {
+    const watcher = this.connected.get(actor);
+    if (watcher?.data.session === session) {
+      this.connected.delete(actor);
+      clearTimeout(watcher.data.expiryTimer);
+      const offline = this.presenceChange(watcher, false);
+      watcher.close(4000, "session ended");
+      await offline;
+    } else {
+      await this.flush([{ type: "presence", actor }]);
+    }
+  }
+
+  /** Notifier view only: a clean stop persists until the next pin. Dashboard presence stays literal. */
+  forNotifications(): Broker {
+    const workerList: Broker["workerList"] = async (ids, now) => {
+      const workers = await this.workerList(ids, now);
+      const rows = await this.sql`SELECT actor FROM released_sessions WHERE stopped`;
+      const stopped = new Set<string>(rows.map((row: { actor: string }) => row.actor));
+      return workers.filter(worker => !stopped.has(worker.id));
+    };
+    return new Proxy(this, {
+      get(target, property) {
+        if (property === "workerList") return workerList;
+        const value = Reflect.get(target, property);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
   }
 
   /**
@@ -678,8 +763,8 @@ export class Broker {
    * account changed, or SAMPLE_EVERY_MS after the actor's last sample. The dashboard stream gets
    * a usage event after commit.
    */
-  async reportUsage(actor: string, report: UsageReport): Promise<{ ok: true }> {
-    const stored = await this.transaction(async ctx => {
+  async reportUsage(actor: string, report: UsageReport, session?: string): Promise<{ ok: true }> {
+    const stored = await this.sessionTransaction(actor, session, async ctx => {
       const [pin] = await ctx.db`SELECT account FROM actor_sessions WHERE actor=${actor}`;
       const account: string | null = pin?.account ?? null;
       const observed = new Date(report.observed_at);
@@ -713,8 +798,8 @@ export class Broker {
    * the pin's account and the batch's billing and cost source, attributed to tickets in the same transaction.
    * Retries never double count. Dashboards get a debounced "tokens" event when something was stored.
    */
-  async reportTokens(actor: string, batch: TokenBatch): Promise<TokensResult> {
-    return this.transaction(async ctx => {
+  async reportTokens(actor: string, batch: TokenBatch, session?: string): Promise<TokensResult> {
+    return this.sessionTransaction(actor, session, async ctx => {
       const [pin] = await ctx.db`SELECT account FROM actor_sessions WHERE actor=${actor}`;
       const { tickets, ...result } = await insertTokens(ctx.db, actor, pin?.account ?? null, batch);
       if (result.accepted) ctx.out.push({ type: "tokens", actor, tickets });
@@ -870,6 +955,7 @@ export class Broker {
     const desired: ModelChoice | null = stored ? { model: stored.model, effort: stored.effort } : null;
     const report = configs.reports.get(actor)?.report ?? null;
     return { desired, current: report ? { model: report.current.model, effort: report.current.effort } : null,
+      subagents: report?.subagents ?? [],
       status: modelConfigStatus({ online, capable: this.capable(this.connected.get(actor)), desired, report }) };
   }
 
@@ -891,8 +977,8 @@ export class Broker {
    * Store a client's model-config report as the actor's latest (an older observed_at than the
    * stored one is ignored). Dashboards get the Worker (with its model_config) at once.
    */
-  async reportModelConfig(actor: string, report: ModelConfigReport): Promise<{ ok: true }> {
-    await this.transaction(async ctx => {
+  async reportModelConfig(actor: string, report: ModelConfigReport, session?: string): Promise<{ ok: true }> {
+    await this.sessionTransaction(actor, session, async ctx => {
       const [row] = await ctx.db`INSERT INTO model_config_reports(actor,data,received_at) VALUES (${actor},${report},now())
         ON CONFLICT (actor) DO UPDATE SET data=EXCLUDED.data, received_at=EXCLUDED.received_at
         WHERE (model_config_reports.data->>'observed_at')::timestamptz <= (EXCLUDED.data->>'observed_at')::timestamptz
@@ -968,7 +1054,15 @@ export class Broker {
   private async writePresence(ws: ServerWebSocket<Watcher>, online: boolean) {
     const { actor, client, session, account } = ws.data;
     // Each connect of the pinned session records the account it reports (null when it sends none).
-    if (online) await this.sql`UPDATE actor_sessions SET account=${account} WHERE actor=${actor} AND session_id=${session}`;
+    if (online) {
+      const [pin] = await this.sql`UPDATE actor_sessions SET account=${account}
+        WHERE actor=${actor} AND session_id=${session} RETURNING actor`;
+      // A release may commit after /v1/events pinned but before the upgrade callback runs.
+      if (!pin && await this.sessionReleased(this.sql, actor, session)) {
+        ws.close(4000, "session ended");
+        return;
+      }
+    }
     this.presence.set(actor, { online, client, last_seen: new Date().toISOString(), account });
     await this.presenceAudit.submit(`${actor}\n${session}`, suppressed => this.audit("presence", actor,
       { worker: actor, online, client, ...(suppressed ? { suppressed } : {}) }));
