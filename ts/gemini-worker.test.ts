@@ -80,6 +80,66 @@ function setup() {
   return { dir, work, home, broker, log, requests, start, until, sessionFile, finished, gemini };
 }
 
+/** A fake agy session whose Sonnet effort is encoded in its model IDs. */
+function sonnetAgent(dir: string) {
+  const script = join(dir, "sonnet-acp.ts");
+  writeFileSync(script, `
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+const base = "claude-sonnet-5-5";
+const availableModels = [
+  ...["low", "medium", "high"].map(level => ({ modelId: base + "-" + level, name: "Claude Sonnet 5.5 (" + level + ")" })),
+  { modelId: "standalone-high", name: "Standalone High" },
+];
+const config = process.env.SONNET_CONFIG;
+const configModels = config === "base"
+  ? [{ modelId: base, name: "Claude Sonnet 5.5" }, availableModels.at(-1)] : availableModels;
+const configOptions = model => config !== "models" ? [{
+  id: "model", category: "model", type: "select",
+  currentValue: config === "base" && model.startsWith(base + "-") ? base : model,
+  options: configModels.map(({ modelId, name }) => ({ value: modelId, name })),
+}] : undefined;
+const sessions = new Map();
+const send = frame => console.log(JSON.stringify({ jsonrpc: "2.0", ...frame }));
+createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params } = JSON.parse(line);
+  if (!method) return;
+  appendFileSync(process.env.FAKE_ACP_LOG, JSON.stringify({ method, params }) + "\\n");
+  const reply = result => send({ id, result });
+  const { sessionId, modelId, value } = params ?? {};
+  switch (method) {
+    case "initialize": return reply({ protocolVersion: 1, agentCapabilities: {} });
+    case "session/new": {
+      const sessionId = "sonnet-" + sessions.size;
+      const currentModelId = base + "-medium";
+      sessions.set(sessionId, currentModelId);
+      return reply({ sessionId, models: { currentModelId, availableModels }, configOptions: configOptions(currentModelId) });
+    }
+    case "session/set_model":
+      if (availableModels.some(m => m.modelId === modelId)) {
+        sessions.set(sessionId, modelId);
+        return reply({});
+      }
+      break;
+    case "session/set_config_option":
+      if (params.configId === "model" && configModels.some(m => m.modelId === value)) {
+        sessions.set(sessionId, value === base ? base + "-medium" : value);
+        return reply({ configOptions: configOptions(value) });
+      }
+      break;
+    case "session/prompt":
+      send({ method: "session/update", params: { sessionId, update: {
+        sessionUpdate: "agent_message_chunk", content: { type: "text", text: sessions.get(sessionId) },
+      } } });
+      return reply({ stopReason: "end_turn" });
+  }
+  send({ id, error: { code: -32602, message: "Unexpected request: " + method } });
+});
+`);
+  return `'${process.execPath}' '${script}'`;
+}
+
 describe("gemini worker", () => {
   test("headers: gemini-worker, both capabilities, the account email; one yolo agent without TICKET_* settings", async () => {
     const { broker, requests, start, finished } = setup();
@@ -892,6 +952,36 @@ describe("agy usage, model families and model sources", () => {
     expect(report.current).toEqual({ model: "gemini-3-pro", effort: null });
     expect(report.applies).toBe("restart");
     expect(requests("cli models")).toHaveLength(1);
+  }, 30000);
+
+  test.each(["models", "base", "variants"])("agy selects advertised Sonnet effort IDs (%s)", async config => {
+    const { dir, broker, requests, start, finished, until } = setup();
+    const { partial } = start(30, { program: false, args: ["--agent-cmd", sonnetAgent(dir)], env: { SONNET_CONFIG: config } });
+    const base = "claude-sonnet-5-5";
+    await broker.connected();
+    await until(() => broker.modelConfigs.length > 0, "the model report");
+    expect(broker.modelConfigs[0].body).toMatchObject({
+      current: { model: base, effort: "medium" }, applies: "live",
+      models: [{ id: base, label: "Claude Sonnet 5.5", efforts: ["low", "medium", "high"] },
+        { id: "standalone-high", label: "Standalone High", efforts: [] }],
+    });
+    const configure = async (model: string | null, effort: string | null, requestId: string) => {
+      broker.push({ kind: "model_config", model, effort, request_id: requestId });
+      await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === requestId), requestId);
+      return broker.modelConfigs.find(m => m.body.applied_request_id === requestId)!.body.current;
+    };
+    expect(await configure(base, "high", "sonnet-high")).toEqual({ model: base, effort: "high" });
+    expect(partial()).not.toContain("Ignoring effort");
+    broker.assign(ACTOR, "sonnet-ticket", "quick");
+    expect((await finished("sonnet-ticket")).body.result).toBe(`${base}-high`);
+    const method = config === "variants" ? "session/set_config_option" : "session/set_model";
+    const param = config === "variants" ? "value" : "modelId";
+    expect(requests(method).map(r => r.params[param])).toEqual([`${base}-high`, `${base}-high`]);
+    expect(await configure(base, "low", "sonnet-low")).toEqual({ model: base, effort: "low" });
+    expect(await configure(null, null, "sonnet-default")).toEqual({ model: base, effort: "medium" });
+    expect(await configure("standalone-high", "high", "standalone")).toEqual({ model: "standalone-high", effort: null });
+    expect(partial()).toContain("Ignoring effort high: the agent has no effort setting");
+    expect(await configure(base, "high", "sonnet-again")).toEqual({ model: base, effort: "high" });
   }, 30000);
 
   test("ACP config options win over models (as agy sends them): per-model efforts, set live with session/set_config_option", async () => {

@@ -313,6 +313,7 @@ export function allowOption(options: unknown): string | undefined {
 /** session/update kinds of ACP protocol 1; others are logged once and ignored. */
 const KNOWN_UPDATES = new Set(["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update",
   "plan", "available_commands_update", "current_mode_update", "config_option_update", "session_info_update", "usage_update"]);
+const MODEL_EFFORT_LEVELS = ["low", "medium", "high"];
 
 type Collector = { segment: string; transcript: string };
 
@@ -354,15 +355,16 @@ export class GeminiSession {
   modelsKnown = false;
   /** Where the model list comes from: ACP config options, ACP `models`, the profile's models command, or nowhere. */
   modelSource: "config" | "models" | "command" | "none" = "none";
-  /** Efforts (ACP config option of category thought_level), the same for every model; [] when none. */
+  /** Values of the current model's ACP thought_level select, or [] when there is none. */
   efforts: string[] = [];
   currentEffort: string | null = null;
   private desiredEffort: string | null = null;
   private cliDefaultEffort: string | null = null;
   private modelConfigId?: string;
   private effortConfigId?: string;
+  private configModelIds = new Set<string>();
   /**
-   * The IDs of the agent's `models` list when it also sends config options. Antigravity lists one
+   * The IDs of the agent's `models` list. Antigravity lists one
    * entry per model and effort ("gemini-4-neon-xhigh") or the bare model ("gemini-pro-orchestrator")
    * when the model has no effort: that tells each model's own efforts.
    */
@@ -436,7 +438,10 @@ export class GeminiSession {
     const args = this.options.command.slice(1);
     // Without session/set_model, the chosen model reaches a new child through the profile's model arguments.
     const modelArgs = this.options.profile.modelArgs;
-    if (!this.setModelSupported && this.desired && modelArgs) args.push(...modelArgs(this.desired));
+    if (!this.setModelSupported && modelArgs && (this.desired || this.desiredEffort)) {
+      const target = this.targetModelId(this.desired, this.desiredEffort);
+      if (target) args.push(...modelArgs(target));
+    }
     return args;
   }
 
@@ -518,9 +523,8 @@ export class GeminiSession {
     if (this.modelSource === "config") {
       await this.applyConfig(this.desired, this.desiredEffort, this.sessionId, false, false).catch(error =>
         this.log(`Could not restore the model settings: ${error instanceof Error ? error.message : "error"}`));
-    } else if (this.setModelSupported && this.desired && this.currentModel !== this.desired) {
-      await this.applyModel(this.desired, this.sessionId).catch(error =>
-        this.log(`Could not restore model ${this.desired}: ${error instanceof Error ? error.message : "error"}`));
+    } else {
+      await this.restoreModel(this.sessionId);
     }
     this.modelsChanged(before);
   }
@@ -543,9 +547,8 @@ export class GeminiSession {
     if (this.modelSource === "config") {
       await this.applyConfig(this.desired, this.desiredEffort, sessionId, false, false).catch(error =>
         this.log(`Could not apply model settings to session ${sessionId}: ${error instanceof Error ? error.message : "error"}`));
-    } else if (this.setModelSupported && this.desired && this.currentModel !== this.desired) {
-      await this.applyModel(this.desired, sessionId).catch(error =>
-        this.log(`Could not apply model ${this.desired} to session ${sessionId}: ${error instanceof Error ? error.message : "error"}`));
+    } else {
+      await this.restoreModel(sessionId);
     }
     this.modelsChanged(before);
     return { sessionId, conn };
@@ -557,7 +560,7 @@ export class GeminiSession {
     if (this.modelSource === "config") {
       await this.applyConfig(this.desired, this.desiredEffort, sessionId, true, false);
     } else if (this.setModelSupported) {
-      const target = this.desired ?? this.cliDefault;
+      const target = this.targetModelId(this.desired, this.desiredEffort);
       if (target) await this.applyModel(target, sessionId);
     }
   }
@@ -578,24 +581,31 @@ export class GeminiSession {
     const first = !this.modelsKnown;
     this.modelsKnown = true;
     const before = first ? "" : this.snapshot();
-    const list = isObject(response?.models) && Array.isArray(response.models.availableModels) ? response.models.availableModels : [];
-    this.comboIds = new Set(list.flatMap(m => isObject(m) && typeof m.modelId === "string" ? [m.modelId] : []));
+    const state = isObject(response?.models) ? response.models : undefined;
+    const list = Array.isArray(state?.availableModels) ? state.availableModels : [];
+    const models: ModelInfo[] = list.flatMap(m => {
+      const id = isObject(m) ? label(m.modelId) : undefined;
+      return id && id === m.modelId ? [{ modelId: id, name: label(m.name) ?? id }] : [];
+    });
+    const previousComboIds = this.comboIds;
+    this.comboIds = new Set(models.map(m => m.modelId));
+    this.configModelIds.clear();
+    const currentId = label(state?.currentModelId) ?? null;
     if (Array.isArray(response?.configOptions) && this.takeConfigOptions(response.configOptions)) {
-      // config options win over `models`
-    } else if (isObject(response?.models)) {
-      const state = response.models;
-      const list = Array.isArray(state.availableModels) ? state.availableModels : [];
-      this.models = list.flatMap(m => {
-        const id = isObject(m) ? label(m.modelId) : undefined;
-        return id && id === m.modelId ? [{ modelId: id, name: label(m.name) ?? id }] : [];
-      }).slice(0, 100);
-      this.currentModel = typeof state.currentModelId === "string" ? label(state.currentModelId) ?? null : null;
+      const current = this.modelChoice(currentId);
+      if (current.model === this.currentModel) this.currentEffort ??= current.effort;
+    } else if (state) {
+      this.models = this.groupModelVariants(models);
       this.efforts = [];
-      this.currentEffort = null;
+      this.takeCurrentModel(currentId);
       this.modelSource = "models";
-    } else if (this.modelSource !== "command") {
+    } else if (this.modelSource === "command") {
+      this.comboIds = previousComboIds;
+    } else {
       this.models = [];
       this.currentModel = null;
+      this.currentEffort = null;
+      this.efforts = [];
       this.modelSource = "none";
       if (this.options.profile.modelsCommand) void this.loadModelsCommand();
       else if (first) this.log(`${this.label} advertises no models`);
@@ -621,13 +631,15 @@ export class GeminiSession {
         });
     };
     this.modelConfigId = model.id as string;
-    this.models = values(model).map(v => ({ modelId: v.value, name: v.name })).slice(0, 100);
-    this.currentModel = typeof model.currentValue === "string" ? label(model.currentValue) ?? null : null;
+    const models = values(model).map(v => ({ modelId: v.value, name: v.name }));
+    this.configModelIds = new Set(models.map(m => m.modelId));
+    this.models = this.groupModelVariants(models);
+    this.takeCurrentModel(label(model.currentValue) ?? null);
     const effort = selects.find(o => o.category === "thought_level");
-    if (effort) this.effortConfigId = effort.id as string;
+    this.effortConfigId = effort?.id as string | undefined;
     this.efforts = effort ? values(effort).map(v => v.value).slice(0, 10) : [];
     for (const level of this.efforts) if (!this.levelOrder.includes(level)) this.levelOrder.push(level);
-    this.currentEffort = effort && typeof effort.currentValue === "string" ? label(effort.currentValue) ?? null : null;
+    this.currentEffort ??= label(effort?.currentValue) ?? null;
     // Per-model efforts from the agent's model-and-effort IDs, when it sends them.
     if (this.comboIds.size) {
       for (const m of this.models) {
@@ -643,7 +655,61 @@ export class GeminiSession {
   /** The efforts the operator may choose for a model: its own when known, else the session-wide list. */
   effortsOf(modelId: string | null): string[] {
     const own = this.models.find(m => m.modelId === modelId)?.efforts;
+    const variants = this.variantLevels(modelId);
+    if (variants.length) return [...new Set([...variants, ...(own ?? [])])];
     return own ?? this.efforts;
+  }
+
+  private variantLevels(model: string | null): string[] {
+    if (!model || familyOf(model) === "gemini") return [];
+    const levels = MODEL_EFFORT_LEVELS.filter(level => this.hasModelId(`${model}-${level}`));
+    return levels.length > 1 ? levels : [];
+  }
+
+  private hasModelId(id: string): boolean {
+    return this.comboIds.has(id) || this.configModelIds.has(id);
+  }
+
+  private modelChoice(id: string | null): ModelReport["current"] {
+    const match = id?.match(/^(.+)-(low|medium|high)$/);
+    if (match && this.variantLevels(match[1]).includes(match[2])) return { model: match[1], effort: match[2] };
+    return { model: id, effort: null };
+  }
+
+  private takeCurrentModel(id: string | null) {
+    const { model, effort } = this.modelChoice(id);
+    this.currentModel = model;
+    this.currentEffort = effort;
+  }
+
+  private groupModelVariants(models: ModelInfo[]): ModelInfo[] {
+    const grouped = new Map<string, ModelInfo>();
+    for (const entry of models) {
+      const { model, effort } = this.modelChoice(entry.modelId);
+      if (!model || !effort) grouped.set(entry.modelId, entry);
+      else if (!grouped.has(model)) {
+        const name = entry.name === entry.modelId ? model : entry.name.replace(/\s*\((low|medium|high)\)$/i, "");
+        grouped.set(model, { modelId: model, name: name || model });
+      }
+    }
+    return [...grouped.values()].slice(0, 100);
+  }
+
+  private targetModelId(model: string | null, effort: string | null): string | null {
+    const target = model ?? this.cliDefault;
+    if (!target) return null;
+    const levels = this.variantLevels(target);
+    if (!levels.length) return target;
+    const level = effort ?? (target === this.cliDefault ? this.cliDefaultEffort : null);
+    if (level && levels.includes(level)) return `${target}-${level}`;
+    if (this.comboIds.has(target)) return target;
+    // Some families have no bare ID to select when the operator leaves effort unset.
+    return `${target}-${levels.includes("medium") ? "medium" : levels[0]}`;
+  }
+
+  private isCurrentModelId(id: string): boolean {
+    const { model, effort } = this.modelChoice(id);
+    return model === this.currentModel && effort === this.currentEffort;
   }
 
   /** The profile's models command (only when ACP advertises no models): a safe run, a tolerant parse. */
@@ -659,9 +725,14 @@ export class GeminiSession {
       return;
     }
     const before = this.snapshot();
-    this.models = parsed.models.map(m => ({ modelId: m.id, name: m.label }));
-    this.currentModel = parsed.current ?? this.currentModel;
-    this.cliDefault ??= this.currentModel;
+    const models = parsed.models.map(m => ({ modelId: m.id, name: m.label }));
+    this.comboIds = new Set(models.map(m => m.modelId));
+    this.models = this.groupModelVariants(models);
+    if (parsed.current) this.takeCurrentModel(parsed.current);
+    if (!this.cliDefault) {
+      this.cliDefault = this.currentModel;
+      this.cliDefaultEffort = this.currentEffort;
+    }
     this.modelSource = "command";
     this.log(`${this.label} advertises no models over ACP; listed ${this.models.length} from ${argv.map(a => basename(a)).join(" ")}`);
     this.modelsChanged(before);
@@ -823,7 +894,7 @@ export class GeminiSession {
         throw error;
       }
     }
-    const target = model ?? this.cliDefault;
+    const target = this.targetModelId(model, effort);
     if (this.setModelSupported && target && this.ready) {
       try {
         await this.applyModel(target);
@@ -844,7 +915,7 @@ export class GeminiSession {
     }
     if (this.options.profile.modelArgs) {
       // Saved now; the new child starts on it (or on the agent's default for null).
-      this.currentModel = model ?? this.cliDefault;
+      this.takeCurrentModel(target);
     } else {
       this.logOnce("no-model-switch", `${this.label} has neither session/set_model nor a model argument; a new session is started, `
         + "and its model is what the agent reports");
@@ -859,13 +930,23 @@ export class GeminiSession {
   /** Set the model and effort config options (null: the values the first session had). */
   private async applyConfig(model: string | null, effort: string | null, sessionId = this.sessionId!, force = false, emit = true) {
     const targetModel = model ?? this.cliDefault;
+    const targetId = this.targetModelId(model, effort);
+    const variant = targetId && targetId !== targetModel ? targetId : null;
+    if (variant && this.modelConfigId && this.configModelIds.has(variant)) {
+      if (force || !this.isCurrentModelId(variant)) await this.setConfig(this.modelConfigId, variant, sessionId, emit);
+      return;
+    }
     if (targetModel && this.modelConfigId && (force || targetModel !== this.currentModel)) {
       await this.setConfig(this.modelConfigId, targetModel, sessionId, emit);
     }
-    // An effort the (new) model does not have is not set: a model without efforts keeps none.
     const targetEffort = effort ?? this.cliDefaultEffort;
-    if (targetEffort && this.effortConfigId && (force || targetEffort !== this.currentEffort) && this.effortsOf(this.currentModel).includes(targetEffort)) {
-      await this.setConfig(this.effortConfigId, targetEffort, sessionId, emit);
+    const canSetEffort = !targetEffort || (this.efforts.includes(targetEffort) && this.effortsOf(this.currentModel).includes(targetEffort));
+    if (this.effortConfigId && canSetEffort) {
+      if (targetEffort && (force || targetEffort !== this.currentEffort)) await this.setConfig(this.effortConfigId, targetEffort, sessionId, emit);
+    } else if (variant && (force || !this.isCurrentModelId(variant))) {
+      const before = this.snapshot();
+      await this.applyModel(variant, sessionId);
+      if (emit) this.modelsChanged(before);
     }
   }
 
@@ -873,14 +954,26 @@ export class GeminiSession {
     const before = this.snapshot();
     const result = await this.conn!.request<Json>("session/set_config_option", { sessionId, configId, value }, this.options.rpcTimeout);
     if (!(Array.isArray(result?.configOptions) && this.takeConfigOptions(result.configOptions))) {
-      if (configId === this.modelConfigId) this.currentModel = value; else this.currentEffort = value;
+      if (configId === this.modelConfigId) {
+        if (this.effortConfigId && !this.modelChoice(value).effort) this.currentModel = value;
+        else this.takeCurrentModel(value);
+      } else this.currentEffort = value;
     }
     if (emit) this.modelsChanged(before);
   }
 
   private async applyModel(model: string, sessionId = this.sessionId!) {
     await this.conn!.request("session/set_model", { sessionId, modelId: model }, this.options.rpcTimeout);
-    this.currentModel = model;
+    this.takeCurrentModel(model);
+  }
+
+  private async restoreModel(sessionId: string) {
+    if (!this.setModelSupported || (!this.desired && !this.desiredEffort)) return;
+    const target = this.targetModelId(this.desired, this.desiredEffort);
+    if (target && (this.modelSource === "command" || !this.isCurrentModelId(target))) {
+      await this.applyModel(target, sessionId).catch(error =>
+        this.log(`Could not apply model ${target} to session ${sessionId}: ${error instanceof Error ? error.message : "error"}`));
+    }
   }
 
   /** End the current child; the supervisor starts a new one at once. */
@@ -1130,16 +1223,16 @@ export class Worker {
     const requestId = typeof event.request_id === "string" ? event.request_id.slice(0, 100) : null;
     const model = typeof event.model === "string" ? event.model : event.model === null ? null : undefined;
     if (model === undefined || !requestId) return;
-    let effort = typeof event.effort === "string" ? event.effort : null;
-    if (effort !== null && !this.session.effortsOf(model ?? this.session.currentModel).length && !this.session.efforts.length) {
-      report(`Ignoring effort ${effort.slice(0, 40)}: the agent has no effort setting`);
-      effort = null;
-    }
     this.models = this.models.then(async () => {
       // A config pushed while the CLI starts is applied once a session is ready.
       if (!await this.session.whenReady(this.options.rpcTimeout)) {
         report(`Model ${model ?? "default"} not applied: ${this.label} is not ready (${this.session.lastError})`);
         return;
+      }
+      let effort = typeof event.effort === "string" ? event.effort : null;
+      if (effort !== null && !this.session.effortsOf(model ?? this.session.currentModel).length) {
+        report(`Ignoring effort ${effort.slice(0, 40)}: the agent has no effort setting`);
+        effort = null;
       }
       try {
         const applies = await this.session.setModel(model, effort);
