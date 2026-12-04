@@ -150,7 +150,7 @@ function config(): Options | undefined {
     report("TICKET_ACCOUNT is not 1..200 printable ASCII characters; not sending X-Ticket-Account");
   }
   return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, codex, threadFile,
-    rpcTimeout: rpcTimeout * 1000, credential, account: codexAccount() };
+    rpcTimeout: rpcTimeout * 1000, credential, account: codexAccount(process.env, report) };
 }
 
 class Worker {

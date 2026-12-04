@@ -508,6 +508,37 @@ describe("codex worker", () => {
       expect(noEmail.headers).not.toHaveProperty("x-ticket-account");
     }, 60000);
 
+    test("uses the account file after TICKET_ACCOUNT and before auth.json", async () => {
+      const writeAccount = (dir: string, name: string, text: string) => {
+        mkdirSync(join(dir, ".ticket-channel"), { recursive: true });
+        writeFileSync(join(dir, ".ticket-channel", name), text);
+      };
+      const file = await account(dir => { writeAccount(dir, "account", " file@example.com \nmore\n"); return codexHome(dir, chatgpt("dev@example.com")); });
+      expect(file.headers["x-ticket-account"]).toBe("file@example.com");
+      const custom = await account(dir => {
+        writeAccount(dir, "other", "custom@example.com");
+        return { ...codexHome(dir, { auth_mode: "apikey" }), TICKET_ACCOUNT_FILE: join(dir, ".ticket-channel", "other") };
+      });
+      expect(custom.headers["x-ticket-account"]).toBe("custom@example.com");
+      const env = await account(dir => { writeAccount(dir, "account", "file@example.com"); return { ...codexHome(dir), TICKET_ACCOUNT: "env@example.com" }; });
+      expect(env.headers["x-ticket-account"]).toBe("env@example.com");
+    }, 60000);
+
+    test("an invalid or missing account file falls through to auth.json", async () => {
+      const bad = await account(dir => {
+        mkdirSync(join(dir, ".ticket-channel"));
+        writeFileSync(join(dir, ".ticket-channel", "account"), "secret\tvalue\n");
+        return codexHome(dir, chatgpt("dev@example.com"));
+      });
+      expect(bad.headers["x-ticket-account"]).toBe("dev@example.com");
+      const log = await bad.log();
+      expect(log).toMatch(/\.ticket-channel\/account does not start with 1\.\.200 printable ASCII characters; ignoring it/);
+      expect(log).not.toContain("secret");
+      const missing = await account(dir => ({ ...codexHome(dir, { auth_mode: "apikey" }), TICKET_ACCOUNT_FILE: join(dir, "nope") }));
+      expect(missing.headers["x-ticket-account"]).toBe("API key");
+      expect(await missing.log()).not.toContain("nope");
+    }, 60000);
+
     test("omits an over-long or bad value", async () => {
       const long = await account(dir => ({ ...codexHome(dir, chatgpt("dev@example.com")), TICKET_ACCOUNT: "a".repeat(201) }));
       expect(long.headers).not.toHaveProperty("x-ticket-account");

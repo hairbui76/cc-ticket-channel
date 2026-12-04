@@ -1,7 +1,7 @@
 // channel.py (Claude Code watcher) against the fake broker: headers, operator messages and notes,
 // and the reply tool. Set TICKET_PYTHON to a Python with requirements.txt installed to skip uv.
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
@@ -22,11 +22,15 @@ type Options = { codeMode?: boolean; prepare?: (broker: FakeBroker) => void; con
   /** Extra environment; undefined removes a variable. */
   env?: Record<string, string | undefined> };
 
-/** A fresh HOME, with ~/.claude.json when given. uv keeps using the real cache and Pythons. */
-function fakeHome(claude?: unknown): Record<string, string> {
+/** A fresh HOME, with ~/.claude.json and ~/.ticket-channel/account when given. uv keeps using the real cache and Pythons. */
+function fakeHome(claude?: unknown, account?: string): Record<string, string> {
   const dir = mkdtempSync(join(tmpdir(), "ticket-home-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   if (claude !== undefined) writeFileSync(join(dir, ".claude.json"), JSON.stringify(claude));
+  if (account !== undefined) {
+    mkdirSync(join(dir, ".ticket-channel"));
+    writeFileSync(join(dir, ".ticket-channel", "account"), account);
+  }
   return { HOME: dir, UV_CACHE_DIR: process.env.UV_CACHE_DIR ?? join(homedir(), ".cache", "uv"),
     UV_PYTHON_INSTALL_DIR: process.env.UV_PYTHON_INSTALL_DIR ?? join(homedir(), ".local", "share", "uv", "python") };
 }
@@ -40,10 +44,18 @@ async function launch(actor: string, options: Options = {}) {
     .filter(([name, value]) => value !== undefined && (!name.startsWith("TICKET_") || options.env?.[name] !== undefined)));
   const child = Bun.spawn([...python, "channel.py", "--actor", actor, "--broker", broker.url,
     "--token-file", join(dir, "token"), ...(options.codeMode ? ["--code-mode"] : [])],
-    { cwd: root, env, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+    { cwd: root, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }), () => broker.stop(),
     async () => { child.kill(); await child.exited; });
 
+  let stderr = "";
+  (async () => {
+    for await (const chunk of child.stderr as ReadableStream<Uint8Array>) {
+      const text = new TextDecoder().decode(chunk);
+      stderr += text;
+      process.stderr.write(text);
+    }
+  })();
   const responses = new Map<number, (message: Json) => void>();
   const notifications: Json[] = [];
   let wake = () => {};
@@ -90,7 +102,7 @@ async function launch(actor: string, options: Options = {}) {
     clientInfo: { name: "test", version: "1" } });
   send({ method: "notifications/initialized" });
   if (options.connect !== false) await broker.connected(30000);
-  return { broker, init, rpc, tool, notification };
+  return { broker, init, rpc, tool, notification, stderr: () => stderr };
 }
 
 describe("channel.py", () => {
@@ -259,6 +271,40 @@ describe("channel.py", () => {
       const unicode = await launch("B", { env: { ...fakeHome({ oauthAccount: { emailAddress: "ünï@example.com" } }) } });
       expect(unicode.broker.connections[0].headers).not.toHaveProperty("x-ticket-account");
     }, 90000);
+
+    test("uses the first line of ~/.ticket-channel/account before ~/.claude.json and API-key mode", async () => {
+      const { broker } = await launch("B", { env: { ...fakeHome({ oauthAccount: { emailAddress: "dev@example.com" } },
+        "  file@example.com \nsecond line\n"), ANTHROPIC_API_KEY: "sk-ant-secret-7" } });
+      expect(broker.connections[0].headers["x-ticket-account"]).toBe("file@example.com");
+    }, 60000);
+
+    test("reads TICKET_ACCOUNT_FILE when set, and TICKET_ACCOUNT wins over the file", async () => {
+      const home = fakeHome(undefined, "default@example.com\n");
+      writeFileSync(join(home.HOME, "custom"), "custom@example.com\n");
+      const custom = await launch("B", { env: { ...home, TICKET_ACCOUNT_FILE: join(home.HOME, "custom") } });
+      expect(custom.broker.connections[0].headers["x-ticket-account"]).toBe("custom@example.com");
+      const env = await launch("B", { env: { ...home, TICKET_ACCOUNT_FILE: join(home.HOME, "custom"), TICKET_ACCOUNT: "env@example.com" } });
+      expect(env.broker.connections[0].headers["x-ticket-account"]).toBe("env@example.com");
+    }, 90000);
+
+    test("an invalid account file is skipped with a warning that does not repeat it", async () => {
+      const bad = await launch("B", { env: { ...fakeHome({ oauthAccount: { emailAddress: "dev@example.com" } },
+        "secret\u0007value\n") } });
+      expect(bad.broker.connections[0].headers["x-ticket-account"]).toBe("dev@example.com");
+      expect(bad.stderr()).toMatch(/\.ticket-channel\/account does not start with 1\.\.200 printable ASCII characters; ignoring it/);
+      expect(bad.stderr()).not.toContain("secret");
+      const long = await launch("B", { env: { ...fakeHome(undefined, "x".repeat(201)), ANTHROPIC_API_KEY: "sk-ant-secret-8" } });
+      expect(long.broker.connections[0].headers["x-ticket-account"]).toBe("API key");
+      const empty = await launch("B", { env: { ...fakeHome(undefined, ""), ANTHROPIC_API_KEY: undefined } });
+      expect(empty.broker.connections[0].headers).not.toHaveProperty("x-ticket-account");
+    }, 120000);
+
+    test("a missing account file falls through quietly", async () => {
+      const home = fakeHome({ oauthAccount: { emailAddress: "dev@example.com" } });
+      const { broker, stderr } = await launch("B", { env: { ...home, TICKET_ACCOUNT_FILE: join(home.HOME, "nope") } });
+      expect(broker.connections[0].headers["x-ticket-account"]).toBe("dev@example.com");
+      expect(stderr()).not.toContain("nope");
+    }, 60000);
 
     test("an exactly 200-character value is sent", async () => {
       const { broker } = await launch("B", { env: { ...fakeHome(), TICKET_ACCOUNT: "b".repeat(200) } });

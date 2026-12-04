@@ -113,6 +113,20 @@ def detect_account():
             print("[ticket-channel] TICKET_ACCOUNT is not 1..200 printable ASCII characters; "
                   "not sending X-Ticket-Account", file=sys.stderr, flush=True)
         return label
+    # A file can change without restarting Claude Code; a reconnected watcher reads it again.
+    account_file = Path(os.getenv("TICKET_ACCOUNT_FILE") or Path.home() / ".ticket-channel" / "account").expanduser()
+    try:
+        lines = account_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        label = account_label(lines[0] if lines else "")
+        if label:
+            return label
+        print(f"[ticket-channel] {account_file} does not start with 1..200 printable ASCII characters; ignoring it",
+              file=sys.stderr, flush=True)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        print(f"[ticket-channel] cannot read {account_file} ({type(exc).__name__}); ignoring it",
+              file=sys.stderr, flush=True)
     try:
         data = json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8"))
         email = (data.get("oauthAccount") or {}).get("emailAddress")
