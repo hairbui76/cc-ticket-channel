@@ -273,6 +273,37 @@ ALTER TABLE ticket_leases ADD CONSTRAINT ticket_leases_release_reason_check
   CHECK (release_reason IN ('acked','released','cancelled'));
 `,
   },
+  {
+    // Goal 12: per-ticket model tiers (ts/model-tiers.ts). A ticket's tier (S, M or L) and its
+    // explicit model and effort are set at assign; the effective model, effort and their source
+    // are set at claim (and finish_task may correct model and effort with what really ran).
+    // model_tiers is the operator's mapping per worker kind and tier, seeded with DEFAULT_TIERS;
+    // Codex has no xhigh or max effort. No column stores an actor ID (rename-actor relies on that).
+    version: 12,
+    sql: `
+ALTER TABLE tickets
+  ADD COLUMN tier text CHECK (tier IN ('S','M','L')),
+  ADD COLUMN req_model text,
+  ADD COLUMN req_effort text,
+  ADD COLUMN model text,
+  ADD COLUMN effort text,
+  ADD COLUMN model_source text CHECK (model_source IN ('explicit','tier','default'));
+CREATE TABLE model_tiers (
+  kind text NOT NULL CHECK (kind IN ('claude','codex')),
+  tier text NOT NULL CHECK (tier IN ('S','M','L')),
+  model text NOT NULL, effort text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (kind, tier),
+  CHECK (kind <> 'codex' OR (effort <> 'xhigh' AND effort <> 'max')));
+INSERT INTO model_tiers(kind,tier,model,effort) VALUES
+  ('claude','S','claude-sonnet-5-5','medium'),
+  ('claude','M','claude-opus-5-5','medium'),
+  ('claude','L','claude-opus-5-5','high'),
+  ('codex','S','sol-latest','medium'),
+  ('codex','M','sol-latest','medium'),
+  ('codex','L','sol-latest','high');
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */
@@ -334,6 +365,13 @@ export type Ticket = {
   finished_at: string | null; acked_at: string | null;
   /** The globs the ticket declared it will edit (its lease's paths), or null. */
   paths: string[] | null;
+  /** The ticket's size (migration 12), or null (untiered). */
+  tier: "S" | "M" | "L" | null;
+  /** The effective model and effort, set at claim (finish_task may correct them); null before. */
+  model: string | null;
+  effort: string | null;
+  /** Where the effective values came from; null until claimed. */
+  model_source: "explicit" | "tier" | "default" | null;
 };
 export type Event = { id: number; at: string; kind: string; actor: string; ticket_id: string | null; data: unknown };
 export type Message = {
@@ -343,7 +381,7 @@ export type Message = {
 
 /** Ticket columns for SELECT and RETURNING; paths comes from the ticket's lease (migration 10). */
 export const TICKET_COLUMNS = "seq,id,worker,body,status,result,acknowledged,created_at,claimed_at,finished_at,acked_at,"
-  + "(SELECT l.paths FROM ticket_leases l WHERE l.ticket_id = tickets.id) AS paths";
+  + "tier,model,effort,model_source,(SELECT l.paths FROM ticket_leases l WHERE l.ticket_id = tickets.id) AS paths";
 
 export function ticketRow(row: any): Ticket {
   return {
@@ -351,6 +389,7 @@ export function ticketRow(row: any): Ticket {
     result: row.result ?? null, acknowledged: row.acknowledged ? 1 : 0,
     created_at: iso(row.created_at), claimed_at: iso(row.claimed_at),
     finished_at: iso(row.finished_at), acked_at: iso(row.acked_at), paths: row.paths ?? null,
+    tier: row.tier ?? null, model: row.model ?? null, effort: row.effort ?? null, model_source: row.model_source ?? null,
   };
 }
 
