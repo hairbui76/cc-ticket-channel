@@ -105,7 +105,12 @@ class Peer:
             env={**os.environ, "TICKET_FABLE_PROBE_SECONDS": "0",
                  "TICKET_CLAUDE_SETTINGS": str(Path(keyfile).with_name(f"{actor}-claude-settings.json")),
                  "TICKET_ACCOUNT": f"{actor.lower()}@example.test",
-                 "TICKET_USAGE_FILE": str(Path(keyfile).with_name(f"{actor}-usage.json"))},
+                 "TICKET_USAGE_FILE": str(Path(keyfile).with_name(f"{actor}-usage.json")),
+                 # Token counting gets its own (absent) status-line handoff and checkpoint in the temp dir:
+                 # otherwise channel.py finds the Claude process running this test, reads its real handoff
+                 # and can write checkpoints into ~/.ticket-channel.
+                 "TICKET_TOKENS_SOURCE": str(Path(keyfile).with_name(f"{actor}-no-handoff.json")),
+                 "TICKET_TOKENS_STATE": str(Path(keyfile).with_name(f"{actor}-tokens-state.json"))},
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         peer = cls(process)
         stack.push_async_callback(peer.close)
