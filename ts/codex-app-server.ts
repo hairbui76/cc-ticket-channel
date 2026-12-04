@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { isObject } from "./auth";
+import { DEFAULT_SANDBOX, describeSandbox, threadSandbox, turnSandbox, type SandboxConfig } from "./codex-sandbox";
 
 type Process = ChildProcessByStdio<Writable, Readable, null>;
 export type Outcome = { status: "done" | "failed"; result: string; interrupted?: boolean };
@@ -65,6 +66,8 @@ export type SessionOptions = {
   rpcTimeout?: number;
   /** Milliseconds to wait for a compaction to finish before starting the next turn anyway. */
   compactTimeout?: number;
+  /** Sandbox for the thread and every turn (default: workspace-write on cwd, network off). */
+  sandbox?: SandboxConfig;
 };
 
 /**
@@ -87,6 +90,7 @@ export class CodexSession {
   private log: (message: string) => void;
   private rpcTimeout: number;
   private compactTimeout: number;
+  private sandbox: SandboxConfig;
   /** Receives account/rateLimits/updated notifications (account-wide, without a thread ID). */
   onRateLimits?: (params: RpcMessage) => void;
 
@@ -94,6 +98,7 @@ export class CodexSession {
     this.log = options.log ?? (() => {});
     this.rpcTimeout = options.rpcTimeout ?? 60_000;
     this.compactTimeout = options.compactTimeout ?? 10 * 60_000;
+    this.sandbox = options.sandbox ?? DEFAULT_SANDBOX;
     let launchError: Error | undefined;
     child.on("error", error => { launchError = error; });
     child.stdin.on("error", () => {});
@@ -138,7 +143,9 @@ export class CodexSession {
     await this.notify("initialized", {});
     const { cwd, threadFile } = this.options;
     const saved = readThreadId(threadFile);
-    const settings = { cwd, approvalPolicy: "never", sandbox: "workspace-write", developerInstructions: DEVELOPER_INSTRUCTIONS };
+    // A resumed thread gets the configured sandbox too, so a policy change applies to a persistent thread.
+    this.log(describeSandbox(this.sandbox));
+    const settings = { cwd, ...threadSandbox(this.sandbox), developerInstructions: DEVELOPER_INSTRUCTIONS };
     if (saved) {
       try {
         this.thread = id(object((await this.call("thread/resume", { threadId: saved, ...settings, excludeTurns: true })).thread).id);
@@ -292,9 +299,7 @@ export class CodexSession {
     if (this.active) throw new Error(`Ticket ${this.active.ticket} is still running`);
     this.turns.clear();
     const turnId = id(object((await this.call("turn/start", {
-      threadId: this.thread, cwd, approvalPolicy: "never",
-      sandboxPolicy: { type: "workspaceWrite", networkAccess: false, writableRoots: [cwd],
-        excludeSlashTmp: true, excludeTmpdirEnvVar: true },
+      threadId: this.thread, cwd, ...turnSandbox(this.sandbox, cwd),
       input: [{ type: "text", text: `Ticket ${ticket}\n\n${body}`, text_elements: [] }],
     })).turn).id);
     this.active = { turnId, ticket };
