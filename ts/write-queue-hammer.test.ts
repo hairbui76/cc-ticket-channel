@@ -91,7 +91,8 @@ describe("the write queue under load", () => {
     await seed.settle();
 
     // The child starts with empty caches and serves the production routes. The preload only
-    // supplies queue controls, reached through an already-warm /v1 session.
+    // supplies queue controls, reached through an already-warm /v1 session. T8 uses one
+    // session per actor, so each queued pin's caller identifies its session.
     const preload = join(dir, "t8-queue.ts");
     writeFileSync(preload, `
       import { Broker } from ${JSON.stringify(join(import.meta.dir, "core.ts"))};
@@ -108,7 +109,8 @@ describe("the write queue under load", () => {
             return held;
           });
           await Promise.race([running, blocker]);
-          const fillers = Array.from({ length: limit }, () => this.queue.run("t8_filler", "test", async () => {}));
+          const fillers = Array.from({ length: limit - (args[0].reserve ?? 0) },
+            () => this.queue.run("t8_filler", "test", async () => {}));
           pending = Promise.allSettled([blocker, ...fillers]);
           return this.queue.stats();
         }
@@ -125,7 +127,11 @@ describe("the write queue under load", () => {
           return { failures: results.filter(r => r.status === "rejected").map(r => String(r.reason)),
             stats };
         }
-        if (op === "test_queue_stats") return this.queue.stats();
+        if (op === "test_queue_stats") {
+          const pinCallers = this.queue.pending.slice(this.queue.head)
+            .filter(job => job.label === "pin").map(job => job.caller);
+          return { ...this.queue.stats(), pinCallers };
+        }
         return dispatch.call(this, identity, op, ...args);
       };
     `);
@@ -155,12 +161,14 @@ describe("the write queue under load", () => {
     const active = clients.filter(c => c.actor !== "F");
     const controller = clients[3]; // D, a hot /v1 session.
     const released = clients[5]; // F, a hot /v1 session.
-    const queueStats = async (op: string) => {
-      const response = await call(controller, op, {}, AbortSignal.timeout(20_000));
+    const queueStats = async (op: string, args: Record<string, unknown> = {}) => {
+      const response = await call(controller, op, args, AbortSignal.timeout(20_000));
       expect(response.status).toBe(200);
       return response.body;
     };
-    const pins = (stats: WriteQueueStats) => stats.labels.pin?.count ?? 0;
+    const assertPinSample = (pinCallers: string[]) => {
+      expect([...new Set(pinCallers)].sort()).toEqual([...pinCallers].sort());
+    };
     try {
       for (const c of clients.filter(c => !c.cold)) await read(c, "list_tasks", { limit: 1 });
       const full: WriteQueueStats = await queueStats("test_queue_hold");
@@ -192,30 +200,55 @@ describe("the write queue under load", () => {
         expect(await seed.releaseSession(released.actor, released.session, "stop")).toEqual({ released: true });
         const ended = await call(released, "list_tasks", { limit: 1 });
         expect([ended.status, ended.body.error]).toEqual([409, "session ended"]);
-        const after: WriteQueueStats = await queueStats("test_queue_stats");
-        expect([after.depth, after.running?.label, after.retries, pins(after)]).toEqual([1000, "t8_blocker", 0, pins(full)]);
+        const after: WriteQueueStats & { pinCallers: string[] } = await queueStats("test_queue_stats");
+        assertPinSample(after.pinCallers);
+        expect([after.depth, after.running?.label, after.retries]).toEqual([1000, "t8_blocker", 0]);
       } finally {
         drained = await queueStats("test_queue_unblock");
       }
       expect(drained.failures).toEqual([]);
-      expect([drained.stats.depth, drained.stats.running, drained.stats.retries, pins(drained.stats)]).toEqual([0, null, 0, pins(full)]);
+      expect([drained.stats.depth, drained.stats.running, drained.stats.retries]).toEqual([0, null, 0]);
       expect(drained.stats.labels.t8_filler.count).toBe(1000);
 
       const actors = active.map(c => c.actor);
-      const sightings = async (): Promise<{ actor: string; last_seen_at: Date }[]> =>
-        await sql`SELECT actor, last_seen_at FROM actor_sessions WHERE actor=ANY(${actors}) ORDER BY actor`;
+      const sightings = async (): Promise<{ actor: string; session_id: string; last_seen_at: Date }[]> =>
+        await sql`SELECT actor, session_id, last_seen_at FROM actor_sessions WHERE actor=ANY(${actors}) ORDER BY actor`;
       const before = await sightings();
-      // Refused touches are best effort. The next read after the normal touch window refreshes each live pin.
+      const advanced = (rows: Awaited<ReturnType<typeof sightings>>, c: typeof clients[number]) => {
+        const previous = before.find(row => row.actor === c.actor && row.session_id === c.session);
+        const current = rows.find(row => row.actor === c.actor && row.session_id === c.session);
+        return previous !== undefined && current !== undefined && current.last_seen_at > previous.last_seen_at;
+      };
+
+      // The full queue refused the cold reads' background pins. Leave room for duplicate
+      // submissions in this hold so coalescing can be observed without saturation masking it.
+      const cold = active.filter(c => c.cold);
+      await queueStats("test_queue_hold", { reserve: 2 * cold.length });
+      try {
+        const outcomes = await Promise.allSettled(cold.flatMap(c =>
+          range(4).map(() => read(c, "list_tasks", { limit: 1 }))));
+        expect(outcomes.flatMap(o => o.status === "rejected" ? [message(o.reason)] : [])).toEqual([]);
+        const held: WriteQueueStats & { pinCallers: string[] } = await queueStats("test_queue_stats");
+        expect(held.running?.label).toBe("t8_blocker");
+        assertPinSample(held.pinCallers);
+        expect(held.pinCallers.sort()).toEqual(cold.map(c => c.actor).sort());
+      } finally {
+        drained = await queueStats("test_queue_unblock");
+      }
+      expect(drained.failures).toEqual([]);
+      expect([drained.stats.depth, drained.stats.running, drained.stats.retries]).toEqual([0, null, 0]);
+      const afterPins = await sightings();
+      expect(cold.filter(c => !advanced(afterPins, c)).map(c => c.actor)).toEqual([]);
+
+      // The next read after the normal touch window refreshes the other live sessions.
       await Bun.sleep(Math.max(PIN_TOUCH_MS, MCP_TOUCH_MS));
       await Promise.all(active.map(c => read(c, "list_tasks", { limit: 1 })));
       await until(async () => {
         const after = await sightings();
-        return after.length === active.length && after.every((row, i) =>
-          row.actor === before[i]?.actor && row.last_seen_at > before[i].last_seen_at);
+        return after.length === active.length && active.every(c => advanced(after, c));
       }, "every live session's last_seen_at to advance");
       const final: WriteQueueStats = await queueStats("test_queue_stats");
       expect(final.retries).toBe(0);
-      expect(pins(final)).toBe(pins(full));
     } finally {
       await server.stop();
       for (const c of clients) await seed.resetSession(c.actor);
