@@ -189,6 +189,30 @@ Usage errors are logged once per kind and never affect tickets.
 - Refreshes run at most once per 10 s for everyone together (otherwise 429 with `retry_after`) and add nothing to History.
 - **How the clients answer.** The Claude watcher re-sends its status line file at once. It also runs the Fable probe, but only when the last probe attempt is more than 5 minutes old, with a 3 s timeout, so refreshes never add more than one probe per 5 minutes. The Codex worker calls `account/rateLimits/read` with a 4 s timeout. When that fails it sends nothing, and the worker shows as pending. Each client starts at most one refresh every 5 s.
 
+## Token usage
+
+The dashboard’s **Usage** tab shows tokens by actor, account, model, ticket or day. The broker stores events from `POST /v1/tokens` once per actor and event key. Each event may have fresh uncached `input`, cache reads in `cached_input`, cache writes in `cache_creation` and all `output` tokens. `reasoning` is an informational part of output. The broker computes total from the first four counts with missing counts treated as zero.
+
+| Client and verified version | Fields used |
+| --- | --- |
+| Claude Code 2.1.336 | Final assistant messages in transcript JSONL provide `message.id`, `message.model` and `message.usage` with `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens` and optional `cache_creation.ephemeral_1h_input_tokens`. Each event uses `<session>:<message id>`. |
+| Codex App Server 0.173.0 | `thread/tokenUsage/updated` provides `threadId`, `turnId` and the cumulative `tokenUsage.total`. Each completed ticket turn sends deltas of `inputTokens` minus `cachedInputTokens` and `cacheWriteInputTokens`, plus those two cache counts, `outputTokens`, `reasoningOutputTokens` and the source `totalTokens`. Keys use `<thread>:<turn>`. |
+| Antigravity ACP 1.5.24 | The `session/prompt` result gives `inputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `outputTokens`, `thoughtTokens` and `totalTokens`. The staged total excluded cache writes and did not add thoughts separately. The client treats thoughts as included in output and uses `<session>:<prompt UUID>` for each prompt. |
+
+Codex and ACP attach the ticket ID from the turn or prompt. An explicit null is chat/idle. When Claude omits the ticket ID, the broker uses the actor’s ticket running at the event time. A supplied ID is kept only for a ticket assigned to that actor. The watcher starts at the end of the initial Claude transcript by default. Set `TICKET_TOKENS_BACKFILL=1` before its first run to include that transcript’s history.
+
+`statusline.py` writes a mode-0600 handoff at `~/.ticket-channel/claude-tokens/<boot-id>-<Claude-pid>-<start-ticks>.json` on Linux. Set `TICKET_TOKENS_SOURCE` for both the status line and watcher to use an explicit path. The handoff includes the session ID, transcript path, model and billing mode. For an API-key session it copies the status-line input’s `cost.total_cost_usd` into `cost_usd` when available. The watcher reports positive differences from the previous sample in that Claude session. A new session or a lower cumulative spend starts a new baseline. The status line’s latest-request `context_window.total_*_tokens` fields are excluded from history totals. An explicitly cumulative `cumulative_usage` input becomes `cumulative` in the handoff and can supply differences when the transcript is unavailable. The watcher keeps its per-actor checkpoint at `~/.ticket-channel/<actor>.tokens-state`, overridable with `TICKET_TOKENS_STATE`.
+
+**Spent (API key)** uses the client’s actual spend deltas when their batch declares `cost_source: "client"`. The broker prices API-key events without client spend using the price table. **API-equivalent (estimate)** applies list prices to subscription and unknown billing. The dashboard shows the two figures separately and uses `—` when no amount is available.
+
+**Settings → Prices** edits exact model IDs and prefix rules ending in `*`, with rates in USD per million tokens. Exact matches come before the longest prefix. Claude aliases and supported effort suffixes also resolve to base prices. The optional long-context tier uses fresh input plus cache reads and writes. Default cache-write rates are 1.25× input for five minutes and 2× for one hour, as documented in [Anthropic’s prompt-caching prices](https://platform.claude.com/docs/en/about-claude/pricing#prompt-caching).
+
+Migration 6 seeds these prices from the owner’s Claude list and the provider pages checked on **2026-12-04**. The [full seed table](ts/db.ts) includes the long-context tiers.
+
+- **Claude.** Opus 5.5 uses input/output/cache-read rates of 4/20/0.20, Sonnet 5.5 uses 2/10/0.10 and Fable 5.2 uses 8/40/0.20. Haiku 5.5 uses 0.10/0.50 and switches to 0.50/2.50 above 100,000 prompt tokens. Its cache-read cell is blank per the owner. Anthropic lists $0.01 per million below or at the threshold. [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing)
+- **Codex.** Standard rates for GPT-6.2 Astra and Sol, GPT-6.1 Sol and Terra, and GPT-6 Astra, Sol and Luna. [OpenAI API pricing](https://developers.openai.com/api/docs/pricing)
+- **Gemini.** Standard paid rates for Gemini 4 Carbon, Neon, Hydrogen and Argon and Gemini 3.1 Pro Preview. [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing)
+
 ## Worker availability
 
 The broker never gives new work to a worker that cannot do it. A worker is **unavailable** when it is offline (not connected and without a session pin), when its client reports it blocked, or when a quota window other than a Fable window is at 100% and has not reset yet. A window whose reset time has passed counts as reset. A Fable window at 100%, usage older than 6 hours and no usage report yet are only warnings.
@@ -343,7 +367,7 @@ claude mcp add --transport stdio --env MCP_PROTOCOL_NEGOTIATION=legacy ticket-ch
 
 ## Rename the coordinator
 
-`rename-actor` renames an actor ID in every table and event field that stores one, in one transaction, for example the coordinator `A` to `master`. Free text such as ticket bodies and messages stays unchanged. Stop the broker first: every running broker holds a PostgreSQL advisory lock, and `rename-actor` refuses while it is held, while other clients are connected (unless `--ignore-other-connections`), when it cannot lock its 8 tables within 5 s, when the schema is not the one it knows (migration 5), and when the new ID already has rows. It exits 0 when it renamed (or there was nothing to do, or it was already renamed), 1 when it refused or failed, and 2 on a usage error. The URL comes from `--database-url-file`, else `--database-url`, else `TICKET_DATABASE_URL`, else `DATABASE_URL`, and is never printed.
+`rename-actor` renames an actor ID in every table and event field that stores one, in one transaction, for example the coordinator `A` to `master`. Free text such as ticket bodies and messages stays unchanged. Stop the broker first: every running broker holds a PostgreSQL advisory lock, and `rename-actor` refuses while it is held, while other clients are connected (unless `--ignore-other-connections`), when it cannot lock its 11 tables within 5 s, when the schema is not the one it knows (migration 6), and when the new ID already has rows. It exits 0 when it renamed (or there was nothing to do, or it was already renamed), 1 when it refused or failed, and 2 on a usage error. The URL comes from `--database-url-file`, else `--database-url`, else `TICKET_DATABASE_URL`, else `DATABASE_URL`, and is never printed.
 
 ```bash
 pg_dump --format=custom --file "tickets-$(date +%F).dump" "$(cat ~/.ticket-channel/database-url)"

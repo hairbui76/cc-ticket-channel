@@ -57,15 +57,16 @@ reassign operations, and push to remote `/mcp` clients.
 in one transaction:
 
 - columns `tickets.worker`, `events.actor`, `messages.peer`, `messages.sender`,
-  `actor_sessions.actor`, `actor_usage.actor`, `usage_samples.actor`, `oauth_codes.actor` and
-  `oauth_tokens.actor`, and the top-level `events.data` keys `worker`, `peer`, `sender` and
+  `actor_sessions.actor`, `actor_usage.actor`, `usage_samples.actor`, `oauth_codes.actor`,
+  `oauth_tokens.actor`, `model_config_desired.actor`, `model_config_reports.actor` and
+  `token_events.actor`, and the top-level `events.data` keys `worker`, `peer`, `sender` and
   `actor`. Free text (ticket bodies, results, message bodies, notes) stays unchanged.
 - The database URL comes from `--database-url-file`, else `--database-url`, else
   `TICKET_DATABASE_URL`, else `DATABASE_URL`; it is never printed.
 - **Stop the broker first.** It refuses (changing nothing) when a broker holds `BROKER_LOCK`;
   when other clients are connected (unless `--ignore-other-connections`); when it cannot lock
-  the 8 tables it writes within a 5 s `lock_timeout`; when the schema is not the one it knows
-  (maximum migration 3, and no unknown actor-like column); and when the new ID already has rows
+  the 11 tables it writes within a 5 s `lock_timeout`; when the schema is not the one it knows
+  (maximum migration 6, and no unknown actor-like column); and when the new ID already has rows
   while the old one has some (it never merges two actors).
 - `--dry-run` prints the per-column counts and rolls back. A second run says "already renamed".
 - Exit status: 0 renamed, already renamed or nothing to do; 1 refused or failed; 2 usage error.
@@ -679,7 +680,7 @@ Warnings never block: a Fable window at 100% ("fable quota 100% until …"), usa
 **Capabilities.** On the `/v1/events` upgrade, `X-Ticket-Capabilities` may contain `model-config`
 (next to `usage-refresh`). Clients that apply pushed model configs send it.
 
-**`POST /v1/model-config`** (the `/v1` auth, session header and pin rules; at most 8 KiB):
+**`POST /v1/model-config`** (the `/v1` auth, session header and pin rules; at most 2 MiB):
 ```
 { "current": {"model": string|null, "effort": string|null},
   "models": [{"id": string, "label": string, "efforts": [string], "default_effort": string|null}],
@@ -722,3 +723,68 @@ session and `X-Ticket-Dashboard`; the only way to change it).
   - `in_sync`: no desired config, or the reported current satisfies it;
   - `restart`: it satisfies it, but the client applies on restart;
   - `pending`: otherwise.
+
+## 10. Token usage and pricing (migration 6)
+
+Migration 6 creates `token_events` and `token_prices`. Token events store the actor, event key,
+observation and receipt times, model, counts, optional source total and one-hour cache-write count,
+optional client spend, ticket ID, session account, billing and cost source. The unique index is
+`(actor, key)`, with lookup indexes on `at`, `(actor, at)` and `ticket_id`. The actor rename migrates
+`token_events.actor`. The price table stores editable per-million-token rates and an optional
+long-context tier, with the initial rates supplied by migration 6.
+
+- **`POST /v1/tokens`** uses the same bearer and session headers as `/v1/usage`. The batch is
+  `{billing, cost_source, events}` with 1–500 events and a 256 KiB wire cap. Each event has
+  `key`, `at`, `model` and the flat normalized counts `input`, `cached_input`, `cache_creation`,
+  `output` and `reasoning`. Optional fields include `cache_creation_1h`, `source_total`,
+  `ticket_id` and `cost_usd`. A client cost requires `cost_source: "client"`. Cost-only events
+  are supported. The broker adds uncached input, cache reads, cache writes and output for total.
+  An omitted ticket is inferred from the actor's claimed and finished timestamps. An explicit null
+  stays chat/idle. A supplied ID is kept only when assigned to the actor. The acknowledgement is
+  `{accepted, duplicates, unattributed}`. Inserts use conflict-free actor/event keys.
+- **`GET /api/tokens`** takes `range=24h|7d|30d|all`, `group=actor|account|model|ticket|day`,
+  `by=actor|model` for day series, and `tz` (default UTC). The response carries
+  `{range, group, by, tz, from, to, totals, kpi, rows}`. Ticket grouping has up to 50 rows and
+  uses a null key for chat/idle. Day rows contain `day`, `key`, `total`, `spent_usd` and
+  `api_equivalent_usd`. KPIs have token counts and separate `spent_today/d7/d30` and
+  `api_equivalent_today/d7/d30`. The two money figures remain separate. API-key events use supplied
+  spend when the batch declares client cost, or are priced by tokens otherwise. Subscription and
+  unknown billing use the API-equivalent estimate. Missing prices produce null.
+- **`GET /api/token-prices`** returns `{prices, updated_at}`. **`PUT /api/token-prices`** replaces
+  the rows from `{prices: [...]}` and returns the same envelope. Each row includes the model,
+  input and output rates, optional `cache_read`, `cache_write`, `cache_write_1h`, and an optional
+  `long_context: {threshold_tokens, input, output}`. The long-context threshold includes cache reads
+  and writes. These routes use the dashboard session and PUT requires `X-Ticket-Dashboard: 1`.
+- **Ticket reads** in the dashboard list and detail and coordinator `get_task` include `tokens`
+  with counts, `total`, `spent_usd` and `api_equivalent_usd`, or null for a ticket without token events.
+  **SSE `tokens`** carries `{actors, tickets}` after new inserts, at most every five seconds.
+
+### HTTP body limits
+
+Limits apply to wire bytes. In JSON one supplementary Unicode character may be encoded as two
+surrogate escapes, using 12 bytes. The figures below bound the supported payload fields and leave
+room for envelopes and normal formatting. The transport cap also bounds whitespace, repeated
+form fields, unused metadata and JSON-RPC IDs. Routes without a payload have no required body.
+Declared and streamed bodies are subject to the same limit.
+
+| Route and method | Largest supported payload fields | Wire limit |
+| --- | --- | --- |
+| `POST /v1/tokens` | Up to 500 events subject to the batch byte cap | 256 KiB |
+| `POST /v1/usage` | One snapshot with at most four windows and bounded report fields | 8 KiB |
+| `POST /v1/model-config` | 100 models with 100-character IDs and labels, ten 100-character efforts and one 100-character default per model. The worst-case string values use 1,560,000 bytes, plus overhead. | 2 MiB |
+| `POST /mcp` | One JSON-RPC request. `finish_task` and `reply` can carry 12,000 code points or 144,000 escaped bytes plus their envelope. Assignment and Code Mode carry at most 8,000 and 8,192 respectively. | 192 KiB |
+| `POST /v1/tools/finish_task`, `/v1/tools/reply` | One 12,000-code-point result or message, at most 144,000 escaped bytes plus short metadata | 192 KiB |
+| `POST /v1/tools/assign_task`, `/v1/tools/execute` | Up to 96,000 escaped bytes for 8,000 code points of assignment, or up to 8,192 code units for Code Mode, plus short metadata | 128 KiB |
+| `POST /v1/tools/list_tasks`, `/v1/tools/get_task`, `/v1/tools/list_workers`, `/v1/tools/claim_task`, `/v1/tools/ack_result` | Paging numbers, short ASCII IDs, or an empty object | 128 KiB |
+| `POST /api/messages` | One 12,000-code-point message, at most 144,000 escaped bytes, plus actor and optional ticket ID | 192 KiB |
+| `POST /api/tickets`, `POST /api/workers/:id/stop` | Up to 96,000 escaped bytes for assignment text with short IDs and a flag. Stop carries only a ticket ID. | 128 KiB |
+| `PUT /api/workers/:id/model-config` | Two 100-character strings or null, up to 2,400 escaped string bytes | 128 KiB |
+| `PUT /api/token-prices` | 200 rows with a 100-character model and eight bounded numbers including the optional long-context tier. Less than 300 KiB with escaped strings and ordinary JSON numbers. | 384 KiB |
+| `POST /api/session` | One key of at most 512 characters after trimming | 128 KiB |
+| `PUT /api/notifications/token`, `PUT /api/notifications/settings` | Up to 121 ASCII token characters, or seven fixed event settings with booleans and bounded minute and cap numbers | 128 KiB |
+| `POST /oauth/register` | Five redirect URIs of up to 512 UTF-16 code units each, a 100-character name, and enumerated OAuth metadata | 128 KiB |
+| `POST /oauth/authorize` | One consent form with a bounded state (1,024 code units), redirect (512), actor key (512), client ID, PKCE challenge and generated CSRF token | 128 KiB |
+| `POST /oauth/token`, `POST /oauth/revoke` | Form fields with broker-issued codes, tokens and credentials, a registered redirect and up to 128 PKCE verifier characters | 128 KiB |
+
+Dashboard sign-out, ticket acknowledgement, session reset, usage refresh, Telegram pairing,
+test notification and deletion routes act on the path or session. They take no payload.

@@ -169,6 +169,30 @@ Lỗi khi báo mức dùng chỉ được ghi log một lần cho mỗi loại v
 - Mỗi 10 giây chỉ làm mới được một lần cho tất cả mọi người (nếu không sẽ nhận 429 kèm `retry_after`), và việc làm mới không thêm gì vào History.
 - **Cách các client trả lời.** Watcher của Claude gửi lại file status line ngay. Nó cũng chạy lần dò Fable, nhưng chỉ khi lần dò gần nhất đã cách hơn 5 phút, với thời hạn 3 giây, nên việc làm mới không bao giờ thêm quá một lần dò mỗi 5 phút. Codex worker gọi `account/rateLimits/read` với thời hạn 4 giây. Nếu lệnh đó lỗi thì nó không gửi gì, và worker hiện là pending. Mỗi client bắt đầu tối đa một lần làm mới mỗi 5 giây.
 
+## Token usage
+
+Tab **Usage** thống kê token theo actor, tài khoản, model, ticket hoặc ngày. Broker lưu mỗi sự kiện từ `POST /v1/tokens` một lần theo cặp actor và khóa sự kiện. Các trường gồm `input` cho đầu vào mới, `cached_input` cho lượt đọc cache, `cache_creation` cho lượt ghi cache và `output` cho toàn bộ đầu ra. Broker cộng bốn trường này và coi giá trị thiếu là 0. `reasoning` là phần suy luận đã nằm trong `output`, chỉ dùng để tham khảo.
+
+| Client và phiên bản đã xác minh | Trường nguồn |
+| --- | --- |
+| Claude Code 2.1.336 | Tin nhắn assistant đã kết thúc trong transcript JSONL có `message.id`, `message.model` và `message.usage` với `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens` cùng `cache_creation.ephemeral_1h_input_tokens` nếu có. Khóa là `<session>:<message id>`. |
+| Codex App Server 0.173.0 | `thread/tokenUsage/updated` cung cấp `threadId`, `turnId` và bộ đếm tích lũy `tokenUsage.total`. Mỗi turn dùng chênh lệch của `inputTokens` sau khi trừ `cachedInputTokens` và `cacheWriteInputTokens`, hai số đếm cache đó, `outputTokens`, `reasoningOutputTokens` và `totalTokens` gốc. Khóa là `<thread>:<turn>`. |
+| Antigravity ACP 1.5.24 | Kết quả `session/prompt` có `inputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `outputTokens`, `thoughtTokens` và `totalTokens`. Tổng trong mẫu staging bỏ qua lượt ghi cache và không cộng riêng token suy luận. Client coi `thoughtTokens` là một phần của `outputTokens`. Khóa là `<session>:<prompt UUID>`. |
+
+Codex và ACP gửi ID ticket của turn hoặc prompt. Giá trị null chỉ chat/idle. Khi Claude bỏ trống trường này, broker dùng ticket actor đang chạy tại thời điểm sự kiện. Broker chỉ giữ ID gửi lên nếu ticket được giao đúng actor. Theo mặc định watcher bắt đầu ở cuối transcript Claude đầu tiên. Đặt `TICKET_TOKENS_BACKFILL=1` trước lần chạy đầu để đọc cả lịch sử của transcript đó.
+
+Trên Linux, `statusline.py` ghi file bàn giao quyền 0600 tại `~/.ticket-channel/claude-tokens/<boot-id>-<Claude-pid>-<start-ticks>.json`. Đặt `TICKET_TOKENS_SOURCE` ở cả status line lẫn watcher để dùng đường dẫn riêng. File chứa ID phiên, đường dẫn transcript, model và chế độ thanh toán. Với phiên API key, script chép `cost.total_cost_usd` từ đầu vào status line sang trường `cost_usd` khi có số liệu. Watcher gửi phần tăng so với mẫu trước trong cùng phiên. Phiên mới hoặc chi phí giảm sẽ thiết lập mốc mới. Các trường `context_window.total_*_tokens` chỉ phản ánh request gần nhất. Đầu vào tích lũy `cumulative_usage` được ghi thành `cumulative` trong file bàn giao và có thể dùng để lấy chênh lệch khi không có transcript. Watcher lưu checkpoint theo actor tại `~/.ticket-channel/<actor>.tokens-state`, có thể đổi bằng `TICKET_TOKENS_STATE`.
+
+**Spent (API key)** lấy chi phí thực từ client khi batch khai báo `cost_source: "client"`. Broker dùng bảng giá cho các sự kiện API key thiếu chi phí client. **API-equivalent (estimate)** tính theo bảng giá cho tài khoản thuê bao hoặc chưa rõ chế độ thanh toán. Dashboard hiển thị riêng hai khoản và dùng `—` khi thiếu giá.
+
+**Settings → Prices** chỉnh giá USD cho mỗi triệu token theo ID model chính xác hoặc tiền tố kết thúc bằng `*`. Broker ưu tiên giá khớp chính xác, rồi đến tiền tố dài nhất, và nhận alias Claude cùng hậu tố effort. Ngưỡng context dài tính cả đầu vào mới và cache. Giá ghi cache mặc định là 1,25 lần giá đầu vào cho 5 phút và 2 lần cho 1 giờ. [Giá prompt caching của Anthropic](https://platform.claude.com/docs/en/about-claude/pricing#prompt-caching)
+
+Migration 6 nạp [bảng giá ban đầu](ts/db.ts) theo danh sách Claude của chủ hệ thống và các trang giá đã đối chiếu ngày **2026-12-04**.
+
+- **Claude.** Giá đầu vào/đầu ra/đọc cache của Opus 5.5 là 4/20/0,20, Sonnet 5.5 là 2/10/0,10 và Fable 5.2 là 8/40/0,20. Haiku 5.5 dùng 0,10/0,50 và chuyển sang 0,50/2,50 khi prompt vượt 100.000 token. Ô đọc cache của Haiku để trống theo yêu cầu. Anthropic công bố $0,01 mỗi triệu token ở ngưỡng thấp. [Bảng giá Anthropic](https://platform.claude.com/docs/en/about-claude/pricing)
+- **Codex.** Giá Standard cho GPT-6.2 Astra và Sol, GPT-6.1 Sol và Terra, cùng GPT-6 Astra, Sol và Luna. [Bảng giá OpenAI API](https://developers.openai.com/api/docs/pricing)
+- **Gemini.** Giá Standard trả phí cho Gemini 4 Carbon, Neon, Hydrogen và Argon, cùng Gemini 3.1 Pro Preview. [Bảng giá Gemini API](https://ai.google.dev/gemini-api/docs/pricing)
+
 ## Worker sẵn sàng hay không
 
 Broker không bao giờ giao việc mới cho worker không làm được. Một worker **không sẵn sàng** khi nó offline (không kết nối và không có phiên được ghim), khi client báo nó bị chặn, hoặc khi một cửa sổ quota không phải Fable đạt 100% và chưa tới giờ reset. Cửa sổ đã qua giờ reset được coi là đã reset. Cửa sổ Fable đạt 100%, dữ liệu mức dùng cũ hơn 6 giờ và chưa có báo cáo mức dùng chỉ là cảnh báo.
@@ -271,7 +295,7 @@ Mỗi actor chỉ giữ một phiên. Watcher gửi `X-Ticket-Session` với id 
 
 ## Đổi tên coordinator
 
-`rename-actor` đổi một ID actor ở mọi bảng và trường sự kiện có lưu ID đó, trong một transaction, ví dụ đổi coordinator `A` thành `master`. Văn bản tự do như nội dung ticket và tin nhắn giữ nguyên. Hãy dừng broker trước: mỗi broker đang chạy giữ một advisory lock của PostgreSQL, và `rename-actor` từ chối khi lock đó đang bị giữ, khi còn client khác kết nối (trừ khi có `--ignore-other-connections`), khi không khóa được 8 bảng trong 5 giây, khi schema không phải phiên bản nó biết (migration 5), và khi ID mới đã có dữ liệu. Mã thoát là 0 khi đã đổi (hoặc không có gì để đổi, hoặc đã đổi từ trước), 1 khi từ chối hoặc lỗi, 2 khi dùng sai tham số. URL lấy từ `--database-url-file`, rồi `--database-url`, rồi `TICKET_DATABASE_URL`, rồi `DATABASE_URL`, và không bao giờ được in ra.
+`rename-actor` đổi một ID actor ở mọi bảng và trường sự kiện có lưu ID đó, trong một transaction, ví dụ đổi coordinator `A` thành `master`. Văn bản tự do như nội dung ticket và tin nhắn giữ nguyên. Hãy dừng broker trước: mỗi broker đang chạy giữ một advisory lock của PostgreSQL, và `rename-actor` từ chối khi lock đó đang bị giữ, khi còn client khác kết nối (trừ khi có `--ignore-other-connections`), khi không khóa được 11 bảng trong 5 giây, khi schema không phải phiên bản nó biết (migration 6), và khi ID mới đã có dữ liệu. Mã thoát là 0 khi đã đổi (hoặc không có gì để đổi, hoặc đã đổi từ trước), 1 khi từ chối hoặc lỗi, 2 khi dùng sai tham số. URL lấy từ `--database-url-file`, rồi `--database-url`, rồi `TICKET_DATABASE_URL`, rồi `DATABASE_URL`, và không bao giờ được in ra.
 
 ```bash
 pg_dump --format=custom --file "tickets-$(date +%F).dump" "$(cat ~/.ticket-channel/database-url)"
