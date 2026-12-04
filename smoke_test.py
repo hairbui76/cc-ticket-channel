@@ -278,6 +278,67 @@ for line in sys.stdin:
                 self.assertEqual((root / "unsubscribed").read_text().splitlines(), starts)
                 self.assertFalse((root / "B.thread").exists())
 
+    async def check_file_leases(self, lead, holder, other_actor, url, coordinator_token, *, code_mode=False):
+        async def tool(name, **args):
+            if not code_mode:
+                return await lead.tool(name, **args)
+            batch = await lead.tool("execute", code=f"ticket.call({json.dumps(name)}, {json.dumps(args)})")
+            return batch["results"][0]["result"]
+
+        held_id = "lease-holder"
+        followup_id = "lease-followup"
+        held_paths = ["ts/x/**"]
+        followup = {"id": followup_id, "worker": other_actor, "body": "Edit a held file", "paths": ["ts/x/y.ts"]}
+        held = await tool("assign_task", id=held_id, worker="B", body="Work in ts/x", paths=held_paths)
+        self.assertEqual((held["id"], held["worker"], held["paths"]), (held_id, "B", held_paths))
+        error_text = f"paths leased by B ({held_id})"
+        with self.assertRaisesRegex(ValueError, r"409: paths leased by B \(lease-holder\)"):
+            await tool("assign_task", **followup)
+
+        # The stdio watcher relays the error text. The dashboard route exposes the same conflict
+        # as JSON, so check its structured fields while the original lease is still active.
+        async with aiohttp.ClientSession() as http:
+            async with http.post(url + "/api/session", json={"token": coordinator_token},
+                                 headers={"X-Ticket-Dashboard": "1"}) as res:
+                self.assertEqual(res.status, 200)
+                cookie = res.headers["Set-Cookie"].split(";")[0]
+            async with http.post(url + "/api/tickets", json=followup,
+                                 headers={"Cookie": cookie, "X-Ticket-Dashboard": "1"}) as res:
+                self.assertEqual(res.status, 409)
+                conflict = await res.json()
+        self.assertEqual(conflict["error"], error_text)
+        self.assertEqual(conflict["conflicts"], [
+            {"actor": "B", "ticket": held_id, "paths": held_paths, "status": "queued"},
+        ])
+        self.assertIsInstance(conflict["suggestion"], str)
+        self.assertTrue(conflict["suggestion"].strip())
+
+        plain = await tool("assign_task", id="lease-no-paths", worker=other_actor, body="No files")
+        self.assertIsNone(plain["paths"])
+        same_holder = await tool("assign_task", **{**followup, "worker": "B"})
+        self.assertEqual((same_holder["id"], same_holder["worker"], same_holder["paths"]),
+                         (followup_id, "B", followup["paths"]))
+
+        released = await tool("release_lease", id=held_id)
+        self.assertTrue(released["released"])
+        self.assertFalse(released["lease"]["active"])
+        self.assertEqual(released["lease"]["reason"], "released")
+
+        # The follow-up has its own lease. It stays held until the coordinator acknowledges it.
+        self.assertTrue((await holder.tool("claim_task", id=followup_id))["claimed_now"])
+        await holder.tool("finish_task", id=followup_id, status="done", result="Edited")
+        workers = (await tool("list_workers"))["workers"]
+        leases = next(worker["leases"] for worker in workers if worker["id"] == "B")
+        self.assertEqual([(lease["ticket"], lease["paths"], lease["status"]) for lease in leases],
+                         [(followup_id, followup["paths"], "done")])
+        self.assertTrue((await tool("ack_result", id=followup_id))["acknowledged"])
+        workers = (await tool("list_workers"))["workers"]
+        self.assertEqual(next(worker["leases"] for worker in workers if worker["id"] == "B"), [])
+
+        transferred = await tool("assign_task", **{**followup, "id": "lease-transferred"})
+        self.assertEqual((transferred["id"], transferred["worker"], transferred["paths"]),
+                         ("lease-transferred", other_actor, followup["paths"]))
+
     async def test_coordinator_workers(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -361,6 +422,8 @@ for line in sys.stdin:
                                                                          "X-Ticket-Session": str(uuid.uuid4())})
                     self.assertEqual(caught.exception.status, 409)
                 await reset_sessions(url, keys[coordinator], "review-4")
+                if not CODE_MODE:
+                    await self.check_file_leases(a, b, "C", url, keys[coordinator])
 
             # A new broker and new stdio processes, using only the database left behind.
             async with AsyncExitStack() as stack:
@@ -414,6 +477,7 @@ for line in sys.stdin:
                         'if (task.claimed_now) ticket.call("finish_task",{id:"code-0",status:"done",result:task.body});'))
                     self.assertEqual(result["results"][1]["result"]["result"], "x")
                     self.assertEqual((await lead.event())["ticket_id"], "code-0")
+                    await self.check_file_leases(lead, b, "review-4", url, keys[coordinator], code_mode=True)
 
 
 if __name__ == "__main__":
