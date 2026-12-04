@@ -8,7 +8,7 @@ import { parseArgs } from "node:util";
 import { actorId } from "./auth";
 import { BROKER_LOCK, migrations } from "./db";
 
-/** Every column that holds an actor ID (schema versions 1-4 in ts/db.ts; version 4, Telegram, has none). */
+/** Every column that holds an actor ID (schema versions 1-5 in ts/db.ts; version 4, Telegram, has none). */
 export const ACTOR_COLUMNS: readonly { table: string; column: string }[] = [
   { table: "tickets", column: "worker" },
   { table: "events", column: "actor" },
@@ -19,6 +19,8 @@ export const ACTOR_COLUMNS: readonly { table: string; column: string }[] = [
   { table: "usage_samples", column: "actor" },
   { table: "oauth_codes", column: "actor" },
   { table: "oauth_tokens", column: "actor" },
+  { table: "model_config_desired", column: "actor" },
+  { table: "model_config_reports", column: "actor" },
 ];
 
 /**

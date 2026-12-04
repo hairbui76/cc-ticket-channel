@@ -123,6 +123,25 @@ CREATE INDEX notify_log_at ON notify_log(at);
 CREATE INDEX notify_log_sent ON notify_log(key, at) WHERE ok;
 `,
   },
+  {
+    // Gemini workers pin with kind 'gemini'. Model config: the operator's desired model and effort
+    // per actor (set only from the dashboard; request_id is what the push carries) and the last
+    // model-config report per actor (POST /v1/model-config). Both actor columns are in rename-actor.
+    version: 5,
+    sql: `
+DO $$ DECLARE c record; BEGIN
+  FOR c IN SELECT conname FROM pg_constraint WHERE conrelid = 'actor_sessions'::regclass AND contype = 'c' LOOP
+    EXECUTE format('ALTER TABLE actor_sessions DROP CONSTRAINT %I', c.conname);
+  END LOOP;
+END $$;
+ALTER TABLE actor_sessions ADD CONSTRAINT actor_sessions_kind_check CHECK (kind IN ('channel','codex','gemini','mcp'));
+CREATE TABLE model_config_desired (
+  actor text PRIMARY KEY, model text, effort text, request_id text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now(), updated_by text NOT NULL);
+CREATE TABLE model_config_reports (
+  actor text PRIMARY KEY, data jsonb NOT NULL, received_at timestamptz NOT NULL DEFAULT now());
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */
