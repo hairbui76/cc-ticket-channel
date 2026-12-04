@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# staging-check.sh ADAPTER [--fake] [--env-file FILE] [--keep]
+# staging-check.sh ADAPTER [--fake] [--env-file FILE] [--model NAME [--effort LIST]] [--keep]
 #
 # One tiny real ticket per adapter against a THROWAWAY broker: a free high port, a throwaway database
 # created from TEST_DATABASE_URL, throwaway tokens and a temp dir. It checks the result, the token_events
@@ -9,6 +9,9 @@
 #   ADAPTER     claude | codex | gemini   (claude-worker, codex-worker, gemini-worker on agy)
 #   --fake      use the fake CLI from ts/testing/ instead of the real one (no login, no network)
 #   --env-file  claude only: a mode-600 file holding CLAUDE_CODE_OAUTH_TOKEN=... (never printed)
+#   --model     run the ticket on this model: an ID or (part of) a label from the worker's own model
+#               list, set as the desired model config of the staging actor on the throwaway broker only
+#   --effort    with --model: efforts to try in order, comma separated (e.g. low,medium)
 #   --keep      keep the temp dir (logs) and print its path
 #
 # Environment: TEST_DATABASE_URL (required: a postgres URL whose role may CREATE DATABASE);
@@ -23,7 +26,8 @@ PROBE="$HERE/staging-probe.ts"
 
 usage() {
     cat >&2 <<'EOF'
-Usage: TEST_DATABASE_URL=postgres://... staging-check.sh claude|codex|gemini [--fake] [--env-file FILE] [--keep]
+Usage: TEST_DATABASE_URL=postgres://... staging-check.sh claude|codex|gemini [--fake] [--env-file FILE]
+         [--model NAME [--effort LIST]] [--keep]
 EOF
     exit 2
 }
@@ -39,6 +43,8 @@ ADAPTER_ARG=""
 FAKE=0
 KEEP=0
 ENV_FILE=""
+MODEL=""
+EFFORT=""
 while [ $# -gt 0 ]; do
     case $1 in
         --fake) FAKE=1 ;;
@@ -46,6 +52,16 @@ while [ $# -gt 0 ]; do
         --env-file)
             [ $# -ge 2 ] || usage
             ENV_FILE=$2
+            shift
+            ;;
+        --model)
+            { [ $# -ge 2 ] && [ -n "$2" ]; } || usage
+            MODEL=$2
+            shift
+            ;;
+        --effort)
+            { [ $# -ge 2 ] && [ -n "$2" ]; } || usage
+            EFFORT=$2
             shift
             ;;
         -h | --help) usage ;;
@@ -58,6 +74,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 [ -n "$ADAPTER_ARG" ] || usage
+[ -z "$EFFORT" ] || [ -n "$MODEL" ] || usage
 
 case $ADAPTER_ARG in
     claude | claude-worker) ADAPTER=claude ACTOR=staging-claude CLI=claude KIND=claude ;;
@@ -370,7 +387,8 @@ if [ "$FAKE" = 1 ]; then
         claude) FAKE_SCRIPT=fake-claude.ts; WORK_ENV+=(FAKE_CLAUDE_LOG="$T/fake-claude.log" CLAUDE_CODE_OAUTH_TOKEN=fake-oauth-value) ;;
         # FAKE_CODEX_TOKEN_SAMPLES: the fake App Server reports token usage only when asked to.
         codex) FAKE_SCRIPT=fake-codex.ts; WORK_ENV+=(FAKE_CODEX_LOG="$T/fake-codex.log" CODEX_HOME="$T/codex-home" FAKE_CODEX_TOKEN_SAMPLES=1) ;;
-        gemini) FAKE_SCRIPT=fake-acp.ts; WORK_ENV+=(FAKE_ACP_LOG="$T/fake-acp.log" GEMINI_CLI_HOME="$T/gemini-home") ;;
+        # FAKE_ACP_CONFIG_OPTIONS: model and thinking-level selects, like the real agy.
+        gemini) FAKE_SCRIPT=fake-acp.ts; WORK_ENV+=(FAKE_ACP_LOG="$T/fake-acp.log" GEMINI_CLI_HOME="$T/gemini-home" FAKE_ACP_CONFIG_OPTIONS=1) ;;
     esac
     printf '#!/bin/sh\nexec "%s" "%s/ts/testing/%s" "$@"\n' "$BUN_PATH" "$ROOT" "$FAKE_SCRIPT" >"$T/bin/$CLI"
     chmod 700 "$T/bin/$CLI"
@@ -417,6 +435,22 @@ pass "$ACTOR online as a $kind session"
 [ "$kind" = "$KIND" ] || warn "expected the session kind $KIND, the broker says $kind"
 track
 
+# ---------------------------------------------------------------- the model (optional)
+
+# Set on the throwaway broker only, as the staging actor's desired model config: never a real actor's.
+MODEL_ID=""
+MODEL_EFFORT=""
+if [ -n "$MODEL" ]; then
+    if probe model "$ACTOR" "$MODEL" "$EFFORT" "$ONLINE_SECONDS" >"$T/model.out" 2>"$T/model.err"; then
+        IFS=$'\t' read -r MODEL_ID label MODEL_EFFORT <"$T/model.out"
+        pass "model for $ACTOR on the throwaway broker: $MODEL_ID ($label), effort $MODEL_EFFORT"
+    else
+        fail "could not set the model '$MODEL'$([ -z "$EFFORT" ] || printf ' with effort %s' "$EFFORT")"
+        redact <"$T/model.err"
+        exit 1
+    fi
+fi
+
 # ---------------------------------------------------------------- one tiny ticket
 
 TICKET="staging-pong-$$"
@@ -461,6 +495,20 @@ if probe tokens "$ACTOR" "$TICKET" 60 >"$T/tokens.out" 2>"$T/tokens.err"; then
 else
     fail "no token_events row for the ticket within 60s"
     redact <"$T/tokens.err"
+fi
+
+if [ -n "$MODEL_ID" ]; then
+    if probe current "$ACTOR" >"$T/current.out" 2>"$T/current.err"; then
+        IFS=$'\t' read -r cur_model cur_effort <"$T/current.out"
+        if [ "$cur_model" = "$MODEL_ID" ] && { [ "$MODEL_EFFORT" = - ] || [ "$cur_effort" = "$MODEL_EFFORT" ]; }; then
+            pass "the worker reports running $cur_model, effort $cur_effort"
+        else
+            fail "the worker reports running $cur_model, effort $cur_effort (expected $MODEL_ID, effort $MODEL_EFFORT)"
+        fi
+    else
+        fail "the worker reported no current model"
+        redact <"$T/current.err"
+    fi
 fi
 
 if [ -n "$(find "$T/work" -mindepth 1 -print -quit)" ]; then

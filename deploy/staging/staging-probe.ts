@@ -10,6 +10,13 @@
 //   wait ID SECONDS           wait for a final ticket status; prints "STATUS <status>", then the result
 //   tokens ACTOR ID SECONDS   wait for token_events rows of the ticket; prints a one-line summary
 //   released ACTOR SECONDS    wait for the session_released audit event and for the pin to be gone
+//   model ACTOR NAME EFFORTS SECONDS
+//                             wait for ACTOR's model report, resolve NAME in the worker's own model list
+//                             (the exact ID, else an ID or label equal to it, else the one ID or label
+//                             that contains it, case ignored), take the first of EFFORTS (comma list,
+//                             may be empty) that the model offers, and set both as the desired model
+//                             config on this throwaway broker; prints "ID<TAB>LABEL<TAB>EFFORT|-"
+//   current ACTOR             the model and effort ACTOR last reported running: "MODEL<TAB>EFFORT|-"
 // Environment: STAGING_BASE (http://127.0.0.1:PORT), STAGING_COORD_TOKEN_FILE, STAGING_DB_URL_FILE.
 import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { connect } from "../../ts/db";
@@ -63,6 +70,7 @@ async function api(method: string, path: string, body?: unknown): Promise<Json> 
   return data;
 }
 
+const configOf = async (actor: string) => ((await api("GET", "/api/model-config")) as unknown as Json[]).find(row => row.actor === actor);
 const pinOf = async (actor: string) => ((await api("GET", "/api/sessions")) as unknown as Json[]).find(row => row.actor === actor);
 
 if (command === "guard") {
@@ -133,6 +141,39 @@ if (command === "guard") {
     return events.length > 0 && !(await pinOf(actor));
   }, seconds(wait) * 1000);
   if (!done) fail(`${actor}: no session_released event, or its pin is still held`);
+} else if (command === "model") {
+  const [actor, name, efforts = "", wait] = args;
+  if (!actor || !name) fail("Usage: model ACTOR NAME EFFORTS SECONDS", 2);
+  const row = await until(async () => {
+    const found = await configOf(actor);
+    return found?.reported?.models?.length > 0 && found;
+  }, seconds(wait) * 1000);
+  if (!row) fail(`${actor} reported no model list`);
+  const models = row!.reported.models as Json[];
+  const lower = name.toLowerCase();
+  const describe = (list: Json[]) => list.map(m => `${m.id} (${m.label}${m.efforts?.length ? `: ${m.efforts.join("/")}` : ""})`).join(", ");
+  let matches = models.filter(m => m.id === name);
+  if (!matches.length) matches = models.filter(m => String(m.id).toLowerCase() === lower || String(m.label).toLowerCase() === lower);
+  if (!matches.length) matches = models.filter(m => String(m.id).toLowerCase().includes(lower) || String(m.label).toLowerCase().includes(lower));
+  if (matches.length !== 1) {
+    fail(matches.length ? `"${name}" matches ${matches.length} models: ${describe(matches)}; give the exact ID`
+      : `no model matches "${name}"; ${actor} offers: ${describe(models)}`);
+  }
+  const model = matches[0];
+  const wanted = efforts.split(",").map(e => e.trim()).filter(Boolean);
+  let effort: string | null = null;
+  if (wanted.length) {
+    effort = wanted.find(e => (model.efforts as string[]).includes(e)) ?? null;
+    if (!effort) fail(`${model.id} accepts none of ${wanted.join(", ")}; it offers: ${(model.efforts as string[]).join(", ") || "no effort setting"}`);
+  }
+  await api("PUT", `/api/workers/${encodeURIComponent(actor)}/model-config`, { model: model.id, effort });
+  console.log([model.id, model.label, effort ?? "-"].join("\t"));
+} else if (command === "current") {
+  const [actor] = args;
+  if (!actor) fail("Usage: current ACTOR", 2);
+  const current = (await configOf(actor))?.reported?.current;
+  if (!current) fail(`${actor} reported no current model`);
+  console.log(`${current!.model ?? "unknown"}\t${current!.effort ?? "-"}`);
 } else {
-  fail("Usage: bun staging-probe.ts guard|db-create|db-drop|online|assign|wait|tokens|released ...", 2);
+  fail("Usage: bun staging-probe.ts guard|db-create|db-drop|online|assign|wait|tokens|released|model|current ...", 2);
 }

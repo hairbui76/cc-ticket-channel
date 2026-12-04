@@ -6,7 +6,8 @@ VM before the tmux-to-systemd cutover ([deploy/systemd/README.md](../systemd/REA
 adapter, with the same login the service will use.
 
 ```sh
-TEST_DATABASE_URL=postgres://... deploy/staging/staging-check.sh ADAPTER [--fake] [--env-file FILE] [--keep]
+TEST_DATABASE_URL=postgres://... deploy/staging/staging-check.sh ADAPTER [--fake] [--env-file FILE]
+    [--model NAME [--effort LIST]] [--keep]
 ```
 
 | `ADAPTER` | Runs | Actor | Real CLI |
@@ -23,6 +24,14 @@ TEST_DATABASE_URL=postgres://... deploy/staging/staging-check.sh ADAPTER [--fake
   holding `CLAUDE_CODE_OAUTH_TOKEN=...`, such as the actor's systemd env file. Only that line is
   read (the file is parsed, never sourced). The token is never printed; log tails replace it with
   `[redacted]`. A `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` in your shell is never passed on.
+- `--model NAME` runs the ticket on that model. NAME is resolved in the model list the worker itself
+  reports (from the CLI): the exact ID, else an ID or label equal to it, else the one ID or label that
+  contains it, case ignored. No match or several matches fail before the ticket, with the list. The
+  model is set as the desired model config of the staging actor on the throwaway broker only, never on
+  a real actor, so the CLI's own settings and every production worker's model stay as they are.
+- `--effort LIST` (with `--model`): efforts to try in order, comma separated, for example `low,medium`:
+  the first one the model offers is used, and none fails before the ticket. After the ticket the check
+  reads the model and effort the worker reports running and fails when they differ.
 - `--keep` keeps the temp dir with `broker.log` and `worker.log`, and prints its path.
 
 Run it from a checkout with `bun install --frozen-lockfile` done (for example `~/ctc-runtime` on
@@ -33,7 +42,7 @@ such as the test role in `~/.config/ticket-test/database-url`:
 cd ~/ctc-runtime
 export TEST_DATABASE_URL="$(cat ~/.config/ticket-test/database-url)"
 deploy/staging/staging-check.sh codex
-deploy/staging/staging-check.sh gemini
+deploy/staging/staging-check.sh gemini                      # or: --model <name> --effort low,medium
 deploy/staging/staging-check.sh claude --env-file ~/.config/ticket-channel/worker2-claude.env
 ```
 
@@ -46,11 +55,14 @@ redacted.
 1. A throwaway `tc_test_*` database, throwaway tokens for `staging-master` and the worker, and a
    broker on a free high port (never 8765).
 2. The adapter comes online with the expected session kind (`claude`, `codex`, `gemini`).
-3. One ticket: "Reply with the single word PONG and nothing else. Do not edit any files and do not
+3. With `--model`: the model (and effort) is set on the throwaway broker after the worker reported
+   its models.
+4. One ticket: "Reply with the single word PONG and nothing else. Do not edit any files and do not
    run any commands." It must end `done` within 5 minutes (`STAGING_TICKET_SECONDS`) with PONG in
    the result (with `--fake`: the fake's `Done` answer). The workspace must stay empty.
-4. At least one `token_events` row for the ticket (rows, models and counts are printed).
-5. Clean stop: SIGTERM to the adapter alone, as systemd sends it; exit 0; a `session_released` event
+5. At least one `token_events` row for the ticket (rows, models and counts are printed).
+6. With `--model`: the worker reports running that model and effort.
+7. Clean stop: SIGTERM to the adapter alone, as systemd sends it; exit 0; a `session_released` event
    and no pin left; no process left from the adapter's session, its temp dir or (with `--fake`) the
    fake CLI's logged pids.
 
