@@ -1,0 +1,495 @@
+// Notifications for things that need the operator's attention: what to notify about, the texts,
+// per-key cooldown and a global per-minute cap. Delivery (Telegram) is injected as `deliver`.
+// Detection scans the tickets, events and messages tables and the workers' availability on an
+// interval; the broker's in-process bus only wakes the scan early. Nothing here throws into the
+// broker: every error is caught and logged by name.
+import type { Broker, Worker } from "./core";
+import { type Sql, iso } from "./db";
+
+export const NOTIFY_EVENTS = [
+  "ticket_failed", "operator_message", "worker_availability", "assign_forced",
+  "long_running", "unacked_result", "worker_offline",
+] as const;
+export type NotifyEvent = typeof NOTIFY_EVENTS[number];
+/** The events that fire after a threshold in minutes. */
+const TIMED = ["long_running", "unacked_result", "worker_offline"] as const;
+type TimedEvent = typeof TIMED[number];
+
+export type NotifySettings = {
+  events: { [E in NotifyEvent]: E extends TimedEvent ? { enabled: boolean; minutes: number } : { enabled: boolean } };
+  cooldown_minutes: number;
+  max_per_minute: number;
+};
+
+export const DEFAULT_NOTIFY_SETTINGS: NotifySettings = {
+  events: {
+    ticket_failed: { enabled: true }, operator_message: { enabled: true }, worker_availability: { enabled: true },
+    assign_forced: { enabled: true }, long_running: { enabled: true, minutes: 60 },
+    unacked_result: { enabled: true, minutes: 30 }, worker_offline: { enabled: true, minutes: 5 },
+  },
+  cooldown_minutes: 30,
+  max_per_minute: 20,
+};
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+function integer(value: unknown, name: string, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${name} must be an integer ${min}..${max}`);
+  }
+  return value;
+}
+
+/**
+ * Validate settings input (an API body or stored JSON) and merge it over the defaults. Throws an
+ * Error whose message suits a 400 response: unknown keys, wrong types and out-of-range numbers.
+ */
+export function normalizeNotifySettings(input: unknown): NotifySettings {
+  const result = structuredClone(DEFAULT_NOTIFY_SETTINGS) as NotifySettings;
+  if (input === undefined || input === null) return result;
+  if (!isPlainObject(input)) throw new Error("Notification settings must be a JSON object");
+  for (const key of Object.keys(input)) {
+    if (!["events", "cooldown_minutes", "max_per_minute"].includes(key)) throw new Error(`Unknown setting: ${key}`);
+  }
+  if (input.events !== undefined) {
+    if (!isPlainObject(input.events)) throw new Error("events must be an object");
+    for (const [name, value] of Object.entries(input.events)) {
+      if (!(NOTIFY_EVENTS as readonly string[]).includes(name)) throw new Error(`Unknown event: ${name}`);
+      if (!isPlainObject(value)) throw new Error(`events.${name} must be an object`);
+      const timed = (TIMED as readonly string[]).includes(name);
+      const target = result.events[name as NotifyEvent] as { enabled: boolean; minutes?: number };
+      for (const [field, fieldValue] of Object.entries(value)) {
+        if (field === "enabled") {
+          if (typeof fieldValue !== "boolean") throw new Error(`events.${name}.enabled must be a boolean`);
+          target.enabled = fieldValue;
+        } else if (field === "minutes" && timed) {
+          target.minutes = integer(fieldValue, `events.${name}.minutes`, 1, 10080);
+        } else {
+          throw new Error(`Unknown setting: events.${name}.${field}`);
+        }
+      }
+    }
+  }
+  if (input.cooldown_minutes !== undefined) result.cooldown_minutes = integer(input.cooldown_minutes, "cooldown_minutes", 1, 1440);
+  if (input.max_per_minute !== undefined) result.max_per_minute = integer(input.max_per_minute, "max_per_minute", 1, 60);
+  return result;
+}
+
+export type Notice = { key: string; event: NotifyEvent | "summary" | "test"; text: string };
+
+export const NOTICE_MAX = 1000;
+/** Free text taken from a result or a message: its first line, at most this long. */
+const LINE_MAX = 120;
+const MINUTE_MS = 60_000;
+/** Events and messages are re-read this many ids back, for transactions that commit out of id order. */
+const LOOKBACK_IDS = 200;
+const BLOCKED_KINDS = new Set(["credits", "billing", "quota", "rate_limit"]);
+
+/**
+ * Removes secrets from free text, ported from cleanMessage (ts/codex-usage.ts) but keeping line
+ * breaks and adding Telegram bot tokens: environment values of 8+ characters (except plain words
+ * and plain paths, which are no secrets and occur in ordinary text), Bearer credentials, sk-/pk-/rk-
+ * keys, JWTs, bot tokens and any run of 40+ token characters.
+ */
+export function redact(text: string, env: Record<string, string | undefined> = process.env): string {
+  let out = text.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\p{Cf}\p{Zl}\p{Zp}]+/gu, " ");
+  const values = Object.values(env)
+    .filter((value): value is string => typeof value === "string" && value.trim().length >= 8
+      && !/^[A-Za-z]+$/.test(value) && !/^\/[\w./:-]*$/.test(value))
+    .sort((a, b) => b.length - a.length);
+  for (const value of values) out = out.split(value).join("[redacted]");
+  return out
+    .replace(/\bBearer\s+[^\s)"',;]+/gi, "Bearer [redacted]")
+    .replace(/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}/g, "[redacted]")
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+){0,2}/g, "[redacted]")
+    .replace(/\b\d{6,12}:[A-Za-z0-9_-]{30,}/g, "[redacted]")
+    .replace(/\b[A-Za-z0-9+/_-]{40,}={0,2}/g, "[redacted]");
+}
+
+/** The first non-blank line, redacted, then cut to `max` characters (an ellipsis marks a cut). */
+export function firstLine(text: string | null | undefined, max = LINE_MAX, env?: Record<string, string | undefined>): string {
+  const line = redact(text ?? "", env).split("\n").map(part => part.replace(/\s+/g, " ").trim()).find(Boolean) ?? "";
+  const chars = Array.from(line);
+  return chars.length > max ? chars.slice(0, max - 1).join("") + "…" : line;
+}
+
+/** "14:30 UTC", or "2026-12-09 14:30 UTC" when not on the same UTC day as `now`. */
+export function utcTime(value: string, now: number): string {
+  const time = new Date(value).toISOString();
+  const day = time.slice(0, 10) === new Date(now).toISOString().slice(0, 10) ? "" : time.slice(0, 10) + " ";
+  return `${day}${time.slice(11, 16)} UTC`;
+}
+
+/** The body, cut so that body plus link stay within NOTICE_MAX characters. */
+function compose(body: string, link: string | null): string {
+  const room = NOTICE_MAX - (link ? Array.from(link).length + 1 : 0);
+  const chars = Array.from(body);
+  const text = chars.length > room ? chars.slice(0, room - 1).join("") + "…" : body;
+  return link ? `${text}\n${link}` : text;
+}
+
+const AVAILABILITY_WORDS: Record<string, string> = {
+  credits: "out of credits", billing: "billing problem", rate_limit: "rate limited",
+};
+
+export type NotifierOptions = {
+  sql: Sql;
+  broker: Broker;
+  /** The broker's --public-url origin; null means texts carry no link. */
+  publicUrl: string | null;
+  settings: () => Promise<NotifySettings>;
+  deliver: (notice: Notice) => Promise<unknown>;
+  now?: () => number;
+  /** Milliseconds between scans (default 30 s). */
+  intervalMs?: number;
+  /** Key to the time of its last successful send, for example from the delivery log. Updated in place. */
+  lastSent?: Map<string, number>;
+  /** The coordinator's display name in texts (--coordinator-label); its ID by default. */
+  coordinatorLabel?: string;
+  /** Delay before a scan that the broker's event bus asked for (default 1 s). */
+  wakeMs?: number;
+  /** Environment values to redact from texts (default process.env). */
+  env?: Record<string, string | undefined>;
+  log?: (line: string) => void;
+};
+
+type AvailState = { kind: string; since: string | null; until: string | null };
+
+export class Notifier {
+  private readonly sql: Sql;
+  private readonly broker: Broker;
+  private readonly base: string | null;
+  private readonly now: () => number;
+  private readonly intervalMs: number;
+  private readonly wakeMs: number;
+  private readonly lastSent: Map<string, number>;
+  private readonly log: (line: string) => void;
+  private initialized = false;
+  private eventFloor = 0;
+  private eventCursor = 0;
+  private messageFloor = 0;
+  private messageCursor = 0;
+  private seenEvents = new Set<number>();
+  private seenMessages = new Set<number>();
+  /** Keys of timed conditions already handled while the condition lasts (once per claim, finish, offline period). */
+  private handled = new Set<string>();
+  /** Timed condition keys that hold in the current scan. */
+  private active = new Set<string>();
+  /** The last non-offline availability per worker; absent until the first observation (the baseline). */
+  private availState = new Map<string, AvailState>();
+  /** The start of each disconnected worker's current offline period. */
+  private offlineSince = new Map<string, string>();
+  /** Offline notices delivered for a period that has not ended (offline:<worker>:<since>). */
+  private offlineSent = new Set<string>();
+  private sentTimes: number[] = [];
+  private suppressed = 0;
+  private suppressedSince = 0;
+  private lastSettings: NotifySettings = structuredClone(DEFAULT_NOTIFY_SETTINGS) as NotifySettings;
+  private chain: Promise<void> = Promise.resolve();
+  private timer?: ReturnType<typeof setInterval>;
+  private wakeTimer?: ReturnType<typeof setTimeout>;
+  private summaryTimer?: ReturnType<typeof setTimeout>;
+  private unsubscribe?: () => void;
+
+  constructor(private options: NotifierOptions) {
+    this.sql = options.sql;
+    this.broker = options.broker;
+    this.base = options.publicUrl ? options.publicUrl.replace(/\/+$/, "") + "/dashboard/" : null;
+    this.now = options.now ?? Date.now;
+    this.intervalMs = options.intervalMs ?? 30_000;
+    this.wakeMs = options.wakeMs ?? 1000;
+    this.lastSent = options.lastSent ?? new Map();
+    this.log = options.log ?? (line => console.error(line));
+  }
+
+  private get coordinator() { return this.broker.auth.coordinator; }
+  private get coordinatorLabel() { return this.options.coordinatorLabel ?? this.coordinator; }
+
+  private link(hash = ""): string | null {
+    return this.base ? this.base + hash : null;
+  }
+
+  /** Begin at the current max ids (no backlog), scan every intervalMs and on relevant bus events. */
+  async start() {
+    if (this.timer) return;
+    this.timer = setInterval(() => void this.tick(), this.intervalMs);
+    this.timer.unref?.();
+    this.unsubscribe = this.broker.subscribe((kind, data) => {
+      const relevant = kind === "presence" || kind === "usage"
+        || (kind === "event" && ["finished", "assign_forced"].includes((data as { kind?: string })?.kind ?? ""))
+        || (kind === "message" && (data as { sender?: string })?.sender === this.coordinator);
+      if (relevant) this.wake(this.wakeMs);
+    });
+    await this.tick();
+  }
+
+  stop() {
+    clearInterval(this.timer);
+    clearTimeout(this.wakeTimer);
+    clearTimeout(this.summaryTimer);
+    this.timer = this.wakeTimer = this.summaryTimer = undefined;
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+  }
+
+  private wake(delay: number) {
+    if (!this.timer || this.wakeTimer) return;
+    this.wakeTimer = setTimeout(() => { this.wakeTimer = undefined; void this.tick(); }, delay);
+    this.wakeTimer.unref?.();
+  }
+
+  /** One scan. Scans never overlap, and a scan never rejects. */
+  tick(): Promise<void> {
+    this.chain = this.chain.then(() => this.scan()).catch(error => this.fail("scan", error));
+    return this.chain;
+  }
+
+  private fail(what: string, error: unknown) {
+    // Only the error's name: messages can carry request URLs with the bot token.
+    this.log(`Notifier ${what} failed: ${error instanceof Error ? error.name : "Unknown error"}`);
+  }
+
+  private async init() {
+    const [{ events, messages }] = await this.sql`SELECT
+      (SELECT coalesce(max(id), 0) FROM events) AS events, (SELECT coalesce(max(id), 0) FROM messages) AS messages`;
+    this.eventFloor = this.eventCursor = Number(events);
+    this.messageFloor = this.messageCursor = Number(messages);
+    // Keys sent before (the delivery log) count as handled for the timed conditions.
+    for (const key of this.lastSent.keys()) this.handled.add(key);
+    this.initialized = true;
+  }
+
+  private async scan() {
+    if (!this.initialized) await this.init();
+    let settings = this.lastSettings;
+    try { settings = this.lastSettings = normalizeNotifySettings(await this.options.settings()); }
+    catch (error) { this.fail("settings", error); }
+    const now = this.now();
+    await this.flushSummary(settings, now);
+    const notices: Notice[] = [];
+    this.active.clear();
+    let failed = false;
+    const steps: [string, () => Promise<Notice[]>][] = [
+      ["events", () => this.scanEvents(settings)],
+      ["messages", () => this.scanMessages(settings)],
+      ["availability", () => this.scanWorkers(settings, now)],
+      ["tickets", () => this.scanTickets(settings, now)],
+    ];
+    for (const [name, step] of steps) {
+      try { notices.push(...await step()); } catch (error) { failed = true; this.fail(name, error); }
+    }
+    // Conditions that ended (finished, acked, back online) or are switched off are forgotten; the
+    // cooldown still holds their keys. After a failed step nothing is forgotten.
+    if (!failed) for (const key of this.handled) if (!this.active.has(key)) this.handled.delete(key);
+    for (const notice of notices) await this.send(notice, settings, now);
+    this.prune(settings, now);
+  }
+
+  // ---------- detection ----------
+
+  private async scanEvents(settings: NotifySettings): Promise<Notice[]> {
+    const from = Math.max(this.eventFloor, this.eventCursor - LOOKBACK_IDS);
+    const rows = await this.sql`SELECT e.id, e.kind, e.ticket_id, e.data, t.worker, t.result, t.finished_at, t.status
+      FROM events e LEFT JOIN tickets t ON t.id = e.ticket_id
+      WHERE e.id > ${from} AND e.kind IN ('finished', 'assign_forced') ORDER BY e.id LIMIT 1000`;
+    const [{ max }] = await this.sql`SELECT coalesce(max(id), 0) AS max FROM events`;
+    const notices: Notice[] = [];
+    for (const row of rows) {
+      const id = Number(row.id);
+      if (this.seenEvents.has(id)) continue;
+      this.seenEvents.add(id);
+      const data = (row.data ?? {}) as Record<string, unknown>;
+      if (row.kind === "finished" && data.status === "failed" && settings.events.ticket_failed.enabled) {
+        const finished = iso(row.finished_at) ?? iso(row.at) ?? String(id);
+        notices.push({ key: `failed:${row.ticket_id}:${finished}`, event: "ticket_failed",
+          text: compose(`❌ Ticket ${row.ticket_id} failed on ${row.worker ?? "?"}: ${firstLine(String(data.result ?? row.result ?? ""), LINE_MAX, this.options.env) || "no result"}`,
+            this.link(`#tickets/${encodeURIComponent(row.ticket_id)}`)) });
+      } else if (row.kind === "assign_forced" && settings.events.assign_forced.enabled) {
+        const reason = firstLine(String(data.reason ?? ""), LINE_MAX, this.options.env) || "no reason";
+        notices.push({ key: `forced:${id}`, event: "assign_forced",
+          text: compose(`⚠️ Forced assignment: ${row.ticket_id} to ${String(data.worker ?? row.worker ?? "?")} by ${String(data.by ?? "?")} (${reason})`,
+            this.link(`#tickets/${encodeURIComponent(row.ticket_id)}`)) });
+      }
+    }
+    // A full page leaves the rest for the next scan; otherwise skip to the end (the lookback covers late commits).
+    const end = rows.length === 1000 ? Number(rows[rows.length - 1].id) : Number(max);
+    this.eventCursor = Math.max(this.eventCursor, end);
+    return notices;
+  }
+
+  private async scanMessages(settings: NotifySettings): Promise<Notice[]> {
+    const from = Math.max(this.messageFloor, this.messageCursor - LOOKBACK_IDS);
+    // The coordinator's reply is stored in its own conversation: peer and sender are both its ID.
+    const rows = await this.sql`SELECT id, body FROM messages
+      WHERE id > ${from} AND sender = ${this.coordinator} AND peer = ${this.coordinator} ORDER BY id LIMIT 1000`;
+    const [{ max }] = await this.sql`SELECT coalesce(max(id), 0) AS max FROM messages`;
+    const notices: Notice[] = [];
+    for (const row of rows) {
+      const id = Number(row.id);
+      if (this.seenMessages.has(id)) continue;
+      this.seenMessages.add(id);
+      if (!settings.events.operator_message.enabled) continue;
+      notices.push({ key: `msg:${id}`, event: "operator_message",
+        text: compose(`💬 ${this.coordinatorLabel}: ${firstLine(row.body, LINE_MAX, this.options.env)}`,
+          this.link(`#chat/${encodeURIComponent(this.coordinator)}`)) });
+    }
+    const end = rows.length === 1000 ? Number(rows[rows.length - 1].id) : Number(max);
+    this.messageCursor = Math.max(this.messageCursor, end);
+    return notices;
+  }
+
+  private async scanWorkers(settings: NotifySettings, now: number): Promise<Notice[]> {
+    const workers = await this.broker.workerList(this.broker.workers, now);
+    const counts = new Map<string, { queued: number; running: number }>();
+    for (const row of await this.sql`SELECT worker, status, count(*)::int AS n FROM tickets
+        WHERE status IN ('queued', 'running') GROUP BY worker, status`) {
+      const entry = counts.get(row.worker) ?? { queued: 0, running: 0 };
+      entry[row.status as "queued" | "running"] = row.n;
+      counts.set(row.worker, entry);
+    }
+    const notices: Notice[] = [];
+    const rule = settings.events.worker_offline;
+    for (const worker of workers) {
+      const name = worker.id;
+      if (name === this.coordinator) continue;
+      notices.push(...this.offline(worker, rule, counts.get(name) ?? { queued: 0, running: 0 }, now));
+      // Offline (not connected and not pinned) never changes the availability state.
+      if (worker.kind === "offline") continue;
+      const previous = this.availState.get(name);
+      const current: AvailState = { kind: worker.kind, since: worker.since, until: worker.until };
+      this.availState.set(name, current);
+      // A worker's first observation (the first scan, or its first time online) is its baseline.
+      if (!previous || previous.kind === current.kind) continue;
+      if (!settings.events.worker_availability.enabled) continue;
+      if (current.kind === "ok") {
+        if (!BLOCKED_KINDS.has(previous.kind)) continue;
+        notices.push({ key: `avail:${name}:ok:${previous.since ?? previous.until ?? "-"}`, event: "worker_availability",
+          text: compose(`✅ ${name} available again`, this.link("#workers")) });
+      } else if (BLOCKED_KINDS.has(current.kind)) {
+        const text = current.kind === "quota"
+          ? `⏳ ${name} quota reached${current.until ? ` until ${utcTime(current.until, now)}` : ""}`
+          : `⛔ ${name} unavailable: ${AVAILABILITY_WORDS[current.kind]}`;
+        notices.push({ key: `avail:${name}:${current.kind}:${current.since ?? current.until ?? "-"}`, event: "worker_availability",
+          text: compose(text, this.link("#workers")) });
+      }
+    }
+    return notices;
+  }
+
+  /**
+   * worker_offline: a worker that is not connected (list_workers' online is false, pinned or not)
+   * while it has queued or running tickets. The period starts when it was last connected or seen,
+   * else at the first scan that saw it disconnected; reconnecting ends it, with a back-online
+   * notice if an offline notice went out for that period.
+   */
+  private offline(worker: Worker, rule: NotifySettings["events"]["worker_offline"],
+                  { queued, running }: { queued: number; running: number }, now: number): Notice[] {
+    const name = worker.id;
+    if (worker.online) {
+      const since = this.offlineSince.get(name);
+      if (since === undefined) return [];
+      this.offlineSince.delete(name);
+      const sent = this.offlineSent.delete(`offline:${name}:${since}`);
+      if (!sent || !rule.enabled) return [];
+      return [{ key: `online:${name}:${since}`, event: "worker_offline", text: compose(`🔌 ${name} back online`, this.link("#workers")) }];
+    }
+    const since = this.offlineSince.get(name) ?? worker.last_seen ?? worker.since ?? new Date(now).toISOString();
+    this.offlineSince.set(name, since);
+    const key = `offline:${name}:${since}`;
+    if (!rule.enabled || queued + running === 0 || now - Date.parse(since) <= rule.minutes * MINUTE_MS) return [];
+    this.active.add(key);
+    if (this.handled.has(key)) return [];
+    this.handled.add(key);
+    const minutes = Math.floor((now - Date.parse(since)) / MINUTE_MS);
+    return [{ key, event: "worker_offline",
+      text: compose(`📴 ${name} offline for ${minutes} min with ${queued} queued, ${running} running`, this.link("#workers")) }];
+  }
+
+  private async scanTickets(settings: NotifySettings, now: number): Promise<Notice[]> {
+    const notices: Notice[] = [];
+    const long = settings.events.long_running;
+    if (long.enabled) {
+      const before = new Date(now - long.minutes * MINUTE_MS);
+      for (const row of await this.sql`SELECT id, worker, claimed_at FROM tickets
+          WHERE status = 'running' AND claimed_at < ${before} ORDER BY seq`) {
+        const claimed = iso(row.claimed_at)!;
+        const key = `long:${row.id}:${claimed}`;
+        this.active.add(key);
+        if (this.handled.has(key)) continue;
+        this.handled.add(key);
+        notices.push({ key, event: "long_running",
+          text: compose(`🐢 Ticket ${row.id} running for ${Math.floor((now - Date.parse(claimed)) / MINUTE_MS)} min on ${row.worker}`,
+            this.link(`#tickets/${encodeURIComponent(row.id)}`)) });
+      }
+    }
+    const unacked = settings.events.unacked_result;
+    if (unacked.enabled) {
+      const before = new Date(now - unacked.minutes * MINUTE_MS);
+      for (const row of await this.sql`SELECT id, status, finished_at FROM tickets
+          WHERE status IN ('done', 'failed') AND NOT acknowledged AND finished_at < ${before} ORDER BY seq`) {
+        const finished = iso(row.finished_at)!;
+        const key = `unacked:${row.id}:${finished}`;
+        this.active.add(key);
+        if (this.handled.has(key)) continue;
+        this.handled.add(key);
+        notices.push({ key, event: "unacked_result",
+          text: compose(`📭 Result of ${row.id} (${row.status}) not acked for ${Math.floor((now - Date.parse(finished)) / MINUTE_MS)} min`,
+            this.link(`#tickets/${encodeURIComponent(row.id)}`)) });
+      }
+    }
+    return notices;
+  }
+
+  // ---------- rate limits and delivery ----------
+
+  private async send(notice: Notice, settings: NotifySettings, now: number) {
+    const last = this.lastSent.get(notice.key);
+    if (last !== undefined && now - last < settings.cooldown_minutes * MINUTE_MS) return;
+    this.sentTimes = this.sentTimes.filter(at => now - at < MINUTE_MS);
+    if (this.sentTimes.length >= settings.max_per_minute) {
+      if (this.suppressed === 0) {
+        this.suppressedSince = now;
+        if (this.timer) {
+          clearTimeout(this.summaryTimer);
+          this.summaryTimer = setTimeout(() => { this.summaryTimer = undefined; void this.tick(); }, MINUTE_MS);
+          this.summaryTimer.unref?.();
+        }
+      }
+      this.suppressed++;
+      return;
+    }
+    this.sentTimes.push(now);
+    if (await this.deliver(notice)) {
+      this.lastSent.set(notice.key, now);
+      if (notice.key.startsWith("offline:")) this.offlineSent.add(notice.key);
+    }
+  }
+
+  /** After a minute of suppression, one summary of what the cap held back (it does not count toward the cap). */
+  private async flushSummary(settings: NotifySettings, now: number) {
+    if (this.suppressed === 0 || now - this.suppressedSince < MINUTE_MS) return;
+    const count = this.suppressed;
+    this.suppressed = 0;
+    await this.deliver({ key: `summary:${now}`, event: "summary",
+      text: compose(`📦 ${count} more notification${count === 1 ? "" : "s"} suppressed (limit ${settings.max_per_minute}/min)`, this.link()) });
+  }
+
+  private async deliver(notice: Notice): Promise<boolean> {
+    try {
+      await this.options.deliver(notice);
+      return true;
+    } catch (error) {
+      this.fail(`delivery of ${notice.event}`, error);
+      return false;
+    }
+  }
+
+  /** Forget what can no longer matter: old send times and handled conditions that have ended. */
+  private prune(settings: NotifySettings, now: number) {
+    const keep = Math.max(settings.cooldown_minutes, 60) * MINUTE_MS;
+    for (const [key, at] of this.lastSent) if (now - at >= keep) this.lastSent.delete(key);
+    for (const id of this.seenEvents) if (id <= this.eventCursor - LOOKBACK_IDS) this.seenEvents.delete(id);
+    for (const id of this.seenMessages) if (id <= this.messageCursor - LOOKBACK_IDS) this.seenMessages.delete(id);
+  }
+}

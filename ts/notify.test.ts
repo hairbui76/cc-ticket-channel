@@ -1,0 +1,649 @@
+// The notifier rules against an in-process broker on a throwaway PostgreSQL database, with an
+// injected clock and a recording deliver. Nothing here talks to Telegram.
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Auth, provision } from "./auth";
+import { Broker } from "./core";
+import { connect, migrate, type Sql } from "./db";
+import {
+  DEFAULT_NOTIFY_SETTINGS, NOTICE_MAX, Notifier, type Notice, type NotifySettings, firstLine, normalizeNotifySettings, redact, utcTime,
+} from "./notify";
+import { createTestDatabase, dropTestDatabase } from "./testing";
+import { parseUsage } from "./usage";
+
+const dir = mkdtempSync(join(tmpdir(), "ticket-notify-"));
+const keys = join(dir, "keys");
+const URL_ = "https://tickets.example.com";
+const MIN = 60_000;
+let dbUrl = "";
+let sql: Sql;
+let auth: Auth;
+let broker: Broker;
+
+beforeAll(async () => {
+  provision(keys, ["B", "C", "D"], false);
+  auth = new Auth(keys);
+  dbUrl = await createTestDatabase("notify");
+  sql = connect(dbUrl, 5);
+  await migrate(sql);
+});
+afterAll(async () => {
+  await sql?.close();
+  if (dbUrl) await dropTestDatabase(dbUrl);
+  rmSync(dir, { recursive: true, force: true });
+});
+beforeEach(async () => {
+  await sql`TRUNCATE tickets, events, messages, actor_sessions, actor_usage, usage_samples RESTART IDENTITY`;
+  broker = new Broker(sql, auth);
+  sessions.clear();
+});
+
+type Setup = {
+  notifier: Notifier; sent: Notice[]; logs: string[]; clock: { at: number }; settings: { value: unknown };
+  lastSent: Map<string, number>;
+};
+
+function setup(options: { publicUrl?: string | null; settings?: unknown; lastSent?: Map<string, number>;
+  deliver?: (n: Notice) => Promise<unknown>; env?: Record<string, string>; coordinatorLabel?: string } = {}): Setup {
+  const sent: Notice[] = [];
+  const logs: string[] = [];
+  const clock = { at: Date.now() };
+  const settings = { value: options.settings ?? {} as unknown };
+  const lastSent = options.lastSent ?? new Map<string, number>();
+  const notifier = new Notifier({
+    sql, broker, publicUrl: options.publicUrl === undefined ? URL_ : options.publicUrl,
+    settings: async () => settings.value as NotifySettings,
+    deliver: options.deliver ?? (async n => { sent.push(n); return { sent: 1, failed: 0 }; }),
+    now: () => clock.at, lastSent, env: options.env ?? {}, log: line => logs.push(line),
+    coordinatorLabel: options.coordinatorLabel,
+  });
+  return { notifier, sent, logs, clock, settings, lastSent };
+}
+
+const A = { actor: "A" };
+/** A stand-in for a connected watcher's socket. */
+function fakeSocket(actor: string, session: string) {
+  return { data: { actor, session, client: "claude-channel", account: null, sent: new Set<number>(), replaying: false, backlog: [] },
+    readyState: 1, send: (text: string) => text.length, close() {} } as any;
+}
+const sessions = new Map<string, string>();
+/** Pin the actor (once) and connect its watcher: online in list_workers. */
+async function pin(actor: string) {
+  if (!sessions.has(actor)) sessions.set(actor, crypto.randomUUID());
+  await broker.pin(actor, sessions.get(actor)!, "channel");
+  broker.connected.set(actor, fakeSocket(actor, sessions.get(actor)!));
+}
+/** The watcher (or Codex process) went away; the pin stays. */
+function disconnect(actor: string) { broker.connected.delete(actor); }
+/** Disconnected and the pin removed (as after a session reset). */
+async function unpin(actor: string) {
+  disconnect(actor);
+  sessions.delete(actor);
+  await sql`DELETE FROM actor_sessions WHERE actor=${actor}`;
+}
+async function assign(id: string, worker: string, force = false) {
+  return broker.dispatch(A, "assign_task", { id, worker, body: `do ${id}`, ...(force ? { force: true } : {}) });
+}
+async function claim(id: string, worker: string) { return broker.dispatch({ actor: worker }, "claim_task", { id }); }
+async function finish(id: string, worker: string, status: "done" | "failed", result: string) {
+  return broker.dispatch({ actor: worker }, "finish_task", { id, status, result });
+}
+async function fail(id: string, worker: string, result: string) {
+  await assign(id, worker);
+  await claim(id, worker);
+  return finish(id, worker, "failed", result);
+}
+let observed = Date.now() - 60 * MIN;
+async function usage(actor: string, extra: Record<string, unknown>) {
+  observed += 1000;
+  await broker.reportUsage(actor, parseUsage({ source: "codex-app-server", observed_at: new Date(observed).toISOString(), ...extra }));
+}
+async function ticketRow(id: string) { return (await sql`SELECT * FROM tickets WHERE id=${id}`)[0]; }
+
+describe("normalizeNotifySettings", () => {
+  test("defaults for nothing or an empty object, and a fresh copy each time", () => {
+    expect(normalizeNotifySettings(undefined)).toEqual(DEFAULT_NOTIFY_SETTINGS);
+    expect(normalizeNotifySettings({})).toEqual(DEFAULT_NOTIFY_SETTINGS);
+    const copy = normalizeNotifySettings({});
+    copy.events.long_running.minutes = 5;
+    expect(DEFAULT_NOTIFY_SETTINGS.events.long_running.minutes).toBe(60);
+    expect(DEFAULT_NOTIFY_SETTINGS).toEqual({
+      events: { ticket_failed: { enabled: true }, operator_message: { enabled: true }, worker_availability: { enabled: true },
+        assign_forced: { enabled: true }, long_running: { enabled: true, minutes: 60 }, unacked_result: { enabled: true, minutes: 30 },
+        worker_offline: { enabled: true, minutes: 5 } },
+      cooldown_minutes: 30, max_per_minute: 20 });
+  });
+
+  test("partial input merges over the defaults", () => {
+    const s = normalizeNotifySettings({ events: { ticket_failed: { enabled: false }, long_running: { minutes: 90 } }, max_per_minute: 5 });
+    expect(s.events.ticket_failed).toEqual({ enabled: false });
+    expect(s.events.long_running).toEqual({ enabled: true, minutes: 90 });
+    expect(s.events.unacked_result).toEqual({ enabled: true, minutes: 30 });
+    expect(s.max_per_minute).toBe(5);
+    expect(s.cooldown_minutes).toBe(30);
+    expect(normalizeNotifySettings({ cooldown_minutes: 1440, events: { worker_offline: { minutes: 10080 } } }).events.worker_offline.minutes).toBe(10080);
+  });
+
+  test("invalid input throws a message for a 400", () => {
+    const bad: [unknown, string][] = [
+      ["x", "must be a JSON object"], [[1], "must be a JSON object"],
+      [{ extra: 1 }, "Unknown setting: extra"],
+      [{ events: [] }, "events must be an object"],
+      [{ events: { nope: {} } }, "Unknown event: nope"],
+      [{ events: { ticket_failed: true } }, "events.ticket_failed must be an object"],
+      [{ events: { ticket_failed: { enabled: "yes" } } }, "events.ticket_failed.enabled must be a boolean"],
+      [{ events: { ticket_failed: { minutes: 5 } } }, "Unknown setting: events.ticket_failed.minutes"],
+      [{ events: { long_running: { minutes: 0 } } }, "events.long_running.minutes must be an integer 1..10080"],
+      [{ events: { long_running: { minutes: 10081 } } }, "1..10080"],
+      [{ events: { long_running: { minutes: 1.5 } } }, "1..10080"],
+      [{ events: { unacked_result: { minutes: "30" } } }, "1..10080"],
+      [{ events: { long_running: { enabled: true, color: "red" } } }, "Unknown setting: events.long_running.color"],
+      [{ cooldown_minutes: 0 }, "cooldown_minutes must be an integer 1..1440"],
+      [{ cooldown_minutes: 1441 }, "1..1440"],
+      [{ max_per_minute: 61 }, "max_per_minute must be an integer 1..60"],
+      [{ max_per_minute: null }, "1..60"],
+    ];
+    for (const [input, message] of bad) expect(() => normalizeNotifySettings(input)).toThrow(message);
+  });
+});
+
+describe("texts", () => {
+  test("redact removes tokens, keys, JWTs, bot tokens and env values but keeps plain words and paths", () => {
+    const env = { SECRET: "hunter2-very-secret", NODE_ENV: "production", HOME: "/home/ubuntu", SHORT: "abc" };
+    const text = redact("token hunter2-very-secret in production at /home/ubuntu\nAuthorization: Bearer abc.def-ghi) "
+      + "sk-proj-abcdefghijk eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig 123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw "
+      + "x".repeat(45) + " abc", env);
+    expect(text).toBe("token [redacted] in production at /home/ubuntu\nAuthorization: Bearer [redacted]) "
+      + "[redacted] [redacted] [redacted] [redacted] abc");
+  });
+
+  test("firstLine takes the first non-blank line, redacted, then cut to 120", () => {
+    expect(firstLine("\n\n  first  line \nsecond")).toBe("first line");
+    const long = firstLine("y".repeat(10) + " " + "z ".repeat(100));
+    expect(Array.from(long).length).toBe(120);
+    expect(long.endsWith("…")).toBe(true);
+    expect(firstLine("key " + "k".repeat(200), 120, {})).toBe("key [redacted]");
+    expect(firstLine(null)).toBe("");
+  });
+
+  test("utcTime is HH:MM UTC, with the date when it is another day", () => {
+    const now = Date.parse("2026-12-04T10:00:00Z");
+    expect(utcTime("2026-12-04T14:30:59Z", now)).toBe("14:30 UTC");
+    expect(utcTime("2026-12-09T08:05:00Z", now)).toBe("2026-12-09 08:05 UTC");
+  });
+});
+
+describe("Notifier triggers", () => {
+  test("ticket_failed: once, with key, text, emoji and link; done tickets do not fire", async () => {
+    await pin("B");
+    const t = setup();
+    await t.notifier.tick();
+    await fail("t-1", "B", "Compile error in foo.ts\nstack trace here");
+    await assign("t-2", "B"); await claim("t-2", "B"); await finish("t-2", "B", "done", "fine");
+    await t.notifier.tick();
+    await t.notifier.tick();
+    const row = await ticketRow("t-1");
+    expect(t.sent).toEqual([{ key: `failed:t-1:${row.finished_at.toISOString()}`, event: "ticket_failed",
+      text: `❌ Ticket t-1 failed on B: Compile error in foo.ts\n${URL_}/dashboard/#tickets/t-1` }]);
+  });
+
+  test("ticket_failed from a session reset", async () => {
+    await pin("B");
+    const t = setup();
+    await t.notifier.tick();
+    await assign("t-r", "B"); await claim("t-r", "B");
+    await broker.resetSession("B");
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.text.split("\n")[0])).toEqual(["❌ Ticket t-r failed on B: Session reset by operator: the session that "
+      + "claimed this ticket was replaced. Inspect the workspace before retrying."]);
+  });
+
+  test("operator_message: the coordinator's replies only, with the label and a chat link", async () => {
+    await pin("B");
+    const t = setup({ coordinatorLabel: "master" });
+    await t.notifier.tick();
+    await broker.dispatch(A, "reply", { body: "Need your call on the schema\nDetails follow" });
+    await broker.dispatch({ actor: "B" }, "reply", { body: "worker chatter" });
+    await broker.operatorMessage("A", "operator to A", null);
+    await broker.operatorMessage("B", "operator to B (leaves a note for A)", null);
+    await t.notifier.tick();
+    const [message] = await sql`SELECT id FROM messages WHERE sender='A'`;
+    expect(t.sent).toEqual([{ key: `msg:${message.id}`, event: "operator_message",
+      text: `💬 master: Need your call on the schema\n${URL_}/dashboard/#chat/A` }]);
+  });
+
+  test("assign_forced", async () => {
+    const t = setup();
+    await t.notifier.tick();
+    await assign("t-f", "C", true);
+    await t.notifier.tick();
+    const [event] = await sql`SELECT id FROM events WHERE kind='assign_forced'`;
+    expect(t.sent).toEqual([{ key: `forced:${event.id}`, event: "assign_forced",
+      text: `⚠️ Forced assignment: t-f to C by A (offline)\n${URL_}/dashboard/#tickets/t-f` }]);
+  });
+
+  test("long_running: once per claim, after the threshold", async () => {
+    await pin("B");
+    const t = setup({ settings: { events: { long_running: { minutes: 60 } } } });
+    await assign("t-l", "B"); await claim("t-l", "B");
+    const claimed = (await ticketRow("t-l")).claimed_at as Date;
+    t.clock.at = claimed.getTime() + 59 * MIN;
+    await t.notifier.tick();
+    expect(t.sent).toEqual([]);
+    t.clock.at = claimed.getTime() + 75 * MIN + 10_000;
+    await t.notifier.tick();
+    t.clock.at += 120 * MIN;
+    await t.notifier.tick();
+    expect(t.sent).toEqual([{ key: `long:t-l:${claimed.toISOString()}`, event: "long_running",
+      text: `🐢 Ticket t-l running for 75 min on B\n${URL_}/dashboard/#tickets/t-l` }]);
+  });
+
+  test("unacked_result: once per result, not after an ack", async () => {
+    await pin("B");
+    const t = setup({ settings: { events: { unacked_result: { minutes: 30 } } } });
+    await fail("t-u", "B", "broken");
+    await assign("t-a", "B"); await claim("t-a", "B"); await finish("t-a", "B", "done", "ok");
+    await broker.dispatch(A, "ack_result", { id: "t-a" });
+    const finished = (await ticketRow("t-u")).finished_at as Date;
+    t.clock.at = finished.getTime() + 29 * MIN;
+    await t.notifier.tick();
+    expect(t.sent).toEqual([]);
+    t.clock.at = finished.getTime() + 32 * MIN + 5000;
+    await t.notifier.tick();
+    await t.notifier.tick();
+    expect(t.sent).toEqual([{ key: `unacked:t-u:${finished.toISOString()}`, event: "unacked_result",
+      text: `📭 Result of t-u (failed) not acked for 32 min\n${URL_}/dashboard/#tickets/t-u` }]);
+  });
+
+  test("worker_offline: a pinned worker that disconnects with a queued ticket fires once after N minutes", async () => {
+    await pin("B"); await pin("C");
+    await assign("pq-1", "B");
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } } });
+    await t.notifier.tick();
+    const lastSeen = (await broker.worker("B")).last_seen!;
+    disconnect("B");
+    disconnect("C"); // C has no queued or running ticket: never notified.
+    const worker = await broker.worker("B");
+    expect([worker.online, worker.available, worker.kind]).toEqual([false, true, "ok"]);
+    t.clock.at = Date.parse(lastSeen) + 4 * MIN;
+    await t.notifier.tick();
+    expect(t.sent).toEqual([]);
+    t.clock.at = Date.parse(lastSeen) + 6 * MIN;
+    await t.notifier.tick();
+    t.clock.at += 60 * MIN;
+    await t.notifier.tick();
+    expect(t.sent).toEqual([{ key: `offline:B:${lastSeen}`, event: "worker_offline",
+      text: `📴 B offline for 6 min with 1 queued, 0 running\n${URL_}/dashboard/#workers` }]);
+  });
+
+  test("worker_offline: back online ends the period with a notice; a new period fires again", async () => {
+    await pin("B");
+    await assign("bo-1", "B"); await claim("bo-1", "B");
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } } });
+    await t.notifier.tick();
+    const first = (await broker.worker("B")).last_seen!;
+    disconnect("B");
+    t.clock.at = Date.parse(first) + 6 * MIN;
+    await t.notifier.tick();
+    await pin("B");
+    await t.notifier.tick();
+    await t.notifier.tick();
+    expect(t.sent.map(n => [n.key, n.text.split("\n")[0]])).toEqual([
+      [`offline:B:${first}`, "📴 B offline for 6 min with 0 queued, 1 running"],
+      [`online:B:${first}`, "🔌 B back online"],
+    ]);
+    expect(t.sent[1]).toEqual({ key: `online:B:${first}`, event: "worker_offline", text: `🔌 B back online\n${URL_}/dashboard/#workers` });
+    // A short disconnect that never reached the threshold: no offline and no back-online notice.
+    await Bun.sleep(5);
+    await pin("B");
+    disconnect("B");
+    t.clock.at = Date.now() + MIN;
+    await t.notifier.tick();
+    await pin("B");
+    await t.notifier.tick();
+    expect(t.sent.length).toBe(2);
+    // A new period: a new key and a new notice.
+    await Bun.sleep(5);
+    await pin("B");
+    const second = (await broker.worker("B")).last_seen!;
+    expect(second).not.toBe(first);
+    disconnect("B");
+    t.clock.at = Math.max(t.clock.at, Date.parse(second)) + 6 * MIN;
+    await t.notifier.tick();
+    expect(t.sent.slice(2).map(n => n.key)).toEqual([`offline:B:${second}`]);
+  });
+
+  test("worker_offline: no back-online notice when the toggle is off or the offline notice was not delivered", async () => {
+    await pin("B");
+    await assign("bt-1", "B");
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } } });
+    await t.notifier.tick();
+    disconnect("B");
+    t.clock.at += 6 * MIN;
+    await t.notifier.tick();
+    t.settings.value = { events: { worker_offline: { enabled: false } } };
+    await pin("B");
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.key.split(":")[0])).toEqual(["offline"]);
+    let fail = true;
+    const u = setup({ deliver: async n => { if (fail) throw new Error("down"); u.sent.push(n); } });
+    await u.notifier.tick();
+    disconnect("B");
+    u.clock.at += 6 * MIN;
+    await u.notifier.tick();
+    fail = false;
+    await pin("B");
+    await u.notifier.tick();
+    expect(u.sent).toEqual([]);
+  });
+
+  test("worker_offline: unpinned with work, after N minutes, once per offline period", async () => {
+    await pin("B");
+    await assign("q-1", "B"); await assign("q-2", "B"); await assign("r-1", "B"); await claim("r-1", "B");
+    await unpin("B");
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } } });
+    const start = t.clock.at;
+    await t.notifier.tick();
+    t.clock.at = start + 4 * MIN + 50_000;
+    await t.notifier.tick();
+    expect(t.sent).toEqual([]);
+    t.clock.at = start + 7 * MIN + 1000;
+    await t.notifier.tick();
+    await t.notifier.tick();
+    expect(t.sent.length).toBe(1);
+    expect(t.sent[0].event).toBe("worker_offline");
+    expect(t.sent[0].key).toMatch(/^offline:B:\d{4}-\d\d-\d\dT/);
+    expect(t.sent[0].text).toBe(`📴 B offline for 7 min with 2 queued, 1 running\n${URL_}/dashboard/#workers`);
+    // C and D are offline too, but have no work.
+    // Back online, then offline again: a new period.
+    await pin("B");
+    await t.notifier.tick();
+    await unpin("B");
+    t.clock.at += 1000;
+    await t.notifier.tick();
+    t.clock.at += 6 * MIN;
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.key.split(":")[0])).toEqual(["offline", "online", "offline"]);
+    expect(t.sent[2].key).not.toBe(t.sent[0].key);
+  });
+
+  test("worker_availability: a baseline first, then unavailable and available again; offline is not this event", async () => {
+    await pin("B"); await pin("C");
+    const since = new Date(Date.now() - 5 * MIN).toISOString();
+    await usage("C", { blocked: { reason: "credits", message: "no credits", since } });
+    const t = setup();
+    await t.notifier.tick();
+    expect(t.sent).toEqual([]);
+    await usage("B", { blocked: { reason: "credits", message: "out of credits", since } });
+    await t.notifier.tick();
+    await t.notifier.tick();
+    expect(t.sent).toEqual([{ key: `avail:B:credits:${since}`, event: "worker_availability",
+      text: `⛔ B unavailable: out of credits\n${URL_}/dashboard/#workers` }]);
+    // The quota until the window resets, then back to ok when it has.
+    const resets = new Date(t.clock.at + 90 * MIN).toISOString();
+    await usage("B", { blocked: null, windows: [{ id: "five_hour", label: "5 hours", used_percent: 100, resets_at: resets, window_minutes: 300 }] });
+    await t.notifier.tick();
+    expect(t.sent[1]).toEqual({ key: `avail:B:quota:${resets}`, event: "worker_availability",
+      text: `⏳ B quota reached until ${utcTime(resets, t.clock.at)}\n${URL_}/dashboard/#workers` });
+    t.clock.at += 91 * MIN;
+    await t.notifier.tick();
+    expect(t.sent[2]).toEqual({ key: `avail:B:ok:${resets}`, event: "worker_availability",
+      text: `✅ B available again\n${URL_}/dashboard/#workers` });
+    // C recovers (its baseline was credits); D going offline and back is not this event.
+    await usage("C", { blocked: null });
+    await unpin("B");
+    await t.notifier.tick();
+    await pin("B");
+    await t.notifier.tick();
+    expect(t.sent.slice(3).map(n => n.text.split("\n")[0])).toEqual(["✅ C available again"]);
+  });
+
+  test("other blocked kinds and a quota without a reset time", async () => {
+    await pin("B"); await pin("C"); await pin("D");
+    const t = setup({ publicUrl: null });
+    await t.notifier.tick();
+    const since = new Date(Date.now() - MIN).toISOString();
+    await usage("B", { blocked: { reason: "billing", message: "card declined", since } });
+    await usage("C", { blocked: { reason: "rate_limit", message: "slow down", since } });
+    await usage("D", { blocked: { reason: "quota", message: "quota", since } });
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.text)).toEqual(["⛔ B unavailable: billing problem", "⛔ C unavailable: rate limited", "⏳ D quota reached"]);
+  });
+});
+
+describe("Notifier rules", () => {
+  test("no backlog replay on start; timed conditions that already hold do fire", async () => {
+    await pin("B");
+    await fail("old-1", "B", "old failure");
+    await broker.dispatch(A, "reply", { body: "old message" });
+    await assign("old-f", "C", true);
+    const t = setup();
+    await t.notifier.tick();
+    expect(t.sent).toEqual([]);
+    t.clock.at += 31 * MIN;
+    await t.notifier.tick();
+    // C has the forced ticket queued and is offline: that is a current condition too.
+    expect(t.sent.map(n => n.event)).toEqual(["worker_offline", "unacked_result"]);
+  });
+
+  test("each toggle off sends nothing", async () => {
+    const off = Object.fromEntries(["ticket_failed", "operator_message", "worker_availability", "assign_forced", "long_running",
+      "unacked_result", "worker_offline"].map(name => [name, { enabled: false }]));
+    await pin("B"); await pin("C");
+    const t = setup({ settings: { events: off } });
+    await t.notifier.tick();
+    await fail("x-1", "B", "bad");
+    await broker.dispatch(A, "reply", { body: "hello" });
+    await assign("x-f", "D", true);
+    await assign("x-l", "C"); await claim("x-l", "C");
+    await usage("B", { blocked: { reason: "credits", message: "none", since: new Date().toISOString() } });
+    await unpin("C");
+    await t.notifier.tick();
+    t.clock.at += 24 * 60 * MIN;
+    await t.notifier.tick();
+    t.clock.at += 24 * 60 * MIN;
+    await t.notifier.tick();
+    expect(t.sent).toEqual([]);
+    // Switched on again, the timed conditions that still hold are reported.
+    t.settings.value = {};
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.event).sort()).toEqual(["long_running", "unacked_result", "worker_offline", "worker_offline"]);
+    expect(t.sent.filter(n => n.event === "worker_offline").map(n => n.key.split(":")[1]).sort()).toEqual(["C", "D"]);
+  });
+
+  test("each event toggles alone", async () => {
+    await pin("B");
+    const t = setup({ settings: { events: { ticket_failed: { enabled: false } } } });
+    await t.notifier.tick();
+    await fail("y-1", "B", "bad");
+    await broker.dispatch(A, "reply", { body: "hello" });
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.event)).toEqual(["operator_message"]);
+  });
+
+  test("thresholds are re-read each tick", async () => {
+    await pin("B");
+    await assign("th-1", "B"); await claim("th-1", "B");
+    const t = setup({ settings: { events: { long_running: { minutes: 120 } } } });
+    const claimed = (await ticketRow("th-1")).claimed_at as Date;
+    t.clock.at = claimed.getTime() + 61 * MIN;
+    await t.notifier.tick();
+    expect(t.sent).toEqual([]);
+    t.settings.value = { events: { long_running: { minutes: 60 } } };
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.text.split("\n")[0])).toEqual(["🐢 Ticket th-1 running for 61 min on B"]);
+  });
+
+  test("invalid settings are logged and the last good ones kept", async () => {
+    await pin("B");
+    const t = setup({ settings: { events: { ticket_failed: { enabled: false } } } });
+    await t.notifier.tick();
+    t.settings.value = { bogus: true };
+    await fail("s-1", "B", "bad");
+    await t.notifier.tick();
+    expect(t.sent).toEqual([]);
+    expect(t.logs).toContain("Notifier settings failed: Error");
+  });
+
+  test("cooldown: the same key at most once per cooldown_minutes, seeded from lastSent", async () => {
+    await pin("B");
+    const since = new Date(Date.now() - MIN).toISOString();
+    const t = setup({ settings: { cooldown_minutes: 30 } });
+    await t.notifier.tick();
+    const blocked = { blocked: { reason: "credits", message: "none", since } };
+    await usage("B", blocked);
+    await t.notifier.tick();
+    await usage("B", { blocked: null });
+    await t.notifier.tick();
+    // Flapping back to the same blocked state within the cooldown: the same key, not sent again.
+    await usage("B", blocked);
+    t.clock.at += 10 * MIN;
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.text.split("\n")[0])).toEqual(["⛔ B unavailable: out of credits", "✅ B available again"]);
+    await usage("B", { blocked: null });
+    await t.notifier.tick();
+    await usage("B", blocked);
+    t.clock.at += 31 * MIN;
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.key)).toEqual([`avail:B:credits:${since}`, `avail:B:ok:${since}`, `avail:B:credits:${since}`]);
+    expect(t.lastSent.get(`avail:B:credits:${since}`)).toBe(t.clock.at);
+  });
+
+  test("a key in lastSent (the delivery log) is not sent again", async () => {
+    await pin("B");
+    await assign("ls-1", "B"); await claim("ls-1", "B");
+    const claimed = (await ticketRow("ls-1")).claimed_at as Date;
+    const key = `long:ls-1:${claimed.toISOString()}`;
+    const now = claimed.getTime() + 2 * 60 * MIN;
+    const t = setup({ lastSent: new Map([[key, now - 90 * MIN]]) });
+    t.clock.at = now;
+    await t.notifier.tick();
+    t.clock.at += 60 * MIN;
+    await t.notifier.tick();
+    expect(t.sent).toEqual([]);
+  });
+
+  test("the per-minute cap, then one summary when the minute ends", async () => {
+    await pin("B");
+    const t = setup({ settings: { max_per_minute: 3 } });
+    await t.notifier.tick();
+    for (let i = 0; i < 5; i++) await fail(`cap-${i}`, "B", `bad ${i}`);
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.key.split(":")[1])).toEqual(["cap-0", "cap-1", "cap-2"]);
+    t.clock.at += 30_000;
+    await fail("cap-5", "B", "bad 5");
+    await t.notifier.tick();
+    expect(t.sent.length).toBe(3);
+    t.clock.at += 30_000;
+    await fail("cap-6", "B", "bad 6");
+    await t.notifier.tick();
+    expect(t.sent.slice(3).map(n => [n.event, n.text])).toEqual([
+      ["summary", `📦 3 more notifications suppressed (limit 3/min)\n${URL_}/dashboard/`],
+      ["ticket_failed", `❌ Ticket cap-6 failed on B: bad 6\n${URL_}/dashboard/#tickets/cap-6`],
+    ]);
+    expect(t.sent[3].key).toMatch(/^summary:\d+$/);
+    // The summary does not count toward the cap: two more fit in this minute.
+    await fail("cap-7", "B", "bad 7"); await fail("cap-8", "B", "bad 8"); await fail("cap-9", "B", "bad 9");
+    await t.notifier.tick();
+    expect(t.sent.slice(5).map(n => n.key.split(":")[1])).toEqual(["cap-7", "cap-8"]);
+  });
+
+  test("a deliver that throws is logged and does not stop the loop", async () => {
+    await pin("B");
+    let calls = 0;
+    const sent: Notice[] = [];
+    const t = setup({ deliver: async n => {
+      calls++;
+      if (calls === 1) throw new Error(`fetch https://api.telegram.org/bot123456789:${"A".repeat(35)}/sendMessage failed`);
+      sent.push(n);
+    } });
+    await t.notifier.tick();
+    await fail("d-1", "B", "first");
+    await fail("d-2", "B", "second");
+    await t.notifier.tick();
+    await fail("d-3", "B", "third");
+    await t.notifier.tick();
+    expect(sent.map(n => n.key.split(":")[1])).toEqual(["d-2", "d-3"]);
+    expect(t.logs).toEqual(["Notifier delivery of ticket_failed failed: Error"]);
+    expect(t.lastSent.has(`failed:d-1:${(await ticketRow("d-1")).finished_at.toISOString()}`)).toBe(false);
+  });
+
+  test("a database error is logged, and the next tick works", async () => {
+    await pin("B");
+    const t = setup();
+    await t.notifier.tick();
+    const original = broker.workerList.bind(broker);
+    broker.workerList = async () => { throw new TypeError("boom"); };
+    await fail("e-1", "B", "bad");
+    await t.notifier.tick();
+    expect(t.logs).toEqual(["Notifier availability failed: TypeError"]);
+    expect(t.sent.map(n => n.event)).toEqual(["ticket_failed"]);
+    broker.workerList = original;
+    await t.notifier.tick();
+  });
+
+  test("a failed scan step forgets no handled condition", async () => {
+    await pin("B");
+    await assign("pf-1", "B");
+    await unpin("B");
+    const t = setup();
+    await t.notifier.tick();
+    t.clock.at += 6 * MIN;
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.event)).toEqual(["worker_offline"]);
+    const original = broker.workerList.bind(broker);
+    broker.workerList = async () => { throw new TypeError("boom"); };
+    t.clock.at += 31 * MIN;
+    await t.notifier.tick();
+    broker.workerList = original;
+    await t.notifier.tick();
+    expect(t.sent.length).toBe(1);
+  });
+
+  test("secrets are redacted in every free-text part, and texts stay within 1000 characters", async () => {
+    await pin("B");
+    const env = { OPENAI_API_KEY: "sk-live-0123456789abcdef", TICKET_DB: "postgres://u:pw-secret@db/x" };
+    const t = setup({ env });
+    await t.notifier.tick();
+    await fail("sec-1", "B", "Failed with Bearer abc123 and postgres://u:pw-secret@db/x");
+    await broker.dispatch(A, "reply", { body: "the key is eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln ok" });
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.text.split("\n")[0])).toEqual([
+      "❌ Ticket sec-1 failed on B: Failed with Bearer [redacted] and [redacted]",
+      "💬 A: the key is [redacted] ok",
+    ]);
+    const id = "L" + "x".repeat(79);
+    await fail(id, "B", "r".repeat(30));
+    await t.notifier.tick();
+    const last = t.sent.at(-1)!;
+    expect(Array.from(last.text).length).toBeLessThanOrEqual(NOTICE_MAX);
+    expect(last.text.endsWith(`#tickets/${id}`)).toBe(true);
+  });
+
+  test("no link when publicUrl is null", async () => {
+    await pin("B");
+    const t = setup({ publicUrl: null });
+    await t.notifier.tick();
+    await fail("n-1", "B", "bad");
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.text)).toEqual(["❌ Ticket n-1 failed on B: bad"]);
+  });
+
+  test("start scans on the interval and wakes early on bus events; stop ends both", async () => {
+    await pin("B");
+    const sent: Notice[] = [];
+    const notifier = new Notifier({ sql, broker, publicUrl: null, settings: async () => DEFAULT_NOTIFY_SETTINGS,
+      deliver: async n => { sent.push(n); }, intervalMs: 60_000, wakeMs: 20, log: () => {} });
+    await notifier.start();
+    await fail("w-1", "B", "woken");
+    const end = Date.now() + 5000;
+    while (!sent.length && Date.now() < end) await Bun.sleep(10);
+    expect(sent.map(n => n.text)).toEqual(["❌ Ticket w-1 failed on B: woken"]);
+    notifier.stop();
+    await fail("w-2", "B", "after stop");
+    await Bun.sleep(200);
+    expect(sent.length).toBe(1);
+  });
+});
