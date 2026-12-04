@@ -65,7 +65,7 @@ function setup(options: { publicUrl?: string | null; settings?: unknown; lastSen
 const A = { actor: "A" };
 /** A stand-in for a connected watcher's socket. */
 function fakeSocket(actor: string, session: string) {
-  return { data: { actor, session, client: "claude-channel", account: null, sent: new Set<number>(), replaying: false, backlog: [] },
+  return { data: { actor, session, client: "claude-channel", account: null, capabilities: new Set<string>(), sent: new Set<number>(), replaying: false, backlog: [] },
     readyState: 1, send: (text: string) => text.length, close() {} } as any;
 }
 const sessions = new Map<string, string>();
@@ -645,5 +645,106 @@ describe("Notifier rules", () => {
     await fail("w-2", "B", "after stop");
     await Bun.sleep(200);
     expect(sent.length).toBe(1);
+  });
+});
+
+describe("delivery outcomes", () => {
+  type Counts = { sent: number; failed: number };
+  /** A deliver whose outcome the test sets: counts, or a throw. */
+  function scripted(outcome: { value: Counts | "throw" }, sent: Notice[]) {
+    return async (n: Notice) => {
+      if (outcome.value === "throw") throw new Error("down");
+      if (outcome.value.sent > 0) sent.push(n);
+      return outcome.value;
+    };
+  }
+
+  test("{sent: 0, failed: 0} (no bot or recipients) records nothing; a timed condition fires once recipients exist", async () => {
+    await pin("B");
+    const sent: Notice[] = [];
+    const outcome = { value: { sent: 0, failed: 0 } as Counts | "throw" };
+    const t = setup({ deliver: scripted(outcome, sent), settings: { events: { long_running: { minutes: 1 } } } });
+    await t.notifier.tick();
+    await fail("n-1", "B", "broken");
+    await assign("n-2", "B"); await claim("n-2", "B");
+    t.clock.at += 2 * MIN;
+    await t.notifier.tick();
+    expect(t.lastSent.size).toBe(0);
+    // The cap does not count them either.
+    expect((t.notifier as any).sentTimes).toEqual([]);
+    outcome.value = { sent: 1, failed: 0 };
+    t.clock.at += 1000;
+    await t.notifier.tick();
+    // The failure was an event (gone); the long-running ticket is a condition that still holds.
+    expect(sent.map(n => n.key.split(":").slice(0, 2).join(":"))).toEqual(["long:n-2"]);
+    expect([...t.lastSent.keys()].map(k => k.split(":")[0])).toEqual(["long"]);
+  });
+
+  test("Telegram down (sent 0, failed > 0, or a throw): retried after 5 minutes, then recorded; given up after the cooldown", async () => {
+    await pin("B");
+    const sent: Notice[] = [];
+    const outcome = { value: { sent: 0, failed: 2 } as Counts | "throw" };
+    const t = setup({ deliver: scripted(outcome, sent), settings: { cooldown_minutes: 30,
+      events: { unacked_result: { enabled: false }, long_running: { enabled: false } } } });
+    await t.notifier.tick();
+    await fail("r-1", "B", "broken");
+    await t.notifier.tick();
+    expect(t.lastSent.size).toBe(0);
+    t.clock.at += 4 * MIN;
+    outcome.value = { sent: 1, failed: 1 };
+    await t.notifier.tick();
+    expect(sent).toEqual([]);
+    t.clock.at += 1 * MIN + 1000;
+    await t.notifier.tick();
+    expect(sent.map(n => n.key.split(":")[1])).toEqual(["r-1"]);
+    expect(t.lastSent.size).toBe(1);
+    // Sent once: no further retries.
+    t.clock.at += 6 * MIN;
+    await t.notifier.tick();
+    expect(sent).toHaveLength(1);
+
+    // Still down: tried every 5 minutes until the cooldown has passed, then dropped.
+    outcome.value = "throw";
+    await fail("r-2", "B", "broken");
+    await t.notifier.tick();
+    let attempts = 0;
+    const deliver = (t.notifier as any).options.deliver;
+    (t.notifier as any).options.deliver = async (n: Notice) => { if (n.key.startsWith("failed:r-2:")) attempts++; return deliver(n); };
+    for (let i = 0; i < 10; i++) { t.clock.at += 5 * MIN + 1000; await t.notifier.tick(); }
+    expect(attempts).toBe(5);
+    expect((t.notifier as any).retries.size).toBe(0);
+  });
+
+  test("a retry counts toward the per-minute cap, and an offline retry is dropped once the worker is back", async () => {
+    await pin("B");
+    await assign("o-1", "B");
+    const sent: Notice[] = [];
+    const outcome = { value: { sent: 0, failed: 1 } as Counts | "throw" };
+    const t = setup({ deliver: scripted(outcome, sent), settings: { events: { worker_offline: { minutes: 5 } }, max_per_minute: 1 } });
+    await t.notifier.tick();
+    disconnect("B");
+    t.clock.at += 6 * MIN;
+    await t.notifier.tick();
+    await fail("c-1", "B", "x");
+    await fail("c-2", "B", "y");
+    outcome.value = { sent: 1, failed: 0 };
+    t.clock.at += 6 * MIN;
+    await t.notifier.tick();
+    // The offline notice is retried first (while B is still offline), the cap holds the rest back.
+    expect(sent.map(n => n.key.split(":")[0])).toEqual(["offline"]);
+    expect((t.notifier as any).suppressed).toBeGreaterThan(0);
+
+    const u = setup({ deliver: scripted(outcome, sent), settings: { events: { worker_offline: { minutes: 5 } } } });
+    sent.length = 0;
+    outcome.value = { sent: 0, failed: 1 };
+    await u.notifier.tick();
+    u.clock.at += 6 * MIN;
+    await u.notifier.tick();
+    await pin("B");
+    outcome.value = { sent: 1, failed: 0 };
+    u.clock.at += 6 * MIN;
+    await u.notifier.tick();
+    expect(sent).toEqual([]);
+    expect((u.notifier as any).retries.size).toBe(0);
   });
 });

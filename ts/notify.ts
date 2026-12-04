@@ -82,6 +82,12 @@ export const NOTICE_MAX = 1000;
 /** Free text taken from a result or a message: its first line, at most this long. */
 const LINE_MAX = 120;
 const MINUTE_MS = 60_000;
+/** A notice no recipient could take (Telegram down) is tried again after this long, within its cooldown. */
+export const RETRY_AFTER_MS = 5 * MINUTE_MS;
+/** At most this many notices wait for a retry; the oldest is dropped first. */
+const MAX_RETRIES = 100;
+/** Keys of conditions that hold over time; a retry is dropped once the condition ended. */
+const TIMED_KEY = /^(offline|long|unacked):/;
 /** Events and messages are re-read this many ids back, for transactions that commit out of id order. */
 const LOOKBACK_IDS = 200;
 const BLOCKED_KINDS = new Set(["credits", "billing", "quota", "rate_limit"]);
@@ -183,6 +189,8 @@ export class Notifier {
   /** Offline notices delivered for a period that has not ended (offline:<worker>:<since>). */
   private offlineSent = new Set<string>();
   private sentTimes: number[] = [];
+  /** Notices to try again (Telegram took none of them), by key. */
+  private retries = new Map<string, { notice: Notice; due: number; giveUpAt: number }>();
   private suppressed = 0;
   private suppressedSince = 0;
   private lastSettings: NotifySettings = structuredClone(DEFAULT_NOTIFY_SETTINGS) as NotifySettings;
@@ -282,6 +290,8 @@ export class Notifier {
     // Conditions that ended (finished, acked, back online) or are switched off are forgotten; the
     // cooldown still holds their keys. After a failed step nothing is forgotten.
     if (!failed) for (const key of this.handled) if (!this.active.has(key)) this.handled.delete(key);
+    // Older notices first: due retries go before this scan's new ones.
+    notices.unshift(...this.dueRetries(notices, now, failed));
     for (const notice of notices) await this.send(notice, settings, now);
     this.prune(settings, now);
   }
@@ -460,10 +470,44 @@ export class Notifier {
       return;
     }
     this.sentTimes.push(now);
-    if (await this.deliver(notice)) {
+    const outcome = await this.deliver(notice);
+    if (outcome === "sent") {
+      this.retries.delete(notice.key);
       this.lastSent.set(notice.key, now);
       if (notice.key.startsWith("offline:")) this.offlineSent.add(notice.key);
+    } else if (outcome === "none") {
+      // No bot or no recipients: nothing went out, so neither the cap nor the cooldown counts it,
+      // and a timed condition may fire once recipients exist.
+      this.sentTimes.pop();
+      this.retries.delete(notice.key);
+      this.handled.delete(notice.key);
+    } else {
+      // Telegram took it nowhere: try again after RETRY_AFTER_MS, until the cooldown would have passed.
+      const giveUpAt = this.retries.get(notice.key)?.giveUpAt
+        ?? now + Math.max(settings.cooldown_minutes * MINUTE_MS, 3 * RETRY_AFTER_MS);
+      this.retries.delete(notice.key);
+      if (now + RETRY_AFTER_MS < giveUpAt) this.retries.set(notice.key, { notice, due: now + RETRY_AFTER_MS, giveUpAt });
+      while (this.retries.size > MAX_RETRIES) this.retries.delete(this.retries.keys().next().value!);
     }
+  }
+
+  /**
+   * Retries that are due and not already among this scan's notices. A timed condition that no
+   * longer holds is dropped (a worker back online gets no stale offline notice); after a failed
+   * step, when that is unknown, such retries wait.
+   */
+  private dueRetries(current: Notice[], now: number, failedStep: boolean): Notice[] {
+    const keys = new Set(current.map(n => n.key));
+    const due: Notice[] = [];
+    for (const [key, retry] of this.retries) {
+      if (now >= retry.giveUpAt) { this.retries.delete(key); continue; }
+      if (TIMED_KEY.test(key) && !this.active.has(key)) {
+        if (!failedStep) this.retries.delete(key);
+        continue;
+      }
+      if (retry.due <= now && !keys.has(key)) due.push(retry.notice);
+    }
+    return due;
   }
 
   /** After a minute of suppression, one summary of what the cap held back (it does not count toward the cap). */
@@ -475,13 +519,20 @@ export class Notifier {
       text: compose(`📦 ${count} more notification${count === 1 ? "" : "s"} suppressed (limit ${settings.max_per_minute}/min)`, this.link()) });
   }
 
-  private async deliver(notice: Notice): Promise<boolean> {
+  /**
+   * "sent" when at least one recipient got it (or deliver reports no counts), "none" for
+   * {sent: 0, failed: 0} (no bot or no recipients), "failed" when every recipient failed or deliver threw.
+   */
+  private async deliver(notice: Notice): Promise<"sent" | "none" | "failed"> {
     try {
-      await this.options.deliver(notice);
-      return true;
+      const result = await this.options.deliver(notice) as { sent?: unknown; failed?: unknown } | undefined;
+      if (result && typeof result.sent === "number" && typeof result.failed === "number") {
+        return result.sent > 0 ? "sent" : result.failed > 0 ? "failed" : "none";
+      }
+      return "sent";
     } catch (error) {
       this.fail(`delivery of ${notice.event}`, error);
-      return false;
+      return "failed";
     }
   }
 

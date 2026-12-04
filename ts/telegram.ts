@@ -11,10 +11,9 @@ import { RequestError, digest, isObject, storableText } from "./auth";
 import type { Sql } from "./db";
 import { iso } from "./db";
 
-/** The notifier's settings. ts/notify.ts owns the real type; until then any JSON object. */
-export type NotifySettings = Record<string, unknown>;
-/** One notification (the contract with ts/notify.ts). */
-export type Notice = { key: string; event: string; text: string };
+import type { Notice, NotifySettings } from "./notify";
+
+export type { Notice, NotifySettings };
 export type SendResult = { sent: number; failed: number };
 
 export const DEFAULT_API_BASE = "https://api.telegram.org";
@@ -202,7 +201,7 @@ export type TelegramOptions = {
   file?: TelegramFileConfig | null;
   /** The broker's --public-url (an origin), for the dashboard link of the test notice. */
   publicUrl?: string | null;
-  /** Integration passes normalizeNotifySettings from ts/notify.ts; it throws Error for a 400. */
+  /** The broker passes normalizeNotifySettings (ts/notify.ts); it throws Error for a 400. Default: a JSON-object check. */
   normalizeSettings?: (input: unknown) => NotifySettings;
   api?: BotApiOptions;
   now?: () => number;
@@ -213,7 +212,7 @@ export type TelegramOptions = {
 
 function defaultNormalize(input: unknown): NotifySettings {
   if (!isObject(input)) throw new Error("settings must be a JSON object");
-  return input;
+  return input as NotifySettings;
 }
 
 type Bot = { token: string; bot_id: number | null; bot_username: string | null; source: "dashboard" | "file" };

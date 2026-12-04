@@ -8,6 +8,7 @@ import { handleMcp } from "./mcp";
 import { migrateSqlite } from "./migrate-sqlite";
 import { readUsage } from "./usage";
 import { OAuthServer, SCOPE, validPublicUrl } from "./oauth";
+import { Notifier, normalizeNotifySettings } from "./notify";
 import { TelegramService, type TelegramFileConfig, readTelegramConfig } from "./telegram";
 
 type RemoteOptions = {
@@ -42,8 +43,14 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     setInterval(() => oauth.purge().catch(() => console.error("OAuth purge failed")), 60 * 60 * 1000).unref();
   }
   // Telegram delivery never blocks a broker operation: sends run outside requests (except the test send).
-  const telegram = new TelegramService(sql, { file: remote.telegramFile ?? null, publicUrl: remote.publicUrl ?? null });
+  const telegram = new TelegramService(sql, { file: remote.telegramFile ?? null, publicUrl: remote.publicUrl ?? null,
+    normalizeSettings: normalizeNotifySettings });
   await telegram.start();
+  // The notifier's cooldown survives restarts through the delivery log (successful sends only).
+  const notifier = new Notifier({ sql, broker, publicUrl: remote.publicUrl ?? null, coordinatorLabel: remote.coordinatorLabel,
+    settings: () => telegram.settings(), deliver: notice => telegram.sendNotice(notice),
+    lastSent: await telegram.recentKeys(Date.now() - 7 * 24 * 3600e3) });
+  await notifier.start();
   const dashboard = new Dashboard(broker, limiter, remote.publicUrl?.startsWith("https:") ?? false, undefined,
     { coordinatorLabel: remote.coordinatorLabel, telegram });
   const allowedOrigins = new Set([...(oauth ? [oauth.issuer] : []), ...remote.allowOrigins]);
@@ -158,6 +165,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   const info = socket ? lstatSync(socket) : undefined;
   if (socket) chmodSync(socket, 0o600);
   async function shutdown() {
+    notifier.stop();
     await telegram.stop();
     await app.stop(true);
     brokerLock.release();

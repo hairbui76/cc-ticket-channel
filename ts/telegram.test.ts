@@ -9,6 +9,7 @@ import {
   BotApi, CONNECTED_TEXT, LOG_KEEP_ROWS, PAIRING_TTL_MS, TEST_TEXT, TelegramError, TelegramService,
   chatTitle, readTelegramConfig, redact, startCode, tokenHint,
 } from "./telegram";
+import { DEFAULT_NOTIFY_SETTINGS, normalizeNotifySettings } from "./notify";
 import { FakeTelegram, reply } from "./testing/fake-telegram";
 import { createTestDatabase, dropTestDatabase, freePort, root } from "./testing";
 
@@ -25,7 +26,7 @@ const services: TelegramService[] = [];
 
 function service(options: ConstructorParameters<typeof TelegramService>[1] = {}) {
   const tg = new TelegramService(sql, { api: { base: fake.base, backoffMs: 1, sleep: async ms => { sleeps.push(ms); } },
-    pollRetryMs: 20, log: line => logs.push(line), ...options });
+    pollRetryMs: 20, normalizeSettings: normalizeNotifySettings, log: line => logs.push(line), ...options });
   services.push(tg);
   return tg;
 }
@@ -180,16 +181,12 @@ describe("token and settings", () => {
   });
 
   test("settings: defaults, normalized PUT, 400", async () => {
-    const normalizeSettings = (input: unknown) => {
-      if (typeof input !== "object" || input === null || Array.isArray(input)) throw new Error("settings must be an object");
-      const extra = Object.keys(input).filter(k => k !== "cooldown_minutes");
-      if (extra.length) throw new Error(`Unknown setting: ${extra[0]}`);
-      return { cooldown_minutes: 30, ...input };
-    };
-    const tg = service({ normalizeSettings });
-    expect(await tg.settings()).toEqual({ cooldown_minutes: 30 });
-    expect(await tg.putSettings({ cooldown_minutes: 5 })).toEqual({ cooldown_minutes: 5 });
-    expect(await tg.settings()).toEqual({ cooldown_minutes: 5 });
+    const tg = service();
+    expect(await tg.settings()).toEqual(DEFAULT_NOTIFY_SETTINGS);
+    const five = { ...DEFAULT_NOTIFY_SETTINGS, cooldown_minutes: 5 };
+    expect(await tg.putSettings({ cooldown_minutes: 5 })).toEqual(five);
+    expect(await tg.settings()).toEqual(five);
+    await expect(tg.putSettings({ max_per_minute: 61 })).rejects.toMatchObject({ status: 400 });
     await expect(tg.putSettings({ nope: 1 })).rejects.toMatchObject({ status: 400, message: "Unknown setting: nope" });
     await expect(tg.putSettings([])).rejects.toMatchObject({ status: 400 });
     expect((await tg.view()).settings_source).toBe("dashboard");
@@ -392,7 +389,7 @@ describe("--telegram-config", () => {
     await waitFor(async () => (await tg.view()).telegram.bot_username === "TicketTestBot");
     const view = await tg.view();
     expect(view.telegram).toMatchObject({ configured: true, source: "file", token_hint: tokenHint(TOKEN), last_error: null });
-    expect(view.settings).toEqual({ cooldown_minutes: 3 });
+    expect(view.settings).toEqual({ ...DEFAULT_NOTIFY_SETTINGS, cooldown_minutes: 3 });
     expect(view.settings_source).toBe("file");
     expect(view.recipients.map(r => [r.title, r.source])).toEqual([["paired", "dashboard"], ["chat 1001", "file"], ["chat -1002", "file"]]);
     await expect(tg.setToken(OTHER)).rejects.toMatchObject({ status: 409 });
@@ -477,7 +474,7 @@ describe("/api/notifications routes", () => {
   test("every route end to end; Telegram failures never break the API", async () => {
     let view = await call("GET", "/api/notifications");
     expect(view).toEqual({ telegram: { configured: false, bot_username: null, token_hint: null, source: null, polling: false, last_error: null },
-      recipients: [], settings: {}, settings_source: "dashboard", pairing: null });
+      recipients: [], settings: DEFAULT_NOTIFY_SETTINGS, settings_source: "dashboard", pairing: null });
     await call("POST", "/api/notifications/pairing", undefined, 409);
     await call("POST", "/api/notifications/test", undefined, 409);
     expect((await call("PUT", "/api/notifications/token", { token: "garbage" }, 400)).error).toBeString();
@@ -492,9 +489,11 @@ describe("/api/notifications routes", () => {
     await waitFor(async () => (await call("GET", "/api/notifications")).recipients.length === 1);
     const [recipient] = (await call("GET", "/api/notifications")).recipients;
     expect(recipient).toMatchObject({ title: "Owner", chat_type: "private", source: "dashboard" });
-    expect(await call("PUT", "/api/notifications/settings", { settings: { a: 1 } })).toEqual({ a: 1 });
+    const quiet = { ...DEFAULT_NOTIFY_SETTINGS, cooldown_minutes: 7 };
+    expect(await call("PUT", "/api/notifications/settings", { settings: { cooldown_minutes: 7 } })).toEqual(quiet);
+    expect((await call("PUT", "/api/notifications/settings", { settings: { a: 1 } }, 400)).error).toBe("Unknown setting: a");
     await call("PUT", "/api/notifications/settings", { settings: 5 }, 400);
-    expect((await call("GET", "/api/notifications")).settings).toEqual({ a: 1 });
+    expect((await call("GET", "/api/notifications")).settings).toEqual(quiet);
     expect(await call("POST", "/api/notifications/test")).toEqual({ sent: 1, failed: 0 });
     expect(fake.sent().at(-1)!.params.text).toBe(`${TEST_TEXT}\n${base}/dashboard/`);
     // Telegram refusing every send: the test reports it, the rest of the API is untouched.
@@ -520,7 +519,7 @@ describe("/api/notifications routes", () => {
     await call("POST", "/api/notifications/test");
     const sse = await fetch(base + "/api/stream", { headers: { cookie } });
     const reader = sse.body!.getReader();
-    await call("PUT", "/api/notifications/settings", { settings: { b: 2 } });
+    await call("PUT", "/api/notifications/settings", { settings: { max_per_minute: 2 } });
     const first = new TextDecoder().decode((await reader.read()).value);
     await reader.cancel();
     const secret = TOKEN.split(":")[1];
