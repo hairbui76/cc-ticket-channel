@@ -5,6 +5,7 @@ import type { ServerWebSocket } from "bun";
 import { Auth, Identity, RequestError, isObject, storableText } from "./auth";
 import { CodeEngine } from "./code-mode";
 import { SAMPLE_EVERY_MS, type Usage, type UsageReport } from "./usage";
+import { type Availability, availability } from "./availability";
 import {
   type Db, type Event, type Message, type Sql, type Status, type Ticket,
   TICKET_COLUMNS, eventRow, iso, messageRow, ticketRow,
@@ -104,7 +105,18 @@ export type SessionInfo = {
 export type Worker = {
   id: string; online: boolean; client: ClientKind | null; current_ticket: string | null;
   last_seen: string | null; session: SessionInfo | null; account: string | null; usage: Usage | null;
-};
+} & Availability;
+
+/** list_workers' compact usage: what a coordinator needs to choose a worker. */
+export function usageSummary(usage: Usage | null, now = Date.now()) {
+  if (!usage) return null;
+  return {
+    observed_at: usage.observed_at,
+    age_seconds: Math.max(0, Math.round((now - Date.parse(usage.observed_at)) / 1000)),
+    windows: usage.windows.map(({ id, label, used_percent, resets_at }) => ({ id, label, used_percent, resets_at })),
+    spend: usage.spend, blocked: usage.blocked ?? null,
+  };
+}
 
 type Push =
   | { type: "ticket"; delivery: Delivery }
@@ -302,7 +314,10 @@ export class Broker {
     if (!allTools.has(op)) throw new RequestError(404, "Unknown operation");
     if (op === "list_workers") {
       if (!lead) throw new RequestError(403, "Coordinator only");
-      return { workers: this.workers.map(id => ({ id, online: !!this.connected.get(id) })) };
+      const now = Date.now();
+      return { workers: (await this.workerList()).map(w => ({ id: w.id, online: w.online, account: w.account,
+        usage: usageSummary(w.usage, now), available: w.available, reason: w.reason, kind: w.kind, until: w.until,
+        since: w.since, warnings: w.warnings })) };
     }
     if (op === "list_tasks") {
       const limit = args.limit === undefined ? 30 : args.limit;
@@ -330,11 +345,23 @@ export class Broker {
         throw new RequestError(400, "Unknown worker ID");
       }
       const body = requiredText(args, "body", 8000);
+      if (args.force !== undefined && typeof args.force !== "boolean") throw new RequestError(400, "force must be a boolean");
+      // New work only goes to an available worker; force overrides on the operator's instruction.
+      // A retry of an existing ticket ID is answered as before, whatever the worker's state.
+      let forced: string | null = null;
+      if (!(await this.lookup(db, id))) {
+        const state = await this.availabilityOf(db, worker);
+        if (!state.available) {
+          if (args.force !== true) throw new RequestError(409, `worker unavailable: ${state.reason}`);
+          forced = state.reason;
+        }
+      }
       const [created] = await db.unsafe(
         `INSERT INTO tickets(id,worker,body) VALUES ($1,$2,$3) ON CONFLICT (id) DO NOTHING RETURNING ${TICKET_COLUMNS}`,
         [id, worker, body]);
       if (created) {
         await this.event(ctx, "assigned", by, id, { worker, body });
+        if (forced !== null) await this.event(ctx, "assign_forced", by, id, { worker, reason: forced, by });
         ctx.out.push({ type: "ticket", delivery: delivery({ id, worker, status: "queued" }) });
         return ticketRow(created);
       }
@@ -580,6 +607,8 @@ export class Broker {
           VALUES (${actor},${account},${observed},${report.data})`;
       }
       ctx.out.push({ type: "usage", actor, account, usage: usageRow(row) });
+      // The report may change the actor's availability: dashboards get the Worker (with it) at once.
+      ctx.out.push({ type: "presence", actor });
     });
     return { ok: true };
   }
@@ -620,12 +649,22 @@ export class Broker {
     return { ...current, online: false, last_seen: lastSeen, account };
   }
 
+  /** Availability of one actor right now, read inside the caller's transaction. */
+  async availabilityOf(db: Db, actor: string, now = Date.now()): Promise<Availability> {
+    const [pinRow] = await db`SELECT * FROM actor_sessions WHERE actor=${actor}`;
+    const [usageRow_] = await db`SELECT * FROM actor_usage WHERE actor=${actor}`;
+    const pin = pinRow ? this.sessionInfo(pinRow) : null;
+    const presence = this.presenceOf(actor, pin);
+    return availability({ online: presence.online, pinned: !!pin, usage: usageRow_ ? usageRow(usageRow_) : null,
+      lastSeen: presence.last_seen }, now);
+  }
+
   /** The dashboard's Worker shape for one actor (A included, for presence events). */
   async worker(id: string): Promise<Worker> {
     return (await this.workerList([id]))[0];
   }
 
-  async workerList(ids = this.workers): Promise<Worker[]> {
+  async workerList(ids = this.workers, now = Date.now()): Promise<Worker[]> {
     const running = await this.sql`SELECT DISTINCT ON (worker) worker, id FROM tickets WHERE status='running'
       ORDER BY worker, claimed_at DESC NULLS LAST, seq DESC`;
     const current = new Map<string, string>(running.map((r: any) => [r.worker, r.id]));
@@ -633,8 +672,10 @@ export class Broker {
     const pins = new Map<string, SessionInfo>((await this.sql`SELECT * FROM actor_sessions`).map((r: any) => [r.actor, this.sessionInfo(r, usage)]));
     return ids.map(id => {
       const p = this.presenceOf(id, pins.get(id) ?? null);
+      const latest = usage.get(id) ?? null;
       return { id, online: p.online, client: p.client, current_ticket: current.get(id) ?? null,
-        last_seen: p.last_seen, session: pins.get(id) ?? null, account: p.account, usage: usage.get(id) ?? null };
+        last_seen: p.last_seen, session: pins.get(id) ?? null, account: p.account, usage: latest,
+        ...availability({ online: p.online, pinned: pins.has(id), usage: latest, lastSeen: p.last_seen }, now) };
     });
   }
 

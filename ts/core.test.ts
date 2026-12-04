@@ -156,12 +156,14 @@ describe("Code Mode and the connection pool", () => {
 describe("connect replay", () => {
   test("live pushes wait for the replay: tickets, then pending messages, then live, no duplicates", async () => {
     const broker = new Broker(sql, auth);
+    // B's session is pinned but not connected yet: new work queues for it (it is not "offline").
+    const ws = fakeSocket("B");
+    await broker.pin("B", ws.data.session, "channel");
     for (let i = 0; i < 40; i++) {
       await broker.transaction(ctx => broker.operate(ctx, "A", "assign_task", { id: `rp-${i}`, worker: "B", body: "x" }));
     }
     const pending = [];
     for (let i = 0; i < 5; i++) pending.push((await broker.operatorMessage("B", `pending ${i}`, undefined)).message.id);
-    const ws = fakeSocket("B");
     broker.connected.set("B", ws as any);
     const opening = broker.opened(ws as any);
     // Live traffic while the replay runs.
@@ -327,6 +329,8 @@ describe("configured coordinator", () => {
     broker.connected.set("master", ws as any);
     await broker.opened(ws as any);
     const id = `cfg-${crypto.randomUUID().slice(0, 8)}`;
+    await broker.resetSession("master-codex");
+    await broker.pin("master-codex", crypto.randomUUID(), "codex");
     await broker.dispatch({ actor: "master", session: ws.data.session }, "assign_task", { id, worker: "master-codex", body: "x" });
     await expect(broker.dispatch({ actor: "B" }, "assign_task", { id: id + "-b", worker: "master-codex", body: "x" })).rejects.toThrow();
     await broker.dispatch({ actor: "master-codex" }, "claim_task", { id });
@@ -337,5 +341,60 @@ describe("configured coordinator", () => {
     expect((await broker.operatorMessage("master", "hello", null)).note).toBeNull();
     ws.close(1000);
     await broker.closed(ws as any);
+  });
+});
+
+describe("availability (pure)", () => {
+  test("every kind and warning, with an injected now", async () => {
+    const { availability, minute, STALE_USAGE_MS } = await import("./availability");
+    const now = Date.parse("2026-12-04T05:00:00Z");
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const window = (id: string, used_percent: number, resets_at: string | null = null) =>
+      ({ id, label: id, used_percent, resets_at, window_minutes: null });
+    const usage = (extra: any = {}) => ({ source: "codex-app-server" as const, plan: "pro", windows: [], spend: null, tokens: null,
+      blocked: null, observed_at: iso(now - 60_000), received_at: iso(now - 60_000), ...extra });
+    const up = { online: true, pinned: true };
+    expect(minute("2026-12-04T04:17:42.123Z")).toBe("2026-12-04T04:17Z");
+
+    // ok, with the warnings that do not block.
+    expect(availability({ ...up, usage: usage() }, now))
+      .toEqual({ available: true, reason: "ok", kind: "ok", until: null, since: null, warnings: [] });
+    expect(availability({ ...up, usage: null }, now).warnings).toEqual(["no usage data"]);
+    expect(availability({ ...up, usage: usage({ observed_at: iso(now - 7 * 3_600_000) }) }, now))
+      .toMatchObject({ available: true, warnings: ["usage stale (7h)"] });
+    expect(availability({ ...up, usage: usage({ observed_at: iso(now - STALE_USAGE_MS + 1000) }) }, now).warnings).toEqual([]);
+    const fable = availability({ ...up, usage: usage({ windows: [window("seven_day_fable", 100, "2026-12-09T00:00:00Z"), window("five_hour", 40)] }) }, now);
+    expect(fable).toMatchObject({ available: true, kind: "ok", warnings: ["fable quota 100% until 2026-12-09T00:00Z"] });
+
+    // offline: not connected and not pinned; pinned or connected is not offline.
+    expect(availability({ online: false, pinned: false, usage: usage(), lastSeen: "2026-12-04T01:00:00.000Z" }, now))
+      .toEqual({ available: false, reason: "offline", kind: "offline", until: null, since: "2026-12-04T01:00:00.000Z", warnings: [] });
+    expect(availability({ online: false, pinned: true, usage: usage() }, now).available).toBe(true);
+    expect(availability({ online: true, pinned: false, usage: usage() }, now).available).toBe(true);
+
+    // blocked: each reason, since from the report.
+    const since = "2026-12-04T04:17:30.000Z";
+    for (const [reason, words] of [["credits", "out of credits"], ["billing", "billing problem"], ["quota", "quota exhausted"], ["rate_limit", "rate limited"]]) {
+      expect(availability({ ...up, usage: usage({ blocked: { reason, message: "x", since } }) }, now))
+        .toMatchObject({ available: false, kind: reason, reason: `${words} since 2026-12-04T04:17Z`, since, until: null });
+    }
+
+    // quota: a non-Fable window at 100% that has not reset; until is its resets_at (the latest of several).
+    const q = availability({ ...up, usage: usage({ windows: [window("five_hour", 100, "2026-12-04T06:31:00Z"), window("seven_day", 40)] }) }, now);
+    expect(q).toMatchObject({ available: false, kind: "quota", reason: "quota five_hour 100% until 2026-12-04T06:31Z", until: "2026-12-04T06:31:00Z" });
+    const two = availability({ ...up, usage: usage({ windows: [window("five_hour", 100, "2026-12-04T06:31:00Z"), window("seven_day", 100, "2026-12-08T00:00:00Z")] }) }, now);
+    expect(two).toMatchObject({ kind: "quota", until: "2026-12-08T00:00:00Z", reason: "quota seven_day 100% until 2026-12-08T00:00Z" });
+    expect(availability({ ...up, usage: usage({ windows: [window("five_hour", 100, null)] }) }, now))
+      .toMatchObject({ available: false, kind: "quota", reason: "quota five_hour 100%", until: null });
+    // A window whose reset time has passed counts as reset; 99.9% is not full.
+    expect(availability({ ...up, usage: usage({ windows: [window("five_hour", 100, "2026-12-04T04:59:00Z")] }) }, now).available).toBe(true);
+    expect(availability({ ...up, usage: usage({ windows: [window("five_hour", 99.9, null)] }) }, now).available).toBe(true);
+
+    // Order: offline first, then blocked, then a full window; warnings still listed.
+    const all = usage({ blocked: { reason: "credits", message: "x", since }, windows: [window("five_hour", 100, null), window("seven_day_fable", 100, null)],
+      observed_at: iso(now - 8 * 3_600_000) });
+    expect(availability({ online: false, pinned: false, usage: all }, now)).toMatchObject({ kind: "offline",
+      warnings: ["usage stale (8h)", "fable quota 100%"] });
+    expect(availability({ ...up, usage: all }, now).kind).toBe("credits");
   });
 });

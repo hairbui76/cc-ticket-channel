@@ -72,6 +72,12 @@ async function tool(actor: string, op: string, args: unknown = {}, expected = 20
   return data;
 }
 
+/**
+ * The workers start their sessions: one /v1 call pins each, as a real watcher does when it starts.
+ * New assignments go only to workers that are connected or pinned (not "offline").
+ */
+async function present(...actors: string[]) { for (const actor of actors) await tool(actor, "list_tasks"); }
+
 type Watch = { next: (ms?: number) => Promise<any>; none: (ms?: number) => Promise<void>; close: () => Promise<void>; closed: Promise<number> };
 async function watch(actor: string, client = "claude-channel", extra: Record<string, string> = {}): Promise<Watch> {
   const queue: any[] = [];
@@ -114,6 +120,7 @@ const eventsFor = async (ticket: string) => (await api("GET", `/api/tickets/${ti
 
 describe("ticket transitions", () => {
   test("timestamps, events per transition and unchanged JSON shapes", async () => {
+    await present("B", "C", "D");
     const assigned = await tool("A", "assign_task", { id: "tr-1", worker: "B", body: "do it" });
     expect(assigned).toMatchObject({ id: "tr-1", worker: "B", body: "do it", status: "queued", result: null, acknowledged: 0, claimed_at: null });
     expect(typeof assigned.seq).toBe("number");
@@ -143,6 +150,7 @@ describe("ticket transitions", () => {
   });
 
   test("list_tasks is newest first by seq; workers see only their own", async () => {
+    await present("B", "C", "D");
     for (const id of ["ls-1", "ls-2", "ls-3"]) await tool("A", "assign_task", { id, worker: "C", body: "x" });
     const tasks = (await tool("A", "list_tasks", { limit: 3 })).tasks;
     expect(tasks.map((t: any) => t.id)).toEqual(["ls-3", "ls-2", "ls-1"]);
@@ -155,6 +163,7 @@ describe("ticket transitions", () => {
   });
 
   test("concurrent claims: exactly one wins", async () => {
+    await present("B", "C", "D");
     await tool("A", "assign_task", { id: "race-1", worker: "B", body: "race" });
     const claims = await Promise.all([1, 2, 3, 4].map(() => tool("B", "claim_task", { id: "race-1" })));
     expect(claims.filter(c => c.claimed_now).length).toBe(1);
@@ -162,6 +171,7 @@ describe("ticket transitions", () => {
   });
 
   test("Code Mode runs in one transaction and rolls back on failure", async () => {
+    await present("B", "C", "D");
     await tool("A", "execute", { code: 'ticket.call("assign_task", {id:"cm-rb",worker:"B",body:"x"}); throw 1;' }, 400);
     await tool("A", "get_task", { id: "cm-rb" }, 404);
     expect(await eventsFor("cm-rb").catch(() => [])).toEqual([]);
@@ -219,6 +229,7 @@ describe("session pins", () => {
 
 describe("operator chat", () => {
   test("reply stores a message, writes an event and validates input", async () => {
+    await present("B", "C", "D");
     await tool("A", "assign_task", { id: "rp-1", worker: "C", body: "x" });
     const r = await tool("C", "reply", { body: "On it", ticket_id: "rp-1" });
     expect(Object.keys(r).sort()).toEqual(["at", "id"]);
@@ -234,6 +245,7 @@ describe("operator chat", () => {
   });
 
   test("operator messages: live push, note to A, pending replay after ticket replays", async () => {
+    await present("B", "C", "D");
     await tool("A", "assign_task", { id: "msg-1", worker: "C", body: "work" });
     // C offline: the message stays pending; A online receives the note at once.
     const a = await watch("A");
@@ -275,6 +287,7 @@ describe("operator chat", () => {
   });
 
   test("stop: a stop event for codex-worker, a message for any other client, 409 unless running", async () => {
+    await present("B", "C", "D");
     await tool("A", "assign_task", { id: "stop-1", worker: "D", body: "x" });
     await api("POST", "/api/workers/D/stop", { ticket_id: "stop-1" }, 409);
     await tool("D", "claim_task", { id: "stop-1" });
@@ -287,6 +300,7 @@ describe("operator chat", () => {
     // A new session for D (a Claude watcher): the reset fails stop-1, so the next stop uses stop-2.
     sessions.D = crypto.randomUUID();
     expect((await api("POST", "/api/actors/D/reset-session")).failed_tickets).toEqual(["stop-1"]);
+    await present("D");
     await tool("A", "assign_task", { id: "stop-2", worker: "D", body: "x" });
     await tool("D", "claim_task", { id: "stop-2" });
     const channel = await watch("D", "claude-channel");
@@ -304,6 +318,7 @@ describe("operator chat", () => {
   });
 
   test("reset-session fails the actor's running tickets, pushes results to A and keeps queued ones", async () => {
+    await present("B", "C", "D");
     await tool("A", "assign_task", { id: "rs-run", worker: "C", body: "running" });
     await tool("A", "assign_task", { id: "rs-queued", worker: "C", body: "queued" });
     await tool("A", "assign_task", { id: "rs-other", worker: "B", body: "other worker" });
@@ -454,7 +469,7 @@ describe("usage reports", () => {
     const at = new Date().toISOString();
     expect((await post("B", { source: "claude-statusline", observed_at: at, windows: [{ ...window, extra: 1 }], rogue: true })).status).toBe(200);
     const [stored] = await sql`SELECT data FROM actor_usage WHERE actor='B'`;
-    expect(stored.data).toEqual({ source: "claude-statusline", plan: null, windows: [window], spend: null, tokens: null });
+    expect(stored.data).toEqual({ source: "claude-statusline", plan: null, windows: [window], spend: null, tokens: null, blocked: null });
   });
 
   test("Claude probe windows: seven_day_fable and unified_<claim> are accepted and stored as sent", async () => {
@@ -528,7 +543,10 @@ describe("usage reports", () => {
     const shared = accounts.filter((a: any) => a.account === "shared@example.com");
     expect(shared).toHaveLength(1);
     expect(shared[0]).toMatchObject({ actors: ["C", "D"], observed_at: new Date(now - 60_000).toISOString(), usage: { plan: "team" } });
-    for (const row of accounts) expect(Object.keys(row).sort()).toEqual(["account", "actors", "observed_at", "usage"]);
+    for (const row of accounts) {
+      expect(Object.keys(row).sort()).toEqual(["account", "actors", "available", "kind", "observed_at", "reason", "since",
+        "until", "usage", "warnings"]);
+    }
     // B reported without an account: its own row, after the named accounts.
     const b = accounts.find((a: any) => a.actors.includes("B"));
     expect(b.account).toBeNull();
@@ -609,6 +627,7 @@ describe("dashboard API", () => {
   });
 
   test("stored text rejects NUL and unpaired surrogates with 400", async () => {
+    await present("B", "C", "D");
     await tool("A", "assign_task", { id: "txt-1", worker: "B", body: "bad\u0000body" }, 400);
     await tool("A", "assign_task", { id: "txt-1", worker: "B", body: "lone \ud800 high" }, 400);
     await tool("A", "assign_task", { id: "txt-1", worker: "B", body: "lone \udc00 low" }, 400);
@@ -640,6 +659,7 @@ describe("dashboard API", () => {
   });
 
   test("tickets: create, filters, search, pagination, detail and ack", async () => {
+    await present("B", "C", "D");
     const created = await api("POST", "/api/tickets", { id: "dash-1", worker: "B", body: "Dashboard made 100% of this" });
     expect(created).toMatchObject({ id: "dash-1", status: "queued", acknowledged: 0 });
     expect((await eventsFor("dash-1"))[0]).toMatchObject({ kind: "assigned", actor: "operator" });
@@ -673,6 +693,7 @@ describe("dashboard API", () => {
   });
 
   test("overview: counts, workers, attention and throughput", async () => {
+    await present("B", "C", "D");
     await tool("A", "assign_task", { id: "ov-off", worker: "D", body: "x" });
     await tool("A", "assign_task", { id: "ov-long", worker: "B", body: "x" });
     await tool("B", "claim_task", { id: "ov-long" });
@@ -691,7 +712,8 @@ describe("dashboard API", () => {
     expect(o.counts.done_today).toBeGreaterThanOrEqual(1);
     expect(o.workers.map((w: any) => w.id)).toEqual(["B", "C", "D"]);
     const b = o.workers.find((w: any) => w.id === "B");
-    expect(Object.keys(b).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session", "usage"]);
+    expect(Object.keys(b).sort()).toEqual(["account", "available", "client", "current_ticket", "id", "kind", "last_seen", "online",
+      "reason", "session", "since", "until", "usage", "warnings"]);
     expect(b.current_ticket).toBeString();
     expect(b.session).toMatchObject({ actor: "B", kind: "channel" });
     const reasons = (id: string) => o.attention.filter((x: any) => x.ticket_id === id).map((x: any) => x.reason);
@@ -732,6 +754,7 @@ describe("dashboard API", () => {
   });
 
   test("SSE stream carries events, messages and presence", async () => {
+    await present("B", "C", "D");
     const controller = new AbortController();
     const response = await fetch(base + "/api/stream", { headers: { cookie }, signal: controller.signal });
     expect(response.headers.get("content-type")).toStartWith("text/event-stream");
@@ -858,5 +881,115 @@ describe("A key rotation", () => {
     expect((await fetch(base + "/api/me", { headers: { cookie: old } })).status).toBe(401);
     cookie = await signIn();
     expect((await fetch(base + "/api/me", { headers: { cookie } })).status).toBe(200);
+  });
+});
+
+describe("availability", () => {
+  // Reports here carry strictly increasing observed_at times: the broker ignores one older than the stored report.
+  let tick = Date.now();
+  const report = (actor: string, extra: Record<string, unknown> = {}) => fetch(base + "/v1/usage", { method: "POST",
+    headers: { authorization: "Bearer " + tokens[actor], "x-ticket-session": sessions[actor], "content-type": "application/json" },
+    body: JSON.stringify({ source: "codex-app-server", plan: "pro", observed_at: new Date(tick = Math.max(tick + 1000, Date.now())).toISOString(),
+      windows: [], ...extra }) });
+  const ahead = (ms: number) => new Date(Date.now() + ms).toISOString();
+  const since = new Date(Date.now() - 20 * 60_000).toISOString();
+  const credits = { reason: "credits", message: "Your workspace is out of credits. Add credits to continue.", since };
+  const workers = async () => Object.fromEntries((await tool("A", "list_workers")).workers.map((w: any) => [w.id, w]));
+  // Every test leaves D with a clean, newer report, so later tests can assign to it.
+  const clear = async () => expect((await report("D")).status).toBe(200);
+
+  test("usage blocked: accepted, stored, kept in the history; invalid shapes rejected", async () => {
+    const before = (await sql`SELECT count(*)::int AS n FROM usage_samples WHERE actor='D'`)[0].n;
+    expect((await report("D", { blocked: credits })).status).toBe(200);
+    const [stored] = await sql`SELECT data FROM actor_usage WHERE actor='D'`;
+    expect(stored.data.blocked).toEqual({ ...credits, since: new Date(since).toISOString() });
+    const [sample] = await sql`SELECT data FROM usage_samples WHERE actor='D' ORDER BY id DESC LIMIT 1`;
+    expect(sample.data.blocked.reason).toBe("credits");
+    expect((await sql`SELECT count(*)::int AS n FROM usage_samples WHERE actor='D'`)[0].n).toBeGreaterThan(before);
+    for (const blocked of [{ ...credits, reason: "broke" }, { ...credits, message: "two\nlines" }, { ...credits, message: "x".repeat(301) },
+      { ...credits, message: "" }, { ...credits, since: "yesterday" }, { ...credits, since: ahead(3_600_000) }, { reason: "credits", since },
+      "credits", [credits]]) {
+      const r = await report("D", { blocked });
+      expect({ blocked, status: r.status }).toEqual({ blocked, status: 400 });
+    }
+    expect((await report("D", { blocked: { ...credits, message: "y".repeat(300) } })).status).toBe(200);
+    // Each report is a full snapshot: null (or absent) clears it.
+    expect((await report("D", { blocked: null })).status).toBe(200);
+    expect((await sql`SELECT data FROM actor_usage WHERE actor='D'`)[0].data.blocked).toBeNull();
+    await clear();
+  });
+
+  test("list_workers carries account, usage summary and availability; overview and accounts carry availability", async () => {
+    await present("B");
+    expect((await report("D", { windows: [{ id: "five_hour", label: "5 hours", used_percent: 100, resets_at: ahead(3_600_000), window_minutes: 300 },
+      { id: "seven_day_fable", label: "7 days · Fable", used_percent: 100, resets_at: ahead(86_400_000), window_minutes: 10080 }] })).status).toBe(200);
+    const listed = await workers();
+    expect(Object.keys(listed.D).sort()).toEqual(["account", "available", "id", "kind", "online", "reason", "since", "until", "usage", "warnings"]);
+    expect(Object.keys(listed.D.usage).sort()).toEqual(["age_seconds", "blocked", "observed_at", "spend", "windows"]);
+    expect(listed.D.usage.windows[0]).toEqual({ id: "five_hour", label: "5 hours", used_percent: 100, resets_at: expect.any(String) });
+    expect(listed.D).toMatchObject({ available: false, kind: "quota", until: listed.D.usage.windows[0].resets_at });
+    expect(listed.D.reason).toMatch(/^quota five_hour 100% until \d{4}-\d\d-\d\dT\d\d:\d\dZ$/);
+    expect(listed.D.warnings).toEqual([expect.stringMatching(/^fable quota 100% until /)]);
+    expect(listed.B).toMatchObject({ available: true, kind: "ok", reason: "ok", until: null, since: null });
+    expect(listed.C).toMatchObject({ available: false, kind: "offline", reason: "offline" });
+    const overview = (await api("GET", "/api/overview")).workers.find((w: any) => w.id === "D");
+    expect(overview).toMatchObject({ available: false, kind: "quota", reason: listed.D.reason });
+    const account = (await api("GET", "/api/accounts")).find((a: any) => a.actors.includes("D"));
+    expect(account).toMatchObject({ available: false, kind: "quota", reason: listed.D.reason, warnings: listed.D.warnings });
+    await clear();
+  });
+
+  test("assign_task: 409 when offline, out of credits or at 100%; force assigns and is audited; past resets and Fable only warn", async () => {
+    // Offline: C never connected and has no pin.
+    expect(await tool("A", "assign_task", { id: "av-off", worker: "C", body: "x" }, 409)).toEqual({ error: "worker unavailable: offline" });
+    // Out of credits.
+    expect((await report("D", { blocked: credits })).status).toBe(200);
+    const refused = await tool("A", "assign_task", { id: "av-cr", worker: "D", body: "x" }, 409);
+    expect(refused.error).toBe(`worker unavailable: out of credits since ${since.slice(0, 16)}Z`);
+    await tool("A", "get_task", { id: "av-cr" }, 404);
+    await tool("A", "assign_task", { id: "av-cr", worker: "D", body: "x", force: "yes" }, 400);
+    const forced = await tool("A", "assign_task", { id: "av-cr", worker: "D", body: "x", force: true });
+    expect(forced).toMatchObject({ id: "av-cr", status: "queued" });
+    const audit = (await eventsFor("av-cr")).map(e => [e.kind, e.actor, e.data.reason ?? null, e.data.by ?? null]);
+    expect(audit).toEqual([["assigned", "A", null, null], ["assign_forced", "A", refused.error.slice("worker unavailable: ".length), "A"]]);
+    // The dashboard forces as the operator.
+    await api("POST", "/api/tickets", { id: "av-dash", worker: "D", body: "x" }, 409);
+    await api("POST", "/api/tickets", { id: "av-dash", worker: "D", body: "x", force: true });
+    expect((await eventsFor("av-dash")).find(e => e.kind === "assign_forced")).toMatchObject({ actor: "operator", data: { worker: "D", by: "operator" } });
+    // Code Mode and the plain tool give the same refusal.
+    const viaCode = await tool("A", "execute", { code: 'ticket.call("assign_task", {id:"av-cm",worker:"D",body:"x"})' }, 409);
+    expect(viaCode.error).toBe(refused.error);
+    // A quota window at 100% that has not reset.
+    expect((await report("D", { windows: [{ id: "five_hour", label: "5 hours", used_percent: 100,
+      resets_at: ahead(3_600_000), window_minutes: 300 }] })).status).toBe(200);
+    expect((await tool("A", "assign_task", { id: "av-q", worker: "D", body: "x" }, 409)).error).toMatch(/^worker unavailable: quota five_hour 100% until /);
+    // Its reset time has passed: available again.
+    expect((await report("D", { windows: [{ id: "five_hour", label: "5 hours", used_percent: 100,
+      resets_at: new Date(Date.now() - 60_000).toISOString(), window_minutes: 300 }] })).status).toBe(200);
+    await tool("A", "assign_task", { id: "av-q", worker: "D", body: "x" });
+    // A Fable window at 100% only warns.
+    expect((await report("D", { windows: [{ id: "seven_day_fable", label: "7 days · Fable", used_percent: 100,
+      resets_at: ahead(86_400_000), window_minutes: 10080 }] })).status).toBe(200);
+    await tool("A", "assign_task", { id: "av-fable", worker: "D", body: "x" });
+    expect((await workers()).D.warnings[0]).toMatch(/^fable quota 100%/);
+    expect((await eventsFor("av-fable")).map(e => e.kind)).toEqual(["assigned"]);
+    await clear();
+  });
+
+  test("retries and running tickets are unaffected by a worker becoming unavailable", async () => {
+    await present("D");
+    await tool("A", "assign_task", { id: "av-retry", worker: "D", body: "x" });
+    await tool("A", "assign_task", { id: "av-run", worker: "D", body: "x" });
+    expect((await tool("D", "claim_task", { id: "av-run" })).claimed_now).toBe(true);
+    expect((await report("D", { blocked: credits })).status).toBe(200);
+    // Retrying the same assignment answers as before; a different body is still the old conflict.
+    const retried = await tool("A", "assign_task", { id: "av-retry", worker: "D", body: "x" });
+    expect(retried).toMatchObject({ id: "av-retry", status: "queued" });
+    expect((await tool("A", "assign_task", { id: "av-retry", worker: "D", body: "y" }, 409)).error).toBe("ID already belongs to a different assignment");
+    // The running ticket stays running and finishes normally.
+    expect((await tool("A", "get_task", { id: "av-run" })).status).toBe("running");
+    expect((await tool("D", "finish_task", { id: "av-run", status: "done", result: "ok" })).status).toBe("done");
+    expect((await eventsFor("av-retry")).map(e => e.kind)).toEqual(["assigned"]);
+    await clear();
   });
 });

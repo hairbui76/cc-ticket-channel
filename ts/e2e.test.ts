@@ -236,7 +236,11 @@ describe("operator chat end to end", () => {
   }, 60000);
 
   test("offline delivery: pending until the watcher connects, replayed after its tickets", async () => {
-    await api("POST", "/api/tickets", { id: "off-1", worker: "C", body: "Later" });
+    // C has never connected, so it is offline: assigning needs the operator's force, which is audited.
+    await api("POST", "/api/tickets", { id: "off-1", worker: "C", body: "Later" }, 409);
+    await api("POST", "/api/tickets", { id: "off-1", worker: "C", body: "Later", force: true });
+    expect((await events("ticket_id=off-1&kind=assign_forced"))[0]).toMatchObject({ actor: "operator",
+      data: { worker: "C", reason: "offline", by: "operator" } });
     const sent = await api("POST", "/api/messages", { peer: "C", body: "Read this when you are back" });
     expect(sent.message.delivered_at).toBeNull();
     await Bun.sleep(200);
