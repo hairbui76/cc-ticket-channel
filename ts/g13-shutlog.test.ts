@@ -63,14 +63,13 @@ describe("SIGTERM with connected sessions", () => {
           if (Date.now() > end) throw new Error("connects not recorded");
           await Bun.sleep(20);
         }
-        // Let the last connect's replay end: a replay cut by the stop is a separate case.
-        await Bun.sleep(300);
         const before = new Map((await check`SELECT actor, last_seen_at FROM actor_sessions`).map((r: any) => [r.actor, (r.last_seen_at as Date).getTime()]));
         broker.child.kill("SIGTERM");
         expect(await broker.child.exited).toBe(0);
         const log = await broker.stderr + await broker.stdout;
         process.stderr.write(`--- broker output ---\n${log}---\n`);
-        expect(log).not.toContain("presence failed");
+        // No wait for the connect replays: one the stop cuts off is skipped with its own line.
+        expect(log).not.toMatch(/Ticket broker (presence|replay|push)[^\n]*failed/);
         for (const w of WORKERS) expect(log).toContain(`Ticket broker presence: disconnect of ${w} not recorded: the broker is shutting down`);
         // Nothing was written for them: no offline row, last_seen_at unchanged.
         const offline = (await check`SELECT count(*)::int AS n FROM events WHERE kind='presence' AND NOT (data->>'online')::boolean`)[0].n;
@@ -79,6 +78,44 @@ describe("SIGTERM with connected sessions", () => {
         expect(after).toEqual(before);
       } finally { await check.close(); }
     } finally {
+      if (broker.child.exitCode === null) { broker.child.kill(); await broker.child.exited; }
+      await dropTestDatabase(db);
+    }
+  }, 30_000);
+});
+
+describe("SIGTERM right after a connect", () => {
+  // Each session has operator messages waiting, so its connect replay reads them and writes their
+  // delivered_at one by one (queue jobs) while the broker stops: the stop cuts the replay off.
+  test("a replay or push cut off by the stop logs one 'skipped' line, no failure line", async () => {
+    const db = await createTestDatabase("g13shutr");
+    const broker = await spawnBroker(db);
+    const check = connect(db, 2);
+    try {
+      for (const w of WORKERS) {
+        await check`INSERT INTO messages(peer, sender, kind, body)
+          SELECT ${w}, 'operator', 'chat', 'note ' || n FROM generate_series(1, 300) n`;
+      }
+      const opened: Promise<unknown>[] = [];
+      for (const w of WORKERS) {
+        const headers = { authorization: `Bearer ${tokens[w]}`, "x-ticket-session": crypto.randomUUID(), "x-ticket-client": "claude-channel" };
+        const ws = new WebSocket(broker.base.replace("http", "ws") + "/v1/events", { headers } as any);
+        opened.push(new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; }));
+      }
+      await Promise.all(opened);
+      broker.child.kill("SIGTERM");
+      expect(await broker.child.exited).toBe(0);
+      const log = await broker.stderr + await broker.stdout;
+      process.stderr.write(`--- broker output ---\n${log}---\n`);
+      expect(log).not.toMatch(/Ticket broker (presence|replay|push|delivered_at|delivery)[^\n]*(failed|dropped)/);
+      expect(log).not.toContain("PostgresError");
+      // At least one replay was cut off (300 delivered_at writes each take longer than the stop).
+      expect(log).toMatch(/Ticket broker replay of [BCD] skipped: the broker is shutting down/);
+      // What the replays did not deliver is still pending: it replays on the next connect.
+      const pending = (await check`SELECT count(*)::int AS n FROM messages WHERE delivered_at IS NULL`)[0].n;
+      expect(pending).toBeGreaterThan(0);
+    } finally {
+      await check.close();
       if (broker.child.exitCode === null) { broker.child.kill(); await broker.child.exited; }
       await dropTestDatabase(db);
     }

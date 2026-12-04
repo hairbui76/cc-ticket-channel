@@ -172,8 +172,7 @@ export class AuditThrottle {
     entry.suppressed = 0;
     if (!write) return;
     entry.times.push(Date.now());
-    write(suppressed).catch(error =>
-      console.error("Ticket broker audit write failed", error instanceof Error ? error.name : "Unknown error"));
+    write(suppressed).catch(error => console.error(`Ticket broker audit write failed: ${describeError(error)}`));
   }
 
   private prune(now: number) {
@@ -468,6 +467,15 @@ export class Broker {
   readonly queue: WriteQueue;
   /** Post-commit fan-outs (flush) still running; settle() waits for them at shutdown. */
   private flushing = new Set<Promise<void>>();
+  /** The connect replays still running (opened); quiesce() waits for them at shutdown. */
+  private replays = new Set<Promise<void>>();
+  /**
+   * Shutdown (beginShutdown): no new connect replay starts and a running one stops at its next
+   * step; a replay or push that fails meanwhile is skipped with one line, not an error.
+   */
+  private stopping = false;
+  /** Shutdown, once quiesce() returned: the pool is about to close; a push starting now is skipped. */
+  private poolClosing = false;
   /** The tail of the post-commit fan-outs: one after the other, in commit order. */
   private flushTail: Promise<void> = Promise.resolve();
   /**
@@ -576,6 +584,42 @@ export class Broker {
     while (this.flushing.size) await Promise.allSettled([...this.flushing]);
   }
 
+  /** Shutdown, first step: no new connect replay starts; a running one stops at its next step. */
+  beginShutdown() {
+    this.stopping = true;
+  }
+
+  /**
+   * Shutdown, before the pool closes: wait (up to timeoutMs) for the connect replays, the
+   * post-commit pushes and the presence writes still running, so none of them meets a closed pool.
+   * Then no new push starts, and the delivered_at retries still waiting are dropped (those messages
+   * replay on the next connect). What is still running after the bound is cut off by the pool's
+   * close; it, and this, log a "skipped: the broker is shutting down" line, not an error. True
+   * when nothing was left running.
+   */
+  async quiesce(timeoutMs: number): Promise<boolean> {
+    this.stopping = true;
+    const deadline = performance.now() + timeoutMs;
+    const busy = () => [...this.replays, ...this.flushing, ...this.presenceChains.values()];
+    for (let running = busy(); running.length; running = busy()) {
+      const left = deadline - performance.now();
+      if (left <= 0) break;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([Promise.allSettled(running), new Promise(resolve => { timer = setTimeout(resolve, left); })]);
+      clearTimeout(timer);
+      // A finished presence chain leaves the map a tick later.
+      await Bun.sleep(0);
+    }
+    this.poolClosing = true;
+    const retries = this.deliveryRetries.size;
+    for (const entry of this.deliveryRetries.values()) clearTimeout(entry.timer);
+    this.deliveryRetries.clear();
+    if (retries) console.log(`Ticket broker: ${retries} delivered_at retries skipped: the broker is shutting down (the messages replay on the next connect)`);
+    const left = busy().length;
+    if (left) console.log(`Ticket broker: ${left} replays or pushes still running after ${timeoutMs} ms skipped: the broker is shutting down`);
+    return left === 0;
+  }
+
   async event(ctx: Ctx, kind: string, actor: string, ticket: string | null, data: Record<string, unknown> = {}) {
     const [row] = await ctx.db`INSERT INTO events(kind,actor,ticket_id,data) VALUES (${kind},${actor},${ticket},${data}) RETURNING *`;
     const event = eventRow(row);
@@ -596,6 +640,10 @@ export class Broker {
 
   /** deliveries collects the delivered_at writes started for the messages sent (off the chain). */
   private async flush(out: Push[], deliveries: Promise<void>[] = []) {
+    if (this.poolClosing && out.length) {
+      console.log(`Ticket broker push (${[...new Set(out.map(push => push.type))].join(", ")}) skipped: the broker is shutting down`);
+      return;
+    }
     for (const push of out) {
       try {
         if (push.type === "ticket") {
@@ -639,15 +687,20 @@ export class Broker {
         } else if (push.type === "release") {
           // Not awaited: the offline write that follows writes an audit row (a transaction), whose
           // fan-out runs on this chain after this one.
-          this.closeReleasedWatcher(push.actor, push.session)
-            .catch(error => console.error("Ticket broker push failed", error instanceof Error ? error.name : "Unknown error"));
+          this.closeReleasedWatcher(push.actor, push.session).catch(error => this.pushFailed(push.type, error));
         } else {
           this.stream("presence", await this.worker(push.actor));
         }
       } catch (error) {
-        console.error("Ticket broker push failed", error instanceof Error ? error.name : "Unknown error");
+        this.pushFailed(push.type, error);
       }
     }
+  }
+
+  /** A failed push: an error, or during shutdown one "skipped" line (its cause, the closing queue or pool). */
+  private pushFailed(type: Push["type"], error: unknown) {
+    if (this.stopping) console.log(`Ticket broker push (${type}) skipped: the broker is shutting down (${describeError(error)})`);
+    else console.error(`Ticket broker push (${type}) failed: ${describeError(error)}`);
   }
 
   /** A live push: sent now, or held until the socket's connect replay is done. */
@@ -744,8 +797,12 @@ export class Broker {
     try {
       await this.markDelivered(message);
     } catch (error) {
-      if (this.retriable(error)) { this.retryDelivery(message); return; }
-      console.error(`Ticket broker delivered_at of message ${message.id} failed`, error instanceof Error ? error.name : "Unknown error");
+      if (this.retriable(error) && !this.stopping) { this.retryDelivery(message); return; }
+      if (this.stopping) {
+        console.log(`Ticket broker delivered_at of message ${message.id} skipped: the broker is shutting down (it replays on the next connect)`);
+      } else {
+        console.error(`Ticket broker delivered_at of message ${message.id} failed: ${describeError(error)}`);
+      }
     }
     this.stream("message", message);
   }
@@ -782,14 +839,18 @@ export class Broker {
         this.deliveryRetries.delete(message.id);
         if (landed) this.stream("message", message);
       }, error => {
-        if (this.retriable(error)) {
+        if (this.retriable(error) && !this.stopping) {
           entry.delay = Math.min(DELIVERY_RETRY_MAX_MS, entry.delay * 2);
           entry.timer = setTimeout(attempt, entry.delay);
           entry.timer.unref?.();
           return;
         }
         this.deliveryRetries.delete(message.id);
-        console.error(`Ticket broker delivery retry of message ${message.id} dropped`, error instanceof Error ? error.name : "Unknown error");
+        if (this.stopping) {
+          console.log(`Ticket broker delivery retry of message ${message.id} skipped: the broker is shutting down (it replays on the next connect)`);
+        } else {
+          console.error(`Ticket broker delivery retry of message ${message.id} dropped: ${describeError(error)}`);
+        }
       });
     };
     entry.timer = setTimeout(attempt, entry.delay);
@@ -1664,11 +1725,11 @@ export class Broker {
     clearTimeout(this.mcpExpiry.get(actor));
     const timer = setTimeout(() => {
       this.mcpExpiry.delete(actor);
-      this.flush([{ type: "presence", actor }]).catch(() => console.error("Ticket broker presence push failed"));
+      this.flush([{ type: "presence", actor }]).catch(error => this.pushFailed("presence", error));
     }, this.mcpActiveMs + 1000);
     timer.unref?.();
     this.mcpExpiry.set(actor, timer);
-    if (!wasActive) this.flush([{ type: "presence", actor }]).catch(() => console.error("Ticket broker presence push failed"));
+    if (!wasActive) this.flush([{ type: "presence", actor }]).catch(error => this.pushFailed("presence", error));
   }
 
   private forgetMcp(actor: string) {
@@ -1877,7 +1938,7 @@ export class Broker {
   startHeartbeat(intervalMs = HEARTBEAT_MS) {
     if (this.heartbeatTimer) return;
     this.heartbeatTimer = setInterval(() => {
-      this.heartbeat().catch(error => console.error("Ticket broker heartbeat failed", error instanceof Error ? error.name : "Unknown error"));
+      this.heartbeat().catch(error => console.error(`Ticket broker heartbeat failed: ${describeError(error)}`));
     }, intervalMs);
     this.heartbeatTimer.unref?.();
   }
@@ -2160,8 +2221,9 @@ export class Broker {
     // disconnects come after it and the queue would refuse them (WriteQueueClosed). They are skipped
     // on purpose: the pin keeps its last heartbeat's last_seen_at and the session reconnects to the
     // next broker. A disconnect queued before the drain started is accepted and still written.
-    if (!online && this.queue.closed) {
-      console.log(`Ticket broker presence: disconnect of ${actor} not recorded: the broker is shutting down`);
+    // A connect that comes after the drain started (an upgrade still in flight) is skipped likewise.
+    if (this.queue.closed) {
+      console.log(`Ticket broker presence: ${online ? "connect" : "disconnect"} of ${actor} not recorded: the broker is shutting down`);
       return;
     }
     // A connect and a disconnect both set the pin's last_seen_at, in database time (the heartbeat's
@@ -2213,6 +2275,12 @@ export class Broker {
   // ---------- WebSocket lifecycle ----------
 
   async opened(ws: ServerWebSocket<Watcher>) {
+    const run = this.connectReplay(ws);
+    this.replays.add(run);
+    try { await run; } finally { this.replays.delete(run); }
+  }
+
+  private async connectReplay(ws: ServerWebSocket<Watcher>) {
     const { actor } = ws.data;
     this.connected.set(actor, ws);
     if (ws.data.expires !== undefined) {
@@ -2225,7 +2293,9 @@ export class Broker {
     }
     // Queued before any await, so a close during the replay is recorded after this online row.
     const online = this.presenceChange(ws, true);
-    const open = () => ws.readyState === WebSocket.OPEN;
+    // Shutdown stops the replay at its next step (what it did not send replays on reconnect).
+    const open = () => ws.readyState === WebSocket.OPEN && !this.stopping;
+    let finished = false;
     try {
       await online;
       // Ticket replays first, then pending operator messages oldest first, then live pushes that
@@ -2296,10 +2366,17 @@ export class Broker {
           this.stream("message", item.message);
         }
       }
+      finished = true;
     } catch (error) {
-      console.error("Ticket broker replay failed", error instanceof Error ? error.name : "Unknown error");
-      ws.close(1011, "Replay failed");
+      finished = true;
+      if (this.stopping) {
+        console.log(`Ticket broker replay of ${actor} skipped: the broker is shutting down (${describeError(error)})`);
+      } else {
+        console.error(`Ticket broker replay of ${actor} failed: ${describeError(error)}`);
+        ws.close(1011, "Replay failed");
+      }
     } finally {
+      if (!finished && this.stopping) console.log(`Ticket broker replay of ${actor} skipped: the broker is shutting down`);
       // The replay always ends here, also when it stopped early (a closed socket, an error): live
       // pushes go out directly again. What it did not finish (its backlog) replays on reconnect.
       if (ws.data.replaying) {

@@ -3,7 +3,7 @@ import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision } from "./auth";
 import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, parseReleaseBody, pinAccessMcp, pinAccessV1,
-  sessionId, sessionKind, startWriteQueueMetrics } from "./core";
+  sessionId, sessionKind, startWriteQueueMetrics, describeError } from "./core";
 import { Dashboard, clientAddress, forwardedClient, trustedProxies } from "./dashboard";
 import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
 import { handleMcp } from "./mcp";
@@ -31,6 +31,8 @@ const SHUTDOWN_DRAIN_MS = 20_000;
 const SHUTDOWN_ANSWER_MS = 2_000;
 /** Shutdown: how long Telegram's polling may take to stop, after the connections are closed. */
 const SHUTDOWN_TELEGRAM_MS = 3_000;
+/** Shutdown: how long the connect replays and post-commit pushes still running may take before the pool closes. */
+const SHUTDOWN_QUIESCE_MS = 5_000;
 
 const BODY_MAX = 128 * 1024;
 // 12,000 Unicode code points can occupy 144,000 bytes in escaped JSON.
@@ -260,7 +262,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         capabilitiesHeader(request.headers.get("x-ticket-capabilities"))));
     } catch (error) {
       if (error instanceof RequestError) return Response.json(errorBody(error), { status: error.status });
-      console.error("Ticket broker request failed", error instanceof Error ? error.name : "Unknown error");
+      console.error(`Ticket broker request failed: ${describeError(error)}`);
       return Response.json({ error: "Internal broker error" }, { status: 500 });
     }
   }
@@ -268,8 +270,10 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   const info = socket ? lstatSync(socket) : undefined;
   if (socket) chmodSync(socket, 0o600);
   async function shutdown() {
-    // 1. No new background work: the heartbeat, the notifier and the metrics timer stop.
+    // 1. No new background work: the heartbeat, the notifier and the metrics timer stop; no new
+    //    connect replay starts and a running one stops at its next step.
     broker.stopHeartbeat();
+    broker.beginShutdown();
     notifier.stop();
     stopMetrics();
     // 2. No new connections (HTTP or WebSocket); the requests in flight go on and get their answers.
@@ -307,7 +311,9 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       console.error(`write-queue: exiting with ${running.label} still running; the database aborts its transaction`);
       process.exit(1);
     }
-    await broker.settle();
+    // The connect replays, pushes and presence writes still running end (bounded) before the pool
+    // closes; what is cut off logs a "skipped: the broker is shutting down" line.
+    await broker.quiesce(SHUTDOWN_QUIESCE_MS);
     brokerLock.release();
     await sql.close();
     // Telegram's call still in flight would keep the process alive until it times out.
