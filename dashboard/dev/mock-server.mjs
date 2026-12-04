@@ -17,7 +17,7 @@ import { dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { acceptsNotificationSeverity, EVENT_SEVERITIES, normalizeNotificationSettings, NOTIFICATION_MINIMUMS } from "../logic.js";
-import { ALIASES, DEFAULT_TIERS, EFFORTS, KINDS, TIERS, effective, isKind, isModelId, isTier } from "../tiers.js"; // g11 tiers
+import { DEFAULT_TIERS, EFFORTS, KINDS, TIERS, effective, isKind, isModelId, isTier, resolveAlias } from "../tiers.js"; // g11 tiers
 
 const { values: options } = parseArgs({ options: {
   port: { type: "string", default: "8780" },
@@ -770,7 +770,7 @@ function overview() {
   return { counts, workers: workerIds.map(id => ({ ...workerView(id), ...availability(id), ...workerState(id), // g10 admin: state
     leases: leases.filter(l => l.actor === id).map(({ ticket, paths, status }) => ({ ticket, paths, status })),
     queue_depth: all.filter(t => t.worker === id && t.status === "queued").length,
-    model_config: { set_by: modelConfigSetBy(id) } })), attention, throughput }; // g11 tiers
+    model_config: { set_by: modelConfigSetBy(id), ...sandboxView(id) } })), attention, throughput }; // g11 tiers, g12: sandbox
 }
 
 function listTickets(query) {
@@ -1006,6 +1006,8 @@ for (const [actor, models, model, effort, applies] of [
   ["C", claudeModels, "sonnet", "medium", "restart"],
   ["docs-3", claudeModels, "sonnet", "low", "restart"],
   ["worker1-gemini", geminiModels, "gemini-2.5-pro", null, "live"],
+  // g12 tiers: a Codex worker whose report lists no gpt-N-sol, so sol-latest is a 400 for it (as the broker).
+  ["worker1-codex", codexModels.filter(entry => !entry.id.endsWith("-sol")), "gpt-5.4", "medium", "next_turn"],
 ]) {
   const current = { model, effort };
   const observed = iso(actors[actor].last_seen);
@@ -1013,6 +1015,8 @@ for (const [actor, models, model, effort, applies] of [
     current, models, applies, applied_request_id: null, observed_at: observed, received_at: observed,
   } });
 }
+// g12 tiers: C's Claude sessions run without the sandbox (the worker's report: sandbox "off", sandbox_by).
+Object.assign(modelReports.get("C").reported, { sandbox: "off", sandbox_by: "flag" });
 const desiredModels = new Map();
 
 // ---------------------------------------------------------------- g11 tiers: model tiers
@@ -1032,13 +1036,16 @@ function tierRequest(worker, { tier, model, effort }) {
   if (effort != null && typeof effort !== "string") throw new HttpError(400, "effort must be a string");
   const kind = tierKind(worker);
   const report = modelReports.get(worker)?.reported ?? null;
-  if (kind && model != null && report && !Object.hasOwn(ALIASES, model) && !report.models.some(entry => entry.id === model)) {
+  // As the broker (checkTicketRequest): an alias (sol-latest) resolves against the report; a 400
+  // when it lists no model the alias stands for.
+  const resolved = kind && model != null && report ? resolveAlias(model, report.models) : model;
+  if (kind && model != null && report && (resolved === null || !report.models.some(entry => entry.id === resolved))) {
     throw new HttpError(400, `unknown model ${model} for ${worker}`);
   }
   if (kind && effort != null) {
     if (kind === "codex" && (effort === "xhigh" || effort === "max")) throw new HttpError(400, `codex has no ${effort} effort`);
     if (!EFFORTS[kind].includes(effort)) throw new HttpError(400, `unknown effort ${effort} for ${kind}`);
-    const offered = model != null ? report?.models.find(entry => entry.id === model) : null;
+    const offered = model != null ? report?.models.find(entry => entry.id === resolved) : null;
     if (offered && !offered.efforts.includes(effort)) throw new HttpError(400, `${model} has no ${effort} effort`);
   }
   return { tier: tier ?? null, req_model: model ?? null, req_effort: effort ?? null, model: null, effort: null, model_source: null };
@@ -1078,6 +1085,12 @@ function saveTierMapping(body) {
   tierMapping = result;
   record("model_tiers_set", "operator", null, { mapping: result, by: "operator" });
   return tierMapping;
+}
+
+/** g12 tiers: model_config.sandbox and sandbox_by, from the worker's last report (null when it sent none). */
+function sandboxView(actor) {
+  const report = modelReports.get(actor)?.reported;
+  return { sandbox: report?.sandbox ?? null, sandbox_by: report?.sandbox_by ?? null };
 }
 
 /** model_config.set_by: who made the worker's last model_config_set ('master' | 'operator'), else null. */

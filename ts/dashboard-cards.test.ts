@@ -190,6 +190,26 @@ describe("worker cards", () => {
     }
   });
 
+  test("g12: a worker whose sessions run without the sandbox shows a Sandbox off badge in the badge row", async () => {
+    const { workerCard, WORKER_CARD_SECTIONS } = await cardKit(modelRows);
+    const off = { ...workers["worker1-cw"], model_config: { set_by: null, sandbox: "off", sandbox_by: "env" } };
+    const card = workerCard("worker1-cw", off);
+    expect(rowsOf(card).map(row => row.dataset.section)).toEqual(WORKER_CARD_SECTIONS);
+    const badge = card.querySelector('[data-section="badges"]')!.querySelector(".sandbox-badge")!;
+    expect(badge.dataset.status).toBe("sandbox_off");
+    expect(badge.textContent).toContain("Sandbox off");
+    expect(badge.title).toContain("TICKET_CLAUDE_SANDBOX=off");
+    expect(card.querySelector(".availability-badge")).toBeNull();
+    // Beside an availability badge, both show.
+    const both = workerCard("worker2-codex", { ...workers["worker2-codex"], model_config: { sandbox: "off", sandbox_by: "flag" } });
+    const line = both.querySelector(".availability-line")!;
+    expect(line.children.map(child => child.className)).toEqual(["pill availability-badge", "pill sandbox-badge"]);
+    // On, or no report: no badge.
+    for (const config of [{ sandbox: "on", sandbox_by: null }, { sandbox: null, sandbox_by: null }, undefined]) {
+      expect(workerCard("worker1-cw", { ...workers["worker1-cw"], model_config: config }).querySelector(".sandbox-badge")).toBeNull();
+    }
+  });
+
   test("the model note is short; its title keeps the full sentence", async () => {
     const { workerCard, shortModelNote } = await cardKit(modelRows);
     const status = workerCard("worker1-cw", workers["worker1-cw"]).querySelector(".model-config-status")!;

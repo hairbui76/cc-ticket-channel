@@ -283,7 +283,10 @@ label { font-weight: 550; font-size: 0.9rem; }
 .pill[data-status="awaiting_ack"], .pill[data-status="long_running"], .pill[data-status="worker_offline"] { background: var(--warn-soft); color: var(--warn); }
 .pill[data-status="quota"] { background: var(--warn-soft); color: var(--warn); }
 .availability { display: grid; grid-template-rows: 1.5rem 1.2rem; min-width: 0; }
-.availability-line { display: flex; align-items: center; min-width: 0; }
+.availability-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+/* g12 tiers: the worker card's "Sandbox off" warning (model_config.sandbox "off"). */
+.pill[data-status="sandbox_off"] { background: var(--warn-soft); color: var(--warn); max-width: 100%; min-width: 0; flex: none; }
+.pill[data-status="sandbox_off"]::before { content: none; }
 .availability-badge { max-width: 100%; min-width: 0; }
 .availability-badge::before { content: none; }
 .availability-label, .availability-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1066,9 +1069,9 @@ dialog p { margin: 0; }
   #app .token-top-tickets a { min-height: 44px; min-width: 44px; }
   #worker-cards { grid-auto-rows: auto; }
   #worker-cards .availability { grid-template-rows: auto; }
-  #worker-cards .availability:not(:has(.availability-badge, .availability-note:not(:empty))),
+  #worker-cards .availability:not(:has(.availability-badge, .sandbox-badge, .availability-note:not(:empty))),
   #worker-cards .availability-note:empty,
-  #worker-cards .availability-line:not(:has(.availability-badge)) { display: none; }
+  #worker-cards .availability-line:not(:has(.availability-badge, .sandbox-badge)) { display: none; }
   #worker-cards .usage-body { min-height: 0; align-items: start; }
 }
 @media (max-width: 640px) {

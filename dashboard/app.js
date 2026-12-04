@@ -2,7 +2,7 @@
 // Every value from the broker is untrusted text: DOM is built with textContent, never parsed as HTML.
 
 import {
-  ACCOUNTS_REFRESH_INTERVALS, NOTIFICATION_EVENTS, NOTIFICATION_LIMITS, NOTIFICATION_MINUTES, SEVERITY_WORDS, TAGS, actorTag, arrangeWorkers, availabilityBadge, canAssign, cardMeta, clientLabel, defaultPeer, displayName, duration as span,
+  ACCOUNTS_REFRESH_INTERVALS, NOTIFICATION_EVENTS, NOTIFICATION_LIMITS, NOTIFICATION_MINUTES, SEVERITY_WORDS, TAGS, actorTag, arrangeWorkers, availabilityBadge, canAssign, sandboxBadge, cardMeta, clientLabel, defaultPeer, displayName, duration as span,
   firstLine, hasResult, isStale, limitName, mergeMessage, meterLabel, newerMessage, presenceText, quotaOf, resetText, resolveTheme, severity,
   accountTags, accountsRefreshChoice, accountsRefreshLabel, accountsViewChoice, createAccountsRefreshScheduler, radioMenuTarget,
   sortAccounts, tagCounts, themeChoice, usageMeters, usageStat, WORKER_FILTERS, workerFilter, workerSort,
@@ -106,7 +106,7 @@ function statusPill(status, label) {
   return h("span", { class: "pill", dataset: { status } }, label ?? status.replace("_", " "));
 }
 
-function availabilityStatus(entry, showOffline = false) {
+function availabilityStatus(entry, showOffline = false, sandbox = null) {
   const badge = availabilityBadge(entry);
   const label = badge?.label ?? (showOffline && entry?.kind === "offline" ? "Offline" : "");
   const warnings = entry?.warnings?.join(" · ");
@@ -114,7 +114,10 @@ function availabilityStatus(entry, showOffline = false) {
     h("div", { class: "availability-line" }, badge
       ? h("span", { class: "pill availability-badge", dataset: { status: badge.status }, title: label },
         h("span", { "aria-hidden": "true", text: badge.icon }), h("span", { class: "availability-label", text: badge.label }))
-      : h("span", { class: "muted small", text: label })),
+      : sandbox ? null : h("span", { class: "muted small", text: label }),
+      // g12 tiers: the worker card's "Sandbox off" warning, beside the availability badge.
+      sandbox ? h("span", { class: "pill sandbox-badge", dataset: { status: sandbox.status }, title: sandbox.title },
+        h("span", { "aria-hidden": "true", text: sandbox.icon }), h("span", { class: "availability-label", text: sandbox.label })) : null),
     h("p", { class: "availability-note muted small", title: warnings, text: warnings }));
 }
 
@@ -1243,7 +1246,7 @@ function workerCard(id, worker, entry = actorTag(id, worker, null)) {
     counts = ["queued", "running", "done", "failed"].map(s => [mine.filter(t => t.status === s).length, s]);
   }
   const current = worker?.current_ticket;
-  const availability = availabilityStatus(worker);
+  const availability = availabilityStatus(worker, false, sandboxBadge(worker)); // g12 tiers: Sandbox off
   availability.dataset.section = "badges";
   return h("article", { class: "card worker-card", "aria-labelledby": `worker-${id}`,
     dataset: { actor: id, ...(adminUI.stoppedText(worker) ? { state: "stopped" } : {}) } }, // g10 admin

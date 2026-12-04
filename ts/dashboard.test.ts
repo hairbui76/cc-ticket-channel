@@ -999,6 +999,7 @@ describe("static UI", () => {
         ticket_failed: { enabled: true }, operator_message: { enabled: false }, worker_availability: { enabled: false },
         assign_forced: { enabled: false }, long_running: { enabled: false, minutes: 10080 },
         unacked_result: { enabled: false, minutes: 1 }, worker_offline: { enabled: true, minutes: 5 },
+        worker_model_set: { enabled: false }, sandbox_off: { enabled: false },
       }, severities: { error: true, warning: false, info: false }, cooldown_minutes: 1440, max_per_minute: 60,
     });
     for (const [key, badValue] of [["long_running_minutes", "10081"], ["unacked_result_minutes", "0"], ["worker_offline_minutes", "1.5"],
@@ -1011,6 +1012,39 @@ describe("static UI", () => {
       .toMatchObject({ events: { long_running: { enabled: false, minutes: 60 }, worker_offline: { enabled: true, minutes: 5 } },
         cooldown_minutes: 30, max_per_minute: 20 });
     expect(() => normalizeNotificationSettings({ max_per_minute: "2" })).toThrow(/whole number/);
+  });
+
+  test("g12: the notification rules and severities match the broker's (ts/notify.ts), worker_model_set and sandbox_off included", async () => {
+    const { EVENT_SEVERITIES, NOTIFICATION_EVENTS, normalizeNotificationSettings } = await import(join(dashboard, "logic.js"));
+    const notify = await import(join(root, "ts", "notify.ts"));
+    expect(NOTIFICATION_EVENTS.map((event: Json) => event.id)).toEqual([...notify.NOTIFY_EVENTS]);
+    expect(EVENT_SEVERITIES).toEqual(notify.EVENT_SEVERITIES);
+    expect(EVENT_SEVERITIES.worker_model_set).toEqual(["info"]);
+    expect(EVENT_SEVERITIES.sandbox_off).toEqual(["warning"]);
+    const defaults = normalizeNotificationSettings({});
+    expect(defaults.events).toEqual(notify.DEFAULT_NOTIFY_SETTINGS.events);
+    for (const id of ["worker_model_set", "sandbox_off"]) {
+      const rule = NOTIFICATION_EVENTS.find((event: Json) => event.id === id);
+      expect(rule.minutes).toBeUndefined();
+      expect(rule.label.length > 0 && rule.description.length > 0).toBe(true);
+    }
+  });
+
+  test("g12: sandboxBadge warns when model_config.sandbox is off, naming the switch", async () => {
+    const { sandboxBadge } = await import(join(dashboard, "logic.js"));
+    expect(sandboxBadge(null)).toBeNull();
+    expect(sandboxBadge({})).toBeNull();
+    expect(sandboxBadge({ model_config: { sandbox: "on", sandbox_by: null } })).toBeNull();
+    expect(sandboxBadge({ model_config: { sandbox: null } })).toBeNull();
+    const flag = sandboxBadge({ model_config: { sandbox: "off", sandbox_by: "flag" } });
+    expect(flag).toMatchObject({ status: "sandbox_off", label: "Sandbox off" });
+    expect(flag.title).toContain("(--no-sandbox)");
+    expect(sandboxBadge({ model_config: { sandbox: "off", sandbox_by: "env" } }).title).toContain("(TICKET_CLAUDE_SANDBOX=off)");
+    expect(sandboxBadge({ model_config: { sandbox: "off" } }).title).toMatch(/^Sandbox off: /);
+    expect(app).toContain("availabilityStatus(worker, false, sandboxBadge(worker))");
+    const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    expect(css).toContain('.pill[data-status="sandbox_off"] { background: var(--warn-soft); color: var(--warn);');
+    expect(css).toContain("#worker-cards .availability-line:not(:has(.availability-badge, .sandbox-badge)) { display: none; }");
   });
 
   test("notification severity muting and minimum mapping are explicit", async () => {
@@ -1294,8 +1328,10 @@ describe("API", () => {
       // g10 admin: state ("online" | "stopped" | "offline") and stopped_at (ISO or null).
       expect(Object.keys(worker).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "leases", "model_config", "online", "queue_depth",
         "session", "state", "stopped_at", "usage", ...availabilityKeys].sort()); // g11 tiers: model_config
-      expect(Object.keys(worker.model_config)).toEqual(["set_by"]);
+      expect(Object.keys(worker.model_config)).toEqual(["set_by", "sandbox", "sandbox_by"]); // g12 tiers: sandbox, sandbox_by
       expect([null, "master", "operator"]).toContain(worker.model_config.set_by);
+      expect([null, "on", "off"]).toContain(worker.model_config.sandbox);
+      expect([null, "flag", "env"]).toContain(worker.model_config.sandbox_by);
       expect(worker.state).toBe(worker.online ? "online" : worker.stopped_at ? "stopped" : "offline");
       expect(iso(worker.stopped_at) && (worker.stopped_at === null) === (worker.state !== "stopped")).toBe(true);
       expect(Array.isArray(worker.leases) && Number.isInteger(worker.queue_depth)).toBe(true);
@@ -1303,7 +1339,8 @@ describe("API", () => {
       if (worker.session) expectSession(worker.session);
     }
     expect(data.workers.map((w: Json) => w.id)).not.toContain("master");
-    expect(data.workers.find((w: Json) => w.id === "C").model_config).toEqual({ set_by: "master" }); // g11 tiers: the mock's fixture
+    expect(data.workers.find((w: Json) => w.id === "C").model_config)
+      .toEqual({ set_by: "master", sandbox: "off", sandbox_by: "flag" }); // g11 tiers, g12 sandbox: the mock's fixture
     for (const item of data.attention) {
       expect(Object.keys(item).sort()).toEqual(["detail", "reason", "ticket_id", "worker"]);
       expect(["failed", "awaiting_ack", "long_running", "worker_offline"]).toContain(item.reason);
@@ -1454,6 +1491,16 @@ describe("API", () => {
       expect(response.data).toEqual({ error });
     }
     expect((await call("/api/tickets/tier-bad")).status).toBe(404);
+    // g12: sol-latest as the broker: it resolves against the worker's report; a 400 when that lists no
+    // gpt-N-sol (worker1-codex), fine for B (gpt-5.5-sol) and for a worker without a report (review-4).
+    const noSol = await post({ id: "tier-sol-none", worker: "worker1-codex", model: "sol-latest" });
+    expect(noSol.status).toBe(400);
+    expect(noSol.data).toEqual({ error: "unknown model sol-latest for worker1-codex" });
+    expect((await post({ id: "tier-sol-none", worker: "worker1-codex", model: "sol-latest", effort: "high" })).status).toBe(400);
+    expect((await call("/api/tickets/tier-sol-none")).status).toBe(404);
+    expect((await post({ id: "tier-sol-b", worker: "B", tier: "M", model: "sol-latest", effort: "high" })).status).toBe(200);
+    expect((await post({ id: "tier-sol-b-low", worker: "B", model: "sol-latest", effort: "minimal" })).status).toBe(200);
+    expect((await post({ id: "tier-sol-r4", worker: "review-4", model: "sol-latest" })).status).toBe(200);
     // Fixtures that were claimed carry the effective values: from the tier, or explicit.
     const ssl = (await call("/api/tickets/ssl-renew")).data.ticket;
     expect(ssl).toMatchObject({ tier: "M", model: "claude-opus-5-5", effort: "medium", model_source: "tier" });

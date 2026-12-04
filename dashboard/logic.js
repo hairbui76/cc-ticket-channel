@@ -109,6 +109,19 @@ export function availabilityBadge(entry, now = Date.now()) {
   return { status: "critical", icon: "⚠︎", label: "Unavailable" };
 }
 
+/**
+ * g12 tiers: the worker card's "Sandbox off" warning when the Claude worker's model-config report
+ * says its sessions run without the bubblewrap sandbox (model_config.sandbox "off"); sandbox_by
+ * names the switch ("flag" --no-sandbox, "env" TICKET_CLAUDE_SANDBOX=off). Null otherwise.
+ */
+export function sandboxBadge(worker) {
+  const config = worker?.model_config;
+  if (config?.sandbox !== "off") return null;
+  const by = config.sandbox_by === "flag" ? "--no-sandbox" : config.sandbox_by === "env" ? "TICKET_CLAUDE_SANDBOX=off" : null;
+  return { status: "sandbox_off", icon: "⚠︎", label: "Sandbox off",
+    title: `Sandbox off${by ? ` (${by})` : ""}: this worker's sessions see the whole home directory` };
+}
+
 /** Theme choices: no stored (or an unknown) value means light. */
 export const THEMES = ["light", "dark", "system"];
 export const themeChoice = stored => (THEMES.includes(stored) ? stored : "light");
@@ -441,6 +454,7 @@ export const NOTIFICATION_LEVELS = {
 export const EVENT_SEVERITIES = {
   ticket_failed: ["error"], operator_message: ["info"], worker_availability: ["error", "warning", "info"],
   assign_forced: ["warning"], long_running: ["warning"], unacked_result: ["warning"], worker_offline: ["error", "info"],
+  worker_model_set: ["info"], sandbox_off: ["warning"], // g12 tiers (ts/notify.ts)
 };
 export const NOTIFICATION_MINIMUMS = { info: "All", warning: "Warning and above", error: "Errors only" };
 
@@ -461,6 +475,9 @@ export const NOTIFICATION_EVENTS = [
   { id: "long_running", label: "Long-running ticket", description: "A ticket stays running past the threshold.", minutes: 60 },
   { id: "unacked_result", label: "Unacknowledged result", description: "A finished result remains unacknowledged past the threshold.", minutes: 30 },
   { id: "worker_offline", label: "Worker offline", description: "A worker with queued or running tickets stays disconnected past the threshold, even while pinned; then a back-online notice.", minutes: 5 },
+  // g12 tiers: the broker's two new rules (ts/notify.ts), both on by default.
+  { id: "worker_model_set", label: "Worker model set by master", description: "The coordinator changes a worker's default model and effort (set_worker_model)." },
+  { id: "sandbox_off", label: "Sandbox off", description: "A Claude worker session starts without its sandbox (--no-sandbox or the environment switch)." },
 ];
 export const NOTIFICATION_MINUTES = { min: 1, max: 10080 };
 export const NOTIFICATION_LIMITS = [
