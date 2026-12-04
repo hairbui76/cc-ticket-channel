@@ -21,7 +21,9 @@ let cookie = "";
 let sql: Sql;
 const sessions: Record<string, string> = {};
 /** A short usage-refresh wait keeps the silent-client case fast (tests only). */
-const BROKER_ENV = { TICKET_USAGE_REFRESH_WAIT_MS: "800" };
+const BROKER_ENV = { TICKET_USAGE_REFRESH_WAIT_MS: "800", TICKET_TOKENS_EVENT_MS: String(500) };
+/** The SSE "tokens" debounce the broker runs with here (TICKET_TOKENS_EVENT_MS). */
+const TOKENS_EVENT_MS = 500;
 
 beforeAll(async () => {
   const init = Bun.spawnSync(["bun", "ts/broker.ts", "init", "--keys", keys, "--worker", "B", "--worker", "C", "--worker", "D"], { cwd: root });
@@ -688,7 +690,8 @@ describe("dashboard API", () => {
     await api("GET", "/api/tickets/nope-404", undefined, 404);
     const detail = await api("GET", "/api/tickets/dash-1");
     expect(Object.keys(detail.ticket).sort()).toEqual(["acked_at", "acknowledged", "body", "claimed_at", "created_at",
-      "finished_at", "id", "result", "seq", "status", "worker"]);
+      "finished_at", "id", "result", "seq", "status", "tokens", "worker"]);
+    expect(detail.ticket.tokens).toBeNull();
     expect(detail.events.map((e: any) => e.kind)).toEqual(["assigned", "claimed", "finished", "acked"]);
     expect(Object.keys(detail.events[0]).sort()).toEqual(["actor", "at", "data", "id", "kind", "ticket_id"]);
     expect(detail.events[3].actor).toBe("operator");
@@ -1292,4 +1295,264 @@ describe("model config", () => {
     expect((await views()).A).toMatchObject({ kind: "channel", status: "pending" });
     await a.close();
   });
+});
+
+/** An SSE reader: read(match) resolves with the first event (since it opened) that matches. */
+async function sse() {
+  const controller = new AbortController();
+  const response = await fetch(base + "/api/stream", { headers: { cookie }, signal: controller.signal });
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const seen: { event: string; data: any; at: number }[] = [];
+  const pull = async () => {
+    const { value, done } = await reader.read();
+    if (done) throw new Error("stream ended");
+    buffer += decoder.decode(value);
+    let split;
+    while ((split = buffer.indexOf("\n\n")) >= 0) {
+      const chunk = buffer.slice(0, split); buffer = buffer.slice(split + 2);
+      const event = /^event: (.*)$/m.exec(chunk)?.[1];
+      const data = /^data: (.*)$/m.exec(chunk)?.[1];
+      if (event && data) seen.push({ event, data: JSON.parse(data), at: Date.now() });
+    }
+  };
+  await pull();
+  return {
+    seen,
+    read: async (match: (e: { event: string; data: any }) => boolean, ms = 3000) => {
+      const end = Date.now() + ms;
+      while (true) {
+        const found = seen.find(match);
+        if (found) { seen.splice(seen.indexOf(found), 1); return found; }
+        if (Date.now() > end) throw new Error("No matching SSE event");
+        await Promise.race([pull(), Bun.sleep(Math.max(10, end - Date.now()))]);
+      }
+    },
+    /** Drain for `ms`, then the events of this kind that arrived. */
+    drain: async (kind: string, ms: number) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) await Promise.race([pull(), Bun.sleep(Math.max(10, end - Date.now()))]);
+      return seen.filter(e => e.event === kind);
+    },
+    close: () => controller.abort(),
+  };
+}
+
+describe("token usage", () => {
+  const ev = (key: string, extra: Record<string, unknown> = {}) => ({ key, at: new Date().toISOString(), model: "gpt-5.5",
+    input: 10, cached_input: 20, cache_creation: 0, output: 5, reasoning: 1, ...extra });
+  const post = async (actor: string, body: unknown, headers: Record<string, string> = {}) => {
+    const r = await fetch(base + "/v1/tokens", { method: "POST", body: typeof body === "string" ? body : JSON.stringify(body), headers: {
+      authorization: "Bearer " + tokens[actor], "x-ticket-session": sessions[actor], "content-type": "application/json", ...headers } });
+    return { status: r.status, data: await r.json() as any };
+  };
+  const stored = async (actor: string) => (await sql`SELECT count(*)::int AS n FROM token_events WHERE actor=${actor}`)[0].n as number;
+  /** The migration's seeded prices, put back after each test. */
+  let seeded: any;
+  beforeAll(async () => { seeded = await api("GET", "/api/token-prices"); });
+  const cleanup = async () => {
+    await sql`DELETE FROM token_events`;
+    if (seeded) await api("PUT", "/api/token-prices", { prices: seeded.prices });
+  };
+  beforeEach(cleanup);
+  afterAll(cleanup);
+
+  test("POST /v1/tokens: /v1 auth, session and pin rules; not a tool; refused after a reset once a new session pinned", async () => {
+    expect(await post("B", { billing: "subscription", events: [ev("b-1")] })).toEqual({ status: 200,
+      data: { accepted: 1, duplicates: 0, unattributed: 0 } });
+    expect((await post("B", { billing: "subscription", events: [ev("b-1"), ev("b-2")] })).data).toEqual({ accepted: 1, duplicates: 1, unattributed: 0 });
+    const noSession = await fetch(base + "/v1/tokens", { method: "POST", body: JSON.stringify({ events: [ev("x")] }),
+      headers: { authorization: "Bearer " + tokens.B, "content-type": "application/json" } });
+    expect(noSession.status).toBe(400);
+    expect((await post("B", { events: [ev("x")] }, { authorization: "Bearer nope" })).status).toBe(401);
+    expect((await post("B", { events: [ev("x")] }, { "x-ticket-session": crypto.randomUUID() })).status).toBe(409);
+    expect((await fetch(base + "/v1/tokens", { headers: { authorization: "Bearer " + tokens.B, "x-ticket-session": sessions.B } })).status).toBe(404);
+    expect((await fetch(base + "/v1/tools/tokens", { method: "POST", body: "{}", headers: {
+      authorization: "Bearer " + tokens.B, "x-ticket-session": sessions.B, "content-type": "application/json" } })).status).toBe(404);
+    await expect(tool("B", "execute", { code: 'ticket.call("tokens", {events: []})' }, 200)).rejects.toThrow();
+    // A reset unpins B; once the next session has pinned, the old one is refused and stores nothing.
+    const old = sessions.B;
+    await api("POST", "/api/actors/B/reset-session");
+    sessions.B = crypto.randomUUID();
+    await tool("B", "list_tasks");
+    expect((await post("B", { events: [ev("after-reset")] }, { "x-ticket-session": old })).status).toBe(409);
+    expect(await stored("B")).toBe(2);
+    expect((await post("B", { events: [ev("after-reset")] })).data.accepted).toBe(1);
+  });
+
+  test("validation: 400 naming the field; 413 over 256 KiB; a batch beyond the old 128 KiB body limit is accepted", async () => {
+    expect((await post("B", "{not json")).status).toBe(400);
+    expect(await post("B", { events: [] })).toEqual({ status: 400, data: { error: "Invalid tokens field: events" } });
+    expect((await post("B", { events: [ev("k", { input: -1 })] })).data.error).toBe("Invalid tokens field: events[0].input");
+    expect((await post("B", { billing: "free", events: [ev("k")] })).data.error).toBe("Invalid tokens field: billing");
+    expect((await post("B", { events: [ev("k", { cost_usd: 0.1 })] })).data.error).toBe("Invalid tokens field: events[0].cost_usd");
+    expect((await post("B", { cost_source: "client", events: [ev("k", { cost_usd: -1 })] })).data.error).toBe("Invalid tokens field: events[0].cost_usd");
+    expect((await post("B", { events: [ev("k", { at: new Date(Date.now() + 11 * 60_000).toISOString() })] })).data.error)
+      .toBe("Invalid tokens field: events[0].at");
+    expect(await stored("B")).toBe(0);
+    const big = { billing: "api_key", events: Array.from({ length: 500 }, (_, i) => ev(String(i).padStart(200, "k"), { model: "m".repeat(100) })) };
+    const size = JSON.stringify(big).length;
+    expect(size).toBeGreaterThan(200 * 1024);
+    expect(size).toBeLessThan(256 * 1024);
+    expect((await post("B", big)).data).toEqual({ accepted: 500, duplicates: 0, unattributed: 0 });
+    expect((await post("B", { ...big, padding: "z".repeat(256 * 1024 - size + 10) })).status).toBe(413);
+    // Every other route keeps the 128 KiB limit.
+    const tooBig = await fetch(base + "/v1/tools/reply", { method: "POST", body: JSON.stringify({ body: "x".repeat(130 * 1024) }),
+      headers: { authorization: "Bearer " + tokens.B, "x-ticket-session": sessions.B, "content-type": "application/json" } });
+    expect(tooBig.status).toBe(413);
+  });
+
+  test("attribution and the tickets' tokens field (dashboard list and detail, get_task for the coordinator); A posts its own", async () => {
+    await present("B", "C");
+    const w = await watch("B", "codex-worker", { "x-ticket-account": "b@example.com" });
+    await until(async () => (await api("GET", "/api/sessions")).find((s: any) => s.actor === "B")?.account === "b@example.com");
+    await tool("A", "assign_task", { id: "tok-1", worker: "B", body: "count" });
+    await tool("A", "assign_task", { id: "tok-c", worker: "C", body: "other" });
+    await tool("A", "assign_task", { id: "tok-none", worker: "B", body: "nothing" });
+    await tool("B", "claim_task", { id: "tok-1" });
+    expect((await post("B", { billing: "api_key", events: [ev("t1", { ticket_id: "tok-1" }), ev("t2"), ev("t3", { ticket_id: "tok-c" })] })).data)
+      .toEqual({ accepted: 3, duplicates: 0, unattributed: 1 });
+    const rows = await sql`SELECT key, ticket_id, account, billing, total FROM token_events WHERE actor='B' ORDER BY key`;
+    expect(rows.map((r: any) => [r.key, r.ticket_id, r.account, r.billing, Number(r.total)])).toEqual([
+      ["t1", "tok-1", "b@example.com", "api_key", 35], ["t2", "tok-1", "b@example.com", "api_key", 35], ["t3", null, "b@example.com", "api_key", 35]]);
+    // The coordinator reports its own tokens over /v1 too; it is assigned no ticket, so a ticket_id is dropped.
+    expect((await post("A", { billing: "api_key", cost_source: "client", events: [ev("a1"), ev("a2", { ticket_id: "tok-1" }),
+      { key: "sess:cost:1500000", at: new Date().toISOString(), cost_usd: 1.5 }] })).data).toEqual({ accepted: 3, duplicates: 0, unattributed: 1 });
+    expect((await sql`SELECT ticket_id FROM token_events WHERE actor='A'`).map((r: any) => r.ticket_id)).toEqual([null, null, null]);
+    const own = (await api("GET", "/api/tokens?range=24h&group=actor")).rows.find((r: any) => r.key === "A");
+    expect(own).toMatchObject({ total: 70, events: 3, spent_usd: 1.5, api_equivalent_usd: null });
+    // gpt-5.5 has no seeded price: no money, and no guess.
+    const expected = { input: 20, cached_input: 40, cache_creation: 0, output: 10, reasoning: 2, total: 70, spent_usd: null, api_equivalent_usd: null };
+    const listed = (await api("GET", "/api/tickets?limit=200")).tickets;
+    expect(listed.find((t: any) => t.id === "tok-1").tokens).toEqual(expected);
+    expect(listed.find((t: any) => t.id === "tok-none").tokens).toBeNull();
+    expect(listed.find((t: any) => t.id === "tok-c").tokens).toBeNull();
+    expect((await api("GET", "/api/tickets/tok-1")).ticket.tokens).toEqual(expected);
+    expect((await tool("A", "get_task", { id: "tok-1" })).tokens).toEqual(expected);
+    expect((await tool("A", "get_task", { id: "tok-none" })).tokens).toBeNull();
+    const script = await tool("A", "execute", { code: 'ticket.call("get_task", {id: "tok-1"}).tokens' });
+    expect(script.results[0].result.tokens).toEqual(expected);
+    // Workers' get_task is unchanged.
+    expect("tokens" in await tool("B", "get_task", { id: "tok-1" })).toBe(false);
+    await tool("B", "finish_task", { id: "tok-1", status: "done", result: "ok" });
+    await tool("A", "ack_result", { id: "tok-1" });
+    await w.close();
+  });
+
+  test("SSE: a debounced tokens event after inserts; none for a batch of duplicates", async () => {
+    await present("B", "C");
+    await tool("A", "assign_task", { id: "tok-sse", worker: "C", body: "sse" });
+    await tool("C", "claim_task", { id: "tok-sse" });
+    // Past the previous test's event, so the first one here goes out at once.
+    await Bun.sleep(TOKENS_EVENT_MS);
+    const stream = await sse();
+    const sent = Date.now();
+    await post("B", { events: [ev("s1")] });
+    const first = await stream.read(e => e.event === "tokens");
+    expect(first.data).toEqual({ actors: ["B"], tickets: [] });
+    // Two batches inside the window: one event for both, once the window has passed.
+    await post("C", { events: [ev("s2")] });
+    await post("B", { events: [ev("s3")] });
+    const second = await stream.read(e => e.event === "tokens");
+    expect(second.data).toEqual({ actors: ["B", "C"], tickets: ["tok-sse"] });
+    expect((second as any).at - sent).toBeGreaterThanOrEqual(TOKENS_EVENT_MS - 50);
+    // Only duplicates: nothing to tell.
+    await Bun.sleep(TOKENS_EVENT_MS);
+    expect((await post("B", { events: [ev("s1"), ev("s3")] })).data.accepted).toBe(0);
+    expect(await stream.drain("tokens", TOKENS_EVENT_MS + 300)).toEqual([]);
+    stream.close();
+    await tool("C", "finish_task", { id: "tok-sse", status: "done", result: "ok" });
+    await tool("A", "ack_result", { id: "tok-sse" });
+  });
+
+  test("prices: seeded; operator session plus CSRF only; validated; no audit row; spent and API-equivalent never added", async () => {
+    expect(seeded.prices.find((p: any) => p.model === "claude-opus-5-5")).toEqual({ model: "claude-opus-5-5", input: 4, output: 20,
+      cache_read: 0.2, cache_write: null, cache_write_1h: null, long_context: null });
+    expect(seeded.prices.length).toBe(16);
+    const body = { prices: [{ model: "gpt-5*", input: 1.25, output: 10, cache_read: 0.125 }] };
+    const stored = [{ ...body.prices[0], cache_write: null, cache_write_1h: null, long_context: null }];
+    const raw = (headers: Record<string, string>) => fetch(base + "/api/token-prices", { method: "PUT", body: JSON.stringify(body),
+      headers: { "content-type": "application/json", ...headers } });
+    expect((await raw({ cookie })).status).toBe(403);
+    expect((await raw({ "x-ticket-dashboard": "1" })).status).toBe(401);
+    expect((await raw({ "x-ticket-dashboard": "1", authorization: "Bearer " + tokens.A })).status).toBe(401);
+    expect((await fetch(base + "/api/token-prices")).status).toBe(401);
+    await api("PUT", "/api/token-prices", { prices: [{ ...body.prices[0], output: -1 }] }, 400);
+    await api("PUT", "/api/token-prices", { prices: [body.prices[0], body.prices[0]] }, 400);
+    await api("PUT", "/api/token-prices", { prices: [{ ...body.prices[0], cached_input: 1 }] }, 400);
+    expect((await api("GET", "/api/token-prices")).prices).toEqual(seeded.prices);
+    const set = await api("PUT", "/api/token-prices", body);
+    expect(set).toEqual({ prices: stored, updated_at: expect.any(String) });
+    expect(await api("GET", "/api/token-prices")).toEqual(set);
+    expect((await api("GET", "/api/events?kind=token_prices_set&limit=5")).events).toEqual([]);
+    // 1 M fresh input, 2 M cached, 1 M output: 1.25 + 0.25 + 10 USD, spent on an API key, an estimate on a subscription.
+    const counts = { input: 1_000_000, cached_input: 2_000_000, cache_creation: 0, output: 1_000_000, reasoning: 0 };
+    await post("B", { billing: "api_key", events: [ev("p1", { ...counts, model: "gpt-5.5" })] });
+    await post("C", { billing: "subscription", events: [ev("p2", { ...counts, model: "gpt-5.5" })] });
+    await post("D", { events: [ev("p3", { ...counts, model: "unpriced" })] });
+    const stats = await api("GET", "/api/tokens?range=24h&group=actor");
+    const rows = Object.fromEntries(stats.rows.map((r: any) => [r.key, [r.spent_usd, r.api_equivalent_usd]]));
+    expect(rows).toEqual({ B: [expect.closeTo(11.5, 9), null], C: [null, expect.closeTo(11.5, 9)], D: [null, null] });
+    expect(stats.totals).toMatchObject({ spent_usd: expect.closeTo(11.5, 9), api_equivalent_usd: expect.closeTo(11.5, 9) });
+    expect(stats.kpi).toMatchObject({ spent_today: expect.closeTo(11.5, 9), api_equivalent_today: expect.closeTo(11.5, 9) });
+    expect("cost_usd" in stats.totals || "cost_usd" in stats.rows[0]).toBe(false);
+    // Clearing the prices: no money anywhere.
+    expect(await api("PUT", "/api/token-prices", { prices: [] })).toEqual({ prices: [], updated_at: null });
+    expect((await api("GET", "/api/tokens?range=24h")).totals).toMatchObject({ spent_usd: null, api_equivalent_usd: null });
+  });
+
+  test("GET /api/tokens: dashboard session only; parameters checked; the coordinator's label", async () => {
+    expect((await fetch(base + "/api/tokens")).status).toBe(401);
+    expect((await fetch(base + "/api/tokens", { headers: { authorization: "Bearer " + tokens.A } })).status).toBe(401);
+    for (const query of ["range=1y", "group=week", "by=ticket", "tz=Mars/Olympus", "tz=%3Bdrop"]) {
+      await api("GET", `/api/tokens?${query}`, undefined, 400);
+    }
+    await post("A", { events: [ev("lbl")] });
+    const stats = await api("GET", "/api/tokens?range=all&group=actor&tz=Asia/Ho_Chi_Minh");
+    expect(Object.keys(stats).sort()).toEqual(["by", "from", "group", "kpi", "range", "rows", "to", "totals", "tz"]);
+    expect(stats).toMatchObject({ range: "all", group: "actor", by: null, tz: "Asia/Ho_Chi_Minh", from: null,
+      rows: [{ key: "A", label: "A", total: 35, events: 1, share: 1, spent_usd: null, api_equivalent_usd: null }] });
+    expect(Object.keys(stats.kpi).sort()).toEqual(["api_equivalent_d30", "api_equivalent_d7", "api_equivalent_today", "d30", "d7",
+      "spent_d30", "spent_d7", "spent_today", "today"]);
+    const days = await api("GET", "/api/tokens?range=24h&group=day");
+    expect(days).toMatchObject({ by: "actor", rows: [{ day: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/), key: "A", total: 35,
+      spent_usd: null, api_equivalent_usd: null }] });
+    expect(Object.keys(days.rows[0]).sort()).toEqual(["api_equivalent_usd", "day", "key", "spent_usd", "total"]);
+  });
+
+  test("50k events: every /api/tokens?range=30d group answers in under 500 ms", async () => {
+    await sql`INSERT INTO tickets(id,worker,body,status,claimed_at,finished_at)
+      SELECT 'perf-' || i, 'B', 'perf', 'done', now() - interval '20 days', now() - interval '1 day' FROM generate_series(1, 200) AS i`;
+    await sql`INSERT INTO token_events(actor,key,at,model,input,cached_input,cache_creation,output,reasoning,total,ticket_id,account,billing,
+        cache_creation_1h,cost_source,cost_usd)
+      SELECT (ARRAY['A','B','C','D'])[1 + i % 4], 'perf-' || i, now() - (i % 40) * interval '1 day' - (i % 1440) * interval '1 minute',
+        (ARRAY['gpt-5.5','opus','claude-sonnet-4-5','gemini-4-neon-high',NULL])[1 + i % 5],
+        i % 1000, i % 5000, i % 100, i % 700, i % 50, i % 1000 + i % 5000 + i % 100 + i % 700,
+        CASE WHEN i % 3 = 0 THEN NULL ELSE 'perf-' || (1 + i % 200) END,
+        (ARRAY['a@example.com','b@example.com',NULL])[1 + i % 3], (ARRAY['api_key','subscription',NULL])[1 + i % 3],
+        i % 50, CASE WHEN i % 7 = 0 THEN 'client' END, CASE WHEN i % 7 = 0 THEN 0.001 END
+      FROM generate_series(1, 50000) AS i`;
+    await sql`ANALYZE token_events`;
+    await api("PUT", "/api/token-prices", { prices: [...seeded.prices, { model: "claude-*", input: 3, output: 15, cache_read: 0.3 },
+      { model: "gpt-5*", input: 1.25, output: 10, cache_read: 0.125, long_context: { threshold_tokens: 4000, input: 2.5, output: 15 } }] });
+    await api("GET", "/api/tokens?range=30d");
+    const timings: Record<string, number> = {};
+    for (const query of ["group=actor", "group=account", "group=model", "group=ticket", "group=day", "group=day&by=model&tz=Asia/Ho_Chi_Minh"]) {
+      const started = performance.now();
+      const stats = await api("GET", `/api/tokens?range=30d&${query}`);
+      timings[query] = Math.round(performance.now() - started);
+      expect(stats.totals.events).toBeGreaterThan(30000);
+    }
+    const started = performance.now();
+    const month = await api("GET", "/api/tokens?range=30d");
+    expect(month.totals.spent_usd).toBeGreaterThan(0);
+    expect(month.totals.api_equivalent_usd).toBeGreaterThan(0);
+    const page = await api("GET", "/api/tickets?limit=200");
+    timings["tickets list"] = Math.round(performance.now() - started);
+    expect(page.tickets.filter((t: any) => t.tokens).length).toBeGreaterThan(100);
+    console.log("GET /api/tokens?range=30d with 50k events (ms):", JSON.stringify(timings));
+    for (const [query, ms] of Object.entries(timings)) expect({ query, fast: ms < 500 }).toEqual({ query, fast: true });
+    await sql`DELETE FROM tickets WHERE id LIKE 'perf-%'`;
+  }, 60000);
 });

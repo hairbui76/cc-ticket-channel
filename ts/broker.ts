@@ -8,6 +8,7 @@ import { handleMcp } from "./mcp";
 import { migrateSqlite } from "./migrate-sqlite";
 import { readUsage } from "./usage";
 import { readModelConfig } from "./model-config";
+import { TOKENS_MAX_BYTES, readTokens } from "./tokens";
 import { OAuthServer, SCOPE, validPublicUrl } from "./oauth";
 import { Notifier, normalizeNotifySettings } from "./notify";
 import { TelegramService, type TelegramFileConfig, readTelegramConfig } from "./telegram";
@@ -17,6 +18,9 @@ type RemoteOptions = {
   /** --telegram-config, already read and checked. */
   telegramFile?: TelegramFileConfig | null;
 };
+
+/** Declared request bodies above this are refused, except POST /v1/tokens (TOKENS_MAX_BYTES). */
+const BODY_MAX = 128 * 1024;
 
 /** The per-process session id that /v1 clients send on every request. */
 function v1Session(headers: Headers): string {
@@ -35,8 +39,12 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   const brokerLock = await holdBrokerLock(sql);
   // TICKET_USAGE_REFRESH_WAIT_MS shortens the refresh wait, for tests only (100..5000).
   const refreshWait = Number(process.env.TICKET_USAGE_REFRESH_WAIT_MS);
-  const broker = new Broker(sql, auth, undefined, Number.isInteger(refreshWait) && refreshWait >= 100 && refreshWait <= 5000
-    ? { usageRefreshWaitMs: refreshWait } : {});
+  // TICKET_TOKENS_EVENT_MS shortens the SSE "tokens" debounce, for tests only (100..5000).
+  const tokensEvent = Number(process.env.TICKET_TOKENS_EVENT_MS);
+  const broker = new Broker(sql, auth, undefined, {
+    ...(Number.isInteger(refreshWait) && refreshWait >= 100 && refreshWait <= 5000 ? { usageRefreshWaitMs: refreshWait } : {}),
+    ...(Number.isInteger(tokensEvent) && tokensEvent >= 100 && tokensEvent <= 5000 ? { tokensEventMs: tokensEvent } : {}),
+  });
   const limiter = new SignInLimiter();
   const oauth = remote.publicUrl ? new OAuthServer(sql, auth, remote.publicUrl, limiter) : undefined;
   if (oauth) {
@@ -107,10 +115,14 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
 
   const app = Bun.serve<Watcher>({
     ...address,
-    maxRequestBodySize: 128 * 1024,
+    // The largest body is a POST /v1/tokens batch; other routes keep the former 128 KiB (see BODY_MAX).
+    maxRequestBodySize: TOKENS_MAX_BYTES + 1024,
     async fetch(request, server) {
       try {
         const url = new URL(request.url);
+        if (url.pathname !== "/v1/tokens" && Number(request.headers.get("content-length") ?? 0) > BODY_MAX) {
+          throw new RequestError(413, "Request body too large");
+        }
         if (oauth) {
           const handled = await oauth.handle(request, url);
           if (handled) return handled;
@@ -133,7 +145,9 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         const usage = request.method === "POST" && url.pathname === "/v1/usage";
         // So are model-config reports (ts/model-config.ts).
         const modelConfig = request.method === "POST" && url.pathname === "/v1/model-config";
-        if (!isSocket && !tool && !usage && !modelConfig) throw new RequestError(404, "Unknown endpoint");
+        // And token events (ts/tokens.ts), from workers and the coordinator alike.
+        const tokens = request.method === "POST" && url.pathname === "/v1/tokens";
+        if (!isSocket && !tool && !usage && !modelConfig && !tokens) throw new RequestError(404, "Unknown endpoint");
         const credentials = auth.identify(request.headers);
         const identity = credentials instanceof Promise ? await credentials : credentials;
         const session = v1Session(request.headers);
@@ -150,6 +164,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         }
         if (usage) return Response.json(await broker.reportUsage(identity.actor, await readUsage(request)));
         if (modelConfig) return Response.json(await broker.reportModelConfig(identity.actor, await readModelConfig(request)));
+        if (tokens) return Response.json(await broker.reportTokens(identity.actor, await readTokens(request)));
         let args: unknown;
         try { args = await request.json(); }
         catch { throw new RequestError(400, "Invalid JSON"); }

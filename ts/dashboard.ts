@@ -7,10 +7,11 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { join, sep } from "node:path";
 import { RequestError, SignInLimiter, actorId, digest, isObject, storableText } from "./auth";
 import { Broker, MESSAGE_MAX, RefreshLimited, requiredText, ticketId } from "./core";
-import { TICKET_COLUMNS, eventRow, iso, messageRow, ticketRow } from "./db";
+import { TICKET_COLUMNS, type Ticket, eventRow, iso, messageRow, ticketRow } from "./db";
 import { usageRow } from "./core";
 import { availability } from "./availability";
 import type { TelegramService } from "./telegram";
+import { parseStatsQuery, tokenStats, withTokens } from "./tokens";
 
 const COOKIE = "tc_session";
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
@@ -236,6 +237,13 @@ export class Dashboard {
     if (path === "/api/model-config" && get) return this.broker.modelConfigs();
     m = /^\/api\/workers\/([^/]+)\/model-config$/.exec(path);
     if (m && method === "PUT") return this.broker.setModelConfig(this.actor(segment(m[1])), await this.json(request), "operator");
+    // Token usage (ts/tokens.ts): statistics, and the operator's list prices (no audit row: amendment 1).
+    if (path === "/api/tokens" && get) {
+      const coordinator = this.broker.auth.coordinator;
+      return tokenStats(this.sql, parseStatsQuery(params), { actor: id => id === coordinator ? this.label : id });
+    }
+    if (path === "/api/token-prices" && get) return this.broker.tokenPrices();
+    if (path === "/api/token-prices" && method === "PUT") return this.broker.setTokenPrices(await this.json(request));
     if (path === "/api/sessions" && get) return this.broker.sessions();
     if (path === "/api/accounts" && get) return this.accounts();
     if (path === "/api/usage/history" && get) return this.usageHistory(params);
@@ -346,7 +354,7 @@ export class Dashboard {
     if (before !== null) q.where.push(`seq < ${q.p(before)}`);
     const rows = await this.sql.unsafe(
       `SELECT ${TICKET_COLUMNS} FROM tickets ${whereSql(q)} ORDER BY seq DESC LIMIT ${q.p(limit + 1)}`, q.params);
-    const tickets = rows.slice(0, limit).map(ticketRow);
+    const tickets = await withTokens<Ticket>(this.sql, rows.slice(0, limit).map(ticketRow));
     return { tickets, next_before_seq: rows.length > limit ? tickets[tickets.length - 1].seq : null };
   }
 
@@ -356,7 +364,8 @@ export class Dashboard {
     if (!row) throw new RequestError(404, "Ticket not found");
     const events = await this.sql`SELECT * FROM events WHERE ticket_id=${id} ORDER BY id LIMIT 2000`;
     const messages = await this.sql`SELECT * FROM messages WHERE ticket_id=${id} ORDER BY id LIMIT 2000`;
-    return { ticket: ticketRow(row), events: events.map(eventRow), messages: messages.map(messageRow) };
+    const [ticket] = await withTokens(this.sql, [ticketRow(row)]);
+    return { ticket, events: events.map(eventRow), messages: messages.map(messageRow) };
   }
 
   private async events(params: URLSearchParams) {

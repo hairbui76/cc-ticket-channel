@@ -19,7 +19,11 @@ type ToolSpec = { name: string; description: string; inputSchema: Record<string,
 const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker" }> = {
   list_tasks: { roles: "all", name: "list_tasks", description: "List visible tickets, newest first.",
     inputSchema: object({ limit: { type: "integer", minimum: 1, maximum: 100 }, offset: { type: "integer", minimum: 0 } }) },
-  get_task: { roles: "all", name: "get_task", description: "Read ticket details, current state and result.",
+  get_task: { roles: "all", name: "get_task",
+    description: "Read ticket details, current state and result. For the coordinator it also carries tokens, the "
+      + "ticket's token usage {total, input, cached_input, cache_creation, output, reasoning, spent_usd, "
+      + "api_equivalent_usd}, or null when none was reported. spent_usd is real API-key spend; api_equivalent_usd is an "
+      + "estimate at list prices for subscription use. They are never added together; each is null without a price.",
     inputSchema: object({ id: ID }, ["id"]) },
   list_workers: { roles: "coordinator", name: "list_workers",
     description: "List workers with their connection, account, usage and availability. Check available and reason "

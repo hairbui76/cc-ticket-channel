@@ -5,6 +5,7 @@ import type { ServerWebSocket } from "bun";
 import { Auth, Identity, RequestError, isObject, storableText } from "./auth";
 import { CodeEngine } from "./code-mode";
 import { SAMPLE_EVERY_MS, type Usage, type UsageReport } from "./usage";
+import { type PriceRow, type TokenBatch, type TokensResult, insertTokens, parsePrices, readPrices, withTokens, writePrices } from "./tokens";
 import { type Availability, availability } from "./availability";
 import {
   type DesiredConfig, MODEL_CONFIG, type ModelChoice, type ModelConfigReport, type ModelConfigStatus, type ModelConfigSummary,
@@ -165,9 +166,17 @@ type Push =
   | { type: "stop"; worker: string; ticket_id: string; message_id: number | null }
   | { type: "presence"; actor: string }
   | { type: "usage"; actor: string; account: string | null; usage: Usage }
-  | { type: "model_config"; actor: string; event: ModelConfigEvent };
+  | { type: "model_config"; actor: string; event: ModelConfigEvent }
+  | { type: "tokens"; actor: string; tickets: string[] };
 export type Ctx = { db: Db; out: Push[] };
-export type StreamListener = (kind: "event" | "message" | "presence" | "usage", data: unknown) => void;
+export type StreamKind = "event" | "message" | "presence" | "usage" | "tokens";
+export type StreamListener = (kind: StreamKind, data: unknown) => void;
+/** The SSE "tokens" event: the actors and tickets with new token events since the last one. */
+export type TokensStreamEvent = { actors: string[]; tickets: string[] };
+/** The SSE "tokens" event is sent at most this often. */
+export const TOKENS_EVENT_MS = 5_000;
+/** Tickets listed in one SSE "tokens" event (more just mean "refresh"). */
+const TOKENS_EVENT_TICKETS = 100;
 
 /** The stored usage row as the API shows it: the data plus observed_at and received_at. */
 export function usageRow(row: any): Usage {
@@ -258,15 +267,21 @@ export class Broker {
   private lastUsageRefresh = -Infinity;
   private readonly usageRefreshWaitMs: number;
   private readonly usageRefreshEveryMs: number;
+  /** The debounced SSE "tokens" event: what changed since the last one, its timer and when it went out. */
+  private tokensPending: { actors: Set<string>; tickets: Set<string> } | null = null;
+  private tokensTimer: ReturnType<typeof setTimeout> | undefined;
+  private lastTokensEvent = -Infinity;
+  private readonly tokensEventMs: number;
 
   constructor(readonly sql: Sql, readonly auth: Auth, private engine = new CodeEngine(),
               options: { auditWindowMs?: number; mcpActiveMs?: number; mcpTouchMs?: number;
-                         usageRefreshWaitMs?: number; usageRefreshEveryMs?: number } = {}) {
+                         usageRefreshWaitMs?: number; usageRefreshEveryMs?: number; tokensEventMs?: number } = {}) {
     const window = options.auditWindowMs ?? AUDIT_WINDOW_MS;
     this.mcpActiveMs = options.mcpActiveMs ?? MCP_ACTIVE_MS;
     this.mcpTouchMs = options.mcpTouchMs ?? MCP_TOUCH_MS;
     this.usageRefreshWaitMs = options.usageRefreshWaitMs ?? USAGE_REFRESH_WAIT_MS;
     this.usageRefreshEveryMs = options.usageRefreshEveryMs ?? USAGE_REFRESH_EVERY_MS;
+    this.tokensEventMs = options.tokensEventMs ?? TOKENS_EVENT_MS;
     // A connect and a disconnect pass at once; a flapping client is coalesced.
     this.presenceAudit = new AuditThrottle(window, 4);
     this.rejectionAudit = new AuditThrottle(window, 1);
@@ -296,7 +311,7 @@ export class Broker {
     return () => { this.listeners.delete(listener); };
   }
 
-  private stream(kind: "event" | "message" | "presence" | "usage", data: unknown) {
+  private stream(kind: StreamKind, data: unknown) {
     for (const listener of this.listeners) {
       try { listener(kind, data); } catch { this.listeners.delete(listener); }
     }
@@ -326,6 +341,8 @@ export class Broker {
           if (watcher && this.capable(watcher)) this.live(watcher, { type: "event", event: push.event });
         } else if (push.type === "usage") {
           this.stream("usage", { actor: push.actor, account: push.account, usage: push.usage });
+        } else if (push.type === "tokens") {
+          this.tokensChanged(push.actor, push.tickets);
         } else {
           this.stream("presence", await this.worker(push.actor));
         }
@@ -448,7 +465,8 @@ export class Broker {
     }
     const row = await this.lookup(db, id);
     if (!row || (!lead && row.worker !== actor)) throw missing();
-    if (op === "get_task") return row;
+    // The coordinator also sees the ticket's token usage (null when none was reported).
+    if (op === "get_task") return lead ? (await withTokens(db, [row]))[0] : row;
     if (op === "ack_result") {
       if (!lead) throw new RequestError(403, "Coordinator only");
       if (row.status !== "done" && row.status !== "failed") throw new RequestError(409, "No result yet");
@@ -688,6 +706,54 @@ export class Broker {
     });
     if (stored) for (const listener of [...this.usageStored]) listener(actor);
     return { ok: true };
+  }
+
+  /**
+   * POST /v1/tokens (ts/tokens.ts): store a batch of token events for the actor, stamped with
+   * the pin's account and the batch's billing and cost source, attributed to tickets in the same transaction.
+   * Retries never double count. Dashboards get a debounced "tokens" event when something was stored.
+   */
+  async reportTokens(actor: string, batch: TokenBatch): Promise<TokensResult> {
+    return this.transaction(async ctx => {
+      const [pin] = await ctx.db`SELECT account FROM actor_sessions WHERE actor=${actor}`;
+      const { tickets, ...result } = await insertTokens(ctx.db, actor, pin?.account ?? null, batch);
+      if (result.accepted) ctx.out.push({ type: "tokens", actor, tickets });
+      return result;
+    });
+  }
+
+  /**
+   * Collect what changed and send the SSE "tokens" event: at once when the last one is at least
+   * tokensEventMs old, otherwise once that much time has passed (one event for every batch between).
+   */
+  private tokensChanged(actor: string, tickets: string[]) {
+    const pending = this.tokensPending ??= { actors: new Set(), tickets: new Set() };
+    pending.actors.add(actor);
+    for (const ticket of tickets) pending.tickets.add(ticket);
+    if (this.tokensTimer) return;
+    const wait = this.lastTokensEvent + this.tokensEventMs - Date.now();
+    if (wait <= 0) return this.emitTokens();
+    this.tokensTimer = setTimeout(() => { this.tokensTimer = undefined; this.emitTokens(); }, wait);
+    this.tokensTimer.unref?.();
+  }
+
+  private emitTokens() {
+    const pending = this.tokensPending;
+    this.tokensPending = null;
+    if (!pending) return;
+    this.lastTokensEvent = Date.now();
+    this.stream("tokens", { actors: [...pending.actors].sort(),
+      tickets: [...pending.tickets].sort().slice(0, TOKENS_EVENT_TICKETS) } satisfies TokensStreamEvent);
+  }
+
+  /** GET /api/token-prices. */
+  tokenPrices() { return readPrices(this.sql); }
+
+  /** PUT /api/token-prices: replace every price row (no audit event: amendment 1, D). */
+  async setTokenPrices(body: unknown): Promise<{ prices: PriceRow[]; updated_at: string | null }> {
+    const rows = parsePrices(body);
+    await this.sql.begin(tx => writePrices(tx, rows));
+    return this.tokenPrices();
   }
 
   /**
