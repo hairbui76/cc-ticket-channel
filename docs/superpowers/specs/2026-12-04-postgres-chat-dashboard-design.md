@@ -924,7 +924,12 @@ holds no pool connection.
   job that rolls back, or the attempt before a 40P01 retry, pushes nothing, and a retried job
   pushes once. A job never does network I/O and never awaits a push. The pushes of successive
   commits run one after the other on one chain, in commit order, so SSE events never overtake an
-  earlier commit's.
+  earlier commit's. The chain carries only those pushes and never awaits a job: the `delivered_at`
+  write of a message a push sent (and its retries) runs off the chain, so a slow one delays neither
+  a later commit's response nor its pushes (a stop event included). The commit's own caller waits
+  for its first attempt. Such a message's SSE `message` event goes out when its write ends, so it
+  can follow a newer message's; the dashboard keeps its thread in id order and a conversation's
+  newest message as its preview, and a late copy of a known message only updates it.
 - **Limits and errors.** A job that runs longer than **30 s** is rolled back with 503. At most
   **1000** jobs wait; beyond that a write is refused at once with 503 ("The broker is busy").
   A job that still fails with 40P01 (only an out-of-process writer can cause one) is retried once.
@@ -938,24 +943,36 @@ holds no pool connection.
   stopping worker never leaves a pin behind. A `delivered_at` update that meets a full queue (the
   message was already sent) waits in an in-memory retry list (100 ms doubling to 5 s, at most
   10 000 entries, a dropped one logged and replayed on the next connect); the dashboard's SSE
-  `message` event goes out when it lands.
+  `message` event goes out when it lands (see above for its order).
 - **Public writes are admitted first.** The writes anyone can cause without credentials (OAuth
   registration, authorization, the token and revocation endpoints, dashboard sign-in) pass one
   admission gate before the queue: at most **8** in flight or waiting, and per client address a
   token bucket (registration and sign-in: 20 at once, then 10 a minute; authorization 20/min,
   token 60/min, revocation 30/min). Beyond either, 429 with `Retry-After` at once, nothing queued.
-  A full OAuth client table (500) is answered 503 from a plain read, without a job. Behind a
-  reverse proxy all clients share the proxy's bucket; the in-flight bound is what protects the
-  queue. A sign-out writes only for a live session.
+  A full OAuth client table (500) first runs the purge job (idle and never-used clients, as the
+  hourly purge), at most once a minute, then answers 503 (`Retry-After: 60`) if it is still full;
+  no registration job is queued for it. A sign-out writes only for a live session.
+- **The client address** keys those buckets. It is the socket peer, resolved before a chunked
+  body is rebuilt for its size limit (a rebuilt request has no socket). Behind a reverse proxy,
+  `serve --trusted-proxy IP` (repeatable, default none; plain addresses, no ranges) names the
+  proxies: only for a request whose peer is one of them is `X-Forwarded-For` read, and the client
+  is its right-most entry that is not itself a trusted proxy (with every entry trusted, the
+  left-most). A header with any entry that is not a plain IP address falls back to the peer, and a
+  peer that is no trusted proxy is the client whatever the header says. Without the flag all
+  clients behind a proxy share its bucket; the in-flight bound is what protects the queue. The
+  sign-in failure limiter (10 failures lock the form) is global, not per address. Production sets
+  `--trusted-proxy 10.19.46.1` (ingress-nginx); workers reach the broker through SSH tunnels from
+  127.0.0.1 and need no flag.
 - **Shutdown** (SIGTERM, SIGINT): 1. the heartbeat, the notifier and the metrics timer stop;
   2. the server stops accepting HTTP and WebSocket connections, the requests in flight go on;
   3. the queue drains (up to **20 s**: new writes get 503, the accepted ones commit and their
   callers, still connected, get their answers; the requests still answering get up to 2 s more);
-  4. Telegram stops; 5. what is still open is closed (watcher sockets: their disconnect writes are
-  refused, last_seen stays at the last heartbeat); 6. the pool closes, but only with no job
-  running. If the drain times out with a job still running, the broker logs it and exits (code 1)
+  4. what is still open is closed (watcher sockets: their disconnect writes are refused, last_seen
+  stays at the last heartbeat); 5. Telegram stops, bounded by **3 s** (a send in flight is
+  abandoned, logged, and the process exits 0 once the pool is closed); 6. the pool closes, but only
+  with no job running. If the drain times out with a job still running, the broker logs it and exits (code 1)
   without closing the pool under it: the database aborts that open transaction. No write commits
-  after its caller saw an error. The service manager's stop timeout must exceed about 25 s
+  after its caller saw an error. The service manager's stop timeout must exceed about 30 s
   (systemd `TimeoutStopSec=35` or more; Compose `stop_grace_period: 35s`).
 - **Stats.** `GET /api/info` (public) carries `write_queue` with the totals only: `{depth, limit,
   completed, failed, retries, rejected, slow, timeouts}`. Signed in, `GET /api/write-queue` and

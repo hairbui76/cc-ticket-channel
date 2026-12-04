@@ -24,6 +24,29 @@ export function defaultPeer(conversations, unread) {
   return (recent[0]?.last ? recent[0] : conversations[0])?.peer ?? null;
 }
 
+/**
+ * Whether a message event may replace a conversation's last message: the same message again (a
+ * later copy, e.g. with delivered_at) or a newer one. Message ids grow in commit order, while a
+ * message whose delivered_at write was retried streams late, after newer ones.
+ */
+export const newerMessage = (current, message) => !current || message.id >= current.id;
+
+/**
+ * Put a message event into a thread's items (kept in id order): a known id is updated in place,
+ * an unknown one inserted where its id belongs. Returns "updated" or "added".
+ */
+export function mergeMessage(items, message) {
+  const known = items.findIndex(m => m.id === message.id);
+  if (known >= 0) {
+    items[known] = { ...items[known], ...message };
+    return "updated";
+  }
+  let at = items.length;
+  while (at > 0 && items[at - 1].id > message.id) at--;
+  items.splice(at, 0, message);
+  return "added";
+}
+
 /** The phone card's meta line: worker, when assigned, and the duration only once it started. */
 export function cardMeta(ticket, relative, now = Date.now()) {
   const parts = [ticket.worker, ticket.created_at ? `assigned ${relative(ticket.created_at)}` : "legacy ticket"];

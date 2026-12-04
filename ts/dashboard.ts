@@ -4,6 +4,7 @@
 import type { Server } from "bun";
 import { randomBytes } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
+import { isIP } from "node:net";
 import { join, sep } from "node:path";
 import { RequestError, SignInLimiter, actorId, digest, isObject, storableText } from "./auth";
 import { Broker, MESSAGE_MAX, RefreshLimited, requiredText, ticketId } from "./core";
@@ -31,8 +32,44 @@ function query(): Query {
   return q;
 }
 /** The socket peer's address (undefined for a Unix socket or an in-process caller). */
-export function clientAddress(server: Server<unknown>, request: Request): string | undefined {
-  return (server as { requestIP?: (request: Request) => { address: string } | null }).requestIP?.(request)?.address ?? undefined;
+export function clientAddress(server: Server<unknown> | null | undefined, request: Request): string | undefined {
+  return (server as { requestIP?: (request: Request) => { address: string } | null } | null | undefined)?.requestIP?.(request)?.address
+    ?? undefined;
+}
+
+/** One IP address in canonical form (IPv6 lower case, an IPv4-mapped IPv6 address as IPv4), or null. */
+function canonicalIp(value: string): string | null {
+  const ip = value.trim();
+  const family = isIP(ip);
+  if (family === 4) return ip;
+  if (family !== 6) return null;
+  const lower = ip.toLowerCase();
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(lower);
+  return mapped && isIP(mapped[1]) === 4 ? mapped[1] : lower;
+}
+
+/** The --trusted-proxy addresses (plain IPs, no ranges), canonical. */
+export function trustedProxies(values: readonly string[]): ReadonlySet<string> {
+  return new Set(values.map(value => {
+    const ip = canonicalIp(value);
+    if (!ip) throw new Error(`--trusted-proxy expects an IP address (no range or host name): ${value}`);
+    return ip;
+  }));
+}
+
+/**
+ * The client's address for the per-address limits. Only when the socket peer is a trusted proxy is
+ * X-Forwarded-For read: the client is its right-most entry that is not itself a trusted proxy (the
+ * entries left of it are the client's to forge); with every entry trusted, the left-most one. A
+ * header with any entry that is not a plain IP address falls back to the peer, as does none.
+ */
+export function forwardedClient(peer: string | undefined, forwarded: string | null, trusted: ReadonlySet<string>): string | undefined {
+  const from = peer === undefined ? undefined : canonicalIp(peer) ?? peer;
+  if (from === undefined || !trusted.has(from) || forwarded === null) return from;
+  const chain = forwarded.split(",").map(canonicalIp);
+  if (!chain.length || chain.some(ip => ip === null)) return from;
+  for (let i = chain.length - 1; i >= 0; i--) if (!trusted.has(chain[i]!)) return chain[i]!;
+  return chain[0]!;
 }
 
 const whereSql = (q: Query) => q.where.length ? "WHERE " + q.where.join(" AND ") : "";
@@ -95,14 +132,19 @@ export class Dashboard {
 
   private get sql() { return this.broker.sql; }
 
-  /** Handle /api/* and /dashboard*, or return undefined for other paths. */
-  async handle(request: Request, url: URL, server: Server<unknown>): Promise<Response | undefined> {
+  /**
+   * Handle /api/* and /dashboard*, or return undefined for other paths. ip is the client's address
+   * for the public writes' per-address limit (broker.ts resolves it, see forwardedClient); by default
+   * the socket peer.
+   */
+  async handle(request: Request, url: URL, server: Server<unknown>,
+               ip: string | undefined = clientAddress(server, request)): Promise<Response | undefined> {
     const path = url.pathname;
     if (path === "/dashboard") return new Response(null, { status: 308, headers: { location: "/dashboard/" } });
     if (path.startsWith("/dashboard/")) return this.static(request, path.slice("/dashboard/".length));
     if (path !== "/api" && !path.startsWith("/api/")) return;
     try {
-      return await this.api(request, url, server);
+      return await this.api(request, url, server, ip);
     } catch (error) {
       if (error instanceof PublicWriteLimited) {
         return Response.json(errorBody(error), { status: 429, headers: { "cache-control": "no-store", "retry-after": String(error.retryAfter) } });
@@ -185,7 +227,7 @@ export class Dashboard {
 
   // ---------- API routing ----------
 
-  private async api(request: Request, url: URL, server: Server<unknown>): Promise<Response> {
+  private async api(request: Request, url: URL, server: Server<unknown>, ip: string | undefined): Promise<Response> {
     const { method } = request;
     const path = url.pathname;
     if (method !== "GET" && method !== "HEAD" && request.headers.get("x-ticket-dashboard") !== "1") {
@@ -201,7 +243,7 @@ export class Dashboard {
         { headers: { "cache-control": "no-store" } });
     }
     if (path === "/api/session") {
-      if (method === "POST") return await this.signIn(request, clientAddress(server, request));
+      if (method === "POST") return await this.signIn(request, ip);
       if (method === "DELETE") {
         const value = cookieValue(request, COOKIE);
         // Only a live session's sign-out writes (anyone can send a cookie): a plain read first.
