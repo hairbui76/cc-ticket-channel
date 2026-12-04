@@ -5,6 +5,7 @@
 // broker: every error is caught and logged by name.
 import { type Broker, type Worker, shortSession } from "./core";
 import { type Sql, iso } from "./db";
+import { describeError } from "./describe-error";
 import { QUESTION_NOTICE_MINUTES } from "./questions";
 
 export const NOTIFY_EVENTS = [
@@ -452,8 +453,8 @@ export class Notifier {
   }
 
   private fail(what: string, error: unknown) {
-    // Only the error's name: messages can carry request URLs with the bot token.
-    this.log(`Notifier ${what} failed: ${error instanceof Error ? error.name : "Unknown error"}`);
+    // describeError redacts: connection-string passwords, tokens and long token-like strings (bot tokens in URLs).
+    this.log(`Notifier ${what} failed: ${describeError(error)}`);
   }
 
   private async init() {

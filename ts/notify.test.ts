@@ -604,7 +604,7 @@ describe("Notifier rules", () => {
     await fail("s-1", "B", "bad");
     await t.notifier.tick();
     expect(t.sent).toEqual([]);
-    expect(t.logs).toContain("Notifier settings failed: Error");
+    expect(t.logs.some(l => /^Notifier settings failed: Error\b/.test(l))).toBe(true);
   });
 
   test("cooldown: the same key at most once per cooldown_minutes, seeded from lastSent", async () => {
@@ -686,8 +686,26 @@ describe("Notifier rules", () => {
     await fail("d-3", "B", "third");
     await t.notifier.tick();
     expect(sent.map(n => n.key.split(":")[1])).toEqual(["d-2", "d-3"]);
-    expect(t.logs).toEqual(["Notifier delivery of ticket_failed failed: Error"]);
+    expect(t.logs.length).toBe(1);
+    expect(t.logs[0]).toMatch(/^Notifier delivery of ticket_failed failed: Error\b/);
     expect(t.lastSent.has(`failed:d-1:${(await ticketRow("d-1")).finished_at.toISOString()}`)).toBe(false);
+  });
+
+  test("a failure logs class, Postgres code and redacted message, never a secret", async () => {
+    await pin("B");
+    const t = setup();
+    await t.notifier.tick();
+    const original = broker.workerList.bind(broker);
+    broker.workerList = async () => {
+      throw Object.assign(new Error("connect postgres://app:hunter2@db:5432/x failed; GET https://api.telegram.org/bot123456:AAH7xk2Qw9ZpLmN3vB8cT5yRu1eIoPaSdFg/getMe"), { code: "08006" });
+    };
+    await fail("e-2", "B", "bad");
+    await t.notifier.tick();
+    broker.workerList = original;
+    expect(t.logs.length).toBe(1);
+    expect(t.logs[0]).toMatch(/^Notifier availability failed: Error 08006: connect postgres:\/\/\[redacted\]@db/);
+    expect(t.logs[0]).not.toContain("hunter2");
+    expect(t.logs[0]).not.toContain("AAH7xk2Qw9ZpLmN3vB8cT5yRu1eIoPaSdFg");
   });
 
   test("a database error is logged, and the next tick works", async () => {
@@ -698,7 +716,7 @@ describe("Notifier rules", () => {
     broker.workerList = async () => { throw new TypeError("boom"); };
     await fail("e-1", "B", "bad");
     await t.notifier.tick();
-    expect(t.logs).toEqual(["Notifier availability failed: TypeError"]);
+    expect(t.logs).toEqual(["Notifier availability failed: TypeError: boom"]);
     expect(t.sent.map(n => n.event)).toEqual(["ticket_failed"]);
     broker.workerList = original;
     await t.notifier.tick();
@@ -1795,7 +1813,7 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     await run.tickAt(S);
     await run.tickAt(S + 2 * MIN);
     expect(state.queries).toBeGreaterThan(0);
-    expect(t.logs).toContain("Notifier assignment history failed: Error");
+    expect(t.logs.some(l => /^Notifier assignment history failed: Error\b/.test(l))).toBe(true);
     expect(offlineKeys(run.all)).toEqual([`offline:B:${down}`]);
     await run.tickAt(S + 5 * MIN);
     expect(offlineKeys(run.all)).toEqual([`offline:B:${down}`]);

@@ -10,6 +10,7 @@ import { readFileSync, statSync } from "node:fs";
 import { RequestError, digest, isObject, storableText } from "./auth";
 import type { Db, Sql } from "./db";
 import { iso } from "./db";
+import { describeError } from "./describe-error";
 import { WriteQueue } from "./write-queue";
 
 import {
@@ -120,8 +121,7 @@ export class BotApi {
       } catch (error) {
         if (error instanceof TelegramError) throw error;
         if (options.signal?.aborted) throw new TelegramError(0, `${method}: aborted`, attempt);
-        const name = error instanceof Error ? error.name : "Error";
-        const detail = name === "TimeoutError" ? "timed out" : `network error (${name}${error instanceof Error && error.message ? ": " + error.message : ""})`;
+        const detail = error instanceof Error && error.name === "TimeoutError" ? "timed out" : `network error (${describeError(error)})`;
         last = new TelegramError(0, redact(`${method}: ${detail}`.slice(0, 300), this.token), attempt);
       }
       if (attempt < attempts) {
@@ -561,7 +561,7 @@ export class TelegramService {
       }
       if (result.sent > 0 && result.failed === 0 && !this.lastErrorFromPolling) this.lastError = null;
     } catch (error) {
-      this.log(`Telegram: sending a notice failed (${error instanceof Error ? error.name : "unknown error"})`);
+      this.log(`Telegram: sending a notice failed (${describeError(error)})`);
     }
     return result;
   }
