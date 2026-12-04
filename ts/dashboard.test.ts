@@ -328,7 +328,7 @@ describe("static UI", () => {
   test("the coordinator is shown by its label everywhere in the UI", () => {
     expect(app).toContain("const name = id => displayName(id, state.me.actor, state.me.label);");
     for (const use of ['$("actor").textContent = name(me.actor)', "name(conversation.peer)", "`${name(peer)} (coordinator)`",
-      'h("span", { class: "worker-name", text: name(id) })', 'h("td", { text: name(event.actor) })', "by ${name(event.actor)}", "Note to ${name(state.me.actor)}",
+      'h("span", { class: "worker-name", text: name(id) })', 'h("td", { text: name(event.actor), title: name(event.actor) })', "by ${name(event.actor)}", "Note to ${name(state.me.actor)}",
       "name(message.sender)", "text: name(a)", "${name(state.me.actor)} also gets a note", "Talk to coordinator ${name(state.me.actor)}",
       "coordinator ${state.me.label}", "setCoordinator(info?.coordinator)"]) {
       expect(app.includes(use) ? use : `missing: ${use}`).toBe(use);
@@ -876,6 +876,50 @@ describe("static UI", () => {
     expect(css).toContain("env(safe-area-inset-bottom)");
     expect(css).toContain("100dvh");
     expect(app).not.toMatch(/innerHTML/);
+  });
+
+  test("phone chat header: two compact rows, text columns that shrink with an ellipsis, never letter by letter", () => {
+    const css = readFileSync(join(dashboard, "app.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const phone = css.slice(css.indexOf("@media (width < 720px) {"), css.indexOf("@media (width < 720px) and (prefers-reduced-motion"));
+    const rules = (selector: RegExp) => [...phone.matchAll(/([^{}]+)\{([^}]*)\}/g)].filter(m => selector.test(m[1])).map(m => m[2]).join(";");
+    // Row 1: back, name, account; row 2: status and Stop. The header text column has min-width: 0.
+    expect(rules(/#view-chat \.thread-head \{?\s*$/)).toMatch(/display: grid[\s\S]*grid-template-columns: 44px minmax\(0, 1fr\) auto[\s\S]*"back title account" "sub sub stop"[\s\S]*position: sticky/);
+    expect(rules(/#thread-title, #thread-sub, #thread-account/)).toMatch(/min-width: 0[\s\S]*white-space: nowrap[\s\S]*text-overflow: ellipsis[\s\S]*overflow-wrap: normal/);
+    expect(rules(/#view-chat #thread-back/)).toMatch(/inline-size: 44px/);
+    expect(rules(/#view-chat #thread-stop \{?\s*$/)).toMatch(/min-width: 0[\s\S]*min-block-size: 44px[\s\S]*white-space: nowrap/);
+    // No arbitrary breaking anywhere in the thread header, at any width.
+    const head = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].filter(m => /thread-head|#thread-(title|sub|account|stop|back)/.test(m[1]));
+    for (const [, selector, body] of head) {
+      expect({ selector: selector.trim(), body }).not.toMatchObject({ body: expect.stringMatching(/word-break: break-all|overflow-wrap: anywhere|line-break: anywhere/) });
+    }
+    expect(index).toMatch(/<button id="thread-back"[^>]*aria-label="Back to conversations"/);
+    expect(app).toContain('stop.setAttribute("aria-label", stopWord + ticketPart)');
+    expect(app).toContain('$("thread-title").title = titleText');
+    expect(app).toContain('$("thread-sub").title = subText');
+  });
+
+  test("phone ticket chips in bubbles and History are small inline pills (no min-height, no block display)", () => {
+    const css = readFileSync(join(dashboard, "app.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const phone = css.slice(css.indexOf("@media (width < 720px) {"), css.indexOf("@media (width < 720px) and (prefers-reduced-motion"));
+    const chip = phone.match(/#app :is\(\.bubble, \.history-table\) \.tag \{([^}]*)\}/)?.[1] ?? "";
+    expect(chip).toContain("padding: 2px 8px");
+    expect(chip).toContain("line-height: 1.4");
+    expect(chip).toContain("block-size: auto");
+    expect(chip).toContain("min-block-size: 0");
+    expect(chip).toContain("align-self: flex-start");
+    expect(chip).not.toMatch(/display: (block|flex|grid)\b/);
+    expect(chip).not.toMatch(/min-(block-size|height): [1-9]/);
+    // The 44 px target is an overlay, not the pill's height.
+    expect(phone).toMatch(/#app :is\(\.bubble, \.history-table\) \.tag::after \{[^}]*position: absolute; inset: -12px -4px/);
+    // Audit fixes: History's actor ellipsis beside the ticket pill, the detail title wraps balanced.
+    expect(phone).toMatch(/\.history-table td:nth-child\(3\) \{[^}]*white-space: nowrap; overflow: hidden; text-overflow: ellipsis/);
+    expect(phone).toMatch(/\.detail-head h3 \{[^}]*overflow-wrap: break-word; text-wrap: balance/);
+  });
+
+  test("the ticket detail never renders a literal null (DOM replaceChildren stringifies null)", () => {
+    const detail = app.slice(app.indexOf("const timeline = timelineItems(detail);"), app.indexOf("if (t.reveal) {"));
+    expect(detail).toContain("panel.replaceChildren(...[");
+    expect(detail).toContain("].filter(Boolean));");
   });
 
   test("tab status places the timestamp beside the connection live region", () => {

@@ -894,7 +894,8 @@ function renderDetail() {
   body.value = draft;
   const send = h("button", { class: "button primary small", type: "submit", text: sendLabel(worker) });
   const timeline = timelineItems(detail);
-  panel.replaceChildren(
+  // replaceChildren turns null into the text "null": leave out the sections a ticket does not have.
+  panel.replaceChildren(...[
     h("div", { class: "detail-head" },
       h("div", {},
         h("button", { class: "button ghost small stacked-only", type: "button", text: "\u2190 Back to list",
@@ -921,7 +922,8 @@ function renderDetail() {
     h("form", { class: "ticket-message", onSubmit: event => sendTicketMessage(event, ticket, body, send) },
       h("label", { for: "detail-message", text: `Message ${name(ticket.worker)} about this ticket` }),
       body,
-      h("div", { class: "composer-row" }, h("span", { class: "muted small", text: `${name(state.me.actor)} also gets a note.` }), send)));
+      h("div", { class: "composer-row" }, h("span", { class: "muted small", text: `${name(state.me.actor)} also gets a note.` }), send)),
+  ].filter(Boolean));
   if (t.reveal) {
     t.reveal = false;
     // On narrow screens the detail sits below a long list: bring it into view and focus its heading.
@@ -1705,6 +1707,8 @@ function renderChat({ scroll = false } = {}) {
   if (!peer) {
     $("thread-title").textContent = "Choose a conversation";
     $("thread-sub").textContent = `Talk to coordinator ${name(state.me.actor)} or any worker.`;
+    $("thread-title").removeAttribute("title");
+    $("thread-sub").removeAttribute("title");
     $("thread-account").hidden = true;
     $("thread").replaceChildren();
     $("thread-more").hidden = true;
@@ -1718,9 +1722,14 @@ function renderChat({ scroll = false } = {}) {
   const online = status?.online ?? conversation?.online ?? false;
   const client = status?.client ?? conversation?.client ?? null;
   const last_seen = status?.last_seen ?? conversation?.last_seen ?? null;
-  $("thread-title").textContent = peer === state.me.actor ? `${name(peer)} (coordinator)` : peer;
-  $("thread-sub").textContent = (peer === state.me.actor ? "Coordinator · " : "") + presenceText({ online, client, last_seen }, relative)
+  const titleText = peer === state.me.actor ? `${name(peer)} (coordinator)` : peer;
+  const subText = (peer === state.me.actor ? "Coordinator · " : "") + presenceText({ online, client, last_seen }, relative)
     + (status?.current_ticket ? ` · running ${status.current_ticket}` : "");
+  // On a phone both lines end with an ellipsis; the title attribute keeps the full text.
+  $("thread-title").textContent = titleText;
+  $("thread-title").title = titleText;
+  $("thread-sub").textContent = subText;
+  $("thread-sub").title = subText;
   const account = status?.account ?? conversation?.account ?? null;
   const accountElement = $("thread-account");
   accountElement.hidden = false;
@@ -1729,8 +1738,12 @@ function renderChat({ scroll = false } = {}) {
   const autonomous = isAutonomous(client);
   const gemini = client === "gemini-worker";
   stop.hidden = !(autonomous && online && status?.current_ticket);
+  // The full label on wide screens; on a phone "Stop" and the ticket, truncated. aria-label keeps the full text.
   const stopWord = gemini ? "Stop prompt" : "Stop turn";
-  stop.textContent = status?.current_ticket ? `${stopWord} (${status.current_ticket})` : stopWord;
+  const ticketPart = status?.current_ticket ? ` (${status.current_ticket})` : "";
+  stop.setAttribute("aria-label", stopWord + ticketPart);
+  stop.replaceChildren(h("span", { class: "stop-full", text: stopWord + ticketPart }),
+    h("span", { class: "stop-short", "aria-hidden": "true", text: "Stop" + ticketPart }));
   const mode = chatMode({ ...status, online, client });
   if (!online) {
     hint.hidden = false;
@@ -1782,7 +1795,7 @@ function bubble(message) {
     h("div", { class: "bubble-meta" },
       h("span", { text: who }),
       timeElement(message.at, clock(message.at)),
-      message.ticket_id ? h("button", { class: "tag", type: "button", text: message.ticket_id,
+      message.ticket_id ? h("button", { class: "tag", type: "button", text: message.ticket_id, title: message.ticket_id,
         "aria-label": `Open ticket ${message.ticket_id}`, onClick: () => go(`#tickets/${encodeURIComponent(message.ticket_id)}`) }) : null,
       kind === "operator" && !message.delivered_at ? h("span", { text: "Queued" }) : null));
 }
@@ -1884,8 +1897,8 @@ function renderHistory() {
   $("history-rows").replaceChildren(...f.items.map(event => h("tr", {},
     h("td", { class: "num" }, timeElement(event.at, absolute(event.at))),
     h("td", {}, h("span", { class: "pill", dataset: { status: event.kind === "finished" ? event.data?.status : event.kind }, text: event.kind })),
-    h("td", { text: name(event.actor) }),
-    h("td", {}, event.ticket_id ? h("button", { class: "tag", type: "button", text: event.ticket_id,
+    h("td", { text: name(event.actor), title: name(event.actor) }),
+    h("td", {}, event.ticket_id ? h("button", { class: "tag", type: "button", text: event.ticket_id, title: event.ticket_id,
       onClick: () => go(`#tickets/${encodeURIComponent(event.ticket_id)}`) }) : "—"),
     h("td", {}, h("span", { class: "summary", title: eventDetails(event), text: eventDetails(event) })))));
   $("history-empty").hidden = f.items.length > 0;

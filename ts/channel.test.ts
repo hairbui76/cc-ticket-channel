@@ -926,7 +926,7 @@ describe("Claude token reporting", () => {
     file.report("api_key", 0.123456);
     await until(() => file.requests.length === 2);
     expect(file.requests[1].body).toEqual({ billing: "api_key", cost_source: "client", events: [{
-      key: "fixture-session:cost:123456", at: expect.any(String), model: null, cost_usd: 0.023456,
+      key: "fixture-session:cost:123456", at: expect.any(String), model: "claude-sonnet-4-6", cost_usd: 0.023456,
       input: null, cached_input: null, cache_creation: null, output: null, reasoning: null,
     }] });
   }, 15000);

@@ -769,6 +769,10 @@ test("token usage end to end: real client reports, separate money, attribution, 
     const models = (await stats("model")).rows;
     expect(models.map((row: Json) => row.key)).toEqual(expect.arrayContaining(["gpt-6.2-sol-low", "gemini-4-neon-medium"]));
     expect(models.find((row: Json) => row.key === "no-published-price")).toMatchObject({ spent_usd: null, api_equivalent_usd: null });
+    // The coordinator's client cost is attributed to its session model (the handoff's "opus"), so the
+    // Model breakdown shows its Spent there and nothing under "Unknown model" (key null).
+    expect(models.find((row: Json) => row.key === "opus")).toMatchObject({ spent_usd: 0.137 });
+    expect(models.find((row: Json) => row.key === null)?.spent_usd ?? null).toBeNull();
     const { formatTokenMoney } = await import(join(root, "dashboard", "logic.js"));
     expect(formatTokenMoney(models.find((row: Json) => row.key === "no-published-price").api_equivalent_usd)).toBe("—");
     expect((await stats("ticket")).rows.find((row: Json) => row.key === null)).toMatchObject({ key: null, label: "chat/idle" });
@@ -778,7 +782,7 @@ test("token usage end to end: real client reports, separate money, attribution, 
     const day = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
     expect(days.rows).toEqual(expect.arrayContaining([
       expect.objectContaining({ day, key: "gpt-6.2-sol-low", spent_usd: null, api_equivalent_usd: expect.any(Number) }),
-      expect.objectContaining({ day, key: null, spent_usd: 0.137 }),
+      expect.objectContaining({ day, key: "opus", spent_usd: 0.137 }),
     ]));
     for (const period of ["today", "d7", "d30"]) {
       expect(actors.kpi[`spent_${period}`] - (baseline.kpi[`spent_${period}`] ?? 0)).toBeCloseTo(0.137, 8);

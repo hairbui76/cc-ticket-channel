@@ -11,9 +11,9 @@ AT = "2026-10-20T12:00:00Z"
 CUMULATIVE = {"input": 8, "cached_input": 6, "cache_creation": 4, "output": 2}
 
 
-def assistant(msg, output, reason="end_turn", *, session=SESSION, sidechain=False):
-    return {"type": "assistant", "sessionId": session, "isSidechain": sidechain, "timestamp": AT,
-            "message": {"id": msg, "model": "claude-sonnet-4-6", "stop_reason": reason,
+def assistant(msg, output, reason="end_turn", *, session=SESSION, sidechain=False, model="claude-sonnet-4-6", at=AT):
+    return {"type": "assistant", "sessionId": session, "isSidechain": sidechain, "timestamp": at,
+            "message": {"id": msg, "model": model, "stop_reason": reason,
                         "usage": {"input_tokens": 7, "cache_read_input_tokens": 3,
                                   "cache_creation_input_tokens": 2, "output_tokens": output}}}
 
@@ -256,3 +256,76 @@ def test_same_session_resume_at_a_new_path_preserves_the_no_backfill_boundary(tm
     resumed = ClaudeTokenTail(state)
     resumed.collect(hint(relocated))
     assert [event["key"] for event in drain(resumed)] == [f"{SESSION}:after-resume"]
+
+
+def test_cost_event_uses_handoff_model_and_switches_mid_session_keeping_key(tmp_path):
+    transcript = tmp_path / f"{SESSION}.jsonl"
+    transcript.write_bytes(jsonl(assistant("m1", 3, model="claude-sonnet-4-6")))
+    tail = ClaudeTokenTail(tmp_path / "state")
+    # Baseline with sonnet.
+    tail.collect({**hint(transcript), "billing": "api_key", "model": "claude-sonnet-4-6", "cost_usd": 0.1})
+    assert tail.batch() is None
+    # Cost delta gets the handoff model and keeps the <session>:cost:<marker> key unchanged.
+    tail.collect({**hint(transcript), "billing": "api_key", "model": "claude-sonnet-4-6", "cost_usd": 0.15})
+    event, = drain(tail)
+    assert event["key"] == f"{SESSION}:cost:150000"
+    assert event["model"] == "claude-sonnet-4-6"
+    assert event["cost_usd"] == 0.05
+    # Mid-session switch in the handoff: the observed delta goes to the new current model.
+    tail.collect({**hint(transcript), "billing": "api_key", "model": "claude-opus-4-6", "cost_usd": 0.4})
+    event, = drain(tail)
+    assert event["key"] == f"{SESSION}:cost:400000"
+    assert event["model"] == "claude-opus-4-6"
+    assert event["cost_usd"] == 0.25
+
+
+def test_cost_event_falls_back_to_last_transcript_model_when_handoff_has_none(tmp_path):
+    transcript = tmp_path / f"{SESSION}.jsonl"
+    transcript.write_bytes(jsonl(assistant("before", 2, model="claude-sonnet-4-6", at="2026-10-20T12:00:00Z")))
+    state = tmp_path / "state"
+    tail = ClaudeTokenTail(state)
+    no_model = {**hint(transcript), "billing": "api_key", "model": None}
+    # First run skips historical tokens, yet still falls back to the transcript tail's last assistant model.
+    tail.collect({**no_model, "cost_usd": 0.1})
+    tail.collect({**no_model, "cost_usd": 0.12})
+    event, = drain(tail)
+    assert event["key"] == f"{SESSION}:cost:120000"
+    assert event["model"] == "claude-sonnet-4-6"
+    assert event["cost_usd"] == 0.02
+    # A newer assistant message switches the model in the transcript tail (scanned before cost).
+    with transcript.open("ab") as file:
+        file.write(jsonl(assistant("switched", 5, model="claude-opus-4-6", at="2026-10-20T12:01:00Z")))
+    tail.collect({**no_model, "cost_usd": 0.2})
+    events = drain(tail)
+    cost_event = next(e for e in events if e["key"] == f"{SESSION}:cost:200000")
+    assert cost_event["model"] == "claude-opus-4-6"
+    assert cost_event["cost_usd"] == 0.08
+    # Persisted last_model survives a watcher restart before any new transcript lines arrive.
+    reopened = ClaudeTokenTail(state)
+    reopened.collect({**no_model, "cost_usd": 0.25})
+    event, = drain(reopened)
+    assert event["key"] == f"{SESSION}:cost:250000"
+    assert event["model"] == "claude-opus-4-6"
+
+
+def test_cost_event_keeps_null_model_when_neither_handoff_nor_transcript_has_one(tmp_path):
+    missing = tmp_path / f"{SESSION}.jsonl"
+    tail = ClaudeTokenTail(tmp_path / "state")
+    no_model = {**hint(missing), "billing": "api_key", "model": None}
+    tail.collect({**no_model, "cost_usd": 0.1})
+    tail.collect({**no_model, "cost_usd": 0.123456})
+    event, = drain(tail)
+    assert event["key"] == f"{SESSION}:cost:123456"
+    assert event["model"] is None
+    assert event["cost_usd"] == 0.023456
+    # A transcript containing only another session's rows or an assistant message without a model still gives None.
+    other_session = tmp_path / "empty-model.jsonl"
+    other_session.write_bytes(jsonl(
+        assistant("foreign", 4, session="someone-else", model="claude-opus-4-6"),
+        assistant("nomodel", 4, session="empty-model", model=None),
+    ))
+    tail.collect({**hint(other_session, "empty-model"), "billing": "api_key", "model": None, "cost_usd": 0.1})
+    tail.collect({**hint(other_session, "empty-model"), "billing": "api_key", "model": None, "cost_usd": 0.2})
+    events = drain(tail)
+    cost_event = next(e for e in events if e["key"] == "empty-model:cost:200000")
+    assert cost_event["model"] is None

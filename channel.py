@@ -569,6 +569,7 @@ def update_claude_settings(path, model, effort):
 TOKEN_MAX_QUEUE = 5000
 TOKEN_MAX_BATCH = 500
 TOKEN_MAX_BODY = 256 * 1024
+TOKEN_TAIL_MODEL_BYTES = 256 * 1024
 TOKEN_EVENT_KEY = re.compile(r"[\x20-\x7e]{1,200}")
 
 
@@ -633,6 +634,38 @@ def cursor_digest(file, offset):
     return hashlib.sha256(file.read(min(256, offset))).hexdigest()
 
 
+def transcript_last_model(path, session):
+    """Return the model of the most recent assistant message in the transcript tail, or None."""
+    try:
+        with open_transcript(path) as (file, info):
+            if info.st_size <= 0:
+                return None
+            start = max(0, info.st_size - TOKEN_TAIL_MODEL_BYTES)
+            file.seek(start)
+            data = file.read(TOKEN_TAIL_MODEL_BYTES)
+    except OSError:
+        return None
+    lines = data.splitlines(keepends=True)
+    if start > 0 and lines:
+        lines = lines[1:]
+    model = None
+    for line in lines:
+        if not line.endswith(b"\n"):
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if (isinstance(row, dict) and row.get("type") == "assistant" and not row.get("isApiErrorMessage")
+                and row.get("sessionId") in (None, session)):
+            message = row.get("message")
+            if isinstance(message, dict):
+                candidate = token_model(message.get("model"))
+                if candidate is not None:
+                    model = candidate
+    return model
+
+
 def transcript_files(path, session):
     yield path
     folder = path.parent / session / "subagents"
@@ -678,6 +711,8 @@ class ClaudeTokenTail:
             raise ValueError("invalid token checkpoint")
         self.files = {session: dict(record["files"]) for session, record in sessions.items()}
         self.seen = {session: set(record["seen"]) for session, record in sessions.items()}
+        self.last_model = {session: (None, model) for session, record in sessions.items()
+                           if (model := token_model(record.get("last_model"))) is not None}
         self.hints = {}
         self.pending = {}
         self.inflight = None
@@ -719,16 +754,17 @@ class ClaudeTokenTail:
         if record is None:
             return
         self.hints[session] = (path, billing)
-        if micros is not None or record.get("cost", {}).get("pending"):
-            self.scan_cost(session, micros, hint.get("at"))
         if record["source"] == "statusline":
             self.scan_fallback(session, billing, hint)
         records = self.state["sessions"]
         # Drain owned files from before /clear too, including late subagent output.
+        # Scan transcripts before cost deltas so scan_cost can fall back to the latest transcript model.
         for own_session, (root, own_billing) in self.hints.items():
             if root and records[own_session]["source"] == "transcript":
                 for current in transcript_files(root, own_session):
                     self.scan_file(own_session, own_billing, current)
+        if micros is not None or record.get("cost", {}).get("pending"):
+            self.scan_cost(session, micros, hint.get("at"), self.cost_model(session, hint, path))
         if self.dropped:
             self.warn(f"token queue full; dropped {self.dropped} oldest events")
             self.dropped = 0
@@ -787,7 +823,19 @@ class ClaudeTokenTail:
         self.seen[session] = set(record["seen"])
         return record
 
-    def scan_cost(self, session, micros, timestamp):
+    def cost_model(self, session, hint, path):
+        # Status-line cost is cumulative across models, so after a mid-session model switch
+        # this attributes the observed delta to the session's current model (approximate).
+        if (model := token_model(hint.get("model"))) is not None:
+            return model
+        if (latest := self.last_model.get(session)) is not None:
+            return latest[1]
+        if path is not None and (model := transcript_last_model(path, session)) is not None:
+            self.last_model[session] = (None, model)
+            return model
+        return None
+
+    def scan_cost(self, session, micros, timestamp, model=None):
         record = self.state["sessions"][session]
         cost = record.get("cost")
         if cost is None:
@@ -816,7 +864,7 @@ class ClaudeTokenTail:
         if at is None:
             return
         marker = f"{cost['epoch']}:{micros}" if cost["epoch"] else str(micros)
-        event = {"key": f"{session}:cost:{marker}", "at": at, "model": None,
+        event = {"key": f"{session}:cost:{marker}", "at": at, "model": model,
                  **dict.fromkeys(TOKEN_FIELDS), "reasoning": None, "cost_usd": (micros - cost["micros"]) / 1_000_000}
         cost["pending"] = {"micros": micros, "event": event}
         try:
@@ -852,6 +900,10 @@ class ClaudeTokenTail:
                     offset = end
                     if event and (not replay or not baseline or event["at"] >= baseline):
                         last_key = event["key"]
+                        if event["model"] is not None:
+                            previous_model = self.last_model.get(session)
+                            if previous_model is None or previous_model[0] is None or event["at"] >= previous_model[0]:
+                                self.last_model[session] = (event["at"], event["model"])
                         self.enqueue(session, billing, event)
                 self.files[session][str(path)] = {"inode": inode, "offset": offset, "last_key": last_key,
                                                   "digest": cursor_digest(file, offset), "baseline": baseline}
@@ -935,6 +987,8 @@ class ClaudeTokenTail:
         checkpoint = len(keys) == len(self.pending)
         for session, record in self.state["sessions"].items():
             record["seen"] = sorted(self.seen[session])
+            if (latest := self.last_model.get(session)) is not None:
+                record["last_model"] = latest[1]
             if checkpoint:
                 record["files"] = dict(self.files[session])
         self.persist()
