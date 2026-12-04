@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FakeBroker, type Recorded } from "./testing/fake-broker";
+import { FakeBroker } from "./testing/fake-broker";
 import { statSync } from "node:fs";
 import { ClaudeUsage, GENERATED_SETTINGS, type Totals, addTotals, agentsJson, claudeModels, classifyClaudeError, headlessArgs,
   prepareClaudeHome, rateLimitWindows, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
@@ -14,34 +14,12 @@ const root = join(import.meta.dir, "..");
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
 
-/**
- * The fake broker plus POST /v1/session/release (new in Goal 7; ts/testing/fake-broker.ts belongs
- * to another branch): its fetch handler is wrapped, everything else is the shared fake.
- */
-function brokerWithRelease() {
-  const serve = Bun.serve;
-  let options: any;
-  (Bun as any).serve = (given: any) => { options = given; return serve(given); };
-  let broker: FakeBroker;
-  try { broker = new FakeBroker(); } finally { (Bun as any).serve = serve; }
-  const releases: Recorded[] = [];
-  broker.server.reload({ ...options, fetch: async (request: Request, server: any) => {
-    if (new URL(request.url).pathname === "/v1/session/release" && request.method === "POST") {
-      releases.push({ tool: "release", body: await request.json() as Record<string, unknown>,
-        headers: Object.fromEntries(["authorization", "x-ticket-client", "x-ticket-session"].map(name => [name, request.headers.get(name) ?? ""])),
-        at: performance.now() });
-      return Response.json({ released: true });
-    }
-    return options.fetch(request, server);
-  } });
-  return { broker, releases };
-}
-
 type Logged = { pid: number; event: string; args?: string[]; text?: string; env?: string[]; configDir?: string | null; oauth?: boolean };
 
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), "ticket-claude-"));
-  const { broker, releases } = brokerWithRelease();
+  const broker = new FakeBroker();
+  const releases = broker.releases;
   const claude = join(dir, "fake-claude");
   writeFileSync(claude, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-claude.ts")}" "$@"\n`);
   chmodSync(claude, 0o700);
@@ -191,34 +169,6 @@ describe("claude-headless (pure)", () => {
   });
 });
 
-describe("deploy/bin/ticket-claude-worker", () => {
-  test("exit 2 without TICKET_ACTOR, TICKET_BROKER, TICKET_TOKEN_FILE, a project dir or a Claude credential; else exec bun run claude-worker", () => {
-    const repo = mkdtempSync(join(tmpdir(), "ticket-claude-launcher-"));
-    cleanup.push(() => rmSync(repo, { recursive: true, force: true }));
-    writeFileSync(join(repo, "package.json"), JSON.stringify({ scripts: { "claude-worker": "echo launched" } }));
-    const base = { PATH: process.env.PATH!, HOME: repo, TICKET_REPO: repo, TICKET_ACTOR: "B", TICKET_BROKER: "http://127.0.0.1:1",
-      TICKET_TOKEN_FILE: "/dev/null", TICKET_CWD: "/srv/project", CLAUDE_CODE_OAUTH_TOKEN: "fake-oauth-token-value" };
-    const run = (env: Record<string, string>, args: string[] = []) => {
-      const result = Bun.spawnSync(["sh", join(root, "deploy", "bin", "ticket-claude-worker"), ...args], { env });
-      return { code: result.exitCode, out: result.stdout.toString(), err: result.stderr.toString() };
-    };
-    for (const name of ["TICKET_ACTOR", "TICKET_BROKER", "TICKET_TOKEN_FILE", "TICKET_CWD", "CLAUDE_CODE_OAUTH_TOKEN"]) {
-      const env: Record<string, string> = { ...base };
-      delete env[name];
-      const result = run(env);
-      expect({ name, code: result.code }).toEqual({ name, code: 2 });
-      expect(result.err).toContain("ticket-claude-worker: set");
-    }
-    const ok = run(base);
-    expect(ok.code).toBe(0);
-    expect(ok.out.trim()).toBe("launched --actor B --cwd /srv/project --timeout 1800");
-    // Argument 1 wins over TICKET_CWD; the token is never printed.
-    const arg = run(base, ["/srv/other"]);
-    expect(arg.out.trim()).toBe("launched --actor B --cwd /srv/other --timeout 1800");
-    expect(ok.out + ok.err + arg.out + arg.err).not.toContain("fake-oauth-token-value");
-  });
-});
-
 describe("claude worker", () => {
   test("a fresh session per ticket, with the verified flags, headers and environment", async () => {
     const { dir, broker, logged, start, finished, sessionOf } = setup();
@@ -327,10 +277,12 @@ describe("claude worker", () => {
     expect(await finished("s1")).toMatchObject({ status: "failed", result: "Stopped by operator" });
     expect(alive(logged("start")[0].pid)).toBe(false);
     expect(alive(orphan)).toBe(false);
-    // The broker's stop for clients it does not know yet: an operator message with this text.
+    // The broker's stop event only: an operator message with the same words is chat for the session.
     broker.assign("B", "s2", "slow");
     await until(() => logged("start").length === 2, "the second session");
     broker.message("B", "Operator asks you to stop work on s2", { ticket_id: "s2" });
+    await broker.call("reply", call => call.body.body === "Message delivered to ticket s2's session.");
+    broker.stopTicket("s2");
     expect(await finished("s2")).toMatchObject({ status: "failed", result: "Stopped by operator" });
     // Timeout (2 s), and a grandchild left by a ticket that ended normally is killed too.
     rmSync(grandchild);

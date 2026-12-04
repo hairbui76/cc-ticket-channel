@@ -36,26 +36,31 @@ afterAll(() => rmSync(fixture, { recursive: true, force: true }));
 const command = {
   "ticket-codex": "codex-worker",
   "ticket-gemini": "gemini-worker",
+  "ticket-claude-worker": "claude-worker",
 } as const;
+/** The Claude worker also needs the existing login's token from the environment file. */
+const claudeToken = "fixture-claude-oauth-value";
 type Launcher = keyof typeof command;
 
-function baseEnv(): Record<string, string> {
+function baseEnv(launcher?: Launcher): Record<string, string> {
   return {
     PATH: bin, HOME: fixtureHome,
     TICKET_ACTOR: "fixture-actor",
     TICKET_BROKER: "http://broker.invalid:19421",
     TICKET_TOKEN_FILE: tokenFile,
     TICKET_CWD: project,
+    ...(launcher === "ticket-claude-worker" ? { CLAUDE_CODE_OAUTH_TOKEN: claudeToken } : {}),
   };
 }
 
-async function run(launcher: Launcher, env = baseEnv(), args: string[] = []) {
+async function run(launcher: Launcher, env = baseEnv(launcher), args: string[] = []) {
   const child = Bun.spawn([join(import.meta.dir, "..", "deploy", "bin", launcher), ...args],
     { env, cwd: fixture, stdout: "pipe", stderr: "pipe" });
   const [out, error, code] = await Promise.all([
     new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
   ]);
   expect(out + error).not.toContain(tokenMarker);
+  expect(out + error).not.toContain(claudeToken);
   const values = Object.fromEntries(out.split("\n").filter(line => !line.startsWith("arg=") && line.includes("=")).map(line => {
     const delimiter = line.indexOf("=");
     return [line.slice(0, delimiter), line.slice(delimiter + 1)];
@@ -79,11 +84,11 @@ for (const launcher of Object.keys(command) as Launcher[]) {
     });
 
     test("uses argument 1, preserves overrides and passes the timeout flag", async () => {
-      const options: Record<string, string> = launcher === "ticket-codex"
-        ? { TICKET_CODEX_SANDBOX: "workspace" }
+      const options: Record<string, string> = launcher === "ticket-claude-worker" ? {}
+        : launcher === "ticket-codex" ? { TICKET_CODEX_SANDBOX: "workspace" }
         : { TICKET_AGENT_PROFILE: "gemini", TICKET_AGENT_CMD: 'fixture-agent --label "a b"', TICKET_AGENT_USAGE_SECONDS: "73" };
       const result = await run(launcher, {
-        ...baseEnv(), TICKET_COORDINATOR: "custom-lead", TICKET_RUNTIME: overrideRuntime, TICKET_TIMEOUT: "47",
+        ...baseEnv(launcher), TICKET_COORDINATOR: "custom-lead", TICKET_RUNTIME: overrideRuntime, TICKET_TIMEOUT: "47",
         ...options,
       }, [argumentProject]);
       expect(result.code).toBe(0);
@@ -97,7 +102,7 @@ for (const launcher of Object.keys(command) as Launcher[]) {
     });
 
     test("resolves relative paths before entering the runtime", async () => {
-      const result = await run(launcher, { ...baseEnv(), TICKET_TOKEN_FILE: "test token file", TICKET_RUNTIME: "other runtime",
+      const result = await run(launcher, { ...baseEnv(launcher), TICKET_TOKEN_FILE: "test token file", TICKET_RUNTIME: "other runtime",
         TICKET_CWD: "project directory" });
       expect(result.code).toBe(0);
       expect(result.args).toEqual(["run", command[launcher], "--cwd", project]);
@@ -106,7 +111,7 @@ for (const launcher of Object.keys(command) as Launcher[]) {
 
     for (const key of ["TICKET_ACTOR", "TICKET_BROKER", "TICKET_TOKEN_FILE", "TICKET_CWD"]) {
       test(`exits 2 without ${key}`, async () => {
-        const env = baseEnv();
+        const env = baseEnv(launcher);
         delete env[key];
         const result = await run(launcher, env);
         expect(result.code).toBe(2);
@@ -119,15 +124,28 @@ for (const launcher of Object.keys(command) as Launcher[]) {
       const paths = [join(fixture, "missing token"), project];
       if (process.getuid?.() !== 0) paths.push(unreadableToken);
       for (const path of paths) {
-        const result = await run(launcher, { ...baseEnv(), TICKET_TOKEN_FILE: path });
+        const result = await run(launcher, { ...baseEnv(launcher), TICKET_TOKEN_FILE: path });
         expect(result.code).toBe(2);
         expect(result.out).toBe("");
         expect(result.error).toContain("TICKET_TOKEN_FILE must name a readable file");
       }
     });
 
+    if (launcher === "ticket-claude-worker") {
+      test("exits 2 without CLAUDE_CODE_OAUTH_TOKEN; ANTHROPIC_API_KEY instead is accepted", async () => {
+        const env = baseEnv(launcher);
+        delete env.CLAUDE_CODE_OAUTH_TOKEN;
+        const missing = await run(launcher, env);
+        expect(missing.code).toBe(2);
+        expect(missing.out).toBe("");
+        expect(missing.error).toContain("CLAUDE_CODE_OAUTH_TOKEN is required");
+        const apiKey = await run(launcher, { ...env, ANTHROPIC_API_KEY: claudeToken });
+        expect(apiKey.code).toBe(0);
+      });
+    }
+
     test("exits 2 when the project directory does not exist", async () => {
-      const result = await run(launcher, baseEnv(), [join(fixture, "missing project")]);
+      const result = await run(launcher, baseEnv(launcher), [join(fixture, "missing project")]);
       expect(result.code).toBe(2);
       expect(result.out).toBe("");
       expect(result.error).toContain("project directory does not exist");

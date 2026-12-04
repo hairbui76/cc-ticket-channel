@@ -60,8 +60,6 @@ const CLOSE_SESSION_RESET = 4000;
 const PINNED = "pinned to another session";
 export const EXIT_SESSION_RESET = 3;
 export const EXIT_PINNED_ELSEWHERE = 4;
-/** The broker sends a stop to non-autonomous clients as this operator message (until it knows claude-worker). */
-const STOP_MESSAGE = /^Operator asks you to stop work on ([A-Za-z0-9][A-Za-z0-9._-]{0,79})$/;
 const STOPPED = "worker stopped";
 
 type SessionEnd = "reset" | "pinned";
@@ -485,11 +483,6 @@ export class Worker {
       if (this.seenMessages.size > 1024) this.seenMessages.delete(this.seenMessages.values().next().value!);
       if (event.peer !== this.options.actor || event.sender !== "operator" || event.note === true || typeof event.body !== "string") return;
       const ticket = typeof event.ticket_id === "string" && ticketId.test(event.ticket_id) ? event.ticket_id : undefined;
-      const stop = STOP_MESSAGE.exec(event.body);
-      if (stop) {
-        void this.onStop(stop[1]).catch(() => {});
-        return;
-      }
       const body = event.body;
       report(`Operator message ${messageId}${ticket ? ` about ticket ${ticket}` : ""}`);
       this.serialize(() => this.onMessage(body, ticket, messageId));
@@ -548,7 +541,8 @@ export class Worker {
       });
       ws.on("error", reject);
       ws.on("close", code => {
-        if (code === CLOSE_SESSION_RESET) this.endSession("reset");
+        // After this worker's own release the broker closes the socket with the same code: that is no reset.
+        if (code === CLOSE_SESSION_RESET && !this.stopping) this.endSession("reset");
         clearInterval(ping);
         if (this.ws === ws) this.ws = undefined;
         this.signal.removeEventListener("abort", stop);
