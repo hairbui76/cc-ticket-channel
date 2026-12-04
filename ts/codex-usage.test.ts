@@ -59,6 +59,8 @@ describe("codex usage mapping", () => {
     expect(message).toBe("out of credits key [redacted] Bearer [redacted] [redacted] abc [redacted] [redacted]");
     expect(Array.from(cleanMessage("é".repeat(500), {})).length).toBe(300);
     expect(cleanMessage(" \n ", {})).toBe("Codex reported a blocking error");
+    // Format characters (zero-width space, BOM, soft hyphen) would make the broker reject the report.
+    expect(cleanMessage("out\u200bof\ufeffcredits\u00ad now", {})).toBe("out of credits now");
   });
 });
 

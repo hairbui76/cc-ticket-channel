@@ -125,6 +125,8 @@ describe("channel.py", () => {
       identity: { actor: "master", coordinator: "master", label, role: "coordinator" },
     });
     expect(init.instructions).toStartWith(`You are coordinator ${label}.`);
+    expect(init.instructions).toContain("Check each worker's available and reason in list_workers before assign_task");
+    expect(init.instructions).toContain("use force only on the operator's explicit instruction");
     const tools = (await rpc("tools/list")).tools as Json[];
     expect(tools.map(entry => entry.name).sort()).toEqual([
       "ack_result", "assign_task", "get_task", "list_tasks", "list_workers", "reply",

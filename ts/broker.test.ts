@@ -913,6 +913,11 @@ describe("availability", () => {
       expect({ blocked, status: r.status }).toEqual({ blocked, status: 400 });
     }
     expect((await report("D", { blocked: { ...credits, message: "y".repeat(300) } })).status).toBe(200);
+    // The clients' own formats: channel.py's since ("%Y-%m-%dT%H:%M:%SZ") and the Codex worker's toISOString().
+    const pySince = new Date(Date.now() - 60_000).toISOString().slice(0, 19) + "Z";
+    expect((await report("D", { blocked: { reason: "quota", message: "Claude five_hour limit reached", since: pySince } })).status).toBe(200);
+    expect((await sql`SELECT data FROM actor_usage WHERE actor='D'`)[0].data.blocked.since).toBe(new Date(pySince).toISOString());
+    expect((await report("D", { blocked: { reason: "credits", message: "é".repeat(300), since: new Date().toISOString() } })).status).toBe(200);
     // Each report is a full snapshot: null (or absent) clears it.
     expect((await report("D", { blocked: null })).status).toBe(200);
     expect((await sql`SELECT data FROM actor_usage WHERE actor='D'`)[0].data.blocked).toBeNull();

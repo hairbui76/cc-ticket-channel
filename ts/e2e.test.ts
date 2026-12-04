@@ -28,9 +28,9 @@ const stops: (() => Promise<unknown>)[] = [];
 
 beforeAll(async () => {
   const init = Bun.spawnSync(["bun", "ts/broker.ts", "init", "--keys", keys,
-    "--worker", "B", "--worker", "C", "--worker", "X", "--worker", "M"], { cwd: root });
+    "--worker", "B", "--worker", "C", "--worker", "X", "--worker", "M", "--worker", "Y", "--worker", "Q"], { cwd: root });
   expect(init.exitCode).toBe(0);
-  tokens = Object.fromEntries(["A", "B", "C", "X", "M"].map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
+  tokens = Object.fromEntries(["A", "B", "C", "X", "M", "Y", "Q"].map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
   dbUrl = await createTestDatabase("e2e");
   broker = await startBroker(keys, dbUrl, dir);
   base = broker.base;
@@ -303,6 +303,48 @@ describe("operator chat end to end", () => {
     expect(finished.data).toEqual({ status: "failed", result: "Stopped by operator" });
     await a.next(n => n.meta.event === "result" && n.meta.ticket_id === "cx-1", "cx-1 result for A");
   }, 60000);
+
+  // Availability (spec section 8): the Codex worker reports "out of credits" from a failed turn, the
+  // coordinator's assign is refused until forced, and a completed turn clears it.
+  test("availability: a nocredits turn blocks the Codex worker, assign is refused until forced, a completed turn clears it", async () => {
+    codexWorker("Y");
+    await online("Y");
+    const worker = async () => (await a.tool("list_workers")).workers.find((w: Json) => w.id === "Y");
+    expect(await worker()).toMatchObject({ available: true, kind: "ok" });
+    await a.tool("assign_task", { id: "nc-1", worker: "Y", body: "nocredits" });
+    await until(async () => (await api("GET", "/api/tickets/nc-1")).ticket.status === "failed", "nc-1 failed");
+    const blocked = await until(async () => { const w = await worker(); return w.available === false && w; }, "Y blocked");
+    expect(blocked).toMatchObject({ kind: "credits", usage: { blocked: { reason: "credits",
+      message: "Your workspace is out of credits. Add credits to continue." } } });
+    expect(blocked.reason).toMatch(/^out of credits since \d{4}-\d\d-\d\dT\d\d:\d\dZ$/);
+    expect((await api("GET", "/api/overview")).workers.find((w: Json) => w.id === "Y")).toMatchObject({ available: false, kind: "credits" });
+    // A new assignment is refused with the reason; the operator's force goes through and is audited.
+    await expect(a.tool("assign_task", { id: "nc-2", worker: "Y", body: "quick" })).rejects.toThrow(`409: worker unavailable: ${blocked.reason}`);
+    await a.tool("assign_task", { id: "nc-2", worker: "Y", body: "quick", force: true });
+    expect((await events("ticket_id=nc-2&kind=assign_forced"))[0]).toMatchObject({ actor: "A", data: { worker: "Y", reason: blocked.reason, by: "A" } });
+    // The forced ticket's turn completes, which clears the blocked state: Y is available again.
+    await until(async () => (await api("GET", "/api/tickets/nc-2")).ticket.status === "done", "nc-2 done");
+    await until(async () => (await worker()).available === true, "Y available again");
+    expect((await worker()).usage.blocked).toBeNull();
+    await a.tool("assign_task", { id: "nc-3", worker: "Y", body: "quick" });
+    await until(async () => (await api("GET", "/api/tickets/nc-3")).ticket.status === "done", "nc-3 done");
+  }, 90000);
+
+  test("availability: a five_hour window at 100% refuses new work until its reset time has passed", async () => {
+    const session = crypto.randomUUID();
+    let observed = Date.now();
+    const report = async (resets: number) => {
+      const r = await fetch(base + "/v1/usage", { method: "POST", headers: { authorization: "Bearer " + tokens.Q,
+        "x-ticket-session": session, "content-type": "application/json" }, body: JSON.stringify({ source: "claude-statusline",
+        plan: "max", observed_at: new Date(observed += 1000).toISOString(),
+        windows: [{ id: "five_hour", label: "5 hours", used_percent: 100, resets_at: new Date(resets).toISOString(), window_minutes: 300 }] }) });
+      expect(r.status).toBe(200);
+    };
+    await report(Date.now() + 2 * 3_600_000);
+    await expect(a.tool("assign_task", { id: "q-1", worker: "Q", body: "x" })).rejects.toThrow(/409: worker unavailable: quota five_hour 100% until /);
+    await report(Date.now() - 60_000);
+    expect((await a.tool("assign_task", { id: "q-1", worker: "Q", body: "x" })).status).toBe("queued");
+  }, 30000);
 
   // One session per actor (spec section 7): a rejected or reset watcher stops for good, and a
   // replacement session is a NEW process started after the owner's reset.

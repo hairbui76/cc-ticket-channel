@@ -112,7 +112,8 @@ export function classifyFailure(message: string, codexErrorInfo: unknown = null)
  * any environment variable (8 characters or more) replaced by [redacted].
  */
 export function cleanMessage(message: string, env: Record<string, string | undefined> = process.env): string {
-  let text = message.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ");
+  // The broker accepts one line of printable text: control, format (zero-width, BOM) and separator characters go.
+  let text = message.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ");
   const values = Object.values(env).filter((value): value is string => typeof value === "string" && value.trim().length >= 8)
     .sort((a, b) => b.length - a.length);
   for (const value of values) text = text.split(value).join("[redacted]");
