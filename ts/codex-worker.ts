@@ -7,7 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import WebSocket from "ws";
 import { accountLabel, codexAccount } from "./account";
-import { actorId, coordinator, isObject, RequestError } from "./auth";
+import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { AppServerExited, CodexSession, type Outcome } from "./codex-app-server";
 import { UsageReporter, type UsageBody } from "./codex-usage";
 
@@ -124,7 +124,8 @@ function config(): Options | undefined {
     return;
   }
   const { actor } = values;
-  if (!actor || !actorId.test(actor) || actor === coordinator) throw new Error("Set a registered worker ID, for example B");
+  // Whether the actor is the coordinator is the broker's to say: see checkWorkerRole.
+  if (!actor || !actorId.test(actor)) throw new Error("Set a registered worker ID, for example B");
   const broker = new URL(values.socket ? "http://localhost" : values.broker);
   const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(broker.hostname);
   if ((broker.protocol !== "https:" && !(broker.protocol === "http:" && loopback)) ||
@@ -556,8 +557,42 @@ class Worker {
   }
 }
 
+/**
+ * Refuse to run as the coordinator. GET /v1/me names the broker's coordinator and this key's role;
+ * a broker from before /v1/me answers 404, and its coordinator is A. When the broker cannot be
+ * asked, the worker starts anyway (the broker still keeps coordinator and worker tools apart).
+ */
+async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "socket" | "credential">) {
+  let coordinator = DEFAULT_COORDINATOR;
+  let role: unknown;
+  try {
+    const key = await options.credential.get();
+    const response = await fetch(new URL("v1/me", options.broker), {
+      headers: { Authorization: "Bearer " + key, "X-Ticket-Actor": options.actor }, redirect: "error",
+      unix: options.socket, signal: AbortSignal.timeout(15000),
+    });
+    if (response.ok) {
+      const data: unknown = await response.json();
+      if (isObject(data) && typeof data.coordinator === "string") ({ coordinator, role } = data);
+    } else {
+      await response.body?.cancel();
+      if (response.status !== 404) {
+        report(`Could not check this worker's role (broker returned HTTP ${response.status}); starting anyway.`);
+        return;
+      }
+    }
+  } catch {
+    report("Could not reach the broker to check this worker's role; starting anyway.");
+    return;
+  }
+  if (role === "coordinator" || options.actor === coordinator) {
+    throw new Error(`${options.actor} is the broker's coordinator; a Codex worker must run as a worker`);
+  }
+}
+
 try {
   const options = config();
+  if (options) await checkWorkerRole(options);
   if (options) {
     const abort = new AbortController();
     const stop = () => abort.abort();

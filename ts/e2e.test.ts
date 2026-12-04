@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { provision } from "./auth";
 import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
 
 type Json = Record<string, any>;
@@ -374,4 +375,73 @@ describe("operator chat end to end", () => {
     expect(again.status).toBe(200);
     await watcher.stop();
   }, 60000);
+});
+
+// Coordinator renamed to "master" (serve --coordinator master): real watchers for the workers
+// (channel.py for B, the Codex worker as "master-codex"), the coordinator driving through /mcp.
+describe("coordinator master end to end", () => {
+  const mdir = mkdtempSync(join(tmpdir(), "ticket-e2e-master-"));
+  const mkeys = join(mdir, "keys");
+  let mdb = "";
+  let master: Awaited<ReturnType<typeof startBroker>> | undefined;
+  let saved: { base: string; tokens: Record<string, string>; cookie: string } | undefined;
+  let rpc = 0;
+  async function mcp(name: string, args: Json = {}) {
+    const r = await fetch(base + "/mcp", { method: "POST", headers: { authorization: "Bearer " + tokens.master, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++rpc, method: "tools/call", params: { name, arguments: args } }) });
+    const data = await r.json() as Json;
+    if (data.result?.isError) throw new Error(data.result.content[0].text);
+    return data.result.structuredContent;
+  }
+
+  beforeAll(async () => {
+    provision(mkeys, ["B", "master-codex"], false, "master");
+    mdb = await createTestDatabase("e2emaster");
+    saved = { base, tokens, cookie };
+    master = await startBroker(mkeys, mdb, mdir, ["--coordinator", "master"]);
+    base = master.base;
+    tokens = Object.fromEntries(["master", "B", "master-codex"].map(a => [a, readFileSync(join(mkeys, a + ".token"), "utf-8").trim()]));
+    const r = await fetch(base + "/api/session", { method: "POST",
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.master }) });
+    expect(r.status).toBe(200);
+    cookie = r.headers.get("set-cookie")!.split(";")[0];
+  });
+  afterAll(async () => {
+    for (const stop of stops.splice(0).reverse()) await stop();
+    await master?.stop();
+    if (mdb) await dropTestDatabase(mdb);
+    rmSync(mdir, { recursive: true, force: true });
+    if (saved) ({ base, tokens, cookie } = saved);
+  });
+
+  test("master assigns through /mcp; a channel.py worker and the Codex worker master-codex finish; master acks", async () => {
+    const b = await channel("B");
+    const codex = codexWorker("master-codex");
+    await Promise.all([online("B"), online("master-codex")]);
+    expect((await mcp("list_workers")).workers.map((w: Json) => w.id)).toEqual(["B", "master-codex"]);
+    await mcp("assign_task", { id: "mm-1", worker: "B", body: "Say hello" });
+    await mcp("assign_task", { id: "mm-2", worker: "master-codex", body: "quick haiku" });
+    await b.next(n => n.meta.event === "assigned" && n.meta.ticket_id === "mm-1", "mm-1 assigned");
+    expect((await b.tool("claim_task", { id: "mm-1" })).claimed_now).toBe(true);
+    await b.tool("finish_task", { id: "mm-1", status: "done", result: "hello" });
+    await until(async () => (await api("GET", "/api/tickets/mm-2")).ticket.status === "done", "mm-2 done by master-codex");
+    expect(codex.stderr()).toContain("Connected as master-codex");
+    const done = (await mcp("list_tasks", { limit: 10 })).tasks.filter((t: Json) => t.status === "done").map((t: Json) => t.id).sort();
+    expect(done).toEqual(["mm-1", "mm-2"]);
+    for (const id of ["mm-1", "mm-2"]) expect((await mcp("ack_result", { id })).acknowledged).toBe(1);
+    // A worker's watcher cannot assign: its tool set has no assign_task.
+    await expect(b.tool("assign_task", { id: "mm-3", worker: "B", body: "x" })).rejects.toThrow();
+    expect((await api("GET", "/api/conversations")).map((c: Json) => c.peer)).toEqual(["master", "B", "master-codex"]);
+  }, 90000);
+
+  test("the Codex worker refuses to run as the coordinator", async () => {
+    await api("POST", "/api/actors/master/reset-session");
+    const worker = codexWorker("master");
+    await until(() => worker.stderr().includes("master is the broker's coordinator; a Codex worker must run as a worker"), "refusal");
+    expect(await pin("master")).toBeUndefined();
+  }, 30000);
+
+  // channel.py still decides the coordinator by the actor ID "A" (worker2-codex owns it); the
+  // integration step enables this once it reads GET /v1/me.
+  test.todo("channel.py as coordinator master gets results and coordinator tools (needs channel.py /v1/me support)", () => {});
 });

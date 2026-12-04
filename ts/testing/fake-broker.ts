@@ -25,6 +25,10 @@ export class FakeBroker {
   readonly connections: Connection[] = [];
   /** Every WebSocket upgrade attempt, accepted or not. */
   readonly upgrades: Record<string, string>[] = [];
+  /** When set, GET /v1/me answers this; unset, it is 404 like a broker from before /v1/me. */
+  me?: { status?: number; json: unknown };
+  /** Every GET /v1/me. */
+  readonly meCalls: Record<string, string>[] = [];
   /** When set, upgrades are refused with this status and JSON body. */
   rejectUpgrade?: { status: number; json: unknown };
   readonly tickets = new Map<string, { body: string; status: string }>();
@@ -41,6 +45,11 @@ export class FakeBroker {
         if (this.rejectUpgrade) return Response.json(this.rejectUpgrade.json, { status: this.rejectUpgrade.status });
         if (server.upgrade(request, { data: { headers: pick(request) } })) return;
         return new Response("upgrade required", { status: 426 });
+      }
+      if (url.pathname === "/v1/me" && request.method === "GET") {
+        this.meCalls.push(pick(request));
+        if (!this.me) return Response.json({ error: "Unknown endpoint" }, { status: 404 });
+        return Response.json(this.me.json, { status: this.me.status ?? 200 });
       }
       if (url.pathname === "/v1/usage" && request.method === "POST") {
         const body = await request.json() as Record<string, unknown>;

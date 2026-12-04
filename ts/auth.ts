@@ -2,7 +2,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-export const coordinator = "A";
+/** The coordinator's actor ID unless `serve --coordinator` (TICKET_COORDINATOR) names another. */
+export const DEFAULT_COORDINATOR = "A";
 export const actorId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const digest = (token: string) => createHash("sha256").update(token).digest("hex");
 
@@ -18,11 +19,19 @@ export function storableText(value: string): boolean {
   return !value.includes("\0") && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(value);
 }
 
+/** A configured coordinator ID: it must be a valid actor ID. */
+export function coordinatorId(value: string | undefined): string {
+  const id = (value ?? "").trim() || DEFAULT_COORDINATOR;
+  if (!actorId.test(id)) throw new Error("--coordinator expects an actor ID (letters, digits, dot, dash, underscore)");
+  return id;
+}
+
 /**
- * The coordinator's display name (--coordinator-label). Only the dashboard and the /mcp
- * instructions show it; the actor ID stays A everywhere else. It must not name another actor.
+ * The coordinator's display name (--coordinator-label), by default its ID. Only the dashboard
+ * and the /mcp instructions show it; the actor ID is used everywhere else. It must not name
+ * another actor.
  */
-export function coordinatorLabel(value: string | undefined, actors: Iterable<string>): string {
+export function coordinatorLabel(value: string | undefined, actors: Iterable<string>, coordinator = DEFAULT_COORDINATOR): string {
   const label = (value ?? "").trim() || coordinator;
   if ([...label].length > 40 || !storableText(label) || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(label)) {
     throw new Error("--coordinator-label expects a name of 1 to 40 characters on one line");
@@ -39,10 +48,10 @@ export class RequestError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
-export function provision(keys: string, workers: string[], existing: boolean) {
+export function provision(keys: string, workers: string[], existing: boolean, coordinator = DEFAULT_COORDINATOR) {
   const seen = new Set<string>([coordinator.toLowerCase()]);
   if (existing) {
-    readFileSync(join(keys, "A.token"));
+    readFileSync(join(keys, coordinator + ".token"));
     for (const name of readdirSync(keys)) {
       if (name.endsWith(".token")) seen.add(name.slice(0, -6).toLowerCase());
     }
@@ -108,12 +117,15 @@ function oauthConfig(path: string): OAuthConfig {
 
 export class Auth {
   readonly actors = new Set<string>();
+  /** The coordinator's actor ID (default A); every other actor is a worker. */
+  readonly coordinator: string;
   private keys = new Map<string, Identity>();
   private clientActors = new Map<string, string>();
   private oauth?: OAuthConfig;
   private cache = new Map<string, { validUntil: number; identity: Identity }>();
 
-  constructor(keys?: string, config?: string) {
+  constructor(keys?: string, config?: string, coordinator = DEFAULT_COORDINATOR) {
+    this.coordinator = coordinatorId(coordinator);
     if (keys) {
       for (const name of readdirSync(keys)) {
         if (!name.endsWith(".token")) continue;
@@ -138,9 +150,14 @@ export class Auth {
       }
     }
     const folded = new Set([...this.actors].map(actor => actor.toLowerCase()));
-    if (!this.actors.has(coordinator) || this.actors.size < 2 || folded.size !== this.actors.size) {
-      throw new Error("Configure coordinator A and at least one worker with distinct IDs");
+    if (!this.actors.has(this.coordinator) || this.actors.size < 2 || folded.size !== this.actors.size) {
+      throw new Error(`Configure coordinator ${this.coordinator} and at least one worker with distinct IDs`);
     }
+  }
+
+  /** The coordinator or worker role of an actor. */
+  roleOf(actor: string): "coordinator" | "worker" {
+    return actor === this.coordinator ? "coordinator" : "worker";
   }
 
   /** Look up a static actor token only (no introspection). Returns the actor and the key digest. */
