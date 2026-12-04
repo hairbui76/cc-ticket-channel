@@ -1511,4 +1511,118 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     await t.notifier.tick();
     expect(delivered.map(n => n.key)).toEqual([`offline:B:${new Date(since).toISOString()}`]);
   });
+
+  // Goal 13 (a): a worker never seen (no pin, no sighting, nothing recorded) is timed from the
+  // oldest current assignment to it, so neither restarts nor failing grace records reset its clock.
+  /** The time of the ticket's latest assigned or ticket_reassigned event (ISO, ms). */
+  async function assignedAt(id: string): Promise<string> {
+    const [row] = await sql`SELECT at FROM events WHERE ticket_id=${id} AND kind IN ('assigned', 'ticket_reassigned') ORDER BY id DESC LIMIT 1`;
+    return (row.at as Date).toISOString();
+  }
+  /** Moves the ticket's creation and its events an hour back. */
+  async function backdate(id: string) {
+    await sql`UPDATE tickets SET created_at = created_at - interval '1 hour' WHERE id=${id}`;
+    await sql`UPDATE events SET at = at - interval '1 hour' WHERE ticket_id=${id}`;
+  }
+  /** Every process's offline_grace record fails; counts the attempts. */
+  function failingGrace() {
+    const counter = { failures: 0 };
+    const hook = (b: Broker) => {
+      const queue = b.queue;
+      const original = queue.run.bind(queue);
+      queue.run = ((label: string, caller: string, job: Parameters<typeof original>[2]) => label !== "offline_grace"
+        ? original(label, caller, job)
+        : original(label, caller, async () => { counter.failures++; throw new Error("injected grace record failure"); })) as typeof queue.run;
+    };
+    return { counter, hook };
+  }
+  const offlineKeys = (notices: Notice[]) => notices.filter(n => n.key.startsWith("offline:")).map(n => n.key);
+
+  test("g13 (a): a never-seen worker with a queued ticket, failing grace records and a restart every minute gets one notice on the first scan past 5 min from its assignment", async () => {
+    await assign("g13-a1", "D", true);
+    const assigned = await assignedAt("g13-a1");
+    const T = Date.parse(assigned);
+    const { counter, hook } = failingGrace();
+    const run = processes(undefined, hook);
+    const reportedAt = await restartLoop(run, T, 10, MIN, 30_000);
+    expect(counter.failures).toBeGreaterThan(0);
+    expect((await sql`SELECT count(*)::int AS n FROM events WHERE kind='offline_grace'`)[0].n).toBe(0);
+    // Not at the exact boundary (T + 5 min), on the next scan; and no duplicate in the later restarts.
+    expect(offlineKeys(run.all)).toEqual([`offline:D:${assigned}`]);
+    expect(reportedAt).toBe(T + 5 * MIN + 30_000);
+  });
+
+  test("g13 (a): a never-seen worker without work gets no notice through a restart loop", async () => {
+    const { hook } = failingGrace();
+    const run = processes(undefined, hook);
+    await restartLoop(run, Date.now(), 10, MIN, 30_000);
+    expect(offlineKeys(run.all)).toEqual([]);
+  });
+
+  test("g13 (a): work assigned after the process started is timed from its assignment, not from the process start", async () => {
+    const run = processes();
+    const S = Date.now() - 10 * MIN;
+    run.restart(S);
+    await run.tickAt(S);
+    await run.tickAt(S + 2 * MIN);
+    await assign("g13-a3", "D", true);
+    const assigned = await assignedAt("g13-a3");
+    const T = Date.parse(assigned);
+    await run.tickAt(T + 30_000);
+    await run.tickAt(T + 5 * MIN);
+    expect(offlineKeys(run.all)).toEqual([]);
+    await run.tickAt(T + 5 * MIN + 30_000);
+    expect(offlineKeys(run.all)).toEqual([`offline:D:${assigned}`]);
+  });
+
+  test("g13 (a): an old ticket newly reassigned to a never-seen worker is timed from the reassignment", async () => {
+    await assign("g13-a4", "C", true);
+    await backdate("g13-a4");
+    await broker.dispatch(A, "reassign_task", { id: "g13-a4", worker: "D", force: true });
+    const reassigned = await assignedAt("g13-a4");
+    const R = Date.parse(reassigned);
+    const run = processes();
+    run.restart(R - 4 * MIN);
+    await run.tickAt(R + 90_000);
+    expect(offlineKeys(run.all)).toEqual([]);
+    await run.tickAt(R + 5 * MIN + 30_000);
+    expect(offlineKeys(run.all)).toEqual([`offline:D:${reassigned}`]);
+  });
+
+  test("g13 (a): once the oldest ticket is gone, the next oldest assignment times the outage", async () => {
+    await assign("g13-a5-old", "D", true);
+    await backdate("g13-a5-old");
+    await assign("g13-a5-new", "D", true);
+    await broker.dispatch(A, "cancel_task", { id: "g13-a5-old", reason: "moved" });
+    const assigned = await assignedAt("g13-a5-new");
+    const T = Date.parse(assigned);
+    const run = processes();
+    run.restart(T - 4 * MIN);
+    await run.tickAt(T + 90_000);
+    expect(offlineKeys(run.all)).toEqual([]);
+    await run.tickAt(T + 5 * MIN + 30_000);
+    expect(offlineKeys(run.all)).toEqual([`offline:D:${assigned}`]);
+  });
+
+  test("g13 (a): an undated import (no assignment event, no created_at) falls back to the process start", async () => {
+    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g13-a6', 'D', 'imported', NULL)`;
+    const run = processes();
+    const S = Date.now();
+    run.restart(S);
+    await run.tickAt(S);
+    await run.tickAt(S + 5 * MIN);
+    expect(offlineKeys(run.all)).toEqual([]);
+    await run.tickAt(S + 5 * MIN + 30_000);
+    expect(offlineKeys(run.all)).toEqual([`offline:D:${new Date(S).toISOString()}`]);
+  });
+
+  test("g13 (a): a dated ticket without assignment history (a legacy import) is timed from created_at", async () => {
+    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g13-a7', 'D', 'imported', now() - interval '1 hour')`;
+    const [{ created }] = await sql`SELECT created_at AS created FROM tickets WHERE id='g13-a7'`;
+    const run = processes();
+    const S = Date.now();
+    run.restart(S - 2 * MIN);
+    await run.tickAt(S);
+    expect(offlineKeys(run.all)).toEqual([`offline:D:${(created as Date).toISOString()}`]);
+  });
 });

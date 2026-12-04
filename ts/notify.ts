@@ -315,6 +315,20 @@ export class Notifier {
    * judgement: the worker was seen again), a later last_seen is that late write's, not a sighting.
    */
   private judgedAtSeq = new Map<string, number>();
+  /**
+   * Per never-seen worker with work, the oldest current assignment to it (this scan's): the
+   * latest assigned or ticket_reassigned event of each of its queued or running tickets, else the
+   * ticket's created_at (a legacy import), the earliest of these. See periodStart.
+   */
+  private assignedSince = new Map<string, string>();
+  /** Per never-seen worker, the period start this process recorded its grace for (an offline_grace event written). */
+  private gracedUnseen = new Map<string, string>();
+  /**
+   * Workers whose offlineSince is not established: taken from the assignments or the process
+   * start, with no sighting, notice or grace record behind it. Re-evaluated every scan until its
+   * notice is handled, so queue churn (and work arriving later) moves it, as a restart would.
+   */
+  private floating = new Set<string>();
   private initialized = false;
   private eventFloor = 0;
   private eventCursor = 0;
@@ -566,6 +580,7 @@ export class Notifier {
       entry[row.status as "queued" | "running"] = row.n;
       counts.set(row.worker, entry);
     }
+    await this.readAssignedSince(workers, counts);
     const notices: Notice[] = [];
     const rule = settings.events.worker_offline;
     const grace = this.inGrace(now);
@@ -580,6 +595,8 @@ export class Notifier {
         const stored = this.offlineSince.get(name);
         if (stored !== undefined) this.offlineSent.delete(`offline:${name}:${stored}`);
         this.offlineSince.delete(name);
+        this.floating.delete(name);
+        this.gracedUnseen.delete(name);
         this.judgedAtSeq.delete(name);
         continue;
       }
@@ -587,8 +604,10 @@ export class Notifier {
       // unsettled: the worker is judged once it landed, or once it has been pending pendingMaxMs.
       const pendingMs = worker.online ? null : this.broker.presencePendingMs(name);
       const waiting = pendingMs !== null && pendingMs < this.pendingMaxMs;
-      const suppressed = grace && !worker.online && !waiting && this.mayReconnect(worker) && await this.graceAllowed(worker, now);
-      notices.push(...this.offline(worker, rule, counts.get(name) ?? { queued: 0, running: 0 }, now, suppressed,
+      const work = counts.get(name) ?? { queued: 0, running: 0 };
+      const suppressed = grace && !worker.online && !waiting && this.mayReconnect(worker)
+        && await this.graceAllowed(worker, now, work.queued + work.running > 0);
+      notices.push(...this.offline(worker, rule, work, now, suppressed,
         waiting ? "waiting" : pendingMs !== null ? "overdue" : "settled", this.broker.presenceSeq(name)));
       // Offline (not connected and not pinned) never changes the availability state.
       if (worker.kind === "offline") continue;
@@ -633,18 +652,55 @@ export class Notifier {
     return others === -Infinity || Math.abs(seen - others) <= this.graceMarginMs;
   }
 
+  /** The worker's last sighting (ms), NaN when never seen. */
+  private sighting(worker: Worker): number {
+    const seenAt = worker.last_seen ?? (worker.kind === "offline" ? worker.since : null);
+    return seenAt ? Date.parse(seenAt) : NaN;
+  }
+
+  /**
+   * assignedSince for this scan: only workers never seen that are offline and hold work (one
+   * query, none when there is no such worker). Its error fails the availability step, so no
+   * offline period is judged (or fixed) without it.
+   */
+  private async readAssignedSince(workers: Worker[], counts: Map<string, unknown>) {
+    this.assignedSince.clear();
+    const unseen = workers.filter(w => w.id !== this.coordinator && !w.online && w.state !== "stopped"
+      && Number.isNaN(this.sighting(w)) && counts.has(w.id)).map(w => w.id);
+    if (!unseen.length) return;
+    for (const row of await this.sql`SELECT t.worker, min(coalesce(a.at, t.created_at)) AS since
+        FROM tickets t LEFT JOIN LATERAL (SELECT e.at FROM events e
+          WHERE e.ticket_id = t.id AND e.kind IN ('assigned', 'ticket_reassigned') ORDER BY e.id DESC LIMIT 1) a ON true
+        WHERE t.status IN ('queued', 'running') AND t.worker = ANY(${unseen}) GROUP BY t.worker`) {
+      const since = iso(row.since);
+      if (since && !Number.isNaN(Date.parse(since))) this.assignedSince.set(row.worker, since);
+    }
+  }
+
   /**
    * The start of the worker's offline period as far as its sightings tell: its last_seen, else the
-   * period last announced for it, else one that an earlier process gave its grace while it was
-   * never seen, else the broker's start. seen: whether it comes from a sighting.
+   * period last announced for it, else one that an earlier process (or this one) gave its grace
+   * while it was never seen, else the oldest current assignment to it (assignedSince: the same in
+   * every process, so restarts and failing grace records cannot keep resetting the clock), else the
+   * broker's start (no dated work). seen: whether it comes from a sighting; floating: whether it
+   * comes from the assignments or the broker's start (nothing recorded fixes it yet).
    */
-  private periodStart(worker: Worker, now: number): { since: string; seen: boolean } {
-    const seenAt = worker.last_seen ?? (worker.kind === "offline" ? worker.since : null);
-    const seen = seenAt ? Date.parse(seenAt) : NaN;
-    if (!Number.isNaN(seen)) return { since: new Date(seen).toISOString(), seen: true };
+  private periodStart(worker: Worker, now: number): { since: string; seen: boolean; floating: boolean } {
+    const seen = this.sighting(worker);
+    if (!Number.isNaN(seen)) return { since: new Date(seen).toISOString(), seen: true, floating: false };
     const prior = this.priorGraces.get(worker.id);
-    return { seen: false, since: this.loggedOffline.get(worker.id) ?? (prior && !prior.seen ? prior.since : undefined)
+    const established = this.loggedOffline.get(worker.id) ?? (prior && !prior.seen ? prior.since : undefined)
+      ?? this.gracedUnseen.get(worker.id);
+    if (established !== undefined) return { since: established, seen: false, floating: false };
+    return { seen: false, floating: true, since: this.assignedSince.get(worker.id)
       ?? new Date(Math.min(this.startedAt ?? now, now)).toISOString() };
+  }
+
+  /** The worker's stored period start, unless it is floating and no notice of it is handled (then undefined). */
+  private storedSince(name: string): string | undefined {
+    const stored = this.offlineSince.get(name);
+    if (stored === undefined || !this.floating.has(name) || this.handled.has(`offline:${name}:${stored}`)) return stored;
+    return undefined;
   }
 
   /**
@@ -656,9 +712,13 @@ export class Notifier {
    * give it again, so failing writes across a restart loop would keep hiding the outage. Judging
    * at once costs at most an early notice; a false offline notice is the lesser harm.
    */
-  private async graceAllowed(worker: Worker, now: number): Promise<boolean> {
+  private async graceAllowed(worker: Worker, now: number, hasWork: boolean): Promise<boolean> {
     const start = this.periodStart(worker, now);
-    const since = this.offlineSince.get(worker.id) ?? start.since;
+    const stored = this.storedSince(worker.id);
+    // A never-seen worker without work: nothing to report and no start worth fixing (a record
+    // would freeze the broker's start, which its later assignment should replace): granted, unrecorded.
+    if (stored === undefined && start.floating && !hasWork) return true;
+    const since = stored ?? start.since;
     const seen = start.seen;
     if (this.priorGraces.get(worker.id)?.since === since) return false;
     const id = `${worker.id}\n${since}`;
@@ -669,6 +729,7 @@ export class Notifier {
         await this.broker.queue.run("offline_grace", "notifier", tx => tx`INSERT INTO events(kind,actor,ticket_id,data)
           VALUES ('offline_grace', ${worker.id}, NULL, ${{ actor: worker.id, since, seen }})`);
         granted = true;
+        if (!seen) this.gracedUnseen.set(worker.id, since);
       } catch (error) {
         granted = false;
         this.fail("grace record", error);
@@ -738,8 +799,9 @@ export class Notifier {
    * judgement. A period whose notice went out stays handled while it lasts (also with an empty
    * queue or the rule off); one whose notice failed is retried only while its condition holds
    * (rule on, work, past the current threshold), also while a presence write is pending. A worker never seen
-   * (no pin, nothing recorded) continues the period last announced for it, else is offline since the
-   * broker start (the grace still lets it reconnect first). Being seen again ends the period: a scan
+   * (no pin, nothing recorded) continues the period last announced for it (or graced while never
+   * seen), else is offline since its oldest current assignment, else since the broker start (the
+   * grace still lets it reconnect first); see periodStart. Being seen again ends the period: a scan
    * that finds it connected, or a last_seen later than the period's start (a reconnect between scans). An ended period sends a
    * back-online notice if an offline notice went out for it; a later disconnect starts a new
    * period and its timer from zero.
@@ -775,6 +837,8 @@ export class Notifier {
     const stored = this.offlineSince.get(name) ?? this.loggedOffline.get(name);
     if (stored !== undefined && (worker.online || (sighting && from! > Date.parse(stored)))) {
       this.offlineSince.delete(name);
+      this.floating.delete(name);
+      this.gracedUnseen.delete(name);
       this.loggedOffline.delete(name);
       this.judgedAtSeq.delete(name);
       const sent = this.offlineSent.delete(`offline:${name}:${stored}`);
@@ -786,7 +850,12 @@ export class Notifier {
     if (worker.online) this.judgedAtSeq.delete(name);
     // Within the startup grace a worker that may be reconnecting is not judged yet.
     if (worker.online || suppressed) return notices;
-    const since = this.offlineSince.get(name) ?? this.periodStart(worker, now).since;
+    let since = this.storedSince(name);
+    if (since === undefined) {
+      const start = this.periodStart(worker, now);
+      since = start.since;
+      if (start.floating) this.floating.add(name); else this.floating.delete(name);
+    }
     this.offlineSince.set(name, since);
     // Judged past the bound while its write is pending: the first such judgement of the period
     // keeps its sequence (a later one could already include a reconnect not yet visible).
