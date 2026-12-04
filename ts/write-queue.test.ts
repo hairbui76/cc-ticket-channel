@@ -1,10 +1,13 @@
 // The single write queue (ts/write-queue.ts) against a throwaway PostgreSQL database
 // (TEST_DATABASE_URL, see ts/testing.ts): serial execution, FIFO, the bound, per-job rollback,
-// the one 40P01 retry (injected and real), the slow-job warning, stats, re-entrancy and drain.
+// the one 40P01 retry (injected and real), the slow-job warning, stats, re-entrancy (including
+// concurrent nested calls and finalization races), afterCommit hooks, the job timeout and drain.
+// Ordering-sensitive tests wait on barriers (gates, or polling pg_locks / pg_stat_activity for a
+// lock wait), never on a fixed sleep.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { connect, type Sql } from "./db";
+import { connect, type Db, type Sql } from "./db";
 import { createTestDatabase, dropTestDatabase } from "./testing";
-import { WriteQueue, WriteQueueClosed, WriteQueueFull, sqlState } from "./write-queue";
+import { WriteQueue, WriteQueueClosed, WriteQueueDrainTimeout, WriteQueueFull, WriteQueueTimeout, sqlState } from "./write-queue";
 
 let url = "";
 let sql: Sql;
@@ -15,6 +18,13 @@ beforeAll(async () => {
   await sql`CREATE TABLE wq_log (seq bigserial PRIMARY KEY, n int NOT NULL, caller text,
     txid bigint NOT NULL DEFAULT txid_current(), started timestamptz, ended timestamptz)`;
   await sql`CREATE TABLE wq_rows (id int PRIMARY KEY, v bigint NOT NULL DEFAULT 0)`;
+  // A commit gate: a transaction that inserted into wq_gate takes advisory lock 4242 at COMMIT
+  // (a deferred constraint trigger), so a test holding that lock can hold a job inside its COMMIT.
+  await sql.unsafe(`CREATE TABLE wq_gate (id int);
+    CREATE FUNCTION wq_commit_gate() RETURNS trigger LANGUAGE plpgsql AS
+      $$ BEGIN PERFORM pg_advisory_xact_lock(4242); RETURN NULL; END $$;
+    CREATE CONSTRAINT TRIGGER wq_gate_commit AFTER INSERT ON wq_gate DEFERRABLE INITIALLY DEFERRED
+      FOR EACH ROW EXECUTE FUNCTION wq_commit_gate();`);
 });
 afterAll(async () => {
   await sql?.close();
@@ -22,6 +32,7 @@ afterAll(async () => {
 });
 beforeEach(async () => {
   await sql`TRUNCATE wq_log RESTART IDENTITY`;
+  await sql`DELETE FROM wq_gate`;
   await sql`DELETE FROM wq_rows`;
   await sql`INSERT INTO wq_rows(id) SELECT generate_series(1, 5)`;
 });
@@ -30,6 +41,25 @@ function gate() {
   let open!: () => void;
   const opened = new Promise<void>(resolve => { open = resolve; });
   return { open, opened };
+}
+/** Poll a condition (a barrier on database state, not a fixed sleep). */
+async function until(check: () => Promise<boolean> | boolean, what: string, ms = 10_000) {
+  const end = performance.now() + ms;
+  while (!(await check())) {
+    if (performance.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await Bun.sleep(2);
+  }
+}
+/** Hold every COMMIT of a transaction that wrote to wq_gate until release(). */
+async function holdCommits() {
+  const held = gate(), release = gate();
+  const holder = sql.begin(async tx => { await tx`SELECT pg_advisory_xact_lock(4242)`; held.open(); await release.opened; });
+  await held.opened;
+  return {
+    blocked: () => until(async () => (await sql`SELECT count(*)::int AS n FROM pg_locks
+      WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted`)[0].n > 0, "a COMMIT to block on the gate"),
+    release: async () => { release.open(); await holder; },
+  };
 }
 const logged = async () => (await sql`SELECT n FROM wq_log ORDER BY seq`).map((r: { n: number }) => r.n);
 const inject40P01 = `DO $$ BEGIN RAISE EXCEPTION 'injected deadlock' USING ERRCODE = '40P01'; END $$`;
@@ -69,6 +99,25 @@ describe("serial execution and order", () => {
       expect(mine).toEqual([...mine].sort((a, b) => a - b));
       expect(mine).toHaveLength(20);
     }
+  });
+
+  test("FIFO across a 40P01 retry: the retried job commits before the next job starts", async () => {
+    const queue = new WriteQueue(sql, { log: () => {}, retryJitterMs: [30, 30] });
+    let attempts = 0;
+    const first = queue.run("a", "x", async tx => {
+      const attempt = ++attempts;
+      await tx`INSERT INTO wq_log(n) VALUES (${attempt})`;
+      if (attempt === 1) await tx.unsafe(inject40P01);
+    });
+    const second = queue.run("b", "x", async tx => {
+      // By now the retry has committed: the first job's row (from attempt 2) is visible here.
+      const seen = (await tx`SELECT n FROM wq_log ORDER BY seq`).map((r: { n: number }) => r.n);
+      await tx`INSERT INTO wq_log(n) VALUES (10)`;
+      return { attempts, seen };
+    });
+    await first;
+    expect(await second).toEqual({ attempts: 2, seen: [2] });
+    expect(await logged()).toEqual([2, 10]);
   });
 });
 
@@ -150,9 +199,10 @@ describe("rollback and the 40P01 retry", () => {
   test("a real deadlock against an outside writer: the queue job is the victim, retries once and commits", async () => {
     const queue = new WriteQueue(sql, { log: () => {}, retryJitterMs: [1, 5] });
     const lockedA = gate(), lockedB = gate();
-    let attempts = 0;
+    let attempts = 0, pid = 0;
     const job = queue.run("cross", "q", async tx => {
       attempts++;
+      [{ pid }] = await tx`SELECT pg_backend_pid() AS pid`;
       await tx`SELECT v FROM wq_rows WHERE id = 1 FOR UPDATE`;
       lockedA.open();
       await lockedB.opened;
@@ -164,8 +214,10 @@ describe("rollback and the 40P01 retry", () => {
       await sql.begin(async tx => {
         await tx`UPDATE wq_rows SET v = v + 1 WHERE id = 2`;
         lockedB.open();
-        // Let the queue job start waiting first, so its deadlock check fires first and aborts it.
-        await Bun.sleep(300);
+        // Barrier: the queue job is already blocked on row 2, so its deadlock check (deadlock_timeout
+        // after it started waiting) fires before ours and makes it the victim.
+        await until(async () => (await sql`SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE pid = ${pid} AND wait_event_type = 'Lock'`)[0].n === 1, "the queue job to wait on row 2");
         await tx`UPDATE wq_rows SET v = v + 1 WHERE id = 1`;
       });
     })();
@@ -214,7 +266,7 @@ describe("observability", () => {
     let clock = 0;
     const queue = new WriteQueue(sql, { window: 4, now: () => clock });
     expect(queue.stats()).toEqual({ depth: 0, maxDepth: 0, limit: 1000, running: null, closed: false,
-      completed: 0, failed: 0, retries: 0, rejected: 0, slow: 0, nested: 0, labels: {} });
+      completed: 0, failed: 0, retries: 0, rejected: 0, slow: 0, timeouts: 0, nested: 0, labels: {} });
     // Six "ack" jobs that run 10, 20, ... 60 ms on the fake clock, all queued at clock 0.
     const hold = gate(), started = gate();
     const first = queue.run("pin", "s", async () => { started.open(); await hold.opened; clock += 100; });
@@ -228,12 +280,52 @@ describe("observability", () => {
     await Promise.all([first, ...acks]);
     const stats = queue.stats();
     expect(stats).toMatchObject({ depth: 0, running: null, completed: 7 });
-    expect(stats.labels.pin).toEqual({ count: 1, failed: 0, retries: 0, slow: 0,
+    expect(stats.labels.pin).toEqual({ count: 1, failed: 0, retries: 0, slow: 0, timeouts: 0,
       wait: { count: 1, p50: 0, p95: 0, max: 0 }, run: { count: 1, p50: 100, p95: 100, max: 100 } });
     // The window keeps the last 4 runs (30..60 ms) and waits (100+10+20 = 130 ... 100+150 = 250 ms).
-    expect(stats.labels.ack).toEqual({ count: 6, failed: 0, retries: 0, slow: 0,
+    expect(stats.labels.ack).toEqual({ count: 6, failed: 0, retries: 0, slow: 0, timeouts: 0,
       wait: { count: 4, p50: 160, p95: 250, max: 250 }, run: { count: 4, p50: 40, p95: 60, max: 60 } });
     expect(Object.keys(stats.labels)).toEqual(["ack", "pin"]);
+  });
+
+  test("maxDepth counts only waiting jobs: one job on an idle queue never waited", async () => {
+    const queue = new WriteQueue(sql);
+    await queue.run("solo", "m", async tx => { await tx`SELECT 1`; });
+    expect(queue.stats()).toMatchObject({ maxDepth: 0, completed: 1 });
+  });
+
+  test("labels are safe map keys (__proto__, constructor) and at most 64 are kept by name; the rest fold into other", async () => {
+    const queue = new WriteQueue(sql);
+    await queue.run("__proto__", "m", async () => {});
+    await queue.run("constructor", "m", async () => {});
+    for (let i = 0; i < 70; i++) await queue.run(`label_${String(i).padStart(2, "0")}`, "m", async () => {});
+    const labels = queue.stats().labels;
+    expect(Object.getPrototypeOf(labels)).toBe(Object.prototype);
+    expect(Object.keys(labels)).toContain("__proto__");
+    expect(Object.hasOwn(labels, "__proto__")).toBe(true);
+    expect(labels["__proto__"]!.count).toBe(1);
+    const constructorKey: string = "constructor";
+    expect(labels[constructorKey]!.count).toBe(1);
+    // 64 named labels (__proto__, constructor, label_00 .. label_61), then "other" for label_62 .. label_69.
+    expect(Object.keys(labels)).toHaveLength(65);
+    expect(labels.label_61!.count).toBe(1);
+    expect(labels.label_62).toBeUndefined();
+    expect(labels.other!.count).toBe(8);
+    expect(JSON.parse(JSON.stringify(labels))["__proto__"].count).toBe(1);
+  });
+
+  test("publicStats: totals for the public /api/info, with no labels and no callers", async () => {
+    const queue = new WriteQueue(sql);
+    const hold = gate(), started = gate();
+    const running = queue.run("secret_label", "alice", async () => { started.open(); await hold.opened; });
+    await started.opened;
+    const waiting = queue.run("other_label", "bob", async () => {});
+    const stats = queue.publicStats();
+    expect(stats).toEqual({ depth: 1, limit: 1000, completed: 0, failed: 0, retries: 0, rejected: 0, slow: 0, timeouts: 0 });
+    for (const secret of ["alice", "bob", "secret_label", "other_label"]) expect(JSON.stringify(stats)).not.toContain(secret);
+    hold.open();
+    await Promise.all([running, waiting]);
+    expect(queue.publicStats()).toMatchObject({ depth: 0, completed: 2 });
   });
 });
 
@@ -279,17 +371,280 @@ describe("re-entrancy", () => {
     expect(await logged()).toEqual([1, 3]);
   });
 
+  test("concurrent nested calls (Promise.all) run one at a time, each in its own savepoint; a caught throw undoes only its own work", async () => {
+    const queue = new WriteQueue(sql);
+    let active = 0, peak = 0;
+    const results = await queue.run("batch", "m", async tx => {
+      await tx`INSERT INTO wq_log(n) VALUES (0)`;
+      return Promise.all([1, 2, 3, 4, 5, 6].map(n => queue.run("part", "m", async part => {
+        peak = Math.max(peak, ++active);
+        try {
+          await part`INSERT INTO wq_log(n) VALUES (${n})`;
+          await part`SELECT pg_sleep(0.002)`;
+          if (n === 2) {
+            // Two levels: the nested call's own nested calls, concurrently too.
+            await Promise.all([20, 21].map(m => queue.run("sub", "m", async sub => { await sub`INSERT INTO wq_log(n) VALUES (${m})`; })));
+          }
+          if (n === 3) throw new Error("part 3 failed");
+          if (n === 5) await part`SELECT 1/0`; // a SQL error: its savepoint must recover the transaction
+          return n;
+        } finally { active--; }
+      }).catch(e => e.message as string)));
+    });
+    expect(results).toEqual([1, 2, "part 3 failed", 4, "division by zero", 6]);
+    expect(peak).toBe(1);
+    expect(await logged()).toEqual([0, 1, 2, 20, 21, 4, 6]);
+    expect(queue.stats()).toMatchObject({ completed: 1, failed: 0, nested: 8 });
+  });
+
+  test("while a nested run() it started is in flight, a job's direct use of its tx throws", async () => {
+    const queue = new WriteQueue(sql);
+    const error = await queue.run("batch", "m", async tx => {
+      const inner = queue.run("inner", "m", async t => { await t`INSERT INTO wq_log(n) VALUES (1)`; });
+      let caught: unknown;
+      try { await tx`INSERT INTO wq_log(n) VALUES (2)`; } catch (e) { caught = e; }
+      await inner;
+      await tx`INSERT INTO wq_log(n) VALUES (3)`; // fine again once the nested call has settled
+      return caught as Error;
+    });
+    expect(error.message).toMatch(/nested run\(\) it started is still in progress/);
+    expect(await logged()).toEqual([1, 3]);
+  });
+
   test("a run() started after its job has settled (a leaked timer) queues normally", async () => {
     const queue = new WriteQueue(sql);
     let later: Promise<string> | undefined;
-    const fired = gate();
+    const fire = gate();
     await queue.run("outer", "m", async () => {
-      setTimeout(() => { later = queue.run("later", "m", async tx => { await tx`INSERT INTO wq_log(n) VALUES (9)`; return "queued"; }); fired.open(); }, 20);
+      void fire.opened.then(() => {
+        later = queue.run("later", "m", async tx => { await tx`INSERT INTO wq_log(n) VALUES (9)`; return "queued"; });
+      });
     });
-    await fired.opened;
+    fire.open();
+    await fire.opened;
     expect(await later!).toBe("queued");
     expect(queue.stats()).toMatchObject({ completed: 2, nested: 0 });
     expect(await logged()).toEqual([9]);
+  });
+});
+
+describe("finalization races", () => {
+  test("a detached callback that fires while the outer job is committing queues as a top-level job", async () => {
+    const queue = new WriteQueue(sql);
+    const commits = await holdCommits();
+    const fire = gate();
+    let later: Promise<string> | undefined;
+    const outer = queue.run("outer", "m", async tx => {
+      await tx`INSERT INTO wq_gate VALUES (1)`;
+      await tx`INSERT INTO wq_log(n) VALUES (1)`;
+      void fire.opened.then(() => {
+        later = queue.run("later", "m", async t => {
+          await t`INSERT INTO wq_log(n) VALUES (2)`;
+          return (await t`SELECT txid_current()::text AS id`)[0].id;
+        });
+      });
+      return (await tx`SELECT txid_current()::text AS id`)[0].id;
+    });
+    await commits.blocked(); // the outer job's function has returned and its COMMIT is in progress
+    fire.open();
+    await fire.opened;
+    expect(queue.stats()).toMatchObject({ depth: 1, nested: 0 }); // waiting behind the committing job
+    await commits.release();
+    const outerTx = await outer;
+    const laterTx = await later!;
+    expect(laterTx).not.toBe(outerTx);
+    expect(await logged()).toEqual([1, 2]);
+    expect(queue.stats()).toMatchObject({ completed: 2, failed: 0, nested: 0 });
+  });
+
+  test("the tx handle throws once its job's function has settled, already during COMMIT; a nested handle once its call settled", async () => {
+    const queue = new WriteQueue(sql);
+    const commits = await holdCommits();
+    const use = gate();
+    let attempt: Promise<unknown> | undefined;
+    const outer = queue.run("outer", "m", async tx => {
+      await tx`INSERT INTO wq_gate VALUES (1)`;
+      attempt = use.opened.then(() => tx`INSERT INTO wq_log(n) VALUES (7)`).then(() => "ran", e => e);
+    });
+    await commits.blocked();
+    use.open();
+    const during = await attempt;
+    await commits.release();
+    await outer;
+    expect(during).toBeInstanceOf(Error);
+    expect((during as Error).message).toMatch(/used after its job had finished/);
+
+    const nested = await queue.run("outer", "m", async () => {
+      let inner!: Db;
+      await queue.run("inner", "m", async t => { inner = t; });
+      return (async () => inner`INSERT INTO wq_log(n) VALUES (8)`)().then(() => "ran", e => e);
+    });
+    expect(nested).toBeInstanceOf(Error);
+    expect((nested as Error).message).toMatch(/used after its nested run\(\) had finished/);
+    expect(await logged()).toEqual([]);
+  });
+
+  test("a nested run() still pending when its job returns rolls the whole job back: 'nested run() not awaited'", async () => {
+    const queue = new WriteQueue(sql);
+    const hold = gate(), entered = gate();
+    let inner!: Promise<unknown>, queued!: Promise<unknown>;
+    const error = await queue.run("outer", "m", async tx => {
+      await tx`INSERT INTO wq_log(n) VALUES (1)`;
+      inner = queue.run("inner", "m", async t => { entered.open(); await hold.opened; await t`INSERT INTO wq_log(n) VALUES (2)`; });
+      queued = queue.run("queued", "m", async t => { await t`INSERT INTO wq_log(n) VALUES (3)`; }); // behind inner
+      await entered.opened;
+      return "returned early";
+    }).catch(e => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toMatch(/nested run\(\) not awaited/);
+    hold.open();
+    expect(((await inner.catch(e => e)) as Error).message).toMatch(/used after its job had finished/);
+    expect(((await queued.catch(e => e)) as Error).message).toMatch(/nested run\(\) not awaited/);
+    expect(await logged()).toEqual([]);
+    expect(queue.stats()).toMatchObject({ completed: 1, failed: 1 });
+    // The queue is healthy afterwards.
+    expect(await queue.run("after", "m", async tx => { await tx`INSERT INTO wq_log(n) VALUES (4)`; return "ok"; })).toBe("ok");
+    expect(await logged()).toEqual([4]);
+  });
+});
+
+describe("afterCommit", () => {
+  test("hooks fire after the outer commit, in order, outside the queue; a hook's error is logged, never thrown", async () => {
+    const logs: string[] = [];
+    const queue = new WriteQueue(sql, { log: line => logs.push(line) });
+    const fired: string[] = [];
+    let visible: Promise<number[]> | undefined, queuedFromHook: Promise<string> | undefined;
+    const value = await queue.run("w", "alice", async (tx, ctx) => {
+      await tx`INSERT INTO wq_log(n) VALUES (1)`;
+      ctx.afterCommit(() => {
+        fired.push(`first inJob=${queue.inJob} running=${queue.stats().running?.label ?? null}`);
+        visible = logged(); // a separate connection: sees the committed row
+      });
+      ctx.afterCommit(() => { throw new Error("hook boom"); });
+      ctx.afterCommit(async () => { throw new Error("async hook boom"); });
+      ctx.afterCommit(() => {
+        fired.push("last");
+        queuedFromHook = queue.run("from_hook", "alice", async t => { await t`INSERT INTO wq_log(n) VALUES (2)`; return "queued"; });
+      });
+      expect(fired).toEqual([]);
+      return "committed";
+    });
+    expect(value).toBe("committed");
+    expect(fired).toEqual(["first inJob=false running=null", "last"]);
+    expect(await visible!).toEqual([1]);
+    expect(await queuedFromHook!).toBe("queued");
+    await until(() => logs.length === 2, "the async hook's error to be logged");
+    expect(logs).toEqual([
+      "write-queue: afterCommit hook of w for alice failed: hook boom",
+      "write-queue: afterCommit hook of w for alice failed: async hook boom",
+    ]);
+    expect(queue.stats()).toMatchObject({ completed: 2, failed: 0, nested: 0 });
+  });
+
+  test("hooks are discarded on rollback, on a nested rollback to its savepoint, and on a 40P01 retry", async () => {
+    const queue = new WriteQueue(sql, { log: () => {}, retryJitterMs: [1, 5] });
+    const fired: string[] = [];
+    await queue.run("x", "m", async (tx, ctx) => {
+      ctx.afterCommit(() => fired.push("outer-1"));
+      await queue.run("ok", "m", async (t, c) => {
+        c.afterCommit(() => fired.push("nested-ok"));
+        await queue.run("deep-bad", "m", async (d, dc) => { dc.afterCommit(() => fired.push("deep-bad")); throw new Error("deep"); })
+          .catch(() => {});
+      });
+      await queue.run("bad", "m", async (t, c) => { c.afterCommit(() => fired.push("nested-bad")); throw new Error("bad"); })
+        .catch(() => {});
+      ctx.afterCommit(() => fired.push("outer-2"));
+    });
+    expect(fired).toEqual(["outer-1", "nested-ok", "outer-2"]);
+
+    await queue.run("y", "m", async (tx, ctx) => { ctx.afterCommit(() => fired.push("rolled-back")); throw new Error("no"); })
+      .catch(() => {});
+    let attempts = 0;
+    await queue.run("z", "m", async (tx, ctx) => {
+      const attempt = ++attempts;
+      ctx.afterCommit(() => fired.push(`attempt-${attempt}`));
+      if (attempt === 1) await tx.unsafe(inject40P01);
+    });
+    expect(fired).toEqual(["outer-1", "nested-ok", "outer-2", "attempt-2"]);
+
+    // Registering after the job has finished is a bug and throws.
+    let late!: { afterCommit(fn: () => void): void };
+    await queue.run("w", "m", async (tx, ctx) => { late = ctx; });
+    expect(() => late.afterCommit(() => {})).toThrow(/afterCommit\(\) called after its job had finished/);
+  });
+
+  test("the old (tx) => ... job signature keeps working", async () => {
+    const queue = new WriteQueue(sql);
+    const job = async (tx: Db) => { await tx`INSERT INTO wq_log(n) VALUES (5)`; return 5; };
+    expect(await queue.run("old", "m", job)).toBe(5);
+    expect(await logged()).toEqual([5]);
+  });
+});
+
+describe("the job timeout", () => {
+  test("a job that never settles fails with a 503 WriteQueueTimeout, is rolled back, and the next job runs", async () => {
+    const logs: string[] = [];
+    const queue = new WriteQueue(sql, { jobTimeoutMs: 150, log: line => logs.push(line) });
+    const resume = gate();
+    let late: Promise<unknown> | undefined, lateRun: Promise<unknown> | undefined;
+    const stuck = queue.run("stuck", "bob", async (tx, ctx) => {
+      await tx`INSERT INTO wq_log(n) VALUES (1)`;
+      ctx.afterCommit(() => logs.push("stuck hook fired"));
+      await resume.opened; // never opened until after the timeout
+      late = (async () => tx`INSERT INTO wq_log(n) VALUES (3)`)().then(() => "ran", e => e);
+      lateRun = queue.run("late_run", "bob", async t => { await t`INSERT INTO wq_log(n) VALUES (4)`; return "queued"; });
+    });
+    const next = queue.run("next", "carol", async tx => { await tx`INSERT INTO wq_log(n) VALUES (2)`; return "ran"; });
+    const error = await stuck.catch(e => e);
+    expect(error).toBeInstanceOf(WriteQueueTimeout);
+    expect(error.status).toBe(503);
+    expect(await next).toBe("ran");
+    expect(await logged()).toEqual([2]);
+    // The timed-out job's function goes on running, but its tx is dead and its context is inactive.
+    resume.open();
+    await until(() => late !== undefined, "the stuck job to resume");
+    expect(((await late) as Error).message).toMatch(/used after its job had finished/);
+    expect(await lateRun).toBe("queued");
+    expect(await logged()).toEqual([2, 4]);
+    const stats = queue.stats();
+    expect(stats).toMatchObject({ timeouts: 1, failed: 1, completed: 3, labels: { stuck: { timeouts: 1, failed: 1 } } });
+    expect(queue.publicStats().timeouts).toBe(1);
+    expect(logs).toEqual(["write-queue: job stuck for bob timed out after 150 ms; rolled back"]);
+  });
+
+  test("a timeout during a running query cancels the query and moves on promptly", async () => {
+    const queue = new WriteQueue(sql, { jobTimeoutMs: 200, log: () => {} });
+    const before = performance.now();
+    const stuck = queue.run("sleepy", "m", async tx => { await tx`INSERT INTO wq_log(n) VALUES (1)`; await tx`SELECT pg_sleep(30)`; });
+    const next = queue.run("next", "m", async tx => { await tx`INSERT INTO wq_log(n) VALUES (2)`; return "ran"; });
+    expect(await stuck.catch(e => e)).toBeInstanceOf(WriteQueueTimeout);
+    expect(await next).toBe("ran");
+    expect(performance.now() - before).toBeLessThan(5_000);
+    expect(await logged()).toEqual([2]);
+    expect((await sql`SELECT count(*)::int AS n FROM pg_stat_activity WHERE query LIKE '%pg_sleep(30)%' AND state = 'active' AND pid <> pg_backend_pid()`)[0].n).toBe(0);
+  });
+
+  test("a connection that does not answer after the timeout is abandoned after the grace period", async () => {
+    const logs: string[] = [];
+    let calls = 0;
+    const fake = { begin: (callback: (tx: Db) => Promise<unknown>) => {
+      if (++calls > 1) return sql.begin(callback);
+      void Promise.resolve().then(() => callback(sql)).catch(() => {});
+      return new Promise(() => {}); // the first transaction never finishes
+    } } as unknown as Sql;
+    const queue = new WriteQueue(fake, { jobTimeoutMs: 50, timeoutGraceMs: 50, log: line => logs.push(line) });
+    const stuck = queue.run("hung", "m", async () => { await new Promise(() => {}); });
+    const next = queue.run("next", "m", async tx => { await tx`INSERT INTO wq_log(n) VALUES (1)`; return "ran"; });
+    expect(await stuck.catch(e => e)).toBeInstanceOf(WriteQueueTimeout);
+    expect(await next).toBe("ran");
+    expect(logs).toEqual([
+      "write-queue: job hung for m timed out after 50 ms; rolled back",
+      "write-queue: job hung for m did not finish its rollback within 50 ms; abandoned",
+    ]);
+  });
+
+  test("the default job timeout is 30 s", () => {
+    expect(WriteQueue.defaults.jobTimeoutMs).toBe(30_000);
   });
 });
 
@@ -326,5 +681,27 @@ describe("drain", () => {
     await Promise.all([running, draining]);
     expect(await logged()).toEqual([1]);
     expect(queue.stats()).toMatchObject({ depth: 0, rejected: 1, completed: 1 });
+  });
+
+  test("drain({ timeoutMs }) rejects with WriteQueueDrainTimeout if the queue is not idle in time", async () => {
+    const queue = new WriteQueue(sql);
+    const hold = gate(), started = gate();
+    const running = queue.run("a", "x", async () => { started.open(); await hold.opened; });
+    await started.opened;
+    const error = await queue.drain({ timeoutMs: 50 }).catch(e => e);
+    expect(error).toBeInstanceOf(WriteQueueDrainTimeout);
+    expect(error.message).toBe("write-queue: drain() timed out after 50 ms (0 waiting, a running)");
+    hold.open();
+    await running;
+    await queue.drain({ timeoutMs: 1000 });
+  });
+
+  test("drain() from inside a job throws at once instead of waiting for itself", async () => {
+    const queue = new WriteQueue(sql);
+    const error = await queue.run("x", "m", async () => queue.drain().then(() => null, e => e));
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toMatch(/drain\(\) called from inside a job/);
+    expect(queue.stats().closed).toBe(false);
+    expect(await queue.run("y", "m", async () => "still open")).toBe("still open");
   });
 });
