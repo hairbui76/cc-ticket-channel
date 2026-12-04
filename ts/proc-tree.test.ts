@@ -1,8 +1,9 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isSubreaper, ProcTree } from "./proc-tree";
+import { runCommand } from "./agy-usage";
+import { isSubreaper, ProcTree, registeredKind } from "./proc-tree";
 
 test.skipIf(process.platform !== "linux")("stop finds a setsid grandchild and a reparented loop, leaving an unrelated process alive", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ticket-proc-tree-"));
@@ -169,12 +170,14 @@ test.skipIf(process.platform !== "linux")("a process outside the tree that carri
   }
 });
 
-test.skipIf(process.platform !== "linux")("the worker is a child subreaper: an immediate double fork with a scrubbed environment is found and reaped", async () => {
+test.skipIf(process.platform !== "linux")("the worker is a child subreaper: an escape that keeps the session is found and reaped; one that left it before any scan is left alone", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ticket-proc-tree-reaper-"));
   const tree = new ProcTree();
   expect(isSubreaper()).toBe(true);
-  // setsid -f: the forking parent exits at once, before any scan; env -i drops every marker; the
-  // second one (nohup-like, no setsid) keeps the session's id.
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  // setsid -f: the forking parent exits at once, before any scan, and the process leaves the session:
+  // nothing proves it belongs to the session. The second one (nohup-like, no setsid) keeps the
+  // session's id, which proves it while the session's leader holds that pid. env -i drops every marker.
   const root = Bun.spawn(["sh", "-c", `
     setsid -f env -i sh -c 'echo "$$" > leader.pid; exec sleep 120' </dev/null >/dev/null 2>&1
     sh -c 'env -i sh -c "echo \\$\\$ > member.pid; exec sleep 120" </dev/null >/dev/null 2>&1 &'
@@ -182,10 +185,6 @@ test.skipIf(process.platform !== "linux")("the worker is a child subreaper: an i
   `], { cwd: dir, env: tree.env(process.env), detached: true } as Parameters<typeof Bun.spawn>[1]);
   tree.attach(root.pid);
   const pidFrom = (name: string) => existsSync(join(dir, name)) ? Number(readFileSync(join(dir, name), "utf8")) : 0;
-  const parentOf = (pid: number) => {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
-  };
   try {
     await waitFor(() => pidFrom("leader.pid") > 0 && pidFrom("member.pid") > 0, "the escaped processes");
     const leader = pidFrom("leader.pid");
@@ -194,14 +193,117 @@ test.skipIf(process.platform !== "linux")("the worker is a child subreaper: an i
     await waitFor(() => parentOf(leader) === process.pid && parentOf(member) === process.pid, "the reparenting");
     await tree.stop(100, root.exited);
     await root.exited;
-    expect(running(leader)).toBe(false);
     expect(running(member)).toBe(false);
-    // The orphan outside the worker's and the leader's sessions is reaped (no zombie left); the session
-    // leader may be one Bun spawned itself, so it is never reaped here.
-    expect(stateOf(member)).toBeUndefined();
+    expect(stateOf(member)).toBeUndefined(); // killed and reaped: no zombie left
+    expect(running(leader)).toBe(true);
+    const leftAlone = errors.mock.calls.map(call => String(call[0])).filter(line => line.includes(`pid ${leader} `));
+    expect(leftAlone).toHaveLength(1);
+    expect(leftAlone[0]).toContain("cannot be attributed to a session");
+    // Once it ends on its own, its zombie is reaped too (it is not one Bun spawned).
+    process.kill(leader, "SIGKILL");
+    await waitFor(() => stateOf(leader) === undefined, "the leader's zombie to be reaped");
   } finally {
+    errors.mockRestore();
     for (const name of ["leader.pid", "member.pid"]) if (pidFrom(name)) try { process.kill(pidFrom(name), "SIGKILL"); } catch { /* gone */ }
     root.kill("SIGKILL");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const parentOf = (pid: number) => {
+  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+};
+/** The zombie children of this process (the worker). */
+function zombieChildren(): number[] {
+  const children = readdirSync(`/proc/${process.pid}/task`).flatMap(task => {
+    try { return readFileSync(`/proc/${process.pid}/task/${task}/children`, "utf8").split(" ").filter(Boolean).map(Number); }
+    catch { return []; }
+  });
+  return children.filter(pid => stateOf(pid) === "Z");
+}
+
+test.skipIf(process.platform !== "linux")("a helper like agy usage (and its children) survives a ticket cancel and a stop; the session's escaped double fork is killed and reaped", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ticket-proc-tree-helper-"));
+  const tree = new ProcTree();
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  // A persistent agent (spawned like the ACP agent) whose tool double-forks: the middle process lives
+  // long enough for the periodic scan to see the grandchild, then exits, so the worker adopts it.
+  const root = Bun.spawn(["sh", "-c", `
+    sh -c 'setsid sh -c "echo \\$\\$ > escaped.pid; exec sleep 120" </dev/null >/dev/null 2>&1 & sleep 2.5' </dev/null >/dev/null 2>&1 &
+    exec sleep 120
+  `], { cwd: dir, env: tree.env(process.env), detached: true } as Parameters<typeof Bun.spawn>[1]);
+  tree.attach(root.pid);
+  await Bun.sleep(20);
+  // The helper starts after the session, as the periodic agy usage check does, with a child and an
+  // adopted (setsid -f) descendant of its own.
+  const helper = runCommand(["sh", "-c", `
+    echo "$$" > helper.pid
+    sh -c 'echo "$$" > helper-child.pid; exec sleep 120' </dev/null >/dev/null 2>&1 &
+    setsid -f sh -c 'echo "$$" > helper-adopted.pid; exec sleep 120' </dev/null >/dev/null 2>&1
+    exec sleep 120
+  `], { cwd: dir, timeoutMs: 60_000 });
+  const pidFrom = (name: string) => existsSync(join(dir, name)) ? Number(readFileSync(join(dir, name), "utf8")) : 0;
+  const helpers = () => ["helper.pid", "helper-child.pid", "helper-adopted.pid"].map(pidFrom);
+  try {
+    await waitFor(() => pidFrom("escaped.pid") > 0 && helpers().every(pid => pid > 0), "the fixtures");
+    const escaped = pidFrom("escaped.pid");
+    // Every process the worker spawns is registered with its kind.
+    expect(registeredKind(root.pid)).toBe("session");
+    expect(registeredKind(pidFrom("helper.pid"))).toBe("helper");
+    expect(registeredKind(pidFrom("helper-adopted.pid"))).toBeUndefined();
+    await waitFor(() => parentOf(escaped) === process.pid && parentOf(pidFrom("helper-adopted.pid")) === process.pid, "the reparenting", 6000);
+    // The ticket cancel: the agent stays, its descendants go.
+    await tree.cleanDescendants(100);
+    expect(running(root.pid)).toBe(true);
+    expect(running(escaped)).toBe(false);
+    await waitFor(() => stateOf(escaped) === undefined, "the escaped process's zombie to be reaped");
+    for (const pid of helpers()) expect(running(pid)).toBe(true);
+    // Stopping the agent leaves the helper alone too.
+    await tree.stop(100, root.exited);
+    await root.exited;
+    for (const pid of helpers()) expect(running(pid)).toBe(true);
+    // Bun still owns the helper's exit status: runCommand reports its end normally.
+    process.kill(-pidFrom("helper.pid"), "SIGKILL");
+    expect((await helper).code).toBeNull();
+    expect(errors.mock.calls.map(call => String(call[0])).join("\n")).not.toContain(`pid ${pidFrom("helper.pid")} `);
+  } finally {
+    errors.mockRestore();
+    for (const pid of [pidFrom("escaped.pid"), ...helpers()]) if (pid) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    root.kill("SIGKILL");
+    await helper;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform !== "linux")("20 quick cancels in a row leave no zombie child of the worker", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ticket-proc-tree-zombies-"));
+  const tree = new ProcTree();
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  // Each tool call detaches a short-lived session leader at once (orphaned before any scan) and one the
+  // cancel finds below the tool.
+  writeFileSync(join(dir, "tool.sh"), `
+setsid -f sh -c 'sleep 0.1' </dev/null >/dev/null 2>&1
+setsid sh -c 'exec sleep 120' </dev/null >/dev/null 2>&1 &
+echo "$$" > "tool-$1.pid"
+exec sleep 120
+`);
+  const root = Bun.spawn(["sh", "-c", `while read i; do sh ./tool.sh "$i" </dev/null >/dev/null 2>&1 & done`],
+    { cwd: dir, env: tree.env(process.env), stdin: "pipe", detached: true } as Parameters<typeof Bun.spawn>[1]);
+  tree.attach(root.pid);
+  try {
+    for (let i = 1; i <= 20; i++) {
+      (root.stdin as Bun.FileSink).write(`${i}\n`);
+      (root.stdin as Bun.FileSink).flush();
+      await waitFor(() => existsSync(join(dir, `tool-${i}.pid`)) && readFileSync(join(dir, `tool-${i}.pid`), "utf8").trim() !== "", `tool ${i}`);
+      await tree.cleanDescendants(20);
+    }
+    expect(running(root.pid)).toBe(true);
+    await waitFor(() => zombieChildren().length === 0, "no zombie children of the worker", 4000);
+  } finally {
+    errors.mockRestore();
+    root.kill("SIGKILL");
+    await root.exited;
     rmSync(dir, { recursive: true, force: true });
   }
 });

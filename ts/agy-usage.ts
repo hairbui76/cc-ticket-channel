@@ -3,6 +3,7 @@
 // throw; the runner starts a program without a shell, with a timeout and an output cap.
 import { spawn } from "node:child_process";
 import { isObject } from "./auth";
+import { registerSpawn } from "./proc-tree";
 import { tokenCount, type TokenCounts } from "./token-queue";
 
 /**
@@ -142,6 +143,8 @@ export function runCommand(argv: string[], options: { timeoutMs?: number; maxByt
       resolve({ code: null, stdout: "", stderr: "", timedOut: false, truncated: false, error: error instanceof Error ? error.message : "spawn failed" });
       return;
     }
+    // A helper, not a session: a ticket cancel never touches it (ts/proc-tree.ts).
+    registerSpawn(child.pid, "helper");
     const killGroup = () => {
       if (detached && child.pid) {
         try { process.kill(-child.pid, "SIGKILL"); return; }

@@ -332,6 +332,20 @@ Host alias
     expect(sandboxLayout(paths).placeholderFiles).toEqual(expect.arrayContaining([".bash_profile", ".bash_login", ".profile"].map(name => join(home, name))));
   });
 
+  test.skipIf(process.getuid?.() === 0)("an unreadable ~/.bash_profile fails closed like a missing one: bash skips it, and the ~/.bash_login placeholder would hide ~/.profile", () => {
+    const { home, paths } = fakeHome("bash-unreadable");
+    chmodSync(join(home, ".bash_profile"), 0o000);
+    expect(() => sandboxLayout(paths)).toThrow(`${join(home, ".bash_profile")} is not readable, so bash login shells skip it; the sandbox would leave `
+      + `an empty read-only placeholder at ${join(home, ".bash_login")}, which hides ${join(home, ".profile")} from bash login shells`);
+    // A readable ~/.bash_login is what bash reads, inside the sandbox as outside.
+    writeFileSync(join(home, ".bash_login"), "# fixture\n");
+    expect(sandboxLayout(paths).readOnly).toEqual(expect.arrayContaining([".bash_profile", ".bash_login", ".profile"].map(name => join(home, name))));
+    // Readable again: bash reads ~/.bash_profile and nothing behind it matters.
+    rmSync(join(home, ".bash_login"));
+    chmodSync(join(home, ".bash_profile"), 0o600);
+    expect(sandboxLayout(paths).placeholderFiles).toContain(join(home, ".bash_login"));
+  });
+
   test("pins every directory above a protected or hidden path; a missing one is an empty tmpfs", () => {
     const { home, paths } = fakeHome("pins");
     const layout = sandboxLayout(paths);

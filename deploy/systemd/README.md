@@ -85,13 +85,16 @@ this order.
      `nohup` or a double fork is reparented to the adapter, and the tree is a walk down the parent
      links from the adapter (`/proc/<pid>/task/*/children` and `stat` only). No adapter reads another
      process's `/proc/<pid>/environ`. If the prctl fails, the adapter logs it once and goes on with
-     the walk alone. An adopted orphan belongs to the tree whose session or process group it kept;
-     one that left both at once (`setsid` and its parent gone) carries nothing that ties it to one
-     agent, so it belongs to every live tree started before it and ends with the first of them that
-     stops (a Claude worker running a ticket and a chat without the sandbox, or a Gemini usage probe
-     running at that moment, can lose a process that way). Such an orphan that leads its own session
-     is never reaped by the adapter (Bun's own children look the same, and taking their exit status
-     would crash it): once killed, it stays a zombie until the adapter exits;
+     the walk alone. The adapter never signals a process unless it is provably part of an agent's
+     tree: every process the adapter spawns is registered with its kind (an agent session, or a
+     helper such as `agy usage`), and an orphan the adapter adopted counts as an agent's only if a
+     scan saw it in that agent's tree before (a sweep runs every second while an agent runs, at every
+     stop, and in the Claude worker at every turn result), or if it is still in the session the
+     agent's leader created while that leader holds its pid. Anything else (a helper and its
+     children, or a process that left the session before any scan saw it) is left alone, logged once
+     as `[proc-tree] Leaving pid N (comm) alone: ... cannot be attributed to a session`. Every zombie
+     child of the adapter that Bun did not spawn itself (a registered pid, or one Bun holds a pidfd
+     for) is reaped, so repeated cancels leave no zombies behind;
    - **Release reason:** they send `POST /v1/session/release` with `{"reason": "stop"}` on a clean
      stop (SIGTERM or SIGINT, exit 0) and `{"reason": "crash"}` after a crash or fatal error (Codex:
      its App Server died; Gemini: a fatal error). Claude releases only on a signal, so always as
@@ -214,9 +217,11 @@ runs **outside** the sandbox (at a login, in a unit, in another agent's git):
   point, so **the placeholder stays on the host** as an empty file (mode 444) or an empty directory,
   and from then on it is bound read-only like the others. An empty file there changes nothing for
   these programs, with one exception: bash reads only the first of `~/.bash_profile`, `~/.bash_login`
-  and `~/.profile`, so an empty `~/.bash_profile` would hide the other two from login shells. The
-  worker therefore **refuses to start** (exit 5) when `~/.bash_profile` is missing but `~/.bash_login`
-  or `~/.profile` exists. Create it once before enabling the sandbox:
+  and `~/.profile` that exists and is readable, so an empty `~/.bash_profile` would hide the other two
+  from login shells. The worker therefore **refuses to start** (exit 5) when `~/.bash_profile` is
+  missing but `~/.bash_login` or `~/.profile` is readable, and also when `~/.bash_profile` exists but
+  is not readable while `~/.bash_login` is missing and `~/.profile` is readable (the empty
+  `~/.bash_login` placeholder would hide `~/.profile`). Create it once before enabling the sandbox:
   `printf '%s\n' '[ -f ~/.profile ] && . ~/.profile' > ~/.bash_profile` (same behaviour for bash).
 - **Git, read-only:** in the working directory, in `HOME`, and in every directory directly below
   either of them that holds a `.git` directory (names and lstat only): the common git dir's `hooks/`,

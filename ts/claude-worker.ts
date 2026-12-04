@@ -102,6 +102,11 @@ class ClaudeSession extends ClaudeProcess {
     return this.exited;
   }
 
+  /** Record the session's process tree now (ProcTree.observe). */
+  observe() {
+    if (process.platform === "linux") this.tree.observe();
+  }
+
   /** Clean up after a normal exit, or wait for the already-running stop to finish. */
   async cleanup() {
     if (this.stopping) await this.stopping;
@@ -433,6 +438,9 @@ export class Worker {
       }
     };
     process.onResult = result => {
+      // The session is alive while it reports a turn: record its tree now, so what the turn left running
+      // (a background job, a detached child) stays the session's once the session exits.
+      process.observe();
       if (!result.isError && this.usage.succeeded()) this.reportUsage(true);
       this.recordCost(sessionId, result, ticket);
     };

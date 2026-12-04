@@ -1,6 +1,6 @@
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const SESSION_TAG = "CLAUDE_WORKER_SESSION_TAG";
@@ -50,8 +50,10 @@ let subreaper: boolean | undefined;
 /**
  * Make this process a child subreaper (prctl PR_SET_CHILD_SUBREAPER through libc, once): a process a
  * session detaches with setsid, nohup or a double fork is then reparented to the worker instead of
- * init, so the ancestry walk from the worker still finds it. On failure it logs once and the walk
- * goes on without it: an escaped process is then found only while an ancestor in the tree lives.
+ * init, so the ancestry walk from the worker still finds it. A tree takes such a process only with
+ * proof (it saw it in the tree before, or it is still in the root's session; ProcTree.update), and
+ * the sweep reaps every adopted zombie. On failure it logs once and the walk goes on without it: an
+ * escaped process is then found only while an ancestor in the tree lives.
  */
 export function becomeSubreaper(log: (message: string) => void = message => console.error(`[proc-tree] ${message}`)): boolean {
   if (subreaper !== undefined) return subreaper;
@@ -125,15 +127,130 @@ function descendants(): { stats: Map<number, ProcStat>; children: Map<number, nu
   return { stats, children };
 }
 
-const ownSession = () => procStat(process.pid)?.session;
-/** Live trees of this process: an orphan another tree owns is never taken. */
+// ---------------------------------------------------------------- what the worker spawned
+
+/** A session (a ProcTree root) or a helper the worker runs itself, such as `agy usage`. */
+export type SpawnKind = "session" | "helper";
+/** Every process the worker spawned (pid, kind and start time; undefined when it could not be read). */
+const spawned = new Map<number, { kind: SpawnKind; started: number | undefined }>();
+
+/**
+ * Record a process the worker just spawned, synchronously after the spawn call (before any scan can
+ * run). It is never adopted by a session's tree, and its zombie is never reaped here: Bun collects it.
+ * A spawnSync child needs no entry (no scan runs while it lives).
+ */
+export function registerSpawn(pid: number | undefined, kind: SpawnKind) {
+  if (pid === undefined || pid === process.pid || process.platform !== "linux") return;
+  spawned.set(pid, { kind, started: procStat(pid)?.started });
+  tick.start();
+}
+
+/** The kind a live process was registered with (undefined for one the worker did not spawn). */
+export function registeredKind(pid: number): SpawnKind | undefined {
+  const entry = spawned.get(pid);
+  return entry && (entry.started === undefined || procStat(pid)?.started === entry.started) ? entry.kind : undefined;
+}
+
+const isRegistered = (pid: number, info: ProcStat) => {
+  const entry = spawned.get(pid);
+  return entry !== undefined && (entry.started === undefined || entry.started === info.started);
+};
+
+/** The pids this process holds a pidfd for: Bun opens one for every child it spawns and waits on it. */
+function pidfdPids(): Set<number> {
+  const pids = new Set<number>();
+  let fds: string[];
+  try { fds = readdirSync("/proc/self/fd"); } catch { return pids; }
+  for (const fd of fds) {
+    try {
+      if (!readlinkSync(`/proc/self/fd/${fd}`).includes("pidfd")) continue;
+      const pid = /^Pid:\s*(\d+)/m.exec(readFileSync(`/proc/self/fdinfo/${fd}`, "utf8"))?.[1];
+      if (pid) pids.add(Number(pid));
+    } catch { /* closed meanwhile */ }
+  }
+  return pids;
+}
+
+// ---------------------------------------------------------------- the sweep
+
+/** Live trees of this process. */
 const live = new Set<ProcTree>();
-/** Processes seen below another parent (pid and start time): if they end up as our zombies, they are not Bun's. */
-const seenNested = new Map<number, number>();
+/** The processes left alone (pid:start time), logged once each. */
+const loggedAlone = new Set<string>();
+let log = (message: string) => console.error(`[proc-tree] ${message}`);
+
+/**
+ * One scan of the worker's descendants: every live tree records its members (so a process it saw stays
+ * its own once the worker adopts it), every zombie child of the worker that Bun did not spawn is
+ * reaped, and an adopted process no tree can prove its own is left alone (logged once).
+ */
+function sweep(): { stats: Map<number, ProcStat>; children: Map<number, number[]> } {
+  const snapshot = descendants();
+  const owned = new Set<number>();
+  for (const tree of live) for (const pid of tree.update(snapshot)) owned.add(pid);
+  let buns: Set<number> | undefined;
+  const isBuns = (pid: number, info: ProcStat) => isRegistered(pid, info) || (buns ??= pidfdPids()).has(pid);
+  let adopted = 0;
+  for (const pid of snapshot.children.get(process.pid) ?? []) {
+    const info = snapshot.stats.get(pid)!;
+    if (isBuns(pid, info)) continue;
+    if (info.state === "Z" || info.state === "X") {
+      // An adopted zombie: only the worker can collect it, and taking its status disturbs nobody.
+      try { loadLibc()?.waitpid(pid, null, WNOHANG); } catch { /* already collected */ }
+      continue;
+    }
+    adopted++;
+    const key = `${pid}:${info.started}`;
+    if (!owned.has(pid) && !loggedAlone.has(key)) {
+      loggedAlone.add(key);
+      log(`Leaving pid ${pid} (${info.comm}) alone: the worker adopted it, but it cannot be attributed to a session.`);
+    }
+  }
+  for (const [pid, entry] of spawned) {
+    const now = procStat(pid);
+    if (!now || (entry.started !== undefined && now.started !== entry.started)) spawned.delete(pid);
+  }
+  for (const key of loggedAlone) {
+    const [pid, started] = key.split(":").map(Number);
+    if (procStat(pid)?.started !== started) loggedAlone.delete(key);
+  }
+  if (!live.size && !adopted) tick.stop();
+  return snapshot;
+}
+
+/**
+ * The periodic sweep: while a session runs (and while the worker still has adopted processes), so a
+ * process a session detaches is seen in its tree before its parent exits, and adopted zombies are
+ * collected even when no cancel follows.
+ */
+const tick = {
+  timer: undefined as ReturnType<typeof setInterval> | undefined,
+  ms: 1000,
+  start() {
+    if (this.timer || process.platform !== "linux") return;
+    this.timer = setInterval(() => { try { sweep(); } catch { /* the next tick tries again */ } }, this.ms);
+    this.timer.unref?.();
+  },
+  stop() {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
+  },
+};
+
+/** Tests: the sweep interval and the log. */
+export function configureProcTree(options: { scanMs?: number; log?: (message: string) => void }) {
+  if (options.scanMs !== undefined && options.scanMs !== tick.ms) {
+    tick.ms = options.scanMs;
+    if (tick.timer) { tick.stop(); tick.start(); }
+  }
+  if (options.log) log = options.log;
+}
 
 /** A Linux process tree identified by ancestry, from a walk that starts at the worker (a child subreaper). */
 export class ProcTree {
+  /** The members of the last scan (pid and start time): the tree's processes as seen so far. */
   private known = new Map<number, number>();
+  private members = new Map<number, ProcStat>();
   private root?: number;
   private rootStat?: ProcStat;
   private stopping?: Promise<void>;
@@ -148,9 +265,10 @@ export class ProcTree {
     return { ...env, [SESSION_TAG]: this.tag };
   }
 
-  /** Record the root's identity immediately after spawning it. */
+  /** Record the root's identity immediately after spawning it (it is registered as a session). */
   attach(pid: number | undefined) {
     if (pid === undefined || pid === process.pid || process.platform !== "linux") return;
+    registerSpawn(pid, "session");
     this.root = pid;
     const root = procStat(pid);
     if (root) {
@@ -158,36 +276,35 @@ export class ProcTree {
       this.known.set(pid, root.started);
     }
     live.add(this);
+    tick.start();
   }
 
-  /** Whether this tree owns pid (a process the worker adopted as a child subreaper). */
-  private claims(pid: number, info: ProcStat, worker: number | undefined): boolean {
+  /**
+   * Whether pid, a process the worker adopted that this tree has not seen, provably belongs to it: it
+   * is in the session the root created (the root is a session leader) while the root still holds its
+   * pid. The kernel never reuses a pid that is still a session id, so only the root's descendants can
+   * be in that session. A process that left the session before any scan saw it is no tree's.
+   */
+  private provable(pid: number, info: ProcStat): boolean {
     const root = this.rootStat;
-    if (!root || info.started < root.started) return false;
-    // A child the worker spawned in its own session is no session's (every root is detached).
-    if (info.session === worker) return false;
-    const others = [...live].filter(tree => tree !== this && tree.rootStat);
-    if (others.some(tree => tree.known.get(pid) === info.started)) return false;
-    if (info.session === root.session || info.group === root.group) return true;
-    if (others.some(tree => info.session === tree.rootStat!.session || info.group === tree.rootStat!.group)) return false;
-    // A process that left its session and process group at once: nothing ties it to one tree. Every
-    // live tree started before it may take it.
-    return true;
+    if (!root || this.root === undefined || root.session !== this.root) return false;
+    if (info.session !== this.root || info.started < root.started || pid === this.root) return false;
+    // Read after the candidate: the root held its pid all along.
+    return procStat(this.root)?.started === root.started;
   }
 
-  private members(includeRoot = true): Map<number, ProcStat> {
-    const { stats, children } = descendants();
-    const worker = ownSession();
-    for (const [pid, info] of stats) if (info.parent !== process.pid) seenNested.set(pid, info.started);
+  /** Compute this tree's members from a sweep's snapshot (zombies included); returns their pids. */
+  update({ stats, children }: { stats: Map<number, ProcStat>; children: Map<number, number[]> }): number[] {
     const members = new Map<number, ProcStat>();
+    // The processes seen in this tree before (the root first): still the same process, wherever they are now.
     for (const [pid, started] of this.known) {
       const info = stats.get(pid);
       if (info?.started === started) members.set(pid, info);
     }
-    // Orphans reparented to the worker.
+    // Processes the worker adopted (a subreaper) that the tree never saw: only with proof.
     for (const pid of children.get(process.pid) ?? []) {
       const info = stats.get(pid)!;
-      if (!members.has(pid) && ![...live].some(tree => tree.root === pid) && this.claims(pid, info, worker)) members.set(pid, info);
+      if (!members.has(pid) && !isRegistered(pid, info) && this.provable(pid, info)) members.set(pid, info);
     }
     const queue = [...members.keys()];
     while (queue.length) {
@@ -202,31 +319,30 @@ export class ProcTree {
       }
     }
     this.known = new Map(Array.from(members, ([pid, info]) => [pid, info.started]));
-    for (const [pid, info] of members) {
-      if (info.state !== "Z" && info.state !== "X") continue;
-      members.delete(pid);
-      if (info.parent === process.pid) this.reap(pid, info, worker);
-    }
-    for (const pid of seenNested.keys()) if (!stats.has(pid)) seenNested.delete(pid);
+    this.members = members;
+    return [...members.keys()];
+  }
+
+  /**
+   * Sweep now: the tree records what runs in it at this moment. A worker calls it when it knows the
+   * root is alive (a session reporting a turn), so a process the turn left behind stays provably the
+   * session's after the root exits, even when no periodic sweep ran in between.
+   */
+  observe() {
+    if (process.platform === "linux" && live.has(this)) sweep();
+  }
+
+  /** The live members after a fresh sweep (zombies are not signalled; the sweep reaps adopted ones). */
+  private scan(includeRoot = true): Map<number, ProcStat> {
+    const snapshot = sweep();
+    if (!live.has(this)) this.update(snapshot); // a tree that has finished is not swept
+    const members = new Map([...this.members].filter(([, info]) => info.state !== "Z" && info.state !== "X"));
     if (!includeRoot && this.root !== undefined) members.delete(this.root);
     return members;
   }
 
-  /**
-   * Collect an adopted zombie, but never one Bun may have spawned: Bun's children are session leaders
-   * (detached) or in the worker's session, and taking their exit status would make Bun throw ECHILD.
-   * A session leader that was never seen below another parent stays a zombie until the worker exits.
-   */
-  private reap(pid: number, info: ProcStat, worker: number | undefined) {
-    if ([...live].some(tree => tree.root === pid)) return;
-    const notBuns = (info.session !== pid && info.session !== worker) || seenNested.get(pid) === info.started;
-    if (!notBuns) return;
-    try { loadLibc()?.waitpid(pid, null, WNOHANG); } catch { /* not ours to collect */ }
-    seenNested.delete(pid);
-  }
-
   private signalTree(signal: "SIGTERM" | "SIGKILL", includeRoot: boolean): number {
-    const members = this.members(includeRoot);
+    const members = this.scan(includeRoot);
     for (const [pid, info] of members) {
       if (signal === "SIGTERM" && info.comm === TERM_EXEMPT_COMM) continue;
       // A PID from the scan may have been recycled before we get to it.
@@ -261,7 +377,7 @@ export class ProcTree {
     await Promise.race([exited, sleep(graceMs, undefined, { signal: timer.signal }).catch(() => {})]);
     timer.abort();
     // The leader can exit promptly while another member is still using its grace period.
-    if (performance.now() < deadline && this.members().size) await sleep(Math.max(0, deadline - performance.now()));
+    if (performance.now() < deadline && this.scan().size) await sleep(Math.max(0, deadline - performance.now()));
     await this.killRemaining(true);
   }
 

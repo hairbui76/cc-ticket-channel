@@ -83,7 +83,7 @@ export const STARTUP_FILES = [
 ] as const;
 /** Startup directories: read-only, or an empty read-only tmpfs when missing. */
 export const STARTUP_DIRS = [".config/environment.d", ".config/autostart", ".config/git", ".config/systemd"] as const;
-/** bash runs the first of these that exists for a login shell. */
+/** bash runs the first of these that exists and is readable for a login shell. */
 const BASH_LOGIN_CHAIN = [".bash_profile", ".bash_login", ".profile"] as const;
 const LXD_INSTALLER_SOCKET = "/run/lxd-installer.socket";
 /** The system directories sandboxArgs() mounts an empty tmpfs on. */
@@ -159,6 +159,11 @@ function existing(path: string): string | undefined {
     if (MISSING.has(codeOf(error))) return undefined;
     throw new Error(`The sandbox cannot resolve ${path}: ${codeOf(error)}`);
   }
+}
+
+/** Whether this process may read path (access R_OK: nothing is opened); any failure counts as unreadable. */
+function readable(path: string): boolean {
+  try { accessSync(path, constants.R_OK); return true; } catch { return false; }
 }
 
 /** A directory, not a link to one (lstat: existence and type only). */
@@ -386,13 +391,26 @@ export function sandboxLayout(paths: SandboxPaths): SandboxLayout {
   if (token && within(token, claudeHome)) throw new Error(`The token file ${token} lies inside the Claude config directory ${claudeHome}`);
   if (within(home, claudeHome)) throw new Error("The Claude config directory must not contain the home directory");
 
-  // An empty ~/.bash_profile placeholder would hide ~/.bash_login or ~/.profile from bash login shells.
-  const chain = BASH_LOGIN_CHAIN.map(name => ({ name, stat: protectable(home, join(home, name)) }));
-  const read = chain.find(entry => entry.stat);
-  if (read && read.name !== chain[0].name) {
-    throw new Error(`${join(home, chain[0].name)} does not exist: the sandbox would leave an empty read-only placeholder there, `
-      + `which hides ${join(home, read.name)} from bash login shells. Create ${join(home, chain[0].name)} first, `
-      + `for example with the line ". ~/${read.name}" (deploy/systemd/README.md, Claude session sandbox)`);
+  // bash reads the first of the chain that exists AND is readable. A missing one before it would get an
+  // empty (readable) placeholder inside the sandbox, which bash would read instead.
+  const chain = BASH_LOGIN_CHAIN.map(name => {
+    const path = join(home, name);
+    const stat = protectable(home, path);
+    return { name, path, stat, readable: stat !== undefined && readable(path) };
+  });
+  const read = chain.findIndex(entry => entry.readable);
+  const hiding = read > 0 ? chain.slice(0, read).find(entry => !entry.stat) : undefined;
+  if (hiding) {
+    const target = chain[read];
+    const fix = `(deploy/systemd/README.md, Claude session sandbox)`;
+    if (hiding === chain[0]) {
+      throw new Error(`${hiding.path} does not exist: the sandbox would leave an empty read-only placeholder there, `
+        + `which hides ${target.path} from bash login shells. Create ${hiding.path} first, `
+        + `for example with the line ". ~/${target.name}" ${fix}`);
+    }
+    throw new Error(`${chain[0].path} is not readable, so bash login shells skip it; the sandbox would leave an empty read-only `
+      + `placeholder at ${hiding.path}, which hides ${target.path} from bash login shells. Make ${chain[0].path} readable `
+      + `(for example with the line ". ~/${target.name}") or create ${hiding.path} ${fix}`);
   }
 
   // Read-only paths and placeholders. A path inside a mask stays hidden (binding it would expose it);

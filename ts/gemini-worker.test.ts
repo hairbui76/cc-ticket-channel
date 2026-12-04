@@ -247,13 +247,15 @@ describe("gemini worker", () => {
     const agent = join(dir, "bin", "agy");
     writeFileSync(agent, readFileSync(agent, "utf8").replace("#!/bin/sh\n", `#!/bin/sh
 if [ "$1" = acp ]; then
-  sh -c 'setsid env -i sleep 120 </dev/null >/dev/null 2>&1 & echo "$!"' > orphan.pid
+  sh -c 'setsid env -i sleep 120 </dev/null >/dev/null 2>&1 & echo "$!"; exec sleep 1.5' > orphan.pid &
 fi
 `));
     const pidFile = join(work, "orphan.pid");
     const orphan = () => readlinkSync(`/proc/${Number(readFileSync(pidFile, "utf8"))}/cwd`);
-    // The orphan drops its environment and its parent exits at once: only the worker as child subreaper
-    // (ts/proc-tree.ts) still has it, as its own child.
+    // The orphan drops its environment and leaves the session; its parent exits after 1.5 s, once the
+    // periodic sweep (every second) has seen it in the agent's tree: then only the worker as child
+    // subreaper (ts/proc-tree.ts) still has it, as its own child, and it is still provably the agent's.
+    // One that escapes before any sweep sees it cannot be attributed and is left alone (ts/proc-tree.test.ts).
     const parentOfOrphan = () => {
       const stat = readFileSync(`/proc/${Number(readFileSync(pidFile, "utf8"))}/stat`, "utf8");
       return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
