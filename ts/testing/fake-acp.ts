@@ -28,6 +28,7 @@
 // $FAKE_AGY_USAGE_MODE "signedout", "fail", "sleep", "huge" or "junk" it misbehaves accordingly.
 // As `agy models` it prints $FAKE_AGY_MODELS (default: a list with a "*" on the current model).
 // Both log {method: "cli usage" | "cli models"}.
+import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { AGY_PROMPT_RESPONSE } from "./fake-token-frames";
@@ -79,19 +80,24 @@ const CONFIG_MODELS = [
   { value: "claude-opus", name: "Claude Opus", levels: ["low", "medium", "high"] },
   { value: "orchestrator", name: "Orchestrator", levels: [] as string[] },
 ];
-let configModel = "gemini-3-pro";
-let configEffort = "medium";
+type SessionState = { model: string; configModel: string; configEffort: string };
+const defaultState = (): SessionState => ({ model: modelArg ?? "auto", configModel: "gemini-3-pro", configEffort: "medium" });
+const sessionStates = new Map<string, SessionState>();
+const stateOf = (sessionId: string): SessionState => {
+  let state = sessionStates.get(sessionId);
+  if (!state) { state = defaultState(); sessionStates.set(sessionId, state); }
+  return state;
+};
 const levelsOf = (model: string) => CONFIG_MODELS.find(m => m.value === model)?.levels ?? [];
-const configOptions = () => process.env.FAKE_ACP_CONFIG_OPTIONS !== "1" ? undefined : [
-  { id: "model", name: "Model", category: "model", type: "select", currentValue: configModel,
+const configOptions = (state: SessionState) => process.env.FAKE_ACP_CONFIG_OPTIONS !== "1" ? undefined : [
+  { id: "model", name: "Model", category: "model", type: "select", currentValue: state.configModel,
     options: [{ group: "g", name: "Models", options: CONFIG_MODELS.map(({ value, name }) => ({ value, name })) }] },
-  ...levelsOf(configModel).length ? [{ id: "thought_level", name: "Thinking", category: "thought_level", type: "select", currentValue: configEffort,
-    options: levelsOf(configModel).map(value => ({ value, name: value })) }] : [],
+  ...levelsOf(state.configModel).length ? [{ id: "thought_level", name: "Thinking", category: "thought_level", type: "select", currentValue: state.configEffort,
+    options: levelsOf(state.configModel).map(value => ({ value, name: value })) }] : [],
   { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] },
 ];
-const comboModels = () => ({ currentModelId: `${configModel}-${configEffort}`, availableModels: CONFIG_MODELS.flatMap(m =>
+const comboModels = (state: SessionState) => ({ currentModelId: `${state.configModel}-${state.configEffort}`, availableModels: CONFIG_MODELS.flatMap(m =>
   m.levels.length ? m.levels.map(level => ({ modelId: `${m.value}-${level}`, name: `${m.name} (${level})` })) : [{ modelId: m.value, name: m.name }]) });
-let model = modelArg ?? "auto";
 let sessionCount = 0;
 let nextRequest = 1;
 const waiting = new Map<number, (result: any) => void>();
@@ -99,6 +105,13 @@ const running = new Map<string, { cancel: () => void }>();
 
 function note(method: string, params: unknown) {
   appendFileSync(log, JSON.stringify({ pid, method, params, args }) + "\n");
+}
+if (process.env.FAKE_ACP_IGNORE_SIGTERM === "1") {
+  process.on("SIGTERM", () => note("sigterm_ignored", {}));
+}
+if (process.env.FAKE_ACP_SPAWN_GRANDCHILD === "1") {
+  const grandchild = spawn(process.execPath, ["-e", "await Bun.sleep(60_000)"], { stdio: "ignore" });
+  note("grandchild", { childPid: grandchild.pid });
 }
 function send(message: Record<string, unknown>) { process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n"); }
 const reply = (id: unknown, result: unknown) => send({ id, result });
@@ -119,8 +132,8 @@ function ask(method: string, params: Record<string, unknown>): Promise<any> {
   return new Promise(resolve => { waiting.set(id, resolve); send({ id, method, params }); });
 }
 const usage = { inputTokens: 10, outputTokens: 5, totalTokens: 15 };
-const models = () => (process.env.FAKE_ACP_NO_MODELS === "1" ? undefined
-  : process.env.FAKE_ACP_CONFIG_OPTIONS === "1" ? comboModels() : { availableModels: MODELS, currentModelId: model });
+const models = (state: SessionState) => (process.env.FAKE_ACP_NO_MODELS === "1" ? undefined
+  : process.env.FAKE_ACP_CONFIG_OPTIONS === "1" ? comboModels(state) : { availableModels: MODELS, currentModelId: state.model });
 const modes = { availableModes: [{ id: "default", name: "Default" }, { id: "yolo", name: "YOLO" }],
   currentModeId: args.includes("yolo") ? "yolo" : "default" };
 
@@ -176,8 +189,9 @@ async function prompt(id: unknown, params: any) {
         { optionId: "always", name: "Always allow", kind: "allow_always" }] });
     return done(`Permission ${answer?.outcome?.outcome === "selected" ? answer.outcome.optionId : "cancelled"}`);
   }
+  const state = stateOf(sessionId);
   if (has("slow")) await Bun.sleep(Number(process.env.FAKE_ACP_SLOW_MS ?? 800));
-  if (has("quick") || has("slow")) return done(`Done ${ticket} with ${process.env.FAKE_ACP_CONFIG_OPTIONS === "1" ? `${configModel}/${configEffort}` : model}`);
+  if (has("quick") || has("slow")) return done(`Done ${ticket} with ${process.env.FAKE_ACP_CONFIG_OPTIONS === "1" ? `${state.configModel}/${state.configEffort}` : state.model}`);
   if (has("blocked")) return done("BLOCKED: missing credentials");
   done(`Echo: ${text}`);
 }
@@ -200,34 +214,50 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line =
         agentCapabilities: { loadSession: process.env.FAKE_ACP_NO_LOAD !== "1", promptCapabilities: { image: true, audio: true, embeddedContext: true } } });
     case "session/new": {
       const sessionId = `sess-${pid}-${++sessionCount}`;
+      const state = defaultState();
+      sessionStates.set(sessionId, state);
       save(sessionId);
-      return reply(id, { sessionId, modes, models: models(), configOptions: configOptions() });
+      return reply(id, { sessionId, modes, models: models(state), configOptions: configOptions(state) });
     }
     case "session/load": {
       if (process.env.FAKE_ACP_NO_LOAD === "1") return fail(id, -32601, "Method not found: session/load");
       const saved = sessions()[params.sessionId];
       if (!saved) return fail(id, -32603, `No previous session found with ID ${params.sessionId}`);
+      const state = stateOf(String(params.sessionId));
       // Gemini replays the history as session/update notifications before it answers.
       for (const text of saved.messages) update(params.sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text } });
       chunk(params.sessionId, "(history)");
-      return reply(id, { modes, models: models(), configOptions: configOptions() });
+      return reply(id, { modes, models: models(state), configOptions: configOptions(state) });
     }
     case "session/prompt":
       return void prompt(id, params);
     case "session/cancel":
       running.get(params.sessionId)?.cancel();
       return;
-    case "session/set_config_option":
+    case "session/set_config_option": {
       if (process.env.FAKE_ACP_CONFIG_OPTIONS !== "1") return fail(id, -32601, "Method not found: session/set_config_option");
-      if (params.configId === "model" && CONFIG_MODELS.some(m => m.value === params.value)) configModel = params.value;
-      else if (params.configId === "thought_level" && levelsOf(configModel).includes(params.value)) configEffort = params.value;
-      else return fail(id, -32602, `Invalid value for ${params.configId}`);
-      return reply(id, { configOptions: configOptions() });
-    case "session/set_model":
+      const sid = String(params.sessionId ?? "");
+      if (!sessions()[sid]) return fail(id, -32602, `Session not found: ${sid}`);
+      const state = stateOf(sid);
+      if (params.configId === "model" && CONFIG_MODELS.some(m => m.value === params.value)) {
+        state.configModel = params.value;
+        const levels = levelsOf(state.configModel);
+        if (levels.length && !levels.includes(state.configEffort)) state.configEffort = levels[0];
+      } else if (params.configId === "thought_level" && levelsOf(state.configModel).includes(params.value)) {
+        state.configEffort = params.value;
+      } else {
+        return fail(id, -32602, `Invalid value for ${params.configId}`);
+      }
+      return reply(id, { configOptions: configOptions(state) });
+    }
+    case "session/set_model": {
       if (process.env.FAKE_ACP_NO_SET_MODEL === "1") return fail(id, -32601, "Method not found: session/set_model");
+      const sid = String(params.sessionId ?? "");
+      if (!sessions()[sid]) return fail(id, -32602, `Session not found: ${sid}`);
       if (!MODELS.some(m => m.modelId === params.modelId)) return fail(id, -32602, `Unknown model ${params.modelId}`);
-      model = params.modelId;
+      stateOf(sid).model = params.modelId;
       return reply(id, {});
+    }
     default:
       if (id !== undefined) fail(id, -32601, `Method not found: ${message.method}`);
   }

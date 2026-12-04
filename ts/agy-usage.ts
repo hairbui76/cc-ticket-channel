@@ -135,29 +135,40 @@ export function runCommand(argv: string[], options: { timeoutMs?: number; maxByt
   return new Promise(resolve => {
     let stdout = "", stderr = "", timedOut = false, truncated = false, done = false;
     let child: ReturnType<typeof spawn>;
+    const detached = process.platform !== "win32";
     try {
-      child = spawn(argv[0], argv.slice(1), { cwd: options.cwd, env: options.env ?? process.env, stdio: ["ignore", "pipe", "pipe"] });
+      child = spawn(argv[0], argv.slice(1), { cwd: options.cwd, env: options.env ?? process.env, stdio: ["ignore", "pipe", "pipe"], detached });
     } catch (error) {
       resolve({ code: null, stdout: "", stderr: "", timedOut: false, truncated: false, error: error instanceof Error ? error.message : "spawn failed" });
       return;
     }
+    const killGroup = () => {
+      if (detached && child.pid) {
+        try { process.kill(-child.pid, "SIGKILL"); return; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return; }
+      }
+      try { child.kill("SIGKILL"); } catch { /* already exited */ }
+    };
+    process.once("exit", killGroup);
     const finish = (result: Partial<CommandResult>) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      process.removeListener("exit", killGroup);
       resolve({ code: null, stdout, stderr, timedOut, truncated, ...result });
     };
-    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
+    const timer = setTimeout(() => { timedOut = true; killGroup(); }, timeoutMs);
     const collect = (which: "stdout" | "stderr") => (chunk: Buffer) => {
       const current = which === "stdout" ? stdout : stderr;
       if (current.length >= maxBytes) return;
       const next = current + chunk.toString("utf8");
-      if (next.length > maxBytes) { truncated = true; child.kill("SIGKILL"); }
+      if (next.length > maxBytes) { truncated = true; killGroup(); }
       if (which === "stdout") stdout = next.slice(0, maxBytes); else stderr = next.slice(0, maxBytes);
     };
     child.stdout!.on("data", collect("stdout"));
     child.stderr!.on("data", collect("stderr"));
     child.on("error", error => finish({ error: error.message }));
+    child.on("exit", () => { if (timedOut || truncated) killGroup(); });
     child.on("close", code => finish({ code }));
   });
 }

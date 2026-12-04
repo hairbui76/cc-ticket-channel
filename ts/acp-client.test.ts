@@ -106,4 +106,25 @@ describe("ACP client", () => {
     expect(await held).toEqual({ stopReason: "cancelled" });
     expect(requests("session/cancel")).toEqual([expect.objectContaining({ params: { sessionId } })]);
   }, 20000);
+
+  test("close kills an agent ignoring SIGTERM and reaps its entire process group (no orphans)", async () => {
+    const { spawn, requests } = setup({ FAKE_ACP_IGNORE_SIGTERM: "1", FAKE_ACP_SPAWN_GRANDCHILD: "1" });
+    const conn = spawn();
+    await conn.request("initialize", { protocolVersion: 1 }, 5000);
+    const agentPid = conn.pid!;
+    const grandchildPid = requests("grandchild")[0]?.params?.childPid as number;
+    expect(agentPid).toBeGreaterThan(0);
+    expect(grandchildPid).toBeGreaterThan(0);
+    const alive = (pid: number) => {
+      try { process.kill(pid, 0); return true; } catch { return false; }
+    };
+    expect(alive(agentPid)).toBe(true);
+    expect(alive(grandchildPid)).toBe(true);
+    await conn.close(300);
+    expect(conn.alive).toBe(false);
+    // Give the kernel a moment to finish reaping the grandchild after SIGKILL.
+    for (let i = 0; i < 40 && (alive(agentPid) || alive(grandchildPid)); i++) await Bun.sleep(25);
+    expect(alive(agentPid)).toBe(false);
+    expect(alive(grandchildPid)).toBe(false);
+  }, 20000);
 });
