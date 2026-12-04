@@ -584,7 +584,7 @@ describe("codex worker", () => {
       await broker.until(() => broker.usage.length === 1, 15000, "a usage report");
       const [first] = broker.usage;
       expect(first.body).toEqual({ source: "codex-app-server", plan: "pro", observed_at: expect.any(String),
-        windows: windows(10), spend: null, tokens: null });
+        windows: windows(10), spend: null, tokens: null, blocked: null });
       expect(Date.parse(String(first.body.observed_at))).toBeGreaterThan(Date.now() - 60000);
       expect(first.headers["x-ticket-client"]).toBe("codex-worker");
       expect(first.headers["x-ticket-session"]).toBe(broker.upgrades[0]["x-ticket-session"]);
@@ -611,7 +611,7 @@ describe("codex worker", () => {
       await broker.until(() => broker.usage.length === 2, 15000, "the updated report");
       // The update is sparse: the secondary window and the plan keep their earlier values.
       expect(broker.usage[1].body).toEqual({ source: "codex-app-server", plan: "pro", observed_at: expect.any(String),
-        windows: windows(77, 1_800_000_060), spend: null, tokens: null });
+        windows: windows(77, 1_800_000_060), spend: null, tokens: null, blocked: null });
       expect((await broker.call("finish_task")).body.status).toBe("done");
     }, 30000);
 
@@ -630,7 +630,7 @@ describe("codex worker", () => {
       await broker.until(() => broker.usage.length === 1, 15000, "a usage report");
       expect(broker.usage[0].body).toEqual({ source: "codex-app-server", plan: null, observed_at: expect.any(String), windows: [],
         spend: { used_usd: 1.25, limit_usd: null, period: "session" },
-        tokens: { input: 1300, output: 300, total: 1600, period: "session" } });
+        tokens: { input: 1300, output: 300, total: 1600, period: "session" }, blocked: null });
       const thread = `thread-${requests()[0].pid}`;
       expect(requests("account/usage/read")[0].params).toEqual({ threadId: thread });
       await until(() => requests("account/rateLimits/read").length >= 4, "several polls");
@@ -836,6 +836,80 @@ describe("codex worker sandbox", () => {
     expect(line).toBe("[ticket-codex] Codex sandbox: full (danger-full-access, network on)");
     for (const value of Object.values(secrets)) expect(line).not.toContain(value);
     expect(log).not.toContain("sk-test-sandbox-secret");
+  }, 30000);
+});
+
+describe("codex worker blocked state", () => {
+  type Blocked = { reason: string; message: string; since: string } | null;
+  const last = (broker: FakeBroker) => broker.usage.at(-1)!.body as { blocked: Blocked; windows: { id: string; used_percent: number }[] };
+  async function boot(env: Record<string, string> = {}) {
+    const fixture = setup();
+    const run = fixture.start(30, { args: ["--usage-poll", "600"], env });
+    await fixture.broker.until(() => fixture.broker.usage.length === 1, 15000, "the first usage report");
+    expect(last(fixture.broker).blocked).toBeNull();
+    return { ...fixture, ...run };
+  }
+  const finished = (broker: FakeBroker, id: string) => broker.call("finish_task", call => call.body.id === id);
+
+  test("an out-of-credits turn blocks at once; a rate-limit update does not clear it, a completed turn does", async () => {
+    const { broker } = await boot();
+    broker.assign("B", "t1", "nocredits");
+    expect((await finished(broker, "t1")).body.status).toBe("failed");
+    await broker.until(() => last(broker).blocked !== null, 15000, "a blocked report");
+    const blocked = last(broker).blocked!;
+    expect(blocked).toEqual({ reason: "credits", message: "Your workspace is out of credits. Add credits to continue.", since: expect.any(String) });
+    expect(Math.abs(Date.parse(blocked.since) - Date.now())).toBeLessThan(60000);
+    // Headroom in the windows does not clear a credits block, and an ordinary failure keeps it.
+    broker.assign("B", "t2", "headroomfail");
+    await finished(broker, "t2");
+    await broker.until(() => last(broker).windows[0]?.used_percent === 60, 15000, "the rate-limit update");
+    expect(last(broker).blocked).toEqual(blocked);
+    broker.assign("B", "t3", "quick");
+    await finished(broker, "t3");
+    await broker.until(() => last(broker).blocked === null, 15000, "the cleared report");
+  }, 30000);
+
+  test("a quota failure blocks; a rate-limit update with every window below 100% clears it", async () => {
+    const { broker } = await boot();
+    broker.assign("B", "t1", "quotafail");
+    await finished(broker, "t1");
+    await broker.until(() => last(broker).blocked?.reason === "quota", 15000, "a quota block");
+    expect(last(broker).blocked!.message).toBe("You've hit your usage limit. Try again later.");
+    expect(last(broker).windows[0].used_percent).toBe(100);
+    broker.assign("B", "t2", "headroomfail");
+    await finished(broker, "t2");
+    await broker.until(() => last(broker).windows[0]?.used_percent === 60, 15000, "the headroom update");
+    expect(last(broker).blocked).toBeNull();
+    // The ordinary failure that followed did not block again.
+    await Bun.sleep(300);
+    expect(last(broker).blocked).toBeNull();
+  }, 30000);
+
+  test("an ordinary failure does not block", async () => {
+    const { broker } = await boot();
+    broker.assign("B", "t1", "plainfail");
+    expect((await finished(broker, "t1")).body.result).toContain("Internal server error");
+    broker.assign("B", "t2", "quick");
+    await finished(broker, "t2");
+    await Bun.sleep(300);
+    expect(broker.usage.every(entry => (entry.body as { blocked: Blocked }).blocked === null)).toBe(true);
+  }, 30000);
+
+  test("the blocked message holds no token or environment value and stays one line of at most 300 characters", async () => {
+    const secret = "fake-codex-secret-value-12345";
+    const { broker, worker, stderr } = await boot({ FAKE_CODEX_SECRET: secret });
+    broker.assign("B", "t1", "secretfail");
+    await finished(broker, "t1");
+    await broker.until(() => last(broker).blocked !== null, 15000, "a blocked report");
+    const { reason, message } = last(broker).blocked!;
+    expect(reason).toBe("credits");
+    expect(message).toStartWith("Out of credits for key [redacted] (Authorization: Bearer [redacted]) with [redacted] second line");
+    for (const text of [secret, "sk-live-ABCDEFGH12345678", "abc.def.ghi", "\n"]) expect(message).not.toContain(text);
+    expect(Array.from(message).length).toBeLessThanOrEqual(300);
+    worker.kill();
+    await worker.exited;
+    expect(JSON.stringify(broker.usage)).not.toContain(secret);
+    expect(await stderr()).not.toContain(secret);
   }, 30000);
 });
 

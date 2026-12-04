@@ -9,6 +9,11 @@
 //   racecomplete - turn/interrupt completes the turn normally first, then fails as "no active turn"
 //   hangsteer   - turn/steer is never answered
 //   ratelimit   - sends a sparse account/rateLimits/updated (primary 77%, nothing else) and answers
+//   nocredits   - the turn fails: "Your workspace is out of credits. Add credits to continue."
+//   quotafail   - sends account/rateLimits/updated with primary at 100%, then fails (usageLimitExceeded)
+//   headroomfail - sends account/rateLimits/updated with primary at 60%, then fails with an ordinary error
+//   plainfail   - the turn fails with an ordinary error (internalServerError)
+//   secretfail  - fails with a credits message that holds a token, a Bearer header and $FAKE_CODEX_SECRET
 // Account methods: $FAKE_CODEX_ACCOUNT is "chatgpt" (default, plan "pro"), "apikey" or "fail" (every
 // account/* request fails). account/rateLimits/read reports primary 300 min and secondary 10080 min
 // windows; primary starts at 10% and grows by $FAKE_CODEX_RATE_STEP (default 0) on every read.
@@ -132,8 +137,37 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
   }
 }
 
+/** Ends the running turn as failed with a TurnError. */
+function failTurn(message: string, codexErrorInfo: unknown) {
+  if (!running) return;
+  const { id } = running;
+  running = undefined;
+  send({ method: "turn/completed", params: { threadId: thread,
+    turn: { id, status: "failed", items: [], error: { message, codexErrorInfo, additionalDetails: null } } } });
+}
+
+// A function declaration: it is hoisted above the request loop, which runs before later consts exist.
+function rateUpdate(used: number) {
+  send({ method: "account/rateLimits/updated", params: { rateLimits: {
+    primary: { usedPercent: used, windowDurationMins: 300, resetsAt: RESETS + 120 }, secondary: null, planType: null } } });
+}
+
 function after(body: string) {
   if (!running) return;
+  if (body.includes("nocredits")) return failTurn("Your workspace is out of credits. Add credits to continue.", "other");
+  if (body.includes("quotafail")) {
+    rateUpdate(100);
+    return failTurn("You've hit your usage limit. Try again later.", "usageLimitExceeded");
+  }
+  if (body.includes("headroomfail")) {
+    rateUpdate(60);
+    return failTurn("Something unrelated went wrong", "badRequest");
+  }
+  if (body.includes("plainfail")) return failTurn("Internal server error", "internalServerError");
+  if (body.includes("secretfail")) {
+    return failTurn(`Out of credits for key sk-live-ABCDEFGH12345678 (Authorization: Bearer abc.def.ghi) `
+      + `with ${process.env.FAKE_CODEX_SECRET}\nsecond line ${"x".repeat(400)}`, null);
+  }
   if (body.includes("die")) process.exit(3);
   if (body.includes("big")) {
     send({ method: "thread/tokenUsage/updated", params: { threadId: thread, turnId: running.id, tokenUsage: {
