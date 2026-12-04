@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { isObject, storableText } from "./auth";
@@ -21,6 +22,29 @@ export type ModelSelection = { model: string | null; effort: string | null };
 export type ModelOption = { id: string; label: string; efforts: string[]; default_effort: string | null };
 type CatalogEntry = { option: ModelOption; slug: string; isDefault: boolean; defaultEffort: string | null };
 export type ModelCatalog = { models: CatalogEntry[]; configured: ModelSelection };
+export type SubagentModel = { role: "sol" | "terra"; model: string; effort: "medium" | "high" };
+
+const SUBAGENT_ROLES = [
+  { role: "sol", effort: "medium", description: "Use for bounded implementation, reading, and review." },
+  { role: "terra", effort: "high", description: "Use for difficult reasoning and independent validation." },
+] as const;
+
+function newestForRole(models: CatalogEntry[], role: SubagentModel["role"]): CatalogEntry | undefined {
+  let newest: CatalogEntry | undefined;
+  let version: number[] = [];
+  for (const entry of models) {
+    const match = /^gpt-([0-9]+(?:\.[0-9]+)*)-(sol|terra)$/.exec(entry.option.id);
+    if (!match || match[2] !== role) continue;
+    const candidate = match[1].split(".").map(Number);
+    const comparison = Array.from({ length: Math.max(candidate.length, version.length) },
+      (_, i) => (candidate[i] ?? 0) - (version[i] ?? 0)).find(value => value !== 0) ?? 0;
+    if (!newest || comparison > 0) {
+      newest = entry;
+      version = candidate;
+    }
+  }
+  return newest;
+}
 type RpcMessage = Record<string, unknown>;
 type Pending = { method: string; resolve: (value: RpcMessage) => void; reject: (error: Error) => void; timer?: ReturnType<typeof setTimeout> };
 type Turn = {
@@ -30,8 +54,8 @@ type Turn = {
   done?: () => void;
 };
 
-const DEVELOPER_INSTRUCTIONS = "Handle each broker ticket in the assigned workspace. Every ticket arrives as a new "
-  + "turn on this thread. Keep your changes scoped to the current ticket. If blocked or clarification is needed, "
+const DEVELOPER_INSTRUCTIONS = "Handle each broker ticket in the assigned workspace. "
+  + "Answer idle operator chat as conversation. Keep changes scoped to the current ticket. If blocked or clarification is needed, "
   + "start your final answer with BLOCKED: and explain why. Report changes and verification in your final answer. "
   + "Input that arrives during a turn comes from the authenticated human operator: act on it within the ticket "
   + "and your normal permissions.";
@@ -49,7 +73,7 @@ export function modelConfigText(value: unknown): string | null {
 /** Normalize the 0.173 model/list catalog, preserving the preset ID and the turn/start slug. */
 function catalogEntries(data: unknown[]): CatalogEntry[] {
   const models = new Map<string, CatalogEntry>();
-  for (const item of data.slice(0, MODEL_LIST_LIMIT)) {
+  for (const item of data) {
     if (!isObject(item) || item.hidden === true) continue;
     const id = modelConfigText(item.id);
     const slug = modelConfigText(item.model);
@@ -103,6 +127,9 @@ export type SessionOptions = {
   cwd: string;
   /** Holds the thread ID between runs of the same worker. */
   threadFile: string;
+  reuseThread?: boolean;
+  /** Cancels startup before a worker has taken ownership of the process. */
+  signal?: AbortSignal;
   log?: (message: string) => void;
   /** Milliseconds to wait for any App Server response. */
   rpcTimeout?: number;
@@ -113,8 +140,8 @@ export type SessionOptions = {
 };
 
 /**
- * One `codex app-server` process and one thread for the worker's whole life. Each ticket is a new
- * turn on that thread. The process is never respawned: when it exits, `exited` resolves and every
+ * One App Server per worker. Tickets get ephemeral threads by default and idle chat can reuse its
+ * own thread. The process is never respawned: when it exits, `exited` resolves and every
  * pending call fails with AppServerExited.
  */
 export class CodexSession {
@@ -125,10 +152,15 @@ export class CodexSession {
   private dead?: AppServerExited;
   private thread = "";
   private threadModel: ModelSelection = { model: null, effort: null };
+  private configured: ModelSelection = { model: null, effort: null };
   private threadProvider: string | null = null;
   /** False until the thread ID is in the thread file; it is written once the first turn has started. */
   private saved = false;
-  private active?: { turnId: string; ticket: string; selection: ModelSelection };
+  private active?: { turnId: string; ticket: string | null; selection: ModelSelection };
+  private closing?: Promise<void>;
+  private roles: SubagentModel[] = [];
+  private persistentRoles?: Set<SubagentModel["role"]>;
+  private roleConfigDir?: string;
   private startingTurn = false;
   private threadTokens = ZERO_CODEX_TOKENS;
   private contextShare = 0;
@@ -149,6 +181,7 @@ export class CodexSession {
     this.sandbox = options.sandbox ?? DEFAULT_SANDBOX;
     let launchError: Error | undefined;
     child.on("error", error => { launchError = error; });
+    child.once("exit", () => this.killGroup());
     child.stdin.on("error", () => {});
     const reader = createInterface({ input: child.stdout, crlfDelay: Infinity });
     reader.on("line", line => this.handle(line));
@@ -167,21 +200,38 @@ export class CodexSession {
   }
 
   static async start(options: SessionOptions): Promise<CodexSession> {
-    const child = spawn(options.command, ["app-server", "--listen", "stdio://"], {
-      cwd: options.cwd, stdio: ["pipe", "pipe", "inherit"],
+    options.signal?.throwIfAborted();
+    if (!options.reuseThread) {
+      try { unlinkSync(options.threadFile); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
+    const args = ["app-server", "--listen", "stdio://"];
+    // On Linux the kernel also kills the App Server if the adapter cannot run its shutdown handler.
+    const setpriv = process.platform === "linux" ? Bun.which("setpriv") : undefined;
+    if (process.platform === "linux" && !setpriv) throw new Error("Codex worker requires setpriv from util-linux");
+    const child = spawn(setpriv ?? options.command, setpriv ? ["--pdeathsig", "KILL", "--", options.command, ...args] : args, {
+      cwd: options.cwd, stdio: ["pipe", "pipe", "inherit"], detached: process.platform !== "win32",
       env: Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_"))),
     });
     const session = new CodexSession(child, options);
+    const stop = () => { void session.close(); };
+    options.signal?.addEventListener("abort", stop, { once: true });
     try {
       await session.open();
+      options.signal?.throwIfAborted();
+      return session;
     } catch (error) {
       await session.close();
       throw error;
+    } finally {
+      options.signal?.removeEventListener("abort", stop);
     }
-    return session;
   }
 
   get threadId() { return this.thread; }
+  get subagents(): readonly SubagentModel[] {
+    return this.persistentRoles ? this.roles.filter(entry => this.persistentRoles!.has(entry.role)) : this.roles;
+  }
   /** The ticket whose turn is running now, after turn/start returned. */
   get activeTicket() { return this.active?.ticket; }
   get alive() { return !this.dead; }
@@ -189,17 +239,20 @@ export class CodexSession {
   private async open() {
     await this.call("initialize", { clientInfo: { name: "ticket-channel", version: "0.2.0" } });
     await this.notify("initialized", {});
-    const { cwd, threadFile } = this.options;
-    const saved = readThreadId(threadFile);
-    // A resumed thread gets the configured sandbox too, so a policy change applies to a persistent thread.
+    const { threadFile } = this.options;
     this.log(describeSandbox(this.sandbox));
-    const settings = { cwd, ...threadSandbox(this.sandbox), developerInstructions: DEVELOPER_INSTRUCTIONS };
+    if (!this.options.reuseThread) return;
+
+    const saved = readThreadId(threadFile);
+    // Keep the opt-in resume behavior, including rejecting a stale saved thread on startup.
+    try { await this.readModelCatalog(); } catch { /* the worker retries discovery on connect */ }
+    this.persistentRoles = new Set(this.roles.map(entry => entry.role));
     if (saved) {
       try {
         // 0.173 replays the last persisted token snapshot after a resume that includes turns.
         // Accept it even if it arrives in the same stdout chunk as the resume response.
         this.thread = saved;
-        this.recordThread(await this.call("thread/resume", { threadId: saved, ...settings, excludeTurns: false }));
+        this.recordThread(await this.call("thread/resume", { threadId: saved, ...this.threadSettings(), excludeTurns: false }));
       } catch (error) {
         if (error instanceof AppServerExited) throw error;
         throw new Error(`Cannot resume Codex thread ${saved} from ${threadFile}: `
@@ -209,11 +262,64 @@ export class CodexSession {
       this.saved = true;
       this.log(`Resumed Codex thread ${this.thread}`);
     } else {
-      // The thread file is written only after the first turn starts, so a resume never points at a
-      // thread whose rollout may not have been written yet.
-      this.recordThread(await this.call("thread/start", settings));
-      this.log(`Started Codex thread ${this.thread}`);
+      await this.openThread();
     }
+  }
+
+  private threadSettings() {
+    const agents: Record<string, { config_file: string; description: string }> = {};
+    for (const selection of this.roles) {
+      this.roleConfigDir ??= mkdtempSync(join(tmpdir(), "ticket-codex-roles-"));
+      const file = join(this.roleConfigDir, `${selection.role}.toml`);
+      agents[selection.role] = { config_file: file,
+        description: SUBAGENT_ROLES.find(entry => entry.role === selection.role)!.description };
+    }
+    return { cwd: this.options.cwd, ...threadSandbox(this.sandbox),
+      config: { features: { multi_agent_v2: true }, agents },
+      developerInstructions: DEVELOPER_INSTRUCTIONS };
+  }
+
+  private async openThread() {
+    this.threadTokens = ZERO_CODEX_TOKENS;
+    this.contextShare = 0;
+    this.recordThread(await this.call("thread/start", {
+      ...this.threadSettings(), ...(this.options.reuseThread ? {} : { ephemeral: true }),
+    }));
+    this.log(`Started Codex thread ${this.thread}`);
+  }
+
+  /** Release a finished ephemeral thread without touching a newer thread or any persistent rollout. */
+  async dropThread(thread = this.thread) {
+    if (!thread || thread !== this.thread || this.options.reuseThread || this.active) return;
+    this.thread = "";
+    this.threadModel = { model: null, effort: null };
+    this.contextShare = 0;
+    this.threadTokens = ZERO_CODEX_TOKENS;
+    try { await this.call("thread/unsubscribe", { threadId: thread }, Math.min(this.rpcTimeout, 5000)); }
+    catch (error) {
+      if (!this.dead && !this.closing) this.log(`Could not unsubscribe Codex thread ${thread}: ${String(error)}`);
+    }
+  }
+
+  private updateSubagents(models: CatalogEntry[]) {
+    const next = SUBAGENT_ROLES.flatMap(({ role, effort }) => {
+      const entry = newestForRole(models, role);
+      return entry?.option.efforts.includes(effort) ? [{ role, model: entry.slug, effort }] : [];
+    });
+    if (JSON.stringify(this.roles) === JSON.stringify(next)) return;
+    if (this.roleConfigDir) {
+      for (const { role } of this.roles) {
+        if (!next.some(entry => entry.role === role)) rmSync(join(this.roleConfigDir, `${role}.toml`), { force: true });
+      }
+    }
+    for (const { role, model, effort } of next) {
+      this.roleConfigDir ??= mkdtempSync(join(tmpdir(), "ticket-codex-roles-"));
+      const file = join(this.roleConfigDir, `${role}.toml`);
+      const temporary = file + ".tmp";
+      writeFileSync(temporary, `model = ${JSON.stringify(model)}\nmodel_reasoning_effort = ${JSON.stringify(effort)}\n`, { mode: 0o600 });
+      renameSync(temporary, file);
+    }
+    this.roles = next;
   }
 
   private recordThread(result: RpcMessage) {
@@ -222,22 +328,43 @@ export class CodexSession {
     this.threadProvider = modelConfigText(result.modelProvider);
   }
 
+  private async listModels(timeout: number): Promise<CatalogEntry[]> {
+    const models: unknown[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = await this.call("model/list", { limit: MODEL_LIST_LIMIT, ...(cursor ? { cursor } : {}),
+        ...(this.threadProvider ? { modelProvider: this.threadProvider } : {}) }, timeout);
+      if (!Array.isArray(page.data)) throw new Error("Invalid Codex model/list");
+      models.push(...page.data);
+      cursor = typeof page.nextCursor === "string" && page.nextCursor ? page.nextCursor : undefined;
+      if (cursor && seen.has(cursor)) throw new Error("Codex model/list repeated a cursor");
+      if (cursor) seen.add(cursor);
+    } while (cursor);
+    return catalogEntries(models);
+  }
+
   async readModelCatalog(previous?: ModelCatalog): Promise<ModelCatalog> {
     const timeout = Math.min(this.rpcTimeout, MODEL_DISCOVERY_TIMEOUT);
     const [list, config] = await Promise.allSettled([
-      this.call("model/list", { limit: MODEL_LIST_LIMIT, ...(this.threadProvider ? { modelProvider: this.threadProvider } : {}) }, timeout),
+      this.listModels(timeout),
       this.call("config/read", { cwd: this.options.cwd }, timeout),
     ]);
-    if (list.status === "rejected" || !Array.isArray(list.value.data)) throw new Error("Codex model/list is unavailable");
-    const configured = config.status === "fulfilled" && isObject(config.value.config)
-      ? { model: modelConfigText(config.value.config.model), effort: modelConfigText(config.value.config.model_reasoning_effort) }
-      : previous?.configured ?? { model: null, effort: null };
-    return { models: catalogEntries(list.value.data), configured };
+    if (config.status === "fulfilled" && isObject(config.value.config)) {
+      this.configured = { model: modelConfigText(config.value.config.model),
+        effort: modelConfigText(config.value.config.model_reasoning_effort) };
+    } else if (previous) {
+      this.configured = previous.configured;
+    }
+    if (list.status === "rejected") throw new Error("Codex model/list is unavailable");
+    this.updateSubagents(list.value);
+    return { models: list.value, configured: this.configured };
   }
 
   resolveModel(catalog: ModelCatalog | undefined, override: ModelSelection) {
     const models = catalog?.models ?? [];
-    const defaultModel = catalog?.configured.model ?? models.find(entry => entry.isDefault)?.slug ?? this.threadModel.model;
+    const configured = catalog?.configured ?? this.configured;
+    const defaultModel = configured.model ?? models.find(entry => entry.isDefault)?.slug ?? this.threadModel.model;
     const entry = override.model === null
       ? models.find(entry => entry.slug === defaultModel || entry.option.id === defaultModel)
       : models.find(entry => entry.option.id === override.model);
@@ -248,7 +375,7 @@ export class CodexSession {
       return { current: { model: entry.option.id, effort: null }, params: { model, effort: entry.defaultEffort } };
     }
     const baselineEffort = model === this.threadModel.model ? this.threadModel.effort : null;
-    const effort = [override.effort, catalog?.configured.effort, entry?.option.default_effort, baselineEffort]
+    const effort = [override.effort, configured.effort, entry?.option.default_effort, baselineEffort]
       .find(value => typeof value === "string" && (!entry || entry.option.efforts.includes(value))) ?? null;
     return { current: { model: entry?.option.id ?? defaultModel, effort }, params: { model, effort } };
   }
@@ -394,26 +521,35 @@ export class CodexSession {
     }
   }
 
-  /** Starts one ticket as a new turn on the session's thread and returns the turn ID. */
-  async startTurn(ticket: string, body: string, cwd: string, model?: ModelSelection): Promise<string> {
-    if (this.active) throw new Error(`Ticket ${this.active.ticket} is still running`);
+  /** Start a ticket or an idle chat turn. Null tickets use the separate chat context. */
+  async startTurn(ticket: string | null, body: string, cwd: string, model?: ModelSelection, cancelled = () => false): Promise<string | null> {
+    if (this.active) throw new Error("A Codex turn is still running");
+    if (ticket !== null) await this.dropThread();
+    if (cancelled()) return null;
+    if (!this.thread) await this.openThread();
+    if (cancelled()) {
+      if (ticket !== null) await this.dropThread();
+      return null;
+    }
     this.turns.clear();
     this.startingTurn = true;
     let turnId: string;
     try {
       turnId = id(object((await this.call("turn/start", {
         threadId: this.thread, cwd, ...turnSandbox(this.sandbox, cwd), ...model,
-        input: [{ type: "text", text: `Ticket ${ticket}\n\n${body}`, text_elements: [] }],
+        input: [{ type: "text", text: ticket === null ? body : `Ticket ${ticket}\n\n${body}`, text_elements: [] }],
       })).turn).id);
-      this.active = { turnId, ticket, selection: model ?? this.threadModel };
+      this.active = { turnId, ticket, selection: {
+        model: model?.model ?? this.threadModel.model, effort: model?.effort ?? this.threadModel.effort,
+      } };
     } finally {
       this.startingTurn = false;
     }
-    if (!this.saved) {
+    if (this.options.reuseThread && !this.saved) {
       writeThreadId(this.options.threadFile, this.thread);
       this.saved = true;
     }
-    this.log(`Running ticket ${ticket} as turn ${turnId} on Codex thread ${this.thread}`);
+    this.log(`Running ${ticket === null ? "operator chat" : `ticket ${ticket}`} as turn ${turnId} on Codex thread ${this.thread}`);
     return turnId;
   }
 
@@ -435,7 +571,7 @@ export class CodexSession {
         }
         if (!await this.waitFor(turnId, INTERRUPT_GRACE)) {
           if (this.dead) throw this.dead;
-          this.child.kill("SIGKILL");
+          this.killGroup();
           throw await this.exited;
         }
       }
@@ -466,6 +602,7 @@ export class CodexSession {
     } finally {
       this.active = undefined;
       this.turns.delete(turnId);
+      if (active.ticket !== null && !this.closing) await this.dropThread();
     }
   }
 
@@ -487,13 +624,33 @@ export class CodexSession {
     return true;
   }
 
-  /** Ends the App Server at worker shutdown. */
-  async close() {
+  private killGroup() {
+    if (this.child.pid === undefined) return;
+    try {
+      if (process.platform === "win32") this.child.kill("SIGKILL");
+      else process.kill(-this.child.pid, "SIGKILL");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") this.log("Could not kill the App Server process group.");
+    }
+  }
+
+  /** Ask the active turn to stop, then close and reap the App Server with a bounded grace period. */
+  stop() {
+    void this.interrupt().catch(() => {});
+    return this.close();
+  }
+
+  close() {
+    this.closing ??= this.closeProcess();
+    return this.closing;
+  }
+
+  private async closeProcess() {
     if (!this.dead) {
       this.child.stdin.end();
-      const kill = setTimeout(() => this.child.kill("SIGKILL"), 3000);
-      await this.exited;
-      clearTimeout(kill);
+      const kill = setTimeout(() => this.killGroup(), 5000);
+      try { await this.exited; } finally { clearTimeout(kill); }
     }
+    if (this.roleConfigDir) rmSync(this.roleConfigDir, { recursive: true, force: true });
   }
 }

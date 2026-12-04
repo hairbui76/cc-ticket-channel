@@ -33,12 +33,12 @@ function recorder() {
   return { dir, command, log, cwd, threadFile: join(dir, "state", "B.thread"), requests };
 }
 
-async function runOneTurn(fake: ReturnType<typeof recorder>, sandbox?: SandboxConfig) {
+async function runOneTurn(fake: ReturnType<typeof recorder>, sandbox?: SandboxConfig, reuseThread = false) {
   const lines: string[] = [];
   const previous = process.env.FAKE_CODEX_LOG;
   process.env.FAKE_CODEX_LOG = fake.log;
   try {
-    const session = await CodexSession.start({ command: fake.command, cwd: fake.cwd, threadFile: fake.threadFile,
+    const session = await CodexSession.start({ command: fake.command, cwd: fake.cwd, threadFile: fake.threadFile, reuseThread,
       log: line => lines.push(line), ...(sandbox ? { sandbox } : {}) });
     try {
       await session.startTurn("t1", "do it", fake.cwd);
@@ -136,7 +136,8 @@ describe("CodexSession", () => {
     const fake = recorder();
     const lines = await runOneTurn(fake);
     const [start] = fake.requests("thread/start");
-    expect(start.params).toEqual({ cwd: fake.cwd, approvalPolicy: "never", sandbox: "workspace-write", developerInstructions: expect.any(String) });
+    expect(start.params).toEqual({ cwd: fake.cwd, approvalPolicy: "never", sandbox: "workspace-write", developerInstructions: expect.any(String),
+      config: { features: { multi_agent_v2: true }, agents: {} }, ephemeral: true });
     const [turn] = fake.requests("turn/start");
     expect(turn.params).toEqual({ threadId: expect.any(String), cwd: fake.cwd, approvalPolicy: "never",
       sandboxPolicy: { type: "workspaceWrite", networkAccess: false, writableRoots: [fake.cwd], excludeSlashTmp: true, excludeTmpdirEnvVar: true },
@@ -166,17 +167,18 @@ describe("CodexSession", () => {
 
   test("a resumed thread gets the new policy on thread/resume and turn/start", async () => {
     const fake = recorder();
-    await runOneTurn(fake);
+    await runOneTurn(fake, undefined, true);
     expect(existsSync(fake.threadFile)).toBe(true);
     const saved = readFileSync(fake.threadFile, "utf8").trim();
-    const lines = await runOneTurn(fake, { mode: "full" });
+    const lines = await runOneTurn(fake, { mode: "full" }, true);
     const [resume] = fake.requests("thread/resume");
     expect(resume.params).toEqual({ threadId: saved, cwd: fake.cwd, sandbox: "danger-full-access", approvalPolicy: "never",
-      developerInstructions: expect.any(String), excludeTurns: false });
+      developerInstructions: expect.any(String), excludeTurns: false,
+      config: { features: { multi_agent_v2: true }, agents: {} } });
     expect(fake.requests("turn/start").map(entry => entry.params!.sandboxPolicy.type)).toEqual(["workspaceWrite", "dangerFullAccess"]);
     expect(lines).toContain(`Resumed Codex thread ${saved}`);
     // And back: a later start in workspace mode resumes with workspace-write again.
-    await runOneTurn(fake, DEFAULT_SANDBOX);
+    await runOneTurn(fake, DEFAULT_SANDBOX, true);
     expect(fake.requests("thread/resume").map(entry => entry.params!.sandbox)).toEqual(["danger-full-access", "workspace-write"]);
   }, 30000);
 });

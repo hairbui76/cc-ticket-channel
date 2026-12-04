@@ -9,7 +9,7 @@ import WebSocket from "ws";
 import { accountLabel, codexAccount } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { AppServerExited, CodexSession, modelConfigText, type ModelCatalog, type ModelOption,
-  type ModelSelection, type Outcome } from "./codex-app-server";
+  type ModelSelection, type Outcome, type SubagentModel } from "./codex-app-server";
 import { parseSandbox, SANDBOX_USAGE, sandboxOptions, type SandboxConfig } from "./codex-sandbox";
 import { codexTokenBilling, UsageReporter, type UsageBody } from "./codex-usage";
 import { TokenQueue } from "./token-queue";
@@ -73,6 +73,7 @@ type Options = {
   timeout: number;
   codex: string;
   threadFile: string;
+  reuseThread: boolean;
   rpcTimeout: number;
   credential: Credential;
   /** Sent as X-Ticket-Account on every WebSocket upgrade, never on tool calls. */
@@ -86,7 +87,8 @@ type Options = {
 
 /** One session ID per worker process, sent on the WebSocket and on every tool call. */
 const SESSION_ID = randomUUID();
-const IDLE_REPLY = "No running turn to steer; assign a ticket instead.";
+const IDLE_CHAT_MS = 30 * 60_000;
+const CLEANUP_TIMEOUT_MS = 5000;
 const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const modelRequestId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const MODEL_POLL_MS = 60_000;
@@ -97,6 +99,7 @@ type ModelConfigReport = {
   applies: "next_turn";
   applied_request_id: string | null;
   observed_at: string;
+  subagents: readonly SubagentModel[];
 };
 type RequestedModel = { selection: ModelSelection; requestId: string };
 
@@ -130,6 +133,7 @@ function config(): Options | undefined {
     socket: { type: "string", default: process.env.TICKET_SOCKET },
     cwd: { type: "string" }, codex: { type: "string", default: "codex" },
     "thread-file": { type: "string" },
+    "reuse-thread": { type: "boolean", default: false },
     "rpc-timeout": { type: "string", default: "60" },
     "usage-poll": { type: "string", default: "300" },
     "usage-heartbeat": { type: "string", default: "900" },
@@ -138,7 +142,7 @@ function config(): Options | undefined {
     ...sandboxOptions,
   } });
   if (values.help) {
-    console.log("Usage: bun run codex-worker --actor ID --cwd PROJECT [--broker URL] [--token-file PATH | --oauth-config PATH] [--socket PATH] [--codex COMMAND] [--timeout SECONDS] [--thread-file PATH] [--rpc-timeout SECONDS] [--usage-poll SECONDS] [--usage-heartbeat SECONDS] " + SANDBOX_USAGE);
+    console.log("Usage: bun run codex-worker --actor ID --cwd PROJECT [--broker URL] [--token-file PATH | --oauth-config PATH] [--socket PATH] [--codex COMMAND] [--timeout SECONDS] [--reuse-thread] [--thread-file PATH] [--rpc-timeout SECONDS] [--usage-poll SECONDS] [--usage-heartbeat SECONDS] " + SANDBOX_USAGE);
     return;
   }
   const { actor } = values;
@@ -181,7 +185,7 @@ function config(): Options | undefined {
     report("TICKET_ACCOUNT is not 1..200 printable ASCII characters; not sending X-Ticket-Account");
   }
   return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, codex, threadFile,
-    rpcTimeout: rpcTimeout * 1000, credential, account: codexAccount(actor, process.env, report),
+    reuseThread: values["reuse-thread"], rpcTimeout: rpcTimeout * 1000, credential, account: codexAccount(actor, process.env, report),
     usagePoll: usagePoll * 1000, usageHeartbeat: usageHeartbeat * 1000, sandbox };
 }
 
@@ -190,6 +194,10 @@ class Worker {
   private pending = new Set<string>();
   private processing?: Promise<void>;
   private chat: Promise<void> = Promise.resolve();
+  private idleTurn?: Promise<void>;
+  private idleExpiry?: ReturnType<typeof setTimeout>;
+  private shutdownTask?: Promise<void>;
+  private stopping = false;
   private seenMessages = new Set<string>();
   /** The claimed ticket, from claim until it is reported. */
   private job?: Job;
@@ -230,8 +238,9 @@ class Worker {
     });
     session.onTokens = event => this.tokens.enqueue(event);
     this.signal.addEventListener("abort", () => this.tokens.stop(), { once: true });
-    if (external.aborted) this.abort.abort();
-    else external.addEventListener("abort", () => this.abort.abort(), { once: true });
+    const stop = () => { this.shutdownTask ??= this.shutdown(); };
+    if (external.aborted) stop();
+    else external.addEventListener("abort", stop, { once: true });
     session.onAccountChanged = () => this.refreshModels();
   }
 
@@ -247,11 +256,13 @@ class Worker {
     const subject = typeof payload.id === "string" ? payload.id : typeof payload.ticket_id === "string" ? payload.ticket_id : "the operator";
     while (true) {
       this.signal.throwIfAborted();
+      if (this.stopping) throw new Error("Worker is stopping");
       // Once the session ended, no call may reach the broker: after a reset any call with this
       // session ID would re-pin it, and after a pinned-out 409 every call is rejected and audited.
       if (this.ended) throw new RequestError(409, `Session ended (${this.ended}); not calling the broker`);
       try {
         const key = await this.options.credential.get();
+        if (this.stopping || this.ended) throw new Error("Worker session is ending");
         const response = await fetch(new URL("v1/tools/" + tool, this.options.broker), {
           method: "POST", headers: { ...this.headers(key), "content-type": "application/json" },
           body: JSON.stringify(payload), redirect: "error", unix: this.options.socket,
@@ -278,7 +289,7 @@ class Worker {
         if (!isObject(data)) throw new Error("Invalid broker response");
         return data;
       } catch (error) {
-        if (error instanceof RequestError) throw error;
+        if (error instanceof RequestError || this.stopping || this.ended) throw error;
         this.signal.throwIfAborted();
         report(`${tool} for ${subject} interrupted. Retrying.`);
       }
@@ -296,9 +307,9 @@ class Worker {
   }
 
   private async postReport(path: "usage" | "model-config", body: UsageBody | ModelConfigReport): Promise<void> {
-    if (this.ended || this.signal.aborted) return;
+    if (this.ended || this.stopping || this.signal.aborted) return;
     const key = await this.options.credential.get();
-    if (this.ended || this.signal.aborted) return;
+    if (this.ended || this.stopping || this.signal.aborted) return;
     const response = await fetch(new URL(`v1/${path}`, this.options.broker), {
       method: "POST", headers: { ...this.headers(key), "content-type": "application/json" },
       body: JSON.stringify(body), redirect: "error", unix: this.options.socket,
@@ -394,8 +405,8 @@ class Worker {
     const current = this.modelOverride.model !== null || this.modelOverride.effort !== null
       ? this.modelOverride
       : this.session.resolveModel(this.modelCatalog, NO_MODEL_OVERRIDE).current;
-    const data = { current, models: this.modelCatalog?.models.map(entry => entry.option) ?? [],
-      applies: "next_turn" as const, applied_request_id: this.appliedModelRequest };
+    const data = { current, models: this.modelCatalog?.models.slice(0, 100).map(entry => entry.option) ?? [],
+      subagents: this.session.subagents, applies: "next_turn" as const, applied_request_id: this.appliedModelRequest };
     const key = JSON.stringify(data);
     const observed_at = new Date().toISOString();
     this.modelPosts = this.modelPosts.then(async () => {
@@ -420,7 +431,7 @@ class Worker {
   }
 
   private async processQueue() {
-    while (this.queue.length && !this.signal.aborted && this.session.alive) {
+    while (this.queue.length && !this.stopping && !this.signal.aborted && this.session.alive) {
       const id = this.queue.shift()!;
       try {
         const claim = await this.operation("claim_task", { id });
@@ -430,6 +441,7 @@ class Worker {
         }
         // The session may have ended while the claim was in flight: start nothing then (the broker
         // fails the actor's running tickets itself on a reset).
+        if (this.stopping) break;
         if (this.ended) {
           report(`Ticket ${id} not started: this worker's session ${this.ended === "reset" ? "was reset" : "is pinned out"}`);
           break;
@@ -443,26 +455,35 @@ class Worker {
         const { cwd, timeout } = this.options;
         let outcome: Outcome | undefined;
         try {
-          await this.session.compactIfNeeded();
+          await this.idleTurn;
+          clearTimeout(this.idleExpiry);
+          if (this.options.reuseThread) await this.session.compactIfNeeded();
+          await this.modelDiscovery;
           while (!job.stop && this.pendingModelPush) await this.pendingModelPush;
-          if (!job.stop) {
+          if (!job.stop && !this.stopping) {
             const { params } = this.session.resolveModel(this.modelCatalog, this.modelOverride);
-            await this.session.startTurn(id, claim.body, cwd, params);
-            job.started = true;
-            if (job.stop) await this.interruptFor(job);
-            else this.serialize(() => this.flushSteers(job));
-            outcome = await this.session.finishTurn(timeout);
+            const turn = await this.session.startTurn(id, claim.body, cwd, params, () => job.stop || this.stopping);
+            if (turn) {
+              job.started = true;
+              if (job.stop) await this.interruptFor(job);
+              else this.serialize(() => this.flushSteers(job));
+              outcome = await this.session.finishTurn(timeout);
+            }
           }
         } catch (error) {
+          if (this.stopping || this.ended) break;
           if (error instanceof AppServerExited) {
             this.job = undefined;
             await this.finish(id, "failed", `${error.message}. The worker stopped and does not respawn it; inspect the workspace before retrying.`);
             break;
           }
+          await this.session.dropThread();
           const message = error instanceof Error ? error.message : "request failed";
           outcome = { status: "failed", result: `Codex App Server error: ${message}. Inspect the workspace before retrying.`,
             failure: { message, codexErrorInfo: null } };
         }
+        if (this.stopping) break;
+        // The turn is finished even if the broker's finish response is still in flight.
         this.job = undefined;
         if (outcome) {
           try { this.onOutcome?.(outcome); } catch { /* usage must not affect tickets */ }
@@ -482,7 +503,7 @@ class Worker {
         }
         for (const _ of undelivered) await this.reply(`Ticket ${id} ended before its turn could be steered; message not delivered.`, id);
       } catch (error) {
-        if (this.signal.aborted) break;
+        if (this.stopping || this.signal.aborted) break;
         report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);
       } finally {
         this.pending.delete(id);
@@ -522,10 +543,18 @@ class Worker {
     }
   }
 
-  /** Operator chat: steer the running turn, hold it until the turn starts, or say that nothing runs. */
+  /** Operator chat follows the running ticket or stays in a separate idle context. */
   private async onMessage(body: string, ticket: string | undefined) {
+    if (this.stopping || this.ended) return;
     const job = this.job;
-    if (!job) return this.reply(IDLE_REPLY, ticket);
+    if (!job) {
+      if (ticket) return this.reply("No running turn to steer; assign a ticket instead.", ticket);
+      const idle = this.runIdleTurn(body);
+      this.idleTurn = idle;
+      try { await idle; }
+      finally { if (this.idleTurn === idle) this.idleTurn = undefined; }
+      return;
+    }
     if (ticket && ticket !== job.id) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to steer.`, ticket);
     if (job.stop) return this.reply(`Ticket ${job.id} is being stopped; message not delivered.`, job.id);
     if (!job.started) {
@@ -533,6 +562,31 @@ class Worker {
       return;
     }
     await this.steer(job, body);
+  }
+
+  private async runIdleTurn(body: string) {
+    clearTimeout(this.idleExpiry);
+    try {
+      await this.modelDiscovery;
+      while (!this.stopping && this.pendingModelPush) await this.pendingModelPush;
+      const { params } = this.session.resolveModel(this.modelCatalog, this.modelOverride);
+      const turn = await this.session.startTurn(null, body, this.options.cwd, params, () => this.stopping || !!this.ended);
+      if (turn && !this.stopping && !this.ended) {
+        const outcome = await this.session.finishTurn(this.options.timeout);
+        this.onOutcome?.(outcome);
+        if (!this.stopping && !this.ended) await this.reply(outcome.result);
+      }
+    } catch (error) {
+      if (!this.stopping && !this.ended && !(error instanceof AppServerExited)) {
+        await this.reply(`Codex chat failed: ${error instanceof Error ? error.message : "request failed"}`);
+      }
+    } finally {
+      if (!this.options.reuseThread && !this.stopping && !this.ended) {
+        const thread = this.session.threadId;
+        this.idleExpiry = setTimeout(() => { void this.session.dropThread(thread); }, IDLE_CHAT_MS);
+        this.idleExpiry.unref();
+      }
+    }
   }
 
   /** Operator stop: interrupt the turn, or skip it if it has not started; processQueue reports and confirms. */
@@ -579,7 +633,7 @@ class Worker {
   private consume(ws: WebSocket, message: WebSocket.RawData) {
     let event: unknown;
     try { event = JSON.parse(message.toString()); } catch { return; }
-    if (!isObject(event) || this.ended) return;
+    if (!isObject(event) || this.ended || this.stopping) return;
     if (event.kind === "usage_refresh") {
       if (typeof event.request_id === "string") this.onUsageRefresh?.();
       return;
@@ -700,9 +754,43 @@ class Worker {
     if (job) {
       job.ended = kind;
       job.stop = true;
-      if (job.started) this.session.interrupt().catch(() => {});
     }
+    void this.session.stop();
     void this.fail();
+  }
+
+  private async cleanupPost(path: string, body: Record<string, unknown>) {
+    if (this.ended) return;
+    const signal = AbortSignal.timeout(CLEANUP_TIMEOUT_MS);
+    const timeout = new Promise<never>((_, reject) =>
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    try {
+      const key = await Promise.race([this.options.credential.get(), timeout]);
+      signal.throwIfAborted();
+      if (this.ended) return;
+      const response = await fetch(new URL(path, this.options.broker), {
+        method: "POST", headers: { ...this.headers(key), "content-type": "application/json" },
+        body: JSON.stringify(body), redirect: "error", unix: this.options.socket, signal,
+      });
+      await response.body?.cancel();
+      if (!response.ok) report(`Shutdown ${path} returned HTTP ${response.status}.`);
+    } catch { report(`Shutdown ${path} could not reach the broker.`); }
+  }
+
+  private async shutdown() {
+    this.stopping = true;
+    this.queue.length = 0;
+    clearTimeout(this.idleExpiry);
+    this.tokens.stop();
+    const job = this.job;
+    if (job) job.stop = true;
+    try {
+      try { await this.session.stop(); } catch { report("Could not close the Codex App Server cleanly."); }
+      if (job) await this.cleanupPost("v1/tools/finish_task", { id: job.id, status: "failed", result: "worker stopped" });
+      await this.cleanupPost("v1/session/release", {});
+    } finally {
+      this.abort.abort();
+    }
   }
 
   /** The App Server died: report the running ticket if possible, then stop the worker. */
@@ -718,16 +806,18 @@ class Worker {
   async run() {
     let delay = 1000;
     try {
-      while (!this.signal.aborted && !this.ended) {
+      while (!this.signal.aborted && !this.ended && !this.stopping) {
         const started = performance.now();
         try { await this.connect(); }
         catch (error) { if (!this.signal.aborted) report(error instanceof Error ? error.message : "Broker disconnected"); }
         if (performance.now() - started > 20000) delay = 1000;
-        if (this.ended) break;
+        if (this.ended || this.stopping) break;
         try { await sleep(delay, undefined, { signal: this.signal }); } catch { break; }
         delay = Math.min(delay * 2, 20000);
       }
     } finally {
+      await this.shutdownTask;
+      clearTimeout(this.idleExpiry);
       await this.processing;
       await this.chat;
     }
@@ -739,14 +829,15 @@ class Worker {
  * a broker from before /v1/me answers 404, and its coordinator is A. When the broker cannot be
  * asked, the worker starts anyway (the broker still keeps coordinator and worker tools apart).
  */
-async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "socket" | "credential">) {
+async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "socket" | "credential">, signal: AbortSignal) {
   let coordinator = DEFAULT_COORDINATOR;
   let role: unknown;
   try {
     const key = await options.credential.get();
+    signal.throwIfAborted();
     const response = await fetch(new URL("v1/me", options.broker), {
       headers: { Authorization: "Bearer " + key, "X-Ticket-Actor": options.actor }, redirect: "error",
-      unix: options.socket, signal: AbortSignal.timeout(15000),
+      unix: options.socket, signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
     });
     if (response.ok) {
       const data: unknown = await response.json();
@@ -759,6 +850,7 @@ async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "sock
       }
     }
   } catch {
+    signal.throwIfAborted();
     report("Could not reach the broker to check this worker's role; starting anyway.");
     return;
   }
@@ -769,7 +861,6 @@ async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "sock
 
 try {
   const options = config();
-  if (options) await checkWorkerRole(options);
   if (options) {
     const abort = new AbortController();
     const stop = () => abort.abort();
@@ -777,11 +868,11 @@ try {
     process.once("SIGTERM", stop);
     let session: CodexSession | undefined;
     try {
+      await checkWorkerRole(options, abort.signal);
       session = await CodexSession.start({ command: options.codex, cwd: options.cwd, threadFile: options.threadFile, log: report,
-        rpcTimeout: options.rpcTimeout, sandbox: options.sandbox });
+        reuseThread: options.reuseThread, rpcTimeout: options.rpcTimeout, sandbox: options.sandbox,
+        signal: abort.signal });
       const running = session;
-      // Shutting down ends the App Server at once, so a running turn does not hold the exit.
-      abort.signal.addEventListener("abort", () => { void running.close(); }, { once: true });
       const worker = new Worker(options, session, abort.signal);
       // Usage reporting shares the App Server session and never affects ticket handling.
       const usage = new UsageReporter(running, { post: body => worker.postUsage(body), log: report,
@@ -797,17 +888,16 @@ try {
       abort.signal.addEventListener("abort", () => usage.stop(), { once: true });
       let crashed = false;
       session.exited.then(error => {
-        if (abort.signal.aborted) return;
+        if (abort.signal.aborted || worker.exitCode) return;
         crashed = true;
         report(`${error.message}. Not respawning; the worker exits.`);
         return worker.fail();
       });
       await worker.run();
-      if (crashed) process.exitCode = 1;
-      else if (worker.exitCode) {
+      if (worker.exitCode) {
         report("Closing the Codex App Server.");
         process.exitCode = worker.exitCode;
-      }
+      } else if (crashed) process.exitCode = 1;
     } catch (error) {
       if (!abort.signal.aborted) throw error;
     } finally {

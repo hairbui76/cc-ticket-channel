@@ -31,6 +31,7 @@ if (Object.keys(process.env).some(name => name.startsWith("TICKET_"))) process.e
 
 const pid = process.pid;
 let turns = 0;
+let threadStarts = 0;
 let thread = "";
 let running: { id: string; ticket: string; body: string } | undefined;
 const startDelay = Number(process.env.FAKE_CODEX_START_DELAY ?? 800);
@@ -50,6 +51,11 @@ const alternateModel = { id: "alternate", model: "alternate-model", displayName:
   defaultReasoningEffort: "medium" };
 let models = [baseModel, alternateModel, { id: "plain", model: "plain-model", displayName: "Plain", description: "", hidden: false,
   isDefault: false, supportedReasoningEfforts: [], defaultReasoningEffort: "none" }];
+const subagentFixtures = process.env.FAKE_CODEX_SUBAGENTS?.split(",") ?? [];
+function familyModel(id: string) {
+  return { ...alternateModel, id, model: id, displayName: id };
+}
+models.push(...subagentFixtures.map(familyModel));
 let rateReads = 0;
 const RESETS = 1_800_000_000;
 const tokenSamples = process.env.FAKE_CODEX_TOKEN_SAMPLES === "1";
@@ -64,8 +70,8 @@ function tokenUpdate(turnId: string, last: typeof special.total, add = true) {
     tokenUsage: { ...special, total: cumulative, last } } });
 }
 
-function note(method: string) {
-  appendFileSync(log, JSON.stringify({ pid, method, params: {} }) + "\n");
+function note(method: string, params: Record<string, unknown> = {}) {
+  appendFileSync(log, JSON.stringify({ pid, method, params }) + "\n");
 }
 
 function send(message: Record<string, unknown>) {
@@ -100,8 +106,14 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
   const fail = (text: string) => send({ id, error: { code: -32600, message: text } });
   if (method === "initialize") reply({ userAgent: "fake" });
   else if (method === "thread/start") {
-    thread = `thread-${pid}`;
-    appendFileSync(threads, thread + "\n");
+    const count = ++threadStarts;
+    thread = count === 1 ? `thread-${pid}` : `thread-${pid}-${count}`;
+    for (const [role, definition] of Object.entries(params.config?.agents ?? {})) {
+      const { config_file } = definition as { config_file: string };
+      note("agent/config", { role, toml: readFileSync(config_file, "utf8") });
+    }
+    for (const field of tokenFields) cumulative[field] = 0;
+    if (!params.ephemeral) appendFileSync(threads, thread + "\n");
     reply({ thread: { id: thread }, model: baseSlug, reasoningEffort: configuredEffort ?? "medium", modelProvider: "openai" });
   } else if (method === "thread/resume") {
     const known = existsSync(threads) && readFileSync(threads, "utf8").split("\n").includes(params.threadId);
@@ -114,11 +126,15 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
         tokenUpdate("prior-turn", special.last, false);
       }
     }
+  } else if (method === "thread/unsubscribe") {
+    if (thread === params.threadId) thread = "";
+    reply({ status: "unsubscribed" });
   } else if (method === "turn/start") {
     if (params.threadId !== thread) { fail("unknown thread"); continue; }
     const text: string = params.input[0].text;
-    const ticket = text.split("\n")[0].replace("Ticket ", "");
-    const body = text.split("\n\n").slice(1).join("\n\n");
+    const assignment = /^Ticket ([^\n]+)\n\n([\s\S]*)$/.exec(text);
+    const ticket = assignment?.[1] ?? "chat";
+    const body = assignment?.[2] ?? (text + " quick");
     if (body.includes("failstart")) { fail("turn/start refused: another turn is still active"); continue; }
     const turn = { id: `turn-${++turns}-${pid}`, ticket, body };
     const begin = () => {
@@ -183,6 +199,8 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
   }
 }
 
+if (process.env.FAKE_CODEX_HOLD_AFTER_EOF === "1") await Bun.sleep(60_000);
+
 /** Ends the running turn as failed with a TurnError. */
 function failTurn(message: string, codexErrorInfo: unknown) {
   if (!running) return;
@@ -201,6 +219,7 @@ function rateUpdate(used: number) {
 function after(body: string) {
   if (body.includes("new-catalog")) {
     models = [...models, { ...alternateModel, id: "new", model: "new-model", displayName: "New" }];
+    if (subagentFixtures.length) models.push(familyModel("gpt-6.11-sol"));
     send({ method: "account/updated", params: { authMode: "chatgpt", planType: "pro" } });
   }
   if (!running) return;

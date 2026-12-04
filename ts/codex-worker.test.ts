@@ -1,5 +1,4 @@
-// Codex worker against a fake broker and a fake App Server: one process and one thread for the
-// worker's life, chat steering, stop, and exit when the App Server dies.
+// Codex worker against a fake broker and App Server: ticket and chat threads, steering and shutdown.
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,7 +31,8 @@ function setup() {
     const worker = Bun.spawn(["bun", "ts/codex-worker.ts", "--actor", "B", "--broker", broker.url,
       "--token-file", join(dir, "B.token"), "--cwd", dir, "--codex", codex, "--timeout", String(timeout),
       "--thread-file", join(dir, "state", "B.thread"), ...extra.args ?? []],
-      { cwd: root, env: { ...env, FAKE_CODEX_LOG: log, ...extra.env }, stdout: "inherit", stderr: "pipe" });
+      { cwd: root, env: { ...env, HOME: dir, CODEX_HOME: join(dir, "codex-home"),
+        TICKET_FABLE_PROBE_SECONDS: "0", FAKE_CODEX_LOG: log, ...extra.env }, stdout: "inherit", stderr: "pipe" });
     let stderr = "";
     const collected = (async () => {
       for await (const chunk of worker.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk);
@@ -68,8 +68,10 @@ describe("codex worker", () => {
     }
   }, 30000);
 
-  test("runs several tickets as turns of one thread in one App Server process", async () => {
+  test("starts a fresh thread for each ticket within one App Server process", async () => {
     const { broker, dir, requests, start } = setup();
+    mkdirSync(join(dir, "state"));
+    writeFileSync(join(dir, "state", "B.thread"), "legacy-thread\n");
     start();
     await broker.connected();
     for (const id of ["t1", "t2", "t3"]) broker.assign("B", id, "quick");
@@ -79,15 +81,17 @@ describe("codex worker", () => {
       ["t1", "done", "Done t1"], ["t2", "done", "Done t2"], ["t3", "done", "Done t3"]]);
     expect(new Set(requests().map(entry => entry.pid)).size).toBe(1);
     expect(requests("initialize")).toHaveLength(1);
-    expect(requests("thread/start")).toHaveLength(1);
-    const thread = `thread-${requests()[0].pid}`;
-    expect(requests("turn/start").map(entry => entry.params.threadId)).toEqual([thread, thread, thread]);
-    expect(readFileSync(join(dir, "state", "B.thread"), "utf8").trim()).toBe(thread);
+    expect(requests("thread/start")).toHaveLength(3);
+    expect(requests("thread/resume")).toHaveLength(0);
+    const threads = requests("turn/start").map(entry => entry.params.threadId);
+    expect(new Set(threads).size).toBe(3);
+    expect(requests("thread/unsubscribe").map(entry => entry.params.threadId)).toEqual(threads);
+    expect(existsSync(join(dir, "state", "B.thread"))).toBe(false);
   }, 30000);
 
   test("resumes the saved thread on the next start instead of creating one", async () => {
     const { broker, requests, start } = setup();
-    const first = start();
+    const first = start(30, { args: ["--reuse-thread"] });
     await broker.connected();
     broker.assign("B", "t1", "quick");
     await broker.call("finish_task");
@@ -95,7 +99,7 @@ describe("codex worker", () => {
     expect(await first.worker.exited).toBe(0);
     const thread = `thread-${requests("thread/start")[0].pid}`;
 
-    start();
+    start(30, { args: ["--reuse-thread"] });
     await broker.until(() => broker.connections.length === 1, 15000, "a reconnect");
     broker.assign("B", "t2", "quick");
     await broker.call("finish_task", call => call.body.id === "t2");
@@ -110,20 +114,31 @@ describe("codex worker", () => {
     const { dir, requests, start } = setup();
     mkdirSync(join(dir, "state"));
     writeFileSync(join(dir, "state", "B.thread"), "thread-gone\n");
-    const { worker, stderr } = start();
+    const { worker, stderr } = start(30, { args: ["--reuse-thread"] });
     expect(await worker.exited).not.toBe(0);
     expect(await stderr()).toContain("Cannot resume Codex thread thread-gone");
     expect(requests("thread/start")).toHaveLength(0);
   }, 30000);
 
-  test("answers a message with the idle reply when no turn runs", async () => {
+  test("keeps idle chat in one chat thread and drops it before the ticket", async () => {
     const { broker, requests, start } = setup();
-    start();
+    start(30, { env: { FAKE_CODEX_TOKEN_SAMPLES: "1" } });
     await broker.connected();
-    broker.message("B", "Are you there?");
-    const reply = await broker.call("reply");
-    expect(reply.body).toEqual({ body: "No running turn to steer; assign a ticket instead." });
-    expect(requests("turn/steer")).toHaveLength(0);
+    broker.message("B", "quick chat");
+    await broker.call("reply");
+    broker.message("B", "quick follow-up");
+    await broker.until(() => broker.calls.filter(call => call.tool === "reply").length === 2);
+    broker.assign("B", "t1", "quick");
+    await broker.call("finish_task");
+    broker.message("B", "quick chat again");
+    await broker.until(() => broker.calls.filter(call => call.tool === "reply").length === 3);
+    const threads = requests("turn/start").map(entry => entry.params.threadId);
+    expect(threads).toHaveLength(4);
+    expect(threads[0]).toBe(threads[1]);
+    expect(new Set(threads).size).toBe(3);
+    await broker.until(() => broker.tokens.flatMap(post => post.body.events as any[]).length === 4);
+    expect(broker.tokens.flatMap(post => post.body.events as any[]).map(event => event.ticket_id))
+      .toEqual([null, null, "t1", null]);
   }, 30000);
 
   test("ignores messages for another peer, its own replies and notes", async () => {
@@ -174,11 +189,11 @@ describe("codex worker", () => {
     const [interrupt] = requests("turn/interrupt");
     expect(interrupt.params.turnId).toBe(`turn-1-${interrupt.pid}`);
 
-    // The session goes on: the next ticket is a new turn on the same thread and process.
+    // The session goes on: the next ticket is a fresh thread in the same process.
     broker.assign("B", "t2", "quick");
     await broker.call("finish_task", call => call.body.id === "t2");
     expect(new Set(requests().map(entry => entry.pid)).size).toBe(1);
-    expect(requests("thread/start")).toHaveLength(1);
+    expect(requests("thread/start")).toHaveLength(2);
   }, 30000);
 
   test("stop for a ticket that is not running only replies", async () => {
@@ -208,7 +223,7 @@ describe("codex worker", () => {
 
   test("compacts the thread before the next ticket when the context is mostly used", async () => {
     const { broker, requests, start } = setup();
-    start(30, { env: { FAKE_CODEX_COMPACT_DELAY: "700" } });
+    start(30, { args: ["--reuse-thread"], env: { FAKE_CODEX_COMPACT_DELAY: "700" } });
     await broker.connected();
     broker.assign("B", "t1", "big");
     broker.assign("B", "t2", "quick");
@@ -287,7 +302,7 @@ describe("codex worker", () => {
 
   test("a stop during compaction skips the turn", async () => {
     const { broker, requests, start, until } = setup();
-    start(30, { env: { FAKE_CODEX_COMPACT_DELAY: "1500" } });
+    start(30, { args: ["--reuse-thread"], env: { FAKE_CODEX_COMPACT_DELAY: "1500" } });
     await broker.connected();
     broker.assign("B", "t1", "big");
     broker.assign("B", "t2", "hold");
@@ -303,7 +318,7 @@ describe("codex worker", () => {
 
   test("a message during compaction is steered after the turn starts", async () => {
     const { broker, requests, start, until } = setup();
-    start(30, { env: { FAKE_CODEX_COMPACT_DELAY: "1000" } });
+    start(30, { args: ["--reuse-thread"], env: { FAKE_CODEX_COMPACT_DELAY: "1000" } });
     await broker.connected();
     broker.assign("B", "t1", "big");
     broker.assign("B", "t2", "hold");
@@ -383,12 +398,12 @@ describe("codex worker", () => {
 
   test("saves the thread ID only after the first turn has started", async () => {
     const { broker, dir, requests, start } = setup();
-    const first = start();
+    const first = start(30, { args: ["--reuse-thread"] });
     await broker.connected();
     expect(existsSync(join(dir, "state", "B.thread"))).toBe(false);
     first.worker.kill("SIGTERM");
     await first.worker.exited;
-    start();
+    start(30, { args: ["--reuse-thread"] });
     await broker.until(() => broker.connections.length === 1, 15000, "a reconnect");
     expect(requests("thread/start")).toHaveLength(2);
     expect(requests("thread/resume")).toHaveLength(0);
@@ -588,10 +603,11 @@ describe("codex worker", () => {
         await broker.call("finish_task", call => call.body.id === ticket);
       }
       await broker.until(() => events(broker).length >= 2, 5000, "two per-turn events");
-      const threadId = requests("turn/start")[0].params.threadId;
+      const threadIds = requests("turn/start").map(entry => entry.params.threadId);
+      expect(new Set(threadIds).size).toBe(2);
       const pid = requests("thread/start")[0].pid;
       expect(events(broker)).toEqual(["token-first", "token-second"].map((ticket_id, i) => ({
-        key: `${threadId}:turn-${i + 1}-${pid}`, at: expect.any(String), model: "base-model-low",
+        key: `${threadIds[i]}:turn-${i + 1}-${pid}`, at: expect.any(String), model: "base-model-low",
         input: 60, cached_input: 45, cache_creation: 15, output: 22, reasoning: 10, source_total: 142, ticket_id,
       })));
       for (const post of broker.tokens) {
@@ -603,7 +619,7 @@ describe("codex worker", () => {
 
     test("uses replayed history as the baseline and aborts a rejected token batch on reset", async () => {
       const { broker, start } = setup();
-      const first = start(30, { env: options });
+      const first = start(30, { args: ["--reuse-thread"], env: options });
       await broker.connected();
       broker.assign("B", "history", "quick");
       await broker.call("finish_task", call => call.body.id === "history");
@@ -613,7 +629,7 @@ describe("codex worker", () => {
       await broker.until(() => broker.connections.length === 0, 5000, "disconnect");
       let reject = true;
       broker.tokensHandler = () => reject ? { status: 500, json: {} } : undefined;
-      const next = start(30, { env: options });
+      const next = start(30, { args: ["--reuse-thread"], env: options });
       await broker.connected();
       broker.assign("B", "after-resume", "quick");
       await broker.until(() => events(broker).some(event => event.ticket_id === "after-resume"), 5000, "the new turn's event");
@@ -651,7 +667,7 @@ describe("codex worker", () => {
       expect(broker.upgrades[0]["x-ticket-capabilities"].split(",").map(token => token.trim()).sort())
         .toEqual(["model-config", "usage-refresh"]);
       expect(report.headers["x-ticket-session"]).toBe(broker.upgrades[0]["x-ticket-session"]);
-      expect(report.body).toEqual({ current: { model: "base", effort: "low" }, models, applies: "next_turn",
+      expect(report.body).toEqual({ current: { model: "base", effort: "low" }, models, subagents: [], applies: "next_turn",
         applied_request_id: null, observed_at: expect.any(String) });
       expect(Number.isNaN(Date.parse(String(report.body.observed_at)))).toBe(false);
       expect(requests("turn/start")).toHaveLength(0);
@@ -869,7 +885,7 @@ describe("codex worker", () => {
 
     test("an API-key account reports the thread's tokens and cost from account/usage/read", async () => {
       const { broker, requests, start, until } = setup();
-      const { worker, stderr } = start(30, { args: fast(0.2), env: { FAKE_CODEX_ACCOUNT: "apikey" } });
+      const { worker, stderr } = start(30, { args: ["--reuse-thread", ...fast(0.2)], env: { FAKE_CODEX_ACCOUNT: "apikey" } });
       await broker.until(() => broker.usage.length === 1, 15000, "a usage report");
       expect(broker.usage[0].body).toEqual({ source: "codex-app-server", plan: null, observed_at: expect.any(String), windows: [],
         spend: { used_usd: 1.25, limit_usd: null, period: "session" },
@@ -998,7 +1014,7 @@ describe("codex worker sandbox", () => {
 
   test("--sandbox full: danger-full-access on thread/start and on resume, dangerFullAccess on every turn/start", async () => {
     const { broker, requests, start } = setup();
-    const first = start(30, { args: ["--sandbox", "full"] });
+    const first = start(30, { args: ["--reuse-thread", "--sandbox", "full"] });
     await broker.connected();
     broker.assign("B", "t1", "quick");
     broker.assign("B", "t2", "quick");
@@ -1009,7 +1025,7 @@ describe("codex worker sandbox", () => {
     expect(requests("thread/start").map(entry => [entry.params.sandbox, entry.params.approvalPolicy])).toEqual([["danger-full-access", "never"]]);
 
     // The persistent thread is resumed with full access too.
-    const second = start(30, { args: ["--sandbox", "full"] });
+    const second = start(30, { args: ["--reuse-thread", "--sandbox", "full"] });
     await broker.until(() => broker.connections.length === 1, 15000, "a reconnect");
     broker.assign("B", "t3", "quick");
     await broker.call("finish_task", call => call.body.id === "t3");
@@ -1174,3 +1190,75 @@ describe("codex worker blocked state", () => {
   }, 30000);
 });
 
+
+describe("Codex context lifecycle", () => {
+  test("SIGTERM stops the ticket, releases the pin and reaps an App Server that ignores EOF", async () => {
+    const { broker, requests, start, until } = setup();
+    const { worker } = start(30, { env: { FAKE_CODEX_HOLD_AFTER_EOF: "1" } });
+    await broker.connected();
+    broker.assign("B", "shutdown", "hold");
+    await until(() => requests("turn/start").length === 1, "running ticket");
+    const appPid = requests("initialize")[0].pid;
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+    expect(requests("turn/interrupt")).toHaveLength(1);
+    const finished = await broker.call("finish_task");
+    expect(finished.body).toEqual({ id: "shutdown", status: "failed", result: "worker stopped" });
+    expect(broker.releases).toHaveLength(1);
+    const [release] = broker.releases;
+    expect(release.headers["x-ticket-session"]).toBe(broker.upgrades[0]["x-ticket-session"]);
+    expect(release.headers["x-ticket-client"]).toBe("codex-worker");
+    expect(release.at).toBeGreaterThanOrEqual(finished.at);
+    expect(() => process.kill(appPid, 0)).toThrow();
+  }, 20000);
+
+  test("an abrupt adapter death kills the App Server on Linux", async () => {
+    if (process.platform !== "linux") return;
+    const { broker, requests, start, until } = setup();
+    const { worker } = start(30, { env: { FAKE_CODEX_HOLD_AFTER_EOF: "1" } });
+    await broker.connected();
+    broker.assign("B", "shutdown", "hold");
+    await until(() => requests("turn/start").length === 1, "running ticket");
+    const appPid = requests("initialize")[0].pid;
+    worker.kill("SIGKILL");
+    await worker.exited;
+    await until(() => {
+      try {
+        return readFileSync(`/proc/${appPid}/stat`, "utf8").split(") ").at(-1)?.startsWith("Z ") ?? false;
+      } catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+    }, "the App Server to die with its parent", 3000);
+  }, 10000);
+
+  test("chooses the newest Sol and Terra numerically, then refreshes role files on catalog changes", async () => {
+    const { broker, requests, start } = setup();
+    start(30, { env: { FAKE_CODEX_SUBAGENTS: "gpt-6.2-sol,gpt-6.10-sol,gpt-6.1-terra,gpt-5.12-terra" } });
+    await broker.until(() => broker.modelConfigs.length > 0);
+    const expected = [{ role: "sol", model: "gpt-6.10-sol", effort: "medium" },
+      { role: "terra", model: "gpt-6.1-terra", effort: "high" }];
+    expect(broker.modelConfigs[0].body.subagents).toEqual(expected);
+    broker.assign("B", "catalog-update", "quick new-catalog");
+    await broker.call("finish_task", call => call.body.id === "catalog-update");
+    await broker.until(() => broker.modelConfigs.some(post =>
+      Array.isArray(post.body.subagents) && post.body.subagents.some(agent => agent.model === "gpt-6.11-sol")));
+    broker.assign("B", "next", "quick");
+    await broker.call("finish_task", call => call.body.id === "next");
+    expect(requests("thread/start").map(call => call.params.config.features.multi_agent_v2)).toEqual([true, true]);
+    expect(requests("agent/config").map(call => call.params)).toEqual([
+      { role: "sol", toml: 'model = "gpt-6.10-sol"\nmodel_reasoning_effort = "medium"\n' },
+      { role: "terra", toml: 'model = "gpt-6.1-terra"\nmodel_reasoning_effort = "high"\n' },
+      { role: "sol", toml: 'model = "gpt-6.11-sol"\nmodel_reasoning_effort = "medium"\n' },
+      { role: "terra", toml: 'model = "gpt-6.1-terra"\nmodel_reasoning_effort = "high"\n' },
+    ]);
+    expect(requests("turn/start").map(call => call.params.model)).toEqual(["base-model", "base-model"]);
+  }, 30000);
+
+  test("omits an absent subagent family instead of selecting a different model", async () => {
+    const { broker, requests, start } = setup();
+    start(30, { env: { FAKE_CODEX_SUBAGENTS: "gpt-6.2-sol,gpt-6.3-sol" } });
+    await broker.until(() => broker.modelConfigs.length > 0);
+    expect(broker.modelConfigs[0].body.subagents).toEqual([{ role: "sol", model: "gpt-6.3-sol", effort: "medium" }]);
+    broker.assign("B", "one-role", "quick");
+    await broker.call("finish_task");
+    expect(Object.keys(requests("thread/start")[0].params.config.agents)).toEqual(["sol"]);
+  }, 30000);
+});

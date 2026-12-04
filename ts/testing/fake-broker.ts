@@ -25,6 +25,8 @@ export class FakeBroker {
   readonly usage: Recorded[] = [];
   /** Every POST /v1/model-config, kept apart from tool calls. */
   readonly modelConfigs: Recorded[] = [];
+  /** Every POST /v1/session/release, separate from ticket operations. */
+  readonly releases: Recorded[] = [];
   /** Every POST /v1/tokens, including retry attempts. */
   readonly tokens: Recorded[] = [];
   tokensHandler?: (body: Record<string, unknown>, post: Recorded) => Answer | Response | Promise<Answer | Response>;
@@ -68,9 +70,18 @@ export class FakeBroker {
       }
       if (url.pathname === "/v1/model-config" && request.method === "POST") {
         const body = await request.json() as Record<string, unknown>;
+        if (body.subagents !== undefined && !Array.isArray(body.subagents)) {
+          return Response.json({ error: "subagents must be an array" }, { status: 400 });
+        }
         this.modelConfigs.push({ tool: "model-config", body, headers: pick(request), at: performance.now() });
         this.notify();
         return Response.json({ ok: true });
+      }
+      if (url.pathname === "/v1/session/release" && request.method === "POST") {
+        const body = await request.json() as Record<string, unknown>;
+        this.releases.push({ tool: "session/release", body, headers: pick(request), at: performance.now() });
+        this.notify();
+        return Response.json({ released: true });
       }
       if (url.pathname === "/v1/tokens" && request.method === "POST") {
         try { await readTokens(request.clone()); }
