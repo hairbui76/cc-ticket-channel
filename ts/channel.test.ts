@@ -133,8 +133,17 @@ describe("channel.py", () => {
     expect(init.instructions).toContain("use force only on the operator's explicit instruction");
     const tools = (await rpc("tools/list")).tools as Json[];
     expect(tools.map(entry => entry.name).sort()).toEqual([
-      "ack_result", "assign_task", "get_task", "list_tasks", "list_workers", "reply",
+      "ack_result", "assign_task", "get_task", "list_tasks", "list_workers", "release_lease", "reply",
     ]);
+    // File leases: assign_task takes paths, release_lease frees a lease, and the instructions state the policy.
+    const assign = tools.find(entry => entry.name === "assign_task")!;
+    expect(assign.inputSchema.properties.paths).toMatchObject({ type: "array", minItems: 1, maxItems: 50,
+      items: { type: "string", minLength: 1, maxLength: 200 } });
+    expect(assign.inputSchema.required).toEqual(["id", "worker", "body"]);
+    const release = tools.find(entry => entry.name === "release_lease")!;
+    expect(release.inputSchema).toMatchObject({ required: ["id"], properties: { id: { type: "string" } } });
+    for (const phrase of ["assign_task paths", "at most 1 ticket waiting", "split the work by files", "wip branches plus a merge ticket",
+      "release_lease after merging"]) expect(init.instructions).toContain(phrase);
   }, 60000);
 
   test.each(["master-codex", "A"])("worker %s sends client and session headers and answers with reply", async actor => {
@@ -204,7 +213,7 @@ describe("channel.py", () => {
     expect(note.content).toBe("Operator note: Operator messaged B on t1: Please also run the linter");
     expect(note.meta).toEqual({ event: "message", message_id: String(id), ticket_id: "t1", sender: "operator", note: "true" });
     const names = ((await rpc("tools/list")).tools as Json[]).map(entry => entry.name).sort();
-    expect(names).toEqual(["ack_result", "assign_task", "get_task", "list_tasks", "list_workers", "reply"]);
+    expect(names).toEqual(["ack_result", "assign_task", "get_task", "list_tasks", "list_workers", "release_lease", "reply"]);
   }, 60000);
 
   test("an unreachable /v1/me is capped: after the wait the role comes from TICKET_COORDINATOR, logged once", async () => {
