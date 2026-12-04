@@ -248,6 +248,36 @@ describe("security review fixes (g8-int-b)", () => {
     expect(shown).toEqual(["down 1", "down again"]);
   });
 
+  test("5b. the default timers call setTimeout and clearTimeout as plain functions, as browsers require", () => {
+    // Chrome throws "Illegal invocation" when setTimeout runs with a `this` other than the window (or
+    // undefined); Bun does not, so these stubs check the receiver the way the browser does.
+    const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+    const strict = (self: unknown) => {
+      if (self !== undefined && self !== globalThis) throw new TypeError("Illegal invocation");
+    };
+    const pending = new Map<number, () => void>();
+    const cleared: number[] = [];
+    let next = 0;
+    globalThis.setTimeout = function (this: unknown, fn: () => void) {
+      strict(this); pending.set(++next, fn); return next;
+    } as unknown as typeof setTimeout;
+    globalThis.clearTimeout = function (this: unknown, id: number) {
+      strict(this); cleared.push(id); pending.delete(id);
+    } as unknown as typeof clearTimeout;
+    try {
+      let runs = 0;
+      const trigger = createDebounce(() => { runs++; }, 300);
+      trigger(); trigger();
+      expect(cleared).toEqual([1]);
+      expect([...pending.keys()]).toEqual([2]);
+      pending.get(2)!();
+      expect(runs).toBe(1);
+    } finally {
+      globalThis.setTimeout = realSet;
+      globalThis.clearTimeout = realClear;
+    }
+  });
+
   test("6. lease_forced text skips null or broken conflict entries; a missing status shows as unknown", () => {
     expect(leaseEventText({ kind: "lease_forced", actor: "operator", data: { worker: "C", conflicts: [null, { ticket: "x" }, c("B")] } }))
       .toBe("C: forced past B's lease on t1");

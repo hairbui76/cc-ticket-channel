@@ -66,8 +66,12 @@ export function pillStatus(status) {
   return typeof status === "string" && status ? status : "unknown";
 }
 
-/** A trailing debounce: trigger() runs fn once, wait ms after the last call. timers can be replaced in tests. */
-export function createDebounce(fn, wait, timers = { set: setTimeout, clear: clearTimeout }) {
+/**
+ * A trailing debounce: trigger() runs fn once, wait ms after the last call. timers can be replaced in tests.
+ * The defaults wrap setTimeout and clearTimeout: called as timers.set(...) they would get `this` = timers,
+ * which browsers refuse ("Illegal invocation").
+ */
+export function createDebounce(fn, wait, timers = { set: (run, ms) => setTimeout(run, ms), clear: id => clearTimeout(id) }) {
   let timer = null;
   return () => {
     if (timer !== null) timers.clear(timer);
