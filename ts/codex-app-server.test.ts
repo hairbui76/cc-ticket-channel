@@ -111,6 +111,8 @@ describe("ask_master as App Server dynamic tools", () => {
     const [start] = requests("thread/start");
     expect(start.params.dynamicTools.map((tool: any) => tool.name)).toEqual(["ask_master", "check_answer"]);
     expect(start.params.dynamicTools[0]).toEqual({ name: "ask_master", description: TOOLS[0].description, inputSchema: TOOLS[0].inputSchema });
+    // The Codex path has no question limit of its own: the shared AskDesk's 2000 characters (ts/ask-bridge.ts), as the spec says.
+    expect(start.params.dynamicTools[0].inputSchema.properties.question.maxLength).toBe(2000);
     expect(start.params.config.mcp_servers).toBeUndefined();
   }, 20000);
 
