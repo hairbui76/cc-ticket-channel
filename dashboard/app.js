@@ -15,6 +15,7 @@ import {
 import { createLeasesUI } from "./leases.js"; // g8 leases
 import { createHomeUI } from "./home.js"; // g9 home
 import { createTicketsAdminUI, isFinished, needsAck } from "./tickets-admin.js"; // g10 admin
+import { createTiersUI } from "./tiers.js"; // g11 tiers
 
 const $ = id => document.getElementById(id);
 /** Duration for the table: "—" when the ticket never started. */
@@ -312,10 +313,15 @@ function fail(error) {
 const leasesUI = createLeasesUI({ h, $, api, toast, confirmDialog, go, name, absolute, timeElement, statusPill, fail, state,
   refreshOverview: () => refreshOverviewSoon(), reloadDetail: id => loadDetail(id),
   isAssigning: () => assigningTicket, setAssigning: busy => { assigningTicket = busy; updateTicketAssignment(); },
-  onAssigned: ticket => { $("ticket-dialog").close(); toast(`Assigned ${ticket.id} to ${name(ticket.worker)}`); loadOverview().catch(fail); go(`#tickets/${encodeURIComponent(ticket.id)}`); } });
+  onAssigned: ticket => { $("ticket-dialog").close(); toast(`Assigned ${ticket.id} to ${name(ticket.worker)}`); loadOverview().catch(fail); go(`#tickets/${encodeURIComponent(ticket.id)}`); },
+  assignExtras: worker => tiersUI.assignBody(worker) }); // g11 tiers: a lease follow-up keeps the tier
 // g10 admin: reassign and cancel a queued ticket, their event text and the stopped worker state live in tickets-admin.js.
 const adminUI = createTicketsAdminUI({ h, $, api, toast, confirmDialog, name, statusPill, fail, state, leasesUI,
   reloadDetail: id => loadDetail(id), refresh: () => Promise.all([loadOverview(), state.view === "tickets" ? loadTickets(true) : null]) });
+// g11 tiers: the tier, model and effort of a ticket (forms, list, detail), Settings → Model tiers and Usage by tier live in tiers.js.
+const tiersUI = createTiersUI({ h, $, api, toast, fail, name, state,
+  kindOf: id => actorTag(id, actorStatus(id), state.sessions.find(s => s.actor === id) ?? null).tag,
+  modelReport: id => modelConfigs.rows.get(id)?.reported ?? null, modelRows: () => [...modelConfigs.rows.values()] });
 // g9 home: the Overview token usage card, home links and theme-color live in home.js.
 const homeUI = createHomeUI({ h, svg, $, api, hideTooltip, visible: () => state.view === "overview" && !$("app").hidden });
 
@@ -452,6 +458,7 @@ function onEvent(event) {
     if (state.view === "history") renderHistory();
   }
   leasesUI.onEvent(event); // g8 leases
+  tiersUI.onEvent(event); // g11 tiers
 }
 
 function onMessage(message) {
@@ -562,6 +569,7 @@ async function refreshAll() {
   if (state.view === "history") tasks.push(loadHistory(true));
   if (state.view === "usage") tasks.push(loadTokens());
   if (state.view === "settings" && !$("settings-prices").hidden) tasks.push(loadTokenPrices());
+  else if (state.view === "settings" && !$("settings-tiers").hidden) tiersUI.showSettings(); // g11 tiers
   else if (state.view === "settings") {
     tasks.push(loadNotifications());
     if ($("notification-log").open) tasks.push(loadNotificationLog());
@@ -580,11 +588,13 @@ function route() {
   const [, ...rest] = location.hash.replace(/^#/, "").split("/");
   const argument = rest.length ? decodeURIComponent(rest.join("/")) : null;
   const prices = view === "settings" && argument === "prices";
-  if (state.view === "settings" && (view !== "settings" || prices)) leaveNotificationSettings();
+  const tiers = view === "settings" && argument === "tiers"; // g11 tiers
+  if (state.view === "settings" && (view !== "settings" || prices || tiers)) leaveNotificationSettings(); // g11 tiers
   if (state.view === "usage" && view !== "usage") { tokenView.request++; hideTooltip(); }
   $("settings-prices").hidden = !prices;
-  $("settings-notifications").hidden = prices;
-  for (const [id, selected] of [["settings-prices-link", prices], ["settings-notifications-link", !prices]]) {
+  $("settings-tiers").hidden = !tiers; // g11 tiers
+  $("settings-notifications").hidden = prices || tiers; // g11 tiers
+  for (const [id, selected] of [["settings-prices-link", prices], ["settings-tiers-link", tiers], ["settings-notifications-link", !prices && !tiers]]) { // g11 tiers
     if (selected) $(id).setAttribute("aria-current", "page");
     else $(id).removeAttribute("aria-current");
   }
@@ -616,6 +626,7 @@ function route() {
     loadTokens();
   } else if (state.view === "settings") {
     if (prices) { loadTokenPrices(); return; }
+    if (tiers) { tiersUI.showSettings(); return; } // g11 tiers
     if (notifications.data) renderTelegramPairing();
     loadNotifications();
     if ($("notification-log").open) loadNotificationLog();
@@ -835,6 +846,7 @@ function renderTickets() {
     return h("tr", { class: "selectable", "aria-selected": String(ticket.id === t.selected), onClick: open },
       h("td", { class: "cell-ticket" }, h("button", { class: "ticket-link", type: "button", text: ticket.id,
         dataset: { ticket: ticket.id }, onClick: event => { event.stopPropagation(); open(); } }),
+        tiersUI.listBits(ticket), // g11 tiers: the tier chip and "model · effort"
         h("span", { class: "summary", title: firstLine(ticket.body), text: firstLine(ticket.body) }),
         // Shown only as a card on phones, where the worker, assigned and duration columns are hidden.
         h("span", { class: "ticket-meta narrow-only", text: cardMeta({ ...ticket, worker: name(ticket.worker) }, relative) })),
@@ -928,6 +940,7 @@ function renderDetail() {
           ticket.created_at ? h("span", {}, "Assigned ", timeElement(ticket.created_at)) : h("span", { text: "Legacy ticket, no times" }))),
       h("button", { class: "button ghost small", type: "button", "aria-label": "Close details", text: "Close", onClick: () => go("#tickets") })),
     ticketTokenBreakdown(ticket.tokens),
+    tiersUI.detailSection(ticket), // g11 tiers: tier, model, effort and source
     leasesUI.ticketSection(ticket), // g8 leases
     h("section", {}, h("h4", { text: "Body" }), h("pre", { class: "box", text: ticket.body })),
     finished && (ticket.status !== "cancelled" || ticket.result) ? h("section", {}, h("h4", { text: "Result" }), h("pre", { class: "box", text: ticket.result ?? "(none)" })) : null, // g10 admin
@@ -942,7 +955,7 @@ function renderDetail() {
         : finished && ticket.acknowledged ? h("span", { class: "muted small" }, "Acknowledged ", timeElement(ticket.acked_at)) : null,
       ...adminUI.detailButtons(ticket), // g10 admin: Reassign… and Cancel ticket… on a queued ticket
       h("button", { class: "button small", type: "button", text: "Retry as new ticket",
-        onClick: () => openTicketDialog({ id: retryId(ticket.id), worker: ticket.worker, body: ticket.body }) }),
+        onClick: () => openTicketDialog({ id: retryId(ticket.id), worker: ticket.worker, body: ticket.body, tier: ticket.tier }) }), // g11 tiers: keep the tier
       h("button", { class: "button ghost small", type: "button", text: `Chat with ${name(ticket.worker)}`,
         onClick: () => go(`#chat/${encodeURIComponent(ticket.worker)}`) })),
     h("form", { class: "ticket-message", onSubmit: event => sendTicketMessage(event, ticket, body, send) },
@@ -1014,6 +1027,7 @@ function fillTicketAssignees() {
   }));
   picker.value = current;
   updateTicketAssignment();
+  tiersUI.refreshAssign(); // g11 tiers
 }
 
 function updateTicketAssignment() {
@@ -1031,7 +1045,7 @@ function updateTicketAssignment() {
   $("ticket-submit").disabled = assigningTicket || !canAssign(entry, force.checked);
 }
 
-function openTicketDialog({ id = "", worker = "", body = "" } = {}) {
+function openTicketDialog({ id = "", worker = "", body = "", tier = null } = {}) { // g11 tiers: tier
   assignmentConflict = null;
   $("ticket-force").checked = false;
   fillTicketAssignees();
@@ -1041,6 +1055,7 @@ function openTicketDialog({ id = "", worker = "", body = "" } = {}) {
   $("ticket-body").value = body;
   $("ticket-error").textContent = "";
   leasesUI.resetAssign(); // g8 leases
+  tiersUI.resetAssign({ tier }); // g11 tiers
   for (const field of ["ticket-id", "ticket-body"]) delete $(field).dataset.touched;
   updateBodyCount();
   updateTicketAssignment();
@@ -1084,7 +1099,8 @@ $("ticket-form").addEventListener("submit", async event => {
   updateTicketAssignment();
   let unavailableResponse = false;
   try {
-    const ticket = await api("/api/tickets", { method: "POST", body: { id, worker, body, ...(force ? { force: true } : {}), ...(paths ? { paths } : {}) } }); // g8 leases: paths
+    const ticket = await api("/api/tickets", { method: "POST", body: { id, worker, body, ...(force ? { force: true } : {}), ...(paths ? { paths } : {}),
+      ...tiersUI.assignBody(worker) } }); // g8 leases: paths; g11 tiers: tier, model, effort
     $("ticket-dialog").close();
     toast(`Assigned ${ticket.id} to ${name(ticket.worker)}`);
     loadOverview().catch(fail);
@@ -1567,7 +1583,7 @@ function modelConfigControls(id) {
 }
 
 /** The model note in a few words ("Model: Opus 5.5 · high · next ticket"); the title keeps the sentence. */
-const shortModelNote = label => label.replace(" · effort ", " · ").replace(/ · from the next ticket or chat$/, " · next ticket");
+const shortModelNote = label => label.replace(" · effort ", " · ").replace(/ · from the next ticket or chat( · set by master)?$/, " · next ticket$1"); // g11 tiers
 
 function updateModelOptions(select, options, selected, disabled) {
   const value = selected ?? "";
@@ -1599,7 +1615,7 @@ function updateModelConfig(controls, note, id) {
   const text = status.querySelector("[data-model-text]");
   const error = modelConfigs.errors.get(id) || (!entry && modelConfigs.loadError);
   const kind = error ? "error" : saving ? "pending" : entry?.status ?? "";
-  const label = error || (saving ? "Saving model settings…" : modelConfigStatus(entry));
+  const label = error || (saving ? "Saving model settings…" : modelConfigStatus(entry, state.overview?.workers?.find(worker => worker.id === id))); // g11 tiers: · set by master
   status.dataset.state = kind;
   status.title = label;
   status.querySelector(".model-config-icon").textContent = modelStatusIcons[kind] ?? "○";
@@ -1942,6 +1958,7 @@ function eventDetails(event) {
     case "assign_forced": return `Forced onto ${name(d.worker)} by ${name(d.by)}: ${d.reason}`;
     case "lease_forced": case "lease_released": return leasesUI.eventText(event); // g8 leases
     case "ticket_reassigned": case "ticket_cancelled": return adminUI.eventText(event); // g10 admin
+    case "model_tiers_set": return tiersUI.eventText(event); // g11 tiers
     case "claimed": case "acked": return "";
     default: return Object.keys(d).length ? JSON.stringify(d) : "";
   }
@@ -2598,12 +2615,12 @@ function renderTokenChart() {
 function renderTokenBreakdown() {
   const data = tokenView.breakdown;
   if (!data) return;
-  $("token-group-heading").textContent = { actor: "Worker", account: "Account", model: "Model" }[data.group];
+  $("token-group-heading").textContent = { actor: "Worker", account: "Account", model: "Model", tier: "Tier" }[data.group]; // g11 tiers
   $("token-total-heading").setAttribute("aria-sort", tokenView.ascending ? "ascending" : "descending");
   $("token-sort").textContent = tokenView.ascending ? "Total ↑" : "Total ↓";
   const rows = [...data.rows].sort((a, b) => tokenView.ascending ? a.total - b.total : b.total - a.total);
   $("token-breakdown-rows").replaceChildren(...(rows.length ? rows.map(row => h("tr", {},
-    h("th", { scope: "row", text: row.label ?? row.key ?? "Unknown" }),
+    h("th", { scope: "row", text: data.group === "tier" ? tiersUI.groupLabel(row) : row.label ?? row.key ?? "Unknown" }), // g11 tiers
     ...TOKEN_COLUMNS.map(([key]) => h("td", { class: "num", text: formatTokens(row[key]) })),
     h("td", { class: "num", text: tokenShare(row.total, data.totals.total) }),
     h("td", { class: "num" }, tokenMoneyNode(row.spent_usd)),

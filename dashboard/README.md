@@ -119,6 +119,15 @@ The code is in `home.js` and `home.css`; `app.js` mounts it with hooks marked `g
 
 The code is in `tickets-admin.js` and `tickets-admin.css`; `app.js` mounts it with hooks marked `g10 admin`. In the mock, `worker2-codex` is stopped and has the queued ticket `ingress-notes`. Reassign it to anyone but C to see a lease conflict. `ts/dashboard-tickets-admin.test.ts` checks the helpers and hooks.
 
+## Model tiers
+
+- **New ticket / Assign:** **Tier** is Worker default (nothing sent), S (docs, CSS, review), M (features and fixes) or L (integration, concurrency, migrations, review fixes). **Advanced** has Model and Effort selects filled from the chosen worker's model report; Effort lists only the chosen model's efforts, and never xhigh or max for a Codex worker. The preview below them ("→ claude-sonnet-5-5 · medium (tier S)") uses the saved tier mapping and the worker's kind. The request adds `tier`, `model` and `effort` only when chosen; a 400 shows the broker's error. Gemini and the coordinator have no tiers.
+- **Tickets:** the list shows a tier chip (S, M, L) and "model · effort" once a worker claimed the ticket. The detail's **Model** section shows the tier, model, effort and source ("from tier S", "explicit", "worker default").
+- **Settings → Model tiers** (`#settings/tiers`): Claude and Codex × S, M, L, each a model and an effort select (Codex without xhigh and max). **Save tiers** sends `PUT /api/model-tiers`; an error marks the named field. **Reset to defaults** fills the form with the defaults; save to apply them.
+- **Usage:** Group by **Tier** (S, M, L, Untiered and Chat/idle). **History:** `model_tiers_set`. **Worker cards:** the model note ends with "· set by master" when the coordinator made the last model change.
+
+The code is in `tiers.js` and `tiers.css`; `app.js`, `index.html`, `logic.js` and `leases.js` mount it with hooks marked `g11 tiers`. `tiers.js` keeps a copy of the constants and `effective()` from `ts/model-tiers.ts`, because the browser loads no TypeScript; `ts/dashboard-tiers.test.ts` compares the copy with that module when it is present. In the mock, C's model was last set by the coordinator, and the fixtures carry tiers (the first round of tickets has none).
+
 ## Run it against the mock server
 
 `dev/mock-server.mjs` implements the dashboard API with in-memory fixtures and serves this folder.
