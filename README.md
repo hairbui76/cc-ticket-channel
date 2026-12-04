@@ -113,6 +113,38 @@ The broker never gives new work to a worker that cannot do it. A worker is **una
 - **`assign_task`** refuses a new ticket for an unavailable worker with `409 worker unavailable: <reason>`. `force: true` assigns anyway and records an `assign_forced` event with who forced it; use it only on the operator's explicit instruction. Retries of an existing ticket and running tickets are not affected. Assigning to a worker that has never connected is refused too, unless forced.
 - **Dashboard.** Worker and Accounts cards show a badge ("Unavailable: out of credits", "Quota reached until 14:20") and the warnings. In the New ticket form an unavailable worker is greyed with its reason; choosing it offers **Send anyway**, which sends `force: true` (`POST /api/tickets`). Forced assignments appear as `assign_forced` in History.
 
+## Telegram notifications
+
+The broker can send a Telegram message when something needs your attention. You set it up in three steps:
+
+1. In Telegram, talk to [@BotFather](https://t.me/BotFather), send `/newbot` and copy the bot token it gives you.
+2. On the dashboard, open **Settings > Notifications** and paste the token. The broker checks it with Telegram (`getMe`) before saving it.
+3. Click **Connect Telegram** and press **Start** in the chat that opens. To notify a group instead, use the group link and pick the group. The bot answers "Connected to ticket broker". A link works once and expires after 10 minutes, and a new link replaces the previous one.
+
+You can connect several chats, remove one, and send a test message from the same page. The delivery log lists the last sends with their attempts and errors.
+
+| Event | Sent when | Default |
+|---|---|---|
+| `ticket_failed` | a ticket fails | on |
+| `operator_message` | a worker or the coordinator writes to you | on |
+| `worker_availability` | a worker becomes unavailable (out of credits, quota) | on |
+| `assign_forced` | a ticket is forced onto an unavailable worker | on |
+| `long_running` | a ticket runs longer than N minutes | on, 60 min |
+| `unacked_result` | a result waits for acknowledgement longer than N minutes | on, 30 min |
+| `worker_offline` | a worker stays offline for N minutes | on, 5 min |
+
+The same notice is sent at most once per 30 minutes (`cooldown_minutes`), and at most 20 notices go out per minute (`max_per_minute`); beyond that the broker sends one summary. Messages are plain text with a link to the ticket or chat on the dashboard when `serve` has `--public-url`.
+
+The broker reads Telegram's updates only while a connect link is active (long polling, no webhook), so it does not compete with other programs that use the same bot the rest of the time. Sends are retried (network errors, 5xx, 429 with its `retry_after`) up to 4 times and never hold up a ticket operation. A chat that blocked or removed the bot shows up as the page's last error.
+
+**From a file instead.** `serve --telegram-config FILE` (or `TICKET_TELEGRAM_CONFIG`) reads the token, the chats and optionally the settings from a JSON file. The dashboard shows what the file sets but cannot change it; it can still connect more chats, and it edits the settings when the file has none. The file must be readable by its owner only (`chmod 600`), or the broker refuses to start. If Telegram rejects the token, the broker logs it and keeps serving.
+
+```json
+{ "bot_token": "123456789:AAH...", "chat_ids": [123456789, -1001234567890], "settings": { "cooldown_minutes": 15 } }
+```
+
+**Privacy.** The bot token stays on the server: the dashboard shows only its last 4 characters, and it never appears in logs, events or the delivery log. The notification texts (ticket IDs, worker names, the first words of a failure or a message) go to Telegram's servers.
+
 ## Remote MCP endpoint
 
 The broker can also serve MCP itself at `https://<host>/mcp` (Streamable HTTP, JSON responses). Clients connect by URL and install nothing locally. Start `serve` with `--public-url https://<host>` to enable the built-in OAuth server. Without that flag, `/mcp` accepts static bearer tokens only.

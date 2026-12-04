@@ -109,6 +109,38 @@ Broker không bao giờ giao việc mới cho worker không làm được. Một
 - **`assign_task`** từ chối ticket mới cho worker không sẵn sàng với `409 worker unavailable: <reason>`. `force: true` vẫn giao và ghi sự kiện `assign_forced` kèm người đã ép; chỉ dùng khi operator yêu cầu rõ ràng. Giao lại ticket đã có và ticket đang chạy không bị ảnh hưởng. Giao cho worker chưa từng kết nối cũng bị từ chối, trừ khi ép.
 - **Dashboard.** Thẻ worker và thẻ Accounts hiện nhãn ("Unavailable: out of credits", "Quota reached until 14:20") và các cảnh báo. Trong form New ticket, worker không sẵn sàng bị làm mờ kèm lý do; chọn nó sẽ hiện **Send anyway**, gửi `force: true` (`POST /api/tickets`). Các lần ép giao hiện là `assign_forced` trong History.
 
+## Thông báo Telegram
+
+Broker có thể gửi tin nhắn Telegram khi có việc cần bạn chú ý. Cài đặt gồm ba bước:
+
+1. Trên Telegram, nhắn [@BotFather](https://t.me/BotFather), gửi `/newbot` và sao chép bot token nó đưa.
+2. Trên dashboard, mở **Settings > Notifications** và dán token. Broker kiểm tra token với Telegram (`getMe`) rồi mới lưu.
+3. Bấm **Connect Telegram** rồi bấm **Start** trong cuộc trò chuyện vừa mở. Muốn gửi vào một nhóm thì dùng link nhóm và chọn nhóm. Bot trả lời "Connected to ticket broker". Mỗi link dùng được một lần, hết hạn sau 10 phút, và link mới thay cho link cũ.
+
+Trên cùng trang đó bạn có thể kết nối nhiều chat, gỡ một chat và gửi tin thử. Nhật ký gửi liệt kê các lần gửi gần đây, số lần thử và lỗi.
+
+| Sự kiện | Gửi khi | Mặc định |
+|---|---|---|
+| `ticket_failed` | một ticket thất bại | bật |
+| `operator_message` | một worker hoặc coordinator nhắn cho bạn | bật |
+| `worker_availability` | một worker không sẵn sàng nữa (hết credit, hết quota) | bật |
+| `assign_forced` | một ticket bị ép giao cho worker không sẵn sàng | bật |
+| `long_running` | một ticket chạy quá N phút | bật, 60 phút |
+| `unacked_result` | một kết quả chờ xác nhận quá N phút | bật, 30 phút |
+| `worker_offline` | một worker offline liên tục N phút | bật, 5 phút |
+
+Cùng một thông báo chỉ được gửi tối đa một lần mỗi 30 phút (`cooldown_minutes`), và mỗi phút gửi tối đa 20 thông báo (`max_per_minute`); vượt quá thì broker gửi một tin tóm tắt. Tin nhắn là văn bản thuần, kèm link tới ticket hoặc chat trên dashboard khi `serve` có `--public-url`.
+
+Broker chỉ đọc update của Telegram khi đang có link kết nối còn hạn (long polling, không dùng webhook), nên lúc khác nó không tranh với chương trình khác dùng cùng bot. Việc gửi được thử lại (lỗi mạng, 5xx, 429 theo `retry_after`) tối đa 4 lần và không bao giờ làm chậm thao tác ticket. Chat nào chặn hoặc gỡ bot sẽ hiện ở mục lỗi gần nhất của trang.
+
+**Dùng file cấu hình.** `serve --telegram-config FILE` (hoặc `TICKET_TELEGRAM_CONFIG`) đọc token, danh sách chat và (tùy chọn) cài đặt từ một file JSON. Dashboard hiển thị nhưng không sửa được những gì file đặt; vẫn kết nối thêm chat được, và sửa được cài đặt khi file không có mục `settings`. File chỉ được để chủ sở hữu đọc (`chmod 600`), nếu không broker từ chối khởi động. Nếu Telegram từ chối token, broker ghi log và vẫn tiếp tục chạy.
+
+```json
+{ "bot_token": "123456789:AAH...", "chat_ids": [123456789, -1001234567890], "settings": { "cooldown_minutes": 15 } }
+```
+
+**Quyền riêng tư.** Bot token chỉ nằm trên server: dashboard chỉ hiện 4 ký tự cuối, và token không bao giờ xuất hiện trong log, event hay nhật ký gửi. Nội dung thông báo (ID ticket, tên worker, vài chữ đầu của lỗi hoặc tin nhắn) được gửi tới máy chủ Telegram.
+
 ## Endpoint MCP từ xa
 
 Broker cũng có thể tự làm MCP server tại `https://<host>/mcp` (Streamable HTTP, trả JSON). Client kết nối bằng URL và không cần cài gì trên máy. Chạy `serve` với `--public-url https://<host>` để bật máy chủ OAuth tích hợp. Không có cờ này, `/mcp` chỉ nhận bearer token tĩnh.
