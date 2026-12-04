@@ -1070,6 +1070,22 @@ describe("availability", () => {
   });
 });
 
+/** The next event matching `match`, skipping replays of other tests' tickets. */
+async function nextWhere(w: Watch, match: (event: any) => boolean, ms = 3000) {
+  const end = Date.now() + ms;
+  while (true) {
+    const event = await w.next(Math.max(50, end - Date.now()));
+    if (match(event)) return event;
+  }
+}
+/** After `ms`, nothing of this kind arrived (other events, such as replays, are drained). */
+async function noneOfKind(w: Watch, kind: string, ms = 300) {
+  await Bun.sleep(ms);
+  const seen: any[] = [];
+  while (true) { try { seen.push(await w.next(20)); } catch { break; } }
+  expect(seen.filter(event => event.kind === kind)).toEqual([]);
+}
+
 describe("gemini workers", () => {
   test("gemini-worker pins kind gemini, shows client gemini-worker, gets stop events and is reset like Codex", async () => {
     await present("B", "C");
@@ -1080,10 +1096,10 @@ describe("gemini workers", () => {
     expect(overview).toMatchObject({ client: "gemini-worker", session: { kind: "gemini" } });
     expect((await api("GET", "/api/conversations")).find((c: any) => c.peer === "D").client).toBe("gemini-worker");
     await tool("A", "assign_task", { id: "gm-1", worker: "D", body: "x" });
-    expect(await gemini.next()).toMatchObject({ kind: "assigned", id: "gm-1" });
+    await nextWhere(gemini, event => event.kind === "assigned" && event.id === "gm-1");
     await tool("D", "claim_task", { id: "gm-1" });
     expect(await api("POST", "/api/workers/D/stop", { ticket_id: "gm-1" })).toEqual({ ok: true, delivered: "stop" });
-    expect(await gemini.next()).toEqual({ kind: "stop", ticket_id: "gm-1", message_id: null });
+    expect(await nextWhere(gemini, event => event.kind === "stop")).toEqual({ kind: "stop", ticket_id: "gm-1", message_id: null });
     // No operator message was written for the stop, only the note for A.
     expect((await api("GET", "/api/tickets/gm-1")).messages.map((m: any) => m.kind)).toEqual(["note"]);
     // A presence row records the client.
@@ -1102,6 +1118,8 @@ describe("gemini workers", () => {
 
   test("a Gemini usage report: source gemini, no windows, tokens and blocked; availability follows", async () => {
     await present("D");
+    // Earlier tests leave D a report with a later observed_at, which would win over these.
+    await sql`DELETE FROM actor_usage WHERE actor='D'`;
     const post = (body: Record<string, unknown>) => fetch(base + "/v1/usage", { method: "POST", body: JSON.stringify(body), headers: {
       authorization: "Bearer " + tokens.D, "x-ticket-session": sessions.D, "x-ticket-client": "gemini-worker", "content-type": "application/json" } });
     const at = (ms: number) => new Date(Date.now() + ms).toISOString();
@@ -1120,6 +1138,7 @@ describe("gemini workers", () => {
     expect((await post({ ...body, observed_at: at(3000) })).status).toBe(200);
     expect((await tool("A", "list_workers")).workers.find((w: any) => w.id === "D").available).toBe(true);
     expect((await post({ ...body, observed_at: at(4000), source: "gemini-cli" })).status).toBe(400);
+    await sql`DELETE FROM actor_usage WHERE actor='D'`;
   });
 });
 
@@ -1197,14 +1216,14 @@ describe("model config", () => {
     const set = await put("B", { model: "opus", effort: "high" });
     expect(set).toMatchObject({ actor: "B", kind: "channel", desired: { model: "opus", effort: "high" }, status: "pending",
       reported: { current: { model: "sonnet", effort: "low" }, applies: "next_turn" } });
-    const pushed = await b.next();
+    const pushed = await nextWhere(b, event => event.kind === "model_config");
     expect(pushed).toEqual({ kind: "model_config", model: "opus", effort: "high", request_id: expect.any(String) });
     const [row] = await sql`SELECT * FROM model_config_desired WHERE actor='B'`;
     expect(row).toMatchObject({ model: "opus", effort: "high", request_id: pushed.request_id, updated_by: "operator" });
     const [audit] = (await api("GET", "/api/events?kind=model_config_set&limit=1")).events;
     expect(audit).toMatchObject({ actor: "operator", ticket_id: null, data: { actor: "B", model: "opus", effort: "high", by: "operator" } });
     await put("C", { model: "opus", effort: null });
-    await c.none();
+    await noneOfKind(c, "model_config");
     expect((await views()).C.status).toBe("unsupported");
     // The client applies it and reports back.
     await post("B", reportBody({ current: { model: "opus", effort: "high" }, applied_request_id: pushed.request_id }));
@@ -1213,16 +1232,16 @@ describe("model config", () => {
     await b.close();
     await c.close();
     const b2 = await watch("B", "claude-channel", CAPABLE);
-    expect(await b2.next()).toEqual({ kind: "model_config", model: "opus", effort: "high", request_id: pushed.request_id });
+    expect(await nextWhere(b2, event => event.kind === "model_config")).toEqual({ kind: "model_config", model: "opus", effort: "high", request_id: pushed.request_id });
     const c2 = await watch("C", "codex-worker");
-    await c2.none();
+    await noneOfKind(c2, "model_config");
     // Clearing the override (both null) pushes nulls and removes the desired config.
     const cleared = await put("B", { model: null, effort: null });
     expect(cleared).toMatchObject({ desired: null, status: "in_sync" });
-    expect(await b2.next()).toEqual({ kind: "model_config", model: null, effort: null, request_id: expect.any(String) });
+    expect(await nextWhere(b2, event => event.kind === "model_config")).toEqual({ kind: "model_config", model: null, effort: null, request_id: expect.any(String) });
     await b2.close();
     const b3 = await watch("B", "claude-channel", CAPABLE);
-    await b3.none();
+    await noneOfKind(b3, "model_config");
     await b3.close();
     await c2.close();
   });
@@ -1235,13 +1254,13 @@ describe("model config", () => {
     expect(v.B.status).toBe("offline");
     expect(v.C).toEqual({ actor: "C", kind: null, desired: null, reported: null, status: "offline" });
     const b = await watch("B", "claude-channel", CAPABLE);
-    expect((await b.next()).kind).toBe("model_config");
+    await nextWhere(b, event => event.kind === "model_config");
     const d = await watch("D", "claude-channel", CAPABLE);
     const c = await watch("C", "claude-channel");
     v = await views();
     expect([v.B.status, v.C.status, v.D.status]).toEqual(["pending", "unsupported", "in_sync"]);
     await put("D", { model: "opus", effort: "high" });
-    expect((await d.next()).kind).toBe("model_config");
+    await nextWhere(d, event => event.kind === "model_config");
     expect((await views()).D.status).toBe("pending");
     // Claude saves it but runs it only in a new session: restart.
     await post("D", reportBody({ applies: "restart", current: { model: "opus", effort: "high" } }));
@@ -1269,9 +1288,7 @@ describe("model config", () => {
     await post("A", reportBody({ applies: "restart", current: { model: "sonnet", effort: null } }));
     await put("A", { model: "opus", effort: "high" });
     // A's socket first replays earlier unacknowledged results; the push follows them.
-    let event = await a.next();
-    while (event.kind !== "model_config") event = await a.next();
-    expect(event).toMatchObject({ model: "opus", effort: "high" });
+    expect(await nextWhere(a, event => event.kind === "model_config")).toMatchObject({ model: "opus", effort: "high" });
     expect((await views()).A).toMatchObject({ kind: "channel", status: "pending" });
     await a.close();
   });
