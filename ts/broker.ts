@@ -158,6 +158,8 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
 }
 
 const [command, ...args] = Bun.argv.slice(2);
+// rename-actor parses its own options and runs alone (ts/rename-actor.ts).
+if (command === "rename-actor") process.exit(await (await import("./rename-actor")).main(args));
 const { values } = parseArgs({ args, options: {
   keys: { type: "string" }, worker: { type: "string", multiple: true },
   "oauth-config": { type: "string" }, "database-url-file": { type: "string" }, db: { type: "string" },
