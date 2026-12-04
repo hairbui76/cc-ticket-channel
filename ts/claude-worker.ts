@@ -19,6 +19,11 @@
 // (EXIT_SANDBOX_UNAVAILABLE) when it does not work. Only --no-sandbox or TICKET_CLAUDE_SANDBOX=off run
 // sessions unsandboxed: then every session logs a WARNING, the model-config report carries
 // sandbox "off" with sandbox_by, and one chat reply per start tells the operator.
+// Goal 12 (per-ticket model tiers): the worker declares the "ticket-model" capability; a claim answer's
+// run {model, effort, tier, source} gives that ticket's fresh session --model and --effort (a null
+// field: the worker's default). The default itself (desired) never changes, and the session's init line
+// does not update the reported model while such an override runs. finish_task reports what ran: the
+// init line's model and the effort the session was given.
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -77,6 +82,8 @@ const STOPPED = "worker stopped";
 
 type SessionEnd = "reset" | "pinned";
 type Job = { id: string; process?: ClaudeSession; stop: boolean; timedOut: boolean; ended?: SessionEnd };
+/** What a session starts with: model and effort (null: Claude Code's own default) and whether a ticket's run set them. */
+type SessionModel = { model: string | null; effort: string | null; override: boolean };
 type Chat = { process: ClaudeSession; timer?: ReturnType<typeof setTimeout> };
 
 const report = (message: string) => console.error(`[ticket-claude] ${message}`);
@@ -84,6 +91,8 @@ const report = (message: string) => console.error(`[ticket-claude] ${message}`);
 class ClaudeSession extends ClaudeProcess {
   private readonly tree: ProcTree;
   private stopping?: Promise<Exit>;
+  /** The model its system/init line names (what really runs), once seen. */
+  initModel?: string;
 
   constructor(sessionId: string, command: string, args: string[], cwd: string, env: Record<string, string>) {
     const tree = new ProcTree(() => report("Some Claude session processes are still present after SIGKILL."), sessionId);
@@ -168,6 +177,38 @@ export function sandboxPreflight(options: Pick<Options, "claude" | "sandbox" | "
   const claude = existsSync(options.claude) ? realpathSync(options.claude) : options.claude;
   const hidden = [...layout.maskedDirs, ...layout.maskedFiles].find(mask => within(claude, mask) || within(options.claude, mask));
   return hidden ? `the Claude CLI ${options.claude} lies inside the hidden path ${hidden}` : undefined;
+}
+
+/** The X-Ticket-Capabilities this worker declares, on its watcher's upgrade and on its requests. */
+export const CAPABILITIES = "usage-refresh, model-config, ticket-model";
+
+const runText = (value: unknown) => typeof value === "string" && /^[A-Za-z0-9][\x20-\x7e]{0,99}$/.test(value) ? value : null;
+
+/**
+ * A ticket's session model from the claim answer's run (Goal 12) and the worker's default. A missing
+ * or null run (an older broker, or nothing to change) and a null field keep the default. A field the
+ * worker cannot use falls back to the default and is named in `ignored`: a model that is not one of
+ * `models` (this worker's report), an effort that the chosen model does not offer. The override flag
+ * says a run field was applied, so the default model is not learned from this session.
+ */
+export function ticketSessionModel(run: unknown, defaults: { model: string | null; effort: string | null },
+                                   models: readonly ModelOption[]): SessionModel & { ignored: string[] } {
+  const ignored: string[] = [];
+  if (!isObject(run)) return { ...defaults, override: false, ignored };
+  let model = defaults.model, effort = defaults.effort, override = false;
+  if (run.model !== undefined && run.model !== null) {
+    const value = runText(run.model);
+    if (value !== null && models.some(entry => entry.id === value)) [model, override] = [value, true];
+    else ignored.push("model");
+  }
+  if (run.effort !== undefined && run.effort !== null) {
+    const value = runText(run.effort);
+    const offered = model === null ? models.some(entry => entry.efforts.includes(value ?? ""))
+      : !!models.find(entry => entry.id === model)?.efforts.includes(value ?? "");
+    if (value !== null && offered) [effort, override] = [value, true];
+    else ignored.push("effort");
+  }
+  return { model, effort, override, ignored };
 }
 
 /** Subscription unless Claude Code runs on an API key (ANTHROPIC_API_KEY). */
@@ -291,7 +332,7 @@ export class Worker {
 
   private headers() {
     return { Authorization: "Bearer " + this.options.key, "X-Ticket-Actor": this.options.actor,
-      "X-Ticket-Client": CLIENT, "X-Ticket-Session": SESSION_ID };
+      "X-Ticket-Client": CLIENT, "X-Ticket-Session": SESSION_ID, "X-Ticket-Capabilities": CAPABILITIES };
   }
 
   /** A broker tool call, retried on network and server errors until the worker is told to quit. */
@@ -344,9 +385,12 @@ export class Worker {
     return this.operation("reply", ticket ? { body, ticket_id: ticket } : { body }, this.stopping).then(() => {});
   }
 
-  private async finish(id: string, status: "done" | "failed", result: string) {
+  /** finish_task; ran: the model and effort that really ran (Goal 12), each sent when known. */
+  private async finish(id: string, status: "done" | "failed", result: string,
+                       ran: { model: string | null; effort: string | null } = { model: null, effort: null }) {
     const text = Array.from(result.trim() || (status === "done" ? "Done." : "Failed.")).slice(0, 12000).join("");
-    await this.operation("finish_task", { id, status, result: text }, this.stopping);
+    await this.operation("finish_task", { id, status, result: text,
+      ...(ran.model ? { model: ran.model } : {}), ...(ran.effort ? { effort: ran.effort } : {}) }, this.stopping);
     report(`Reported ticket ${id} as ${status}`);
   }
 
@@ -404,12 +448,13 @@ export class Worker {
   }
 
   /**
-   * Start a fresh session; ticket null for chat. Its tokens, usage and cost flow to the broker. Throws
-   * when the sandbox cannot be set up for it (sandboxArgs).
+   * Start a fresh session; ticket null for chat. It starts with the worker's default model and effort,
+   * or a ticket's (Goal 12 run). Its tokens, usage and cost flow to the broker. Throws when the sandbox
+   * cannot be set up for it (sandboxArgs).
    */
-  private startSession(ticket: string | null): ClaudeSession {
+  private startSession(ticket: string | null, spec: SessionModel = { ...this.desired, override: false }): ClaudeSession {
     const sessionId = randomUUID();
-    const args = headlessArgs({ sessionId, model: this.desired.model, effort: this.desired.effort, extra: this.options.extra });
+    const args = headlessArgs({ sessionId, model: spec.model, effort: spec.effort, extra: this.options.extra });
     const spawn = sessionCommand(this.options, args, this.env);
     if (!this.options.sandbox.enabled) {
       report(`WARNING: Claude session ${sessionId} runs WITHOUT the sandbox (${switchName(this.options.sandbox)}): it sees the whole home directory.`);
@@ -421,9 +466,13 @@ export class Worker {
       for (const event of remainderEvents(process.results.at(-1)?.modelUsage, reported, sessionId, ticket)) this.tokens.enqueue(event);
     });
     process.onLine = line => {
-      if (line.type === "system" && line.subtype === "init" && typeof line.model === "string" && line.model !== this.lastModel) {
-        this.lastModel = line.model;
-        this.reportModels();
+      if (line.type === "system" && line.subtype === "init" && typeof line.model === "string") {
+        process.initModel = line.model;
+        // A ticket's own model (Goal 12 run) is not the worker's default: report nothing from it.
+        if (!spec.override && line.model !== this.lastModel) {
+          this.lastModel = line.model;
+          this.reportModels();
+        }
       }
       if (line.type === "rate_limit_event" && this.usage.rateLimit(line.rate_limit_info)) this.reportUsage(true);
       if (line.type === "assistant" && line.error) {
@@ -458,14 +507,17 @@ export class Worker {
       cached_input: null, cache_creation: null, output: null, reasoning: null, cost_usd: (micros - last) / 1_000_000, ticket_id: ticket });
   }
 
-  /** Runs one ticket in its own session and reports it. */
-  private async runTicket(id: string, body: string) {
+  /** Runs one ticket in its own session and reports it; run is the claim answer's (Goal 12; absent from older brokers). */
+  private async runTicket(id: string, body: string, run?: unknown) {
     const job: Job = { id, stop: false, timedOut: false };
     this.job = job;
     this.dropChat("a ticket started");
+    const spec = ticketSessionModel(run, this.desired, this.models);
+    if (spec.ignored.length) report(`Ticket ${id}: ignoring the broker's ${spec.ignored.join(" and ")} for this ticket; using the default`);
+    if (spec.override) report(`Ticket ${id} runs with model ${spec.model ?? "default"}, effort ${spec.effort ?? "default"}`);
     let process: ClaudeSession;
     try {
-      process = this.startSession(id);
+      process = this.startSession(id, spec);
     } catch (error) {
       this.job = undefined;
       const reason = error instanceof Error ? error.message : "error";
@@ -488,24 +540,26 @@ export class Worker {
     finally { clearTimeout(timer); await process.cleanup(); }
     this.job = undefined;
     const last = process.results.at(-1);
+    // What really ran: the init line's model (else the one it was given) and the effort it was given.
+    const ran = { model: process.initModel ?? spec.model, effort: spec.effort };
     if (job.ended) {
       report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
     } else if (this.stopping && job.stop) {
-      await this.finish(id, "failed", STOPPED);
+      await this.finish(id, "failed", STOPPED, ran);
     } else if (job.stop) {
-      await this.finish(id, "failed", "Stopped by operator");
+      await this.finish(id, "failed", "Stopped by operator", ran);
       await this.reply(`Stopped ticket ${id}: its Claude session was cancelled and the ticket reported as failed.`, id);
     } else if (job.timedOut) {
       await this.finish(id, "failed", `Timed out after ${this.options.timeout} s; the Claude session was killed. `
-        + "Inspect the workspace before retrying.");
+        + "Inspect the workspace before retrying.", ran);
     } else if (last && !last.isError) {
-      await this.finish(id, "done", last.text);
+      await this.finish(id, "done", last.text, ran);
     } else if (last) {
       await this.finish(id, "failed", `Claude Code error${last.apiError ? ` (${last.apiError})` : ""}: ${last.text || "no result"}. `
-        + "Inspect the workspace before retrying.");
+        + "Inspect the workspace before retrying.", ran);
     } else {
       await this.finish(id, "failed", `Claude Code exited (${exit.signal ?? `code ${exit.code}`}) without a result. `
-        + "Inspect the workspace before retrying.");
+        + "Inspect the workspace before retrying.", ran);
     }
   }
 
@@ -523,7 +577,7 @@ export class Worker {
           await this.finish(id, "failed", STOPPED);
           break;
         }
-        await this.runTicket(id, claim.body);
+        await this.runTicket(id, claim.body, claim.run);
       } catch (error) {
         if (this.signal.aborted) break;
         report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);
@@ -641,7 +695,7 @@ export class Worker {
     const socketPath = this.options.socket;
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(url, {
-        headers: { ...this.headers(), "X-Ticket-Capabilities": "usage-refresh, model-config",
+        headers: { ...this.headers(),
           ...this.options.account ? { "X-Ticket-Account": this.options.account } : {} },
         handshakeTimeout: 15000, maxPayload: 65536,
         ...(socketPath ? { createConnection: () => createConnection(socketPath) } : {}),

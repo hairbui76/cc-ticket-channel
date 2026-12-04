@@ -12,7 +12,7 @@ import { statSync } from "node:fs";
 import { ClaudeUsage, GENERATED_SETTINGS, type Totals, addTotals, agentsJson, claudeModels, classifyClaudeError, headlessArgs,
   prepareClaudeHome, rateLimitWindows, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
 import { CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, sandboxArgs, sessionEnvAllow } from "./claude-sandbox";
-import { sandboxReport, sessionCommand, sessionEnv } from "./claude-worker";
+import { CAPABILITIES, sandboxReport, sessionCommand, sessionEnv, ticketSessionModel } from "./claude-worker";
 
 const root = join(import.meta.dir, "..");
 // Fixtures live in the worktree, not /tmp: /tmp is an empty tmpfs inside the sandbox (.gitignore'd).
@@ -307,8 +307,10 @@ describe("claude worker", () => {
     expect(existsSync(join(dir, "state", "claude-worker-home", ".credentials.json"))).toBe(false);
     const ws = broker.connections[0].headers;
     expect(ws).toMatchObject({ "x-ticket-client": "claude-worker", "x-ticket-account": "claude@example.test",
-      "x-ticket-capabilities": "usage-refresh, model-config" });
+      "x-ticket-capabilities": "usage-refresh, model-config, ticket-model" });
     for (const call of broker.calls) expect(call.headers["x-ticket-session"]).toBe(ws["x-ticket-session"]);
+    // Goal 12: the tool calls declare ticket-model too (the broker reads it on the request or the upgrade).
+    for (const call of broker.calls) expect(call.headers["x-ticket-capabilities"]).toBe(CAPABILITIES);
   }, 40000);
 
   test("model config: reported with the subagents; a pushed model and effort start the next session", async () => {
@@ -587,6 +589,105 @@ describe("claude worker", () => {
   }, 40000);
 });
 
+/** The fake broker answers claim_task with these runs (Goal 12), per ticket; a ticket not listed gets no run key (an older broker). */
+function claimRuns(broker: FakeBroker, runs: Record<string, unknown>) {
+  const answer = (broker as any).answer.bind(broker) as (tool: string, body: Record<string, unknown>) => Record<string, unknown>;
+  (broker as any).answer = (tool: string, body: Record<string, unknown>) => {
+    const result = answer(tool, body);
+    if (tool === "claim_task" && result.claimed_now === true && Object.hasOwn(runs, String(body.id))) result.run = runs[String(body.id)];
+    return result;
+  };
+}
+const flagOf = (args: string[], flag: string) => args.includes(flag) ? args[args.indexOf(flag) + 1] : null;
+
+describe("claude worker: per-ticket model (Goal 12)", () => {
+  test("ticketSessionModel: run fields override the default one by one; null, missing or unusable fields keep it", () => {
+    const models = claudeModels();
+    const defaults = { model: "sonnet", effort: "low" };
+    expect(ticketSessionModel(undefined, defaults, models)).toEqual({ ...defaults, override: false, ignored: [] });
+    expect(ticketSessionModel(null, defaults, models)).toEqual({ ...defaults, override: false, ignored: [] });
+    expect(ticketSessionModel({ model: null, effort: null, tier: null, source: "default" }, defaults, models))
+      .toEqual({ ...defaults, override: false, ignored: [] });
+    expect(ticketSessionModel({ model: "claude-opus-5-5", effort: "xhigh", tier: "L", source: "tier" }, defaults, models))
+      .toEqual({ model: "claude-opus-5-5", effort: "xhigh", override: true, ignored: [] });
+    expect(ticketSessionModel({ model: null, effort: "high", tier: "M", source: "tier" }, defaults, models))
+      .toEqual({ model: "sonnet", effort: "high", override: true, ignored: [] });
+    expect(ticketSessionModel({ model: "claude-opus-5-5", effort: null }, { model: null, effort: null }, models))
+      .toEqual({ model: "claude-opus-5-5", effort: null, override: true, ignored: [] });
+    // Unusable: an unknown model, argv-like or non-text values, an effort the model does not offer.
+    expect(ticketSessionModel({ model: "gpt-9", effort: "high" }, defaults, models))
+      .toEqual({ model: "sonnet", effort: "high", override: true, ignored: ["model"] });
+    expect(ticketSessionModel({ model: "--dangerously-skip-permissions", effort: "-x" }, defaults, models))
+      .toEqual({ ...defaults, override: false, ignored: ["model", "effort"] });
+    expect(ticketSessionModel({ model: 7, effort: ["high"] }, defaults, models)).toEqual({ ...defaults, override: false, ignored: ["model", "effort"] });
+    expect(ticketSessionModel({ model: "claude-haiku-4-5", effort: "high" }, defaults, models))
+      .toEqual({ model: "claude-haiku-4-5", effort: "low", override: true, ignored: ["effort"] });
+    expect(ticketSessionModel({ effort: "max" }, defaults, models)).toEqual({ ...defaults, override: false, ignored: ["effort"] });
+    expect(ticketSessionModel({ effort: "max" }, { model: null, effort: null }, models)).toEqual({ model: null, effort: null, override: false, ignored: ["effort"] });
+  });
+
+  test("a run override reaches the sandboxed session's argv; the init line does not become the default; finish reports what ran", async () => {
+    const { broker, logged, start, finished } = setup();
+    claimRuns(broker, { r1: { model: "claude-sonnet-5-5", effort: "xhigh", tier: "L", source: "explicit" } });
+    start();
+    await broker.connected();
+    await broker.until(() => broker.modelConfigs.length > 0);
+    broker.assign("B", "r1", "with a run");
+    expect(await finished("r1")).toMatchObject({ status: "done", result: "Done: with a run", model: "claude-sonnet-5-5", effort: "xhigh" });
+    const [first] = logged("start");
+    // The session ran inside bwrap (its own pid namespace) and got the flags unchanged, after its own.
+    expect(first.pidns).not.toBe(ownPidns);
+    expect([flagOf(first.args!, "--model"), flagOf(first.args!, "--effort")]).toEqual(["claude-sonnet-5-5", "xhigh"]);
+    expect(first.args!.indexOf("--model")).toBeGreaterThan(first.args!.indexOf("--session-id"));
+    expect(first.args!.indexOf("--model")).toBeLessThan(first.args!.indexOf("--dangerously-skip-permissions"));
+    // The default is unchanged: no report names the ticket's model, the last still says null/null.
+    await Bun.sleep(300);
+    for (const report of broker.modelConfigs) expect(report.body.current).toEqual({ model: null, effort: null });
+    // The next ticket, without a run (as from an older broker), uses the default: no flags; its init
+    // line is the default's model, which the report learns as before.
+    broker.assign("B", "r2", "no run");
+    expect(await finished("r2")).toMatchObject({ status: "done", model: "claude-opus-5-5" });
+    expect((await finished("r2")).effort).toBeUndefined();
+    const second = logged("start")[1];
+    expect([flagOf(second.args!, "--model"), flagOf(second.args!, "--effort")]).toEqual([null, null]);
+    await broker.until(() => (broker.modelConfigs.at(-1)!.body.current as any).model === "claude-opus-5-5");
+    expect(broker.modelConfigs.at(-1)!.body.current).toEqual({ model: "claude-opus-5-5", effort: null });
+  }, 40000);
+
+  test("with a pushed default: run fields override per ticket, null fields keep the default, the default never changes", async () => {
+    const { broker, logged, start, finished } = setup();
+    claimRuns(broker, {
+      p1: { model: "claude-opus-5-5", effort: "high", tier: "L", source: "tier" },
+      p3: { model: null, effort: "medium", tier: "S", source: "tier" },
+      p4: null,
+      p5: { model: "gpt-9", effort: null, tier: null, source: "explicit" },
+    });
+    start();
+    await broker.connected();
+    const request_id = crypto.randomUUID();
+    broker.push({ kind: "model_config", model: "sonnet", effort: "low", request_id });
+    await broker.until(() => broker.modelConfigs.some(r => r.body.applied_request_id === request_id));
+    const reportsBefore = broker.modelConfigs.length;
+    const run = async (id: string) => {
+      broker.assign("B", id, id);
+      const body = await finished(id);
+      const entry = logged("start").at(-1)!;
+      return { finish: { model: body.model, effort: body.effort }, flags: [flagOf(entry.args!, "--model"), flagOf(entry.args!, "--effort")] };
+    };
+    // p1: the tier's model and effort; p2: no run key (an older broker): the default; p3: a null model
+    // keeps the default model; p4: run null; p5: a model this worker does not report is ignored.
+    expect(await run("p1")).toEqual({ flags: ["claude-opus-5-5", "high"], finish: { model: "claude-opus-5-5", effort: "high" } });
+    expect(await run("p2")).toEqual({ flags: ["sonnet", "low"], finish: { model: "claude-sonnet-5-5", effort: "low" } });
+    expect(await run("p3")).toEqual({ flags: ["sonnet", "medium"], finish: { model: "claude-sonnet-5-5", effort: "medium" } });
+    expect(await run("p4")).toEqual({ flags: ["sonnet", "low"], finish: { model: "claude-sonnet-5-5", effort: "low" } });
+    expect(await run("p5")).toEqual({ flags: ["sonnet", "low"], finish: { model: "claude-sonnet-5-5", effort: "low" } });
+    // The default never moved: every later report says sonnet/low (the init lines changed nothing).
+    for (const report of broker.modelConfigs.slice(reportsBefore - 1)) {
+      expect(report.body).toMatchObject({ applied_request_id: request_id, current: { model: "sonnet", effort: "low" } });
+    }
+  }, 60000);
+});
+
 describe("claude worker sandbox (Goal 11 b)", () => {
   const SH_NAMES = new Set(["PWD", "OLDPWD", "SHLVL", "_"]);
   const pathsOf = (dir: string) => ({ home: dir, claudeHome: join(dir, "state", "claude-worker-home"), stateDir: join(dir, "state"),
@@ -609,6 +710,11 @@ describe("claude worker sandbox (Goal 11 b)", () => {
     const wrapper = sandboxArgs(paths);
     expect(on.command).toBe(DEFAULT_BWRAP);
     expect(on.args).toEqual([...wrapper.slice(1), "/opt/claude", "-p", "x"]);
+    // Goal 12: a ticket's --model and --effort pass through bwrap unchanged, after the claude path.
+    const tiered = headlessArgs({ sessionId: "s-12", model: "claude-opus-5-5", effort: "xhigh" });
+    const withRun = sessionCommand({ claude: "/opt/claude", claudeHome: paths.claudeHome, sandbox: { enabled: true }, sandboxPaths: paths }, tiered, env);
+    expect(withRun.args.slice(withRun.args.indexOf("/opt/claude") + 1)).toEqual(tiered);
+    expect(withRun.args.slice(0, withRun.args.indexOf("/opt/claude"))).toEqual(wrapper.slice(1));
     expect(wrapper.at(-1)).toBe("--");
     expect(on.env).toEqual(sessionEnvAllow(env, paths.claudeHome));
     expect(Object.keys(on.env)).not.toContain("TICKET_ACTOR");
