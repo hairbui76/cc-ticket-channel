@@ -249,7 +249,8 @@ describe("static UI", () => {
     const pairs = [["ink", "page"], ["ink", "surface"], ["ink", "surface-2"], ["ink", "accent-soft"], ["ink-2", "page"],
       ["ink-2", "surface"], ["ink-2", "surface-2"], ["ink-2", "accent-soft"], ["accent", "surface"], ["accent", "page"],
       ["accent-ink", "accent"], ["danger", "surface"], ["danger", "danger-soft"], ["danger-ink", "danger"], ["ok", "ok-soft"],
-      ["info", "info-soft"], ["warn", "warn-soft"], ["idle", "idle-soft"], ["bubble-op-ink", "bubble-op"], ["surface", "ink"]];
+      ["info", "info-soft"], ["warn", "warn-soft"], ["idle", "idle-soft"], ["bubble-op-ink", "bubble-op"], ["surface", "ink"],
+      ["tag-claude", "tag-claude-soft"], ["tag-codex", "tag-codex-soft"], ["tag-claude", "surface"], ["tag-codex", "surface"]];
     for (const [name, palette] of [["light", light], ["dark", dark]] as const) {
       for (const [fg, bg] of pairs) {
         expect(palette[fg] && palette[bg] ? `${name} --${fg} on --${bg}` : `missing ${fg}/${bg}`).toBe(`${name} --${fg} on --${bg}`);
@@ -391,6 +392,100 @@ describe("static UI", () => {
     expect(logic.meterLabel(meters[2], time, day, now)).toBe("API spend, 25% used, $12.40 of $50 this month");
     expect(logic.limitName({ kind: "window", label: "90 minutes" })).toBe("90-minute limit");
     expect(logic.limitName({ kind: "window", label: "Weekly Opus" })).toBe("Weekly Opus limit");
+  });
+
+  test("logic.js: worker tags, quota, filter and sort", async () => {
+    const logic = await import(join(dashboard, "logic.js"));
+    // Tag: live or last client, else the pin's kind, else inferred from the id.
+    expect(logic.actorTag("B", { client: "codex-worker" }, null)).toEqual({ tag: "codex", inferred: false });
+    expect(logic.actorTag("C", { client: "claude-channel" }, null)).toEqual({ tag: "claude", inferred: false });
+    expect(logic.actorTag("A", { client: "mcp" }, null)).toEqual({ tag: "mcp", inferred: false });
+    expect(logic.actorTag("x", { client: null }, { kind: "codex" })).toEqual({ tag: "codex", inferred: false });
+    expect(logic.actorTag("x", { client: "unknown", session: { kind: "mcp" } }, null)).toEqual({ tag: "mcp", inferred: false });
+    expect(logic.actorTag("x", { client: null }, { kind: "channel" })).toEqual({ tag: "claude", inferred: false });
+    expect(logic.actorTag("master-codex", { client: null }, null)).toEqual({ tag: "codex", inferred: true });
+    expect(logic.actorTag("Review-CODEX-2", undefined, null)).toEqual({ tag: "codex", inferred: true });
+    expect(logic.actorTag("docs-3", undefined, null)).toEqual({ tag: "claude", inferred: true });
+    // Quota: highest window, else spend against its limit, else null.
+    const w = (used_percent: number) => ({ id: String(used_percent), label: "x", used_percent, resets_at: null, window_minutes: null });
+    expect(logic.quotaOf({ windows: [w(42), w(71)], spend: null })).toBe(71);
+    expect(logic.quotaOf({ windows: [], spend: { used_usd: 12.5, limit_usd: 50 } })).toBe(25);
+    expect(logic.quotaOf({ windows: [], spend: { used_usd: 80, limit_usd: 50 } })).toBe(100);
+    expect(logic.quotaOf({ windows: [], spend: { used_usd: 3, limit_usd: null } })).toBeNull();
+    expect(logic.quotaOf(null)).toBeNull();
+    const e = (id: string, tag: string, quota: number | null, coordinator = false) => ({ id, name: id === "A" ? "master" : id, tag, quota, coordinator });
+    const entries = [e("A", "mcp", 10, true), e("zeta", "claude", null), e("B", "codex", 42), e("C", "claude", 93),
+      e("docs-3", "claude", 12), e("review-4", "codex", null), e("mx", "mcp", 50), e("alpha", "claude", 12)];
+    const ids = (filter: string, sort: string) => logic.arrangeWorkers(entries, filter, sort).map((x: any) => x.id);
+    // Tag: Claude, Codex, then MCP; by quota (no data last) and then name; the coordinator first.
+    expect(ids("all", "tag")).toEqual(["A", "C", "alpha", "docs-3", "zeta", "B", "review-4", "mx"]);
+    expect(ids("all", "quota-desc")).toEqual(["A", "C", "mx", "B", "alpha", "docs-3", "review-4", "zeta"]);
+    expect(ids("all", "quota-asc")).toEqual(["A", "alpha", "docs-3", "B", "mx", "C", "review-4", "zeta"]);
+    expect(ids("all", "name")).toEqual(["A", "alpha", "B", "C", "docs-3", "mx", "review-4", "zeta"]);
+    // A filter that excludes the coordinator's tag hides it; MCP actors show only under All.
+    expect(ids("claude", "tag")).toEqual(["C", "alpha", "docs-3", "zeta"]);
+    expect(ids("codex", "name")).toEqual(["B", "review-4"]);
+    expect(ids("codex", "bogus")).toEqual(["B", "review-4"]);
+    const claudeCoordinator = entries.map(x => x.coordinator ? { ...x, tag: "claude" } : x);
+    expect(logic.arrangeWorkers(claudeCoordinator, "claude", "quota-asc").map((x: any) => x.id)).toEqual(["A", "alpha", "docs-3", "C", "zeta"]);
+    expect(logic.tagCounts(entries)).toEqual({ all: 8, claude: 4, codex: 2 });
+    expect([null, "claude", "codex", "mcp", "all"].map(logic.workerFilter)).toEqual(["all", "claude", "codex", "all", "all"]);
+    expect([null, "tag", "quota-desc", "quota-asc", "name", "x"].map(logic.workerSort)).toEqual(["tag", "tag", "quota-desc", "quota-asc", "name", "tag"]);
+    // Accounts: quota descending, rows without usage last, then by account.
+    const row = (account: string | null, actor: string, usage: any) => ({ account, actors: [actor], usage, observed_at: null });
+    const sorted = logic.sortAccounts([row("b@x", "B", { windows: [w(42)] }), row(null, "A", { windows: [], spend: { used_usd: 3, limit_usd: null } }),
+      row("c@x", "C", { windows: [w(93), w(35)] }), row("m@x", "M", { windows: [], spend: { used_usd: 12.4, limit_usd: 50 } }), row("a@x", "R", null)]);
+    expect(sorted.map((r: any) => r.account)).toEqual(["c@x", "b@x", "m@x", "a@x", null]);
+  });
+
+  test("workers toolbar and tag chips are wired up", () => {
+    const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    expect(index).toMatch(/<div class="workers-toolbar">\s*<div id="worker-filter" class="chips" role="group" aria-label="Show workers"><\/div>/);
+    const options = [...index.matchAll(/<option value="(tag|quota-desc|quota-asc|name)">([^<]+)<\/option>/g)].map(m => [m[1], m[2]]);
+    expect(options).toEqual([["tag", "Tag"], ["quota-desc", "Quota (highest first)"], ["quota-asc", "Quota (lowest first)"], ["name", "Name"]]);
+    expect(index.indexOf('id="worker-filter"')).toBeLessThan(index.indexOf('id="worker-cards"'));
+    // Persisted with try/catch; the arrangement comes from logic.js.
+    expect(app).toContain('function readSetting(key) { try { return localStorage.getItem(key); } catch { return null; } }');
+    expect(app).toContain("try { localStorage.setItem(key, value); } catch");
+    expect(app).toContain("arrangeWorkers(entries, workersView.filter, workersView.sort)");
+    expect(app).toContain('"aria-pressed": String(workersView.filter === value)');
+    // Live re-renders keep the scroll position and refocus the same control of the same card.
+    expect(app).toContain("keepPlace($(\"worker-cards\"),");
+    expect(app).toContain("window.scrollTo(window.scrollX, top)");
+    expect(app).toContain("focus({ preventScroll: true })");
+    for (const key of ['focusKey: "assign"', 'focusKey: "chat"', 'focusKey: "reset"', 'focusKey: "current"', "focusKey: `meter-${meter.key}`"]) {
+      expect(app).toContain(key);
+    }
+    expect(app).toContain("dataset: { actor: id }");
+    // Tag chips: next to the name, a word in each, inferred ones say so; the coordinator adds a role chip.
+    expect(app).toContain("tagChip(entry)");
+    expect(app).toContain("(inferred from the actor ID: no client seen yet)");
+    expect(app).toContain('h("span", { class: "tag-chip role", title: `Coordinator (actor ${id})`, text: "Coordinator" })');
+    expect(css).toContain('.tag-chip[data-tag="claude"] { background: var(--tag-claude-soft); color: var(--tag-claude); }');
+    expect(css).toContain('.tag-chip[data-tag="codex"] { background: var(--tag-codex-soft); color: var(--tag-codex); }');
+    expect(css).toMatch(/\.workers-toolbar \{[^}]*flex-wrap: wrap/);
+    // The Accounts card sorts by quota.
+    expect(app).toContain("const rows = sortAccounts(state.accounts);");
+  });
+
+  test("accounts: card grid by default, a Cards | Table toggle kept in localStorage, three rings fit", async () => {
+    const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    const rule = (selector: string) => css.match(new RegExp(`(?:^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\{([^}]*)\\}`))?.[1] ?? "";
+    expect(index).toMatch(/<div class="segmented" role="group" aria-label="Accounts view">\s*<button type="button" class="segmented-option" data-accounts-view="cards" aria-pressed="true">Cards<\/button>\s*<button type="button" class="segmented-option" data-accounts-view="table" aria-pressed="false">Table<\/button>/);
+    expect(app).toContain("let accountsView = accountsViewChoice(readSetting(ACCOUNTS_VIEW_KEY));");
+    expect(app).toContain("writeSetting(ACCOUNTS_VIEW_KEY, accountsView);");
+    expect(app).toContain('container.replaceChildren(accountsView === "cards" ? cards : list,');
+    expect(app).toContain("usageBody(row.usage, 4, true)");
+    // Auto-fill columns of 280 px or more, equal rows, a two-line head, compact meters sharing the width.
+    expect(rule(".account-cards")).toContain("grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr))");
+    expect(rule(".account-cards")).toContain("grid-auto-rows: 1fr");
+    expect(rule(".account-chips")).toContain("flex-wrap: nowrap");
+    expect(rule(".meters.compact")).toContain("grid-template-columns: repeat(auto-fit, minmax(76px, 1fr))");
+    expect(rule(".account-card > .usage-updated")).toContain("margin: auto 0 0");
+    const logic = await import(join(dashboard, "logic.js"));
+    expect([null, "", "cards", "table", "grid"].map(logic.accountsViewChoice)).toEqual(["cards", "cards", "cards", "table", "cards"]);
+    expect(logic.accountTags(["codex", "claude", "codex"])).toEqual(["claude", "codex"]);
+    expect(logic.accountTags(["mcp"])).toEqual(["mcp"]);
   });
 
   test("wording and navigation fixes in the UI", () => {

@@ -13,12 +13,13 @@ export function accountLabel(value: unknown): string | undefined {
 }
 
 /**
- * The first line of $TICKET_ACCOUNT_FILE (default ~/.ticket-channel/account), if it is a valid label.
- * A missing file is skipped quietly; an unreadable or invalid one is skipped with a warning that
- * does not repeat its contents.
+ * The first line of $TICKET_ACCOUNT_FILE (default ~/.ticket-channel/<actor>.account), if it is a
+ * valid label. The shared ~/.ticket-channel/account belongs to the Claude watcher and is never read
+ * here. A missing file is skipped quietly; an unreadable or invalid one is skipped with a warning
+ * that does not repeat its contents.
  */
-export function fileAccount(env: Record<string, string | undefined>, warn: (message: string) => void): string | undefined {
-  const path = env.TICKET_ACCOUNT_FILE || join(homedir(), ".ticket-channel", "account");
+export function fileAccount(env: Record<string, string | undefined>, actor: string, warn: (message: string) => void): string | undefined {
+  const path = env.TICKET_ACCOUNT_FILE || join(homedir(), ".ticket-channel", `${actor}.account`);
   let text: string;
   try {
     text = readFileSync(path, "utf8");
@@ -38,10 +39,10 @@ export function fileAccount(env: Record<string, string | undefined>, warn: (mess
  * "API key" in API-key mode, otherwise the `email` claim of tokens.id_token. The token is decoded
  * for display only; its signature is not checked and it is never logged or sent.
  */
-export function codexAccount(env: Record<string, string | undefined> = process.env,
+export function codexAccount(actor: string, env: Record<string, string | undefined> = process.env,
   warn: (message: string) => void = () => {}): string | undefined {
   if (env.TICKET_ACCOUNT) return accountLabel(env.TICKET_ACCOUNT);
-  const fromFile = fileAccount(env, warn);
+  const fromFile = fileAccount(env, actor, warn);
   if (fromFile) return fromFile;
   try {
     const auth: unknown = JSON.parse(readFileSync(join(env.CODEX_HOME || join(homedir(), ".codex"), "auth.json"), "utf8"));

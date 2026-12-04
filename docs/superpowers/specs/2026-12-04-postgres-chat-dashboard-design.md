@@ -138,10 +138,13 @@ integers (`bigint`).
     Clients send it on every (re)connect upgrade only, never on `/v1/tools/*` calls, and never send
     a token or key in it; the two clients in this repository send printable ASCII only (an email
     address or "API key") and omit the header when they have no valid label.
-    They take the first valid one of: env `TICKET_ACCOUNT`; the first line of the file named by
-    `TICKET_ACCOUNT_FILE` (default `~/.ticket-channel/account`), which can change without
-    restarting the client's host session; then the client's own login (`~/.claude.json`
-    `oauthAccount.emailAddress` or "API key" for the watcher, `$CODEX_HOME/auth.json` for Codex).
+    They take the first valid one of: env `TICKET_ACCOUNT`; the first line of an account file, which
+    can change without restarting the client's host session; then the client's own login
+    (`~/.claude.json` `oauthAccount.emailAddress` or "API key" for the watcher,
+    `$CODEX_HOME/auth.json` for Codex). The account file is `TICKET_ACCOUNT_FILE` if set, otherwise
+    the per-actor `~/.ticket-channel/<actor>.account`, so a Claude watcher and a Codex worker on
+    the same machine keep separate labels. Only the watcher also falls back to the legacy shared
+    `~/.ticket-channel/account`; the Codex worker never reads it.
   - Existing events are unchanged: `{id, worker, status, kind: assigned|recover|result}`.
   - New event `message`:
     `{kind:"message", message_id, peer, sender, body, ticket_id|null, note:boolean, at}`.
@@ -254,6 +257,28 @@ session pin box, actions (pinned to the bottom). The coordinator's counts are "a
 "assigned today", and its current ticket is "—". The pin box has the session id and kind on line
 1, pinned and seen on line 2 and **Reset session** at its top right; without a pin it reads "No
 session pinned" at the same size.
+
+**Workers tab: tags, filter and sort.** Each card header has a tag chip next to the name:
+"Claude" (client `claude-channel`), "Codex" (`codex-worker`) or "MCP" (an `mcp` pin), taken from
+the live or last client, else the pin's kind, else inferred from the actor id ("codex" in it means
+Codex, otherwise Claude; an inferred chip is dashed and says so in its title). The coordinator card
+adds a "Coordinator" chip. Above the grid, filter chips All / Claude / Codex (with counts; MCP
+actors show under All) and a Sort select: **Tag** (default: Claude, Codex, then MCP; within a
+group by quota descending, then name), **Quota (highest first)**, **Quota (lowest first)** and
+**Name**. Quota is the highest `used_percent` of the actor's windows, else spend against its
+limit; actors without usage data come last in both quota orders. The coordinator card stays
+first unless the filter excludes its tag. Filter and sort are kept in `localStorage`; live
+updates re-sort without moving the scroll position or the keyboard focus.
+
+**Overview Accounts: Cards | Table.** The Accounts section defaults to a card grid (auto-fill
+columns of at least 280 px: 4 at 1440 px, 2 near 700 px, 1 on phones; rows of equal height). Each
+card has the account (ellipsis if long) with its Claude/Codex/MCP tags and actor chips on two
+fixed lines, so the rings line up across cards; then the rings side by side (compact meters that
+share the width, so three fit, e.g. a "7 days · Fable" window), or the spend figure for an API
+key; then "updated X ago". The earlier row layout is the Table view. A Cards | Table toggle in the
+section header (a button group with `aria-pressed`) is kept in `localStorage` (`tc-accounts-view`,
+inside try/catch). Both views, and the "Show as table" figures, are sorted by quota, highest
+first, rows without usage last.
 
 **Theme.** The header has a Light / Dark / System control (a labelled group of buttons with
 `aria-pressed`). No stored choice means light. The choice is kept in `localStorage` (`tc-theme`,

@@ -22,15 +22,17 @@ type Options = { codeMode?: boolean; prepare?: (broker: FakeBroker) => void; con
   /** Extra environment; undefined removes a variable. */
   env?: Record<string, string | undefined> };
 
-/** A fresh HOME, with ~/.claude.json and ~/.ticket-channel/account when given. uv keeps using the real cache and Pythons. */
-function fakeHome(claude?: unknown, account?: string): Record<string, string> {
+/**
+ * A fresh HOME, with ~/.claude.json, the shared legacy ~/.ticket-channel/account and other
+ * ~/.ticket-channel files (such as B.account) when given. uv keeps using the real cache and Pythons.
+ */
+function fakeHome(claude?: unknown, account?: string, files: Record<string, string> = {}): Record<string, string> {
   const dir = mkdtempSync(join(tmpdir(), "ticket-home-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   if (claude !== undefined) writeFileSync(join(dir, ".claude.json"), JSON.stringify(claude));
-  if (account !== undefined) {
-    mkdirSync(join(dir, ".ticket-channel"));
-    writeFileSync(join(dir, ".ticket-channel", "account"), account);
-  }
+  if (account !== undefined) files = { ...files, account };
+  if (Object.keys(files).length) mkdirSync(join(dir, ".ticket-channel"));
+  for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, ".ticket-channel", name), text);
   return { HOME: dir, UV_CACHE_DIR: process.env.UV_CACHE_DIR ?? join(homedir(), ".cache", "uv"),
     UV_PYTHON_INSTALL_DIR: process.env.UV_PYTHON_INSTALL_DIR ?? join(homedir(), ".local", "share", "uv", "python") };
 }
@@ -272,7 +274,28 @@ describe("channel.py", () => {
       expect(unicode.broker.connections[0].headers).not.toHaveProperty("x-ticket-account");
     }, 90000);
 
-    test("uses the first line of ~/.ticket-channel/account before ~/.claude.json and API-key mode", async () => {
+    test("the per-actor ~/.ticket-channel/<actor>.account wins over the shared legacy file", async () => {
+      const both = await launch("B", { env: fakeHome({ oauthAccount: { emailAddress: "dev@example.com" } },
+        "shared@example.com\n", { "B.account": " b@example.com \nmore\n", "C.account": "c@example.com\n" }) });
+      expect(both.broker.connections[0].headers["x-ticket-account"]).toBe("b@example.com");
+      const invalid = await launch("B", { env: fakeHome(undefined, "shared@example.com\n", { "B.account": "bad\u0001\n" }) });
+      expect(invalid.broker.connections[0].headers["x-ticket-account"]).toBe("shared@example.com");
+      expect(invalid.stderr()).toMatch(/\.ticket-channel\/B\.account does not start with 1\.\.200 printable ASCII characters; ignoring it/);
+      const other = await launch("B", { env: fakeHome({ oauthAccount: { emailAddress: "dev@example.com" } }, undefined,
+        { "C.account": "c@example.com\n" }) });
+      expect(other.broker.connections[0].headers["x-ticket-account"]).toBe("dev@example.com");
+    }, 120000);
+
+    test("TICKET_ACCOUNT_FILE replaces both default files", async () => {
+      const home = fakeHome({ oauthAccount: { emailAddress: "dev@example.com" } }, "shared@example.com\n", { "B.account": "b@example.com\n" });
+      writeFileSync(join(home.HOME, "custom"), "custom@example.com\n");
+      const custom = await launch("B", { env: { ...home, TICKET_ACCOUNT_FILE: join(home.HOME, "custom") } });
+      expect(custom.broker.connections[0].headers["x-ticket-account"]).toBe("custom@example.com");
+      const missing = await launch("B", { env: { ...home, TICKET_ACCOUNT_FILE: join(home.HOME, "missing") } });
+      expect(missing.broker.connections[0].headers["x-ticket-account"]).toBe("dev@example.com");
+    }, 90000);
+
+    test("the shared legacy ~/.ticket-channel/account still works, before ~/.claude.json and API-key mode", async () => {
       const { broker } = await launch("B", { env: { ...fakeHome({ oauthAccount: { emailAddress: "dev@example.com" } },
         "  file@example.com \nsecond line\n"), ANTHROPIC_API_KEY: "sk-ant-secret-7" } });
       expect(broker.connections[0].headers["x-ticket-account"]).toBe("file@example.com");
