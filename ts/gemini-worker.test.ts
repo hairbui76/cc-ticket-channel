@@ -585,14 +585,16 @@ describe("agy usage, model families and model sources", () => {
       + "Claude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-11T10:11:02Z\n");
     start(30, { program: false, env: { FAKE_AGY_USAGE_FILE: usageFile } });
     await broker.connected();
-    await until(() => broker.usage.some(u => (u.body.windows as any[]).length === 2), "the first agy usage report");
+    // The usage run can finish before the session reports its models (unknown counts as gemini); once
+    // the current model "auto" is known (no "gemini" in it), the Claude/GPT family limits.
+    await until(() => broker.usage.length > 0 && windowsOf(broker.usage.at(-1)).other_weekly?.limiting === true, "the agy usage report for the model in use");
     let w = windowsOf(broker.usage.at(-1));
-    // The current model is "auto" (no "gemini" in it): the Claude/GPT family limits.
     expect(w.other_weekly).toMatchObject({ used_percent: 100, limiting: true, label: "Claude/GPT · weekly", window_minutes: 10080 });
     expect(w.gemini_five_hour).toMatchObject({ used_percent: 60, limiting: false, resets_at: "2026-12-04T15:11:02Z" });
     // A switch to a Gemini model: the flags flip in the next report.
+    const sent = broker.usage.length;
     broker.push({ kind: "model_config", model: "gemini-2.5-pro", effort: null, request_id: "fam-1" });
-    await until(() => broker.usage.some(u => windowsOf(u).gemini_five_hour?.limiting === true), "the gemini family limiting");
+    await until(() => broker.usage.length > sent && windowsOf(broker.usage.at(-1)).gemini_five_hour?.limiting === true, "the gemini family limiting");
     w = windowsOf(broker.usage.at(-1));
     expect([w.gemini_five_hour.limiting, w.other_weekly.limiting]).toEqual([true, false]);
     // usage_refresh: the command runs again and the new numbers are reported.
@@ -609,7 +611,8 @@ describe("agy usage, model families and model sources", () => {
     const { broker, start, until, finished } = setup();
     const { partial } = start(30, { program: false, env: { FAKE_AGY_USAGE_MODE: "signedout" } });
     await broker.connected();
-    await until(() => broker.usage.length >= 1, "a usage report");
+    // The warning is logged once the agy usage run has finished.
+    await until(() => partial().includes("Usage: agy usage: not signed in"), "the warning");
     expect(broker.usage.at(-1)!.body).toMatchObject({ windows: [], blocked: null });
     broker.assign(ACTOR, "so1", "quick");
     expect((await finished("so1")).body.status).toBe("done");
