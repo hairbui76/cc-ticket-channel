@@ -384,9 +384,10 @@ describe("Notifier triggers", () => {
     await assign("rs-1", "B"); await claim("rs-1", "B");
     const before = (await broker.worker("B")).last_seen!;
     // The broker restarts 10 min after B was last seen: the new process does not know B is connected.
+    // long_running is off: the clock runs past its 60 min default with rs-1 claimed.
     broker = new Broker(sql, auth);
     const startedAt = Date.parse(before) + 10 * MIN;
-    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } }, startedAt });
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 }, long_running: { enabled: false } } }, startedAt });
     t.clock.at = startedAt;
     expect((await broker.worker("B")).online).toBe(false);
     await t.notifier.tick();
@@ -404,7 +405,7 @@ describe("Notifier triggers", () => {
     const before = (await broker.worker("B")).last_seen!;
     broker = new Broker(sql, auth);
     const startedAt = Date.parse(before) + 10 * MIN;
-    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } }, startedAt });
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 }, long_running: { enabled: false } } }, startedAt });
     t.clock.at = startedAt;
     await t.notifier.tick();
     t.clock.at = startedAt + 4 * MIN;
