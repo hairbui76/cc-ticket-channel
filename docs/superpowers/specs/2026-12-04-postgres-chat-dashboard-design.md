@@ -39,10 +39,38 @@ reassign operations, and push to remote `/mcp` clients.
 - Schema migrations run at startup from an ordered list inside the code, recorded in a
   `schema_migrations(version int primary key, applied_at timestamptz)` table.
 - Tests read `TEST_DATABASE_URL`, and each test file uses its own throwaway database or schema.
-- `serve` takes `--coordinator-label NAME` (env `TICKET_COORDINATOR_LABEL`, default `A`): the
-  name the dashboard and the `/mcp` coordinator instructions show for A. It is 1 to 40
-  characters on one line and must not equal another actor's ID (case-insensitive). The actor ID
-  stays `A` in tokens, OAuth grants, the protocol, database rows and every API field.
+- `serve` takes `--coordinator ID` (env `TICKET_COORDINATOR`, default `A`): the coordinator's
+  actor ID. It must be an actor ID and `<keys>/<ID>.token` must exist; every other actor is a
+  worker. `init` and `add-worker` take the same option, so `init` creates `<ID>.token` and
+  `add-worker` requires it. Below, "A" means this configured ID.
+- `serve` takes `--coordinator-label NAME` (env `TICKET_COORDINATOR_LABEL`, default the
+  coordinator's ID): the name the dashboard and the `/mcp` coordinator instructions show for it.
+  It is 1 to 40 characters on one line and must not equal another actor's ID
+  (case-insensitive). The actor ID itself is what tokens, OAuth grants, the protocol, database
+  rows and every API field use.
+- Every running broker holds a PostgreSQL advisory lock (`BROKER_LOCK`) in shared mode on a
+  reserved connection for its whole life, so tools that must not run beside a broker can tell.
+- New command: `bun ts/broker.ts rename-actor --from ID --to ID`, for example to rename the
+  coordinator `A` to `master` (see **Renaming an actor** below).
+
+**Renaming an actor.** `rename-actor` rewrites one actor ID everywhere the database stores one,
+in one transaction:
+
+- columns `tickets.worker`, `events.actor`, `messages.peer`, `messages.sender`,
+  `actor_sessions.actor`, `actor_usage.actor`, `usage_samples.actor`, `oauth_codes.actor` and
+  `oauth_tokens.actor`, and the top-level `events.data` keys `worker`, `peer`, `sender` and
+  `actor`. Free text (ticket bodies, results, message bodies, notes) stays unchanged.
+- The database URL comes from `--database-url-file`, else `--database-url`, else
+  `TICKET_DATABASE_URL`, else `DATABASE_URL`; it is never printed.
+- **Stop the broker first.** It refuses (changing nothing) when a broker holds `BROKER_LOCK`;
+  when other clients are connected (unless `--ignore-other-connections`); when it cannot lock
+  the 8 tables it writes within a 5 s `lock_timeout`; when the schema is not the one it knows
+  (maximum migration 3, and no unknown actor-like column); and when the new ID already has rows
+  while the old one has some (it never merges two actors).
+- `--dry-run` prints the per-column counts and rolls back. A second run says "already renamed".
+- Exit status: 0 renamed, already renamed or nothing to do; 1 refused or failed; 2 usage error.
+- Files outside the database are not touched: rename `<keys>/<ID>.token` (same content), the
+  OAuth config's `actors` map and the client's per-actor files yourself.
 
 ## 2. Schema (PostgreSQL)
 
@@ -154,22 +182,30 @@ integers (`bigint`).
     ("Operator asks you to stop work on <ticket>").
   - Pending messages (`delivered_at IS NULL`) for that peer replay on connect, oldest first,
     after the ticket replays. `delivered_at` is set when `ws.send` succeeds.
-- `/mcp` gains the `reply` tool for every role. Instructions mention operator messages.
+- `/mcp` gains the `reply` tool for every role. Instructions mention operator messages. Tool sets
+  follow the role ("coordinator" or "worker"), never a literal actor ID.
+- **`GET /v1/me`** with an actor's bearer key returns
+  `{actor, coordinator, label, role: "coordinator"|"worker"}`. It needs no `X-Ticket-Session`
+  and pins nothing, so a client can learn its role before it connects; a mismatched
+  `X-Ticket-Actor` is 403 and a non-GET 405. A broker from before this endpoint answers 404:
+  clients then assume the coordinator is `A`.
 
 ## 4. Dashboard HTTP API (same origin, JSON)
 
 **Authentication.**
 
-- `POST /api/session` takes `{token}`. Only a static token whose actor is **A** is accepted.
+- `POST /api/session` takes `{token}`. Only a static token whose actor is the coordinator
+  (section 1, default **A**) is accepted.
   - It creates a session: 32 random bytes, of which only the digest is stored, lasting 30 days
     and extended on use.
   - It sets the cookie
     `tc_session=<value>; HttpOnly; SameSite=Strict; Path=/; Secure (when --public-url is https)`.
   - Failures share the global sign-in failure limiter.
-  - It returns `{actor:"A", label}`, where `label` is the coordinator label (section 1).
-- `DELETE /api/session` signs out. `GET /api/me` returns `{actor:"A", label}` or 401.
-- `GET /api/info` needs no session and returns `{coordinator:{actor:"A", label}}`, so the sign-in
-  page can name the coordinator.
+  - It returns `{actor, label}`: the coordinator's configured ID and its label (section 1).
+- `DELETE /api/session` signs out. `GET /api/me` returns `{actor, label}` or 401.
+- `GET /api/info` needs no session and returns `{coordinator:{actor, label}}`, so the sign-in
+  page can name the coordinator. The dashboard takes the coordinator's ID from here and from
+  `/api/me`; it never assumes `A`.
 - Every other `/api/*` call needs the session cookie. Every non-GET call also needs the header
   `X-Ticket-Dashboard: 1` (CSRF). This includes the sign-in `POST /api/session` and the sign-out
   `DELETE /api/session`, so the UI must send the header on them too; without it the broker
@@ -296,6 +332,10 @@ redirects to `/dashboard/`.
 **`channel.py` (Claude Code watcher).**
 
 - It connects with `X-Ticket-Client: claude-channel`.
+- Before answering `initialize` it asks `GET /v1/me` for its role and the coordinator's label (a
+  404 means coordinator `A`). The wait is capped at 10 s (`TICKET_IDENTITY_WAIT`), because the
+  broker may be down while Claude Code starts the watcher; after that the role comes from
+  `TICKET_COORDINATOR` (default `A`), with one stderr line.
 - A `message` event becomes a channel notification:
   - text: "Operator message[ about ticket X]: <body> — answer with the reply tool";
   - `meta`: `{event:"message", message_id, ticket_id, sender, note}`.
@@ -307,6 +347,9 @@ redirects to `/dashboard/`.
 **`ts/codex-worker.ts` (Codex worker).**
 
 - It connects with `X-Ticket-Client: codex-worker`.
+- At startup it asks `GET /v1/me` and refuses to run as the coordinator (a 404 means coordinator
+  `A`; if the broker cannot be asked it starts anyway, and the broker still keeps the coordinator
+  and worker tools apart).
 - On a `message` event:
   - while a ticket's turn is running, it forwards the body with App Server `turn/steer` on that
     thread and turn, then calls `reply` with "Steer delivered to the running turn.";
@@ -365,8 +408,9 @@ replacement session is allowed only when the owner presses **Reset session** in 
     stays on the same session. Signing in again on the consent page creates a new family and is
     therefore rejected while pinned.
   - `/mcp` through a static bearer: `mcp:static`. The first such use pins it.
-- So **A has exactly one session**: either its Claude Code watcher on `master` (`channel`) or a
-  remote connector (`mcp`), never both.
+- So **the coordinator has exactly one session**: either its Claude Code watcher (`channel`) or a
+  remote connector (`mcp`), never both. `GET /v1/me` is the one `/v1` call that needs no session
+  header and never pins.
 - The dashboard is the operator, not an actor session. It uses its own cookie session and is
   never pinned or rejected.
 - `POST /api/actors/:id/reset-session` deletes the pin, closes that actor's live WebSocket (close

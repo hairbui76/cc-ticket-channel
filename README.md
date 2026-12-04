@@ -24,7 +24,9 @@ docker compose up -d
 
 Run `init` once. Repeat `--worker` for each ID you want. With no worker flags, it creates `B` and `C` for compatibility. Copy only each actor's `data/keys/<id>.token` to their private token file. Docker publishes port 8765 to the host loopback interface. PostgreSQL 16 runs as the `db` service with its data in the `pgdata` volume. It is not published, and only the broker reaches it through `data/database-url`. History is kept forever, so back up that volume, for example with `docker compose exec db pg_dump -U ticket tickets`.
 
-For remote MCP with OAuth and a `Secure` dashboard cookie, set the public URL before starting: `TICKET_PUBLIC_URL=https://tickets.example.com docker compose up -d`. The broker also accepts `--public-url`. The dashboard is at `/dashboard/`, and only the `A` token signs in. To show coordinator `A` under another name in the dashboard and the `/mcp` instructions, set `TICKET_COORDINATOR_LABEL=master` (or pass `--coordinator-label master`); the actor ID stays `A` everywhere else.
+For remote MCP with OAuth and a `Secure` dashboard cookie, set the public URL before starting: `TICKET_PUBLIC_URL=https://tickets.example.com docker compose up -d`. The broker also accepts `--public-url`. The dashboard is at `/dashboard/`, and only the coordinator's token signs in.
+
+The coordinator's actor ID is `A` unless you set `TICKET_COORDINATOR=master` (or pass `--coordinator master` to `serve`, `init` and `add-worker`); `init` then creates `data/keys/master.token` and the broker requires it. Every other actor is a worker. The dashboard and the `/mcp` instructions show the coordinator by its ID, or by `TICKET_COORDINATOR_LABEL` (`--coordinator-label`) when set; the label must not be another actor's ID. Clients ask `GET /v1/me` (bearer key only, no session, no pin) for their role and the coordinator's ID; on an older broker that answers 404 they assume `A`. To rename an existing coordinator, see [Rename the coordinator](#rename-the-coordinator).
 
 To bring tickets and OAuth grants over from the old SQLite store, stop the old broker, copy its file to `data/tickets.sqlite3` and run the migration once. It is safe to repeat.
 
@@ -148,7 +150,7 @@ bun run broker migrate-sqlite --db ~/.ticket-channel/tickets.sqlite3 --database-
 
 Then pass the existing key directory and OAuth config to `bun run broker serve`.
 
-Each actor keeps one session. Watchers send `X-Ticket-Session` with an id made once per process, and the broker pins the actor to the first session it sees. A restarted watcher process is refused with 409 until the owner presses **Reset session** in the dashboard (`POST /api/actors/<id>/reset-session`). The dashboard is served at `/dashboard/`; only the `A` token signs in.
+Each actor keeps one session. Watchers send `X-Ticket-Session` with an id made once per process, and the broker pins the actor to the first session it sees. A restarted watcher process is refused with 409 until the owner presses **Reset session** in the dashboard (`POST /api/actors/<id>/reset-session`). The dashboard is served at `/dashboard/`; only the coordinator's token signs in.
 
 Tests need a PostgreSQL role that may create databases. Each test file creates and drops its own `tc_test_*` database.
 
@@ -182,6 +184,20 @@ CHANNEL_DIR=/path/to/cc-ticket-channel
 claude mcp add --transport stdio --env MCP_PROTOCOL_NEGOTIATION=legacy ticket-channel -- \
   uv run --no-project --with-requirements "$CHANNEL_DIR/requirements.txt" python "$CHANNEL_DIR/channel.py"
 ```
+
+## Rename the coordinator
+
+`rename-actor` renames an actor ID in every table and event field that stores one, in one transaction, for example the coordinator `A` to `master`. Free text such as ticket bodies and messages stays unchanged. Stop the broker first: every running broker holds a PostgreSQL advisory lock, and `rename-actor` refuses while it is held, while other clients are connected (unless `--ignore-other-connections`), when it cannot lock its 8 tables within 5 s, when the schema is not the one it knows (migration 3), and when the new ID already has rows. It exits 0 when it renamed (or there was nothing to do, or it was already renamed), 1 when it refused or failed, and 2 on a usage error. The URL comes from `--database-url-file`, else `--database-url`, else `TICKET_DATABASE_URL`, else `DATABASE_URL`, and is never printed.
+
+```bash
+pg_dump --format=custom --file "tickets-$(date +%F).dump" "$(cat ~/.ticket-channel/database-url)"
+bun run broker rename-actor --from A --to master --database-url-file ~/.ticket-channel/database-url --dry-run
+bun run broker rename-actor --from A --to master --database-url-file ~/.ticket-channel/database-url
+mv ~/.ticket-channel/A.token ~/.ticket-channel/master.token   # the broker's key; same content
+bun run broker serve --keys ~/.ticket-channel --coordinator master --database-url-file ~/.ticket-channel/database-url
+```
+
+Then rename what lives outside the database: the `actors` entry in the OAuth config, if you use one; on the coordinator's machine `~/.ticket-channel/A.token` and `A.account` (to `master.*`); and the watcher's `TICKET_ACTOR` and token file path. Restart the watcher, then press **Reset session** for `master` if its pin was a watcher session. OAuth grants keep working, because they are bound to the unchanged key and their rows are renamed. Dashboard sign-ins keep working for the same reason.
 
 ## OAuth 2.0 and Bearer tokens
 

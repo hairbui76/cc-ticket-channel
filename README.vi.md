@@ -24,7 +24,9 @@ docker compose up -d
 
 Chạy `init` một lần. Mỗi cờ `--worker` tạo một worker ID. Nếu bỏ các cờ này, broker tạo B và C. Gửi cho mỗi agent riêng file token của họ từ `data/keys/`. Broker dùng cổng 8765 trên loopback. PostgreSQL 16 chạy trong service `db`, dữ liệu nằm trong volume `pgdata`. Database không mở ra ngoài, chỉ broker kết nối tới qua `data/database-url`. Lịch sử được giữ vĩnh viễn, nên hãy sao lưu volume này, ví dụ `docker compose exec db pg_dump -U ticket tickets`.
 
-Để dùng remote MCP với OAuth và cookie dashboard `Secure`, đặt URL công khai trước khi chạy: `TICKET_PUBLIC_URL=https://tickets.example.com docker compose up -d`. Broker cũng nhận cờ `--public-url`. Dashboard nằm ở `/dashboard/`, chỉ token của `A` đăng nhập được. Để dashboard và hướng dẫn `/mcp` gọi coordinator `A` bằng tên khác, đặt `TICKET_COORDINATOR_LABEL=master` (hoặc dùng cờ `--coordinator-label master`); ID của actor vẫn là `A` ở mọi chỗ khác.
+Để dùng remote MCP với OAuth và cookie dashboard `Secure`, đặt URL công khai trước khi chạy: `TICKET_PUBLIC_URL=https://tickets.example.com docker compose up -d`. Broker cũng nhận cờ `--public-url`. Dashboard nằm ở `/dashboard/`, chỉ token của coordinator đăng nhập được.
+
+ID actor của coordinator là `A`, trừ khi bạn đặt `TICKET_COORDINATOR=master` (hoặc truyền `--coordinator master` cho `serve`, `init` và `add-worker`); khi đó `init` tạo `data/keys/master.token` và broker yêu cầu có file này. Mọi actor khác là worker. Dashboard và hướng dẫn `/mcp` gọi coordinator bằng ID của nó, hoặc bằng `TICKET_COORDINATOR_LABEL` (`--coordinator-label`) nếu được đặt; nhãn này không được trùng ID của actor khác. Client hỏi `GET /v1/me` (chỉ cần bearer key, không cần phiên, không ghim) để biết vai trò của mình và ID của coordinator; broker cũ trả 404 thì client coi coordinator là `A`. Muốn đổi tên coordinator đang chạy, xem [Đổi tên coordinator](#đổi-tên-coordinator).
 
 Để chuyển ticket và OAuth grant từ store SQLite cũ, dừng broker cũ, chép file vào `data/tickets.sqlite3` rồi chạy migration một lần. Chạy lại vẫn an toàn.
 
@@ -125,7 +127,21 @@ bun run broker serve --keys ~/.ticket-channel --database-url-file ~/.ticket-chan
 
 `serve` đọc URL database từ `--database-url-file`, hoặc từ `TICKET_DATABASE_URL` nếu không có cờ này. Migration schema chạy khi khởi động. Khi nâng cấp từ SQLite, dừng broker cũ rồi sao chép dữ liệu một lần bằng `bun run broker migrate-sqlite --db ~/.ticket-channel/tickets.sqlite3 --database-url-file ~/.ticket-channel/database-url`. Lệnh này chạy lại an toàn, giữ thứ tự ticket và để trống thời gian của ticket cũ. Sau đó truyền thư mục khóa và cấu hình OAuth hiện có cho broker TypeScript.
 
-Mỗi actor chỉ giữ một phiên. Watcher gửi `X-Ticket-Session` với id tạo một lần cho mỗi tiến trình, và broker ghim actor vào phiên đầu tiên. Tiến trình watcher khởi động lại sẽ bị từ chối (409) cho tới khi chủ hệ thống bấm **Reset session** trên dashboard tại `/dashboard/` (chỉ token của `A` đăng nhập được). Test cần `TEST_DATABASE_URL` trỏ tới role PostgreSQL có quyền tạo database. Nếu chuyển về broker Rust, khởi động watcher ở chế độ tool trực tiếp. Mỗi database chỉ dùng với một broker tại một thời điểm. [Lệnh chạy lại benchmark và đăng ký watcher cho từng project](README.md#native-install-upgrade-and-compare-with-rust)
+Mỗi actor chỉ giữ một phiên. Watcher gửi `X-Ticket-Session` với id tạo một lần cho mỗi tiến trình, và broker ghim actor vào phiên đầu tiên. Tiến trình watcher khởi động lại sẽ bị từ chối (409) cho tới khi chủ hệ thống bấm **Reset session** trên dashboard tại `/dashboard/` (chỉ token của coordinator đăng nhập được). Test cần `TEST_DATABASE_URL` trỏ tới role PostgreSQL có quyền tạo database. Nếu chuyển về broker Rust, khởi động watcher ở chế độ tool trực tiếp. Mỗi database chỉ dùng với một broker tại một thời điểm. [Lệnh chạy lại benchmark và đăng ký watcher cho từng project](README.md#native-install-upgrade-and-compare-with-rust)
+
+## Đổi tên coordinator
+
+`rename-actor` đổi một ID actor ở mọi bảng và trường sự kiện có lưu ID đó, trong một transaction, ví dụ đổi coordinator `A` thành `master`. Văn bản tự do như nội dung ticket và tin nhắn giữ nguyên. Hãy dừng broker trước: mỗi broker đang chạy giữ một advisory lock của PostgreSQL, và `rename-actor` từ chối khi lock đó đang bị giữ, khi còn client khác kết nối (trừ khi có `--ignore-other-connections`), khi không khóa được 8 bảng trong 5 giây, khi schema không phải phiên bản nó biết (migration 3), và khi ID mới đã có dữ liệu. Mã thoát là 0 khi đã đổi (hoặc không có gì để đổi, hoặc đã đổi từ trước), 1 khi từ chối hoặc lỗi, 2 khi dùng sai tham số. URL lấy từ `--database-url-file`, rồi `--database-url`, rồi `TICKET_DATABASE_URL`, rồi `DATABASE_URL`, và không bao giờ được in ra.
+
+```bash
+pg_dump --format=custom --file "tickets-$(date +%F).dump" "$(cat ~/.ticket-channel/database-url)"
+bun run broker rename-actor --from A --to master --database-url-file ~/.ticket-channel/database-url --dry-run
+bun run broker rename-actor --from A --to master --database-url-file ~/.ticket-channel/database-url
+mv ~/.ticket-channel/A.token ~/.ticket-channel/master.token   # khóa của broker, giữ nguyên nội dung
+bun run broker serve --keys ~/.ticket-channel --coordinator master --database-url-file ~/.ticket-channel/database-url
+```
+
+Sau đó đổi những thứ nằm ngoài database: mục `actors` trong cấu hình OAuth nếu có; trên máy coordinator là `~/.ticket-channel/A.token` và `A.account` (thành `master.*`); và `TICKET_ACTOR` cùng đường dẫn file token của watcher. Khởi động lại watcher, rồi bấm **Reset session** cho `master` nếu phiên được ghim là phiên watcher. Grant OAuth vẫn hoạt động vì nó gắn với khóa không đổi và các dòng của nó đã được đổi tên. Phiên đăng nhập dashboard cũng vẫn giữ vì cùng lý do.
 
 ## OAuth 2.0 và Bearer token
 
