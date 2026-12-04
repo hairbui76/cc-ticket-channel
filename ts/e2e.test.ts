@@ -4,7 +4,7 @@
 // requirements.txt installed to skip uv.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { provision } from "./auth";
 import { connect } from "./db";
@@ -14,11 +14,22 @@ type Json = Record<string, any>;
 const python = process.env.TICKET_PYTHON
   ? [process.env.TICKET_PYTHON]
   : ["uv", "run", "--quiet", "--no-project", "--with-requirements", "requirements.txt", "python"];
-// Children never inherit a real watcher's broker, token or mode from this shell.
-const cleanEnv = () => Object.fromEntries(Object.entries(process.env).filter(([name]) =>
-  !name.startsWith("TICKET_") && !["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"].includes(name)));
+// Children never inherit a real watcher's broker, token or mode from this shell, and their HOME is a
+// throwaway dir: a default path that no variable overrides lands there, never in the real
+// ~/.ticket-channel (account files, claude-oauth.token, tokens-state) or the real CLI configs.
+// uv keeps the machine's cache and Python installs, so the watchers start offline as before.
+const realHome = homedir();
+const cleanEnv = () => ({
+  ...Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+    !name.startsWith("TICKET_") && !["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"].includes(name))),
+  HOME: home,
+  UV_CACHE_DIR: process.env.UV_CACHE_DIR ?? join(realHome, ".cache", "uv"),
+  UV_PYTHON_INSTALL_DIR: process.env.UV_PYTHON_INSTALL_DIR ?? join(realHome, ".local", "share", "uv", "python"),
+});
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-e2e-"));
+const home = join(dir, "home");
+mkdirSync(home, { mode: 0o700 });
 const keys = join(dir, "keys");
 const codexLog = join(dir, "codex.log");
 let dbUrl = "";
@@ -948,8 +959,9 @@ describe("clean stop end to end: Codex and Gemini workers", () => {
 
     await api("POST", "/api/tickets", { id: "stop-cx-1", worker: "CX", body: "hold", force: true });
     await running("stop-cx-1");
-    const appServer = await until(() => codexRequests("turn/start").find(e => e.params?.input?.[0]?.text?.includes("stop-cx-1"))
-      ?? codexRequests("turn/start").at(-1), "the stop-cx-1 turn");
+    // The App Server that runs this ticket's turn: the shared log also holds earlier tests' servers.
+    const appServer = await until(() => codexRequests("turn/start").find(e => e.params?.input?.[0]?.text === "Ticket stop-cx-1\n\nhold"),
+      "the stop-cx-1 turn");
     worker.kill("SIGTERM");
     expect(await worker.exited).toBe(0);
     expect(worker.stderr()).not.toContain("Session was reset by the operator");
