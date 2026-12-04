@@ -30,19 +30,22 @@ export const ACTOR_COLUMNS: readonly { table: string; column: string }[] = [
   { table: "token_events", column: "actor" },
   { table: "ticket_leases", column: "actor" },
   { table: "ticket_leases", column: "released_by" },
+  // ask_master (migration 13): the asking worker, and who answered (the coordinator's ID or the word "operator").
+  { table: "ticket_questions", column: "worker" },
+  { table: "ticket_questions", column: "answered_by" },
 ];
 
 /**
  * The top-level events.data keys that hold an actor ID, with the event kinds they are matched in
  * (null: every kind): worker (assigned, stop, presence, ticket_cancelled), peer and sender
  * (message) and actor (session_reset, session_released) in any event; from and to only in
- * ticket_reassigned, and by only in ticket_cancelled, assign_forced and model_config_set (generic
+ * ticket_reassigned, and by only in ticket_cancelled, assign_forced, model_config_set and question_answered (generic
  * words that another event may use for something else). Other keys hold text, ticket IDs, numbers or flags.
  */
 export const EVENT_DATA_KEYS: readonly { key: string; kinds: readonly string[] | null }[] = [
   { key: "worker", kinds: null }, { key: "peer", kinds: null }, { key: "sender", kinds: null }, { key: "actor", kinds: null },
   { key: "from", kinds: ["ticket_reassigned"] }, { key: "to", kinds: ["ticket_reassigned"] },
-  { key: "by", kinds: ["ticket_cancelled", "assign_forced", "model_config_set"] },
+  { key: "by", kinds: ["ticket_cancelled", "assign_forced", "model_config_set", "question_answered"] },
 ];
 /** The WHERE condition for one key: data->>$1 = $2, and the kind when the key is limited to some. */
 const keyMatch = (kinds: readonly string[] | null) => `data->>$1 = $2${kinds ? " AND kind = ANY($3::text[])" : ""}`;
@@ -56,7 +59,7 @@ const NAMES_IN_CONFLICTS = `jsonb_typeof(data->'conflicts') = 'array'
 /** Tables the rename writes, locked for its whole transaction. */
 const LOCKED = [...new Set(ACTOR_COLUMNS.map(c => c.table))];
 /** Column names that look like an actor ID; any such column outside ACTOR_COLUMNS stops the rename. */
-const ACTOR_LIKE = ["actor", "worker", "peer", "sender", "created_by", "assigned_by", "owner", "released_by", "updated_by"];
+const ACTOR_LIKE = ["actor", "worker", "peer", "sender", "created_by", "assigned_by", "owner", "released_by", "updated_by", "answered_by"];
 const KNOWN_VERSION = Math.max(...migrations.map(m => m.version));
 const LOCK_TIMEOUT = "5s";
 

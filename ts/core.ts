@@ -23,6 +23,11 @@ import {
   TICKET_COLUMNS, eventRow, iso, messageRow, ticketRow,
 } from "./db";
 import { WriteQueue, WriteQueueFull, WriteQueueTimeout, type WriteQueueStats } from "./write-queue";
+import {
+  ANSWER_BODY_MAX, ASK_MASTER, type AnswerEvent, type CloseReason, MASTER_UNAVAILABLE, type MasterState, QUESTIONS,
+  QUESTIONS_PER_HOUR, QUESTIONS_PER_TICKET, QUESTION_BODY_MAX, QUESTION_SPACING_SECONDS, type Question, QuestionError,
+  type QuestionEvent, answerEvent, deliveredHow, questionEvent, questionId, questionRow, waitSeconds,
+} from "./questions";
 
 export const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 export const sessionId = /^[A-Za-z0-9-]{8,64}$/;
@@ -89,6 +94,7 @@ export type Watcher = Identity & {
   replaying: boolean;
   backlog: Backlog[];
 };
+/** ticketKey: the replay's dedupe key (<ticket>:<kind>, question:<id>, answer:<id>), so the backlog never repeats a replayed push. */
 type Backlog = { type: "event"; event: unknown; ticketKey?: string } | { type: "message"; message: Message };
 /** What deliver() did with an operator message (see deliver). */
 type Delivered = "not_sent" | "delivered" | "retrying";
@@ -212,12 +218,16 @@ type Push =
   | { type: "release"; actor: string; session: string }
   | { type: "usage"; actor: string; account: string | null; usage: Usage }
   | { type: "model_config"; actor: string; event: ModelConfigEvent }
-  | { type: "tokens"; actor: string; tickets: string[] };
+  | { type: "tokens"; actor: string; tickets: string[] }
+  | { type: "question"; event: QuestionEvent }
+  | { type: "answer"; worker: string; event: AnswerEvent };
 /**
  * capabilities: what the calling /v1 session declared (X-Ticket-Capabilities on the request or on
- * its watcher's upgrade); claim_task sends the run only to "ticket-model" sessions.
+ * its watcher's upgrade); claim_task sends the run only to "ticket-model" sessions. session: the
+ * calling /v1 session (its pin already checked), absent for /mcp, the dashboard and Code Mode;
+ * ask_master and question_delivered need it.
  */
-export type Ctx = { db: Db; out: Push[]; capabilities?: ReadonlySet<string> };
+export type Ctx = { db: Db; out: Push[]; capabilities?: ReadonlySet<string>; session?: string };
 export type StreamKind = "event" | "message" | "presence" | "usage" | "tokens";
 export type StreamListener = (kind: StreamKind, data: unknown) => void;
 /** The SSE "tokens" event: the actors and tickets with new token events since the last one. */
@@ -233,11 +243,12 @@ export function usageRow(row: any): Usage {
 }
 
 const allTools = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "claim_task", "finish_task", "ack_result",
-  "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model"]);
+  "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model", "answer_question", "ask_master", "question_delivered"]);
 export const aTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "ack_result",
-  "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model"]);
+  "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model", "answer_question"]);
 /** cancel_task's reason: 1..CANCEL_REASON_MAX characters. */
 export const CANCEL_REASON_MAX = 500;
+/** A worker's Code Mode operations. ask_master and question_delivered are not among them: they need the worker's /v1 session. */
 export const workerTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "claim_task", "finish_task", "reply"]);
 /**
  * The /v1 and MCP tools that only read. Called on their own they run outside the write queue, on the
@@ -551,6 +562,17 @@ export class Broker {
         } else if (push.type === "model_config") {
           const watcher = this.connected.get(push.actor);
           if (watcher && this.capable(watcher)) this.live(watcher, { type: "event", event: push.event });
+        } else if (push.type === "question") {
+          // Only to a coordinator session that takes questions (an older client would turn an unknown kind into noise).
+          const watcher = this.connected.get(this.auth.coordinator);
+          if (watcher?.data.capabilities?.has(QUESTIONS)) {
+            this.live(watcher, { type: "event", event: push.event, ticketKey: `question:${push.event.question_id}` });
+          }
+        } else if (push.type === "answer") {
+          const watcher = this.connected.get(push.worker);
+          if (watcher?.data.capabilities?.has(ASK_MASTER)) {
+            this.live(watcher, { type: "event", event: push.event, ticketKey: `answer:${push.event.question_id}` });
+          }
         } else if (push.type === "usage") {
           this.stream("usage", { actor: push.actor, account: push.account, usage: push.usage });
         } else if (push.type === "tokens") {
@@ -733,6 +755,17 @@ export class Broker {
       if (!lead) throw new RequestError(403, "Coordinator only");
       return this.setWorkerModel(ctx, args, by);
     }
+    // ask_master (ts/questions.ts): the worker asks, the coordinator (or the operator) answers.
+    if (op === "answer_question") {
+      if (!lead) throw new RequestError(403, "Coordinator only");
+      return this.answerQuestion(ctx, args, by);
+    }
+    if (op === "ask_master" || op === "question_delivered") {
+      if (lead) throw new RequestError(403, "Worker only");
+      // From the worker's own /v1 session (sessionTransaction checked its pin), never /mcp or Code Mode.
+      if (ctx.session === undefined) throw new RequestError(403, `${op} needs the worker's pinned /v1 session`);
+      return op === "ask_master" ? this.askMaster(ctx, actor, args) : this.questionDelivered(ctx, actor, args);
+    }
     const { id } = args;
     if (typeof id !== "string" || !ticketId.test(id)) throw new RequestError(400, "Expected a short ASCII ticket ID");
     if (op === "assign_task") {
@@ -810,8 +843,8 @@ export class Broker {
     if (lead && (op === "ack_result" || op === "release_lease")) await leaseLock(db);
     const row = await this.lookup(db, id);
     if (!row || (!lead && row.worker !== actor)) throw missing();
-    // The coordinator also sees the ticket's token usage (null when none was reported).
-    if (op === "get_task") return lead ? (await withTokens(db, [row]))[0] : row;
+    // The coordinator also sees the ticket's token usage (null when none was reported). Both see its questions.
+    if (op === "get_task") return { ...(lead ? (await withTokens(db, [row]))[0] : row), questions: await this.questionsOf(db, id) };
     if (op === "ack_result") {
       if (!lead) throw new RequestError(403, "Coordinator only");
       if (row.status !== "done" && row.status !== "failed") throw new RequestError(409, "No result yet");
@@ -864,6 +897,7 @@ export class Broker {
       WHERE id=$1 AND worker=$4 AND status='running' RETURNING ${TICKET_COLUMNS}`, [id, status, result, actor, ranModel, ranEffort]);
     if (finished) {
       await this.event(ctx, "finished", by, id, { status, result });
+      await this.closeQuestions(ctx, id, by, "finished");
       ctx.out.push({ type: "ticket", delivery: delivery({ id, worker: row.worker, status }) });
       return ticketRow(finished);
     }
@@ -873,6 +907,127 @@ export class Broker {
       throw new RequestError(409, "Claim the ticket first; a final result is immutable");
     }
     return current;
+  }
+
+  // ---------- ask_master ----------
+
+  /** A ticket's questions, oldest first (get_task). */
+  private async questionsOf(db: Db, ticket: string): Promise<Question[]> {
+    return (await db`SELECT * FROM ticket_questions WHERE ticket_id=${ticket} ORDER BY id`).map(questionRow);
+  }
+
+  /** Whether master can take a question now: a connected coordinator watcher that declared QUESTIONS. */
+  private masterState(): MasterState {
+    const ws = this.connected.get(this.auth.coordinator);
+    return !ws ? "offline" : ws.data.capabilities?.has(QUESTIONS) ? "connected" : "incapable";
+  }
+
+  /**
+   * ask_master {ticket_id, body, wait_seconds?}: the ticket's own worker, while the ticket runs,
+   * from its pinned /v1 session that declared ASK_MASTER (it receives the answer). Limits: one open
+   * question per ticket (409 naming it), QUESTIONS_PER_TICKET per ticket (409), and per worker
+   * QUESTION_SPACING_SECONDS between questions and QUESTIONS_PER_HOUR per rolling hour (429 with
+   * retry_after), all in database time. The question is stored and audited (question_asked, with
+   * data.master_state: whether master could take it) and pushed to master after commit. When master is
+   * offline or does not take questions, the answer says so at once (master "unavailable", note).
+   */
+  private async askMaster(ctx: Ctx, actor: string, args: Record<string, unknown>) {
+    const { db } = ctx;
+    const ticket = args.ticket_id;
+    if (typeof ticket !== "string" || !ticketId.test(ticket)) throw new RequestError(400, "Expected ticket_id, a short ASCII ticket ID");
+    const body = requiredText(args, "body", QUESTION_BODY_MAX);
+    const wait = waitSeconds(args.wait_seconds);
+    if (!ctx.capabilities?.has(ASK_MASTER)) {
+      throw new RequestError(400, `ask_master needs a session that declared the ${ASK_MASTER} capability (it receives the answer)`);
+    }
+    const [row] = await db`SELECT worker, status FROM tickets WHERE id=${ticket} FOR NO KEY UPDATE`;
+    if (!row || row.worker !== actor) throw missing();
+    if (row.status !== "running") throw new RequestError(409, `ticket ${ticket} is ${row.status}; ask_master needs a running ticket`);
+    const [open] = await db`SELECT id FROM ticket_questions WHERE ticket_id=${ticket} AND status='open'`;
+    if (open) {
+      throw new QuestionError(409, `question ${open.id} is still open on ticket ${ticket}; wait for its answer`,
+        { question_id: Number(open.id) });
+    }
+    const [{ n: perTicket }] = await db`SELECT count(*)::int AS n FROM ticket_questions WHERE ticket_id=${ticket}`;
+    if (perTicket >= QUESTIONS_PER_TICKET) {
+      throw new RequestError(409, `ticket ${ticket} already has ${perTicket} questions (at most ${QUESTIONS_PER_TICKET} per ticket)`);
+    }
+    const [recent] = await db`SELECT count(*)::int AS n,
+        extract(epoch FROM now() - max(asked_at)) AS since_last, extract(epoch FROM now() - min(asked_at)) AS since_oldest
+      FROM ticket_questions WHERE worker=${actor} AND asked_at > now() - interval '1 hour'`;
+    if (recent.n > 0 && Number(recent.since_last) < QUESTION_SPACING_SECONDS) {
+      const retry = Math.max(1, Math.ceil(QUESTION_SPACING_SECONDS - Number(recent.since_last)));
+      throw new QuestionError(429, `ask_master: at most one question per ${QUESTION_SPACING_SECONDS} s; try again in ${retry} s`,
+        { retry_after: retry });
+    }
+    if (recent.n >= QUESTIONS_PER_HOUR) {
+      const retry = Math.max(1, Math.ceil(3600 - Number(recent.since_oldest)));
+      throw new QuestionError(429, `ask_master: at most ${QUESTIONS_PER_HOUR} questions per hour; try again in ${retry} s`,
+        { retry_after: retry });
+    }
+    const [inserted] = await db`INSERT INTO ticket_questions(ticket_id,worker,body,wait_until)
+      VALUES (${ticket},${actor},${body},now() + make_interval(secs => ${wait})) RETURNING *`;
+    const question = questionRow(inserted);
+    const master = this.masterState();
+    await this.event(ctx, "question_asked", actor, ticket,
+      { question_id: question.id, worker: actor, body, wait_until: question.wait_until, master_state: master });
+    // Pushed after commit to a coordinator session that takes questions (flush checks again then).
+    ctx.out.push({ type: "question", event: questionEvent(question) });
+    return { question_id: question.id, ticket_id: ticket, wait_until: question.wait_until,
+      ...(master === "connected" ? { master: "notified" as const } : { master: "unavailable" as const, note: MASTER_UNAVAILABLE }) };
+  }
+
+  /**
+   * answer_question {question_id, body}: the coordinator, or the operator from the dashboard (by
+   * "operator", which also leaves a note in the coordinator's thread). Only an open question (409
+   * otherwise). Audited as question_answered (late: after wait_until) and pushed after commit to the
+   * worker's session when it declared ASK_MASTER; an answer not yet reported delivered replays when
+   * the worker reconnects while the ticket runs.
+   */
+  private async answerQuestion(ctx: Ctx, args: Record<string, unknown>, by: string): Promise<Question> {
+    const { db } = ctx;
+    const id = questionId(args.question_id);
+    const body = requiredText(args, "body", ANSWER_BODY_MAX);
+    const [current] = await db`SELECT * FROM ticket_questions WHERE id=${id} FOR UPDATE`;
+    if (!current) throw new RequestError(404, "Question not found");
+    if (current.status === "answered") throw new RequestError(409, `question ${id} is already answered (by ${current.answered_by})`);
+    if (current.status !== "open") throw new RequestError(409, `question ${id} is ${current.status}: its ticket ${current.ticket_id} no longer waits for it`);
+    const [row] = await db`UPDATE ticket_questions SET status='answered', answer=${body}, answered_by=${by}, answered_at=now()
+      WHERE id=${id} AND status='open' RETURNING *, answered_at > wait_until AS late`;
+    const question = questionRow(row);
+    await this.event(ctx, "question_answered", by, question.ticket_id,
+      { question_id: id, worker: question.worker, by, late: row.late === true });
+    if (by !== this.auth.coordinator) {
+      await this.note(ctx, `Operator answered ${question.worker}'s question ${id} on ${question.ticket_id}: ${body}`, question.ticket_id);
+    }
+    ctx.out.push({ type: "answer", worker: question.worker, event: answerEvent(question) });
+    return question;
+  }
+
+  /**
+   * question_delivered {question_id, how}: the asking worker's adapter reports how the answer
+   * reached its session (live, late or attached). The first report counts; a repeat answers with
+   * the stored question. Until then the answer replays on every reconnect while the ticket runs.
+   */
+  private async questionDelivered(ctx: Ctx, actor: string, args: Record<string, unknown>): Promise<Question> {
+    const { db } = ctx;
+    const id = questionId(args.question_id);
+    const how = deliveredHow(args.how);
+    const [current] = await db`SELECT * FROM ticket_questions WHERE id=${id} FOR UPDATE`;
+    if (!current || current.worker !== actor) throw new RequestError(404, "Question not found");
+    if (current.status !== "answered") throw new RequestError(409, `question ${id} has no answer`);
+    if (current.delivered_at) return questionRow(current);
+    const [row] = await db`UPDATE ticket_questions SET delivered_at=now(), delivered_how=${how} WHERE id=${id} RETURNING *`;
+    return questionRow(row);
+  }
+
+  /** Close a ticket's open question (inside the caller's job), audited as question_closed {question_id, worker, reason}. */
+  private async closeQuestions(ctx: Ctx, ticket: string, by: string, reason: CloseReason) {
+    const rows = await ctx.db`UPDATE ticket_questions SET status='closed' WHERE ticket_id=${ticket} AND status='open'
+      RETURNING id, worker`;
+    for (const row of rows) {
+      await this.event(ctx, "question_closed", by, ticket, { question_id: Number(row.id), worker: row.worker, reason });
+    }
   }
 
   /** Whether a stored ticket has exactly this tier, explicit model and explicit effort (assign_task's retry check). */
@@ -1097,6 +1252,8 @@ export class Broker {
         await this.event(ctx, "message", "operator", ticket, { message_id: message.id, peer: worker, sender: "operator" });
       }
       await this.event(ctx, "stop", "operator", ticket, { worker });
+      // The worker stops; an open question about the ticket no longer waits for an answer.
+      await this.closeQuestions(ctx, ticket, "operator", "stopped");
       await this.note(ctx, `Operator asked ${worker} to stop work on ${ticket}`, ticket);
       return { ok: true as const, delivered: event ? "stop" as const : "message" as const };
     }, "stop", "operator"));
@@ -1116,7 +1273,7 @@ export class Broker {
     const declared = new Set([...capabilities, ...(session === undefined ? [] : this.capabilitiesOf(identity.actor, session))]);
     if (op !== "execute") {
       if (readTools.has(op)) return this.sessionRead(identity.actor, session, ctx => this.operate(ctx, identity.actor, op, args));
-      return this.sessionTransaction(identity.actor, session, ctx => this.operate({ ...ctx, capabilities: declared }, identity.actor, op, args),
+      return this.sessionTransaction(identity.actor, session, ctx => this.operate({ ...ctx, capabilities: declared, session }, identity.actor, op, args),
         allTools.has(op) ? op : "unknown_operation");
     }
     const source = CodeEngine.check(isObject(args) ? args.code : undefined);
@@ -1252,13 +1409,14 @@ export class Broker {
    * Fail running tickets with the same result delivery as a worker's normal finish. It locks
    * several ticket rows, so it takes the lease lock first (see leaseLock).
    */
-  private async failRunningTickets(ctx: Ctx, actor: string, by: string, result: string): Promise<string[]> {
+  private async failRunningTickets(ctx: Ctx, actor: string, by: string, result: string, reason: CloseReason): Promise<string[]> {
     await leaseLock(ctx.db);
     const rows = await ctx.db.unsafe(`UPDATE tickets SET status='failed', result=$2, finished_at=now()
       WHERE worker=$1 AND status='running' RETURNING ${TICKET_COLUMNS}`, [actor, result]);
     const tickets: Ticket[] = rows.map(ticketRow).sort((a: Ticket, b: Ticket) => a.seq - b.seq);
     for (const ticket of tickets) {
       await this.event(ctx, "finished", by, ticket.id, { status: "failed", result });
+      await this.closeQuestions(ctx, ticket.id, by, reason);
       ctx.out.push({ type: "ticket", delivery: delivery({ id: ticket.id, worker: actor, status: "failed" }) });
     }
     return tickets.map(ticket => ticket.id);
@@ -1272,7 +1430,7 @@ export class Broker {
     const { ids: failed, lastSeen } = await this.critical(() => this.transaction(async ctx => {
       await this.lockSession(ctx.db, actor);
       const [removed] = await ctx.db`DELETE FROM actor_sessions WHERE actor=${actor} RETURNING session_id, last_seen_at`;
-      const ids = await this.failRunningTickets(ctx, actor, "operator", RESET_RESULT);
+      const ids = await this.failRunningTickets(ctx, actor, "operator", RESET_RESULT, "reset");
       // The removed pin's last_seen_at is kept in the event: after a restart it is still when the
       // actor was last seen, so an outage's clock does not start again (loadSeenBefore).
       const lastSeen = removed ? iso(removed.last_seen_at) : null;
@@ -1305,7 +1463,7 @@ export class Broker {
       const [removed] = await ctx.db`DELETE FROM actor_sessions WHERE actor=${actor} AND session_id=${session} RETURNING actor`;
       if (!removed) throw new RequestError(409, "Session does not own the actor's pin");
       await ctx.db`INSERT INTO released_sessions(actor,session_id,stopped) VALUES (${actor},${session},${stopped})`;
-      const failed = await this.failRunningTickets(ctx, actor, actor, RELEASE_RESULT);
+      const failed = await this.failRunningTickets(ctx, actor, actor, RELEASE_RESULT, "released");
       await this.event(ctx, "session_released", actor, null,
         { actor, session_id_short: shortSession(session), failed_tickets: failed, reason: stopped ? "stop" : "crash" });
       ctx.out.unshift({ type: "release", actor, session });
@@ -1919,6 +2077,23 @@ export class Broker {
           const { model, effort, request_id } = desiredRow(row);
           if (!open() || !this.send(ws, { kind: "model_config", model, effort, request_id } satisfies ModelConfigEvent)) return;
         }
+      }
+      // ask_master: a coordinator session that takes questions gets the open ones on running
+      // tickets; a worker session that declared ask-master gets its answers not yet reported
+      // delivered on its running tickets. Oldest first; the backlog skips what this replay sent.
+      const questions = actor === this.auth.coordinator
+        ? ws.data.capabilities?.has(QUESTIONS)
+          ? await this.sql`SELECT q.* FROM ticket_questions q JOIN tickets t ON t.id = q.ticket_id
+              WHERE q.status = 'open' AND t.status = 'running' ORDER BY q.id` : []
+        : ws.data.capabilities?.has(ASK_MASTER)
+          ? await this.sql`SELECT q.* FROM ticket_questions q JOIN tickets t ON t.id = q.ticket_id
+              WHERE q.worker = ${actor} AND t.worker = ${actor} AND q.status = 'answered' AND q.delivered_at IS NULL
+                AND t.status = 'running' ORDER BY q.id` : [];
+      for (const row of questions) {
+        const question = questionRow(row);
+        const coordinator = actor === this.auth.coordinator;
+        replayed.add(`${coordinator ? "question" : "answer"}:${question.id}`);
+        if (!open() || !this.send(ws, coordinator ? questionEvent(question) : answerEvent(question))) return;
       }
       while (ws.data.backlog.length) {
         if (!open()) return;

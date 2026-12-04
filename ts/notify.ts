@@ -5,10 +5,11 @@
 // broker: every error is caught and logged by name.
 import { type Broker, type Worker, shortSession } from "./core";
 import { type Sql, iso } from "./db";
+import { QUESTION_NOTICE_MINUTES } from "./questions";
 
 export const NOTIFY_EVENTS = [
   "ticket_failed", "operator_message", "worker_availability", "assign_forced",
-  "long_running", "unacked_result", "worker_offline", "worker_model_set", "sandbox_off",
+  "long_running", "unacked_result", "worker_offline", "worker_model_set", "sandbox_off", "worker_question",
 ] as const;
 export type NotifyEvent = typeof NOTIFY_EVENTS[number];
 /** The events that fire after a threshold in minutes. */
@@ -29,13 +30,15 @@ export const SEVERITY_PREFIX: Record<Severity, string> = { error: "🔴 ", warni
  * - assign_forced, long_running, unacked_result: warning;
  * - worker_offline: error while it holds work, info when back online;
  * - worker_model_set (the coordinator changed a worker's default model with set_worker_model): info;
- * - sandbox_off (a Claude worker session runs without its sandbox, once per session start): warning.
+ * - sandbox_off (a Claude worker session runs without its sandbox, once per session start): warning;
+ * - worker_question (a worker's ask_master question that master cannot take, or still open after
+ *   QUESTION_NOTICE_MINUTES while its ticket runs): info.
  * A summary takes the highest severity it contains; a test notice the one asked for (default info).
  */
 export const EVENT_SEVERITIES: Record<NotifyEvent, Severity[]> = {
   ticket_failed: ["error"], operator_message: ["info"], worker_availability: ["error", "warning", "info"],
   assign_forced: ["warning"], long_running: ["warning"], unacked_result: ["warning"], worker_offline: ["error", "info"],
-  worker_model_set: ["info"], sandbox_off: ["warning"],
+  worker_model_set: ["info"], sandbox_off: ["warning"], worker_question: ["info"],
 };
 
 export type NotifySettings = {
@@ -51,7 +54,7 @@ export const DEFAULT_NOTIFY_SETTINGS: NotifySettings = {
     ticket_failed: { enabled: true }, operator_message: { enabled: true }, worker_availability: { enabled: true },
     assign_forced: { enabled: true }, long_running: { enabled: true, minutes: 60 },
     unacked_result: { enabled: true, minutes: 30 }, worker_offline: { enabled: true, minutes: 5 },
-    worker_model_set: { enabled: true }, sandbox_off: { enabled: true },
+    worker_model_set: { enabled: true }, sandbox_off: { enabled: true }, worker_question: { enabled: true },
   },
   severities: { error: true, warning: true, info: true },
   cooldown_minutes: 30,
@@ -66,7 +69,7 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
  * migration 12), because Goal 11's parser refuses unknown events and a rolled-back broker would
  * then drop every stored setting for the defaults.
  */
-export const LATER_EVENTS = ["worker_model_set", "sandbox_off"] as const satisfies readonly NotifyEvent[];
+export const LATER_EVENTS = ["worker_model_set", "sandbox_off", "worker_question"] as const satisfies readonly NotifyEvent[];
 const isLater = (name: string) => (LATER_EVENTS as readonly string[]).includes(name);
 
 /**
@@ -158,7 +161,9 @@ export const RETRY_AFTER_MS = 5 * MINUTE_MS;
 /** At most this many notices wait for a retry; the oldest is dropped first. */
 const MAX_RETRIES = 100;
 /** Keys of conditions that hold over time; a retry is dropped once the condition ended. */
-const TIMED_KEY = /^(offline|long|unacked|sandbox_off):/;
+const TIMED_KEY = /^(offline|long|unacked|sandbox_off|question):/;
+/** worker_question carries the question's first this many characters. */
+export const QUESTION_EXCERPT = 300;
 /** Events and messages are re-read this many ids back, for transactions that commit out of id order. */
 const LOOKBACK_IDS = 200;
 const BLOCKED_KINDS = new Set(["credits", "billing", "quota", "rate_limit"]);
@@ -210,6 +215,13 @@ export function firstLine(text: string | null | undefined, max = LINE_MAX, env?:
   const line = redact(text ?? "", env).split("\n").map(part => part.replace(/\s+/g, " ").trim()).find(Boolean) ?? "";
   const chars = Array.from(line);
   return chars.length > max ? chars.slice(0, max - 1).join("") + "…" : line;
+}
+
+/** The whole text redacted, its whitespace collapsed to single spaces, cut to `max` characters (an ellipsis marks a cut). */
+export function excerpt(text: string | null | undefined, max: number, env?: Record<string, string | undefined>): string {
+  const flat = redact(text ?? "", env).replace(/\s+/g, " ").trim();
+  const chars = Array.from(flat);
+  return chars.length > max ? chars.slice(0, max - 1).join("") + "…" : flat;
 }
 
 /** "14:30 UTC", or "2026-12-09 14:30 UTC" when not on the same UTC day as `now`. */
@@ -372,7 +384,7 @@ export class Notifier {
     this.timer.unref?.();
     this.unsubscribe = this.broker.subscribe((kind, data) => {
       const relevant = kind === "presence" || kind === "usage"
-        || (kind === "event" && ["finished", "assign_forced", "model_config_set"].includes((data as { kind?: string })?.kind ?? ""))
+        || (kind === "event" && ["finished", "assign_forced", "model_config_set", "question_asked"].includes((data as { kind?: string })?.kind ?? ""))
         || (kind === "message" && (data as { sender?: string })?.sender === this.coordinator);
       if (relevant) this.wake(this.wakeMs);
     });
@@ -458,6 +470,7 @@ export class Notifier {
       ["availability", () => this.scanWorkers(settings, now)],
       ["tickets", () => this.scanTickets(settings, now)],
       ["sandbox", () => this.scanSandbox(settings)],
+      ["questions", () => this.scanQuestions(settings, now)],
     ];
     for (const [name, step] of steps) {
       try { notices.push(...await step()); } catch (error) { failed = true; this.fail(name, error); }
@@ -828,6 +841,39 @@ export class Notifier {
       notices.push({ key, event: "sandbox_off", severity: "warning",
         text: compose("warning", `🔓 ${row.actor} runs Claude sessions WITHOUT the sandbox${by}: they see the whole home directory`,
           this.link("#workers")) });
+    }
+    return notices;
+  }
+
+  /**
+   * worker_question: an open question (ask_master) on a running ticket, either because master could
+   * not take it when it was asked (question_asked data.master_state "offline" or "incapable": the
+   * coordinator was not connected, or its client does not take questions), or because it is still
+   * unanswered QUESTION_NOTICE_MINUTES after it was asked. One notice per question (key
+   * question:<id>); none for a question that is answered or closed first. It names the worker, the
+   * ticket and the question's first QUESTION_EXCERPT characters, and the question id the operator
+   * answers with (POST /api/questions/<id>/answer).
+   */
+  private async scanQuestions(settings: NotifySettings, now: number): Promise<Notice[]> {
+    if (!settings.events.worker_question.enabled) return [];
+    const before = new Date(now - QUESTION_NOTICE_MINUTES * this.minuteMs);
+    const notices: Notice[] = [];
+    for (const row of await this.sql`SELECT q.id, q.ticket_id, q.worker, q.body, q.asked_at, e.data->>'master_state' AS master
+        FROM ticket_questions q JOIN tickets t ON t.id = q.ticket_id
+        LEFT JOIN events e ON e.kind = 'question_asked' AND e.ticket_id = q.ticket_id AND e.data->>'question_id' = q.id::text
+        WHERE q.status = 'open' AND t.status = 'running' ORDER BY q.id`) {
+      const unreachable = row.master === "offline" || row.master === "incapable";
+      if (!unreachable && !(new Date(row.asked_at) < before)) continue;
+      const key = `question:${row.id}`;
+      this.active.add(key);
+      if (this.handled.has(key)) continue;
+      this.handled.add(key);
+      const why = row.master === "offline" ? `${this.coordinatorLabel} is offline`
+        : row.master === "incapable" ? `${this.coordinatorLabel} cannot receive questions`
+        : `unanswered for ${Math.floor((now - Date.parse(iso(row.asked_at)!)) / this.minuteMs)} min`;
+      notices.push({ key, event: "worker_question", severity: "info",
+        text: compose("info", `❓ ${row.worker} asks about ${row.ticket_id} (question ${row.id}; ${why}): `
+          + excerpt(row.body, QUESTION_EXCERPT, this.options.env), this.link(`#tickets/${encodeURIComponent(row.ticket_id)}`)) });
     }
     return notices;
   }

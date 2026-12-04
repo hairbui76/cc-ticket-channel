@@ -250,7 +250,7 @@ describe("settings across a rollback to Goal 11", () => {
     const tg = service();
     const custom = {
       events: { ticket_failed: { enabled: false }, long_running: { enabled: true, minutes: 90 }, worker_offline: { minutes: 12 },
-        worker_model_set: { enabled: false }, sandbox_off: { enabled: false } },
+        worker_model_set: { enabled: false }, sandbox_off: { enabled: false }, worker_question: { enabled: false } },
       severities: { info: false }, cooldown_minutes: 7, max_per_minute: 3,
     };
     const saved = await tg.putSettings(custom);
@@ -258,7 +258,9 @@ describe("settings across a rollback to Goal 11", () => {
     expect(await tg.settings()).toEqual(saved);
     // Goal 11 reads the settings column: no error (no fallback to the defaults), and exactly the custom values.
     const [{ settings }] = await sql`SELECT settings FROM notify_settings`;
-    const { worker_model_set: _m, sandbox_off: _s, ...goal11Events } = saved.events;
+    const { worker_model_set: _m, sandbox_off: _s, worker_question: _q, ...goal11Events } = saved.events;
+    expect((await sql`SELECT extra_events FROM notify_settings`)[0].extra_events)
+      .toEqual({ worker_model_set: { enabled: false }, sandbox_off: { enabled: false }, worker_question: { enabled: false } });
     expect(goal11Normalize(settings)).toEqual({ ...saved, events: goal11Events });
     // A PUT still replaces every setting (here back to the defaults but one), and the JSON stays Goal 11's.
     expect(await tg.putSettings({ cooldown_minutes: 8 })).toMatchObject({ cooldown_minutes: 8, events: { sandbox_off: { enabled: true } } });
@@ -270,7 +272,8 @@ describe("settings across a rollback to Goal 11", () => {
     await sql`INSERT INTO notify_settings(singleton,settings,updated_at) VALUES (true,${goal11Normalize({ cooldown_minutes: 9 })},now())
       ON CONFLICT (singleton) DO UPDATE SET settings=EXCLUDED.settings, updated_at=now()`;
     expect(await service().settings()).toMatchObject({ cooldown_minutes: 9,
-      events: { ticket_failed: { enabled: true }, worker_model_set: { enabled: false }, sandbox_off: { enabled: false } } });
+      events: { ticket_failed: { enabled: true }, worker_model_set: { enabled: false }, sandbox_off: { enabled: false },
+        worker_question: { enabled: false } } });
     // An event a later version keeps in extra_events (after a rollback to this one) is ignored, not a reason to fall back.
     await sql`UPDATE notify_settings SET extra_events = extra_events || '{"later_event": {"enabled": false, "x": 1}}'::jsonb`;
     expect(await service().settings()).toMatchObject({ cooldown_minutes: 9, events: { sandbox_off: { enabled: false } } });

@@ -218,6 +218,9 @@ announced again, and its back-online notice still comes when the worker returns 
   after `set_worker_model`). It refuses a database whose schema it does not know, so run it from
   the broker version that serves the database: the Goal 11 rename refuses schema 12 (it changes
   nothing and says so). After a broker rollback, a rename still needs the Goal 12 code.
+- **ask_master (migration 13):** it only adds the `ticket_questions` table (it references `tickets`). A
+  broker rolled back to 12 runs on schema 13 and ignores the table; its `rename-actor` refuses schema 13.
+  The notification setting `worker_question` is stored in `extra_events` like the other Goal 12 events.
 
 ## Goal 11 deploy order
 

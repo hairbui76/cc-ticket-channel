@@ -271,6 +271,18 @@ Plugin 0.11.0 gives the coordinator two tools; the dashboard's ticket detail has
 - **Worker state:** `list_workers`, `/api/overview` and the dashboard stream give each worker `state` (`online`, `stopped` or `offline`) and `stopped_at`. A worker that stopped cleanly and released its session shows "Stopped (session released)" and gets no offline notification.
 - **Migration 11** adds the `cancelled` status. Stop the broker before it runs; see the [Goal 10 runbook](deploy/systemd/README.md#goal-10-deploy-order-reassign-cancel-worker-state).
 
+## Ask master (Goal 12, broker side)
+
+A worker can ask the coordinator ("master") a question about its running ticket and wait a while for the answer. The broker side is in place; the worker adapters (their `ask_master` tool) and plugin 0.12.0 follow.
+- **`ask_master {ticket_id, body, wait_seconds?}`** (`POST /v1/tools/ask_master`): only the ticket's own worker, while the ticket runs, from its pinned `/v1` session, and only a session that declared `X-Ticket-Capabilities: ask-master` (on the call or its watcher), since that session receives the answer. Not over `/mcp` or Code Mode. `body` is 1..2000 characters; `wait_seconds` is 30..1800 (default 600). It returns `{question_id, ticket_id, wait_until, master}`: `master` is `notified`, or `unavailable` with a `note` when master is offline or its client does not take questions. The question is stored either way.
+- **Limits:** one open question per ticket (409 naming it, with `question_id`), 5 questions per ticket (409), and per worker one question per 30 s and 12 per rolling hour (429 with `retry_after`).
+- **To master:** `{"kind": "question", "ticket_id", "question_id", "worker", "body", "wait_until"}` goes only to a coordinator session that declared `questions` (this `channel.py` does, and shows it as untrusted worker data). On connect, it replays the open questions on running tickets. `get_task` lists a ticket's `questions` for the coordinator and the worker.
+- **The answer:** the coordinator's `answer_question {question_id, body}` (up to 4000 characters), or the operator's `POST /api/questions/<id>/answer {"body"}`, which also leaves a note in master's thread. Only an open question can be answered (409 otherwise). The worker's session gets `{"kind": "answer", "question_id", "ticket_id", "body"}` if it declared `ask-master`. The answer replays on every reconnect while the ticket runs, until the adapter reports it with `question_delivered {question_id, how}` (`how`: `live` while it waited, `late` after `wait_until`, `attached` to a later turn). The first report counts.
+- **Closing:** `finish_task`, the operator's **Stop**, a session reset and a session release close the ticket's open question (`closed`; it can no longer be answered).
+- **History:** `question_asked` (with `master_state`: `connected`, `offline` or `incapable`), `question_answered` (`by`, `late`), `question_closed` (`reason`).
+- **Telegram:** `worker_question` (info, on by default) fires only when master could not take the question, or when it is still unanswered 10 minutes after it was asked while the ticket runs. It fires once per question and carries the worker, the ticket, the question id and the first 300 characters.
+- **Migration 13** adds the `ticket_questions` table; `rename-actor` covers its `worker` and `answered_by`.
+
 ## Plan usage on the dashboard
 
 Both clients report how much of the account's plan is used, through `POST /v1/usage` with the same session headers as tool calls. Nothing is sent after the session was reset or pinned out.

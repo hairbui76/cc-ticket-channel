@@ -35,7 +35,7 @@ afterAll(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 beforeEach(async () => {
-  await sql`TRUNCATE ticket_leases, tickets, events, messages, actor_sessions, actor_usage, usage_samples RESTART IDENTITY`;
+  await sql`TRUNCATE ticket_questions, ticket_leases, tickets, events, messages, actor_sessions, actor_usage, usage_samples RESTART IDENTITY`;
   broker = new Broker(sql, auth);
   sessions.clear();
 });
@@ -129,7 +129,8 @@ describe("splitNotifySettings and joinNotifySettings (Goal 12's events stored ap
     const stored = splitNotifySettings(settings);
     expect(Object.keys(stored.settings.events as object)).not.toContain("sandbox_off");
     expect(Object.keys(stored.settings.events as object)).not.toContain("worker_model_set");
-    expect(stored.extra_events).toEqual({ worker_model_set: { enabled: true }, sandbox_off: { enabled: false } });
+    expect(Object.keys(stored.settings.events as object)).not.toContain("worker_question");
+    expect(stored.extra_events).toEqual({ worker_model_set: { enabled: true }, sandbox_off: { enabled: false }, worker_question: { enabled: true } });
     expect(normalizeNotifySettings(joinNotifySettings(stored.settings, stored.extra_events))).toEqual(settings);
   });
   test("settings without events are stored as they are; unknown or odd stored values are left to the parser", () => {
@@ -152,7 +153,8 @@ describe("normalizeNotifySettings", () => {
     expect(DEFAULT_NOTIFY_SETTINGS).toEqual({
       events: { ticket_failed: { enabled: true }, operator_message: { enabled: true }, worker_availability: { enabled: true },
         assign_forced: { enabled: true }, long_running: { enabled: true, minutes: 60 }, unacked_result: { enabled: true, minutes: 30 },
-        worker_offline: { enabled: true, minutes: 5 }, worker_model_set: { enabled: true }, sandbox_off: { enabled: true } },
+        worker_offline: { enabled: true, minutes: 5 }, worker_model_set: { enabled: true }, sandbox_off: { enabled: true },
+        worker_question: { enabled: true } },
       severities: { error: true, warning: true, info: true },
       cooldown_minutes: 30, max_per_minute: 20 });
   });
@@ -872,7 +874,7 @@ describe("severities", () => {
     expect(EVENT_SEVERITIES).toEqual({
       ticket_failed: ["error"], operator_message: ["info"], worker_availability: ["error", "warning", "info"],
       assign_forced: ["warning"], long_running: ["warning"], unacked_result: ["warning"], worker_offline: ["error", "info"],
-      worker_model_set: ["info"], sandbox_off: ["warning"] });
+      worker_model_set: ["info"], sandbox_off: ["warning"], worker_question: ["info"] });
     expect(Object.keys(EVENT_SEVERITIES).sort()).toEqual([...NOTIFY_EVENTS].sort());
     expect(normalizeNotifySettings({ severities: { info: false } }).severities).toEqual({ error: true, warning: true, info: false });
     expect(() => normalizeNotifySettings({ severities: { fatal: true } })).toThrow("Unknown severity: fatal");

@@ -308,6 +308,36 @@ INSERT INTO model_tiers(kind,tier,model,effort) VALUES
 ALTER TABLE notify_settings ADD COLUMN extra_events jsonb NOT NULL DEFAULT '{}'::jsonb;
 `,
   },
+  {
+    // Goal 12: ask_master (ts/questions.ts). A worker's question about its running ticket, at most
+    // one open per ticket (the partial unique index), and its answer by the coordinator or the
+    // operator (answered_by: the coordinator's ID or the word "operator"). delivered_at and
+    // delivered_how are set when the worker's adapter reports how the answer reached its session
+    // (live: while it waited; late: after wait_until; attached: to a later turn). worker and
+    // answered_by name actors (rename-actor covers both).
+    version: 13,
+    sql: `
+CREATE TABLE ticket_questions (
+  id bigserial PRIMARY KEY,
+  ticket_id text NOT NULL REFERENCES tickets(id),
+  worker text NOT NULL,
+  body text NOT NULL,
+  asked_at timestamptz NOT NULL DEFAULT now(),
+  wait_until timestamptz NOT NULL,
+  status text NOT NULL DEFAULT 'open' CHECK (status IN ('open','answered','closed')),
+  answer text, answered_by text, answered_at timestamptz,
+  delivered_at timestamptz,
+  delivered_how text CHECK (delivered_how IN ('live','late','attached')),
+  CHECK ((status = 'answered') = (answer IS NOT NULL)),
+  CHECK ((answer IS NULL) = (answered_by IS NULL) AND (answer IS NULL) = (answered_at IS NULL)),
+  CHECK ((delivered_at IS NULL) = (delivered_how IS NULL)),
+  CHECK (delivered_at IS NULL OR answer IS NOT NULL));
+CREATE INDEX ticket_questions_ticket ON ticket_questions(ticket_id, id);
+CREATE UNIQUE INDEX ticket_questions_open ON ticket_questions(ticket_id) WHERE status = 'open';
+CREATE INDEX ticket_questions_worker_asked ON ticket_questions(worker, asked_at);
+CREATE INDEX ticket_questions_undelivered ON ticket_questions(worker, id) WHERE status = 'answered' AND delivered_at IS NULL;
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */

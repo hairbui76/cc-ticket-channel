@@ -135,7 +135,8 @@ describe("migration 12", () => {
       await db`INSERT INTO model_config_reports(actor,data) VALUES ('B',${{ current: { model: "opus", effort: null } }})`;
       const before = await db`SELECT id, worker, body, status, result FROM tickets ORDER BY id`;
       await migrate(db);
-      expect((await db`SELECT max(version) AS v FROM schema_migrations`)[0].v).toBe(12);
+      // Every later migration runs too (13: ask_master's ticket_questions).
+      expect((await db`SELECT max(version) AS v FROM schema_migrations`)[0].v).toBe(Math.max(...migrations.map(m => m.version)));
       const rows = await db`SELECT id, worker, body, status, result, tier, req_model, req_effort, model, effort, model_source
         FROM tickets ORDER BY id`;
       expect(rows.map((r: any) => ({ id: r.id, worker: r.worker, body: r.body, status: r.status, result: r.result })))
