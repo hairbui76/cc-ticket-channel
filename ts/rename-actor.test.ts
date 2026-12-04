@@ -19,12 +19,15 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const TABLES = ["tickets", "events", "messages", "dashboard_sessions", "actor_sessions", "actor_usage", "usage_samples",
   "oauth_clients", "oauth_codes", "oauth_tokens", "schema_migrations"];
 
-/** A migrated throwaway database whose URL carries a password (trust auth ignores it). */
+/**
+ * A migrated throwaway database whose URL carries a password: the test role's own, or PASSWORD
+ * when TEST_DATABASE_URL has none (trust auth then ignores it). Output must never show either.
+ */
 async function database(label: string) {
   const plain = await createTestDatabase(label);
   databases.push(plain);
   const url = new URL(plain);
-  url.password = PASSWORD;
+  if (!url.password) url.password = PASSWORD;
   const file = join(dir, `${label}-${crypto.randomUUID()}.url`);
   writeFileSync(file, url.toString() + "\n", { mode: 0o600 });
   await using_(plain, sql => migrate(sql));
@@ -110,8 +113,10 @@ function cli(args: string[], env: Record<string, string> = {}) {
 }
 
 function noSecret(output: { stdout: string; stderr: string }, url: string) {
+  const password = decodeURIComponent(new URL(url).password);
   for (const text of [output.stdout, output.stderr]) {
     expect(text).not.toContain(PASSWORD);
+    if (password) expect(text).not.toContain(password);
     expect(text).not.toContain(url);
     expect(text).not.toContain(new URL(url).host + new URL(url).pathname);
   }
