@@ -536,3 +536,163 @@ describe("/api/notifications routes", () => {
     expect((await sql`SELECT token FROM telegram_bot`)[0].token).toBe(TOKEN);
   });
 });
+
+// ---------- notifications end to end: a real broker, the notifier and the fake Telegram ----------
+
+describe("notifications end to end", () => {
+  const e2eDir = mkdtempSync(join(tmpdir(), "ticket-notify-e2e-"));
+  const e2eKeys = join(e2eDir, "keys");
+  const CHAT = 777_555;
+  let e2eDb = "";
+  let base = "";
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  let output = "";
+  let cookie = "";
+  const tokens: Record<string, string> = {};
+  const sessions: Record<string, string> = { A: crypto.randomUUID(), B: crypto.randomUUID(), C: crypto.randomUUID() };
+  const bodies: string[] = [];
+
+  beforeAll(async () => {
+    expect(Bun.spawnSync(["bun", "ts/broker.ts", "init", "--keys", e2eKeys, "--worker", "B", "--worker", "C"], { cwd: root }).exitCode).toBe(0);
+    for (const actor of ["A", "B", "C"]) tokens[actor] = readFileSync(join(e2eKeys, `${actor}.token`), "utf-8").trim();
+    e2eDb = await createTestDatabase("notify_e2e");
+    const urlFile = join(e2eDir, "database-url");
+    writeFileSync(urlFile, e2eDb + "\n", { mode: 0o600 });
+    const port = freePort();
+    base = `http://127.0.0.1:${port}`;
+    child = Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", e2eKeys, "--database-url-file", urlFile, "--port", String(port),
+      "--public-url", base], { cwd: root, stdout: "pipe", stderr: "pipe",
+      env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_"))),
+        TICKET_TELEGRAM_API: fake.base, TICKET_NOTIFY_MINUTE_MS: "1000" } });
+    for (const stream of [child.stdout, child.stderr] as ReadableStream<Uint8Array>[]) {
+      void (async () => { for await (const chunk of stream) output += new TextDecoder().decode(chunk); })();
+    }
+    await waitFor(() => output.includes("Listening"), 15000);
+    const r = await fetch(base + "/api/session", { method: "POST", headers: { "content-type": "application/json", "x-ticket-dashboard": "1" },
+      body: JSON.stringify({ token: tokens.A }) });
+    cookie = r.headers.get("set-cookie")!.split(";")[0];
+  });
+  afterAll(async () => {
+    child?.kill();
+    await child?.exited;
+    if (e2eDb) await dropTestDatabase(e2eDb);
+    rmSync(e2eDir, { recursive: true, force: true });
+  });
+
+  async function call(method: string, path: string, body?: unknown, expected = 200) {
+    const r = await fetch(base + path, { method, headers: { cookie, ...(method === "GET" ? {} : { "x-ticket-dashboard": "1" }),
+      ...(body === undefined ? {} : { "content-type": "application/json" }) }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const text = await r.text();
+    bodies.push(text);
+    expect({ path, status: r.status, text }).toMatchObject({ status: expected });
+    return JSON.parse(text);
+  }
+  async function tool(actor: string, op: string, args: unknown, expected = 200) {
+    const r = await fetch(`${base}/v1/tools/${op}`, { method: "POST", body: JSON.stringify(args), headers: {
+      authorization: "Bearer " + tokens[actor], "x-ticket-session": sessions[actor], "content-type": "application/json" } });
+    const text = await r.text();
+    bodies.push(text);
+    expect({ op, status: r.status, text }).toMatchObject({ status: expected });
+    return JSON.parse(text);
+  }
+  let observed = Date.now() - 60 * 60_000;
+  async function usage(actor: string, blocked: unknown) {
+    observed += 1000;
+    const r = await fetch(`${base}/v1/usage`, { method: "POST", headers: { authorization: "Bearer " + tokens[actor],
+      "x-ticket-session": sessions[actor], "content-type": "application/json" },
+      body: JSON.stringify({ source: "codex-app-server", observed_at: new Date(observed).toISOString(), windows: [], blocked }) });
+    expect(r.status).toBe(200);
+  }
+  /** A watcher for the actor's session (a pinned worker that is connected while it is open). */
+  async function watcher(actor: string) {
+    const ws = new WebSocket(base.replace("http", "ws") + "/v1/events", { headers: { authorization: "Bearer " + tokens[actor],
+      "x-ticket-session": sessions[actor], "x-ticket-client": "claude-channel" } } as any);
+    const closed = new Promise(resolve => { ws.onclose = resolve; });
+    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+    return { close: async () => { ws.close(); await closed; } };
+  }
+  const texts = () => fake.sent().filter(c => c.params.chat_id === CHAT).map(c => String(c.params.text));
+  const withPrefix = (prefix: string) => texts().filter(t => t.startsWith(prefix));
+  const arrives = (match: (text: string) => boolean, what: string) =>
+    waitFor(() => texts().find(match), 10000).catch(() => { throw new Error(`no Telegram message: ${what}\n${texts().join("\n")}`); });
+
+  test("pairing, then ❌ ⚠️ 💬 📴 🔌, the cap summary and the cooldown; the token never leaks", async () => {
+    // Pair a chat by its /start code.
+    await call("PUT", "/api/notifications/token", { token: TOKEN });
+    const pairing = await call("POST", "/api/notifications/pairing");
+    fake.pushMessage(`/start ${codeOf(pairing.url)}`, { id: CHAT, type: "private", first_name: "Owner" });
+    await waitFor(async () => (await call("GET", "/api/notifications")).recipients.length === 1);
+    await call("PUT", "/api/notifications/settings", { settings: { cooldown_minutes: 3, max_per_minute: 20,
+      events: { worker_offline: { minutes: 1 }, long_running: { enabled: false }, unacked_result: { enabled: false } } } });
+    let b = await watcher("B");
+
+    // ❌ a failed ticket, with its dashboard link.
+    await tool("A", "assign_task", { id: "e2e-fail", worker: "B", body: "x" });
+    await tool("B", "claim_task", { id: "e2e-fail" });
+    await tool("B", "finish_task", { id: "e2e-fail", status: "failed", result: "compile error\nsecond line" });
+    const failed = await arrives(t => t.startsWith("❌"), "ticket failed");
+    expect(failed).toBe(`❌ Ticket e2e-fail failed on B: compile error\n${base}/dashboard/#tickets/e2e-fail`);
+
+    // ⚠️ a forced assignment (C never connected).
+    await tool("A", "assign_task", { id: "e2e-forced", worker: "C", body: "x" }, 409);
+    await tool("A", "assign_task", { id: "e2e-forced", worker: "C", body: "x", force: true });
+    expect(await arrives(t => t.startsWith("⚠️"), "forced")).toBe(
+      `⚠️ Forced assignment: e2e-forced to C by A (offline)\n${base}/dashboard/#tickets/e2e-forced`);
+
+    // 💬 the coordinator's reply to the operator.
+    await tool("A", "reply", { body: "Need a decision on e2e-forced" });
+    expect(await arrives(t => t.startsWith("💬"), "reply")).toBe(`💬 A: Need a decision on e2e-forced\n${base}/dashboard/#chat/A`);
+
+    // 📴 a pinned worker that disconnects with queued work, after the threshold; 🔌 when it is back.
+    await tool("A", "assign_task", { id: "e2e-queued", worker: "B", body: "x" });
+    await b.close();
+    expect(await arrives(t => t.startsWith("📴 B"), "B offline")).toMatch(/^📴 B offline for \d+ min with 1 queued, 0 running\n.*#workers$/);
+    b = await watcher("B");
+    expect(await arrives(t => t.startsWith("🔌 B"), "B back")).toBe(`🔌 B back online\n${base}/dashboard/#workers`);
+
+    // The cap: at most 1 per minute, then one summary of what it held back.
+    await call("PUT", "/api/notifications/settings", { settings: { cooldown_minutes: 3, max_per_minute: 1,
+      events: { worker_offline: { minutes: 1 }, long_running: { enabled: false }, unacked_result: { enabled: false } } } });
+    await Bun.sleep(1200);
+    const before = withPrefix("❌").length;
+    for (const id of ["e2e-cap-1", "e2e-cap-2", "e2e-cap-3"]) {
+      await tool("A", "assign_task", { id, worker: "B", body: "x" });
+      await tool("B", "claim_task", { id });
+      await tool("B", "finish_task", { id, status: "failed", result: "x" });
+    }
+    const summary = await arrives(t => t.startsWith("📦"), "summary");
+    const shown = withPrefix("❌").length - before;
+    expect(summary).toBe(`📦 ${3 - shown} more notification${3 - shown === 1 ? "" : "s"} suppressed (limit 1/min)\n${base}/dashboard/`);
+    expect(shown).toBeLessThan(3);
+    await call("PUT", "/api/notifications/settings", { settings: { cooldown_minutes: 3, max_per_minute: 20,
+      events: { worker_offline: { minutes: 1 }, long_running: { enabled: false }, unacked_result: { enabled: false } } } });
+
+    // The cooldown: the same condition again within 3 minutes is not sent again; after it, it is.
+    const since = new Date(Date.now() - 60_000).toISOString();
+    const blocked = { reason: "credits", message: "out of credits", since };
+    await usage("B", blocked);
+    await arrives(t => t.startsWith("⛔ B"), "B blocked");
+    await usage("B", null);
+    await arrives(t => t.startsWith("✅ B"), "B available");
+    await usage("B", blocked);
+    await Bun.sleep(800);
+    expect(withPrefix("⛔ B")).toHaveLength(1);
+    await Bun.sleep(2600);
+    await usage("B", null);
+    await waitFor(() => withPrefix("✅ B").length === 2, 5000);
+    await usage("B", blocked);
+    await waitFor(() => withPrefix("⛔ B").length === 2, 5000);
+    expect(withPrefix("⛔ B")[0]).toBe(`⛔ B unavailable: out of credits\n${base}/dashboard/#workers`);
+    await b.close();
+
+    // Every delivery is in the log; the token is in none of the API bodies, the broker's output or notify_log.
+    const log = await call("GET", "/api/notifications/log?limit=200");
+    expect(log.filter((r: any) => r.ok).map((r: any) => r.event)).toEqual(expect.arrayContaining(
+      ["ticket_failed", "assign_forced", "operator_message", "worker_offline", "summary", "worker_availability"]));
+    const db = connect(e2eDb, 1);
+    const rows = await db`SELECT coalesce(json_agg(l), '[]')::text AS log FROM notify_log l`;
+    await db.close();
+    const haystack = [bodies.join("\n"), output, rows[0].log].join("\n");
+    expect(haystack).not.toContain(TOKEN.split(":")[1]);
+  }, 60_000);
+});

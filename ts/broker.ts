@@ -47,9 +47,13 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     normalizeSettings: normalizeNotifySettings });
   await telegram.start();
   // The notifier's cooldown survives restarts through the delivery log (successful sends only).
+  // TICKET_NOTIFY_MINUTE_MS shortens the notifier's minute, scans and wake-ups, for tests only (200..60000).
+  const minute = Number(process.env.TICKET_NOTIFY_MINUTE_MS);
+  const scaled = Number.isInteger(minute) && minute >= 200 && minute < 60_000
+    ? { minuteMs: minute, intervalMs: minute / 2, wakeMs: Math.min(1000, minute / 10) } : {};
   const notifier = new Notifier({ sql, broker, publicUrl: remote.publicUrl ?? null, coordinatorLabel: remote.coordinatorLabel,
     settings: () => telegram.settings(), deliver: notice => telegram.sendNotice(notice),
-    lastSent: await telegram.recentKeys(Date.now() - 7 * 24 * 3600e3) });
+    lastSent: await telegram.recentKeys(Date.now() - 7 * 24 * 3600e3), ...scaled });
   await notifier.start();
   const dashboard = new Dashboard(broker, limiter, remote.publicUrl?.startsWith("https:") ?? false, undefined,
     { coordinatorLabel: remote.coordinatorLabel, telegram });

@@ -28,9 +28,10 @@ const stops: (() => Promise<unknown>)[] = [];
 
 beforeAll(async () => {
   const init = Bun.spawnSync(["bun", "ts/broker.ts", "init", "--keys", keys,
-    "--worker", "B", "--worker", "C", "--worker", "X", "--worker", "M", "--worker", "Y", "--worker", "Q"], { cwd: root });
+    "--worker", "B", "--worker", "C", "--worker", "X", "--worker", "M", "--worker", "Y", "--worker", "Q",
+    "--worker", "R", "--worker", "S", "--worker", "O"], { cwd: root });
   expect(init.exitCode).toBe(0);
-  tokens = Object.fromEntries(["A", "B", "C", "X", "M", "Y", "Q"].map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
+  tokens = Object.fromEntries(["A", "B", "C", "X", "M", "Y", "Q", "R", "S", "O"].map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
   dbUrl = await createTestDatabase("e2e");
   broker = await startBroker(keys, dbUrl, dir);
   base = broker.base;
@@ -75,12 +76,12 @@ const thread = async (peer: string) => (await api("GET", `/api/messages?peer=${p
 const events = async (query: string) => (await api("GET", `/api/events?limit=200&${query}`)).events as any[];
 
 /** A real channel.py process speaking MCP over stdio. */
-async function channel(actor: string) {
+async function channel(actor: string, env: Record<string, string> = {}) {
   const tokenFile = join(dir, `${actor}-${crypto.randomUUID()}.token`);
   writeFileSync(tokenFile, tokens[actor] + "\n", { mode: 0o600 });
   // No Fable probe: this machine may hold a real setup token.
   const child = Bun.spawn([...python, "channel.py", "--actor", actor, "--broker", base, "--token-file", tokenFile],
-    { cwd: root, env: { ...cleanEnv(), TICKET_FABLE_PROBE_SECONDS: "0" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    { cwd: root, env: { ...cleanEnv(), TICKET_FABLE_PROBE_SECONDS: "0", ...env }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   let stderr = "";
   (async () => { for await (const c of child.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(c); })();
   const responses = new Map<number, (message: Json) => void>();
@@ -505,4 +506,52 @@ describe("coordinator master end to end", () => {
     await api("POST", "/api/messages", { peer: "B", body: "Thanks", ticket_id: "mc-1" });
     await lead.next(n => n.content === "Operator note: Operator messaged B on mc-1: Thanks", "note for master");
   }, 90000);
+});
+
+describe("usage refresh end to end", () => {
+  test("channel.py and the Codex worker answer usage_refresh (an equal observed_at counts); an old client gets nothing; 429 within 10 s", async () => {
+    // channel.py re-posts its status line file on refresh: the same observed_at as the stored report.
+    const usageFile = join(dir, "R-usage.json");
+    const observed = new Date(Date.now() - 120_000).toISOString().replace(/\.\d+Z$/, "Z");
+    writeFileSync(usageFile, JSON.stringify({ source: "claude-statusline", plan: null, observed_at: observed,
+      windows: [{ id: "five_hour", label: "5 hours", used_percent: 42, resets_at: null, window_minutes: 300 }], spend: null, tokens: null }));
+    const claude = await channel("R", { TICKET_USAGE_FILE: usageFile, TICKET_USAGE_INTERVAL: "1" });
+    codexWorker("S");
+    // A client from before the capability: it sends no X-Ticket-Capabilities.
+    const oldEvents: any[] = [];
+    const old = new WebSocket(base.replace("http", "ws") + "/v1/events", { headers: { authorization: "Bearer " + tokens.O,
+      "x-ticket-session": crypto.randomUUID(), "x-ticket-client": "claude-channel" } } as any);
+    old.onmessage = e => oldEvents.push(JSON.parse(String(e.data)));
+    await new Promise((resolve, reject) => { old.onopen = resolve; old.onerror = reject; });
+    try {
+      for (const actor of ["R", "S", "O"]) await online(actor);
+      const usageOf = async (actor: string) => (await pin(actor))?.usage;
+      await until(async () => (await usageOf("R"))?.observed_at === new Date(observed).toISOString(), "R's first report");
+      await until(async () => (await usageOf("S"))?.source === "codex-app-server", "S's first report");
+      const sessions = await api("GET", "/api/sessions");
+      expect(sessions.find((p: any) => p.actor === "R").capabilities).toEqual(["usage-refresh"]);
+      expect(sessions.find((p: any) => p.actor === "S").capabilities).toEqual(["usage-refresh"]);
+      expect(sessions.find((p: any) => p.actor === "O").capabilities).toEqual([]);
+      const receivedR = (await usageOf("R")).received_at;
+      const readsBefore = codexRequests("account/rateLimits/read").length;
+
+      const refreshed = await api("POST", "/api/usage/refresh");
+      expect(refreshed).toEqual({ requested: 2, reported: 2, pending: [] });
+      const r = await usageOf("R");
+      expect(r.observed_at).toBe(new Date(observed).toISOString());
+      expect(Date.parse(r.received_at)).toBeGreaterThan(Date.parse(receivedR));
+      expect(codexRequests("account/rateLimits/read").length).toBeGreaterThan(readsBefore);
+
+      const limited = await fetch(base + "/api/usage/refresh", { method: "POST", headers: { cookie, "x-ticket-dashboard": "1" } });
+      expect(limited.status).toBe(429);
+      expect(await limited.json()).toEqual({ error: "usage refresh limited", retry_after: expect.any(Number) });
+      await Bun.sleep(300);
+      expect(oldEvents.filter(e => e.kind === "usage_refresh")).toEqual([]);
+      // The Claude watcher turned usage_refresh into no notification for Claude.
+      expect(claude.notifications.filter(n => JSON.stringify(n).includes("usage_refresh"))).toEqual([]);
+      expect((await events("kind=usage_refresh")).length).toBe(0);
+    } finally {
+      old.close();
+    }
+  }, 60_000);
 });

@@ -155,6 +155,8 @@ export type NotifierOptions = {
   coordinatorLabel?: string;
   /** Delay before a scan that the broker's event bus asked for (default 1 s). */
   wakeMs?: number;
+  /** The length of a minute in every rule, the cap and the retry delay (default 60 s; tests shorten it). */
+  minuteMs?: number;
   /** Environment values to redact from texts (default process.env). */
   env?: Record<string, string | undefined>;
   log?: (line: string) => void;
@@ -169,6 +171,8 @@ export class Notifier {
   private readonly now: () => number;
   private readonly intervalMs: number;
   private readonly wakeMs: number;
+  private readonly minuteMs: number;
+  private readonly retryAfterMs: number;
   private readonly lastSent: Map<string, number>;
   private readonly log: (line: string) => void;
   private initialized = false;
@@ -207,6 +211,8 @@ export class Notifier {
     this.now = options.now ?? Date.now;
     this.intervalMs = options.intervalMs ?? 30_000;
     this.wakeMs = options.wakeMs ?? 1000;
+    this.minuteMs = options.minuteMs ?? MINUTE_MS;
+    this.retryAfterMs = RETRY_AFTER_MS / MINUTE_MS * this.minuteMs;
     this.lastSent = options.lastSent ?? new Map();
     this.log = options.log ?? (line => console.error(line));
   }
@@ -407,11 +413,11 @@ export class Notifier {
     const since = this.offlineSince.get(name) ?? worker.last_seen ?? worker.since ?? new Date(now).toISOString();
     this.offlineSince.set(name, since);
     const key = `offline:${name}:${since}`;
-    if (!rule.enabled || queued + running === 0 || now - Date.parse(since) <= rule.minutes * MINUTE_MS) return [];
+    if (!rule.enabled || queued + running === 0 || now - Date.parse(since) <= rule.minutes * this.minuteMs) return [];
     this.active.add(key);
     if (this.handled.has(key)) return [];
     this.handled.add(key);
-    const minutes = Math.floor((now - Date.parse(since)) / MINUTE_MS);
+    const minutes = Math.floor((now - Date.parse(since)) / this.minuteMs);
     return [{ key, event: "worker_offline",
       text: compose(`📴 ${name} offline for ${minutes} min with ${queued} queued, ${running} running`, this.link("#workers")) }];
   }
@@ -420,7 +426,7 @@ export class Notifier {
     const notices: Notice[] = [];
     const long = settings.events.long_running;
     if (long.enabled) {
-      const before = new Date(now - long.minutes * MINUTE_MS);
+      const before = new Date(now - long.minutes * this.minuteMs);
       for (const row of await this.sql`SELECT id, worker, claimed_at FROM tickets
           WHERE status = 'running' AND claimed_at < ${before} ORDER BY seq`) {
         const claimed = iso(row.claimed_at)!;
@@ -429,13 +435,13 @@ export class Notifier {
         if (this.handled.has(key)) continue;
         this.handled.add(key);
         notices.push({ key, event: "long_running",
-          text: compose(`🐢 Ticket ${row.id} running for ${Math.floor((now - Date.parse(claimed)) / MINUTE_MS)} min on ${row.worker}`,
+          text: compose(`🐢 Ticket ${row.id} running for ${Math.floor((now - Date.parse(claimed)) / this.minuteMs)} min on ${row.worker}`,
             this.link(`#tickets/${encodeURIComponent(row.id)}`)) });
       }
     }
     const unacked = settings.events.unacked_result;
     if (unacked.enabled) {
-      const before = new Date(now - unacked.minutes * MINUTE_MS);
+      const before = new Date(now - unacked.minutes * this.minuteMs);
       for (const row of await this.sql`SELECT id, status, finished_at FROM tickets
           WHERE status IN ('done', 'failed') AND NOT acknowledged AND finished_at < ${before} ORDER BY seq`) {
         const finished = iso(row.finished_at)!;
@@ -444,7 +450,7 @@ export class Notifier {
         if (this.handled.has(key)) continue;
         this.handled.add(key);
         notices.push({ key, event: "unacked_result",
-          text: compose(`📭 Result of ${row.id} (${row.status}) not acked for ${Math.floor((now - Date.parse(finished)) / MINUTE_MS)} min`,
+          text: compose(`📭 Result of ${row.id} (${row.status}) not acked for ${Math.floor((now - Date.parse(finished)) / this.minuteMs)} min`,
             this.link(`#tickets/${encodeURIComponent(row.id)}`)) });
       }
     }
@@ -455,14 +461,14 @@ export class Notifier {
 
   private async send(notice: Notice, settings: NotifySettings, now: number) {
     const last = this.lastSent.get(notice.key);
-    if (last !== undefined && now - last < settings.cooldown_minutes * MINUTE_MS) return;
-    this.sentTimes = this.sentTimes.filter(at => now - at < MINUTE_MS);
+    if (last !== undefined && now - last < settings.cooldown_minutes * this.minuteMs) return;
+    this.sentTimes = this.sentTimes.filter(at => now - at < this.minuteMs);
     if (this.sentTimes.length >= settings.max_per_minute) {
       if (this.suppressed === 0) {
         this.suppressedSince = now;
         if (this.timer) {
           clearTimeout(this.summaryTimer);
-          this.summaryTimer = setTimeout(() => { this.summaryTimer = undefined; void this.tick(); }, MINUTE_MS);
+          this.summaryTimer = setTimeout(() => { this.summaryTimer = undefined; void this.tick(); }, this.minuteMs);
           this.summaryTimer.unref?.();
         }
       }
@@ -482,11 +488,11 @@ export class Notifier {
       this.retries.delete(notice.key);
       this.handled.delete(notice.key);
     } else {
-      // Telegram took it nowhere: try again after RETRY_AFTER_MS, until the cooldown would have passed.
+      // Telegram took it nowhere: try again after this.retryAfterMs, until the cooldown would have passed.
       const giveUpAt = this.retries.get(notice.key)?.giveUpAt
-        ?? now + Math.max(settings.cooldown_minutes * MINUTE_MS, 3 * RETRY_AFTER_MS);
+        ?? now + Math.max(settings.cooldown_minutes * this.minuteMs, 3 * this.retryAfterMs);
       this.retries.delete(notice.key);
-      if (now + RETRY_AFTER_MS < giveUpAt) this.retries.set(notice.key, { notice, due: now + RETRY_AFTER_MS, giveUpAt });
+      if (now + this.retryAfterMs < giveUpAt) this.retries.set(notice.key, { notice, due: now + this.retryAfterMs, giveUpAt });
       while (this.retries.size > MAX_RETRIES) this.retries.delete(this.retries.keys().next().value!);
     }
   }
@@ -512,7 +518,7 @@ export class Notifier {
 
   /** After a minute of suppression, one summary of what the cap held back (it does not count toward the cap). */
   private async flushSummary(settings: NotifySettings, now: number) {
-    if (this.suppressed === 0 || now - this.suppressedSince < MINUTE_MS) return;
+    if (this.suppressed === 0 || now - this.suppressedSince < this.minuteMs) return;
     const count = this.suppressed;
     this.suppressed = 0;
     await this.deliver({ key: `summary:${now}`, event: "summary",
@@ -538,7 +544,7 @@ export class Notifier {
 
   /** Forget what can no longer matter: old send times and handled conditions that have ended. */
   private prune(settings: NotifySettings, now: number) {
-    const keep = Math.max(settings.cooldown_minutes, 60) * MINUTE_MS;
+    const keep = Math.max(settings.cooldown_minutes, 60) * this.minuteMs;
     for (const [key, at] of this.lastSent) if (now - at >= keep) this.lastSent.delete(key);
     for (const id of this.seenEvents) if (id <= this.eventCursor - LOOKBACK_IDS) this.seenEvents.delete(id);
     for (const id of this.seenMessages) if (id <= this.messageCursor - LOOKBACK_IDS) this.seenMessages.delete(id);
