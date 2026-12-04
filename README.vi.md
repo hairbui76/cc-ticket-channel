@@ -78,6 +78,43 @@ Tin nhắn của operator gửi lúc ticket đang chạy được thêm vào tur
 
 Worker ở xa đặt `TICKET_BROKER=https://tickets.example.com`. Có thể dùng `TICKET_OAUTH_CONFIG` thay cho `TICKET_TOKEN_FILE`, hoặc đặt `TICKET_SOCKET` khi nối qua socket cục bộ. `TICKET_CODEX_SANDBOX` (hoặc `--sandbox full|workspace`, cùng `--writable-root ĐƯỜNG_DẪN` và `--network on|off`) chọn sandbox của Codex; xem bên dưới. Adapter báo tài khoản cho dashboard theo cách tương tự: `TICKET_ACCOUNT` nếu được đặt, nếu không thì `~/.ticket-channel/B.account` (file riêng của actor, hoặc `TICKET_ACCOUNT_FILE`), nếu không nữa thì "API key" khi đăng nhập bằng API key, hoặc email của lần đăng nhập trong `$CODEX_HOME/auth.json` (mặc định `~/.codex/auth.json`). Adapter không bao giờ đọc file dùng chung `~/.ticket-channel/account`, vì file đó chứa tài khoản Claude khi cả hai chạy trên cùng một máy. Email được đọc từ ID token chỉ để hiển thị; adapter không bao giờ gửi hay ghi log token. Ticket chưa claim được giao lại khi kết nối. Với ticket đã claim trước khi tiến trình dừng, kiểm tra thread trong log và workspace trước khi giao lại.
 
+## Chạy worker Gemini
+
+Worker Gemini chạy ticket bằng Gemini CLI qua Agent Client Protocol (`gemini --acp`). Đã kiểm thử với Gemini CLI 0.72.0 (ACP phiên bản giao thức 1).
+
+**Các bước cho người vận hành (worker1-gemini trên worker1):**
+
+1. Trên VM worker, cài Node và Gemini CLI, rồi đăng nhập một lần ở chế độ tương tác: chạy `gemini` trong thư mục dự án (ví dụ `~/work`, trong tmux) và hoàn tất đăng nhập Google. Worker không bao giờ tự đăng nhập.
+2. Trên broker: `bun ts/broker.ts add-worker --keys PATH --worker worker1-gemini --coordinator master`, rồi khởi động lại broker để nó nạp khóa mới.
+3. Chép `worker1-gemini.token` vào `~/.ticket-channel/worker1-gemini.token` trên VM worker (quyền 0600).
+4. Chạy trong tmux bằng launcher `~/.local/bin/ticket-gemini [THƯ_MỤC_DỰ_ÁN]` (mặc định `~/work`). Launcher đặt `TICKET_ACTOR=worker1-gemini`, file token và URL broker, rồi chạy `bun run gemini-worker --cwd DIR` từ bản runtime. Để nó chạy liên tục.
+
+Không dùng launcher: `TICKET_ACTOR=ID TICKET_TOKEN_FILE=PATH bun run gemini-worker --cwd PROJECT [--gemini COMMAND] [--timeout SECONDS] [--session-file PATH] [--rpc-timeout SECONDS] [--cancel-grace SECONDS] [--restart-max SECONDS]`.
+
+**Worker chạy gì.** Một tiến trình `gemini --acp --approval-mode yolo --skip-trust` và một phiên ACP trong suốt vòng đời của worker.
+- **Tự động cho phép.** Chế độ YOLO tự duyệt mọi lệnh gọi công cụ. `--skip-trust` chỉ tin cậy thư mục dự án trong lần chạy đó; thiếu nó, Gemini CLI không giao diện sẽ từ chối thư mục chưa được tin cậy và tắt lại YOLO. Yêu cầu cấp quyền nào vẫn đến sẽ được trả lời bằng lựa chọn cho phép. Chỉ dùng trên máy hoặc thư mục dành riêng cho worker.
+- **Khởi động lại.** Khi tiến trình thoát, nó được khởi động lại với backoff (1 giây, gấp đôi dần tới `--restart-max`, mặc định 60 giây). Phiên được tiếp tục bằng `session/load`; ID phiên lưu trong `~/.ticket-channel/<actor>.session`. Phiên đã lưu mà không tải lại được sẽ được thay bằng phiên mới. Ticket đang chạy lúc tiến trình sập được báo là thất bại.
+- **Ticket.** Mỗi ticket là một prompt trong phiên đó, và kết quả là tin nhắn cuối của agent. Câu trả lời bắt đầu bằng `BLOCKED:`, một lời từ chối hoặc một lỗi đều làm ticket thất bại. Mỗi ticket có hạn 30 phút (`--timeout`). Hết hạn hoặc lệnh dừng sẽ gửi `session/cancel`, và ticket được báo là thất bại. Prompt không kết thúc trong `--cancel-grace` (30 giây) thì tiến trình bị kill rồi khởi động lại.
+- **Chat của người vận hành.** ACP không thể thêm dữ liệu vào prompt đang chạy. Tin nhắn đến trong lúc chạy ticket được xếp hàng: worker trả lời "Queued for ticket X…", và khi prompt hiện tại xong thì gửi tin đó thành prompt kế tiếp trong cùng phiên. Kết quả ticket khi đó là câu trả lời của prompt ấy. Khi không có ticket nào chạy, worker trả lời rằng không có gì để gửi tới.
+- **Kết thúc phiên.** Phiên bị reset (thoát mã 3) và phiên bị ghim chỗ khác (thoát mã 4) được xử lý như worker Codex.
+- **Danh tính.** Tài khoản hiện trên dashboard lấy theo thứ tự:
+  1. `TICKET_ACCOUNT`;
+  2. email của tài khoản Google đang dùng trong `~/.gemini/google_accounts.json` (`$GEMINI_CLI_HOME/.gemini` nếu được đặt; file này chỉ chứa email);
+  3. `~/.ticket-channel/<actor>.account`.
+
+  Không file token hay thông tin đăng nhập nào được đọc hoặc ghi log.
+- **Mức dùng.** Worker báo nguồn `gemini`: tổng token của các prompt trong phiên, không có cửa sổ gói (ACP không cung cấp). Nó đặt `blocked` khi một prompt lỗi:
+  - `quota` khi gặp RESOURCE_EXHAUSTED hoặc một quota được nêu tên;
+  - `billing` khi có vấn đề thanh toán;
+  - `rate_limit` với mọi lỗi 429 khác.
+
+  Trong lúc bị chặn, broker không giao việc mới cho worker.
+- **Khi nào hết bị chặn.**
+  - Chặn `quota` tự hết sau thời gian thử lại mà lỗi gợi ý (RetryInfo `retryDelay`, hoặc "retry in 23s"). Nếu lỗi không gợi ý, nó hết sau `TICKET_GEMINI_QUOTA_TTL_MINUTES` (mặc định 60).
+  - `rate_limit` hết sau thời gian gợi ý, nếu không thì sau 10 phút.
+  - `billing` giữ nguyên tới khi một prompt thành công hoặc worker khởi động lại.
+  - Mọi prompt thành công đều xóa mọi trạng thái chặn. Việc hết chặn được báo ngay.
+
 ## Mức dùng gói trên dashboard
 
 Cả hai client báo mức dùng gói của tài khoản qua `POST /v1/usage`, với cùng các header phiên như khi gọi tool. Không có gì được gửi sau khi phiên bị reset hoặc bị từ chối vì đã ghim vào phiên khác.
@@ -115,6 +152,31 @@ Broker không bao giờ giao việc mới cho worker không làm được. Một
 - **`list_workers`** cho biết mỗi worker `available`, `reason` (ví dụ `out of credits since 2026-12-04T04:17Z` hoặc `quota five_hour 100% until 2026-12-04T06:31Z`), `kind`, `until`, `since`, `warnings` và tóm tắt mức dùng. Hãy xem `available` và `reason` trước khi giao việc.
 - **`assign_task`** từ chối ticket mới cho worker không sẵn sàng với `409 worker unavailable: <reason>`. `force: true` vẫn giao và ghi sự kiện `assign_forced` kèm người đã ép; chỉ dùng khi operator yêu cầu rõ ràng. Giao lại ticket đã có và ticket đang chạy không bị ảnh hưởng. Giao cho worker chưa từng kết nối cũng bị từ chối, trừ khi ép.
 - **Dashboard.** Thẻ worker và thẻ Accounts hiện nhãn ("Unavailable: out of credits", "Quota reached until 14:20") và các cảnh báo. Trong form New ticket, worker không sẵn sàng bị làm mờ kèm lý do; chọn nó sẽ hiện **Send anyway**, gửi `force: true` (`POST /api/tickets`). Các lần ép giao hiện là `assign_forced` trong History.
+
+## Model và effort của từng worker
+
+Mỗi thẻ worker ở tab Workers của dashboard có ô chọn **Model** và **Effort**. Các ô liệt kê những gì worker đó đã báo, và **Default** nghĩa là dùng thiết lập riêng của client. Chỉ người vận hành đổi được, từ dashboard: `PUT /api/workers/<id>/model-config {"model", "effort"}` với phiên dashboard.
+- Coordinator thấy `model_config` của từng worker trong `list_workers` nhưng không có tool nào để đổi.
+- Lựa chọn được kiểm tra theo báo cáo gần nhất của worker. Chưa có báo cáo thì trả về 409 "worker has not reported its models". Model hoặc effort không có trong báo cáo thì trả về 400.
+- Mỗi thay đổi được ghi audit là `model_config_set`.
+- Broker lưu lựa chọn qua các lần khởi động lại. Nó đẩy lựa chọn tới worker khi lựa chọn thay đổi và mỗi khi worker kết nối lại. Worker áp dụng rồi báo lại.
+
+Cách từng client áp dụng:
+
+| Client | Có hiệu lực | Cách làm |
+|---|---|---|
+| Worker Codex | turn kế tiếp | model và effort đi vào `turn/start` kế tiếp (danh sách model lấy từ `model/list` của App Server) |
+| Worker Gemini | ngay lập tức | `session/set_model` trên phiên đang chạy, và đặt lại sau mỗi lần khởi động lại; Gemini không có thiết lập effort |
+| Watcher Claude Code | phiên kế tiếp | `channel.py` ghi `model` và `modelSettings["<ID model chuẩn>"].effortLevel` vào `~/.claude/settings.json` (hoặc `$CLAUDE_CONFIG_DIR/settings.json`, hoặc `TICKET_CLAUDE_SETTINGS` nếu được đặt). Việc ghi là nguyên tử, giữ các khóa khác, lưu bản sao `.bak-` có dấu thời gian (giữ 5 bản mới nhất), và không ghi đè file mà Claude Code vừa đổi. Thay đổi có hiệu lực khi phiên Claude Code khởi động lại. Default (null) để nguyên file. |
+
+Trạng thái:
+- `in_sync`: worker đang chạy đúng cấu hình đã chọn, hoặc chưa chọn gì.
+- `pending`: lựa chọn chưa được áp dụng.
+- `restart`: lựa chọn đã lưu nhưng có hiệu lực ở phiên sau (Claude).
+- `unsupported`: client không áp dụng cấu hình được đẩy tới (client cũ).
+- `offline`: worker chưa kết nối.
+
+Chủ sở hữu giữ coordinator master ở Opus với effort high: hãy đặt như vậy trên thẻ của master.
 
 ## Thông báo Telegram
 
@@ -184,7 +246,7 @@ Mỗi actor chỉ giữ một phiên. Watcher gửi `X-Ticket-Session` với id 
 
 ## Đổi tên coordinator
 
-`rename-actor` đổi một ID actor ở mọi bảng và trường sự kiện có lưu ID đó, trong một transaction, ví dụ đổi coordinator `A` thành `master`. Văn bản tự do như nội dung ticket và tin nhắn giữ nguyên. Hãy dừng broker trước: mỗi broker đang chạy giữ một advisory lock của PostgreSQL, và `rename-actor` từ chối khi lock đó đang bị giữ, khi còn client khác kết nối (trừ khi có `--ignore-other-connections`), khi không khóa được 8 bảng trong 5 giây, khi schema không phải phiên bản nó biết (migration 4), và khi ID mới đã có dữ liệu. Mã thoát là 0 khi đã đổi (hoặc không có gì để đổi, hoặc đã đổi từ trước), 1 khi từ chối hoặc lỗi, 2 khi dùng sai tham số. URL lấy từ `--database-url-file`, rồi `--database-url`, rồi `TICKET_DATABASE_URL`, rồi `DATABASE_URL`, và không bao giờ được in ra.
+`rename-actor` đổi một ID actor ở mọi bảng và trường sự kiện có lưu ID đó, trong một transaction, ví dụ đổi coordinator `A` thành `master`. Văn bản tự do như nội dung ticket và tin nhắn giữ nguyên. Hãy dừng broker trước: mỗi broker đang chạy giữ một advisory lock của PostgreSQL, và `rename-actor` từ chối khi lock đó đang bị giữ, khi còn client khác kết nối (trừ khi có `--ignore-other-connections`), khi không khóa được 8 bảng trong 5 giây, khi schema không phải phiên bản nó biết (migration 5), và khi ID mới đã có dữ liệu. Mã thoát là 0 khi đã đổi (hoặc không có gì để đổi, hoặc đã đổi từ trước), 1 khi từ chối hoặc lỗi, 2 khi dùng sai tham số. URL lấy từ `--database-url-file`, rồi `--database-url`, rồi `TICKET_DATABASE_URL`, rồi `DATABASE_URL`, và không bao giờ được in ra.
 
 ```bash
 pg_dump --format=custom --file "tickets-$(date +%F).dump" "$(cat ~/.ticket-channel/database-url)"

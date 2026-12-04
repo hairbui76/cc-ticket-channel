@@ -155,8 +155,8 @@ integers (`bigint`).
   - returns `{ id, at }`;
   - pushes the message to dashboard SSE subscribers.
 - **WebSocket `/v1/events`.**
-  - A client may send the header `X-Ticket-Client: claude-channel` or `codex-worker`. Anything
-    else counts as `unknown`. The broker keeps `{online, client, last_seen, account}` per actor in
+  - A client may send the header `X-Ticket-Client: claude-channel`, `codex-worker` or
+    `gemini-worker` (section 9). Anything else counts as `unknown`. The broker keeps `{online, client, last_seen, account}` per actor in
     memory and writes `presence` events on connect and disconnect.
   - A client may also send `X-Ticket-Account: <text>` on the upgrade: the account it is signed in
     with, usually an email. It must be 1..200 printable characters that pass the storable-text
@@ -397,7 +397,7 @@ replacement session is allowed only when the owner presses **Reset session** in 
   ```sql
   CREATE TABLE actor_sessions (
     actor text PRIMARY KEY, session_id text NOT NULL,
-    kind text NOT NULL CHECK (kind IN ('channel','codex','mcp')),
+    kind text NOT NULL CHECK (kind IN ('channel','codex','mcp')),   -- migration 5 adds 'gemini'
     pinned_at timestamptz NOT NULL DEFAULT now(), last_seen_at timestamptz NOT NULL DEFAULT now());
   ```
 - The first authenticated access by an actor pins its session. After that, any access by that
@@ -473,7 +473,7 @@ session). It is **not** an MCP tool and not reachable from Code Mode. The body i
 8 KiB (413 when larger):
 
 ```
-{ "source": "claude-statusline" | "codex-app-server",
+{ "source": "claude-statusline" | "codex-app-server" | "gemini",
   "plan": string | null,
   "observed_at": ISO 8601 time,
   "windows": [ { "id": string (<= 32 chars), "label": string (<= 40 chars),
@@ -634,3 +634,73 @@ Warnings never block: a Fable window at 100% ("fable quota 100% until …"), usa
   sent, with `force: true`. A 409 from the broker selects that state too. Forced assignments show
   as `assign_forced` in History. The overview has an **Accounts** card: one row per account with its
   meters, the actors using it and the updated time, and a "Show as table" view of the same numbers.
+
+## 9. Gemini workers and model config (migration 5)
+
+**Migration 5.**
+- `actor_sessions.kind` also allows `gemini`: the old CHECK constraint is dropped and recreated as
+  `kind IN ('channel','codex','gemini','mcp')`.
+- New tables:
+  ```sql
+  CREATE TABLE model_config_desired (actor text PRIMARY KEY, model text, effort text, request_id text NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(), updated_by text NOT NULL);
+  CREATE TABLE model_config_reports (actor text PRIMARY KEY, data jsonb NOT NULL, received_at timestamptz NOT NULL DEFAULT now());
+  ```
+- `rename-actor` covers both new tables (schema version 5).
+
+**Gemini worker** (`ts/gemini-worker.ts`, `ts/acp-client.ts`).
+- It sends `X-Ticket-Client: gemini-worker`; the broker pins it with session kind `gemini`.
+- Like the Codex worker it gets `stop` events, and the dashboard tags it Gemini.
+- It drives one `gemini --acp --approval-mode yolo --skip-trust` child (ACP protocol 1, Gemini CLI
+  0.72.0) and one session, resumed with `session/load` after a restart.
+- Operator chat during a prompt is queued as the next prompt of the same session.
+- Usage source `gemini` carries the session's tokens and `blocked`. Quota and rate-limit blocks clear
+  after the error's retry hint, else after `TICKET_GEMINI_QUOTA_TTL_MINUTES` (default 60) for a quota
+  or 10 minutes for a rate limit. A billing block waits for a successful prompt or a restart.
+
+**Capabilities.** On the `/v1/events` upgrade, `X-Ticket-Capabilities` may contain `model-config`
+(next to `usage-refresh`). Clients that apply pushed model configs send it.
+
+**`POST /v1/model-config`** (the `/v1` auth, session header and pin rules; at most 8 KiB):
+```
+{ "current": {"model": string|null, "effort": string|null},
+  "models": [{"id": string, "label": string, "efforts": [string], "default_effort": string|null}],
+  "applies": "next_turn" | "live" | "restart",
+  "applied_request_id": string|null,
+  "observed_at": ISO }
+```
+- At most 100 models with unique IDs and 10 unique efforts each. An empty `efforts` means the model
+  has no effort setting, and `default_effort` must be one of `efforts` or null.
+- Strings are 1..100 printable characters. Unknown fields are dropped.
+- A report older than the stored one is ignored.
+- Clients send it on connect, after applying a push (with its `request_id` as
+  `applied_request_id`), and when their model list changes.
+- `applies`:
+  - `next_turn` (Codex): the next `turn/start` carries the model and effort;
+  - `live` (Gemini): `session/set_model`;
+  - `restart` (Claude): `channel.py` writes `model` and `modelSettings[<canonical id>].effortLevel`
+    into the Claude settings file atomically with a timestamped backup, and the change takes effect
+    in the next session.
+
+**`PUT /api/workers/:id/model-config {"model": string|null, "effort": string|null}`** (dashboard
+session and `X-Ticket-Dashboard`; the only way to change it).
+- A null field means "no override". Both null removes the desired config.
+- The body is checked against the actor's last report:
+  - 409 `worker has not reported its models` without a report;
+  - 400 for an unknown model, an unknown effort, or an effort for a model without one.
+- It writes the audit event `model_config_set {actor, model, effort, by: "operator"}`.
+- After commit, it pushes `{"kind": "model_config", "model", "effort", "request_id"}` to the actor's
+  connected session when that session declared `model-config`. The same push goes out on every
+  reconnect while a desired config exists.
+
+**Reads.**
+- `GET /api/model-config` returns `[{actor, kind, desired: {model, effort, updated_at}|null,
+  reported: {...report, received_at}|null, status}]` for the coordinator and every worker.
+- `list_workers` and the dashboard's Worker carry `model_config {desired, current, status}`. It is
+  read-only for the coordinator: no tool changes it.
+- Status:
+  - `offline`: not connected;
+  - `unsupported`: connected without the capability;
+  - `in_sync`: no desired config, or the reported current satisfies it;
+  - `restart`: it satisfies it, but the client applies on restart;
+  - `pending`: otherwise.

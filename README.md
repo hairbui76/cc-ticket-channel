@@ -82,6 +82,43 @@ Queued tickets replay on reconnect. If the adapter stops after claiming a ticket
 
 [Codex App Server protocol](https://developers.openai.com/codex/app-server)
 
+## Run a Gemini worker
+
+A Gemini worker runs tickets with Gemini CLI through the Agent Client Protocol (`gemini --acp`). Tested with Gemini CLI 0.72.0 (ACP protocol version 1).
+
+**Operator steps (worker1-gemini on worker1):**
+
+1. On the worker VM, install Node and Gemini CLI, then sign in once interactively: run `gemini` in the project directory (for example `~/work`, in tmux) and finish the Google login. The worker never logs in itself.
+2. On the broker: `bun ts/broker.ts add-worker --keys PATH --worker worker1-gemini --coordinator master`, then restart the broker so it loads the new key.
+3. Copy `worker1-gemini.token` to `~/.ticket-channel/worker1-gemini.token` on the worker VM (mode 0600).
+4. Start it in tmux with the launcher `~/.local/bin/ticket-gemini [PROJECT_DIR]` (default `~/work`). It sets `TICKET_ACTOR=worker1-gemini`, the token file and the broker URL, and runs `bun run gemini-worker --cwd DIR` from the runtime checkout. Leave it running.
+
+Without the launcher: `TICKET_ACTOR=ID TICKET_TOKEN_FILE=PATH bun run gemini-worker --cwd PROJECT [--gemini COMMAND] [--timeout SECONDS] [--session-file PATH] [--rpc-timeout SECONDS] [--cancel-grace SECONDS] [--restart-max SECONDS]`.
+
+**What it runs.** One `gemini --acp --approval-mode yolo --skip-trust` process and one ACP session for the worker's life.
+- **Auto-approval.** YOLO mode approves every tool call. `--skip-trust` trusts the project folder for that run only; without it a headless Gemini CLI refuses an untrusted folder, and would also turn YOLO back off. Any permission request that still arrives is answered with the allow option. Use it only on a machine or folder dedicated to the worker.
+- **Restarts.** If the process exits it is restarted with backoff (1 s, doubling up to `--restart-max`, default 60 s). The session is resumed with `session/load`; its ID is kept in `~/.ticket-channel/<actor>.session`. A saved session that can no longer be loaded is replaced by a new one. A ticket running during a crash is reported failed.
+- **Tickets.** Each ticket is one prompt in that session, and the result is the agent's final message. An answer that starts with `BLOCKED:`, a refusal or an error fails the ticket. Each ticket has a 30-minute timeout (`--timeout`). A timeout or a stop sends `session/cancel`, and the ticket is reported failed. A prompt that does not end within `--cancel-grace` (30 s) gets the process killed and restarted.
+- **Operator chat.** ACP cannot add input to a running prompt. A message during a ticket is queued: the worker replies "Queued for ticket X…", and when the prompt ends it sends the message as the next prompt of the same session. The ticket's result is then that prompt's answer. When no ticket runs, the worker replies that there is nothing to send it to.
+- **Session end.** It handles session resets (exit 3) and pinned-out sessions (exit 4) like the Codex worker.
+- **Identity.** The account shown on the dashboard comes from these sources in order:
+  1. `TICKET_ACCOUNT`;
+  2. the email of the active Google account in `~/.gemini/google_accounts.json` (`$GEMINI_CLI_HOME/.gemini` if set; that file holds emails only);
+  3. `~/.ticket-channel/<actor>.account`.
+
+  No token or credential file is read or logged.
+- **Usage.** It reports source `gemini`: the session's summed prompt tokens, with no plan windows (ACP has none). It also sets `blocked` when a prompt fails:
+  - `quota` for RESOURCE_EXHAUSTED or a named quota;
+  - `billing` for a billing problem;
+  - `rate_limit` for any other 429.
+
+  While blocked, the broker gives the worker no new work.
+- **When a block clears.**
+  - A quota block clears by itself after the error's retry hint (RetryInfo `retryDelay`, or "retry in 23s"). Without a hint it clears after `TICKET_GEMINI_QUOTA_TTL_MINUTES` (default 60).
+  - A rate limit clears after its hint, else after 10 minutes.
+  - A billing block stays until a prompt succeeds or the worker restarts.
+  - Any successful prompt clears every block. A cleared block is reported at once.
+
 ## Plan usage on the dashboard
 
 Both clients report how much of the account's plan is used, through `POST /v1/usage` with the same session headers as tool calls. Nothing is sent after the session was reset or pinned out.
@@ -119,6 +156,31 @@ The broker never gives new work to a worker that cannot do it. A worker is **una
 - **`list_workers`** shows for each worker `available`, `reason` (for example `out of credits since 2026-12-04T04:17Z` or `quota five_hour 100% until 2026-12-04T06:31Z`), `kind`, `until`, `since`, `warnings` and a short usage summary. Check `available` and `reason` before assigning.
 - **`assign_task`** refuses a new ticket for an unavailable worker with `409 worker unavailable: <reason>`. `force: true` assigns anyway and records an `assign_forced` event with who forced it; use it only on the operator's explicit instruction. Retries of an existing ticket and running tickets are not affected. Assigning to a worker that has never connected is refused too, unless forced.
 - **Dashboard.** Worker and Accounts cards show a badge ("Unavailable: out of credits", "Quota reached until 14:20") and the warnings. In the New ticket form an unavailable worker is greyed with its reason; choosing it offers **Send anyway**, which sends `force: true` (`POST /api/tickets`). Forced assignments appear as `assign_forced` in History.
+
+## Model and effort per worker
+
+Each worker card on the dashboard's Workers tab has **Model** and **Effort** selects. They list what that worker reported, and **Default** means the client's own setting. Only the operator can change them, from the dashboard: `PUT /api/workers/<id>/model-config {"model", "effort"}` with the dashboard session.
+- The coordinator sees each worker's `model_config` in `list_workers` but has no tool to change it.
+- The choice is validated against the worker's last report. Without one the answer is 409 "worker has not reported its models". An unknown model or effort is 400.
+- Every change is audited as `model_config_set`.
+- The broker keeps the choice across restarts. It pushes the choice to the worker when the choice changes and whenever the worker reconnects. The worker applies it and reports back.
+
+How each client applies it:
+
+| Client | Applies | How |
+|---|---|---|
+| Codex worker | next turn | the model and effort go into the next `turn/start` (models from the App Server's `model/list`) |
+| Gemini worker | live | `session/set_model` on the running session, and again after every restart; Gemini has no effort setting |
+| Claude Code watcher | next session | `channel.py` writes `model`, plus `modelSettings["<canonical model id>"].effortLevel`, into `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR/settings.json` or `TICKET_CLAUDE_SETTINGS` if set). It writes atomically, keeps other keys, saves a timestamped `.bak-` copy (the newest 5 are kept), and does not overwrite a file Claude Code changed meanwhile. It takes effect when the Claude Code session restarts. Default (null) leaves the file as it is. |
+
+Statuses:
+- `in_sync`: the worker runs the chosen config, or there is no choice.
+- `pending`: the choice is not applied yet.
+- `restart`: the choice is saved but takes effect in the next session (Claude).
+- `unsupported`: the client does not apply pushed configs (an older client).
+- `offline`: the worker is not connected.
+
+The owner keeps the coordinator master on Opus with effort high: set that on master's card.
 
 ## Telegram notifications
 
@@ -240,7 +302,7 @@ claude mcp add --transport stdio --env MCP_PROTOCOL_NEGOTIATION=legacy ticket-ch
 
 ## Rename the coordinator
 
-`rename-actor` renames an actor ID in every table and event field that stores one, in one transaction, for example the coordinator `A` to `master`. Free text such as ticket bodies and messages stays unchanged. Stop the broker first: every running broker holds a PostgreSQL advisory lock, and `rename-actor` refuses while it is held, while other clients are connected (unless `--ignore-other-connections`), when it cannot lock its 8 tables within 5 s, when the schema is not the one it knows (migration 4), and when the new ID already has rows. It exits 0 when it renamed (or there was nothing to do, or it was already renamed), 1 when it refused or failed, and 2 on a usage error. The URL comes from `--database-url-file`, else `--database-url`, else `TICKET_DATABASE_URL`, else `DATABASE_URL`, and is never printed.
+`rename-actor` renames an actor ID in every table and event field that stores one, in one transaction, for example the coordinator `A` to `master`. Free text such as ticket bodies and messages stays unchanged. Stop the broker first: every running broker holds a PostgreSQL advisory lock, and `rename-actor` refuses while it is held, while other clients are connected (unless `--ignore-other-connections`), when it cannot lock its 8 tables within 5 s, when the schema is not the one it knows (migration 5), and when the new ID already has rows. It exits 0 when it renamed (or there was nothing to do, or it was already renamed), 1 when it refused or failed, and 2 on a usage error. The URL comes from `--database-url-file`, else `--database-url`, else `TICKET_DATABASE_URL`, else `DATABASE_URL`, and is never printed.
 
 ```bash
 pg_dump --format=custom --file "tickets-$(date +%F).dump" "$(cat ~/.ticket-channel/database-url)"
