@@ -633,23 +633,32 @@ describe("agy usage, model families and model sources", () => {
     expect(requests("cli models")).toHaveLength(1);
   }, 30000);
 
-  test("ACP config options win over models: model and thought_level are listed and set live with session/set_config_option", async () => {
+  test("ACP config options win over models (as agy sends them): per-model efforts, set live with session/set_config_option", async () => {
     const { broker, requests, start, finished, until } = setup();
     start(30, { program: false, env: { FAKE_ACP_CONFIG_OPTIONS: "1" } });
     await broker.connected();
     await until(() => broker.modelConfigs.length >= 1, "the model report");
+    // Each model's own efforts come from the "<model>-<level>" IDs; the orchestrator has none.
     expect(broker.modelConfigs[0].body).toMatchObject({
       current: { model: "gemini-3-pro", effort: "medium" }, applies: "live",
-      models: [{ id: "gemini-3-pro", label: "Gemini 3 Pro", efforts: ["low", "medium", "high"], default_effort: null },
-        { id: "claude-opus", label: "Claude Opus", efforts: ["low", "medium", "high"], default_effort: null }] });
+      models: [{ id: "gemini-3-pro", label: "Gemini 3 Pro", efforts: ["low", "medium", "high", "xhigh"], default_effort: null },
+        { id: "claude-opus", label: "Claude Opus", efforts: ["low", "medium", "high"], default_effort: null },
+        { id: "orchestrator", label: "Orchestrator", efforts: [], default_effort: null }] });
     broker.push({ kind: "model_config", model: "claude-opus", effort: "high", request_id: "cfg-1" });
     await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "cfg-1"), "applied");
-    expect(broker.modelConfigs.find(m => m.body.applied_request_id === "cfg-1")!.body.current).toEqual({ model: "claude-opus", effort: "high" });
-    expect(requests("session/set_config_option").map(r => [r.params.configId, r.params.value])).toEqual([["model", "claude-opus"], ["effort", "high"]]);
+    const applied = broker.modelConfigs.find(m => m.body.applied_request_id === "cfg-1")!.body as any;
+    expect(applied.current).toEqual({ model: "claude-opus", effort: "high" });
+    // The per-model efforts stay right after the agent's thought_level list shrank to Claude's.
+    expect(applied.models.map((m: any) => m.efforts.length)).toEqual([4, 3, 0]);
+    expect(requests("session/set_config_option").map(r => [r.params.configId, r.params.value])).toEqual([["model", "claude-opus"], ["thought_level", "high"]]);
     expect(requests("session/set_model")).toEqual([]);
     broker.assign(ACTOR, "co1", "quick");
     expect((await finished("co1")).body.result).toBe("Done co1 with claude-opus/high");
-    // Both null: back to the first session's values.
+    // A model without efforts: only the model is set, no thought_level call.
+    broker.push({ kind: "model_config", model: "orchestrator", effort: null, request_id: "cfg-o" });
+    await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "cfg-o"), "orchestrator");
+    expect(requests("session/set_config_option").slice(2).map(r => [r.params.configId, r.params.value])).toEqual([["model", "orchestrator"]]);
+    // Both null: back to the first session's model and effort.
     broker.push({ kind: "model_config", model: null, effort: null, request_id: "cfg-2" });
     await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "cfg-2"), "reset");
     expect(broker.modelConfigs.find(m => m.body.applied_request_id === "cfg-2")!.body.current).toEqual({ model: "gemini-3-pro", effort: "medium" });

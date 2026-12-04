@@ -70,16 +70,26 @@ const MODELS = [
   { modelId: "gemini-2.5-flash", name: "Gemini 2.5 Flash" },
   { modelId: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" },
 ];
-const CONFIG_MODELS = [{ value: "gemini-3-pro", name: "Gemini 3 Pro" }, { value: "claude-opus", name: "Claude Opus" }];
+// Like agy 1.5.24: per-model thinking levels, a thought_level option that lists the current model's
+// levels (none for the orchestrator), and a `models` list of "<model>-<level>" IDs (the bare ID
+// for a model without levels).
+const CONFIG_MODELS = [
+  { value: "gemini-3-pro", name: "Gemini 3 Pro", levels: ["low", "medium", "high", "xhigh"] },
+  { value: "claude-opus", name: "Claude Opus", levels: ["low", "medium", "high"] },
+  { value: "orchestrator", name: "Orchestrator", levels: [] as string[] },
+];
 let configModel = "gemini-3-pro";
 let configEffort = "medium";
+const levelsOf = (model: string) => CONFIG_MODELS.find(m => m.value === model)?.levels ?? [];
 const configOptions = () => process.env.FAKE_ACP_CONFIG_OPTIONS !== "1" ? undefined : [
-  { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] },
   { id: "model", name: "Model", category: "model", type: "select", currentValue: configModel,
-    options: [{ group: "g", name: "Models", options: CONFIG_MODELS }] },
-  { id: "effort", name: "Thinking", category: "thought_level", type: "select", currentValue: configEffort,
-    options: ["low", "medium", "high"].map(value => ({ value, name: value })) },
+    options: [{ group: "g", name: "Models", options: CONFIG_MODELS.map(({ value, name }) => ({ value, name })) }] },
+  ...levelsOf(configModel).length ? [{ id: "thought_level", name: "Thinking", category: "thought_level", type: "select", currentValue: configEffort,
+    options: levelsOf(configModel).map(value => ({ value, name: value })) }] : [],
+  { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] },
 ];
+const comboModels = () => ({ currentModelId: `${configModel}-${configEffort}`, availableModels: CONFIG_MODELS.flatMap(m =>
+  m.levels.length ? m.levels.map(level => ({ modelId: `${m.value}-${level}`, name: `${m.name} (${level})` })) : [{ modelId: m.value, name: m.name }]) });
 let model = modelArg ?? "auto";
 let sessionCount = 0;
 let nextRequest = 1;
@@ -108,7 +118,8 @@ function ask(method: string, params: Record<string, unknown>): Promise<any> {
   return new Promise(resolve => { waiting.set(id, resolve); send({ id, method, params }); });
 }
 const usage = { inputTokens: 10, outputTokens: 5, totalTokens: 15 };
-const models = () => (process.env.FAKE_ACP_NO_MODELS === "1" ? undefined : { availableModels: MODELS, currentModelId: model });
+const models = () => (process.env.FAKE_ACP_NO_MODELS === "1" ? undefined
+  : process.env.FAKE_ACP_CONFIG_OPTIONS === "1" ? comboModels() : { availableModels: MODELS, currentModelId: model });
 const modes = { availableModes: [{ id: "default", name: "Default" }, { id: "yolo", name: "YOLO" }],
   currentModeId: args.includes("yolo") ? "yolo" : "default" };
 
@@ -206,7 +217,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line =
     case "session/set_config_option":
       if (process.env.FAKE_ACP_CONFIG_OPTIONS !== "1") return fail(id, -32601, "Method not found: session/set_config_option");
       if (params.configId === "model" && CONFIG_MODELS.some(m => m.value === params.value)) configModel = params.value;
-      else if (params.configId === "effort" && ["low", "medium", "high"].includes(params.value)) configEffort = params.value;
+      else if (params.configId === "thought_level" && levelsOf(configModel).includes(params.value)) configEffort = params.value;
       else return fail(id, -32602, `Invalid value for ${params.configId}`);
       return reply(id, { configOptions: configOptions() });
     case "session/set_model":
