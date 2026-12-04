@@ -81,8 +81,14 @@
           </section>
         </div>
         <section class="card" aria-labelledby="h-accounts">
-          <h3 id="h-accounts">Accounts</h3>
-          <p class="muted small">Plan limits and spend each account reports, one row per account.</p>
+          <div class="section-head">
+            <h3 id="h-accounts">Accounts</h3>
+            <div class="segmented" role="group" aria-label="Accounts view">
+              <button type="button" class="segmented-option" data-accounts-view="cards" aria-pressed="true">Cards</button>
+              <button type="button" class="segmented-option" data-accounts-view="table" aria-pressed="false">Table</button>
+            </div>
+          </div>
+          <p class="muted small">Plan limits and spend each account reports, highest quota first.</p>
           <div id="accounts" class="accounts-card"></div>
         </section>
         <section class="card" aria-labelledby="h-workers-short">
@@ -117,7 +123,19 @@
       <section id="view-workers" class="view" aria-labelledby="h-workers" hidden>
         <h2 id="h-workers" class="sr-only">Workers</h2>
         <p class="muted small">Each actor signs in once and keeps one session. Reset a pin only when you mean to replace that session.</p>
+        <div class="workers-toolbar">
+          <div id="worker-filter" class="chips" role="group" aria-label="Show workers"></div>
+          <label class="field-inline"><span>Sort</span>
+            <select id="worker-sort">
+              <option value="tag">Tag</option>
+              <option value="quota-desc">Quota (highest first)</option>
+              <option value="quota-asc">Quota (lowest first)</option>
+              <option value="name">Name</option>
+            </select>
+          </label>
+        </div>
         <div id="worker-cards" class="cards"></div>
+        <p id="workers-empty" class="empty" hidden>No workers with this tag.</p>
       </section>
 
       <section id="view-chat" class="view" aria-labelledby="h-chat" hidden>

@@ -41,6 +41,11 @@
   --ring-track-warn: #f3dcae;
   --ring-track-danger: #f5c6c2;
   --ring-track-idle: #e3e6ea;
+  /* Worker tags: calm tints, the word carries the meaning (4.5:1 or more on their tint). */
+  --tag-claude: #8a3b12;
+  --tag-claude-soft: #fbeee6;
+  --tag-codex: #1f5c50;
+  --tag-codex-soft: #e2f2ee;
   --shadow: 0 1px 2px rgb(0 0 0 / 0.06), 0 1px 1px rgb(0 0 0 / 0.04);
   --radius: 10px;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -85,6 +90,10 @@
   --ring-track-warn: #4f3b17;
   --ring-track-danger: #5a2622;
   --ring-track-idle: #2c3036;
+  --tag-claude: #f2b48e;
+  --tag-claude-soft: #3a2418;
+  --tag-codex: #86d1c0;
+  --tag-codex-soft: #14302a;
   --shadow: none;
 }
 
@@ -153,14 +162,17 @@ label { font-weight: 550; font-size: 0.9rem; }
 .topbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .actor-chip { color: var(--ink-2); font-size: 0.9rem; padding: 0 6px; }
 .actor-chip strong { color: var(--ink); }
-.theme-switch { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 8px; padding: 2px; gap: 2px; background: var(--surface); }
-.theme-option {
+.theme-switch, .segmented { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 8px; padding: 2px; gap: 2px; background: var(--surface); }
+.theme-option, .segmented-option {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 30px; min-width: 32px;
   padding: 3px 9px; border: 0; border-radius: 6px; background: transparent; color: var(--ink-2); font: inherit;
   font-size: 0.86rem; font-weight: 550; cursor: pointer;
 }
-.theme-option:hover { background: var(--surface-2); color: var(--ink); }
-.theme-option[aria-pressed="true"] { background: var(--accent-soft); color: var(--ink); box-shadow: inset 0 0 0 1px var(--accent); }
+.theme-option:hover, .segmented-option:hover { background: var(--surface-2); color: var(--ink); }
+.theme-option[aria-pressed="true"], .segmented-option[aria-pressed="true"] { background: var(--accent-soft); color: var(--ink); box-shadow: inset 0 0 0 1px var(--accent); }
+/* A card's title row with a control at its right (the Accounts Cards | Table toggle). */
+.section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.card > .section-head h3 { margin: 0; }
 .live { display: inline-flex; align-items: center; gap: 6px; font-size: 0.85rem; color: var(--ink-2); }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--offline); display: inline-block; flex: none; }
 .live[data-state="live"] .dot, .dot.on { background: var(--online); }
@@ -343,7 +355,19 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 }
 .worker-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .worker-card > .actions { margin-top: auto; }
-.worker-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.worker-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.worker-tags { display: inline-flex; gap: 4px; flex: none; }
+.tag-chip {
+  display: inline-flex; align-items: center; padding: 0 8px; min-height: 20px; border-radius: 999px; border: 1px solid transparent;
+  font-size: 0.76rem; font-weight: 650; white-space: nowrap; background: var(--idle-soft); color: var(--idle);
+}
+.tag-chip[data-tag="claude"] { background: var(--tag-claude-soft); color: var(--tag-claude); }
+.tag-chip[data-tag="codex"] { background: var(--tag-codex-soft); color: var(--tag-codex); }
+/* Inferred from the actor id (no client seen yet): dashed outline, and its title says so. */
+.tag-chip.inferred { border-style: dashed; border-color: currentColor; }
+.tag-chip.role { background: transparent; border-color: var(--line-strong); color: var(--ink-2); }
+/* Filter chips and the sort select: one row that wraps on phones. */
+.workers-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; }
 .worker-head h3 { font-size: 1.05rem; display: flex; align-items: center; gap: 8px; min-width: 0; }
 .worker-name, .worker-kind { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .worker-kind { flex: none; max-width: 55%; }
@@ -413,6 +437,28 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 .account-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .account-actors { display: flex; flex-wrap: wrap; gap: 4px; }
 .account-usage { min-width: 0; }
+/*
+ * Accounts as cards: auto-fill columns of 280 px or more (4 at 1440, 2 near 700, 1 on phones),
+ * rows of equal height. The head is two fixed lines, so the rings line up across cards; compact
+ * meters share the card width, so three fit side by side.
+ */
+.account-cards {
+  list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); grid-auto-rows: 1fr; align-items: stretch;
+}
+.account-card {
+  display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 12px 14px;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface);
+}
+.account-card-head { display: grid; gap: 4px; min-width: 0; }
+.account-card h4 { margin: 0; font-size: 0.95rem; }
+.account-chips { display: flex; flex-wrap: nowrap; gap: 4px; align-items: center; min-width: 0; overflow: hidden; }
+.account-chips > * { flex: none; }
+.account-card > .usage-updated { margin: auto 0 0; }
+.meters.compact { display: grid; grid-template-columns: repeat(auto-fit, minmax(76px, 1fr)); gap: 10px 8px; }
+.meters.compact .meter { width: auto; }
+.meters.compact .meter-label { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow-wrap: anywhere; }
+.meters.compact .meter-reset { white-space: normal; }
 .accounts-card details { margin-top: 8px; font-size: 0.88rem; }
 .accounts-card summary { cursor: pointer; color: var(--accent); }
 .table-scroll { overflow-x: auto; overflow-y: hidden; }

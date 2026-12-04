@@ -2,8 +2,9 @@
 // Every value from the broker is untrusted text: DOM is built with textContent, never parsed as HTML.
 
 import {
-  SEVERITY_WORDS, cardMeta, clientLabel, defaultPeer, displayName, duration as span, firstLine, hasResult, isStale,
-  limitName, meterLabel, presenceText, resetText, resolveTheme, severity, themeChoice, usageMeters, usageStat,
+  SEVERITY_WORDS, TAGS, actorTag, arrangeWorkers, cardMeta, clientLabel, defaultPeer, displayName, duration as span,
+  firstLine, hasResult, isStale, limitName, meterLabel, presenceText, quotaOf, resetText, resolveTheme, severity,
+  accountTags, accountsViewChoice, sortAccounts, tagCounts, themeChoice, usageMeters, usageStat, workerFilter, workerSort,
 } from "./logic.js";
 
 const $ = id => document.getElementById(id);
@@ -844,10 +845,71 @@ function actorStatus(id) {
   return state.overview?.workers.find(w => w.id === id);
 }
 
+// Workers toolbar: filter by tag and sort, both kept in localStorage.
+const WORKER_FILTER_KEY = "tc-worker-filter";
+const WORKER_SORT_KEY = "tc-worker-sort";
+function readSetting(key) { try { return localStorage.getItem(key); } catch { return null; } }
+function writeSetting(key, value) { try { localStorage.setItem(key, value); } catch { /* not persisted */ } }
+const workersView = { filter: workerFilter(readSetting(WORKER_FILTER_KEY)), sort: workerSort(readSetting(WORKER_SORT_KEY)) };
+
+$("worker-sort").value = workersView.sort;
+$("worker-sort").addEventListener("change", event => {
+  workersView.sort = workerSort(event.target.value);
+  writeSetting(WORKER_SORT_KEY, workersView.sort);
+  renderWorkers();
+});
+
+/** Every card's sort and filter keys: tag, quota and display name. */
+function workerEntries() {
+  return ["A", ...state.overview.workers.map(w => w.id)].map(id => {
+    const worker = actorStatus(id);
+    const session = state.sessions.find(s => s.actor === id) ?? null;
+    const { tag, inferred } = actorTag(id, worker, session);
+    return { id, name: name(id), tag, inferred, quota: quotaOf(worker?.usage), coordinator: id === "A", worker };
+  });
+}
+
+function renderWorkerToolbar(entries) {
+  const counts = tagCounts(entries);
+  $("worker-filter").replaceChildren(...[["all", "All"], ["claude", TAGS.claude], ["codex", TAGS.codex]].map(([value, label]) =>
+    h("button", { class: "chip", type: "button", "aria-pressed": String(workersView.filter === value),
+      onClick: () => { workersView.filter = value; writeSetting(WORKER_FILTER_KEY, value); renderWorkers(); } },
+    label, h("span", { class: "count", text: counts[value] }))));
+  $("worker-sort").value = workersView.sort;
+}
+
+/**
+ * Re-render without moving the page: the scroll position stays, and keyboard focus returns to
+ * the same control of the same card (data-actor and data-focus-key), wherever the card moved.
+ */
+function keepPlace(container, render) {
+  const active = document.activeElement;
+  const inside = active instanceof HTMLElement && container.contains(active);
+  const actor = inside ? active.closest("[data-actor]")?.dataset.actor : null;
+  const key = inside ? active.dataset.focusKey : null;
+  const top = window.scrollY;
+  render();
+  if (actor && key) {
+    const again = [...container.querySelectorAll("[data-actor]")].find(card => card.dataset.actor === actor)
+      ?.querySelector(`[data-focus-key="${CSS.escape(key)}"]`);
+    again?.focus({ preventScroll: true });
+  }
+  if (window.scrollY !== top) window.scrollTo(window.scrollX, top);
+}
+
 function renderWorkers() {
   if (!state.overview) return;
-  const ids = ["A", ...state.overview.workers.map(w => w.id)];
-  $("worker-cards").replaceChildren(...ids.map(id => workerCard(id, actorStatus(id))));
+  const entries = workerEntries();
+  renderWorkerToolbar(entries);
+  const shown = arrangeWorkers(entries, workersView.filter, workersView.sort);
+  keepPlace($("worker-cards"), () => $("worker-cards").replaceChildren(...shown.map(entry => workerCard(entry.id, entry.worker, entry))));
+  $("workers-empty").hidden = shown.length > 0;
+}
+
+/** The tag chip: the word carries the meaning; an inferred tag is dashed and says so. */
+function tagChip({ tag, inferred }) {
+  return h("span", { class: inferred ? "tag-chip inferred" : "tag-chip", dataset: { tag },
+    title: inferred ? `${TAGS[tag]} (inferred from the actor ID: no client seen yet)` : `${TAGS[tag]} client`, text: TAGS[tag] });
 }
 
 /** The account line: the reported account (usually an email), or "—" when unknown. */
@@ -860,11 +922,10 @@ function accountLine(account) {
  * Every card has the same sections in the same order, each one line tall, so cards in a row
  * line up: header, account, status, current ticket, counts, session pin box, actions (bottom).
  */
-function workerCard(id, worker) {
+function workerCard(id, worker, entry = actorTag(id, worker, null)) {
   const session = state.sessions.find(s => s.actor === id) ?? null;
   const coordinator = id === "A";
   const status = presenceText(worker, relative);
-  const kind = coordinator ? (name(id) === id ? "Coordinator" : `Coordinator (actor ${id})`) : clientLabel(worker?.client);
   let counts;
   if (coordinator) {
     const today = new Date();
@@ -876,15 +937,17 @@ function workerCard(id, worker) {
     counts = ["queued", "running", "done", "failed"].map(s => [mine.filter(t => t.status === s).length, s]);
   }
   const current = worker?.current_ticket;
-  return h("article", { class: "card worker-card", "aria-labelledby": `worker-${id}` },
+  return h("article", { class: "card worker-card", "aria-labelledby": `worker-${id}`, dataset: { actor: id } },
     h("div", { class: "worker-head" },
       h("h3", { id: `worker-${id}`, title: name(id) }, dot(worker?.online, status), h("span", { class: "worker-name", text: name(id) })),
-      h("span", { class: "worker-kind muted small", text: kind, title: kind })),
+      h("span", { class: "worker-tags" }, tagChip(entry),
+        coordinator ? h("span", { class: "tag-chip role", title: `Coordinator (actor ${id})`, text: "Coordinator" }) : null)),
     accountLine(worker?.account ?? null),
     h("dl", { class: "facts" },
       h("dt", { text: "Status" }), h("dd", { text: status, title: status }),
       h("dt", { text: "Current" }), h("dd", {}, coordinator ? "—" : current
-        ? h("button", { class: "tag", type: "button", text: current, title: current, onClick: () => go(`#tickets/${encodeURIComponent(current)}`) })
+        ? h("button", { class: "tag", type: "button", text: current, title: current, dataset: { focusKey: "current" },
+          onClick: () => go(`#tickets/${encodeURIComponent(current)}`) })
         : "Idle")),
     h("ul", { class: `counts ${coordinator ? "two" : "four"}`, "aria-label": coordinator ? "Coordinator tickets" : "Recent tickets" },
       counts.map(([value, label]) => h("li", {}, h("strong", { text: value }), h("span", { text: label })))),
@@ -893,12 +956,15 @@ function workerCard(id, worker) {
       h("div", { class: "pin-id" }, session
         ? [h("span", { class: "sr-only", text: "Session " }), h("code", { text: session.session_id_short }), ` · ${session.kind}`]
         : "No session pinned"),
-      session ? h("button", { class: "button danger small pin-reset", type: "button", text: "Reset session", onClick: () => resetSession(id) }) : null,
+      session ? h("button", { class: "button danger small pin-reset", type: "button", text: "Reset session", dataset: { focusKey: "reset" },
+        onClick: () => resetSession(id) }) : null,
       h("div", { class: "pin-seen muted small", title: session ? `Pinned ${absolute(session.pinned_at)}, seen ${absolute(session.last_seen_at)}` : "" },
         session ? ["Pinned ", timeElement(session.pinned_at), " · seen ", timeElement(session.last_seen_at)] : "The next session to connect pins.")),
     h("div", { class: "actions" },
-      coordinator ? null : h("button", { class: "button small", type: "button", text: "Assign", onClick: () => openTicketDialog({ worker: id }) }),
-      h("button", { class: "button ghost small", type: "button", text: "Chat", onClick: () => go(`#chat/${encodeURIComponent(id)}`) })));
+      coordinator ? null : h("button", { class: "button small", type: "button", text: "Assign", dataset: { focusKey: "assign" },
+        onClick: () => openTicketDialog({ worker: id }) }),
+      h("button", { class: "button ghost small", type: "button", text: "Chat", dataset: { focusKey: "chat" },
+        onClick: () => go(`#chat/${encodeURIComponent(id)}`) })));
 }
 
 // ------------------------------------------------------------------ usage
@@ -944,7 +1010,7 @@ function meterElement(meter, usage) {
   }
   const stale = isStale(usage.observed_at);
   const label = meterLabel(meter, formatTime, formatDay) + (stale ? `, stale, updated ${relative(usage.observed_at)}` : "");
-  const element = h("div", { class: "meter", role: "img", tabindex: 0, "aria-label": label, dataset: { severity: level } },
+  const element = h("div", { class: "meter", role: "img", tabindex: 0, "aria-label": label, dataset: { severity: level, focusKey: `meter-${meter.key}` } },
     h("div", { class: "ring" }, ring, h("span", { class: "ring-value", "aria-hidden": "true", text: `${Math.round(percent)}%` })),
     h("span", { class: "meter-label", "aria-hidden": "true", text: meter.kind === "spend" ? meter.caption : meter.label }),
     h("span", { class: "meter-reset", "aria-hidden": "true",
@@ -976,10 +1042,10 @@ function showUsageTooltip(event, target, meter, usage) {
   tooltip.style.top = `${above >= 8 ? above : box.bottom + 8}px`;
 }
 
-/** Up to max meters, else one stat figure, else "No usage reported yet". */
-function usageBody(usage, max) {
+/** Up to max meters, else one stat figure, else "No usage reported yet". Compact meters share the width. */
+function usageBody(usage, max, compact = false) {
   const meters = usageMeters(usage, max);
-  if (meters.length) return h("div", { class: "meters" }, meters.map(meter => meterElement(meter, usage)));
+  if (meters.length) return h("div", { class: compact ? "meters compact" : "meters" }, meters.map(meter => meterElement(meter, usage)));
   const stat = usageStat(usage);
   if (stat) {
     return h("div", { class: "usage-stat", role: "img", "aria-label": `${stat.value} ${stat.unit}` },
@@ -998,13 +1064,45 @@ function usageSection(usage, max) {
 }
 
 /** Overview: one row per account with its rings, actors and updated time, plus a table view. */
+// Accounts view: Cards (default) or Table, kept in localStorage like the theme.
+const ACCOUNTS_VIEW_KEY = "tc-accounts-view";
+let accountsView = accountsViewChoice(readSetting(ACCOUNTS_VIEW_KEY));
+for (const button of document.querySelectorAll("[data-accounts-view]")) {
+  button.addEventListener("click", () => {
+    accountsView = accountsViewChoice(button.dataset.accountsView);
+    writeSetting(ACCOUNTS_VIEW_KEY, accountsView);
+    renderAccounts();
+  });
+}
+
+/** One account as a card: the email with its tags and actors, the rings side by side, then the time. */
+function accountCard(row) {
+  const stale = row.usage && isStale(row.observed_at);
+  const tags = accountTags(row.actors.map(actor => actorTag(actor, actorStatus(actor), state.sessions.find(s => s.actor === actor) ?? null).tag));
+  const label = row.account ?? "Unknown account";
+  return h("li", { class: `account-card${stale ? " stale" : ""}` },
+    h("div", { class: "account-card-head" },
+      h("h4", { class: "account-name", title: row.account ?? "No account reported", text: label }),
+      h("div", { class: "account-chips", title: row.actors.map(name).join(", ") },
+        tags.map(tag => tagChip({ tag, inferred: false })),
+        row.actors.map(actor => h("button", { class: "tag", type: "button", text: name(actor), "aria-label": `${name(actor)}: open chat`,
+          onClick: () => go(`#chat/${encodeURIComponent(actor)}`) })))),
+    h("div", { class: "account-card-usage" }, usageBody(row.usage, 4, true)),
+    h("p", { class: "usage-updated", title: row.observed_at ? absolute(row.observed_at) : "",
+      text: row.usage ? updatedText(row.observed_at) : "" }));
+}
+
 function renderAccounts() {
   const container = $("accounts");
-  const rows = state.accounts;
+  for (const button of document.querySelectorAll("[data-accounts-view]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.accountsView === accountsView));
+  }
+  const rows = sortAccounts(state.accounts);
   if (!rows.length) {
     container.replaceChildren(h("p", { class: "usage-empty", text: "No usage reported yet" }));
     return;
   }
+  const cards = h("ul", { class: "account-cards" }, rows.map(accountCard));
   const list = h("ul", { class: "list accounts" }, rows.map(row => {
     const stale = row.usage && isStale(row.observed_at);
     return h("li", { class: `account-row${stale ? " stale" : ""}` },
@@ -1030,7 +1128,8 @@ function renderAccounts() {
         h("td", { text: row.usage ? updatedText(row.observed_at) : "—" })));
     })));
   const open = container.querySelector("details")?.open ?? false;
-  container.replaceChildren(list, h("details", { open }, h("summary", { text: "Show as table" }), h("div", { class: "table-scroll" }, table)));
+  container.replaceChildren(accountsView === "cards" ? cards : list,
+    h("details", { open }, h("summary", { text: "Show as table" }), h("div", { class: "table-scroll" }, table)));
 }
 
 async function resetSession(actor) {

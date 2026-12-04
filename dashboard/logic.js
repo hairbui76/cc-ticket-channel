@@ -142,3 +142,88 @@ export function meterLabel(meter, formatTime, formatDay, now = Date.now()) {
   if (word) parts.push(word.toLowerCase());
   return parts.join(", ");
 }
+
+// ---------------------------------------------------------------- workers: tags, filter, sort
+
+export const TAGS = { claude: "Claude", codex: "Codex", mcp: "MCP" };
+const TAG_ORDER = { claude: 0, codex: 1, mcp: 2 };
+
+/**
+ * An actor's tag: from its live or last client, else its pin's kind, else inferred from the id
+ * ("codex" in it means Codex, otherwise Claude). {tag, inferred}.
+ */
+export function actorTag(id, worker, session) {
+  const client = worker?.client;
+  if (client === "claude-channel") return { tag: "claude", inferred: false };
+  if (client === "codex-worker") return { tag: "codex", inferred: false };
+  if (client === "mcp") return { tag: "mcp", inferred: false };
+  const kind = session?.kind ?? worker?.session?.kind;
+  if (kind === "channel") return { tag: "claude", inferred: false };
+  if (kind === "codex") return { tag: "codex", inferred: false };
+  if (kind === "mcp") return { tag: "mcp", inferred: false };
+  return { tag: /codex/i.test(id) ? "codex" : "claude", inferred: true };
+}
+
+/**
+ * The quota an actor uses, 0..100: the highest used_percent of its windows, else spend against
+ * its limit, else null (no data).
+ */
+export function quotaOf(usage) {
+  const windows = usage?.windows ?? [];
+  if (windows.length) return Math.max(...windows.map(w => w.used_percent));
+  const spend = usage?.spend;
+  if (spend?.limit_usd) return Math.min(100, ((spend.used_usd ?? 0) / spend.limit_usd) * 100);
+  return null;
+}
+
+export const WORKER_FILTERS = ["all", "claude", "codex"];
+export const WORKER_SORTS = ["tag", "quota-desc", "quota-asc", "name"];
+export const workerFilter = stored => (WORKER_FILTERS.includes(stored) ? stored : "all");
+export const workerSort = stored => (WORKER_SORTS.includes(stored) ? stored : "tag");
+
+const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }) || a.id.localeCompare(b.id);
+/** Quota with no-data entries last in either direction. */
+function byQuota(direction) {
+  return (a, b) => {
+    if (a.quota === null || b.quota === null) return (a.quota === null) - (b.quota === null);
+    return direction * (a.quota - b.quota);
+  };
+}
+
+/**
+ * Filter and order worker cards. entries: [{id, name, tag, quota, coordinator}]. The coordinator
+ * stays first whatever the sort, unless the filter excludes its tag. "all" shows every tag; the
+ * Claude and Codex filters show only that tag.
+ */
+export function arrangeWorkers(entries, filter = "all", sort = "tag") {
+  const shown = entries.filter(e => filter === "all" || e.tag === filter);
+  const compare = {
+    tag: (a, b) => (TAG_ORDER[a.tag] ?? 3) - (TAG_ORDER[b.tag] ?? 3) || byQuota(-1)(a, b) || byName(a, b),
+    "quota-desc": (a, b) => byQuota(-1)(a, b) || byName(a, b),
+    "quota-asc": (a, b) => byQuota(1)(a, b) || byName(a, b),
+    name: byName,
+  }[workerSort(sort)];
+  return [...shown.filter(e => e.coordinator), ...shown.filter(e => !e.coordinator).sort(compare)];
+}
+
+/** Counts for the filter chips. */
+export function tagCounts(entries) {
+  return { all: entries.length, claude: entries.filter(e => e.tag === "claude").length, codex: entries.filter(e => e.tag === "codex").length };
+}
+
+/** The Accounts section's view: "cards" (default) or "table". */
+export const accountsViewChoice = stored => (stored === "table" ? "table" : "cards");
+
+/** The distinct tags of the actors using an account, in tag order. */
+export function accountTags(tags) {
+  return Object.keys(TAG_ORDER).filter(tag => tags.includes(tag));
+}
+
+/** Accounts by quota, highest first; rows without usage last; then named accounts by name, unknown ones last. */
+export function sortAccounts(rows) {
+  const key = row => ({ id: row.actors[0] ?? "", name: row.account ?? row.actors[0] ?? "", quota: quotaOf(row.usage) });
+  return [...rows].sort((a, b) => {
+    const x = key(a), y = key(b);
+    return byQuota(-1)(x, y) || (a.account === null) - (b.account === null) || byName(x, y);
+  });
+}
