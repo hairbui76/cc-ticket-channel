@@ -335,6 +335,11 @@ redirects to `/dashboard/`.
 
 **`channel.py` (Claude Code watcher).**
 
+- It imports `statusline.py`, `oauth.py` and `quota_probe.py` from its own directory, so the
+  installed plugin directory (`${CLAUDE_PLUGIN_ROOT}`) must hold `statusline.py` next to
+  `channel.py`, with those two and `requirements.txt`. Without it the watcher fails at start
+  (`ModuleNotFoundError`). A marketplace install copies the whole repository; a hand-made plugin
+  directory must copy all of them.
 - It connects with `X-Ticket-Client: claude-channel`.
 - Before answering `initialize` it asks `GET /v1/me` for its role and the coordinator's label (a
   404 means coordinator `A`). The wait is capped at 10 s (`TICKET_IDENTITY_WAIT`), because the
@@ -848,7 +853,9 @@ the adapter exits. Long-lived App Server and ACP processes die with the adapter.
 - `ExecStart` is the launcher in `~/.local/bin` with `${TICKET_CWD}`;
 - `Restart=on-failure`, `RestartPreventExitStatus=3 4`, `KillMode=mixed`, `TimeoutStopSec=30`, with logs to the journal.
 
-The launchers (`deploy/bin/`) need `TICKET_ACTOR`, `TICKET_BROKER`, `TICKET_TOKEN_FILE` and the project directory (argument 1 or `TICKET_CWD`); the Claude launcher also needs `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`. Each exits 2 when a value is missing, and otherwise `exec`s Bun in `TICKET_RUNTIME` (default `~/ctc-runtime`). The runbook (`deploy/systemd/README.md`) covers `loginctl enable-linger` and the tmux-to-systemd cutover.
+The launchers (`deploy/bin/`) need `TICKET_ACTOR`, `TICKET_BROKER`, `TICKET_TOKEN_FILE` and the project directory (argument 1 or `TICKET_CWD`); the Claude launcher also needs `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`. Each exits 2 when a value is missing, and otherwise `exec`s Bun in `TICKET_RUNTIME` (default `~/ctc-runtime`). The runbook (`deploy/systemd/README.md`) covers the deploy order (broker with migration 9, plugin 0.9.0 with `statusline.py`, runtime), `loginctl enable-linger`, `setpriv`, the env files (mode 0600, `CLAUDE_CODE_OAUTH_TOKEN` only there), the tmux-to-systemd cutover per actor with its pin notes, and the rollback.
+
+**Dashboard.** The Workers card and its model settings show the reported subagents read-only ("Subagents: hard (opus, high) · bulk (sonnet, high)"; one line with an ellipsis on phones). History shows `session_released` as "<actor> released its session (clean stop)". The `claude-worker` client is tagged Claude and gets steer and stop like the other autonomous workers. Presence stays literal: the API does not tell a clean stop from a crash, so a released worker shows offline (without an offline notification) until it pins again.
 
 **Migration 9.**
 - `actor_sessions.kind` also allows `claude`.

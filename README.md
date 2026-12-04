@@ -59,6 +59,10 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
+**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.9.0 for this release).
+
+**Plugin files.** `channel.py` imports `statusline.py`, `oauth.py` and `quota_probe.py` from its own directory, so the installed plugin directory (the one holding `.claude-plugin/plugin.json`) must contain `statusline.py` next to `channel.py`, with the other two and `requirements.txt`. A marketplace install copies the whole repository. If you ever copy files into a plugin directory by hand, copy all of them: without `statusline.py` the watcher stops at start with `ModuleNotFoundError: No module named 'statusline'` and `/mcp` shows it as failed. The same `statusline.py` is the status line command for token counting ([Token usage](#token-usage)).
+
 Use the development-channel flag for this custom plugin or use `--channels plugin:ticket-channel@cc-ticket-channel` if your organization has allowlisted it. From coordinator A, use `list_workers` to see registered IDs and their connection status. Assign each ticket to one worker ID. Workers can connect later and receive their queued work.
 
 The watcher tells the broker which account it runs under, so the dashboard can show it on the worker card. It sends `TICKET_ACCOUNT` if that is set, otherwise the first line of `~/.ticket-channel/<actor>.account` (for example `review.account`), otherwise the legacy shared `~/.ticket-channel/account`, otherwise the email address from `~/.claude.json`, otherwise "API key" when `ANTHROPIC_API_KEY` is set. Use the file when the session signs in with a long-lived token: a watcher reconnected with `/mcp` reads it again, but cannot see a new environment value. Set `TICKET_ACCOUNT_FILE` to use another file in place of both. An invalid file is skipped with a warning. The label goes in the `X-Ticket-Account` header of each WebSocket connection. It is never a token or key, and it is left out unless it is 1 to 200 printable ASCII characters.
@@ -241,7 +245,7 @@ Exit codes 3 (reset) and 4 (pinned elsewhere) are unchanged; they do not release
 **systemd and launchers.** `deploy/systemd/` has `ticket-codex@.service`, `ticket-gemini@.service` and `ticket-claude-worker@.service`.
 - **Units:** `%i` is the actor. Each reads `%h/.config/ticket-channel/%i.env` and runs the matching launcher from `deploy/bin/` (installed in `~/.local/bin`). They have `Restart=on-failure`, `RestartPreventExitStatus=3 4`, `KillMode=mixed` and `TimeoutStopSec=30`, and log to the journal.
 - **Launchers:** each checks its environment (exit 2 when a value is missing), changes into `TICKET_RUNTIME` and `exec`s Bun, so the adapter receives SIGTERM itself.
-- **Runbook:** [deploy/systemd/README.md](deploy/systemd/README.md) covers `loginctl enable-linger`, the environment files and the tmux-to-systemd cutover, one VM at a time. The operator does the cutover and any pin resets.
+- **Runbook:** [deploy/systemd/README.md](deploy/systemd/README.md) is the Goal 7 deploy runbook: the order (broker with migration 9, plugin 0.9.0 with `statusline.py`, `~/ctc-runtime`), `loginctl enable-linger`, `setpriv`, the env files (mode 0600; the Claude worker's `CLAUDE_CODE_OAUTH_TOKEN` only there, never in `~/.bashrc`), the tmux-to-systemd cutover per actor with its pin notes, and the rollback. The operator does the cutover and any pin resets.
 
 **Migration 9.**
 - The pin kind `claude` joins `channel`, `codex`, `gemini` and `mcp`.

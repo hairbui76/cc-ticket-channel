@@ -59,6 +59,10 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
+**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.9.0 cho bản này).
+
+**Các file của plugin.** `channel.py` import `statusline.py`, `oauth.py` và `quota_probe.py` từ chính thư mục của nó, nên thư mục plugin đã cài (thư mục chứa `.claude-plugin/plugin.json`) phải có `statusline.py` cạnh `channel.py`, cùng hai file kia và `requirements.txt`. Cài qua marketplace sẽ chép cả repo. Nếu chép tay file vào thư mục plugin thì chép đủ tất cả: thiếu `statusline.py` thì watcher dừng ngay khi khởi động với `ModuleNotFoundError: No module named 'statusline'` và `/mcp` báo lỗi. Cũng chính `statusline.py` này là lệnh status line để đếm token ([Token usage](#token-usage)).
+
 Nếu tổ chức đã thêm plugin vào allowlist, dùng `--channels plugin:ticket-channel@cc-ticket-channel`. Coordinator dùng `list_workers` để xem ID và trạng thái kết nối, rồi giao mỗi ticket cho một ID. Worker offline sẽ nhận ticket khi kết nối lại.
 
 Watcher báo cho broker biết nó chạy bằng tài khoản nào để dashboard hiển thị trên thẻ worker. Nó gửi `TICKET_ACCOUNT` nếu biến này được đặt, nếu không thì gửi dòng đầu của `~/.ticket-channel/<actor>.account` (ví dụ `review.account`), nếu không thì gửi dòng đầu của file dùng chung cũ `~/.ticket-channel/account`, nếu không thì gửi email trong `~/.claude.json`, nếu không nữa thì gửi "API key" khi có `ANTHROPIC_API_KEY`. Dùng file này khi phiên đăng nhập bằng token dài hạn: watcher được kết nối lại bằng `/mcp` sẽ đọc lại file, nhưng không thấy giá trị env mới. Đặt `TICKET_ACCOUNT_FILE` để dùng một file khác thay cho cả hai. File không hợp lệ bị bỏ qua kèm một cảnh báo. Nhãn này nằm trong header `X-Ticket-Account` của mỗi kết nối WebSocket. Nó không bao giờ là token hay key, và bị bỏ qua nếu không phải 1 đến 200 ký tự ASCII in được.
@@ -188,7 +192,7 @@ Mã thoát 3 (reset) và 4 (bị ghim chỗ khác) giữ nguyên.
 
 **systemd và launcher.** `deploy/systemd/` có `ticket-codex@.service`, `ticket-gemini@.service` và `ticket-claude-worker@.service`.
 - **Unit:** `%i` là actor. Mỗi unit đọc `%h/.config/ticket-channel/%i.env` và chạy launcher tương ứng trong `deploy/bin/`, với `Restart=on-failure`, `RestartPreventExitStatus=3 4`, `KillMode=mixed` và `TimeoutStopSec=30`.
-- **Hướng dẫn:** [deploy/systemd/README.md](deploy/systemd/README.md) gồm `loginctl enable-linger` và cách chuyển từ tmux sang systemd từng VM một. Người vận hành tự chuyển và tự reset ghim nếu cần.
+- **Hướng dẫn:** [deploy/systemd/README.md](deploy/systemd/README.md) là runbook triển khai Goal 7: thứ tự (broker với migration 9, plugin 0.9.0 có `statusline.py`, `~/ctc-runtime`), `loginctl enable-linger`, `setpriv`, các file env (quyền 0600; `CLAUDE_CODE_OAUTH_TOKEN` của worker Claude chỉ nằm ở đó, không bao giờ trong `~/.bashrc`), cách chuyển từ tmux sang systemd cho từng actor kèm lưu ý về ghim, và cách quay lại. Người vận hành tự chuyển và tự reset ghim nếu cần.
 
 **Migration 9.** Cột `actor_sessions.kind` nhận thêm `claude`, và có bảng mới `released_sessions` ghi các phiên đã giải phóng.
 

@@ -1,38 +1,107 @@
 # Run Ticket Channel workers with systemd
 
-Run the cutover on each worker VM as its existing `ubuntu` account. Use the integrated Goal 7 broker and adapters for automatic pin release on clean stop. Keep the existing credentials and logins.
+These user units replace the tmux launchers of the autonomous workers: `ticket-codex@` (Codex
+App Server), `ticket-gemini@` (ACP: Antigravity or Gemini CLI) and `ticket-claude-worker@`
+(headless Claude Code). Interactive Claude Code sessions that use the `channel.py` watcher, such
+as the coordinator, stay where they are.
 
-## Prepare the services
+Do the cutover on each worker VM as its existing `ubuntu` account, one VM at a time. Keep the
+existing credentials and logins: nothing here logs in or out.
 
-The instance name is the actor ID. For `ticket-codex@worker1-codex.service`, systemd reads `~/.config/ticket-channel/worker1-codex.env`. Set `TICKET_ACTOR` to the same ID as the instance. Use one service per actor.
+## Goal 7 deploy order
 
-The templates call the matching launcher in `~/.local/bin` with `TICKET_CWD` as its first argument. The launcher must preserve the actor, broker, token and profile from the environment, pass the project directory to its adapter, and use `exec` so the adapter receives SIGTERM. Update any existing launcher assignments that hard-code an actor, broker or token path before the cutover. The templates set a PATH for the usual per-user Bun, Node and CLI locations.
+1. **Broker first.** Deploy the broker with migration 9 (pin kind `claude`, table
+   `released_sessions`) and restart it. `SELECT max(version) FROM schema_migrations` must return 9.
+   Old adapters keep working against it; they just cannot release their pin.
+2. **Plugin 0.9.0** on every machine with a Claude Code watcher. The installed plugin directory
+   must contain `statusline.py` next to `channel.py` (see [Plugin files](#plugin-files)).
+3. **Runtime.** Update `~/ctc-runtime` on each worker VM to the same commit and run
+   `bun install --frozen-lockfile` there. The adapters run from it.
+4. **Units and launchers** on each VM ([Prepare a VM](#prepare-a-vm)).
+5. **Cutover**, one actor at a time ([Cut over one actor](#cut-over-one-actor)).
 
-```bash
-sudo loginctl enable-linger ubuntu
-install -d -m 700 ~/.config/systemd/user ~/.config/ticket-channel
-install -m 644 deploy/systemd/ticket-{codex,claude-worker,gemini}@.service ~/.config/systemd/user/
-file=~/.config/ticket-channel/worker1-codex.env
-test -e "$file" || install -m 600 deploy/env.example "$file"
+## Plugin files
+
+`channel.py` imports `statusline.py`, `oauth.py` and `quota_probe.py` from its own directory. A
+plugin directory without `statusline.py` fails at start with `ModuleNotFoundError: No module named
+'statusline'`, and `/mcp` shows the watcher as failed. A marketplace install or update copies the
+whole repository, so these files are there. If you copy files into a plugin directory by hand,
+copy all of them together with `requirements.txt`, then check:
+
+```sh
+PLUGIN_DIR=/path/to/installed/ticket-channel   # the directory that holds .claude-plugin/plugin.json
+ls "$PLUGIN_DIR"/channel.py "$PLUGIN_DIR"/statusline.py "$PLUGIN_DIR"/oauth.py \
+   "$PLUGIN_DIR"/quota_probe.py "$PLUGIN_DIR"/requirements.txt
+grep '"version"' "$PLUGIN_DIR"/.claude-plugin/plugin.json   # "0.9.0"
 ```
 
-Fill in the env file with the registered actor ID, broker URL, existing bearer token file and absolute project directory. Use literal paths because systemd does not perform shell expansion inside an environment file. For an ACP worker, set `TICKET_AGENT_PROFILE=agy` or `gemini` to match the existing setup. For a Claude worker, put the existing `CLAUDE_CODE_OAUTH_TOKEN` in that actor's private env file. Keep the env file and token file at mode 0600.
+## Prepare a VM
 
-The templates set `NoNewPrivileges=yes` for unprivileged launches. If a VM's CLI needs a privileged sandbox helper, verify that dependency and use a local instance drop-in with `NoNewPrivileges=no` for that instance before cutover.
+1. **Linger**, so the user manager and its units run without a login session and survive logout:
+
+   ```sh
+   sudo loginctl enable-linger ubuntu
+   loginctl show-user ubuntu -p Linger        # Linger=yes
+   systemctl --user status >/dev/null && echo "user manager ok"
+   ```
+
+2. **setpriv.** Linux Codex workers need `setpriv` from util-linux on the unit's PATH, so the App
+   Server dies with its adapter (`--pdeathsig KILL`). Without it the Codex worker refuses to start.
+
+   ```sh
+   command -v setpriv || sudo apt-get install util-linux
+   ```
+
+3. **Units and launchers.** The templates expect the launchers `ticket-codex`, `ticket-gemini` and
+   `ticket-claude-worker` in `~/.local/bin`. Their sources are in `deploy/bin/`; keep the executable bit.
+
+   ```sh
+   cd ~/ctc-runtime
+   install -d -m 700 ~/.config/systemd/user ~/.config/ticket-channel
+   install -m 644 deploy/systemd/ticket-{codex,claude-worker,gemini}@.service ~/.config/systemd/user/
+   install -m 755 deploy/bin/ticket-{codex,claude-worker,gemini} ~/.local/bin/
+   systemctl --user daemon-reload
+   ```
+
+   If a VM already has a hand-made launcher with the same name that hard-codes an actor, broker or
+   token path, keep a copy (for rollback) before replacing it.
+
+4. **One env file per actor.** The instance name is the actor ID: for
+   `ticket-codex@worker1-codex.service`, systemd reads `~/.config/ticket-channel/worker1-codex.env`.
+   Create it with mode 0600 before putting anything in it:
+
+   ```sh
+   file=~/.config/ticket-channel/worker1-codex.env
+   test -e "$file" || install -m 600 ~/ctc-runtime/deploy/env.example "$file"
+   chmod 600 "$file"
+   ${EDITOR:-nano} "$file"
+   ```
+
+   Fill in the registered actor ID (the same as the instance), the broker URL, the existing token
+   file and the absolute project directory. Use literal values: systemd does not expand `~` or `$HOME`
+   inside an environment file. For an ACP worker set `TICKET_AGENT_PROFILE=agy` or `gemini` to match
+   the existing setup.
+
+5. **Claude worker token.** A Claude worker needs `CLAUDE_CODE_OAUTH_TOKEN` (or `ANTHROPIC_API_KEY`
+   for an API-key account): the existing login's token, in that actor's env file only.
+   - Mode 0600, owned by `ubuntu`. Never in `~/.bashrc`, `~/.profile`, a unit file, a drop-in, a
+     tmux command line or `systemctl --user set-environment`.
+   - Type it with the editor, so it never reaches the shell history. Do not `cat` the file into a
+     terminal you share.
+   - The launcher exits 2 without it. The launcher and the worker never print it and never run
+     `claude login` or `claude logout`. The worker passes it to each headless session, which runs
+     with its own `CLAUDE_CONFIG_DIR` (`~/.ticket-channel/claude-worker-home` by default), so the
+     interactive `~/.claude`, its plugins and its stored login are not used.
+
+The templates set `NoNewPrivileges=yes`. If a VM's CLI needs a privileged sandbox helper, check
+that first and add a drop-in with `NoNewPrivileges=no` for that instance only.
 
 ## Launchers
 
-The systemd templates expect the launchers named `ticket-codex`, `ticket-gemini` and
-`ticket-claude-worker` on their `ExecStart` paths under `%h/.local/bin`. The tracked sources are
-`deploy/bin/ticket-codex`, `deploy/bin/ticket-gemini` and `deploy/bin/ticket-claude-worker`. Keep the executable bit when copying
-them as part of the operator's cutover. Linux Codex workers require `setpriv` from util-linux
-on PATH so the App Server dies if its adapter is killed.
-
-Each launcher takes its project directory from argument 1, with `TICKET_CWD` as the fallback.
-The project directory must exist, and `TICKET_TOKEN_FILE` must name a readable file. Required
-values also include `TICKET_ACTOR` and `TICKET_BROKER`. Missing or invalid launch paths exit
-with status 2 before Bun starts. Relative paths resolve from the launcher's starting directory,
-so absolute paths are appropriate in the systemd environment file.
+Each launcher takes its project directory from argument 1 (the units pass `${TICKET_CWD}`), with
+`TICKET_CWD` as the fallback. The project directory must exist, and `TICKET_TOKEN_FILE` must name a
+readable file. Missing or invalid values exit with status 2 before Bun starts. Relative paths
+resolve from the launcher's starting directory, so use absolute paths in the env file.
 
 | Environment variable | Applies to | Meaning |
 | --- | --- | --- |
@@ -49,32 +118,73 @@ so absolute paths are appropriate in the systemd environment file.
 | `TICKET_AGENT_CMD` | Gemini | Optional adapter command override. Passed through as one environment value |
 | `TICKET_AGENT_USAGE_SECONDS` | Gemini | Optional interval in seconds for the profile's usage command |
 
-The launchers change into `TICKET_RUNTIME` and replace themselves with Bun, keeping the PID
-that systemd signals. The launchers pass the token path to the worker through the environment.
+The launchers change into `TICKET_RUNTIME` and `exec bun run <adapter>`. Bun forwards SIGTERM to
+the adapter, which stops cleanly within the unit's 30 s `TimeoutStopSec`.
 
-The Claude worker's `CLAUDE_CODE_OAUTH_TOKEN` comes only from the private environment file (mode
-0600) that systemd reads; the launcher exits 2 without it. The launcher and the worker never read
-`~/.bashrc`, never print the token and never run `claude login` or `claude logout`. The worker
-passes the token to each headless session in its environment and runs the sessions with their own
-`CLAUDE_CONFIG_DIR` (`~/.ticket-channel/claude-worker-home` by default), so the interactive
-`~/.claude`, its plugins and its stored login are not used.
+## How a unit behaves
 
-## Cut over one VM at a time
+- **Clean stop** (`systemctl --user stop`, or a restart): the adapter stops claiming, cancels the
+  running ticket's agent (5 s grace, then SIGKILL of its process group), reports the ticket failed
+  "worker stopped", releases its pin (`POST /v1/session/release`) and exits 0. The dashboard
+  History shows "released its session (clean stop)". The next start pins a new session without an
+  operator reset. The Workers card shows the actor offline until then, and no offline notification
+  is sent.
+- **Failure:** `Restart=on-failure` retries after 10 s.
+- **Exit 3** (the operator reset the pin) and **exit 4** (pinned by another session) are not retried
+  (`RestartPreventExitStatus=3 4`). Resolve the pin on the dashboard, then
+  `systemctl --user start` the instance.
+- `KillMode=mixed`: SIGTERM goes to the adapter only; whatever is left after 30 s is killed.
 
-1. Confirm the worker is idle and stop its tmux launcher. Wait for it to exit before starting the unit. Repeat for each worker being moved on that VM.
-2. Reset the dashboard pin for a worker stopped on old code that cannot release it. With Goal 7 deployed, a clean stop releases the pin and a normal restart can obtain a new one.
-3. Reload the user manager and enable the appropriate instance. For example:
+## Cut over one actor
+
+Repeat for each autonomous actor on the VM, then check the dashboard before the next VM.
+
+1. **Idle.** Check on the dashboard that the actor has no running ticket. If it has one, let it
+   finish, or stop it (Stop gives "Stopped by operator").
+2. **Stop the tmux launcher** (`tmux send-keys -t <session> C-c`, or `tmux kill-session -t <session>`)
+   and wait until the process is gone (`pgrep -af "<adapter>.ts --actor <actor>"` prints nothing).
+3. **Pin.**
+   - An adapter already on Goal 7 code released its pin when it stopped: nothing to do.
+   - An adapter on older code cannot release: press **Reset session** for the actor on the
+     dashboard (Workers), or `POST /api/actors/<actor>/reset-session`. Otherwise the new unit exits 4.
+4. **Start the unit**:
 
    ```sh
-   systemctl --user daemon-reload
    systemctl --user enable --now ticket-codex@worker1-codex.service
    journalctl --user -u ticket-codex@worker1-codex.service -f
    ```
 
-4. Check that the intended actor is online in the dashboard and that its expected client and account appear. Check the journal for any startup errors before moving on to the next worker or VM.
+5. **Check** on the dashboard: the actor is online with the expected tag and client (Codex worker,
+   Gemini worker or Claude worker), its account, and its model line (Codex: "Subagents: sol (…) ·
+   terra (…)"; Claude worker: "Subagents: hard (opus, high) · bulk (sonnet, high)"). Send one small
+   ticket and one chat message. Then `systemctl --user restart` the instance once: History must
+   show "released its session (clean stop)" and the actor must come back online without a reset.
 
-Each service retries failures after ten seconds. Exit 3 or 4 stops retries after a session reset or pin rejection. Resolve the pin in the dashboard before starting the instance again. On a regular stop, systemd gives the adapter up to 30 seconds to stop its child, report the outcome and release its pin.
+Per adapter:
+
+- **Codex** (`ticket-codex@<actor>`, for example `worker1-codex`, `worker2-codex`, `master-codex`):
+  every ticket now gets a fresh thread. The old `~/.ticket-channel/<actor>.thread` file is ignored
+  and removed at start, unless the launcher passes `--reuse-thread`.
+- **ACP** (`ticket-gemini@<actor>`, for example `worker1-gemini` with `TICKET_AGENT_PROFILE=agy`):
+  every ticket gets a new ACP session; the old `.session` file is removed unless `--reuse-session`.
+- **Claude worker** (`ticket-claude-worker@<actor>`): this replaces an interactive Claude Code
+  session in tmux that ran the `channel.py` watcher for that actor. `channel.py` never releases
+  its pin, so after `/exit` in that session (and the tmux session closed) always press **Reset
+  session** before starting the unit. The pin kind changes from `channel` to `claude`.
 
 ## Roll back to tmux
 
-Disable and stop the corresponding unit, for example `systemctl --user disable --now ticket-codex@worker1-codex.service`. Wait for the service to stop. If the old session still holds a pin because it could not release it, reset the pin in the dashboard. Start the previous launcher in tmux with the same login and verify that the actor comes online.
+1. `systemctl --user disable --now ticket-codex@worker1-codex.service` and wait until it is
+   inactive. A Goal 7 adapter releases its pin on this stop.
+2. If the pin is still held (for example after a crash or a timeout kill), press **Reset session**.
+3. Start the previous launcher in tmux with the same login, for example
+   `tmux new -d -s worker1-codex '~/.local/bin/ticket-codex ~/work'`, and check that the actor comes
+   online. Restore the saved copy of a hand-made launcher first if you replaced it.
+4. A Claude worker goes back to its interactive Claude Code session with the watcher (reset the
+   pin first). Its env file can stay; nothing else reads it.
+5. To drop systemd entirely on a VM: disable all instances, remove the unit files from
+   `~/.config/systemd/user/`, `systemctl --user daemon-reload`, and optionally
+   `sudo loginctl disable-linger ubuntu`.
+
+The broker and migration 9 stay: old adapters ignore `released_sessions`, and the `claude` pin kind
+is only used by the Claude worker. Roll the broker back only together with every adapter.
