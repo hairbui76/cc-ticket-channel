@@ -1,0 +1,989 @@
+// The Gemini worker: one persistent `gemini --acp` child (Agent Client Protocol over stdio) and one
+// ACP session for the worker's life, resumed with session/load after a restart. Each ticket is a
+// prompt in that session. It mirrors ts/codex-worker.ts for the broker side: the same /v1 tool
+// calls, session pin, stop, reset and pinned-out handling. Differences:
+// - ACP cannot add input to a running prompt, so operator chat during a ticket is queued and sent
+//   as the next prompt in the same session when the current one ends.
+// - The child is restarted with backoff when it exits; a ticket that was running fails.
+// - Usage is the session's token counts (source "gemini") plus a blocked state on quota, rate-limit
+//   and billing errors. Models come from the ACP session and are switched with session/set_model.
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { parseArgs } from "node:util";
+import WebSocket from "ws";
+import { AcpConnection, AcpError, AcpExited, ACP_PROTOCOL_VERSION, METHOD_NOT_FOUND } from "./acp-client";
+import { accountLabel, fileAccount } from "./account";
+import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
+import { GeminiUsage, type GeminiUsageBody } from "./gemini-usage";
+
+type Json = Record<string, unknown>;
+
+export type Options = {
+  actor: string;
+  broker: URL;
+  socket?: string;
+  cwd: string;
+  /** Seconds a ticket may run (all its prompts together). */
+  timeout: number;
+  gemini: string;
+  sessionFile: string;
+  /** Milliseconds to wait for initialize, session/new, session/load and set_model. */
+  rpcTimeout: number;
+  key: string;
+  account?: string;
+  /** Milliseconds after which unchanged usage is reported again. */
+  usageHeartbeat: number;
+  /** Milliseconds a cancelled prompt may take to end before the child is killed. */
+  cancelGrace: number;
+  /** Largest delay between child restarts, in milliseconds. */
+  restartMax: number;
+};
+
+/** One session ID per worker process, sent on the WebSocket and on every tool call. */
+const SESSION_ID = randomUUID();
+const CLIENT = "gemini-worker";
+const CAPABILITIES = "usage-refresh,model-config";
+const IDLE_REPLY = "No running ticket; assign a ticket instead.";
+const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+const INSTRUCTIONS = "This is a ticket from the broker; you run unattended in this workspace. Keep your changes "
+  + "scoped to the ticket. If you are blocked or need clarification, start your final answer with BLOCKED: and "
+  + "explain why. Report your changes and how you verified them in your final answer. Messages from the "
+  + "authenticated human operator may follow as later prompts about this ticket.";
+
+const CLOSE_SESSION_RESET = 4000;
+const PINNED = "pinned to another session";
+export const EXIT_SESSION_RESET = 3;
+export const EXIT_PINNED_ELSEWHERE = 4;
+
+const report = (message: string) => console.error(`[ticket-gemini] ${message}`);
+
+function brokerError(text: string) {
+  try {
+    const data: unknown = JSON.parse(text);
+    if (isObject(data) && typeof data.error === "string") return data.error;
+  } catch { /* not JSON */ }
+  return text.slice(0, 200);
+}
+
+/** 1..100 printable characters (the model-config contract), or undefined. */
+function label(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  const text = Array.from(value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").trim()).slice(0, 100).join("");
+  return text || undefined;
+}
+
+// ---------------------------------------------------------------- identity
+
+/**
+ * The worker's account label: TICKET_ACCOUNT, else the Google account Gemini CLI signed in with (the
+ * `active` email in $GEMINI_CLI_HOME/.gemini/google_accounts.json, default ~/.gemini; the file holds
+ * emails only, no token), else $TICKET_ACCOUNT_FILE or ~/.ticket-channel/<actor>.account. Nothing
+ * read here is logged.
+ */
+export function geminiAccount(actor: string, env: Record<string, string | undefined> = process.env,
+  warn: (message: string) => void = () => {}): string | undefined {
+  if (env.TICKET_ACCOUNT) return accountLabel(env.TICKET_ACCOUNT);
+  try {
+    const accounts: unknown = JSON.parse(readFileSync(join(env.GEMINI_CLI_HOME || homedir(), ".gemini", "google_accounts.json"), "utf8"));
+    const active = isObject(accounts) ? accountLabel(accounts.active) : undefined;
+    if (active) return active;
+  } catch { /* not signed in with Google, or unreadable: fall back */ }
+  return fileAccount(env, actor, warn);
+}
+
+// ---------------------------------------------------------------- the ACP session
+
+export type ModelInfo = { modelId: string; name: string };
+export type PromptOutcome = {
+  stopReason: string;
+  /** The agent's final message: the text after its last tool call (else all of it). */
+  text: string;
+  usage?: unknown;
+  timedOut?: boolean;
+};
+export type ModelReport = {
+  current: { model: string | null; effort: string | null };
+  models: { id: string; label: string; efforts: string[]; default_effort: string | null }[];
+  applies: "live" | "restart";
+  applied_request_id: string | null;
+  observed_at: string;
+};
+
+function readSessionId(path: string): string | undefined {
+  try {
+    const text = readFileSync(path, "utf8").trim();
+    return /^[A-Za-z0-9_-]{1,200}$/.test(text) ? text : undefined;
+  } catch { return; }
+}
+
+function writeSessionId(path: string, id: string) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temporary = `${path}.${process.pid}.tmp`;
+  writeFileSync(temporary, id + "\n", { mode: 0o600 });
+  renameSync(temporary, path);
+}
+
+/** The allow option of a session/request_permission request: allow_once, else allow_always. */
+export function allowOption(options: unknown): string | undefined {
+  if (!Array.isArray(options)) return;
+  const valid = options.filter((o): o is Json => isObject(o) && typeof o.optionId === "string");
+  return (valid.find(o => o.kind === "allow_once") ?? valid.find(o => o.kind === "allow_always"))?.optionId as string | undefined;
+}
+
+type Collector = { segment: string; transcript: string };
+
+/**
+ * One `gemini --acp` child at a time, restarted with backoff when it exits, and one ACP session
+ * kept across restarts (session/load when the agent supports it). Tool permissions are granted:
+ * the child runs with --approval-mode yolo, and any session/request_permission that still comes
+ * (an untrusted folder turns YOLO off) is answered with the allow option.
+ */
+export class GeminiSession {
+  private conn?: AcpConnection;
+  private sessionId?: string;
+  private loadSupported = false;
+  private closing = false;
+  private collector?: Collector;
+  private readyWaiters: (() => void)[] = [];
+  private supervisor?: Promise<void>;
+  private wake?: () => void;
+  /** The model the operator chose (null: the CLI's own default), applied to every new session. */
+  private desired: string | null = null;
+  /** The CLI's own default model, as the first session reported it. */
+  private cliDefault: string | null = null;
+  setModelSupported = true;
+  models: ModelInfo[] = [];
+  currentModel: string | null = null;
+  lastError = "not started";
+  running = false;
+  /** A model change that needs a restart came while a prompt ran: restart when it ends. */
+  private restartPending = false;
+  /** Called when the model list or the current model changed (a new session, a restart). */
+  onModels?: () => void;
+  /** Called whenever a new child is ready. */
+  onReady?: () => void;
+
+  constructor(private options: Pick<Options, "gemini" | "cwd" | "sessionFile" | "rpcTimeout" | "cancelGrace" | "restartMax">,
+              private log: (message: string) => void = report) {}
+
+  get ready() { return !!this.conn?.alive && !!this.sessionId; }
+  get id() { return this.sessionId; }
+  get pid() { return this.conn?.pid; }
+
+  /** Start the supervisor: start the child, restart it with backoff whenever it exits. */
+  start() {
+    this.supervisor ??= this.supervise();
+  }
+
+  private args(): string[] {
+    const args = ["--acp", "--approval-mode", "yolo", "--skip-trust"];
+    // Without session/set_model, the chosen model reaches a new child as -m.
+    if (!this.setModelSupported && this.desired) args.push("-m", this.desired);
+    return args;
+  }
+
+  private async supervise() {
+    let delay = 1000;
+    while (!this.closing) {
+      const started = performance.now();
+      try {
+        await this.launch();
+        delay = 1000;
+        const ready = this.readyWaiters.splice(0);
+        for (const resolve of ready) resolve();
+        try { this.onReady?.(); } catch { /* reporting must not stop the supervisor */ }
+        const exited = await this.conn!.exited;
+        if (this.closing) break;
+        this.lastError = exited.message;
+        this.log(`${exited.message}. Restarting Gemini CLI.`);
+      } catch (error) {
+        if (this.closing) break;
+        this.lastError = error instanceof Error ? error.message : "start failed";
+        this.log(`Gemini CLI did not start: ${this.lastError}`);
+        this.conn?.kill();
+      }
+      this.sessionId = undefined;
+      if (performance.now() - started > 60_000) delay = 1000;
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, delay);
+        this.wake = () => { clearTimeout(timer); resolve(); };
+      });
+      this.wake = undefined;
+      delay = Math.min(delay * 2, this.options.restartMax);
+    }
+  }
+
+  private async launch() {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
+    const conn = AcpConnection.spawn(this.options.gemini, this.args(), {
+      cwd: this.options.cwd, env, log: this.log,
+      onRequest: (method, params) => this.agentRequest(method, params),
+      onNotification: (method, params) => this.notification(method, params),
+    });
+    this.conn = conn;
+    const timeout = this.options.rpcTimeout;
+    const init = await conn.request<Json>("initialize", {
+      protocolVersion: ACP_PROTOCOL_VERSION,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientInfo: { name: "ticket-gemini-worker", version: "1" },
+    }, timeout);
+    const capabilities = isObject(init?.agentCapabilities) ? init.agentCapabilities : {};
+    this.loadSupported = capabilities.loadSession === true;
+    const saved = readSessionId(this.options.sessionFile);
+    let response: Json | undefined;
+    if (saved && this.loadSupported) {
+      try {
+        response = await conn.request<Json>("session/load", { sessionId: saved, cwd: this.options.cwd, mcpServers: [] }, timeout);
+        this.sessionId = saved;
+        this.log(`Resumed Gemini session ${saved} (pid ${conn.pid})`);
+      } catch (error) {
+        if (error instanceof AcpExited) throw error;
+        this.log(`Cannot resume Gemini session ${saved} (${error instanceof Error ? error.message : "error"}); starting a new one`);
+      }
+    }
+    if (!this.sessionId) {
+      response = await conn.request<Json>("session/new", { cwd: this.options.cwd, mcpServers: [] }, timeout);
+      if (typeof response?.sessionId !== "string" || !/^[A-Za-z0-9_-]{1,200}$/.test(response.sessionId)) {
+        throw new Error("session/new returned no valid sessionId");
+      }
+      this.sessionId = response.sessionId;
+      writeSessionId(this.options.sessionFile, this.sessionId);
+      this.log(`Started Gemini session ${this.sessionId} (pid ${conn.pid})`);
+    }
+    this.takeModels(response);
+    // A restarted child starts on the CLI's default: put the operator's choice back.
+    if (this.setModelSupported && this.desired && this.currentModel !== this.desired) {
+      await this.applyModel(this.desired).catch(error =>
+        this.log(`Could not restore model ${this.desired}: ${error instanceof Error ? error.message : "error"}`));
+    }
+  }
+
+  private takeModels(response: Json | undefined) {
+    const state = isObject(response?.models) ? response.models : undefined;
+    if (!state) return;
+    const before = JSON.stringify([this.models, this.currentModel]);
+    const list = Array.isArray(state.availableModels) ? state.availableModels : [];
+    this.models = list.flatMap(m => {
+      const id = isObject(m) ? label(m.modelId) : undefined;
+      return id && id === m.modelId ? [{ modelId: id, name: label(m.name) ?? id }] : [];
+    }).slice(0, 100);
+    this.currentModel = typeof state.currentModelId === "string" ? label(state.currentModelId) ?? null : null;
+    this.cliDefault ??= this.currentModel;
+    if (JSON.stringify([this.models, this.currentModel]) !== before) {
+      try { this.onModels?.(); } catch { /* reporting must not affect the session */ }
+    }
+  }
+
+  private async agentRequest(method: string, params: Json): Promise<unknown> {
+    if (method === "session/request_permission") {
+      const optionId = allowOption(params.options);
+      const title = isObject(params.toolCall) && typeof params.toolCall.title === "string" ? params.toolCall.title : "a tool call";
+      if (!optionId) {
+        this.log(`Permission request for ${label(title) ?? "a tool call"} has no allow option; cancelling it`);
+        return { outcome: { outcome: "cancelled" } };
+      }
+      this.log(`Approved ${label(title) ?? "a tool call"}`);
+      return { outcome: { outcome: "selected", optionId } };
+    }
+    // No fs or terminal capability is advertised, so the agent should not ask for them.
+    throw new AcpError(METHOD_NOT_FOUND, `Method not found: ${method}`);
+  }
+
+  private notification(method: string, params: Json) {
+    if (method !== "session/update" || params.sessionId !== this.sessionId || !this.collector) return;
+    const update = isObject(params.update) ? params.update : undefined;
+    if (!update) return;
+    const kind = update.sessionUpdate;
+    if (kind === "agent_message_chunk") {
+      const content = isObject(update.content) ? update.content : undefined;
+      if (content?.type !== "text" || typeof content.text !== "string") return;
+      // After a retried stream the first chunk says reset: what came before it is discarded.
+      if (isObject(update._meta) && update._meta.reset === true) this.collector.segment = "";
+      this.collector.segment += content.text;
+      this.collector.transcript += content.text;
+    } else if (kind === "tool_call") {
+      // The final message is what the agent says after its last tool call.
+      if (this.collector.segment.trim()) this.collector.transcript += "\n";
+      this.collector.segment = "";
+    }
+  }
+
+  /** Resolves true once a session is ready, false after `ms`. */
+  async whenReady(ms: number): Promise<boolean> {
+    if (this.ready) return true;
+    this.start();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ready = await Promise.race([
+      new Promise<boolean>(resolve => this.readyWaiters.push(() => resolve(true))),
+      new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), ms); }),
+    ]);
+    clearTimeout(timer);
+    return ready && this.ready;
+  }
+
+  /**
+   * Run one prompt. Resolves with its outcome (timedOut after `timeoutMs`: cancelled, or the child
+   * killed when the cancel did not end it within cancelGrace). Rejects with AcpError for an error
+   * answer and AcpExited when the child died.
+   */
+  async prompt(text: string, timeoutMs: number): Promise<PromptOutcome> {
+    const conn = this.conn;
+    const sessionId = this.sessionId;
+    if (!conn?.alive || !sessionId) throw new AcpExited(`Gemini CLI is not running (${this.lastError})`);
+    if (this.running) throw new Error("A prompt is already running");
+    const collector: Collector = { segment: "", transcript: "" };
+    this.collector = collector;
+    this.running = true;
+    const outcome = (result: Json): PromptOutcome => ({
+      stopReason: typeof result?.stopReason === "string" ? result.stopReason : "end_turn",
+      text: (collector.segment.trim() ? collector.segment : collector.transcript).trim(),
+      usage: result?.usage,
+    });
+    try {
+      const request = conn.request<Json>("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timedOut = new Promise<"timeout">(resolve => { timer = setTimeout(() => resolve("timeout"), timeoutMs); });
+      const first = await Promise.race([request, timedOut]).finally(() => clearTimeout(timer));
+      if (first !== "timeout") return outcome(first);
+      this.cancel();
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      const grace = new Promise<"grace">(resolve => { graceTimer = setTimeout(() => resolve("grace"), this.options.cancelGrace); });
+      const late = await Promise.race([request.catch(() => ({ stopReason: "cancelled" })), grace]).finally(() => clearTimeout(graceTimer));
+      if (late === "grace") {
+        this.log("The cancelled prompt did not end; killing Gemini CLI");
+        conn.kill();
+        request.catch(() => {});
+        return { stopReason: "cancelled", text: collector.transcript.trim(), timedOut: true };
+      }
+      return { ...outcome(late as Json), timedOut: true };
+    } finally {
+      this.collector = undefined;
+      this.running = false;
+      if (this.restartPending) {
+        this.restartPending = false;
+        void this.restart();
+      }
+    }
+  }
+
+  /** session/cancel for the running prompt (a notification: the prompt then ends with "cancelled"). */
+  cancel() {
+    if (this.sessionId) this.conn?.notify("session/cancel", { sessionId: this.sessionId });
+  }
+
+  /**
+   * The operator's model: null means the CLI's own default. "live" when session/set_model took it;
+   * "restart" when the agent has no set_model (the child is restarted with -m once no prompt runs).
+   */
+  async setModel(model: string | null): Promise<"live" | "restart"> {
+    this.desired = model;
+    const target = model ?? this.cliDefault;
+    if (this.setModelSupported && target && this.ready) {
+      try {
+        await this.applyModel(target);
+        return "live";
+      } catch (error) {
+        if (!(error instanceof AcpError && error.code === METHOD_NOT_FOUND)) throw error;
+        this.setModelSupported = false;
+        this.log("Gemini CLI has no session/set_model; the model applies after a restart");
+      }
+    }
+    if (!this.setModelSupported) {
+      // Saved now; the new child starts with -m (or the CLI default for null).
+      this.currentModel = model ?? this.cliDefault;
+      if (this.running) this.restartPending = true;
+      else await this.restart();
+      return "restart";
+    }
+    return "live";
+  }
+
+  private async applyModel(model: string) {
+    await this.conn!.request("session/set_model", { sessionId: this.sessionId!, modelId: model }, this.options.rpcTimeout);
+    this.currentModel = model;
+  }
+
+  /** End the current child; the supervisor starts a new one at once (it resumes the session). */
+  async restart() {
+    const conn = this.conn;
+    if (!conn?.alive) return;
+    await conn.close();
+    this.wake?.();
+  }
+
+  async close() {
+    this.closing = true;
+    this.wake?.();
+    await this.conn?.close();
+    await this.supervisor;
+  }
+}
+
+// ---------------------------------------------------------------- the broker side
+
+type Job = { id: string; stop: boolean; started: boolean; chats: string[]; ended?: SessionEnd; deadline: number };
+/** A prompt's end as a ticket result. `usable`: the session can take the next prompt (no error, timeout or stop). */
+type Result = { status: "done" | "failed"; result: string; stopped?: boolean; usable?: boolean };
+type SessionEnd = "reset" | "pinned";
+
+export class Worker {
+  private queue: string[] = [];
+  private pending = new Set<string>();
+  private processing?: Promise<void>;
+  private chat: Promise<void> = Promise.resolve();
+  private models: Promise<void> = Promise.resolve();
+  private seenMessages = new Set<string>();
+  private job?: Job;
+  private ended?: SessionEnd;
+  exitCode?: number;
+  private abort = new AbortController();
+  private signal = this.abort.signal;
+  private connected = false;
+  private lastUsage?: string;
+  private lastUsageAt = 0;
+  private lastModels?: string;
+  private heartbeat?: ReturnType<typeof setInterval>;
+
+  constructor(private options: Options, private session: GeminiSession, private usage: GeminiUsage, external: AbortSignal) {
+    if (external.aborted) this.abort.abort();
+    else external.addEventListener("abort", () => this.abort.abort(), { once: true });
+    session.onModels = () => this.queueModels(null);
+    session.onReady = () => this.queueModels(null);
+  }
+
+  private headers(key: string) {
+    return { Authorization: "Bearer " + key, "X-Ticket-Actor": this.options.actor,
+      "X-Ticket-Client": CLIENT, "X-Ticket-Session": SESSION_ID };
+  }
+
+  private async operation(tool: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    let delay = 1000;
+    const subject = typeof payload.id === "string" ? payload.id : typeof payload.ticket_id === "string" ? payload.ticket_id : "the operator";
+    while (true) {
+      this.signal.throwIfAborted();
+      if (this.ended) throw new RequestError(409, `Session ended (${this.ended}); not calling the broker`);
+      try {
+        const response = await fetch(new URL("v1/tools/" + tool, this.options.broker), {
+          method: "POST", headers: { ...this.headers(this.options.key), "content-type": "application/json" },
+          body: JSON.stringify(payload), redirect: "error", unix: this.options.socket,
+          signal: AbortSignal.any([this.signal, AbortSignal.timeout(15000)]),
+        });
+        if (!response.ok) {
+          if (response.status === 409) {
+            const error = brokerError(await response.text());
+            if (error.includes(PINNED)) {
+              this.endSession("pinned", error);
+              throw new RequestError(409, `Broker returned HTTP 409: ${error}`);
+            }
+          } else {
+            await response.body?.cancel();
+          }
+          if (![408, 429].includes(response.status) && response.status < 500) {
+            throw new RequestError(response.status, `Broker returned HTTP ${response.status}`);
+          }
+          throw new Error(`Broker returned HTTP ${response.status}`);
+        }
+        const data: unknown = await response.json();
+        if (!isObject(data)) throw new Error("Invalid broker response");
+        return data;
+      } catch (error) {
+        if (error instanceof RequestError) throw error;
+        this.signal.throwIfAborted();
+        report(`${tool} for ${subject} interrupted. Retrying.`);
+      }
+      await sleep(delay, undefined, { signal: this.signal });
+      delay = Math.min(delay * 2, 20000);
+    }
+  }
+
+  /** One POST to a /v1 report endpoint (usage, model-config), without retrying. */
+  private async post(path: "v1/usage" | "v1/model-config", body: unknown): Promise<void> {
+    if (this.ended || this.signal.aborted) return;
+    const response = await fetch(new URL(path, this.options.broker), {
+      method: "POST", headers: { ...this.headers(this.options.key), "content-type": "application/json" },
+      body: JSON.stringify(body), redirect: "error", unix: this.options.socket,
+      signal: AbortSignal.any([this.signal, AbortSignal.timeout(15000)]),
+    });
+    if (response.ok) {
+      await response.body?.cancel();
+      return;
+    }
+    const error = brokerError(await response.text());
+    if (response.status === 409 && error.includes(PINNED)) this.endSession("pinned", error);
+    throw new Error(`${path} returned HTTP ${response.status}: ${error}`);
+  }
+
+  /** Post the usage snapshot when it changed, the heartbeat is due, or `force` (a refresh). */
+  async postUsage(force = false) {
+    if (!this.connected) return;
+    const body: GeminiUsageBody = this.usage.body();
+    const { observed_at: _, ...data } = body;
+    const key = JSON.stringify(data);
+    if (!force && key === this.lastUsage && Date.now() - this.lastUsageAt < this.options.usageHeartbeat) return;
+    try {
+      await this.post("v1/usage", body);
+      this.lastUsage = key;
+      this.lastUsageAt = Date.now();
+    } catch (error) {
+      if (!this.signal.aborted) report(`Usage report failed: ${error instanceof Error ? error.message : "error"}`);
+    }
+  }
+
+  modelReport(appliedRequestId: string | null): ModelReport {
+    return {
+      current: { model: this.session.currentModel, effort: null },
+      models: this.session.models.map(m => ({ id: m.modelId, label: m.name, efforts: [], default_effort: null })),
+      applies: this.session.setModelSupported ? "live" : "restart",
+      applied_request_id: appliedRequestId,
+      observed_at: new Date().toISOString(),
+    };
+  }
+
+  /** Report models and the current model, one report at a time, in order. */
+  private queueModels(appliedRequestId: string | null, force = false) {
+    this.models = this.models.then(async () => {
+      if (!this.connected || !this.session.models.length) return;
+      const body = this.modelReport(appliedRequestId);
+      const { observed_at: _, ...data } = body;
+      const key = JSON.stringify(data);
+      if (!force && appliedRequestId === null && key === this.lastModels) return;
+      await this.post("v1/model-config", body);
+      this.lastModels = key;
+    }).catch(error => { if (!this.signal.aborted) report(`Model report failed: ${error instanceof Error ? error.message : "error"}`); });
+  }
+
+  /** model_config from the broker: apply it, then report with its request_id. */
+  private onModelConfig(event: Json) {
+    const requestId = typeof event.request_id === "string" ? event.request_id.slice(0, 100) : null;
+    const model = typeof event.model === "string" ? event.model : event.model === null ? null : undefined;
+    if (model === undefined || !requestId) return;
+    if (event.effort !== null && event.effort !== undefined) report(`Ignoring effort ${String(event.effort).slice(0, 40)}: Gemini has no effort setting`);
+    this.models = this.models.then(async () => {
+      // A config pushed while the CLI starts is applied once a session is ready.
+      if (!await this.session.whenReady(this.options.rpcTimeout)) {
+        report(`Model ${model ?? "default"} not applied: Gemini CLI is not ready (${this.session.lastError})`);
+        return;
+      }
+      try {
+        const applies = await this.session.setModel(model);
+        report(`Model set to ${model ?? "the CLI default"} (${applies})`);
+      } catch (error) {
+        report(`Could not set model ${model ?? "default"}: ${error instanceof Error ? error.message : "error"}`);
+      }
+    }).then(() => this.queueModels(requestId, true));
+  }
+
+  private async reply(body: string, ticket?: string): Promise<void> {
+    if (this.ended) return;
+    await this.operation("reply", ticket ? { body, ticket_id: ticket } : { body });
+  }
+
+  private async finish(id: string, status: "done" | "failed", result: string) {
+    await this.operation("finish_task", { id, status, result: Array.from(result.trim()).slice(0, 12000).join("") });
+    report(`Reported ticket ${id} as ${status}`);
+  }
+
+  /** Runs one prompt of the job and turns its end into a ticket result. */
+  private async runPrompt(job: Job, text: string): Promise<Result> {
+    const remaining = Math.max(1, job.deadline - Date.now());
+    let outcome: PromptOutcome;
+    try {
+      outcome = await this.session.prompt(text, remaining);
+    } catch (error) {
+      if (error instanceof AcpExited) {
+        return { status: "failed", result: `${error.message} while ticket ${job.id} ran. Gemini CLI is restarted and the session resumed; inspect the workspace before retrying.` };
+      }
+      const code = error instanceof AcpError ? error.code : null;
+      const message = error instanceof Error ? error.message : "request failed";
+      const blocked = this.usage.promptFailed(code, message);
+      void this.postUsage();
+      return { status: "failed", result: `Gemini CLI error${code !== null ? ` ${code}` : ""}: ${message}${blocked ? ` (worker blocked: ${blocked})` : ""}. Inspect the workspace before retrying.` };
+    }
+    if (outcome.stopReason !== "cancelled" || outcome.usage) {
+      this.usage.promptSucceeded(outcome.usage);
+      void this.postUsage();
+    }
+    if (outcome.timedOut) {
+      return { status: "failed", stopped: true, result: `Gemini timed out after ${this.options.timeout} seconds; the prompt was cancelled. Inspect the workspace before retrying.`
+        + (outcome.text ? `\n\nPartial answer:\n${outcome.text}` : "") };
+    }
+    if (outcome.stopReason === "cancelled") return { status: "failed", stopped: true, result: "Stopped by operator" };
+    if (outcome.stopReason === "refusal") return { status: "failed", usable: true, result: `Gemini refused the request.${outcome.text ? `\n\n${outcome.text}` : ""}` };
+    if (outcome.stopReason !== "end_turn") {
+      return { status: "failed", usable: true, result: `Gemini stopped early (${outcome.stopReason}).${outcome.text ? `\n\n${outcome.text}` : ""}` };
+    }
+    if (!outcome.text) return { status: "failed", usable: true, result: `Gemini ended ticket ${job.id} without a final response.` };
+    return { status: outcome.text.trimStart().startsWith("BLOCKED:") ? "failed" : "done", usable: true, result: outcome.text };
+  }
+
+  private async processQueue() {
+    while (this.queue.length && !this.signal.aborted) {
+      const id = this.queue.shift()!;
+      try {
+        const claim = await this.operation("claim_task", { id });
+        if (claim.claimed_now !== true || typeof claim.body !== "string") {
+          report(`Ticket ${id} was already claimed or finished`);
+          continue;
+        }
+        // The session may have ended while the claim was in flight: start nothing then.
+        if (this.ended) {
+          report(`Ticket ${id} not started: this worker's session ${this.ended === "reset" ? "was reset" : "is pinned out"}`);
+          break;
+        }
+        const job: Job = { id, stop: false, started: false, chats: [], deadline: Date.now() + this.options.timeout * 1000 };
+        this.job = job;
+        let result: Result | undefined;
+        if (!await this.session.whenReady(this.options.rpcTimeout)) {
+          result = { status: "failed", result: `Gemini CLI is not ready (${this.session.lastError}). The ticket was not started.` };
+        } else if (!job.stop && !job.ended) {
+          job.started = true;
+          report(`Running ticket ${id} in Gemini session ${this.session.id}`);
+          result = await this.runPrompt(job, `Ticket ${id}\n\n${claim.body}\n\n---\n${INSTRUCTIONS}`);
+          // Operator messages that came during the prompt: the next prompts of the same session, while
+          // it can take them. The ticket's result is the last prompt's.
+          while (result.usable && job.chats.length && !job.stop && !job.ended && Date.now() < job.deadline) {
+            const message = job.chats.shift()!;
+            report(`Sending the operator's message as the next prompt of ticket ${id}`);
+            result = await this.runPrompt(job, `Message from the operator about ticket ${id}:\n\n${message}`);
+          }
+        }
+        this.job = undefined;
+        const undelivered = job.chats.splice(0);
+        if (job.ended) {
+          report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
+        } else if (job.stop) {
+          await this.finish(id, "failed", !job.started || result?.stopped ? "Stopped by operator"
+            : `Stopped by operator. The prompt had already finished:\n\n${result?.result ?? ""}`);
+          await this.reply(!job.started ? `Stopped ticket ${id} before its prompt started; it was reported as failed.`
+            : result?.stopped ? `Stopped ticket ${id}: the prompt was cancelled and the ticket reported as failed.`
+            : `Ticket ${id} finished before the stop took effect; it was reported as failed with its result attached.`, id);
+        } else {
+          await this.finish(id, result!.status, result!.result);
+        }
+        for (const _ of undelivered) await this.reply(`Ticket ${id} ended before your message could be sent as a prompt; not delivered.`, id);
+      } catch (error) {
+        if (this.signal.aborted) break;
+        report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);
+      } finally {
+        this.pending.delete(id);
+        if (this.job?.id === id) this.job = undefined;
+      }
+    }
+  }
+
+  /** Operator chat: queued as the next prompt of the running ticket (ACP cannot add input to a running prompt). */
+  private async onMessage(body: string, ticket: string | undefined) {
+    const job = this.job;
+    if (!job) return this.reply(IDLE_REPLY, ticket);
+    if (ticket && ticket !== job.id) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to send it to.`, ticket);
+    if (job.stop) return this.reply(`Ticket ${job.id} is being stopped; message not delivered.`, job.id);
+    job.chats.push(body);
+    await this.reply(`Queued for ticket ${job.id}: Gemini cannot take input during a prompt, so your message is sent as the `
+      + "next prompt in the same session when the current one ends.", job.id);
+  }
+
+  private async onStop(ticket: string) {
+    const job = this.job;
+    if (job?.id !== ticket) {
+      await this.reply(`Ticket ${ticket} is not running on this worker; nothing to stop.`, ticket);
+      return;
+    }
+    if (job.stop) return;
+    job.stop = true;
+    if (job.started && this.session.running) this.session.cancel();
+  }
+
+  private serialize(task: () => Promise<void>) {
+    this.chat = this.chat.then(task).catch(error => {
+      if (!this.signal.aborted) report(`Operator request: ${error instanceof Error ? error.message : "failed"}`);
+    });
+  }
+
+  private consumeOperator(event: Json) {
+    const messageId = typeof event.message_id === "number" || typeof event.message_id === "string" ? String(event.message_id) : undefined;
+    if (messageId) {
+      if (this.seenMessages.has(messageId)) return;
+      this.seenMessages.add(messageId);
+      if (this.seenMessages.size > 1024) this.seenMessages.delete(this.seenMessages.values().next().value!);
+    }
+    if (event.kind === "message") {
+      if (event.peer !== this.options.actor || event.sender !== "operator" || event.note === true
+          || typeof event.body !== "string" || !messageId) return;
+      const ticket = typeof event.ticket_id === "string" && ticketId.test(event.ticket_id) ? event.ticket_id : undefined;
+      const body = event.body;
+      report(`Operator message ${messageId}${ticket ? ` about ticket ${ticket}` : ""}`);
+      this.serialize(() => this.onMessage(body, ticket));
+    } else if (typeof event.ticket_id === "string" && ticketId.test(event.ticket_id)) {
+      const ticket = event.ticket_id;
+      report(`Operator asked to stop ticket ${ticket}`);
+      this.serialize(() => this.onStop(ticket));
+    }
+  }
+
+  private consume(ws: WebSocket, message: WebSocket.RawData) {
+    let event: unknown;
+    try { event = JSON.parse(message.toString()); } catch { return; }
+    if (!isObject(event) || this.ended) return;
+    if (event.kind === "usage_refresh") {
+      if (typeof event.request_id === "string") void this.postUsage(true);
+      return;
+    }
+    if (event.kind === "model_config") {
+      this.onModelConfig(event);
+      return;
+    }
+    if (event.kind === "message" || event.kind === "stop") {
+      this.consumeOperator(event);
+      return;
+    }
+    if (event.worker !== this.options.actor || typeof event.id !== "string"
+        || !ticketId.test(event.id) || this.pending.has(event.id)) return;
+    if (event.kind === "recover") {
+      report(`Ticket ${event.id} was already claimed. Inspect the previous run before retrying.`);
+    } else if (event.kind === "assigned") {
+      if (this.queue.length >= 128) {
+        ws.close(1013, "Reconnect to replay queued events");
+        return;
+      }
+      this.pending.add(event.id);
+      this.queue.push(event.id);
+      this.processing ??= this.processQueue().finally(() => { this.processing = undefined; });
+    }
+  }
+
+  private async connect(): Promise<void> {
+    this.signal.throwIfAborted();
+    const url = new URL("v1/events", this.options.broker);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    const socketPath = this.options.socket;
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(url, {
+        headers: { ...this.headers(this.options.key), "X-Ticket-Capabilities": CAPABILITIES,
+          ...this.options.account ? { "X-Ticket-Account": this.options.account } : {} },
+        handshakeTimeout: 15000, maxPayload: 65536,
+        ...(socketPath ? { createConnection: () => createConnection(socketPath) } : {}),
+      });
+      const stop = () => ws.terminate();
+      this.signal.addEventListener("abort", stop, { once: true });
+      let heartbeat: ReturnType<typeof setInterval> | undefined;
+      let waitingForPong = false;
+      ws.on("open", () => {
+        report(`Connected as ${this.options.actor}`);
+        this.connected = true;
+        // On every connect: the current usage and models (the broker may have restarted).
+        this.lastModels = undefined;
+        void this.postUsage(true);
+        this.queueModels(null);
+        heartbeat = setInterval(() => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          if (waitingForPong) ws.terminate();
+          else {
+            waitingForPong = true;
+            ws.ping();
+          }
+        }, 20000);
+      });
+      ws.on("pong", () => { waitingForPong = false; });
+      ws.on("message", data => this.consume(ws, data));
+      ws.on("unexpected-response", (_request, response) => {
+        const status = response.statusCode;
+        const failed = () => {
+          ws.terminate();
+          reject(new Error(`Broker connection returned HTTP ${status}`));
+        };
+        if (status !== 409) {
+          response.destroy();
+          failed();
+          return;
+        }
+        let text = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk: string) => { if (text.length < 4096) text += chunk; });
+        response.once("error", failed);
+        response.once("end", () => {
+          const error = brokerError(text);
+          if (error.includes(PINNED)) this.endSession("pinned", error);
+          failed();
+        });
+      });
+      ws.on("error", reject);
+      ws.on("close", code => {
+        this.connected = false;
+        if (code === CLOSE_SESSION_RESET) this.endSession("reset");
+        clearInterval(heartbeat);
+        this.signal.removeEventListener("abort", stop);
+        resolve();
+      });
+    });
+  }
+
+  /**
+   * The broker ended this session (reset, close 4000; or pinned out, 409). Nothing reconnects or
+   * calls the broker again; a running prompt is cancelled and its ticket left to the broker.
+   */
+  private endSession(kind: SessionEnd, detail?: string) {
+    if (this.ended) return;
+    this.ended = kind;
+    this.exitCode = kind === "reset" ? EXIT_SESSION_RESET : EXIT_PINNED_ELSEWHERE;
+    report(kind === "reset"
+      ? "Session was reset by the operator. Not reconnecting; restart the worker to pin a new session."
+      : `${detail ?? `${this.options.actor} is ${PINNED}`}. Not retrying; reset the session from the dashboard, then restart the worker.`);
+    this.queue.length = 0;
+    const job = this.job;
+    if (job) {
+      job.ended = kind;
+      job.stop = true;
+      if (job.started && this.session.running) this.session.cancel();
+    }
+    void this.stop();
+  }
+
+  async stop() {
+    this.queue.length = 0;
+    const settled = Promise.allSettled([this.processing, this.chat]);
+    const limit = new AbortController();
+    await Promise.race([settled, sleep(20000, undefined, { signal: limit.signal }).catch(() => {})]);
+    limit.abort();
+    this.abort.abort();
+  }
+
+  async run() {
+    let delay = 1000;
+    this.heartbeat = setInterval(() => { void this.postUsage(); }, Math.min(this.options.usageHeartbeat, 60_000));
+    try {
+      while (!this.signal.aborted && !this.ended) {
+        const started = performance.now();
+        try { await this.connect(); }
+        catch (error) { if (!this.signal.aborted) report(error instanceof Error ? error.message : "Broker disconnected"); }
+        if (performance.now() - started > 20000) delay = 1000;
+        if (this.ended) break;
+        try { await sleep(delay, undefined, { signal: this.signal }); } catch { break; }
+        delay = Math.min(delay * 2, 20000);
+      }
+    } finally {
+      clearInterval(this.heartbeat);
+      await this.processing;
+      await this.chat;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- start
+
+function config(): Options | undefined {
+  const { values } = parseArgs({ args: Bun.argv.slice(2), options: {
+    actor: { type: "string", default: process.env.TICKET_ACTOR },
+    broker: { type: "string", default: process.env.TICKET_BROKER ?? "http://127.0.0.1:8765" },
+    "token-file": { type: "string", default: process.env.TICKET_TOKEN_FILE },
+    socket: { type: "string", default: process.env.TICKET_SOCKET },
+    cwd: { type: "string" }, gemini: { type: "string", default: "gemini" },
+    "session-file": { type: "string" },
+    "rpc-timeout": { type: "string", default: "120" },
+    "usage-heartbeat": { type: "string", default: "900" },
+    "cancel-grace": { type: "string", default: "30" },
+    "restart-max": { type: "string", default: "60" },
+    timeout: { type: "string", default: "1800" }, help: { type: "boolean" },
+  } });
+  if (values.help) {
+    console.log("Usage: bun run gemini-worker --actor ID --cwd PROJECT [--broker URL] [--token-file PATH] [--socket PATH] "
+      + "[--gemini COMMAND] [--timeout SECONDS] [--session-file PATH] [--rpc-timeout SECONDS] [--usage-heartbeat SECONDS] "
+      + "[--cancel-grace SECONDS] [--restart-max SECONDS]");
+    return;
+  }
+  const { actor } = values;
+  if (!actor || !actorId.test(actor)) throw new Error("Set a registered worker ID, for example worker1-gemini");
+  const broker = new URL(values.socket ? "http://localhost" : values.broker);
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(broker.hostname);
+  if ((broker.protocol !== "https:" && !(broker.protocol === "http:" && loopback)) ||
+      broker.username || broker.password || broker.search || broker.hash) {
+    throw new Error("Use a local HTTP or remote HTTPS broker without credentials, query or fragment");
+  }
+  broker.pathname = broker.pathname.replace(/\/+$/, "") + "/";
+  const gemini = Bun.which(values.gemini);
+  const seconds = (name: string, value: string, max: number) => {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0 || n > max) throw new Error(`Expected --${name} between 0 and ${max} seconds`);
+    return n;
+  };
+  const timeout = seconds("timeout", values.timeout, 2_147_483);
+  const rpcTimeout = seconds("rpc-timeout", values["rpc-timeout"], 3600);
+  const usageHeartbeat = seconds("usage-heartbeat", values["usage-heartbeat"], 86400);
+  const cancelGrace = seconds("cancel-grace", values["cancel-grace"], 3600);
+  const restartMax = seconds("restart-max", values["restart-max"], 3600);
+  if (!values.cwd || !statSync(values.cwd).isDirectory() || !gemini) {
+    throw new Error("Provide an existing --cwd and an installed Gemini CLI (--gemini)");
+  }
+  const key = readFileSync(values["token-file"] ?? join(homedir(), ".ticket-channel", actor + ".token"), "ascii").trim();
+  if (!/^[!-~]+$/.test(key)) throw new Error("Expected a nonempty Bearer token");
+  if (process.env.TICKET_ACCOUNT && !accountLabel(process.env.TICKET_ACCOUNT)) {
+    report("TICKET_ACCOUNT is not 1..200 printable ASCII characters; not sending X-Ticket-Account");
+  }
+  return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, gemini,
+    sessionFile: values["session-file"] ?? join(homedir(), ".ticket-channel", actor + ".session"),
+    rpcTimeout: rpcTimeout * 1000, key, account: geminiAccount(actor, process.env, report),
+    usageHeartbeat: usageHeartbeat * 1000, cancelGrace: cancelGrace * 1000, restartMax: restartMax * 1000 };
+}
+
+/** Refuse to run as the coordinator (GET /v1/me; a broker without it answers 404 and its coordinator is A). */
+async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "socket" | "key">) {
+  let coordinator = DEFAULT_COORDINATOR;
+  let role: unknown;
+  try {
+    const response = await fetch(new URL("v1/me", options.broker), {
+      headers: { Authorization: "Bearer " + options.key, "X-Ticket-Actor": options.actor }, redirect: "error",
+      unix: options.socket, signal: AbortSignal.timeout(15000),
+    });
+    if (response.ok) {
+      const data: unknown = await response.json();
+      if (isObject(data) && typeof data.coordinator === "string") ({ coordinator, role } = data);
+    } else {
+      await response.body?.cancel();
+      if (response.status !== 404) {
+        report(`Could not check this worker's role (broker returned HTTP ${response.status}); starting anyway.`);
+        return;
+      }
+    }
+  } catch {
+    report("Could not reach the broker to check this worker's role; starting anyway.");
+    return;
+  }
+  if (role === "coordinator" || options.actor === coordinator) {
+    throw new Error(`${options.actor} is the broker's coordinator; a Gemini worker must run as a worker`);
+  }
+}
+
+if (import.meta.main) {
+  try {
+    const options = config();
+    if (options) {
+      await checkWorkerRole(options);
+      const abort = new AbortController();
+      const stop = () => abort.abort();
+      process.once("SIGINT", stop);
+      process.once("SIGTERM", stop);
+      const session = new GeminiSession(options);
+      const usage = new GeminiUsage();
+      try {
+        const worker = new Worker(options, session, usage, abort.signal);
+        session.start();
+        await worker.run();
+        if (worker.exitCode) {
+          report("Closing Gemini CLI.");
+          process.exitCode = worker.exitCode;
+        }
+      } finally {
+        abort.abort();
+        await session.close();
+        process.removeListener("SIGINT", stop);
+        process.removeListener("SIGTERM", stop);
+      }
+    }
+  } catch (error) {
+    report(error instanceof Error ? error.message : "Worker failed");
+    process.exitCode = 1;
+  }
+}
