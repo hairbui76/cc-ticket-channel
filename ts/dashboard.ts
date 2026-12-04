@@ -10,6 +10,7 @@ import { Broker, MESSAGE_MAX, requiredText, ticketId } from "./core";
 import { TICKET_COLUMNS, eventRow, iso, messageRow, ticketRow } from "./db";
 import { usageRow } from "./core";
 import { availability } from "./availability";
+import type { TelegramService } from "./telegram";
 
 const COOKIE = "tc_session";
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
@@ -54,7 +55,11 @@ function cookieValue(request: Request, name: string): string | null {
   return null;
 }
 
-export type DashboardOptions = { pingMs?: number; backlog?: number; coordinatorLabel?: string };
+export type DashboardOptions = {
+  pingMs?: number; backlog?: number; coordinatorLabel?: string;
+  /** Telegram notifications (/api/notifications*); without it those routes answer 404. */
+  telegram?: TelegramService;
+};
 
 export class Dashboard {
   private streams = 0;
@@ -65,6 +70,7 @@ export class Dashboard {
   private readonly backlog: number;
   /** --coordinator-label, if given; the coordinator's ID otherwise (see label). */
   private readonly configuredLabel: string | undefined;
+  private readonly telegram: TelegramService | undefined;
 
   constructor(private broker: Broker, private limiter: SignInLimiter, private secure: boolean,
               root = join(import.meta.dir, "..", "dashboard"), options: DashboardOptions = {}) {
@@ -72,6 +78,7 @@ export class Dashboard {
     this.pingMs = options.pingMs ?? PING_MS;
     this.backlog = options.backlog ?? STREAM_BACKLOG;
     this.configuredLabel = options.coordinatorLabel;
+    this.telegram = options.telegram;
   }
 
   private get sql() { return this.broker.sql; }
@@ -226,6 +233,29 @@ export class Dashboard {
     if (path === "/api/usage/history" && get) return this.usageHistory(params);
     m = /^\/api\/actors\/([^/]+)\/reset-session$/.exec(path);
     if (m && post) return this.broker.resetSession(this.actor(segment(m[1])));
+    if (path === "/api/notifications" || path.startsWith("/api/notifications/")) {
+      return this.notifications(method, path, params, request);
+    }
+    throw new RequestError(404, "Unknown endpoint");
+  }
+
+  /** Telegram notifications (spec: docs/superpowers/specs/2026-12-04-telegram-notifications-design.md). */
+  private async notifications(method: string, path: string, params: URLSearchParams, request: Request): Promise<unknown> {
+    const tg = this.telegram;
+    if (!tg) throw new RequestError(404, "Unknown endpoint");
+    const sub = path.slice("/api/notifications".length);
+    if (sub === "" && method === "GET") return tg.view();
+    if (sub === "/token" && method === "PUT") return tg.setToken((await this.json(request)).token);
+    if (sub === "/token" && method === "DELETE") return tg.deleteToken();
+    if (sub === "/pairing" && method === "POST") return tg.createPairing();
+    if (sub === "/settings" && method === "PUT") return tg.putSettings((await this.json(request)).settings);
+    if (sub === "/test" && method === "POST") return tg.test();
+    if (sub === "/log" && method === "GET") return tg.deliveryLog(limitOf(params));
+    const m = /^\/recipients\/([^/]+)$/.exec(sub);
+    if (m && method === "DELETE") {
+      if (!/^\d{1,15}$/.test(m[1])) throw new RequestError(400, "Invalid recipient ID");
+      return tg.removeRecipient(Number(m[1]));
+    }
     throw new RequestError(404, "Unknown endpoint");
   }
 
