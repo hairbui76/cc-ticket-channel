@@ -1897,6 +1897,32 @@ describe("file leases", () => {
     expect((await api("GET", "/api/tickets/lz-d4")).ticket).toMatchObject({ paths: null, lease: null });
   });
 
+  test("retries: a forced retry with paths is audited; an acknowledged ticket's retry gets no check and no lease", async () => {
+    await present("B", "C", "D");
+    await assign("lz-g0", "B", ["retry/**"]);
+    await assign("lz-g1", "C", ["other1/**"]);
+    // A retry whose new paths overlap B's lease: refused, then forced and audited like a new assignment.
+    expect((await raw({ id: "lz-g1", worker: "C", body: "work on lz-g1", paths: ["retry/a"] })).status).toBe(409);
+    expect((await assign("lz-g1", "C", ["retry/a"], { force: true })).paths).toEqual(["retry/a"]);
+    expect((await api("GET", "/api/events?kind=lease_forced&ticket_id=lz-g1")).events).toEqual([expect.objectContaining({ actor: "A",
+      data: { ticket: "lz-g1", worker: "C", conflicts: [{ actor: "B", ticket: "lz-g0", paths: ["retry/**"], status: "queued" }] } })]);
+    // Acknowledged tickets: a retry with paths that overlap an active lease is answered as before.
+    await assign("lz-g4", "C", ["hot/**"]);
+    await assign("lz-g2", "D", ["acked/**"]);
+    await finish("lz-g2", "D");
+    await tool("A", "ack_result", { id: "lz-g2" });
+    expect(await assign("lz-g2", "D", ["hot/x"])).toMatchObject({ id: "lz-g2", acknowledged: 1, paths: ["acked/**"] });
+    expect((await sql`SELECT paths, release_reason FROM ticket_leases WHERE ticket_id='lz-g2'`)[0])
+      .toEqual({ paths: ["acked/**"], release_reason: "acked" });
+    // An acknowledged ticket that never had a lease gets none.
+    await assign("lz-g5", "D");
+    await finish("lz-g5", "D");
+    await tool("A", "ack_result", { id: "lz-g5" });
+    expect(await assign("lz-g5", "D", ["hot/y"], { force: true })).toMatchObject({ id: "lz-g5", paths: null });
+    expect((await sql`SELECT count(*)::int AS n FROM ticket_leases WHERE ticket_id='lz-g5'`)[0].n).toBe(0);
+    expect((await api("GET", "/api/events?kind=lease_forced&ticket_id=lz-g5")).events).toEqual([]);
+  });
+
   test("list_workers: leases and queue_depth per worker; the coordinator's tool list has release_lease", async () => {
     await present("B", "C", "D");
     await assign("lz-w1", "D", ["wl/**"]);

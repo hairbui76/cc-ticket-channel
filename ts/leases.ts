@@ -7,7 +7,8 @@
 // Glob syntax (repo-relative, "/"-separated): literal segments, `*` (any run of characters within one
 // segment), `?` (one character within a segment) and `**` (a whole segment: any number of segments,
 // zero included). The overlap test is conservative: two globs overlap when some path could match
-// both, and anything unsure counts as overlap.
+// both, and anything unsure counts as overlap. Matching is case-sensitive, a conscious choice: the
+// repositories live on Linux, where README.md and readme.md are different files.
 import { RequestError } from "./auth";
 import type { Db } from "./db";
 

@@ -5,7 +5,7 @@ import type { ServerWebSocket } from "bun";
 import { Auth, Identity, RequestError, isObject, storableText } from "./auth";
 import { CodeEngine } from "./code-mode";
 import { SAMPLE_EVERY_MS, type Usage, type UsageReport } from "./usage";
-import { LEASE_LOCK, LeaseConflict, conflictsWith, leaseOf, leasesHeld, parsePaths, queueDepths, releaseLease, suggestion,
+import { type Conflict, LEASE_LOCK, LeaseConflict, conflictsWith, leaseOf, leasesHeld, parsePaths, queueDepths, releaseLease, suggestion,
   writeLease } from "./leases";
 import { type PriceRow, type TokenBatch, type TokensResult, insertTokens, parsePrices, readPrices, withTokens, writePrices } from "./tokens";
 import { type Availability, availability } from "./availability";
@@ -473,8 +473,10 @@ export class Broker {
       }
       // Leases: paths overlapping another actor's active lease are refused, unless forced. The
       // holder itself may take them (a follow-up). Assignments with paths take turns on a lock.
-      let leaseForced = null;
-      if (paths) {
+      // A retry of an acknowledged ticket is answered as before: no check, no lease.
+      const leases = paths !== null && !existing?.acknowledged;
+      let leaseForced: Conflict[] | null = null;
+      if (leases) {
         await db`SELECT pg_advisory_xact_lock(${LEASE_LOCK})`;
         const conflicts = await conflictsWith(db, id, worker, paths);
         if (conflicts.length) {
@@ -491,9 +493,11 @@ export class Broker {
         }
       }
       if (existing) {
-        // A retry keeps the lease, or refreshes its paths when they are sent again.
-        if (paths) await writeLease(db, id, worker, paths);
-        return paths ? (await this.lookup(db, id))! : existing;
+        // A retry keeps the lease, or refreshes its paths when they are sent again (audited when forced).
+        if (!leases) return existing;
+        await writeLease(db, id, worker, paths!);
+        if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
+        return (await this.lookup(db, id))!;
       }
       const [created] = await db.unsafe(
         `INSERT INTO tickets(id,worker,body) VALUES ($1,$2,$3) ON CONFLICT (id) DO NOTHING RETURNING ${TICKET_COLUMNS}`,
@@ -502,10 +506,12 @@ export class Broker {
         // A concurrent assignment of the same ID won: answered like a retry.
         const row = (await this.lookup(db, id))!;
         if (row.worker !== worker || row.body !== body) throw new RequestError(409, "ID already belongs to a different assignment");
-        if (paths) await writeLease(db, id, worker, paths);
-        return paths ? (await this.lookup(db, id))! : row;
+        if (!leases) return row;
+        await writeLease(db, id, worker, paths!);
+        if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
+        return (await this.lookup(db, id))!;
       }
-      if (paths) await writeLease(db, id, worker, paths);
+      if (leases) await writeLease(db, id, worker, paths!);
       await this.event(ctx, "assigned", by, id, { worker, body, ...(paths ? { paths } : {}) });
       if (forced !== null) await this.event(ctx, "assign_forced", by, id, { worker, reason: forced, by });
       if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });

@@ -46,7 +46,7 @@ const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker"
   assign_task: { roles: "coordinator", name: "assign_task",
     description: "Assign one ticket to one worker. Reuse its ID when retrying the same assignment. Refused with 409 "
       + "when the worker is unavailable (see list_workers); force:true only on the operator's explicit instruction. "
-      + "paths: the files the ticket will edit (1..50 repo-relative globs; a trailing / means the whole folder). "
+      + "paths: the files the ticket will edit (1..50 repo-relative globs, matched case-sensitively; a trailing / means the whole folder). "
       + "An overlap with another worker's active lease is refused with 409 \"paths leased by <actor> (<ticket>)\", "
       + "its conflicts and a suggestion; the holder itself may take it as a follow-up. " + LEASE_POLICY,
     inputSchema: object({ id: ID, worker: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
