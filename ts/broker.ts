@@ -1,12 +1,13 @@
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision } from "./auth";
-import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, sessionId } from "./core";
+import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, sessionId, sessionKind } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
 import { handleMcp } from "./mcp";
 import { migrateSqlite } from "./migrate-sqlite";
 import { readUsage } from "./usage";
+import { readModelConfig } from "./model-config";
 import { OAuthServer, SCOPE, validPublicUrl } from "./oauth";
 import { Notifier, normalizeNotifySettings } from "./notify";
 import { TelegramService, type TelegramFileConfig, readTelegramConfig } from "./telegram";
@@ -130,12 +131,14 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         const tool = request.method === "POST" && /^\/v1\/tools\/([a-z_]+)$/.exec(url.pathname);
         // Usage reports share /v1's auth, session header and pin rules, but are no tool.
         const usage = request.method === "POST" && url.pathname === "/v1/usage";
-        if (!isSocket && !tool && !usage) throw new RequestError(404, "Unknown endpoint");
+        // So are model-config reports (ts/model-config.ts).
+        const modelConfig = request.method === "POST" && url.pathname === "/v1/model-config";
+        if (!isSocket && !tool && !usage && !modelConfig) throw new RequestError(404, "Unknown endpoint");
         const credentials = auth.identify(request.headers);
         const identity = credentials instanceof Promise ? await credentials : credentials;
         const session = v1Session(request.headers);
         const client = clientKind(request.headers.get("x-ticket-client"));
-        await broker.pin(identity.actor, session, client === "codex-worker" ? "codex" : "channel");
+        await broker.pin(identity.actor, session, sessionKind(client));
         if (isSocket) {
           if (broker.connected.has(identity.actor)) throw new RequestError(409, "This identity already has a watcher");
           broker.connected.set(identity.actor, null);
@@ -146,6 +149,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
           throw new RequestError(400, "Expected a WebSocket upgrade");
         }
         if (usage) return Response.json(await broker.reportUsage(identity.actor, await readUsage(request)));
+        if (modelConfig) return Response.json(await broker.reportModelConfig(identity.actor, await readModelConfig(request)));
         let args: unknown;
         try { args = await request.json(); }
         catch { throw new RequestError(400, "Invalid JSON"); }
