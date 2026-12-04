@@ -85,6 +85,14 @@ The **Leases** tab (also in the phone drawer) lists the active file leases from 
 
 The code is in `leases.js` and `leases.css`; `app.js` mounts it with hooks marked `g8 leases`. The mock serves leases on several open tickets: assign C with the path `dashboard/app.js` to see a conflict. The rules are in [docs/leases.md](../docs/leases.md).
 
+## Home, usage card and app icon
+
+- **Home links:** the header's icon and **Ticket broker** title link to Overview. On phones the app bar shows the icon (a link to Overview) and the section name, and the drawer header shows the icon and the full name.
+- **Token usage card:** Overview shows tokens today and over 7 days, then **Spent (API key)** and **API-equivalent (estimate)** for 7 days as separate figures, and a 7-day column chart with a tooltip per day and a table view. It reads `GET /api/tokens?range=7d&group=day` and reloads on the `tokens` stream event, on **Refresh** and on **Accounts → Refresh**. **View usage →** opens the Usage tab.
+- **Icon:** `favicon.svg` is the source: a ticket with notches and an arrow on the accent tile, drawn on a 2-unit grid so it stays sharp at 16 px. `manifest.webmanifest` lists the PNGs. After changing the SVG, run `bun dashboard/dev/build-icons.mjs` (it drives a headless Chromium; set `CHROME` if none is found) and commit the PNGs.
+
+The code is in `home.js` and `home.css`; `app.js` mounts it with hooks marked `g9 home`. `ts/dashboard-home.test.ts` checks the links, the manifest, the icon sizes and the card's helpers.
+
 ## Run it against the mock server
 
 `dev/mock-server.mjs` implements the dashboard API with in-memory fixtures and serves this folder.

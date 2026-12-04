@@ -32,7 +32,8 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const CSP = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 const TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
   ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
-  ".svg": "image/svg+xml", ".json": "application/json", ".md": "text/markdown; charset=utf-8" };
+  ".svg": "image/svg+xml", ".json": "application/json", ".md": "text/markdown; charset=utf-8",
+  ".png": "image/png", ".webmanifest": "application/manifest+json" }; // g9 home: icons and manifest
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
