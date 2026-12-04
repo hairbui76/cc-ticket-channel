@@ -1,7 +1,15 @@
 # Goal 13, design 2: a lighter pin path for /v1 reads under a full write queue
 
-Status: design only (no code changed). Branch `wip/g13-design-pin`, based on `wip/g12-docs` (beccc29).
-Line numbers refer to that base.
+Status: **built, as narrowed in §7** (`ts/core.ts`, `ts/broker.ts`, `ts/g13-read-pin.test.ts`; hammer test T8 in
+`ts/write-queue-hammer.test.ts`). §1-§6 are the original proposal (option A: a cache fill plus an epoch). Read §7 for what
+shipped. The build keeps the lock-free pool check of the pin row but narrows it after review:
+- it admits **reads only**: `list_workers`, `get_task` and `list_tasks` on /v1; on /mcp also `initialize` and `tools/list`;
+- it **fills no cache**, so the epoch guard was dropped;
+- the **queued pin runs in the background** (one per actor and session), which keeps `last_seen_at` and the caches current in
+  queue order;
+- every other request (writes, WebSocket upgrades, Code Mode `execute`, reports) pins through the queue exactly as in Goal 12.
+
+Original design branch `wip/g13-design-pin`, based on `wip/g12-docs` (beccc29); line numbers in §1-§6 refer to that base.
 
 ## 1. The problem, as the code stands today
 
@@ -240,3 +248,20 @@ narrowed:
   - It includes an HTTP test against a real broker with `TICKET_WRITE_QUEUE_LIMIT=1`, a tests-only
     knob in `ts/broker.ts` (1..999).
   - `ts/core.test.ts` is back to 4937c35.
+
+### 7.1 Review round 2 (e4ed1ae)
+
+- **The queued pin is enqueued first.** A pure read on a cache miss starts its queued pin at once,
+  before the cold check (`readPin` in `ts/core.ts`), so it takes the place in the queue that
+  production's would. A reset queued during the check runs after it and is never undone by it.
+  - If the cold check admits the read, that pin is not awaited (refusal, 409 or a released session
+    is ignored, as above).
+  - Otherwise the read waits for that pin, as in production: its refusal or 409 is the answer. A read
+    that found another read's pin in flight shares it for the background part only; when the cold
+    check does not admit it, it queues its own.
+- **Only /mcp requests with an id can be reads.** `pinAccessMcp` admits a JSON-RPC 2.0 request with
+  a string or number id; a notification, any other id-less message, a batch or a body that does not
+  parse is a write.
+- **A /v1 read tool body that does not parse takes the queued pin** (`ts/broker.ts` reads a copy).
+- Tests: `ts/g13-read-pin.test.ts`; T8 in `ts/write-queue-hammer.test.ts` checks the background pin
+  coalescing and refresh under a full queue.

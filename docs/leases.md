@@ -72,7 +72,7 @@ HTTP 409
 - **`suggestion`:**
   - `assign to <actor> as a follow-up (it has <n> waiting)` when every conflict belongs to one actor that is available and has at most 1 queued ticket;
   - otherwise `split the ticket by files, or use a wip branch and a merge ticket`.
-- **Code Mode:** the 409 rolls back the whole batch and has the same body.
+- **Code Mode:** an uncaught 409 rolls back the whole batch and has the same body. A script may catch it (`try`/`catch` around `ticket.call`): the error carries `status` 409 and the `message`, only that call is undone, and the script does not see the `conflicts` list.
 - **`/mcp`:** the tool error's text is the message, a newline, then this JSON.
 - **Plugin (`channel.py`):** in a direct tool and in Code Mode's `execute`, the error text is `Broker 409: <error>`, a newline, then `{"conflicts": [...], "suggestion": "..."}`. Any other broker error stays `Broker <status>: <error>`.
 
