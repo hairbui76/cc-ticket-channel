@@ -350,9 +350,10 @@ describe("static UI", () => {
   test("worker cards: same size, same sections in the same order, aligned pin box and actions", () => {
     const css = readFileSync(join(dashboard, "app.css"), "utf8");
     const rule = (selector: string) => css.match(new RegExp(`(?:^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\{([^}]*)\\}`))?.[1] ?? "";
-    // Grid: auto-fill tracks of at least 280 px (the last row keeps the same width), every row
-    // as tall as the tallest card, cards stretched.
-    expect(rule(".cards")).toContain("grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr))");
+    // Grid: auto-fill tracks of 340 px or a third of the row (at most 3 columns; the last row keeps
+    // the same width), every row as tall as the tallest card, cards stretched. The subgrid rows are
+    // checked in dashboard-cards.test.ts.
+    expect(rule(".cards")).toContain("grid-template-columns: repeat(auto-fill, minmax(min(100%, max(340px, (100% - 2 * 14px) / 3)), 1fr))");
     expect(rule(".cards")).toContain("grid-auto-rows: 1fr");
     expect(rule(".cards")).toContain("align-items: stretch");
     expect(rule(".worker-card")).toContain("display: flex; flex-direction: column");
@@ -370,7 +371,7 @@ describe("static UI", () => {
     // Every card, the coordinator's included, builds the same sections in this order.
     const card = app.slice(app.indexOf("function workerCard("), app.indexOf("async function resetSession("));
     const order = ['class: "worker-head"', "accountLine(", 'h("dt", { text: "Status" })', 'h("dt", { text: "Current" })',
-      'h("ul", { class: `counts', 'class: session ? "pin" : "pin empty"', 'class: "pin-id"', "pin-reset", 'class: "pin-seen', 'h("div", { class: "actions" }'];
+      'h("ul", { class: `counts', 'class: session ? "pin" : "pin empty"', 'class: "pin-id"', "pin-reset", 'class: "pin-seen', 'h("div", { class: "actions"'];
     const positions = order.map(part => card.indexOf(part));
     expect(positions.every(p => p > 0) ? positions : order.filter((_, i) => positions[i] < 0)).toEqual([...positions].sort((a, b) => a - b));
     expect(card).toContain('"awaiting ack"');
