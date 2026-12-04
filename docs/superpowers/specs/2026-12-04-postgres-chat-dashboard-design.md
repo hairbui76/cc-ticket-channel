@@ -860,7 +860,7 @@ the adapter exits. Long-lived App Server and ACP processes die with the adapter.
 **systemd.** User units `ticket-codex@.service`, `ticket-gemini@.service` and `ticket-claude-worker@.service`:
 - `%i` is the actor, with `EnvironmentFile=%h/.config/ticket-channel/%i.env`;
 - `ExecStart` is the launcher in `~/.local/bin` with `${TICKET_CWD}`;
-- `Restart=on-failure`, `RestartPreventExitStatus=3 4`, `KillMode=mixed`, `TimeoutStopSec=30`, with logs to the journal.
+- `Restart=on-failure`, `RestartPreventExitStatus=3 4` (Claude: `3 4 5`), `KillMode=mixed`, `TimeoutStopSec=45` (Goal 11: a release may retry a busy broker for 30 s), with logs to the journal.
 
 The launchers (`deploy/bin/`) need `TICKET_ACTOR`, `TICKET_BROKER`, `TICKET_TOKEN_FILE` and the project directory (argument 1 or `TICKET_CWD`); the Claude launcher also needs `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`. Each exits 2 when a value is missing, and otherwise `exec`s Bun in `TICKET_RUNTIME` (default `~/ctc-runtime`). The runbook (`deploy/systemd/README.md`) covers the deploy order (broker with migration 9, plugin 0.9.0 with `statusline.py`, runtime), `loginctl enable-linger`, `setpriv`, the env files (mode 0600, `CLAUDE_CODE_OAUTH_TOKEN` only there), the tmux-to-systemd cutover per actor with its pin notes, and the rollback.
 

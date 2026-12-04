@@ -142,6 +142,18 @@ export function releasedText(event, name = id => id) {
   return `${name(d.actor ?? event.actor ?? "?")} released its session${why}${failed}`;
 }
 
+/**
+ * History text for offline_grace (Goal 11), or null for other kinds: the notifier recorded that a
+ * worker's startup grace was used for one outage, so a later start does not grant it again.
+ * `when` formats the outage start (an ISO time); a missing or invalid time shows "?".
+ */
+export function offlineGraceText(event, name = id => id, when = value => value) {
+  if (event?.kind !== "offline_grace") return null;
+  const d = event.data ?? {};
+  const since = typeof d.since === "string" && !Number.isNaN(Date.parse(d.since)) ? when(d.since) : "?";
+  return `${name(d.actor ?? event.actor ?? "?")}: offline grace granted for the outage since ${since}`;
+}
+
 // ------------------------------------------------------------------ DOM
 
 /**
@@ -339,6 +351,7 @@ export function createTicketsAdminUI(ctx) {
     },
     eventText: event => ticketEventText(event, name),
     releasedText: event => releasedText(event, name),
+    offlineGraceText: (event, when) => offlineGraceText(event, name, when),
     stoppedText: worker => stoppedText(worker),
     /** A queued ticket changed elsewhere while its dialog is open: close the dialog (its buttons are gone). */
     onDetail(ticket) {

@@ -187,9 +187,10 @@ So a restart loop cannot keep postponing a notice: it comes at most one grace pl
 the threshold. The outage clock survives restarts (an operator reset keeps the removed pin's
 `last_seen_at` in its `session_reset` event), an outage announced before the restart is not
 announced again, and its back-online notice still comes when the worker returns within the grace.
-`offline_grace` rows appear in History (as raw data); they need nothing.
+`offline_grace` rows appear in History as "<actor>: offline grace granted for the outage since <time>"
+(from Goal 11 on; before, as raw data); they need nothing.
 
-**Goal 11 hardening (no migration, no unit change).**
+**Goal 11 hardening (no migration; see [Goal 11 deploy order](#goal-11-deploy-order)).**
 - **Lock order:** every transaction that can lock more than one ticket row (every Code Mode batch,
   of the coordinator or a worker, at its start; every coordinator ticket write; a reset or release
   that fails a worker's running tickets) takes the lease lock before its first ticket row. Batches
@@ -202,6 +203,73 @@ announced again, and its back-online notice still comes when the worker returns 
   notice went out stays announced while it lasts.
 - **/mcp presence:** the activity window is measured with `clock_timestamp()`, so an assignment that
   waited on a lock does not count an /mcp pin that expired meanwhile.
+
+## Goal 11 deploy order
+
+Goal 11 brings the broker's single write queue ([README](../../README.md#broker-concurrency-model)),
+the notifier hardening above, `--trusted-proxy`, the Claude session sandbox
+([below](#claude-session-sandbox-goal-11-b)) and the child-subreaper process tree in all three
+adapters. It has **no migration** (`SELECT max(version) FROM schema_migrations` stays 11) and **no
+plugin change**, but the unit templates changed: `TimeoutStopSec=45` on all three (a session release
+may retry a busy broker for 30 s), and the Claude unit keeps `RestartPreventExitStatus=3 4 5` and
+`Environment=... TICKET_CLAUDE_SANDBOX=on`.
+
+0. **Both worker VMs, before the cutover:** bash reads only the first of `~/.bash_profile`,
+   `~/.bash_login` and `~/.profile`, and the sandbox would put an empty placeholder at a missing
+   `~/.bash_profile`, so the Claude worker fails closed (exit 5) when `~/.bash_profile` is missing and
+   `~/.profile` exists. Create it once, as `ubuntu`:
+
+   ```sh
+   [ ! -e ~/.bash_profile ] && [ -e ~/.profile ] && printf '%s\n' '[ -f ~/.profile ] && . ~/.profile' > ~/.bash_profile
+   ```
+
+   Also check the AppArmor profile for bwrap ([prerequisite](#claude-session-sandbox-goal-11-b)).
+1. **Broker.** Back up first (`pg_dump -Fc`). Deploy the broker at the Goal 11 commit and add
+   `--trusted-proxy 10.19.46.1` (the ingress-nginx address) to the broker's `ExecStart`, then restart
+   it. The broker unit has no `TimeoutStopSec`, so systemd's 90 s default covers the 20 s write drain
+   at stop (a Compose deployment gets `stop_grace_period: 35s` in `compose.yaml`). Check:
+   - `curl -s <broker>/api/info` shows `write_queue` (`depth`, `limit`, `completed`, `retries`, ...);
+   - `SELECT max(version) FROM schema_migrations` still returns 11, and the dashboard loads.
+   The dashboard files are served by the broker, so the Accounts sort by tag and the readable
+   `offline_grace` History text come with it.
+2. **Plugin: nothing to do.** It stays 0.11.0: no plugin file (`channel.py`, `statusline.py`,
+   `oauth.py`, `quota_probe.py`, `.claude-plugin/`) changed, so no `/mcp` reconnect is needed.
+3. **Worker VMs, one VM at a time.** Update `~/ctc-runtime` to the same commit and run
+   `bun install --frozen-lockfile`. Install the new unit templates
+   (`cp deploy/systemd/*.service ~/.config/systemd/user/`; check `TimeoutStopSec=45` on all three and,
+   on the Claude unit, `RestartPreventExitStatus=3 4 5` and `TICKET_CLAUDE_SANDBOX=on`), then
+   `systemctl --user daemon-reload`. Restart **every** adapter unit, Codex and Gemini included (the
+   proc-tree subreaper changed all three; Claude also gets the sandbox), one at a time and each while
+   **idle** (no running ticket on the dashboard; a restart fails a running ticket as "worker stopped"):
+   - `systemctl --user restart ticket-claude-worker@<actor>` (likewise `ticket-codex@`, `ticket-gemini@`);
+   - each Claude worker logs that the sandbox is on and passes its preflight
+     (`journalctl --user -u ticket-claude-worker@<actor> -n 50`): the start line reads
+     `Claude sandbox: bwrap, <n> paths hidden, config dir <dir>` (with the sandbox off it would read
+     `Claude sandbox: off (...)`), no `Claude sandbox unavailable` line follows, and the worker
+     connects: its card is online again;
+   - **exit 5** means the preflight failed, and the unit does not restart. Read the journal (the reason
+     names the path or bwrap's error), check `/etc/apparmor.d/bwrap` and run
+     `bwrap --bind / / --unshare-pid --proc /proc -- true`, fix it, then `systemctl --user start` the
+     instance. `deploy/staging/sandbox-check.ts` shows the same check in detail;
+   - **emergency switch:** `TICKET_CLAUDE_SANDBOX=off` in the actor's env file
+     (`~/.config/ticket-channel/<actor>.env`), then start the unit. The worker runs sessions without
+     the sandbox and warns (log, and a chat reply on the dashboard). Remove it once bwrap is fixed.
+4. **Post-checks.**
+   - `/api/info` shows `write_queue` with `retries` 0 (and no `timeouts`);
+   - one throwaway ticket per worker kind (Claude, Codex, Gemini) runs end to end;
+   - a Claude session cannot see `~/.codex`: on each Claude worker VM,
+     `cd ~/ctc-runtime && bun deploy/staging/sandbox-check.ts --cwd <the worker's project dir>` prints
+     `PASS:` for the preflight, which proves with canary files that every hidden directory
+     (`~/.codex` included) is invisible inside the sandbox, and leaves no canary behind
+     ([details](../staging/README.md#claude-session-sandbox));
+   - stop one idle unit (`systemctl --user stop ...`): its card shows "Stopped (session released)",
+     History says "released its session (clean stop)", and no `worker_offline` notice is sent. Then
+     `systemctl --user start` it again.
+5. **Rollback.** There is no migration, so a plain revert works: deploy 5a562ae for the broker and
+   `~/ctc-runtime`, reinstall the old unit templates, `systemctl --user daemon-reload`, and restart the
+   broker and the adapter units (each while idle). Drop `--trusted-proxy` from the broker's
+   `ExecStart` (the old broker does not know the flag). To turn off only the sandbox, set
+   `TICKET_CLAUDE_SANDBOX=off` in the Claude actor's env file and restart that unit.
 
 ## Claude session sandbox (Goal 11 b)
 
@@ -491,7 +559,8 @@ resolve from the launcher's starting directory, so use absolute paths in the env
 | `TICKET_AGENT_USAGE_SECONDS` | Gemini | Optional interval in seconds for the profile's usage command |
 
 The launchers change into `TICKET_RUNTIME` and `exec bun run <adapter>`. Bun forwards SIGTERM to
-the adapter, which stops cleanly within the unit's 30 s `TimeoutStopSec`.
+the adapter, which stops cleanly within the unit's 45 s `TimeoutStopSec` (a session release retries
+a busy broker for up to 30 s).
 
 ## How a unit behaves
 
@@ -510,7 +579,7 @@ the adapter, which stops cleanly within the unit's 30 s `TimeoutStopSec`.
   `systemctl --user start` the instance.
 - **Exit 5** (Claude worker only: the session sandbox is on but bwrap does not work) is not retried
   either (`RestartPreventExitStatus=3 4 5`). See [Claude session sandbox](#claude-session-sandbox-goal-11-b).
-- `KillMode=mixed`: SIGTERM goes to the adapter only; whatever is left after 30 s is killed.
+- `KillMode=mixed`: SIGTERM goes to the adapter only; whatever is left after 45 s is killed.
 
 ## Cut over one actor
 

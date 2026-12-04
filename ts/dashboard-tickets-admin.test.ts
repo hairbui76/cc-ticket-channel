@@ -14,7 +14,7 @@ const { availabilityBadge }: any = await import(join(root, "dashboard", "logic.j
 const { leaseRefresh }: any = await import(join(root, "dashboard", "leases.js"));
 const {
   FINISHED_STATUSES, REASON_MAX, STOPPED_LABEL, adminConflict, cancelBody, cancelConfirmText, createTicketsAdminUI, forceReassignText,
-  isFinished, isStopped, needsAck, reassignBody, reassignChoices, reassignFollowUp, releasedText, sinceText, stoppedText, ticketAdminActions,
+  isFinished, isStopped, needsAck, reassignBody, reassignChoices, reassignFollowUp, releasedText, offlineGraceText, sinceText, stoppedText, ticketAdminActions,
   ticketEventText, ticketOf, unavailableReason,
 } = admin;
 
@@ -58,6 +58,22 @@ describe("event text", () => {
     expect(releasedText(event({ reason: "other" }))).toBe("worker2-codex released its session");
     expect(releasedText(event(null))).toBe("worker2-codex released its session");
     expect(releasedText({ kind: "session_reset", data: {} })).toBeNull();
+  });
+
+  test("offline_grace (Goal 11) reads as text, not raw JSON: <actor>: offline grace granted for the outage since <time>", () => {
+    const event = (data: unknown, actor = "master") => ({ kind: "offline_grace", actor, ticket_id: null, data });
+    const since = "2026-12-04T10:15:00.000Z";
+    expect(offlineGraceText(event({ actor: "master", since, seen: true }), name))
+      .toBe(`Coordinator: offline grace granted for the outage since ${since}`);
+    // The page passes its own time formatter (app.js: absolute).
+    expect(offlineGraceText(event({ actor: "worker2-codex", since, seen: false }), name, (v: string) => `<${new Date(v).toISOString()}>`))
+      .toBe(`worker2-codex: offline grace granted for the outage since <${since}>`);
+    // The event's own actor stands in for a missing data.actor; a missing or bad time shows "?".
+    expect(offlineGraceText(event({ since }, "worker1-claude"))).toBe(`worker1-claude: offline grace granted for the outage since ${since}`);
+    expect(offlineGraceText(event({ actor: "w", since: "not a time" }))).toBe("w: offline grace granted for the outage since ?");
+    expect(offlineGraceText(event(null, "w"))).toBe("w: offline grace granted for the outage since ?");
+    expect(offlineGraceText(event({ actor: "w", since, seen: true }))).not.toContain("{");
+    expect(offlineGraceText({ kind: "session_released", data: {} })).toBeNull();
   });
 
   test("other kinds are left to the caller", () => {
@@ -227,6 +243,7 @@ describe("hooks", () => {
       "...adminUI.detailButtons(ticket), // g10 admin",
       'case "ticket_reassigned": case "ticket_cancelled": return adminUI.eventText(event); // g10 admin',
       'case "session_released": return adminUI.releasedText(event); // g10 admin',
+      'case "offline_grace": return adminUI.offlineGraceText(event, absolute); // g11 notifier',
       "const status = adminUI.stoppedText(worker) ?? presenceText(worker, relative); // g10 admin",
     ]) expect(app).toContain(hook);
     // The ticket detail still never renders a literal null: the admin buttons are spread, never null.
@@ -238,6 +255,8 @@ describe("hooks", () => {
     expect(index).toContain("<option>ticket_reassigned</option><option>ticket_cancelled</option><!-- g10 admin -->");
     // session_released carries the release reason (clean stop or crash): the operator can filter to it.
     expect(index).toContain("<option>session_reset</option><option>session_released</option><option>session_rejected</option>");
+    // Goal 11: the notifier's recorded startup grace, readable in History and filterable.
+    expect(index).toContain("<option>offline_grace</option><!-- g11 notifier -->");
     const ids = new Set([...index.matchAll(/\sid="([^"]+)"/g)].map(match => match[1]));
     const used = new Set([...source.matchAll(/\$\("([^"]+)"\)/g)].map(match => match[1]));
     expect(used.size).toBeGreaterThan(10);

@@ -36,6 +36,8 @@ services:
     volumes:
       - "./data:/data"
     restart: unless-stopped
+    # The broker drains accepted writes for up to 20 s and a release may retry for 30 s (Goal 11).
+    stop_grace_period: 35s
 
 volumes:
   pgdata:

@@ -1944,6 +1944,7 @@ function eventDetails(event) {
     case "presence": return `${name(d.worker ?? event.actor)} ${d.online ? "connected" : "disconnected"}${d.client ? ` (${clientLabel(d.client)})` : ""}`;
     case "session_reset": return `Session pin removed${d.actor ? ` for ${name(d.actor)}` : ""}`;
     case "session_released": return adminUI.releasedText(event); // g10 admin
+    case "offline_grace": return adminUI.offlineGraceText(event, absolute); // g11 notifier
     case "assign_forced": return `Forced onto ${name(d.worker)} by ${name(d.by)}: ${d.reason}`;
     case "lease_forced": case "lease_released": return leasesUI.eventText(event); // g8 leases
     case "ticket_reassigned": case "ticket_cancelled": return adminUI.eventText(event); // g10 admin

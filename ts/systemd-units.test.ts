@@ -36,7 +36,7 @@ test.each(["codex", "claude-worker", "gemini"])("ticket-%s user service configur
     RestartPreventExitStatus: kind === "claude-worker" ? "3 4 5" : "3 4",
     KillMode: "mixed",
     KillSignal: "SIGTERM",
-    TimeoutStopSec: "30",
+    TimeoutStopSec: "45",
     NoNewPrivileges: "yes",
     StandardOutput: "journal",
     StandardError: "journal",

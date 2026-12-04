@@ -875,7 +875,7 @@ describe("claude worker end to end", () => {
       mkdirSync(work, { recursive: true });
     }
     const child = Bun.spawn(["bun", "ts/claude-worker.ts", "--actor", "CL", "--broker", base, "--token-file", tokenFile, "--cwd", work,
-      "--claude", fake, "--state-dir", join(dir, "CL-state"), "--stop-grace", "1"],
+      "--claude", fake, "--state-dir", join(dir, "CL-state"), "--stop-grace", "1", "--no-sandbox"],
       { cwd: root, env: { ...cleanEnv(), FAKE_CLAUDE_LOG: claudeLog, FAKE_CLAUDE_SLOW_MS: "2500",
         CLAUDE_CODE_OAUTH_TOKEN: "fixture-oauth-value" }, stdout: "inherit", stderr: "inherit" });
     stops.push(async () => { child.kill("SIGKILL"); await child.exited; });
