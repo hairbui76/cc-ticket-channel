@@ -326,6 +326,35 @@ describe("claim: the run and the effective columns", () => {
     expect((await claim("B", back)).run).toEqual({ model: "claude-sonnet-5-5", effort: "medium", tier: "S", source: "tier" });
   });
 
+  test("reassign of an effort-only ticket: an effort the new worker lacks falls back to its current model's default_effort", async () => {
+    // Codex's minimal, moved to B (Claude, runs claude-opus-5-5: no minimal, default_effort medium).
+    const id = nextId("effonly");
+    await assign({ id, worker: "C", body: "x", effort: "minimal" });
+    await broker.dispatch(A, "reassign_task", { id, worker: "B" });
+    expect((await claim("B", id)).run).toEqual({ model: null, effort: "medium", tier: null, source: "default" });
+    expect(await stored(id)).toMatchObject({ req_effort: "minimal", model: "claude-opus-5-5", effort: "medium", model_source: "default" });
+    // A ticket that asks for nothing still leaves the effort to the worker (null, not default_effort).
+    const bare = nextId("effonly");
+    await assign({ id: bare, worker: "B", body: "x" });
+    expect((await claim("B", bare)).run).toEqual({ model: null, effort: null, tier: null, source: "default" });
+    expect(await stored(bare)).toMatchObject({ model: "claude-opus-5-5", effort: "high", model_source: "default" });
+  });
+
+  test("a requested model dropped because the claiming worker's kind has no tier mapping is recorded on the claimed event", async () => {
+    const claimed = async (id: string) =>
+      (await sql`SELECT data FROM events WHERE kind='claimed' AND ticket_id=${id} ORDER BY id DESC LIMIT 1`)[0].data;
+    const id = nextId("nomap");
+    await assign({ id, worker: "B", body: "x", tier: "M", model: "claude-haiku-5-5" });
+    await broker.dispatch(A, "reassign_task", { id, worker: "G" });
+    expect((await claim("G", id)).run).toEqual({ model: null, effort: null, tier: "M", source: "default" });
+    expect(await claimed(id)).toEqual({ model_dropped: "claude-haiku-5-5", reason: "kind without mapping" });
+    // Without a requested model, nothing is recorded.
+    const plain = nextId("nomap");
+    await assign({ id: plain, worker: "G", body: "x", tier: "S" });
+    await claim("G", plain);
+    expect(await claimed(plain)).toEqual({});
+  });
+
   test("claim drops an explicit model the claiming worker's report does not list, or any without a report; the claimed event says so", async () => {
     const claimed = async (id: string) =>
       (await sql`SELECT data FROM events WHERE kind='claimed' AND ticket_id=${id} ORDER BY id DESC LIMIT 1`)[0].data;

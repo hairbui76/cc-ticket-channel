@@ -78,17 +78,23 @@ export type Resolved = Effective & { dropped: { model: string; reason: string } 
  * for a worker that never reported, and reassign_task keeps it):
  * - an explicit model is dropped unless the claiming worker's report lists it (an alias resolved
  *   against it); without a report it is always dropped. The tier or the default then decides, and
- *   the sources say so. `dropped` names the model and why.
+ *   the sources say so. `dropped` names the model and why. A kind without a tier mapping (agy, no
+ *   pin) drops it too (reason "kind without mapping") and runs its own defaults.
  * - the effort must be one the kind has (Codex: no xhigh or max) and, with a report, one the
  *   chosen model offers (with no model chosen, the model the worker runs now). Otherwise it falls
- *   back to the tier's effort, then to the chosen model's default_effort, each under the same
- *   checks, then to null (the client's own default).
+ *   back to the tier's effort, then to that model's default_effort (the chosen one's; with none
+ *   chosen and an effort asked for, the current one's), each under the same checks, then to null
+ *   (the client's own default).
  */
 export function resolveRun(pinKind: string | null, stored: { tier: string | null; req_model: string | null; req_effort: string | null },
                            mapping: TierMapping, report: ModelConfigReport | null, worker = "the worker"): Resolved {
   const kind = tierKind(pinKind) ?? "none";
   const tier = isTier(stored.tier) ? stored.tier : null;
-  if (!isKind(kind)) return { ...effective({ tier }, kind, mapping, report), dropped: null };
+  // A kind without a tier mapping (agy, none) runs its own defaults: an explicit model is dropped too.
+  if (!isKind(kind)) {
+    const dropped = stored.req_model === null ? null : { model: stored.req_model, reason: "kind without mapping" };
+    return { ...effective({ tier }, kind, mapping, report), dropped };
+  }
   let reqModel = stored.req_model;
   let dropped: Resolved["dropped"] = null;
   if (reqModel !== null) {
@@ -105,9 +111,11 @@ export function resolveRun(pinKind: string | null, stored: { tier: string | null
   const offered = target === null ? undefined : report?.models.find(entry => entry.id === target);
   const fits = (effort: string | null | undefined): effort is string =>
     effort != null && EFFORTS[kind].includes(effort) && (!offered || offered.efforts.includes(effort));
-  const chosen = result.model === null ? undefined : offered;
+  // default_effort: the chosen model's; with none chosen, the current model's only when an effort
+  // was asked for (a ticket that asks for nothing keeps the worker's own effort: null).
+  const fallback = result.model !== null || stored.req_effort !== null ? offered?.default_effort : null;
   const chain: [string | null | undefined, Source][] = [
-    [stored.req_effort, "explicit"], [tier ? mapping[kind][tier].effort : null, "tier"], [chosen?.default_effort, "default"]];
+    [stored.req_effort, "explicit"], [tier ? mapping[kind][tier].effort : null, "tier"], [fallback, "default"]];
   const [effort, effortSource] = chain.find(([candidate]) => fits(candidate)) ?? [null, "default" as Source];
   const sources = { model: result.sources.model, effort: effortSource };
   return { ...result, effort: effort ?? null, sources, source: strongest(sources), dropped };

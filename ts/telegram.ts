@@ -13,7 +13,7 @@ import { iso } from "./db";
 import { WriteQueue } from "./write-queue";
 
 import {
-  EVENT_SEVERITIES, SEVERITIES, SEVERITY_PREFIX, joinNotifySettings, severityRank, splitNotifySettings, type Notice, type NotifySettings,
+  EVENT_SEVERITIES, LATER_EVENTS, SEVERITIES, SEVERITY_PREFIX, joinNotifySettings, severityRank, splitNotifySettings, type Notice, type NotifySettings,
   type Severity,
 } from "./notify";
 
@@ -300,6 +300,11 @@ export class TelegramService {
   /** Sync the file's recipients, validate the file's token, prune, and poll if a code is active. */
   async start() {
     if (this.file) {
+      // Goal 11's parser refuses unknown events, so a rolled-back broker would not start with this file.
+      const later = this.fileLaterEvents();
+      if (later.length) {
+        this.log(`Telegram: WARNING: --telegram-config contains Goal 12 events ${later.join(", ")}; remove them before rolling back to Goal 11`);
+      }
       await this.write("telegram_file_sync", async tx => {
         await tx`DELETE FROM telegram_recipients WHERE source='file' AND NOT (chat_id = ANY(${this.file!.chatIds}))`;
         for (const chatId of this.file!.chatIds) {
@@ -315,6 +320,13 @@ export class TelegramService {
     this.pruneTimer = setInterval(() => this.prune().catch(() => this.log("Telegram: pruning the delivery log failed")), 60 * 60 * 1000);
     this.pruneTimer.unref?.();
     await this.ensurePolling();
+  }
+
+  /** The events added after Goal 11 (LATER_EVENTS) that the file's settings name. */
+  private fileLaterEvents(): string[] {
+    const settings = this.file?.settings;
+    const events = isObject(settings) && isObject(settings.events) ? settings.events : {};
+    return LATER_EVENTS.filter(name => Object.hasOwn(events, name));
   }
 
   async stop() {

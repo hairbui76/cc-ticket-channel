@@ -1043,7 +1043,8 @@ export class Broker {
    * (resolveRun); any other gets null and source 'default'. The ticket stores the effective model,
    * effort and source; a field the run leaves to the client is filled with what the worker reports
    * it runs now (the effort only when the model is the client's own too), else null. `dropped` is
-   * the explicit model resolveRun dropped (not in the worker's report, or no report), if any.
+   * the explicit model resolveRun dropped (not in the worker's report, no report, or a kind without
+   * a tier mapping), if any.
    */
   private async claimRun(ctx: Ctx, actor: string, id: string,
                          stored: { tier: string | null; req_model: string | null; req_effort: string | null }):
