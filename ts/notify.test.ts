@@ -1674,6 +1674,29 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     expect(reportedAt).toBe(S + MIN + 30_000);
   });
 
+  test("g13 (a) A1: a restart loop at 45 s with the timer started before init (its first scan just inside the window) still reports a never-seen worker, once", async () => {
+    await assign("g13-r3", "D", true);
+    await backdate("g13-r3");
+    const assigned = await assignedAt("g13-r3");
+    const run = processes();
+    const S = Date.now();
+    const gap = 45_000, initMs = 100;
+    for (let i = 0; i < 6; i++) {
+      const start = S + i * gap;
+      const t = run.restart(start);
+      // The interval timer started initMs before the start (init) the window is measured from:
+      // periodic scans at start + 30 s - initMs, ...; plus the follow-up scan the notifier asks for.
+      const ticks = [start];
+      for (let at = start + 30_000 - initMs; at < start + gap; at += 30_000) ticks.push(at);
+      for (const at of ticks) {
+        await run.tickAt(at);
+        const followUp = t.notifier["followUpAt"];
+        if (followUp !== undefined && followUp < start + gap && !ticks.includes(followUp)) ticks.push(followUp), ticks.sort((a, b) => a - b);
+      }
+    }
+    expect(offlineKeys(run.all)).toEqual([`offline:D:${assigned}`]);
+  });
+
   test("g13 (a) A2: cancelling or reassigning each oldest ticket before 5 min does not move an observed start later while work stays pending", async () => {
     const run = processes();
     const S = Date.now();
