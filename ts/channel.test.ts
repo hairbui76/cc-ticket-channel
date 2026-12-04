@@ -307,6 +307,26 @@ describe("channel.py", () => {
     expect(broker.upgrades).toHaveLength(1);
   }, 60000);
 
+  test("a lease conflict's 409 shows its conflicts and suggestion after the message; other errors are unchanged", async () => {
+    const conflict = {
+      error: "paths leased by B (t-12)",
+      conflicts: [{ actor: "B", ticket: "t-12", paths: ["ts/**"], status: "running" }],
+      suggestion: "assign to B as a follow-up (it has 1 waiting)",
+    };
+    const { tool } = await launch("A", { prepare: broker => {
+      broker.handler = (tool, body) => tool !== "assign_task" ? undefined
+        : body.id === "t2" ? { status: 409, json: conflict }
+        : { status: 400, json: { error: "paths: a leading / is refused" } };
+    } });
+    const error = await tool("assign_task", { id: "t2", worker: "C", body: "go", paths: ["ts/core.ts"] }).catch(e => e as Error);
+    const [message, json, ...rest] = error.message.split("\n");
+    expect(message).toBe("Broker 409: paths leased by B (t-12)");
+    expect(JSON.parse(json)).toEqual({ conflicts: conflict.conflicts, suggestion: conflict.suggestion });
+    expect(rest).toEqual([]);
+    const plain = await tool("assign_task", { id: "t3", worker: "C", body: "go", paths: ["/etc"] }).catch(e => e as Error);
+    expect(plain.message).toBe("Broker 400: paths: a leading / is refused");
+  }, 60000);
+
   describe("X-Ticket-Account", () => {
     test("sends TICKET_ACCOUNT on every upgrade, including a reconnect, and never on tool calls", async () => {
       const { broker, tool } = await launch("B", { env: { ...fakeHome({ oauthAccount: { emailAddress: "file@example.com" } }),

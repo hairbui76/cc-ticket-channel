@@ -74,6 +74,7 @@ HTTP 409
   - otherwise `split the ticket by files, or use a wip branch and a merge ticket`.
 - **Code Mode:** the 409 rolls back the whole batch and has the same body.
 - **`/mcp`:** the tool error's text is the message, a newline, then this JSON.
+- **Plugin (`channel.py`):** in a direct tool and in Code Mode's `execute`, the error text is `Broker 409: <error>`, a newline, then `{"conflicts": [...], "suggestion": "..."}`. Any other broker error stays `Broker <status>: <error>`.
 
 **Ticket fields.** Every ticket row has `paths: string[] | null`: `get_task` for the coordinator and the worker, `list_tasks`, and the dashboard list and detail. The dashboard detail (`GET /api/tickets/:id`) also has `lease`:
 

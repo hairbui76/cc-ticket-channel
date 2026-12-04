@@ -1359,7 +1359,12 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                     await end_session(False, str(data["error"]))
                     raise ValueError(ended["tool_error"])
                 if response.status != 200:
-                    raise ValueError(f"Broker {response.status}: {data.get('error', 'request failed')}")
+                    message = f"Broker {response.status}: {data.get('error', 'request failed')}"
+                    # A lease conflict also carries its conflicts and suggestion, appended like /mcp does.
+                    extra = {field: data[field] for field in ("conflicts", "suggestion") if field in data}
+                    if extra:
+                        message += "\n" + json.dumps(extra, ensure_ascii=False)
+                    raise ValueError(message)
                 return [types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))]
 
         async def listen(output):
