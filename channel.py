@@ -41,24 +41,56 @@ USAGE_REFRESH_INTERVAL = 5
 TICKET_EVENT_KINDS = ("assigned", "recover", "result")
 CHANNEL_EVENT_KINDS = ("message", *TICKET_EVENT_KINDS)
 
-# Claude Code 2.1.336 native bundle: recognized aliases and their built-in model fallbacks.
-# Provider/account catalogs may resolve aliases differently. max is session-only, and "default"
-# is a /model command sentinel (the picker uses null), not a value in the saved alias table.
-CLAUDE_MODELS = {
-    model: {"id": model, "label": label, "efforts": ("low", "medium", "high", "xhigh")[:levels],
-            "default_effort": default}
-    for model, label, levels, default in (
-        ("sonnet", "Sonnet", 3, "high"),
-        ("opus", "Opus", 4, "medium"),
-        ("haiku", "Haiku", 0, None),
-        ("fable", "Fable", 4, "medium"),
-        ("best", "Best", 4, None),
-        ("sonnet[1m]", "Sonnet (1M context)", 3, "high"),
-        ("opus[1m]", "Opus (1M context)", 4, "medium"),
-        ("fable[1m]", "Fable (1M context)", 4, "medium"),
-        ("opusplan", "Opus Plan", 3, None),
-        ("opusplan[1m]", "Opus Plan (1M context)", 3, None),
-    )
+# Claude Code 2.1.336 native bundle: baked catalog aliases, capabilities and default effort.
+# The persisted schema (hmt) excludes max even for models whose runtime supports it.
+PERSISTED_EFFORTS = ("low", "medium", "high", "xhigh")
+CLAUDE_MODEL_CATALOG = {
+    "claude-opus-4-5": ("Opus 4.5", 0, None),
+    "claude-opus-4-6": ("Opus 4.6", 3, "high"),
+    "claude-opus-4-7": ("Opus 4.7", 4, "xhigh"),
+    "claude-opus-4-8": ("Opus 4.8", 4, "high"),
+    "claude-opus-5": ("Opus 5", 4, "high"),
+    "claude-opus-5-5": ("Opus 5.5", 4, "medium"),
+    "claude-sonnet-4-5": ("Sonnet 4.5", 0, None),
+    "claude-sonnet-4-6": ("Sonnet 4.6", 3, "high"),
+    "claude-sonnet-5": ("Sonnet 5", 4, "high"),
+    "claude-sonnet-5-5": ("Sonnet 5.5", 4, "medium"),
+    "claude-haiku-4-5": ("Haiku 4.5", 0, None),
+    "claude-haiku-5-5": ("Haiku 5.5", 4, "medium"),
+    "claude-fable-5": ("Fable 5", 4, "high"),
+    "claude-fable-5-1": ("Fable 5.1", 4, "high"),
+    "claude-fable-5-2": ("Fable 5.2", 4, "medium"),
+}
+CLAUDE_MODEL_ALIASES = {
+    "sonnet": ("Sonnet", "sonnet"),
+    "opus": ("Opus", "opus"),
+    "haiku": ("Haiku", "haiku"),
+    "fable": ("Fable", "fable"),
+    "best": ("Best", "opus"),
+    "sonnet[1m]": ("Sonnet (1M context)", "sonnet"),
+    "opus[1m]": ("Opus (1M context)", "opus"),
+    "fable[1m]": ("Fable (1M context)", "fable"),
+    "opusplan": ("Opus Plan", "sonnet"),
+    "opusplan[1m]": ("Opus Plan (1M context)", "sonnet"),
+}
+CLAUDE_ALIAS_DEFAULTS = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5",
+                         "haiku": "claude-haiku-5-5", "fable": "claude-fable-5-2"}
+# Only the differing baked alias targets, in the bundle's provider-flag precedence order.
+CLAUDE_PROVIDER_ALIASES = {
+    "BEDROCK": {"sonnet": "claude-sonnet-4-5", "haiku": "claude-haiku-4-5"},
+    "FOUNDRY": {"haiku": "claude-haiku-4-5"},
+    "ANTHROPIC_AWS": {"sonnet": "claude-sonnet-4-6", "haiku": "claude-haiku-4-5"},
+    "ANTHROPIC_GOOGLE_CLOUD": {"haiku": "claude-haiku-4-5"},
+    "MANTLE": {"sonnet": "claude-sonnet-5", "haiku": "claude-haiku-4-5"},
+    "VERTEX": {"haiku": "claude-haiku-4-5"},
+}
+# eqa() permits the user-layer top-level fallback for these catalog IDs (the bundle's Be set).
+CLAUDE_LEGACY_EFFORT = {
+    "claude-3-5-haiku", "claude-3-5-sonnet", "claude-3-7-sonnet", "claude-haiku-4-5",
+    "claude-sonnet-4-0", "claude-sonnet-4-5", "claude-sonnet-4-6", "claude-sonnet-5",
+    "claude-opus-4-0", "claude-opus-4-1", "claude-opus-4-5", "claude-opus-4-6",
+    "claude-opus-4-7", "claude-opus-4-8", "claude-opus-5", "claude-fable-5",
+    "claude-fable-5-1", "claude-mythos-5", "claude-mythos-5-1",
 }
 
 
@@ -364,9 +396,87 @@ def config_string(value):
     return isinstance(value, str) and 1 <= len(value) <= 100 and value.isprintable()
 
 
-def saved_model_config(settings):
-    model, effort = settings.get("model"), settings.get("effortLevel")
-    return {"model": model if config_string(model) else None, "effort": effort if config_string(effort) else None}
+def claude_model_targets(settings):
+    env = settings.get("env")
+    env = env if isinstance(env, dict) else {}
+    provider = next((name for name in CLAUDE_PROVIDER_ALIASES
+                     if os.getenv(f"CLAUDE_CODE_USE_{name}", "").lower() in {"1", "true", "yes", "on"}), None)
+    targets = {**CLAUDE_ALIAS_DEFAULTS, **CLAUDE_PROVIDER_ALIASES.get(provider, {})}
+    for family in targets:
+        name = f"ANTHROPIC_DEFAULT_{family.upper()}_MODEL"
+        override = env.get(name) or os.getenv(name)
+        if config_string(override):
+            targets[family] = override
+    return targets
+
+
+def claude_model_key(model, targets):
+    if not config_string(model):
+        return None
+    spelling = model.strip().lower()
+    if alias := CLAUDE_MODEL_ALIASES.get(spelling):
+        spelling = targets[alias[1]].lower()
+    spelling = spelling.removesuffix("[1m]")
+    # kt/DS maps known dated and provider spellings back to their catalog ID.
+    canonical = re.sub(r"^(?:[a-z]{2}\.)?anthropic\.", "", spelling)
+    canonical = re.sub(r"^(claude-[a-z]+-[0-9]+)\.(?=[0-9])", r"\1-", canonical)
+    canonical = re.sub(r"(?:[-@][0-9]{8})?(?:-v[0-9]+(?::[0-9]+)?)?$", "", canonical)
+    return canonical if canonical in CLAUDE_MODEL_CATALOG else spelling
+
+
+def claude_models(targets):
+    rows = [(alias, label, claude_model_key(alias, targets)) for alias, (label, _) in CLAUDE_MODEL_ALIASES.items()]
+    rows += [(key, label, key) for key, (label, _, _) in CLAUDE_MODEL_CATALOG.items()]
+    return [{"id": model, "label": label, "efforts": PERSISTED_EFFORTS[:levels], "default_effort": default}
+            for model, label, key in rows
+            for _, levels, default in [CLAUDE_MODEL_CATALOG.get(key, (None, 0, None))]]
+
+
+def saved_model_config(settings, targets):
+    model = settings.get("model")
+    model = model if config_string(model) else None
+    key = claude_model_key(model, targets)
+    _, levels, default = CLAUDE_MODEL_CATALOG.get(key, (None, 0, None))
+    if not levels:
+        return {"model": model, "effort": None}
+
+    # SKt gives the canonical spelling priority over aliases with the same cP key.
+    entries = settings.get("modelSettings")
+    matching = {name: entry for name, entry in entries.items()
+                if isinstance(entry, dict) and claude_model_key(name, targets) == key} if isinstance(entries, dict) else {}
+    per_model = {name: entry.get("effortLevel") for name, entry in matching.items()
+                 if entry.get("effortLevel") in PERSISTED_EFFORTS}
+    effort = per_model.get(key, next(iter(per_model.values()), None))
+    if effort is None:
+        legacy = settings.get("effortLevel")
+        effort = legacy if key in CLAUDE_LEGACY_EFFORT and legacy in PERSISTED_EFFORTS else default
+
+    # ue() takes the lowest matching cap in this file, using the top-level cap only
+    # if there is no matching per-model cap. A max cap leaves this layer uncapped.
+    cap_levels = (*PERSISTED_EFFORTS, "max")
+    caps = [cap_levels.index(entry["maxEffortLevel"]) for entry in matching.values()
+            if entry.get("maxEffortLevel") in cap_levels]
+    global_cap = settings.get("maxEffortLevel")
+    if not caps and global_cap in cap_levels:
+        caps = [cap_levels.index(global_cap)]
+    if effort is not None:
+        effort = PERSISTED_EFFORTS[min(PERSISTED_EFFORTS.index(effort), levels - 1, *caps)]
+    return {"model": model, "effort": effort}
+
+
+def save_model_effort(settings, model, effort):
+    key = claude_model_key(model, claude_model_targets(settings))
+    if key is None:
+        raise ValueError("select a model before setting its effort")
+    _, levels, _ = CLAUDE_MODEL_CATALOG.get(key, (None, 0, None))
+    if effort not in PERSISTED_EFFORTS[:levels]:
+        raise ValueError("unsupported effort for the selected model")
+    entries = settings.get("modelSettings", {})
+    if not isinstance(entries, dict) or not isinstance(entries.get(key, {}), dict):
+        raise ValueError("modelSettings must contain objects")
+    settings["modelSettings"] = {**entries, key: {**entries.get(key, {}), "effortLevel": effort}}
+    if key in CLAUDE_LEGACY_EFFORT:
+        settings["effortLevel"] = effort
 
 
 def replace_settings(path, settings, original, info):
@@ -425,26 +535,17 @@ def replace_settings(path, settings, original, info):
 
 
 def update_claude_settings(path, model, effort):
-    if model is not None and (not config_string(model) or model not in CLAUDE_MODELS):
-        raise ValueError("unsupported model alias")
+    if model is not None and (not config_string(model) or
+                              model not in CLAUDE_MODEL_ALIASES and model not in CLAUDE_MODEL_CATALOG):
+        raise ValueError("unsupported model alias or ID")
     for _ in range(2):
         raw, info = read_settings_file(path)
         settings = parse_settings(raw)
-        if effort is not None:
-            effective_model = model if model is not None else settings.get("model")
-            # With no explicit model the default is resolved by Claude; use the portable effort levels.
-            if effective_model is None:
-                efforts = CLAUDE_MODELS["sonnet"]["efforts"]
-            elif config_string(effective_model) and effective_model in CLAUDE_MODELS:
-                efforts = CLAUDE_MODELS[effective_model]["efforts"]
-            else:
-                efforts = ()
-            if not config_string(effort) or effort not in efforts:
-                raise ValueError("unsupported effort for the selected model")
         updated = dict(settings)
-        for key, value in (("model", model), ("effortLevel", effort)):
-            if value is not None:
-                updated[key] = value
+        if model is not None:
+            updated["model"] = model
+        if effort is not None:
+            save_model_effort(updated, updated.get("model"), effort)
         if updated == settings or replace_settings(path, updated, raw, info):
             return
     raise ValueError("settings changed twice while applying the request")
@@ -534,7 +635,8 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
 
         settings_path = claude_settings_path()
         model_lock = asyncio.Lock()
-        model_state = {"observed": object(), "current": saved_model_config({}), "dirty": True,
+        model_state = {"observed": object(), "current": {"model": None, "effort": None},
+                       "models": claude_models(claude_model_targets({})), "dirty": True,
                        "request_id": None, "connection": 0, "reported_connection": None, "logged": set()}
 
         def model_problem(message):
@@ -557,12 +659,15 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                     raw, info = read_settings_file(settings_path)
                     model_state["observed"] = settings_stamp(info)
                     model_state["dirty"] = True
-                    model_state["current"] = saved_model_config(parse_settings(raw))
+                    settings = parse_settings(raw)
+                    targets = claude_model_targets(settings)
+                    model_state["current"] = saved_model_config(settings, targets)
+                    model_state["models"] = claude_models(targets)
             except (ValueError, OSError) as exc:
                 model_problem(str(exc) if isinstance(exc, ValueError) else f"cannot read settings ({type(exc).__name__})")
             if not model_state["dirty"]:
                 return
-            body = {"current": model_state["current"], "models": list(CLAUDE_MODELS.values()),
+            body = {"current": model_state["current"], "models": model_state["models"],
                     "applies": "restart", "applied_request_id": model_state["request_id"],
                     "observed_at": datetime.now(timezone.utc).isoformat()}
             try:
