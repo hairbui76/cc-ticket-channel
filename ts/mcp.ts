@@ -1,6 +1,10 @@
 // Remote MCP endpoint (Streamable HTTP, stateless, JSON responses only).
 // Tools map 1:1 onto the broker operations; nothing is pushed to remote clients.
-import { Identity, RequestError, coordinator, isObject } from "./auth";
+import { DEFAULT_COORDINATOR, Identity, RequestError, isObject } from "./auth";
+
+/** Who the coordinator is: its actor ID and display label (both "A" by default). */
+export type Coordinator = { coordinator: string; label: string };
+const DEFAULT: Coordinator = { coordinator: DEFAULT_COORDINATOR, label: DEFAULT_COORDINATOR };
 
 export const SERVER_VERSION = "0.4.0";
 export const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -11,18 +15,19 @@ const object = (properties: Record<string, unknown>, required: string[] = []) =>
   ({ type: "object", properties, required, additionalProperties: false });
 
 type ToolSpec = { name: string; description: string; inputSchema: Record<string, unknown> };
-const TOOLS: Record<string, ToolSpec & { roles: "all" | "A" | "worker" }> = {
+/** Tool roles are "coordinator" or "worker", never actor IDs. */
+const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker" }> = {
   list_tasks: { roles: "all", name: "list_tasks", description: "List visible tickets, newest first.",
     inputSchema: object({ limit: { type: "integer", minimum: 1, maximum: 100 }, offset: { type: "integer", minimum: 0 } }) },
   get_task: { roles: "all", name: "get_task", description: "Read ticket details, current state and result.",
     inputSchema: object({ id: ID }, ["id"]) },
-  list_workers: { roles: "A", name: "list_workers",
+  list_workers: { roles: "coordinator", name: "list_workers",
     description: "List configured worker IDs and whether a Channels watcher is connected.", inputSchema: object({}) },
-  assign_task: { roles: "A", name: "assign_task",
+  assign_task: { roles: "coordinator", name: "assign_task",
     description: "Assign one ticket to one worker. Reuse its ID when retrying the same assignment.",
     inputSchema: object({ id: ID, worker: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
       body: { ...TEXT, maxLength: 8000 } }, ["id", "worker", "body"]) },
-  ack_result: { roles: "A", name: "ack_result",
+  ack_result: { roles: "coordinator", name: "ack_result",
     description: "Acknowledge a done or failed ticket after reporting its result.", inputSchema: object({ id: ID }, ["id"]) },
   claim_task: { roles: "worker", name: "claim_task",
     description: "Start a queued ticket and return its body. Only claimed_now=true grants a fresh start.",
@@ -40,15 +45,15 @@ const TOOLS: Record<string, ToolSpec & { roles: "all" | "A" | "worker" }> = {
     inputSchema: object({ code: { type: "string", minLength: 1, maxLength: 8192 } }, ["code"]) },
 };
 
-export function toolsFor(actor: string): ToolSpec[] {
-  const role = actor === coordinator ? "A" : "worker";
+export function toolsFor(actor: string, coordinator = DEFAULT_COORDINATOR): ToolSpec[] {
+  const role = actor === coordinator ? "coordinator" : "worker";
   return Object.values(TOOLS).filter(t => t.roles === "all" || t.roles === role)
     .map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
 }
 
-export function instructions(actor: string, label = coordinator) {
+export function instructions(actor: string, { coordinator, label }: Coordinator = DEFAULT) {
   if (actor === coordinator) {
-    const name = label === coordinator ? "coordinator A" : `coordinator ${label} (actor ${coordinator})`;
+    const name = label === coordinator ? `coordinator ${coordinator}` : `coordinator ${label} (actor ${coordinator})`;
     return `You are ${name} of a ticket broker. Use list_workers to discover worker IDs, then assign each `
       + "stable ticket ID to one named worker with assign_task. Results are not pushed to this connection: when "
       + "asked about progress, call list_tasks, read done or failed tickets with get_task, summarize the result "
@@ -73,7 +78,7 @@ const rpcError = (id: unknown, code: number, message: string) => ({ jsonrpc: "2.
 export type Dispatch = (identity: Identity, op: string, args: unknown) => Promise<unknown>;
 
 export async function handleMcp(request: Request, identity: Identity, dispatch: Dispatch,
-                                headers: Record<string, string>, coordinatorLabel = coordinator): Promise<Response> {
+                                headers: Record<string, string>, who: Coordinator = DEFAULT): Promise<Response> {
   const reply = (body: unknown, status = 200) => Response.json(body, { status, headers });
   const version = request.headers.get("mcp-protocol-version");
   if (version !== null && !PROTOCOL_VERSIONS.includes(version)) {
@@ -102,16 +107,16 @@ export async function handleMcp(request: Request, identity: Identity, dispatch: 
         protocolVersion,
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: "ticket-channel", title: "Ticket Channel", version: SERVER_VERSION },
-        instructions: instructions(identity.actor, coordinatorLabel),
+        instructions: instructions(identity.actor, who),
       }));
     }
     case "ping":
       return reply(rpcResult(id, {}));
     case "tools/list":
-      return reply(rpcResult(id, { tools: toolsFor(identity.actor) }));
+      return reply(rpcResult(id, { tools: toolsFor(identity.actor, who.coordinator) }));
     case "tools/call": {
       const name = params.name;
-      if (typeof name !== "string" || !toolsFor(identity.actor).some(t => t.name === name)) {
+      if (typeof name !== "string" || !toolsFor(identity.actor, who.coordinator).some(t => t.name === name)) {
         return reply(rpcError(id, -32602, "Unknown tool for this identity"));
       }
       const args = params.arguments === undefined ? {} : params.arguments;

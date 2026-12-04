@@ -1,11 +1,11 @@
 // Dashboard HTTP API (same origin, JSON), its SSE stream and the static UI at /dashboard/.
-// Only the holder of the A token signs in. Sessions are cookie based, stored as digests and bound
-// to the A key digest, so rotating A.token ends them.
+// Only the holder of the coordinator's token (A.token by default) signs in. Sessions are cookie
+// based, stored as digests and bound to the coordinator's key digest, so rotating it ends them.
 import type { Server } from "bun";
 import { randomBytes } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { join, sep } from "node:path";
-import { RequestError, SignInLimiter, actorId, coordinator, digest, isObject, storableText } from "./auth";
+import { RequestError, SignInLimiter, actorId, digest, isObject, storableText } from "./auth";
 import { Broker, MESSAGE_MAX, requiredText, ticketId } from "./core";
 import { TICKET_COLUMNS, eventRow, iso, messageRow, ticketRow } from "./db";
 import { usageRow } from "./core";
@@ -62,15 +62,15 @@ export class Dashboard {
   private readonly root: string | undefined;
   private readonly pingMs: number;
   private readonly backlog: number;
-  /** Display name for actor A in the UI; the API keeps the ID A in every other field. */
-  private readonly label: string;
+  /** --coordinator-label, if given; the coordinator's ID otherwise (see label). */
+  private readonly configuredLabel: string | undefined;
 
   constructor(private broker: Broker, private limiter: SignInLimiter, private secure: boolean,
               root = join(import.meta.dir, "..", "dashboard"), options: DashboardOptions = {}) {
     this.root = existsSync(root) ? realpathSync(root) : undefined;
     this.pingMs = options.pingMs ?? PING_MS;
     this.backlog = options.backlog ?? STREAM_BACKLOG;
-    this.label = options.coordinatorLabel ?? coordinator;
+    this.configuredLabel = options.coordinatorLabel;
   }
 
   private get sql() { return this.broker.sql; }
@@ -110,11 +110,11 @@ export class Dashboard {
     return { digest: sessionDigest, setCookie: this.cookie(value, SESSION_TTL / 1000) };
   }
 
-  /** The session row while it is unexpired and bound to A's current key (rotating A.token ends it). */
+  /** The session row while it is unexpired and bound to the coordinator's current key (rotating it ends it). */
   private async liveSession(sessionDigest: string): Promise<{ expires_at: Date } | undefined> {
     const [row] = await this.sql`SELECT key_digest, expires_at FROM dashboard_sessions
       WHERE session_digest=${sessionDigest} AND expires_at > now()`;
-    const current = this.broker.auth.keyDigestOf(coordinator);
+    const current = this.broker.auth.keyDigestOf(this.broker.auth.coordinator);
     if (!row || !current || row.key_digest !== current) return;
     return row;
   }
@@ -124,7 +124,7 @@ export class Dashboard {
     const body = await this.json(request);
     const token = typeof body.token === "string" ? body.token.trim() : "";
     const key = token.length >= 32 && token.length <= 512 ? this.broker.auth.staticKey(token) : undefined;
-    if (!key || key.actor !== coordinator) {
+    if (!key || key.actor !== this.broker.auth.coordinator) {
       this.limiter.fail();
       throw new RequestError(401, "That token was not accepted");
     }
@@ -135,7 +135,10 @@ export class Dashboard {
     return Response.json(this.me(), { headers: { "set-cookie": this.cookie(value, SESSION_TTL / 1000), "cache-control": "no-store" } });
   }
 
-  private me() { return { actor: coordinator, label: this.label }; }
+  /** Display name for the coordinator in the UI; the API keeps its actor ID in every other field. */
+  private get label() { return this.configuredLabel ?? this.broker.auth.coordinator; }
+
+  private me() { return { actor: this.broker.auth.coordinator, label: this.label }; }
 
   private async json(request: Request): Promise<Record<string, unknown>> {
     let body: unknown;
@@ -187,7 +190,7 @@ export class Dashboard {
     if (path === "/api/tickets" && get) return this.tickets(params);
     if (path === "/api/tickets" && post) {
       const body = await this.json(request);
-      return this.broker.transaction(ctx => this.broker.operate(ctx, coordinator, "assign_task",
+      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "assign_task",
         { id: body.id, worker: body.worker, body: body.body }, "operator"));
     }
     let m = /^\/api\/tickets\/([^/]+)$/.exec(path);
@@ -195,7 +198,7 @@ export class Dashboard {
     m = /^\/api\/tickets\/([^/]+)\/ack$/.exec(path);
     if (m && post) {
       const id = segment(m[1]);
-      return this.broker.transaction(ctx => this.broker.operate(ctx, coordinator, "ack_result", { id }, "operator"));
+      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "ack_result", { id }, "operator"));
     }
     if (path === "/api/events" && get) return this.events(params);
     if (path === "/api/conversations" && get) return this.conversations();
@@ -209,7 +212,7 @@ export class Dashboard {
     m = /^\/api\/workers\/([^/]+)\/stop$/.exec(path);
     if (m && post) {
       const worker = this.actor(segment(m[1]));
-      if (worker === coordinator) throw new RequestError(400, "Unknown worker ID");
+      if (worker === this.broker.auth.coordinator) throw new RequestError(400, "Unknown worker ID");
       const body = await this.json(request);
       if (typeof body.ticket_id !== "string" || !ticketId.test(body.ticket_id)) {
         throw new RequestError(400, "Expected a short ASCII ticket ID");
@@ -329,7 +332,7 @@ export class Dashboard {
   }
 
   private async conversations() {
-    const actors = await this.broker.workerList([coordinator, ...this.broker.workers]);
+    const actors = await this.broker.workerList([this.broker.auth.coordinator, ...this.broker.workers]);
     const result = [];
     for (const { id: peer, online, client, last_seen, account, usage } of actors) {
       const [last] = await this.sql`SELECT * FROM messages WHERE peer=${peer} ORDER BY id DESC LIMIT 1`;
@@ -344,7 +347,7 @@ export class Dashboard {
    * usage (nothing says it shares an account), and none otherwise.
    */
   private async accounts() {
-    const actors = [coordinator, ...this.broker.workers];
+    const actors = [this.broker.auth.coordinator, ...this.broker.workers];
     const pins = new Map<string, string | null>((await this.sql`SELECT actor, account FROM actor_sessions`)
       .map((r: any) => [r.actor, r.account ?? null]));
     const reports = new Map<string, any>((await this.sql`SELECT * FROM actor_usage`).map((r: any) => [r.actor, r]));
@@ -404,7 +407,7 @@ export class Dashboard {
   // ---------- Server-Sent Events ----------
 
   /**
-   * The stream ends when the session is signed out, expires or loses A's key (checked on every
+   * The stream ends when the session is signed out, expires or loses the coordinator's key (checked on every
    * ping), and is dropped when the consumer leaves too many chunks unread.
    */
   private stream(request: Request, server: Server<unknown>, sessionDigest: string): Response {

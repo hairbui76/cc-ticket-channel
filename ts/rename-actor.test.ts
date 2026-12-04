@@ -1,0 +1,340 @@
+// `broker.ts rename-actor` against real PostgreSQL databases (TEST_DATABASE_URL, see ts/testing.ts):
+// every table is seeded with rows for A, B and master-codex, and the whole database is compared
+// before and after.
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { SQL } from "bun";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { connect, migrate } from "./db";
+import { ACTOR_COLUMNS, EVENT_DATA_KEYS, renameActor, RenameRefused, resolveDatabaseUrl, summary } from "./rename-actor";
+import { provision } from "./auth";
+import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
+
+const dir = mkdtempSync(join(tmpdir(), "ticket-rename-"));
+const PASSWORD = "s3cret-rename-pw";
+const databases: string[] = [];
+afterEach(async () => { for (const url of databases.splice(0)) await dropTestDatabase(url); });
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+const TABLES = ["tickets", "events", "messages", "dashboard_sessions", "actor_sessions", "actor_usage", "usage_samples",
+  "oauth_clients", "oauth_codes", "oauth_tokens", "schema_migrations"];
+
+/**
+ * A migrated throwaway database whose URL carries a password: the test role's own, or PASSWORD
+ * when TEST_DATABASE_URL has none (trust auth then ignores it). Output must never show either.
+ */
+async function database(label: string) {
+  const plain = await createTestDatabase(label);
+  databases.push(plain);
+  const url = new URL(plain);
+  if (!url.password) url.password = PASSWORD;
+  const file = join(dir, `${label}-${crypto.randomUUID()}.url`);
+  writeFileSync(file, url.toString() + "\n", { mode: 0o600 });
+  await using_(plain, sql => migrate(sql));
+  return { url: url.toString(), file };
+}
+
+async function using_<T>(url: string, fn: (sql: SQL) => Promise<T>): Promise<T> {
+  const sql = connect(url, 1);
+  try { return await fn(sql); } finally { await sql.close(); }
+}
+
+/** Rows for A (the coordinator), B and master-codex in every table, plus text that only looks like "A". */
+async function seed(sql: SQL) {
+  const usage = (actor: string) => ({ source: "claude-statusline", plan: null, windows: [], spend: null, tokens: null, note: actor });
+  await sql`INSERT INTO tickets(id,worker,body,status,result) VALUES
+    ('t-b','B','A asks B: review','done','A'), ('t-mc','master-codex','build','running',null), ('t-a','A','self','queued',null)`;
+  await sql`INSERT INTO events(kind,actor,ticket_id,data) VALUES
+    ('assigned','A','t-b',${{ worker: "B", body: "A" }}),
+    ('assigned','A','t-mc',${{ worker: "master-codex", body: "build" }}),
+    ('claimed','B','t-b','{}'),
+    ('finished','B','t-b',${{ status: "done", result: "A" }}),
+    ('acked','A','t-b','{}'),
+    ('message','operator',null,${{ message_id: 1, peer: "A", sender: "operator" }}),
+    ('message','A',null,${{ message_id: 2, peer: "A", sender: "A" }}),
+    ('message','master-codex','t-mc',${{ message_id: 4, peer: "master-codex", sender: "master-codex" }}),
+    ('note','operator','t-b',${{ message_id: 3 }}),
+    ('stop','operator','t-mc',${{ worker: "master-codex" }}),
+    ('session_reset','operator',null,${{ actor: "A", session_id_short: "abcd1234", failed_tickets: ["t-a"] }}),
+    ('presence','A',null,${{ worker: "A", online: true, client: "claude-channel" }}),
+    ('presence','master-codex',null,${{ worker: "master-codex", online: true, client: "codex-worker" }}),
+    ('session_rejected','A',null,${{ session_id_short: "ffff0000", kind: "channel" }})`;
+  await sql`INSERT INTO messages(peer,sender,kind,body,ticket_id) VALUES
+    ('A','operator','chat','Hello A','t-b'), ('A','A','chat','Hi','t-b'), ('A','operator','note','Operator messaged B: A','t-b'),
+    ('master-codex','master-codex','chat','done',null), ('B','operator','chat','A',null)`;
+  await sql`INSERT INTO dashboard_sessions(session_digest,key_digest,expires_at) VALUES ('sd1','kdA', now() + interval '1 day')`;
+  await sql`INSERT INTO actor_sessions(actor,session_id,kind,account) VALUES
+    ('A','mcp:fam1','mcp','a@example.com'), ('B','uuid-b','channel',null), ('master-codex','uuid-mc','codex','codex@example.com')`;
+  await sql`INSERT INTO actor_usage(actor,account,data,observed_at) VALUES
+    ('A','a@example.com',${usage("A")},now()), ('B',null,${usage("B")},now()), ('master-codex',null,${usage("master-codex")},now())`;
+  await sql`INSERT INTO usage_samples(actor,account,observed_at,data) VALUES
+    ('A','a@example.com',now(),${usage("A")}), ('A','a@example.com',now(),${usage("A")}),
+    ('B',null,now(),${usage("B")}), ('master-codex',null,now(),${usage("master-codex")})`;
+  await sql`INSERT INTO oauth_clients(client_id,secret_digest,auth_method,redirect_uris,client_name,created_at,last_used_at)
+    VALUES ('client-1',null,'none','["https://claude.ai/cb"]','A',1,2)`;
+  await sql`INSERT INTO oauth_codes(code_digest,client_id,redirect_uri,code_challenge,actor,key_digest,resource,scope,family,expires_at) VALUES
+    ('cd-a','client-1','https://claude.ai/cb','ch','A','kdA','https://broker/mcp','mcp','fam1',9999999999999),
+    ('cd-mc','client-1','https://claude.ai/cb','ch','master-codex','kdMC','https://broker/mcp','mcp','fam2',9999999999999)`;
+  await sql`INSERT INTO oauth_tokens(token_digest,kind,family,client_id,actor,key_digest,resource,scope,expires_at) VALUES
+    ('tk-a1','access','fam1','client-1','A','kdA','https://broker/mcp','mcp',9999999999999),
+    ('tk-a2','refresh','fam1','client-1','A','kdA','https://broker/mcp','mcp',9999999999999),
+    ('tk-b','access','fam3','client-1','B','kdB','https://broker/mcp','mcp',9999999999999),
+    ('tk-mc','access','fam2','client-1','master-codex','kdMC','https://broker/mcp','mcp',9999999999999)`;
+}
+
+type Snapshot = Record<string, Record<string, unknown>[]>;
+/** Tables keyed by actor sort by something the rename does not change. */
+const ORDER: Record<string, string> = { actor_sessions: "session_id", actor_usage: "data->>'note'" };
+async function snapshot(url: string): Promise<Snapshot> {
+  return using_(url, async sql => {
+    const out: Snapshot = {};
+    for (const table of TABLES) {
+      out[table] = [...await sql.unsafe(`SELECT * FROM ${table} ORDER BY ${ORDER[table] ?? "1"}`)].map(row => ({ ...row }));
+    }
+    return out;
+  });
+}
+
+/** What the rename must produce: exactly the listed columns and event keys equal to `from` change. */
+function renamed(before: Snapshot, from: string, to: string): Snapshot {
+  const after: Snapshot = structuredClone(before);
+  for (const { table, column } of ACTOR_COLUMNS) for (const row of after[table]) if (row[column] === from) row[column] = to;
+  for (const row of after.events) {
+    const data = row.data as Record<string, unknown>;
+    for (const key of EVENT_DATA_KEYS) if (data[key] === from) data[key] = to;
+  }
+  return after;
+}
+
+function cli(args: string[], env: Record<string, string> = {}) {
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_") && name !== "DATABASE_URL"));
+  const result = Bun.spawnSync(["bun", "ts/broker.ts", "rename-actor", ...args], { cwd: root, env: { ...clean, ...env } });
+  return { code: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
+}
+
+function noSecret(output: { stdout: string; stderr: string }, url: string) {
+  const password = decodeURIComponent(new URL(url).password);
+  for (const text of [output.stdout, output.stderr]) {
+    expect(text).not.toContain(PASSWORD);
+    if (password) expect(text).not.toContain(password);
+    expect(text).not.toContain(url);
+    expect(text).not.toContain(new URL(url).host + new URL(url).pathname);
+  }
+}
+
+describe("rename-actor", () => {
+  test("renames A to master in every actor column and event field, leaving everything else alone", async () => {
+    const db = await database("rename");
+    await using_(db.url, seed);
+    const before = await snapshot(db.url);
+    const run = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
+    expect(run).toMatchObject({ code: 0, stderr: "" });
+    noSecret(run, db.url);
+    const after = await snapshot(db.url);
+    expect(after).toEqual(renamed(before, "A", "master"));
+    expect(after).not.toEqual(before);
+    // Independent of the column list: an exact "A" may survive only in free text.
+    const leftovers: string[] = [];
+    const scan = (value: unknown, path: string) => {
+      if (value === "A") leftovers.push(path);
+      else if (value && typeof value === "object" && !(value instanceof Date)) {
+        for (const [key, inner] of Object.entries(value)) scan(inner, `${path}.${key}`);
+      }
+    };
+    for (const [table, rows] of Object.entries(after)) for (const row of rows) for (const [column, value] of Object.entries(row)) scan(value, `${table}.${column}`);
+    expect([...new Set(leftovers)].sort()).toEqual(["actor_usage.data.note", "events.data.body", "events.data.result",
+      "messages.body", "oauth_clients.client_name", "tickets.result", "usage_samples.data.note"]);
+    // The per-location summary.
+    const counts = Object.fromEntries(run.stdout.trim().split("\n").slice(1).map(line => line.trim().split(/\s+/)).map(([k, v]) => [k, Number(v)]));
+    expect(counts).toEqual({
+      "tickets.worker": 1, "events.actor": 6, "messages.peer": 3, "messages.sender": 1, "actor_sessions.actor": 1,
+      "actor_usage.actor": 1, "usage_samples.actor": 2, "oauth_codes.actor": 1, "oauth_tokens.actor": 2,
+      "events.data.worker": 1, "events.data.peer": 2, "events.data.sender": 1, "events.data.actor": 1, total: 23 });
+    expect(run.stdout.split("\n")[0]).toBe("Renamed A to master");
+    // Spot checks on what must stay: master-codex, B, free text, digests and the dashboard session.
+    expect(after.tickets.find(t => t.id === "t-mc")!.worker).toBe("master-codex");
+    expect(after.tickets.find(t => t.id === "t-b")).toMatchObject({ worker: "B", body: "A asks B: review", result: "A" });
+    expect(after.events.filter(e => e.actor === "master-codex")).toHaveLength(2);
+    expect(after.events.find(e => e.kind === "finished")!.data).toEqual({ status: "done", result: "A" });
+    expect(after.events.find(e => e.kind === "session_reset")!.data).toEqual({ actor: "master", session_id_short: "abcd1234", failed_tickets: ["t-a"] });
+    expect(after.messages.map(m => [m.peer, m.sender, m.body])).toEqual([["master", "operator", "Hello A"], ["master", "master", "Hi"],
+      ["master", "operator", "Operator messaged B: A"], ["master-codex", "master-codex", "done"], ["B", "operator", "A"]]);
+    expect(after.actor_sessions.map(s => s.actor).sort()).toEqual(["B", "master", "master-codex"]);
+    expect(after.oauth_tokens.filter(t => t.actor === "master").map(t => [t.token_digest, t.key_digest, t.family]))
+      .toEqual([["tk-a1", "kdA", "fam1"], ["tk-a2", "kdA", "fam1"]]);
+    expect(after.oauth_clients).toEqual(before.oauth_clients);
+    expect(after.dashboard_sessions).toEqual(before.dashboard_sessions);
+    // The usage report's JSON is data the client sent: unchanged.
+    expect((after.actor_usage.find(u => u.actor === "master")!.data as any).note).toBe("A");
+  }, 60000);
+
+  test("a second run is a no-op that says already renamed", async () => {
+    const db = await database("again");
+    await using_(db.url, seed);
+    expect(cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]).code).toBe(0);
+    const once = await snapshot(db.url);
+    const again = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
+    expect(again).toMatchObject({ code: 0, stderr: "" });
+    expect(again.stdout.trim()).toBe("already renamed: no rows name A, 23 name master; nothing changed");
+    expect(await snapshot(db.url)).toEqual(once);
+    // An empty database has nothing to rename.
+    const empty = await database("empty");
+    expect(cli(["--database-url-file", empty.file, "--from", "A", "--to", "master"]).stdout.trim())
+      .toBe("nothing to rename: no rows name A or master");
+  }, 60000);
+
+  test("refuses, changing nothing, when master already has rows anywhere", async () => {
+    for (const [label, plant] of [
+      ["pin", (sql: SQL) => sql`INSERT INTO actor_sessions(actor,session_id,kind) VALUES ('master','uuid-m','channel')`],
+      ["usage", (sql: SQL) => sql`INSERT INTO actor_usage(actor,data,observed_at) VALUES ('master','{}',now())`],
+      ["event", (sql: SQL) => sql`INSERT INTO events(kind,actor,data) VALUES ('presence','operator',${{ worker: "master" }})`],
+      ["message", (sql: SQL) => sql`INSERT INTO messages(peer,sender,kind,body) VALUES ('B','master','chat','x')`],
+    ] as const) {
+      const db = await database(`refuse-${label}`);
+      await using_(db.url, async sql => { await seed(sql); await plant(sql); });
+      const before = await snapshot(db.url);
+      const run = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
+      expect({ label, code: run.code, stdout: run.stdout }).toEqual({ label, code: 1, stdout: "" });
+      expect(run.stderr).toMatch(/^rename-actor: refused, nothing changed: master already has rows \(.+ 1\) while A has 23; refusing to merge two actors\n$/);
+      noSecret(run, db.url);
+      expect(await snapshot(db.url)).toEqual(before);
+    }
+  }, 120000);
+
+  test("rejects --from equal to --to, invalid IDs and missing options before touching the database", async () => {
+    const db = await database("ids");
+    await using_(db.url, seed);
+    const before = await snapshot(db.url);
+    for (const [from, to] of [["A", "A"], ["A", "a"], ["A", "-bad"], ["A", "has space"], ["", "master"], ["A", "x".repeat(65)]]) {
+      const run = cli(["--database-url-file", db.file, `--from=${from}`, `--to=${to}`]);
+      expect({ from, to, code: run.code }).toEqual({ from, to, code: from ? 1 : 2 });
+    }
+    expect(cli(["--database-url-file", db.file, "--from", "A", "--to", "A"]).stderr).toContain("must name different actors");
+    expect(cli(["--database-url-file", db.file, "--from", "A", "--to=-bad"]).stderr).toContain("must be actor IDs");
+    expect(cli(["--database-url-file", db.file, "--to", "master"]).code).toBe(2);
+    expect(cli(["--database-url-file", db.file, "--from", "A", "--to", "master", "--bogus"]).code).toBe(2);
+    expect(await snapshot(db.url)).toEqual(before);
+    await expect(using_(db.url, sql => renameActor(sql, "A", "A"))).rejects.toBeInstanceOf(RenameRefused);
+  }, 60000);
+
+  test("master-codex is never treated as the coordinator, in either direction", async () => {
+    const db = await database("mc");
+    await using_(db.url, seed);
+    const before = await snapshot(db.url);
+    // Renaming master-codex touches only its own rows; master stays free.
+    const run = cli(["--database-url-file", db.file, "--from", "master-codex", "--to", "codex-1"]);
+    expect(run.code).toBe(0);
+    const after = await snapshot(db.url);
+    expect(after).toEqual(renamed(before, "master-codex", "codex-1"));
+    expect(JSON.stringify(after)).not.toContain('"master"');
+    // And renaming A to master after that still works and leaves codex-1 alone.
+    expect(cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]).code).toBe(0);
+    expect(await snapshot(db.url)).toEqual(renamed(after, "A", "master"));
+  }, 60000);
+
+  test("--dry-run prints the counts and changes nothing", async () => {
+    const db = await database("dry");
+    await using_(db.url, seed);
+    const before = await snapshot(db.url);
+    const run = cli(["--database-url-file", db.file, "--from", "A", "--to", "master", "--dry-run"]);
+    expect(run.code).toBe(0);
+    expect(run.stdout.split("\n")[0]).toBe("Dry run (rolled back): would rename A to master");
+    expect(run.stdout).toMatch(/total\s+23/);
+    expect(await snapshot(db.url)).toEqual(before);
+  }, 60000);
+
+  test("refuses while a broker runs, even with --ignore-other-connections (the broker lock)", async () => {
+    const db = await database("lock");
+    await using_(db.url, seed);
+    const keys = join(dir, `keys-${crypto.randomUUID()}`);
+    provision(keys, ["B", "master-codex"], false);
+    const brokerDir = mkdtempSync(join(dir, "broker-"));
+    const broker = await startBroker(keys, db.url, brokerDir);
+    try {
+      const refused = cli(["--database-url-file", db.file, "--from", "A", "--to", "master", "--ignore-other-connections"]);
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain("A broker is running (it holds the broker lock on this database). Stop it first.");
+      noSecret(refused, db.url);
+    } finally { await broker.stop(); }
+    const renamed = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
+    expect(renamed.stderr).toBe("");
+    expect(renamed.code).toBe(0);
+  }, 60000);
+
+  test("fails safe while a broker may be running: other connections, held locks", async () => {
+    const db = await database("busy");
+    await using_(db.url, seed);
+    const before = await snapshot(db.url);
+    // An idle connection (a running broker keeps a pool) makes it refuse.
+    const other = connect(db.url, 1);
+    await other`SELECT 1`;
+    const busy = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
+    expect(busy.code).toBe(1);
+    expect(busy.stderr).toContain("1 other connection(s) to this database: is the broker still running? Stop it first");
+    expect(await snapshot(db.url)).toEqual(before);
+    // A transaction holding a lock on a touched table: it waits 5 s for the lock, then refuses.
+    let release = () => {};
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let locked = () => {};
+    const isLocked = new Promise<void>(resolve => { locked = resolve; });
+    const holder = other.begin(async tx => {
+      await tx`UPDATE tickets SET result=result WHERE id='t-b'`;
+      locked();
+      await held;
+    });
+    await isLocked;
+    const started = performance.now();
+    const blocked = cli(["--database-url-file", db.file, "--from", "A", "--to", "master", "--ignore-other-connections"]);
+    expect(blocked.code).toBe(1);
+    expect(blocked.stderr).toContain("The tables stayed locked for 5s: a broker is probably still running. Stop it first.");
+    expect(performance.now() - started).toBeGreaterThan(4500);
+    release();
+    await holder;
+    expect(await snapshot(db.url)).toEqual(before);
+    // With the lock gone, --ignore-other-connections lets it run beside that idle connection.
+    expect(cli(["--database-url-file", db.file, "--from", "A", "--to", "master", "--ignore-other-connections"]).code).toBe(0);
+    await other.close();
+    expect(await snapshot(db.url)).toEqual(renamed(before, "A", "master"));
+  }, 60000);
+
+  test("refuses a schema it does not know, without changing anything", async () => {
+    const db = await database("schema");
+    await using_(db.url, seed);
+    await using_(db.url, sql => sql`INSERT INTO schema_migrations(version) VALUES (99)`);
+    const newer = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
+    expect(newer.code).toBe(1);
+    expect(newer.stderr).toContain("The database schema is version 99, but this rename knows version 3");
+    await using_(db.url, async sql => {
+      await sql`DELETE FROM schema_migrations WHERE version=99`;
+      await sql`ALTER TABLE tickets ADD COLUMN created_by text`;
+    });
+    const before = await snapshot(db.url);
+    const unknown = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
+    expect(unknown.code).toBe(1);
+    expect(unknown.stderr).toContain("Unknown actor-like columns: tickets.created_by");
+    expect(await snapshot(db.url)).toEqual(before);
+  }, 60000);
+
+  test("takes the URL from --database-url, TICKET_DATABASE_URL or DATABASE_URL, and never prints it", async () => {
+    const db = await database("url");
+    await using_(db.url, seed);
+    const flag = cli(["--database-url", db.url, "--from", "A", "--to", "master", "--dry-run"]);
+    expect(flag.code).toBe(0);
+    noSecret(flag, db.url);
+    expect(cli(["--from", "A", "--to", "master", "--dry-run"], { DATABASE_URL: db.url }).code).toBe(0);
+    expect(cli(["--from", "A", "--to", "master", "--dry-run"], { TICKET_DATABASE_URL: db.url }).code).toBe(0);
+    const missing = cli(["--from", "A", "--to", "master"]);
+    expect(missing.code).toBe(1);
+    expect(missing.stderr).toContain("Pass --database-url-file PATH");
+    // A connection failure names neither the URL nor its password.
+    const wrong = new URL(db.url);
+    wrong.port = "1";
+    const refused = cli(["--database-url", wrong.toString(), "--from", "A", "--to", "master"]);
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toStartWith("rename-actor: failed, nothing changed:");
+    noSecret(refused, wrong.toString());
+    expect(() => resolveDatabaseUrl(undefined, "mysql://x")).toThrow("Expected a postgres:// database URL");
+    expect(summary("A", "master", { status: "nothing" })).toBe("nothing to rename: no rows name A or master");
+  }, 60000);
+});

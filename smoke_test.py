@@ -3,38 +3,61 @@
 Needs TEST_DATABASE_URL: a PostgreSQL role that may create databases. Each test gets its own
 throwaway database (see ts/testing.ts).
 """
+import argparse
 import asyncio
 import json
-import sys
-import tempfile
 import os
+import secrets
 import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
+import tempfile
 import unittest
 import uuid
 from contextlib import AsyncExitStack
 from pathlib import Path
 
 import aiohttp
+
+from channel import ACTOR_ID
+
 ROOT = Path(__file__).resolve().parent
 BUN = os.getenv("TICKET_BUN") or shutil.which("bun")
 BROKER = shlex.split(os.environ["TICKET_BROKER_CMD"]) if "TICKET_BROKER_CMD" in os.environ else [
     BUN or "bun", str(ROOT / "ts" / "broker.ts")
 ]
-ACTORS = ("A", "B", "C", "docs-3", "review-4")
+DEFAULT_COORDINATOR = "A"
+WORKERS = ("B", "C", "docs-3", "review-4")
 CODE_MODE = os.getenv("TICKET_TEST_CODE_MODE") == "1"
 # Child processes must never pick up a real watcher's broker, token or mode from this shell.
 for _name in [name for name in os.environ if name.startswith("TICKET_")]:
     del os.environ[_name]
+os.environ["TICKET_FABLE_PROBE_SECONDS"] = "0"
+
+
+def coordinator_id(value, workers):
+    if not ACTOR_ID.fullmatch(value) or value.lower() in {worker.lower() for worker in workers}:
+        raise argparse.ArgumentTypeError("expected an actor ID distinct from the fixture workers")
+    return value
+
+
+def write_keys(directory, coordinator, workers):
+    directory.mkdir(mode=0o700)
+    files = {actor: directory / f"{actor}.token" for actor in (coordinator, *workers)}
+    for file in files.values():
+        file.write_text(secrets.token_hex(32) + "\n", encoding="ascii")
+        file.chmod(0o600)
+    return files
 
 
 class TestDatabase:
     """A throwaway PostgreSQL database and the URL file the broker reads."""
 
-    def __init__(self, root):
-        result = subprocess.run([BUN, str(ROOT / "ts" / "testing.ts"), "create", "smoke"],
+    def __init__(self, root, bun=BUN):
+        self.bun = bun
+        result = subprocess.run([self.bun, str(ROOT / "ts" / "testing.ts"), "create", "smoke"],
                                 check=True, capture_output=True, text=True)
         self.url = result.stdout.strip()
         self.file = Path(root) / "database-url"
@@ -42,13 +65,13 @@ class TestDatabase:
         self.file.chmod(0o600)
 
     def drop(self):
-        subprocess.run([BUN, str(ROOT / "ts" / "testing.ts"), "drop", self.url], check=True)
+        subprocess.run([self.bun, str(ROOT / "ts" / "testing.ts"), "drop", self.url], check=True)
 
 
-async def reset_sessions(url, a_token, *actors):
+async def reset_sessions(url, coordinator_token, *actors):
     """Press Reset session in the dashboard: a new watcher process brings a new session id."""
     async with aiohttp.ClientSession() as http:
-        async with http.post(url + "/api/session", json={"token": a_token},
+        async with http.post(url + "/api/session", json={"token": coordinator_token},
                              headers={"X-Ticket-Dashboard": "1"}) as res:
             assert res.status == 200, res.status
             cookie = res.headers["Set-Cookie"].split(";")[0]
@@ -128,13 +151,16 @@ class Peer:
         await self.reader
 
 
+@unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "Needs TEST_DATABASE_URL to create a throwaway PostgreSQL database")
 class RoundTrip(unittest.IsolatedAsyncioTestCase):
+    coordinator = DEFAULT_COORDINATOR
+
     @unittest.skipIf(os.name == "nt" or BUN is None, "App Server fixture needs Bun and an executable script")
     async def test_codex_worker(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             keys = root / "keys"
-            subprocess.run([*BROKER, "init", "--keys", str(keys)], check=True)
+            files = write_keys(keys, self.coordinator, ("B", "C"))
             database = TestDatabase(root)
             self.addCleanup(database.drop)
             mock = root / "mock-codex"
@@ -184,29 +210,30 @@ for line in sys.stdin:
             mock.chmod(0o700)
             async with AsyncExitStack() as stack:
                 broker = await asyncio.create_subprocess_exec(
-                    *BROKER, "serve", "--port", "0", "--keys", str(keys), "--database-url-file", str(database.file),
+                    *BROKER, "serve", "--port", "0", "--keys", str(keys), "--coordinator", self.coordinator,
+                    "--database-url-file", str(database.file),
                     stdout=asyncio.subprocess.PIPE)
                 stack.push_async_callback(stop, broker)
                 line = (await asyncio.wait_for(broker.stdout.readline(), 5)).decode().strip()
                 self.assertTrue(line.startswith("Listening on "), line)
                 url = "http://" + line.removeprefix("Listening on ")
-                lead = await Peer.launch("A", url, keys / "A.token", stack)
-                claude = await Peer.launch("C", url, keys / "C.token", stack)
+                lead = await Peer.launch(self.coordinator, url, files[self.coordinator], stack)
+                claude = await Peer.launch("C", url, files["C"], stack)
                 for name, actor in (("already-running", "B"), ("codex-review", "B"),
                                     ("codex-error", "B"), ("claude-task", "C")):
                     await lead.tool("assign_task", id=name, worker=actor, body="Review documentation")
                 http = await stack.enter_async_context(aiohttp.ClientSession())
                 async with http.post(url + "/v1/tools/claim_task", json={"id": "already-running"},
-                                     headers={"Authorization": "Bearer " + (keys / "B.token").read_text().strip(),
+                                     headers={"Authorization": "Bearer " + files["B"].read_text().strip(),
                                               "X-Ticket-Session": str(uuid.uuid4())}) as reply:
                     self.assertTrue((await reply.json())["claimed_now"])
                 # That call pinned B to its own session; the worker process brings a new one. The
-                # reset fails the ticket the replaced session was running, and A hears at once.
-                await reset_sessions(url, (keys / "A.token").read_text().strip(), "B")
+                # reset fails the ticket the replaced session was running, and the coordinator hears at once.
+                await reset_sessions(url, files[self.coordinator].read_text().strip(), "B")
                 self.assertEqual((await lead.event())["ticket_id"], "already-running")
                 worker = await asyncio.create_subprocess_exec(
                     BUN, str(Path(__file__).with_name("ts") / "codex-worker.ts"),
-                    "--actor", "B", "--broker", url, "--token-file", str(keys / "B.token"),
+                    "--actor", "B", "--broker", url, "--token-file", str(files["B"]),
                     "--cwd", str(root), "--codex", str(mock), "--timeout", "10",
                     "--thread-file", str(root / "B.thread"))
                 stack.push_async_callback(stop, worker)
@@ -226,11 +253,8 @@ for line in sys.stdin:
     async def test_coordinator_workers(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            args = [*BROKER, "init", "--keys", str(root / "keys")]
-            for worker in ACTORS[1:]:
-                args.extend(("--worker", worker))
-            subprocess.run(args, check=True)
-            files = {actor: root / "keys" / f"{actor}.token" for actor in ACTORS}
+            coordinator = self.coordinator
+            files = write_keys(root / "keys", coordinator, WORKERS)
             keys = {a: f.read_text().strip() for a, f in files.items()}
             path = root / "test.sqlite3"
             database = TestDatabase(root)
@@ -249,7 +273,8 @@ for line in sys.stdin:
 
             async def serve(stack):
                 process = await asyncio.create_subprocess_exec(
-                    *BROKER, "serve", "--keys", str(root / "keys"), "--database-url-file", str(database.file),
+                    *BROKER, "serve", "--keys", str(root / "keys"), "--coordinator", coordinator,
+                    "--database-url-file", str(database.file),
                     "--port", "0", stdout=asyncio.subprocess.PIPE)
                 stack.push_async_callback(stop, process)
                 line = (await asyncio.wait_for(process.stdout.readline(), 5)).decode().strip()
@@ -258,7 +283,7 @@ for line in sys.stdin:
 
             async with AsyncExitStack() as stack:
                 url = await serve(stack)
-                a, b = await asyncio.gather(*(Peer.launch(role, url, files[role], stack) for role in ("A", "B")))
+                a, b = await asyncio.gather(*(Peer.launch(actor, url, files[actor], stack) for actor in (coordinator, "B")))
                 self.assertEqual({x["name"] for x in (await b.rpc("tools/list", {}))["tools"]},
                                  {"list_tasks","get_task","claim_task","finish_task","reply"})
                 await a.tool("assign_task", id="one", worker="B", body="Review document")
@@ -271,7 +296,7 @@ for line in sys.stdin:
                 self.assertEqual((await c.event())["ticket_id"], "legacy")
                 self.assertEqual((await c.event())["ticket_id"], "two")
                 workers = (await a.tool("list_workers"))["workers"]
-                self.assertEqual({w["id"] for w in workers}, set(ACTORS[1:]))
+                self.assertEqual({w["id"] for w in workers}, set(WORKERS))
                 self.assertFalse(next(w["online"] for w in workers if w["id"] == "docs-3"))
                 with self.assertRaisesRegex(ValueError, "400"):
                     await a.tool("assign_task", id="unknown", worker="missing", body="Unknown")
@@ -304,15 +329,15 @@ for line in sys.stdin:
                         await http.ws_connect(url+"/v1/events", headers={"Authorization": "Bearer "+keys["B"],
                                                                          "X-Ticket-Session": str(uuid.uuid4())})
                     self.assertEqual(caught.exception.status, 409)
-                await reset_sessions(url, keys["A"], "review-4")
+                await reset_sessions(url, keys[coordinator], "review-4")
 
             # A new broker and new stdio processes, using only the database left behind.
             async with AsyncExitStack() as stack:
                 url = await serve(stack)
                 # Pins survive restarts; the new processes have new sessions, so the owner resets them.
                 # B's old session was running "one": the reset fails it, since that session is gone.
-                await reset_sessions(url, keys["A"], "A", "B")
-                a, b = await asyncio.gather(*(Peer.launch(role, url, files[role], stack) for role in ("A","B")))
+                await reset_sessions(url, keys[coordinator], coordinator, "B")
+                a, b = await asyncio.gather(*(Peer.launch(actor, url, files[actor], stack) for actor in (coordinator, "B")))
                 self.assertEqual([(await a.event())["ticket_id"] for _ in range(2)], ["one", "two"])
                 self.assertEqual((await a.tool("get_task", id="two"))["result"], "Missing input")
                 await a.tool("ack_result", id="two")
@@ -328,8 +353,8 @@ for line in sys.stdin:
                 self.assertEqual(tickets["legacy"]["status"], "queued")
                 if CODE_MODE:
                     await a.close()
-                    await reset_sessions(url, keys["A"], "A")
-                    lead = await Peer.launch("A", url, files["A"], stack, code_mode=True)
+                    await reset_sessions(url, keys[coordinator], coordinator)
+                    lead = await Peer.launch(coordinator, url, files[coordinator], stack, code_mode=True)
                     worker = await Peer.launch("review-4", url, files["review-4"], stack, code_mode=True)
                     tools = await worker.rpc("tools/list", {})
                     self.assertEqual({tool["name"] for tool in tools["tools"]}, {"search_tools", "execute"})
@@ -361,4 +386,10 @@ for line in sys.stdin:
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--coordinator", default=DEFAULT_COORDINATOR,
+                        type=lambda value: coordinator_id(value, WORKERS),
+                        help=f"broker coordinator actor ID (default: {DEFAULT_COORDINATOR})")
+    args, remaining = parser.parse_known_args()
+    RoundTrip.coordinator = args.coordinator
+    unittest.main(argv=[sys.argv[0], *remaining], verbosity=2)

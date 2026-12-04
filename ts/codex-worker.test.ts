@@ -694,3 +694,38 @@ describe("codex worker", () => {
     }, 30000);
   });
 });
+
+describe("codex worker role check (GET /v1/me)", () => {
+  test("refuses to start when the broker says this key is the coordinator", async () => {
+    const { broker, start } = setup();
+    broker.me = { json: { actor: "B", coordinator: "B", label: "master", role: "coordinator" } };
+    const { worker, stderr } = start();
+    expect(await worker.exited).not.toBe(0);
+    expect(await stderr()).toContain("B is the broker's coordinator; a Codex worker must run as a worker");
+    expect(broker.connections).toHaveLength(0);
+    expect(broker.upgrades).toHaveLength(0);
+    // Only the bearer key and actor are sent: no session id, so nothing is pinned.
+    expect(broker.meCalls[0]).toEqual({ authorization: "Bearer test-token-B", "x-ticket-actor": "B" });
+  }, 30000);
+
+  test("an older broker without /v1/me means coordinator A: actor A is refused, others start", async () => {
+    const { broker, dir, start } = setup();
+    writeFileSync(join(dir, "A.token"), "test-token-A\n");
+    const refused = start(30, { args: ["--actor", "A", "--token-file", join(dir, "A.token")] });
+    expect(await refused.worker.exited).not.toBe(0);
+    expect(await refused.stderr()).toContain("A is the broker's coordinator");
+    expect(broker.meCalls).toHaveLength(1);
+    start();
+    await broker.connected();
+    expect(broker.connections[0].headers["x-ticket-actor"]).toBe("B");
+  }, 30000);
+
+  test("a worker named master-codex runs when master is the coordinator", async () => {
+    const { broker, dir, start } = setup();
+    writeFileSync(join(dir, "master-codex.token"), "test-token-mc\n");
+    broker.me = { json: { actor: "master-codex", coordinator: "master", label: "master", role: "worker" } };
+    start(30, { args: ["--actor", "master-codex", "--token-file", join(dir, "master-codex.token")] });
+    await broker.connected();
+    expect(broker.connections[0].headers["x-ticket-actor"]).toBe("master-codex");
+  }, 30000);
+});

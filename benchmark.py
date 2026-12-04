@@ -1,4 +1,7 @@
-"""Compare the two real brokers over the same MCP stdio watchers and SQLite fixture."""
+"""Compare the brokers over the same MCP stdio watchers and ticket fixture.
+
+The TypeScript broker needs TEST_DATABASE_URL to create a throwaway PostgreSQL database.
+"""
 import argparse
 import asyncio
 import json
@@ -10,9 +13,7 @@ import time
 from contextlib import AsyncExitStack
 from pathlib import Path
 
-import aiohttp
-
-from smoke_test import Peer, stop
+from smoke_test import DEFAULT_COORDINATOR, Peer, TestDatabase, coordinator_id, stop, write_keys
 
 ROOT = Path(__file__).resolve().parent
 WORKERS = ("B", "C", "D", "E")
@@ -28,7 +29,7 @@ def seed(path):
                          ((f"old-{i}",) for i in range(100_000)))
 
 
-async def scenario(command, mode, fanout, iterations):
+async def scenario(command, mode, fanout, iterations, coordinator, *, postgres):
     code_mode = mode == "code"
     with tempfile.TemporaryDirectory() as folder:
         async with AsyncExitStack() as stack:
@@ -36,25 +37,32 @@ async def scenario(command, mode, fanout, iterations):
             path = directory / "tickets.sqlite3"
             keys = directory / "keys"
             seed(path)
-            subprocess.run([*command, "init", "--keys", str(keys),
-                            *(item for worker in WORKERS for item in ("--worker", worker))], check=True)
+            files = write_keys(keys, coordinator, WORKERS)
+            if postgres:
+                database = TestDatabase(directory, bun=command[0])
+                stack.callback(database.drop)
+                database_args = ["--database-url-file", str(database.file)]
+                subprocess.run([*command, "migrate-sqlite", "--db", str(path), *database_args],
+                               check=True, stdout=subprocess.DEVNULL)
+                serve_args = ["--coordinator", coordinator, *database_args]
+            else:
+                serve_args = ["--db", str(path)]
             process = await asyncio.create_subprocess_exec(
-                *command, "serve", "--port", "0", "--keys", str(keys), "--db", str(path),
+                *command, "serve", "--port", "0", "--keys", str(keys), *serve_args,
                 stdout=asyncio.subprocess.PIPE)
             stack.push_async_callback(stop, process)
             line = (await asyncio.wait_for(process.stdout.readline(), 10)).decode().strip()
             if not line.startswith("Listening on "):
                 raise RuntimeError("Broker did not start")
             url = "http://" + line.removeprefix("Listening on ")
-            a = await Peer.launch("A", url, keys / "A.token", stack, code_mode=code_mode)
-            workers = {id: await Peer.launch(id, url, keys / f"{id}.token", stack) for id in WORKERS}
-            http = await stack.enter_async_context(aiohttp.ClientSession())
-            headers = {"Authorization": "Bearer " + (keys / "A.token").read_text().strip()}
+            lead = await Peer.launch(coordinator, url, files[coordinator], stack, code_mode=code_mode)
+            workers = {actor: await Peer.launch(actor, url, files[actor], stack) for actor in WORKERS}
 
             async def coordinator_request(tool, payload):
-                async with http.post(url + "/v1/tools/" + tool, json=payload, headers=headers) as response:
-                    response.raise_for_status()
-                    return await response.json()
+                if code_mode:
+                    result = await lead.tool("execute", code=f"ticket.call({json.dumps(tool)}, {json.dumps(payload)});")
+                    return result["results"][0]["result"]
+                return await lead.tool(tool, **payload)
 
             async def wait_for_workers():
                 for _ in range(100):
@@ -73,12 +81,12 @@ async def scenario(command, mode, fanout, iterations):
                     source = f'for (const task of {json.dumps(tickets)}) ticket.call("assign_task", task);'
                 start = time.perf_counter()
                 if code_mode:
-                    await a.tool("execute", code=source)
+                    await lead.tool("execute", code=source)
                 elif mode == "parallel":
-                    await asyncio.gather(*(a.tool("assign_task", **task) for task in tickets))
+                    await asyncio.gather(*(lead.tool("assign_task", **task) for task in tickets))
                 else:
                     for task in tickets:
-                        await a.tool("assign_task", **task)
+                        await lead.tool("assign_task", **task)
 
                 async def check_worker(name, peer):
                     expected = [t["id"] for t in tickets if t["worker"] == name]
@@ -93,7 +101,7 @@ async def scenario(command, mode, fanout, iterations):
                     peer = workers[t["worker"]]
                     await peer.tool("claim_task", id=t["id"])
                     await peer.tool("finish_task", id=t["id"], status="done", result="ok")
-                    assert (await a.event())["ticket_id"] == t["id"]
+                    assert (await lead.event())["ticket_id"] == t["id"]
                     await coordinator_request("ack_result", {"id": t["id"]})
             return samples
 
@@ -101,19 +109,22 @@ async def scenario(command, mode, fanout, iterations):
 async def main(args):
     rust = [args.rust]
     typescript = [args.bun, str(ROOT / "ts/broker.ts")]
+    include_rust = args.coordinator == DEFAULT_COORDINATOR
+    if not include_rust:
+        print(f"The Rust broker supports coordinator {DEFAULT_COORDINATOR}; running TypeScript workloads.", flush=True)
     for fanout in (1, 8):
         workloads = [
-            ("Rust direct", rust, "serial"),
-            ("TypeScript direct", typescript, "serial"),
-            ("TypeScript Code Mode", typescript, "code"),
+            ("TypeScript direct", typescript, "serial", True),
+            ("TypeScript Code Mode", typescript, "code", True),
         ]
+        if include_rust:
+            workloads.insert(0, ("Rust direct", rust, "serial", False))
         if fanout > 1:
-            workloads.extend([
-                ("Rust direct parallel", rust, "parallel"),
-                ("TypeScript direct parallel", typescript, "parallel"),
-            ])
-        for name, command, mode in workloads:
-            samples = await scenario(command, mode, fanout, args.samples)
+            if include_rust:
+                workloads.append(("Rust direct parallel", rust, "parallel", False))
+            workloads.append(("TypeScript direct parallel", typescript, "parallel", True))
+        for name, command, mode, postgres in workloads:
+            samples = await scenario(command, mode, fanout, args.samples, args.coordinator, postgres=postgres)
             print(f"{fanout} ticket(s) · {name:26s} · p50 {statistics.median(samples):6.2f} ms "
                   f"· p95 {statistics.quantiles(samples, n=20)[18]:6.2f} ms", flush=True)
 
@@ -123,6 +134,9 @@ if __name__ == "__main__":
     parser.add_argument("--rust", default=str(ROOT / "target/release/ticket-broker"))
     parser.add_argument("--bun", default="bun")
     parser.add_argument("--samples", type=int, default=120)
+    parser.add_argument("--coordinator", default=DEFAULT_COORDINATOR,
+                        type=lambda value: coordinator_id(value, WORKERS),
+                        help=f"broker coordinator actor ID (default: {DEFAULT_COORDINATOR})")
     args = parser.parse_args()
     if args.samples < 20:
         parser.error("--samples must be at least 20")

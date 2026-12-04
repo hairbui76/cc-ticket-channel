@@ -26,6 +26,8 @@ services:
       TICKET_PUBLIC_URL: "${TICKET_PUBLIC_URL:-}"
       # Optional name the dashboard and /mcp instructions show for coordinator A (default "A").
       TICKET_COORDINATOR_LABEL: "${TICKET_COORDINATOR_LABEL:-}"
+      # Optional coordinator actor ID (default "A"); data/keys/<ID>.token must exist.
+      TICKET_COORDINATOR: "${TICKET_COORDINATOR:-}"
     depends_on:
       db:
         condition: service_healthy

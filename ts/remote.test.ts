@@ -2,9 +2,10 @@
 // Each run starts the real broker as a subprocess on a free port, on a throwaway PostgreSQL database.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { provision } from "./auth";
 import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-remote-"));
@@ -48,7 +49,9 @@ afterAll(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 // One session per actor: every test starts with no pins, as if the owner pressed Reset session.
-beforeEach(async () => { for (const actor of ["A", "B", "C"]) await resetSession(actor); });
+// The coordinator-master tests swap in their own broker and actors (see the end of this file).
+let actorsToReset = ["A", "B", "C"];
+beforeEach(async () => { for (const actor of actorsToReset) await resetSession(actor); });
 
 let rpcId = 0;
 async function mcp(token: string | undefined, method: string, params?: unknown, extra: Record<string, string> = {}) {
@@ -492,5 +495,167 @@ describe("OAuth", () => {
     const dashboard = await fetch(base + "/api/session", { method: "POST",
       headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.A }) });
     expect(dashboard.status).toBe(429);
+  });
+});
+
+describe("coordinator master (serve --coordinator master)", () => {
+  const mdir = mkdtempSync(join(tmpdir(), "ticket-master-"));
+  const mkeys = join(mdir, "keys");
+  let mdb = "";
+  let master: Awaited<ReturnType<typeof startBroker>> | undefined;
+  let saved: { base: string; tokens: Record<string, string>; cookie: string } | undefined;
+  const v1 = (actor: string, session: string | null = sessionOf(actor)) => ({
+    authorization: "Bearer " + tokens[actor], "content-type": "application/json", ...(session ? { "x-ticket-session": session } : {}) });
+  const sessions: Record<string, string> = {};
+  const sessionOf = (actor: string) => (sessions[actor] ??= crypto.randomUUID());
+  async function tool(actor: string, name: string, args: unknown = {}) {
+    const r = await fetch(`${base}/v1/tools/${name}`, { method: "POST", headers: v1(actor), body: JSON.stringify(args) });
+    return { status: r.status, data: await r.json() as any };
+  }
+  const dashboard = async (path: string, init: RequestInit = {}) => {
+    const r = await fetch(base + path, { ...init, headers: { cookie, "x-ticket-dashboard": "1", "content-type": "application/json", ...init.headers } });
+    return { status: r.status, data: await r.json() as any };
+  };
+
+  beforeAll(async () => {
+    provision(mkeys, ["B", "master-codex"], false, "master");
+    mdb = await createTestDatabase("master");
+    saved = { base, tokens, cookie };
+    master = await startBroker(mkeys, mdb, mdir, ["--public-url", "{base}", "--coordinator", "master"]);
+    base = master.base;
+    tokens = Object.fromEntries(["master", "B", "master-codex"].map(a => [a, readFileSync(join(mkeys, a + ".token"), "utf-8").trim()]));
+    const signIn = await fetch(base + "/api/session", { method: "POST",
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.master }) });
+    expect(signIn.status).toBe(200);
+    cookie = signIn.headers.get("set-cookie")!.split(";")[0];
+    actorsToReset = ["master", "B", "master-codex"];
+  });
+  afterAll(async () => {
+    await master?.stop();
+    if (mdb) await dropTestDatabase(mdb);
+    rmSync(mdir, { recursive: true, force: true });
+    if (saved) ({ base, tokens, cookie } = saved);
+    actorsToReset = ["A", "B", "C"];
+  });
+  beforeEach(() => { for (const actor of Object.keys(sessions)) delete sessions[actor]; });
+
+  test("starts with master.token and no A.token; the default coordinator A then fails; TICKET_COORDINATOR works", async () => {
+    expect(existsSync(join(mkeys, "A.token"))).toBe(false);
+    expect(existsSync(join(mkeys, "master.token"))).toBe(true);
+    await expect(startBroker(mkeys, mdb, mdir)).rejects.toThrow("Broker did not start");
+    await expect(startBroker(mkeys, mdb, mdir, ["--coordinator", "B", "--coordinator-label", "master-codex"])).rejects.toThrow("Broker did not start");
+    const viaEnv = await startBroker(mkeys, mdb, mdir, [], { TICKET_COORDINATOR: "master" });
+    try {
+      expect(await (await fetch(viaEnv.base + "/api/info")).json()).toEqual({ coordinator: { actor: "master", label: "master" } });
+    } finally { await viaEnv.stop(); }
+    expect(await (await fetch(base + "/api/info")).json()).toEqual({ coordinator: { actor: "master", label: "master" } });
+  });
+
+  test("init and add-worker take --coordinator or TICKET_COORDINATOR", () => {
+    const run = (args: string[], env: Record<string, string> = {}) => Bun.spawnSync(["bun", "ts/broker.ts", ...args], { cwd: root,
+      env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_"))), ...env } });
+    const flag = join(mdir, "init-flag");
+    expect(run(["init", "--keys", flag, "--coordinator", "master", "--worker", "B"]).exitCode).toBe(0);
+    expect(["master.token", "B.token"].every(name => existsSync(join(flag, name)))).toBe(true);
+    expect(existsSync(join(flag, "A.token"))).toBe(false);
+    // add-worker needs the coordinator's token: without --coordinator it looks for A.token.
+    expect(run(["add-worker", "--keys", flag, "--worker", "C"]).exitCode).not.toBe(0);
+    expect(run(["add-worker", "--keys", flag, "--worker", "C"], { TICKET_COORDINATOR: "master" }).exitCode).toBe(0);
+    expect(existsSync(join(flag, "C.token"))).toBe(true);
+    const viaEnv = join(mdir, "init-env");
+    expect(run(["init", "--keys", viaEnv, "--worker", "B"], { TICKET_COORDINATOR: "master" }).exitCode).toBe(0);
+    expect(existsSync(join(viaEnv, "master.token"))).toBe(true);
+    expect(run(["init", "--keys", join(mdir, "init-bad"), "--coordinator", "bad id", "--worker", "B"]).exitCode).not.toBe(0);
+  });
+
+  test("GET /v1/me for the coordinator and workers, without a session or a pin", async () => {
+    const me = async (actor: string, extra: Record<string, string> = {}) => {
+      const r = await fetch(base + "/v1/me", { headers: { authorization: "Bearer " + tokens[actor], ...extra } });
+      return { status: r.status, data: await r.json() as any };
+    };
+    expect(await me("master")).toEqual({ status: 200, data: { actor: "master", coordinator: "master", label: "master", role: "coordinator" } });
+    expect(await me("B")).toEqual({ status: 200, data: { actor: "B", coordinator: "master", label: "master", role: "worker" } });
+    expect((await me("master-codex")).data.role).toBe("worker");
+    expect((await me("B", { "x-ticket-actor": "master" })).status).toBe(403);
+    expect((await fetch(base + "/v1/me")).status).toBe(401);
+    expect((await fetch(base + "/v1/me", { method: "POST", headers: { authorization: "Bearer " + tokens.B } })).status).toBe(405);
+    expect((await dashboard("/api/sessions")).data).toEqual([]);
+  });
+
+  test("assign, result push, ack and notes run through master; list_workers excludes master; master-codex is a worker", async () => {
+    const workers = await tool("master", "list_workers");
+    expect(workers.data.workers.map((w: any) => w.id)).toEqual(["B", "master-codex"]);
+    // The coordinator's watcher receives results.
+    const ws = new WebSocket(base.replace("http", "ws") + "/v1/events", { headers: v1("master") } as any);
+    const events: any[] = [];
+    ws.onmessage = e => events.push(JSON.parse(String(e.data)));
+    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+    expect((await tool("master", "assign_task", { id: "m-1", worker: "B", body: "hello" })).status).toBe(200);
+    expect((await tool("master", "assign_task", { id: "m-2", worker: "master-codex", body: "codex work" })).status).toBe(200);
+    expect((await tool("master", "assign_task", { id: "m-3", worker: "master", body: "self" })).status).toBe(400);
+    expect((await tool("B", "claim_task", { id: "m-1" })).data.claimed_now).toBe(true);
+    expect((await tool("B", "finish_task", { id: "m-1", status: "done", result: "hi" })).status).toBe(200);
+    expect((await tool("master-codex", "claim_task", { id: "m-2" })).data.claimed_now).toBe(true);
+    const deadline = Date.now() + 5000;
+    while (!events.some(e => e.id === "m-1" && e.kind === "result") && Date.now() < deadline) await Bun.sleep(25);
+    expect(events.find(e => e.id === "m-1" && e.kind === "result")).toMatchObject({ worker: "B", status: "done" });
+    ws.close();
+    expect((await tool("master", "ack_result", { id: "m-1" })).data.acknowledged).toBe(1);
+    // Operator chat to a worker leaves a note in master's conversation.
+    const sent = await dashboard("/api/messages", { method: "POST", body: JSON.stringify({ peer: "B", body: "thanks" }) });
+    expect(sent.data.note).toMatchObject({ peer: "master", kind: "note", body: "Operator messaged B: thanks" });
+    const conversations = (await dashboard("/api/conversations")).data.map((c: any) => c.peer);
+    expect(conversations).toEqual(["master", "B", "master-codex"]);
+    expect((await dashboard("/api/overview")).data.workers.map((w: any) => w.id)).toEqual(["B", "master-codex"]);
+    // The dashboard assigns as master and audits as the operator.
+    const viaDashboard = await dashboard("/api/tickets", { method: "POST", body: JSON.stringify({ id: "m-4", worker: "B", body: "x" }) });
+    expect(viaDashboard.status).toBe(200);
+  });
+
+  test("worker keys cannot act as the coordinator", async () => {
+    for (const actor of ["B", "master-codex"]) {
+      expect((await tool(actor, "assign_task", { id: `w-${actor}`, worker: "B", body: "x" })).status).toBe(403);
+      expect((await tool(actor, "list_workers")).status).toBe(403);
+      // ack_result is coordinator-only; a worker cannot even see another worker's ticket (403 or 404).
+      expect([403, 404]).toContain((await tool(actor, "ack_result", { id: "m-1" })).status);
+    }
+    const spoof = await fetch(`${base}/v1/tools/list_workers`, { method: "POST", body: "{}",
+      headers: { ...v1("B"), "x-ticket-actor": "master" } });
+    expect(spoof.status).toBe(403);
+    const tools = async (token: string) => ((await (await mcp(token, "tools/list")).json()) as any).result.tools.map((t: any) => t.name);
+    await resetSession("master"); await resetSession("B");
+    expect(await tools(tokens.master)).toContain("assign_task");
+    expect(await tools(tokens.B)).not.toContain("assign_task");
+    expect(((await (await mcp(tokens.master, "initialize", {})).json()) as any).result.instructions)
+      .toStartWith("You are coordinator master of a ticket broker.");
+  });
+
+  test("dashboard sign-in accepts only master's key", async () => {
+    for (const token of [tokens.B, tokens["master-codex"]]) {
+      const r = await fetch(base + "/api/session", { method: "POST",
+        headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token }) });
+      expect(r.status).toBe(401);
+    }
+    const ok = await fetch(base + "/api/session", { method: "POST",
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.master }) });
+    expect(await ok.json()).toEqual({ actor: "master", label: "master" });
+    expect((await dashboard("/api/me")).data).toEqual({ actor: "master", label: "master" });
+  });
+
+  test("the /mcp OAuth flow works for master and keeps master-codex a worker", async () => {
+    const client = await (await register()).json() as any;
+    const { html } = await consentForm(authorizeUrl(client.client_id, pkce().challenge));
+    expect(html).toContain("<code>master.token</code>");
+    const g = await grant(tokens.master);
+    const listed = await (await mcp(g.access_token, "tools/list")).json() as any;
+    expect(listed.result.tools.map((t: any) => t.name)).toContain("assign_task");
+    const workers = await call(g.access_token, "list_workers");
+    expect(workers.structuredContent.workers.map((w: any) => w.id)).toEqual(["B", "master-codex"]);
+    const pin = (await dashboard("/api/sessions")).data.find((s: any) => s.actor === "master");
+    expect(pin.kind).toBe("mcp");
+    const codex = await grant(tokens["master-codex"]);
+    const codexTools = await (await mcp(codex.access_token, "tools/list")).json() as any;
+    expect(codexTools.result.tools.map((t: any) => t.name)).toContain("claim_task");
+    expect(codexTools.result.tools.map((t: any) => t.name)).not.toContain("assign_task");
   });
 });

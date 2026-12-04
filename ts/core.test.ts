@@ -285,3 +285,57 @@ describe("/mcp presence", () => {
     await broker.resetSession("F");
   });
 });
+
+describe("configured coordinator", () => {
+  test("Auth carries the coordinator ID; its token must exist; errors name it", async () => {
+    const { coordinatorId, coordinatorLabel } = await import("./auth");
+    const { instructions, toolsFor } = await import("./mcp");
+    const masterKeys = join(dir, "master-keys");
+    provision(masterKeys, ["B", "master-codex"], false, "master");
+    expect(() => new Auth(masterKeys)).toThrow("Configure coordinator A and at least one worker with distinct IDs");
+    const master = new Auth(masterKeys, undefined, "master");
+    expect(master.coordinator).toBe("master");
+    expect([master.roleOf("master"), master.roleOf("B"), master.roleOf("master-codex")]).toEqual(["coordinator", "worker", "worker"]);
+    expect(new Auth(keys).coordinator).toBe("A");
+    expect(() => new Auth(masterKeys, undefined, "nobody")).toThrow("Configure coordinator nobody");
+    expect(() => coordinatorId("bad id")).toThrow("--coordinator expects an actor ID");
+    expect(coordinatorId(undefined)).toBe("A");
+    expect(coordinatorId(" master ")).toBe("master");
+    // The label defaults to the coordinator ID and must not name another actor.
+    expect(coordinatorLabel(undefined, master.actors, "master")).toBe("master");
+    expect(coordinatorLabel("Boss", master.actors, "master")).toBe("Boss");
+    expect(() => coordinatorLabel("master-codex", master.actors, "master")).toThrow("must not be another actor's ID");
+    // Adding a worker needs the coordinator's token, whatever its name.
+    expect(() => provision(masterKeys, ["C"], true)).toThrow();
+    provision(masterKeys, ["C"], true, "master");
+    // Tool sets and instructions follow the configured coordinator; roles are never actor IDs.
+    expect(toolsFor("master", "master").map(t => t.name)).toContain("assign_task");
+    expect(toolsFor("A", "master").map(t => t.name)).not.toContain("assign_task");
+    expect(toolsFor("master-codex", "master").map(t => t.name)).toContain("claim_task");
+    expect(instructions("master", { coordinator: "master", label: "master" })).toStartWith("You are coordinator master of a ticket broker.");
+    expect(instructions("master", { coordinator: "master", label: "Boss" })).toStartWith("You are coordinator Boss (actor master) of a ticket broker.");
+    expect(instructions("A")).toStartWith("You are coordinator A of a ticket broker.");
+    expect(instructions("B", { coordinator: "master", label: "master" })).toStartWith("You are worker B");
+  });
+
+  test("the broker routes by the configured coordinator: workers list, results, notes, tools", async () => {
+    const masterKeys = join(dir, "master-keys-2");
+    provision(masterKeys, ["B", "master-codex"], false, "master");
+    const broker = new Broker(sql, new Auth(masterKeys, undefined, "master"));
+    expect(broker.workers).toEqual(["B", "master-codex"]);
+    const ws = fakeSocket("master");
+    broker.connected.set("master", ws as any);
+    await broker.opened(ws as any);
+    const id = `cfg-${crypto.randomUUID().slice(0, 8)}`;
+    await broker.dispatch({ actor: "master", session: ws.data.session }, "assign_task", { id, worker: "master-codex", body: "x" });
+    await expect(broker.dispatch({ actor: "B" }, "assign_task", { id: id + "-b", worker: "master-codex", body: "x" })).rejects.toThrow();
+    await broker.dispatch({ actor: "master-codex" }, "claim_task", { id });
+    await broker.dispatch({ actor: "master-codex" }, "finish_task", { id, status: "done", result: "ok" });
+    await until(() => ws.sent.some(e => e.id === id && e.kind === "result"), "result pushed to master");
+    const { note } = await broker.operatorMessage("master-codex", "hi", null);
+    expect(note).toMatchObject({ peer: "master", kind: "note" });
+    expect((await broker.operatorMessage("master", "hello", null)).note).toBeNull();
+    ws.close(1000);
+    await broker.closed(ws as any);
+  });
+});

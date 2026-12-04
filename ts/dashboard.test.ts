@@ -7,15 +7,14 @@ import { join } from "node:path";
 
 const root = join(import.meta.dir, "..");
 const dashboard = join(root, "dashboard");
-const TOKEN = "test-a-token";
+const TOKEN = "test-coordinator-token";
 let base = "";
 let cookie = "";
 let server: ReturnType<typeof Bun.spawn> | undefined;
 
 beforeAll(async () => {
-  server = Bun.spawn(["bun", "dashboard/dev/mock-server.mjs", "--port", "0", "--token", TOKEN, "--no-simulate",
-    "--coordinator-label", "master"],
-    { cwd: root, stdout: "pipe", stderr: "inherit" });
+  server = Bun.spawn(["bun", "dashboard/dev/mock-server.mjs", "--port", "0", "--token", TOKEN, "--no-simulate"],
+    { cwd: root, env: { ...process.env, MOCK_COORDINATOR: "master", TICKET_COORDINATOR_LABEL: "" }, stdout: "pipe", stderr: "inherit" });
   const reader = (server.stdout as ReadableStream<Uint8Array>).getReader();
   let text = "";
   while (!text.includes("\n")) {
@@ -274,18 +273,22 @@ describe("static UI", () => {
   });
 
   test("the coordinator is shown by its label everywhere in the UI", () => {
-    // One helper names actors; A stays the ID in every request and comparison.
-    expect(app).toContain("const name = id => displayName(id, state.me.label);");
+    expect(app).toContain("const name = id => displayName(id, state.me.actor, state.me.label);");
     for (const use of ['$("actor").textContent = name(me.actor)', "name(conversation.peer)", "`${name(peer)} (coordinator)`",
-      'h("span", { class: "worker-name", text: name(id) })', 'h("td", { text: name(event.actor) })', "by ${name(event.actor)}", "Note to ${name(\"A\")}",
-      "name(message.sender)", "text: name(a)", "${name(\"A\")} also gets a note", "Talk to coordinator ${name(\"A\")}",
+      'h("span", { class: "worker-name", text: name(id) })', 'h("td", { text: name(event.actor) })', "by ${name(event.actor)}", "Note to ${name(state.me.actor)}",
+      "name(message.sender)", "text: name(a)", "${name(state.me.actor)} also gets a note", "Talk to coordinator ${name(state.me.actor)}",
       "coordinator ${state.me.label}", "setCoordinator(info?.coordinator)"]) {
       expect(app.includes(use) ? use : `missing: ${use}`).toBe(use);
     }
     // No user-facing text names "A" literally any more.
     expect(app).not.toMatch(/"[^"]*\bA (also|got|gets)\b[^"]*"|coordinator A\b|A token|\(A\) token|"A \(coordinator\)"/);
-    expect(index).toContain('coordinator <strong class="coordinator-name">A</strong>');
-    expect(index).not.toContain(">A token<");
+  });
+
+  test("app.js and logic.js never compare an actor to the default coordinator literal", () => {
+    const comparison = /[!=]={1,2}\s*["'`]A["'`]|["'`]A["'`]\s*[!=]={1,2}/;
+    for (const file of ["app.js", "logic.js"]) {
+      expect(readFileSync(join(dashboard, file), "utf8")).not.toMatch(comparison);
+    }
   });
 
   test("worker cards: same size, same sections in the same order, aligned pin box and actions", () => {
@@ -410,7 +413,7 @@ describe("static UI", () => {
     // Tag: live or last client, else the pin's kind, else inferred from the id.
     expect(logic.actorTag("B", { client: "codex-worker" }, null)).toEqual({ tag: "codex", inferred: false });
     expect(logic.actorTag("C", { client: "claude-channel" }, null)).toEqual({ tag: "claude", inferred: false });
-    expect(logic.actorTag("A", { client: "mcp" }, null)).toEqual({ tag: "mcp", inferred: false });
+    expect(logic.actorTag("master", { client: "mcp" }, null)).toEqual({ tag: "mcp", inferred: false });
     expect(logic.actorTag("x", { client: null }, { kind: "codex" })).toEqual({ tag: "codex", inferred: false });
     expect(logic.actorTag("x", { client: "unknown", session: { kind: "mcp" } }, null)).toEqual({ tag: "mcp", inferred: false });
     expect(logic.actorTag("x", { client: null }, { kind: "channel" })).toEqual({ tag: "claude", inferred: false });
@@ -424,21 +427,21 @@ describe("static UI", () => {
     expect(logic.quotaOf({ windows: [], spend: { used_usd: 80, limit_usd: 50 } })).toBe(100);
     expect(logic.quotaOf({ windows: [], spend: { used_usd: 3, limit_usd: null } })).toBeNull();
     expect(logic.quotaOf(null)).toBeNull();
-    const e = (id: string, tag: string, quota: number | null, coordinator = false) => ({ id, name: id === "A" ? "master" : id, tag, quota, coordinator });
-    const entries = [e("A", "mcp", 10, true), e("zeta", "claude", null), e("B", "codex", 42), e("C", "claude", 93),
-      e("docs-3", "claude", 12), e("review-4", "codex", null), e("mx", "mcp", 50), e("alpha", "claude", 12)];
-    const ids = (filter: string, sort: string) => logic.arrangeWorkers(entries, filter, sort).map((x: any) => x.id);
+    const e = (id: string, tag: string, quota: number | null) => ({ id, name: id, tag, quota });
+    const entries = [e("master-codex", "codex", null), e("zeta", "claude", null), e("B", "codex", 42), e("C", "claude", 93),
+      e("docs-3", "claude", 12), e("master", "mcp", 10), e("mx", "mcp", 50), e("alpha", "claude", 12)];
+    const ids = (filter: string, sort: string) => logic.arrangeWorkers(entries, "master", filter, sort).map((x: any) => x.id);
     // Tag: Claude, Codex, then MCP; by quota (no data last) and then name; the coordinator first.
-    expect(ids("all", "tag")).toEqual(["A", "C", "alpha", "docs-3", "zeta", "B", "review-4", "mx"]);
-    expect(ids("all", "quota-desc")).toEqual(["A", "C", "mx", "B", "alpha", "docs-3", "review-4", "zeta"]);
-    expect(ids("all", "quota-asc")).toEqual(["A", "alpha", "docs-3", "B", "mx", "C", "review-4", "zeta"]);
-    expect(ids("all", "name")).toEqual(["A", "alpha", "B", "C", "docs-3", "mx", "review-4", "zeta"]);
+    expect(ids("all", "tag")).toEqual(["master", "C", "alpha", "docs-3", "zeta", "B", "master-codex", "mx"]);
+    expect(ids("all", "quota-desc")).toEqual(["master", "C", "mx", "B", "alpha", "docs-3", "master-codex", "zeta"]);
+    expect(ids("all", "quota-asc")).toEqual(["master", "alpha", "docs-3", "B", "mx", "C", "master-codex", "zeta"]);
+    expect(ids("all", "name")).toEqual(["master", "alpha", "B", "C", "docs-3", "master-codex", "mx", "zeta"]);
     // A filter that excludes the coordinator's tag hides it; MCP actors show only under All.
     expect(ids("claude", "tag")).toEqual(["C", "alpha", "docs-3", "zeta"]);
-    expect(ids("codex", "name")).toEqual(["B", "review-4"]);
-    expect(ids("codex", "bogus")).toEqual(["B", "review-4"]);
-    const claudeCoordinator = entries.map(x => x.coordinator ? { ...x, tag: "claude" } : x);
-    expect(logic.arrangeWorkers(claudeCoordinator, "claude", "quota-asc").map((x: any) => x.id)).toEqual(["A", "alpha", "docs-3", "C", "zeta"]);
+    expect(ids("codex", "name")).toEqual(["B", "master-codex"]);
+    expect(ids("codex", "bogus")).toEqual(["B", "master-codex"]);
+    const claudeCoordinator = entries.map(x => x.id === "master" ? { ...x, tag: "claude" } : x);
+    expect(logic.arrangeWorkers(claudeCoordinator, "master", "claude", "quota-asc").map((x: any) => x.id)).toEqual(["master", "alpha", "docs-3", "C", "zeta"]);
     expect(logic.tagCounts(entries)).toEqual({ all: 8, claude: 4, codex: 2 });
     expect([null, "claude", "codex", "mcp", "all"].map(logic.workerFilter)).toEqual(["all", "claude", "codex", "all", "all"]);
     expect([null, "tag", "quota-desc", "quota-asc", "name", "x"].map(logic.workerSort)).toEqual(["tag", "tag", "quota-desc", "quota-asc", "name", "tag"]);
@@ -458,7 +461,7 @@ describe("static UI", () => {
     // Persisted with try/catch; the arrangement comes from logic.js.
     expect(app).toContain('function readSetting(key) { try { return localStorage.getItem(key); } catch { return null; } }');
     expect(app).toContain("try { localStorage.setItem(key, value); } catch");
-    expect(app).toContain("arrangeWorkers(entries, workersView.filter, workersView.sort)");
+    expect(app).toContain("arrangeWorkers(entries, state.me.actor, workersView.filter, workersView.sort)");
     expect(app).toContain('"aria-pressed": String(workersView.filter === value)');
     // Live re-renders keep the scroll position and refocus the same control of the same card.
     expect(app).toContain("keepPlace($(\"worker-cards\"),");
@@ -549,10 +552,11 @@ describe("static UI", () => {
 
   test("logic.js: display names, presence text and theme choice", async () => {
     const logic = await import(join(dashboard, "logic.js"));
-    expect(logic.displayName("A", "master")).toBe("master");
-    expect(logic.displayName("master-codex", "master")).toBe("master-codex");
-    expect(logic.displayName("B", "master")).toBe("B");
-    expect(logic.displayName("A", "")).toBe("A");
+    expect(logic.displayName("master", "master", "Coordinator label")).toBe("Coordinator label");
+    expect(logic.displayName("master-codex", "master", "Coordinator label")).toBe("master-codex");
+    expect(logic.displayName("A", "master", "Coordinator label")).toBe("A");
+    expect(logic.displayName("master", "master", "")).toBe("master");
+    expect(logic.displayName("A", "A", "Coordinator label")).toBe("Coordinator label");
     const relative = (value: string) => `rel(${value})`;
     expect(logic.presenceText({ online: true, client: "mcp", last_seen: "t1" }, relative)).toBe("Active via MCP · seen rel(t1)");
     expect(logic.presenceText({ online: true, client: "codex-worker", last_seen: "t1" }, relative)).toBe("Online via Codex worker");
@@ -577,10 +581,10 @@ describe("authentication", () => {
   test("GET /api/info names the coordinator before sign-in", async () => {
     const info = await call("/api/info", { auth: false });
     expect(info.status).toBe(200);
-    expect(info.data).toEqual({ coordinator: { actor: "A", label: "master" } });
+    expect(info.data).toEqual({ coordinator: { actor: "master", label: "master" } });
   });
 
-  test("rejects calls without a session and tokens other than A", async () => {
+  test("rejects calls without a session and tokens other than the coordinator token", async () => {
     expect((await call("/api/me", { auth: false })).status).toBe(401);
     expect((await call("/api/overview", { auth: false })).data).toEqual({ error: expect.any(String) });
     const wrong = await call("/api/session", { method: "POST", body: { token: "B-token" }, auth: false });
@@ -588,18 +592,18 @@ describe("authentication", () => {
     expect(wrong.data.error).toEqual(expect.any(String));
   });
 
-  test("signs in with the A token and sets a strict HttpOnly cookie", async () => {
+  test("signs in with the coordinator token and sets a strict HttpOnly cookie", async () => {
     const response = await signIn();
-    expect(response.data).toEqual({ actor: "A", label: "master" });
+    expect(response.data).toEqual({ actor: "master", label: "master" });
     const set = response.headers.get("set-cookie")!;
     expect(set).toMatch(/^tc_session=[A-Za-z0-9_-]{40,};/);
     for (const flag of ["HttpOnly", "SameSite=Strict", "Path=/"]) expect(set).toContain(flag);
-    expect((await call("/api/me")).data).toEqual({ actor: "A", label: "master" });
+    expect((await call("/api/me")).data).toEqual({ actor: "master", label: "master" });
   });
 
   test("non-GET calls need the CSRF header", async () => {
     await signIn();
-    const response = await call("/api/messages", { method: "POST", body: { peer: "A", body: "hi" }, csrf: false });
+    const response = await call("/api/messages", { method: "POST", body: { peer: "master", body: "hi" }, csrf: false });
     expect(response.status).toBe(403);
   });
 
@@ -622,7 +626,7 @@ describe("API", () => {
       expect(Object.keys(worker).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session", "usage"]);
       if (worker.session) expectSession(worker.session);
     }
-    expect(data.workers.map((w: Json) => w.id)).not.toContain("A");
+    expect(data.workers.map((w: Json) => w.id)).not.toContain("master");
     for (const item of data.attention) {
       expect(Object.keys(item).sort()).toEqual(["detail", "reason", "ticket_id", "worker"]);
       expect(["failed", "awaiting_ack", "long_running", "worker_offline"]).toContain(item.reason);
@@ -697,48 +701,48 @@ describe("API", () => {
     const ids = page.data.events.map((e: Json) => e.id);
     expect(ids).toEqual([...ids].sort((a: number, b: number) => b - a));
     expect(page.data.next_before_id).toBe(ids.at(-1));
-    for (const e of (await call("/api/events?kind=assigned&actor=A&limit=200")).data.events) expect([e.kind, e.actor]).toEqual(["assigned", "A"]);
+    for (const e of (await call("/api/events?kind=assigned&actor=master&limit=200")).data.events) expect([e.kind, e.actor]).toEqual(["assigned", "master"]);
     for (const e of (await call("/api/events?ticket_id=dashboard-ui")).data.events) expect(e.ticket_id).toBe("dashboard-ui");
   });
 
   test("GET /api/conversations and GET /api/messages", async () => {
     const conversations = (await call("/api/conversations")).data;
-    expect(conversations.map((c: Json) => c.peer)).toEqual(["A", "B", "C", "docs-3", "review-4", "master-codex"]);
+    expect(conversations.map((c: Json) => c.peer)).toEqual(["master", "B", "C", "docs-3", "review-4", "master-codex"]);
     for (const c of conversations) {
       expect(Object.keys(c).sort()).toEqual(["account", "client", "last", "last_seen", "online", "peer", "usage"]);
       expect(iso(c.last_seen)).toBe(true);
       if (c.last) expectMessage(c.last);
     }
     // A works through /mcp (seen 2 minutes ago): active, with client "mcp", and its pin says so.
-    expect(conversations[0]).toMatchObject({ peer: "A", online: true, client: "mcp" });
-    expect((await call("/api/sessions")).data.find((p: Json) => p.actor === "A")).toMatchObject({ kind: "mcp", online: true,
+    expect(conversations[0]).toMatchObject({ peer: "master", online: true, client: "mcp" });
+    expect((await call("/api/sessions")).data.find((p: Json) => p.actor === "master")).toMatchObject({ kind: "mcp", online: true,
       session_id_short: "mcp:static" });
     expect((await call("/api/overview")).data.workers.find((w: Json) => w.id === "master-codex"))
       .toMatchObject({ online: true, client: "codex-worker", account: "master@example.com" });
     // Accounts: what each watcher reported, null when unknown, the same on every endpoint.
     expect(conversations.find((c: Json) => c.peer === "C").account).toBe("owner@example.com");
-    expect(conversations.find((c: Json) => c.peer === "A").account).toBeNull();
+    expect(conversations.find((c: Json) => c.peer === "master").account).toBeNull();
     expect((await call("/api/sessions")).data.find((p: Json) => p.actor === "B").account).toBe("builds@example.com");
-    const first = (await call("/api/messages?peer=A&limit=2")).data;
+    const first = (await call("/api/messages?peer=master&limit=2")).data;
     expect(first.messages).toHaveLength(2);
     first.messages.forEach(expectMessage);
     expect(first.messages[0].id).toBeLessThan(first.messages[1].id);
     expect(first.next_before_id).toBe(first.messages[0].id);
-    const older = (await call(`/api/messages?peer=A&limit=2&before_id=${first.next_before_id}`)).data;
+    const older = (await call(`/api/messages?peer=master&limit=2&before_id=${first.next_before_id}`)).data;
     expect(older.messages.at(-1).id).toBeLessThan(first.messages[0].id);
     const pending = (await call("/api/messages?peer=docs-3")).data.messages;
     expect(pending.some((m: Json) => m.delivered_at === null)).toBe(true);
     expect((await call("/api/messages?peer=nobody")).status).toBe(400);
   });
 
-  test("POST /api/messages stores the message and a note to A", async () => {
+  test("POST /api/messages stores the message and a note to the coordinator", async () => {
     const { data } = await call("/api/messages", { method: "POST", body: { peer: "C", body: "Please hurry", ticket_id: "ssl-renew" } });
     expectMessage(data.message);
     expect(data.message).toMatchObject({ peer: "C", sender: "operator", kind: "chat", body: "Please hurry", ticket_id: "ssl-renew" });
     expectMessage(data.note);
-    expect(data.note).toMatchObject({ peer: "A", kind: "note", body: "Operator messaged C on ssl-renew: Please hurry" });
-    const toA = (await call("/api/messages", { method: "POST", body: { peer: "A", body: "Hello" } })).data;
-    expect(toA.note).toBeNull();
+    expect(data.note).toMatchObject({ peer: "master", kind: "note", body: "Operator messaged C on ssl-renew: Please hurry" });
+    const toCoordinator = (await call("/api/messages", { method: "POST", body: { peer: "master", body: "Hello" } })).data;
+    expect(toCoordinator.note).toBeNull();
     const offline = (await call("/api/messages", { method: "POST", body: { peer: "docs-3", body: "Later" } })).data;
     expect(offline.message.delivered_at).toBeNull();
     expect((await call("/api/messages", { method: "POST", body: { peer: "C", body: "" } })).status).toBe(400);
@@ -764,7 +768,7 @@ describe("API", () => {
     }
     // Deduplicated: B and review-4 share one account; A has none but reported, so it gets its own row, last.
     expect(accounts.find((a: Json) => a.account === "builds@example.com")).toMatchObject({ actors: ["B", "review-4"] });
-    expect(accounts.at(-1)).toMatchObject({ account: null, actors: ["A"] });
+    expect(accounts.at(-1)).toMatchObject({ account: null, actors: ["master"] });
     expect(new Set(accounts.map((a: Json) => a.account)).size).toBe(accounts.length);
     const history = (await call("/api/usage/history?account=builds%40example.com&limit=5")).data;
     expect(history.samples).toHaveLength(5);
@@ -777,7 +781,7 @@ describe("API", () => {
 
   test("GET /api/sessions and POST /api/actors/:id/reset-session", async () => {
     const sessions = (await call("/api/sessions")).data;
-    expect(sessions.map((s: Json) => s.actor)).toContain("A");
+    expect(sessions.map((s: Json) => s.actor)).toContain("master");
     sessions.forEach(expectSession);
     expect((await call("/api/actors/review-4/reset-session", { method: "POST" })).data)
       .toEqual({ ok: true, actor: "review-4", failed_tickets: [] });
