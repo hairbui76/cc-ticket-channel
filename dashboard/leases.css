@@ -1,0 +1,44 @@
+/* File leases (dashboard/leases.js): the Leases view, the worker card line, the ticket detail and
+   the assign form's conflict panel. Theme colours come from app.css's variables (light and dark). */
+
+.lease-paths { display: flex; flex-wrap: wrap; gap: 4px; margin: 0; padding: 0; list-style: none; min-width: 0; }
+.lease-path {
+  display: inline-block; max-width: 100%; padding: 1px 6px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--surface-2); color: var(--ink); overflow-wrap: anywhere; word-break: break-word;
+}
+
+.lease-table td { vertical-align: middle; }
+.lease-table .lease-action { text-align: right; white-space: nowrap; }
+.lease-count { align-self: center; }
+
+.lease-line { margin: 6px 0 0; min-width: 0; }
+.lease-line > summary { cursor: pointer; list-style: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lease-line > summary::-webkit-details-marker { display: none; }
+.lease-line > summary::before { content: "▸ "; }
+.lease-line[open] > summary::before { content: "▾ "; }
+.lease-line-list { margin: 6px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.lease-line-list > li { display: grid; gap: 4px; justify-items: start; }
+
+.lease-detail { display: grid; gap: 8px; justify-items: start; }
+.lease-state { margin: 0; }
+
+.lease-conflict {
+  margin-top: 10px; padding: 10px 12px; border: 1px solid var(--warn); border-radius: 8px;
+  background: var(--warn-soft); color: var(--ink);
+}
+.lease-conflict-title { margin: 0 0 6px; font-weight: 600; color: var(--warn); }
+.lease-conflict-list { margin: 0 0 6px; padding: 0; list-style: none; display: grid; gap: 8px; }
+.lease-conflict-list > li { display: grid; gap: 4px; }
+.lease-conflict-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* Phones: each lease row is a small card; labels come from data-label. */
+@media (width < 720px) {
+  .lease-table thead { display: none; }
+  .lease-table, .lease-table tbody, .lease-table tr, .lease-table td { display: block; width: 100%; }
+  .lease-table tr { padding: 10px 0; border-top: 1px solid var(--line); }
+  .lease-table tbody tr:first-child { border-top: 0; }
+  .lease-table td { border: 0; padding: 3px 12px; }
+  .lease-table td[data-label]::before { content: attr(data-label); display: block; font-size: 0.75rem; color: var(--ink-2); }
+  .lease-table .lease-action { text-align: left; }
+  .lease-line { max-width: 100%; }
+}
