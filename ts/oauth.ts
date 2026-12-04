@@ -5,6 +5,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { Auth, Identity, RequestError, SignInLimiter, digest, isObject, storableText } from "./auth";
 import type { Db, Sql } from "./db";
+import { describeError } from "./describe-error";
 import { WriteQueue } from "./write-queue";
 
 export const SCOPE = "tickets";
@@ -212,7 +213,7 @@ export class OAuthServer {
     if (now - this.fullPurgeAt < FULL_PURGE_EVERY_MS) return Promise.resolve();
     this.fullPurgeAt = now;
     this.fullPurge = this.purge(now)
-      .catch(error => console.error("OAuth purge for a full client table failed", error instanceof Error ? error.name : "Unknown error"))
+      .catch(error => console.error(`OAuth purge for a full client table failed: ${describeError(error)}`))
       .finally(() => { this.fullPurge = null; });
     return this.fullPurge;
   }

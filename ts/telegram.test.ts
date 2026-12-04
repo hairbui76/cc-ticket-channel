@@ -122,6 +122,15 @@ describe("Bot API client", () => {
     expect(network.message).not.toContain(TOKEN.split(":")[1]);
   });
 
+  test("a network error names its class and redacts a bot-token URL in its message", async () => {
+    const leaky = (async () => { throw new TypeError(`fetch failed: https://api.telegram.org/bot${TOKEN}/getMe`); }) as unknown as typeof fetch;
+    const error = await new BotApi(TOKEN, { base: fake.base, backoffMs: 1, sleep: async () => {}, fetch: leaky }).getMe().catch(e => e);
+    expect(error).toBeInstanceOf(TelegramError);
+    expect(error.message).toContain("network error (TypeError: fetch failed");
+    expect(error.message).not.toContain(TOKEN);
+    expect(error.message).not.toContain(TOKEN.split(":")[1]);
+  });
+
   test("times out a hung attempt", async () => {
     fake.fail("getMe", { status: 200, body: { ok: true, result: { id: 1, username: "x" } }, delayMs: 1000 });
     const slow = new BotApi(TOKEN, { base: fake.base, timeoutMs: 100, backoffMs: 1 });
