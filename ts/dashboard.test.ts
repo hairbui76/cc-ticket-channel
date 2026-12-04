@@ -350,9 +350,10 @@ describe("static UI", () => {
   test("worker cards: same size, same sections in the same order, aligned pin box and actions", () => {
     const css = readFileSync(join(dashboard, "app.css"), "utf8");
     const rule = (selector: string) => css.match(new RegExp(`(?:^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\{([^}]*)\\}`))?.[1] ?? "";
-    // Grid: auto-fill tracks of at least 280 px (the last row keeps the same width), every row
-    // as tall as the tallest card, cards stretched.
-    expect(rule(".cards")).toContain("grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr))");
+    // Grid: auto-fill tracks of 340 px or a third of the row (at most 3 columns; the last row keeps
+    // the same width), every row as tall as the tallest card, cards stretched. The subgrid rows are
+    // checked in dashboard-cards.test.ts.
+    expect(rule(".cards")).toContain("grid-template-columns: repeat(auto-fill, minmax(min(100%, max(340px, (100% - 2 * 14px) / 3)), 1fr))");
     expect(rule(".cards")).toContain("grid-auto-rows: 1fr");
     expect(rule(".cards")).toContain("align-items: stretch");
     expect(rule(".worker-card")).toContain("display: flex; flex-direction: column");
@@ -370,7 +371,7 @@ describe("static UI", () => {
     // Every card, the coordinator's included, builds the same sections in this order.
     const card = app.slice(app.indexOf("function workerCard("), app.indexOf("async function resetSession("));
     const order = ['class: "worker-head"', "accountLine(", 'h("dt", { text: "Status" })', 'h("dt", { text: "Current" })',
-      'h("ul", { class: `counts', 'class: session ? "pin" : "pin empty"', 'class: "pin-id"', "pin-reset", 'class: "pin-seen', 'h("div", { class: "actions" }'];
+      'h("ul", { class: `counts', 'class: session ? "pin" : "pin empty"', 'class: "pin-id"', "pin-reset", 'class: "pin-seen', 'h("div", { class: "actions"'];
     const positions = order.map(part => card.indexOf(part));
     expect(positions.every(p => p > 0) ? positions : order.filter((_, i) => positions[i] < 0)).toEqual([...positions].sort((a, b) => a - b));
     expect(card).toContain('"awaiting ack"');
@@ -826,6 +827,115 @@ describe("static UI", () => {
     expect(app).not.toMatch(/fields\.disabled = .*telegram\.source/);
     expect(app).toContain("if (!counting && !notifications.data?.telegram.polling) return;");
     expect(readFileSync(join(dashboard, "index.html"), "utf8")).toContain(`id="telegram-resumed"`);
+  });
+
+  test("index.html: Cooldown, Max/min and Save settings sit in the Notification events header row, inside the form", () => {
+    const index = readFileSync(join(dashboard, "index.html"), "utf8");
+    const section = index.slice(index.indexOf(`<section class="card notifications-stack" aria-labelledby="h-events">`));
+    const events = section.slice(0, section.indexOf("</section>"));
+    const head = events.match(/<div class="notification-events-head">([\s\S]*?)<\/div>\s*<\/div>/)?.[1] ?? "";
+    // Title first, then the limits, then the submit button, all in the one header row.
+    const order = [`<h4 id="h-events">Notification events</h4>`, `<div id="notification-limits" class="notification-limits"></div>`,
+      `<button id="notification-settings-save" class="button primary" type="submit">Save settings</button>`].map(part => head.indexOf(part));
+    expect(order.every(at => at >= 0)).toBe(true);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    // The header row is inside the form and the fieldset that disables while saving or when file-configured.
+    const at = (text: string) => events.indexOf(text);
+    expect(at(`<form id="notification-settings-form" novalidate>`)).toBeLessThan(at(`notification-events-head`));
+    expect(at(`<fieldset id="notification-fields" class="notifications-stack" aria-labelledby="h-events">`)).toBeLessThan(at(`notification-events-head`));
+    // The severities and the event list follow, unchanged; the old bottom actions row is gone.
+    expect(at(`notification-events-head`)).toBeLessThan(at(`<legend>Severities</legend>`));
+    expect(at(`<legend>Severities</legend>`)).toBeLessThan(at(`<div id="notification-events"></div>`));
+    expect(events).toContain(`<div id="notification-severities" class="notification-severity-switches"></div>`);
+    expect(at(`<div id="notification-events"></div>`)).toBeLessThan(at(`<p id="notification-settings-error" class="form-error" role="alert"></p>`));
+    expect(events).not.toContain(`<div class="actions">`);
+    for (const id of ["h-events", "notification-settings-form", "notification-fields", "notification-limits", "notification-settings-save",
+      "notification-settings-file", "notification-settings-error", "notification-severities", "notification-events"]) {
+      expect(index.match(new RegExp(`id="${id}"`, "g"))).toHaveLength(1);
+    }
+  });
+
+  test("app.js: the header-row limits keep their names, with short visible captions contained in their accessible names", async () => {
+    const app = readFileSync(join(dashboard, "app.js"), "utf8");
+    const { NOTIFICATION_LIMITS } = await import(join(dashboard, "logic.js"));
+    const block = (start: string, end: string) => { const from = app.indexOf(start); return app.slice(from, app.indexOf(end, from) + end.length); };
+    const source = [block("function notificationNumber(", "\n}\n"), block("const NOTIFICATION_LIMIT_CAPTIONS", ";\n"),
+      block("function notificationLimitField(", "\n}\n")];
+    type Node = { tag: string; attrs: Record<string, unknown>; children: Node[]; title?: string };
+    const h = (tag: string, attrs: Record<string, unknown>, ...children: Node[]): Node => ({ tag, attrs, children });
+    const build = new Function("h", `${source.join("\n")}\nreturn notificationLimitField;`)(h) as (limit: unknown) => Node;
+    const fields: Node[] = NOTIFICATION_LIMITS.map(build);
+    expect(fields.map(field => [field.tag, field.children[0].attrs.text, field.title])).toEqual([
+      ["label", "Cooldown", "Cooldown (minutes)"], ["label", "Max/min", "Maximum per minute"]]);
+    // The input is inside its label; its accessible name contains the visible caption (WCAG 2.5.3, label in name).
+    // Name, range and required are as before; the tooltip keeps the full label.
+    const names = ["Cooldown (minutes)", "Max/min (maximum notifications per minute)"];
+    expect(fields.map(field => field.children[1].attrs)).toEqual(NOTIFICATION_LIMITS.map((limit: any, index: number) => ({
+      type: "number", name: limit.id, min: limit.min, max: limit.max, step: 1, required: true, "aria-label": names[index] })));
+    for (const field of fields) {
+      expect((field.children[1].attrs["aria-label"] as string).startsWith(field.children[0].attrs.text as string)).toBe(true);
+    }
+    expect(NOTIFICATION_LIMITS.map((limit: any) => [limit.id, limit.label]))
+      .toEqual([["cooldown_minutes", "Cooldown (minutes)"], ["max_per_minute", "Maximum per minute"]]);
+    expect(app).toContain(`$("notification-limits").replaceChildren(...NOTIFICATION_LIMITS.map(notificationLimitField));`);
+  });
+
+  test("app.js: the notification settings save handler is unchanged", () => {
+    const app = readFileSync(join(dashboard, "app.js"), "utf8");
+    const from = app.indexOf(`notificationForm.addEventListener("submit", async event => {`);
+    const handler = app.slice(from, app.indexOf("\n});\n", from));
+    for (const line of [
+      "event.preventDefault();",
+      `const fields = $("notification-fields");`,
+      "if (fields.disabled || notifications.busy) return;",
+      "settings = notificationSettingsFromForm({",
+      "has: name => notificationField(name).checked,",
+      "get: name => notificationField(name).value,",
+      `notificationError("notification-settings-error", error.message);`,
+      `notificationForm.querySelector("input:invalid")?.focus();`,
+      "fields.disabled = true;",
+      `const button = $("notification-settings-save");`,
+      `const saved = await changeNotifications(button, "notification-settings-error", async () => {`,
+      `const normalized = await api("/api/notifications/settings", { method: "PUT", body: { settings } });`,
+      "notifications.draft = false;",
+      "notifications.data.settings = normalized;",
+      "setNotificationFields(normalized);",
+      `if (saved && settingsVisible()) toast("Notification settings saved");`,
+      `fields.disabled = notifications.data?.settings_source === "file";`,
+      "if (settingsVisible()) button.focus();",
+    ]) expect(handler).toContain(line);
+    expect(app).toContain(`const notificationForm = $("notification-settings-form");`);
+    expect(app).toContain("const notificationField = name => notificationForm.elements.namedItem(name);");
+  });
+
+  test("app.js: an invalid save focuses the first invalid input, not a fieldset around it", () => {
+    const app = readFileSync(join(dashboard, "app.js"), "utf8");
+    const from = app.indexOf(`notificationForm.addEventListener("submit", async event => {`);
+    const handler = app.slice(from, app.indexOf("\n});\n", from));
+    const failed = handler.slice(handler.indexOf("} catch (error) {"), handler.indexOf("fields.disabled = true;"));
+    expect(failed).toContain(`notificationForm.querySelector("input:invalid")?.focus();`);
+    expect(failed).not.toMatch(/querySelector\(":invalid"\)/);
+    // Why the element type matters: the form's fields sit inside fieldsets, which match :invalid whenever an input
+    // inside them does, come first in document order, and cannot take focus.
+    const index = readFileSync(join(dashboard, "index.html"), "utf8");
+    const form = index.slice(index.indexOf(`<form id="notification-settings-form" novalidate>`), index.indexOf("</form>",
+      index.indexOf(`<form id="notification-settings-form"`)));
+    expect(form.indexOf(`<fieldset id="notification-fields"`)).toBeGreaterThan(0);
+    expect(form.indexOf(`<fieldset id="notification-fields"`)).toBeLessThan(form.indexOf(`<div id="notification-limits"`));
+  });
+
+  test("app.css: the header row is right-aligned on wide screens and wraps under the title as one row below 720 px", () => {
+    const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    expect(css).toContain(".notification-events-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;");
+    expect(css).toMatch(/\.notification-events-controls \{[^}]*margin-inline-start: auto;/);
+    expect(css).toContain(".notification-events-head .notification-limits { flex-direction: row; flex-wrap: nowrap;");
+    expect(css).toContain(".notification-events-head .notification-number input { inline-size: 80px; }");
+    const phone = css.slice(css.indexOf("@media (width < 720px) {\n  .notification-events-head"));
+    const block = phone.slice(0, phone.indexOf("\n}\n"));
+    expect(block).toContain(".notification-events-head { flex-direction: column; align-items: stretch; }");
+    expect(block).toContain(".notification-events-controls { flex-wrap: nowrap; align-items: end; margin-inline-start: 0; }");
+    expect(block).toContain("#view-settings .notification-events-head .notification-number { flex-direction: column;");
+    expect(block).toContain(".notification-events-head .notification-number input { inline-size: 76px; }");
   });
 
   test("logic.js: notification settings form serializes all events and enforces integer ranges", async () => {

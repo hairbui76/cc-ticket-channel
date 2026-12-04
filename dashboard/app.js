@@ -1175,14 +1175,25 @@ function tagChip({ tag, inferred }) {
 
 /** The account line: the reported account (usually an email), or "—" when unknown. */
 function accountLine(account) {
-  return h("p", { class: "account", title: account ?? "No account reported" },
+  return h("p", { class: "account", title: account ?? "No account reported", dataset: { section: "account" } },
     h("span", { class: "sr-only", text: "Account: " }), account ?? "—");
 }
 
 /**
- * Every card has the same sections in the same order, each one line tall, so cards in a row
- * line up: header, account, status, current ticket, availability, model settings, counts, usage,
- * session pin box, actions (bottom).
+ * The worker card's sections, in order. Every card renders all of them, an absent one as an empty
+ * element, and from 720 px each takes one row of the cards grid (CSS subgrid), so a section starts
+ * at the same height on every card in a row. data-section names them for tests and layout checks.
+ */
+const WORKER_CARD_SECTIONS = ["header", "account", "status", "badges", "leases", "model", "model-note",
+  "counts", "usage-head", "usage-body", "pin", "actions"];
+
+/** A section that may be absent (null): its content, or an empty row element of the same name. */
+const cardSlot = (section, content) => h("div", { class: "card-slot", dataset: { section } }, content);
+
+/**
+ * Every card has the same sections in the same order (WORKER_CARD_SECTIONS): header, account,
+ * status and current ticket, availability badge, leases, model and effort, model note and
+ * subagents, counts, usage heading, usage body, session pin box, actions (bottom).
  */
 function workerCard(id, worker, entry = actorTag(id, worker, null)) {
   const session = state.sessions.find(s => s.actor === id) ?? null;
@@ -1199,25 +1210,28 @@ function workerCard(id, worker, entry = actorTag(id, worker, null)) {
     counts = ["queued", "running", "done", "failed"].map(s => [mine.filter(t => t.status === s).length, s]);
   }
   const current = worker?.current_ticket;
+  const availability = availabilityStatus(worker);
+  availability.dataset.section = "badges";
   return h("article", { class: "card worker-card", "aria-labelledby": `worker-${id}`, dataset: { actor: id } },
-    h("div", { class: "worker-head" },
+    h("div", { class: "worker-head", dataset: { section: "header" } },
       h("h3", { id: `worker-${id}`, title: name(id) }, dot(worker?.online, status), h("span", { class: "worker-name", text: name(id) })),
       h("span", { class: "worker-tags" }, tagChip(entry),
         coordinator ? h("span", { class: "tag-chip role", title: `Coordinator (actor ${id})`, text: "Coordinator" }) : null)),
     accountLine(worker?.account ?? null),
-    h("dl", { class: "facts" },
+    h("dl", { class: "facts", dataset: { section: "status" } },
       h("dt", { text: "Status" }), h("dd", { text: status, title: status }),
       h("dt", { text: "Current" }), h("dd", {}, coordinator ? "—" : current
         ? h("button", { class: "tag", type: "button", text: current, title: current, dataset: { focusKey: "current" },
           onClick: () => go(`#tickets/${encodeURIComponent(current)}`) })
         : "Idle")),
-    availabilityStatus(worker),
-    leasesUI.workerLine(id, worker), // g8 leases
-    modelConfigControls(id),
-    h("ul", { class: `counts ${coordinator ? "two" : "four"}`, "aria-label": coordinator ? "Coordinator tickets" : "Recent tickets" },
+    availability,
+    cardSlot("leases", leasesUI.workerLine(id, worker)), // g8 leases
+    ...modelConfigControls(id),
+    h("ul", { class: `counts ${coordinator ? "two" : "four"}`, "aria-label": coordinator ? "Coordinator tickets" : "Recent tickets",
+      dataset: { section: "counts" } },
       counts.map(([value, label]) => h("li", {}, h("strong", { text: value }), h("span", { text: label })))),
     usageSection(worker?.usage ?? null, 3),
-    h("div", { class: session ? "pin" : "pin empty" },
+    h("div", { class: session ? "pin" : "pin empty", dataset: { section: "pin" } },
       h("div", { class: "pin-id" }, session
         ? [h("span", { class: "sr-only", text: "Session " }), h("code", { text: session.session_id_short }), ` · ${session.kind}`]
         : "No session pinned"),
@@ -1225,7 +1239,7 @@ function workerCard(id, worker, entry = actorTag(id, worker, null)) {
         onClick: () => resetSession(id) }) : null,
       h("div", { class: "pin-seen muted small", title: session ? `Pinned ${absolute(session.pinned_at)}, seen ${absolute(session.last_seen_at)}` : "" },
         session ? ["Pinned ", timeElement(session.pinned_at), " · seen ", timeElement(session.last_seen_at)] : "The next session to connect pins.")),
-    h("div", { class: "actions" },
+    h("div", { class: "actions", dataset: { section: "actions" } },
       coordinator ? null : h("button", { class: "button small", type: "button", text: "Assign", dataset: { focusKey: "assign" },
         onClick: () => openTicketDialog({ worker: id }) }),
       h("button", { class: "button ghost small", type: "button", text: "Chat", dataset: { focusKey: "chat" },
@@ -1320,13 +1334,13 @@ function usageBody(usage, max, compact = false) {
   return h("p", { class: "usage-empty", text: "No usage reported yet" });
 }
 
-/** A worker card's Usage section: always the same height, with or without data. */
+/** A worker card's Usage section: always the same height, with or without data. Its two rows are card rows. */
 function usageSection(usage, max) {
   const stale = usage && isStale(usage.observed_at);
   return h("section", { class: `usage${stale ? " stale" : ""}`, "aria-label": "Usage" },
-    h("div", { class: "usage-head" }, h("span", { text: "Usage" }),
+    h("div", { class: "usage-head", dataset: { section: "usage-head" } }, h("span", { text: "Usage" }),
       usage ? h("span", { class: "usage-updated", title: absolute(usage.observed_at), text: updatedText(usage.observed_at) }) : null),
-    h("div", { class: "usage-body" }, usageBody(usage, max)));
+    h("div", { class: "usage-body", dataset: { section: "usage-body" } }, usageBody(usage, max)));
 }
 
 /** Overview: one row per account with its rings, actors and updated time, plus a table view. */
@@ -1524,15 +1538,20 @@ function modelConfigField(id, field, label) {
     h("select", { name: field, dataset: { focusKey: field }, onChange: event => saveModelConfig(id, field, event.currentTarget) }));
 }
 
+/** The model and effort fields, then the model note and subagents: two rows of a worker card. */
 function modelConfigControls(id) {
-  const controls = h("fieldset", { class: "model-config", "aria-label": "Model settings" },
-    h("div", { class: "model-config-fields" }, modelConfigField(id, "model", "Model"), modelConfigField(id, "effort", "Effort")),
+  const controls = h("fieldset", { class: "model-config", "aria-label": "Model settings", dataset: { section: "model" } },
+    h("div", { class: "model-config-fields" }, modelConfigField(id, "model", "Model"), modelConfigField(id, "effort", "Effort")));
+  const note = h("div", { class: "model-config-note", dataset: { section: "model-note" } },
     h("p", { class: "model-config-status", role: "status" },
       h("span", { class: "model-config-icon", "aria-hidden": "true" }), h("span", { "data-model-text": "" })),
     h("p", { class: "model-config-subagents", hidden: true }));
-  updateModelConfig(controls, id);
-  return controls;
+  updateModelConfig(controls, note, id);
+  return [controls, note];
 }
+
+/** The model note in a few words ("Model: Opus 5.5 · high · next ticket"); the title keeps the sentence. */
+const shortModelNote = label => label.replace(" · effort ", " · ").replace(/ · from the next ticket or chat$/, " · next ticket");
 
 function updateModelOptions(select, options, selected, disabled) {
   const value = selected ?? "";
@@ -1550,17 +1569,17 @@ function updateModelOptions(select, options, selected, disabled) {
   select.title = select.selectedOptions[0]?.label ?? "";
 }
 
-function updateModelConfig(controls, id) {
+function updateModelConfig(controls, note, id) {
   const entry = modelConfigs.rows.get(id);
   const saving = modelConfigs.saving.get(id);
   const selection = saving ?? modelConfigSelection(entry);
   const options = modelConfigOptions(entry, selection);
   const disabled = !!saving || entry?.status === "unsupported" || options.models.length <= 1;
   controls.setAttribute("aria-busy", String(!!saving));
-  updateModelOptions(controls.elements.namedItem("model"), options.models, selection.model, disabled);
-  updateModelOptions(controls.elements.namedItem("effort"), options.efforts, selection.effort, disabled || options.efforts.length <= 1);
+  updateModelOptions(controls.querySelector('select[name="model"]'), options.models, selection.model, disabled);
+  updateModelOptions(controls.querySelector('select[name="effort"]'), options.efforts, selection.effort, disabled || options.efforts.length <= 1);
 
-  const status = controls.querySelector(".model-config-status");
+  const status = note.querySelector(".model-config-status");
   const text = status.querySelector("[data-model-text]");
   const error = modelConfigs.errors.get(id) || (!entry && modelConfigs.loadError);
   const kind = error ? "error" : saving ? "pending" : entry?.status ?? "";
@@ -1568,9 +1587,10 @@ function updateModelConfig(controls, id) {
   status.dataset.state = kind;
   status.title = label;
   status.querySelector(".model-config-icon").textContent = modelStatusIcons[kind] ?? "○";
-  if (text.textContent !== label) text.textContent = label;
+  const short = error ? label : shortModelNote(label);
+  if (text.textContent !== short) text.textContent = short;
   // Read-only: the subagent models the worker reports (set in the worker's own configuration).
-  const subagents = controls.querySelector(".model-config-subagents");
+  const subagents = note.querySelector(".model-config-subagents");
   const subagentLine = subagentsText(entry?.reported?.subagents);
   subagents.hidden = !subagentLine;
   if (subagents.textContent !== subagentLine) subagents.textContent = subagentLine;
@@ -1580,7 +1600,7 @@ function updateModelConfig(controls, id) {
 function syncModelConfigCards() {
   if (state.view !== "workers") return;
   for (const card of $("worker-cards").querySelectorAll(".worker-card")) {
-    updateModelConfig(card.querySelector(".model-config"), card.dataset.actor);
+    updateModelConfig(card.querySelector(".model-config"), card.querySelector(".model-config-note"), card.dataset.actor);
   }
 }
 
@@ -1987,7 +2007,19 @@ $("notification-events").replaceChildren(...NOTIFICATION_EVENTS.map(({ id, label
       h("div", { class: "notification-severity-chips" }),
       h("p", { id: `notify-${id}-muted`, class: "small muted notification-muted-reason", hidden: true })),
     minutes === undefined ? null : notificationNumber(`${id}_minutes`, "Threshold (minutes)", NOTIFICATION_MINUTES, `${label} threshold (minutes)`))));
-$("notification-limits").replaceChildren(...NOTIFICATION_LIMITS.map(limit => notificationNumber(limit.id, limit.label, limit)));
+// The limits sit in the events header row: a short visible caption, an accessible name that contains it
+// (WCAG 2.5.3, label in name), and the full label as the tooltip.
+const NOTIFICATION_LIMIT_CAPTIONS = {
+  cooldown_minutes: { caption: "Cooldown", name: "Cooldown (minutes)" },
+  max_per_minute: { caption: "Max/min", name: "Max/min (maximum notifications per minute)" },
+};
+function notificationLimitField(limit) {
+  const { caption = limit.label, name = limit.label } = NOTIFICATION_LIMIT_CAPTIONS[limit.id] ?? {};
+  const field = notificationNumber(limit.id, caption, limit, name);
+  field.title = limit.label;
+  return field;
+}
+$("notification-limits").replaceChildren(...NOTIFICATION_LIMITS.map(notificationLimitField));
 
 function renderNotificationSeverities() {
   const switches = Object.fromEntries(Object.keys(NOTIFICATION_LEVELS).map(key => [key, notificationField(`severity_${key}`).checked]));
@@ -2289,7 +2321,8 @@ notificationForm.addEventListener("submit", async event => {
     });
   } catch (error) {
     notificationError("notification-settings-error", error.message);
-    notificationForm.querySelector(":invalid")?.focus();
+    // Only an input: the fieldsets around the fields match :invalid too, come first, and cannot take focus.
+    notificationForm.querySelector("input:invalid")?.focus();
     return;
   }
   fields.disabled = true;

@@ -384,16 +384,52 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 
 /* Workers */
 /*
- * Worker cards: auto-fill columns of 280 px or more (empty tracks keep the last row from
- * stretching), every row as tall as the tallest card. Each card is a flex column whose sections
- * are one line each, in the same order on every card, with the actions pinned to the bottom.
+ * Worker cards: auto-fill columns of 340 px or a third of the row, whichever is wider, so at most
+ * 3 per row on wide screens, 2 around tablet widths and 1 on phones (empty tracks keep the last
+ * row from stretching). Every card renders the same sections in the same order (app.js
+ * WORKER_CARD_SECTIONS, each with a data-section), an absent one as an empty element.
+ * From 720 px, with subgrid, the cards grid owns the row tracks and each card spans all 12 of them
+ * (the usage section spans its 2), so a section starts at the same height on every card in a row.
+ * Otherwise a card is a flex column with the actions at the bottom; without subgrid the variable
+ * blocks keep fixed minimum heights instead.
  */
 .cards {
-  display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
+  display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(100%, max(340px, (100% - 2 * 14px) / 3)), 1fr));
   grid-auto-rows: 1fr; align-items: stretch;
 }
 .worker-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .worker-card > .actions { margin-top: auto; }
+.worker-card > * { min-width: 0; }
+.model-config-note { display: grid; gap: 5px; min-width: 0; }
+.worker-card > .model-config-note { margin-top: -5px; }
+/* Rings at the top of the usage body, so a meter label on two lines never moves a card's rings. */
+.worker-card .usage-body:has(> .meters) { align-items: start; }
+@supports (grid-template-rows: subgrid) {
+  @media (width >= 720px) {
+    .cards { grid-auto-rows: auto; }
+    .worker-card { display: grid; grid-template-rows: subgrid; grid-row: span 12; row-gap: 10px; }
+    .worker-card > .usage { grid-template-rows: subgrid; grid-row: span 2; }
+    /* The shared row is as tall as the longest note in it: one line when the notes fit, at most two. */
+    .worker-card .model-config-status { block-size: auto; max-block-size: 2.7em; }
+  }
+}
+@supports not (grid-template-rows: subgrid) {
+  @media (width >= 720px) {
+    /* Badge slot 1 line, leases 1 line, model note 2 lines and subagents 2 lines on every card. */
+    .worker-card .availability-line { min-height: 1.5rem; }
+    .worker-card > [data-section="leases"] { min-height: calc(0.85rem * 1.45 + 6px); }
+    .worker-card > .model-config-note { min-height: calc(2.7 * 0.85rem + 5px + 2.7 * 0.8rem); align-content: start; }
+    .worker-card .model-config-subagents {
+      display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
+    }
+    .worker-card .model-config-subagents[hidden] { display: none; }
+  }
+}
+/* Phones keep the one-column flex layout: an empty section takes no room there. */
+@media (width < 720px) {
+  .worker-card > .card-slot:empty { display: none; }
+  #app .worker-card > .model-config-note { margin-top: -3px; }
+}
 .worker-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .worker-tags { display: inline-flex; gap: 4px; flex: none; }
 .tag-chip {
@@ -767,6 +803,25 @@ dialog p { margin: 0; }
 .recipient-notification-actions .field-inline { flex-wrap: wrap; min-width: 0; }
 .recipient-notification-actions select, .telegram-test-level select { max-width: 100%; }
 .notification-limits { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+/*
+ * Notification events header: the title on the left; Cooldown, Max/min and Save settings right-aligned
+ * on the same line, with compact inputs and inline captions. Below 720 px the controls wrap under the
+ * title as one row, with the captions above the inputs so the row fits a 390 px screen.
+ */
+.notification-events-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.notification-events-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-inline-start: auto; }
+.notification-events-head .notification-limits { flex-direction: row; flex-wrap: nowrap; gap: 12px; }
+#view-settings .notification-events-head .notification-number { display: inline-flex; align-items: center; gap: 6px; width: auto; }
+.notification-events-head .notification-number span { margin: 0; color: var(--ink-2); font-size: 0.85rem; white-space: nowrap; }
+.notification-events-head .notification-number input { inline-size: 80px; }
+@media (width < 720px) {
+  .notification-events-head { flex-direction: column; align-items: stretch; }
+  .notification-events-controls { flex-wrap: nowrap; align-items: end; margin-inline-start: 0; }
+  #view-settings .notification-events-head .notification-number { flex-direction: column; align-items: start; gap: 2px; }
+  .notification-events-head .notification-number span { font-size: 0.8rem; }
+  .notification-events-head .notification-number input { inline-size: 76px; }
+  .notification-events-controls .button { flex: none; }
+}
 #notification-log summary { cursor: pointer; font-weight: 650; }
 #notification-log[open] summary { margin-block-end: 4px; }
 .notification-deliveries { width: 100%; text-align: start; }
