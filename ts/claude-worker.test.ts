@@ -314,6 +314,28 @@ describe("claude worker", () => {
     expect(await stderr()).not.toContain("fake-oauth-token-value");
   }, 40000);
 
+  test("a reset during the SIGTERM shutdown, before the release, still exits 3 and sends no release", async () => {
+    const { broker, releases, logged, start, finished, alive, until } = setup();
+    const { worker } = start();
+    await broker.connected();
+    // An operator reset that lands during the shutdown, before the release: the broker closes the socket
+    // with 4000 and refuses the session's calls. That is still a reset (exit 3), not this worker's release.
+    // (This fake answers every release with 200, so the answer waits until the close has arrived.)
+    broker.handler = async (tool, body) => {
+      if (tool !== "finish_task" || body.result !== "worker stopped") return undefined;
+      broker.closeAll(4000, "Session reset by operator");
+      await Bun.sleep(300);
+      return { status: 409, json: { error: "session ended" } };
+    };
+    broker.assign("B", "rs1", "slow");
+    await until(() => logged("start").length === 1, "the session");
+    worker.kill("SIGTERM");
+    expect(await finished("rs1")).toMatchObject({ status: "failed", result: "worker stopped" });
+    expect(await worker.exited).toBe(3);
+    expect(releases).toHaveLength(0);
+    expect(alive(logged("start")[0].pid)).toBe(false);
+  }, 40000);
+
   test("a reset exits 3 and a pinned-out 409 exits 4, killing the running session without reporting it", async () => {
     const { broker, logged, start, alive, until } = setup();
     const first = start();

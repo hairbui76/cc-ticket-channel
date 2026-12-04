@@ -198,6 +198,14 @@ class Worker {
   private idleExpiry?: ReturnType<typeof setTimeout>;
   private shutdownTask?: Promise<void>;
   private stopping = false;
+  /**
+   * The broker closes the socket with 4000 both for an operator reset and after this worker's own
+   * POST /v1/session/release. Only a release that answered ok makes a 4000 close ours; one that comes
+   * while the release is in flight waits for its answer; any other 4000 is a reset (exit 3).
+   */
+  private releasing = false;
+  private released = false;
+  private resetDuringRelease = false;
   private seenMessages = new Set<string>();
   /** The claimed ticket, from claim until it is reported. */
   private job?: Job;
@@ -726,8 +734,7 @@ class Worker {
       });
       ws.on("error", reject);
       ws.on("close", code => {
-        // After this worker's own release the broker closes the socket with the same code: that is no reset.
-        if (code === CLOSE_SESSION_RESET && !this.stopping) this.endSession("reset");
+        if (code === CLOSE_SESSION_RESET) this.resetClosed();
         clearInterval(heartbeat);
         clearInterval(modelPoll);
         if (this.modelConnection === ws) this.modelConnection = undefined;
@@ -760,23 +767,45 @@ class Worker {
     void this.fail();
   }
 
-  private async cleanupPost(path: string, body: Record<string, unknown>) {
-    if (this.ended) return;
+  /** True when the broker answered ok. */
+  private async cleanupPost(path: string, body: Record<string, unknown>): Promise<boolean> {
+    if (this.ended) return false;
     const signal = AbortSignal.timeout(CLEANUP_TIMEOUT_MS);
     const timeout = new Promise<never>((_, reject) =>
       signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
     try {
       const key = await Promise.race([this.options.credential.get(), timeout]);
       signal.throwIfAborted();
-      if (this.ended) return;
+      if (this.ended) return false;
       const response = await fetch(new URL(path, this.options.broker), {
         method: "POST", headers: { ...this.headers(key), "content-type": "application/json" },
         body: JSON.stringify(body), redirect: "error", unix: this.options.socket, signal,
       });
       await response.body?.cancel();
       if (!response.ok) report(`Shutdown ${path} returned HTTP ${response.status}.`);
-    } catch { report(`Shutdown ${path} could not reach the broker.`); }
+      return response.ok;
+    } catch { report(`Shutdown ${path} could not reach the broker.`); return false; }
   }
+
+  /** A 4000 close: see `released`. */
+  private resetClosed() {
+    if (this.released) return;
+    if (this.releasing) this.resetDuringRelease = true;
+    else this.endSession("reset");
+  }
+
+  /** Marks the release as in flight while `post` runs; a failed release after a 4000 close is a reset. */
+  private async trackRelease(post: () => Promise<boolean>): Promise<boolean> {
+    this.releasing = true;
+    let ok = false;
+    try { ok = await post(); } finally {
+      this.releasing = false;
+      this.released = ok;
+      if (!ok && this.resetDuringRelease) this.endSession("reset");
+    }
+    return ok;
+  }
+
 
   private async shutdown() {
     this.stopping = true;
@@ -788,7 +817,7 @@ class Worker {
     try {
       try { await this.session.stop(); } catch { report("Could not close the Codex App Server cleanly."); }
       if (job) await this.cleanupPost("v1/tools/finish_task", { id: job.id, status: "failed", result: "worker stopped" });
-      await this.cleanupPost("v1/session/release", {});
+      await this.trackRelease(() => this.cleanupPost("v1/session/release", {}));
     } finally {
       this.abort.abort();
     }

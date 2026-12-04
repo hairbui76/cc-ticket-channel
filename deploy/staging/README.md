@@ -1,0 +1,95 @@
+# Staging check per adapter
+
+`staging-check.sh` runs one tiny ticket through one worker adapter against a throwaway broker, then
+stops the adapter the way systemd does and checks that it left nothing behind. Use it on a worker
+VM before the tmux-to-systemd cutover ([deploy/systemd/README.md](../systemd/README.md)), once per
+adapter, with the same login the service will use.
+
+```sh
+TEST_DATABASE_URL=postgres://... deploy/staging/staging-check.sh ADAPTER [--fake] [--env-file FILE]
+    [--model NAME [--effort LIST]] [--keep]
+```
+
+| `ADAPTER` | Runs | Actor | Real CLI |
+| --- | --- | --- | --- |
+| `claude` (`claude-worker`) | `ts/claude-worker.ts` | `staging-claude` | `claude` |
+| `codex` (`codex-worker`) | `ts/codex-worker.ts` | `staging-codex` | `codex` (needs `setpriv`) |
+| `gemini` (`gemini-worker`, `agy`) | `ts/gemini-worker.ts`, profile `agy` | `staging-gemini` | `agy` |
+
+- `--fake` runs the fake CLI from `ts/testing/` (`fake-claude.ts`, `fake-codex.ts`, `fake-acp.ts`)
+  under the real CLI's name, first on PATH. No login, no network, no account.
+- Without `--fake` the real CLI runs on the machine's existing login, and the ticket costs one
+  tiny request on that account.
+- `--env-file FILE` (claude only, required without `--fake`): a file owned by you with mode 600
+  holding `CLAUDE_CODE_OAUTH_TOKEN=...`, such as the actor's systemd env file. Only that line is
+  read (the file is parsed, never sourced). The token is never printed; log tails replace it with
+  `[redacted]`. A `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` in your shell is never passed on.
+- `--model NAME` runs the ticket on that model. NAME is resolved in the model list the worker itself
+  reports (from the CLI): the exact ID, else an ID or label equal to it, else the one ID or label that
+  contains it, case ignored. No match or several matches fail before the ticket, with the list. The
+  model is set as the desired model config of the staging actor on the throwaway broker only, never on
+  a real actor, so the CLI's own settings and every production worker's model stay as they are.
+- `--effort LIST` (with `--model`): efforts to try in order, comma separated, for example `low,medium`:
+  the first one the model offers is used, and none fails before the ticket. After the ticket the check
+  reads the model and effort the worker reports running and fails when they differ.
+- `--keep` keeps the temp dir with `broker.log` and `worker.log`, and prints its path.
+
+Run it from a checkout with `bun install --frozen-lockfile` done (for example `~/ctc-runtime` on
+the commit you deploy). `TEST_DATABASE_URL` must name a PostgreSQL role that may `CREATE DATABASE`,
+such as the test role in `~/.config/ticket-test/database-url`:
+
+```sh
+cd ~/ctc-runtime
+export TEST_DATABASE_URL="$(cat ~/.config/ticket-test/database-url)"
+deploy/staging/staging-check.sh codex
+deploy/staging/staging-check.sh gemini                      # or: --model <name> --effort low,medium
+deploy/staging/staging-check.sh claude --env-file ~/.config/ticket-channel/worker2-claude.env
+```
+
+## What it checks
+
+Each step prints `PASS:`, `FAIL:`, `WARN:` or `INFO:`, and the last line is `RESULT: PASS` or
+`RESULT: FAIL (n failed checks)`. On a failure the last lines of the worker and broker logs follow,
+redacted.
+
+1. A throwaway `tc_test_*` database, throwaway tokens for `staging-master` and the worker, and a
+   broker on a free high port (never 8765).
+2. The adapter comes online with the expected session kind (`claude`, `codex`, `gemini`).
+3. With `--model`: the model (and effort) is set on the throwaway broker after the worker reported
+   its models.
+4. One ticket: "Reply with the single word PONG and nothing else. Do not edit any files and do not
+   run any commands." It must end `done` within 5 minutes (`STAGING_TICKET_SECONDS`) with PONG in
+   the result (with `--fake`: the fake's `Done` answer). The workspace must stay empty.
+5. At least one `token_events` row for the ticket (rows, models and counts are printed).
+6. With `--model`: the worker reports running that model and effort.
+7. Clean stop: SIGTERM to the adapter alone, as systemd sends it; exit 0; a `session_released` event
+   and no pin left; no process left from the adapter's session, its temp dir or (with `--fake`) the
+   fake CLI's logged pids.
+
+Exit status: 0 when everything passed, 1 when a check failed, 2 when it refused to start or the
+usage was wrong. Timeouts: `STAGING_ONLINE_SECONDS` (120), `STAGING_TICKET_SECONDS` (300),
+`STAGING_STOP_SECONDS` (40).
+
+## What it touches
+
+- A temp dir from `mktemp -d` (mode 700) for the keys, the database URL, logs, the workspace and the
+  adapter's state (thread, session or state dir), all passed explicitly. Nothing is written in
+  `~/.ticket-channel`.
+- A `tc_test_*` database created from `TEST_DATABASE_URL` and dropped at the end.
+- The real CLI's own login and data when `--fake` is not given (`~/.codex`, the agy data, or the
+  Claude token from `--env-file`, with the sessions in their own `CLAUDE_CONFIG_DIR` in the temp dir).
+- An exit trap stops the adapter and the broker, kills anything left, drops the database and removes
+  the temp dir, also on Ctrl-C and on failures.
+
+## What it never does
+
+- It never runs against production: before creating anything it compares `TEST_DATABASE_URL` (host,
+  port and database name, or the exact text) with `~/.ticket-channel/database-url` and
+  `~/.ticket-channel/database.url` (`STAGING_PROD_URL_FILES` overrides the list) and refuses when they
+  match or when such a file exists but cannot be read. Those files are only read for this comparison,
+  and no URL is ever printed.
+- It never uses port 8765, the production broker, or a real actor's token or pin.
+- It never logs in or out, never runs `claude login`, `codex login` or `agy` sign-in, and never
+  changes `~/.claude`, `~/.codex` or the agy settings.
+- It never passes a `TICKET_*` variable from your shell to the broker or the adapter.
+- It never prints a token, a key or a database URL.

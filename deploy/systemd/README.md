@@ -92,15 +92,26 @@ grep '"version"' "$PLUGIN_DIR"/.claude-plugin/plugin.json   # "0.10.0"
    Create it with mode 0600 before putting anything in it:
 
    ```sh
+   umask 077
    file=~/.config/ticket-channel/worker1-codex.env
    test -e "$file" || install -m 600 ~/ctc-runtime/deploy/env.example "$file"
    chmod 600 "$file"
    ${EDITOR:-nano} "$file"
+   ls -la ~/.config/ticket-channel/
    ```
+
+   `umask 077` comes first, so that anything the editor writes next to the file (a swap file, a
+   backup or a temporary copy) is private too. After the editor exits, `ls -la` must show no such
+   copies: remove any `.<actor>.env.swp`, `.<actor>.env.swo`, `<actor>.env~`, `#<actor>.env#` or
+   `.<actor>.env.save` (`shred -u` where available, else `rm`). Do not leave the editor open in a
+   shared tmux pane.
 
    Fill in the registered actor ID (the same as the instance), the broker URL, the existing token
    file and the absolute project directory. Use literal values: systemd does not expand `~` or `$HOME`
-   inside an environment file. For an ACP worker set `TICKET_AGENT_PROFILE=agy` or `gemini` to match
+   inside an environment file. `TICKET_CWD` may contain spaces: the units pass it as `${TICKET_CWD}`,
+   which systemd replaces with the exact value as one argument (`$TICKET_CWD` without braces would
+   split it at whitespace; keep the braces if you edit a unit). Write it unquoted or in double quotes,
+   for example `TICKET_CWD="/home/ubuntu/my project"`. For an ACP worker set `TICKET_AGENT_PROFILE=agy` or `gemini` to match
    the existing setup.
 
 5. **Claude worker token.** A Claude worker needs `CLAUDE_CODE_OAUTH_TOKEN` (or `ANTHROPIC_API_KEY`
@@ -162,8 +173,31 @@ Repeat for each autonomous actor on the VM, then check the dashboard before the 
 
 1. **Idle.** Check on the dashboard that the actor has no running ticket. If it has one, let it
    finish, or stop it (Stop gives "Stopped by operator").
-2. **Stop the tmux launcher** (`tmux send-keys -t <session> C-c`, or `tmux kill-session -t <session>`)
-   and wait until the process is gone (`pgrep -af "<adapter>.ts --actor <actor>"` prints nothing).
+2. **Stop the tmux launcher** (`tmux send-keys -t <session> C-c`, or `tmux kill-session -t <session>`).
+   For a Claude worker that replaces an interactive Claude Code session, close that session too
+   (`/exit`, then close its tmux window): its `channel.py` watcher holds the actor until it ends.
+   Then wait until nothing runs as the actor any more. The launchers and the plugin pass the actor
+   in `TICKET_ACTOR`, not on the command line, so check both the command lines and the environments;
+   this prints nothing once they are gone:
+
+   ```sh
+   actor=worker1-codex
+   pgrep -af -- "--actor $actor( |$)"
+   pgrep -af "channel.py --actor $actor( |$)"
+   for p in $(pgrep -f 'codex-worker|gemini-worker|claude-worker|channel\.py'); do
+     tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -qx "TICKET_ACTOR=$actor" &&
+       ps -o pid=,lstart=,args= -p "$p"
+   done
+   ```
+
+   **Remove any tmux autostart** for this actor before you enable its unit, so that tmux and systemd
+   never run the same actor (the second one would exit 4 on the pin, or take it over after a reset):
+   - an `@reboot` line in `crontab -l` that starts tmux or a launcher (`crontab -e` to delete it);
+   - a tmux-resurrect or tmux-continuum setup that restores the worker session (`grep -n
+     'resurrect\|continuum' ~/.tmux.conf ~/.config/tmux/tmux.conf`): set `@continuum-restore 'off'`
+     or drop the session from the saved layout;
+   - any other script that starts the launcher at login (`~/.profile`, `~/.bashrc`, a desktop
+     autostart entry).
 3. **Pin.**
    - An adapter already on Goal 7 code released its pin when it stopped: nothing to do.
    - An adapter on older code cannot release: press **Reset session** for the actor on the

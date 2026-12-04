@@ -1212,6 +1212,27 @@ describe("Codex context lifecycle", () => {
     expect(() => process.kill(appPid, 0)).toThrow();
   }, 20000);
 
+  test("a reset during the SIGTERM shutdown, before the release, still exits 3 and sends no release", async () => {
+    const { broker, requests, start, until } = setup();
+    const { worker } = start(30);
+    await broker.connected();
+    // An operator reset that lands during the shutdown, before the release: the broker closes the socket
+    // with 4000 and refuses the session's calls. That is still a reset (exit 3), not this worker's release.
+    // (This fake answers every release with 200, so the answer waits until the close has arrived.)
+    broker.handler = async (tool, body) => {
+      if (tool !== "finish_task" || body.result !== "worker stopped") return undefined;
+      broker.closeAll(4000, "Session reset by operator");
+      await Bun.sleep(300);
+      return { status: 409, json: { error: "session ended" } };
+    };
+    broker.assign("B", "reset-stop", "hold");
+    await until(() => requests("turn/start").length === 1, "running ticket");
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(3);
+    expect(broker.calls.find(c => c.tool === "finish_task")?.body).toEqual({ id: "reset-stop", status: "failed", result: "worker stopped" });
+    expect(broker.releases).toHaveLength(0);
+  }, 20000);
+
   test("an abrupt adapter death kills the App Server on Linux", async () => {
     if (process.platform !== "linux") return;
     const { broker, requests, start, until } = setup();
