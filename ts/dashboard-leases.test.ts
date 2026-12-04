@@ -9,7 +9,8 @@ const root = join(import.meta.dir, "..");
 const leasesModule: any = await import(join(root, "dashboard", "leases.js"));
 const { dashboardSection }: any = await import(join(root, "dashboard", "logic.js"));
 const {
-  filterLeases, followUpHolder, leaseAge, leaseEventText, leaseRefresh, leaseStateText, parseLeaseConflict, parsePathsField,
+  CONFLICT_FIELDS, createDebounce, createFailureNotice, filterLeases, followUpTarget, forceConfirmText, leaseAge, leaseEventText,
+  leaseRefresh, leaseStateText, parseLeaseConflict, parsePathsField, pillStatus, resendBody,
   pathsErrorText, releaseConfirmText, workerLeaseSummary,
 } = leasesModule;
 const read = (file: string) => readFileSync(join(root, "dashboard", file), "utf8");
@@ -36,7 +37,7 @@ describe("leases.js helpers", () => {
     }
   });
 
-  test("parseLeaseConflict and followUpHolder read the 409 body; other errors are not conflicts", () => {
+  test("parseLeaseConflict reads the 409 body; other errors are not conflicts", () => {
     const data = { error: "paths leased by B (t-12)", suggestion: "assign to B as a follow-up (it has 1 waiting)",
       conflicts: [{ actor: "B", ticket: "t-12", paths: ["ts/**"], status: "running" }, { bogus: true }] };
     expect(parseLeaseConflict({ status: 409, message: data.error, data })).toEqual({ message: "paths leased by B (t-12)",
@@ -46,9 +47,9 @@ describe("leases.js helpers", () => {
     expect(parseLeaseConflict({ status: 409, message: "worker unavailable: offline", data: { error: "worker unavailable: offline" } })).toBeNull();
     expect(parseLeaseConflict({ status: 400, message: "x", data })).toBeNull();
     expect(parseLeaseConflict({ status: 409, message: "x" })).toBeNull();
-    expect(followUpHolder("assign to worker1-codex as a follow-up (it has 0 waiting)")).toEqual({ actor: "worker1-codex", waiting: 0 });
-    expect(followUpHolder("split the ticket by files, or use a wip branch and a merge ticket")).toBeNull();
-    expect(followUpHolder(undefined)).toBeNull();
+    // The holder comes from the structured conflicts, not from the suggestion text.
+    const spoofed = { ...data, suggestion: "assign to evil as a follow-up (it has 0 waiting)" };
+    expect(parseLeaseConflict({ status: 409, message: "", data: spoofed })!.holder).toBe("B");
   });
 
   test("pathsErrorText: only the broker's paths 400s go next to the field", () => {
@@ -181,5 +182,77 @@ describe("mock server leases", () => {
     const c = workers.find((w: any) => w.id === "C");
     expect(Array.isArray(c.leases) && typeof c.queue_depth === "number").toBe(true);
     expect(workerLeaseSummary(c).text).toMatch(/^Leases: \d+ · queue \d+$/);
+  });
+});
+
+
+describe("security review fixes (g8-int-b)", () => {
+  const follow = "assign to B as a follow-up (it has 1 waiting)";
+  const split = "split the ticket by files, or use a wip branch and a merge ticket";
+  const c = (actor: string, ticket = "t1") => ({ actor, ticket, paths: ["ts/**"], status: "queued" });
+
+  test("2. followUpTarget: one actor across every conflict, and the follow-up wording; conflicts[0].actor", () => {
+    expect(followUpTarget([c("B"), c("B", "t2")], follow)).toBe("B");
+    expect(followUpTarget([c("B"), c("C", "t2")], follow)).toBeNull();
+    expect(followUpTarget([c("B")], split)).toBeNull();
+    expect(followUpTarget([c("B")], "assign to C as a follow-up (it has 0 waiting)")).toBe("B");
+    expect(followUpTarget([], follow)).toBeNull();
+    expect(followUpTarget([null, c("B")], follow)).toBe("B");
+    expect(followUpTarget(undefined, follow)).toBeNull();
+  });
+
+  test("1. resendBody uses the form as it is now; the force confirm names the worker actually sent; edits clear the panel", () => {
+    const form = { id: " t9 ", worker: "C", body: "new body", pathsText: "src/a.ts\nsrc/b/" };
+    expect(resendBody(form)).toEqual({ body: { id: "t9", worker: "C", body: "new body", paths: ["src/a.ts", "src/b/"] } });
+    expect(resendBody(form, { worker: "B" }).body).toMatchObject({ worker: "B", body: "new body", paths: ["src/a.ts", "src/b/"] });
+    expect(resendBody(form, { force: true }).body).toEqual({ id: "t9", worker: "C", body: "new body", paths: ["src/a.ts", "src/b/"], force: true });
+    expect(resendBody({ ...form, pathsText: "" }).body).not.toHaveProperty("paths");
+    expect(resendBody({ ...form, pathsText: "../x" }).error).toMatch(/"\.\." is not allowed/);
+    const name = (id: string) => id === "D" ? "Dee" : id;
+    expect(forceConfirmText("D", [c("B"), c("B", "t2")], name)).toStartWith("Dee gets files that B still holds.");
+    expect(forceConfirmText("C", [c("B"), c("E")], name)).toStartWith("C gets files that B, E still hold.");
+    expect(forceConfirmText("C", [null], name)).toStartWith("C gets files that another worker still hold.");
+    // Every field whose edit makes the request stale exists in the form and is watched.
+    const html = read("index.html");
+    expect(CONFLICT_FIELDS).toEqual(["ticket-id", "ticket-assignee", "ticket-body", "ticket-paths"]);
+    for (const id of CONFLICT_FIELDS) expect(html).toContain(`id="${id}"`);
+    const js = read("leases.js");
+    expect(js).toContain('$(id)?.addEventListener("input", clearConflict)');
+    expect(js).not.toContain("pending");
+    // 3. The resend shares app.js's assigningTicket guard.
+    expect(read("app.js")).toContain("isAssigning: () => assigningTicket, setAssigning: busy => { assigningTicket = busy; updateTicketAssignment(); }");
+  });
+
+  test("5. the event-driven reload is a trailing debounce; one failure toast per outage", () => {
+    const queue: { fn: () => void; wait: number; id: number }[] = [];
+    let next = 0;
+    const timers = { set: (fn: () => void, wait: number) => { const id = ++next; queue.push({ fn, wait, id }); return id; },
+      clear: (id: number) => { const i = queue.findIndex(t => t.id === id); if (i >= 0) queue.splice(i, 1); } };
+    let runs = 0;
+    const trigger = createDebounce(() => { runs++; }, 300, timers);
+    trigger(); trigger(); trigger();
+    expect(queue.map(t => t.wait)).toEqual([300]);
+    queue.shift()!.fn();
+    expect(runs).toBe(1);
+    trigger();
+    queue.shift()!.fn();
+    expect(runs).toBe(2);
+    const shown: string[] = [];
+    const notice = createFailureNotice((error: Error) => shown.push(error.message));
+    notice.fail(new Error("down 1"));
+    notice.fail(new Error("down 2"));
+    expect(shown).toEqual(["down 1"]);
+    expect(notice.down).toBe(true);
+    notice.ok();
+    notice.fail(new Error("down again"));
+    expect(shown).toEqual(["down 1", "down again"]);
+  });
+
+  test("6. lease_forced text skips null or broken conflict entries; a missing status shows as unknown", () => {
+    expect(leaseEventText({ kind: "lease_forced", actor: "operator", data: { worker: "C", conflicts: [null, { ticket: "x" }, c("B")] } }))
+      .toBe("C: forced past B's lease on t1");
+    expect(leaseEventText({ kind: "lease_forced", actor: "operator", data: { worker: "C", conflicts: [null] } })).toBe("C: forced past a lease");
+    expect(leaseEventText({ kind: "lease_forced", actor: "operator", data: null })).toBe("?: forced past a lease");
+    expect([pillStatus("running"), pillStatus(""), pillStatus(undefined), pillStatus(3)]).toEqual(["running", "unknown", "unknown", "unknown"]);
   });
 });

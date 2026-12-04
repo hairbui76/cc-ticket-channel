@@ -8,7 +8,8 @@
 
 export const MAX_PATHS = 50;
 export const PATH_MAX = 200;
-const FOLLOW_UP = /^assign to (\S+) as a follow-up \(it has (\d+) waiting\)$/;
+/** The form fields whose edit makes a shown conflict panel stale (it is then cleared). */
+export const CONFLICT_FIELDS = ["ticket-id", "ticket-assignee", "ticket-body", "ticket-paths"];
 
 /**
  * The Paths field: one glob per line, blank lines ignored, duplicates dropped. A quick check of
@@ -31,10 +32,57 @@ export function parsePathsField(text) {
   return { paths: lines, error: null };
 }
 
-/** The follow-up holder named by a 409 suggestion, or null. */
-export function followUpHolder(suggestion) {
-  const match = FOLLOW_UP.exec(String(suggestion ?? ""));
-  return match ? { actor: match[1], waiting: Number(match[2]) } : null;
+/**
+ * Who to offer "Assign to <holder> instead": the actor of the structured conflicts, only when every
+ * conflict has that same actor and the broker's suggestion is the follow-up wording. Null otherwise.
+ */
+export function followUpTarget(conflicts, suggestion) {
+  const list = (Array.isArray(conflicts) ? conflicts : []).filter(c => c && typeof c.actor === "string");
+  if (!list.length || new Set(list.map(c => c.actor)).size !== 1) return null;
+  return /^assign to .+ as a follow-up\b/.test(String(suggestion ?? "")) ? list[0].actor : null;
+}
+
+/**
+ * The body of a resend, built from the form as it is now (never from an earlier request):
+ * {id, worker, body, paths?, force?}, or {error} when the Paths field is invalid. change.worker
+ * replaces the form's worker ("Assign to <holder> instead"); change.force adds force: true.
+ */
+export function resendBody(form, change = {}) {
+  const { paths, error } = parsePathsField(form?.pathsText ?? "");
+  if (error) return { error };
+  return { body: { id: String(form?.id ?? "").trim(), worker: change.worker ?? form?.worker, body: form?.body ?? "",
+    ...(paths ? { paths } : {}), ...(change.force === true ? { force: true } : {}) } };
+}
+
+/** The confirm text before forcing: it names the worker the request actually goes to. */
+export function forceConfirmText(worker, conflicts, name = id => id) {
+  const holders = [...new Set((Array.isArray(conflicts) ? conflicts : []).filter(c => c && typeof c.actor === "string").map(c => name(c.actor)))];
+  return `${name(worker)} gets files that ${holders.length ? holders.join(", ") : "another worker"} still hold`
+    + `${holders.length === 1 ? "s" : ""}. The broker records a lease_forced event. Use this only on the operator's decision.`;
+}
+
+/** A status for statusPill: the given one, or "unknown" when it is missing. */
+export function pillStatus(status) {
+  return typeof status === "string" && status ? status : "unknown";
+}
+
+/** A trailing debounce: trigger() runs fn once, wait ms after the last call. timers can be replaced in tests. */
+export function createDebounce(fn, wait, timers = { set: setTimeout, clear: clearTimeout }) {
+  let timer = null;
+  return () => {
+    if (timer !== null) timers.clear(timer);
+    timer = timers.set(() => { timer = null; fn(); }, wait);
+  };
+}
+
+/** At most one failure toast per outage: fail(error) shows the first, ok() ends the outage. */
+export function createFailureNotice(show) {
+  let down = false;
+  return {
+    fail(error) { if (!down) { down = true; show(error); } },
+    ok() { down = false; },
+    get down() { return down; },
+  };
 }
 
 /**
@@ -48,7 +96,7 @@ export function parseLeaseConflict(error) {
     .map(c => ({ actor: c.actor, ticket: c.ticket, paths: Array.isArray(c.paths) ? c.paths.map(String) : [], status: String(c.status ?? "") }));
   if (!conflicts.length) return null;
   const suggestion = typeof data.suggestion === "string" ? data.suggestion : "";
-  return { message: String(data.error ?? error.message ?? "Paths are leased"), conflicts, suggestion, holder: followUpHolder(suggestion)?.actor ?? null };
+  return { message: String(data.error ?? error.message ?? "Paths are leased"), conflicts, suggestion, holder: followUpTarget(conflicts, suggestion) };
 }
 
 /** A 400 about the paths (the broker's "Invalid paths[i]: ..." or "paths must ..."), as text to show by the field, or null. */
@@ -68,7 +116,7 @@ export function leaseRefresh(event) {
 export function leaseEventText(event, name = id => id) {
   const d = event?.data ?? {};
   if (event?.kind === "lease_forced") {
-    const conflicts = Array.isArray(d.conflicts) ? d.conflicts : [];
+    const conflicts = (Array.isArray(d.conflicts) ? d.conflicts : []).filter(c => c && typeof c.actor === "string");
     const holders = conflicts.length
       ? conflicts.map(c => `${name(c.actor)}'s lease on ${c.ticket}`).join(", ")
       : "a lease";
@@ -132,8 +180,10 @@ export function createLeasesUI(ctx) {
   const view = { leases: [], worker: "", loaded: false, request: 0 };
   /** The last leases and queue depth seen per worker (presence pushes carry neither). */
   const cache = new Map();
-  /** The assign request a 409 panel can resend. */
-  let pending = null;
+  /** Event-driven reloads: debounced, with at most one failure toast per outage. */
+  const notice = createFailureNotice(fail);
+  const reload = () => load().then(() => notice.ok(), error => notice.fail(error));
+  const reloadSoon = createDebounce(reload, 300);
 
   const pathChips = paths => h("ul", { class: "lease-paths", "aria-label": "Paths" },
     (paths ?? []).map(path => h("li", {}, h("code", { class: "lease-path", text: path, title: path }))));
@@ -150,15 +200,23 @@ export function createLeasesUI(ctx) {
   async function release(ticket, paths, button) {
     if (!await confirmDialog(`Release the lease of ${ticket}?`, releaseConfirmText(ticket, paths), "Release")) return;
     if (button) button.disabled = true;
+    let result;
     try {
-      const result = await api(`/api/tickets/${encodeURIComponent(ticket)}/release-lease`, { method: "POST" });
-      toast(result?.released ? `Released the lease of ${ticket}` : `The lease of ${ticket} was already released`);
+      result = await api(`/api/tickets/${encodeURIComponent(ticket)}/release-lease`, { method: "POST" });
+    } catch (error) {
+      fail(error);
+      if (button) button.disabled = false;
+      // The ticket is gone: drop its stale row.
+      if (error?.status === 404 && state.view === "leases") reload();
+      return;
+    }
+    toast(result?.released ? `Released the lease of ${ticket}` : `The lease of ${ticket} was already released`);
+    try {
       ctx.refreshOverview();
       if (state.view === "leases") await load();
       if (state.tickets?.selected === ticket) await ctx.reloadDetail(ticket);
     } catch (error) {
-      fail(error);
-      if (button) button.disabled = false;
+      toast(`Released the lease of ${ticket}, but refreshing the page failed: ${error?.message ?? "error"}`, "error");
     }
   }
 
@@ -183,7 +241,7 @@ export function createLeasesUI(ctx) {
           onClick: () => go(`#tickets/${encodeURIComponent(lease.ticket)}`) })),
         h("td", { dataset: { label: "Worker" }, text: name(lease.actor) }),
         h("td", { dataset: { label: "Paths" } }, pathChips(lease.paths)),
-        h("td", { dataset: { label: "Status" } }, statusPill(lease.status)),
+        h("td", { dataset: { label: "Status" } }, statusPill(pillStatus(lease.status))),
         h("td", { class: "num", dataset: { label: "Age" }, title: absolute(lease.created_at), text: leaseAge(lease.created_at) }),
         h("td", { class: "lease-action" }, h("button", { class: "button small", type: "button", text: "Release",
           "aria-label": `Release the lease of ${lease.ticket}`, onClick: event => release(lease.ticket, lease.paths, event.currentTarget) }))))));
@@ -229,13 +287,21 @@ export function createLeasesUI(ctx) {
 
   // ---------------------------------------------------------------- assign form
 
+  /** Hide and clear the conflict panel: its request no longer matches the form. */
+  function clearConflict() {
+    const panel = $("ticket-lease-conflict");
+    if (panel && !panel.hidden) { panel.hidden = true; panel.replaceChildren(); }
+  }
+  for (const id of CONFLICT_FIELDS) {
+    $(id)?.addEventListener("input", clearConflict);
+    $(id)?.addEventListener("change", clearConflict);
+  }
+
   function resetAssign() {
-    pending = null;
     const field = $("ticket-paths");
     if (field) field.value = "";
     if ($("ticket-paths-error")) $("ticket-paths-error").textContent = "";
-    const panel = $("ticket-lease-conflict");
-    if (panel) { panel.hidden = true; panel.replaceChildren(); }
+    clearConflict();
   }
 
   /** The Paths field's globs (null when empty), or false after showing why they are refused. */
@@ -245,20 +311,38 @@ export function createLeasesUI(ctx) {
     if (!field) return null;
     const { paths, error } = parsePathsField(field.value);
     if (errorLine) errorLine.textContent = error ?? "";
-    const panel = $("ticket-lease-conflict");
-    if (panel) { panel.hidden = true; panel.replaceChildren(); }
+    clearConflict();
     if (error) { field.focus(); return false; }
     return paths;
   }
 
-  async function resend(changes, buttons) {
+  /** The form as it is now. */
+  const currentForm = () => ({ id: $("ticket-id")?.value ?? "", worker: $("ticket-assignee")?.value ?? "",
+    body: $("ticket-body")?.value ?? "", pathsText: $("ticket-paths")?.value ?? "" });
+
+  /**
+   * Resend from the current form (change: the holder's worker, or force), with the same
+   * assigningTicket guard as the normal submit and the panel's buttons disabled meanwhile.
+   */
+  async function resend(change, buttons, confirmForce = null) {
+    if (ctx.isAssigning()) return;
+    const built = resendBody(currentForm(), change);
+    if (built.error) {
+      $("ticket-paths-error").textContent = built.error;
+      $("ticket-paths").focus();
+      return;
+    }
+    if (confirmForce && !await confirmForce(built.body.worker)) return;
+    if (ctx.isAssigning()) return;
+    ctx.setAssigning(true);
     for (const button of buttons) button.disabled = true;
-    const body = { ...pending, ...changes };
     try {
-      const ticket = await api("/api/tickets", { method: "POST", body });
+      const ticket = await api("/api/tickets", { method: "POST", body: built.body });
       ctx.onAssigned(ticket);
     } catch (error) {
-      if (!handleAssignError(error, body)) $("ticket-error").textContent = error.message;
+      if (!handleAssignError(error, built.body)) $("ticket-error").textContent = error.message;
+    } finally {
+      ctx.setAssigning(false);
       for (const button of buttons) button.disabled = false;
     }
   }
@@ -273,25 +357,22 @@ export function createLeasesUI(ctx) {
     }
     const conflict = parseLeaseConflict(error);
     if (!conflict) return false;
-    pending = { id: request.id, worker: request.worker, body: request.body, ...(request.paths ? { paths: request.paths } : {}) };
     const panel = $("ticket-lease-conflict");
     const buttons = [];
-    const holderButton = conflict.holder && conflict.holder !== request.worker
-      ? h("button", { class: "button small", type: "button", text: `Assign to ${name(conflict.holder)} instead`,
-        onClick: () => resend({ worker: conflict.holder, force: undefined }, buttons) })
+    const holder = conflict.holder && conflict.holder !== request.worker ? conflict.holder : null;
+    const holderButton = holder
+      ? h("button", { class: "button small", type: "button", text: `Assign to ${name(holder)} instead`,
+        onClick: () => resend({ worker: holder }, buttons) })
       : null;
     const forceButton = h("button", { class: "button danger small", type: "button", text: "Force (audited)",
-      onClick: async () => {
-        if (!await confirmDialog("Force this assignment?", `${name(request.worker)} gets files that ${conflict.conflicts.map(c => name(c.actor)).join(", ")} `
-          + "still hold. The broker records a lease_forced event. Use this only on the operator's decision.", "Force")) return;
-        resend({ force: true }, buttons);
-      } });
+      onClick: () => resend({ force: true }, buttons,
+        worker => confirmDialog("Force this assignment?", forceConfirmText(worker, conflict.conflicts, name), "Force")) });
     if (holderButton) buttons.push(holderButton);
     buttons.push(forceButton);
     panel.replaceChildren(
       h("p", { class: "lease-conflict-title", text: conflict.message }),
       h("ul", { class: "lease-conflict-list" }, conflict.conflicts.map(c => h("li", {},
-        h("span", {}, h("strong", { text: name(c.actor) }), " · ", h("code", { text: c.ticket }), " · ", statusPill(c.status)),
+        h("span", {}, h("strong", { text: name(c.actor) }), " · ", h("code", { text: c.ticket }), " · ", statusPill(pillStatus(c.status))),
         pathChips(c.paths)))),
       conflict.suggestion ? h("p", { class: "small", text: `Suggestion: ${conflict.suggestion}.` }) : null,
       h("div", { class: "lease-conflict-actions" }, buttons));
@@ -302,12 +383,12 @@ export function createLeasesUI(ctx) {
 
   return {
     /** Entering the Leases view. */
-    show() { render(); load().catch(fail); },
+    show() { render(); reload(); },
     render,
     /** Every stream event (after app.js's own handling). */
     onEvent(event) {
       const refresh = leaseRefresh(event);
-      if (refresh.leases && state.view === "leases") load().catch(fail);
+      if (refresh.leases && state.view === "leases") reloadSoon();
     },
     workerLine, ticketSection, resetAssign, assignPaths, handleAssignError,
     eventText: event => leaseEventText(event, name),

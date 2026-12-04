@@ -308,6 +308,7 @@ function fail(error) {
 // g8 leases: the Leases view, worker line, ticket lease and assign conflicts live in leases.js.
 const leasesUI = createLeasesUI({ h, $, api, toast, confirmDialog, go, name, absolute, timeElement, statusPill, fail, state,
   refreshOverview: () => refreshOverviewSoon(), reloadDetail: id => loadDetail(id),
+  isAssigning: () => assigningTicket, setAssigning: busy => { assigningTicket = busy; updateTicketAssignment(); },
   onAssigned: ticket => { $("ticket-dialog").close(); toast(`Assigned ${ticket.id} to ${name(ticket.worker)}`); loadOverview().catch(fail); go(`#tickets/${encodeURIComponent(ticket.id)}`); } });
 
 // ------------------------------------------------------------------ sign-in
