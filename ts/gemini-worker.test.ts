@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GeminiUsage, RATE_LIMIT_CLEARS_MS, classifyGeminiError, retryHintMs } from "./gemini-usage";
-import { PROFILES, agentAccount, agentProfile, allowOption, geminiAccount, splitCommand } from "./gemini-worker";
+import { PROFILES, agentAccount, agentProfile, agentRetryHintMs, allowOption, geminiAccount, limitNotice, splitCommand } from "./gemini-worker";
 import { FakeBroker } from "./testing/fake-broker";
 
 const root = join(import.meta.dir, "..");
@@ -694,7 +694,7 @@ describe("agent profiles", () => {
     expect(broker.modelConfigs.find(m => m.body.applied_request_id === "req-agy")!.body)
       .toMatchObject({ applies: "restart", current: { model: "auto", effort: null } });
     // A new ACP session in a new process (no model flag exists): the model is what the agent reports.
-    await until(() => requests("initialize").length === 2, "the restart for a new session");
+    await until(() => requests("initialize").length === 2 && requests("session/new").length === 2, "the restart for a new session");
     expect(first.partial()).toContain("has neither session/set_model nor a model argument");
     first.worker.kill("SIGTERM");
     await first.worker.exited;
@@ -740,6 +740,76 @@ describe("agent profiles", () => {
       expect(broker.usage.at(-1)!.body.source).toBe("gemini");
     }, 30000);
   }
+});
+
+describe("agy limit notices", () => {
+  /** agy 1.5.x ends the prompt normally (end_turn) with this as its whole answer, as seen live on worker1-gemini. */
+  const NOTICE = "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h52m58s.";
+  const RESET_MS = (4 * 3600 + 52 * 60 + 58) * 1000;
+
+  test("limitNotice and agentRetryHintMs: agy's notice and Gemini's hints, but no ordinary answer", () => {
+    expect(limitNotice(NOTICE)).toBe(NOTICE);
+    expect(limitNotice(`  ${NOTICE}\n`)).toBe(NOTICE);
+    for (const text of ["Rate limit exceeded. Try again later.", "You have reached your quota for today. Resets in 2h.",
+      "RESOURCE_EXHAUSTED: please retry in 30s"]) expect(limitNotice(text)).toBe(text);
+    for (const text of [undefined, "", "PONG", "Done: quota reached handling is now tested.", "Fixed the quota exceeded bug.",
+      "The rate limit was hit by the tests, so I added a retry.", `Third-party quota reached. Resets in 1h. ${"x".repeat(600)}`])
+      expect(limitNotice(text)).toBeUndefined();
+    expect(agentRetryHintMs(NOTICE)).toBe(RESET_MS);
+    expect(agentRetryHintMs("Resets in 1d 2h")).toBe(26 * 3_600_000);
+    expect(agentRetryHintMs("resets in 30m")).toBe(1_800_000);
+    expect(agentRetryHintMs("Please retry in 1.5s. Resets in 2h")).toBe(1500);
+    expect(agentRetryHintMs("Resets in 9d")).toBeUndefined();
+    expect(agentRetryHintMs("Quota exceeded")).toBeUndefined();
+    expect(PROFILES.agy.retryHint).toBe(agentRetryHintMs);
+    // As an ACP error message the same text blocks as a quota until the reset.
+    const usage = new GeminiUsage(() => 1_000_000, {}, 60, PROFILES.agy);
+    expect(usage.promptFailed(429, NOTICE)).toBe("quota");
+    expect(usage.clearsAt).toBe(1_000_000 + RESET_MS);
+  });
+
+  test("a ticket answered with agy's quota notice fails, blocks the worker until the reset, refreshes agy usage; so does idle chat", async () => {
+    const { broker, requests, start, finished, until, dir } = setup();
+    // The fake ACP agent behind a filter that turns its canned "BLOCKED: missing credentials" answer into
+    // agy's notice; the agy shim on PATH runs it (also for `agy usage`).
+    const filter = join(dir, "agy-notice.ts");
+    writeFileSync(filter, `import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+const child = spawn(process.execPath, [${JSON.stringify(join(import.meta.dir, "testing", "fake-acp.ts"))}, ...process.argv.slice(2)],
+  { stdio: ["inherit", "pipe", "inherit"] });
+createInterface({ input: child.stdout! }).on("line", line =>
+  process.stdout.write(line.replaceAll("BLOCKED: missing credentials", ${JSON.stringify(NOTICE)}) + "\\n"));
+child.on("exit", code => process.exit(code ?? 1));
+`);
+    writeFileSync(join(dir, "bin", "agy"), `#!/bin/sh\nexec "${process.execPath}" "${filter}" "$@"\n`);
+    chmodSync(join(dir, "bin", "agy"), 0o700);
+    start(30, { program: false, env: { TICKET_AGENT_PROFILE: "agy" } });
+    await broker.connected();
+    await until(() => requests("cli usage").length >= 1, "the first agy usage");
+    const usageRuns = requests("cli usage").length;
+
+    broker.assign(ACTOR, "lim1", "blocked");
+    const startedAt = Date.now();
+    const result = (await finished("lim1")).body;
+    expect(result.status).toBe("failed");
+    expect(result.result).toContain(`Antigravity (agy) hit a usage limit and did not do ticket lim1: ${NOTICE} (worker blocked: quota until `);
+    const until_ = Date.parse(/until (\S+)\)/.exec(result.result as string)![1]);
+    expect(Math.abs(until_ - (startedAt + RESET_MS))).toBeLessThan(15_000);
+    await until(() => broker.usage.some(u => (u.body.blocked as any)?.reason === "quota"), "blocked quota");
+    expect((broker.usage.find(u => (u.body.blocked as any)?.reason === "quota")!.body.blocked as any).message).toContain("Third-party quota reached");
+    await until(() => requests("cli usage").length > usageRuns, "a usage refresh after the notice");
+
+    // Idle chat that gets the notice: the operator is told, and the worker stays blocked.
+    broker.message(ACTOR, "blocked");
+    const reply = await broker.call("reply", call => String(call.body.body).includes("hit a usage limit"), 20000);
+    expect(reply.body.body).toContain(`Antigravity (agy) hit a usage limit: ${NOTICE} (worker blocked: quota until `);
+    expect((broker.usage.at(-1)!.body.blocked as any)?.reason).toBe("quota");
+
+    // A normal answer clears the block, as after any quota error.
+    broker.assign(ACTOR, "lim2", "quick");
+    expect((await finished("lim2")).body.status).toBe("done");
+    await until(() => broker.usage.at(-1)!.body.blocked === null, "cleared by a working prompt");
+  }, 40000);
 });
 
 describe("agy usage, model families and model sources", () => {

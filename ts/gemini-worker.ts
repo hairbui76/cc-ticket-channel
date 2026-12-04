@@ -139,7 +139,7 @@ export const PROFILES: Record<ProfileName, AgentProfile> = {
     command: ["gemini", "--acp", "--approval-mode", "yolo", "--skip-trust"],
     modelArgs: model => ["-m", model],
     identity: googleAccount,
-    classify: classifyGeminiError, retryHint: retryHintMs,
+    classify: classifyGeminiError, retryHint: agentRetryHintMs,
     usageCommand: null, modelsCommand: null,
   },
   agy: {
@@ -152,11 +152,49 @@ export const PROFILES: Record<ProfileName, AgentProfile> = {
     command: ["agy", "acp", "--dangerously-skip-permissions", "--disable-telemetry"],
     modelArgs: null,
     identity: () => undefined,
-    classify: classifyGeminiError, retryHint: retryHintMs,
+    classify: classifyGeminiError, retryHint: agentRetryHintMs,
     usageCommand: ["agy", "usage"],
     modelsCommand: ["agy", "models"],
   },
 };
+
+/**
+ * The wait an agent's limit notice names, in milliseconds: Gemini's retry hints (retryHintMs), else
+ * agy's "Resets in 4h52m58s" (days, hours, minutes and seconds in any combination). Undefined when
+ * there is none, or over a week.
+ */
+export function agentRetryHintMs(message: string, data?: unknown): number | undefined {
+  const hint = retryHintMs(message, data);
+  if (hint !== undefined) return hint;
+  const text = message + (data === undefined ? "" : " " + JSON.stringify(data));
+  const match = /\bresets? in\s+((?:\d+\s*[dhms]\s*)+)/i.exec(text);
+  if (!match) return undefined;
+  const units: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 };
+  let ms = 0;
+  for (const [, n, unit] of match[1].matchAll(/(\d+)\s*([dhms])/gi)) ms += Number(n) * units[unit.toLowerCase()];
+  return ms > 0 && ms <= 7 * 86_400_000 ? ms : undefined;
+}
+
+/**
+ * A limit notice opens with a short sentence that says so: "Third-party quota reached.", "Rate limit
+ * exceeded.", "You have reached your quota for today." (or starts with RESOURCE_EXHAUSTED).
+ */
+const LIMIT_OPENING = /^(?:[\w'-]+\s+){0,3}?(?:(?:quota|rate[ -]?limit)s?\s+(?:has\s+been\s+|was\s+|is\s+)?(?:reached|exceeded|exhausted|hit)|(?:reached|exceeded|exhausted|hit)\s+(?:the\s+|your\s+|its\s+)?(?:[\w-]+\s+)?(?:quota|rate[ -]?limit)s?)\b[^.!?,;\n]{0,30}(?:[.!?:\n]|$)|^RESOURCE_EXHAUSTED\b/i;
+/** ... and says what to do about it. */
+const LIMIT_ADVICE = /\bresets? in\b|\btry again\b|\bretry\b|\bupgrade\b|\bswitch to\b|\bwait\b/i;
+
+/**
+ * A turn whose answer is the agent's own limit notice rather than work, as agy (1.5.x) ends a prompt
+ * normally with "Third-party quota reached. Please switch to Gemini models or upgrade your subscription
+ * to increase your limits. Resets in 4h52m58s." It counts only when the answer is short (600
+ * characters at most), opens with the limit (LIMIT_OPENING) and gives advice (LIMIT_ADVICE), so a
+ * report about fixing a quota bug is not one. Returns the trimmed notice, else undefined.
+ */
+export function limitNotice(text: string | undefined): string | undefined {
+  const notice = text?.trim();
+  if (!notice || notice.length > 600) return undefined;
+  return LIMIT_OPENING.test(notice) && LIMIT_ADVICE.test(notice) ? notice : undefined;
+}
 
 /** The owner uses Antigravity: the default profile. */
 export const DEFAULT_PROFILE: ProfileName = "agy";
@@ -988,8 +1026,11 @@ export class Worker {
   /**
    * Run the profile's usage command (no shell, 20 s, output capped), keep its windows and report.
    * A failure gives no windows and one warning line (each distinct warning logged once); it never blocks.
+   * `fresh`: a run already in flight started before what prompted this one (a block), so wait for it
+   * and run again rather than share its result.
    */
-  refreshAgentUsage(): Promise<void> {
+  refreshAgentUsage(fresh = false): Promise<void> {
+    if (fresh && this.agentUsageRun) return this.agentUsageRun.then(() => this.refreshAgentUsage());
     const argv = this.session.sideCommand(this.options.profile.usageCommand);
     if (!argv) return this.postUsage(true);
     this.agentUsageRun ??= (async () => {
@@ -1022,6 +1063,22 @@ export class Worker {
   }
 
   private unblockTimer?: ReturnType<typeof setTimeout>;
+
+  /**
+   * The agent answered with its own limit notice (limitNotice): block the worker as a quota or
+   * rate-limit error does (until its "Resets in ..." when given, else the usual TTL), so the broker
+   * shows it unavailable, then refresh the usage windows (agy usage) and report. Returns the block,
+   * as " (worker blocked: quota until <ISO time>)", for the result.
+   */
+  private blockOnNotice(notice: string): string {
+    const blocked = this.usage.promptFailed(null, notice);
+    this.scheduleUnblock();
+    void this.refreshAgentUsage(true);
+    if (!blocked) return "";
+    report(`${this.label} answered with a ${blocked} notice; the worker is blocked`);
+    const clears = this.usage.clearsAt;
+    return ` (worker blocked: ${blocked}${clears !== undefined ? ` until ${new Date(clears).toISOString()}` : ""})`;
+  }
 
   /** Report at once when a quota or rate-limit block clears by itself (the broker refuses work until then). */
   private scheduleUnblock() {
@@ -1152,10 +1209,13 @@ export class Worker {
       const code = error instanceof AcpError ? error.code : null;
       const message = error instanceof Error ? error.message : "request failed";
       const blocked = this.usage.promptFailed(code, message, error instanceof AcpError ? error.data : undefined);
-      void this.postUsage();
+      // A block also refreshes the agent's usage windows (agy usage), which reports.
+      void (blocked ? this.refreshAgentUsage(true) : this.postUsage());
       this.scheduleUnblock();
       return { status: "failed", result: `${this.label} error${code !== null ? ` ${code}` : ""}: ${message}${blocked ? ` (worker blocked: ${blocked})` : ""}. Inspect the workspace before retrying.` };
     }
+    // agy ends a prompt normally with its quota notice as the answer: that is a failure, not work.
+    const notice = !outcome.timedOut && outcome.stopReason === "end_turn" ? limitNotice(outcome.text) : undefined;
     const counts = acpPromptTokenCounts(outcome.usage);
     if (counts) {
       this.tokens.enqueue({ ...counts, key, at: new Date().toISOString(), model, ticket_id: ticketId });
@@ -1165,7 +1225,11 @@ export class Worker {
     }
     if (outcome.stopReason !== "cancelled" || outcome.usage) {
       this.usage.promptSucceeded(outcome.usage);
-      void this.postUsage();
+      if (!notice) void this.postUsage();
+    }
+    if (notice) {
+      return { status: "failed", result: `${this.label} hit a usage limit and did not do ticket ${job.id}: ${notice}${this.blockOnNotice(notice)}. `
+        + "Assign it again after the reset, or to another worker." };
     }
     if (outcome.timedOut) {
       return { status: "failed", stopped: true, result: `${this.label} timed out after ${this.options.timeout} seconds; the prompt was cancelled. Inspect the workspace before retrying.`
@@ -1338,11 +1402,13 @@ export class Worker {
       const code = error instanceof AcpError ? error.code : null;
       const message = error instanceof Error ? error.message : "request failed";
       const blocked = this.usage.promptFailed(code, message, error instanceof AcpError ? error.data : undefined);
-      void this.postUsage();
+      // A block also refreshes the agent's usage windows (agy usage), which reports.
+      void (blocked ? this.refreshAgentUsage(true) : this.postUsage());
       this.scheduleUnblock();
       await this.reply(`${this.label} error${code !== null ? ` ${code}` : ""}: ${message}${blocked ? ` (worker blocked: ${blocked})` : ""}.`);
       return;
     }
+    const notice = !outcome.timedOut && outcome.stopReason === "end_turn" ? limitNotice(outcome.text) : undefined;
     const counts = acpPromptTokenCounts(outcome.usage);
     if (counts) {
       this.tokens.enqueue({ ...counts, key, at: new Date().toISOString(), model, ticket_id: null });
@@ -1352,7 +1418,13 @@ export class Worker {
     }
     if (outcome.stopReason !== "cancelled" || outcome.usage) {
       this.usage.promptSucceeded(outcome.usage);
-      void this.postUsage();
+      if (!notice) void this.postUsage();
+    }
+    if (notice) {
+      const blocked = this.blockOnNotice(notice);
+      if (this.idleChat?.sessionId === sessionId) this.idleChat = undefined;
+      if (!this.stopping && !this.ended) await this.reply(`${this.label} hit a usage limit: ${notice}${blocked}.`);
+      return;
     }
     if (this.idleChat?.sessionId === sessionId && !this.job && !this.stopping && !this.ended) {
       this.idleChat.lastActiveAt = Date.now();
