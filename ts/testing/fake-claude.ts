@@ -8,7 +8,10 @@
 //   "ratelimit"   sends a rejected rate_limit_event and an assistant rate_limit error, then an
 //                 error result; "throttle" the same without the rate_limit_event;
 //   "fail"        an error result (is_error true, subtype still "success");
-//   "cost"        the result carries total_cost_usd 0.25 per turn so far.
+//   "cost"        the result carries total_cost_usd 0.25 per turn so far;
+//   "subagent"    a subagent (Sonnet) also runs: one forwarded subagent message with
+//                 parent_tool_use_id, and its tokens in modelUsage.
+// Every result carries modelUsage: the cumulative per-model totals of the session.
 // Otherwise it answers "Done: <message>". It exits when stdin closes, after the queued turns.
 import { spawn } from "node:child_process";
 import { appendFileSync, writeFileSync } from "node:fs";
@@ -25,11 +28,21 @@ const log = (entry: Record<string, unknown>) => {
 const out = (line: Record<string, unknown>) => process.stdout.write(JSON.stringify({ ...line, session_id: session,
   uuid: crypto.randomUUID(), written_at: new Date().toISOString() }) + "\n");
 
-log({ event: "start", args, cwd: process.cwd(), env: Object.keys(process.env).filter(name => name.startsWith("TICKET_")) });
+log({ event: "start", args, cwd: process.cwd(), env: Object.keys(process.env).filter(name => name.startsWith("TICKET_")),
+  configDir: process.env.CLAUDE_CONFIG_DIR ?? null, oauth: Boolean(process.env.CLAUDE_CODE_OAUTH_TOKEN) });
 out({ type: "system", subtype: "init", cwd: process.cwd(), tools: [], mcp_servers: [], model, permissionMode: "bypassPermissions",
   apiKeySource: "none", claude_code_version: "2.1.336", agents: ["claude", "Explore", "general-purpose", "Plan"] });
 
 let turns = 0;
+/** modelUsage: cumulative per model, like Claude Code's result.modelUsage. */
+const modelUsage: Record<string, { inputTokens: number; outputTokens: number; cacheReadInputTokens: number;
+  cacheCreationInputTokens: number; cacheCreationEphemeral1hInputTokens: number; costUSD: number; canonicalModel: string }> = {};
+function used(name: string, input: number, output: number, read: number, created: number, hour: number) {
+  const entry = modelUsage[name] ??= { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0,
+    cacheCreationEphemeral1hInputTokens: 0, costUSD: 0, canonicalModel: name };
+  entry.inputTokens += input; entry.outputTokens += output; entry.cacheReadInputTokens += read;
+  entry.cacheCreationInputTokens += created; entry.cacheCreationEphemeral1hInputTokens += hour;
+}
 let queue: Promise<void> = Promise.resolve();
 let pending = 0;
 const usage = (input: number, output: number) => ({ input_tokens: input, output_tokens: output, cache_creation_input_tokens: 40,
@@ -55,7 +68,7 @@ async function turn(text: string) {
       type: "message", usage: usage(0, 0), content: [{ type: "text", text: "You've hit your limit · resets 3pm" }] },
       parent_tool_use_id: null, timestamp: new Date().toISOString(), error: "rate_limit", is_api_error_message: true, api_error: "rate_limit" });
     out({ type: "result", subtype: "success", is_error: true, result: "You've hit your limit · resets 3pm", api_error: "rate_limit",
-      total_cost_usd: 0, usage: usage(0, 0), modelUsage: {}, terminal_reason: "api_error", ...base });
+      total_cost_usd: 0, usage: usage(0, 0), modelUsage, terminal_reason: "api_error", ...base });
     return;
   }
   out({ type: "rate_limit_event", rate_limit_info: { status: "allowed", resetsAt: Math.floor(Date.now() / 1000) + 3600,
@@ -65,11 +78,19 @@ async function turn(text: string) {
   // A streamed message comes in parts; only the finished one (stop_reason set) counts.
   out({ type: "assistant", message: { id, model, role: "assistant", stop_reason: null, type: "message", usage: usage(100, 1),
     content: [{ type: "thinking", thinking: "" }] }, parent_tool_use_id: null, timestamp: new Date().toISOString() });
+  if (text.includes("subagent")) {
+    out({ type: "assistant", message: { id: `msg_sub_${turns}_${process.pid}`, model: "claude-sonnet-5-5", role: "assistant",
+      stop_reason: "end_turn", type: "message", usage: { input_tokens: 500, output_tokens: 50, cache_read_input_tokens: 1000,
+        cache_creation_input_tokens: 0 }, content: [{ type: "text", text: "Read 12 files." }] },
+      parent_tool_use_id: "toolu_fake_1", timestamp: new Date().toISOString() });
+    used("claude-sonnet-5-5", 500, 50, 1000, 0, 0);
+  }
+  used(model, 100, 20 * turns, 300, 40, 10);
   const answer = text.includes("fail") ? "Something went wrong" : `Done: ${text}`;
   out({ type: "assistant", message: { id, model, role: "assistant", stop_reason: "end_turn", type: "message", usage: usage(100, 20 * turns),
     content: [{ type: "text", text: answer }] }, parent_tool_use_id: null, timestamp: new Date().toISOString() });
   out({ type: "result", subtype: "success", is_error: text.includes("fail"), result: answer, api_error: null,
-    total_cost_usd: text.includes("cost") ? 0.25 * turns : 0, usage: usage(100, 20), modelUsage: {}, stop_reason: "end_turn",
+    total_cost_usd: text.includes("cost") ? 0.25 * turns : 0, usage: usage(100, 20), modelUsage, stop_reason: "end_turn",
     terminal_reason: "completed", ...base });
 }
 

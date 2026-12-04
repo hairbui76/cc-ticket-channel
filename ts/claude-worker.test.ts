@@ -6,8 +6,9 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeBroker, type Recorded } from "./testing/fake-broker";
-import { ClaudeUsage, agentsJson, claudeModels, classifyClaudeError, headlessArgs, rateLimitWindows, subagentReport,
-  tokenEventOf } from "./claude-headless";
+import { statSync } from "node:fs";
+import { ClaudeUsage, GENERATED_SETTINGS, type Totals, addTotals, agentsJson, claudeModels, classifyClaudeError, headlessArgs,
+  prepareClaudeHome, rateLimitWindows, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
 
 const root = join(import.meta.dir, "..");
 const cleanup: (() => unknown)[] = [];
@@ -36,7 +37,7 @@ function brokerWithRelease() {
   return { broker, releases };
 }
 
-type Logged = { pid: number; event: string; args?: string[]; text?: string; env?: string[] };
+type Logged = { pid: number; event: string; args?: string[]; text?: string; env?: string[]; configDir?: string | null; oauth?: boolean };
 
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), "ticket-claude-"));
@@ -130,6 +131,48 @@ describe("claude-headless (pure)", () => {
     expect(usage.body().blocked).toBeNull();
   });
 
+  test("subagent tokens: the modelUsage remainder per model, never counting a reported message twice", () => {
+    const reported = new Map<string, Totals>();
+    const main = tokenEventOf({ type: "assistant", message: { id: "m1", model: "claude-opus-5-5", stop_reason: "end_turn",
+      usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 300, cache_creation_input_tokens: 40,
+        cache_creation: { ephemeral_1h_input_tokens: 10 } } } }, "s", "t1")!;
+    addTotals(reported, main);
+    // A forwarded subagent message is no per-message event: the remainder counts it.
+    expect(tokenEventOf({ type: "assistant", parent_tool_use_id: "toolu_1", message: { id: "sub", model: "claude-sonnet-5-5",
+      stop_reason: "end_turn", usage: { input_tokens: 500, output_tokens: 50 } } }, "s", "t1")).toBeNull();
+    const usage = {
+      "claude-opus-5-5": { inputTokens: 100, outputTokens: 20, cacheReadInputTokens: 300, cacheCreationInputTokens: 40,
+        cacheCreationEphemeral1hInputTokens: 10, costUSD: 0.1 },
+      "claude-sonnet-5-5": { inputTokens: 500, outputTokens: 50, cacheReadInputTokens: 1000, cacheCreationInputTokens: 0, costUSD: 0.01 },
+    };
+    expect(remainderEvents(usage, reported, "s", "t1", "2026-12-04T10:00:00.000Z")).toEqual([{ key: "s:rest:claude-sonnet-5-5",
+      at: "2026-12-04T10:00:00.000Z", model: "claude-sonnet-5-5", input: 500, cached_input: 1000, cache_creation: 0, output: 50,
+      reasoning: null, ticket_id: "t1" }]);
+    // More than reported for the main model: only the difference; less: nothing (clamped at 0).
+    expect(remainderEvents({ "claude-opus-5-5": { ...usage["claude-opus-5-5"], outputTokens: 25 } }, reported, "s", null)
+      .map(e => [e.key, e.input, e.output, e.cached_input, e.cache_creation, e.cache_creation_1h])).toEqual([["s:rest:claude-opus-5-5", 0, 5, 0, 0, 0]]);
+    expect(remainderEvents({ "claude-opus-5-5": { ...usage["claude-opus-5-5"], outputTokens: 5 } }, reported, "s", null)).toEqual([]);
+    // A modelUsage key that is an alias matches the reported model through canonicalModel.
+    expect(remainderEvents({ opus: { ...usage["claude-opus-5-5"], canonicalModel: "claude-opus-5-5" } }, reported, "s", null)).toEqual([]);
+    expect(remainderEvents(null, reported, "s", null)).toEqual([]);
+  });
+
+  test("the sessions' config directory: 0700, generated settings without plugins, hooks or status line, no credentials", () => {
+    const home = mkdtempSync(join(tmpdir(), "ticket-claude-home-"));
+    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const dir = prepareClaudeHome(join(home, "state", "claude-worker-home"), home);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    const settings = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
+    expect(settings).toEqual(GENERATED_SETTINGS);
+    expect(settings).toEqual({ attribution: { commit: "", pr: "" } });
+    expect(statSync(join(dir, "settings.json")).mode & 0o777).toBe(0o600);
+    expect(existsSync(join(dir, ".credentials.json"))).toBe(false);
+    // Again is fine (the settings are rewritten); the user's own ~/.claude or home is refused.
+    expect(prepareClaudeHome(dir, home)).toBe(dir);
+    expect(() => prepareClaudeHome(join(home, ".claude"), home)).toThrow("must not be ~/.claude");
+    expect(() => prepareClaudeHome(home, home)).toThrow("must not be ~/.claude");
+  });
+
   test("argv, subagents and models", () => {
     const args = headlessArgs({ sessionId: "s-1", model: "opus", effort: "high", extra: ["--add-dir", "/x"] });
     expect(args.slice(0, 8)).toEqual(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--session-id", "s-1"]);
@@ -148,9 +191,37 @@ describe("claude-headless (pure)", () => {
   });
 });
 
+describe("deploy/bin/ticket-claude-worker", () => {
+  test("exit 2 without TICKET_ACTOR, TICKET_BROKER, TICKET_TOKEN_FILE, a project dir or a Claude credential; else exec bun run claude-worker", () => {
+    const repo = mkdtempSync(join(tmpdir(), "ticket-claude-launcher-"));
+    cleanup.push(() => rmSync(repo, { recursive: true, force: true }));
+    writeFileSync(join(repo, "package.json"), JSON.stringify({ scripts: { "claude-worker": "echo launched" } }));
+    const base = { PATH: process.env.PATH!, HOME: repo, TICKET_REPO: repo, TICKET_ACTOR: "B", TICKET_BROKER: "http://127.0.0.1:1",
+      TICKET_TOKEN_FILE: "/dev/null", TICKET_CWD: "/srv/project", CLAUDE_CODE_OAUTH_TOKEN: "fake-oauth-token-value" };
+    const run = (env: Record<string, string>, args: string[] = []) => {
+      const result = Bun.spawnSync(["sh", join(root, "deploy", "bin", "ticket-claude-worker"), ...args], { env });
+      return { code: result.exitCode, out: result.stdout.toString(), err: result.stderr.toString() };
+    };
+    for (const name of ["TICKET_ACTOR", "TICKET_BROKER", "TICKET_TOKEN_FILE", "TICKET_CWD", "CLAUDE_CODE_OAUTH_TOKEN"]) {
+      const env: Record<string, string> = { ...base };
+      delete env[name];
+      const result = run(env);
+      expect({ name, code: result.code }).toEqual({ name, code: 2 });
+      expect(result.err).toContain("ticket-claude-worker: set");
+    }
+    const ok = run(base);
+    expect(ok.code).toBe(0);
+    expect(ok.out.trim()).toBe("launched --actor B --cwd /srv/project --timeout 1800");
+    // Argument 1 wins over TICKET_CWD; the token is never printed.
+    const arg = run(base, ["/srv/other"]);
+    expect(arg.out.trim()).toBe("launched --actor B --cwd /srv/other --timeout 1800");
+    expect(ok.out + ok.err + arg.out + arg.err).not.toContain("fake-oauth-token-value");
+  });
+});
+
 describe("claude worker", () => {
   test("a fresh session per ticket, with the verified flags, headers and environment", async () => {
-    const { broker, logged, start, finished, sessionOf } = setup();
+    const { dir, broker, logged, start, finished, sessionOf } = setup();
     start();
     await broker.connected();
     broker.assign("B", "t1", "first");
@@ -166,7 +237,13 @@ describe("claude worker", () => {
       expect(entry.args).toContain("--dangerously-skip-permissions");
       expect(JSON.parse(entry.args![entry.args!.indexOf("--agents") + 1])).toMatchObject({ hard: { model: "opus" }, bulk: { model: "sonnet" } });
       expect(entry.env).toEqual([]);
+      expect(entry.configDir).toBe(join(dir, "state", "claude-worker-home"));
+      expect(entry.oauth).toBe(true);
     }
+    const settings = JSON.parse(readFileSync(join(dir, "state", "claude-worker-home", "settings.json"), "utf8"));
+    expect(Object.keys(settings)).toEqual(["attribution"]);
+    expect(JSON.stringify(settings)).not.toMatch(/enabledPlugins|hooks|statusLine|ticket-channel/);
+    expect(existsSync(join(dir, "state", "claude-worker-home", ".credentials.json"))).toBe(false);
     const ws = broker.connections[0].headers;
     expect(ws).toMatchObject({ "x-ticket-client": "claude-worker", "x-ticket-account": "claude@example.test",
       "x-ticket-capabilities": "usage-refresh, model-config" });
@@ -312,6 +389,23 @@ describe("claude worker", () => {
     expect(post.body.events).toEqual([{ key: `${session}:msg_fake_1_${logged("start")[0].pid}`, at: expect.any(String), model: "claude-opus-5-5",
       input: 100, cached_input: 300, cache_creation: 40, cache_creation_1h: 10, output: 20, reasoning: null, ticket_id: "k1" }]);
     expect(post.headers["x-ticket-client"]).toBe("claude-worker");
+  }, 40000);
+
+  test("subagent tokens: per-message events for the main session, the rest per model at its end, nothing twice", async () => {
+    const { broker, logged, start, finished, sessionOf } = setup();
+    start();
+    await broker.connected();
+    broker.assign("B", "a1", "subagent work");
+    await finished("a1");
+    const session = sessionOf(logged("start")[0]);
+    await broker.until(() => broker.tokens.flatMap(r => r.body.events as any[]).some(e => e.key.includes(":rest:")), 15000, "the remainder");
+    const events = broker.tokens.flatMap(r => r.body.events as any[]);
+    expect(events.map(e => e.key).sort()).toEqual([`${session}:msg_fake_1_${logged("start")[0].pid}`, `${session}:rest:claude-sonnet-5-5`].sort());
+    expect(events.find(e => e.key.endsWith(":rest:claude-sonnet-5-5"))).toMatchObject({ model: "claude-sonnet-5-5", input: 500,
+      cached_input: 1000, cache_creation: 0, output: 50, ticket_id: "a1" });
+    // The session's total is exactly modelUsage: the main message once, the subagent once.
+    const sum = (field: string) => events.reduce((n, e) => n + (e[field] ?? 0), 0);
+    expect([sum("input"), sum("output"), sum("cached_input")]).toEqual([600, 70, 1300]);
   }, 40000);
 
   test("API-key billing: cost deltas from total_cost_usd with cost_source client", async () => {
