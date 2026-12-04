@@ -11,8 +11,13 @@ import { type PriceRow, type TokenBatch, type TokensResult, insertTokens, parseP
 import { type Availability, availability } from "./availability";
 import {
   type DesiredConfig, MODEL_CONFIG, type ModelChoice, type ModelConfigReport, type ModelConfigStatus, type ModelConfigSummary,
-  checkDesired, modelConfigStatus, parseDesired,
+  checkDesired, modelConfigStatus, modelText, parseDesired,
 } from "./model-config";
+import {
+  TICKET_MODEL, type Run, type TicketRequest, checkTicketRequest, parseTicketRequest, parseTierBody, readTierMapping, resolveRun,
+  tierKind, writeTierMapping,
+} from "./ticket-model";
+import { COORDINATOR_SETTABLE, type TierMapping, isCoordinatorSettable, resolveAlias } from "./model-tiers";
 import {
   type Db, type Event, type Message, type Sql, type Status, type Ticket,
   TICKET_COLUMNS, eventRow, iso, messageRow, ticketRow,
@@ -179,6 +184,8 @@ type ModelConfigEvent = { kind: "model_config"; model: string | null; effort: st
 type ModelConfigs = {
   desired: Map<string, DesiredConfig & { request_id: string }>;
   reports: Map<string, { report: ModelConfigReport; received_at: string }>;
+  /** Per actor, who made its last model_config_set: the coordinator ('master') or the operator. */
+  setBy: Map<string, "master" | "operator">;
 };
 
 function desiredRow(row: any): DesiredConfig & { request_id: string } {
@@ -206,7 +213,11 @@ type Push =
   | { type: "usage"; actor: string; account: string | null; usage: Usage }
   | { type: "model_config"; actor: string; event: ModelConfigEvent }
   | { type: "tokens"; actor: string; tickets: string[] };
-export type Ctx = { db: Db; out: Push[] };
+/**
+ * capabilities: what the calling /v1 session declared (X-Ticket-Capabilities on the request or on
+ * its watcher's upgrade); claim_task sends the run only to "ticket-model" sessions.
+ */
+export type Ctx = { db: Db; out: Push[]; capabilities?: ReadonlySet<string> };
 export type StreamKind = "event" | "message" | "presence" | "usage" | "tokens";
 export type StreamListener = (kind: StreamKind, data: unknown) => void;
 /** The SSE "tokens" event: the actors and tickets with new token events since the last one. */
@@ -222,9 +233,9 @@ export function usageRow(row: any): Usage {
 }
 
 const allTools = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "claim_task", "finish_task", "ack_result",
-  "release_lease", "reassign_task", "cancel_task", "reply"]);
+  "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model"]);
 export const aTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "ack_result",
-  "release_lease", "reassign_task", "cancel_task", "reply"]);
+  "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model"]);
 /** cancel_task's reason: 1..CANCEL_REASON_MAX characters. */
 export const CANCEL_REASON_MAX = 500;
 export const workerTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "claim_task", "finish_task", "reply"]);
@@ -707,7 +718,7 @@ export class Broker {
           || typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
         throw new RequestError(400, "Expected limit 1..100 and a nonnegative safe integer offset");
       }
-      const columns = "seq,id,worker,status,acknowledged,created_at,claimed_at,finished_at,acked_at,"
+      const columns = "seq,id,worker,status,acknowledged,created_at,claimed_at,finished_at,acked_at,tier,model,effort,model_source,"
         + "(SELECT l.paths FROM ticket_leases l WHERE l.ticket_id = tickets.id) AS paths";
       const rows = lead
         ? await db.unsafe(`SELECT ${columns} FROM tickets ORDER BY seq DESC LIMIT $1 OFFSET $2`, [limit, offset])
@@ -718,6 +729,10 @@ export class Broker {
       }) };
     }
     if (op === "reply") return this.reply(ctx, actor, args);
+    if (op === "set_worker_model") {
+      if (!lead) throw new RequestError(403, "Coordinator only");
+      return this.setWorkerModel(ctx, args, by);
+    }
     const { id } = args;
     if (typeof id !== "string" || !ticketId.test(id)) throw new RequestError(400, "Expected a short ASCII ticket ID");
     if (op === "assign_task") {
@@ -729,6 +744,8 @@ export class Broker {
       const body = requiredText(args, "body", 8000);
       if (args.force !== undefined && typeof args.force !== "boolean") throw new RequestError(400, "force must be a boolean");
       const paths = parsePaths(args.paths);
+      // Model tiers (ts/ticket-model.ts): the tier and an explicit model and effort, part of the assignment.
+      const request = parseTicketRequest(args);
       // New work only goes to an available worker; force overrides on the operator's instruction.
       // A retry of an existing ticket ID is answered as before, whatever the worker's state.
       let forced: string | null = null;
@@ -736,10 +753,19 @@ export class Broker {
       // retry reads the current assignee, not one that a concurrent reassignment is moving.
       await leaseLock(db);
       const existing = await this.lookup(db, id, true);
-      if (existing && (existing.worker !== worker || existing.body !== body)) {
+      if (existing && (existing.worker !== worker || existing.body !== body || !await this.sameRequest(db, id, request))) {
         throw new RequestError(409, "ID already belongs to a different assignment");
       }
-      if (!existing) forced = await this.checkAvailable(db, worker, args.force === true);
+      if (!existing) {
+        // An explicit model or effort must suit the worker (its kind and its last model report).
+        if (request.model !== null || request.effort !== null) {
+          const [pin] = await db`SELECT kind FROM actor_sessions WHERE actor=${worker}`;
+          const [report] = await db`SELECT data FROM model_config_reports WHERE actor=${worker}`;
+          checkTicketRequest(worker, pin?.kind ?? null, request, report ? report.data as ModelConfigReport : null,
+            (await readTierMapping(db)).mapping);
+        }
+        forced = await this.checkAvailable(db, worker, args.force === true);
+      }
       // Leases: paths overlapping another actor's active lease are refused, unless forced. The
       // holder itself may take them (a follow-up). Assignments take turns on the lease lock.
       // A retry of an acknowledged ticket is answered as before: no check, no lease.
@@ -754,19 +780,23 @@ export class Broker {
         return (await this.lookup(db, id))!;
       }
       const [created] = await db.unsafe(
-        `INSERT INTO tickets(id,worker,body) VALUES ($1,$2,$3) ON CONFLICT (id) DO NOTHING RETURNING ${TICKET_COLUMNS}`,
-        [id, worker, body]);
+        `INSERT INTO tickets(id,worker,body,tier,req_model,req_effort) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING RETURNING ${TICKET_COLUMNS}`,
+        [id, worker, body, request.tier, request.model, request.effort]);
       if (!created) {
         // A concurrent assignment of the same ID won: answered like a retry.
         const row = (await this.lookup(db, id))!;
-        if (row.worker !== worker || row.body !== body) throw new RequestError(409, "ID already belongs to a different assignment");
+        if (row.worker !== worker || row.body !== body || !await this.sameRequest(db, id, request)) {
+          throw new RequestError(409, "ID already belongs to a different assignment");
+        }
         if (!leases) return row;
         await writeLease(db, id, worker, paths!);
         if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
         return (await this.lookup(db, id))!;
       }
       if (leases) await writeLease(db, id, worker, paths!);
-      await this.event(ctx, "assigned", by, id, { worker, body, ...(paths ? { paths } : {}) });
+      await this.event(ctx, "assigned", by, id, { worker, body, ...(paths ? { paths } : {}),
+        ...(request.tier ? { tier: request.tier } : {}), ...(request.model !== null ? { model: request.model } : {}),
+        ...(request.effort !== null ? { effort: request.effort } : {}) });
       if (forced !== null) await this.event(ctx, "assign_forced", by, id, { worker, reason: forced, by });
       if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
       ctx.out.push({ type: "ticket", delivery: delivery({ id, worker, status: "queued" }) });
@@ -806,22 +836,31 @@ export class Broker {
     if (op === "claim_task") {
       // The worker is part of the condition: a reassignment may commit between the lookup and this update.
       const [claimed] = await db`UPDATE tickets SET status='running', claimed_at=now()
-        WHERE id=${id} AND worker=${actor} AND status='queued' RETURNING body`;
+        WHERE id=${id} AND worker=${actor} AND status='queued' RETURNING body, tier, req_model, req_effort`;
       if (!claimed) {
         const current = await this.lookup(db, id);
         if (!current || current.worker !== actor) throw missing();
-        return { claimed_now: false, status: current.status };
+        return { claimed_now: false, status: current.status, run: null };
       }
+      const run = await this.claimRun(ctx, actor, id, claimed);
       await this.event(ctx, "claimed", by, id);
-      return { claimed_now: true, status: "running", body: claimed.body };
+      return { claimed_now: true, status: "running", body: claimed.body, run };
     }
     const { status } = args;
     if (status !== "done" && status !== "failed") throw new RequestError(400, "Expected done or failed");
     const result = requiredText(args, "result", 12000);
+    // Optional: the model and effort that really ran; they replace the effective ones set at claim.
+    for (const name of ["model", "effort"] as const) {
+      if (args[name] !== undefined && args[name] !== null && !modelText(args[name])) {
+        throw new RequestError(400, `${name} must be 1 to 100 printable characters`);
+      }
+    }
+    const ranModel = (args.model ?? null) as string | null, ranEffort = (args.effort ?? null) as string | null;
     // The worker is part of the condition, as for claim_task: a reassignment (and the new worker's
     // claim) may commit between the lookup and this update.
-    const [finished] = await db.unsafe(`UPDATE tickets SET status=$2, result=$3, finished_at=now()
-      WHERE id=$1 AND worker=$4 AND status='running' RETURNING ${TICKET_COLUMNS}`, [id, status, result, actor]);
+    const [finished] = await db.unsafe(`UPDATE tickets SET status=$2, result=$3, finished_at=now(),
+        model=coalesce($5, model), effort=coalesce($6, effort)
+      WHERE id=$1 AND worker=$4 AND status='running' RETURNING ${TICKET_COLUMNS}`, [id, status, result, actor, ranModel, ranEffort]);
     if (finished) {
       await this.event(ctx, "finished", by, id, { status, result });
       ctx.out.push({ type: "ticket", delivery: delivery({ id, worker: row.worker, status }) });
@@ -833,6 +872,73 @@ export class Broker {
       throw new RequestError(409, "Claim the ticket first; a final result is immutable");
     }
     return current;
+  }
+
+  /** Whether a stored ticket has exactly this tier, explicit model and explicit effort (assign_task's retry check). */
+  private async sameRequest(db: Db, id: string, request: TicketRequest): Promise<boolean> {
+    const [row] = await db`SELECT tier, req_model, req_effort FROM tickets WHERE id=${id}`;
+    return !!row && (row.tier ?? null) === request.tier && (row.req_model ?? null) === request.model
+      && (row.req_effort ?? null) === request.effort;
+  }
+
+  /**
+   * At claim (inside the claim's job): what the worker should run. A session that declared
+   * "ticket-model" gets effective() from its pin kind, the tier mapping and its last model report
+   * (resolveRun); any other gets null and source 'default'. The ticket stores the effective model,
+   * effort and source; a field the run leaves to the client is filled with what the worker reports
+   * it runs now (the effort only when the model is the client's own too), else null.
+   */
+  private async claimRun(ctx: Ctx, actor: string, id: string,
+                         stored: { tier: string | null; req_model: string | null; req_effort: string | null }): Promise<Run | null> {
+    const { db } = ctx;
+    const [reportRow] = await db`SELECT data FROM model_config_reports WHERE actor=${actor}`;
+    const report = reportRow ? reportRow.data as ModelConfigReport : null;
+    let run: Run | null = null;
+    let model: string | null = null, effort: string | null = null;
+    if (ctx.capabilities?.has(TICKET_MODEL)) {
+      const [pin] = await db`SELECT kind FROM actor_sessions WHERE actor=${actor}`;
+      const result = resolveRun(pin?.kind ?? null, stored, (await readTierMapping(db)).mapping, report);
+      run = { model: result.model, effort: result.effort, tier: result.tier, source: result.source };
+      model = result.model;
+      effort = result.effort;
+    }
+    const source = run?.source ?? "default";
+    if (model === null) {
+      model = report?.current.model ?? null;
+      effort ??= report?.current.effort ?? null;
+    }
+    await db`UPDATE tickets SET model=${model}, effort=${effort}, model_source=${source} WHERE id=${id}`;
+    return run;
+  }
+
+  /**
+   * set_worker_model {worker, model, effort}: the coordinator sets a worker's default model and
+   * effort, only from the owner's allow-list (COORDINATOR_SETTABLE), never its own and only on a
+   * Claude or Codex worker. It works exactly like the operator's dashboard change (writeDesired:
+   * checked against the worker's last report, audited as model_config_set, pushed after commit)
+   * with by = the coordinator. A Codex alias (sol-latest) is stored as the newest model it names
+   * in the worker's report.
+   */
+  private async setWorkerModel(ctx: Ctx, args: Record<string, unknown>, by: string) {
+    const { db } = ctx;
+    const { worker, model, effort } = args;
+    if (typeof worker !== "string" || !this.auth.actors.has(worker)) throw new RequestError(400, "Unknown worker ID");
+    if (worker === this.auth.coordinator) throw new RequestError(400, "set_worker_model cannot change the coordinator's own model");
+    if (typeof model !== "string" || typeof effort !== "string") throw new RequestError(400, "Expected model and effort strings");
+    const [pin] = await db`SELECT kind FROM actor_sessions WHERE actor=${worker}`;
+    if (!pin) throw new RequestError(409, `${worker} has no session, so its kind is unknown; try again once it is connected`);
+    const kind = tierKind(pin.kind);
+    if (!kind) throw new RequestError(400, `${worker} is a ${pin.kind} worker: set_worker_model covers Claude and Codex workers only`);
+    if (!isCoordinatorSettable(kind, model, effort)) {
+      const allowed = Object.entries(COORDINATOR_SETTABLE[kind]).map(([id, efforts]) => `${id} ${efforts.join("|")}`).join(", ");
+      throw new RequestError(400, `${model} ${effort} is not allowed for a ${kind} worker (allowed: ${allowed})`);
+    }
+    const [row] = await db`SELECT data FROM model_config_reports WHERE actor=${worker} FOR SHARE`;
+    const report = row ? row.data as ModelConfigReport : null;
+    const resolved = report ? resolveAlias(model, report.models) : model;
+    if (resolved === null) throw new RequestError(400, `${worker} reports no model that ${model} stands for`);
+    await this.writeDesired(ctx, worker, resolved, effort, report, by);
+    return { worker, model: resolved, effort, set_by: "master" as const };
   }
 
   /**
@@ -996,13 +1102,16 @@ export class Broker {
    * (labelled with the operation, the actor as caller); a read (readTools) runs outside it on the
    * pool. A Code Mode script is ONE job (codemode_batch), reads included.
    */
-  async dispatch(identity: Identity, op: string, args: unknown, session?: string): Promise<unknown> {
+  async dispatch(identity: Identity, op: string, args: unknown, session?: string,
+                 capabilities: ReadonlySet<string> = new Set()): Promise<unknown> {
     if (identity.expires !== undefined && identity.expires <= Date.now()) {
       throw new RequestError(401, "Access token expired");
     }
+    // The session's watcher's capabilities count too (it declared them on its upgrade).
+    const declared = new Set([...capabilities, ...(session === undefined ? [] : this.capabilitiesOf(identity.actor, session))]);
     if (op !== "execute") {
       if (readTools.has(op)) return this.sessionRead(identity.actor, session, ctx => this.operate(ctx, identity.actor, op, args));
-      return this.sessionTransaction(identity.actor, session, ctx => this.operate(ctx, identity.actor, op, args),
+      return this.sessionTransaction(identity.actor, session, ctx => this.operate({ ...ctx, capabilities: declared }, identity.actor, op, args),
         allTools.has(op) ? op : "unknown_operation");
     }
     const source = CodeEngine.check(isObject(args) ? args.code : undefined);
@@ -1020,7 +1129,7 @@ export class Broker {
         let script: Promise<unknown> | undefined;
         return this.sessionTransaction(identity.actor, session, async open => {
           await leaseLock(open.db);
-          ctx = open;
+          ctx = { ...open, capabilities: declared };
           const running = body();
           script = running;
           return running;
@@ -1523,7 +1632,13 @@ export class Broker {
       .map((row: any) => [row.actor as string, desiredRow(row)] as const));
     const reports: ModelConfigs["reports"] = new Map((await db`SELECT * FROM model_config_reports`).map((row: any) =>
       [row.actor as string, { report: row.data as ModelConfigReport, received_at: iso(row.received_at)! }] as const));
-    return { desired, reports };
+    const setBy: ModelConfigs["setBy"] = new Map();
+    for (const row of await db`SELECT DISTINCT ON (data->>'actor') data->>'actor' AS actor, data->>'by' AS by
+        FROM events WHERE kind = 'model_config_set' ORDER BY data->>'actor', id DESC`) {
+      if (row.by === this.auth.coordinator) setBy.set(row.actor, "master");
+      else if (row.by === "operator") setBy.set(row.actor, "operator");
+    }
+    return { desired, reports, setBy };
   }
 
   private modelConfigSummary(actor: string, online: boolean, configs: ModelConfigs): ModelConfigSummary {
@@ -1531,7 +1646,8 @@ export class Broker {
     const desired: ModelChoice | null = stored ? { model: stored.model, effort: stored.effort } : null;
     const report = configs.reports.get(actor)?.report ?? null;
     return { desired, current: report ? { model: report.current.model, effort: report.current.effort } : null,
-      subagents: report?.subagents ?? [],
+      subagents: report?.subagents ?? [], set_by: configs.setBy.get(actor) ?? null,
+      sandbox: report?.sandbox ?? null, sandbox_by: report?.sandbox_by ?? null,
       status: modelConfigStatus({ online, capable: this.capable(this.connected.get(actor)), desired, report }) };
   }
 
@@ -1575,21 +1691,49 @@ export class Broker {
     const { model, effort } = parseDesired(body);
     await this.transaction(async ctx => {
       const [report] = await ctx.db`SELECT data FROM model_config_reports WHERE actor=${actor} FOR SHARE`;
-      checkDesired({ model, effort }, report ? report.data as ModelConfigReport : null);
-      const request_id = crypto.randomUUID();
-      if (model === null && effort === null) {
-        await ctx.db`DELETE FROM model_config_desired WHERE actor=${actor}`;
-      } else {
-        await ctx.db`INSERT INTO model_config_desired(actor,model,effort,request_id,updated_at,updated_by)
-          VALUES (${actor},${model},${effort},${request_id},now(),${by})
-          ON CONFLICT (actor) DO UPDATE SET model=EXCLUDED.model, effort=EXCLUDED.effort, request_id=EXCLUDED.request_id,
-            updated_at=EXCLUDED.updated_at, updated_by=EXCLUDED.updated_by`;
-      }
-      await this.event(ctx, "model_config_set", by, null, { actor, model, effort, by });
-      ctx.out.push({ type: "model_config", actor, event: { kind: "model_config", model, effort, request_id } });
-      ctx.out.push({ type: "presence", actor });
+      await this.writeDesired(ctx, actor, model, effort, report ? report.data as ModelConfigReport : null, by);
     }, "set_model_config", by);
     return (await this.modelConfigs([actor]))[0];
+  }
+
+  /**
+   * Store a desired config (inside the caller's job): checked against the report (checkDesired),
+   * audited as model_config_set {actor, model, effort, by}, pushed to the actor after commit.
+   */
+  private async writeDesired(ctx: Ctx, actor: string, model: string | null, effort: string | null,
+                             report: ModelConfigReport | null, by: string) {
+    checkDesired({ model, effort }, report);
+    const request_id = crypto.randomUUID();
+    if (model === null && effort === null) {
+      await ctx.db`DELETE FROM model_config_desired WHERE actor=${actor}`;
+    } else {
+      await ctx.db`INSERT INTO model_config_desired(actor,model,effort,request_id,updated_at,updated_by)
+        VALUES (${actor},${model},${effort},${request_id},now(),${by})
+        ON CONFLICT (actor) DO UPDATE SET model=EXCLUDED.model, effort=EXCLUDED.effort, request_id=EXCLUDED.request_id,
+          updated_at=EXCLUDED.updated_at, updated_by=EXCLUDED.updated_by`;
+    }
+    await this.event(ctx, "model_config_set", by, null, { actor, model, effort, by });
+    ctx.out.push({ type: "model_config", actor, event: { kind: "model_config", model, effort, request_id } });
+    ctx.out.push({ type: "presence", actor });
+  }
+
+  /** GET /api/model-tiers: the tier mapping (rows it lacks keep the defaults) and when it last changed. */
+  async modelTiers(): Promise<{ mapping: TierMapping; updated_at: string | null }> {
+    return readTierMapping(this.sql);
+  }
+
+  /**
+   * PUT /api/model-tiers {mapping}: checked by parseTierMapping (400 {error, field}, field like
+   * "codex.S.effort"; kinds and tiers left out get the defaults), stored whole and audited as
+   * model_tiers_set {mapping, by}. Tickets claimed from then on use it.
+   */
+  async setModelTiers(body: unknown, by = "operator"): Promise<{ mapping: TierMapping; updated_at: string | null }> {
+    const mapping = parseTierBody(body);
+    return this.transaction(async ctx => {
+      await writeTierMapping(ctx.db, mapping);
+      await this.event(ctx, "model_tiers_set", by, null, { mapping, by });
+      return readTierMapping(ctx.db);
+    }, "set_model_tiers", by);
   }
 
   /** The Worker shapes; db is the caller's transaction when called inside a write-queue job. */

@@ -276,7 +276,9 @@ export class Dashboard {
       const body = await this.json(request);
       return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "assign_task",
         { id: body.id, worker: body.worker, body: body.body, ...(body.force === undefined ? {} : { force: body.force }),
-          ...(body.paths === undefined ? {} : { paths: body.paths }) },
+          ...(body.paths === undefined ? {} : { paths: body.paths }),
+          // Model tiers: optional tier ('S'|'M'|'L'), model and effort, as assign_task takes them.
+          ...Object.fromEntries((["tier", "model", "effort"] as const).filter(key => body[key] !== undefined).map(key => [key, body[key]])) },
         "operator"),
         "assign_task", "operator");
     }
@@ -335,6 +337,9 @@ export class Dashboard {
     }
     // Model config: read for everyone; set only here, by the operator (the coordinator cannot).
     if (path === "/api/model-config" && get) return this.broker.modelConfigs();
+    // Model tiers (ts/ticket-model.ts): the operator's tier mapping, {mapping: {claude: {S: {model, effort}, ...}, codex}}.
+    if (path === "/api/model-tiers" && get) return this.broker.modelTiers();
+    if (path === "/api/model-tiers" && method === "PUT") return this.broker.setModelTiers(await this.json(request));
     m = /^\/api\/workers\/([^/]+)\/model-config$/.exec(path);
     if (m && method === "PUT") return this.broker.setModelConfig(this.actor(segment(m[1])), await this.json(request), "operator");
     // Token usage (ts/tokens.ts): statistics, and the operator's list prices (no audit row: amendment 1).

@@ -247,7 +247,9 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       let args: unknown;
       try { args = await request.json(); }
       catch { throw new RequestError(400, "Invalid JSON"); }
-      return Response.json(await broker.dispatch(identity, tool ? tool[1] : "", args, session));
+      // A tool call may declare capabilities itself (X-Ticket-Capabilities), as the watcher's upgrade does.
+      return Response.json(await broker.dispatch(identity, tool ? tool[1] : "", args, session,
+        capabilitiesHeader(request.headers.get("x-ticket-capabilities"))));
     } catch (error) {
       if (error instanceof RequestError) return Response.json(errorBody(error), { status: error.status });
       console.error("Ticket broker request failed", error instanceof Error ? error.name : "Unknown error");

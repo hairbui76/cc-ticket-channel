@@ -133,7 +133,7 @@ describe("normalizeNotifySettings", () => {
     expect(DEFAULT_NOTIFY_SETTINGS).toEqual({
       events: { ticket_failed: { enabled: true }, operator_message: { enabled: true }, worker_availability: { enabled: true },
         assign_forced: { enabled: true }, long_running: { enabled: true, minutes: 60 }, unacked_result: { enabled: true, minutes: 30 },
-        worker_offline: { enabled: true, minutes: 5 } },
+        worker_offline: { enabled: true, minutes: 5 }, worker_model_set: { enabled: true }, sandbox_off: { enabled: true } },
       severities: { error: true, warning: true, info: true },
       cooldown_minutes: 30, max_per_minute: 20 });
   });
@@ -852,7 +852,8 @@ describe("severities", () => {
   test("the default mapping, and settings: severities validated and merged over the defaults", () => {
     expect(EVENT_SEVERITIES).toEqual({
       ticket_failed: ["error"], operator_message: ["info"], worker_availability: ["error", "warning", "info"],
-      assign_forced: ["warning"], long_running: ["warning"], unacked_result: ["warning"], worker_offline: ["error", "info"] });
+      assign_forced: ["warning"], long_running: ["warning"], unacked_result: ["warning"], worker_offline: ["error", "info"],
+      worker_model_set: ["info"], sandbox_off: ["warning"] });
     expect(Object.keys(EVENT_SEVERITIES).sort()).toEqual([...NOTIFY_EVENTS].sort());
     expect(normalizeNotifySettings({ severities: { info: false } }).severities).toEqual({ error: true, warning: true, info: false });
     expect(() => normalizeNotifySettings({ severities: { fatal: true } })).toThrow("Unknown severity: fatal");

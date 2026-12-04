@@ -119,14 +119,20 @@ tool("list_workers", "coordinator",
      "List workers with their connection, account, usage and availability. Check available and reason before "
      "assigning: an unavailable worker (offline, out of credits or a quota window at 100%) is refused. model_config "
      "shows each worker's desired and current model and effort and their status (in_sync, pending, restart, "
-     "unsupported, offline); it is read-only here: only the operator sets it, from the dashboard.", {})
+     "unsupported, offline). Only the operator sets any model and effort, from the dashboard; set_worker_model allows a few presets.", {})
 tool("assign_task", "coordinator", "Assign one ticket. Reuse its ID when retrying the same assignment.",
      {"id": ID, "worker": {"type": "string", "pattern": ACTOR_ID.pattern + "$"}, "body": {**TEXT, "maxLength": 8000},
       "force": {"type": "boolean", "description": "Assign even though list_workers shows the worker unavailable "
                 "(out of credits or a quota window at 100%). Only on the operator's explicit instruction."},
       "paths": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 200},
                 "description": "The files this ticket will edit: repo-relative globs (*, ** and ?; a trailing / is the whole folder). "
-                "An overlap with another worker's active lease is refused with 409, unless it goes to the holder or is forced."}},
+                "An overlap with another worker's active lease is refused with 409, unless it goes to the holder or is forced."},
+      "tier": {"enum": ["S", "M", "L"], "description": "The ticket's size: S (docs, CSS, review), M (features and fixes) or "
+               "L (integration, concurrency, migrations, review fixes). It picks the worker's model and effort from the tier mapping."},
+      "model": {"type": "string", "minLength": 1, "maxLength": 100,
+                "description": "Override the tier's model for this ticket only (one the worker reports)."},
+      "effort": {"type": "string", "minLength": 1, "maxLength": 100,
+                 "description": "Override the tier's effort for this ticket only."}},
      ["id", "worker", "body"])
 tool("ack_result", "coordinator", "Acknowledge the result after recording it in the coordinator session. This also releases its file lease.",
      {"id": ID}, ["id"])
@@ -142,10 +148,18 @@ tool("reassign_task", "coordinator", "Move a queued ticket to another worker (a 
 tool("cancel_task", "coordinator", "Cancel a queued ticket (409 otherwise) with a reason. It becomes \"cancelled\": final, "
      "acknowledged, without a result, and its file lease is released. Returns the ticket.",
      {"id": ID, "reason": {**TEXT, "maxLength": 500}}, ["id", "reason"])
+tool("set_worker_model", "coordinator", "Set a Claude or Codex worker's default model and effort (claude-sonnet-5-5 medium, "
+     "claude-opus-5-5 medium or high; sol-latest medium or high), as the operator would. "
+     "Prefer tiers; change a default only for a sustained same-tier run, and put it back.",
+     {"worker": {"type": "string", "pattern": ACTOR_ID.pattern + "$"},
+      "model": {"type": "string", "minLength": 1, "maxLength": 100}, "effort": {"type": "string", "minLength": 1, "maxLength": 100}},
+     ["worker", "model", "effort"])
 tool("claim_task", "worker", "Start a queued ticket and return its body in the same call. Only claimed_now=true grants a fresh start.",
      {"id": ID}, ["id"])
-tool("finish_task", "worker", "Report success or failure for a claimed ticket, with a result or reason.",
-     {"id": ID, "status": {"enum": ["done", "failed"]}, "result": {**TEXT, "maxLength": 12000}},
+tool("finish_task", "worker", "Report success or failure for a claimed ticket, with a result or reason. "
+     "Optional model and effort: what really ran.",
+     {"id": ID, "status": {"enum": ["done", "failed"]}, "result": {**TEXT, "maxLength": 12000},
+      "model": {"type": "string", "minLength": 1, "maxLength": 100}, "effort": {"type": "string", "minLength": 1, "maxLength": 100}},
      ["id", "status", "result"])
 tool("reply", "all", "Answer the operator in your conversation with them, optionally about one ticket.",
      {"body": {**TEXT, "maxLength": 12000}, "ticket_id": ID}, ["body"])
