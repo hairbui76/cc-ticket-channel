@@ -161,6 +161,14 @@ export class Worker {
   private ended?: SessionEnd;
   /** Set on SIGTERM/SIGINT: claim nothing more, finish the running ticket as "worker stopped". */
   private stopping = false;
+  /**
+   * The broker closes the socket with 4000 both for an operator reset and after this worker's own
+   * POST /v1/session/release. Only a release that answered ok makes a 4000 close ours; one that comes
+   * while the release is in flight waits for its answer; any other 4000 is a reset (exit 3).
+   */
+  private releasing = false;
+  private released = false;
+  private resetDuringRelease = false;
   exitCode = 0;
   private abort = new AbortController();
   private signal = this.abort.signal;
@@ -541,8 +549,7 @@ export class Worker {
       });
       ws.on("error", reject);
       ws.on("close", code => {
-        // After this worker's own release the broker closes the socket with the same code: that is no reset.
-        if (code === CLOSE_SESSION_RESET && !this.stopping) this.endSession("reset");
+        if (code === CLOSE_SESSION_RESET) this.resetClosed();
         clearInterval(ping);
         if (this.ws === ws) this.ws = undefined;
         this.signal.removeEventListener("abort", stop);
@@ -594,14 +601,38 @@ export class Worker {
     this.dropChat("the worker is stopping");
     await this.drain();
     this.tokens.stop();
-    try {
-      const status = await this.post("session/release", {});
-      report(status === 200 ? "Released the session." : `Session release answered HTTP ${status}.`);
-    } catch {
-      report("Could not release the session.");
-    }
+    await this.trackRelease(async () => {
+      try {
+        const status = await this.post("session/release", {});
+        report(status === 200 ? "Released the session." : `Session release answered HTTP ${status}.`);
+        return status === 200;
+      } catch {
+        report("Could not release the session.");
+        return false;
+      }
+    });
     this.abort.abort();
   }
+
+  /** A 4000 close: see `released`. */
+  private resetClosed() {
+    if (this.released) return;
+    if (this.releasing) this.resetDuringRelease = true;
+    else this.endSession("reset");
+  }
+
+  /** Marks the release as in flight while `post` runs; a failed release after a 4000 close is a reset. */
+  private async trackRelease(post: () => Promise<boolean>): Promise<boolean> {
+    this.releasing = true;
+    let ok = false;
+    try { ok = await post(); } finally {
+      this.releasing = false;
+      this.released = ok;
+      if (!ok && this.resetDuringRelease) this.endSession("reset");
+    }
+    return ok;
+  }
+
 
   async run() {
     this.heartbeat = setInterval(() => {

@@ -922,6 +922,14 @@ export class Worker {
   private idleChatRun?: Promise<void>;
   private ended?: SessionEnd;
   private stopping = false;
+  /**
+   * The broker closes the socket with 4000 both for an operator reset and after this worker's own
+   * POST /v1/session/release. Only a release that answered ok makes a 4000 close ours; one that comes
+   * while the release is in flight waits for its answer; any other 4000 is a reset (exit 3).
+   */
+  private releasing = false;
+  private released = false;
+  private resetDuringRelease = false;
   private shutdownPromise?: Promise<void>;
   exitCode?: number;
   private abort = new AbortController();
@@ -1175,8 +1183,31 @@ export class Worker {
   }
 
   /** Best-effort POST /v1/session/release (5 s timeout) so the broker releases this worker's session pin. */
-  private async releaseSession() {
-    if (this.ended || !this.everConnected) return;
+  private releaseSession(): Promise<boolean> {
+    return this.trackRelease(() => this.postRelease());
+  }
+
+  /** A 4000 close: see `released`. */
+  private resetClosed() {
+    if (this.released) return;
+    if (this.releasing) this.resetDuringRelease = true;
+    else this.endSession("reset");
+  }
+
+  /** Marks the release as in flight while `post` runs; a failed release after a 4000 close is a reset. */
+  private async trackRelease(post: () => Promise<boolean>): Promise<boolean> {
+    this.releasing = true;
+    let ok = false;
+    try { ok = await post(); } finally {
+      this.releasing = false;
+      this.released = ok;
+      if (!ok && this.resetDuringRelease) this.endSession("reset");
+    }
+    return ok;
+  }
+
+  private async postRelease(): Promise<boolean> {
+    if (this.ended || !this.everConnected) return false;
     try {
       const response = await fetch(new URL("v1/session/release", this.options.broker), {
         method: "POST", headers: { ...this.headers(this.options.key), "content-type": "application/json" },
@@ -1185,13 +1216,14 @@ export class Worker {
       if (response.ok) {
         await response.body?.cancel();
         report("Released broker session");
-      } else {
-        const error = brokerError(await response.text());
-        report(`Session release returned HTTP ${response.status}: ${error}`);
+        return true;
       }
+      const error = brokerError(await response.text());
+      report(`Session release returned HTTP ${response.status}: ${error}`);
     } catch (error) {
       report(`Session release failed: ${error instanceof Error ? error.message : "error"}`);
     }
+    return false;
   }
 
   /** Runs one prompt of the job and turns its end into a ticket result. */
@@ -1575,8 +1607,7 @@ export class Worker {
       ws.on("error", reject);
       ws.on("close", code => {
         this.connected = false;
-        // After this worker's own release the broker closes the socket with the same code: that is no reset.
-        if (code === CLOSE_SESSION_RESET && !this.stopping) this.endSession("reset");
+        if (code === CLOSE_SESSION_RESET) this.resetClosed();
         clearInterval(heartbeat);
         this.signal.removeEventListener("abort", stop);
         resolve();

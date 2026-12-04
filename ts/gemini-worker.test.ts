@@ -522,6 +522,27 @@ describe("gemini worker", () => {
     expect(isAlive(agentPid)).toBe(false);
   }, 30000);
 
+  test("a reset during the SIGTERM shutdown, before the release, still exits 3 and sends no release", async () => {
+    const { broker, requests, start, until } = setup();
+    const { worker } = start(30, { program: false });
+    await broker.connected();
+    // An operator reset that lands during the shutdown, before the release: the broker closes the socket
+    // with 4000 and refuses the session's calls. That is still a reset (exit 3), not this worker's release.
+    // (This fake answers every release with 200, so the answer waits until the close has arrived.)
+    broker.handler = async (tool, body) => {
+      if (tool !== "finish_task" || body.result !== "worker stopped") return undefined;
+      broker.closeAll(4000, "Session reset by operator");
+      await Bun.sleep(300);
+      return { status: 409, json: { error: "session ended" } };
+    };
+    broker.assign(ACTOR, "rs1", "hold");
+    await until(() => requests("session/prompt").length === 1, "the prompt");
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(3);
+    expect(broker.calls.find(c => c.tool === "finish_task" && c.body.id === "rs1")?.body).toEqual({ id: "rs1", status: "failed", result: "worker stopped" });
+    expect(broker.releases).toHaveLength(0);
+  }, 30000);
+
   test("clean stop on SIGTERM while idle releases the session, exits 0, and kills the agent child", async () => {
     const { broker, requests, start, until } = setup();
     const { worker } = start(30, { program: false });
