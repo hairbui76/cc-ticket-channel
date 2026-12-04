@@ -150,6 +150,44 @@ Without a live switch the change is reported as applying on restart. The Gemini 
 - the `agy models` output format;
 - the quota error text of a prompt.
 
+## Run a Claude worker (headless, one session per ticket)
+
+`ts/claude-worker.ts` runs each ticket in a fresh headless Claude Code session (`claude -p`) instead of one long interactive session. The `channel.py` watcher stays for the interactive coordinator. It connects like the Codex worker: client `claude-worker`, the same pin, exit codes 3 (reset) and 4 (pinned elsewhere).
+
+**Start it** with the launcher template `deploy/ticket-claude-worker` (copy it to `~/.local/bin/ticket-claude-worker`). The environment file must set `TICKET_ACTOR` and `CLAUDE_CODE_OAUTH_TOKEN`, the existing login's token (or `ANTHROPIC_API_KEY`). The worker passes the token to its sessions and never reads, prints or changes it, and nothing logs in or out. The account label comes from `TICKET_ACCOUNT`, else `~/.ticket-channel/<actor>.account`.
+
+```sh
+bun ts/claude-worker.ts --actor worker2 --cwd ~/work [--timeout 1800] [--chat-idle 1800] [--stop-grace 5] \
+  [--broker URL | --socket PATH] [--token-file PATH] [--claude COMMAND] [--state-dir DIR] [--claude-arg ARG ...]
+```
+
+**Sessions.**
+- **Per ticket:** each ticket starts `claude -p --input-format stream-json --output-format stream-json --verbose --session-id <new uuid> --dangerously-skip-permissions --agents <subagents> --strict-mcp-config`, with `--model` and `--effort` when the operator set them, in `--cwd`. The ticket body is the first message. The last turn's result is the ticket result, done or failed (`is_error` decides: a failed run can still say `subtype: "success"`).
+- **Chat during a ticket** is written to that session's stdin as another turn. The session exits once a result arrives with nothing queued.
+- **Chat while idle** starts a chat-only session that answers each message, kept until `--chat-idle` seconds pass without a message or a ticket starts. Its tokens have no ticket (chat/idle).
+- **Stop** (a stop event, or the broker's "Operator asks you to stop work on X" message) and **timeout** (`--timeout`, default 1800 s) cancel the session: SIGINT, SIGTERM after half of `--stop-grace`, then SIGKILL.
+- **No orphans.** Every session leads its own process group, and the whole group is SIGKILLed when its ticket or chat ends, so nothing it started outlives it.
+- **Clean stop:** on SIGTERM or SIGINT the worker claims nothing more, cancels the running session, reports its ticket failed "worker stopped", calls `POST /v1/session/release` (best effort, 5 s) and exits 0.
+- **No MCP servers.** `--strict-mcp-config` keeps the user's MCP servers, the ticket-channel watcher among them, out of the sessions. `TICKET_*` variables are not passed to them either.
+
+**Model and subagents.** The worker declares `model-config` and reports `applies: "next_turn"`: every new session starts with the desired model and effort. The models are the aliases and catalog of Claude Code 2.1.336 (the same list `channel.py` reports). Every session gets two subagents through `--agents`, also reported as `subagents`:
+- `hard`: Opus at effort high, for hard work;
+- `bulk`: Sonnet at effort high, for bulk reading and review.
+
+**Usage and tokens.**
+- **Usage windows** come from the stream's `rate_limit_event` (`unifiedWindows` five_hour and seven_day; utilization 0..1 becomes a percentage). They are sent as source `claude-statusline`.
+- **Blocked:** an assistant `error: "rate_limit"` blocks the worker as a rate limit, or as a quota while a window is rejected. A rejected `rate_limit_event` blocks it as a quota until the window resets. `billing_error` and `account_on_hold` block it as billing until a turn works. A quota without a reset time clears after `TICKET_CLAUDE_QUOTA_TTL_MINUTES` (default 60).
+- **Tokens:** one `/v1/tokens` event per finished assistant message (`stop_reason` set), with key `<session>:<message id>`, through the durable token queue.
+  - The mapping: `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens` (its 1-hour part from `cache_creation.ephemeral_1h_input_tokens`) and `output_tokens`; reasoning is not given.
+  - On an API key, the session's cumulative `total_cost_usd` is also sent as cost deltas (`cost_source: "client"`).
+
+**Verified on Claude Code 2.1.336** (`claude --help`, the bundle's schemas, and one captured headless run in `ts/testing/fixtures/claude-stream.jsonl`, redacted):
+- the flags above;
+- an `--agents` entry is `{description, prompt, model?, effort?, tools?, …}`;
+- `effort` takes `low|medium|high|xhigh|max`;
+- the stream's `system/init`, `assistant`, `rate_limit_event` and `result` shapes;
+- the assistant error values (`authentication_failed`, `billing_error`, `rate_limit`, `overloaded`, …).
+
 ## Plan usage on the dashboard
 
 Both clients report how much of the account's plan is used, through `POST /v1/usage` with the same session headers as tool calls. Nothing is sent after the session was reset or pinned out.
