@@ -26,6 +26,8 @@ Chạy `init` một lần. Mỗi cờ `--worker` tạo một worker ID. Nếu b�
 
 Để dùng remote MCP với OAuth và cookie dashboard `Secure`, đặt URL công khai trước khi chạy: `TICKET_PUBLIC_URL=https://tickets.example.com docker compose up -d`. Broker cũng nhận cờ `--public-url`. Dashboard nằm ở `/dashboard/`, chỉ token của coordinator đăng nhập được.
 
+Trên điện thoại (màn hình hẹp hơn 720 px), dashboard có thanh ứng dụng cố định ở trên. Nút menu trên thanh này, hoặc vuốt từ mép trái, mở ngăn kéo chứa các mục điều hướng, menu giao diện và Sign out. Overview dùng các ô đếm thu gọn, và bố cục máy tính không đổi.
+
 ID actor của coordinator là `A`, trừ khi bạn đặt `TICKET_COORDINATOR=master` (hoặc truyền `--coordinator master` cho `serve`, `init` và `add-worker`); khi đó `init` tạo `data/keys/master.token` và broker yêu cầu có file này. Mọi actor khác là worker. Dashboard và hướng dẫn `/mcp` gọi coordinator bằng ID của nó, hoặc bằng `TICKET_COORDINATOR_LABEL` (`--coordinator-label`) nếu được đặt; nhãn này không được trùng ID của actor khác. Client hỏi `GET /v1/me` (chỉ cần bearer key, không cần phiên, không ghim) để biết vai trò của mình và ID của coordinator; broker cũ trả 404 thì client coi coordinator là `A`. Muốn đổi tên coordinator đang chạy, xem [Đổi tên coordinator](#đổi-tên-coordinator).
 
 Để chuyển ticket và OAuth grant từ store SQLite cũ, dừng broker cũ, chép file vào `data/tickets.sqlite3` rồi chạy migration một lần. Chạy lại vẫn an toàn.
@@ -88,7 +90,13 @@ Worker agent ACP chạy ticket bằng một agent nói Agent Client Protocol qua
 2. Trên broker: `bun ts/broker.ts add-worker --keys PATH --worker worker1-gemini --coordinator master`, rồi khởi động lại broker để nạp khóa mới.
 3. Chép `worker1-gemini.token` vào `~/.ticket-channel/worker1-gemini.token` trên VM worker (quyền 0600).
 4. Ghi nhãn tài khoản hiển thị trên dashboard vào `~/.ticket-channel/worker1-gemini.account`, ví dụ email mà `agy` hiện ở dòng "Logged in as <email>". `agy` không có file tài khoản nào worker đọc được, nên thiếu nhãn này thì dashboard không hiện tài khoản.
-5. Chạy launcher `~/.local/bin/ticket-gemini [THƯ_MỤC_DỰ_ÁN]` (mặc định `~/work`) trong tmux và để nó chạy. Nội dung launcher xem phần tiếng Anh.
+5. Chạy launcher `~/.local/bin/ticket-gemini [THƯ_MỤC_DỰ_ÁN]` (mặc định `~/work`) trong tmux và để nó chạy: `tmux new -d -s worker1-gemini '~/.local/bin/ticket-gemini ~/work'`. Nội dung launcher xem phần tiếng Anh. Bản runtime `~/ctc-runtime` phải chạy phiên bản này (`bun install --frozen-lockfile` sau khi cập nhật). Rồi kiểm tra trên dashboard:
+   - worker1-gemini đang online, có nhãn Gemini và nhãn tài khoản;
+   - có bốn cửa sổ mức dùng, với họ model đang dùng là họ giới hạn;
+   - ô chọn model liệt kê các model, mỗi model kèm effort của riêng nó;
+   - nút Refresh chạy được.
+
+**Khởi động lại worker.** Trước hết reset phiên ghim của nó: bấm **Reset session** trên thẻ của nó (`POST /api/actors/worker1-gemini/reset-session`), rồi chạy lại launcher. Nếu còn phiên ghim cũ, tiến trình mới bị từ chối (409) và thoát với mã 4.
 
 **Profile.** `--profile agy|gemini` (hoặc `TICKET_AGENT_PROFILE`, mặc định `agy`) chọn profile. `--agent-cmd "CHƯƠNG_TRÌNH THAM_SỐ"` (hoặc `TICKET_AGENT_CMD`) thay lệnh của profile. Lệnh được tách như argv: không qua shell, hỗ trợ ngoặc `'…'` và `"…"`, và lệnh rỗng là lỗi.
 

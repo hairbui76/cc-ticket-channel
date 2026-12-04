@@ -26,6 +26,8 @@ Run `init` once. Repeat `--worker` for each ID you want. With no worker flags, i
 
 For remote MCP with OAuth and a `Secure` dashboard cookie, set the public URL before starting: `TICKET_PUBLIC_URL=https://tickets.example.com docker compose up -d`. The broker also accepts `--public-url`. The dashboard is at `/dashboard/`, and only the coordinator's token signs in.
 
+On a phone (below 720 px wide) the dashboard shows a sticky app bar. Its menu button, or a swipe from the left edge, opens a drawer with the section links, the theme menu and Sign out. Overview uses compact count tiles, and the desktop layout is unchanged.
+
 The coordinator's actor ID is `A` unless you set `TICKET_COORDINATOR=master` (or pass `--coordinator master` to `serve`, `init` and `add-worker`); `init` then creates `data/keys/master.token` and the broker requires it. Every other actor is a worker. The dashboard and the `/mcp` instructions show the coordinator by its ID, or by `TICKET_COORDINATOR_LABEL` (`--coordinator-label`) when set; the label must not be another actor's ID. Clients ask `GET /v1/me` (bearer key only, no session, no pin) for their role and the coordinator's ID; on an older broker that answers 404 they assume `A`. To rename an existing coordinator, see [Rename the coordinator](#rename-the-coordinator).
 
 To bring tickets and OAuth grants over from the old SQLite store, stop the old broker, copy its file to `data/tickets.sqlite3` and run the migration once. It is safe to repeat.
@@ -107,6 +109,14 @@ if [ -n "${TICKET_AGENT_USAGE_SECONDS:-}" ]; then export TICKET_AGENT_USAGE_SECO
 export PATH=$HOME/.bun/bin:$HOME/.local/bin:$HOME/.local/node/bin:$PATH
 cd $HOME/ctc-runtime && exec bun run gemini-worker --cwd "$DIR"
 ```
+
+Start it with `tmux new -d -s worker1-gemini '~/.local/bin/ticket-gemini ~/work'`. The runtime checkout `~/ctc-runtime` must run this version (`bun install --frozen-lockfile` after updating it). Then check the dashboard:
+- worker1-gemini is online with the Gemini tag and the account label;
+- it shows four usage windows, with the family in use limiting;
+- its model select lists the models, with each model's own efforts;
+- Refresh works.
+
+**Restarting the worker.** First reset its session pin: press **Reset session** on its card (`POST /api/actors/worker1-gemini/reset-session`), then start the launcher again. A new process with the old pin still in place is refused with 409 and exits with status 4.
 
 **Profiles.** `--profile agy|gemini` (or `TICKET_AGENT_PROFILE`, default `agy`) picks one. `--agent-cmd "PROGRAM ARGS"` (or `TICKET_AGENT_CMD`) replaces its command. It is split like argv: no shell, `'…'` and `"…"` quoting, and an empty command is an error.
 
