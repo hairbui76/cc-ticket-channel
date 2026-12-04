@@ -69,8 +69,18 @@ function expectEvent(event: Json) {
   expect(Object.keys(event).sort()).toEqual(["actor", "at", "data", "id", "kind", "ticket_id"]);
   expect(iso(event.at)).toBe(true);
 }
+function expectUsage(usage: Json) {
+  expect(Object.keys(usage).sort()).toEqual(["observed_at", "plan", "received_at", "source", "spend", "tokens", "windows"]);
+  expect(["claude-statusline", "codex-app-server"]).toContain(usage.source);
+  for (const w of usage.windows) {
+    expect(Object.keys(w).sort()).toEqual(["id", "label", "resets_at", "used_percent", "window_minutes"]);
+    expect(w.used_percent >= 0 && w.used_percent <= 100).toBe(true);
+  }
+  expect(iso(usage.observed_at) && iso(usage.received_at)).toBe(true);
+}
 function expectSession(session: Json) {
-  expect(Object.keys(session).sort()).toEqual(["account", "actor", "kind", "last_seen_at", "online", "pinned_at", "session_id_short"]);
+  expect(Object.keys(session).sort()).toEqual(["account", "actor", "kind", "last_seen_at", "online", "pinned_at", "session_id_short", "usage"]);
+  if (session.usage) expectUsage(session.usage);
   expect(session.account === null || typeof session.account === "string").toBe(true);
   expect(["channel", "codex", "mcp"]).toContain(session.kind);
 }
@@ -248,6 +258,18 @@ describe("static UI", () => {
       }
     }
     expect(css).toContain('.toast[data-tone="error"] { background: var(--danger); color: var(--danger-ink); }');
+    // Usage rings are graphics: each fill keeps 3:1 against its track and the card surface.
+    const rings = [["accent", "ring-track"], ["warn", "ring-track-warn"], ["danger", "ring-track-danger"], ["ink-2", "ring-track-idle"]];
+    for (const [name, palette] of [["light", light], ["dark", dark]] as const) {
+      for (const [fill, track] of rings) {
+        for (const bg of [track, "surface"]) {
+          expect({ pair: `${name} --${fill} on --${bg}`, ok: !!palette[fill] && !!palette[bg] && ratio(palette[fill], palette[bg]) >= 3 })
+            .toEqual({ pair: `${name} --${fill} on --${bg}`, ok: true });
+        }
+      }
+      // Tracks are a step of their ramp, not one gray: all four differ.
+      expect(new Set(rings.map(([, track]) => palette[track])).size).toBe(4);
+    }
   });
 
   test("the coordinator is shown by its label everywhere in the UI", () => {
@@ -301,6 +323,74 @@ describe("static UI", () => {
     expect(app).toContain('account ?? "—"');
     expect(index).toContain('<p id="thread-account" class="account" hidden></p>');
     expect(app).toContain('accountElement.title = account ?? "No account reported"');
+  });
+
+  test("usage rings: geometry, severity with icon and word, text ink, aria, tooltip, stale and empty states", () => {
+    const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    const rule = (selector: string) => css.match(new RegExp(`(?:^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\{([^}]*)\\}`))?.[1] ?? "";
+    expect(app).toContain("const RING = { size: 64, stroke: 6 };");
+    expect(app).toContain("transform: `rotate(-90 ${size / 2} ${size / 2})`"); // starts at 12 o'clock, clockwise
+    expect(rule(".ring-fill")).toContain("stroke-linecap: round");
+    expect(rule(".ring-track")).toContain("stroke: var(--ring-track)");
+    expect(rule('.meter[data-severity="high"] .ring-fill')).toContain("stroke: var(--warn)");
+    expect(rule('.meter[data-severity="critical"] .ring-fill')).toContain("stroke: var(--danger)");
+    expect(rule(".ring-value")).toContain("color: var(--ink)");
+    // Warning and critical always add an icon and a word.
+    expect(app).toMatch(/SEVERITY_WORDS\[level\]/);
+    expect(app).toContain("SEVERITY_ICONS[level]");
+    expect(app).toContain('role: "img", tabindex: 0, "aria-label": label');
+    expect(app).toContain("showUsageTooltip(event, element, meter, usage)");
+    expect(app).toContain('h("p", { class: "usage-empty", text: "No usage reported yet" })');
+    expect(app).toContain("`stale · updated ${relative(observedAt)}`");
+    expect(rule(".stale .ring-fill")).toContain("stroke: var(--ink-2)");
+    // The usage area keeps its height on every card, empty or not, and sits after the counts.
+    expect(rule(".usage-body")).toContain("min-height: 128px");
+    const card = app.slice(app.indexOf("function workerCard("), app.indexOf("// ------------------------------------------------------------------ usage"));
+    expect(card.indexOf("usageSection(worker?.usage ?? null, 2)")).toBeGreaterThan(card.indexOf('h("ul", { class: `counts'));
+    expect(card.indexOf("usageSection(")).toBeLessThan(card.indexOf('class: session ? "pin" : "pin empty"'));
+    // Overview: an Accounts card with a table view.
+    expect(index).toContain('<div id="accounts" class="accounts-card"></div>');
+    expect(app).toContain('h("summary", { text: "Show as table" })');
+    expect(app).toContain('stream.addEventListener("usage"');
+  });
+
+  test("logic.js: usage meters, stat figures, severity and wording", async () => {
+    const logic = await import(join(dashboard, "logic.js"));
+    expect([0, 69.9, 70, 89.9, 90, 100].map(logic.severity)).toEqual(["normal", "normal", "high", "high", "critical", "critical"]);
+    expect(logic.SEVERITY_WORDS).toEqual({ normal: "", high: "High", critical: "Near limit" });
+    expect([logic.money(12.4), logic.money(50, { whole: true }), logic.money(49.5, { whole: true }), logic.money(3.419)]).toEqual(["$12.40", "$50", "$49.50", "$3.42"]);
+    expect([812, 1200, 950_000, 1_200_000, 3_400_000_000].map(logic.compact)).toEqual(["812", "1.2K", "950K", "1.2M", "3.4B"]);
+    const windows = [{ id: "five_hour", label: "5 hours", used_percent: 42, resets_at: "2026-12-04T14:20:00.000Z", window_minutes: 300 },
+      { id: "seven_day", label: "7 days", used_percent: 93, resets_at: null, window_minutes: 10080 }];
+    const spend = { used_usd: 12.4, limit_usd: 50, period: "month" };
+    const meters = logic.usageMeters({ windows, spend, tokens: null });
+    expect(meters.map((m: Json) => [m.key, m.kind, m.label, m.percent, m.caption, m.period])).toEqual([
+      ["five_hour", "window", "5 hours", 42, null, null], ["seven_day", "window", "7 days", 93, null, null],
+      ["spend", "spend", "API spend", 24.8, "$12.40 of $50", "this month"]]);
+    expect(logic.usageMeters({ windows, spend }, 2)).toHaveLength(2);
+    expect(logic.usageMeters({ windows: [], spend: { used_usd: 80, limit_usd: 50, period: null } })[0].percent).toBe(100);
+    expect(logic.usageMeters(null)).toEqual([]);
+    expect(logic.usageStat({ windows: [], spend: { used_usd: 3.42, limit_usd: null, period: "session" }, tokens: null }))
+      .toEqual({ value: "$3.42", unit: "this session" });
+    expect(logic.usageStat({ windows: [], spend: null, tokens: { input: null, output: null, total: 1_200_000, period: "day" } }))
+      .toEqual({ value: "1.2M", unit: "tokens today" });
+    expect(logic.usageStat({ windows, spend: null, tokens: null })).toBeNull();
+    expect(logic.usageStat({ windows: [], spend: null, tokens: null })).toBeNull();
+    const now = Date.parse("2026-12-04T12:00:00Z");
+    expect(logic.isStale("2026-12-04T11:31:00Z", now)).toBe(false);
+    expect(logic.isStale("2026-12-04T11:29:00Z", now)).toBe(true);
+    const time = (d: Date) => d.toISOString().slice(11, 16);
+    const day = (d: Date) => ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getUTCDay()];
+    expect(logic.resetText("2026-12-04T14:20:00Z", now, time, day)).toBe("resets 14:20");
+    expect(logic.resetText("2026-12-07T09:00:00Z", now, time, day)).toBe("resets Mon");
+    expect(logic.resetText(null, now, time, day)).toBe("");
+    expect(logic.meterLabel(meters[0], time, day, now)).toBe("5-hour limit, 42% used, resets at 14:20");
+    expect(logic.meterLabel(meters[1], time, day, now)).toBe("7-day limit, 93% used, near limit");
+    expect(logic.meterLabel({ ...meters[0], percent: 75, resets_at: "2026-12-07T09:00:00Z" }, time, day, now))
+      .toBe("5-hour limit, 75% used, resets Mon at 09:00, high");
+    expect(logic.meterLabel(meters[2], time, day, now)).toBe("API spend, 25% used, $12.40 of $50 this month");
+    expect(logic.limitName({ kind: "window", label: "90 minutes" })).toBe("90-minute limit");
+    expect(logic.limitName({ kind: "window", label: "Weekly Opus" })).toBe("Weekly Opus limit");
   });
 
   test("wording and navigation fixes in the UI", () => {
@@ -372,7 +462,7 @@ describe("static UI", () => {
 
   test("the UI only calls endpoints covered by these tests", () => {
     const paths = new Set([...app.matchAll(/[`"](\/api\/[a-z/-]*)/g)].map(match => match[1].replace(/\/$/, "")));
-    expect([...paths].sort()).toEqual(["/api/actors", "/api/conversations", "/api/events", "/api/info", "/api/me", "/api/messages",
+    expect([...paths].sort()).toEqual(["/api/accounts", "/api/actors", "/api/conversations", "/api/events", "/api/info", "/api/me", "/api/messages",
       "/api/overview", "/api/session", "/api/sessions", "/api/stream", "/api/tickets", "/api/workers"]);
   });
 });
@@ -423,7 +513,7 @@ describe("API", () => {
     expect(status).toBe(200);
     expect(Object.keys(data.counts).sort()).toEqual(["awaiting_ack", "done_today", "failed_today", "queued", "running"]);
     for (const worker of data.workers) {
-      expect(Object.keys(worker).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session"]);
+      expect(Object.keys(worker).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session", "usage"]);
       if (worker.session) expectSession(worker.session);
     }
     expect(data.workers.map((w: Json) => w.id)).not.toContain("A");
@@ -509,7 +599,7 @@ describe("API", () => {
     const conversations = (await call("/api/conversations")).data;
     expect(conversations.map((c: Json) => c.peer)).toEqual(["A", "B", "C", "docs-3", "review-4", "master-codex"]);
     for (const c of conversations) {
-      expect(Object.keys(c).sort()).toEqual(["account", "client", "last", "last_seen", "online", "peer"]);
+      expect(Object.keys(c).sort()).toEqual(["account", "client", "last", "last_seen", "online", "peer", "usage"]);
       expect(iso(c.last_seen)).toBe(true);
       if (c.last) expectMessage(c.last);
     }
@@ -560,6 +650,25 @@ describe("API", () => {
     expect((await call("/api/events?kind=stop")).data.events.length).toBe(2);
   });
 
+  test("GET /api/accounts and GET /api/usage/history", async () => {
+    const accounts = (await call("/api/accounts")).data;
+    for (const row of accounts) {
+      expect(Object.keys(row).sort()).toEqual(["account", "actors", "observed_at", "usage"]);
+      if (row.usage) expectUsage(row.usage);
+    }
+    // Deduplicated: B and review-4 share one account; A has none but reported, so it gets its own row, last.
+    expect(accounts.find((a: Json) => a.account === "builds@example.com")).toMatchObject({ actors: ["B", "review-4"] });
+    expect(accounts.at(-1)).toMatchObject({ account: null, actors: ["A"] });
+    expect(new Set(accounts.map((a: Json) => a.account)).size).toBe(accounts.length);
+    const history = (await call("/api/usage/history?account=builds%40example.com&limit=5")).data;
+    expect(history.samples).toHaveLength(5);
+    for (const s of history.samples) expect(Object.keys(s).sort()).toEqual(["account", "actor", "data", "id", "observed_at"]);
+    const times = history.samples.map((s: Json) => s.observed_at);
+    expect(times).toEqual([...times].sort());
+    expect(history.next_since).toBe(times.at(-1));
+    expect((await call("/api/usage/history?since=nope")).status).toBe(400);
+  });
+
   test("GET /api/sessions and POST /api/actors/:id/reset-session", async () => {
     const sessions = (await call("/api/sessions")).data;
     expect(sessions.map((s: Json) => s.actor)).toContain("A");
@@ -605,7 +714,7 @@ describe("API", () => {
     await call("/api/actors/C/reset-session", { method: "POST" });
     await seen(/event: presence\ndata: .*"id":"C"/);
     const presence = JSON.parse(text.match(/event: presence\ndata: (.*)\n/)![1]);
-    expect(Object.keys(presence).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session"]);
+    expect(Object.keys(presence).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session", "usage"]);
     abort.abort();
   });
 });

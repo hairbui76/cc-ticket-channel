@@ -375,3 +375,81 @@ replacement session is allowed only when the owner presses **Reset session** in 
 - If the app-server process dies, the worker logs the error and **exits non-zero instead of
   respawning**. The owner decides whether to start it again, which needs a dashboard reset if
   the session id changes.
+
+## 8. Usage reports (plan limits and spend)
+
+Clients report the usage they observe, so the dashboard can show each account's plan limits.
+`channel.py` (with `statusline.py`) and `ts/codex-worker.ts` send the reports; the broker only
+stores and shows them.
+
+**Endpoint.** `POST /v1/usage`, with the same authentication and headers as `/v1/tools/*`: the
+bearer token, `X-Ticket-Session` (400 without it) and the pin rules of section 7 (409 for another
+session). It is **not** an MCP tool and not reachable from Code Mode. The body is JSON of at most
+8 KiB (413 when larger):
+
+```
+{ "source": "claude-statusline" | "codex-app-server",
+  "plan": string | null,
+  "observed_at": ISO 8601 time,
+  "windows": [ { "id": string (<= 32 chars), "label": string (<= 40 chars),
+                 "used_percent": number 0..100, "resets_at": ISO | null,
+                 "window_minutes": int | null } ]            (at most 4),
+  "spend":  { "used_usd": number >= 0 | null, "limit_usd": number > 0 | null,
+              "period": "session" | "month" | "day" | null } | null,
+  "tokens": { "input": int | null, "output": int | null, "total": int | null,
+              "period": "session" | "day" | "month" | null } | null }
+```
+
+- Unknown fields are ignored and not stored. Missing nullable fields are null; a missing
+  `windows` is `[]`. Invalid values are rejected with 400 `{error:"Invalid usage field: <name>"}`.
+  Text must be one line of storable text, window ids must be unique, integers non-negative (and
+  `window_minutes` positive), `observed_at` at most 10 minutes ahead of the broker's clock, and
+  `plan` at most 64 characters. Times are stored as UTC ISO strings.
+- The response is `{ok:true}`.
+- Window ids: for Claude, `five_hour` ("5 hours") and `seven_day` ("7 days"). For Codex, the App
+  Server rate-limit windows, labelled from `window_minutes`: 300 is "5 hours", 10080 is "7 days",
+  otherwise "N minutes", "N hours" or "N days".
+
+**Storage** (migration 3).
+
+- `actor_usage(actor PK, account, data jsonb, observed_at, received_at)` holds the latest report
+  per actor. `account` is the pinned session's account (section 3) when the report arrives. A
+  report older than the stored `observed_at` is ignored.
+- `usage_samples(id, actor, account, observed_at, data jsonb)` gets a row only when the data or
+  the account changed since the actor's last sample, or when at least 5 minutes (by
+  `observed_at`) passed since it. Samples are kept forever, indexed on `(account, observed_at)`.
+
+**API.**
+
+- `Usage` is the stored data plus `observed_at` and `received_at`:
+  `{source, plan, windows, spend, tokens, observed_at, received_at}`.
+- `Worker` (overview and SSE `presence`), `GET /api/sessions` items (and `Worker.session`) and
+  `GET /api/conversations` items carry `usage: Usage | null`.
+- `GET /api/accounts` returns one row per distinct account, from the pins and the reports:
+  `[{account, actors:[ids], usage: Usage|null (the freshest of its actors), observed_at|null}]`.
+  An actor with no known account gets its own row (`account: null`) if it reported usage, and none
+  otherwise. Named accounts come first, sorted; null rows last.
+- `GET /api/usage/history?account=&since=&limit=` returns
+  `{samples:[{id, actor, account, observed_at, data}], next_since|null}` oldest first. `account`
+  matches exactly (empty means all), `since` is an inclusive ISO time, and `limit` defaults to 500
+  (at most 5000). When more remain, `next_since` is the last sample's time; the next page starts
+  there, so de-duplicate by id.
+- SSE `event: usage` carries `{actor, account, usage}` after each stored report.
+
+**Dashboard.**
+
+- Each window is a radial meter: a 64 px ring with a 6 px stroke and a round cap, filling
+  clockwise from 12 o'clock. Below 70% the fill is the accent; 70-89% warning; 90% or more
+  critical. Warning and critical always add an icon and a word ("High", "Near limit"). The track
+  is a lighter step of the same ramp (`--ring-track*`), with 3:1 or more between fill and track
+  and between fill and card in both themes. The centre shows the percentage in the text ink;
+  below go the label and "resets 14:20" (within a day) or "resets Mon".
+- A meter is `role="img"` with a full name ("5-hour limit, 42% used, resets at 14:20") and is
+  focusable; hover and focus show a tooltip with the exact values and "updated 3 min ago".
+- API keys: with `spend.limit_usd` a ring of used/limit ("$12.40 of $50"); otherwise a stat figure
+  ("$3.42 this session", or "1.2M tokens") instead of a ring.
+- No report reads "No usage reported yet" (muted). A report older than 30 minutes is muted and
+  reads "stale · updated 2 h ago".
+- Worker cards get a Usage section after the counts with up to 2 meters, the same height on every
+  card (reserved when empty). The overview has an **Accounts** card: one row per account with its
+  meters, the actors using it and the updated time, and a "Show as table" view of the same numbers.

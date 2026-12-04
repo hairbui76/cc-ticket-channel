@@ -56,3 +56,89 @@ export const THEMES = ["light", "dark", "system"];
 export const themeChoice = stored => (THEMES.includes(stored) ? stored : "light");
 /** The data-theme value for a choice; "system" follows prefers-color-scheme. */
 export const resolveTheme = (choice, prefersDark) => (choice === "dark" || (choice === "system" && prefersDark) ? "dark" : "light");
+
+// ---------------------------------------------------------------- usage (spec section 8)
+
+/** Reports older than this look muted and read "stale". */
+export const STALE_MS = 30 * 60 * 1000;
+
+/** Severity of a used percentage: below 70 normal, 70 to under 90 high, 90 or more critical. */
+export const severity = percent => (percent >= 90 ? "critical" : percent >= 70 ? "high" : "normal");
+/** The word that always accompanies a non-normal severity (color never carries it alone). */
+export const SEVERITY_WORDS = { normal: "", high: "High", critical: "Near limit" };
+
+/** "$12.40"; whole limits drop the cents ("$50"). */
+export function money(value, { whole = false } = {}) {
+  const cents = Math.round(value * 100) / 100;
+  return whole && Number.isInteger(cents) ? `$${cents}` : `$${cents.toFixed(2)}`;
+}
+
+/** 1.2M, 950K, 3.4B, 812. */
+export function compact(value) {
+  for (const [size, unit] of [[1e9, "B"], [1e6, "M"], [1e3, "K"]]) {
+    if (value >= size) return `${(Math.round((value / size) * 10) / 10).toString()}${unit}`;
+  }
+  return String(value);
+}
+
+const PERIODS = { session: "this session", day: "today", month: "this month" };
+
+/**
+ * The ring meters a usage report shows: one per window, then API spend against its limit. Each is
+ * {key, kind, label, percent, resets_at, window_minutes, caption, period}.
+ */
+export function usageMeters(usage, max = 4) {
+  if (!usage) return [];
+  const meters = (usage.windows ?? []).map(w => ({ key: w.id, kind: "window", label: w.label, percent: w.used_percent,
+    resets_at: w.resets_at, window_minutes: w.window_minutes, caption: null, period: null }));
+  const spend = usage.spend;
+  if (spend?.limit_usd) {
+    const used = spend.used_usd ?? 0;
+    meters.push({ key: "spend", kind: "spend", label: "API spend", percent: Math.min(100, (used / spend.limit_usd) * 100),
+      resets_at: null, window_minutes: null, caption: `${money(used)} of ${money(spend.limit_usd, { whole: true })}`,
+      period: spend.period ? PERIODS[spend.period] : null });
+  }
+  return meters.slice(0, max);
+}
+
+/** Without any meter, one stat figure: "$3.42 this session" or "1.2M tokens today"; else null. */
+export function usageStat(usage) {
+  if (!usage || usageMeters(usage).length) return null;
+  const { spend, tokens } = usage;
+  if (spend && spend.used_usd !== null && spend.used_usd !== undefined) {
+    return { value: money(spend.used_usd), unit: spend.period ? PERIODS[spend.period] : "spent" };
+  }
+  if (tokens && tokens.total !== null && tokens.total !== undefined) {
+    return { value: compact(tokens.total), unit: `tokens${tokens.period ? ` ${PERIODS[tokens.period]}` : ""}` };
+  }
+  return null;
+}
+
+export const isStale = (observedAt, now = Date.now()) => !observedAt || now - Date.parse(observedAt) > STALE_MS;
+
+/** "resets 14:20" within a day, else "resets Mon"; "" without a reset time. */
+export function resetText(resetsAt, now, formatTime, formatDay) {
+  if (!resetsAt) return "";
+  const at = new Date(resetsAt);
+  return at.getTime() - now < 24 * 3600 * 1000 ? `resets ${formatTime(at)}` : `resets ${formatDay(at)}`;
+}
+
+/** "5 hours" -> "5-hour limit", "7 days" -> "7-day limit"; other labels get " limit". */
+export function limitName(meter) {
+  if (meter.kind === "spend") return "API spend";
+  const match = /^(\d+) (minute|hour|day|week)s?$/.exec(meter.label);
+  return match ? `${match[1]}-${match[2]} limit` : `${meter.label} limit`;
+}
+
+/** The ring's accessible name: "5-hour limit, 42% used, resets at 14:20". */
+export function meterLabel(meter, formatTime, formatDay, now = Date.now()) {
+  const parts = [limitName(meter), `${Math.round(meter.percent)}% used`];
+  if (meter.caption) parts.push(meter.caption + (meter.period ? ` ${meter.period}` : ""));
+  if (meter.resets_at) {
+    const at = new Date(meter.resets_at);
+    parts.push(at.getTime() - now < 24 * 3600 * 1000 ? `resets at ${formatTime(at)}` : `resets ${formatDay(at)} at ${formatTime(at)}`);
+  }
+  const word = SEVERITY_WORDS[severity(meter.percent)];
+  if (word) parts.push(word.toLowerCase());
+  return parts.join(", ");
+}

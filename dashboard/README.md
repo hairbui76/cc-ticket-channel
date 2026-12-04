@@ -46,8 +46,11 @@ With simulation on, the mock behaves like a small live system:
 - a stop to a Codex worker fails the ticket with "Stopped by operator";
 - a reset session reconnects with a new pin after 3 s;
 - A works through `/mcp`: it shows as "Active via MCP" and is "used" every two minutes.
-Workers report accounts (`X-Ticket-Account`); one is long, to show the ellipsis, and A and
-review-4 have none ("—").
+Workers report accounts (`X-Ticket-Account`); one is long, to show the ellipsis, and A has
+none ("—"). B and review-4 share an account. Usage fixtures (spec section 8) cover a normal and a
+"High" window (B), "Near limit" (C), a stale report (docs-3), an API key with a budget ring
+(master-codex), a stat figure without a limit (A) and no report at all (review-4); with
+simulation on, B's 5-hour window fills up every 20 s.
 
 The fixtures include `master-codex`, an offline worker with a queued ticket and a pending message, a
 long-running ticket, failed and unacknowledged results, and a legacy ticket without timestamps.

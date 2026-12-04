@@ -53,7 +53,7 @@ const actors = {
   C: { online: true, client: "claude-channel", last_seen: start, account: "owner@example.com" },
   "docs-3": { online: false, client: "claude-channel", last_seen: start - 5 * HOUR,
     account: "documentation-team.shared-workspace.long-address@docs.example.com" },
-  "review-4": { online: true, client: "codex-worker", last_seen: start, account: null },
+  "review-4": { online: true, client: "codex-worker", last_seen: start, account: "builds@example.com" },
   "master-codex": { online: true, client: "codex-worker", last_seen: start, account: "master@example.com" },
 };
 const workerIds = Object.keys(actors).filter(id => id !== "A");
@@ -65,6 +65,56 @@ const pins = new Map([
   ["review-4", { session: randomUUID(), kind: "codex", pinned_at: start - 9 * HOUR, last_seen_at: start }],
   ["master-codex", { session: randomUUID(), kind: "codex", pinned_at: start - 6 * HOUR, last_seen_at: start }],
 ]);
+// Usage reports (POST /v1/usage, spec section 8): the latest per actor, and samples for charts.
+const ago = ms => iso(start - ms);
+const ahead = ms => iso(start + ms);
+const window = (id, label, used_percent, resets_in, window_minutes) =>
+  ({ id, label, used_percent, resets_at: resets_in == null ? null : ahead(resets_in), window_minutes });
+const usage = {
+  // A Codex worker on a ChatGPT plan: normal 5-hour window, "High" 7-day window.
+  B: { source: "codex-app-server", plan: "pro", windows: [window("primary", "5 hours", 42, 2 * HOUR + 20 * MINUTE, 300),
+    window("secondary", "7 days", 71, 3 * 24 * HOUR, 10080)], spend: null, tokens: null, observed_at: ago(3 * MINUTE) },
+  // Claude Code near its 5-hour limit.
+  C: { source: "claude-statusline", plan: "max", windows: [window("five_hour", "5 hours", 93, 40 * MINUTE, 300),
+    window("seven_day", "7 days", 35, 5 * 24 * HOUR, 10080)], spend: null, tokens: null, observed_at: ago(1 * MINUTE) },
+  // Last heard from two hours ago: stale.
+  "docs-3": { source: "claude-statusline", plan: "pro", windows: [window("five_hour", "5 hours", 12, 3 * HOUR, 300),
+    window("seven_day", "7 days", 8, 6 * 24 * HOUR, 10080)], spend: null, tokens: null, observed_at: ago(2 * HOUR) },
+  // An API key with a monthly budget: a spend ring.
+  "master-codex": { source: "codex-app-server", plan: null, windows: [], spend: { used_usd: 12.4, limit_usd: 50, period: "month" },
+    tokens: { input: 900000, output: 300000, total: 1200000, period: "month" }, observed_at: ago(5 * MINUTE) },
+  // An API key without a limit: a stat figure instead of a ring.
+  A: { source: "claude-statusline", plan: null, windows: [], spend: { used_usd: 3.42, limit_usd: null, period: "session" },
+    tokens: null, observed_at: ago(4 * MINUTE) },
+};
+for (const value of Object.values(usage)) value.received_at = value.observed_at;
+const usageAccounts = {};
+let sampleId = 0;
+const samples = [];
+for (const [actor, value] of Object.entries(usage)) {
+  usageAccounts[actor] = actors[actor].account;
+  // Twelve hours of history, one sample every 30 minutes, ending with the latest report.
+  for (let step = 24; step >= 0; step--) {
+    const at = Date.parse(value.observed_at) - step * 30 * MINUTE;
+    const { observed_at, received_at, ...data } = value;
+    const scale = (24 - step) / 24;
+    samples.push({ id: ++sampleId, actor, account: actors[actor].account, observed_at: iso(at),
+      data: { ...data, windows: data.windows.map(w => ({ ...w, used_percent: Math.round(w.used_percent * scale * 10) / 10 })) } });
+  }
+}
+const usageView = actor => (usage[actor] ? { ...usage[actor] } : null);
+if (simulate) {
+  // B keeps working: its 5-hour window fills up a little every 20 seconds.
+  setInterval(() => {
+    const value = usage.B;
+    value.windows[0].used_percent = Math.min(100, value.windows[0].used_percent + 1);
+    value.observed_at = value.received_at = iso(Date.now());
+    const { observed_at, received_at, ...data } = value;
+    samples.push({ id: ++sampleId, actor: "B", account: actors.B.account, observed_at, data: structuredClone(data) });
+    broadcast("usage", { actor: "B", account: actors.B.account, usage: usageView("B") });
+  }, 20_000).unref();
+}
+
 // Each pin stores the account its session reported on its last connect.
 for (const [id, pin] of pins) pin.account = actors[id].account ?? null;
 if (simulate) {
@@ -187,9 +237,41 @@ function sessionView(actor) {
   if (!pin) return null;
   const short = pin.session.startsWith("mcp:") ? `mcp:${pin.session.slice(4, 12)}` : pin.session.slice(0, 8);
   return { actor, session_id_short: short, kind: pin.kind,
-    pinned_at: iso(pin.pinned_at), last_seen_at: iso(pin.last_seen_at), online: presence(actor).online, account: pin.account ?? null };
+    pinned_at: iso(pin.pinned_at), last_seen_at: iso(pin.last_seen_at), online: presence(actor).online, account: pin.account ?? null,
+    usage: usageView(actor) };
 }
-const workerView = id => ({ id, ...presence(id), current_ticket: actors[id].current ?? null, session: sessionView(id) });
+const workerView = id => ({ id, ...presence(id), current_ticket: actors[id].current ?? null, session: sessionView(id), usage: usageView(id) });
+
+/** As the broker: one row per account (an actor without one gets its own row if it reported). */
+function accountsView() {
+  const rows = new Map();
+  for (const actor of Object.keys(actors)) {
+    const account = pins.has(actor) ? pins.get(actor).account ?? null : usageAccounts[actor] ?? null;
+    if (account === null && !usage[actor]) continue;
+    const key = account ?? `\u0000${actor}`;
+    const row = rows.get(key) ?? { account, actors: [], latest: null };
+    row.actors.push(actor);
+    if (usage[actor] && (!row.latest || usage[actor].observed_at > usage[row.latest].observed_at)) row.latest = actor;
+    rows.set(key, row);
+  }
+  return [...rows.values()]
+    .sort((a, b) => (a.account === null) - (b.account === null) || (a.account ?? a.actors[0]).localeCompare(b.account ?? b.actors[0]))
+    .map(row => ({ account: row.account, actors: row.actors, usage: row.latest ? usageView(row.latest) : null,
+      observed_at: row.latest ? usage[row.latest].observed_at : null }));
+}
+
+function usageHistory(query) {
+  const raw = query.get("limit");
+  const limit = raw ? Number(raw) : 500;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 5000) throw new HttpError(400, "Invalid limit");
+  const since = query.get("since");
+  if (since && Number.isNaN(Date.parse(since))) throw new HttpError(400, "Invalid since");
+  const account = query.get("account");
+  const items = samples.filter(s => (!account || s.account === account) && (!since || s.observed_at >= iso(Date.parse(since))))
+    .sort((a, b) => a.observed_at.localeCompare(b.observed_at) || a.id - b.id);
+  const slice = items.slice(0, limit);
+  return { samples: slice, next_since: items.length > limit ? slice.at(-1).observed_at : null };
+}
 
 // ---------------------------------------------------------------- live stream
 
@@ -478,7 +560,7 @@ function conversations() {
   return Object.keys(actors).map(peer => {
     const last = messages.filter(m => m.peer === peer).at(-1);
     const { online, client, last_seen, account } = presence(peer);
-    return { peer, online, client, last_seen, account, last: last ? messageView(last) : null };
+    return { peer, online, client, last_seen, account, usage: usageView(peer), last: last ? messageView(last) : null };
   });
 }
 
@@ -581,6 +663,8 @@ async function api(request, response, url) {
   if (match && method === "POST") return send(response, 200, stop(decodeURIComponent(match[1]), await readJson(request)));
   match = path.match(/^\/api\/actors\/([^/]+)\/reset-session$/);
   if (match && method === "POST") return send(response, 200, resetSession(decodeURIComponent(match[1])));
+  if (path === "/api/accounts" && method === "GET") return send(response, 200, accountsView());
+  if (path === "/api/usage/history" && method === "GET") return send(response, 200, usageHistory(query));
   if (path === "/api/sessions" && method === "GET") {
     return send(response, 200, Object.keys(actors).map(sessionView).filter(Boolean));
   }

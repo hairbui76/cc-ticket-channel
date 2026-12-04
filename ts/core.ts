@@ -4,6 +4,7 @@
 import type { ServerWebSocket } from "bun";
 import { Auth, Identity, RequestError, coordinator, isObject, storableText } from "./auth";
 import { CodeEngine } from "./code-mode";
+import { SAMPLE_EVERY_MS, type Usage, type UsageReport } from "./usage";
 import {
   type Db, type Event, type Message, type Sql, type Status, type Ticket,
   TICKET_COLUMNS, eventRow, iso, messageRow, ticketRow,
@@ -98,11 +99,11 @@ export class AuditThrottle {
 export type Presence = { online: boolean; client: ClientKind | null; last_seen: string | null; account: string | null };
 export type SessionInfo = {
   actor: string; session_id_short: string; kind: string; pinned_at: string; last_seen_at: string; online: boolean;
-  account: string | null;
+  account: string | null; usage: Usage | null;
 };
 export type Worker = {
   id: string; online: boolean; client: ClientKind | null; current_ticket: string | null;
-  last_seen: string | null; session: SessionInfo | null; account: string | null;
+  last_seen: string | null; session: SessionInfo | null; account: string | null; usage: Usage | null;
 };
 
 type Push =
@@ -110,9 +111,15 @@ type Push =
   | { type: "event"; event: Event }
   | { type: "message"; message: Message }
   | { type: "stop"; worker: string; ticket_id: string; message_id: number | null }
-  | { type: "presence"; actor: string };
+  | { type: "presence"; actor: string }
+  | { type: "usage"; actor: string; account: string | null; usage: Usage };
 export type Ctx = { db: Db; out: Push[] };
-export type StreamListener = (kind: "event" | "message" | "presence", data: unknown) => void;
+export type StreamListener = (kind: "event" | "message" | "presence" | "usage", data: unknown) => void;
+
+/** The stored usage row as the API shows it: the data plus observed_at and received_at. */
+export function usageRow(row: any): Usage {
+  return { ...row.data, observed_at: iso(row.observed_at)!, received_at: iso(row.received_at)! };
+}
 
 const allTools = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "claim_task", "finish_task", "ack_result", "reply"]);
 export const aTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "ack_result", "reply"]);
@@ -205,7 +212,7 @@ export class Broker {
     return () => { this.listeners.delete(listener); };
   }
 
-  private stream(kind: "event" | "message" | "presence", data: unknown) {
+  private stream(kind: "event" | "message" | "presence" | "usage", data: unknown) {
     for (const listener of this.listeners) {
       try { listener(kind, data); } catch { this.listeners.delete(listener); }
     }
@@ -230,6 +237,8 @@ export class Broker {
         } else if (push.type === "stop") {
           const watcher = this.connected.get(push.worker);
           if (watcher) this.live(watcher, { type: "event", event: { kind: "stop", ticket_id: push.ticket_id, message_id: push.message_id } });
+        } else if (push.type === "usage") {
+          this.stream("usage", { actor: push.actor, account: push.account, usage: push.usage });
         } else {
           this.stream("presence", await this.worker(push.actor));
         }
@@ -534,14 +543,52 @@ export class Broker {
 
   async sessions(): Promise<SessionInfo[]> {
     const rows = await this.sql`SELECT * FROM actor_sessions ORDER BY actor`;
-    return rows.map((row: any) => this.sessionInfo(row));
+    const usage = await this.usageByActor();
+    return rows.map((row: any) => this.sessionInfo(row, usage));
   }
 
-  private sessionInfo(row: any): SessionInfo {
+  /** The latest usage report of every actor that sent one. */
+  async usageByActor(): Promise<Map<string, Usage>> {
+    return new Map((await this.sql`SELECT * FROM actor_usage`).map((row: any) => [row.actor, usageRow(row)]));
+  }
+
+  /**
+   * Store a usage report as the actor's latest (an older observed_at than the stored one is
+   * ignored), tagged with the pinned session's account. A sample is appended when the data or
+   * account changed, or SAMPLE_EVERY_MS after the actor's last sample. The dashboard stream gets
+   * a usage event after commit.
+   */
+  async reportUsage(actor: string, report: UsageReport): Promise<{ ok: true }> {
+    await this.transaction(async ctx => {
+      const [pin] = await ctx.db`SELECT account FROM actor_sessions WHERE actor=${actor}`;
+      const account: string | null = pin?.account ?? null;
+      const observed = new Date(report.observed_at);
+      // The upsert locks the actor's row, so concurrent reports from one actor take turns.
+      const [row] = await ctx.db`INSERT INTO actor_usage(actor,account,data,observed_at,received_at)
+        VALUES (${actor},${account},${report.data},${observed},now())
+        ON CONFLICT (actor) DO UPDATE SET account=EXCLUDED.account, data=EXCLUDED.data,
+          observed_at=EXCLUDED.observed_at, received_at=EXCLUDED.received_at
+        WHERE actor_usage.observed_at <= EXCLUDED.observed_at
+        RETURNING *`;
+      if (!row) return;
+      const [last] = await ctx.db`SELECT data = ${report.data}::jsonb AS same, account, observed_at
+        FROM usage_samples WHERE actor=${actor} ORDER BY id DESC LIMIT 1`;
+      const due = !last || !last.same || last.account !== account
+        || observed.getTime() - (last.observed_at as Date).getTime() >= SAMPLE_EVERY_MS;
+      if (due) {
+        await ctx.db`INSERT INTO usage_samples(actor,account,observed_at,data)
+          VALUES (${actor},${account},${observed},${report.data})`;
+      }
+      ctx.out.push({ type: "usage", actor, account, usage: usageRow(row) });
+    });
+    return { ok: true };
+  }
+
+  private sessionInfo(row: any, usage = new Map<string, Usage>()): SessionInfo {
     return { actor: row.actor, session_id_short: shortSession(row.session_id), kind: row.kind,
       pinned_at: iso(row.pinned_at)!, last_seen_at: iso(row.last_seen_at)!,
       online: !!this.connected.get(row.actor) || this.mcpRecent(row.kind, row.last_seen_at),
-      account: row.account ?? null };
+      account: row.account ?? null, usage: usage.get(row.actor) ?? null };
   }
 
   /** An /mcp pin seen within the activity window: the actor counts as online with client "mcp". */
@@ -582,11 +629,12 @@ export class Broker {
     const running = await this.sql`SELECT DISTINCT ON (worker) worker, id FROM tickets WHERE status='running'
       ORDER BY worker, claimed_at DESC NULLS LAST, seq DESC`;
     const current = new Map<string, string>(running.map((r: any) => [r.worker, r.id]));
-    const pins = new Map<string, SessionInfo>((await this.sql`SELECT * FROM actor_sessions`).map((r: any) => [r.actor, this.sessionInfo(r)]));
+    const usage = await this.usageByActor();
+    const pins = new Map<string, SessionInfo>((await this.sql`SELECT * FROM actor_sessions`).map((r: any) => [r.actor, this.sessionInfo(r, usage)]));
     return ids.map(id => {
       const p = this.presenceOf(id, pins.get(id) ?? null);
       return { id, online: p.online, client: p.client, current_ticket: current.get(id) ?? null,
-        last_seen: p.last_seen, session: pins.get(id) ?? null, account: p.account };
+        last_seen: p.last_seen, session: pins.get(id) ?? null, account: p.account, usage: usage.get(id) ?? null };
     });
   }
 

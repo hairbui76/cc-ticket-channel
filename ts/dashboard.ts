@@ -7,7 +7,8 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { join, sep } from "node:path";
 import { RequestError, SignInLimiter, actorId, coordinator, digest, isObject, storableText } from "./auth";
 import { Broker, MESSAGE_MAX, requiredText, ticketId } from "./core";
-import { TICKET_COLUMNS, eventRow, messageRow, ticketRow } from "./db";
+import { TICKET_COLUMNS, eventRow, iso, messageRow, ticketRow } from "./db";
+import { usageRow } from "./core";
 
 const COOKIE = "tc_session";
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
@@ -216,6 +217,8 @@ export class Dashboard {
       return this.broker.stop(worker, body.ticket_id);
     }
     if (path === "/api/sessions" && get) return this.broker.sessions();
+    if (path === "/api/accounts" && get) return this.accounts();
+    if (path === "/api/usage/history" && get) return this.usageHistory(params);
     m = /^\/api\/actors\/([^/]+)\/reset-session$/.exec(path);
     if (m && post) return this.broker.resetSession(this.actor(segment(m[1])));
     throw new RequestError(404, "Unknown endpoint");
@@ -328,11 +331,62 @@ export class Dashboard {
   private async conversations() {
     const actors = await this.broker.workerList([coordinator, ...this.broker.workers]);
     const result = [];
-    for (const { id: peer, online, client, last_seen, account } of actors) {
+    for (const { id: peer, online, client, last_seen, account, usage } of actors) {
       const [last] = await this.sql`SELECT * FROM messages WHERE peer=${peer} ORDER BY id DESC LIMIT 1`;
-      result.push({ peer, online, client, last_seen, account, last: last ? messageRow(last) : null });
+      result.push({ peer, online, client, last_seen, account, usage, last: last ? messageRow(last) : null });
     }
     return result;
+  }
+
+  /**
+   * One row per distinct account (from the pins and the usage reports), with the actors using it
+   * and its freshest usage. An actor with no known account gets its own row when it reported
+   * usage (nothing says it shares an account), and none otherwise.
+   */
+  private async accounts() {
+    const actors = [coordinator, ...this.broker.workers];
+    const pins = new Map<string, string | null>((await this.sql`SELECT actor, account FROM actor_sessions`)
+      .map((r: any) => [r.actor, r.account ?? null]));
+    const reports = new Map<string, any>((await this.sql`SELECT * FROM actor_usage`).map((r: any) => [r.actor, r]));
+    const rows = new Map<string, { account: string | null; actors: string[]; latest: any | null }>();
+    for (const actor of actors) {
+      const report = reports.get(actor);
+      // The current pin's account wins; a report keeps its own account when nothing is pinned.
+      const account = pins.has(actor) ? pins.get(actor)! : report?.account ?? null;
+      if (account === null && !report) continue;
+      const key = account === null ? `\u0000${actor}` : account;
+      const row = rows.get(key) ?? { account, actors: [] as string[], latest: null };
+      row.actors.push(actor);
+      if (report && (!row.latest || (report.observed_at as Date) > (row.latest.observed_at as Date))) row.latest = report;
+      rows.set(key, row);
+    }
+    return [...rows.values()]
+      .sort((a, b) => (a.account === null ? 1 : 0) - (b.account === null ? 1 : 0)
+        || (a.account ?? a.actors[0]).localeCompare(b.account ?? b.actors[0]))
+      .map(row => ({ account: row.account, actors: row.actors,
+        usage: row.latest ? usageRow(row.latest) : null, observed_at: row.latest ? iso(row.latest.observed_at) : null }));
+  }
+
+  /**
+   * Usage samples for charts, oldest first: account= (exact; empty means all), since= (ISO,
+   * inclusive) and limit= (default 500, at most 5000). When more remain, next_since is the last
+   * sample's time; the next page starts there, so de-duplicate by id.
+   */
+  private async usageHistory(params: URLSearchParams) {
+    const limit = intParam(params, "limit", 500, 5000)!;
+    const q = query();
+    const account = params.get("account");
+    if (account) q.where.push(`account=${q.p(account)}`);
+    const since = params.get("since");
+    if (since) {
+      const ms = Date.parse(since);
+      if (since.length > 40 || Number.isNaN(ms)) throw new RequestError(400, "Invalid since");
+      q.where.push(`observed_at >= ${q.p(new Date(ms))}`);
+    }
+    const rows = await this.sql.unsafe(`SELECT * FROM usage_samples ${whereSql(q)} ORDER BY observed_at, id LIMIT ${q.p(limit + 1)}`, q.params);
+    const samples = rows.slice(0, limit).map((r: any) => ({ id: Number(r.id), actor: r.actor, account: r.account ?? null,
+      observed_at: iso(r.observed_at), data: r.data }));
+    return { samples, next_since: rows.length > limit ? samples[samples.length - 1].observed_at : null };
   }
 
   private async messages(params: URLSearchParams) {

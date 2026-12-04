@@ -404,6 +404,127 @@ describe("accounts", () => {
   });
 });
 
+describe("usage reports", () => {
+  const report = (extra: Record<string, unknown> = {}) => ({
+    source: "codex-app-server", plan: "pro", observed_at: new Date().toISOString(),
+    windows: [{ id: "primary", label: "5 hours", used_percent: 42, resets_at: "2026-12-04T14:20:00+07:00", window_minutes: 300 },
+      { id: "secondary", label: "7 days", used_percent: 71.5, resets_at: null, window_minutes: 10080 }],
+    spend: null, tokens: { input: 1200, output: 300, total: 1500, period: "session" }, ...extra });
+  const post = async (actor: string, body: unknown, headers: Record<string, string> = {}) => {
+    const r = await fetch(base + "/v1/usage", { method: "POST", body: typeof body === "string" ? body : JSON.stringify(body), headers: {
+      authorization: "Bearer " + tokens[actor], "x-ticket-session": sessions[actor], "content-type": "application/json", ...headers } });
+    return { status: r.status, data: await r.json() as any };
+  };
+  const samples = async (actor: string) => (await sql`SELECT * FROM usage_samples WHERE actor=${actor} ORDER BY id`) as any[];
+
+  test("POST /v1/usage: /v1 auth, session header and pin rules; not a tool", async () => {
+    expect((await post("B", report())).data).toEqual({ ok: true });
+    const missing = await fetch(base + "/v1/usage", { method: "POST", body: JSON.stringify(report()),
+      headers: { authorization: "Bearer " + tokens.B, "content-type": "application/json" } });
+    expect(missing.status).toBe(400);
+    expect((await post("B", report(), { "x-ticket-session": crypto.randomUUID() })).status).toBe(409);
+    expect((await post("B", report(), { authorization: "Bearer nope" })).status).toBe(401);
+    expect((await fetch(base + "/v1/usage", { headers: { authorization: "Bearer " + tokens.B, "x-ticket-session": sessions.B } })).status).toBe(404);
+    expect((await fetch(base + "/v1/tools/usage", { method: "POST", body: "{}", headers: {
+      authorization: "Bearer " + tokens.B, "x-ticket-session": sessions.B, "content-type": "application/json" } })).status).toBe(404);
+    // Not reachable from Code Mode either.
+    await expect(tool("B", "execute", { code: 'ticket.call("usage", {})' }, 200)).rejects.toThrow();
+  });
+
+  test("validation: invalid values are 400, unknown fields are dropped, over 8 KiB is 413", async () => {
+    const window = { id: "w", label: "5 hours", used_percent: 1, resets_at: null, window_minutes: null };
+    const invalid: Record<string, unknown>[] = [
+      { source: "other" }, { observed_at: "yesterday" }, { observed_at: new Date(Date.now() + 3600_000).toISOString() },
+      { plan: 7 }, { plan: "x".repeat(65) }, { windows: "none" }, { windows: Array(5).fill(0).map((_, i) => ({ ...window, id: `w${i}` })) },
+      { windows: [window, window] }, { windows: [{ ...window, id: "x".repeat(33) }] }, { windows: [{ ...window, label: "y".repeat(41) }] },
+      { windows: [{ ...window, used_percent: 100.5 }] }, { windows: [{ ...window, used_percent: -1 }] }, { windows: [{ ...window, used_percent: "5" }] },
+      { windows: [{ ...window, resets_at: "soon" }] }, { windows: [{ ...window, window_minutes: 2.5 }] }, { windows: [{ ...window, window_minutes: 0 }] },
+      { windows: [{ ...window, label: "a\nb" }] }, { spend: { used_usd: -1 } }, { spend: { limit_usd: 0 } }, { spend: { period: "week" } },
+      { spend: [] }, { tokens: { input: -5 } }, { tokens: { total: 1.5 } }, { tokens: { period: "year" } },
+    ];
+    for (const change of invalid) {
+      const r = await post("B", report(change));
+      expect({ change, status: r.status }).toEqual({ change, status: 400 });
+      expect(r.data.error).toStartWith("Invalid");
+    }
+    expect((await post("B", "{not json")).status).toBe(400);
+    expect((await post("B", [1])).status).toBe(400);
+    expect((await post("B", report({ plan: "p".repeat(64), padding: "z".repeat(9000) }))).status).toBe(413);
+    // Missing nullable parts are null; unknown fields are not stored.
+    const at = new Date().toISOString();
+    expect((await post("B", { source: "claude-statusline", observed_at: at, windows: [{ ...window, extra: 1 }], rogue: true })).status).toBe(200);
+    const [stored] = await sql`SELECT data FROM actor_usage WHERE actor='B'`;
+    expect(stored.data).toEqual({ source: "claude-statusline", plan: null, windows: [window], spend: null, tokens: null });
+  });
+
+  test("latest per actor on Worker, sessions and SSE; samples on change or every 5 minutes", async () => {
+    await sql`DELETE FROM usage_samples WHERE actor='D'`;
+    const w = await watch("D", "codex-worker", { "x-ticket-account": "team@example.com" });
+    const controller = new AbortController();
+    const stream = await fetch(base + "/api/stream", { headers: { cookie }, signal: controller.signal });
+    const reader = stream.body!.getReader();
+    let text = "";
+    const t0 = Date.now() - 60 * 60_000;
+    const at = (minutes: number) => new Date(t0 + minutes * 60_000).toISOString();
+    expect((await post("D", report({ observed_at: at(0) }))).status).toBe(200);
+    while (!/event: usage\ndata: .*"actor":"D"/.test(text)) text += new TextDecoder().decode((await reader.read()).value);
+    const pushed = JSON.parse(text.match(/event: usage\ndata: (.*)\n/)![1]);
+    expect(pushed).toMatchObject({ actor: "D", account: "team@example.com", usage: { source: "codex-app-server", observed_at: at(0) } });
+    controller.abort();
+    const worker = (await api("GET", "/api/overview")).workers.find((x: any) => x.id === "D");
+    expect(worker.usage).toMatchObject({ plan: "pro", observed_at: at(0), received_at: expect.any(String) });
+    expect(worker.usage.windows[0]).toEqual({ id: "primary", label: "5 hours", used_percent: 42, resets_at: "2026-12-04T07:20:00.000Z", window_minutes: 300 });
+    expect((await api("GET", "/api/sessions")).find((x: any) => x.actor === "D").usage).toEqual(worker.usage);
+    // Same data within 5 minutes: latest moves, no sample. Changed data: a sample. 5 minutes later: a sample.
+    await post("D", report({ observed_at: at(2) }));
+    expect((await samples("D")).length).toBe(1);
+    expect((await api("GET", "/api/sessions")).find((x: any) => x.actor === "D").usage.observed_at).toBe(at(2));
+    await post("D", report({ observed_at: at(3), plan: "plus" }));
+    expect((await samples("D")).length).toBe(2);
+    await post("D", report({ observed_at: at(7), plan: "plus" }));
+    expect((await samples("D")).length).toBe(2);
+    await post("D", report({ observed_at: at(8), plan: "plus" }));
+    expect((await samples("D")).map(s => [s.account, s.data.plan])).toEqual([["team@example.com", "pro"], ["team@example.com", "plus"], ["team@example.com", "plus"]]);
+    // An older report than the stored one is ignored.
+    await post("D", report({ observed_at: at(1), plan: "old" }));
+    expect((await api("GET", "/api/sessions")).find((x: any) => x.actor === "D").usage).toMatchObject({ plan: "plus", observed_at: at(8) });
+    expect((await samples("D")).length).toBe(3);
+    await w.close();
+  });
+
+  test("GET /api/accounts: one row per account with its actors and freshest usage; GET /api/usage/history", async () => {
+    const c = await watch("C", "claude-channel", { "x-ticket-account": "shared@example.com" });
+    const d = await watch("D", "codex-worker", { "x-ticket-account": "shared@example.com" });
+    await until(async () => (await api("GET", "/api/sessions")).filter((s: any) => s.account === "shared@example.com").length === 2);
+    await sql`DELETE FROM usage_samples WHERE account='shared@example.com'`;
+    const now = Date.now();
+    await post("C", report({ source: "claude-statusline", observed_at: new Date(now - 120_000).toISOString() }));
+    await post("D", report({ observed_at: new Date(now - 60_000).toISOString(), plan: "team" }));
+    const accounts = await api("GET", "/api/accounts");
+    const shared = accounts.filter((a: any) => a.account === "shared@example.com");
+    expect(shared).toHaveLength(1);
+    expect(shared[0]).toMatchObject({ actors: ["C", "D"], observed_at: new Date(now - 60_000).toISOString(), usage: { plan: "team" } });
+    for (const row of accounts) expect(Object.keys(row).sort()).toEqual(["account", "actors", "observed_at", "usage"]);
+    // B reported without an account: its own row, after the named accounts.
+    const b = accounts.find((a: any) => a.actors.includes("B"));
+    expect(b.account).toBeNull();
+    expect(accounts.at(-1).account).toBeNull();
+    const history = await api("GET", "/api/usage/history?account=shared%40example.com");
+    expect(history.samples.map((s: any) => s.actor)).toEqual(["C", "D"]);
+    expect(Object.keys(history.samples[0]).sort()).toEqual(["account", "actor", "data", "id", "observed_at"]);
+    expect(history.next_since).toBeNull();
+    const page = await api("GET", "/api/usage/history?account=shared%40example.com&limit=1");
+    expect(page.samples.map((s: any) => s.actor)).toEqual(["C"]);
+    expect(page.next_since).toBe(page.samples[0].observed_at);
+    const later = await api("GET", `/api/usage/history?account=shared%40example.com&since=${encodeURIComponent(new Date(now - 90_000).toISOString())}`);
+    expect(later.samples.map((s: any) => s.actor)).toEqual(["D"]);
+    await api("GET", "/api/usage/history?since=nope", undefined, 400);
+    await api("GET", "/api/usage/history?limit=5001", undefined, 400);
+    await c.close();
+    await d.close();
+  });
+});
+
 describe("dashboard API", () => {
   test("sign-in accepts only the A token; cookie, CSRF, me and sign-out", async () => {
     const worker = await fetch(base + "/api/session", { method: "POST",
@@ -546,7 +667,7 @@ describe("dashboard API", () => {
     expect(o.counts.done_today).toBeGreaterThanOrEqual(1);
     expect(o.workers.map((w: any) => w.id)).toEqual(["B", "C", "D"]);
     const b = o.workers.find((w: any) => w.id === "B");
-    expect(Object.keys(b).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session"]);
+    expect(Object.keys(b).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "online", "session", "usage"]);
     expect(b.current_ticket).toBeString();
     expect(b.session).toMatchObject({ actor: "B", kind: "channel" });
     const reasons = (id: string) => o.attention.filter((x: any) => x.ticket_id === id).map((x: any) => x.reason);
@@ -692,7 +813,7 @@ describe("migrate-sqlite", () => {
         expect([token.used, token.revoked, Number(token.expires_at)]).toEqual([true, false, 9999999999999]);
         const [fresh] = await target_sql`INSERT INTO tickets(id,worker,body) VALUES ('new-1','B','x') RETURNING seq::int`;
         expect(fresh.seq).toBe(3);
-        expect((await target_sql`SELECT version FROM schema_migrations`).map((r: any) => r.version)).toEqual([1, 2]);
+        expect((await target_sql`SELECT version FROM schema_migrations`).map((r: any) => r.version)).toEqual([1, 2, 3]);
       } finally { await target_sql.close(); }
     } finally {
       await dropTestDatabase(target);
