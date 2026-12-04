@@ -118,13 +118,15 @@ once, or pass it), `--token-file` `$TICKET_TOKEN_FILE`.
    (`.sbx-canary-<random>-…`) in every hidden directory, next to every hidden file (masked the same
    way), in the system tmp dirs, the working directory and the config dir, checks inside the sandbox
    that each canary is invisible, empty, readable or writable as it should be, and removes every canary
-   again, also when the check fails. It never opens, reads or lists any other file; building the masks
-   only resolves each listed path and whether it is a file or a directory.
+   again, also when the check fails. It never opens or reads any other file; building the masks
+   only resolves each listed path and whether it is a file or a directory, and lists the names in
+   the home directory to find every `~/.claude.json*`.
 3. The layout: hidden directories and files, the config dir bound back in, the read-only paths.
 4. From inside the real sandbox: the number of processes in `/proc` and the names of the environment
    variables. Apart from `/proc`, no directory is listed.
 
 It prints paths and variable names only: never a file's contents or an environment value. It leaves
-nothing behind. Review the layout: a private path that is not hidden there (a key in `~/.ssh`, a
-backup of `~/.claude.json`, a database URL) is visible to every session; add it with `--hide`. Exit
+nothing behind. Review the layout: a private path that is not hidden there (another key in
+`~/.ssh`, which is read-only but readable, or a database URL outside `~/.config/ticket-test`) is
+visible to every session; add it with `--hide`. Exit
 status: 0 when the sandbox works, 1 when it does not, 2 on a usage error.

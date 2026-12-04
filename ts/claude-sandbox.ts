@@ -3,16 +3,19 @@
 // before, but the credentials and state of the other agents and of the worker itself are masked:
 // - private directories become empty tmpfs mounts, private files become /dev/null;
 // - the worker's own CLAUDE_CONFIG_DIR is bound back in (it lies inside the masked ~/.ticket-channel);
-// - the shell setup, ~/.local (the claude binary), ~/.config/systemd and the runtime are read-only;
+// - every existing ~/.claude.json* (the config and its backups, found by name) becomes /dev/null;
+// - the shell setup, ~/.local (the claude binary), ~/.config/systemd, the runtime, ~/.ssh (the push key,
+//   config and known_hosts) and ~/.config/ticket-test (the test DB URL) are read-only;
 // - new PID, IPC, UTS and cgroup namespaces, a fresh /proc, /dev and /tmp; /run/user is empty;
 // - an allow-listed environment (sessionEnvAllow): no TICKET_*, no agent sockets, no other secrets.
 // systemd user-unit sandboxing fails silently on these VMs (AppArmor restricts unprivileged user
 // namespaces); bwrap works only with the AppArmor profile /etc/apparmor.d/bwrap (see
 // deploy/systemd/README.md). preflight() checks the real sandbox before the worker takes tickets, with
-// canary files it creates and removes itself (selfCheck): it never opens, reads or lists a real secret.
+// canary files it creates and removes itself (selfCheck): it never opens, reads or lists a real secret
+// (the layout only lists the names in HOME, to find ~/.claude.json*).
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, constants, existsSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
 /** The worker exits with this status when the sandbox is required but does not work (not retried by systemd). */
@@ -35,9 +38,12 @@ const HIDDEN_HOME_FILES = [
   ".claude.json", ".claude.json.backup", ".google_authenticator", ".bash_history", ".viminfo",
   ".ssh/ticket_tunnel", ".ssh/ticket_tunnel.pub", ".ssh/authorized_keys",
 ] as const;
+/** Every entry in HOME whose name starts with this is replaced by /dev/null (~/.claude.json and its backups). */
+const HIDDEN_HOME_PREFIX = ".claude.json";
 /** Paths under HOME a session needs but must not change. */
 const READ_ONLY_HOME = [
   ".local", ".bun/bin", ".gitconfig", ".profile", ".bashrc", ".zshrc", ".config/systemd", "ctc-runtime",
+  ".ssh", ".ssh/github_ed25519", ".config/ticket-test",
 ] as const;
 const LXD_INSTALLER_SOCKET = "/run/lxd-installer.socket";
 
@@ -83,6 +89,13 @@ function unique(paths: string[]): string[] {
   return paths.filter((path, index) => paths.indexOf(path) === index);
 }
 
+/** The names in HOME that start with HIDDEN_HOME_PREFIX, sorted (names only: nothing is opened). */
+function prefixedHomeEntries(home: string): string[] {
+  let names: string[];
+  try { names = readdirSync(home); } catch { return []; }
+  return names.filter(name => name.startsWith(HIDDEN_HOME_PREFIX)).sort();
+}
+
 /**
  * Resolve the layout and refuse the ones the masks cannot protect. Throws an Error that names the path
  * (never a file's contents).
@@ -106,7 +119,8 @@ export function sandboxLayout(paths: SandboxPaths): SandboxLayout {
   const fileMasks = masks.filter(path => !isDir(path));
   const files = unique([
     ...fileMasks,
-    ...HIDDEN_HOME_FILES.map(name => existing(join(home, name))).filter((path): path is string => path !== undefined),
+    ...unique([...HIDDEN_HOME_FILES, ...prefixedHomeEntries(home)]).map(name => existing(join(home, name)))
+      .filter((path): path is string => path !== undefined),
   ]);
   const extraDirs = files.filter(isDir);
   maskedDirs.push(...extraDirs.filter(path => !maskedDirs.includes(path)));
@@ -134,9 +148,11 @@ export function sandboxLayout(paths: SandboxPaths): SandboxLayout {
   if (token && within(token, claudeHome)) throw new Error(`The token file ${token} lies inside the Claude config directory ${claudeHome}`);
   if (within(existing(home) ?? home, claudeHome)) throw new Error("The Claude config directory must not contain the home directory");
 
-  // A read-only path inside a mask would expose it again: skip it.
-  const readOnly = unique(READ_ONLY_HOME.map(name => existing(join(home, name)))
+  // A read-only path inside a mask would expose it again: skip it; so is one inside another read-only
+  // path (~/.ssh/github_ed25519 is listed for the case where it is a link out of ~/.ssh).
+  const candidates = unique(READ_ONLY_HOME.map(name => existing(join(home, name)))
     .filter((path): path is string => path !== undefined && !inside(path)));
+  const readOnly = candidates.filter(path => !candidates.some(other => other !== path && within(path, other)));
   return { maskedDirs, maskedFiles, claudeHome, readOnly, cwd };
 }
 

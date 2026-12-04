@@ -148,13 +148,16 @@ as before, but:
   `~/.ticket-channel`, the worker's `--state-dir`, `~/.config/ticket-channel` (the env files with the
   tokens), `~/.config/rclone`, `~/.gnupg`, `~/.cache/claude`, `~/.cache/claude-cli-nodejs`,
   `~/.cache/antigravity`, `~/.cache/rclone`, `~/agy-staging`, `~/staging`.
-- **Hidden** (bound to `/dev/null`): `~/.claude.json`, `~/.claude.json.backup`,
-  `~/.google_authenticator`, `~/.bash_history`, `~/.viminfo`, `~/.ssh/ticket_tunnel` and `.pub`,
+- **Hidden** (bound to `/dev/null`): every `~/.claude.json*` that exists when the session starts (the
+  config, `~/.claude.json.backup` and backups such as `~/.claude.json.bak-20261204`), `~/.google_authenticator`, `~/.bash_history`, `~/.viminfo`, `~/.ssh/ticket_tunnel` and `.pub`,
   `~/.ssh/authorized_keys`, and `TICKET_TOKEN_FILE` when it lies outside the hidden directories.
 - **Bound back in, read-write:** the sessions' `CLAUDE_CONFIG_DIR`
   (`~/.ticket-channel/claude-worker-home` by default).
 - **Read-only:** `~/.local` (the `claude` binary), `~/.bun/bin`, `~/.gitconfig`, `~/.profile`,
-  `~/.bashrc`, `~/.zshrc`, `~/.config/systemd`, `~/ctc-runtime`.
+  `~/.bashrc`, `~/.zshrc`, `~/.config/systemd`, `~/ctc-runtime`, `~/.ssh` (sessions push with
+  `~/.ssh/github_ed25519` through `~/.ssh/config`; they cannot replace or delete the key, and ssh cannot
+  add new hosts to `known_hosts`), and `~/.config/ticket-test` (the test DB URL). The masks inside
+  `~/.ssh` stay in place.
 - **Namespaces:** own PID (a fresh `/proc`: the worker and its environment are out of sight), IPC,
   UTS and cgroup; fresh `/dev`, empty `/tmp`, `/var/tmp`, `/dev/shm` and `/run/user` (no D-Bus or
   systemd user socket). The session dies with the worker (`--die-with-parent`).
@@ -163,8 +166,7 @@ as before, but:
   `NODE_EXTRA_CA_CERTS`, plus `CLAUDE_CONFIG_DIR`, `TMPDIR=/tmp` and `DISABLE_AUTOUPDATER=1`. No
   `TICKET_*`, `SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR` or other token or key.
 
-Everything else in the home directory stays visible and writable (other checkouts, `~/.ssh` keys
-other than the ones above, ...). Check what a session sees on each VM with the staging step
+Everything else in the home directory stays visible and writable (other checkouts, ...). Check what a session sees on each VM with the staging step
 ([deploy/staging/README.md](../staging/README.md#claude-session-sandbox)).
 
 **Prerequisite: the AppArmor profile for bwrap.** Ubuntu 24.04 sets
