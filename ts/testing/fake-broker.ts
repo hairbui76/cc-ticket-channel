@@ -7,7 +7,8 @@ export type Connection = { headers: Record<string, string>; socket: ServerWebSoc
 type Answer = { status?: number; json: unknown } | undefined;
 type Handler = (tool: string, body: Record<string, unknown>) => Answer | Promise<Answer>;
 
-const headerNames = ["authorization", "x-ticket-actor", "x-ticket-client", "x-ticket-session", "x-ticket-account"];
+const headerNames = ["authorization", "x-ticket-actor", "x-ticket-client", "x-ticket-session", "x-ticket-account",
+  "x-ticket-capabilities"];
 
 function pick(request: Request) {
   return Object.fromEntries(headerNames.flatMap(name => {
@@ -132,6 +133,10 @@ export class FakeBroker {
   /** Sends an event to every connected client. */
   push(event: Record<string, unknown>) {
     for (const { socket } of this.connections) socket.send(JSON.stringify(event));
+  }
+
+  refreshUsage(request_id: string = crypto.randomUUID()) {
+    this.push({ kind: "usage_refresh", request_id });
   }
 
   assign(worker: string, id: string, body: string) {

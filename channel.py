@@ -34,6 +34,9 @@ ACCOUNT_LABEL = re.compile(r"[\x20-\x7e]{1,200}")
 # POST /v1/usage takes at most 8 KiB and 4 windows.
 USAGE_LIMIT = 8192
 USAGE_WINDOWS = 4
+USAGE_REFRESH_INTERVAL = 5
+TICKET_EVENT_KINDS = ("assigned", "recover", "result")
+CHANNEL_EVENT_KINDS = ("message", *TICKET_EVENT_KINDS)
 
 
 def tool(name, roles, description, properties, required=()):
@@ -84,7 +87,7 @@ def notification_params(event, actor, code_mode):
         if ticket:
             meta["ticket_id"] = str(ticket)
         return {"content": content, "meta": meta}
-    if kind not in ("assigned", "recover", "result") or not isinstance(event.get("id"), str):
+    if kind not in TICKET_EVENT_KINDS or not isinstance(event.get("id"), str):
         return None
     operation = "claim_task" if kind == "assigned" else "get_task"
     hint = f"Use execute with ticket.call({json.dumps(operation)}, {{id: {json.dumps(event['id'])}}})." if code_mode else f"Use {operation}."
@@ -323,7 +326,10 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                     "X-Ticket-Client": "claude-channel", "X-Ticket-Session": SESSION}
 
         def upgrade_headers(token):
-            return {**headers(token), "X-Ticket-Account": account} if account else headers(token)
+            values = {**headers(token), "X-Ticket-Capabilities": "usage-refresh"}
+            if account:
+                values["X-Ticket-Account"] = account
+            return values
 
         # Set once the broker ends this session (reset or pinned elsewhere). It is final for the process:
         # reconnecting with the same session ID would re-pin it, and every rejected attempt is audited.
@@ -365,6 +371,8 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
         usage_interval = usage_seconds(os.getenv("TICKET_USAGE_INTERVAL"))
         usage = {"sent": None, "logged": set()}
         connected = asyncio.Event()
+        usage_lock = asyncio.Lock()
+        refresh_requested = asyncio.Event()
         # Per-model weekly limits (the Fable quota) that the status line does not show.
         probe = QuotaProbe.from_env()
 
@@ -373,9 +381,13 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                 usage["logged"].add(kind)
                 print(f"[ticket-channel] usage report: {message}", file=sys.stderr, flush=True)
 
-        async def report_usage():
+        async def report_usage(force=False):
             if ended["tool_error"]:
                 return
+            if force and probe:
+                await probe.refresh()
+                if ended["tool_error"]:
+                    return
             extra = probe.windows() if probe else []
             blocked = probe.blocked_state() if probe else None
             try:
@@ -389,7 +401,7 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                 probe.clear_blocked()
                 blocked = None
             marker = (mtime, content, json.dumps(extra, sort_keys=True), json.dumps(blocked, sort_keys=True))
-            if marker == usage["sent"]:
+            if not force and marker == usage["sent"]:
                 return
             if content is None:
                 if not extra and not blocked:
@@ -411,6 +423,8 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
             body = {**body, "blocked": blocked}
             try:
                 token = await tokens.get() if tokens else key
+                if ended["tool_error"]:
+                    return
                 async with http.post(f"{base}/v1/usage", json=body, headers=headers(token),
                                      allow_redirects=False) as response:
                     if response.status == 401 and tokens:
@@ -426,18 +440,37 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
             usage["sent"] = marker
             usage["logged"].clear()
 
+        async def report_safely(force=False):
+            try:
+                await report_usage(force)
+            except Exception as exc:  # Never let usage reporting break the watcher.
+                usage_problem("internal", type(exc).__name__)
+
         async def usage_loop():
             while not ended["tool_error"]:
                 await connected.wait()
                 connected.clear()
                 await asyncio.sleep(min(5, usage_interval))
                 while not ended["tool_error"] and not connected.is_set():
-                    try:
-                        await report_usage()
-                    except Exception as exc:  # Never let usage reporting break the watcher.
-                        usage_problem("internal", type(exc).__name__)
+                    async with usage_lock:
+                        await report_safely()
                     with suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(connected.wait(), usage_interval)
+
+        async def refresh_loop():
+            loop = asyncio.get_running_loop()
+            next_refresh = 0
+            while not ended["tool_error"]:
+                await refresh_requested.wait()
+                delay = next_refresh - loop.time()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                async with usage_lock:
+                    # Keep one pending flag until the report starts. Arrivals during the report can
+                    # set it again for one follow-up.
+                    refresh_requested.clear()
+                    next_refresh = loop.time() + USAGE_REFRESH_INTERVAL
+                    await report_safely(force=True)
 
         @server.call_tool()
         async def call_tool(name, arguments):
@@ -469,6 +502,7 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
             await ready.wait()
             ended["output"] = output
             retry = 1
+            unknown_kinds = set()
             while not ended["tool_error"]:
                 try:
                     token = await tokens.get() if tokens else key
@@ -479,7 +513,20 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                         async for message in ws:
                             if message.type != aiohttp.WSMsgType.TEXT:
                                 break
-                            params = notification_params(message.json(), actor, code_mode)
+                            event = message.json()
+                            kind = event.get("kind") if isinstance(event, dict) else None
+                            if kind == "usage_refresh":
+                                if isinstance(event.get("request_id"), str):
+                                    refresh_requested.set()
+                                continue
+                            if kind not in CHANNEL_EVENT_KINDS:
+                                name = kind if isinstance(kind, str) else "<invalid kind>"
+                                if name not in unknown_kinds:
+                                    unknown_kinds.add(name)
+                                    print(f"[ticket-channel] ignoring unknown broker event kind {name[:80]!r}",
+                                          file=sys.stderr, flush=True)
+                                continue
+                            params = notification_params(event, actor, code_mode)
                             if params is None:
                                 continue
                             notification = types.JSONRPCNotification(jsonrpc="2.0",
@@ -508,6 +555,7 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
         async with stdio_server() as (incoming, outgoing):
             listener = asyncio.create_task(listen(outgoing))
             reporter = asyncio.create_task(usage_loop())
+            refresher = asyncio.create_task(refresh_loop())
 
             async def probe_loop():
                 await ready.wait()
@@ -518,7 +566,7 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                 opts = server.create_initialization_options(experimental_capabilities={"claude/channel": {}})
                 await server.run(incoming, outgoing, opts)
             finally:
-                for task in (listener, reporter, prober):
+                for task in (listener, reporter, refresher, prober):
                     if task is None:
                         continue
                     task.cancel()
