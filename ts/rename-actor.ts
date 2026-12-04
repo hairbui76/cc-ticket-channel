@@ -9,7 +9,7 @@ import { actorId } from "./auth";
 import { BROKER_LOCK, migrations } from "./db";
 
 /**
- * Every column that holds an actor ID (schema versions 1-6 in ts/db.ts; version 4, Telegram, has none).
+ * Every column that holds an actor ID (schema in ts/db.ts; version 4, Telegram, has none).
  * token_events.ticket_id names a ticket, not an actor, so ticket references stay valid.
  */
 export const ACTOR_COLUMNS: readonly { table: string; column: string }[] = [
@@ -18,6 +18,7 @@ export const ACTOR_COLUMNS: readonly { table: string; column: string }[] = [
   { table: "messages", column: "peer" },
   { table: "messages", column: "sender" },
   { table: "actor_sessions", column: "actor" },
+  { table: "released_sessions", column: "actor" },
   { table: "actor_usage", column: "actor" },
   { table: "usage_samples", column: "actor" },
   { table: "oauth_codes", column: "actor" },
@@ -29,7 +30,7 @@ export const ACTOR_COLUMNS: readonly { table: string; column: string }[] = [
 
 /**
  * The top-level events.data keys that hold an actor ID: worker (assigned, stop, presence),
- * peer and sender (message) and actor (session_reset). Other keys hold text, ticket IDs, numbers
+ * peer and sender (message) and actor (session_reset, session_released). Other keys hold text, ticket IDs, numbers
  * or flags.
  */
 export const EVENT_DATA_KEYS = ["worker", "peer", "sender", "actor"] as const;

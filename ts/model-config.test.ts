@@ -37,6 +37,47 @@ describe("parseModelConfigReport", () => {
     expect(parseModelConfigReport({ ...valid(), models: many }, now).models.length).toBe(100);
   });
 
+  test("subagents are optional, ordered, and accept up to eight exact entries", () => {
+    expect(parseModelConfigReport(valid(), now)).not.toHaveProperty("subagents");
+    expect(parseModelConfigReport({ ...valid(), subagents: [] }, now).subagents).toEqual([]);
+    const subagents = Array.from({ length: 8 }, (_, index) => ({
+      role: `${"é".repeat(39)}${index}`, model: "x".repeat(100), effort: index % 2 ? "e".repeat(100) : null,
+    }));
+    expect(parseModelConfigReport({ ...valid(), subagents }, now).subagents).toEqual(subagents);
+  });
+
+  test("invalid subagent shapes, limits, duplicate roles, and nonprintable text are 400s", () => {
+    const validSubagent = { role: "bulk", model: "sonnet", effort: null };
+    const cases: [unknown, string][] = [
+      [null, "subagents"], [{}, "subagents"], ["bulk", "subagents"],
+      [Array.from({ length: 9 }, (_, index) => ({ ...validSubagent, role: String(index) })), "subagents"],
+      [[null], "subagents[0]"], [[["bulk", "sonnet", null]], "subagents[0]"],
+      [[{ ...validSubagent, extra: true }], "subagents[0]"],
+      [[{ ...validSubagent, role: undefined }], "subagents[0].role"],
+      [[{ ...validSubagent, role: 3 }], "subagents[0].role"],
+      [[{ ...validSubagent, role: "" }], "subagents[0].role"],
+      [[{ ...validSubagent, role: "r".repeat(41) }], "subagents[0].role"],
+      [[{ ...validSubagent, role: "r\nt" }], "subagents[0].role"],
+      [[{ ...validSubagent, role: "r\u202et" }], "subagents[0].role"],
+      [[validSubagent, { ...validSubagent, model: "opus" }], "subagents[1].role"],
+      [[{ ...validSubagent, model: undefined }], "subagents[0].model"],
+      [[{ ...validSubagent, model: null }], "subagents[0].model"],
+      [[{ ...validSubagent, model: "" }], "subagents[0].model"],
+      [[{ ...validSubagent, model: "m".repeat(101) }], "subagents[0].model"],
+      [[{ ...validSubagent, model: "m\u0000" }], "subagents[0].model"],
+      [[{ role: "bulk", model: "sonnet" }], "subagents[0].effort"],
+      [[{ ...validSubagent, effort: false }], "subagents[0].effort"],
+      [[{ ...validSubagent, effort: "" }], "subagents[0].effort"],
+      [[{ ...validSubagent, effort: "e".repeat(101) }], "subagents[0].effort"],
+      [[{ ...validSubagent, effort: "a\tb" }], "subagents[0].effort"],
+    ];
+    for (const [subagents, field] of cases) {
+      const parse = () => parseModelConfigReport({ ...valid(), subagents }, now);
+      expect(status(parse)).toBe(400);
+      expect(message(parse)).toEndWith(field);
+    }
+  });
+
   test("every invalid field is a 400 that names it", () => {
     const base = valid();
     const model = base.models[0];

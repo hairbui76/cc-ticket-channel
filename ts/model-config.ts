@@ -10,24 +10,30 @@ export const MODEL_CONFIG = "model-config";
 export const MODEL_CONFIG_MAX_BYTES = 8 * 1024;
 export const MAX_MODELS = 100;
 export const MAX_EFFORTS = 10;
+export const MAX_SUBAGENTS = 8;
+const ROLE_MAX = 40;
 const TEXT_MAX = 100;
 const FUTURE_SLACK_MS = 10 * 60 * 1000;
 export const APPLIES = ["next_turn", "live", "restart"] as const;
 
 export type ModelChoice = { model: string | null; effort: string | null };
 export type ModelEntry = { id: string; label: string; efforts: string[]; default_effort: string | null };
+export type SubagentConfig = { role: string; model: string; effort: string | null };
 export type ModelConfigReport = {
   current: ModelChoice;
   models: ModelEntry[];
   applies: typeof APPLIES[number];
   applied_request_id: string | null;
   observed_at: string;
+  subagents?: SubagentConfig[];
 };
 /** The operator's override; a null field means "the client's own default". */
 export type DesiredConfig = ModelChoice & { updated_at: string };
 export type ModelConfigStatus = "in_sync" | "pending" | "restart" | "unsupported" | "offline";
 /** What list_workers and the dashboard's Worker carry. */
-export type ModelConfigSummary = { desired: ModelChoice | null; current: ModelChoice | null; status: ModelConfigStatus };
+export type ModelConfigSummary = {
+  desired: ModelChoice | null; current: ModelChoice | null; status: ModelConfigStatus; subagents: SubagentConfig[];
+};
 
 const bad = (field: string) => new RequestError(400, `Invalid model-config field: ${field}`);
 
@@ -72,11 +78,29 @@ function entry(value: unknown, index: number): ModelEntry {
   return { id: text(value.id, at("id")), label: text(value.label, at("label")), efforts: list, default_effort: defaultEffort };
 }
 
+function subagents(value: unknown): SubagentConfig[] {
+  if (!Array.isArray(value) || value.length > MAX_SUBAGENTS) throw bad("subagents");
+  const roles = new Set<string>();
+  return Array.from(value, (member, index) => {
+    const field = `subagents[${index}]`;
+    if (!isObject(member) || Object.keys(member).some(key => key !== "role" && key !== "model" && key !== "effort")) {
+      throw bad(field);
+    }
+    const role = text(member.role, `${field}.role`);
+    if ([...role].length > ROLE_MAX || roles.has(role)) throw bad(`${field}.role`);
+    roles.add(role);
+    return { role, model: text(member.model, `${field}.model`),
+      effort: member.effort === null ? null : text(member.effort, `${field}.effort`) };
+  });
+}
+
 /**
  * Validate a client's report: current {model, effort} (each a string or null), at most 100 models
  * with unique IDs, each with at most 10 unique efforts (empty: no effort setting) and a
  * default_effort among them or null, applies, applied_request_id and observed_at (ISO, at most
- * 10 minutes ahead). Strings are 1..100 printable characters. Unknown fields are dropped.
+ * 10 minutes ahead). Strings are 1..100 printable characters. An optional subagent list has
+ * at most eight entries with unique roles of 1..40 printable characters and an explicit effort
+ * (a string or null). Unknown top-level fields are dropped.
  */
 export function parseModelConfigReport(body: unknown, now = Date.now()): ModelConfigReport {
   if (!isObject(body)) throw new RequestError(400, "Expected a JSON object");
@@ -89,6 +113,7 @@ export function parseModelConfigReport(body: unknown, now = Date.now()): ModelCo
     current, models, applies: body.applies as ModelConfigReport["applies"],
     applied_request_id: nullableText(body.applied_request_id, "applied_request_id"),
     observed_at: isoTime(body.observed_at, "observed_at", now),
+    ...(body.subagents === undefined ? {} : { subagents: subagents(body.subagents) }),
   };
 }
 

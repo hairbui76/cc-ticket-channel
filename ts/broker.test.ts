@@ -214,6 +214,71 @@ describe("session pins", () => {
     await tool("B", "list_tasks");
   });
 
+  test("release requires the owning session, fails running work and lets a fresh session pin", async () => {
+    const old = sessions.D;
+    const release = (actor: string, session: string, token = tokens[actor]) => fetch(base + "/v1/session/release", {
+      method: "POST", headers: { authorization: "Bearer " + token, "x-ticket-session": session },
+    });
+    expect((await release("D", old, "invalid")).status).toBe(401);
+    expect((await fetch(base + "/v1/session/release", { method: "POST", headers: { authorization: "Bearer " + tokens.D } })).status).toBe(400);
+    expect((await release("D", old)).status).toBe(409);
+    expect((await api("GET", "/api/sessions")).find((pin: any) => pin.actor === "D")).toBeUndefined();
+
+    await present("C");
+    const claude = await watch("D", "claude-worker", { "x-ticket-account": "claude-test-account" });
+    await tool("A", "assign_task", { id: "release-running", worker: "D", body: "running" });
+    await tool("A", "assign_task", { id: "release-queued", worker: "D", body: "queued" });
+    await tool("A", "assign_task", { id: "release-other", worker: "C", body: "other actor" });
+    await tool("D", "claim_task", { id: "release-running" });
+    await tool("C", "claim_task", { id: "release-other" });
+    expect((await release("D", crypto.randomUUID())).status).toBe(409);
+    expect((await release("C", old)).status).toBe(409);
+    expect((await api("GET", "/api/sessions")).find((pin: any) => pin.actor === "D"))
+      .toMatchObject({ session_id_short: old.slice(0, 8), kind: "claude" });
+    expect((await tool("A", "get_task", { id: "release-running" })).status).toBe("running");
+
+    const released = await release("D", old);
+    expect(released.status).toBe(200);
+    expect(await released.json()).toEqual({ released: true });
+    expect(await claude.closed).toBe(4000);
+    expect((await api("GET", "/api/sessions")).find((pin: any) => pin.actor === "D")).toBeUndefined();
+    expect(await tool("A", "get_task", { id: "release-running" })).toMatchObject({
+      status: "failed", result: "worker stopped (session released)", finished_at: expect.any(String), acknowledged: 0,
+    });
+    expect((await eventsFor("release-running")).at(-1)).toMatchObject({ kind: "finished", actor: "D",
+      data: { status: "failed", result: "worker stopped (session released)" } });
+    expect((await tool("A", "get_task", { id: "release-queued" })).status).toBe("queued");
+    expect((await tool("A", "get_task", { id: "release-other" })).status).toBe("running");
+    const second = await release("D", old);
+    expect(second.status).toBe(409);
+    expect(await second.json()).toEqual({ error: "session ended" });
+    const audits = (await api("GET", "/api/events?kind=session_released&actor=D")).events;
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({ actor: "D", ticket_id: null,
+      data: { actor: "D", session_id_short: old.slice(0, 8), failed_tickets: ["release-running"] } });
+    for (const path of ["/v1/events", "/v1/tools/list_tasks", "/v1/usage", "/v1/tokens", "/v1/model-config"]) {
+      const stale = await fetch(base + path, {
+        ...(path === "/v1/events" ? {} : { method: "POST", body: "{}" }),
+        headers: { authorization: "Bearer " + tokens.D, "x-ticket-session": old },
+      });
+      expect(stale.status).toBe(409);
+      expect(await stale.json()).toEqual({ error: "session ended" });
+    }
+
+    sessions.D = crypto.randomUUID();
+    const fresh = await watch("D", "claude-worker");
+    expect(await nextWhere(fresh, event => event.id === "release-queued"))
+      .toMatchObject({ kind: "assigned", worker: "D" });
+    expect((await release("D", old)).status).toBe(409);
+    expect((await api("GET", "/api/sessions")).find((pin: any) => pin.actor === "D"))
+      .toMatchObject({ session_id_short: sessions.D.slice(0, 8), kind: "claude" });
+    await tool("D", "claim_task", { id: "release-queued" });
+    await tool("D", "finish_task", { id: "release-queued", status: "done", result: "ok" });
+    await tool("C", "finish_task", { id: "release-other", status: "done", result: "ok" });
+    for (const id of ["release-running", "release-queued", "release-other"]) await tool("A", "ack_result", { id });
+    await fresh.close();
+  });
+
   test("the pin survives disconnects; reset closes the socket and the next session pins", async () => {
     const w = await watch("D", "codex-worker");
     expect((await api("GET", "/api/sessions")).find((p: any) => p.actor === "D")).toMatchObject({ kind: "codex", online: true });
@@ -1089,6 +1154,33 @@ async function noneOfKind(w: Watch, kind: string, ms = 300) {
   expect(seen.filter(event => event.kind === kind)).toEqual([]);
 }
 
+test("Claude workers pin as claude and receive ticket steer chat and autonomous stops", async () => {
+  const claude = await watch("D", "claude-worker", { "x-ticket-account": "claude-test-account" });
+  try {
+    await until(async () => (await api("GET", "/api/sessions")).find((p: any) =>
+      p.actor === "D" && p.account === "claude-test-account"));
+    const worker = (await api("GET", "/api/overview")).workers.find((row: any) => row.id === "D");
+    expect(worker).toMatchObject({ client: "claude-worker", online: true, account: "claude-test-account",
+      session: { kind: "claude", account: "claude-test-account" } });
+    expect((await api("GET", "/api/conversations")).find((c: any) => c.peer === "D").client).toBe("claude-worker");
+    await tool("A", "assign_task", { id: "claude-steer", worker: "D", body: "x" });
+    await nextWhere(claude, event => event.kind === "assigned" && event.id === "claude-steer");
+    await tool("D", "claim_task", { id: "claude-steer" });
+    await api("POST", "/api/messages", { peer: "D", body: "Check the filters too", ticket_id: "claude-steer" });
+    expect(await nextWhere(claude, event => event.kind === "message" && event.ticket_id === "claude-steer"))
+      .toMatchObject({ sender: "operator", body: "Check the filters too", ticket_id: "claude-steer", note: false });
+    expect(await api("POST", "/api/workers/D/stop", { ticket_id: "claude-steer" })).toEqual({ ok: true, delivered: "stop" });
+    expect(await nextWhere(claude, event => event.kind === "stop"))
+      .toEqual({ kind: "stop", ticket_id: "claude-steer", message_id: null });
+    const messages = (await api("GET", "/api/tickets/claude-steer")).messages;
+    expect(messages.filter((row: any) => row.kind === "chat").map((row: any) => row.body)).toEqual(["Check the filters too"]);
+    await tool("D", "finish_task", { id: "claude-steer", status: "failed", result: "stopped" });
+    await tool("A", "ack_result", { id: "claude-steer" });
+  } finally {
+    await claude.close();
+  }
+});
+
 describe("gemini workers", () => {
   test("gemini-worker pins kind gemini, shows client gemini-worker, gets stop events and is reset like Codex", async () => {
     await present("B", "C");
@@ -1190,6 +1282,21 @@ describe("model config", () => {
     expect((await sql`SELECT data FROM model_config_reports WHERE actor='B'`)[0].data.current).toEqual({ model: "sonnet", effort: "low" });
   });
 
+  test("subagents are stored with their report and visible in dashboard and coordinator reads", async () => {
+    const subagents = [{ role: "hard", model: "opus", effort: "high" }, { role: "bulk", model: "sonnet", effort: null }];
+    expect((await post("B", reportBody({ subagents }))).status).toBe(200);
+    expect((await sql`SELECT data FROM model_config_reports WHERE actor='B'`)[0].data.subagents).toEqual(subagents);
+    expect((await views()).B.reported.subagents).toEqual(subagents);
+    expect((await listed()).B.subagents).toEqual(subagents);
+    expect((await listed()).C.subagents).toEqual([]);
+    expect((await post("B", reportBody({ subagents: [{ role: "x", model: "sonnet" }] }))).status).toBe(400);
+    expect((await views()).B.reported.subagents).toEqual(subagents);
+    expect((await put("B", { subagents }, 400)).error).toBe("Unknown field: subagents");
+    expect((await post("B", reportBody({ subagents: [] }))).status).toBe(200);
+    expect((await views()).B.reported.subagents).toEqual([]);
+    expect((await listed()).B.subagents).toEqual([]);
+  });
+
   test("PUT: dashboard only (session and CSRF header), 409 without a report, 400 for unknown model or effort", async () => {
     await present("B");
     expect((await put("B", { model: "opus", effort: "high" }, 409)).error).toBe("worker has not reported its models");
@@ -1271,9 +1378,9 @@ describe("model config", () => {
     await post("B", reportBody({ current: { model: "opus", effort: "medium" } }));
     expect((await views()).B.status).toBe("in_sync");
     expect(await listed()).toEqual({
-      B: { desired: { model: "opus", effort: null }, current: { model: "opus", effort: "medium" }, status: "in_sync" },
-      C: { desired: null, current: null, status: "unsupported" },
-      D: { desired: { model: "opus", effort: "high" }, current: { model: "opus", effort: "high" }, status: "restart" },
+      B: { desired: { model: "opus", effort: null }, current: { model: "opus", effort: "medium" }, status: "in_sync", subagents: [] },
+      C: { desired: null, current: null, status: "unsupported", subagents: [] },
+      D: { desired: { model: "opus", effort: "high" }, current: { model: "opus", effort: "high" }, status: "restart", subagents: [] },
     });
     // The coordinator has no operation that changes it, directly or in Code Mode.
     await tool("A", "set_model_config", { worker: "B", model: "sonnet" }, 404);

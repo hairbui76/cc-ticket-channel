@@ -12,6 +12,7 @@ import { Dashboard } from "./dashboard";
 import { connect, migrate, type Sql } from "./db";
 import { createTestDatabase, dropTestDatabase } from "./testing";
 import { parseModelConfigReport } from "./model-config";
+import { Notifier, normalizeNotifySettings } from "./notify";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-inproc-"));
 const keys = join(dir, "keys");
@@ -519,10 +520,10 @@ describe("model config (in process)", () => {
     ws.data.replaying = false;
     broker.connected.set("E", ws as any);
     await broker.reportModelConfig("E", report({ model: "pro", effort: null }));
-    expect(streamed.at(-1).model_config).toEqual({ desired: null, current: { model: "pro", effort: null }, status: "in_sync" });
+    expect(streamed.at(-1).model_config).toEqual({ desired: null, current: { model: "pro", effort: null }, status: "in_sync", subagents: [] });
     const view = await broker.setModelConfig("E", { model: "opus", effort: "high" });
     expect(view.status).toBe("pending");
-    expect(streamed.at(-1).model_config).toEqual({ desired: { model: "opus", effort: "high" }, current: { model: "pro", effort: null }, status: "pending" });
+    expect(streamed.at(-1).model_config).toEqual({ desired: { model: "opus", effort: "high" }, current: { model: "pro", effort: null }, status: "pending", subagents: [] });
     const push = ws.sent.find(event => event.kind === "model_config");
     expect(push).toEqual({ kind: "model_config", model: "opus", effort: "high", request_id: expect.any(String) });
     await broker.reportModelConfig("E", report({ model: "opus", effort: "high" }, new Date(Date.now() + 1000).toISOString()));
@@ -591,4 +592,36 @@ describe("usage windows marked limiting: false", () => {
     // Without the flag a window limits, as before.
     expect(availability({ ...up, usage: usage([{ id: "primary", label: "p", used_percent: 100, resets_at: null, window_minutes: 300 }]) }, now).available).toBe(false);
   });
+});
+
+
+test("a clean stop survives broker reconstruction and suppresses offline alarms until a fresh pin", async () => {
+  await sql`DELETE FROM actor_sessions WHERE actor='F'`;
+  const old = crypto.randomUUID();
+  const broker = new Broker(sql, auth);
+  await broker.pin("F", old, "claude");
+  await broker.dispatch({ actor: "A" }, "assign_task", { id: "release-notification", worker: "F", body: "queued", force: true });
+  await broker.releaseSession("F", old);
+
+  const next = new Broker(sql, auth);
+  expect(await next.worker("F")).toMatchObject({ online: false, session: null });
+  await expect(next.pin("F", old, "claude")).rejects.toMatchObject({ status: 409, message: "session ended" });
+  // Requests admitted earlier still have to check the pin before operating.
+  await expect(next.dispatch({ actor: "F" }, "claim_task", { id: "release-notification" }, old))
+    .rejects.toMatchObject({ status: 409, message: "session ended" });
+  expect((await sql`SELECT status FROM tickets WHERE id='release-notification'`)[0].status).toBe("queued");
+
+  const notices: string[] = [];
+  const notifier = new Notifier({ sql, broker: next.forNotifications(), publicUrl: null,
+    now: () => Date.now() + 120_000,
+    settings: async () => normalizeNotifySettings({ events: { worker_offline: { enabled: true, minutes: 1 } } }),
+    deliver: async notice => { notices.push(notice.key); return { sent: 1, failed: 0 }; },
+  });
+  await notifier.tick();
+  expect(notices.some(key => key.startsWith("offline:F:"))).toBe(false);
+  const fresh = crypto.randomUUID();
+  await next.pin("F", fresh, "claude");
+  await notifier.tick();
+  expect(notices.some(key => key.startsWith("offline:F:"))).toBe(true);
+  await expect(next.pin("F", old, "claude")).rejects.toMatchObject({ status: 409, message: "session ended" });
 });

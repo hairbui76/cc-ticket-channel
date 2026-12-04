@@ -29,7 +29,8 @@ const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker"
     description: "List workers with their connection, account, usage and availability. Check available and reason "
       + "before assigning: an unavailable worker (offline, out of credits or a quota window at 100%) is refused. "
       + "model_config shows each worker's desired and current model and effort and their status (in_sync, pending, "
-      + "restart, unsupported, offline); it is read-only here: only the operator sets it, from the dashboard.",
+      + "restart, unsupported, offline), and subagents lists the worker's reported {role, model, effort} choices. "
+      + "This is read-only here. Only the operator sets the desired model and effort, from the dashboard.",
     inputSchema: object({}) },
   assign_task: { roles: "coordinator", name: "assign_task",
     description: "Assign one ticket to one worker. Reuse its ID when retrying the same assignment. Refused with 409 "
