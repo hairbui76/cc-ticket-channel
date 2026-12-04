@@ -276,7 +276,7 @@ CODE_TOOLS = {
         description="Discover ticket operations for this role and their argument schemas.",
         inputSchema={"type": "object", "properties": {"query": {"type": "string"}}, "additionalProperties": False}),
     "execute": types.Tool(name="execute",
-        description="Run synchronous JavaScript using ticket.call(operation, args). Up to 32 calls, committed together.",
+        description="Run synchronous JavaScript using ticket.call(operation, args). Up to 32 calls, committed together in one transaction. A refused call (4xx) throws an Error with status and message that the script may catch; only that call is undone. An uncaught error rolls back the batch.",
         inputSchema={"type": "object", "properties": {
             "code": {"type": "string", "minLength": 1, "maxLength": 8192}},
             "required": ["code"], "additionalProperties": False}),

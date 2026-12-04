@@ -1452,15 +1452,21 @@ export class Broker {
     }
     const source = CodeEngine.check(isObject(args) ? args.code : undefined);
     const operations = identity.actor === this.auth.coordinator ? aTools : workerTools;
-    // The whole script runs in one transaction, one write-queue job: any failure rolls back every
-    // call. The engine queues it only once an interpreter is free. Every call, reads included,
-    // uses the job's transaction (ctx.db), never the pool. The lease lock at its start is the
-    // pre-queue safety net (see leaseLock).
-    // If the job times out, run() rejects while the script may still be ending (its next call
-    // fails at once); the interpreter is handed back only once the script itself has ended.
+    // The whole script runs in one transaction, one write-queue job: an uncaught failure rolls back
+    // every call. Each call is a nested queue run (a savepoint, isolatedCalls): a refused call (4xx)
+    // the script catches undoes only that call's writes and pushes. The engine queues the batch
+    // only once an interpreter is free. Every call, reads included, uses the job's transaction,
+    // never the pool. The lease lock at its start is the pre-queue safety net (see leaseLock).
+    // If the job times out, run() rejects while the script may still be ending; its next call
+    // fails at once (503, outside the job it would commit as a job of its own), and the
+    // interpreter is handed back only once the script itself has ended.
     let ctx: Ctx | undefined;
     return this.engine.run(source, operations,
-      (name, callArgs) => this.operate(ctx!, identity.actor, name, callArgs),
+      async (name, callArgs) => {
+        if (!this.queue.inJob) throw new RequestError(503, "The Code Mode batch has ended");
+        return this.transaction(call => this.operate({ ...call, capabilities: ctx!.capabilities }, identity.actor, name, callArgs),
+          name, identity.actor);
+      },
       body => {
         let script: Promise<unknown> | undefined;
         return this.sessionTransaction(identity.actor, session, async open => {
@@ -1470,7 +1476,7 @@ export class Broker {
           script = running;
           return running;
         }, "codemode_batch").finally(() => script?.then(() => {}, () => {}));
-      });
+      }, { isolatedCalls: true });
   }
 
   // ---------- sessions and presence ----------

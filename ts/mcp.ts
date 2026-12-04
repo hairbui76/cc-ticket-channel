@@ -134,7 +134,7 @@ const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker"
   execute: { roles: "all", name: "execute",
     description: "Run synchronous JavaScript using ticket.call(operation, args) with this role's operations (for the "
       + "coordinator: list_tasks, get_task, list_workers, assign_task with optional paths and tier, ack_result, release_lease, "
-      + "reassign_task, cancel_task, set_worker_model, answer_question and reply). Up to 32 calls, committed together in one transaction: a 409 lease conflict rolls back the batch.",
+      + "reassign_task, cancel_task, set_worker_model, answer_question and reply). Up to 32 calls, committed together in one transaction. A refused call (4xx) throws an Error with status and message that the script may catch; only that call is undone. An uncaught error rolls back the batch.",
     inputSchema: object({ code: { type: "string", minLength: 1, maxLength: 8192 } }, ["code"]) },
 };
 

@@ -2,7 +2,7 @@
 // The engine part runs scripts against a throwaway PostgreSQL database (TEST_DATABASE_URL, see
 // ts/testing.ts) through the real write queue: the batch is one job, each call a nested run() (a
 // savepoint), exactly the wiring Broker.dispatch needs for execute. The broker part drives
-// Broker.dispatch("execute") end to end; it is test.todo until ts/core.ts opts in (isolatedCalls).
+// Broker.dispatch("execute") end to end (ts/core.ts passes isolatedCalls).
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -151,8 +151,6 @@ describe("engine: isolated calls over write-queue savepoints", () => {
 });
 
 describe("broker: execute", () => {
-  /** test.todo until Broker.dispatch passes isolatedCalls (ts/core.ts); `bun test --todo` runs them. */
-  const pending = test.todo;
   const fresh = (prefix: string) => `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
 
   async function assigned(broker: Broker, worker = "E") {
@@ -162,7 +160,7 @@ describe("broker: execute", () => {
   }
   const status = async (id: string) => (await sql`SELECT status FROM tickets WHERE id=${id}`)[0]?.status;
 
-  pending("a caught 409 lets the next call commit; the result list records it", async () => {
+  test("a caught 409 lets the next call commit; the result list records it", async () => {
     const broker = new Broker(sql, auth);
     const done = await assigned(broker), next = await assigned(broker);
     await broker.dispatch({ actor: "A" }, "cancel_task", { id: done, reason: "x" });
@@ -190,7 +188,7 @@ describe("broker: execute", () => {
     expect(await status(first)).toBe("queued");
   });
 
-  pending("a caught refusal's writes and pushes are undone", async () => {
+  test("a caught refusal's writes and pushes are undone", async () => {
     const broker = new Broker(sql, auth);
     const operate = broker.operate.bind(broker);
     // A reply that writes its message and event, then is refused.
@@ -215,7 +213,7 @@ describe("broker: execute", () => {
     }
   });
 
-  pending("the budget still applies to caught refusals", async () => {
+  test("the budget still applies to caught refusals", async () => {
     const broker = new Broker(sql, auth);
     const keep = await assigned(broker);
     const error: any = await broker.dispatch({ actor: "A" }, "execute", { code:
