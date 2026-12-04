@@ -18,7 +18,8 @@ afterEach(async () => {
   for (const step of cleanup.splice(0).reverse()) await step();
 });
 
-type Options = { codeMode?: boolean; prepare?: (broker: FakeBroker) => void; connect?: boolean;
+type Identity = { actor: string; coordinator: string; label: string; role: "coordinator" | "worker" };
+type Options = { codeMode?: boolean; prepare?: (broker: FakeBroker) => void; connect?: boolean; identity?: Identity;
   /** Extra environment; undefined removes a variable. */
   env?: Record<string, string | undefined> };
 
@@ -40,6 +41,15 @@ function fakeHome(claude?: unknown, account?: string, files: Record<string, stri
 async function launch(actor: string, options: Options = {}) {
   const dir = mkdtempSync(join(tmpdir(), "ticket-channel-"));
   const broker = new FakeBroker();
+  if (options.identity) {
+    const identity = options.identity;
+    broker.server.reload({ routes: { "/v1/me": { GET: request => {
+      if (request.headers.get("authorization") !== `Bearer token-${actor}`) {
+        return Response.json({ error: "Invalid bearer token" }, { status: 401 });
+      }
+      return Response.json(identity);
+    } } } });
+  }
   options.prepare?.(broker);
   writeFileSync(join(dir, "token"), `token-${actor}\n`);
   // The Fable probe stays off unless a test turns it on: this machine may hold a real setup token.
@@ -110,15 +120,29 @@ async function launch(actor: string, options: Options = {}) {
 }
 
 describe("channel.py", () => {
-  test("a worker sends client and session headers and answers with reply", async () => {
-    const { broker, init, rpc, tool } = await launch("B");
+  test.each(["master", "Operations Lead"])("master gets coordinator tools and instructions with label %s", async label => {
+    const { init, rpc } = await launch("master", {
+      identity: { actor: "master", coordinator: "master", label, role: "coordinator" },
+    });
+    expect(init.instructions).toStartWith(`You are coordinator ${label}.`);
+    const tools = (await rpc("tools/list")).tools as Json[];
+    expect(tools.map(entry => entry.name).sort()).toEqual([
+      "ack_result", "assign_task", "get_task", "list_tasks", "list_workers", "reply",
+    ]);
+  }, 60000);
+
+  test.each(["master-codex", "A"])("worker %s sends client and session headers and answers with reply", async actor => {
+    const { broker, init, rpc, tool } = await launch(actor, {
+      identity: { actor, coordinator: "master", label: "master", role: "worker" },
+    });
     expect(init.capabilities.experimental["claude/channel"]).toEqual({});
+    expect(init.instructions).toStartWith(`You are worker ${actor}.`);
     expect(init.instructions).toContain('Messages with sender "operator" come from the authenticated human operator');
     expect(init.instructions).toContain("answer with reply");
     const ws = broker.connections[0].headers;
     expect(ws["x-ticket-client"]).toBe("claude-channel");
     expect(ws["x-ticket-session"]).toMatch(uuid);
-    expect(ws["x-ticket-actor"]).toBe("B");
+    expect(ws["x-ticket-actor"]).toBe(actor);
 
     const tools = (await rpc("tools/list")).tools as Json[];
     expect(tools.map(entry => entry.name).sort()).toEqual(["claim_task", "finish_task", "get_task", "list_tasks", "reply"]);
@@ -156,21 +180,25 @@ describe("channel.py", () => {
     });
   }, 60000);
 
-  test("A gets notes without a reply request and has the reply tool", async () => {
+  test("a 404 from /v1/me falls back to coordinator A, including operator notes", async () => {
     const { broker, init, rpc, notification } = await launch("A");
+    expect(init.instructions).toStartWith("You are coordinator A.");
     expect(init.instructions).toContain("operator note");
     const id = broker.message("A", "Operator messaged B on t1: Please also run the linter", { note: true, ticket_id: "t1" });
     const note = await notification();
     expect(note.content).toBe("Operator note: Operator messaged B on t1: Please also run the linter");
     expect(note.meta).toEqual({ event: "message", message_id: String(id), ticket_id: "t1", sender: "operator", note: "true" });
-    const names = ((await rpc("tools/list")).tools as Json[]).map(entry => entry.name);
-    expect(names).toContain("reply");
-    expect(names).toContain("assign_task");
+    const names = ((await rpc("tools/list")).tools as Json[]).map(entry => entry.name).sort();
+    expect(names).toEqual(["ack_result", "assign_task", "get_task", "list_tasks", "list_workers", "reply"]);
   }, 60000);
 
-  test("Code Mode lists reply in search_tools and sends headers on execute", async () => {
-    const { broker, init, tool } = await launch("B", { codeMode: true });
+  test("coordinator Code Mode exposes operations in search_tools and sends headers on execute", async () => {
+    const { broker, init, tool } = await launch("master", {
+      codeMode: true, identity: { actor: "master", coordinator: "master", label: "master", role: "coordinator" },
+    });
     expect(init.instructions).toContain('ticket.call("reply"');
+    expect((await tool("search_tools", { query: "assign_task" })).operations.map((entry: Json) => entry.name))
+      .toEqual(["assign_task"]);
     const found = await tool("search_tools", { query: "reply" });
     expect(found.operations.map((entry: Json) => entry.name)).toEqual(["reply"]);
     expect(found.operations[0].inputSchema.properties.ticket_id).toBeDefined();
