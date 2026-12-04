@@ -395,6 +395,59 @@ empty), so there is nothing to copy and no `daemon-reload`. Do the steps in this
    - only if the data itself must go back, restore the `pg_dump -Fc` backup (it loses every ticket and
      event since the backup).
 
+## Goal 13 deploy order (DRAFT)
+
+**Draft:** written from the Goal 13 branches before the integration; replace "the Goal 13 commit"
+with the integrated commit and re-check the lines marked *(check)* once it exists.
+
+Goal 13 changes the broker (the read pin, a bounded shutdown, notifier timing, Code Mode refusals)
+and one file the adapters spawn (`ts/ask-relay.ts`, the relay fix `fe21838`). It has **no migration**
+(`SELECT max(version) FROM schema_migrations` stays 13), **no plugin change** and **no unit change**
+(no `daemon-reload`). See [docs/design/g13-read-pin.md](../../docs/design/g13-read-pin.md) and
+[docs/design/g13-notifier-edges.md](../../docs/design/g13-notifier-edges.md).
+
+1. **Broker.** Back up first (`pg_dump -Fc`). Deploy the broker at the Goal 13 commit and restart it,
+   keeping `--trusted-proxy 10.19.46.1`. The restart is the first with the bounded shutdown: begin
+   shutdown, drain (up to 20 s), the remaining connections, Telegram (up to 3 s), quiesce (up to 5 s),
+   then the pool. The worst case is about 30 s, inside systemd's 90 s default for the broker unit. Check:
+   - `curl -s <broker>/api/info` answers, `write_queue` with `retries` 0;
+   - `SELECT max(version) FROM schema_migrations` returns 13, and the dashboard loads.
+2. **`~/ctc-runtime` on both worker VMs** (worker1 and worker2): update it to the same commit and run
+   `bun install --frozen-lockfile`. **No adapter unit needs a restart:**
+   - between 4937c35 and the Goal 13 branches no adapter code changed: the only file the adapters
+     run or spawn that changed is `ts/ask-relay.ts` (relay results are text only; its `TOOLS` list,
+     which `ticket-codex@` imports, is unchanged). Everything else is broker code (`core.ts`,
+     `broker.ts`, `notify.ts`, `code-mode.ts`, `write-queue.ts`, `oauth.ts`, `telegram.ts`,
+     `describe-error.ts`) or tests. *(check against the integrated commit: `git diff --stat 4937c35 <commit> -- ts/*worker*.ts ts/acp-client.ts ts/ask-bridge.ts ts/proc-tree.ts ts/claude-*.ts`)*
+   - each ticket session starts its own relay from `~/ctc-runtime/ts/ask-relay.ts`, so the next
+     session of a running `ticket-claude-worker@` (a fresh session per ticket) and of `ticket-gemini@`
+     (agy, without `--reuse-session`) already uses the fixed relay;
+   - a session that is already running keeps its old relay until it ends. That includes an agy session
+     started with `--reuse-session`, and a Codex worker only if its journal shows `ask_master path: mcp`
+     (the usual `dynamicTools` path does not use the relay). Restart such a unit, while idle, if you
+     want the fix at once: `systemctl --user restart ticket-gemini@<actor>` (or `ticket-codex@`);
+   - the broker and the adapters still ship together as a commit: the runtime update keeps
+     the files in step even though no unit restarts.
+3. **Post-checks.**
+   - **ask_master shows the answer text:** from a **Claude** worker, a no-op ticket that asks master
+     one short question (for example "Reply with the word ok") and quotes the answer it received. The
+     result must quote `Answer from master (question N):` and the text, not only a question id.
+     Before the fix the agent saw just `{question_id, answered}`;
+   - **A read during a full queue** (if testable; it needs the broker at `TICKET_WRITE_QUEUE_LIMIT`
+     1..999, so only on a throwaway broker, never production): restart a staging broker, fill its
+     queue with blocked writes, and check that `list_tasks` from a session the broker has not cached
+     still answers and a write gets 503. `ts/g13-read-pin.test.ts` covers this; skip it on production;
+   - **Code Mode, a caught 409:** from master, an `execute` that wraps a conflicting `assign_task`
+     (a worker already holding the paths) in `try`/`catch` and then makes another call. The first call's
+     error has `status` 409, only that call is undone, and `execute` returns the other call's result.
+     *(check: this needs the Code Mode core opt-in from `wip/g13-codemode-core` in the integrated commit)*;
+   - **Shutdown log:** stop and start the broker once more (`systemctl --user restart` of the broker
+     unit, or the system unit), and read the stop's log: it may contain lines ending
+     `skipped: the broker is shutting down`, and must contain **no** `presence failed Error` line.
+4. **Rollback.** Goal 12 (4937c35) runs as is: Goal 13 has no schema change. Deploy 4937c35 for the
+   broker and `~/ctc-runtime`, restart the broker; the adapter units need no restart either way.
+   Nothing to restore.
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every

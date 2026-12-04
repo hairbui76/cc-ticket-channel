@@ -154,8 +154,10 @@ running ticket, waits for the `answer` push and reports `question_delivered` (`l
 - **What the agent gets.** An answer: `Answer from master (question N):` and the text. No answer
   within the wait (or master `unavailable`, which does not wait): a fixed text that tells the agent
   to take the reversible, in-scope option and report the question and its choice in its result
-  (plus the broker's `note`, if any). The relay also returns `structuredContent`
-  `{question_id, answered}`. If the broker call itself does not settle within the granted wait plus
+  (plus the broker's `note`, if any). Every relay result (answer, no answer, error) is text
+  content only, with no `structuredContent` and no `outputSchema`: Claude Code shows the model a
+  result's `structuredContent` instead of its text when both are present, so a Claude session saw
+  only `{question_id, answered}` and not the answer. The question id is in the text. If the broker call itself does not settle within the granted wait plus
   5 seconds, `ask_master` fails with a "did not acknowledge" error and `check_answer` returns the
   no-answer text. A broker refusal comes back as an error, `could not ask master: ...`.
 - **The socket.** A request line to the per-session bridge socket is at most 32 KiB, enough for

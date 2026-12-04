@@ -937,7 +937,20 @@ holds no pool connection.
   the queue. Later requests of the session this process pinned queue nothing: they count as a
   sighting (`presenceSeq`), and `last_seen_at` gets one best-effort touch (`pin_touch`) per actor
   at most every 30 s, not awaited, its 503 ignored. A new or another session, and every request
-  after a reset, release or broker restart, pins through the queue again.
+  after a reset, release or broker restart, pins through the queue again (Goal 13 narrows that
+  for reads, next).
+- **The read pin (Goal 13).** A pure read whose session is not in the cache (after a restart, or
+  an /mcp client past its 30 s window) must not get 503 from a full or blocked queue. Such a read
+  first checks the actor's pin row on the pool, without a lock: if the row names this session, that
+  one request goes on. The check admits **reads only**: `list_workers`, `get_task`, `list_tasks` on
+  `/v1`; on `/mcp` also `initialize`, `tools/list` and `tools/call` of those three (`pinAccessV1`,
+  `pinAccessMcp`). It changes no state: no cache fill, no sighting, no /mcp expiry postponement.
+  The queued pin the read would have run starts in the background (not awaited, at most one per
+  actor and session): it refreshes `last_seen_at` and fills the caches in queue order, and a
+  refusal is ignored. Every other request (writes, the WebSocket upgrade, Code Mode `execute`,
+  reports, `ping`) pins through the queue as before, with its 503 or 409. A /v1 read still checks
+  the pin itself. No row, or another session's row, takes the queued pin. `last_seen_at` lags
+  while the queue is full. See [docs/design/g13-read-pin.md](../../design/g13-read-pin.md).
 - **Session-critical writes retry a full queue.** A session release, a reset, an operator stop
   and a disconnect write retry a 503 "busy" every 100 ms for up to 30 s instead of failing, so a
   stopping worker never leaves a pin behind. A `delivered_at` update that meets a full queue (the
@@ -963,16 +976,19 @@ holds no pool connection.
   sign-in failure limiter (10 failures lock the form) is global, not per address. Production sets
   `--trusted-proxy 10.19.46.1` (ingress-nginx); workers reach the broker through SSH tunnels from
   127.0.0.1 and need no flag.
-- **Shutdown** (SIGTERM, SIGINT): 1. the heartbeat, the notifier and the metrics timer stop;
+- **Shutdown** (SIGTERM, SIGINT): 1. the heartbeat, the notifier and the metrics timer stop, and
+  `beginShutdown` stops new connect replays (a running one stops at its next step);
   2. the server stops accepting HTTP and WebSocket connections, the requests in flight go on;
   3. the queue drains (up to **20 s**: new writes get 503, the accepted ones commit and their
   callers, still connected, get their answers; the requests still answering get up to 2 s more);
   4. what is still open is closed (watcher sockets: their disconnect writes are refused, last_seen
   stays at the last heartbeat); 5. Telegram stops, bounded by **3 s** (a send in flight is
-  abandoned, logged, and the process exits 0 once the pool is closed); 6. the pool closes, but only
-  with no job running. If the drain times out with a job still running, the broker logs it and exits (code 1)
+  abandoned, logged, and the process exits 0 once the pool is closed); 6. the connect replays, pushes
+  and presence writes still running get up to **5 s** to end (`quiesce`; what is cut off logs a
+  "skipped: the broker is shutting down" line, not an error); 7. the pool closes, but only
+  with no job running. The worst case is about 30 s (20 + 2 + 3 + 5). If the drain times out with a job still running, the broker logs it and exits (code 1)
   without closing the pool under it: the database aborts that open transaction. No write commits
-  after its caller saw an error. The service manager's stop timeout must exceed about 30 s
+  after its caller saw an error. The service manager's stop timeout must exceed that (about 30 s)
   (systemd `TimeoutStopSec=35` or more; Compose `stop_grace_period: 35s`).
 - **Stats.** `GET /api/info` (public) carries `write_queue` with the totals only: `{depth, limit,
   completed, failed, retries, rejected, slow, timeouts}`. Signed in, `GET /api/write-queue` and
