@@ -53,7 +53,9 @@ function setup() {
     const worker = Bun.spawn(["bun", "ts/gemini-worker.ts", "--actor", ACTOR, "--broker", broker.url,
       "--token-file", join(dir, "token"), "--cwd", work, ...(extra.program === false ? [] : ["--gemini", gemini]), "--timeout", String(timeout),
       "--session-file", sessionFile, "--rpc-timeout", "10", "--restart-max", "1", ...extra.args ?? []],
-      { cwd: root, env: { ...env, PATH: pathWithShims, FAKE_ACP_LOG: log, GEMINI_CLI_HOME: home, TICKET_ACCOUNT_FILE: join(dir, "none.account"), ...extra.env },
+      // With --gemini (the fake as the program) the tests keep the gemini profile; the default (agy) is tested with the shims.
+      { cwd: root, env: { ...env, PATH: pathWithShims, FAKE_ACP_LOG: log, GEMINI_CLI_HOME: home, TICKET_ACCOUNT_FILE: join(dir, "none.account"),
+          ...(extra.program === false ? {} : { TICKET_AGENT_PROFILE: "gemini" }), ...extra.env },
         stdout: "inherit", stderr: "pipe" });
     let stderr = "";
     const collected = (async () => {
@@ -284,7 +286,8 @@ describe("gemini worker", () => {
       current: { model: "auto", effort: null },
       models: [{ id: "auto", label: "Auto", efforts: [], default_effort: null },
         { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", efforts: [], default_effort: null },
-        { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", efforts: [], default_effort: null }],
+        { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", efforts: [], default_effort: null },
+        { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", efforts: [], default_effort: null }],
       applies: "live", applied_request_id: null, observed_at: expect.any(String) });
     broker.push({ kind: "model_config", model: "gemini-2.5-pro", effort: null, request_id: "req-1" });
     await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "req-1"), "the applied report");
@@ -467,17 +470,31 @@ describe("agent profiles", () => {
     expect(broker.connections[0].headers["x-ticket-account"]).toBe(EMAIL);
   }, 30000);
 
-  test("the agy profile spawns `agy acp`; without YOLO every tool call is approved through request_permission; no account guessed", async () => {
-    const { broker, requests, start, finished, partial } = setupWithLog();
-    start(30, { program: false, env: { TICKET_AGENT_PROFILE: "agy" } });
+  test("the default profile is agy: `agy acp --dangerously-skip-permissions --disable-telemetry`, no account guessed", async () => {
+    const { broker, requests, start, finished, partial, until } = setupWithLog();
+    start(30, { program: false });
     await broker.connected();
     broker.assign(ACTOR, "pa1", "quick");
     expect((await finished("pa1")).body).toMatchObject({ status: "done", result: "Done pa1 with auto" });
-    expect(requests("initialize")[0].args).toEqual(["acp"]);
-    expect(requests("response").map(r => r.params)).toEqual([{ outcome: { outcome: "selected", optionId: "allow-always" } }]);
+    expect(requests("initialize")[0].args).toEqual(["acp", "--dangerously-skip-permissions", "--disable-telemetry"]);
+    // The flag approves tools: no permission round trip.
+    expect(requests("response")).toEqual([]);
     // google_accounts.json exists in this home, but agy does not read it.
     expect(broker.connections[0].headers["x-ticket-account"]).toBeUndefined();
     expect(partial()).toContain("Agent: Antigravity (agy) (profile agy)");
+    // `agy usage` ran at connect: the four real rows, the Claude/GPT family not in use.
+    await until(() => broker.usage.some(u => (u.body.windows as any[]).length === 4), "the agy usage windows");
+    expect(requests("cli usage").length).toBeGreaterThanOrEqual(1);
+  }, 30000);
+
+  test("without --dangerously-skip-permissions every tool call is approved through request_permission (allow_always)", async () => {
+    const { broker, requests, start, finished, partial } = setupWithLog();
+    start(30, { program: false, args: ["--agent-cmd", "agy acp"] });
+    await broker.connected();
+    broker.assign(ACTOR, "pf1", "quick");
+    expect((await finished("pf1")).body).toMatchObject({ status: "done", result: "Done pf1 with auto" });
+    expect(requests("initialize")[0].args).toEqual(["acp"]);
+    expect(requests("response").map(r => r.params)).toEqual([{ outcome: { outcome: "selected", optionId: "allow-always" } }]);
     expect(partial()).toContain("Approved Read file");
   }, 30000);
 
@@ -509,7 +526,8 @@ describe("agent profiles", () => {
     // Reported as restart, but the agent still runs its own model: the broker keeps it pending.
     expect(broker.modelConfigs.find(m => m.body.applied_request_id === "req-agy")!.body)
       .toMatchObject({ applies: "restart", current: { model: "auto", effort: null } });
-    expect(requests("initialize")).toHaveLength(1);
+    // A new ACP session in a new process (no model flag exists): the model is what the agent reports.
+    await until(() => requests("initialize").length === 2, "the restart for a new session");
     expect(first.partial()).toContain("has neither session/set_model nor a model argument");
     first.worker.kill("SIGTERM");
     await first.worker.exited;
@@ -518,7 +536,7 @@ describe("agent profiles", () => {
     broker.assign(ACTOR, "nl1", "quick");
     await finished("nl1");
     expect(requests("session/load")).toEqual([]);
-    expect(requests("session/new")).toHaveLength(2);
+    expect(requests("session/new")).toHaveLength(3);
     expect(second.partial()).toContain("has no session/load: starting a new session");
   }, 40000);
 
@@ -555,6 +573,87 @@ describe("agent profiles", () => {
       expect(broker.usage.at(-1)!.body.source).toBe("gemini");
     }, 30000);
   }
+});
+
+describe("agy usage, model families and model sources", () => {
+  const windowsOf = (u: any) => Object.fromEntries((u.body.windows as any[]).map(w => [w.id, w]));
+
+  test("usage_refresh runs `agy usage` again; the family of the model in use limits, and it switches with the model", async () => {
+    const { broker, requests, start, until, dir } = setup();
+    const usageFile = join(dir, "usage.tsv");
+    writeFileSync(usageFile, "Gemini Models\tFive Hour Limit Remaining\t40%\t2026-12-04T15:11:02Z\n"
+      + "Claude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-11T10:11:02Z\n");
+    start(30, { program: false, env: { FAKE_AGY_USAGE_FILE: usageFile } });
+    await broker.connected();
+    await until(() => broker.usage.some(u => (u.body.windows as any[]).length === 2), "the first agy usage report");
+    let w = windowsOf(broker.usage.at(-1));
+    // The current model is "auto" (no "gemini" in it): the Claude/GPT family limits.
+    expect(w.other_weekly).toMatchObject({ used_percent: 100, limiting: true, label: "Claude/GPT · weekly", window_minutes: 10080 });
+    expect(w.gemini_five_hour).toMatchObject({ used_percent: 60, limiting: false, resets_at: "2026-12-04T15:11:02Z" });
+    // A switch to a Gemini model: the flags flip in the next report.
+    broker.push({ kind: "model_config", model: "gemini-2.5-pro", effort: null, request_id: "fam-1" });
+    await until(() => broker.usage.some(u => windowsOf(u).gemini_five_hour?.limiting === true), "the gemini family limiting");
+    w = windowsOf(broker.usage.at(-1));
+    expect([w.gemini_five_hour.limiting, w.other_weekly.limiting]).toEqual([true, false]);
+    // usage_refresh: the command runs again and the new numbers are reported.
+    const runs = requests("cli usage").length;
+    writeFileSync(usageFile, "Gemini Models\tFive Hour Limit Remaining\t7%\t2026-12-04T15:11:02Z\n");
+    broker.refreshUsage();
+    await until(() => requests("cli usage").length > runs && windowsOf(broker.usage.at(-1)).gemini_five_hour?.used_percent === 93, "the refresh run");
+    // A model switch back to Claude.
+    broker.push({ kind: "model_config", model: "claude-sonnet-4-5", effort: null, request_id: "fam-2" });
+    await until(() => windowsOf(broker.usage.at(-1)).gemini_five_hour?.limiting === false, "the other family limiting");
+  }, 30000);
+
+  test("`agy usage` failing (signed out) reports no windows and a redacted warning; it never blocks", async () => {
+    const { broker, start, until, finished } = setup();
+    const { partial } = start(30, { program: false, env: { FAKE_AGY_USAGE_MODE: "signedout" } });
+    await broker.connected();
+    await until(() => broker.usage.length >= 1, "a usage report");
+    expect(broker.usage.at(-1)!.body).toMatchObject({ windows: [], blocked: null });
+    broker.assign(ACTOR, "so1", "quick");
+    expect((await finished("so1")).body.status).toBe("done");
+    expect(partial()).toContain("Usage: agy usage: not signed in");
+    expect(partial()).not.toContain("owner@example.com");
+    expect(partial()).toContain("[email]");
+  }, 30000);
+
+  test("when ACP advertises no models, `agy models` lists them (the * marks the current one)", async () => {
+    const { broker, requests, start, until } = setup();
+    start(30, { program: false, env: { FAKE_ACP_NO_MODELS: "1" } });
+    await broker.connected();
+    await until(() => broker.modelConfigs.some(m => (m.body.models as any[]).length === 3), "the models from agy models");
+    const report = broker.modelConfigs.find(m => (m.body.models as any[]).length === 3)!.body;
+    expect(report.models).toEqual([
+      { id: "gemini-3-pro", label: "Gemini 3 Pro", efforts: [], default_effort: null },
+      { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", efforts: [], default_effort: null },
+      { id: "gpt-5", label: "GPT-5", efforts: [], default_effort: null }]);
+    expect(report.current).toEqual({ model: "gemini-3-pro", effort: null });
+    expect(report.applies).toBe("restart");
+    expect(requests("cli models")).toHaveLength(1);
+  }, 30000);
+
+  test("ACP config options win over models: model and thought_level are listed and set live with session/set_config_option", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    start(30, { program: false, env: { FAKE_ACP_CONFIG_OPTIONS: "1" } });
+    await broker.connected();
+    await until(() => broker.modelConfigs.length >= 1, "the model report");
+    expect(broker.modelConfigs[0].body).toMatchObject({
+      current: { model: "gemini-3-pro", effort: "medium" }, applies: "live",
+      models: [{ id: "gemini-3-pro", label: "Gemini 3 Pro", efforts: ["low", "medium", "high"], default_effort: null },
+        { id: "claude-opus", label: "Claude Opus", efforts: ["low", "medium", "high"], default_effort: null }] });
+    broker.push({ kind: "model_config", model: "claude-opus", effort: "high", request_id: "cfg-1" });
+    await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "cfg-1"), "applied");
+    expect(broker.modelConfigs.find(m => m.body.applied_request_id === "cfg-1")!.body.current).toEqual({ model: "claude-opus", effort: "high" });
+    expect(requests("session/set_config_option").map(r => [r.params.configId, r.params.value])).toEqual([["model", "claude-opus"], ["effort", "high"]]);
+    expect(requests("session/set_model")).toEqual([]);
+    broker.assign(ACTOR, "co1", "quick");
+    expect((await finished("co1")).body.result).toBe("Done co1 with claude-opus/high");
+    // Both null: back to the first session's values.
+    broker.push({ kind: "model_config", model: null, effort: null, request_id: "cfg-2" });
+    await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "cfg-2"), "reset");
+    expect(broker.modelConfigs.find(m => m.body.applied_request_id === "cfg-2")!.body.current).toEqual({ model: "gemini-3-pro", effort: "medium" });
+  }, 30000);
 });
 
 describe("gemini helpers", () => {
@@ -637,10 +736,13 @@ describe("gemini helpers", () => {
 
   test("profiles: the exact defaults; agentProfile refuses unknown names", () => {
     expect(PROFILES.gemini.command).toEqual(["gemini", "--acp", "--approval-mode", "yolo", "--skip-trust"]);
-    expect(PROFILES.agy.command).toEqual(["agy", "acp"]);
+    expect(PROFILES.agy.command).toEqual(["agy", "acp", "--dangerously-skip-permissions", "--disable-telemetry"]);
     expect(PROFILES.gemini.modelArgs!("m")).toEqual(["-m", "m"]);
     expect(PROFILES.agy.modelArgs).toBeNull();
-    expect(agentProfile(undefined).name).toBe("gemini");
+    expect([PROFILES.agy.usageCommand, PROFILES.agy.modelsCommand]).toEqual([["agy", "usage"], ["agy", "models"]]);
+    expect([PROFILES.gemini.usageCommand, PROFILES.gemini.modelsCommand]).toEqual([null, null]);
+    expect(agentProfile(undefined).name).toBe("agy");
+    expect(agentProfile("gemini").name).toBe("gemini");
     expect(agentProfile("agy").name).toBe("agy");
     expect(() => agentProfile("toString")).toThrow("Unknown agent profile");
     expect(agentAccount("a", PROFILES.agy, { TICKET_ACCOUNT_FILE: "/nonexistent" })).toBeUndefined();

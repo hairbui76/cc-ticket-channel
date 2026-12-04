@@ -6,11 +6,13 @@ import { cleanMessage } from "./codex-usage";
 
 export type GeminiBlockReason = "quota" | "rate_limit" | "billing";
 export type GeminiBlocked = { reason: GeminiBlockReason; message: string; since: string };
+/** A quota window as reported: `limiting: false` marks a model family the worker does not use now. */
+export type ReportedWindow = { id: string; label: string; used_percent: number; resets_at: string | null; window_minutes: number | null; limiting?: boolean };
 export type GeminiUsageBody = {
   source: "gemini";
   plan: null;
   observed_at: string;
-  windows: [];
+  windows: ReportedWindow[];
   spend: null;
   tokens: { input: number | null; output: number | null; total: number | null; period: "session" } | null;
   blocked: GeminiBlocked | null;
@@ -61,6 +63,15 @@ export class GeminiUsage {
   private prompts = 0;
   blocked: GeminiBlocked | null = null;
   private observedAt = new Date();
+  /** The agent's quota windows (from a usage command such as `agy usage`), set by the worker. */
+  private windows: ReportedWindow[] = [];
+
+  /** New windows from the agent's usage command; observed now. */
+  setWindows(windows: ReportedWindow[]) {
+    if (JSON.stringify(windows) === JSON.stringify(this.windows)) return;
+    this.windows = windows.slice(0, 4);
+    this.observedAt = new Date(this.now());
+  }
 
   private quotaTtlMs: number;
   private classify: (code: number | null, message: string) => GeminiBlockReason | undefined;
@@ -122,7 +133,7 @@ export class GeminiUsage {
   body(): GeminiUsageBody {
     this.expire();
     return {
-      source: "gemini", plan: null, observed_at: this.observedAt.toISOString(), windows: [], spend: null,
+      source: "gemini", plan: null, observed_at: this.observedAt.toISOString(), windows: this.windows, spend: null,
       tokens: this.prompts ? { input: this.input, output: this.output, total: this.total, period: "session" } : null,
       blocked: this.blocked,
     };

@@ -22,6 +22,8 @@ import { accountLabel, fileAccount } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { DEFAULT_QUOTA_TTL_MINUTES, GeminiUsage, classifyGeminiError, retryHintMs, type GeminiBlockReason,
   type GeminiUsageBody } from "./gemini-usage";
+import { type AgentWindow, familyOf, parseModelList, readAgentUsage, redactLine, runCommand, withLimiting } from "./agy-usage";
+import { basename } from "node:path";
 
 type Json = Record<string, unknown>;
 
@@ -46,6 +48,8 @@ export type Options = {
   cancelGrace: number;
   /** Largest delay between child restarts, in milliseconds. */
   restartMax: number;
+  /** Milliseconds between runs of the profile's usage command (TICKET_AGENT_USAGE_SECONDS). */
+  agentUsageInterval: number;
 };
 
 /** One session ID per worker process, sent on the WebSocket and on every tool call. */
@@ -113,6 +117,10 @@ export type AgentProfile = {
   /** Which failed prompts block the worker, and the retry hint in an error. */
   classify: (code: number | null, message: string) => GeminiBlockReason | undefined;
   retryHint: (message: string, data?: unknown) => number | undefined;
+  /** A command that prints the account's quota windows (parsed by parseAgyUsage), or null. */
+  usageCommand: string[] | null;
+  /** A command that lists models, used only when ACP advertises none (parsed by parseModelList), or null. */
+  modelsCommand: string[] | null;
 };
 
 export const PROFILES: Record<ProfileName, AgentProfile> = {
@@ -123,22 +131,30 @@ export const PROFILES: Record<ProfileName, AgentProfile> = {
     modelArgs: model => ["-m", model],
     identity: googleAccount,
     classify: classifyGeminiError, retryHint: retryHintMs,
+    usageCommand: null, modelsCommand: null,
   },
   agy: {
-    // Antigravity CLI: `agy acp` serves ACP over stdio. Unverified here: no yolo flag is assumed
-    // (permissions are answered through session/request_permission), its identity file is unknown,
-    // and its errors are assumed to be Google API errors like Gemini's.
+    // Antigravity CLI (agy 1.5.24): `agy acp` serves ACP over stdio. --dangerously-skip-permissions
+    // approves tool calls (request_permission is still answered as a fallback); --disable-telemetry
+    // sends no telemetry. `agy acp` has no model flag. The login is shown only as "Logged in as
+    // <email>", so the account comes from TICKET_ACCOUNT or the actor's account file. Errors are
+    // assumed to be Google API errors like Gemini's (unverified).
     name: "agy", label: "Antigravity (agy)",
-    command: ["agy", "acp"],
+    command: ["agy", "acp", "--dangerously-skip-permissions", "--disable-telemetry"],
     modelArgs: null,
     identity: () => undefined,
     classify: classifyGeminiError, retryHint: retryHintMs,
+    usageCommand: ["agy", "usage"],
+    modelsCommand: ["agy", "models"],
   },
 };
 
-/** --profile / TICKET_AGENT_PROFILE (default gemini). */
+/** The owner uses Antigravity: the default profile. */
+export const DEFAULT_PROFILE: ProfileName = "agy";
+
+/** --profile / TICKET_AGENT_PROFILE (default agy). */
 export function agentProfile(name: string | undefined): AgentProfile {
-  const key = (name ?? "gemini").trim() || "gemini";
+  const key = (name ?? DEFAULT_PROFILE).trim() || DEFAULT_PROFILE;
   if (!Object.hasOwn(PROFILES, key)) throw new Error(`Unknown agent profile ${key.slice(0, 40)}; use ${Object.keys(PROFILES).join(" or ")}`);
   return PROFILES[key as ProfileName];
 }
@@ -271,6 +287,19 @@ export class GeminiSession {
   private restartPending = false;
   /** True once a session started: its models (possibly none) are known and can be reported. */
   modelsKnown = false;
+  /** Where the model list comes from: ACP config options, ACP `models`, the profile's models command, or nowhere. */
+  modelSource: "config" | "models" | "command" | "none" = "none";
+  /** Efforts (ACP config option of category thought_level), the same for every model; [] when none. */
+  efforts: string[] = [];
+  currentEffort: string | null = null;
+  private desiredEffort: string | null = null;
+  private cliDefaultEffort: string | null = null;
+  private modelConfigId?: string;
+  private effortConfigId?: string;
+  /** session/set_model worked once (so it is known to exist). */
+  private setModelWorked = false;
+  /** The next launch starts a new session instead of loading the saved one (a model applied on restart). */
+  private freshSession = false;
   /** Unknown notifications, update kinds and agent requests already logged (each once). */
   private unknown = new Set<string>();
   /** Called when the model list or the current model changed (a new session, a restart). */
@@ -282,6 +311,27 @@ export class GeminiSession {
               private log: (message: string) => void = report) {}
 
   private get label() { return this.options.profile.label; }
+
+  /** "live" when a model change takes effect in the running session, else "restart". */
+  get applies(): "live" | "restart" {
+    if (this.modelSource === "config") return "live";
+    return this.setModelSupported && (this.modelSource === "models" || this.setModelWorked) ? "live" : "restart";
+  }
+
+  /** The label of the current model, when known. */
+  get currentLabel(): string | null {
+    return this.models.find(m => m.modelId === this.currentModel)?.name ?? null;
+  }
+
+  /**
+   * A profile side command (usage, models) as argv: its program is the agent's own when they share
+   * a name (so --agent-cmd /path/agy also moves `agy usage`), else found on PATH.
+   */
+  sideCommand(argv: string[] | null): string[] | null {
+    if (!argv) return null;
+    const program = basename(this.options.command[0]) === argv[0] ? this.options.command[0] : Bun.which(argv[0]) ?? argv[0];
+    return [program, ...argv.slice(1)];
+  }
 
   private logOnce(key: string, message: string) {
     if (this.unknown.has(key)) return;
@@ -353,7 +403,9 @@ export class GeminiSession {
     }, timeout);
     const capabilities = isObject(init?.agentCapabilities) ? init.agentCapabilities : {};
     this.loadSupported = capabilities.loadSession === true;
-    const saved = readSessionId(this.options.sessionFile);
+    const saved = this.freshSession ? undefined : readSessionId(this.options.sessionFile);
+    if (this.freshSession) this.log(`Starting a new ${this.label} session for the chosen model`);
+    this.freshSession = false;
     let response: Json | undefined;
     if (saved && !this.loadSupported) this.log(`${this.label} has no session/load: starting a new session instead of ${saved}`);
     if (saved && this.loadSupported) {
@@ -376,34 +428,102 @@ export class GeminiSession {
       this.log(`Started ${this.label} session ${this.sessionId} (pid ${conn.pid})`);
     }
     this.takeModels(response);
-    // A restarted child starts on the CLI's default: put the operator's choice back.
-    if (this.setModelSupported && this.desired && this.currentModel !== this.desired) {
+    // A restarted child starts on the agent's default: put the operator's choice back.
+    if (this.modelSource === "config") {
+      await this.applyConfig(this.desired, this.desiredEffort).catch(error =>
+        this.log(`Could not restore the model settings: ${error instanceof Error ? error.message : "error"}`));
+    } else if (this.setModelSupported && this.desired && this.currentModel !== this.desired) {
       await this.applyModel(this.desired).catch(error =>
         this.log(`Could not restore model ${this.desired}: ${error instanceof Error ? error.message : "error"}`));
     }
   }
 
+  private modelsChanged(before: string) {
+    if (JSON.stringify([this.models, this.currentModel, this.efforts, this.currentEffort]) === before) return;
+    try { this.onModels?.(); } catch { /* reporting must not affect the session */ }
+  }
+
+  private snapshot() { return JSON.stringify([this.models, this.currentModel, this.efforts, this.currentEffort]); }
+
+  /**
+   * The models of a new or loaded session, from what the agent advertises, in this order: config
+   * options of category "model" (with "thought_level" as efforts), else `models`, else the
+   * profile's models command, else none (reported as models []).
+   */
   private takeModels(response: Json | undefined) {
-    const state = isObject(response?.models) ? response.models : undefined;
     const first = !this.modelsKnown;
     this.modelsKnown = true;
-    if (!state) {
-      // An agent that advertises no models: report none (the broker shows the worker as unable to switch).
-      if (first) this.log(`${this.label} advertises no models`);
-      if (first) { try { this.onModels?.(); } catch { /* reporting must not affect the session */ } }
+    const before = first ? "" : this.snapshot();
+    if (Array.isArray(response?.configOptions) && this.takeConfigOptions(response.configOptions)) {
+      // config options win over `models`
+    } else if (isObject(response?.models)) {
+      const state = response.models;
+      const list = Array.isArray(state.availableModels) ? state.availableModels : [];
+      this.models = list.flatMap(m => {
+        const id = isObject(m) ? label(m.modelId) : undefined;
+        return id && id === m.modelId ? [{ modelId: id, name: label(m.name) ?? id }] : [];
+      }).slice(0, 100);
+      this.currentModel = typeof state.currentModelId === "string" ? label(state.currentModelId) ?? null : null;
+      this.efforts = [];
+      this.currentEffort = null;
+      this.modelSource = "models";
+    } else if (this.modelSource !== "command") {
+      this.models = [];
+      this.currentModel = null;
+      this.modelSource = "none";
+      if (this.options.profile.modelsCommand) void this.loadModelsCommand();
+      else if (first) this.log(`${this.label} advertises no models`);
+    }
+    if (first) {
+      this.cliDefault = this.currentModel;
+      this.cliDefaultEffort = this.currentEffort;
+    }
+    this.modelsChanged(before);
+  }
+
+  /** ACP config options: a select of category "model" (required) and one of "thought_level". */
+  private takeConfigOptions(options: unknown[]): boolean {
+    const selects = options.filter((o): o is Json => isObject(o) && o.type === "select" && typeof o.id === "string");
+    const model = selects.find(o => o.category === "model");
+    if (!model) return false;
+    const values = (option: Json) => {
+      const list = Array.isArray(option.options) ? option.options : [];
+      return list.flatMap(entry => isObject(entry) && Array.isArray(entry.options) ? entry.options : [entry])
+        .flatMap(entry => {
+          const value = isObject(entry) ? label(entry.value) : undefined;
+          return value && isObject(entry) && value === entry.value ? [{ value, name: label(entry.name) ?? value }] : [];
+        });
+    };
+    this.modelConfigId = model.id as string;
+    this.models = values(model).map(v => ({ modelId: v.value, name: v.name })).slice(0, 100);
+    this.currentModel = typeof model.currentValue === "string" ? label(model.currentValue) ?? null : null;
+    const effort = selects.find(o => o.category === "thought_level");
+    this.effortConfigId = effort?.id as string | undefined;
+    this.efforts = effort ? values(effort).map(v => v.value).slice(0, 10) : [];
+    this.currentEffort = effort && typeof effort.currentValue === "string" ? label(effort.currentValue) ?? null : null;
+    this.modelSource = "config";
+    return true;
+  }
+
+  /** The profile's models command (only when ACP advertises no models): a safe run, a tolerant parse. */
+  private async loadModelsCommand() {
+    const argv = this.sideCommand(this.options.profile.modelsCommand);
+    if (!argv) return;
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
+    const result = await runCommand(argv, { timeoutMs: 20_000, maxBytes: 64 * 1024, env, cwd: this.options.cwd });
+    const parsed = result.code === 0 && !result.timedOut && !result.truncated ? parseModelList(result.stdout) : { models: [], current: null };
+    if (!parsed.models.length) {
+      this.logOnce("models-command", redactLine(`${this.label} advertises no models over ACP, and ${argv.map(a => basename(a)).join(" ")} listed none `
+        + `(${result.timedOut ? "timed out" : result.truncated ? "too much output" : `exit ${result.code}`})`));
       return;
     }
-    const before = JSON.stringify([this.models, this.currentModel]);
-    const list = Array.isArray(state.availableModels) ? state.availableModels : [];
-    this.models = list.flatMap(m => {
-      const id = isObject(m) ? label(m.modelId) : undefined;
-      return id && id === m.modelId ? [{ modelId: id, name: label(m.name) ?? id }] : [];
-    }).slice(0, 100);
-    this.currentModel = typeof state.currentModelId === "string" ? label(state.currentModelId) ?? null : null;
+    const before = this.snapshot();
+    this.models = parsed.models.map(m => ({ modelId: m.id, name: m.label }));
+    this.currentModel = parsed.current ?? this.currentModel;
     this.cliDefault ??= this.currentModel;
-    if (JSON.stringify([this.models, this.currentModel]) !== before) {
-      try { this.onModels?.(); } catch { /* reporting must not affect the session */ }
-    }
+    this.modelSource = "command";
+    this.log(`${this.label} advertises no models over ACP; listed ${this.models.length} from ${argv.map(a => basename(a)).join(" ")}`);
+    this.modelsChanged(before);
   }
 
   private async agentRequest(method: string, params: Json): Promise<unknown> {
@@ -431,6 +551,11 @@ export class GeminiSession {
     const kind = update?.sessionUpdate;
     if (typeof kind !== "string" || !KNOWN_UPDATES.has(kind)) {
       this.logOnce(`update:${String(kind)}`, `Ignoring the unknown session/update kind ${label(kind) ?? "?"}`);
+      return;
+    }
+    if (kind === "config_option_update" && params.sessionId === this.sessionId && Array.isArray(update?.configOptions)) {
+      const before = this.snapshot();
+      if (this.takeConfigOptions(update.configOptions)) this.modelsChanged(before);
       return;
     }
     if (params.sessionId !== this.sessionId || !this.collector || !update) return;
@@ -512,17 +637,25 @@ export class GeminiSession {
   }
 
   /**
-   * The operator's model: null means the agent's own default. "live" when session/set_model took
-   * it; "restart" when the agent has no set_model: the child is restarted (once no prompt runs) with
-   * the profile's model arguments. Without those (agy) the agent cannot be switched: the current
-   * model stays what the agent reports, so the broker keeps the change pending.
+   * The operator's model and effort: null means the agent's own default.
+   * - Config options (category model / thought_level): session/set_config_option, "live".
+   * - `models`: session/set_model while it works, "live".
+   * - Otherwise "restart": a new process with the profile's model arguments (Gemini: -m) once no
+   *   prompt runs; without those (agy) a new ACP session is started, and the reported current
+   *   model stays what the agent says, so the broker shows the change as pending.
    */
-  async setModel(model: string | null): Promise<"live" | "restart"> {
+  async setModel(model: string | null, effort: string | null = null): Promise<"live" | "restart"> {
     this.desired = model;
+    this.desiredEffort = effort;
+    if (this.modelSource === "config" && this.ready) {
+      await this.applyConfig(model, effort);
+      return "live";
+    }
     const target = model ?? this.cliDefault;
     if (this.setModelSupported && target && this.ready) {
       try {
         await this.applyModel(target);
+        this.setModelWorked = true;
         return "live";
       } catch (error) {
         if (!(error instanceof AcpError && error.code === METHOD_NOT_FOUND)) throw error;
@@ -530,18 +663,34 @@ export class GeminiSession {
         this.log(`${this.label} has no session/set_model; the model applies on a new session`);
       }
     }
-    if (!this.setModelSupported) {
-      if (!this.options.profile.modelArgs) {
-        this.logOnce("no-model-switch", `${this.label} has neither session/set_model nor a model argument; its model cannot be changed`);
-        return "restart";
-      }
+    if (this.options.profile.modelArgs) {
       // Saved now; the new child starts on it (or on the agent's default for null).
       this.currentModel = model ?? this.cliDefault;
-      if (this.running) this.restartPending = true;
-      else await this.restart();
-      return "restart";
+    } else {
+      this.logOnce("no-model-switch", `${this.label} has neither session/set_model nor a model argument; a new session is started, `
+        + "and its model is what the agent reports");
+      this.freshSession = true;
     }
-    return "live";
+    if (this.running) this.restartPending = true;
+    else await this.restart();
+    return "restart";
+  }
+
+  /** Set the model and effort config options (null: the values the first session had). */
+  private async applyConfig(model: string | null, effort: string | null) {
+    const targetModel = model ?? this.cliDefault;
+    if (targetModel && this.modelConfigId && targetModel !== this.currentModel) await this.setConfig(this.modelConfigId, targetModel);
+    const targetEffort = effort ?? this.cliDefaultEffort;
+    if (targetEffort && this.effortConfigId && targetEffort !== this.currentEffort) await this.setConfig(this.effortConfigId, targetEffort);
+  }
+
+  private async setConfig(configId: string, value: string) {
+    const before = this.snapshot();
+    const result = await this.conn!.request<Json>("session/set_config_option", { sessionId: this.sessionId!, configId, value }, this.options.rpcTimeout);
+    if (!(Array.isArray(result?.configOptions) && this.takeConfigOptions(result.configOptions))) {
+      if (configId === this.modelConfigId) this.currentModel = value; else this.currentEffort = value;
+    }
+    this.modelsChanged(before);
   }
 
   private async applyModel(model: string) {
@@ -593,7 +742,8 @@ export class Worker {
   constructor(private options: Options, private session: GeminiSession, private usage: GeminiUsage, external: AbortSignal) {
     if (external.aborted) this.abort.abort();
     else external.addEventListener("abort", () => this.abort.abort(), { once: true });
-    session.onModels = () => this.queueModels(null);
+    // A new model can change which quota family limits the worker: report both.
+    session.onModels = () => { this.queueModels(null); void this.postUsage(); };
     session.onReady = () => this.queueModels(null);
   }
 
@@ -661,9 +811,35 @@ export class Worker {
     throw new Error(`${path} returned HTTP ${response.status}: ${error}`);
   }
 
+  /** The agent's quota windows from its usage command (agy usage), before the family flags. */
+  private agentWindows: AgentWindow[] = [];
+  private agentUsageRun?: Promise<void>;
+  private agentUsageWarning?: string;
+  private agentUsageTimer?: ReturnType<typeof setInterval>;
+
+  /**
+   * Run the profile's usage command (no shell, 20 s, output capped), keep its windows and report.
+   * A failure gives no windows and one warning line (each distinct warning logged once); it never blocks.
+   */
+  refreshAgentUsage(): Promise<void> {
+    const argv = this.session.sideCommand(this.options.profile.usageCommand);
+    if (!argv) return this.postUsage(true);
+    this.agentUsageRun ??= (async () => {
+      const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
+      const { windows, warning } = await readAgentUsage(argv, { timeoutMs: 20_000, maxBytes: 64 * 1024, env, cwd: this.options.cwd });
+      this.agentWindows = windows;
+      if (warning && warning !== this.agentUsageWarning) report(`Usage: ${warning}`);
+      this.agentUsageWarning = warning;
+      await this.postUsage(true);
+    })().finally(() => { this.agentUsageRun = undefined; });
+    return this.agentUsageRun;
+  }
+
   /** Post the usage snapshot when it changed, the heartbeat is due, or `force` (a refresh). */
   async postUsage(force = false) {
     if (!this.connected) return;
+    // The family of the model in use limits; the other family's windows only warn.
+    this.usage.setWindows(withLimiting(this.agentWindows, familyOf(this.session.currentModel, this.session.currentLabel)));
     const body: GeminiUsageBody = this.usage.body();
     const { observed_at: _, ...data } = body;
     const key = JSON.stringify(data);
@@ -695,9 +871,9 @@ export class Worker {
 
   modelReport(appliedRequestId: string | null): ModelReport {
     return {
-      current: { model: this.session.currentModel, effort: null },
-      models: this.session.models.map(m => ({ id: m.modelId, label: m.name, efforts: [], default_effort: null })),
-      applies: this.session.setModelSupported ? "live" : "restart",
+      current: { model: this.session.currentModel, effort: this.session.currentEffort },
+      models: this.session.models.map(m => ({ id: m.modelId, label: m.name, efforts: [...this.session.efforts], default_effort: null })),
+      applies: this.session.applies,
       applied_request_id: appliedRequestId,
       observed_at: new Date().toISOString(),
     };
@@ -721,7 +897,11 @@ export class Worker {
     const requestId = typeof event.request_id === "string" ? event.request_id.slice(0, 100) : null;
     const model = typeof event.model === "string" ? event.model : event.model === null ? null : undefined;
     if (model === undefined || !requestId) return;
-    if (event.effort !== null && event.effort !== undefined) report(`Ignoring effort ${String(event.effort).slice(0, 40)}: the agent has no effort setting`);
+    let effort = typeof event.effort === "string" ? event.effort : null;
+    if (effort !== null && !this.session.efforts.length) {
+      report(`Ignoring effort ${effort.slice(0, 40)}: the agent has no effort setting`);
+      effort = null;
+    }
     this.models = this.models.then(async () => {
       // A config pushed while the CLI starts is applied once a session is ready.
       if (!await this.session.whenReady(this.options.rpcTimeout)) {
@@ -729,12 +909,12 @@ export class Worker {
         return;
       }
       try {
-        const applies = await this.session.setModel(model);
-        report(`Model set to ${model ?? "the CLI default"} (${applies})`);
+        const applies = await this.session.setModel(model, effort);
+        report(`Model set to ${model ?? "the agent default"}${effort ? `, effort ${effort}` : ""} (${applies})`);
       } catch (error) {
         report(`Could not set model ${model ?? "default"}: ${error instanceof Error ? error.message : "error"}`);
       }
-    }).then(() => this.queueModels(requestId, true));
+    }).then(() => { this.queueModels(requestId, true); void this.postUsage(); });
   }
 
   private async reply(body: string, ticket?: string): Promise<void> {
@@ -890,7 +1070,7 @@ export class Worker {
     try { event = JSON.parse(message.toString()); } catch { return; }
     if (!isObject(event) || this.ended) return;
     if (event.kind === "usage_refresh") {
-      if (typeof event.request_id === "string") void this.postUsage(true);
+      if (typeof event.request_id === "string") void this.refreshAgentUsage();
       return;
     }
     if (event.kind === "model_config") {
@@ -937,7 +1117,7 @@ export class Worker {
         this.connected = true;
         // On every connect: the current usage and models (the broker may have restarted).
         this.lastModels = undefined;
-        void this.postUsage(true);
+        void this.refreshAgentUsage();
         this.queueModels(null);
         heartbeat = setInterval(() => {
           if (ws.readyState !== WebSocket.OPEN) return;
@@ -1015,6 +1195,9 @@ export class Worker {
   async run() {
     let delay = 1000;
     this.heartbeat = setInterval(() => { void this.postUsage(); }, Math.min(this.options.usageHeartbeat, 60_000));
+    if (this.options.profile.usageCommand) {
+      this.agentUsageTimer = setInterval(() => { if (this.connected) void this.refreshAgentUsage(); }, this.options.agentUsageInterval);
+    }
     try {
       while (!this.signal.aborted && !this.ended) {
         const started = performance.now();
@@ -1027,6 +1210,7 @@ export class Worker {
       }
     } finally {
       clearInterval(this.heartbeat);
+      clearInterval(this.agentUsageTimer);
       clearTimeout(this.unblockTimer);
       await this.processing;
       await this.chat;
@@ -1058,8 +1242,9 @@ function config(): Options | undefined {
     console.log("Usage: bun run gemini-worker --actor ID --cwd PROJECT [--profile gemini|agy] [--agent-cmd \"PROGRAM ARGS\"] "
       + "[--broker URL] [--token-file PATH] [--socket PATH] [--gemini PROGRAM] [--timeout SECONDS] [--session-file PATH] "
       + "[--rpc-timeout SECONDS] [--usage-heartbeat SECONDS] [--cancel-grace SECONDS] [--restart-max SECONDS]\n"
-      + "--profile (TICKET_AGENT_PROFILE, default gemini) picks the agent: gemini runs `gemini --acp --approval-mode yolo "
-      + "--skip-trust`, agy runs `agy acp`. --agent-cmd (TICKET_AGENT_CMD) replaces that command, split like argv (quotes, no shell).");
+      + "--profile (TICKET_AGENT_PROFILE, default agy) picks the agent: agy runs `agy acp --dangerously-skip-permissions "
+      + "--disable-telemetry` (usage from `agy usage` every TICKET_AGENT_USAGE_SECONDS, default 300), gemini runs `gemini --acp "
+      + "--approval-mode yolo --skip-trust`. --agent-cmd (TICKET_AGENT_CMD) replaces that command, split like argv (quotes, no shell).");
     return;
   }
   const { actor } = values;
@@ -1085,6 +1270,7 @@ function config(): Options | undefined {
   const usageHeartbeat = seconds("usage-heartbeat", values["usage-heartbeat"], 86400);
   const cancelGrace = seconds("cancel-grace", values["cancel-grace"], 3600);
   const restartMax = seconds("restart-max", values["restart-max"], 3600);
+  const agentUsageInterval = seconds("usage-interval (TICKET_AGENT_USAGE_SECONDS)", process.env.TICKET_AGENT_USAGE_SECONDS ?? "300", 86400);
   if (!values.cwd || !statSync(values.cwd).isDirectory()) throw new Error("Provide an existing --cwd");
   if (!program) throw new Error(`${profile.label} not found: ${command[0].slice(0, 200)} (set --agent-cmd or --profile)`);
   command[0] = program;
@@ -1096,7 +1282,8 @@ function config(): Options | undefined {
   return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, command, profile,
     sessionFile: values["session-file"] ?? join(homedir(), ".ticket-channel", actor + ".session"),
     rpcTimeout: rpcTimeout * 1000, key, account: agentAccount(actor, profile, process.env, report),
-    usageHeartbeat: usageHeartbeat * 1000, cancelGrace: cancelGrace * 1000, restartMax: restartMax * 1000 };
+    usageHeartbeat: usageHeartbeat * 1000, cancelGrace: cancelGrace * 1000, restartMax: restartMax * 1000,
+    agentUsageInterval: agentUsageInterval * 1000 };
 }
 
 /** Refuse to run as the coordinator (GET /v1/me; a broker without it answers 404 and its coordinator is A). */

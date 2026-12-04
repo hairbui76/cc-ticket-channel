@@ -19,16 +19,46 @@
 // "method not found"; $FAKE_ACP_NO_MODELS=1 leaves `models` out of session/new and load;
 // $FAKE_ACP_UNKNOWN=1 sends an unknown notification and an unknown session/update kind with every
 // prompt. The model comes from -m/--model, else "auto". It runs as `--acp` (Gemini) or with the
-// `acp` subcommand (agy). Without "yolo" in its arguments it asks session/request_permission before
-// every tool call, as an agent without a YOLO mode would, and answers "Denied" when refused.
+// `acp` subcommand (agy). Without "yolo" or --dangerously-skip-permissions in its arguments it asks
+// session/request_permission before every tool call, as an agent without a YOLO mode would, and
+// answers "Denied" when refused. $FAKE_ACP_CONFIG_OPTIONS=1 also returns ACP config options: a
+// "model" select (category model) and an "effort" select (category thought_level), changed with
+// session/set_config_option.
+// As `agy usage` it prints $FAKE_AGY_USAGE_FILE (default: the four real agy 1.5.24 rows); with
+// $FAKE_AGY_USAGE_MODE "signedout", "fail", "sleep", "huge" or "junk" it misbehaves accordingly.
+// As `agy models` it prints $FAKE_AGY_MODELS (default: a list with a "*" on the current model).
+// Both log {method: "cli usage" | "cli models"}.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const log = process.env.FAKE_ACP_LOG!;
 const store = log + ".sessions";
 const args = Bun.argv.slice(2);
+const REAL_USAGE = [
+  "Gemini Models\tWeekly Limit Remaining\t100%\t2026-12-11T10:11:02Z",
+  "Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-04T15:11:02Z",
+  "Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z",
+  "Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z",
+].join("\n") + "\n";
+if (args[0] === "usage" || args[0] === "models") {
+  appendFileSync(process.env.FAKE_ACP_LOG!, JSON.stringify({ pid: process.pid, method: `cli ${args[0]}`, params: {}, args }) + "\n");
+  if (Object.keys(process.env).some(name => name.startsWith("TICKET_"))) process.exit(65);
+  if (args[0] === "models") {
+    process.stdout.write(process.env.FAKE_AGY_MODELS ?? "Available models:\n* gemini-3-pro\tGemini 3 Pro\n  claude-sonnet-4-5\tClaude Sonnet 4.5\n  gpt-5\tGPT-5\n");
+    process.exit(0);
+  }
+  const mode = process.env.FAKE_AGY_USAGE_MODE ?? "ok";
+  if (mode === "signedout") { process.stderr.write("Error: not logged in (last account owner@example.com)\n"); process.exit(1); }
+  if (mode === "fail") { process.stderr.write("internal failure for owner@example.com with Bearer abc.def.ghi\n"); process.exit(2); }
+  if (mode === "sleep") { await Bun.sleep(60_000); process.exit(0); }
+  if (mode === "huge") { process.stdout.write("x".repeat(2 * 1024 * 1024)); process.exit(0); }
+  if (mode === "junk") { process.stdout.write("Usage:\n  nothing to see\n<html>oops</html>\n"); process.exit(0); }
+  const file = process.env.FAKE_AGY_USAGE_FILE;
+  process.stdout.write(file && existsSync(file) ? readFileSync(file, "utf8") : REAL_USAGE);
+  process.exit(0);
+}
 if (!args.includes("--acp") && args[0] !== "acp") process.exit(64);
-const yolo = args.includes("yolo");
+const yolo = args.includes("yolo") || args.includes("--dangerously-skip-permissions");
 // The worker must not pass its broker settings (token file, broker URL) to the agent.
 if (Object.keys(process.env).some(name => name.startsWith("TICKET_"))) process.exit(65);
 
@@ -38,6 +68,17 @@ const MODELS = [
   { modelId: "auto", name: "Auto", description: "Let Gemini CLI choose" },
   { modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
   { modelId: "gemini-2.5-flash", name: "Gemini 2.5 Flash" },
+  { modelId: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" },
+];
+const CONFIG_MODELS = [{ value: "gemini-3-pro", name: "Gemini 3 Pro" }, { value: "claude-opus", name: "Claude Opus" }];
+let configModel = "gemini-3-pro";
+let configEffort = "medium";
+const configOptions = () => process.env.FAKE_ACP_CONFIG_OPTIONS !== "1" ? undefined : [
+  { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] },
+  { id: "model", name: "Model", category: "model", type: "select", currentValue: configModel,
+    options: [{ group: "g", name: "Models", options: CONFIG_MODELS }] },
+  { id: "effort", name: "Thinking", category: "thought_level", type: "select", currentValue: configEffort,
+    options: ["low", "medium", "high"].map(value => ({ value, name: value })) },
 ];
 let model = modelArg ?? "auto";
 let sessionCount = 0;
@@ -122,7 +163,7 @@ async function prompt(id: unknown, params: any) {
     return done(`Permission ${answer?.outcome?.outcome === "selected" ? answer.outcome.optionId : "cancelled"}`);
   }
   if (has("slow")) await Bun.sleep(Number(process.env.FAKE_ACP_SLOW_MS ?? 800));
-  if (has("quick") || has("slow")) return done(`Done ${ticket} with ${model}`);
+  if (has("quick") || has("slow")) return done(`Done ${ticket} with ${process.env.FAKE_ACP_CONFIG_OPTIONS === "1" ? `${configModel}/${configEffort}` : model}`);
   if (has("blocked")) return done("BLOCKED: missing credentials");
   done(`Echo: ${text}`);
 }
@@ -146,7 +187,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line =
     case "session/new": {
       const sessionId = `sess-${pid}-${++sessionCount}`;
       save(sessionId);
-      return reply(id, { sessionId, modes, models: models() });
+      return reply(id, { sessionId, modes, models: models(), configOptions: configOptions() });
     }
     case "session/load": {
       if (process.env.FAKE_ACP_NO_LOAD === "1") return fail(id, -32601, "Method not found: session/load");
@@ -155,13 +196,19 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line =
       // Gemini replays the history as session/update notifications before it answers.
       for (const text of saved.messages) update(params.sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text } });
       chunk(params.sessionId, "(history)");
-      return reply(id, { modes, models: models() });
+      return reply(id, { modes, models: models(), configOptions: configOptions() });
     }
     case "session/prompt":
       return void prompt(id, params);
     case "session/cancel":
       running.get(params.sessionId)?.cancel();
       return;
+    case "session/set_config_option":
+      if (process.env.FAKE_ACP_CONFIG_OPTIONS !== "1") return fail(id, -32601, "Method not found: session/set_config_option");
+      if (params.configId === "model" && CONFIG_MODELS.some(m => m.value === params.value)) configModel = params.value;
+      else if (params.configId === "effort" && ["low", "medium", "high"].includes(params.value)) configEffort = params.value;
+      else return fail(id, -32602, `Invalid value for ${params.configId}`);
+      return reply(id, { configOptions: configOptions() });
     case "session/set_model":
       if (process.env.FAKE_ACP_NO_SET_MODEL === "1") return fail(id, -32601, "Method not found: session/set_model");
       if (!MODELS.some(m => m.modelId === params.modelId)) return fail(id, -32602, `Unknown model ${params.modelId}`);

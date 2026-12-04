@@ -577,7 +577,9 @@ describe("model config end to end", () => {
     mkdirSync(work, { recursive: true });
     const child = Bun.spawn(["bun", "ts/gemini-worker.ts", "--actor", actor, "--broker", base, "--token-file", tokenFile,
       "--cwd", work, "--gemini", agent, "--session-file", join(dir, "state", `${actor}.session`)],
-      { cwd: root, env: { ...cleanEnv(), FAKE_ACP_LOG: geminiLog, GEMINI_CLI_HOME: join(dir, "gemini-home") }, stdout: "inherit", stderr: "inherit" });
+      // The gemini profile: the default (agy) would also run `agy usage` and `agy models`, which must never reach a real agy.
+      { cwd: root, env: { ...cleanEnv(), TICKET_AGENT_PROFILE: "gemini", FAKE_ACP_LOG: geminiLog, GEMINI_CLI_HOME: join(dir, "gemini-home") },
+        stdout: "inherit", stderr: "inherit" });
     stops.push(async () => { child.kill(); await child.exited; });
   }
   const geminiLog = join(dir, "acp.log");
