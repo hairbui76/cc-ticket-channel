@@ -137,6 +137,75 @@ this order.
 60 s (one batched `UPDATE`), so `worker_offline` counts from `last_seen` again and its notice key
 is the same after a restart. A cleanly stopped worker (`state: "stopped"`) is never reported.
 
+## Claude session sandbox (Goal 11 b)
+
+From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every
+headless `claude -p` session inside [bubblewrap](https://github.com/containers/bubblewrap)
+(`/usr/bin/bwrap`). The session keeps the host filesystem (`--bind / /`), so it works in the project
+as before, but:
+
+- **Hidden** (empty tmpfs; only the ones that exist): `~/.claude`, `~/.codex`, `~/.gemini`,
+  `~/.ticket-channel`, the worker's `--state-dir`, `~/.config/ticket-channel` (the env files with the
+  tokens), `~/.config/rclone`, `~/.gnupg`, `~/.cache/claude`, `~/.cache/claude-cli-nodejs`,
+  `~/.cache/antigravity`, `~/.cache/rclone`, `~/agy-staging`, `~/staging`.
+- **Hidden** (bound to `/dev/null`): `~/.claude.json`, `~/.claude.json.backup`,
+  `~/.google_authenticator`, `~/.bash_history`, `~/.viminfo`, `~/.ssh/ticket_tunnel` and `.pub`,
+  `~/.ssh/authorized_keys`, and `TICKET_TOKEN_FILE` when it lies outside the hidden directories.
+- **Bound back in, read-write:** the sessions' `CLAUDE_CONFIG_DIR`
+  (`~/.ticket-channel/claude-worker-home` by default).
+- **Read-only:** `~/.local` (the `claude` binary), `~/.bun/bin`, `~/.gitconfig`, `~/.profile`,
+  `~/.bashrc`, `~/.zshrc`, `~/.config/systemd`, `~/ctc-runtime`.
+- **Namespaces:** own PID (a fresh `/proc`: the worker and its environment are out of sight), IPC,
+  UTS and cgroup; fresh `/dev`, empty `/tmp`, `/var/tmp`, `/dev/shm` and `/run/user` (no D-Bus or
+  systemd user socket). The session dies with the worker (`--die-with-parent`).
+- **Environment:** an allow-list: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TZ`,
+  `TERM`, `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, the proxy variables,
+  `NODE_EXTRA_CA_CERTS`, plus `CLAUDE_CONFIG_DIR`, `TMPDIR=/tmp` and `DISABLE_AUTOUPDATER=1`. No
+  `TICKET_*`, `SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR` or other token or key.
+
+Everything else in the home directory stays visible and writable (other checkouts, `~/.ssh` keys
+other than the ones above, ...). Check what a session sees on each VM with the staging step
+([deploy/staging/README.md](../staging/README.md#claude-session-sandbox)).
+
+**Prerequisite: the AppArmor profile for bwrap.** Ubuntu 24.04 sets
+`kernel.apparmor_restrict_unprivileged_userns=1`, so an unconfined program may not create the user
+namespace bwrap needs. bwrap works only with a local profile `/etc/apparmor.d/bwrap` that allows
+`userns` for `/usr/bin/bwrap` (the one the Codex sandbox already uses); a copy of bwrap elsewhere fails
+with `setting up uid map: Permission denied`. systemd's own sandboxing of user units
+(`PrivateUsers=`, `ProtectHome=`, ...) fails silently for the same reason, so the units do not use it.
+Check, as `ubuntu`:
+
+```sh
+ls -l /usr/bin/bwrap /etc/apparmor.d/bwrap
+bwrap --bind / / --unshare-pid --proc /proc -- true; echo "exit $?"   # must print exit 0
+```
+
+If the profile is missing, install it as root (`/etc/apparmor.d/bwrap`, then
+`apparmor_parser -r /etc/apparmor.d/bwrap`) before deploying the worker:
+
+```
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/bwrap>
+}
+```
+
+**Preflight and exit 5.** At start the worker runs the real sandbox around a small probe (exit codes
+only) and checks that the hidden paths are empty, the kept ones readable, the config dir writable and
+the environment filtered. When that fails it logs the reason and exits **5**
+(`EXIT_SANDBOX_UNAVAILABLE`). The unit does not retry it (`RestartPreventExitStatus=3 4 5`): fix bwrap
+or the profile, then `systemctl --user start` the instance.
+
+**`--no-sandbox`.** `TICKET_CLAUDE_SANDBOX=off` in the actor's env file (the launcher passes it
+through; any value other than `on` or `off` exits 2), or `--no-sandbox` on the worker's command line,
+runs sessions without the sandbox, as before Goal 11. Sessions then see the whole home directory,
+including the other agents' logins. Use it only to get a worker back while bwrap is being fixed, and
+remove it afterwards.
+
 ## Plugin files
 
 `channel.py` imports `statusline.py`, `oauth.py` and `quota_probe.py` from its own directory. A
@@ -241,6 +310,7 @@ resolve from the launcher's starting directory, so use absolute paths in the env
 | `TICKET_RUNTIME` | All | Checkout containing the Bun scripts. Defaults to `$HOME/ctc-runtime` |
 | `TICKET_TIMEOUT` | All | Optional ticket timeout in seconds, passed as `--timeout` |
 | `CLAUDE_CODE_OAUTH_TOKEN` | Claude | Required: the existing login's OAuth token (or `ANTHROPIC_API_KEY` for an API key) |
+| `TICKET_CLAUDE_SANDBOX` | Claude | Optional, `on` (default) or `off`: runs sessions without the bubblewrap sandbox ([Claude session sandbox](#claude-session-sandbox-goal-11-b)) |
 | `TICKET_CODEX_SANDBOX` | Codex | Optional sandbox choice consumed by `codex-worker` |
 | `TICKET_AGENT_PROFILE` | Gemini | Agent profile, `agy` by default or `gemini` |
 | `TICKET_AGENT_CMD` | Gemini | Optional adapter command override. Passed through as one environment value |
@@ -261,6 +331,8 @@ the adapter, which stops cleanly within the unit's 30 s `TimeoutStopSec`.
 - **Exit 3** (the operator reset the pin) and **exit 4** (pinned by another session) are not retried
   (`RestartPreventExitStatus=3 4`). Resolve the pin on the dashboard, then
   `systemctl --user start` the instance.
+- **Exit 5** (Claude worker only: the session sandbox is on but bwrap does not work) is not retried
+  either (`RestartPreventExitStatus=3 4 5`). See [Claude session sandbox](#claude-session-sandbox-goal-11-b).
 - `KillMode=mixed`: SIGTERM goes to the adapter only; whatever is left after 30 s is killed.
 
 ## Cut over one actor

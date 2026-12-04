@@ -15,7 +15,7 @@ const unreadableToken = join(fixture, "unreadable token file");
 const tokenMarker = "fixture-content-that-must-stay-in-the-file";
 const envKeys = [
   "TICKET_ACTOR", "TICKET_BROKER", "TICKET_TOKEN_FILE", "TICKET_CWD", "TICKET_COORDINATOR", "TICKET_RUNTIME",
-  "TICKET_TIMEOUT", "TICKET_CODEX_SANDBOX", "TICKET_AGENT_PROFILE", "TICKET_AGENT_CMD", "TICKET_AGENT_USAGE_SECONDS",
+  "TICKET_TIMEOUT", "TICKET_CODEX_SANDBOX", "TICKET_CLAUDE_SANDBOX", "TICKET_AGENT_PROFILE", "TICKET_AGENT_CMD", "TICKET_AGENT_USAGE_SECONDS",
 ] as const;
 
 beforeAll(() => {
@@ -84,7 +84,7 @@ for (const launcher of Object.keys(command) as Launcher[]) {
     });
 
     test("uses argument 1, preserves overrides and passes the timeout flag", async () => {
-      const options: Record<string, string> = launcher === "ticket-claude-worker" ? {}
+      const options: Record<string, string> = launcher === "ticket-claude-worker" ? { TICKET_CLAUDE_SANDBOX: "off" }
         : launcher === "ticket-codex" ? { TICKET_CODEX_SANDBOX: "workspace" }
         : { TICKET_AGENT_PROFILE: "gemini", TICKET_AGENT_CMD: 'fixture-agent --label "a b"', TICKET_AGENT_USAGE_SECONDS: "73" };
       const result = await run(launcher, {
@@ -141,6 +141,15 @@ for (const launcher of Object.keys(command) as Launcher[]) {
         expect(missing.error).toContain("CLAUDE_CODE_OAUTH_TOKEN is required");
         const apiKey = await run(launcher, { ...env, ANTHROPIC_API_KEY: claudeToken });
         expect(apiKey.code).toBe(0);
+      });
+
+      test("exits 2 when TICKET_CLAUDE_SANDBOX is neither on nor off", async () => {
+        const result = await run(launcher, { ...baseEnv(launcher), TICKET_CLAUDE_SANDBOX: "fixture-bad" });
+        expect(result.code).toBe(2);
+        expect(result.out).toBe("");
+        expect(result.error).toContain("TICKET_CLAUDE_SANDBOX must be on or off");
+        expect(result.error).not.toContain("fixture-bad");
+        expect((await run(launcher, { ...baseEnv(launcher), TICKET_CLAUDE_SANDBOX: "on" })).values["env:TICKET_CLAUDE_SANDBOX"]).toBe("on");
       });
     }
 

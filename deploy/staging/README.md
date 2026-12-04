@@ -93,3 +93,34 @@ usage was wrong. Timeouts: `STAGING_ONLINE_SECONDS` (120), `STAGING_TICKET_SECON
   changes `~/.claude`, `~/.codex` or the agy settings.
 - It never passes a `TICKET_*` variable from your shell to the broker or the adapter.
 - It never prints a token, a key or a database URL.
+
+## Claude session sandbox
+
+`sandbox-check.ts` is the staging step for the Claude worker's session sandbox (Goal 11 b,
+`ts/claude-sandbox.ts`, [deploy/systemd/README.md](../systemd/README.md#claude-session-sandbox-goal-11-b)).
+Run it on each worker VM, as the account the unit runs as, before deploying a worker with the sandbox:
+
+```sh
+cd ~/ctc-runtime
+bun deploy/staging/sandbox-check.ts --cwd /absolute/project/dir \
+    [--state-dir DIR] [--claude-home DIR] [--token-file FILE] [--hide PATH]... [--bwrap PATH]
+```
+
+Defaults follow the worker: `--cwd` `$TICKET_CWD` (else the current directory), `--state-dir`
+`~/.ticket-channel`, `--claude-home` `<state-dir>/claude-worker-home` (it must exist: start the worker
+once, or pass it), `--token-file` `$TICKET_TOKEN_FILE`.
+
+1. `INFO:` the bwrap version, whether `/etc/apparmor.d/bwrap` exists and
+   `kernel.apparmor_restrict_unprivileged_userns`.
+2. `PASS:`/`FAIL:` the worker's own preflight. On `FAIL` the worker would exit 5; the reason names the
+   path or bwrap's error (for example `setting up uid map: Permission denied` without the profile).
+3. The layout: hidden directories and files, the config dir bound back in, the read-only paths.
+4. **What a session can see**, from inside the real sandbox: each entry of `~`, `~/.config`,
+   `~/.cache`, `~/.ssh`, `~/.local/share`, `/run/user` and `/tmp` with its access (`empty`,
+   `hidden (/dev/null)`, `read-only`, `read-write`, `unopenable`), the number of processes in `/proc`
+   and the names of the environment variables.
+
+It prints names and access modes only: never a file's contents or an environment value. It writes
+nothing. Review the `read-write` and `read-only` entries: anything private there (a key in `~/.ssh`,
+a backup of `~/.claude.json`, a database URL) is visible to every session. Exit status: 0 when the
+sandbox works, 1 when it does not, 2 on a usage error.

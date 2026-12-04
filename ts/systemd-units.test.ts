@@ -32,7 +32,8 @@ test.each(["codex", "claude-worker", "gemini"])("ticket-%s user service configur
     Type: "exec",
     Restart: "on-failure",
     RestartSec: "10",
-    RestartPreventExitStatus: "3 4",
+    // The Claude worker also exits 5 when its session sandbox is unavailable (ts/claude-sandbox.ts).
+    RestartPreventExitStatus: kind === "claude-worker" ? "3 4 5" : "3 4",
     KillMode: "mixed",
     KillSignal: "SIGTERM",
     TimeoutStopSec: "30",
