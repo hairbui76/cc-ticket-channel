@@ -1,7 +1,7 @@
 // channel.py (Claude Code watcher) against the fake broker: headers, operator messages and notes,
 // and the reply tool. Set TICKET_PYTHON to a Python with requirements.txt installed to skip uv.
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
@@ -861,5 +861,129 @@ describe("Claude model configuration", () => {
       current: { model: "opus", effort: "high" }, applied_request_id: null,
     });
     expect(file.backups()).toEqual([]);
+  }, 15000);
+});
+
+describe("Claude token reporting", () => {
+  type TokenPost = { body: Json; session: string | null; actor: string | null; client: string | null; at: number };
+
+  function source(history = false) {
+    const dir = mkdtempSync(join(tmpdir(), "claude-token-test-"));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const session = "fixture-session";
+    const path = join(dir, `${session}.jsonl`);
+    const handoff = join(dir, "status.json");
+    const state = join(dir, "tokens-state");
+    const requests: TokenPost[] = [];
+    const env = { TICKET_TOKENS_SOURCE: handoff, TICKET_TOKENS_STATE: state, TICKET_TOKENS_INTERVAL: "0.05",
+      ANTHROPIC_API_KEY: undefined };
+    const append = (id: string, output: number, stop_reason: string | null = "end_turn") =>
+      appendFileSync(path, JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(),
+        sessionId: session, isSidechain: false, message: { id, model: "claude-sonnet-4-6", stop_reason,
+          usage: { input_tokens: 7, cache_read_input_tokens: 3, cache_creation_input_tokens: 2, output_tokens: output } } }) + "\n");
+    writeFileSync(path, "");
+    if (history) append("before-watcher", 1);
+    const report = (billing: "subscription" | "api_key", cost_usd?: number) =>
+      writeFileSync(handoff, JSON.stringify({ session, path, billing, cost_usd, at: new Date().toISOString() }));
+    report("subscription");
+    return {
+      env, requests, state, append, report,
+      prepare(broker: FakeBroker, response?: (post: TokenPost, count: number) => Response) {
+        broker.server.reload({ routes: { "/v1/tokens": { POST: async request => {
+          const post = { body: await request.json() as Json, session: request.headers.get("x-ticket-session"),
+            actor: request.headers.get("x-ticket-actor"), client: request.headers.get("x-ticket-client"), at: performance.now() };
+          requests.push(post);
+          return response?.(post, requests.length) ??
+            Response.json({ accepted: post.body.events.length, duplicates: 0, unattributed: post.body.events.length });
+        } } } });
+      },
+    };
+  }
+
+  async function until(predicate: () => boolean) {
+    const deadline = performance.now() + 6000;
+    while (!predicate()) {
+      if (performance.now() >= deadline) throw new Error("Timed out waiting for token reporting");
+      await Bun.sleep(20);
+    }
+  }
+
+  test("an API-key coordinator backfills final usage with the authenticated session headers", async () => {
+    const file = source(true);
+    file.report("api_key", 0.1);
+    const { broker } = await launch("master", { env: { ...file.env, ANTHROPIC_API_KEY: "fixture-only",
+      TICKET_TOKENS_BACKFILL: "1" }, prepare: broker => {
+      broker.me = { json: { actor: "master", coordinator: "master", label: "master", role: "coordinator" } };
+      file.prepare(broker);
+    } });
+    await until(() => file.requests.length === 1);
+    const { body, session, actor, client } = file.requests[0];
+    expect([actor, client, session]).toEqual(["master", "claude-channel", broker.upgrades[0]["x-ticket-session"]]);
+    expect(body).toEqual({ billing: "api_key", cost_source: "client", events: [{
+      key: "fixture-session:before-watcher", at: expect.any(String), model: "claude-sonnet-4-6",
+      input: 7, cached_input: 3, cache_creation: 2, output: 1, reasoning: null,
+    }] });
+    file.report("api_key", 0.123456);
+    await until(() => file.requests.length === 2);
+    expect(file.requests[1].body).toEqual({ billing: "api_key", cost_source: "client", events: [{
+      key: "fixture-session:cost:123456", at: expect.any(String), model: null, cost_usd: 0.023456,
+      input: null, cached_input: null, cache_creation: null, output: null, reasoning: null,
+    }] });
+  }, 15000);
+
+  test("a subscription worker starts at the end and resumes after a WebSocket reconnect", async () => {
+    const file = source(true);
+    file.report("subscription", 0.1);
+    const { broker } = await launch("B", { env: file.env, prepare: file.prepare });
+    await until(() => existsSync(file.state));
+    expect(file.requests).toEqual([]);
+    file.append("new-message", 1, null);
+    await Bun.sleep(180);
+    expect(file.requests).toEqual([]);
+    file.append("new-message", 9);
+    await until(() => file.requests.length === 1);
+    expect(file.requests[0].body).toMatchObject({ billing: "subscription", cost_source: null,
+      events: [{ key: "fixture-session:new-message", output: 9 }] });
+    file.report("subscription", 0.4);
+    await until(() => readFileSync(file.state, "utf8").includes("fixture-session:new-message"));
+    broker.closeAll(1001, "reconnect fixture");
+    await until(() => broker.upgrades.length === 2 && broker.connections.length === 1);
+    file.append("new-message", 9);
+    file.append("after-reconnect", 8);
+    await until(() => file.requests.length === 2);
+    expect(file.requests[1].body.events).toMatchObject([{ key: "fixture-session:after-reconnect", output: 8 }]);
+    expect(file.requests[0].session).toBe(file.requests[1].session);
+  }, 15000);
+
+  test("a POST retry preserves its keys and accepts an idempotent duplicate acknowledgement", async () => {
+    const file = source();
+    await launch("B", { env: file.env, prepare: broker => file.prepare(broker, (_, count) => count === 1
+      ? Response.json({ error: "fixture failure" }, { status: 503 })
+      : Response.json({ accepted: 0, duplicates: 1, unattributed: 0 })) });
+    await until(() => existsSync(file.state));
+    const before = readFileSync(file.state, "utf8");
+    file.append("retry-message", 9);
+    await until(() => file.requests.length === 1);
+    expect(readFileSync(file.state, "utf8")).toBe(before);
+    await until(() => file.requests.length === 2);
+    expect(file.requests[1].body).toEqual(file.requests[0].body);
+    expect(file.requests[1].at - file.requests[0].at).toBeGreaterThanOrEqual(950);
+    await until(() => readFileSync(file.state, "utf8").includes("fixture-session:retry-message"));
+  }, 15000);
+
+  test.each(["session_reset", "session_rejected"])("stops posting tokens after %s", async event => {
+    const file = source();
+    const watcher = await launch("B", { env: file.env, prepare: broker => file.prepare(broker, () =>
+      event === "session_rejected"
+        ? Response.json({ error: "B is pinned to another session" }, { status: 409 })
+        : Response.json({ accepted: 1, duplicates: 0, unattributed: 1 })) });
+    await until(() => existsSync(file.state));
+    file.append("before-reset", 9);
+    await until(() => file.requests.length === 1);
+    if (event === "session_reset") watcher.broker.closeAll(4000, "fixture reset");
+    expect((await watcher.notification()).meta.event).toBe(event);
+    file.append("after-reset", 18);
+    await Bun.sleep(1100);
+    expect(file.requests).toHaveLength(1);
   }, 15000);
 });

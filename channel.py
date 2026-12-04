@@ -1,6 +1,14 @@
-"""Claude Code stdio MCP channel. The broker key belongs to this watcher only."""
+"""Claude Code stdio MCP channel. The broker key belongs to this watcher only.
+
+Token reporting starts at the end of the first observed transcript. Set
+TICKET_TOKENS_BACKFILL=1 before the first run to include its history; message
+keys make retry/backfill idempotent. A new owned session starts at byte zero.
+TICKET_TOKENS_STATE and TICKET_TOKENS_SOURCE override the per-actor checkpoint
+and the status-line metadata handoff respectively.
+"""
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -8,8 +16,9 @@ import stat
 import sys
 import tempfile
 import uuid
-from contextlib import AsyncExitStack, suppress
-from datetime import datetime, timezone
+from contextlib import AsyncExitStack, contextmanager, suppress
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -21,6 +30,7 @@ from mcp.shared.message import SessionMessage
 
 from oauth import TokenSource, load_config
 from quota_probe import QuotaProbe
+from statusline import TOKEN_FIELDS, TOKEN_SESSION, token_counts, token_source_path, write as write_json
 
 ID = {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"}
 ACTOR_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -556,6 +566,383 @@ def update_claude_settings(path, model, effort):
     raise ValueError("settings changed twice while applying the request")
 
 
+TOKEN_MAX_QUEUE = 5000
+TOKEN_MAX_BATCH = 500
+TOKEN_MAX_BODY = 256 * 1024
+TOKEN_EVENT_KEY = re.compile(r"[\x20-\x7e]{1,200}")
+
+
+def token_timestamp(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if stamp.tzinfo is not None and stamp <= datetime.now(timezone.utc) + timedelta(minutes=10):
+            return stamp.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    except (OverflowError, ValueError):
+        pass
+    return None
+
+
+def token_model(value):
+    return value if config_string(value) else None
+
+
+def transcript_token_events(file, session):
+    """Yield complete-line offsets and finalized message snapshots from the verified JSONL shape."""
+    while line := file.readline():
+        if not line.endswith(b"\n"):
+            break
+        offset = file.tell()
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            yield offset, None
+            continue
+        event = None
+        if (isinstance(row, dict) and row.get("type") == "assistant" and not row.get("isApiErrorMessage")
+                and row.get("sessionId") in (None, session)):
+            message = row.get("message")
+            if isinstance(message, dict) and message.get("stop_reason") and isinstance(message.get("id"), str):
+                key = f"{session}:{message['id']}"
+                at = token_timestamp(row.get("timestamp"))
+                usage = message.get("usage")
+                counts = token_counts(usage)
+                if at and message["id"] and TOKEN_EVENT_KEY.fullmatch(key) and counts:
+                    event = {"key": key, "at": at, "model": token_model(message.get("model")),
+                             **counts, "reasoning": None}
+                    split = usage.get("cache_creation")
+                    one_hour = split.get("ephemeral_1h_input_tokens") if isinstance(split, dict) else None
+                    cache_creation = counts["cache_creation"]
+                    if type(one_hour) is int and cache_creation is not None and 0 <= one_hour <= cache_creation:
+                        event["cache_creation_1h"] = one_hour
+        yield offset, event
+
+
+@contextmanager
+def open_transcript(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("transcript is not a regular file")
+        yield file, info
+
+
+def cursor_digest(file, offset):
+    file.seek(max(0, offset - 256))
+    return hashlib.sha256(file.read(min(256, offset))).hexdigest()
+
+
+def transcript_files(path, session):
+    yield path
+    folder = path.parent / session / "subagents"
+    if not folder.is_symlink():
+        yield from sorted(folder.rglob("agent-*.jsonl"))
+
+
+def cumulative_token_counts(value):
+    if not isinstance(value, dict):
+        return None
+    counts = {name: value.get(name) for name in TOKEN_FIELDS}
+    if any(count is not None and (type(count) is not int or not 0 <= count <= 2**53 - 1)
+           for count in counts.values()):
+        return None
+    return counts if any(count is not None for count in counts.values()) else None
+
+
+def cost_micros(value):
+    if type(value) not in (float, int):
+        return None
+    amount = Decimal(str(value))
+    if not amount.is_finite() or not 0 <= amount <= Decimal(2**53 - 1) / 1_000_000:
+        return None
+    return int((amount * 1_000_000).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+class ClaudeTokenTail:
+    """The queue keeps retries in memory; committed cursors and accepted keys survive restarts."""
+
+    def __init__(self, path, backfill=False, warn=lambda _: None):
+        self.path = path
+        self.backfill = backfill
+        self.warn = warn
+        try:
+            self.state = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            self.state = {"version": 1, "active": None, "sessions": {}}
+        sessions = self.state.get("sessions") if isinstance(self.state, dict) else None
+        if not isinstance(sessions, dict) or self.state.get("version") != 1:
+            raise ValueError("invalid token checkpoint")
+        if any(not isinstance(record, dict) or not isinstance(record.get("files"), dict)
+               or not isinstance(record.get("seen"), list) for record in sessions.values()):
+            raise ValueError("invalid token checkpoint")
+        self.files = {session: dict(record["files"]) for session, record in sessions.items()}
+        self.seen = {session: set(record["seen"]) for session, record in sessions.items()}
+        self.hints = {}
+        self.pending = {}
+        self.inflight = None
+        self.frozen = set()
+        self.dropped = 0
+
+    def persist(self):
+        write_json(self.path, self.state, durable=True)
+
+    def enqueue(self, session, billing, event):
+        key = event["key"]
+        if key in self.seen[session] or key in self.frozen:
+            return
+        if key not in self.pending and len(self.pending) >= TOKEN_MAX_QUEUE:
+            oldest = next(iter(self.pending))
+            origin, _, _ = self.pending.pop(oldest)
+            self.seen[origin].add(oldest)
+            self.settle_event(origin, oldest)
+            self.frozen.discard(oldest)
+            if self.inflight and oldest in self.inflight[0]:
+                self.inflight = None
+            self.dropped += 1
+        self.pending[key] = (session, billing, event)
+
+    def collect(self, hint):
+        if not isinstance(hint, dict):
+            return
+        session = hint.get("session")
+        if not isinstance(session, str) or not TOKEN_SESSION.fullmatch(session):
+            return
+        path = hint.get("path")
+        path = Path(path) if isinstance(path, str) and path else None
+        if path is not None and (not path.is_absolute() or path.name != f"{session}.jsonl"):
+            return
+        billing = hint.get("billing")
+        billing = billing if billing in ("api_key", "subscription") else None
+        micros = cost_micros(hint.get("cost_usd")) if billing == "api_key" else None
+        record = self.bind_session(session, path, hint, micros)
+        if record is None:
+            return
+        self.hints[session] = (path, billing)
+        if micros is not None or record.get("cost", {}).get("pending"):
+            self.scan_cost(session, micros, hint.get("at"))
+        if record["source"] == "statusline":
+            self.scan_fallback(session, billing, hint)
+        records = self.state["sessions"]
+        # Drain owned files from before /clear too, including late subagent output.
+        for own_session, (root, own_billing) in self.hints.items():
+            if root and records[own_session]["source"] == "transcript":
+                for current in transcript_files(root, own_session):
+                    self.scan_file(own_session, own_billing, current)
+        if self.dropped:
+            self.warn(f"token queue full; dropped {self.dropped} oldest events")
+            self.dropped = 0
+
+    def bind_session(self, session, path, hint, micros):
+        records = self.state["sessions"]
+        previous = records.get(session)
+        if previous and previous["source"]:
+            return previous
+        initial = previous["skip_history"] if previous else self.state["active"] is None and not self.backfill
+        cumulative = cumulative_token_counts(hint.get("cumulative"))
+        source = None
+        files = {}
+        if path:
+            try:
+                with open_transcript(path):
+                    source = "transcript"
+            except OSError:
+                pass
+        if source == "transcript" and initial:
+            baseline = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+            for current in transcript_files(path, session):
+                try:
+                    with open_transcript(current) as (file, info):
+                        files[str(current)] = {"inode": [info.st_dev, info.st_ino], "offset": info.st_size,
+                                               "last_key": None, "digest": cursor_digest(file, info.st_size),
+                                               "baseline": baseline}
+                except OSError:
+                    continue
+        if source is None and cumulative is not None:
+            source = "statusline"
+        if source is None:
+            if previous:
+                return previous
+            if micros is None:
+                return None
+        totals = cumulative if source == "statusline" and initial else None
+        record = {**(previous or {}), "source": source, "files": files, "skip_history": initial,
+                  "seen": previous["seen"] if previous else [], "totals": totals}
+        if micros is not None and "cost" not in record:
+            record["cost"] = {"micros": micros, "epoch": 0}
+        active = self.state["active"]
+        records[session] = record
+        self.state["active"] = session
+        try:
+            # Establish the source, no-backfill offset and spend baseline before sending.
+            self.persist()
+        except OSError:
+            if previous is None:
+                del records[session]
+            else:
+                records[session] = previous
+            self.state["active"] = active
+            raise
+        self.files[session] = dict(files)
+        self.seen[session] = set(record["seen"])
+        return record
+
+    def scan_cost(self, session, micros, timestamp):
+        record = self.state["sessions"][session]
+        cost = record.get("cost")
+        if cost is None:
+            if micros is not None:
+                record["cost"] = {"micros": micros, "epoch": 0}
+                try:
+                    self.persist()
+                except OSError:
+                    del record["cost"]
+                    raise
+            return
+        if sample := cost.get("pending"):
+            self.enqueue(session, "api_key", sample["event"])
+            return
+        if micros is None or micros == cost["micros"]:
+            return
+        if micros < cost["micros"]:
+            record["cost"] = {"micros": micros, "epoch": cost["epoch"] + 1}
+            try:
+                self.persist()
+            except OSError:
+                record["cost"] = cost
+                raise
+            return
+        at = token_timestamp(timestamp)
+        if at is None:
+            return
+        marker = f"{cost['epoch']}:{micros}" if cost["epoch"] else str(micros)
+        event = {"key": f"{session}:cost:{marker}", "at": at, "model": None,
+                 **dict.fromkeys(TOKEN_FIELDS), "reasoning": None, "cost_usd": (micros - cost["micros"]) / 1_000_000}
+        cost["pending"] = {"micros": micros, "event": event}
+        try:
+            # The cumulative value can change before a restart, so persist the pending sample.
+            self.persist()
+        except OSError:
+            del cost["pending"]
+            raise
+        self.enqueue(session, "api_key", event)
+
+    def scan_file(self, session, billing, path):
+        cursors = self.files[session]
+        previous = cursors.get(str(path))
+        if previous is None:
+            # A resumed transcript can move with its project. A matching prefix carries the
+            # old byte cursor, including the no-backfill boundary for historically skipped rows.
+            previous = max((cursor for name, cursor in cursors.items() if Path(name).name == path.name),
+                           key=lambda cursor: cursor["offset"], default={})
+        offset = previous.get("offset", 0)
+        baseline = previous.get("baseline")
+        last_key = previous.get("last_key")
+        try:
+            with open_transcript(path) as (file, info):
+                inode = [info.st_dev, info.st_ino]
+                if cursors.get(str(path)) is previous and inode == previous["inode"] and info.st_size == offset:
+                    return
+                replay = bool(offset and (info.st_size < offset or
+                              inode != previous.get("inode") and cursor_digest(file, offset) != previous.get("digest")))
+                if replay:
+                    offset = 0
+                file.seek(offset)
+                for end, event in transcript_token_events(file, session):
+                    offset = end
+                    if event and (not replay or not baseline or event["at"] >= baseline):
+                        last_key = event["key"]
+                        self.enqueue(session, billing, event)
+                self.files[session][str(path)] = {"inode": inode, "offset": offset, "last_key": last_key,
+                                                  "digest": cursor_digest(file, offset), "baseline": baseline}
+        except OSError:
+            return
+
+    def scan_fallback(self, session, billing, hint):
+        record = self.state["sessions"][session]
+        if sample := record.get("pending"):
+            self.enqueue(session, sample["billing"], sample["event"])
+            return
+        totals = cumulative_token_counts(hint.get("cumulative"))
+        at = token_timestamp(hint.get("at"))
+        if totals is None or at is None:
+            return
+        past = record["totals"]
+        if past and any((past.get(name) is None) != (value is None) or value is not None and past[name] > value
+                        for name, value in totals.items()):
+            return
+        counts = {name: None if value is None else value - (past[name] if past else 0)
+                  for name, value in totals.items()}
+        if any(count for count in counts.values()):
+            total = sum(value or 0 for value in totals.values())
+            event = {"key": f"{session}:sl:{total}", "at": at,
+                     "model": token_model(hint.get("model")), **counts, "reasoning": None}
+            record["pending"] = {"totals": totals, "event": event, "billing": billing}
+            try:
+                # A newer cumulative sample may replace the source file before we can retry.
+                self.persist()
+            except OSError:
+                del record["pending"]
+                raise
+            self.enqueue(session, billing, event)
+
+    def settle_event(self, session, key):
+        record = self.state["sessions"][session]
+        if (sample := record.get("pending")) and sample["event"]["key"] == key:
+            record["totals"] = sample["totals"]
+            del record["pending"]
+        cost = record.get("cost", {})
+        if (sample := cost.get("pending")) and sample["event"]["key"] == key:
+            cost["micros"] = sample["micros"]
+            del cost["pending"]
+
+    def cost_source(self, session, billing):
+        return "client" if billing == "api_key" and "cost" in self.state["sessions"][session] else None
+
+    def batch(self):
+        if self.inflight:
+            return self.inflight
+        if not self.pending:
+            return None
+        session, billing, _ = next(iter(self.pending.values()))
+        source = self.cost_source(session, billing)
+        prefix = json.dumps({"billing": billing, "cost_source": source}, separators=(",", ":"))
+        payload = bytearray(prefix[:-1].encode() + b',"events":[')
+        keys = []
+        for key, (candidate, candidate_billing, event) in self.pending.items():
+            if (candidate_billing != billing or self.cost_source(candidate, candidate_billing) != source
+                    or len(keys) == TOKEN_MAX_BATCH):
+                break
+            encoded = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if len(payload) + bool(keys) + len(encoded) + 2 > TOKEN_MAX_BODY:
+                break
+            if keys:
+                payload.extend(b",")
+            payload.extend(encoded)
+            keys.append(key)
+        if keys:
+            self.frozen.update(keys)
+            self.inflight = (keys, bytes(payload) + b"]}")
+        return self.inflight
+
+    def acknowledge(self, keys):
+        for key in keys:
+            session, _, _ = self.pending[key]
+            self.seen[session].add(key)
+            self.settle_event(session, key)
+        # While a batch remains, the preceding byte offsets still cover its unacknowledged events.
+        # Persist accepted keys now to avoid resending an acknowledged prefix after a restart.
+        checkpoint = len(keys) == len(self.pending)
+        for session, record in self.state["sessions"].items():
+            record["seen"] = sorted(self.seen[session])
+            if checkpoint:
+                record["files"] = dict(self.files[session])
+        self.persist()
+        for key in keys:
+            self.pending.pop(key)
+        self.frozen.difference_update(keys)
+        self.inflight = None
+
 async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
     timeout = aiohttp.ClientTimeout(total=15)
     async with AsyncExitStack() as stack:
@@ -614,6 +1001,72 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                 notification = types.JSONRPCNotification(jsonrpc="2.0", method="notifications/claude/channel", params=params)
                 with suppress(Exception):
                     await ended["output"].send(SessionMessage(types.JSONRPCMessage(notification)))
+
+        # Only a live, still-pinned WebSocket session may send tokens.
+        token_socket = None
+        token_source = token_source_path()
+        token_state = Path(os.getenv("TICKET_TOKENS_STATE") or
+                           Path.home() / ".ticket-channel" / f"{actor}.tokens-state").expanduser()
+
+        def tokens_online():
+            return token_socket is not None and not token_socket.closed and not ended["tool_error"]
+
+        async def token_loop():
+            interval = usage_seconds(os.getenv("TICKET_TOKENS_INTERVAL") or "2")
+            backfill = os.getenv("TICKET_TOKENS_BACKFILL") == "1"
+            tail = None
+            retry_at, delay, last_problem = 0, 1, None
+            clock = asyncio.get_running_loop().time
+
+            def warn(message):
+                print(f"[ticket-channel] tokens: {message}", file=sys.stderr, flush=True)
+
+            while not ended["tool_error"]:
+                if tokens_online():
+                    try:
+                        if tail is None:
+                            tail = ClaudeTokenTail(token_state, backfill, warn)
+                        try:
+                            hint = json.loads(token_source.read_bytes())
+                        except FileNotFoundError:
+                            hint = None
+                        if isinstance(hint, dict) and "ANTHROPIC_API_KEY" in os.environ:
+                            hint["billing"] = "api_key"
+                        tail.collect(hint)
+                        while tokens_online() and clock() >= retry_at and (batch := tail.batch()):
+                            keys, payload = batch
+                            credential = await tokens.get() if tokens else key
+                            if not tokens_online():
+                                break
+                            async with http.post(f"{base}/v1/tokens", data=payload, allow_redirects=False,
+                                                 headers={**headers(credential), "Content-Type": "application/json"}) as response:
+                                if response.status == 401 and tokens:
+                                    tokens.invalidate(credential)
+                                if response.status == 409 and response.content_type == "application/json":
+                                    data = await response.json()
+                                    error = str(data.get("error", "")) if isinstance(data, dict) else ""
+                                    if PINNED in error:
+                                        await end_session(False, error)
+                                        return
+                                if not 200 <= response.status < 300:
+                                    raise ValueError(f"broker answered HTTP {response.status}")
+                                data = await response.json()
+                                if (not isinstance(data, dict) or
+                                        any(type(data.get(field)) is not int or data[field] < 0
+                                            for field in ("accepted", "duplicates", "unattributed")) or
+                                        data["accepted"] + data["duplicates"] != len(keys)):
+                                    raise ValueError("broker returned an incomplete token acknowledgement")
+                                tail.acknowledge(keys)
+                                retry_at, delay, last_problem = 0, 1, None
+                    except (aiohttp.ClientError, TimeoutError, OSError, ValueError, TypeError, KeyError) as exc:
+                        problem = str(exc) if isinstance(exc, ValueError) and str(exc).startswith("broker ") else type(exc).__name__
+                        if problem != last_problem:
+                            warn(f"{problem}; will retry")
+                            last_problem = problem
+                        if clock() >= retry_at:
+                            retry_at = clock() + delay
+                            delay = min(delay * 2, 60)
+                await asyncio.sleep(interval)
 
         async def pinned_elsewhere(token):
             """Asks the broker once whether this session is pinned out; returns its error or None."""
@@ -846,6 +1299,7 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                 return [types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))]
 
         async def listen(output):
+            nonlocal token_socket
             await ready.wait()
             ended["output"] = output
             retry = 1
@@ -856,6 +1310,7 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                     # A dedicated broker hostname should route directly to this endpoint.
                     async with http.ws_connect(f"{base}/v1/events", heartbeat=20, headers=upgrade_headers(token)) as ws:
                         retry = 1
+                        token_socket = ws
                         model_state["connection"] += 1
                         connected.set()
                         async for message in ws:
@@ -900,12 +1355,14 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                     print(f"[ticket-channel] watcher disconnected: {type(exc).__name__} "
                           f"(status={getattr(exc, 'status', None)}); retry in {retry}s",
                           file=sys.stderr, flush=True)
+                token_socket = None
                 await asyncio.sleep(retry)
                 retry = min(retry * 2, 20)
 
         async with stdio_server() as (incoming, outgoing):
             listener = asyncio.create_task(listen(outgoing))
             reporter = asyncio.create_task(usage_loop())
+            token_reporter = asyncio.create_task(token_loop()) if token_source is not None else None
             refresher = asyncio.create_task(refresh_loop())
 
             async def probe_loop():
@@ -917,7 +1374,7 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                 opts = server.create_initialization_options(experimental_capabilities={"claude/channel": {}})
                 await server.run(incoming, outgoing, opts)
             finally:
-                for task in (listener, reporter, refresher, prober):
+                for task in (listener, reporter, refresher, prober, token_reporter):
                     if task is None:
                         continue
                     task.cancel()
