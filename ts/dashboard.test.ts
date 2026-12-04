@@ -78,9 +78,10 @@ function expectEvent(event: Json) {
 }
 function expectUsage(usage: Json) {
   expect(Object.keys(usage).sort()).toEqual(["observed_at", "plan", "received_at", "source", "spend", "tokens", "windows"]);
-  expect(["claude-statusline", "codex-app-server"]).toContain(usage.source);
+  expect(["claude-statusline", "codex-app-server", "gemini"]).toContain(usage.source);
   for (const w of usage.windows) {
-    expect(Object.keys(w).sort()).toEqual(["id", "label", "resets_at", "used_percent", "window_minutes"]);
+    expect(Object.keys(w).sort()).toEqual(["id", "label", ...(w.limiting === undefined ? [] : ["limiting"]), "resets_at", "used_percent", "window_minutes"]);
+    if (w.limiting !== undefined) expect(typeof w.limiting).toBe("boolean");
     expect(w.used_percent >= 0 && w.used_percent <= 100).toBe(true);
   }
   expect(iso(usage.observed_at) && iso(usage.received_at)).toBe(true);
@@ -286,10 +287,16 @@ describe("static UI", () => {
       const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
       return (hi + 0.05) / (lo + 0.05);
     };
-    for (const color of logic.TOKEN_PALETTE) {
-      expect(ratio(color, light.surface)).toBeGreaterThanOrEqual(3);
-      expect(ratio(color, dark.surface)).toBeGreaterThanOrEqual(3);
-    }
+    expect(logic.TOKEN_PALETTE).toEqual({
+      light: ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647", "#8a8a8a"],
+      dark: ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263", "#6f6f6f"],
+    });
+    expect(Math.min(...logic.TOKEN_PALETTE.dark.map((color: string) => ratio(color, dark.surface)))).toBeGreaterThanOrEqual(3);
+    // The legend and table provide the colour-independent view when a light fill is below 3:1.
+    expect(logic.TOKEN_PALETTE.light.filter((color: string) => ratio(color, light.surface) < 3))
+      .toEqual(["#f47230", "#00b894", "#f2a600", "#ee7fac"]);
+    expect(index).toContain('id="token-legend"');
+    expect(index).toMatch(/id="token-chart-details">\s*<summary>Show as table<\/summary>/);
     const pairs = [["ink", "page"], ["ink", "surface"], ["ink", "surface-2"], ["ink", "accent-soft"], ["ink-2", "page"],
       ["ink-2", "surface"], ["ink-2", "surface-2"], ["ink-2", "accent-soft"], ["accent", "surface"], ["accent", "page"],
       ["accent-ink", "accent"], ["danger", "surface"], ["danger", "danger-soft"], ["danger-ink", "danger"], ["ok", "ok-soft"],
@@ -389,7 +396,7 @@ describe("static UI", () => {
     expect(app).toMatch(/SEVERITY_WORDS\[level\]/);
     expect(app).toContain("SEVERITY_ICONS[level]");
     expect(app).toContain('role: "img", tabindex: 0, "aria-label": label');
-    expect(app).toContain("showUsageTooltip(event, element, meter, usage)");
+    expect(app).toContain("showUsageTooltip(event, element, meter, usage, inactive)");
     expect(app).toContain('h("p", { class: "usage-empty", text: "No usage reported yet" })');
     expect(app).toContain("`stale · updated ${relative(observedAt)}`");
     expect(rule(".stale .ring-fill")).toContain("stroke: var(--ink-2)");
@@ -647,10 +654,12 @@ describe("static UI", () => {
     expect(app).toContain("let accountsView = accountsViewChoice(readSetting(ACCOUNTS_VIEW_KEY));");
     expect(app).toContain("writeSetting(ACCOUNTS_VIEW_KEY, accountsView);");
     expect(app).toContain('container.replaceChildren(accountsView === "cards" ? cards : list,');
-    expect(app).toContain("usageBody(row.usage, 4, true)");
+    expect(app).toContain("usageBody(row.usage, Infinity, true)");
     // Auto-fill columns of 280 px or more, equal rows, a two-line head, compact meters sharing the width.
     expect(rule(".account-cards")).toContain("grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr))");
-    expect(rule(".account-cards")).toContain("grid-auto-rows: 1fr");
+    expect(rule(".account-cards")).toContain("grid-auto-flow: dense");
+    expect(css).toMatch(/@container \(min-width: 572px\) \{\s*\.account-cards \{ grid-auto-rows: 1fr; \}\s*\.account-card-wide \{ grid-column: span 2/);
+    expect(css).toContain(".account-card-wide .meters.compact { grid-template-columns: repeat(2, minmax(0, 1fr)); }");
     expect(rule(".account-chips")).toContain("flex-wrap: nowrap");
     expect(rule(".meters.compact")).toContain("grid-template-columns: repeat(auto-fit, minmax(76px, 1fr))");
     expect(rule(".account-card > .usage-updated")).toContain("margin: auto 0 0");
@@ -755,7 +764,6 @@ describe("static UI", () => {
     expect(app).toMatch(/api\("\/api\/notifications\/token", \{ method: "DELETE" \}\)/);
     expect(app).toMatch(/api\("\/api\/notifications\/settings", \{ method: "PUT", body: \{ settings \} \}\)/);
     expect(app).toMatch(/api\("\/api\/notifications\/pairing", \{ method: "POST" \}\)/);
-    expect(app).toMatch(/api\("\/api\/notifications\/test", \{ method: "POST" \}\)/);
     expect(app).not.toMatch(/innerHTML|console\./);
   });
 
@@ -795,13 +803,13 @@ describe("static UI", () => {
   test("logic.js: notification settings form serializes all events and enforces integer ranges", async () => {
     const { notificationSettingsFromForm, normalizeNotificationSettings } = await import(join(dashboard, "logic.js"));
     const fields = new URLSearchParams({ ticket_failed: "on", worker_offline: "on", long_running_minutes: "10080",
-      unacked_result_minutes: "1", worker_offline_minutes: "5", cooldown_minutes: "1440", max_per_minute: "60" });
+      unacked_result_minutes: "1", worker_offline_minutes: "5", cooldown_minutes: "1440", max_per_minute: "60", severity_error: "on" });
     expect(notificationSettingsFromForm(fields)).toEqual({
       events: {
         ticket_failed: { enabled: true }, operator_message: { enabled: false }, worker_availability: { enabled: false },
         assign_forced: { enabled: false }, long_running: { enabled: false, minutes: 10080 },
         unacked_result: { enabled: false, minutes: 1 }, worker_offline: { enabled: true, minutes: 5 },
-      }, cooldown_minutes: 1440, max_per_minute: 60,
+      }, severities: { error: true, warning: false, info: false }, cooldown_minutes: 1440, max_per_minute: 60,
     });
     for (const [key, badValue] of [["long_running_minutes", "10081"], ["unacked_result_minutes", "0"], ["worker_offline_minutes", "1.5"],
       ["cooldown_minutes", "1441"], ["max_per_minute", "61"], ["max_per_minute", ""]]) {
@@ -813,6 +821,25 @@ describe("static UI", () => {
       .toMatchObject({ events: { long_running: { enabled: false, minutes: 60 }, worker_offline: { enabled: true, minutes: 5 } },
         cooldown_minutes: 30, max_per_minute: 20 });
     expect(() => normalizeNotificationSettings({ max_per_minute: "2" })).toThrow(/whole number/);
+  });
+
+  test("notification severity muting and minimum mapping are explicit", async () => {
+    const { EVENT_SEVERITIES, NOTIFICATION_MINIMUMS, notificationEventMuted, acceptsNotificationSeverity } =
+      await import(join(dashboard, "logic.js"));
+    const switches = { info: false, warning: true, error: false };
+    expect(notificationEventMuted(EVENT_SEVERITIES.operator_message, switches)).toBe(true);
+    expect(notificationEventMuted(EVENT_SEVERITIES.worker_offline, switches)).toBe(true);
+    expect(notificationEventMuted(EVENT_SEVERITIES.worker_availability, switches)).toBe(false);
+    expect(notificationEventMuted([], switches)).toBe(false);
+    expect(NOTIFICATION_MINIMUMS).toEqual({ info: "All", warning: "Warning and above", error: "Errors only" });
+    expect(acceptsNotificationSeverity("warning", "info")).toBe(false);
+    expect(acceptsNotificationSeverity("warning", "error")).toBe(true);
+    expect(acceptsNotificationSeverity("error", "warning")).toBe(false);
+    expect(acceptsNotificationSeverity("error", "error")).toBe(true);
+    expect(app).toContain('field.setAttribute("aria-disabled", "true")');
+    expect(app).toContain("has: name => notificationField(name).checked");
+    expect(app).toContain('api("/api/notifications/test", { method: "POST", body: { severity } })');
+    expect(app).not.toMatch(/innerHTML/);
   });
 
   test("logic.js: sections, mobile drawer actions, and focus wrapping", async () => {
@@ -934,13 +961,17 @@ describe("static UI", () => {
   });
 
   test("token usage uses stable colours, separate money formats and a day-series pivot", async () => {
-    const { tokenSeriesColor, formatTokens, formatTokenMoney, tokenShare, pivotTokenDays, ticketTokenMoney } =
-      await import(join(dashboard, "logic.js"));
-    const keys = ["master", "worker1", "worker1-gemini"];
-    const palette = Object.fromEntries(keys.map(key => [key, tokenSeriesColor(key)]));
-    expect(keys.slice().reverse().map(key => tokenSeriesColor(key))).toEqual(keys.slice().reverse().map(key => palette[key]));
-    expect(tokenSeriesColor(keys[1])).toBe(palette.worker1);
-    expect(new Set(Object.values(palette)).size).toBe(3);
+    const { tokenSeriesColor, tokenSeriesSlots, tokenSeriesSlot, tokenChartSeries, tokenModelOrder, OTHER_TOKEN_SERIES,
+      formatTokens, formatTokenMoney, tokenShare, pivotTokenDays, ticketTokenMoney } = await import(join(dashboard, "logic.js"));
+    const order = ["master", "worker1", "worker2", "code1", "code2", "code3", "gemini", "B", "C", "D"];
+    const slots = tokenSeriesSlots(order);
+    expect(order.map(id => tokenSeriesSlot(slots, id))).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 8]);
+    expect([order[5], order[0]].map(id => tokenSeriesColor(slots, id, "light"))).toEqual(["#008a17", "#257de0"]);
+    expect(tokenSeriesColor(slots, "C", "dark")).toBe("#6f6f6f");
+    const grouped = tokenChartSeries(order.map(key => ({ day: "2026-12-04", key, total: 1 })), slots);
+    expect(grouped.series).toEqual([...order.slice(0, 8), OTHER_TOKEN_SERIES]);
+    expect(grouped.days[0].values.get(OTHER_TOKEN_SERIES)).toBe(2);
+    expect(tokenModelOrder([{ key: "b", total: 4 }, { key: "x", total: 5 }, { key: "a", total: 4 }])).toEqual(["x", "a", "b"]);
     expect(formatTokens(1240000, true)).toBe("1.2M");
     expect(formatTokens(null, true)).toBe("—");
     expect(formatTokenMoney(null)).toBe("—");
@@ -1241,7 +1272,7 @@ describe("API", () => {
 
   test("GET /api/conversations and GET /api/messages", async () => {
     const conversations = (await call("/api/conversations")).data;
-    expect(conversations.map((c: Json) => c.peer)).toEqual(["master", "B", "C", "docs-3", "review-4", "master-codex", "credits-5", "quota-6", "fable-7", "worker1-gemini"]);
+    expect(conversations.map((c: Json) => c.peer)).toEqual(["master", "worker1", "worker2", "worker1-codex", "worker2-codex", "master-codex", "worker1-gemini", "B", "C", "docs-3", "review-4", "credits-5", "quota-6", "fable-7"]);
     for (const c of conversations) {
       expect(Object.keys(c).sort()).toEqual(["account", "client", "last", "last_seen", "online", "peer", "usage"]);
       expect(iso(c.last_seen)).toBe(true);
@@ -1303,12 +1334,15 @@ describe("API", () => {
     }
     expect(accounts.find((a: Json) => a.account === "credits@example.com")).toMatchObject({ available: false, kind: "credits" });
     expect(accounts.find((a: Json) => a.account === "quota@example.com")).toMatchObject({ available: false, kind: "quota" });
-    expect(accounts.find((a: Json) => a.account === "fable@example.com"))
+    expect(accounts.find((a: Json) => a.account === "owner@example.com"))
       .toMatchObject({ available: true, warnings: [expect.stringMatching(/Fable.*100%/)] });
     // Deduplicated: B and review-4 share one account; A has none but reported, so it gets its own row, last.
     expect(accounts.find((a: Json) => a.account === "builds@example.com")).toMatchObject({ actors: ["B", "review-4"] });
     expect(accounts.at(-1)).toMatchObject({ account: null, actors: ["master"] });
     expect(new Set(accounts.map((a: Json) => a.account)).size).toBe(accounts.length);
+    expect(accounts.map((a: Json) => a.usage.windows.length).sort()).toEqual([0, 2, 2, 2, 3, 3, 4]);
+    const agy = accounts.find((a: Json) => a.usage.source === "gemini");
+    expect(agy.usage.windows.filter((window: Json) => window.limiting === false)).toHaveLength(2);
     const history = (await call("/api/usage/history?account=builds%40example.com&limit=5")).data;
     expect(history.samples).toHaveLength(5);
     for (const s of history.samples) expect(Object.keys(s).sort()).toEqual(["account", "actor", "data", "id", "observed_at"]);
@@ -1378,7 +1412,8 @@ describe("API", () => {
     const saved = await call(base + "/token", { method: "PUT", body: { token: secret } });
     expect(saved.status).toBe(200);
     expect(saved.data).toMatchObject({ telegram: { configured: true, source: "dashboard", token_hint: "••••TEST", polling: true },
-      recipients: [], pairing: null, settings: { cooldown_minutes: 30, max_per_minute: 20 } });
+      recipients: [], pairing: null, settings: { cooldown_minutes: 30, max_per_minute: 20,
+        severities: { error: true, warning: true, info: true } }, event_severities: { worker_offline: ["error", "info"] } });
     expect(JSON.stringify(saved.data)).not.toContain(secret);
     const first = await call(base + "/pairing", { method: "POST" });
     const replacement = await call(base + "/pairing", { method: "POST" });
@@ -1401,7 +1436,18 @@ describe("API", () => {
     expect(view.pairing).toBeNull();
     expect(view.recipients).toHaveLength(1);
     expect(view.recipients[0]).toMatchObject({ title: expect.any(String), source: "dashboard", added_at: expect.any(String) });
-    expect((await call(base + "/test", { method: "POST" })).data).toEqual({ sent: 1, failed: 0 });
+    expect(view.recipients[0].min_severity).toBe("info");
+    const recipientPath = `${base}/recipients/${view.recipients[0].id}`;
+    expect((await call(recipientPath, { method: "PUT", body: { min_severity: "bad" } })).status).toBe(400);
+    expect((await call(`${base}/recipients/unknown`, { method: "PUT", body: { min_severity: "info" } })).status).toBe(404);
+    expect((await call(recipientPath, { method: "PUT", body: { min_severity: "error" } })).data.min_severity).toBe("error");
+    expect((await call(base + "/settings", { method: "PUT", body: { settings: { severities: { error: false, info: false } } } })).data.severities)
+      .toEqual({ error: false, warning: true, info: false });
+    expect((await call(base)).data.settings.cooldown_minutes).toBe(30);
+    expect((await call(base + "/test", { method: "POST" })).data).toEqual({ sent: 0, failed: 0 });
+    expect((await call(base + "/test", { method: "POST", body: { severity: "warning" } })).data).toEqual({ sent: 0, failed: 0 });
+    expect((await call(base + "/test", { method: "POST", body: { severity: "bad" } })).status).toBe(400);
+    expect((await call(base + "/test", { method: "POST", body: { severity: "error" } })).data).toEqual({ sent: 1, failed: 0 });
     const log = await call(base + "/log?limit=50");
     expect(log.data.length).toBeGreaterThan(1);
     expect(log.data[0]).toMatchObject({ event: "test", ok: true, attempts: 1, recipient_id: view.recipients[0].id, error: null });

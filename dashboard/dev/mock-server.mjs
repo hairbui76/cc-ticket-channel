@@ -16,7 +16,7 @@ import { createServer } from "node:http";
 import { dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { normalizeNotificationSettings } from "../logic.js";
+import { acceptsNotificationSeverity, EVENT_SEVERITIES, normalizeNotificationSettings, NOTIFICATION_MINIMUMS } from "../logic.js";
 
 const { values: options } = parseArgs({ options: {
   port: { type: "string", default: "8780" },
@@ -51,21 +51,27 @@ const start = Date.now();
 const actors = {
   // account: what the watcher sent as X-Ticket-Account (the coordinator works through /mcp, which sends none).
   [coordinatorId]: { online: false, client: null, last_seen: start - 2 * MINUTE, account: null },
+  worker1: { online: true, client: "claude-channel", last_seen: start, account: "owner@example.com" },
+  worker2: { online: true, client: "claude-channel", last_seen: start, account: null },
+  "worker1-codex": { online: true, client: "codex-worker", last_seen: start, account: null },
+  "worker2-codex": { online: true, client: "codex-worker", last_seen: start, account: null },
+  "master-codex": { online: true, client: "codex-worker", last_seen: start, account: "master@example.com" },
+  "worker1-gemini": { online: true, client: "gemini-worker", last_seen: start, account: "gemini@example.com" },
   B: { online: true, client: "codex-worker", last_seen: start, account: "builds@example.com" },
   C: { online: true, client: "claude-channel", last_seen: start, account: "owner@example.com" },
   "docs-3": { online: false, client: "claude-channel", last_seen: start - 5 * HOUR,
-    account: "documentation-team.shared-workspace.long-address@docs.example.com" },
+    account: "quota@example.com" },
   "review-4": { online: true, client: "codex-worker", last_seen: start, account: "builds@example.com" },
-  "master-codex": { online: true, client: "codex-worker", last_seen: start, account: "master@example.com" },
   "credits-5": { online: true, client: "codex-worker", last_seen: start, account: "credits@example.com", outOfCredits: true },
   "quota-6": { online: true, client: "claude-channel", last_seen: start, account: "quota@example.com" },
-  "fable-7": { online: true, client: "claude-channel", last_seen: start, account: "fable@example.com" },
-  "worker1-gemini": { online: true, client: "gemini-worker", last_seen: start, account: "gemini@example.com" },
+  "fable-7": { online: true, client: "claude-channel", last_seen: start, account: "owner@example.com" },
 };
 const CLIENT_SESSION_KINDS = { "codex-worker": "codex", "claude-channel": "channel", "gemini-worker": "gemini", mcp: "mcp" };
 const workerIds = Object.keys(actors).filter(id => id !== coordinatorId);
 const pins = new Map([
   [coordinatorId, { session: "mcp:static", kind: "mcp", pinned_at: start - 3 * 24 * HOUR, last_seen_at: start - 2 * MINUTE }],
+  ...["worker1", "worker2", "worker1-codex", "worker2-codex"].map(id =>
+    [id, { session: randomUUID(), kind: CLIENT_SESSION_KINDS[actors[id].client], pinned_at: start, last_seen_at: start }]),
   ["B", { session: randomUUID(), kind: "codex", pinned_at: start - 2 * 24 * HOUR, last_seen_at: start }],
   ["C", { session: randomUUID(), kind: "channel", pinned_at: start - 26 * HOUR, last_seen_at: start }],
   ["docs-3", { session: randomUUID(), kind: "channel", pinned_at: start - 4 * 24 * HOUR, last_seen_at: start - 5 * HOUR }],
@@ -92,11 +98,19 @@ const usage = {
   // Last heard from two hours ago: stale.
   "docs-3": { source: "claude-statusline", plan: "pro", windows: [window("five_hour", "5 hours", 12, 3 * HOUR, 300),
     window("seven_day", "7 days", 8, 6 * 24 * HOUR, 10080)], spend: null, tokens: null, observed_at: ago(2 * HOUR) },
-  // An API key with a monthly budget: a spend ring.
-  "master-codex": { source: "codex-app-server", plan: null, windows: [], spend: { used_usd: 12.4, limit_usd: 50, period: "month" },
-    tokens: { input: 900000, output: 300000, total: 1200000, period: "month" }, observed_at: ago(5 * MINUTE) },
-  "quota-6": { source: "claude-statusline", plan: "max", windows: [window("five_hour", "5 hours", 100, 2 * HOUR, 300)],
+  "master-codex": { source: "codex-app-server", plan: "plus", windows: [window("primary", "5 hours", 25, HOUR, 300),
+    window("secondary", "7 days", 22, 3 * 24 * HOUR, 10080)], spend: null, tokens: null, observed_at: ago(5 * MINUTE) },
+  "credits-5": { source: "codex-app-server", plan: "pro", windows: [window("primary", "5 hours", 35, 2 * HOUR, 300),
+    window("secondary", "7 days", 46, 4 * 24 * HOUR, 10080)], spend: null, tokens: null, observed_at: ago(5 * MINUTE) },
+  "quota-6": { source: "claude-statusline", plan: "max", windows: [window("five_hour", "5 hours", 100, 2 * HOUR, 300),
+    window("seven_day", "7 days", 87, 3 * 24 * HOUR, 10080), window("seven_day_fable", "7 days · Fable", 48, 4 * 24 * HOUR, 10080)],
     spend: null, tokens: null, observed_at: ago(MINUTE) },
+  "worker1-gemini": { source: "gemini", plan: null, windows: [
+    window("other_five_hour", "Claude/GPT · 5 hours", 64, 2 * HOUR, 300),
+    window("other_weekly", "Claude/GPT · weekly", 52, 5 * 24 * HOUR, 10080),
+    { ...window("gemini_five_hour", "Gemini · 5 hours", 27, 2 * HOUR, 300), limiting: false },
+    { ...window("gemini_weekly", "Gemini · weekly", 33, 4 * 24 * HOUR, 10080), limiting: false },
+  ], spend: null, tokens: null, observed_at: ago(2 * MINUTE) },
   "fable-7": { source: "claude-statusline", plan: "max", windows: [window("five_hour", "5 hours", 25, 2 * HOUR, 300),
     window("seven_day_fable", "7 days · Fable", 100, 2 * 24 * HOUR, 10080)], spend: null, tokens: null, observed_at: ago(MINUTE) },
   // An API key without a limit: a stat figure instead of a ring.
@@ -285,7 +299,7 @@ function availability(id) {
   const warnings = [];
   if (stale) warnings.push("Usage report is stale");
   if (full.some(w => w.id === "seven_day_fable")) warnings.push("Fable quota is at 100%");
-  const quota = full.find(w => w.id !== "seven_day_fable");
+  const quota = full.find(w => w.id !== "seven_day_fable" && w.limiting !== false);
   if (!presence(id).online) {
     return { available: false, reason: "Offline", kind: "offline", until: null, since: iso(actor.last_seen), warnings };
   }
@@ -315,7 +329,7 @@ function accountsView() {
     .sort((a, b) => (a.account === null) - (b.account === null) || (a.account ?? a.actors[0]).localeCompare(b.account ?? b.actors[0]))
     .map(row => {
       const statuses = row.actors.map(availability);
-      const status = statuses.find(entry => entry.available) ?? statuses[0];
+      const status = statuses.find(entry => entry.available) ?? statuses.find(entry => entry.kind !== "offline") ?? statuses[0];
       const warnings = [...new Set(statuses.flatMap(entry => entry.warnings))];
       return { account: row.account, actors: row.actors, usage: row.latest ? usageView(row.latest) : null,
         observed_at: row.latest ? usage[row.latest].observed_at : null, ...status, warnings };
@@ -691,7 +705,7 @@ let telegramSettings = normalizeNotificationSettings({});
 let currentPairing = null;
 let nextTelegramRecipient = 100;
 const telegramRecipients = telegramFromFile
-  ? [{ id: "file-1", title: "Operations", chat_type: "group", source: "file", added_at: ago(HOUR) }]
+  ? [{ id: "file-1", title: "Operations", chat_type: "group", source: "file", added_at: ago(HOUR), min_severity: "info" }]
   : [];
 const telegramLog = [
   { at: ago(5 * MINUTE), event: "ticket_failed", key: "example-failure", recipient_id: "file-1", ok: true, attempts: 1, error: null },
@@ -707,6 +721,8 @@ function notificationView() {
     },
     recipients: telegramRecipients,
     settings: telegramSettings,
+    settings_source: telegramFromFile ? "file" : "dashboard",
+    event_severities: EVENT_SEVERITIES,
     pairing: currentPairing && Date.parse(currentPairing.expires_at) > Date.now() ? currentPairing : null,
   };
 }
@@ -725,19 +741,20 @@ function createPairing() {
     const id = String(++nextTelegramRecipient);
     const group = nextTelegramRecipient % 2 === 0;
     telegramRecipients.push({ id, title: group ? "Mock group" : "Mock private chat",
-      chat_type: group ? "group" : "private", source: "dashboard", added_at: iso(Date.now()) });
+      chat_type: group ? "group" : "private", source: "dashboard", added_at: iso(Date.now()), min_severity: "info" });
     currentPairing = null;
   }, 5000).unref();
   return pairing;
 }
 
-function testNotification() {
+function testNotification(severity) {
   const at = iso(Date.now());
   const key = randomUUID();
-  for (const recipient of telegramRecipients) {
+  const recipients = telegramRecipients.filter(recipient => acceptsNotificationSeverity(recipient.min_severity, severity));
+  for (const recipient of recipients) {
     telegramLog.unshift({ at, event: "test", key, recipient_id: recipient.id, ok: true, attempts: 1, error: null });
   }
-  return { sent: telegramRecipients.length, failed: 0 };
+  return { sent: recipients.length, failed: 0 };
 }
 
 async function notificationApi(request, response, { pathname: path, searchParams }) {
@@ -760,6 +777,14 @@ async function notificationApi(request, response, { pathname: path, searchParams
   if (path === "/api/notifications/pairing" && method === "POST") return send(response, 200, createPairing());
 
   const match = path.match(/^\/api\/notifications\/recipients\/([^/]+)$/);
+  if (match && method === "PUT") {
+    const { min_severity } = await readJson(request);
+    if (!Object.hasOwn(NOTIFICATION_MINIMUMS, min_severity)) throw new HttpError(400, "Invalid minimum severity");
+    const recipient = telegramRecipients.find(row => row.id === decodeURIComponent(match[1]));
+    if (!recipient) throw new HttpError(404, "Telegram recipient not found.");
+    recipient.min_severity = min_severity;
+    return send(response, 200, recipient);
+  }
   if (match && method === "DELETE") {
     const index = telegramRecipients.findIndex(recipient => recipient.id === decodeURIComponent(match[1]));
     if (index < 0) throw new HttpError(404, "Telegram recipient not found.");
@@ -774,7 +799,11 @@ async function notificationApi(request, response, { pathname: path, searchParams
     catch (error) { throw new HttpError(400, error.message); }
     return send(response, 200, telegramSettings);
   }
-  if (path === "/api/notifications/test" && method === "POST") return send(response, 200, testNotification());
+  if (path === "/api/notifications/test" && method === "POST") {
+    const { severity = "info" } = await readJson(request);
+    if (!Object.hasOwn(NOTIFICATION_MINIMUMS, severity)) throw new HttpError(400, "Invalid severity");
+    return send(response, 200, testNotification(severity));
+  }
   if (path === "/api/notifications/log" && method === "GET") {
     return send(response, 200, telegramLog.slice(0, limitOf(searchParams)));
   }

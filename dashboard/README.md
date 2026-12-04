@@ -42,6 +42,8 @@ visible viewport.
 
 The **Usage** tab uses the browser’s time zone. Select a range, switch the daily chart between
 workers and models, or use the legend to hide series. The daily table follows the chart’s filters.
+Worker colours follow the configured actor order. Model colours use an all-time ranking loaded
+once per page. The first eight slots have named series and subsequent ones are grouped as Other.
 The three token KPIs cover today, seven days and thirty days. **Spent (API key)** and
 **API-equivalent (estimate)** cover the selected range and are separate figures. Ticket totals
 exclude reasoning from the sum because it is already part of output.
@@ -67,7 +69,9 @@ Open **Settings → Notifications**. Create a bot with **@BotFather**, save its 
 expires after 10 minutes and is replaced when you create a new one. The page checks for a new chat
 while the link is active.
 
-After connecting a chat you can send a test notification, change which events get sent, or expand
+After connecting a chat you can set its minimum severity. The severity switches mute whole levels
+and preserve the event settings underneath them. Test notifications use the chat minimum and the
+selected test severity. You can also expand
 **Recent deliveries** to see the latest results. A bot and recipients supplied by
 `--telegram-config` are managed in that file.
 
@@ -108,11 +112,9 @@ With simulation on, the mock behaves like a small live system:
 - a stop to a Codex worker fails the ticket with "Stopped by operator";
 - a reset session reconnects with a new pin after 3 s;
 - the coordinator works through `/mcp`: it shows as "Active via MCP" and is "used" every two minutes.
-Workers report accounts (`X-Ticket-Account`); one is long, to show the ellipsis, and the coordinator has
-none ("—"). B and review-4 share an account. Usage fixtures (spec section 8) cover a normal and a
-"High" window (B), "Near limit" (C), a stale report (docs-3), an API key with a budget ring
-(master-codex), a stat figure without a limit (the coordinator) and no report at all (review-4); with
-simulation on, B's 5-hour window fills up every 20 s.
+The Accounts fixtures include an agy card with four windows, two of them inactive, plus
+two Claude accounts with three windows, three Codex accounts with two windows, and the
+coordinator’s API-key spend. Wide cards use two columns where the grid has room.
 
 For availability checks, `credits-5` is out of credits, `quota-6` has reached its quota and resets
 about two hours after startup, and `fable-7` can still receive tickets with its Fable window at 100%.

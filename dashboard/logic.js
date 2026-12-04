@@ -188,7 +188,8 @@ const WINDOW_LABELS = { seven_day_fable: "Fable · 7 days" };
 export function usageMeters(usage, max = 4) {
   if (!usage) return [];
   const meters = (usage.windows ?? []).map(w => ({ key: w.id, kind: "window", label: WINDOW_LABELS[w.id] ?? w.label, percent: w.used_percent,
-    resets_at: w.resets_at, window_minutes: w.window_minutes, caption: null, period: null }));
+    resets_at: w.resets_at, window_minutes: w.window_minutes, caption: null, period: null,
+    ...(w.limiting === false ? { limiting: false } : {}) }));
   const spend = usage.spend;
   if (spend?.limit_usd) {
     const used = spend.used_usd ?? 0;
@@ -373,6 +374,26 @@ export function sortAccounts(rows) {
 
 // ---------------------------------------------------------------- Telegram notifications
 
+export const NOTIFICATION_LEVELS = {
+  error: { label: "Error" },
+  warning: { label: "Warning" },
+  info: { label: "Info" },
+};
+export const EVENT_SEVERITIES = {
+  ticket_failed: ["error"], operator_message: ["info"], worker_availability: ["error", "warning", "info"],
+  assign_forced: ["warning"], long_running: ["warning"], unacked_result: ["warning"], worker_offline: ["error", "info"],
+};
+export const NOTIFICATION_MINIMUMS = { info: "All", warning: "Warning and above", error: "Errors only" };
+
+export const notificationEventMuted = (levels, switches) =>
+  levels.length > 0 && levels.every(level => switches[level] === false);
+
+export function acceptsNotificationSeverity(minimum, severity) {
+  const levels = Object.keys(NOTIFICATION_MINIMUMS);
+  const index = levels.indexOf(minimum);
+  return index >= 0 && levels.indexOf(severity) >= index;
+}
+
 export const NOTIFICATION_EVENTS = [
   { id: "ticket_failed", label: "Ticket failed", description: "A worker reports a failed ticket." },
   { id: "operator_message", label: "Operator message", description: "The coordinator replies to you (its messages to the operator)." },
@@ -404,7 +425,13 @@ function settingsInteger(value, label, { min, max }) {
 export function normalizeNotificationSettings(settings) {
   const input = settingsObject(settings, "Settings");
   const events = input.events === undefined ? {} : settingsObject(input.events, "Events");
-  const normalized = { events: {} };
+  const severities = input.severities === undefined ? {} : settingsObject(input.severities, "Severities");
+  const normalized = { events: {}, severities: {} };
+  for (const [key, { label }] of Object.entries(NOTIFICATION_LEVELS)) {
+    const value = severities[key] === undefined ? true : severities[key];
+    if (typeof value !== "boolean") throw new Error(`${label} severity must be on or off.`);
+    normalized.severities[key] = value;
+  }
   for (const { id, label, minutes } of NOTIFICATION_EVENTS) {
     const event = events[id] === undefined ? {} : settingsObject(events[id], label);
     const { enabled = true, minutes: threshold = minutes } = event;
@@ -426,7 +453,8 @@ export function notificationSettingsFromForm(fields) {
     events[id] = { enabled: fields.has(id) };
     if (minutes !== undefined) events[id].minutes = Number(fields.get(`${id}_minutes`));
   }
-  return normalizeNotificationSettings({ events,
+  const severities = Object.fromEntries(Object.keys(NOTIFICATION_LEVELS).map(key => [key, fields.has(`severity_${key}`)]));
+  return normalizeNotificationSettings({ events, severities,
     ...Object.fromEntries(NOTIFICATION_LIMITS.map(({ id }) => [id, Number(fields.get(id))])) });
 }
 
@@ -505,16 +533,29 @@ export function drawerSwipe(open, dx, dy) {
 
 // ---------------------------------------------------------------- token statistics
 
-export const TOKEN_PALETTE = [
-  "#306fc4", "#ad486d", "#297b65", "#916522", "#7556b6", "#bd5930", "#3a798f", "#78801f",
-  "#a94d40", "#5b6aa8", "#3f8462", "#a3449d", "#7b635c", "#8d5d91", "#547a27", "#a16219",
-  "#5975ad", "#006f8b", "#844bb0", "#a34977", "#657c38", "#b24e20", "#257b83",
-];
+export const TOKEN_PALETTE = {
+  light: ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647", "#8a8a8a"],
+  dark: ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263", "#6f6f6f"],
+};
+export const OTHER_TOKEN_SERIES = Symbol("Other");
 
-export function tokenSeriesColor(id) {
-  let hash = 2166136261 ^ 80;
-  for (const character of String(id ?? "")) hash = Math.imul(hash ^ character.codePointAt(0), 16777619);
-  return TOKEN_PALETTE[(hash >>> 0) % TOKEN_PALETTE.length];
+export function tokenSeriesSlots(order) {
+  return new Map([...new Set(order)].slice(0, 8).map((id, slot) => [id, slot]));
+}
+
+export const tokenSeriesSlot = (slots, id) => slots.get(id) ?? 8;
+export const tokenSeriesColor = (slots, id, theme) =>
+  (TOKEN_PALETTE[theme] ?? TOKEN_PALETTE.light)[tokenSeriesSlot(slots, id)];
+
+export function tokenChartSeries(rows, slots) {
+  const grouped = rows.map(row => slots.has(row.key) ? row : { ...row, key: OTHER_TOKEN_SERIES });
+  const { series, days } = pivotTokenDays(grouped);
+  series.sort((a, b) => tokenSeriesSlot(slots, a) - tokenSeriesSlot(slots, b));
+  return { series, days };
+}
+
+export function tokenModelOrder(rows) {
+  return [...rows].sort((a, b) => b.total - a.total || String(a.key ?? "").localeCompare(String(b.key ?? ""))).map(row => row.key);
 }
 
 const tokenNumber = new Intl.NumberFormat();

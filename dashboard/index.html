@@ -343,7 +343,10 @@
                 <p id="telegram-recipients-empty" class="muted">Use Connect Telegram in step 3 to add a private chat or group.</p>
                 <ul id="telegram-recipients" class="list"></ul>
                 <div class="actions">
-                  <button id="telegram-test" class="button" type="button" disabled>Send test notification</button>
+                  <label class="field-inline telegram-test-level"><span>Test severity</span>
+                  <select id="telegram-test-severity"><option value="info">Info</option><option value="warning">Warning</option><option value="error">Error</option></select>
+                </label>
+                <button id="telegram-test" class="button" type="button" disabled>Send test notification</button>
                 </div>
               </section>
             </div>
@@ -353,6 +356,10 @@
               <p id="notification-settings-file" class="muted small" hidden>These settings are read-only: they come from --telegram-config.</p>
               <form id="notification-settings-form" novalidate>
                 <fieldset id="notification-fields" class="notifications-stack" aria-labelledby="h-events">
+                  <fieldset class="notification-severity-fields">
+                    <legend>Severities</legend>
+                    <div id="notification-severities" class="notification-severity-switches"></div>
+                  </fieldset>
                   <div id="notification-events"></div>
                   <div id="notification-limits" class="notification-limits"></div>
                   <div class="actions">

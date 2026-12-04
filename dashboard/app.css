@@ -522,7 +522,7 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
  */
 .account-cards {
   list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 12px;
-  grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); grid-auto-rows: 1fr; align-items: stretch;
+  grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); grid-auto-flow: dense; align-items: stretch;
 }
 .account-card {
   display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 12px 14px;
@@ -537,6 +537,15 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 .meters.compact .meter { width: auto; }
 .meters.compact .meter-label { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow-wrap: anywhere; }
 .meters.compact .meter-reset { white-space: normal; }
+.accounts-card { container-type: inline-size; }
+.account-card-wide .meters.compact { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@container (min-width: 572px) {
+  .account-cards { grid-auto-rows: 1fr; }
+  .account-card-wide { grid-column: span 2; }
+  .account-card-wide .meters.compact { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+.meter[data-limiting="false"] .ring-fill { stroke: var(--ink-2); opacity: 0.55; }
+.meter[data-limiting="false"] :is(.ring-value, .meter-label, .meter-status) { color: var(--ink-2); }
 .accounts-card details { margin-top: 8px; font-size: 0.88rem; }
 .accounts-card summary { cursor: pointer; color: var(--accent); }
 .table-scroll { overflow-x: auto; overflow-y: hidden; }
@@ -724,6 +733,29 @@ dialog p { margin: 0; }
 .notification-number { width: min(180px, 100%); }
 .notification-number span { display: block; margin-block-end: 4px; }
 .notification-number input { max-width: 100%; }
+.notification-severity-fields { min-width: 0; border: 0; padding: 0; margin: 0; }
+.notification-severity-fields legend { font-weight: 650; padding: 0; }
+.notification-severity-switches { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.notification-severity-switches label { display: inline-flex; gap: 6px; align-items: center; min-height: 44px; }
+.notification-severity-chips { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0 0 44px; }
+.notification-severity-chip {
+  display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 999px;
+  background: var(--surface-2); color: var(--ink-2); font-size: 0.8rem;
+}
+.notification-severity-marker {
+  inline-size: 0.68em; block-size: 0.68em; flex: none; display: inline-block; border-radius: 50%;
+}
+.notification-severity-marker[data-severity="error"] { background: var(--danger); }
+.notification-severity-marker[data-severity="warning"] { background: #b75a16; }
+.notification-severity-marker[data-severity="info"] { background: var(--info); }
+:root[data-theme="dark"] .notification-severity-marker[data-severity="warning"] { background: #f39c48; }
+.notification-event[data-muted="true"] label { color: var(--ink-2); }
+.notification-event[data-muted="true"] .notification-switch { opacity: 0.55; }
+.notification-event[data-muted="true"] .notification-severity-chip [aria-hidden="true"] { filter: grayscale(1); }
+.notification-muted-reason { margin-top: 4px; }
+.recipient-notification-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; }
+.recipient-notification-actions .field-inline { flex-wrap: wrap; min-width: 0; }
+.recipient-notification-actions select, .telegram-test-level select { max-width: 100%; }
 .notification-limits { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 #notification-log summary { cursor: pointer; font-weight: 650; }
 #notification-log[open] summary { margin-block-end: 4px; }
@@ -771,19 +803,19 @@ dialog p { margin: 0; }
 
   #mobile-drawer[open] {
     position: fixed; inset: 0 auto 0 0; display: grid; align-content: start; gap: 8px;
-    box-sizing: border-box; inline-size: min(320px, calc(100vw - 44px)); block-size: 100dvh;
+    box-sizing: border-box; inline-size: min(264px, 78vw); block-size: 100dvh;
     max-inline-size: none; max-block-size: none; margin: 0; padding: max(8px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom));
     overflow-y: auto; overscroll-behavior: contain; border-radius: 0 12px 12px 0; touch-action: pan-y pinch-zoom;
   }
   .drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-inline-start: 8px; }
   #mobile-drawer .tabs { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; margin: 0; padding: 0 0 8px; }
   #mobile-drawer .tabs a {
-    min-block-size: 44px; min-inline-size: 44px; padding: 8px 10px; justify-content: space-between;
+    min-block-size: 44px; min-inline-size: 44px; padding: 6px 8px; justify-content: space-between;
     border: 0; border-radius: 7px; margin: 0; font-size: 0.95rem;
   }
   #mobile-drawer .tabs a[aria-current="page"] { background: var(--accent-soft); font-weight: 700; }
   .drawer-settings { display: grid; gap: 6px; }
-  #mobile-drawer .actor-chip { display: block; padding: 6px 8px 0; }
+  #mobile-drawer .actor-chip { display: block; padding: 6px 8px 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #mobile-drawer .tabs-status { margin: 0; justify-content: flex-start; padding: 5px 8px; flex-wrap: wrap; white-space: normal; }
   #mobile-drawer .theme-toggle, #mobile-drawer #signout { inline-size: 100%; justify-content: flex-start; padding-inline: 8px; }
   #mobile-drawer .theme-toggle::after { content: "Theme"; }
@@ -894,7 +926,8 @@ dialog p { margin: 0; }
 .token-series[aria-pressed="false"] { text-decoration: line-through; color: var(--ink-2); }
 .token-chart { border: 1px solid var(--line); border-radius: 6px; }
 .token-chart svg { display: block; }
-.token-chart-grid { stroke: var(--line); stroke-width: 1px; }
+.token-chart-grid { stroke: var(--line); stroke-width: 1px; opacity: 0.55; }
+.token-stack-gap { stroke: var(--surface); stroke-width: 2px; }
 .token-axis { fill: var(--ink-2); font-size: 11px; }
 .token-day-hit { cursor: crosshair; }
 .token-day-hit:focus-visible { outline-offset: -2px; }
