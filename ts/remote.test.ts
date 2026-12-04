@@ -551,6 +551,23 @@ describe("coordinator master (serve --coordinator master)", () => {
     expect(await (await fetch(base + "/api/info")).json()).toEqual({ coordinator: { actor: "master", label: "master" } });
   });
 
+  test("init and add-worker take --coordinator or TICKET_COORDINATOR", () => {
+    const run = (args: string[], env: Record<string, string> = {}) => Bun.spawnSync(["bun", "ts/broker.ts", ...args], { cwd: root,
+      env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_"))), ...env } });
+    const flag = join(mdir, "init-flag");
+    expect(run(["init", "--keys", flag, "--coordinator", "master", "--worker", "B"]).exitCode).toBe(0);
+    expect(["master.token", "B.token"].every(name => existsSync(join(flag, name)))).toBe(true);
+    expect(existsSync(join(flag, "A.token"))).toBe(false);
+    // add-worker needs the coordinator's token: without --coordinator it looks for A.token.
+    expect(run(["add-worker", "--keys", flag, "--worker", "C"]).exitCode).not.toBe(0);
+    expect(run(["add-worker", "--keys", flag, "--worker", "C"], { TICKET_COORDINATOR: "master" }).exitCode).toBe(0);
+    expect(existsSync(join(flag, "C.token"))).toBe(true);
+    const viaEnv = join(mdir, "init-env");
+    expect(run(["init", "--keys", viaEnv, "--worker", "B"], { TICKET_COORDINATOR: "master" }).exitCode).toBe(0);
+    expect(existsSync(join(viaEnv, "master.token"))).toBe(true);
+    expect(run(["init", "--keys", join(mdir, "init-bad"), "--coordinator", "bad id", "--worker", "B"]).exitCode).not.toBe(0);
+  });
+
   test("GET /v1/me for the coordinator and workers, without a session or a pin", async () => {
     const me = async (actor: string, extra: Record<string, string> = {}) => {
       const r = await fetch(base + "/v1/me", { headers: { authorization: "Bearer " + tokens[actor], ...extra } });

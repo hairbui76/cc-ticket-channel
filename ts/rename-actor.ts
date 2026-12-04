@@ -6,7 +6,7 @@ import { SQL } from "bun";
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { actorId } from "./auth";
-import { migrations } from "./db";
+import { BROKER_LOCK, migrations } from "./db";
 
 /** Every column that holds an actor ID (schema versions 1-3 in ts/db.ts). */
 export const ACTOR_COLUMNS: readonly { table: string; column: string }[] = [
@@ -91,6 +91,9 @@ export async function renameActor(sql: SQL, from: string, to: string,
     await sql.begin(async tx => {
       await tx.unsafe(`SET LOCAL lock_timeout = '${LOCK_TIMEOUT}'`);
       await checkSchema(tx);
+      // Every running broker holds BROKER_LOCK in shared mode, even with an idle pool.
+      const [{ free }] = await tx`SELECT pg_try_advisory_xact_lock(${BROKER_LOCK}) AS free`;
+      if (!free) throw new RenameRefused("A broker is running (it holds the broker lock on this database). Stop it first.");
       try {
         await tx.unsafe(`LOCK TABLE ${LOCKED.map(quote).join(", ")} IN ACCESS EXCLUSIVE MODE`);
       } catch (error) {

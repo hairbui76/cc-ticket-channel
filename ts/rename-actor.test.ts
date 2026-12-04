@@ -8,7 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, migrate } from "./db";
 import { ACTOR_COLUMNS, EVENT_DATA_KEYS, renameActor, RenameRefused, resolveDatabaseUrl, summary } from "./rename-actor";
-import { createTestDatabase, dropTestDatabase, root } from "./testing";
+import { provision } from "./auth";
+import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-rename-"));
 const PASSWORD = "s3cret-rename-pw";
@@ -241,6 +242,24 @@ describe("rename-actor", () => {
     expect(run.stdout.split("\n")[0]).toBe("Dry run (rolled back): would rename A to master");
     expect(run.stdout).toMatch(/total\s+23/);
     expect(await snapshot(db.url)).toEqual(before);
+  }, 60000);
+
+  test("refuses while a broker runs, even with --ignore-other-connections (the broker lock)", async () => {
+    const db = await database("lock");
+    await using_(db.url, seed);
+    const keys = join(dir, `keys-${crypto.randomUUID()}`);
+    provision(keys, ["B", "master-codex"], false);
+    const brokerDir = mkdtempSync(join(dir, "broker-"));
+    const broker = await startBroker(keys, db.url, brokerDir);
+    try {
+      const refused = cli(["--database-url-file", db.file, "--from", "A", "--to", "master", "--ignore-other-connections"]);
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain("A broker is running (it holds the broker lock on this database). Stop it first.");
+      noSecret(refused, db.url);
+    } finally { await broker.stop(); }
+    const renamed = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
+    expect(renamed.stderr).toBe("");
+    expect(renamed.code).toBe(0);
   }, 60000);
 
   test("fails safe while a broker may be running: other connections, held locks", async () => {

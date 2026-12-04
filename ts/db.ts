@@ -114,6 +114,20 @@ export function connect(url: string, max = 10): Sql {
   return new SQL(url, { max, idleTimeout: 30, connectionTimeout: 10 });
 }
 
+/**
+ * Every running broker holds this advisory lock in shared mode on a reserved connection for its
+ * whole life; tools that must not run beside a broker (rename-actor) need it exclusively. Unlike
+ * a look at pg_stat_activity, it also catches a broker whose pool went idle.
+ */
+export const BROKER_LOCK = 7210364113;
+
+/** Take BROKER_LOCK (shared) on a connection reserved for the process's lifetime. */
+export async function holdBrokerLock(sql: Sql) {
+  const connection = await sql.reserve();
+  await connection`SELECT pg_advisory_lock_shared(${BROKER_LOCK})`;
+  return connection;
+}
+
 /** Apply pending migrations in order. Concurrent starters serialize on an advisory lock. */
 export async function migrate(sql: Sql) {
   await sql.begin(async tx => {
