@@ -396,6 +396,16 @@ describe("g13 read pin: a cold pin check on the pool", () => {
       [rpc("tools/list")], undefined, null, "tools/list", { method: "tools/call", params: { name: ["list_tasks"] } }]) {
       expect(pinAccessMcp(message)).toBe("write");
     }
+    // Round 2, item 2: only a request WITH an id (a string or a number) can be a read; a notification
+    // (no id), a null or odd id, or a message that is not JSON-RPC 2.0 takes the queued pin.
+    for (const method of ["initialize", "tools/list"]) {
+      expect(pinAccessMcp({ jsonrpc: "2.0", method })).toBe("write");
+      expect(pinAccessMcp({ jsonrpc: "2.0", id: null, method })).toBe("write");
+      expect(pinAccessMcp({ jsonrpc: "2.0", id: { a: 1 }, method })).toBe("write");
+      expect(pinAccessMcp({ id: 1, method })).toBe("write");
+      expect(pinAccessMcp({ jsonrpc: "2.0", id: "x", method })).toBe("read");
+    }
+    expect(pinAccessMcp({ jsonrpc: "2.0", method: "tools/call", params: { name: "list_tasks" } })).toBe("write");
   });
 });
 
@@ -445,12 +455,19 @@ describe("g13 read pin round 1: the cold check admits one read only", () => {
     const inHook = new Promise<void>(resolve => { entered = resolve; });
     const resumed = new Promise<void>(resolve => { resume = resolve; });
     broker.coldPinHook = async () => { broker.coldPinHook = undefined; entered(); await resumed; };
+    // This broker's queue is busy, so the read's queued pin (started with the read) runs after the
+    // other process's reset and replacement and finds the pin taken.
+    let resumeGate!: () => void;
+    const gate = queue.run("blocker", "test", () => new Promise<void>(resolve => { resumeGate = resolve; }));
     const reading = broker.pin("A", "mcp:static", "mcp", "read");
     await inHook; // the check read the old row, and waits
     await other.resetSession("A");
     await other.pin("A", "mcp:family-new", "mcp");
     resume();
     await reading; // that one read is admitted (it read a row naming its session) ...
+    resumeGate();
+    await gate;
+    await queue.run("probe", "test", async () => {}); // the read's queued pin has run
     expect((broker as any).mcpSeen.get("A")).toBeUndefined(); // ... and fills nothing
     expect(cached(broker, "A")).toBeUndefined();
     const write = await outcome(broker.pin("A", "mcp:static", "mcp"));
@@ -530,6 +547,49 @@ describe("g13 read pin round 1: the cold check admits one read only", () => {
   });
 });
 
+// Round 2 review (final, of 1113687): the regressions versus production.
+describe("g13 read pin round 2: queue order and classification as in production", () => {
+  test("item 1: a reset queued during the cold lookup is never undone by the read's queued pin; the replacement session keeps the pin", async () => {
+    const session = await pinFresh("E");
+    const queue = new WriteQueue(sql, { limit: 10 });
+    const broker = new Broker(sql, auth, undefined, { queue });
+    let resumeGate!: () => void;
+    const gate = queue.run("blocker", "test", () => new Promise<void>(resolve => { resumeGate = resolve; }));
+    let entered!: () => void, resume!: () => void;
+    const inHook = new Promise<void>(resolve => { entered = resolve; });
+    const resumed = new Promise<void>(resolve => { resume = resolve; });
+    broker.coldPinHook = async () => { broker.coldPinHook = undefined; entered(); await resumed; };
+    const reading = outcome(broker.pin("E", session, "channel", "read"));
+    await inHook; // the read started (production enqueues its pin now) and its cold lookup waits
+    const resetting = broker.resetSession("E");
+    resume();
+    expect((await reading).status).toBe(200);
+    resumeGate();
+    await gate;
+    await resetting;
+    await queue.run("probe", "test", async () => {}); // everything queued before it has run
+    expect(await sql`SELECT 1 FROM actor_sessions WHERE actor='E'`).toHaveLength(0);
+    expect(cached(broker, "E")).toBeUndefined();
+    const replacement = crypto.randomUUID();
+    await broker.pin("E", replacement, "channel");
+    expect((await sql`SELECT session_id FROM actor_sessions WHERE actor='E'`)[0].session_id).toBe(replacement);
+    const old = await outcome(broker.pin("E", session, "channel", "read"));
+    expect(old.status).toBe(409);
+    expect((await sql`SELECT session_id FROM actor_sessions WHERE actor='E'`)[0].session_id).toBe(replacement);
+  });
+
+  test("item 1: a cold read that is not admitted waits for the pin it queued at its start (one pin job, not two)", async () => {
+    await sql`DELETE FROM actor_sessions WHERE actor='D'`;
+    await sql`DELETE FROM released_sessions WHERE actor='D'`;
+    const queue = new WriteQueue(sql, { limit: 10 });
+    const broker = new Broker(sql, auth, undefined, { queue });
+    const session = crypto.randomUUID();
+    await broker.pin("D", session, "channel", "read"); // no row: the queued pin creates it
+    expect(pins(queue)).toBe(1);
+    expect(cached(broker, "D")).toBe(session);
+  });
+});
+
 describe("g13 read pin round 1: the HTTP routes on a full queue (a real broker, queue limit 1)", () => {
   const token = (actor: string) => readFileSync(join(keys, `${actor}.token`), "utf8").trim();
 
@@ -586,6 +646,11 @@ describe("g13 read pin round 1: the HTTP routes on a full queue (a real broker, 
       const execute = await mcp("tools/call", { name: "execute", arguments: { code: "return 1" } });
       expect(execute.status).toBe(503);
       expect((await mcp("ping")).status).toBe(503);
+      // Round 2, item 2: an id-less tools/list (a notification) takes the queued pin: 503, not 202.
+      const notification = await fetch(`${server.base}/mcp`, { method: "POST",
+        headers: { authorization: `Bearer ${token("A")}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "tools/list" }) });
+      expect(notification.status).toBe(503);
       // /mcp reads are answered.
       for (const [method, params] of [["initialize", { protocolVersion: "2025-06-18" }], ["tools/list", {}],
         ["tools/call", { name: "list_workers", arguments: {} }], ["tools/call", { name: "list_tasks", arguments: {} }]] as const) {
@@ -600,6 +665,10 @@ describe("g13 read pin round 1: the HTTP routes on a full queue (a real broker, 
       // /v1: the read is answered, the write gets 503.
       expect((await v1("B", "list_tasks", { limit: 1 }, sessionB)).status).toBe(200);
       expect((await v1("B", "claim_task", { id: "none" }, sessionB)).status).toBe(503);
+      // Round 2, item 3: malformed JSON sent to a read tool takes the queued pin: 503, not 400.
+      const malformed = await fetch(`${server.base}/v1/tools/list_tasks`, { method: "POST", body: "{not json",
+        headers: { authorization: `Bearer ${token("B")}`, "x-ticket-session": sessionB, "content-type": "application/json" } });
+      expect(malformed.status).toBe(503);
     } finally {
       release();
       await holder;

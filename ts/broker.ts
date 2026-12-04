@@ -237,9 +237,12 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       const session = v1Session(request.headers);
       if (release) return Response.json(await broker.releaseSession(identity.actor, session, parseReleaseBody(await request.text())));
       const client = clientKind(request.headers.get("x-ticket-client"));
-      // Only a read tool may be admitted by the cold pin check; the WebSocket upgrade, the reports
-      // and every other tool take the queued pin.
-      await broker.pin(identity.actor, session, sessionKind(client), pinAccessV1(tool ? tool[1] : undefined));
+      // Only a read tool whose body parses may be admitted by the cold pin check (the body is read
+      // from a copy); a malformed body, the WebSocket upgrade, the reports and every other tool
+      // take the queued pin.
+      const access = tool && pinAccessV1(tool[1]) === "read"
+        && await request.clone().json().then(() => true, () => false) ? "read" : "write";
+      await broker.pin(identity.actor, session, sessionKind(client), access);
       if (isSocket) {
         if (broker.connected.has(identity.actor)) throw new RequestError(409, "This identity already has a watcher");
         broker.connected.set(identity.actor, null);

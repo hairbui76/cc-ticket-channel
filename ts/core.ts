@@ -273,12 +273,14 @@ export function pinAccessV1(tool: string | undefined): PinAccess {
 }
 
 /**
- * An /mcp request's pin access, from its JSON-RPC body: initialize, tools/list and tools/call of a
- * read tool are reads. Anything else (other methods, Code Mode's execute, a write tool, a
- * notification, a body that does not parse) is a write.
+ * An /mcp request's pin access, from its JSON-RPC body: a JSON-RPC 2.0 request with an id (a string
+ * or a number) to initialize, tools/list or tools/call of a read tool is a read. Anything else
+ * (other methods, Code Mode's execute, a write tool, a notification or other id-less message, a
+ * batch, a body that does not parse) is a write.
  */
 export function pinAccessMcp(message: unknown): PinAccess {
-  if (!isObject(message)) return "write";
+  if (!isObject(message) || message.jsonrpc !== "2.0") return "write";
+  if (typeof message.id !== "string" && typeof message.id !== "number") return "write";
   if (message.method === "initialize" || message.method === "tools/list") return "read";
   if (message.method !== "tools/call" || !isObject(message.params)) return "write";
   return typeof message.params.name === "string" && readTools.has(message.params.name) ? "read" : "write";
@@ -457,8 +459,8 @@ export class Broker {
   /** Per actor, when its last best-effort last_seen touch was started (performance.now()). */
   private pinTouched = new Map<string, number>();
   private readonly pinTouchMs: number;
-  /** actor + session of the queued pins started behind an admitted cold read (backgroundPin). */
-  private backgroundPins = new Set<string>();
+  /** The queued pins started by pure reads (readPin), by actor + session, while in flight. */
+  private backgroundPins = new Map<string, Promise<boolean>>();
   /** Tests only: awaited right after the cold pin check's read (a reset racing it). */
   coldPinHook?: (actor: string, session: string) => Promise<void>;
   private readonly criticalRetryMs: number;
@@ -1454,11 +1456,8 @@ export class Broker {
     // A reset clears mcpSeen, so a replaced session still meets the database check below.
     if (same && now - seen!.at < this.mcpTouchMs) return;
     const wasActive = same && now - seen!.at < this.mcpActiveMs;
-    if (access === "read" && await this.coldPin(actor, session, kind)) {
-      this.backgroundPin(actor, session, kind, now, wasActive);
-      return;
-    }
-    if (await this.queuedPin(actor, session, kind, now, wasActive)) return;
+    if (await (access === "read" ? this.readPin(actor, session, kind, now, wasActive)
+      : this.queuedPin(actor, session, kind, now, wasActive))) return;
     await this.rejectionAudit.submit(`${actor}\n${session}`, suppressed => this.audit("session_rejected", actor,
       { session_id_short: shortSession(session), kind, ...(suppressed ? { suppressed } : {}) }));
     throw new RequestError(409, `${actor} is pinned to another session; reset it from the dashboard`);
@@ -1519,18 +1518,26 @@ export class Broker {
   }
 
   /**
-   * After an admitted cold read: the queued pin that read would have run, started and not awaited
-   * (at most one per actor and session at a time). It refreshes last_seen_at and fills the caches
-   * exactly as a request's queued pin does, in queue order; a refusal (full or blocked queue), a
-   * 409 or a released session is ignored: the read was answered already, and the next request meets
-   * the same checks.
+   * A pure read on a cache miss. Its queued pin is started at once, before the cold check, so it
+   * takes its place in the queue where production's would (a reset queued during the check runs
+   * after it, and is never undone by it); at most one per actor and session at a time (a read
+   * meanwhile shares the one in flight, queued earlier still). If the cold check admits the read,
+   * that pin is not awaited: a refusal (full or blocked queue), a 409 or a released session is
+   * ignored, the next request meets the same checks. Otherwise the read waits for that pin, as in
+   * production (its refusal or 409 is the answer); a shared one is not this read's, so it queues
+   * its own.
    */
-  private backgroundPin(actor: string, session: string, kind: SessionKind, now: number, wasActive: boolean) {
+  private async readPin(actor: string, session: string, kind: SessionKind, now: number, wasActive: boolean): Promise<boolean> {
     const key = `${actor}\n${session}`;
-    if (this.backgroundPins.has(key)) return;
-    this.backgroundPins.add(key);
-    void this.queuedPin(actor, session, kind, now, wasActive).catch(() => false)
-      .finally(() => this.backgroundPins.delete(key));
+    let queued = this.backgroundPins.get(key);
+    const own = queued === undefined;
+    if (own) {
+      queued = this.queuedPin(actor, session, kind, now, wasActive).finally(() => this.backgroundPins.delete(key));
+      queued.catch(() => {});
+      this.backgroundPins.set(key, queued);
+    }
+    if (await this.coldPin(actor, session, kind)) return true;
+    return own ? queued! : this.queuedPin(actor, session, kind, now, wasActive);
   }
 
   /**
