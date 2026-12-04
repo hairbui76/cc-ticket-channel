@@ -785,8 +785,8 @@ describe("dashboard API", () => {
     expect(o.counts.done_today).toBeGreaterThanOrEqual(1);
     expect(o.workers.map((w: any) => w.id)).toEqual(["B", "C", "D"]);
     const b = o.workers.find((w: any) => w.id === "B");
-    expect(Object.keys(b).sort()).toEqual(["account", "available", "client", "current_ticket", "id", "kind", "last_seen", "model_config", "online",
-      "reason", "session", "since", "until", "usage", "warnings"]);
+    expect(Object.keys(b).sort()).toEqual(["account", "available", "client", "current_ticket", "id", "kind", "last_seen", "leases",
+      "model_config", "online", "queue_depth", "reason", "session", "since", "until", "usage", "warnings"]);
     expect(b.current_ticket).toBeString();
     expect(b.session).toMatchObject({ actor: "B", kind: "channel" });
     const reasons = (id: string) => o.attention.filter((x: any) => x.ticket_id === id).map((x: any) => x.reason);
@@ -1921,6 +1921,43 @@ describe("file leases", () => {
     expect(await assign("lz-g5", "D", ["hot/y"], { force: true })).toMatchObject({ id: "lz-g5", paths: null });
     expect((await sql`SELECT count(*)::int AS n FROM ticket_leases WHERE ticket_id='lz-g5'`)[0].n).toBe(0);
     expect((await api("GET", "/api/events?kind=lease_forced&ticket_id=lz-g5")).events).toEqual([]);
+  });
+
+  test("dashboard: POST /api/tickets/:id/release-lease, the overview's leases and queue_depth, the lease events in /api/events", async () => {
+    await present("B", "C", "D");
+    await assign("lz-u1", "B", ["ui/**"]);
+    await assign("lz-u2", "C", ["ui-other/**"]);
+    // The overview's workers: the same leases and queue_depth as list_workers; the other fields are unchanged.
+    const overview = await api("GET", "/api/overview");
+    const listed = await workers();
+    for (const id of ["B", "C", "D"]) {
+      const worker = overview.workers.find((w: any) => w.id === id);
+      expect({ id, leases: worker.leases, queue_depth: worker.queue_depth })
+        .toEqual({ id, leases: listed[id].leases, queue_depth: listed[id].queue_depth });
+    }
+    expect(overview.workers.find((w: any) => w.id === "B").leases).toContainEqual({ ticket: "lz-u1", paths: ["ui/**"], status: "queued" });
+    // Release from the dashboard: session and CSRF header required.
+    const post = (headers: Record<string, string>) => fetch(base + "/api/tickets/lz-u1/release-lease", { method: "POST", headers });
+    expect((await post({ "x-ticket-dashboard": "1" })).status).toBe(401);
+    expect((await post({ cookie })).status).toBe(403);
+    const released = await api("POST", "/api/tickets/lz-u1/release-lease");
+    expect(released).toEqual({ id: "lz-u1", released: true, lease: { active: false, paths: ["ui/**"], created_at: expect.any(String),
+      released_at: expect.any(String), released_by: "operator", reason: "released" } });
+    // Idempotent: already released, or no lease at all, is 200 with released false.
+    expect(await api("POST", "/api/tickets/lz-u1/release-lease")).toMatchObject({ id: "lz-u1", released: false, lease: { released_by: "operator" } });
+    await assign("lz-u3", "D");
+    expect(await api("POST", "/api/tickets/lz-u3/release-lease")).toEqual({ id: "lz-u3", released: false, lease: null });
+    await api("POST", "/api/tickets/lz-nope/release-lease", undefined, 404);
+    expect((await api("GET", "/api/overview")).workers.find((w: any) => w.id === "B").leases.some((l: any) => l.ticket === "lz-u1")).toBe(false);
+    // The activity API returns both lease events with their data.
+    const [releasedEvent] = (await api("GET", "/api/events?kind=lease_released&ticket_id=lz-u1")).events;
+    expect(releasedEvent).toMatchObject({ kind: "lease_released", actor: "operator", ticket_id: "lz-u1",
+      data: { ticket: "lz-u1", worker: "B", reason: "released" } });
+    await api("POST", "/api/tickets", { id: "lz-u4", worker: "D", body: "x", paths: ["ui-other/a"], force: true });
+    const [forcedEvent] = (await api("GET", "/api/events?kind=lease_forced&ticket_id=lz-u4")).events;
+    expect(forcedEvent).toMatchObject({ kind: "lease_forced", actor: "operator", ticket_id: "lz-u4",
+      data: { ticket: "lz-u4", worker: "D", conflicts: [{ actor: "C", ticket: "lz-u2", paths: ["ui-other/**"], status: "queued" }] } });
+    expect((await api("GET", "/api/tickets/lz-u4")).events.map((e: any) => e.kind)).toEqual(["assigned", "lease_forced"]);
   });
 
   test("list_workers: leases and queue_depth per worker; the coordinator's tool list has release_lease", async () => {

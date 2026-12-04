@@ -12,7 +12,7 @@ import { usageRow } from "./core";
 import { availability } from "./availability";
 import type { TelegramService } from "./telegram";
 import { parseStatsQuery, tokenStats, withTokens } from "./tokens";
-import { activeLeases, errorBody, leaseOf } from "./leases";
+import { activeLeases, errorBody, leaseOf, leasesHeld, queueDepths } from "./leases";
 
 const COOKIE = "tc_session";
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
@@ -217,6 +217,12 @@ export class Dashboard {
       const id = segment(m[1]);
       return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "ack_result", { id }, "operator"));
     }
+    // The operator frees a ticket's file lease, through the same path as the coordinator's release_lease.
+    m = /^\/api\/tickets\/([^/]+)\/release-lease$/.exec(path);
+    if (m && post) {
+      const id = segment(m[1]);
+      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "release_lease", { id }, "operator"));
+    }
     if (path === "/api/events" && get) return this.events(params);
     // File leases (ts/leases.ts): the active ones, oldest ticket first.
     if (path === "/api/leases" && get) return { leases: await activeLeases(this.sql) };
@@ -338,9 +344,12 @@ export class Dashboard {
                            interval '1 hour') AS h
       LEFT JOIN tickets t ON t.finished_at >= h AND t.finished_at < h + interval '1 hour'
       GROUP BY h ORDER BY h`;
+    // Each worker's active file leases and queued tickets, as list_workers shows them.
+    const leases = await leasesHeld(this.sql);
+    const depths = await queueDepths(this.sql);
     return {
       counts: Object.fromEntries(Object.entries(counts).map(([k, v]) => [k, Number(v)])),
-      workers,
+      workers: workers.map(worker => ({ ...worker, leases: leases.get(worker.id) ?? [], queue_depth: depths.get(worker.id) ?? 0 })),
       attention: attention.slice(0, 100),
       throughput: throughput.map((r: any) => ({ hour: (r.hour as Date).toISOString(), done: Number(r.done), failed: Number(r.failed) })),
     };
