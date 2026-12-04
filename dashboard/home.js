@@ -7,6 +7,8 @@ import { formatTokenMoney, formatTokens } from "./logic.js";
 export const USAGE_DAYS = 7;
 /** Reload when the card is shown and its data is older than this (also catches midnight). */
 export const USAGE_MAX_AGE = 5 * 60 * 1000;
+/** Retry delays after consecutive failed loads (the last one repeats); a success resets them. */
+export const USAGE_RETRY_DELAYS = [5_000, 15_000, 30_000, 60_000];
 export const USAGE_NO_PRICE = "No priced usage in the last 7 days.";
 /** The theme-color for each theme: the app bar's surface token (app.css --surface). */
 export const THEME_COLORS = { light: "#ffffff", dark: "#17191c" };
@@ -29,15 +31,24 @@ export function lastDays(today, count = USAGE_DAYS) {
   return Array.from({ length: count }, (_, i) => new Date(Date.UTC(year, month - 1, day - (count - 1 - i))).toISOString().slice(0, 10));
 }
 
+/** The wait before retrying after `failures` consecutive failed loads (1 or more). */
+export function usageRetryDelay(failures) {
+  return USAGE_RETRY_DELAYS[Math.min(Math.max(1, failures), USAGE_RETRY_DELAYS.length) - 1];
+}
+
+/** A figure as a finite number, else null (missing, null, NaN, Infinity, not a number). */
+const finite = value => (value == null || value === "" ? null : Number.isFinite(Number(value)) ? Number(value) : null);
+
 /** The card's data from a GET /api/tokens (group=day) answer: KPI figures and one total per day. */
 export function usageSummary(stats, today) {
   const totals = new Map();
-  for (const row of stats.rows ?? []) totals.set(row.day, (totals.get(row.day) ?? 0) + row.total);
+  // A row without a finite total counts as 0, so no NaN reaches the bars, the tooltip or the table.
+  for (const row of stats.rows ?? []) totals.set(row.day, (totals.get(row.day) ?? 0) + (finite(row?.total) ?? 0));
   const kpi = stats.kpi ?? {};
   return {
-    today: kpi.today ?? null, week: kpi.d7 ?? null,
+    today: finite(kpi.today), week: finite(kpi.d7),
     // Goal 6: real spend and the API-list-price estimate are separate figures, never added up.
-    spent: kpi.spent_d7 ?? null, apiEquivalent: kpi.api_equivalent_d7 ?? null,
+    spent: finite(kpi.spent_d7), apiEquivalent: finite(kpi.api_equivalent_d7),
     days: lastDays(today).map(day => ({ day, total: totals.get(day) ?? 0 })),
   };
 }
@@ -107,34 +118,64 @@ export function createHomeUI({ h, svg, $, api, hideTooltip, visible }) {
   let summary = null;
   let loadedAt = 0;
   let stale = true;
-  let request = 0;
-  let loading = false;
+  /** The one request in flight (a promise that never rejects), or null. */
+  let inflight = null;
+  /** New data was announced while a request ran: fetch once more after it succeeds. */
+  let again = false;
+  /** Consecutive failed loads, and the backoff timer that retries the next one. */
+  let failures = 0;
+  let retry = null;
+  /** What the card shows (data and chart width): an unchanged signature leaves the DOM alone. */
+  let drawn = "";
+  /** The day whose bar the pointer is over, and the tooltip title this card put up (to keep it across a redraw). */
+  let hoverDay = null;
+  let tipTitle = null;
   let focusDay = null;
   let tableOpen = false;
   /** The plot's width at the last render: the SVG is drawn in CSS pixels, so its text never scales. */
   let width = 0;
 
-  /** Fetch the card's data. Never rejects: a failure shows in the card. */
-  async function load() {
-    const id = ++request;
-    loading = true;
-    body.setAttribute("aria-busy", "true");
-    try {
-      const stats = await api(usagePath(zone));
-      if (id !== request) return;
-      summary = usageSummary(stats, dayKey(new Date(), zone));
-      loadedAt = Date.now();
-      stale = false;
-      setError("");
-    } catch (error) {
-      if (id === request && error?.status !== 401) setError(`Token usage could not be loaded. ${error?.message ?? ""}`.trim());
-    } finally {
-      if (id === request) {
-        loading = false;
-        body.setAttribute("aria-busy", "false");
-        render();
-      }
+  /**
+   * Fetch the card's data. Never rejects: a failure shows in the card and schedules a retry after
+   * the next backoff delay. At most one request runs; a load asked for meanwhile follows it.
+   */
+  function load() {
+    if (inflight) {
+      again = true;
+      return inflight;
     }
+    clearTimeout(retry);
+    retry = null;
+    again = false;
+    body.setAttribute("aria-busy", "true");
+    inflight = (async () => {
+      let ok = false;
+      try {
+        const stats = await api(usagePath(zone));
+        summary = usageSummary(stats, dayKey(new Date(), zone));
+        loadedAt = Date.now();
+        stale = false;
+        failures = 0;
+        ok = true;
+        setError("");
+      } catch (error) {
+        stale = true;
+        failures += 1;
+        retry = setTimeout(() => {
+          retry = null;
+          // Off Overview: stay stale, and the next show() loads.
+          if (visible()) load();
+        }, usageRetryDelay(failures));
+        if (error?.status !== 401) setError(`Token usage could not be loaded. ${error?.message ?? ""}`.trim());
+      }
+      inflight = null;
+      body.setAttribute("aria-busy", "false");
+      render();
+      // A failure leaves the follow-up to the backoff timer.
+      if (again && ok) load();
+      again = false;
+    })();
+    return inflight;
   }
 
   function setError(message) {
@@ -142,23 +183,31 @@ export function createHomeUI({ h, svg, $, api, hideTooltip, visible }) {
     note.hidden = !message;
   }
 
-  /** Overview rendered: draw what we have, and reload when it is missing or old. */
+  /**
+   * Overview rendered (on every SSE or presence event): draw what we have, and reload when it is
+   * missing or old, unless a request runs or a failed load waits for its retry.
+   */
   function show() {
     render();
-    if (!loading && (stale || Date.now() - loadedAt > USAGE_MAX_AGE)) load();
+    if (!inflight && !retry && (stale || Date.now() - loadedAt > USAGE_MAX_AGE)) load();
   }
 
-  /** New token data (live update, Refresh, reconnect): reload now if Overview shows, else on show. */
-  function invalidate() {
+  /** New token data: reload now if Overview shows, else on show. `force` skips a pending backoff. */
+  function reload(force) {
     stale = true;
+    if (retry && !force) return Promise.resolve();
     if (visible()) return load();
     return Promise.resolve();
   }
 
+  /** Refresh, reconnect or an Accounts refresh: an explicit reload, now (ends a backoff wait). */
+  const invalidate = () => reload(true);
+
+  /** A live "tokens" event: reload shortly, but never before a pending backoff retry. */
   let soon;
   function refreshSoon() {
     clearTimeout(soon);
-    soon = setTimeout(invalidate, 500);
+    soon = setTimeout(() => reload(false), 500);
   }
 
   function figure(item) {
@@ -172,7 +221,8 @@ export function createHomeUI({ h, svg, $, api, hideTooltip, visible }) {
 
   function showDay(target, bar) {
     const tooltip = $("tooltip");
-    tooltip.replaceChildren(h("div", { class: "tt-title", text: mediumDay.format(dayDate(bar.day)) }),
+    tipTitle = h("div", { class: "tt-title", text: mediumDay.format(dayDate(bar.day)) });
+    tooltip.replaceChildren(tipTitle,
       h("div", { class: "tt-row" }, h("span", { class: "key home-usage-key" }), h("strong", { text: formatTokens(bar.total) }), "tokens"));
     tooltip.hidden = false;
     const box = target.getBoundingClientRect();
@@ -192,9 +242,12 @@ export function createHomeUI({ h, svg, $, api, hideTooltip, visible }) {
       const label = `${longDay.format(dayDate(bar.day))}: ${formatTokens(bar.total)} tokens`;
       const hit = svg("rect", { class: "home-usage-hit", ...bar.hit, rx: 4, role: "img", "aria-label": label,
         tabindex: bar.day === current ? 0 : -1, "data-day": bar.day });
-      hit.addEventListener("pointerenter", () => showDay(hit, bar));
-      hit.addEventListener("pointerdown", () => showDay(hit, bar));
-      hit.addEventListener("pointerleave", () => { if (document.activeElement !== hit) hideTooltip(); });
+      hit.addEventListener("pointerenter", () => { hoverDay = bar.day; showDay(hit, bar); });
+      hit.addEventListener("pointerdown", () => { hoverDay = bar.day; showDay(hit, bar); });
+      hit.addEventListener("pointerleave", () => {
+        if (hoverDay === bar.day) hoverDay = null;
+        if (document.activeElement !== hit) hideTooltip();
+      });
       hit.addEventListener("focus", () => { focusDay = bar.day; showDay(hit, bar); });
       hit.addEventListener("blur", hideTooltip);
       hit.addEventListener("keydown", event => {
@@ -225,33 +278,62 @@ export function createHomeUI({ h, svg, $, api, hideTooltip, visible }) {
     return root;
   }
 
+  const tableRows = days => days.map(day => h("tr", {}, h("td", { text: mediumDay.format(dayDate(day.day)) }),
+    h("td", { text: formatTokens(day.total) })));
+
   function table(days) {
     const details = h("details", { class: "home-usage-table", open: tableOpen },
       h("summary", { text: "Show as table" }),
       h("table", { class: "mini-table" },
         h("caption", { class: "sr-only", text: "Tokens per day, last 7 days" }),
         h("thead", {}, h("tr", {}, h("th", { scope: "col", text: "Day" }), h("th", { scope: "col", text: "Tokens" }))),
-        h("tbody", {}, days.map(day => h("tr", {}, h("td", { text: mediumDay.format(dayDate(day.day)) }),
-          h("td", { text: formatTokens(day.total) }))))));
+        h("tbody", {}, tableRows(days))));
     details.addEventListener("toggle", () => { tableOpen = details.open; });
     return details;
   }
 
+  /**
+   * Draw the card. Unchanged data and width: nothing is touched. Changed: the figures, the chart's
+   * SVG and the table rows are replaced inside the existing card (the table stays open), then the
+   * focused day and an open bar tooltip come back on the new bars.
+   */
   function render() {
     if (!visible()) return;
     if (!summary) {
       if (!body.childElementCount) body.replaceChildren(h("p", { class: "muted small", text: "Loading token usage…" }));
       return;
     }
-    const focused = body.contains(document.activeElement) ? document.activeElement.dataset?.day : null;
-    const plotBox = h("div", { class: "home-usage-plot" });
-    body.replaceChildren(
-      h("dl", { class: "home-usage-figures" }, usageFigures(summary).map(figure)),
-      h("figure", { class: "home-usage-chart" },
-        h("figcaption", { class: "muted small", text: "Tokens per day · last 7 days" }), plotBox, table(summary.days)));
+    let figures = body.querySelector(".home-usage-figures");
+    let plotBox = body.querySelector(".home-usage-plot");
+    let rows = body.querySelector("tbody");
+    const built = figures && plotBox && rows;
+    if (!built) {
+      plotBox = h("div", { class: "home-usage-plot" });
+      figures = h("dl", { class: "home-usage-figures" });
+      const details = table([]);
+      rows = details.querySelector("tbody");
+      body.replaceChildren(figures,
+        h("figure", { class: "home-usage-chart" },
+          h("figcaption", { class: "muted small", text: "Tokens per day · last 7 days" }), plotBox, details));
+    }
     width = plotBox.clientWidth;
-    plotBox.append(chart(summary.days, Math.max(160, Math.floor(width || 280))));
+    const chartWidth = Math.max(160, Math.floor(width || 280));
+    const signature = JSON.stringify([summary, chartWidth]);
+    if (built && signature === drawn) return;
+    drawn = signature;
+    const tooltip = $("tooltip");
+    const tipOpen = !!tipTitle && !tooltip.hidden && tooltip.contains(tipTitle);
+    const focused = body.contains(document.activeElement) ? document.activeElement.dataset?.day : null;
+    figures.replaceChildren(...usageFigures(summary).map(figure));
+    rows.replaceChildren(...tableRows(summary.days));
+    plotBox.replaceChildren(chart(summary.days, chartWidth));
+    // Focus returns to the same day (its focus handler shows that day's tooltip).
     if (focused) plotBox.querySelector(`[data-day="${focused}"]`)?.focus({ preventScroll: true });
+    // Otherwise a tooltip the pointer held open comes back on the new bar, with the new figure.
+    const tipDay = focused ? null : hoverDay;
+    const hit = tipOpen && tipDay ? plotBox.querySelector(`[data-day="${tipDay}"]`) : null;
+    const bar = hit && summary.days.find(day => day.day === tipDay);
+    if (bar) showDay(hit, bar);
   }
 
   // Redraw the chart when its width changes.

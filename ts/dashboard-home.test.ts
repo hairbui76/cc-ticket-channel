@@ -1,7 +1,7 @@
 // Goal 9 home: the header home links, the app icon files and manifest, the Overview token usage
 // card's helpers (dashboard/home.js), and the broker serving the new files under its CSP. No
 // browser and no database: the static handler is the real Dashboard class with a stub broker.
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, jest, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Server } from "bun";
@@ -246,6 +246,288 @@ describe("Overview token usage card", () => {
     expect(app).toMatch(/async function refreshAll\(\) \{\n  homeUI\.invalidate\(\); \/\/ g9 home/);
     expect(app).toMatch(/renderAccounts\(\);\n  homeUI\.show\(\); \/\/ g9 home/);
     expect(app).toContain("Promise.allSettled([loadAccounts(), loadOverview(), homeUI.invalidate()]); // g9 home");
+  });
+});
+
+// ------------------------------------------------------------------ the card in a fake DOM
+// Just enough DOM for createHomeUI: elements with attributes, children, events, focus and the three
+// selector forms home.js uses (.class, tag, [data-day="…"]). Counters show what a render touched.
+
+type Listener = (event: { type: string; key?: string; preventDefault(): void }) => void;
+const fakeDocument = { activeElement: null as FakeElement | null, documentElement: { dataset: {} as Record<string, string> },
+  querySelectorAll: () => [] as FakeElement[] };
+const counts = { created: 0, replaced: 0 };
+/** The focused element (a function, so TypeScript does not narrow it after a reset). */
+const focusedElement = () => fakeDocument.activeElement;
+
+class FakeElement {
+  attributes = new Map<string, string>();
+  children: (FakeElement | string)[] = [];
+  parent: FakeElement | null = null;
+  dataset: Record<string, string> = {};
+  listeners = new Map<string, Listener[]>();
+  style: Record<string, string> = {};
+  className = "";
+  hidden = false;
+  clientWidth = 0;
+  constructor(public tagName: string) { counts.created++; }
+  setAttribute(key: string, value: string) {
+    this.attributes.set(key, value);
+    if (key.startsWith("data-")) this.dataset[key.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase())] = value;
+    if (key === "class") this.className = value;
+  }
+  getAttribute(key: string) { return this.attributes.get(key) ?? null; }
+  get textContent(): string { return this.children.map(c => (typeof c === "string" ? c : c.textContent)).join(""); }
+  set textContent(value: string) { this.replaceChildren(value); counts.replaced--; }
+  get childElementCount() { return this.children.filter(c => typeof c !== "string").length; }
+  append(...nodes: (FakeElement | string)[]) {
+    for (const node of nodes) {
+      if (typeof node !== "string") { node.parent?.children.splice(node.parent.children.indexOf(node), 1); node.parent = this; }
+      this.children.push(node);
+    }
+  }
+  replaceChildren(...nodes: (FakeElement | string)[]) {
+    counts.replaced++;
+    for (const child of this.children) if (typeof child !== "string") child.parent = null;
+    if (fakeDocument.activeElement && this.contains(fakeDocument.activeElement) && fakeDocument.activeElement !== this) {
+      const lost = fakeDocument.activeElement;
+      fakeDocument.activeElement = null;
+      lost.dispatch("blur");
+    }
+    this.children = [];
+    this.append(...nodes);
+  }
+  contains(node: FakeElement | null): boolean {
+    for (let at = node; at; at = at.parent) if (at === this) return true;
+    return false;
+  }
+  *descendants(): Generator<FakeElement> {
+    for (const child of this.children) if (typeof child !== "string") { yield child; yield* child.descendants(); }
+  }
+  matches(selector: string) {
+    const data = selector.match(/^\[data-(\w+)="([^"]*)"\]$/);
+    if (data) return this.dataset[data[1]] === data[2];
+    if (selector.startsWith(".")) return this.className.split(" ").includes(selector.slice(1));
+    return this.tagName === selector;
+  }
+  querySelector(selector: string) {
+    for (const node of this.descendants()) if (node.matches(selector)) return node;
+    return null;
+  }
+  querySelectorAll(selector: string) { return [...this.descendants()].filter(node => node.matches(selector)); }
+  addEventListener(type: string, listener: Listener) { this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]); }
+  dispatch(type: string, key?: string) { for (const listener of this.listeners.get(type) ?? []) listener({ type, key, preventDefault() {} }); }
+  focus() { fakeDocument.activeElement = this; this.dispatch("focus"); }
+  getBoundingClientRect() { return { left: 0, top: 100, width: 40, height: 20 }; }
+  /** Every attribute value and text in the subtree. */
+  allText(): string {
+    return [...this.attributes.values(), ...this.children.map(c => (typeof c === "string" ? c : c.allText()))].join(" ");
+  }
+}
+
+function fakeH(tag: string, props: Record<string, unknown> = {}, ...children: unknown[]) {
+  const element = new FakeElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key === "class") element.className = String(value);
+    else if (key === "text") element.textContent = String(value);
+    else if (key === "dataset") Object.assign(element.dataset, value);
+    else element.setAttribute(key, value === true ? "" : String(value));
+  }
+  for (const child of children.flat()) if (child !== null && child !== undefined && child !== false) element.append(child instanceof FakeElement ? child : String(child));
+  return element;
+}
+function fakeSvg(tag: string, attributes: Record<string, unknown> = {}) {
+  const element = new FakeElement(tag);
+  for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, String(value));
+  return element;
+}
+
+/** A card wired to a scripted api: each call takes the next answer (a stats object, an Error, or a promise). */
+function mountCard(answers: unknown[]) {
+  const ids: Record<string, FakeElement> = { "overview-usage-body": new FakeElement("div"), "overview-usage-error": new FakeElement("p"), tooltip: new FakeElement("div") };
+  ids.tooltip.hidden = true;
+  const calls: string[] = [];
+  const api = (path: string) => {
+    calls.push(path);
+    const answer = answers.length > 1 ? answers.shift() : answers[0];
+    return answer instanceof Error ? Promise.reject(answer) : Promise.resolve(answer);
+  };
+  const ui = home.createHomeUI({ h: fakeH, svg: fakeSvg, $: (id: string) => ids[id], api,
+    hideTooltip: () => { ids.tooltip.hidden = true; }, visible: () => true });
+  const body = ids["overview-usage-body"];
+  return { ui, calls, body, note: ids["overview-usage-error"], tooltip: ids.tooltip, hit: (day: string) => body.querySelector(`[data-day="${day}"]`)! };
+}
+/** Let the settled api promise and the card's continuation run. */
+const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+
+describe("the usage card's live behaviour", () => {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const today = () => home.dayKey(new Date(), zone);
+  const saved: Record<string, unknown> = {};
+  beforeAll(() => {
+    for (const key of ["document", "ResizeObserver", "MutationObserver", "innerWidth", "location"]) saved[key] = (globalThis as Record<string, unknown>)[key];
+    Object.assign(globalThis, { document: fakeDocument, innerWidth: 1440, location: { hash: "#overview" },
+      ResizeObserver: class { observe() {} }, MutationObserver: class { observe() {} } });
+  });
+  afterAll(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete (globalThis as Record<string, unknown>)[key];
+      else (globalThis as Record<string, unknown>)[key] = value;
+    }
+    jest.useRealTimers();
+  });
+
+  test("a failed load retries after 5, 15, 30, then every 60 s, one request at a time; renders never add requests; a success resets", async () => {
+    expect(home.USAGE_RETRY_DELAYS).toEqual([5_000, 15_000, 30_000, 60_000]);
+    expect([1, 2, 3, 4, 5, 9].map(home.usageRetryDelay)).toEqual([5_000, 15_000, 30_000, 60_000, 60_000, 60_000]);
+    jest.useFakeTimers();
+    try {
+      const failure = Object.assign(new Error("Bad gateway"), { status: 502 });
+      const stats = { kpi: { today: 5, d7: 5 }, rows: [{ day: today(), key: "worker1", total: 5 }] };
+      const answers: unknown[] = [failure];
+      const card = mountCard(answers);
+      // Overview renders on every SSE and presence event: show() starts the first load only.
+      card.ui.show();
+      card.ui.show();
+      expect(card.calls).toHaveLength(1);
+      await settle();
+      expect(card.note.hidden).toBe(false);
+      expect(card.note.textContent).toBe("Token usage could not be loaded. Bad gateway");
+      const step = async (ms: number) => { jest.advanceTimersByTime(ms); await settle(); };
+      // Retries at +5 s, +15 s, +30 s, then every 60 s; nothing in between, however often Overview renders.
+      for (const delay of [5_000, 15_000, 30_000, 60_000, 60_000, 60_000]) {
+        const before = card.calls.length;
+        for (let i = 0; i < 5; i++) card.ui.show();
+        await step(delay - 1);
+        expect(card.calls.length).toBe(before);
+        await step(1);
+        expect(card.calls.length).toBe(before + 1);
+      }
+      // A live "tokens" event waits for the pending retry instead of jumping the backoff.
+      const before = card.calls.length;
+      card.ui.refreshSoon();
+      await step(500);
+      expect(card.calls.length).toBe(before);
+      // The next retry succeeds: the error clears and renders stop loading.
+      answers.splice(0, answers.length, stats);
+      await step(60_000);
+      expect(card.calls.length).toBe(before + 1);
+      expect(card.note.hidden).toBe(true);
+      for (let i = 0; i < 5; i++) card.ui.show();
+      await step(120_000);
+      expect(card.calls.length).toBe(before + 1);
+      // Fail again: the schedule starts over at 5 s.
+      answers.splice(0, answers.length, failure);
+      await card.ui.invalidate();
+      await settle();
+      expect(card.calls.length).toBe(before + 2);
+      await step(4_999);
+      expect(card.calls.length).toBe(before + 2);
+      await step(1);
+      expect(card.calls.length).toBe(before + 3);
+      // An explicit Refresh ends the wait and loads now.
+      card.ui.invalidate();
+      expect(card.calls.length).toBe(before + 4);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("at most one request is in flight; a load asked for meanwhile follows it once", async () => {
+    let release!: (value: unknown) => void;
+    const slow = new Promise(resolve => { release = resolve; });
+    const stats = { kpi: { today: 1, d7: 1 }, rows: [] };
+    const card = mountCard([slow, stats]);
+    const first = card.ui.load();
+    card.ui.invalidate();
+    card.ui.show();
+    card.ui.load();
+    expect(card.calls).toHaveLength(1);
+    release(stats);
+    await first;
+    await settle();
+    expect(card.calls).toHaveLength(2);
+    card.ui.show();
+    expect(card.calls).toHaveLength(2);
+  });
+
+  test("a row without a finite total counts as 0: no NaN in the bars, the tooltip or the table", async () => {
+    const days = home.lastDays(today());
+    const stats = { kpi: { today: Number.NaN, d7: undefined, spent_d7: Number.NaN, api_equivalent_d7: 2 },
+      rows: [
+        { day: days[6], key: "a", total: 300 }, { day: days[6], key: "b" }, { day: days[6], key: "c", total: null },
+        { day: days[5], key: "a", total: Number.NaN }, { day: days[4], key: "a", total: "x" }, { day: days[3], key: "a", total: Infinity },
+        { day: days[2], key: "a", total: 40 },
+      ] };
+    const summary = home.usageSummary(stats, today());
+    expect(summary.days.map((d: { total: number }) => d.total)).toEqual([0, 0, 40, 0, 0, 0, 300]);
+    expect(summary).toMatchObject({ today: null, week: null, spent: null, apiEquivalent: 2 });
+    for (const bar of home.usageBars(summary.days, 300).bars) {
+      for (const value of [bar.x, bar.y, bar.height, bar.center]) expect(Number.isFinite(value)).toBe(true);
+      expect(String(bar.path)).not.toContain("NaN");
+    }
+    // Every figure, bar, label, row and tooltip the card draws.
+    const card = mountCard([stats]);
+    await card.ui.load();
+    expect(card.body.allText()).not.toContain("NaN");
+    expect(card.body.querySelector("tbody")!.textContent).not.toContain("NaN");
+    for (const day of days) {
+      card.hit(day).dispatch("pointerenter");
+      expect(card.tooltip.hidden).toBe(false);
+      expect(card.tooltip.allText()).not.toContain("NaN");
+    }
+    expect(card.hit(days[6]).getAttribute("aria-label")).toContain(": 300 tokens");
+    expect(card.hit(days[5]).getAttribute("aria-label")).toContain(": 0 tokens");
+  });
+
+  test("an unchanged card is not rebuilt: the bars, the open tooltip and the focus stay; new data updates in place", async () => {
+    const days = home.lastDays(today());
+    const stats = { kpi: { today: 1_000, d7: 5_000, spent_d7: 1, api_equivalent_d7: 2 }, rows: [{ day: days[6], key: "a", total: 1_000 }] };
+    const answers: unknown[] = [stats];
+    const card = mountCard(answers);
+    await card.ui.load();
+    const figures = card.body.querySelector(".home-usage-figures")!;
+    const svgRoot = card.body.querySelector("svg")!;
+    const hit = card.hit(days[6]);
+    hit.dispatch("pointerenter");
+    expect(card.tooltip.hidden).toBe(false);
+    const tip = card.tooltip.children[0];
+    // Overview re-renders on every SSE or presence event: nothing in the card is created or replaced.
+    counts.created = 0;
+    counts.replaced = 0;
+    for (let i = 0; i < 20; i++) card.ui.show();
+    expect([counts.created, counts.replaced]).toEqual([0, 0]);
+    expect(card.body.contains(hit)).toBe(true);
+    expect(card.tooltip.hidden).toBe(false);
+    expect(card.tooltip.children[0]).toBe(tip);
+    // A reload with the same answer changes nothing either.
+    await card.ui.invalidate();
+    expect([counts.created, counts.replaced]).toEqual([0, 0]);
+    expect(card.body.querySelector("svg")).toBe(svgRoot);
+    // Keyboard focus survives too.
+    hit.focus();
+    for (let i = 0; i < 5; i++) card.ui.show();
+    expect(focusedElement()).toBe(hit);
+    hit.dispatch("blur");
+    fakeDocument.activeElement = null;
+    // New data: the card's frame stays, the figures and bars change, and the hovered bar's tooltip
+    // stays open with the new figure.
+    hit.dispatch("pointerenter");
+    answers.splice(0, answers.length, { ...stats, kpi: { ...stats.kpi, today: 2_000 }, rows: [{ day: days[6], key: "a", total: 2_000 }] });
+    await card.ui.invalidate();
+    expect(card.body.querySelector(".home-usage-figures")).toBe(figures);
+    expect(card.body.querySelector("svg")).not.toBe(svgRoot);
+    expect(card.body.querySelector("tbody")!.textContent).toContain("2,000");
+    expect(card.tooltip.hidden).toBe(false);
+    expect(card.tooltip.textContent).toContain("2,000");
+    // And a focused bar is focused again on the new chart.
+    card.hit(days[6]).focus();
+    answers.splice(0, answers.length, { ...stats, rows: [{ day: days[6], key: "a", total: 3_000 }] });
+    await card.ui.invalidate();
+    expect(focusedElement()).toBe(card.hit(days[6]));
+    expect(focusedElement()?.getAttribute("aria-label")).toContain("3,000");
+    expect(card.tooltip.hidden).toBe(false);
   });
 });
 
