@@ -304,7 +304,7 @@ describe("rename-actor", () => {
     await using_(db.url, sql => sql`INSERT INTO schema_migrations(version) VALUES (99)`);
     const newer = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
     expect(newer.code).toBe(1);
-    expect(newer.stderr).toContain("The database schema is version 99, but this rename knows version 3");
+    expect(newer.stderr).toContain("The database schema is version 99, but this rename knows version 4");
     await using_(db.url, async sql => {
       await sql`DELETE FROM schema_migrations WHERE version=99`;
       await sql`ALTER TABLE tickets ADD COLUMN created_by text`;

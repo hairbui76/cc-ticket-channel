@@ -96,6 +96,33 @@ CREATE INDEX usage_samples_account ON usage_samples(account, observed_at);
 CREATE INDEX usage_samples_actor ON usage_samples(actor, id);
 `,
   },
+  {
+    // Telegram notifications (ts/telegram.ts): the bot (a singleton; the token is set from the
+    // dashboard), the chats that receive notices, single-use pairing codes (digests only), the
+    // notifier's settings (a singleton) and a delivery log pruned to 30 days or 10k rows.
+    // No table stores an actor ID (rename-actor relies on that).
+    version: 4,
+    sql: `
+CREATE TABLE telegram_bot (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  token text NOT NULL, bot_id bigint NOT NULL, bot_username text NOT NULL,
+  update_offset bigint NOT NULL DEFAULT 0, updated_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE telegram_recipients (
+  id bigserial PRIMARY KEY, chat_id bigint NOT NULL UNIQUE, title text NOT NULL, chat_type text NOT NULL,
+  source text NOT NULL CHECK (source IN ('dashboard','file')), added_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE telegram_pairing (
+  code_digest text PRIMARY KEY, created_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL, used_at timestamptz);
+CREATE TABLE notify_settings (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  settings jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE notify_log (
+  id bigserial PRIMARY KEY, at timestamptz NOT NULL DEFAULT now(), event text NOT NULL, key text NOT NULL,
+  recipient_id bigint, ok boolean NOT NULL, attempts int NOT NULL, error text);
+CREATE INDEX notify_log_at ON notify_log(at);
+CREATE INDEX notify_log_sent ON notify_log(key, at) WHERE ok;
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */
