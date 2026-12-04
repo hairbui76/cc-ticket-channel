@@ -23,8 +23,8 @@ const STATUSES = [
 const REASONS = { failed: "Failed", awaiting_ack: "Awaiting ack", long_running: "Long running", worker_offline: "Worker offline" };
 
 const state = {
-  /** The coordinator: actor ID A, shown by its label (broker --coordinator-label). */
-  me: { actor: "A", label: "A" },
+  /** The coordinator identity reported by the broker. */
+  me: { actor: null, label: null },
   view: "overview",
   overview: null,
   sessions: [],
@@ -99,12 +99,11 @@ function dot(online, label) {
   return h("span", { class: online ? "dot on" : "dot", role: "img", "aria-label": label ?? (online ? "Online" : "Offline") });
 }
 
-/** The UI name of an actor: the coordinator label for A. IDs stay A in every request. */
-const name = id => displayName(id, state.me.label);
+const name = id => displayName(id, state.me.actor, state.me.label);
 
 function setCoordinator(info) {
-  if (typeof info?.label === "string" && info.label) state.me.label = info.label;
-  for (const element of document.querySelectorAll(".coordinator-name")) element.textContent = state.me.label;
+  if (typeof info?.actor !== "string" || !info.actor) return;
+  state.me = { actor: info.actor, label: info.label || info.actor };
 }
 
 // ------------------------------------------------------------------ theme
@@ -206,6 +205,11 @@ function fail(error) {
 function showSignin() {
   closeStream();
   $("app").hidden = true;
+  const { actor, label } = state.me;
+  document.querySelector("#signin-form p.muted").replaceChildren(
+    ...(actor ? ["Sign in with the token of coordinator ", h("strong", { class: "coordinator-name", text: label }),
+      " (", h("code", { text: `${actor}.token` }), ")."] : ["Sign in with the coordinator token."]),
+    " It is sent once and never stored in the browser.");
   $("signin").hidden = false;
   $("signin-token").focus();
 }
@@ -215,16 +219,20 @@ $("signin-form").addEventListener("submit", async event => {
   const input = $("signin-token");
   const token = input.value.trim();
   const error = $("signin-error");
-  if (!token) { error.textContent = `Paste the token of coordinator ${state.me.label}.`; input.focus(); return; }
+  if (!token) {
+    error.textContent = state.me.label ? `Paste the token of coordinator ${state.me.label}.` : "Paste the coordinator token.";
+    input.focus();
+    return;
+  }
   error.textContent = "";
   const button = event.submitter ?? event.target.querySelector("button");
   button.disabled = true;
   try {
-    const me = await api("/api/session", { method: "POST", body: { token } });
+    await api("/api/session", { method: "POST", body: { token } });
     input.value = "";
-    await startApp(me);
+    await startApp(await api("/api/me"));
   } catch (caught) {
-    error.textContent = caught.status === 401 ? `That token was not accepted. Only the token of coordinator ${state.me.label} can sign in.`
+    error.textContent = caught.status === 401 ? "That token was not accepted. Only the coordinator token can sign in."
       : caught.status === 429 ? "Too many attempts. Wait a minute and try again." : caught.message;
     input.select();
   } finally {
@@ -331,7 +339,7 @@ function onMessage(message) {
 
 function onPresence(worker) {
   markUpdated();
-  if (state.overview) {
+  if (state.overview && worker.id !== state.me.actor) {
     const index = state.overview.workers.findIndex(w => w.id === worker.id);
     if (index >= 0) state.overview.workers[index] = worker;
     else state.overview.workers.push(worker);
@@ -594,7 +602,7 @@ function fillWorkerSelects() {
   $("ticket-worker").value = state.tickets.worker;
   const actor = $("history-actor");
   const chosen = actor.value;
-  actor.replaceChildren(h("option", { value: "", text: "All actors" }), ...["A", "operator", ...workers].map(a => h("option", { value: a, text: name(a) })));
+  actor.replaceChildren(h("option", { value: "", text: "All actors" }), ...[state.me.actor, "operator", ...workers].map(a => h("option", { value: a, text: name(a) })));
   actor.value = chosen;
 }
 
@@ -744,7 +752,7 @@ function renderDetail() {
     h("form", { class: "ticket-message", onSubmit: event => sendTicketMessage(event, ticket, body, send) },
       h("label", { for: "detail-message", text: `Message ${name(ticket.worker)} about this ticket` }),
       body,
-      h("div", { class: "composer-row" }, h("span", { class: "muted small", text: `${name("A")} also gets a note.` }), send)));
+      h("div", { class: "composer-row" }, h("span", { class: "muted small", text: `${name(state.me.actor)} also gets a note.` }), send)));
   if (t.reveal) {
     t.reveal = false;
     // On narrow screens the detail sits below a long list: bring it into view and focus its heading.
@@ -780,7 +788,7 @@ async function sendTicketMessage(event, ticket, textarea, button) {
     await postMessage(ticket.worker, text, ticket.id);
     state.tickets.drafts[ticket.id] = "";
     textarea.value = "";
-    toast(`Sent to ${name(ticket.worker)}; ${name("A")} got a note`);
+    toast(`Sent to ${name(ticket.worker)}; ${name(state.me.actor)} got a note`);
   } catch (error) { fail(error); }
   finally { button.disabled = false; }
 }
@@ -837,9 +845,9 @@ $("ticket-form").addEventListener("submit", async event => {
 // ------------------------------------------------------------------ workers
 
 function actorStatus(id) {
-  if (id === "A") {
-    const conversation = state.conversations.find(c => c.peer === "A");
-    return { id: "A", online: conversation?.online ?? false, client: conversation?.client ?? null, current_ticket: null,
+  if (id === state.me.actor) {
+    const conversation = state.conversations.find(c => c.peer === id);
+    return { id, online: conversation?.online ?? false, client: conversation?.client ?? null, current_ticket: null,
       last_seen: conversation?.last_seen ?? null, account: conversation?.account ?? null, usage: conversation?.usage ?? null };
   }
   return state.overview?.workers.find(w => w.id === id);
@@ -861,11 +869,11 @@ $("worker-sort").addEventListener("change", event => {
 
 /** Every card's sort and filter keys: tag, quota and display name. */
 function workerEntries() {
-  return ["A", ...state.overview.workers.map(w => w.id)].map(id => {
+  return [state.me.actor, ...state.overview.workers.map(w => w.id)].map(id => {
     const worker = actorStatus(id);
     const session = state.sessions.find(s => s.actor === id) ?? null;
     const { tag, inferred } = actorTag(id, worker, session);
-    return { id, name: name(id), tag, inferred, quota: quotaOf(worker?.usage), coordinator: id === "A", worker };
+    return { id, name: name(id), tag, inferred, quota: quotaOf(worker?.usage), worker };
   });
 }
 
@@ -901,7 +909,7 @@ function renderWorkers() {
   if (!state.overview) return;
   const entries = workerEntries();
   renderWorkerToolbar(entries);
-  const shown = arrangeWorkers(entries, workersView.filter, workersView.sort);
+  const shown = arrangeWorkers(entries, state.me.actor, workersView.filter, workersView.sort);
   keepPlace($("worker-cards"), () => $("worker-cards").replaceChildren(...shown.map(entry => workerCard(entry.id, entry.worker, entry))));
   $("workers-empty").hidden = shown.length > 0;
 }
@@ -924,7 +932,7 @@ function accountLine(account) {
  */
 function workerCard(id, worker, entry = actorTag(id, worker, null)) {
   const session = state.sessions.find(s => s.actor === id) ?? null;
-  const coordinator = id === "A";
+  const coordinator = id === state.me.actor;
   const status = presenceText(worker, relative);
   let counts;
   if (coordinator) {
@@ -1133,7 +1141,7 @@ function renderAccounts() {
 }
 
 async function resetSession(actor) {
-  const running = actor === "A" ? null : actorStatus(actor)?.current_ticket;
+  const running = actor === state.me.actor ? null : actorStatus(actor)?.current_ticket;
   const who = name(actor);
   const ok = await confirmDialog(`Reset ${who}'s session?`,
     `This removes the session pin for ${who} and closes its live connection. The next session to connect becomes the pinned one. `
@@ -1192,7 +1200,7 @@ async function selectPeer(peer) {
   if (!state.chat.peer) return;
   const tasks = [];
   if (!state.chat.threads.has(peer)) tasks.push(loadThread(peer, true));
-  tasks.push(api(`/api/tickets${query({ worker: peer === "A" ? "" : peer, limit: 20 })}`).then(data => { state.chat.peerTickets = data.tickets; }));
+  tasks.push(api(`/api/tickets${query({ worker: peer === state.me.actor ? "" : peer, limit: 20 })}`).then(data => { state.chat.peerTickets = data.tickets; }));
   await Promise.all(tasks);
   const thread = state.chat.threads.get(peer);
   const last = thread?.items.at(-1);
@@ -1211,8 +1219,8 @@ function chatMode(status) {
 
 /** The small text beside a conversation's name: role or client, and presence when not plainly online. */
 function conversationLabel(conversation) {
-  const parts = conversation.peer === "A" ? ["Coordinator"] : [];
-  if (conversation.online && conversation.client !== "mcp") { if (conversation.peer !== "A") parts.push(clientLabel(conversation.client)); }
+  const parts = conversation.peer === state.me.actor ? ["Coordinator"] : [];
+  if (conversation.online && conversation.client !== "mcp") { if (conversation.peer !== state.me.actor) parts.push(clientLabel(conversation.client)); }
   else parts.push(presenceText(conversation, relative));
   return parts.join(" · ");
 }
@@ -1242,7 +1250,7 @@ function renderChat({ scroll = false } = {}) {
   const hint = $("thread-hint");
   if (!peer) {
     $("thread-title").textContent = "Choose a conversation";
-    $("thread-sub").textContent = `Talk to coordinator ${name("A")} or any worker.`;
+    $("thread-sub").textContent = `Talk to coordinator ${name(state.me.actor)} or any worker.`;
     $("thread-account").hidden = true;
     $("thread").replaceChildren();
     $("thread-more").hidden = true;
@@ -1256,8 +1264,8 @@ function renderChat({ scroll = false } = {}) {
   const online = status?.online ?? conversation?.online ?? false;
   const client = status?.client ?? conversation?.client ?? null;
   const last_seen = status?.last_seen ?? conversation?.last_seen ?? null;
-  $("thread-title").textContent = peer === "A" ? `${name(peer)} (coordinator)` : peer;
-  $("thread-sub").textContent = (peer === "A" ? "Coordinator · " : "") + presenceText({ online, client, last_seen }, relative)
+  $("thread-title").textContent = peer === state.me.actor ? `${name(peer)} (coordinator)` : peer;
+  $("thread-sub").textContent = (peer === state.me.actor ? "Coordinator · " : "") + presenceText({ online, client, last_seen }, relative)
     + (status?.current_ticket ? ` · running ${status.current_ticket}` : "");
   const account = status?.account ?? conversation?.account ?? null;
   const accountElement = $("thread-account");
@@ -1278,9 +1286,9 @@ function renderChat({ scroll = false } = {}) {
     hint.hidden = false;
     hint.replaceChildren(h("span", { text: `${peer} is an idle Codex worker. It can only be steered during a ticket; assign one to give it work.` }),
       h("button", { class: "button small", type: "button", text: "Assign a ticket", onClick: () => openTicketDialog({ worker: peer }) }));
-  } else if (peer !== "A") {
+  } else if (peer !== state.me.actor) {
     hint.hidden = false;
-    hint.replaceChildren(h("span", { text: mode === "steer" ? `Messages steer the running turn. ${name("A")} also gets a note.` : `${name("A")} also gets a note of each message.` }));
+    hint.replaceChildren(h("span", { text: mode === "steer" ? `Messages steer the running turn. ${name(state.me.actor)} also gets a note.` : `${name(state.me.actor)} also gets a note of each message.` }));
   } else {
     hint.hidden = true;
   }
@@ -1289,7 +1297,7 @@ function renderChat({ scroll = false } = {}) {
 
   const select = $("composer-ticket");
   const chosen = select.value;
-  const options = state.chat.peerTickets.filter(t => peer === "A" || t.worker === peer).slice(0, 20);
+  const options = state.chat.peerTickets.filter(t => peer === state.me.actor || t.worker === peer).slice(0, 20);
   select.replaceChildren(h("option", { value: "", text: "No ticket" }),
     ...options.map(t => h("option", { value: t.id, text: `${t.id} (${t.status})` })));
   if (options.some(t => t.id === chosen)) select.value = chosen;
@@ -1368,7 +1376,7 @@ $("thread-stop").addEventListener("click", async () => {
   const ticket = actorStatus(peer)?.current_ticket;
   if (!ticket) return;
   const ok = await confirmDialog(`Stop ${peer}?`,
-    `This interrupts the running turn of ${ticket}. The worker reports the ticket as failed ("Stopped by operator"), and ${name("A")} gets a note.`, "Stop turn");
+    `This interrupts the running turn of ${ticket}. The worker reports the ticket as failed ("Stopped by operator"), and ${name(state.me.actor)} gets a note.`, "Stop turn");
   if (!ok) return;
   try {
     const result = await api(`/api/workers/${encodeURIComponent(peer)}/stop`, { method: "POST", body: { ticket_id: ticket } });
@@ -1387,7 +1395,7 @@ function eventDetails(event) {
     case "finished": return `${d.status}: ${firstLine(d.result)}`;
     // An actor's reply is stored in its own conversation (sender = peer); it goes to the operator.
     case "message": return d.sender === d.peer ? `${name(d.sender)} → operator (reply)` : `${name(d.sender)} → ${name(d.peer)}`;
-    case "note": return `Note to ${name("A")} (message ${d.message_id})`;
+    case "note": return `Note to ${name(state.me.actor)} (message ${d.message_id})`;
     case "stop": return `Stop requested for ${name(d.worker)}`;
     case "presence": return `${name(d.worker ?? event.actor)} ${d.online ? "connected" : "disconnected"}${d.client ? ` (${clientLabel(d.client)})` : ""}`;
     case "session_reset": return `Session pin removed${d.actor ? ` for ${name(d.actor)}` : ""}`;
@@ -1446,13 +1454,13 @@ document.addEventListener("visibilitychange", () => {
 setInterval(() => { if (!$("app").hidden) renderCurrent(); }, 60000);
 
 (async () => {
-  api("/api/info").then(info => setCoordinator(info?.coordinator)).catch(() => { /* the sign-in text keeps "A" */ });
+  await api("/api/info").then(info => setCoordinator(info?.coordinator)).catch(() => { /* Generic sign-in text is available without public info. */ });
   try {
     const me = await api("/api/me");
     await startApp(me);
   } catch (error) {
     if (error.status !== 401) {
-      $("signin").hidden = false;
+      showSignin();
       $("signin-error").textContent = error.message;
     }
   }
