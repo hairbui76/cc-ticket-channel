@@ -758,7 +758,7 @@ describe("dashboard API", () => {
     await api("GET", "/api/tickets/nope-404", undefined, 404);
     const detail = await api("GET", "/api/tickets/dash-1");
     expect(Object.keys(detail.ticket).sort()).toEqual(["acked_at", "acknowledged", "body", "claimed_at", "created_at",
-      "finished_at", "id", "result", "seq", "status", "tokens", "worker"]);
+      "finished_at", "id", "paths", "result", "seq", "status", "tokens", "worker"]);
     expect(detail.ticket.tokens).toBeNull();
     expect(detail.events.map((e: any) => e.kind)).toEqual(["assigned", "claimed", "finished", "acked"]);
     expect(Object.keys(detail.events[0]).sort()).toEqual(["actor", "at", "data", "id", "kind", "ticket_id"]);
@@ -1071,7 +1071,8 @@ describe("availability", () => {
     expect((await report("D", { windows: [{ id: "five_hour", label: "5 hours", used_percent: 100, resets_at: ahead(3_600_000), window_minutes: 300 },
       { id: "seven_day_fable", label: "7 days · Fable", used_percent: 100, resets_at: ahead(86_400_000), window_minutes: 10080 }] })).status).toBe(200);
     const listed = await workers();
-    expect(Object.keys(listed.D).sort()).toEqual(["account", "available", "id", "kind", "model_config", "online", "reason", "since", "until", "usage", "warnings"]);
+    expect(Object.keys(listed.D).sort()).toEqual(["account", "available", "id", "kind", "leases", "model_config", "online", "queue_depth",
+      "reason", "since", "until", "usage", "warnings"]);
     expect(Object.keys(listed.D.usage).sort()).toEqual(["age_seconds", "blocked", "observed_at", "spend", "windows"]);
     expect(listed.D.usage.windows[0]).toEqual({ id: "five_hour", label: "5 hours", used_percent: 100, resets_at: expect.any(String) });
     expect(listed.D).toMatchObject({ available: false, kind: "quota", until: listed.D.usage.windows[0].resets_at });
@@ -1742,4 +1743,133 @@ test("the price PUT accepts 200 maximum-length model rows with complete long-con
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ prices, updated_at: expect.any(String) });
   } finally { await api("PUT", "/api/token-prices", { prices: saved }); }
+});
+
+describe("file leases", () => {
+  const assign = (id: string, worker: string, paths?: unknown, extra: Record<string, unknown> = {}, expected = 200) =>
+    tool("A", "assign_task", { id, worker, body: `work on ${id}`, ...(paths === undefined ? {} : { paths }), ...extra }, expected);
+  const raw = async (args: unknown) => {
+    const r = await fetch(`${base}/v1/tools/assign_task`, { method: "POST", body: JSON.stringify(args), headers: {
+      authorization: "Bearer " + tokens.A, "x-ticket-session": sessions.A, "content-type": "application/json" } });
+    return { status: r.status, data: await r.json() as any };
+  };
+  const workers = async () => Object.fromEntries((await tool("A", "list_workers")).workers.map((w: any) => [w.id, w]));
+  const finish = async (id: string, worker: string) => {
+    await tool(worker, "claim_task", { id });
+    await tool(worker, "finish_task", { id, status: "done", result: "ok" });
+  };
+  // Earlier tests leave queued tickets behind, which count in queue_depth and the suggestion: finish them.
+  beforeAll(async () => {
+    await sql`UPDATE tickets SET status='failed', result='cleared', finished_at=now(), acknowledged=true, acked_at=now()
+      WHERE status IN ('queued','running')`;
+  });
+  afterAll(async () => { await sql`UPDATE ticket_leases SET released_at=now(), release_reason='released' WHERE released_at IS NULL`; });
+
+  test("paths: stored normalized with the ticket, shown by get_task, the dashboard and list_tasks; invalid ones are 400", async () => {
+    await present("B", "C", "D");
+    const created = await assign("lz-1", "D", ["./src/core.rs", "dashboard/", "src/core.rs"]);
+    expect(created.paths).toEqual(["src/core.rs", "dashboard/**"]);
+    expect((await tool("A", "get_task", { id: "lz-1" })).paths).toEqual(["src/core.rs", "dashboard/**"]);
+    expect((await tool("D", "get_task", { id: "lz-1" })).paths).toEqual(["src/core.rs", "dashboard/**"]);
+    expect((await api("GET", "/api/tickets/lz-1")).ticket.paths).toEqual(["src/core.rs", "dashboard/**"]);
+    expect((await tool("A", "list_tasks")).tasks.find((t: any) => t.id === "lz-1").paths).toEqual(["src/core.rs", "dashboard/**"]);
+    expect((await assign("lz-none", "C")).paths).toBeNull();
+    const [assigned] = (await api("GET", "/api/events?kind=assigned&ticket_id=lz-1")).events;
+    expect(assigned.data).toMatchObject({ worker: "D", paths: ["src/core.rs", "dashboard/**"] });
+    for (const paths of [[], ["/abs"], ["../up"], ["a\\b"], ["a//b"], ["x/**y"], "ts/core.ts", Array.from({ length: 51 }, (_, i) => `f${i}`)]) {
+      const r = await raw({ id: "lz-bad", worker: "C", body: "x", paths });
+      expect({ paths, status: r.status }).toEqual({ paths, status: 400 });
+    }
+    expect((await sql`SELECT count(*)::int AS n FROM tickets WHERE id='lz-bad'`)[0].n).toBe(0);
+  });
+
+  test("an overlap with another worker's active lease is a 409 with conflicts and a suggestion; nothing is created", async () => {
+    await present("B", "C", "D");
+    await assign("lz-hold", "B", ["ts/**"]);
+    const r = await raw({ id: "lz-c1", worker: "C", body: "x", paths: ["ts/leases.ts", "README.md"] });
+    // B holds the paths, is available and has one ticket waiting: a follow-up for B.
+    expect(r).toEqual({ status: 409, data: { error: "paths leased by B (lz-hold)",
+      conflicts: [{ actor: "B", ticket: "lz-hold", paths: ["ts/**"], status: "queued" }],
+      suggestion: "assign to B as a follow-up (it has 1 waiting)" } });
+    expect((await sql`SELECT count(*)::int AS n FROM tickets WHERE id='lz-c1'`)[0].n).toBe(0);
+    // Paths that do not overlap, or no paths at all, are fine.
+    await assign("lz-c2", "C", ["other/app.js"]);
+    await assign("lz-c3", "C");
+    // Through Code Mode the conflict rolls the batch back, with the same body.
+    const script = await fetch(`${base}/v1/tools/execute`, { method: "POST", headers: { authorization: "Bearer " + tokens.A,
+      "x-ticket-session": sessions.A, "content-type": "application/json" }, body: JSON.stringify({ code:
+        'ticket.call("assign_task", {id: "lz-c4", worker: "D", body: "x"}); ticket.call("assign_task", {id: "lz-c5", worker: "D", body: "y", paths: ["ts/core.ts"]})' }) });
+    expect(script.status).toBe(409);
+    expect((await script.json() as any).conflicts[0]).toMatchObject({ actor: "B", ticket: "lz-hold" });
+    expect((await sql`SELECT count(*)::int AS n FROM tickets WHERE id IN ('lz-c4','lz-c5')`)[0].n).toBe(0);
+  });
+
+  test("the suggestion splits when the holder is busy or several workers hold the paths", async () => {
+    await present("B", "C", "D");
+    await assign("lz-b1", "B", ["busy/a.ts"]);
+    await assign("lz-b2", "B", ["busy/b.ts"]);
+    await assign("lz-b3", "C", ["busy/c.ts"]);
+    const split = "split the ticket by files, or use a wip branch and a merge ticket";
+    // B has two or more queued tickets.
+    expect((await raw({ id: "lz-x", worker: "D", body: "x", paths: ["busy/a.ts"] })).data.suggestion).toBe(split);
+    // Two holders.
+    const both = await raw({ id: "lz-x", worker: "D", body: "x", paths: ["busy/**"] });
+    expect(both.data.conflicts.map((c: any) => c.ticket)).toEqual(["lz-b1", "lz-b2", "lz-b3"]);
+    expect(both.data.suggestion).toBe(split);
+  });
+
+  test("a follow-up to the holder is allowed; force is allowed and audited as lease_forced", async () => {
+    await present("B", "C", "D");
+    await assign("lz-f0", "B", ["follow/**"]);
+    // The holder may take overlapping work (a follow-up).
+    expect((await assign("lz-f1", "B", ["follow/x.ts"])).paths).toEqual(["follow/x.ts"]);
+    // Another worker only with force; the audit event names the conflicts.
+    const forced = await assign("lz-f2", "C", ["follow/y.ts"], { force: true });
+    expect(forced.paths).toEqual(["follow/y.ts"]);
+    const [audit] = (await api("GET", "/api/events?kind=lease_forced&ticket_id=lz-f2")).events;
+    // follow/y.ts overlaps lz-f0's follow/** only (not lz-f1's follow/x.ts).
+    expect(audit).toMatchObject({ actor: "A", data: { ticket: "lz-f2", worker: "C", conflicts: [
+      { actor: "B", ticket: "lz-f0", paths: ["follow/**"], status: "queued" }] } });
+    // A retry of the same assignment keeps the lease, or refreshes its paths.
+    expect((await assign("lz-f0", "B")).paths).toEqual(["follow/**"]);
+    expect((await assign("lz-f0", "B", ["follow/x.ts", "more/**"])).paths).toEqual(["follow/x.ts", "more/**"]);
+    // A retry with paths another worker holds is refused like a new assignment.
+    await assign("lz-f3", "D", ["mine/**"]);
+    expect((await raw({ id: "lz-f0", worker: "B", body: "work on lz-f0", paths: ["mine/x"] })).status).toBe(409);
+  });
+
+  test("leases end on ack_result (acked) and on release_lease (released); done but unacknowledged still holds", async () => {
+    await present("B", "C", "D");
+    await assign("lz-r1", "B", ["rel/**"]);
+    await finish("lz-r1", "B");
+    // Done but not acknowledged: still leased.
+    expect((await raw({ id: "lz-r2", worker: "C", body: "x", paths: ["rel/a"] })).data.conflicts[0]).toMatchObject({ ticket: "lz-r1", status: "done" });
+    await tool("A", "ack_result", { id: "lz-r1" });
+    expect((await api("GET", "/api/tickets/lz-r1")).ticket.paths).toEqual(["rel/**"]);
+    expect((await sql`SELECT release_reason, released_by FROM ticket_leases WHERE ticket_id='lz-r1'`)[0])
+      .toEqual({ release_reason: "acked", released_by: "A" });
+    await assign("lz-r2", "C", ["rel/a"]);
+    // release_lease: coordinator only; frees the paths before the ticket is acknowledged.
+    expect((await tool("C", "release_lease", { id: "lz-r2" }, 403)).error).toBe("Coordinator only");
+    await tool("B", "release_lease", { id: "lz-r2" }, 404);
+    const released = await tool("A", "release_lease", { id: "lz-r2" });
+    expect(released).toMatchObject({ id: "lz-r2", released: true,
+      lease: { active: false, paths: ["rel/a"], reason: "released", released_by: "A", released_at: expect.any(String) } });
+    expect((await tool("A", "release_lease", { id: "lz-r2" })).released).toBe(false);
+    expect((await tool("A", "release_lease", { id: "lz-none" })).lease).toBeNull();
+    await tool("A", "release_lease", { id: "lz-missing" }, 404);
+    const [event] = (await api("GET", "/api/events?kind=lease_released&ticket_id=lz-r2")).events;
+    expect(event).toMatchObject({ actor: "A", data: { ticket: "lz-r2", worker: "C", reason: "released" } });
+    await assign("lz-r3", "D", ["rel/a"]);
+  });
+
+  test("list_workers: leases and queue_depth per worker; the coordinator's tool list has release_lease", async () => {
+    await present("B", "C", "D");
+    await assign("lz-w1", "D", ["wl/**"]);
+    const listed = await workers();
+    expect(listed.D.leases).toContainEqual({ ticket: "lz-w1", paths: ["wl/**"], status: "queued" });
+    const [{ n }] = await sql`SELECT count(*)::int AS n FROM tickets WHERE worker='D' AND status='queued'`;
+    expect(listed.D.queue_depth).toBe(n);
+    expect(Array.isArray(listed.B.leases) && typeof listed.B.queue_depth === "number").toBe(true);
+  });
 });
