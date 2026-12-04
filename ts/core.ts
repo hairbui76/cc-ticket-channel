@@ -66,6 +66,27 @@ export type SessionKind = "channel" | "codex" | "gemini" | "claude" | "mcp";
 
 const autonomousClients = { "codex-worker": "codex", "gemini-worker": "gemini", "claude-worker": "claude" } as const;
 
+/**
+ * One log line for a caught error: its class (the constructor's name: a RequestError subclass such
+ * as WriteQueueClosed has name "Error"), a Postgres code when it has one, and its message on one
+ * line, capped, with what could hold a secret redacted: the user info of a URL (a connection
+ * string's password), key=value secrets, Bearer values and long token-like strings.
+ */
+export function describeError(error: unknown): string {
+  if (!(error instanceof Error)) return "Unknown error";
+  const ctor = (error as { constructor?: { name?: unknown } }).constructor?.name;
+  const name = typeof ctor === "string" && ctor && ctor !== "Error" ? ctor : error.name || "Error";
+  const code = (error as { code?: unknown }).code;
+  const message = String(error.message ?? "")
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]*@/gi, "$1[redacted]@")
+    .replace(/\bBearer\s+[^\s,;)"']+/gi, "Bearer [redacted]")
+    .replace(/\b(password|passwd|pwd|token|secret|api[_-]?key|access[_-]?token|authorization)(\s*[=:]\s*)(?!Bearer \[redacted\])("[^"]*"|'[^']*'|[^\s,;&)]+)/gi, "$1$2[redacted]")
+    .replace(/\b[A-Za-z0-9+/_-]{32,}={0,2}/g, "[redacted]")
+    .replace(/\s+/g, " ").trim();
+  const text = message.length > 300 ? message.slice(0, 300) + "..." : message;
+  return `${name}${typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? ` ${code}` : ""}${text ? `: ${text}` : ""}`;
+}
+
 function autonomousKind(client: ClientKind | null | undefined) {
   return client && Object.hasOwn(autonomousClients, client)
     ? autonomousClients[client as keyof typeof autonomousClients] : undefined;
@@ -2107,7 +2128,7 @@ export class Broker {
     if (!this.presenceChains.has(actor)) this.presencePendingSince.set(actor, performance.now());
     const next = (this.presenceChains.get(actor) ?? Promise.resolve())
       .then(write)
-      .catch(error => console.error("Ticket broker presence failed", error instanceof Error ? error.name : "Unknown error"));
+      .catch(error => console.error(`Ticket broker presence failed for ${actor}: ${describeError(error)}`));
     this.presenceChains.set(actor, next);
     void next.then(() => {
       if (this.presenceChains.get(actor) !== next) return;
@@ -2119,6 +2140,14 @@ export class Broker {
 
   private async writePresence(ws: ServerWebSocket<Watcher>, online: boolean, queuedAt = performance.now()) {
     const { actor, client, session, account } = ws.data;
+    // Shutdown: the drain closes the queue before the remaining watcher sockets are closed, so their
+    // disconnects come after it and the queue would refuse them (WriteQueueClosed). They are skipped
+    // on purpose: the pin keeps its last heartbeat's last_seen_at and the session reconnects to the
+    // next broker. A disconnect queued before the drain started is accepted and still written.
+    if (!online && this.queue.closed) {
+      console.log(`Ticket broker presence: disconnect of ${actor} not recorded: the broker is shutting down`);
+      return;
+    }
     // A connect and a disconnect both set the pin's last_seen_at, in database time (the heartbeat's
     // clock), also when there is no pin, and never backwards. A disconnect that waited (behind a
     // stalled heartbeat) records the time of the disconnect, not of the write: a late write must not
@@ -2154,8 +2183,14 @@ export class Broker {
     const at = iso(row.at)!;
     const previous = this.presence.get(actor)?.last_seen;
     this.presence.set(actor, { online, client, last_seen: previous && previous > at ? previous : at, account });
-    await this.presenceAudit.submit(`${actor}\n${session}`, suppressed => this.audit("presence", actor,
-      { worker: actor, online, client, ...(suppressed ? { suppressed } : {}) }));
+    // The audit row is its own job: when the drain started while this write ran, the queue refuses
+    // it, so it is skipped on purpose (the write itself has committed).
+    if (this.queue.closed) {
+      console.log(`Ticket broker presence: audit row of ${actor} (${online ? "online" : "offline"}) not recorded: the broker is shutting down`);
+    } else {
+      await this.presenceAudit.submit(`${actor}\n${session}`, suppressed => this.audit("presence", actor,
+        { worker: actor, online, client, ...(suppressed ? { suppressed } : {}) }));
+    }
     await this.flush([{ type: "presence", actor }]);
   }
 

@@ -332,6 +332,9 @@ export class WriteQueue {
     });
   }
 
+  /** True once drain() has started: new jobs are refused (WriteQueueClosed), except an afterCommit hook's follow-up until the queue is idle. */
+  get closed(): boolean { return this.closing; }
+
   /** Jobs waiting, not counting the running one. */
   get depth(): number { return this.pending.length - this.head; }
 
