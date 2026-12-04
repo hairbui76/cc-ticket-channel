@@ -1,6 +1,6 @@
 // Mapping of Codex App Server usage shapes to the /v1/usage contract.
 import { describe, expect, test } from "bun:test";
-import { apiKeyUsage, mergeSnapshot, usageWindow, windowLabel } from "./codex-usage";
+import { apiKeyUsage, classifyFailure, cleanMessage, mergeSnapshot, usageWindow, windowLabel } from "./codex-usage";
 
 describe("codex usage mapping", () => {
   test("labels windows from their length in minutes", () => {
@@ -34,4 +34,31 @@ describe("codex usage mapping", () => {
     expect(apiKeyUsage({ summary: {} })).toEqual({ spend: null, tokens: null });
     expect(apiKeyUsage({ summary: {}, threadUsage: { groups: [], estimatedUsageUsdMicros: null } })).toEqual({ spend: null, tokens: null });
   });
+
+  test("classifies blocking turn failures by message and codexErrorInfo", () => {
+    expect(classifyFailure("Your workspace is out of credits. Add credits to continue.", "other")).toBe("credits");
+    expect(classifyFailure("Out of credits", "usageLimitExceeded")).toBe("credits");
+    expect(classifyFailure("Limit reached", "usageLimitExceeded")).toBe("quota");
+    expect(classifyFailure("Slow down", "rateLimitExceeded")).toBe("rate_limit");
+    for (const code of ["apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded"]) {
+      expect(classifyFailure("Spend capped", code)).toBe("billing");
+    }
+    expect(classifyFailure("Billing problem: payment required")).toBe("billing");
+    expect(classifyFailure("You've hit your usage limit")).toBe("quota");
+    expect(classifyFailure("Monthly quota exhausted")).toBe("quota");
+    expect(classifyFailure("Rate limit exceeded, retry later")).toBe("rate_limit");
+    for (const [message, code] of [["Internal server error", "internalServerError"], ["Context too long", "contextWindowExceeded"],
+      ["Bad request", "badRequest"], ["Session budget", "sessionBudgetExceeded"], ["boom", { httpConnectionFailed: { httpStatusCode: 502 } }]] as const) {
+      expect(classifyFailure(message, code)).toBeUndefined();
+    }
+  });
+
+  test("cleans a blocked message", () => {
+    const env = { API_KEY: "super-secret-env-value", SHORT: "abc" };
+    const message = cleanMessage(`out of credits\nkey sk-proj-0123456789abcdef Bearer xyz.123 super-secret-env-value abc ${"A".repeat(50)} eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig`, env);
+    expect(message).toBe("out of credits key [redacted] Bearer [redacted] [redacted] abc [redacted] [redacted]");
+    expect(Array.from(cleanMessage("é".repeat(500), {})).length).toBe(300);
+    expect(cleanMessage(" \n ", {})).toBe("Codex reported a blocking error");
+  });
 });
+

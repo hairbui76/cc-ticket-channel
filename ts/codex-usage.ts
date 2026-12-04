@@ -6,6 +6,9 @@ import { isObject } from "./auth";
 
 type Json = Record<string, unknown>;
 export type UsageWindow = { id: string; label: string; used_percent: number; resets_at: string | null; window_minutes: number | null };
+export type BlockReason = "credits" | "billing" | "quota" | "rate_limit";
+/** Why the worker cannot take work now; sent in every report until it clears (null when not blocked). */
+export type Blocked = { reason: BlockReason; message: string; since: string };
 export type UsageBody = {
   source: "codex-app-server";
   plan: string | null;
@@ -13,6 +16,7 @@ export type UsageBody = {
   windows: UsageWindow[];
   spend: { used_usd: number | null; limit_usd: number | null; period: "session" | "month" | "day" | null } | null;
   tokens: { input: number | null; output: number | null; total: number | null; period: "session" | "day" | "month" | null } | null;
+  blocked: Blocked | null;
 };
 
 /** The part of CodexSession the reporter uses. */
@@ -81,6 +85,46 @@ export function apiKeyUsage(response: Json, today = new Date().toISOString().sli
   return { spend: null, tokens: total === null ? null : { input: null, output: null, total, period: "day" } };
 }
 
+/** TurnError.codexErrorInfo values (App Server schema 0.173) that mean the account cannot take work. */
+const BLOCKING_CODES: Record<string, BlockReason> = {
+  usageLimitExceeded: "quota",
+  rateLimitExceeded: "rate_limit",
+  apiKeySpendLimitExceeded: "billing",
+  projectSpendLimitExceeded: "billing",
+  organizationSpendLimitExceeded: "billing",
+};
+
+/**
+ * Whether a failed turn means the account is out of credits, billing or quota. Credits come first:
+ * "out of credits" has no code of its own, and a credits block clears only on a successful turn.
+ * Then the structured codexErrorInfo, then message patterns. Anything else is an ordinary failure.
+ */
+export function classifyFailure(message: string, codexErrorInfo: unknown = null): BlockReason | undefined {
+  if (/out of credits|add credits|insufficient credits|no credits|credit balance/i.test(message)) return "credits";
+  if (typeof codexErrorInfo === "string" && codexErrorInfo in BLOCKING_CODES) return BLOCKING_CODES[codexErrorInfo];
+  if (/billing|payment required|spend limit/i.test(message)) return "billing";
+  if (/usage limit|quota/i.test(message)) return "quota";
+  if (/rate limit/i.test(message)) return "rate_limit";
+}
+
+/**
+ * The blocked message: one line of at most 300 characters, with token-like strings and the value of
+ * any environment variable (8 characters or more) replaced by [redacted].
+ */
+export function cleanMessage(message: string, env: Record<string, string | undefined> = process.env): string {
+  let text = message.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ");
+  const values = Object.values(env).filter((value): value is string => typeof value === "string" && value.trim().length >= 8)
+    .sort((a, b) => b.length - a.length);
+  for (const value of values) text = text.split(value).join("[redacted]");
+  text = text
+    .replace(/\bBearer\s+[^\s)"',;]+/gi, "Bearer [redacted]")
+    .replace(/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}/g, "[redacted]")
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+){0,2}/g, "[redacted]")
+    .replace(/\b[A-Za-z0-9+/_-]{40,}={0,2}/g, "[redacted]")
+    .replace(/\s+/g, " ").trim();
+  return Array.from(text).slice(0, 300).join("") || "Codex reported a blocking error";
+}
+
 export type ReporterOptions = {
   post: (body: UsageBody) => Promise<void>;
   log: (message: string) => void;
@@ -109,6 +153,7 @@ export class UsageReporter {
   /** Updates before start() are merged but not reported: reporting begins once the broker connected. */
   private started = false;
   private queue: Promise<void> = Promise.resolve();
+  private blocked: Blocked | null = null;
   private pollMs: number;
   private heartbeatMs: number;
 
@@ -148,16 +193,55 @@ export class UsageReporter {
       this.snapshot = mergeSnapshot(this.snapshot, update);
       this.plan = plan(update.planType) ?? this.plan;
       this.observedAt = new Date();
+      this.clearIfHeadroom();
       await this.report();
     });
   }
 
+  /**
+   * A turn failed. A credits, billing, quota or rate-limit failure blocks the worker and is reported
+   * at once; any other failure changes nothing.
+   */
+  turnFailed(message: string, codexErrorInfo: unknown = null) {
+    const reason = classifyFailure(message, codexErrorInfo);
+    if (!reason) return;
+    this.enqueue(async () => {
+      const since = this.blocked?.reason === reason ? this.blocked.since : new Date().toISOString();
+      this.blocked = { reason, message: cleanMessage(message), since };
+      await this.report();
+    });
+  }
+
+  /** A turn ran to the end: the account works again, whatever blocked it. */
+  turnCompleted() {
+    this.enqueue(async () => {
+      if (!this.blocked) return;
+      this.blocked = null;
+      await this.report();
+    });
+  }
+
+  /** The current blocked state (null when not blocked). */
+  get blockedState(): Blocked | null { return this.blocked && { ...this.blocked }; }
+
+  /** A quota or rate-limit block clears once every known window is below 100%. Credits and billing do not. */
+  private clearIfHeadroom() {
+    if (!this.blocked || (this.blocked.reason !== "quota" && this.blocked.reason !== "rate_limit")) return;
+    const windows = this.windows();
+    if (windows.length && windows.every(window => window.used_percent < 100)) this.blocked = null;
+  }
+
+  private windows(): UsageWindow[] {
+    return [usageWindow("primary", this.snapshot?.primary), usageWindow("secondary", this.snapshot?.secondary)]
+      .filter((window): window is UsageWindow => window !== undefined);
+  }
+
   /** The body for what is known now, or undefined when nothing is. */
   body(): UsageBody | undefined {
-    const windows = [usageWindow("primary", this.snapshot?.primary), usageWindow("secondary", this.snapshot?.secondary)]
-      .filter((window): window is UsageWindow => window !== undefined);
-    if (!windows.length && !this.extra.spend && !this.extra.tokens && this.plan === null) return;
-    return { source: "codex-app-server", plan: this.plan, observed_at: this.observedAt.toISOString(), windows, ...this.extra };
+    const windows = this.windows();
+    if (!windows.length && !this.extra.spend && !this.extra.tokens && this.plan === null && !this.blocked) return;
+    return { source: "codex-app-server", plan: this.plan, observed_at: this.observedAt.toISOString(), windows, ...this.extra,
+      blocked: this.blocked && { ...this.blocked } };
   }
 
   private enqueue(step: () => Promise<void>) {
@@ -187,7 +271,10 @@ export class UsageReporter {
         this.problem("account/usage/read", error);
       }
     }
-    if (fresh) this.observedAt = new Date();
+    if (fresh) {
+      this.observedAt = new Date();
+      this.clearIfHeadroom();
+    }
     await this.report();
   }
 

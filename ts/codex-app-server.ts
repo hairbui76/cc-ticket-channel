@@ -7,7 +7,14 @@ import { isObject } from "./auth";
 import { DEFAULT_SANDBOX, describeSandbox, threadSandbox, turnSandbox, type SandboxConfig } from "./codex-sandbox";
 
 type Process = ChildProcessByStdio<Writable, Readable, null>;
-export type Outcome = { status: "done" | "failed"; result: string; interrupted?: boolean };
+/**
+ * How a turn ended. `failure` holds the App Server's TurnError (message and codexErrorInfo) when the
+ * turn itself failed; `completed` is true when the turn ran to the end (even with a BLOCKED: answer).
+ */
+export type Outcome = {
+  status: "done" | "failed"; result: string; interrupted?: boolean; completed?: boolean;
+  failure?: { message: string; codexErrorInfo: unknown };
+};
 type RpcMessage = Record<string, unknown>;
 type Pending = { method: string; resolve: (value: RpcMessage) => void; reject: (error: Error) => void; timer?: ReturnType<typeof setTimeout> };
 type Turn = {
@@ -341,13 +348,15 @@ export class CodexSession {
           : `Codex turn ${turnId} in thread ${this.thread} was interrupted.` };
       }
       if (completed.status !== "completed") {
-        const error = isObject(completed.error) ? completed.error.message : undefined;
-        return { status: "failed", result: `Codex turn ${turnId} in thread ${this.thread}: ${error ?? completed.status}` };
+        const error = isObject(completed.error) && typeof completed.error.message === "string" ? completed.error.message : undefined;
+        return { status: "failed", result: `Codex turn ${turnId} in thread ${this.thread}: ${error ?? completed.status}`,
+          ...(error !== undefined && isObject(completed.error)
+            ? { failure: { message: error, codexErrorInfo: completed.error.codexErrorInfo ?? null } } : {}) };
       }
       if (!turn.answer.trim()) {
-        return { status: "failed", result: `Codex completed turn ${turnId} in thread ${this.thread} without a final response.` };
+        return { status: "failed", completed: true, result: `Codex completed turn ${turnId} in thread ${this.thread} without a final response.` };
       }
-      return { status: turn.answer.trimStart().startsWith("BLOCKED:") ? "failed" : "done", result: turn.answer };
+      return { status: turn.answer.trimStart().startsWith("BLOCKED:") ? "failed" : "done", completed: true, result: turn.answer };
     } finally {
       this.active = undefined;
       this.turns.delete(turnId);

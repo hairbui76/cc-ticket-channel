@@ -4,6 +4,7 @@ Run: uv run --no-project --with-requirements requirements.txt python -m unittest
 (ts/quota-probe.test.ts runs it as part of `bun test`). No request leaves this machine.
 """
 import asyncio
+import json
 import contextlib
 import io
 import os
@@ -15,8 +16,8 @@ import aiohttp
 from aiohttp import web
 
 import quota_probe
-from channel import merge_windows
-from quota_probe import QuotaProbe, windows_from_headers
+from channel import merge_windows, status_line_headroom
+from quota_probe import QuotaProbe, rejections, windows_from_headers
 
 TOKEN = "sk-ant-oat01-test-secret-token-value"
 FABLE_HEADERS = {
@@ -98,6 +99,41 @@ class HeaderParsing(unittest.TestCase):
 
     def test_status_line_claims_alone_give_nothing(self):
         self.assertEqual(windows_from_headers({k: v for k, v in FABLE_HEADERS.items() if "7d_oi" not in k.lower()}), [])
+
+
+REJECTED_5H = {**FABLE_HEADERS, "anthropic-ratelimit-unified-5h-utilization": "1.0",
+               "anthropic-ratelimit-unified-5h-status": "rejected", "anthropic-ratelimit-unified-status": "rejected",
+               "anthropic-ratelimit-unified-representative-claim": "five_hour"}
+REJECTED_FABLE = {**FABLE_HEADERS, "anthropic-ratelimit-unified-7d_oi-utilization": "0.98",
+                  "anthropic-ratelimit-unified-7d_oi-status": "rejected", "anthropic-ratelimit-unified-status": "rejected",
+                  "anthropic-ratelimit-unified-representative-claim": "7d_oi"}
+
+
+class Rejections(unittest.TestCase):
+    def test_general_and_model_specific_claims(self):
+        self.assertEqual(rejections(FABLE_HEADERS), ([], []))
+        self.assertEqual(rejections(REJECTED_5H), (["5h"], []))
+        self.assertEqual(rejections({"anthropic-ratelimit-unified-7d-status": "rejected"}), (["7d"], []))
+        self.assertEqual(rejections(REJECTED_FABLE), ([], ["7d_oi"]))
+        # The overall status counts as general unless a model-specific claim explains it.
+        self.assertEqual(rejections({"anthropic-ratelimit-unified-status": "rejected"}), (["unified"], []))
+        self.assertEqual(rejections({"anthropic-ratelimit-unified-status": "rejected",
+                                     "anthropic-ratelimit-unified-representative-claim": "seven_day"}), (["7d"], []))
+        self.assertEqual(rejections({"anthropic-ratelimit-unified-status": "rejected",
+                                     "anthropic-ratelimit-unified-representative-claim": "7d_oi"}), ([], ["7d_oi"]))
+        self.assertEqual(rejections({"anthropic-ratelimit-unified-5h-status": "allowed_warning"}), ([], []))
+
+    def test_a_rejected_model_claim_reads_100_percent(self):
+        self.assertEqual(windows_from_headers(REJECTED_FABLE), [{**FABLE_WINDOW, "used_percent": 100.0}])
+
+    def test_status_line_headroom(self):
+        body = lambda five, seven, at="2026-12-04T10:00:00Z": json.dumps({"observed_at": at, "windows": [
+            {"id": "five_hour", "used_percent": five}, {"id": "seven_day", "used_percent": seven}]})
+        self.assertTrue(status_line_headroom(body(40, 16), "2026-12-04T09:00:00Z"))
+        self.assertFalse(status_line_headroom(body(100, 16), "2026-12-04T09:00:00Z"))
+        self.assertFalse(status_line_headroom(body(40, 16, "2026-12-04T08:00:00Z"), "2026-12-04T09:00:00Z"))
+        self.assertFalse(status_line_headroom(json.dumps({"observed_at": "2026-12-05T00:00:00Z", "windows": []}), "2026-12-04T09:00:00Z"))
+        self.assertFalse(status_line_headroom(b"not json", "2026-12-04T09:00:00Z"))
 
 
 class Merge(unittest.TestCase):
@@ -224,6 +260,46 @@ class Probe(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await probe.probe_once(http), 3600)
         self.assertRegex(self.stderr.getvalue(), r"Fable probe: Client\w*Error; next probe in 30 min")
         self.assertEqual(probe.windows(), [])
+
+    async def test_a_general_rejection_blocks_until_a_probe_shows_headroom(self):
+        self.token_path.write_text(TOKEN)
+        async with FakeApi() as api, aiohttp.ClientSession() as http:
+            probe = self.probe(api.url)
+            api.status, api.headers = 429, REJECTED_5H
+            self.assertEqual(await probe.probe_once(http), 1800)
+            blocked = probe.blocked_state()
+            self.assertEqual(blocked, {"reason": "quota", "message": "Claude 5h limit reached", "since": blocked["since"]})
+            self.assertRegex(blocked["since"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+            # Still rejected: same block, same since. A network error keeps it.
+            await probe.probe_once(http)
+            self.assertEqual(probe.blocked_state(), blocked)
+            api.status, api.headers = 200, FABLE_HEADERS
+            await probe.probe_once(http)
+        self.assertIsNone(probe.blocked_state())
+
+    async def test_a_fable_only_rejection_is_a_window_at_100_percent_not_a_block(self):
+        self.token_path.write_text(TOKEN)
+        async with FakeApi() as api, aiohttp.ClientSession() as http:
+            api.status, api.headers = 429, REJECTED_FABLE
+            probe = self.probe(api.url)
+            await probe.probe_once(http)
+        self.assertIsNone(probe.blocked_state())
+        self.assertEqual(probe.windows(), [{**FABLE_WINDOW, "used_percent": 100.0}])
+
+    async def test_a_network_error_keeps_the_block_and_it_expires_with_the_result(self):
+        self.token_path.write_text(TOKEN)
+        clock = Clock()
+        async with FakeApi() as api, aiohttp.ClientSession() as http:
+            api.status, api.headers = 429, REJECTED_5H
+            probe = self.probe(api.url, clock=clock)
+            await probe.probe_once(http)
+            url = api.url
+        probe.url = url
+        async with aiohttp.ClientSession() as http:
+            await probe.probe_once(http)
+        self.assertEqual(probe.blocked_state()["message"], "Claude 5h limit reached")
+        clock.now += 6 * 3600 + 1
+        self.assertIsNone(probe.blocked_state())
 
     async def test_windows_are_dropped_after_six_hours(self):
         self.token_path.write_text(TOKEN)
