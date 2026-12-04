@@ -1,13 +1,14 @@
 // The single write queue (ts/write-queue.ts) against a throwaway PostgreSQL database
 // (TEST_DATABASE_URL, see ts/testing.ts): serial execution, FIFO, the bound, per-job rollback,
 // the one 40P01 retry (injected and real), the slow-job warning, stats, re-entrancy (including
-// concurrent nested calls and finalization races), afterCommit hooks, the job timeout and drain.
+// concurrent nested calls, finalization races, unawaited grandchildren and lazy queries), afterCommit
+// hooks, the job timeout (rollback, backend terminate, the blocked state, no COMMIT timeout) and drain.
 // Ordering-sensitive tests wait on barriers (gates, or polling pg_locks / pg_stat_activity for a
 // lock wait), never on a fixed sleep.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { connect, type Db, type Sql } from "./db";
 import { createTestDatabase, dropTestDatabase } from "./testing";
-import { WriteQueue, WriteQueueClosed, WriteQueueDrainTimeout, WriteQueueFull, WriteQueueTimeout, sqlState } from "./write-queue";
+import { WriteQueue, WriteQueueBlocked, WriteQueueClosed, WriteQueueDrainTimeout, WriteQueueFull, WriteQueueTimeout, sqlState } from "./write-queue";
 
 let url = "";
 let sql: Sql;
@@ -60,6 +61,33 @@ async function holdCommits() {
       WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted`)[0].n > 0, "a COMMIT to block on the gate"),
     release: async () => { release.open(); await holder; },
   };
+}
+/** `sql`, except that a transaction whose callback throws holds off its ROLLBACK (keeping its locks) until release(). */
+function stallRollbacks() {
+  const stall = gate();
+  const wrapped = new Proxy(sql, {
+    get: (target, key) => key === "begin"
+      ? (callback: (tx: Db) => Promise<unknown>) => target.begin(async tx => {
+        try { return await callback(tx); } catch (error) { await stall.opened; throw error; }
+      })
+      : Reflect.get(target, key, target),
+  });
+  return { sql: wrapped as Sql, release: stall.open };
+}
+/** Sample pg_stat_activity until stop(): the most backends of this database holding a transaction id at once, and lock waits seen. */
+function watchWriters() {
+  let stop = false, peak = 0, lockWaits = 0;
+  const done = (async () => {
+    while (!stop) {
+      const [row] = await sql`SELECT count(*) FILTER (WHERE backend_xid IS NOT NULL)::int AS writers,
+        count(*) FILTER (WHERE wait_event_type = 'Lock')::int AS waits
+        FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`;
+      peak = Math.max(peak, row.writers);
+      lockWaits += row.waits;
+      await Bun.sleep(1);
+    }
+  })();
+  return { stop: async () => { stop = true; await done; return { peak, lockWaits }; } };
 }
 const logged = async () => (await sql`SELECT n FROM wq_log ORDER BY seq`).map((r: { n: number }) => r.n);
 const inject40P01 = `DO $$ BEGIN RAISE EXCEPTION 'injected deadlock' USING ERRCODE = '40P01'; END $$`;
@@ -506,6 +534,46 @@ describe("finalization races", () => {
     expect(await queue.run("after", "m", async tx => { await tx`INSERT INTO wq_log(n) VALUES (4)`; return "ok"; })).toBe("ok");
     expect(await logged()).toEqual([4]);
   });
+
+  test("three levels: a grandchild still pending when the job returns fails the job, even though the job caught its child's failure", async () => {
+    const queue = new WriteQueue(sql, { log: () => {} });
+    const entered = gate(), hold = gate();
+    let grandchild!: Promise<unknown>, childError: Error | undefined;
+    const error = await queue.run("job", "m", async tx => {
+      await tx`INSERT INTO wq_log(n) VALUES (1)`;
+      childError = await queue.run("child", "m", async t => {
+        await t`INSERT INTO wq_log(n) VALUES (2)`;
+        grandchild = queue.run("grandchild", "m", async g => { entered.open(); await hold.opened; await g`INSERT INTO wq_log(n) VALUES (3)`; });
+        await entered.opened; // returns while the grandchild is still running
+      }).then(() => undefined, e => e);
+      return "caught the child";
+    }).catch(e => e);
+    expect(childError?.message).toMatch(/nested run\(\) not awaited: child returned while 1/);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toMatch(/nested run\(\) not awaited: job returned while 1 nested run\(\) call\(s\)/);
+    hold.open();
+    expect(((await grandchild.catch(e => e)) as Error).message).toMatch(/used after its job had finished/);
+    expect(await logged()).toEqual([]);
+    expect(queue.stats()).toMatchObject({ completed: 1, failed: 1 });
+  });
+
+  test("lazy queries: one built in a nested call and awaited after it returned throws and runs nothing; so does execute() after the job", async () => {
+    const queue = new WriteQueue(sql);
+    const outcome = await queue.run("job", "m", async tx => {
+      const built: { query?: PromiseLike<unknown> } = {};
+      await queue.run("inner", "m", async t => { built.query = t`INSERT INTO wq_log(n) VALUES (1)`; });
+      const result = await Promise.resolve(built.query!).then(() => "ran", e => e as Error);
+      await tx`INSERT INTO wq_log(n) VALUES (2)`;
+      return result;
+    });
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toMatch(/used after its nested run\(\) had finished/);
+    const kept: { query?: { execute(): unknown } } = {};
+    await queue.run("job", "m", async tx => { kept.query = tx`INSERT INTO wq_log(n) VALUES (3)`; });
+    expect(() => kept.query!.execute()).toThrow(/used after its job had finished/);
+    await Bun.sleep(20);
+    expect(await logged()).toEqual([2]);
+  });
 });
 
 describe("afterCommit", () => {
@@ -582,9 +650,9 @@ describe("afterCommit", () => {
 });
 
 describe("the job timeout", () => {
-  test("a job that never settles fails with a 503 WriteQueueTimeout, is rolled back, and the next job runs", async () => {
+  test("a job that never settles fails with a 503 WriteQueueTimeout after the grace, is rolled back, and the next job runs", async () => {
     const logs: string[] = [];
-    const queue = new WriteQueue(sql, { jobTimeoutMs: 150, log: line => logs.push(line) });
+    const queue = new WriteQueue(sql, { jobTimeoutMs: 150, timeoutGraceMs: 100, log: line => logs.push(line) });
     const resume = gate();
     let late: Promise<unknown> | undefined, lateRun: Promise<unknown> | undefined;
     const stuck = queue.run("stuck", "bob", async (tx, ctx) => {
@@ -609,8 +677,123 @@ describe("the job timeout", () => {
     const stats = queue.stats();
     expect(stats).toMatchObject({ timeouts: 1, failed: 1, completed: 3, labels: { stuck: { timeouts: 1, failed: 1 } } });
     expect(queue.publicStats().timeouts).toBe(1);
-    expect(logs).toEqual(["write-queue: job stuck for bob timed out after 150 ms; rolled back"]);
+    expect(logs).toEqual([
+      "write-queue: job stuck for bob timed out after 150 ms; rolling back",
+      "write-queue: timed-out job stuck for bob is still running 100 ms after its timeout; its transaction is over, the queue moves on",
+    ]);
   });
+
+  test("run() of a timed-out job settles only after its function has settled, and only then does the next job start", async () => {
+    const queue = new WriteQueue(sql, { jobTimeoutMs: 100, log: () => {} });
+    let finishedAt = 0, nextAt = 0;
+    const stuck = queue.run("ignores_timeout", "m", async tx => {
+      await tx`INSERT INTO wq_log(n) VALUES (1)`;
+      await Bun.sleep(300); // finishes 200 ms after its timeout
+      finishedAt = performance.now();
+    });
+    const next = queue.run("next", "m", async () => { nextAt = performance.now(); });
+    const error = await stuck.catch(e => e);
+    const rejectedAt = performance.now();
+    expect(error).toBeInstanceOf(WriteQueueTimeout);
+    expect(finishedAt).toBeGreaterThan(0);
+    expect(rejectedAt).toBeGreaterThanOrEqual(finishedAt);
+    await next;
+    expect(nextAt).toBeGreaterThanOrEqual(finishedAt);
+    expect(await logged()).toEqual([]);
+    expect(queue.stats()).toMatchObject({ timeouts: 1 });
+  });
+
+  test("a COMMIT slowed past jobTimeoutMs (a deferred trigger) commits, resolves and fires its hooks: no queue-side COMMIT timeout", async () => {
+    const logs: string[] = [];
+    const queue = new WriteQueue(sql, { jobTimeoutMs: 100, timeoutGraceMs: 50, log: line => logs.push(line) });
+    const commits = await holdCommits();
+    const fired: string[] = [];
+    const job = queue.run("slow_commit", "m", async (tx, ctx) => {
+      await tx`INSERT INTO wq_gate VALUES (1)`;
+      await tx`INSERT INTO wq_log(n) VALUES (1)`;
+      ctx.afterCommit(() => fired.push("hook"));
+      return "committed";
+    });
+    await commits.blocked();
+    await Bun.sleep(300); // elapsed time, not ordering: well past jobTimeoutMs + timeoutGraceMs inside COMMIT
+    expect(fired).toEqual([]);
+    await commits.release();
+    expect(await job).toBe("committed");
+    expect(fired).toEqual(["hook"]);
+    expect(await logged()).toEqual([1]);
+    expect(queue.stats()).toMatchObject({ timeouts: 0, failed: 0, completed: 1 });
+    expect(logs).toEqual([]);
+    // There is no "outcome unknown" path any more: the field is kept, always false.
+    expect(new WriteQueueTimeout(5).outcomeUnknown).toBe(false);
+  });
+
+  test("a rollback that stalls past the grace: the backend is terminated before the next job touches the locked row; never two writers", async () => {
+    const logs: string[] = [];
+    const stalled = stallRollbacks();
+    const queue = new WriteQueue(stalled.sql, { jobTimeoutMs: 100, timeoutGraceMs: 150, log: line => logs.push(line) });
+    const watch = watchWriters();
+    let stuckPid = 0;
+    const stuck = queue.run("stuck", "bob", async tx => {
+      [{ pid: stuckPid }] = await tx`SELECT pg_backend_pid() AS pid`;
+      await tx`UPDATE wq_rows SET v = v + 100 WHERE id = 1`; // a row lock and a transaction id
+      await Bun.sleep(150); // past its timeout, idle in transaction (nothing to cancel, so nothing aborts it)
+    });
+    const next = queue.run("next", "carol", async tx => {
+      const [{ n }] = await tx`SELECT count(*)::int AS n FROM pg_stat_activity WHERE pid = ${stuckPid}`;
+      await tx`UPDATE wq_rows SET v = v + 1 WHERE id = 1`;
+      return n;
+    });
+    await until(() => logs.length === 1, "the timeout");
+    // After the timeout, with its ROLLBACK stalled, the job's backend still holds the row lock.
+    expect((await sql`SELECT count(*)::int AS n FROM pg_locks WHERE pid = ${stuckPid} AND granted
+      AND locktype = 'transactionid'`)[0].n).toBe(1);
+    expect(await stuck.catch(e => e)).toBeInstanceOf(WriteQueueTimeout);
+    expect(await next).toBe(0); // the stuck backend had left pg_stat_activity before the next job began
+    const { peak, lockWaits } = await watch.stop();
+    expect(peak).toBe(1);
+    expect(lockWaits).toBe(0);
+    expect(Number((await sql`SELECT v FROM wq_rows WHERE id = 1`)[0].v)).toBe(1);
+    expect(logs).toEqual([
+      "write-queue: job stuck for bob timed out after 100 ms; rolling back",
+      `write-queue: the rollback of timed-out job stuck for bob did not finish within 150 ms; terminating backend pid ${stuckPid}`,
+      `write-queue: backend pid ${stuckPid} of job stuck for bob terminated; its transaction is gone`,
+    ]);
+    expect(queue.stats()).toMatchObject({ timeouts: 1, completed: 2, running: null });
+    stalled.release();
+  }, 15_000);
+
+  test("a backend that cannot be terminated blocks the queue (ERROR, 503 for new work, the next job does not run) until its transaction is gone", async () => {
+    const logs: string[] = [];
+    const stalled = stallRollbacks();
+    const queue = new WriteQueue(stalled.sql, { jobTimeoutMs: 100, timeoutGraceMs: 100,
+      log: (line, level) => logs.push(level ? `${level}: ${line}` : line),
+      connectAdmin: () => { throw new Error("no admin connection"); } });
+    const watch = watchWriters();
+    let stuckPid = 0;
+    const stuck = queue.run("stuck", "bob", async tx => {
+      [{ pid: stuckPid }] = await tx`SELECT pg_backend_pid() AS pid`;
+      await tx`UPDATE wq_rows SET v = v + 100 WHERE id = 1`;
+      await Bun.sleep(150);
+    });
+    let ran = false;
+    const waiting = queue.run("waiting", "carol", async tx => { ran = true; await tx`UPDATE wq_rows SET v = v + 1 WHERE id = 1`; return "ran"; });
+    await until(() => logs.some(line => line.startsWith("error: write-queue: ERROR")), "the queue to block");
+    const refused = await queue.run("new", "dave", async () => "never").catch(e => e);
+    expect(refused).toBeInstanceOf(WriteQueueBlocked);
+    expect(refused.status).toBe(503);
+    expect(ran).toBe(false);
+    expect((await sql`SELECT count(*)::int AS n FROM pg_locks WHERE pid = ${stuckPid} AND granted
+      AND locktype = 'transactionid'`)[0].n).toBe(1); // the stuck transaction is still open
+    expect(queue.stats()).toMatchObject({ running: { label: "stuck" }, depth: 1, rejected: 1 });
+    expect(logs.some(line => /^error: write-queue: terminating backend pid \d+ failed: no admin connection$/.test(line))).toBe(true);
+    stalled.release(); // the ROLLBACK goes through after all
+    expect(await stuck.catch(e => e)).toBeInstanceOf(WriteQueueTimeout);
+    expect(await waiting).toBe("ran");
+    expect((await watch.stop()).peak).toBe(1);
+    expect(Number((await sql`SELECT v FROM wq_rows WHERE id = 1`)[0].v)).toBe(1);
+    expect(logs.at(-1)).toBe("error: write-queue: the transaction of job stuck for bob is gone; the queue runs again");
+    expect(await queue.run("after", "dave", async () => "open again")).toBe("open again");
+  }, 15_000);
 
   test("a timeout during a running query cancels the query and moves on promptly", async () => {
     const queue = new WriteQueue(sql, { jobTimeoutMs: 200, log: () => {} });
@@ -622,25 +805,6 @@ describe("the job timeout", () => {
     expect(performance.now() - before).toBeLessThan(5_000);
     expect(await logged()).toEqual([2]);
     expect((await sql`SELECT count(*)::int AS n FROM pg_stat_activity WHERE query LIKE '%pg_sleep(30)%' AND state = 'active' AND pid <> pg_backend_pid()`)[0].n).toBe(0);
-  });
-
-  test("a connection that does not answer after the timeout is abandoned after the grace period", async () => {
-    const logs: string[] = [];
-    let calls = 0;
-    const fake = { begin: (callback: (tx: Db) => Promise<unknown>) => {
-      if (++calls > 1) return sql.begin(callback);
-      void Promise.resolve().then(() => callback(sql)).catch(() => {});
-      return new Promise(() => {}); // the first transaction never finishes
-    } } as unknown as Sql;
-    const queue = new WriteQueue(fake, { jobTimeoutMs: 50, timeoutGraceMs: 50, log: line => logs.push(line) });
-    const stuck = queue.run("hung", "m", async () => { await new Promise(() => {}); });
-    const next = queue.run("next", "m", async tx => { await tx`INSERT INTO wq_log(n) VALUES (1)`; return "ran"; });
-    expect(await stuck.catch(e => e)).toBeInstanceOf(WriteQueueTimeout);
-    expect(await next).toBe("ran");
-    expect(logs).toEqual([
-      "write-queue: job hung for m timed out after 50 ms; rolled back",
-      "write-queue: job hung for m did not finish its rollback within 50 ms; abandoned",
-    ]);
   });
 
   test("the default job timeout is 30 s", () => {
@@ -694,6 +858,32 @@ describe("drain", () => {
     hold.open();
     await running;
     await queue.drain({ timeoutMs: 1000 });
+  });
+
+  test("drain() waits for the promise a hook returns and for the job that hook queues; after that, new work is refused", async () => {
+    const queue = new WriteQueue(sql);
+    const hold = gate(), started = gate(), hookGo = gate();
+    let followUp: Promise<string> | undefined;
+    const job = queue.run("w", "m", async (tx, ctx) => {
+      started.open();
+      await hold.opened;
+      await tx`INSERT INTO wq_log(n) VALUES (1)`;
+      ctx.afterCommit(async () => {
+        await hookGo.opened;
+        followUp = queue.run("from_hook", "m", async t => { await t`INSERT INTO wq_log(n) VALUES (2)`; return "follow-up"; });
+      });
+    });
+    await started.opened;
+    let drained = false;
+    const draining = queue.drain().then(async () => { drained = true; return logged(); });
+    hold.open();
+    await job;
+    await Bun.sleep(20);
+    expect(drained).toBe(false); // the hook's promise is still outstanding
+    hookGo.open();
+    expect(await draining).toEqual([1, 2]); // the hook's follow-up job had committed when drain() resolved
+    expect(await followUp!).toBe("follow-up");
+    expect(await queue.run("late", "m", async () => {}).catch(e => e)).toBeInstanceOf(WriteQueueClosed);
   });
 
   test("drain() from inside a job throws at once instead of waiting for itself", async () => {
