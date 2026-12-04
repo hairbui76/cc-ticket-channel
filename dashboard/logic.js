@@ -328,12 +328,12 @@ export function sortAccounts(rows) {
 
 export const NOTIFICATION_EVENTS = [
   { id: "ticket_failed", label: "Ticket failed", description: "A worker reports a failed ticket." },
-  { id: "operator_message", label: "Operator message", description: "An operator sends a message to a worker." },
-  { id: "worker_availability", label: "Worker availability", description: "A worker’s availability changes." },
-  { id: "assign_forced", label: "Forced assignment", description: "An operator assigns a ticket to an unavailable worker." },
+  { id: "operator_message", label: "Operator message", description: "The coordinator replies to you (its messages to the operator)." },
+  { id: "worker_availability", label: "Worker availability", description: "A worker becomes unavailable (credits, billing, rate limit, quota) or available again." },
+  { id: "assign_forced", label: "Forced assignment", description: "A ticket is forced onto an unavailable worker." },
   { id: "long_running", label: "Long-running ticket", description: "A ticket stays running past the threshold.", minutes: 60 },
   { id: "unacked_result", label: "Unacknowledged result", description: "A finished result remains unacknowledged past the threshold.", minutes: 30 },
-  { id: "worker_offline", label: "Worker offline", description: "A worker stays offline past the threshold.", minutes: 5 },
+  { id: "worker_offline", label: "Worker offline", description: "A worker with queued or running tickets stays disconnected past the threshold, even while pinned; then a back-online notice.", minutes: 5 },
 ];
 export const NOTIFICATION_MINUTES = { min: 1, max: 10080 };
 export const NOTIFICATION_LIMITS = [
