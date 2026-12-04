@@ -1,0 +1,496 @@
+// The Gemini worker against a fake broker and the fake ACP agent (ts/testing/fake-acp.ts), spawned
+// like `gemini --acp`. No real Gemini CLI runs and nothing touches ~/.gemini.
+import { afterEach, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { GeminiUsage, RATE_LIMIT_CLEARS_MS, classifyGeminiError } from "./gemini-usage";
+import { allowOption, geminiAccount } from "./gemini-worker";
+import { FakeBroker, type Recorded } from "./testing/fake-broker";
+
+const root = join(import.meta.dir, "..");
+const ACTOR = "worker1-gemini";
+const EMAIL = "owner@example.com";
+const SECRET = "ya29.SECRET-ACCESS-TOKEN-should-never-appear";
+type Logged = { pid: number; method: string; params: any; args: string[] };
+
+const cleanup: (() => unknown)[] = [];
+afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
+
+/**
+ * The fake broker plus POST /v1/model-config (recorded in `modelConfigs`), which ts/testing/fake-broker.ts
+ * does not serve yet: its Bun.serve call is wrapped while it is constructed.
+ */
+function brokerWithModelConfig(): FakeBroker & { modelConfigs: Recorded[] } {
+  const modelConfigs: Recorded[] = [];
+  const original = Bun.serve;
+  let broker: FakeBroker;
+  (Bun as any).serve = (options: any) => original({ ...options, fetch: async (request: Request, server: any) => {
+    if (new URL(request.url).pathname === "/v1/model-config" && request.method === "POST") {
+      const body = await request.json() as Record<string, unknown>;
+      modelConfigs.push({ tool: "model-config", body, headers: { client: request.headers.get("x-ticket-client") ?? "" }, at: performance.now() });
+      (broker as any).notify();
+      return Response.json({ ok: true });
+    }
+    return options.fetch(request, server);
+  } });
+  try { broker = new FakeBroker(); }
+  finally { (Bun as any).serve = original; }
+  return Object.assign(broker, { modelConfigs });
+}
+
+function setup() {
+  const dir = mkdtempSync(join(tmpdir(), "ticket-gemini-"));
+  const broker = brokerWithModelConfig();
+  const gemini = join(dir, "fake-gemini");
+  writeFileSync(gemini, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-acp.ts")}" "$@"\n`);
+  chmodSync(gemini, 0o700);
+  writeFileSync(join(dir, "token"), "test-token-G\n");
+  // Gemini CLI's own files, in a home of the test's own ($GEMINI_CLI_HOME).
+  const home = join(dir, "home");
+  mkdirSync(join(home, ".gemini"), { recursive: true });
+  writeFileSync(join(home, ".gemini", "google_accounts.json"), JSON.stringify({ active: EMAIL, old: [] }));
+  writeFileSync(join(home, ".gemini", "oauth_creds.json"), JSON.stringify({ access_token: SECRET, refresh_token: SECRET }));
+  const work = join(dir, "work");
+  mkdirSync(work);
+  const log = join(dir, "acp.log");
+  const sessionFile = join(dir, "state", `${ACTOR}.session`);
+  cleanup.push(() => broker.stop(), () => rmSync(dir, { recursive: true, force: true }));
+  const requests = (method?: string): Logged[] => existsSync(log)
+    // A line the fake is still writing is skipped.
+    ? readFileSync(log, "utf8").split("\n").flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } })
+      .filter(entry => !method || entry.method === method)
+    : [];
+  function start(timeout = 30, extra: { args?: string[]; env?: Record<string, string> } = {}) {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
+    const worker = Bun.spawn(["bun", "ts/gemini-worker.ts", "--actor", ACTOR, "--broker", broker.url,
+      "--token-file", join(dir, "token"), "--cwd", work, "--gemini", gemini, "--timeout", String(timeout),
+      "--session-file", sessionFile, "--rpc-timeout", "10", "--restart-max", "1", ...extra.args ?? []],
+      { cwd: root, env: { ...env, FAKE_ACP_LOG: log, GEMINI_CLI_HOME: home, TICKET_ACCOUNT_FILE: join(dir, "none.account"), ...extra.env },
+        stdout: "inherit", stderr: "pipe" });
+    let stderr = "";
+    const collected = (async () => {
+      for await (const chunk of worker.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk);
+    })();
+    cleanup.push(async () => { worker.kill(); await worker.exited; });
+    return { worker, stderr: async () => { await collected; return stderr; }, partial: () => stderr };
+  }
+  async function until(test: () => boolean, what: string, milliseconds = 15000) {
+    const deadline = performance.now() + milliseconds;
+    while (!test()) {
+      if (performance.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+      await Bun.sleep(25);
+    }
+  }
+  const finished = (id: string) => broker.call("finish_task", call => call.body.id === id, 20000);
+  return { dir, work, home, broker, log, requests, start, until, sessionFile, finished };
+}
+
+describe("gemini worker", () => {
+  test("headers: gemini-worker, both capabilities, the account email; one yolo agent without TICKET_* settings", async () => {
+    const { broker, requests, start, finished } = setup();
+    const { worker, stderr } = start();
+    await broker.connected();
+    broker.assign(ACTOR, "t1", "quick");
+    await finished("t1");
+    const ws = broker.connections[0].headers;
+    expect(ws["x-ticket-client"]).toBe("gemini-worker");
+    expect(ws["x-ticket-capabilities"]).toBe("usage-refresh,model-config");
+    expect(ws["x-ticket-account"]).toBe(EMAIL);
+    expect(ws.authorization).toBe("Bearer test-token-G");
+    for (const call of broker.calls) {
+      expect(call.headers["x-ticket-client"]).toBe("gemini-worker");
+      expect(call.headers["x-ticket-session"]).toBe(ws["x-ticket-session"]);
+      expect(call.headers["x-ticket-account"]).toBeUndefined();
+    }
+    // The fake exits 65 when it sees a TICKET_ variable, and 64 without --acp.
+    expect(requests("initialize")[0].args).toEqual(["--acp", "--approval-mode", "yolo", "--skip-trust"]);
+    worker.kill();
+    await worker.exited;
+    const log = await stderr();
+    expect(log).not.toContain(SECRET);
+    expect(log).not.toContain("test-token-G");
+  }, 30000);
+
+  test("runs tickets as prompts of one session; the result is the final message; the session ID is saved", async () => {
+    const { broker, requests, start, finished, sessionFile, work } = setup();
+    start();
+    await broker.connected();
+    for (const id of ["t1", "t2"]) broker.assign(ACTOR, id, "quick");
+    await finished("t2");
+    expect(broker.calls.filter(c => c.tool === "finish_task").map(c => [c.body.id, c.body.status, c.body.result]))
+      .toEqual([["t1", "done", "Done t1 with auto"], ["t2", "done", "Done t2 with auto"]]);
+    expect(requests("initialize")).toHaveLength(1);
+    expect(requests("session/new")).toHaveLength(1);
+    expect(requests("session/new")[0].params).toEqual({ cwd: work, mcpServers: [] });
+    const session = `sess-${requests("initialize")[0].pid}-1`;
+    const prompts = requests("session/prompt");
+    expect(prompts.map(p => p.params.sessionId)).toEqual([session, session]);
+    expect(prompts[0].params.prompt[0].text).toStartWith("Ticket t1\n\nquick\n\n---\n");
+    expect(readFileSync(sessionFile, "utf8").trim()).toBe(session);
+  }, 30000);
+
+  test("BLOCKED: answers and errors fail the ticket; the worker goes on", async () => {
+    const { broker, start, finished } = setup();
+    start();
+    await broker.connected();
+    broker.assign(ACTOR, "b1", "blocked");
+    broker.assign(ACTOR, "b2", "fail");
+    broker.assign(ACTOR, "b3", "quick");
+    await finished("b3");
+    const results = Object.fromEntries(broker.calls.filter(c => c.tool === "finish_task").map(c => [c.body.id, [c.body.status, c.body.result]]));
+    expect(results.b1).toEqual(["failed", "BLOCKED: missing credentials"]);
+    expect(results.b2[0]).toBe("failed");
+    expect(results.b2[1]).toStartWith("Gemini CLI error 500: Internal error");
+    expect(results.b3).toEqual(["done", "Done b3 with auto"]);
+  }, 30000);
+
+  test("auto-approves session/request_permission with the allow option", async () => {
+    const { broker, requests, start, finished } = setup();
+    const { partial } = start();
+    await broker.connected();
+    broker.assign(ACTOR, "p1", "permission");
+    const done = await finished("p1");
+    expect(done.body).toMatchObject({ status: "done", result: "Permission once" });
+    expect(requests("response").map(r => r.params)).toEqual([{ outcome: { outcome: "selected", optionId: "once" } }]);
+    expect(partial()).toContain("Approved Write file");
+  }, 30000);
+
+  test("stop sends session/cancel; the ticket fails as stopped and the operator gets a reply", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    start();
+    await broker.connected();
+    broker.assign(ACTOR, "s1", "hold");
+    await until(() => requests("session/prompt").length === 1, "the prompt");
+    broker.stopTicket("s1");
+    expect((await finished("s1")).body).toMatchObject({ status: "failed", result: "Stopped by operator" });
+    expect(requests("session/cancel")).toHaveLength(1);
+    const reply = await broker.call("reply", c => c.body.ticket_id === "s1");
+    expect(reply.body.body).toBe("Stopped ticket s1: the prompt was cancelled and the ticket reported as failed.");
+    broker.stopTicket("nothing");
+    expect((await broker.call("reply", c => c.body.ticket_id === "nothing")).body.body).toBe("Ticket nothing is not running on this worker; nothing to stop.");
+  }, 30000);
+
+  test("a timeout cancels the prompt; a prompt that ignores the cancel gets its agent killed and restarted", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    start(1, { args: ["--cancel-grace", "1"] });
+    await broker.connected();
+    broker.assign(ACTOR, "h1", "hold");
+    const held = await finished("h1");
+    expect(held.body.status).toBe("failed");
+    expect(held.body.result).toStartWith("Gemini timed out after 1 seconds; the prompt was cancelled.");
+    expect(requests("session/cancel")).toHaveLength(1);
+    broker.assign(ACTOR, "n1", "never");
+    expect((await finished("n1")).body.result).toStartWith("Gemini timed out after 1 seconds");
+    // The agent that ignored the cancel was killed; a new one resumes the same session.
+    await until(() => requests("initialize").length === 2, "a restarted agent");
+    const first = requests("session/new")[0];
+    await until(() => requests("session/load").length === 1, "session/load");
+    expect(requests("session/load")[0].params.sessionId).toBe(`sess-${first.pid}-1`);
+    broker.assign(ACTOR, "q1", "quick");
+    expect((await finished("q1")).body).toMatchObject({ status: "done", result: "Done q1 with auto" });
+  }, 40000);
+
+  test("operator chat during a prompt is queued and sent as the next prompt in the same session", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    start(30, { env: { FAKE_ACP_SLOW_MS: "1500" } });
+    await broker.connected();
+    broker.message(ACTOR, "Are you idle?");
+    expect((await broker.call("reply")).body).toEqual({ body: "No running ticket; assign a ticket instead." });
+    broker.assign(ACTOR, "c1", "slow");
+    await until(() => requests("session/prompt").length === 1, "the prompt");
+    broker.message(ACTOR, "please also say hi", { ticket_id: "c1" });
+    const queued = await broker.call("reply", c => c.body.ticket_id === "c1");
+    expect(queued.body.body).toStartWith("Queued for ticket c1: Gemini cannot take input during a prompt");
+    const done = await finished("c1");
+    const prompts = requests("session/prompt");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1].params.sessionId).toBe(prompts[0].params.sessionId);
+    expect(prompts[1].params.prompt[0].text).toBe("Message from the operator about ticket c1:\n\nplease also say hi");
+    expect(done.body).toMatchObject({ status: "done", result: "Echo: Message from the operator about ticket c1:\n\nplease also say hi" });
+  }, 30000);
+
+  test("a message that cannot be sent (the ticket was stopped) is answered as not delivered", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    start();
+    await broker.connected();
+    broker.assign(ACTOR, "d1", "hold");
+    await until(() => requests("session/prompt").length === 1, "the prompt");
+    broker.message(ACTOR, "later", { ticket_id: "d1" });
+    await broker.call("reply", c => c.body.ticket_id === "d1");
+    broker.stopTicket("d1");
+    await finished("d1");
+    await broker.call("reply", c => String(c.body.body).includes("not delivered"));
+    expect(requests("session/prompt")).toHaveLength(1);
+  }, 30000);
+
+  test("quota and rate-limit errors post blocked; a successful prompt clears it; tokens add up per session", async () => {
+    const { broker, start, finished, until } = setup();
+    start();
+    await broker.connected();
+    await until(() => broker.usage.length >= 1, "the first usage report");
+    expect(broker.usage[0].body).toMatchObject({ source: "gemini", plan: null, windows: [], tokens: null, blocked: null });
+    broker.assign(ACTOR, "u1", "quota");
+    await finished("u1");
+    await until(() => broker.usage.some(u => (u.body.blocked as any)?.reason === "quota"), "blocked quota");
+    const blocked = broker.usage.find(u => (u.body.blocked as any)?.reason === "quota")!.body.blocked as any;
+    expect(blocked.message).toContain("RESOURCE_EXHAUSTED");
+    expect(blocked.since).toMatch(/^\d{4}-\d\d-\d\dT/);
+    expect((broker.calls.find(c => c.tool === "finish_task" && c.body.id === "u1")!.body.result as string)).toContain("(worker blocked: quota)");
+    broker.assign(ACTOR, "u2", "ratelimit");
+    await finished("u2");
+    await until(() => broker.usage.some(u => (u.body.blocked as any)?.reason === "rate_limit"), "blocked rate_limit");
+    broker.assign(ACTOR, "u3", "quick");
+    await finished("u3");
+    await until(() => broker.usage.at(-1)!.body.blocked === null && broker.usage.at(-1)!.body.tokens !== null, "cleared");
+    expect(broker.usage.at(-1)!.body.tokens).toEqual({ input: 10, output: 5, total: 15, period: "session" });
+    broker.assign(ACTOR, "u4", "quick");
+    await finished("u4");
+    await until(() => (broker.usage.at(-1)!.body.tokens as any)?.total === 30, "summed tokens");
+  }, 30000);
+
+  test("usage_refresh is answered with the current snapshot", async () => {
+    const { broker, start, until } = setup();
+    start();
+    await broker.connected();
+    await until(() => broker.usage.length === 1, "the first report");
+    broker.refreshUsage();
+    await until(() => broker.usage.length === 2, "the refresh report");
+    expect(broker.usage[1].body).toMatchObject({ source: "gemini", blocked: null });
+    expect(broker.usage[1].headers["x-ticket-client"]).toBe("gemini-worker");
+  }, 30000);
+
+  test("reports its models; model_config switches the model live and is acknowledged; null goes back to the CLI default", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    start();
+    await broker.connected();
+    await until(() => broker.modelConfigs.length >= 1, "the model report");
+    expect(broker.modelConfigs[0].body).toEqual({
+      current: { model: "auto", effort: null },
+      models: [{ id: "auto", label: "Auto", efforts: [], default_effort: null },
+        { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", efforts: [], default_effort: null },
+        { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", efforts: [], default_effort: null }],
+      applies: "live", applied_request_id: null, observed_at: expect.any(String) });
+    broker.push({ kind: "model_config", model: "gemini-2.5-pro", effort: null, request_id: "req-1" });
+    await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "req-1"), "the applied report");
+    const applied = broker.modelConfigs.find(m => m.body.applied_request_id === "req-1")!.body;
+    expect(applied).toMatchObject({ current: { model: "gemini-2.5-pro", effort: null }, applies: "live" });
+    expect(requests("session/set_model").map(r => r.params.modelId)).toEqual(["gemini-2.5-pro"]);
+    broker.assign(ACTOR, "m1", "quick");
+    expect((await finished("m1")).body.result).toBe("Done m1 with gemini-2.5-pro");
+    broker.push({ kind: "model_config", model: null, effort: null, request_id: "req-2" });
+    await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "req-2"), "the reset report");
+    expect(broker.modelConfigs.find(m => m.body.applied_request_id === "req-2")!.body.current).toEqual({ model: "auto", effort: null });
+    // A model the agent does not know: still acknowledged, the current model unchanged.
+    broker.push({ kind: "model_config", model: "gemini-9", effort: null, request_id: "req-3" });
+    await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "req-3"), "the refused report");
+    expect(broker.modelConfigs.find(m => m.body.applied_request_id === "req-3")!.body.current).toEqual({ model: "auto", effort: null });
+  }, 30000);
+
+  test("the chosen model survives an agent restart (set again on the resumed session)", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    start();
+    await broker.connected();
+    await until(() => broker.modelConfigs.length >= 1, "the model report");
+    broker.push({ kind: "model_config", model: "gemini-2.5-flash", effort: null, request_id: "req-f" });
+    await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "req-f"), "applied");
+    broker.assign(ACTOR, "x1", "die");
+    expect((await finished("x1")).body.result).toContain("exited");
+    await until(() => requests("session/load").length === 1, "the resumed session");
+    await until(() => requests("session/set_model").length === 2, "the model set again");
+    broker.assign(ACTOR, "x2", "quick");
+    expect((await finished("x2")).body.result).toBe("Done x2 with gemini-2.5-flash");
+  }, 30000);
+
+  test("without session/set_model the model applies by restarting the agent with -m", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    start(30, { env: { FAKE_ACP_NO_SET_MODEL: "1" } });
+    await broker.connected();
+    await until(() => broker.modelConfigs.length >= 1, "the model report");
+    broker.push({ kind: "model_config", model: "gemini-2.5-flash", effort: null, request_id: "req-r" });
+    await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "req-r"), "applied");
+    expect(broker.modelConfigs.find(m => m.body.applied_request_id === "req-r")!.body)
+      .toMatchObject({ applies: "restart", current: { model: "gemini-2.5-flash", effort: null } });
+    await until(() => requests("initialize").length === 2, "the restarted agent");
+    expect(requests("initialize")[1].args).toEqual(["--acp", "--approval-mode", "yolo", "--skip-trust", "-m", "gemini-2.5-flash"]);
+    broker.assign(ACTOR, "r1", "quick");
+    expect((await finished("r1")).body.result).toBe("Done r1 with gemini-2.5-flash");
+  }, 30000);
+
+  test("without session/set_model a change during a prompt restarts the agent once the prompt ends", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    start(30, { env: { FAKE_ACP_NO_SET_MODEL: "1", FAKE_ACP_SLOW_MS: "1500" } });
+    await broker.connected();
+    await until(() => broker.modelConfigs.length >= 1, "the model report");
+    broker.assign(ACTOR, "w1", "slow");
+    await until(() => requests("session/prompt").length === 1, "the prompt");
+    broker.push({ kind: "model_config", model: "gemini-2.5-pro", effort: null, request_id: "req-w" });
+    await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "req-w"), "acknowledged");
+    // The running prompt is not cut short by the restart.
+    expect((await finished("w1")).body).toMatchObject({ status: "done", result: "Done w1 with auto" });
+    await until(() => requests("initialize").length === 2, "the restart after the prompt");
+    expect(requests("initialize")[1].args.slice(-2)).toEqual(["-m", "gemini-2.5-pro"]);
+    broker.assign(ACTOR, "w2", "quick");
+    expect((await finished("w2")).body.result).toBe("Done w2 with gemini-2.5-pro");
+    // Back to the CLI default: a restart without -m.
+    broker.push({ kind: "model_config", model: null, effort: null, request_id: "req-d" });
+    await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "req-d"), "acknowledged");
+    expect(broker.modelConfigs.find(m => m.body.applied_request_id === "req-d")!.body.current).toEqual({ model: "auto", effort: null });
+    await until(() => requests("initialize").length === 3, "the restart without -m");
+    expect(requests("initialize")[2].args).toEqual(["--acp", "--approval-mode", "yolo", "--skip-trust"]);
+  }, 40000);
+
+  test("a crash during a ticket fails it; the agent restarts and resumes the session", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    start();
+    await broker.connected();
+    broker.assign(ACTOR, "k1", "die");
+    const crashed = await finished("k1");
+    expect(crashed.body.status).toBe("failed");
+    expect(crashed.body.result).toStartWith("ACP agent exited (exit code 3) while ticket k1 ran.");
+    await until(() => requests("session/load").length === 1, "session/load");
+    const session = requests("session/new")[0];
+    expect(requests("session/load")[0].params.sessionId).toBe(`sess-${session.pid}-1`);
+    expect(requests("session/load")[0].pid).not.toBe(session.pid);
+    broker.assign(ACTOR, "k2", "quick");
+    await finished("k2");
+    expect(requests("session/prompt").at(-1)!.params.sessionId).toBe(`sess-${session.pid}-1`);
+  }, 30000);
+
+  test("resumes the saved session when the worker starts again; an unknown one gets a new session", async () => {
+    const { broker, requests, start, finished, sessionFile } = setup();
+    const first = start();
+    await broker.connected();
+    broker.assign(ACTOR, "a1", "quick");
+    await finished("a1");
+    first.worker.kill("SIGTERM");
+    expect(await first.worker.exited).toBe(0);
+    const saved = readFileSync(sessionFile, "utf8").trim();
+    const second = start();
+    await broker.until(() => broker.connections.length === 1, 15000, "a reconnect");
+    broker.assign(ACTOR, "a2", "quick");
+    await finished("a2");
+    expect(requests("session/load").map(r => r.params.sessionId)).toEqual([saved]);
+    expect(requests("session/new")).toHaveLength(1);
+    second.worker.kill("SIGTERM");
+    await second.worker.exited;
+    writeFileSync(sessionFile, "gone-session\n");
+    start();
+    await broker.until(() => broker.connections.length === 1, 15000, "a reconnect");
+    broker.assign(ACTOR, "a3", "quick");
+    await finished("a3");
+    expect(requests("session/new")).toHaveLength(2);
+    expect(readFileSync(sessionFile, "utf8").trim()).not.toBe("gone-session");
+  }, 40000);
+
+  test("a session reset (close 4000) cancels the prompt and exits 3 without any further broker call", async () => {
+    const { broker, requests, start, until } = setup();
+    const { worker, stderr } = start();
+    await broker.connected();
+    broker.assign(ACTOR, "z1", "hold");
+    await until(() => requests("session/prompt").length === 1, "the prompt");
+    const before = broker.calls.length;
+    broker.closeAll(4000, "session reset");
+    expect(await worker.exited).toBe(3);
+    expect(requests("session/cancel")).toHaveLength(1);
+    await Bun.sleep(500);
+    expect(broker.calls.slice(before)).toEqual([]);
+    expect(await stderr()).toContain("Session was reset by the operator. Not reconnecting");
+  }, 30000);
+
+  test("a reset that lands while claim_task is in flight starts no prompt", async () => {
+    const { broker, requests, start } = setup();
+    broker.handler = async tool => {
+      if (tool !== "claim_task") return undefined;
+      broker.closeAll(4000, "session reset");
+      await Bun.sleep(300);
+      return { json: { claimed_now: true, status: "running", body: "hold" } };
+    };
+    const { worker, stderr } = start();
+    await broker.connected();
+    broker.assign(ACTOR, "y1", "hold");
+    expect(await worker.exited).toBe(3);
+    expect(requests("session/prompt")).toEqual([]);
+    expect(await stderr()).toContain("Ticket y1 not started: this worker's session was reset");
+    expect(broker.calls.filter(call => call.tool === "finish_task")).toEqual([]);
+  }, 30000);
+
+  test("a 409 pinned-out upgrade is final: exit 4", async () => {
+    const { broker, start } = setup();
+    broker.rejectUpgrade = { status: 409, json: { error: `${ACTOR} is pinned to another session; reset it from the dashboard` } };
+    const { worker } = start();
+    expect(await worker.exited).toBe(4);
+    expect(broker.upgrades).toHaveLength(1);
+  }, 30000);
+
+  test("refuses to start as the coordinator", async () => {
+    const { broker, start } = setup();
+    broker.me = { json: { actor: ACTOR, coordinator: ACTOR, label: ACTOR, role: "coordinator" } };
+    const { worker, stderr } = start();
+    expect(await worker.exited).toBe(1);
+    expect(await stderr()).toContain("a Gemini worker must run as a worker");
+  }, 30000);
+});
+
+describe("gemini helpers", () => {
+  test("classifyGeminiError: billing, quota (RESOURCE_EXHAUSTED), rate limit (any other 429), else nothing", () => {
+    expect(classifyGeminiError(429, "You exceeded your current quota. RESOURCE_EXHAUSTED")).toBe("quota");
+    // Gemini's own quota text mentions billing details: still a quota.
+    expect(classifyGeminiError(429, "You exceeded your current quota, please check your plan and billing details.")).toBe("quota");
+    expect(classifyGeminiError(500, "Quota exceeded for quota metric 'Requests per day'")).toBe("quota");
+    expect(classifyGeminiError(429, "Rate limit exceeded. Try again later.")).toBe("rate_limit");
+    expect(classifyGeminiError(null, "429 Too Many Requests")).toBe("rate_limit");
+    expect(classifyGeminiError(403, "BILLING_DISABLED: This API method requires billing to be enabled")).toBe("billing");
+    expect(classifyGeminiError(402, "Payment required")).toBe("billing");
+    expect(classifyGeminiError(500, "Internal error")).toBeUndefined();
+    expect(classifyGeminiError(400, "Invalid argument")).toBeUndefined();
+  });
+
+  test("GeminiUsage: blocked with a clean message, cleared by success; rate limits expire on their own", () => {
+    let now = Date.parse("2026-12-04T10:00:00Z");
+    const usage = new GeminiUsage(() => now, { SECRET_ENV: "super-secret-value-123" });
+    expect(usage.body()).toMatchObject({ source: "gemini", tokens: null, blocked: null });
+    usage.promptFailed(429, "quota RESOURCE_EXHAUSTED for key super-secret-value-123\nBearer abc.def");
+    const blocked = usage.body().blocked!;
+    expect(blocked.reason).toBe("quota");
+    expect(blocked.message).not.toContain("super-secret-value-123");
+    expect(blocked.message).not.toContain("abc.def");
+    expect(blocked.message).not.toContain("\n");
+    now += 60_000;
+    usage.promptFailed(429, "quota again");
+    expect(usage.body().blocked!.since).toBe(blocked.since);
+    usage.promptSucceeded({ inputTokens: 3, outputTokens: 4, totalTokens: 7 });
+    expect(usage.body()).toMatchObject({ blocked: null, tokens: { input: 3, output: 4, total: 7, period: "session" } });
+    usage.promptFailed(429, "Rate limit exceeded. Try again later.");
+    expect(usage.body().blocked!.reason).toBe("rate_limit");
+    now += RATE_LIMIT_CLEARS_MS;
+    expect(usage.body().blocked).toBeNull();
+    usage.promptFailed(500, "Internal error");
+    expect(usage.body().blocked).toBeNull();
+  });
+
+  test("allowOption picks allow_once, then allow_always, never a reject", () => {
+    expect(allowOption([{ optionId: "r", kind: "reject_once" }, { optionId: "a", kind: "allow_always" }, { optionId: "o", kind: "allow_once" }])).toBe("o");
+    expect(allowOption([{ optionId: "r", kind: "reject_always" }, { optionId: "a", kind: "allow_always" }])).toBe("a");
+    expect(allowOption([{ optionId: "r", kind: "reject_once" }])).toBeUndefined();
+    expect(allowOption("nope")).toBeUndefined();
+  });
+
+  test("geminiAccount: TICKET_ACCOUNT, then the active Google account, then the actor's account file; never a token", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ticket-gemini-account-"));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    mkdirSync(join(dir, ".gemini"));
+    writeFileSync(join(dir, ".gemini", "oauth_creds.json"), JSON.stringify({ access_token: SECRET }));
+    const file = join(dir, "actor.account");
+    writeFileSync(file, "fallback@example.com\n");
+    const warnings: string[] = [];
+    const env = { GEMINI_CLI_HOME: dir, TICKET_ACCOUNT_FILE: file };
+    expect(geminiAccount(ACTOR, env, w => warnings.push(w))).toBe("fallback@example.com");
+    writeFileSync(join(dir, ".gemini", "google_accounts.json"), JSON.stringify({ active: EMAIL, old: ["old@example.com"] }));
+    expect(geminiAccount(ACTOR, env)).toBe(EMAIL);
+    expect(geminiAccount(ACTOR, { ...env, TICKET_ACCOUNT: "Team account" })).toBe("Team account");
+    writeFileSync(join(dir, ".gemini", "google_accounts.json"), JSON.stringify({ active: null, old: [] }));
+    expect(geminiAccount(ACTOR, env)).toBe("fallback@example.com");
+    expect(warnings.join("\n")).not.toContain(SECRET);
+  });
+});

@@ -5,7 +5,8 @@
   "scripts": {
     "broker": "bun ts/broker.ts",
     "typecheck": "tsc --noEmit",
-    "codex-worker": "bun ts/codex-worker.ts"
+    "codex-worker": "bun ts/codex-worker.ts",
+    "gemini-worker": "bun ts/gemini-worker.ts"
   },
   "dependencies": {
     "quickjs-emscripten": "0.32.0",
