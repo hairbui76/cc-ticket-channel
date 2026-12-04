@@ -1,15 +1,20 @@
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision } from "./auth";
-import { Broker, type Watcher, accountHeader, clientKind, sessionId } from "./core";
+import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, sessionId } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
 import { handleMcp } from "./mcp";
 import { migrateSqlite } from "./migrate-sqlite";
 import { readUsage } from "./usage";
 import { OAuthServer, SCOPE, validPublicUrl } from "./oauth";
+import { TelegramService, type TelegramFileConfig, readTelegramConfig } from "./telegram";
 
-type RemoteOptions = { publicUrl?: string; allowOrigins: string[]; coordinatorLabel?: string };
+type RemoteOptions = {
+  publicUrl?: string; allowOrigins: string[]; coordinatorLabel?: string;
+  /** --telegram-config, already read and checked. */
+  telegramFile?: TelegramFileConfig | null;
+};
 
 /** The per-process session id that /v1 clients send on every request. */
 function v1Session(headers: Headers): string {
@@ -26,15 +31,21 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   await migrate(sql);
   // Held until exit: rename-actor refuses while any broker holds it (see BROKER_LOCK).
   const brokerLock = await holdBrokerLock(sql);
-  const broker = new Broker(sql, auth);
+  // TICKET_USAGE_REFRESH_WAIT_MS shortens the refresh wait, for tests only (100..5000).
+  const refreshWait = Number(process.env.TICKET_USAGE_REFRESH_WAIT_MS);
+  const broker = new Broker(sql, auth, undefined, Number.isInteger(refreshWait) && refreshWait >= 100 && refreshWait <= 5000
+    ? { usageRefreshWaitMs: refreshWait } : {});
   const limiter = new SignInLimiter();
   const oauth = remote.publicUrl ? new OAuthServer(sql, auth, remote.publicUrl, limiter) : undefined;
   if (oauth) {
     await oauth.purge();
     setInterval(() => oauth.purge().catch(() => console.error("OAuth purge failed")), 60 * 60 * 1000).unref();
   }
+  // Telegram delivery never blocks a broker operation: sends run outside requests (except the test send).
+  const telegram = new TelegramService(sql, { file: remote.telegramFile ?? null, publicUrl: remote.publicUrl ?? null });
+  await telegram.start();
   const dashboard = new Dashboard(broker, limiter, remote.publicUrl?.startsWith("https:") ?? false, undefined,
-    { coordinatorLabel: remote.coordinatorLabel });
+    { coordinatorLabel: remote.coordinatorLabel, telegram });
   const allowedOrigins = new Set([...(oauth ? [oauth.issuer] : []), ...remote.allowOrigins]);
   const dispatch = (identity: Identity, op: string, args: unknown) => broker.dispatch(identity, op, args);
 
@@ -118,7 +129,8 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
           if (broker.connected.has(identity.actor)) throw new RequestError(409, "This identity already has a watcher");
           broker.connected.set(identity.actor, null);
           const account = accountHeader(request.headers.get("x-ticket-account"));
-          if (server.upgrade(request, { data: { ...identity, session, client, account, sent: new Set<number>(), replaying: true, backlog: [] } })) return;
+          const capabilities = capabilitiesHeader(request.headers.get("x-ticket-capabilities"));
+          if (server.upgrade(request, { data: { ...identity, session, client, account, capabilities, sent: new Set<number>(), replaying: true, backlog: [] } })) return;
           broker.connected.delete(identity.actor);
           throw new RequestError(400, "Expected a WebSocket upgrade");
         }
@@ -146,6 +158,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   const info = socket ? lstatSync(socket) : undefined;
   if (socket) chmodSync(socket, 0o600);
   async function shutdown() {
+    await telegram.stop();
     await app.stop(true);
     brokerLock.release();
     await sql.close();
@@ -170,13 +183,14 @@ const { values } = parseArgs({ args, options: {
   socket: { type: "string" }, help: { type: "boolean" },
   "public-url": { type: "string" }, "mcp-allow-origin": { type: "string", multiple: true },
   "coordinator-label": { type: "string" }, coordinator: { type: "string" },
+  "telegram-config": { type: "string" },
 } });
 if (values.help || !command || command === "help" || command === "--help") {
   console.log("Usage:\n"
     + "  ticket-broker-ts init|add-worker --keys PATH [--worker ID] [--coordinator ID]\n"
     + "  ticket-broker-ts serve --keys PATH [--database-url-file PATH] [--host HOST] [--port PORT] [--socket PATH]\n"
     + "                   [--oauth-config PATH] [--public-url URL] [--mcp-allow-origin ORIGIN]\n"
-    + "                   [--coordinator ID] [--coordinator-label NAME]\n"
+    + "                   [--coordinator ID] [--coordinator-label NAME] [--telegram-config PATH]\n"
     + "  ticket-broker-ts migrate-sqlite --db OLD.sqlite3 [--database-url-file PATH]\n"
     + "  ticket-broker-ts rename-actor --from ID --to ID [--database-url-file PATH | --database-url URL]\n"
     + "                   [--dry-run] [--ignore-other-connections]   (stop the broker first; --help for details)\n"
@@ -184,7 +198,10 @@ if (values.help || !command || command === "help" || command === "--help") {
     + "--public-url or TICKET_PUBLIC_URL. --coordinator (or TICKET_COORDINATOR, default A) is the coordinator's\n"
     + "actor ID; <keys>/<ID>.token must exist and every other actor is a worker. --coordinator-label (or\n"
     + "TICKET_COORDINATOR_LABEL, default the coordinator ID) is the name the dashboard and the /mcp\n"
-    + "instructions show for it. init creates <keys>/<coordinator>.token; add-worker requires it.");
+    + "instructions show for it. init creates <keys>/<coordinator>.token; add-worker requires it.\n"
+    + "Telegram notifications are set up on the dashboard (Settings > Notifications), or read-only from\n"
+    + "--telegram-config (or TICKET_TELEGRAM_CONFIG): a mode-600 JSON file {\"bot_token\": \"...\",\n"
+    + "\"chat_ids\": [123], \"settings\": {...}} whose token, chats and settings the dashboard cannot change.");
 } else if (command === "init" || command === "add-worker") {
   const workers = values.worker ?? (command === "init" ? ["B", "C"] : []);
   if (!values.keys || !workers.length) throw new Error("Specify --keys and at least one worker");
@@ -204,8 +221,10 @@ if (values.help || !command || command === "help" || command === "--help") {
   const publicUrlValue = values["public-url"] ?? (process.env.TICKET_PUBLIC_URL?.trim() || undefined);
   const publicUrl = publicUrlValue ? validPublicUrl(publicUrlValue) : undefined;
   const label = coordinatorLabel(values["coordinator-label"] ?? process.env.TICKET_COORDINATOR_LABEL, auth.actors, auth.coordinator);
+  const telegramPath = values["telegram-config"] ?? (process.env.TICKET_TELEGRAM_CONFIG?.trim() || undefined);
+  const telegramFile = telegramPath ? readTelegramConfig(telegramPath) : null;
   await serve(auth, url, values.socket ? { unix: values.socket } : { hostname: values.host, port },
-    { publicUrl, allowOrigins, coordinatorLabel: label });
+    { publicUrl, allowOrigins, coordinatorLabel: label, telegramFile });
 } else if (command === "migrate-sqlite") {
   if (!values.db) throw new Error("Specify --db OLD.sqlite3");
   const summary = await migrateSqlite(values.db, databaseUrl(values["database-url-file"]));

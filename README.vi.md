@@ -100,6 +100,8 @@ Cả hai client báo mức dùng gói của tài khoản qua `POST /v1/usage`, v
 
 Lỗi khi báo mức dùng chỉ được ghi log một lần cho mỗi loại và không ảnh hưởng đến ticket.
 
+**Làm mới.** Nút Refresh ở Overview > Accounts yêu cầu các worker gửi số liệu mới. Nó gọi `POST /api/usage/refresh`, gửi sự kiện `usage_refresh` tới mọi worker đang kết nối mà client đã khai báo `X-Ticket-Capabilities: usage-refresh` khi kết nối. Broker chờ tối đa 5 giây để nhận báo cáo của các worker đó, rồi trả về `{requested, reported, pending}`, trong đó `pending` là các worker chưa trả lời kịp. Client không khai báo khả năng này không bao giờ nhận sự kiện, và coordinator không bao giờ bị hỏi. Mỗi 10 giây chỉ làm mới được một lần cho toàn hệ thống (nếu không sẽ nhận 429 kèm `retry_after`), và việc làm mới không thêm gì vào History.
+
 ## Worker sẵn sàng hay không
 
 Broker không bao giờ giao việc mới cho worker không làm được. Một worker **không sẵn sàng** khi nó offline (không kết nối và không có phiên được ghim), khi client báo nó bị chặn, hoặc khi một cửa sổ quota không phải Fable đạt 100% và chưa tới giờ reset. Cửa sổ đã qua giờ reset được coi là đã reset. Cửa sổ Fable đạt 100%, dữ liệu mức dùng cũ hơn 6 giờ và chưa có báo cáo mức dùng chỉ là cảnh báo.
@@ -108,6 +110,38 @@ Broker không bao giờ giao việc mới cho worker không làm được. Một
 - **`list_workers`** cho biết mỗi worker `available`, `reason` (ví dụ `out of credits since 2026-12-04T04:17Z` hoặc `quota five_hour 100% until 2026-12-04T06:31Z`), `kind`, `until`, `since`, `warnings` và tóm tắt mức dùng. Hãy xem `available` và `reason` trước khi giao việc.
 - **`assign_task`** từ chối ticket mới cho worker không sẵn sàng với `409 worker unavailable: <reason>`. `force: true` vẫn giao và ghi sự kiện `assign_forced` kèm người đã ép; chỉ dùng khi operator yêu cầu rõ ràng. Giao lại ticket đã có và ticket đang chạy không bị ảnh hưởng. Giao cho worker chưa từng kết nối cũng bị từ chối, trừ khi ép.
 - **Dashboard.** Thẻ worker và thẻ Accounts hiện nhãn ("Unavailable: out of credits", "Quota reached until 14:20") và các cảnh báo. Trong form New ticket, worker không sẵn sàng bị làm mờ kèm lý do; chọn nó sẽ hiện **Send anyway**, gửi `force: true` (`POST /api/tickets`). Các lần ép giao hiện là `assign_forced` trong History.
+
+## Thông báo Telegram
+
+Broker có thể gửi tin nhắn Telegram khi có việc cần bạn chú ý. Cài đặt gồm ba bước:
+
+1. Trên Telegram, nhắn [@BotFather](https://t.me/BotFather), gửi `/newbot` và sao chép bot token nó đưa.
+2. Trên dashboard, mở **Settings > Notifications** và dán token. Broker kiểm tra token với Telegram (`getMe`) rồi mới lưu.
+3. Bấm **Connect Telegram** rồi bấm **Start** trong cuộc trò chuyện vừa mở. Muốn gửi vào một nhóm thì dùng link nhóm và chọn nhóm. Bot trả lời "Connected to ticket broker". Mỗi link dùng được một lần, hết hạn sau 10 phút, và link mới thay cho link cũ.
+
+Trên cùng trang đó bạn có thể kết nối nhiều chat, gỡ một chat và gửi tin thử. Nhật ký gửi liệt kê các lần gửi gần đây, số lần thử và lỗi.
+
+| Sự kiện | Gửi khi | Mặc định |
+|---|---|---|
+| `ticket_failed` | một ticket thất bại | bật |
+| `operator_message` | một worker hoặc coordinator nhắn cho bạn | bật |
+| `worker_availability` | một worker không sẵn sàng nữa (hết credit, hết quota) | bật |
+| `assign_forced` | một ticket bị ép giao cho worker không sẵn sàng | bật |
+| `long_running` | một ticket chạy quá N phút | bật, 60 phút |
+| `unacked_result` | một kết quả chờ xác nhận quá N phút | bật, 30 phút |
+| `worker_offline` | một worker offline liên tục N phút | bật, 5 phút |
+
+Cùng một thông báo chỉ được gửi tối đa một lần mỗi 30 phút (`cooldown_minutes`), và mỗi phút gửi tối đa 20 thông báo (`max_per_minute`); vượt quá thì broker gửi một tin tóm tắt. Tin nhắn là văn bản thuần, kèm link tới ticket hoặc chat trên dashboard khi `serve` có `--public-url`.
+
+Broker chỉ đọc update của Telegram khi đang có link kết nối còn hạn (long polling, không dùng webhook), nên lúc khác nó không tranh với chương trình khác dùng cùng bot. Việc gửi được thử lại (lỗi mạng, 5xx, 429 theo `retry_after`) tối đa 4 lần và không bao giờ làm chậm thao tác ticket. Chat nào chặn hoặc gỡ bot sẽ hiện ở mục lỗi gần nhất của trang.
+
+**Dùng file cấu hình.** `serve --telegram-config FILE` (hoặc `TICKET_TELEGRAM_CONFIG`) đọc token, danh sách chat và (tùy chọn) cài đặt từ một file JSON. Dashboard hiển thị nhưng không sửa được những gì file đặt; vẫn kết nối thêm chat được, và sửa được cài đặt khi file không có mục `settings`. File chỉ được để chủ sở hữu đọc (`chmod 600`), nếu không broker từ chối khởi động. Nếu Telegram từ chối token, broker ghi log và vẫn tiếp tục chạy.
+
+```json
+{ "bot_token": "123456789:AAH...", "chat_ids": [123456789, -1001234567890], "settings": { "cooldown_minutes": 15 } }
+```
+
+**Quyền riêng tư.** Bot token chỉ nằm trên server: dashboard chỉ hiện 4 ký tự cuối, và token không bao giờ xuất hiện trong log, event hay nhật ký gửi. Nội dung thông báo (ID ticket, tên worker, vài chữ đầu của lỗi hoặc tin nhắn) được gửi tới máy chủ Telegram.
 
 ## Endpoint MCP từ xa
 
@@ -140,7 +174,7 @@ Mỗi actor chỉ giữ một phiên. Watcher gửi `X-Ticket-Session` với id 
 
 ## Đổi tên coordinator
 
-`rename-actor` đổi một ID actor ở mọi bảng và trường sự kiện có lưu ID đó, trong một transaction, ví dụ đổi coordinator `A` thành `master`. Văn bản tự do như nội dung ticket và tin nhắn giữ nguyên. Hãy dừng broker trước: mỗi broker đang chạy giữ một advisory lock của PostgreSQL, và `rename-actor` từ chối khi lock đó đang bị giữ, khi còn client khác kết nối (trừ khi có `--ignore-other-connections`), khi không khóa được 8 bảng trong 5 giây, khi schema không phải phiên bản nó biết (migration 3), và khi ID mới đã có dữ liệu. Mã thoát là 0 khi đã đổi (hoặc không có gì để đổi, hoặc đã đổi từ trước), 1 khi từ chối hoặc lỗi, 2 khi dùng sai tham số. URL lấy từ `--database-url-file`, rồi `--database-url`, rồi `TICKET_DATABASE_URL`, rồi `DATABASE_URL`, và không bao giờ được in ra.
+`rename-actor` đổi một ID actor ở mọi bảng và trường sự kiện có lưu ID đó, trong một transaction, ví dụ đổi coordinator `A` thành `master`. Văn bản tự do như nội dung ticket và tin nhắn giữ nguyên. Hãy dừng broker trước: mỗi broker đang chạy giữ một advisory lock của PostgreSQL, và `rename-actor` từ chối khi lock đó đang bị giữ, khi còn client khác kết nối (trừ khi có `--ignore-other-connections`), khi không khóa được 8 bảng trong 5 giây, khi schema không phải phiên bản nó biết (migration 4), và khi ID mới đã có dữ liệu. Mã thoát là 0 khi đã đổi (hoặc không có gì để đổi, hoặc đã đổi từ trước), 1 khi từ chối hoặc lỗi, 2 khi dùng sai tham số. URL lấy từ `--database-url-file`, rồi `--database-url`, rồi `TICKET_DATABASE_URL`, rồi `DATABASE_URL`, và không bao giờ được in ra.
 
 ```bash
 pg_dump --format=custom --file "tickets-$(date +%F).dump" "$(cat ~/.ticket-channel/database-url)"

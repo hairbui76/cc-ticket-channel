@@ -1,0 +1,157 @@
+# Telegram notifications — design and contract
+
+Status: approved by the owner (Goal 4, Part A). Transport, storage, pairing, HTTP API, CLI and docs:
+`ts/telegram.ts`. Rules (what to send and when): `ts/notify.ts`. Settings page: Part B.
+
+## 1. Goal
+
+The owner gets a Telegram message when something needs attention: a failed ticket, a message
+for the operator, a worker that becomes unavailable, a forced assignment, a ticket running too
+long, a result nobody acknowledged and a worker that stays offline. Setup takes three steps on
+the dashboard and needs no shell access; a read-only config file serves deployments that keep
+secrets out of the database.
+
+## 2. Parts and contract
+
+- `ts/notify.ts` owns `NotifySettings`, `DEFAULT_NOTIFY_SETTINGS` and
+  `normalizeNotifySettings(input): NotifySettings` (throws `Error(msg)` for a 400; a partial input
+  merges over the defaults; unknown keys are rejected; `minutes` 1..10080, `cooldown_minutes`
+  1..1440, `max_per_minute` 1..60). Defaults:
+
+  ```json
+  {"events":{"ticket_failed":{"enabled":true},"operator_message":{"enabled":true},
+    "worker_availability":{"enabled":true},"assign_forced":{"enabled":true},
+    "long_running":{"enabled":true,"minutes":60},"unacked_result":{"enabled":true,"minutes":30},
+    "worker_offline":{"enabled":true,"minutes":5}},"cooldown_minutes":30,"max_per_minute":20}
+  ```
+
+- A notice is `{key, event, text}`: `key` dedupes (cooldown), `event` is one of the 7 event names,
+  `"summary"` or `"test"`, and `text` is plain text of at most 1000 characters that already holds
+  the emoji prefix and the deep link.
+- `Notifier` (`ts/notify.ts`) detects events, writes the texts, applies the per-key cooldown and the
+  global per-minute cap (with a summary) and calls `deliver`.
+- `TelegramService` (`ts/telegram.ts`):
+  - `sendNotice(n): Promise<{sent, failed}>` sends to every recipient with retries and writes one
+    delivery-log row per recipient. It never throws.
+  - `settings(): Promise<NotifySettings>` returns the file's settings, else the stored ones, else the
+    defaults (all through the normalizer).
+  - `recentKeys(sinceMs)` maps each key to its last successful send at or after `sinceMs` (epoch
+    ms), read from the delivery log, so the cooldown survives a restart.
+  - Until integration it takes a `normalizeSettings` option (default: a JSON-object check).
+- Integration wires `deliver = n => tg.sendNotice(n)`, `settings = () => tg.settings()`,
+  `lastSent = await tg.recentKeys(Date.now() - cooldown)` and
+  `normalizeSettings = normalizeNotifySettings`.
+- Deep links: the dashboard is served at `/dashboard/`, so links are
+  `<public-url>/dashboard/#tickets/<id>` and `<public-url>/dashboard/#chat/<actor>`. With no
+  `--public-url` the text has no link.
+
+## 3. Storage (migration 4)
+
+| Table | Contents |
+|---|---|
+| `telegram_bot` | singleton: `token`, `bot_id`, `bot_username`, `update_offset` (set from the dashboard only) |
+| `telegram_recipients` | `id`, `chat_id` (unique), `title`, `chat_type`, `source` `dashboard`/`file`, `added_at` |
+| `telegram_pairing` | `code_digest` (SHA-256 of the code), `created_at`, `expires_at`, `used_at` |
+| `notify_settings` | singleton jsonb `settings` |
+| `notify_log` | `at`, `event`, `key`, `recipient_id`, `ok`, `attempts`, `error` |
+
+- The delivery log is pruned at start and hourly to 30 days and 10,000 rows. Pairing codes are
+  deleted a day after they expire.
+- No table stores an actor ID, so `rename-actor` needs no change beyond knowing version 4. Notice
+  keys may embed an actor ID; after a rename, old keys only stop counting for the cooldown.
+- The token is stored in clear in `telegram_bot` because the broker must send it to Telegram.
+  Database access already grants full control of the broker.
+
+## 4. Bot API client
+
+- Base URL `https://api.telegram.org`; `TICKET_TELEGRAM_API` overrides it, for tests only.
+- Calls are `POST /bot<token>/<method>` with a JSON body. The client uses `getMe`, `getUpdates` and
+  `sendMessage` (plain text, no `parse_mode`, link previews disabled, cut to 4096 characters).
+- Each attempt times out after 10 s (`getUpdates`: 35 s for its 25 s long poll).
+- Network errors, timeouts, 5xx and 429 are retried, up to 4 attempts. The backoff is 1 s, then 2 s,
+  then 4 s; a 429 waits its `retry_after`, capped at 30 s. Other 4xx answers are not retried.
+- Every error text passes through `redact()`, which removes `bot<token>` URL parts and anything
+  shaped like a token, because request URLs contain the token.
+- Sending happens off the request path, except the test endpoint. A ticket operation never waits
+  for Telegram.
+
+## 5. Pairing
+
+- `POST /api/notifications/pairing` makes a random 24-character code and stores only its digest.
+  The code is single use and lasts 10 minutes. A new code deletes the unused earlier ones. The
+  response holds `https://t.me/<bot>?start=<code>` and `?startgroup=<code>`. The code in clear
+  stays in memory only, so `GET` shows it until it is used, expires or the broker restarts.
+- **Polling only while a code is active.** The broker long-polls `getUpdates` (timeout 25 s,
+  `allowed_updates: ["message"]`) only while an unused, unexpired code exists, and stops once it is
+  used or expires. A restart resumes polling if a code is still active. There is no webhook. A bot
+  shared with another program is read only during those minutes.
+- The offset is persisted in `telegram_bot.update_offset`. The file's bot keeps its offset in memory.
+- Accepted texts are `/start CODE`, `/start@Bot CODE` and `/start CODE@Bot`, in private and group
+  chats. A mention must name this bot, case-insensitively.
+- A valid code is marked used in the same transaction that adds or updates the recipient. The title
+  is the chat title, else `@username`, else the first name, with control and format characters
+  removed and at most 128 characters. The chat type is Telegram's. The bot then replies "Connected
+  to ticket broker".
+- Expired, reused, unknown or malformed codes are ignored without a reply.
+- A 401 or 404 stops polling, and `last_error` becomes "token rejected". A 409 (another
+  `getUpdates` reader or a webhook) sets a `last_error` that says so and retries every 30 s. Other
+  errors retry every 5 s.
+
+## 6. Config file
+
+`serve --telegram-config FILE` (or `TICKET_TELEGRAM_CONFIG`):
+
+```json
+{ "bot_token": "123456789:AAH...", "chat_ids": [123456789, -1001234567890], "settings": { "cooldown_minutes": 15 } }
+```
+
+- The file must be a regular file with no group or other permission bits (`chmod 600`). Otherwise
+  the broker refuses to start. It also refuses on invalid JSON, unknown keys, a malformed token,
+  non-integer chat IDs or invalid settings. No error message contains the token.
+- The file's token wins over a stored one. It is never written to the database, and its `source` is
+  `file`.
+- The listed chats are upserted as `source: "file"` recipients (title `chat <id>`) at every start.
+  File recipients no longer listed are removed.
+- `getMe` runs at start without holding it up. A failure is logged and kept in `last_error`, and
+  the broker keeps serving.
+- The token, the file's recipients and the settings (when the file has them) are read-only: changing
+  them answers 409. Pairing more chats still works.
+
+## 7. HTTP API
+
+All routes use the dashboard session. Mutations also need `X-Ticket-Dashboard: 1`, the same CSRF
+rule as `POST /api/tickets`, and the session cookie is `SameSite=Strict`. A missing session gives 401
+and a missing header gives 403.
+
+| Route | Result |
+|---|---|
+| `GET /api/notifications` | `{telegram: {configured, bot_username, token_hint, source, polling, last_error}, recipients: [{id, title, chat_type, source, added_at}], settings, settings_source, pairing: {url, group_url, expires_at} \| null}` |
+| `PUT /api/notifications/token {token}` | checked with `getMe`, then the GET shape; 400 malformed or rejected; 502 Telegram unreachable; 409 file |
+| `DELETE /api/notifications/token` | removes the token, the dashboard recipients and the pairing codes; GET shape; 409 file |
+| `POST /api/notifications/pairing` | `{url, group_url, expires_at}`; 409 without a token |
+| `DELETE /api/notifications/recipients/:id` | `{ok: true}`; 400 bad ID, 404 unknown, 409 file recipient |
+| `PUT /api/notifications/settings {settings}` | normalized settings; 400 invalid; 409 file settings |
+| `POST /api/notifications/test` | sends "🔔 Test notification from ticket broker" and the dashboard link to every recipient; `{sent, failed}`; 409 without a token |
+| `GET /api/notifications/log?limit=50` | newest first, `[{at, event, key, recipient_id, ok, attempts, error}]`, limit 1..200 |
+
+- `token_hint` is `••••` followed by the last 4 characters.
+- `settings_source` (`dashboard` or `file`) is an addition to the contract, so the Settings page can
+  show the settings as read-only.
+- Replacing the token with a different bot (another `bot_id`) removes the dashboard recipients and
+  the codes, because the new bot cannot write to the old bot's chats.
+
+## 8. Errors and `last_error`
+
+- `last_error` is kept in memory and redacted.
+- A 403 on a send becomes `Chat "<title>" blocked the bot or removed it (403)`, and a 401 becomes
+  "token rejected". Other send failures are `Sending failed: …`.
+- A send to every recipient with no failure clears it, and so do a new token and a successful poll
+  after a polling error.
+- Delivery-log `error` values are redacted and at most 300 characters.
+
+## 9. Security and privacy
+
+- The bot token never appears in API responses, SSE, logs, errors, the delivery log, events or
+  messages. A test checks this by searching all of them, plus the broker's output, for the token.
+- The texts sent (ticket IDs, worker names, the start of a failure or a message) go to Telegram.
+- Group recipients see every notice, so pair only groups whose members may read them.

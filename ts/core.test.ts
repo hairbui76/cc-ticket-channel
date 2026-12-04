@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth, SignInLimiter, provision } from "./auth";
 import { CodeEngine } from "./code-mode";
-import { Broker, type Watcher } from "./core";
+import { Broker, RefreshLimited, type Watcher, capabilitiesHeader } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, migrate, type Sql } from "./db";
 import { createTestDatabase, dropTestDatabase } from "./testing";
@@ -36,9 +36,11 @@ afterAll(async () => {
 const fakeServer = { timeout() {} } as any;
 
 /** A stand-in for Bun's ServerWebSocket that records what it is sent. */
-function fakeSocket(actor: string, session = crypto.randomUUID(), client: Watcher["client"] = "claude-channel") {
+function fakeSocket(actor: string, session = crypto.randomUUID(), client: Watcher["client"] = "claude-channel",
+                    capabilities: string[] = []) {
   const ws = {
-    data: { actor, session, client, account: null, sent: new Set<number>(), replaying: true, backlog: [] } as Watcher,
+    data: { actor, session, client, account: null, capabilities: new Set(capabilities), sent: new Set<number>(),
+      replaying: true, backlog: [] } as Watcher,
     readyState: 1,
     sent: [] as any[],
     closeCode: undefined as number | undefined,
@@ -396,5 +398,90 @@ describe("availability (pure)", () => {
     expect(availability({ online: false, pinned: false, usage: all }, now)).toMatchObject({ kind: "offline",
       warnings: ["usage stale (8h)", "fable quota 100%"] });
     expect(availability({ ...up, usage: all }, now).kind).toBe("credits");
+  });
+});
+
+describe("usage refresh", () => {
+  const report = () => ({ observed_at: new Date().toISOString(), data: { source: "codex-app-server" as const, plan: "pro",
+    windows: [], spend: null, tokens: null, blocked: null } });
+
+  test("X-Ticket-Capabilities: comma-separated tokens, unknown kept, malformed dropped, at most 200 characters", () => {
+    expect([...capabilitiesHeader(null)]).toEqual([]);
+    expect([...capabilitiesHeader("usage-refresh")]).toEqual(["usage-refresh"]);
+    expect([...capabilitiesHeader(" Usage-Refresh , future.thing,, bad token,x\u0000y ")]).toEqual(["usage-refresh", "future.thing"]);
+    expect([...capabilitiesHeader("usage-refresh," + "a".repeat(190))]).toEqual([]);
+  });
+
+  test("asks only capable connected workers, waits for their reports or the cap, holds nothing meanwhile", async () => {
+    const broker = new Broker(sql, auth, undefined, { usageRefreshWaitMs: 400, usageRefreshEveryMs: 1000 });
+    const sockets = {
+      A: fakeSocket("A", undefined, "claude-channel", ["usage-refresh"]),          // the coordinator: never asked
+      B: fakeSocket("B", undefined, "codex-worker", ["usage-refresh"]),             // answers
+      C: fakeSocket("C", undefined, "claude-channel", ["usage-refresh", "other"]),  // stays silent
+      D: fakeSocket("D", undefined, "claude-channel"),                              // an older client
+      E: fakeSocket("E", undefined, "claude-channel", ["other"]),
+    };
+    await sql`DELETE FROM actor_sessions`;
+    await sql`DELETE FROM events WHERE kind ILIKE '%usage%'`;
+    for (const [actor, ws] of Object.entries(sockets)) {
+      await broker.pin(actor, ws.data.session, ws.data.client === "codex-worker" ? "codex" : "channel");
+      ws.data.replaying = false;
+      broker.connected.set(actor, ws as any);
+    }
+    // F is connecting (no socket yet): skipped.
+    broker.connected.set("F", null);
+    const send = sockets.B.send.bind(sockets.B);
+    sockets.B.send = (text: string) => {
+      const n = send(text);
+      if (JSON.parse(text).kind === "usage_refresh") void broker.reportUsage("B", report());
+      return n;
+    };
+    const started = Date.now();
+    const refreshing = broker.refreshUsage();
+    // Other work goes on while the refresh waits.
+    await broker.reportUsage("D", report());
+    expect(await broker.transaction(ctx => broker.operate(ctx, "A", "list_workers", {}))).toBeDefined();
+    const [{ n }] = await sql`SELECT count(*)::int AS n FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+      WHERE a.datname = current_database() AND l.locktype IN ('relation','tuple','transactionid') AND a.pid <> pg_backend_pid()`;
+    expect(n).toBe(0);
+    expect(await refreshing).toEqual({ requested: 2, reported: 1, pending: ["C"] });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(390);
+    const asked = (ws: { sent: any[] }) => ws.sent.filter(e => e.kind === "usage_refresh");
+    expect(asked(sockets.B)).toHaveLength(1);
+    expect(asked(sockets.B)[0]).toEqual({ kind: "usage_refresh", request_id: expect.stringMatching(/^[0-9a-f-]{36}$/) });
+    expect(asked(sockets.C)[0].request_id).toBe(asked(sockets.B)[0].request_id);
+    for (const ws of [sockets.A, sockets.D, sockets.E]) expect(ws.sent).toEqual([]);
+    // Rate limited overall, with retry_after in seconds.
+    const limited = await broker.refreshUsage().catch(e => e);
+    expect(limited).toBeInstanceOf(RefreshLimited);
+    expect(limited).toMatchObject({ status: 429, message: "usage refresh limited" });
+    expect(limited.retryAfter).toBeGreaterThanOrEqual(1);
+    expect(limited.retryAfter).toBeLessThanOrEqual(1);
+    // No audit event per refresh.
+    expect((await sql`SELECT count(*)::int AS n FROM events WHERE kind ILIKE '%usage%'`)[0].n).toBe(0);
+    // Capabilities are kept per session and shown with it.
+    const pins = await broker.sessions();
+    expect(pins.find(p => p.actor === "C")!.capabilities).toEqual(["other", "usage-refresh"]);
+    expect(pins.find(p => p.actor === "D")!.capabilities).toEqual([]);
+    // Once all asked workers answer, it returns without waiting for the cap.
+    await Bun.sleep(1000);
+    const sendC = sockets.C.send.bind(sockets.C);
+    sockets.C.send = (text: string) => {
+      const n = sendC(text);
+      if (JSON.parse(text).kind === "usage_refresh") setTimeout(() => void broker.reportUsage("C", report()), 30);
+      return n;
+    };
+    const quick = Date.now();
+    expect(await broker.refreshUsage()).toEqual({ requested: 2, reported: 2, pending: [] });
+    expect(Date.now() - quick).toBeLessThan(350);
+    for (const ws of Object.values(sockets)) broker.connected.delete(ws.data.actor);
+    broker.connected.delete("F");
+  });
+
+  test("nobody to ask: returns at once", async () => {
+    const broker = new Broker(sql, auth);
+    const started = Date.now();
+    expect(await broker.refreshUsage()).toEqual({ requested: 0, reported: 0, pending: [] });
+    expect(Date.now() - started).toBeLessThan(200);
   });
 });
