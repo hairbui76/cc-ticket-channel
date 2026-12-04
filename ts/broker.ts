@@ -4,7 +4,7 @@ import { parseArgs } from "node:util";
 import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision } from "./auth";
 import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, parseReleaseBody, sessionId, sessionKind,
   startWriteQueueMetrics } from "./core";
-import { Dashboard, clientAddress } from "./dashboard";
+import { Dashboard, clientAddress, forwardedClient, trustedProxies } from "./dashboard";
 import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
 import { handleMcp } from "./mcp";
 import { migrateSqlite } from "./migrate-sqlite";
@@ -21,12 +21,16 @@ type RemoteOptions = {
   publicUrl?: string; allowOrigins: string[]; coordinatorLabel?: string;
   /** --telegram-config, already read and checked. */
   telegramFile?: TelegramFileConfig | null;
+  /** --trusted-proxy: peers whose X-Forwarded-For names the client (see forwardedClient). */
+  trustedProxies?: ReadonlySet<string>;
 };
 
 /** Shutdown: how long the write queue may take to commit the accepted jobs (TimeoutStopSec must exceed it). */
 const SHUTDOWN_DRAIN_MS = 20_000;
 /** Shutdown: how long the requests in flight then have to send their answers before connections are closed. */
 const SHUTDOWN_ANSWER_MS = 2_000;
+/** Shutdown: how long Telegram's polling may take to stop, after the connections are closed. */
+const SHUTDOWN_TELEGRAM_MS = 3_000;
 
 const BODY_MAX = 128 * 1024;
 // 12,000 Unicode code points can occupy 144,000 bytes in escaped JSON.
@@ -120,6 +124,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   await notifier.start();
   const dashboard = new Dashboard(broker, limiter, remote.publicUrl?.startsWith("https:") ?? false, undefined,
     { coordinatorLabel: remote.coordinatorLabel, telegram, gate });
+  const trusted = remote.trustedProxies ?? new Set<string>();
   const allowedOrigins = new Set([...(oauth ? [oauth.issuer] : []), ...remote.allowOrigins]);
   const dispatch = (identity: Identity, op: string, args: unknown) => broker.dispatch(identity, op, args);
 
@@ -191,13 +196,16 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   async function handle(request: Request, server: Server<Watcher>): Promise<Response | undefined> {
     try {
       const url = new URL(request.url);
+      // The client's address, for the public writes' per-address limits. Resolved before the body
+      // may be rebuilt (limitedRequest): a rebuilt request has no socket, so no peer address.
+      const ip = forwardedClient(clientAddress(server, request), request.headers.get("x-forwarded-for"), trusted);
       request = await limitedRequest(request, url.pathname);
       if (oauth) {
-        const handled = await oauth.handle(request, url, clientAddress(server, request));
+        const handled = await oauth.handle(request, url, ip);
         if (handled) return handled;
       }
       if (url.pathname === "/mcp") return await mcpRoute(request);
-      const page = await dashboard.handle(request, url, server);
+      const page = await dashboard.handle(request, url, server, ip);
       if (page) return page;
       // Who am I: needs only the bearer key (no session header, no pin), so a client can learn
       // its role and the coordinator's ID before it connects. Older brokers answer 404.
@@ -267,15 +275,20 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     }
     const answered = Date.now() + SHUTDOWN_ANSWER_MS;
     while (inFlight > 0 && Date.now() < answered) await Bun.sleep(10);
-    // 4. Telegram's polling and sends.
-    await telegram.stop();
-    // 5. Whatever is still open (watcher sockets, a request that did not finish) is closed.
+    // 4. Whatever is still open (watcher sockets, a request that did not finish) is closed.
     await app.stop(true);
     await stopped;
     if (socket && info) {
       const current = lstatSync(socket, { throwIfNoEntry: false });
       if (current && current.dev === info.dev && current.ino === info.ino) unlinkSync(socket);
     }
+    // 5. Telegram's polling, after the connections, with its own bound: a send in flight (up to
+    //    MAX_ATTEMPTS slow calls) must not hold the shutdown.
+    let telegramTimer: ReturnType<typeof setTimeout> | undefined;
+    const telegramStopped = await Promise.race([telegram.stop().then(() => true),
+      new Promise<false>(resolve => { telegramTimer = setTimeout(() => resolve(false), SHUTDOWN_TELEGRAM_MS); })]);
+    clearTimeout(telegramTimer);
+    if (!telegramStopped) console.error(`telegram: still stopping after ${SHUTDOWN_TELEGRAM_MS} ms; exiting without it`);
     // 6. The pool closes only under no running job. A job still running after the drain timeout
     //    keeps its connection: the process exits and the database aborts that open transaction, so
     //    no job is ever half closed under its caller.
@@ -287,6 +300,8 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     await broker.settle();
     brokerLock.release();
     await sql.close();
+    // Telegram's call still in flight would keep the process alive until it times out.
+    if (!telegramStopped) process.exit(0);
   }
   process.once("SIGTERM", shutdown);
   process.once("SIGINT", shutdown);
@@ -304,7 +319,7 @@ const { values } = parseArgs({ args, options: {
   socket: { type: "string" }, help: { type: "boolean" },
   "public-url": { type: "string" }, "mcp-allow-origin": { type: "string", multiple: true },
   "coordinator-label": { type: "string" }, coordinator: { type: "string" },
-  "telegram-config": { type: "string" },
+  "telegram-config": { type: "string" }, "trusted-proxy": { type: "string", multiple: true },
 } });
 if (values.help || !command || command === "help" || command === "--help") {
   console.log("Usage:\n"
@@ -312,6 +327,7 @@ if (values.help || !command || command === "help" || command === "--help") {
     + "  ticket-broker-ts serve --keys PATH [--database-url-file PATH] [--host HOST] [--port PORT] [--socket PATH]\n"
     + "                   [--oauth-config PATH] [--public-url URL] [--mcp-allow-origin ORIGIN]\n"
     + "                   [--coordinator ID] [--coordinator-label NAME] [--telegram-config PATH]\n"
+    + "                   [--trusted-proxy IP ...]\n"
     + "  ticket-broker-ts migrate-sqlite --db OLD.sqlite3 [--database-url-file PATH]\n"
     + "  ticket-broker-ts rename-actor --from ID --to ID [--database-url-file PATH | --database-url URL]\n"
     + "                   [--dry-run] [--ignore-other-connections]   (stop the broker first; --help for details)\n"
@@ -322,7 +338,10 @@ if (values.help || !command || command === "help" || command === "--help") {
     + "instructions show for it. init creates <keys>/<coordinator>.token; add-worker requires it.\n"
     + "Telegram notifications are set up on the dashboard (Settings > Notifications), or read-only from\n"
     + "--telegram-config (or TICKET_TELEGRAM_CONFIG): a mode-600 JSON file {\"bot_token\": \"...\",\n"
-    + "\"chat_ids\": [123], \"settings\": {...}} whose token, chats and settings the dashboard cannot change.");
+    + "\"chat_ids\": [123], \"settings\": {...}} whose token, chats and settings the dashboard cannot change.\n"
+    + "--trusted-proxy IP (repeatable, default none) names a reverse proxy: only for a request from it does\n"
+    + "the broker read X-Forwarded-For, and the client is its right-most entry that is no trusted proxy.\n"
+    + "That address keys the per-address limits of the public writes (OAuth, dashboard sign-in).");
 } else if (command === "init" || command === "add-worker") {
   const workers = values.worker ?? (command === "init" ? ["B", "C"] : []);
   if (!values.keys || !workers.length) throw new Error("Specify --keys and at least one worker");
@@ -345,7 +364,7 @@ if (values.help || !command || command === "help" || command === "--help") {
   const telegramPath = values["telegram-config"] ?? (process.env.TICKET_TELEGRAM_CONFIG?.trim() || undefined);
   const telegramFile = telegramPath ? readTelegramConfig(telegramPath) : null;
   await serve(auth, url, values.socket ? { unix: values.socket } : { hostname: values.host, port },
-    { publicUrl, allowOrigins, coordinatorLabel: label, telegramFile });
+    { publicUrl, allowOrigins, coordinatorLabel: label, telegramFile, trustedProxies: trustedProxies(values["trusted-proxy"] ?? []) });
 } else if (command === "migrate-sqlite") {
   if (!values.db) throw new Error("Specify --db OLD.sqlite3");
   const summary = await migrateSqlite(values.db, databaseUrl(values["database-url-file"]));
