@@ -76,7 +76,8 @@ const usage = {
     window("secondary", "7 days", 71, 3 * 24 * HOUR, 10080)], spend: null, tokens: null, observed_at: ago(3 * MINUTE) },
   // Claude Code near its 5-hour limit.
   C: { source: "claude-statusline", plan: "max", windows: [window("five_hour", "5 hours", 93, 40 * MINUTE, 300),
-    window("seven_day", "7 days", 35, 5 * 24 * HOUR, 10080)], spend: null, tokens: null, observed_at: ago(1 * MINUTE) },
+    window("seven_day", "7 days", 35, 5 * 24 * HOUR, 10080), window("seven_day_fable", "7 days · Fable", 1, 4 * 24 * HOUR, 10080)],
+    spend: null, tokens: null, observed_at: ago(1 * MINUTE) },
   // Last heard from two hours ago: stale.
   "docs-3": { source: "claude-statusline", plan: "pro", windows: [window("five_hour", "5 hours", 12, 3 * HOUR, 300),
     window("seven_day", "7 days", 8, 6 * 24 * HOUR, 10080)], spend: null, tokens: null, observed_at: ago(2 * HOUR) },

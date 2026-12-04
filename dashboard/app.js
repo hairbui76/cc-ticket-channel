@@ -888,7 +888,7 @@ function workerCard(id, worker) {
         : "Idle")),
     h("ul", { class: `counts ${coordinator ? "two" : "four"}`, "aria-label": coordinator ? "Coordinator tickets" : "Recent tickets" },
       counts.map(([value, label]) => h("li", {}, h("strong", { text: value }), h("span", { text: label })))),
-    usageSection(worker?.usage ?? null, 2),
+    usageSection(worker?.usage ?? null, 3),
     h("div", { class: session ? "pin" : "pin empty" },
       h("div", { class: "pin-id" }, session
         ? [h("span", { class: "sr-only", text: "Session " }), h("code", { text: session.session_id_short }), ` · ${session.kind}`]

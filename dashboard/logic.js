@@ -82,6 +82,8 @@ export function compact(value) {
 }
 
 const PERIODS = { session: "this session", day: "today", month: "this month" };
+/** Display labels by window id, where the reported label reads better another way under a ring. */
+const WINDOW_LABELS = { seven_day_fable: "Fable · 7 days" };
 
 /**
  * The ring meters a usage report shows: one per window, then API spend against its limit. Each is
@@ -89,7 +91,7 @@ const PERIODS = { session: "this session", day: "today", month: "this month" };
  */
 export function usageMeters(usage, max = 4) {
   if (!usage) return [];
-  const meters = (usage.windows ?? []).map(w => ({ key: w.id, kind: "window", label: w.label, percent: w.used_percent,
+  const meters = (usage.windows ?? []).map(w => ({ key: w.id, kind: "window", label: WINDOW_LABELS[w.id] ?? w.label, percent: w.used_percent,
     resets_at: w.resets_at, window_minutes: w.window_minutes, caption: null, period: null }));
   const spend = usage.spend;
   if (spend?.limit_usd) {
@@ -126,8 +128,9 @@ export function resetText(resetsAt, now, formatTime, formatDay) {
 /** "5 hours" -> "5-hour limit", "7 days" -> "7-day limit"; other labels get " limit". */
 export function limitName(meter) {
   if (meter.kind === "spend") return "API spend";
-  const match = /^(\d+) (minute|hour|day|week)s?$/.exec(meter.label);
-  return match ? `${match[1]}-${match[2]} limit` : `${meter.label} limit`;
+  // "5 hours" is the 5-hour limit; "Fable · 7 days" is the 7-day Fable limit.
+  const match = /^(?:(.+) · )?(\d+) (minute|hour|day|week)s?$/.exec(meter.label);
+  return match ? `${match[2]}-${match[3]}${match[1] ? ` ${match[1]}` : ""} limit` : `${meter.label} limit`;
 }
 
 /** The ring's accessible name: "5-hour limit, 42% used, resets at 14:20". */

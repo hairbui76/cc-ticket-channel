@@ -383,6 +383,14 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 .usage-updated { color: var(--ink-2); font-size: 0.8rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .usage-body { min-height: 128px; display: grid; align-items: center; min-width: 0; }
 .meters { display: flex; flex-wrap: wrap; gap: 10px 16px; }
+/*
+ * Worker cards show up to three meters on one row (5 hours, 7 days, Fable · 7 days), so the Usage
+ * section stays the same height on every card. In a narrow card the meters shrink toward the ring
+ * and a long label takes a second line, which still fits the reserved height.
+ */
+.worker-card .meters { flex-wrap: nowrap; gap: 8px; }
+.worker-card .meter { flex: 0 1 112px; width: auto; min-width: 64px; }
+.worker-card .meter-label { white-space: normal; line-height: 1.15; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
 .meter { display: grid; justify-items: center; align-content: start; gap: 1px; width: 112px; min-width: 0; text-align: center; border-radius: 8px; padding: 2px 0; }
 .meter:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .ring { position: relative; width: 64px; height: 64px; }
