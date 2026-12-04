@@ -62,6 +62,18 @@ waiting for a reconnect or saved for the next session.
 The mock includes Codex, Claude and Gemini model reports, an older worker without model controls,
 and an offline worker with saved choices. Online changes take about two seconds to apply.
 
+## Worker card layout
+
+Worker cards fill columns of 340 px or a third of the row, whichever is wider: at most 3 per row on
+wide screens, 2 around tablet widths and 1 on phones. Every card renders the same sections in the
+same order (`WORKER_CARD_SECTIONS` in `app.js`: header, account, status, badges, leases, model,
+model note, counts, usage head, usage body, pin, actions), each with a `data-section`, and an
+absent one as an empty element. From 720 px, with CSS subgrid, the cards grid owns the row tracks,
+so each section starts at the same height on every card in a row and the usage rings stay at the
+top of the usage body. Without subgrid the variable sections keep fixed minimum heights. Below
+720 px a card is a flex column and empty sections take no room. `ts/dashboard-cards.test.ts`
+checks the section order.
+
 ## Telegram notifications
 
 Open **Settings → Notifications**. Create a bot with **@BotFather**, save its bot token, then choose
@@ -72,7 +84,11 @@ while the link is active.
 After connecting a chat you can set its minimum severity. The severity switches mute whole levels
 and preserve the event settings underneath them. Test notifications use the chat minimum and the
 selected test severity. You can also expand
-**Recent deliveries** to see the latest results. A bot and recipients supplied by
+**Recent deliveries** to see the latest results.
+
+**Cooldown**, **Max/min** and **Save settings** sit in the Notification events header row, on the
+title's line; below 720 px they wrap under the title. Each limit keeps its full name as its
+accessible name, and a save with an invalid value focuses the first invalid input. A bot and recipients supplied by
 `--telegram-config` are managed in that file.
 
 ## Leases

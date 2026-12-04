@@ -41,6 +41,21 @@ Goal 8 adds no new process and no unit change. See [docs/leases.md](../../docs/l
    - **Plugin:** going back to 0.9.0 only removes `paths` and `release_lease` from the coordinator's tools.
    - **Upgrading again:** leases of tickets acknowledged in between are inactive; the others are enforced again.
 
+## Goal 9 deploy order (dashboard and notifier)
+
+Goal 9 has no migration, no plugin change (the plugin stays 0.10.0) and no unit change.
+
+1. **Broker.** Deploy the broker at the Goal 9 commit and restart it. `SELECT max(version) FROM schema_migrations` still returns 10. The dashboard files are served by the broker, so the home links, the Overview token usage card, the app icon, the Workers card layout and the Settings header row come with it. The notifier fix is in the broker too: `worker_offline` counts from the later of the worker's last contact and the broker start, and any reconnect resets it, so a restart no longer reports workers that reconnect within the threshold.
+2. **Runtime and plugin.** Nothing to do: no adapter, `channel.py` or other plugin file changed. Running workers and watchers need no restart.
+3. **Post-checks.** Reload the dashboard (a hard reload, or close and reopen an installed home-screen app, picks up the new icon):
+   - **Home:** the header icon and **Ticket broker** open Overview; on a phone, the app bar icon does;
+   - **Overview:** the **Token usage** card shows today and 7 days, the two cost figures and the 7-day chart with its tooltip; **View usage →** opens Usage;
+   - **Icon:** the tab shows the ticket icon, and `/dashboard/manifest.webmanifest` and the PNGs it lists load;
+   - **Workers:** on a wide screen, at most 3 cards per row, with each section at the same height across a row;
+   - **Settings → Notifications:** Cooldown, Max/min and **Save settings** sit in the Notification events header row;
+   - **Notifier:** after the restart, no `worker_offline` notice arrives for workers that reconnected.
+4. **Rollback.** Deploy the previous broker commit and restart. No data changed.
+
 ## Plugin files
 
 `channel.py` imports `statusline.py`, `oauth.py` and `quota_probe.py` from its own directory. A
