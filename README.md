@@ -91,6 +91,13 @@ Both clients report how much of the account's plan is used, through `POST /v1/us
   ```
 
   It prints a short line such as `5h 42% · 7d 18%` (or `$3.42 session` with an API key). It also writes the 5-hour and 7-day limits, spend and token counts to `~/.ticket-channel/usage.json` (mode 0600; set `TICKET_USAGE_FILE` to move it). The watcher checks that file 5 s after connecting and then every 60 s, and reports it when it changed.
+- **Claude Fable weekly limit.** The status line has no window for it, so the watcher can probe it. Put a Claude Code setup token in `~/.ticket-channel/claude-oauth.token` (one line, mode 0600); Claude Code does not pass `CLAUDE_CODE_OAUTH_TOKEN` to the watcher. At most every 15 minutes the watcher sends a one-token request to the Fable model (about 34 input tokens) and reads its `anthropic-ratelimit-unified-7d_oi-*` headers. The result becomes the window `seven_day_fable` ("Fable · 7 days" on the dashboard), added after the status line windows in every usage report until it is 6 hours old. Any other per-model limit the headers name shows up as `unified_<claim>`, up to 4 windows in all. Without the token file there is no probe and no log line. After a 401, 403, 429 or network error it waits twice as long, up to 6 hours. The token is used only in that request's `Authorization` header and is never logged.
+
+  | Variable | Default | Meaning |
+  |---|---|---|
+  | `TICKET_CLAUDE_OAUTH_TOKEN_FILE` | `~/.ticket-channel/claude-oauth.token` | Setup token file |
+  | `TICKET_FABLE_PROBE_SECONDS` | `900` | Seconds between probes; `0` turns the probe off |
+  | `TICKET_FABLE_PROBE_MODEL` | `claude-fable-5-2` | Model the probe asks |
 - **Codex.** The adapter reads the account's rate limits from its own App Server session (`account/rateLimits/read` and `account/rateLimits/updated`). For an API-key account it reads the worker thread's tokens and cost (`account/usage/read`). It polls every 5 minutes (`--usage-poll SECONDS`) and reports when the data changed, or every 15 minutes regardless (`--usage-heartbeat SECONDS`).
 
 Usage errors are logged once per kind and never affect tickets.

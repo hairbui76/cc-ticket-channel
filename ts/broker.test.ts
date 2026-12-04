@@ -457,6 +457,30 @@ describe("usage reports", () => {
     expect(stored.data).toEqual({ source: "claude-statusline", plan: null, windows: [window], spend: null, tokens: null });
   });
 
+  test("Claude probe windows: seven_day_fable and unified_<claim> are accepted and stored as sent", async () => {
+    const claim = "1d_" + "m".repeat(21);
+    const windows = [
+      { id: "five_hour", label: "5 hours", used_percent: 42, resets_at: null, window_minutes: 300 },
+      { id: "seven_day", label: "7 days", used_percent: 16, resets_at: null, window_minutes: 10080 },
+      { id: "seven_day_fable", label: "7 days · Fable", used_percent: 1.01, resets_at: "2026-12-07T23:00:00.000Z", window_minutes: 10080 },
+      { id: `unified_${claim}`, label: "l".repeat(40), used_percent: 100, resets_at: null, window_minutes: 1440 },
+    ];
+    expect(windows[3].id).toHaveLength(32);
+    const body = { source: "claude-statusline", plan: null, observed_at: new Date().toISOString(), windows, spend: null, tokens: null };
+    expect((await post("C", body)).data).toEqual({ ok: true });
+    const [stored] = await sql`SELECT data FROM actor_usage WHERE actor='C'`;
+    expect(stored.data.windows).toEqual(windows);
+    expect((await api("GET", "/api/sessions")).find((x: any) => x.actor === "C").usage.windows).toEqual(windows);
+    // The limits still hold for these ids: a fifth window, a 33-character id or a 41-character label is refused.
+    const extra = { id: "unified_more", label: "more", used_percent: 1, resets_at: null, window_minutes: null };
+    expect((await post("C", { ...body, windows: [...windows, extra] })).status).toBe(400);
+    expect((await post("C", { ...body, windows: [{ ...windows[3], id: windows[3].id + "x" }] })).status).toBe(400);
+    expect((await post("C", { ...body, windows: [{ ...windows[2], label: "7 days · Fable" + "!".repeat(27) }] })).status).toBe(400);
+    // Later tests expect C without usage.
+    await sql`DELETE FROM actor_usage WHERE actor='C'`;
+    await sql`DELETE FROM usage_samples WHERE actor='C'`;
+  });
+
   test("latest per actor on Worker, sessions and SSE; samples on change or every 5 minutes", async () => {
     await sql`DELETE FROM usage_samples WHERE actor='D'`;
     const w = await watch("D", "codex-worker", { "x-ticket-account": "team@example.com" });

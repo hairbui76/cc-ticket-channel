@@ -42,8 +42,10 @@ async function launch(actor: string, options: Options = {}) {
   const broker = new FakeBroker();
   options.prepare?.(broker);
   writeFileSync(join(dir, "token"), `token-${actor}\n`);
-  const env = Object.fromEntries(Object.entries({ ...process.env, ...options.env })
-    .filter(([name, value]) => value !== undefined && (!name.startsWith("TICKET_") || options.env?.[name] !== undefined)));
+  // The Fable probe stays off unless a test turns it on: this machine may hold a real setup token.
+  const extra: Record<string, string | undefined> = { TICKET_FABLE_PROBE_SECONDS: "0", ...options.env };
+  const env = Object.fromEntries(Object.entries({ ...process.env, ...extra })
+    .filter(([name, value]) => value !== undefined && (!name.startsWith("TICKET_") || extra[name] !== undefined)));
   const child = Bun.spawn([...python, "channel.py", "--actor", actor, "--broker", broker.url,
     "--token-file", join(dir, "token"), ...(options.codeMode ? ["--code-mode"] : [])],
     { cwd: root, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
@@ -346,6 +348,61 @@ describe("channel.py", () => {
       if (body !== undefined) writeFileSync(path, typeof body === "string" ? body : JSON.stringify(body));
       return { path, env: { TICKET_USAGE_FILE: path, TICKET_USAGE_INTERVAL: "0.3" } };
     }
+
+    /** A fake Anthropic API: answers /v1/messages with Fable rate-limit headers and records each request. */
+    function fakeApi(utilization = "0.01") {
+      const requests: { authorization: string | null; body: Json }[] = [];
+      const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async request => {
+        requests.push({ authorization: request.headers.get("authorization"), body: await request.json() as Json });
+        return Response.json({ type: "message" }, { headers: {
+          "anthropic-ratelimit-unified-5h-utilization": "0.4", "anthropic-ratelimit-unified-7d-utilization": "0.16",
+          "anthropic-ratelimit-unified-7d_oi-utilization": utilization, "anthropic-ratelimit-unified-7d_oi-reset": "1796684400" } });
+      } });
+      cleanup.push(() => server.stop(true));
+      return { requests, url: `http://127.0.0.1:${server.port}/v1/messages` };
+    }
+    const secret = "sk-ant-oat01-channel-test-secret";
+    function probeEnv(api: { url: string }, token: string | null = secret) {
+      const dir = mkdtempSync(join(tmpdir(), "ticket-probe-"));
+      cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+      if (token !== null) writeFileSync(join(dir, "claude-oauth.token"), token + "\n", { mode: 0o600 });
+      return { TICKET_FABLE_PROBE_SECONDS: "0.5", TICKET_FABLE_PROBE_URL: api.url,
+        TICKET_CLAUDE_OAUTH_TOKEN_FILE: join(dir, "claude-oauth.token") };
+    }
+    const fable = { id: "seven_day_fable", label: "7 days · Fable", used_percent: 1, resets_at: "2026-12-07T23:00:00Z", window_minutes: 10080 };
+
+    test("merges the Fable probe's window after the status line windows", async () => {
+      const api = fakeApi();
+      const file = usageFile(sample(42));
+      const { broker, stderr } = await launch("B", { env: { ...file.env, ...probeEnv(api) } });
+      await broker.until(() => broker.usage.some(entry => (entry.body.windows as Json[]).length === 2), 15000, "a merged report");
+      const merged = broker.usage.find(entry => (entry.body.windows as Json[]).length === 2)!;
+      expect(merged.body).toEqual({ ...sample(42), windows: [...sample(42).windows, fable] });
+      expect(api.requests[0].authorization).toBe(`Bearer ${secret}`);
+      expect(api.requests[0].body.model).toBe("claude-fable-5-2");
+      // The probe's result is merged into later reports too.
+      writeFileSync(file.path, JSON.stringify(sample(43)));
+      await broker.until(() => broker.usage.some(entry => (entry.body.windows as Json[])[0].used_percent === 43), 15000, "the next report");
+      expect(broker.usage.at(-1)!.body.windows).toEqual([...sample(43).windows, fable]);
+      expect(stderr()).not.toContain(secret);
+      expect(JSON.stringify(broker.usage) + JSON.stringify(broker.calls)).not.toContain(secret);
+    }, 60000);
+
+    test("reports the probe's window alone when there is no status line file, and nothing without a token", async () => {
+      const api = fakeApi("0.25");
+      const { broker } = await launch("B", { env: { ...usageFile().env, ...probeEnv(api) } });
+      await broker.until(() => broker.usage.length === 1, 15000, "a probe-only report");
+      expect(broker.usage[0].body).toEqual({ source: "claude-statusline", plan: null, observed_at: expect.any(String),
+        windows: [{ ...fable, used_percent: 25 }], spend: null, tokens: null });
+
+      const idle = fakeApi();
+      const quiet = await launch("B", { env: { ...usageFile(sample(5)).env, ...probeEnv(idle, null) } });
+      await quiet.broker.until(() => quiet.broker.usage.length === 1, 15000, "a status line report");
+      await Bun.sleep(1500);
+      expect(idle.requests).toHaveLength(0);
+      expect(quiet.broker.usage.map(entry => entry.body.windows)).toEqual([sample(5).windows]);
+      expect(quiet.stderr()).not.toContain("Fable probe");
+    }, 60000);
 
     test("posts the usage file after connecting, again only when it changes", async () => {
       const file = usageFile(sample(42));

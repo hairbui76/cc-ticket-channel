@@ -347,7 +347,11 @@ describe("static UI", () => {
     // The usage area keeps its height on every card, empty or not, and sits after the counts.
     expect(rule(".usage-body")).toContain("min-height: 128px");
     const card = app.slice(app.indexOf("function workerCard("), app.indexOf("// ------------------------------------------------------------------ usage"));
-    expect(card.indexOf("usageSection(worker?.usage ?? null, 2)")).toBeGreaterThan(card.indexOf('h("ul", { class: `counts'));
+    expect(card.indexOf("usageSection(worker?.usage ?? null, 3)")).toBeGreaterThan(card.indexOf('h("ul", { class: `counts'));
+    // Up to three meters (5 hours, 7 days, Fable · 7 days) stay on one row in a card, so its height holds.
+    expect(rule(".worker-card .meters")).toContain("flex-wrap: nowrap");
+    expect(rule(".worker-card .meter")).toContain("min-width: 64px");
+    expect(rule(".worker-card .meter-label")).toContain("-webkit-line-clamp: 2");
     expect(card.indexOf("usageSection(")).toBeLessThan(card.indexOf('class: session ? "pin" : "pin empty"'));
     // Overview: an Accounts card with a table view.
     expect(index).toContain('<div id="accounts" class="accounts-card"></div>');
@@ -369,6 +373,13 @@ describe("static UI", () => {
       ["five_hour", "window", "5 hours", 42, null, null], ["seven_day", "window", "7 days", 93, null, null],
       ["spend", "spend", "API spend", 24.8, "$12.40 of $50", "this month"]]);
     expect(logic.usageMeters({ windows, spend }, 2)).toHaveLength(2);
+    // The Fable window from the watcher's probe: a third ring, labelled "Fable · 7 days".
+    const fable = { id: "seven_day_fable", label: "7 days · Fable", used_percent: 1, resets_at: null, window_minutes: 10080 };
+    const three = logic.usageMeters({ windows: [...windows, fable], spend: null }, 3);
+    expect(three.map((m: Json) => m.label)).toEqual(["5 hours", "7 days", "Fable · 7 days"]);
+    expect(three.map(logic.limitName)).toEqual(["5-hour limit", "7-day limit", "7-day Fable limit"]);
+    expect(logic.meterLabel(three[2], () => "14:20", () => "Mon")).toBe("7-day Fable limit, 1% used");
+    expect(logic.limitName({ kind: "window", label: "1d_newmodel" })).toBe("1d_newmodel limit");
     expect(logic.usageMeters({ windows: [], spend: { used_usd: 80, limit_usd: 50, period: null } })[0].percent).toBe(100);
     expect(logic.usageMeters(null)).toEqual([]);
     expect(logic.usageStat({ windows: [], spend: { used_usd: 3.42, limit_usd: null, period: "session" }, tokens: null }))
