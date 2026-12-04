@@ -1,0 +1,136 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const fixture = mkdtempSync(join(tmpdir(), "ticket-launchers-"));
+const bin = join(fixture, "bin");
+const fixtureHome = join(fixture, "fake home");
+const runtime = join(fixtureHome, "ctc-runtime");
+const overrideRuntime = join(fixture, "other runtime");
+const project = join(fixture, "project directory");
+const argumentProject = join(fixture, "argument project");
+const tokenFile = join(fixture, "test token file");
+const unreadableToken = join(fixture, "unreadable token file");
+const tokenMarker = "fixture-content-that-must-stay-in-the-file";
+const envKeys = [
+  "TICKET_ACTOR", "TICKET_BROKER", "TICKET_TOKEN_FILE", "TICKET_CWD", "TICKET_COORDINATOR", "TICKET_RUNTIME",
+  "TICKET_TIMEOUT", "TICKET_CODEX_SANDBOX", "TICKET_AGENT_PROFILE", "TICKET_AGENT_CMD", "TICKET_AGENT_USAGE_SECONDS",
+] as const;
+
+beforeAll(() => {
+  for (const dir of [bin, runtime, overrideRuntime, project, argumentProject]) mkdirSync(dir, { recursive: true });
+  writeFileSync(tokenFile, tokenMarker + "\n", { mode: 0o600 });
+  writeFileSync(unreadableToken, tokenMarker + "\n", { mode: 0o000 });
+  const lines = envKeys.map(name => "printf 'env:" + name + "=%s\\n' \"${" + name + "-}\"");
+  writeFileSync(join(bin, "bun"), [
+    "#!/bin/sh",
+    "printf 'pid=%s\\npwd=%s\\n' \"$$\" \"$PWD\"",
+    "for arg do printf 'arg=%s\\n' \"$arg\"; done",
+    ...lines,
+    "",
+  ].join("\n"), { mode: 0o700 });
+});
+afterAll(() => rmSync(fixture, { recursive: true, force: true }));
+
+const command = {
+  "ticket-codex": "codex-worker",
+  "ticket-gemini": "gemini-worker",
+} as const;
+type Launcher = keyof typeof command;
+
+function baseEnv(): Record<string, string> {
+  return {
+    PATH: bin, HOME: fixtureHome,
+    TICKET_ACTOR: "fixture-actor",
+    TICKET_BROKER: "http://broker.invalid:19421",
+    TICKET_TOKEN_FILE: tokenFile,
+    TICKET_CWD: project,
+  };
+}
+
+async function run(launcher: Launcher, env = baseEnv(), args: string[] = []) {
+  const child = Bun.spawn([join(import.meta.dir, "..", "deploy", "bin", launcher), ...args],
+    { env, cwd: fixture, stdout: "pipe", stderr: "pipe" });
+  const [out, error, code] = await Promise.all([
+    new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+  ]);
+  expect(out + error).not.toContain(tokenMarker);
+  const values = Object.fromEntries(out.split("\n").filter(line => !line.startsWith("arg=") && line.includes("=")).map(line => {
+    const delimiter = line.indexOf("=");
+    return [line.slice(0, delimiter), line.slice(delimiter + 1)];
+  }));
+  return { code, out, error, pid: child.pid, values, args: out.split("\n").filter(line => line.startsWith("arg=")).map(line => line.slice(4)) };
+}
+
+for (const launcher of Object.keys(command) as Launcher[]) {
+  describe(launcher, () => {
+    test("execs Bun with defaults and the project from the environment", async () => {
+      const result = await run(launcher);
+      expect(result.code).toBe(0);
+      expect(result.error).toBe("");
+      expect(result.args).toEqual(["run", command[launcher], "--cwd", project]);
+      expect(result.values).toMatchObject({
+        pid: String(result.pid), pwd: runtime, "env:TICKET_ACTOR": "fixture-actor",
+        "env:TICKET_BROKER": "http://broker.invalid:19421", "env:TICKET_TOKEN_FILE": tokenFile,
+        "env:TICKET_COORDINATOR": "master", "env:TICKET_RUNTIME": runtime,
+        "env:TICKET_AGENT_PROFILE": launcher === "ticket-gemini" ? "agy" : "",
+      });
+    });
+
+    test("uses argument 1, preserves overrides and passes the timeout flag", async () => {
+      const options: Record<string, string> = launcher === "ticket-codex"
+        ? { TICKET_CODEX_SANDBOX: "workspace" }
+        : { TICKET_AGENT_PROFILE: "gemini", TICKET_AGENT_CMD: 'fixture-agent --label "a b"', TICKET_AGENT_USAGE_SECONDS: "73" };
+      const result = await run(launcher, {
+        ...baseEnv(), TICKET_COORDINATOR: "custom-lead", TICKET_RUNTIME: overrideRuntime, TICKET_TIMEOUT: "47",
+        ...options,
+      }, [argumentProject]);
+      expect(result.code).toBe(0);
+      expect(result.error).toBe("");
+      expect(result.args).toEqual(["run", command[launcher], "--cwd", argumentProject, "--timeout", "47"]);
+      expect(result.values).toMatchObject({
+        pid: String(result.pid), pwd: overrideRuntime,
+        "env:TICKET_COORDINATOR": "custom-lead", "env:TICKET_RUNTIME": overrideRuntime,
+        ...Object.fromEntries(Object.entries(options).map(([key, value]) => ["env:" + key, value])),
+      });
+    });
+
+    test("resolves relative paths before entering the runtime", async () => {
+      const result = await run(launcher, { ...baseEnv(), TICKET_TOKEN_FILE: "test token file", TICKET_RUNTIME: "other runtime",
+        TICKET_CWD: "project directory" });
+      expect(result.code).toBe(0);
+      expect(result.args).toEqual(["run", command[launcher], "--cwd", project]);
+      expect(result.values).toMatchObject({ pwd: overrideRuntime, "env:TICKET_TOKEN_FILE": tokenFile });
+    });
+
+    for (const key of ["TICKET_ACTOR", "TICKET_BROKER", "TICKET_TOKEN_FILE", "TICKET_CWD"]) {
+      test(`exits 2 without ${key}`, async () => {
+        const env = baseEnv();
+        delete env[key];
+        const result = await run(launcher, env);
+        expect(result.code).toBe(2);
+        expect(result.out).toBe("");
+        expect(result.error).toContain(key);
+      });
+    }
+
+    test("exits 2 when the token path cannot be read as a file", async () => {
+      const paths = [join(fixture, "missing token"), project];
+      if (process.getuid?.() !== 0) paths.push(unreadableToken);
+      for (const path of paths) {
+        const result = await run(launcher, { ...baseEnv(), TICKET_TOKEN_FILE: path });
+        expect(result.code).toBe(2);
+        expect(result.out).toBe("");
+        expect(result.error).toContain("TICKET_TOKEN_FILE must name a readable file");
+      }
+    });
+
+    test("exits 2 when the project directory does not exist", async () => {
+      const result = await run(launcher, baseEnv(), [join(fixture, "missing project")]);
+      expect(result.code).toBe(2);
+      expect(result.out).toBe("");
+      expect(result.error).toContain("project directory does not exist");
+    });
+  });
+}
