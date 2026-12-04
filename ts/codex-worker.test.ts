@@ -213,7 +213,8 @@ describe("codex worker", () => {
     broker.assign("B", "t1", "big");
     broker.assign("B", "t2", "quick");
     await broker.call("finish_task", call => call.body.id === "t2");
-    const methods = requests().map(entry => entry.method).filter(method => method !== "initialized" && !method.startsWith("account/"));
+    const methods = requests().map(entry => entry.method)
+      .filter(method => !["initialized", "config/read", "model/list"].includes(method) && !method.startsWith("account/"));
     // The next turn starts only after the compaction turn completed.
     expect(methods).toEqual(["initialize", "thread/start", "turn/start", "thread/compact/start", "compaction/completed", "turn/start"]);
     expect(broker.calls.filter(call => call.tool === "finish_task").map(call => call.body.status)).toEqual(["done", "done"]);
@@ -571,6 +572,142 @@ describe("codex worker", () => {
     }, 60000);
   });
 
+  describe("model configuration", () => {
+    const models = [
+      { id: "base", label: "Base", efforts: ["low", "medium", "high"], default_effort: "medium" },
+      { id: "alternate", label: "Alternate", efforts: ["medium", "high"], default_effort: "medium" },
+      { id: "plain", label: "Plain", efforts: [], default_effort: null },
+    ];
+    const initial = (broker: FakeBroker) => broker.until(() => broker.modelConfigs.length > 0, 7000, "the initial model report");
+    const push = (broker: FakeBroker, model: string | null, effort: string | null, request_id: string = crypto.randomUUID()) => {
+      broker.push({ kind: "model_config", model, effort, request_id });
+      return request_id;
+    };
+    const applied = (broker: FakeBroker, id: string) => broker.until(
+      () => broker.modelConfigs.some(report => report.body.applied_request_id === id), 7000, "the applied model report");
+    const choice = (params: Logged["params"]) => ({ model: params.model, effort: params.effort });
+
+    test("advertises model-config and reports the catalog and configured defaults on connect", async () => {
+      const { broker, requests, start } = setup();
+      start();
+      await initial(broker);
+      const [report] = broker.modelConfigs;
+      expect(broker.upgrades[0]["x-ticket-capabilities"].split(",").map(token => token.trim()).sort())
+        .toEqual(["model-config", "usage-refresh"]);
+      expect(report.headers["x-ticket-session"]).toBe(broker.upgrades[0]["x-ticket-session"]);
+      expect(report.body).toEqual({ current: { model: "base", effort: "low" }, models, applies: "next_turn",
+        applied_request_id: null, observed_at: expect.any(String) });
+      expect(Number.isNaN(Date.parse(String(report.body.observed_at)))).toBe(false);
+      expect(requests("turn/start")).toHaveLength(0);
+    }, 15000);
+
+    test("applies a push received during discovery and restores configured defaults on null", async () => {
+      const { broker, requests, start } = setup();
+      start(30, { env: { FAKE_CODEX_MODEL_DELAY: "600" } });
+      await broker.connected();
+      const applyId = push(broker, "alternate", "high");
+      broker.assign("B", "first-model", "quick");
+      await broker.call("finish_task", call => call.body.id === "first-model");
+      await applied(broker, applyId);
+      expect(broker.modelConfigs.find(report => report.body.applied_request_id === applyId)?.body.current)
+        .toEqual({ model: "alternate", effort: "high" });
+      const clearId = push(broker, null, null);
+      await applied(broker, clearId);
+      broker.assign("B", "default-model", "quick");
+      await broker.call("finish_task", call => call.body.id === "default-model");
+      expect(requests("turn/start").map(entry => choice(entry.params))).toEqual([
+        { model: "alternate-model", effort: "high" }, { model: "base-model", effort: "low" },
+      ]);
+      expect(broker.modelConfigs.at(-1)?.body.current).toEqual({ model: "base", effort: "low" });
+    }, 30000);
+
+    test("rejects an invalid model or effort and reports the unchanged active configuration", async () => {
+      const { broker, requests, start } = setup();
+      const { worker, stderr } = start();
+      await initial(broker);
+      const good = push(broker, "alternate", "high");
+      await applied(broker, good);
+      push(broker, "missing", null);
+      push(broker, "alternate", "low");
+      await broker.until(() => broker.modelConfigs.length === 4, 7000, "reports for the rejected requests");
+      for (const report of broker.modelConfigs.slice(-2)) {
+        expect(report.body.current).toEqual({ model: "alternate", effort: "high" });
+        expect(report.body.applied_request_id).toBe(good);
+      }
+      broker.assign("B", "unchanged-model", "quick");
+      await broker.call("finish_task");
+      expect(choice(requests("turn/start")[0].params)).toEqual({ model: "alternate-model", effort: "high" });
+      worker.kill("SIGTERM");
+      await worker.exited;
+      expect((await stderr()).match(/Ignoring invalid model configuration/g)).toHaveLength(2);
+    }, 30000);
+
+    test("changing defaults leaves a running turn alone and configures the next one", async () => {
+      const { broker, requests, start, until } = setup();
+      start();
+      await initial(broker);
+      broker.assign("B", "held-model", "hold");
+      await until(() => requests("turn/start").length === 1, "the running turn");
+      await applied(broker, push(broker, "alternate", "high"));
+      expect(requests("turn/start").map(entry => choice(entry.params))).toEqual([{ model: "base-model", effort: "low" }]);
+      expect(requests("turn/interrupt")).toHaveLength(0);
+      expect(requests("turn/settings/update")).toHaveLength(0);
+      expect(broker.calls.some(call => call.tool === "finish_task")).toBe(false);
+      broker.message("B", "finish normally", { ticket_id: "held-model" });
+      expect((await broker.call("finish_task", call => call.body.id === "held-model")).body.status).toBe("done");
+      broker.assign("B", "new-model", "quick");
+      await broker.call("finish_task", call => call.body.id === "new-model");
+      expect(choice(requests("turn/start")[1].params)).toEqual({ model: "alternate-model", effort: "high" });
+    }, 30000);
+
+    test("uses the selected model's default effort or its non-reasoning setting when effort is cleared", async () => {
+      const { broker, requests, start } = setup();
+      start();
+      await initial(broker);
+      for (const model of ["alternate", "plain"]) {
+        await applied(broker, push(broker, model, null));
+        expect(broker.modelConfigs.at(-1)?.body.current).toEqual({ model, effort: null });
+        broker.assign("B", `test-${model}`, "quick");
+        await broker.call("finish_task", call => call.body.id === `test-${model}`);
+      }
+      expect(requests("turn/start").map(entry => choice(entry.params))).toEqual([
+        { model: "alternate-model", effort: "medium" }, { model: "plain-model", effort: "none" },
+      ]);
+    }, 30000);
+
+    test("uses the catalog default and reports catalog changes and reconnects", async () => {
+      const { broker, start } = setup();
+      start(30, { env: { FAKE_CODEX_USE_CATALOG_DEFAULT: "1" } });
+      await initial(broker);
+      expect(broker.modelConfigs[0].body.current).toEqual({ model: "base", effort: "medium" });
+      broker.assign("B", "catalog-change", "quick new-catalog");
+      await broker.call("finish_task");
+      await broker.until(() => broker.modelConfigs.length === 2, 7000, "the refreshed catalog");
+      expect(broker.modelConfigs[1].body.models).toEqual([
+        ...models, { id: "new", label: "New", efforts: ["medium", "high"], default_effort: "medium" },
+      ]);
+      broker.closeAll(1001, "test reconnect");
+      await broker.until(() => broker.modelConfigs.length === 3, 7000, "the reconnect report");
+      expect(broker.modelConfigs[2].body.models).toEqual(broker.modelConfigs[1].body.models);
+    }, 30000);
+
+    test("defers a request until a temporarily unavailable catalog can validate it", async () => {
+      const { broker, requests, start } = setup();
+      start(30, { env: { FAKE_CODEX_FAIL_MODEL_LIST: "once" } });
+      await initial(broker);
+      expect(broker.modelConfigs[0].body.models).toEqual([]);
+      const id = push(broker, "alternate", "high");
+      broker.assign("B", "before-catalog", "quick new-catalog");
+      await broker.call("finish_task", call => call.body.id === "before-catalog");
+      await applied(broker, id);
+      broker.assign("B", "after-catalog", "quick");
+      await broker.call("finish_task", call => call.body.id === "after-catalog");
+      expect(requests("turn/start").map(entry => choice(entry.params))).toEqual([
+        { model: "base-model", effort: "low" }, { model: "alternate-model", effort: "high" },
+      ]);
+    }, 30000);
+  });
+
   describe("usage reports", () => {
     const iso = (seconds: number) => new Date(seconds * 1000).toISOString().replace(".000Z", "Z");
     const windows = (primary: number, primaryReset = 1_800_000_000) => [
@@ -582,7 +719,7 @@ describe("codex worker", () => {
       const { broker, requests, start } = setup();
       start(30, { args: fast(600) });
       await broker.until(() => broker.usage.length === 1, 5000, "the initial usage report");
-      expect(broker.upgrades[0]["x-ticket-capabilities"]).toBe("usage-refresh");
+      expect(broker.upgrades[0]["x-ticket-capabilities"].split(",").map(token => token.trim())).toContain("usage-refresh");
       await Bun.sleep(15);
       broker.push({ kind: "new_event", id: "ignore-me", worker: "B", ticket_id: "ignore-me", message_id: 999 });
       broker.refreshUsage("read-now");
