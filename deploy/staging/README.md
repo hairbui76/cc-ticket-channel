@@ -114,13 +114,17 @@ once, or pass it), `--token-file` `$TICKET_TOKEN_FILE`.
    `kernel.apparmor_restrict_unprivileged_userns`.
 2. `PASS:`/`FAIL:` the worker's own preflight. On `FAIL` the worker would exit 5; the reason names the
    path or bwrap's error (for example `setting up uid map: Permission denied` without the profile).
+   The preflight proves the masks with **canary files only**: it creates a file with a random name
+   (`.sbx-canary-<random>-…`) in every hidden directory, next to every hidden file (masked the same
+   way), in the system tmp dirs, the working directory and the config dir, checks inside the sandbox
+   that each canary is invisible, empty, readable or writable as it should be, and removes every canary
+   again, also when the check fails. It never opens, reads or lists any other file; building the masks
+   only resolves each listed path and whether it is a file or a directory.
 3. The layout: hidden directories and files, the config dir bound back in, the read-only paths.
-4. **What a session can see**, from inside the real sandbox: each entry of `~`, `~/.config`,
-   `~/.cache`, `~/.ssh`, `~/.local/share`, `/run/user` and `/tmp` with its access (`empty`,
-   `hidden (/dev/null)`, `read-only`, `read-write`, `unopenable`), the number of processes in `/proc`
-   and the names of the environment variables.
+4. From inside the real sandbox: the number of processes in `/proc` and the names of the environment
+   variables. Apart from `/proc`, no directory is listed.
 
-It prints names and access modes only: never a file's contents or an environment value. It writes
-nothing. Review the `read-write` and `read-only` entries: anything private there (a key in `~/.ssh`,
-a backup of `~/.claude.json`, a database URL) is visible to every session. Exit status: 0 when the
-sandbox works, 1 when it does not, 2 on a usage error.
+It prints paths and variable names only: never a file's contents or an environment value. It leaves
+nothing behind. Review the layout: a private path that is not hidden there (a key in `~/.ssh`, a
+backup of `~/.claude.json`, a database URL) is visible to every session; add it with `--hide`. Exit
+status: 0 when the sandbox works, 1 when it does not, 2 on a usage error.

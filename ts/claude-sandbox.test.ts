@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, preflight, sandboxArgs, sandboxEnabled, sandboxLayout,
+  CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, preflight, sandboxArgs, sandboxEnabled, sandboxLayout,
   selfCheck, sessionEnvAllow, type SandboxPaths,
 } from "./claude-sandbox";
 import { ProcTree } from "./proc-tree";
@@ -54,6 +55,31 @@ function systemPrefix(bwrap = DEFAULT_BWRAP) {
   if (existsSync("/run/user")) prefix.push("--tmpfs", "/run/user");
   if (existsSync("/run/lxd-installer.socket")) prefix.push("--ro-bind", "/dev/null", "/run/lxd-installer.socket");
   return prefix;
+}
+
+// Rule: tests prove visibility only with files in the fake HOME or canaries they create themselves;
+// they never open, stat or list a real secret. These helpers look at the fake HOME and at the exact
+// canary paths a self-check run passed to bwrap.
+
+/** A fake bwrap that writes its argv to log, then runs `then` (a shell line). */
+function fakeBwrap(name: string, then: string) {
+  const path = join(fixture, `${name}-bwrap`);
+  const log = join(fixture, `${name}-bwrap.argv`);
+  writeFileSync(path, `#!/bin/sh\nprintf '%s\\n' "$@" > '${log}'\n${then}\n`, { mode: 0o755 });
+  return { path, argv: () => readFileSync(log, "utf8").split("\n").filter(Boolean) };
+}
+/** Run the rest of the argv after "--" without any sandbox: every mask fails. */
+const PASS_THROUGH = 'while [ "$1" != "--" ]; do shift; done; shift; exec "$@"';
+
+/** The canary paths in an argv: the bwrap mask arguments and the probe's "kind:path" checks. */
+function canaryPaths(argv: string[]): string[] {
+  const paths = argv.filter(arg => arg.includes(CANARY_PREFIX)).map(arg => arg.startsWith("/") ? arg : arg.slice(arg.indexOf(":") + 1));
+  return [...new Set(paths)];
+}
+
+/** Every entry under the fake HOME (and the fixture's extra dirs) whose name is a canary's. */
+function canariesUnder(dir: string): string[] {
+  return (readdirSync(dir, { recursive: true }) as string[]).filter(entry => entry.split("/").pop()!.startsWith(CANARY_PREFIX));
 }
 
 describe("sandboxArgs", () => {
@@ -177,24 +203,98 @@ describe("sandboxEnabled", () => {
 });
 
 describe("preflight", () => {
-  test("a bogus bwrap path is not ok, with the reason", () => {
-    const { paths } = fakeHome("bogus");
+  test("a bogus bwrap path is not ok, with the reason, and creates no canary", () => {
+    const { home, paths } = fakeHome("bogus");
     const result = preflight({ ...paths, bwrap: join(fixture, "no-such-bwrap") });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toContain(`bwrap not found or not executable at ${join(fixture, "no-such-bwrap")}`);
+    expect(canariesUnder(home)).toEqual([]);
   });
 
-  test("a bwrap that fails reports its exit, not ok", () => {
-    const { paths } = fakeHome("failing");
-    const fake = join(fixture, "failing-bwrap");
-    writeFileSync(fake, "#!/bin/sh\necho 'bwrap: setting up uid map: Permission denied' >&2\nexit 1\n", { mode: 0o755 });
-    const result = preflight({ ...paths, bwrap: fake });
+  test("a bwrap that fails reports its exit, not ok, and leaves no canary", () => {
+    const { home, paths } = fakeHome("failing");
+    const fake = fakeBwrap("failing", "echo 'bwrap: setting up uid map: Permission denied' >&2\nexit 1");
+    const result = preflight({ ...paths, bwrap: fake.path });
     expect(result).toEqual({ ok: false, reason: expect.stringContaining("bwrap failed (exit 1): bwrap: setting up uid map: Permission denied") });
+    const canaries = canaryPaths(fake.argv());
+    expect(canaries.length).toBeGreaterThan(0);
+    for (const path of canaries) expect(existsSync(path)).toBe(false);
+    expect(canariesUnder(home)).toEqual([]);
   });
 
-  test("a layout the sandbox refuses is not ok", () => {
+  test("a layout the sandbox refuses is not ok, and creates no canary", () => {
     const { home, paths } = fakeHome("refused");
     expect(selfCheck({ ...paths, cwd: join(home, ".gnupg") })).toEqual({ ok: false, reason: expect.stringContaining("inside the hidden path") });
+    expect(canariesUnder(home)).toEqual([]);
+  });
+
+  test("the probe is given canaries only: one per hidden dir and per hidden file location, nothing else", () => {
+    const { home, claudeHome, cwd, paths } = fakeHome("argv");
+    const fake = fakeBwrap("argv", "exit 1");
+    expect(selfCheck({ ...paths, bwrap: fake.path }).ok).toBe(false);
+    const argv = fake.argv();
+    const script = argv.indexOf("sandbox-probe");
+    expect(argv).toContain("/bin/sh");
+    const token = argv[script + 1];
+    expect(token).toMatch(/^[0-9a-f]{32}$/);
+    const specs = argv.slice(script + 2);
+    // Every path the probe tests is a canary of this run (same nonce), except the env and /proc checks.
+    const nonce = canaryPaths(specs)[0].split("/").pop()!.slice(CANARY_PREFIX.length).split("-")[0];
+    for (const spec of specs) {
+      const [kind, ...rest] = spec.split(":");
+      const path = rest.join(":");
+      if (kind === "env") expect(path).toBe("");
+      else if (kind === "proc") expect(path).toBe(String(process.pid));
+      else expect(path.split("/").pop()!.startsWith(`${CANARY_PREFIX}${nonce}-`)).toBe(true);
+    }
+    const byKind = (kind: string) => specs.filter(spec => spec.startsWith(`${kind}:`)).map(spec => spec.slice(kind.length + 1));
+    const dirOf = (path: string) => path.slice(0, path.lastIndexOf("/"));
+    expect(byKind("absent").map(dirOf)).toEqual(expect.arrayContaining(HIDDEN_DIRS.map(dir => join(home, dir))));
+    expect(byKind("masked").map(dirOf).sort()).toEqual([home, join(home, ".ssh")].sort());
+    expect(byKind("present").map(dirOf)).toEqual([cwd]);
+    expect(byKind("writable").map(dirOf)).toEqual([claudeHome]);
+    expect(byKind("readonly").map(dirOf)).toEqual([".local", ".bun/bin", ".config/systemd", "ctc-runtime"].map(dir => join(home, dir)));
+    // Each masked-file canary is masked like a hidden file (/dev/null bound on it).
+    for (const path of byKind("masked")) expect(argv.join("\n")).toContain(`--ro-bind\n/dev/null\n${path}`);
+    // No canary is left, in the fake HOME or anywhere else the run placed one.
+    for (const path of canaryPaths(argv)) expect(existsSync(path)).toBe(false);
+    expect(canariesUnder(home)).toEqual([]);
+  });
+
+  test("a bwrap that does not isolate fails on every canary, and the check leaves none behind", () => {
+    const { home, claudeHome, paths } = fakeHome("leaky");
+    const fake = fakeBwrap("leaky", PASS_THROUGH);
+    const result = selfCheck({ ...paths, bwrap: fake.path }, { PATH: process.env.PATH, HOME: home });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      for (const dir of HIDDEN_DIRS) expect(result.reason).toContain(`${join(home, dir)} is visible inside the sandbox`);
+      for (const dir of [home, join(home, ".ssh")]) expect(result.reason).toContain(`a file hidden in ${dir} is readable inside the sandbox`);
+      expect(result.reason).toContain(`${join(home, ".local")} is writable inside the sandbox`);
+      expect(result.reason).toContain("the worker's process is visible");
+      expect(result.reason).not.toContain(`${claudeHome} is not writable`);
+      expect(result.reason).not.toContain("working directory");
+      expect(result.reason).not.toContain("cannot remove");
+    }
+    // The probe ran on the host: it created the config-dir and read-only canaries there; all are gone.
+    for (const path of canaryPaths(fake.argv())) expect(existsSync(path)).toBe(false);
+    expect(canariesUnder(home)).toEqual([]);
+  });
+
+  test("a hidden dir that cannot hold a canary fails the check, and the canaries placed before it are removed", () => {
+    const { home, paths } = fakeHome("locked");
+    const locked = join(fixture, "locked-extra");
+    mkdirSync(locked);
+    chmodSync(locked, 0o500);
+    try {
+      const fake = fakeBwrap("locked", "exit 1");
+      const result = selfCheck({ ...paths, hide: [locked], bwrap: fake.path });
+      expect(result).toEqual({ ok: false, reason: `cannot create the sandbox canary in ${locked}: EACCES` });
+      expect(existsSync(fake.path.replace(/-bwrap$/, "-bwrap.argv"))).toBe(false);
+      expect(canariesUnder(home)).toEqual([]);
+      expect(readdirSync(locked)).toEqual([]);
+    } finally {
+      chmodSync(locked, 0o700);
+    }
   });
 });
 
@@ -227,6 +327,13 @@ describe.skipIf(!bwrapWorks && !required)("the real sandbox", () => {
 
   test("hidden paths are empty or unreadable, kept paths readable, writes go where they should", () => {
     const quoted = (path: string) => `'${path.replaceAll("'", "'\\''")}'`;
+    // Our own canaries outside the fake HOME: never a listing of /run/user or /tmp.
+    const nonce = randomBytes(8).toString("hex");
+    const uid = process.getuid!();
+    const runUser = existsSync(`/run/user/${uid}`) ? join(`/run/user/${uid}`, `${CANARY_PREFIX}${nonce}-t`) : undefined;
+    const tmpWrite = join("/tmp", `${CANARY_PREFIX}${nonce}-w`);
+    if (runUser) writeFileSync(runUser, "canary\n", { flag: "wx", mode: 0o600 });
+    try {
     const lines = [
       ...HIDDEN_DIRS.map(dir => `[ -z "$(ls -A ${quoted(join(home, dir))} | grep -v '^claude-worker-home$')" ]; echo "dir:${dir} $?"`),
       ...HIDDEN_FILES.map(file => `[ "$(head -c 1 ${quoted(join(home, file))} 2>/dev/null | wc -c)" -eq 0 ]; echo "file:${file} $?"`),
@@ -237,9 +344,9 @@ describe.skipIf(!bwrapWorks && !required)("the real sandbox", () => {
       `echo x > ${quoted(join(cwd, "written"))}; echo "cwd-write $?"`,
       `(echo x > ${quoted(join(home, ".local", "written"))}) 2>/dev/null; echo "local-write $?"`,
       `(echo x >> ${quoted(join(home, ".bashrc"))}) 2>/dev/null; echo "bashrc-write $?"`,
-      `echo x > /tmp/sandbox-tmp-write; echo "tmp-write $?"`,
+      `echo x > ${quoted(tmpWrite)}; echo "tmp-write $?"`,
       `[ ! -e /proc/${process.pid} ]; echo "worker-pid-hidden $?"`,
-      `[ -z "$(ls -A /run/user)" ]; echo "run-user-empty $?"`,
+      runUser ? `[ ! -e ${quoted(runUser)} ]; echo "run-user-canary-hidden $?"` : `echo "run-user-canary-hidden 0"`,
       `awk 'BEGIN { for (k in ENVIRON) if (k ~ /^TICKET_/ || k == "SSH_AUTH_SOCK" || k == "FOO_TOKEN") bad = 1; exit bad }'; echo "env-filtered $?"`,
       `[ "$TMPDIR" = /tmp ] && [ "$CLAUDE_CONFIG_DIR" = ${quoted(claudeHome)} ] && [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; echo "env-set $?"`,
     ];
@@ -251,19 +358,42 @@ describe.skipIf(!bwrapWorks && !required)("the real sandbox", () => {
     for (const file of HIDDEN_FILES) expect(codes[`file:${file}`]).toBe(0);
     expect(codes).toMatchObject({
       token: 0, kept: 0, cwd: 0, "config-write": 0, "cwd-write": 0, "tmp-write": 0,
-      "worker-pid-hidden": 0, "run-user-empty": 0, "env-filtered": 0, "env-set": 0,
+      "worker-pid-hidden": 0, "run-user-canary-hidden": 0, "env-filtered": 0, "env-set": 0,
     });
     expect(codes["local-write"]).not.toBe(0);
     expect(codes["bashrc-write"]).not.toBe(0);
     expect(readFileSync(join(claudeHome, "written"), "utf8")).toBe("x\n");
     expect(existsSync(join(cwd, "written"))).toBe(true);
-    expect(existsSync("/tmp/sandbox-tmp-write")).toBe(false);
+    expect(existsSync(tmpWrite)).toBe(false);
+    if (runUser) expect(existsSync(runUser)).toBe(true);
     // The masks are in the sandbox only: the host files are untouched.
     expect(readFileSync(join(home, ".claude", "secret"), "utf8")).toBe(SECRET);
+    } finally {
+      for (const path of [runUser, tmpWrite]) if (path) rmSync(path, { force: true });
+    }
   });
 
-  test("selfCheck and preflight pass on the fake home", () => {
+  test("selfCheck and preflight pass on the fake home and leave no canary behind", () => {
     expect(selfCheck(paths, { PATH: process.env.PATH, HOME: home, TICKET_ACTOR: "a" })).toEqual({ ok: true });
     expect(preflight(paths)).toEqual({ ok: true });
+    // The same check through a wrapper that records the argv, then runs the real bwrap.
+    const wrapper = fakeBwrap("real-wrapper", `exec ${DEFAULT_BWRAP} "$@"`);
+    expect(selfCheck({ ...paths, bwrap: wrapper.path })).toEqual({ ok: true });
+    const canaries = canaryPaths(wrapper.argv());
+    expect(canaries.some(path => path.startsWith("/tmp/"))).toBe(true);
+    for (const path of canaries) expect(existsSync(path)).toBe(false);
+    expect(canariesUnder(home)).toEqual([]);
+  });
+
+  test("a failing mask fails the self-check, and it still leaves no canary", () => {
+    // A wrapper that drops the mask of .gnupg: the check must see its canary and name the directory.
+    const gnupg = join(home, ".gnupg");
+    const wrapper = fakeBwrap("real-drop", `skip=; for a; do shift; if [ -n "$skip" ]; then skip=; continue; fi
+  if [ "$a" = --tmpfs ] && [ "$1" = '${gnupg}' ]; then skip=1; continue; fi; set -- "$@" "$a"; done
+exec ${DEFAULT_BWRAP} "$@"`);
+    const result = selfCheck({ ...paths, bwrap: wrapper.path });
+    expect(result).toEqual({ ok: false, reason: `${gnupg} is visible inside the sandbox` });
+    for (const path of canaryPaths(wrapper.argv())) expect(existsSync(path)).toBe(false);
+    expect(canariesUnder(home)).toEqual([]);
   });
 });

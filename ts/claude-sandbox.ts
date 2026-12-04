@@ -8,10 +8,12 @@
 // - an allow-listed environment (sessionEnvAllow): no TICKET_*, no agent sockets, no other secrets.
 // systemd user-unit sandboxing fails silently on these VMs (AppArmor restricts unprivileged user
 // namespaces); bwrap works only with the AppArmor profile /etc/apparmor.d/bwrap (see
-// deploy/systemd/README.md). preflight() checks the real sandbox before the worker takes tickets.
+// deploy/systemd/README.md). preflight() checks the real sandbox before the worker takes tickets, with
+// canary files it creates and removes itself (selfCheck): it never opens, reads or lists a real secret.
 import { spawnSync } from "node:child_process";
-import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
+import { accessSync, constants, existsSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 /** The worker exits with this status when the sandbox is required but does not work (not retried by systemd). */
 export const EXIT_SANDBOX_UNAVAILABLE = 5;
@@ -203,31 +205,31 @@ export function sandboxEnabled(values: { "no-sandbox"?: boolean }, env: Record<s
 
 export type SandboxCheck = { ok: true } | { ok: false; reason: string };
 
-/** One probe check, run inside the sandbox; the probe prints the numbers of failed checks only. */
-type Check = { kind: "hidden" | "only" | "readable" | "writable" | "env" | "proc"; path: string; label: string };
+/** The prefix of every canary file the self-check creates (and removes again). */
+export const CANARY_PREFIX = ".sbx-canary-";
 
-// Inside the sandbox: never print a path's contents or an environment value, only check numbers.
+/**
+ * One probe check, run inside the sandbox. Every path a check names is a canary of this run, never a
+ * real file: "absent" must not exist, "masked" must read as empty, "present" must hold the run's token,
+ * "writable" must be creatable and "readonly" must not be. The probe prints the numbers of failed checks.
+ */
+type Check = { kind: "absent" | "masked" | "present" | "writable" | "readonly" | "env" | "proc"; path: string; label: string };
+
+// Inside the sandbox: the probe opens, creates and tests canaries only, and never prints a path's
+// contents or an environment value, only check numbers. noclobber (set -C): it never truncates a file.
+// The writes run in a subshell: a failed redirection of the special builtin ":" exits dash.
 const PROBE = `
+set -C
+token=$1; shift
 i=0; failed=
 for spec; do
   i=$((i+1)); kind=\${spec%%:*}; p=\${spec#*:}
   case $kind in
-    hidden)
-      if [ -d "$p" ]; then
-        if ls -A -- "$p" >/dev/null 2>&1; then [ -z "$(ls -A -- "$p" 2>/dev/null)" ] || failed="$failed $i"; fi
-      elif [ -e "$p" ]; then
-        [ "$(head -c 1 -- "$p" 2>/dev/null | wc -c)" -eq 0 ] || failed="$failed $i"
-      fi ;;
-    only)
-      # A masked directory that holds the mount point of the config directory: that one name only.
-      name=\${p%%/*}; p=/\${p#*/}
-      if ls -A -- "$p" >/dev/null 2>&1; then [ "$(ls -A -- "$p" 2>/dev/null)" = "$name" ] || failed="$failed $i"; fi ;;
-    readable)
-      if [ -d "$p" ]; then ls -- "$p" >/dev/null 2>&1 || failed="$failed $i"
-      else [ -r "$p" ] || failed="$failed $i"; fi ;;
-    writable)
-      t="$p/.sandbox-probe.$$"
-      { : > "$t" && rm -f -- "$t"; } 2>/dev/null || failed="$failed $i" ;;
+    absent) if [ -e "$p" ] || [ -L "$p" ]; then failed="$failed $i"; fi ;;
+    masked) [ "$(head -c 1 -- "$p" 2>/dev/null | wc -c)" -eq 0 ] || failed="$failed $i" ;;
+    present) [ "$(head -c 64 -- "$p" 2>/dev/null)" = "$token" ] || failed="$failed $i" ;;
+    writable) (: > "$p") 2>/dev/null || failed="$failed $i" ;;
+    readonly) if (: > "$p") 2>/dev/null; then failed="$failed $i"; fi ;;
     env)
       awk 'BEGIN { for (k in ENVIRON) if (k ~ /^TICKET_/ || k == "SSH_AUTH_SOCK" || k == "DBUS_SESSION_BUS_ADDRESS" || k == "XDG_RUNTIME_DIR" || k == "CLAUDECODE") bad = 1; exit bad }' \\
         || failed="$failed $i" ;;
@@ -238,46 +240,92 @@ done
 echo "SANDBOX-PROBE:$failed"
 `;
 
-function probeChecks(layout: SandboxLayout): Check[] {
-  const hidden = [...layout.maskedDirs, ...layout.maskedFiles];
-  return [
-    ...hidden.map(path => {
-      const label = `${path} is visible inside the sandbox`;
-      if (path === layout.claudeHome || !within(layout.claudeHome, path)) return { kind: "hidden" as const, path, label };
-      // Encoded as <first component toward the config dir><path>; path is absolute, the name has no "/".
-      return { kind: "only" as const, path: layout.claudeHome.slice(path.length + 1).split("/")[0] + path, label };
-    }),
-    ...(existsSync("/run/user") ? [{ kind: "hidden" as const, path: "/run/user", label: "/run/user is visible inside the sandbox" }] : []),
-    ...layout.readOnly.map(path => ({ kind: "readable" as const, path, label: `${path} is not readable inside the sandbox` })),
-    { kind: "readable", path: layout.cwd, label: `the working directory ${layout.cwd} is not readable inside the sandbox` },
-    { kind: "writable", path: layout.claudeHome, label: `the Claude config directory ${layout.claudeHome} is not writable inside the sandbox` },
-    { kind: "env", path: "", label: "the session environment still holds TICKET_*, SSH_AUTH_SOCK, DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR or CLAUDECODE" },
-    { kind: "proc", path: String(process.pid), label: "the worker's process is visible in the sandbox's /proc" },
-  ];
-}
-
 function bwrapMissing(bwrap: string): string | undefined {
   try { accessSync(bwrap, constants.X_OK); return undefined; } catch {
     return `bwrap not found or not executable at ${bwrap} (install bubblewrap, or run with --no-sandbox)`;
   }
 }
 
+/** The system directories sandboxArgs() replaces with an empty tmpfs that a canary can go in. */
+function systemTmpDirs(): string[] {
+  const uid = process.getuid?.();
+  return ["/tmp", "/var/tmp", "/dev/shm", ...(uid === undefined ? [] : [`/run/user/${uid}`])].filter(isDir);
+}
+
 /**
- * Run the real sandbox around a probe that checks, by exit codes only, that every masked path is empty
- * or unopenable, the kept paths are readable, the config dir is writable, the environment is filtered
- * and the worker's process is out of sight. Returns ok or the first reason.
+ * The canaries of one self-check run. Every name holds a random nonce, a file is created only when
+ * nothing is at its path (flag wx), and remove() deletes exactly the paths listed here.
  */
-export function selfCheck(paths: SandboxPaths, env: Record<string, string | undefined> = process.env): SandboxCheck {
-  let layout: SandboxLayout;
-  let args: string[];
-  try {
-    layout = sandboxLayout(paths);
-    args = sandboxArgs(paths);
-  } catch (error) {
-    return { ok: false, reason: (error as Error).message };
+class Canaries {
+  readonly token = randomBytes(16).toString("hex");
+  private readonly name = CANARY_PREFIX + randomBytes(8).toString("hex");
+  /** Created by the check on the host: they must still be there after the probe. */
+  readonly placed: string[] = [];
+  /** Every path to delete afterwards, including the ones only the probe may have created. */
+  private readonly owned: string[] = [];
+
+  /** A path in dir for a canary that the probe creates (or must fail to create). */
+  reserve(dir: string, suffix: string): string {
+    const path = join(dir, this.name + suffix);
+    this.owned.push(path);
+    return path;
   }
-  const checks = probeChecks(layout);
-  const result = spawnSync(args[0], [...args.slice(1), "/bin/sh", "-c", PROBE, "sandbox-probe",
+
+  /** Create a canary holding the token in dir. Throws a message that names the directory. */
+  place(dir: string, suffix: string): string {
+    const path = join(dir, this.name + suffix);
+    try {
+      writeFileSync(path, this.token + "\n", { flag: "wx", mode: 0o600 });
+    } catch (error) {
+      throw new Error(`cannot create the sandbox canary in ${dir}: ${(error as NodeJS.ErrnoException).code ?? "error"}`);
+    }
+    this.owned.push(path);
+    this.placed.push(path);
+    return path;
+  }
+
+  /** Create a canary in dir, or skip dir when it cannot hold one. */
+  tryPlace(dir: string, suffix: string): string | undefined {
+    try { return this.place(dir, suffix); } catch { return undefined; }
+  }
+
+  /** Remove every canary of this run; returns the paths that could not be removed. */
+  remove(): string[] {
+    const left: string[] = [];
+    for (const path of this.owned) {
+      try { rmSync(path, { force: true }); } catch { left.push(path); }
+    }
+    return left;
+  }
+}
+
+/** Place the canaries, run the probe in the real sandbox and compare. Throws on a canary error. */
+function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<string, string | undefined>, canaries: Canaries): SandboxCheck {
+  const checks: Check[] = [];
+  // A canary in every hidden directory and every system tmpfs: it must not be seen inside.
+  for (const dir of layout.maskedDirs) checks.push({ kind: "absent", path: canaries.place(dir, "-d"), label: `${dir} is visible inside the sandbox` });
+  for (const dir of systemTmpDirs()) {
+    const path = canaries.tryPlace(dir, "-d");
+    if (path) checks.push({ kind: "absent", path, label: `${dir} is visible inside the sandbox` });
+  }
+  // A canary file next to every hidden file, masked the same way: it must read as empty inside.
+  const fileCanaries = unique(layout.maskedFiles.map(file => dirname(file))).map(dir => ({ dir, path: canaries.place(dir, "-f") }));
+  for (const { dir, path } of fileCanaries) checks.push({ kind: "masked", path, label: `a file hidden in ${dir} is readable inside the sandbox` });
+  // The working directory is readable, the config dir writable (and the write reaches the host), the
+  // read-only directories are not writable.
+  checks.push({ kind: "present", path: canaries.place(layout.cwd, "-c"), label: `the working directory ${layout.cwd} is not readable inside the sandbox` });
+  const written = canaries.reserve(layout.claudeHome, "-w");
+  checks.push({ kind: "writable", path: written, label: `the Claude config directory ${layout.claudeHome} is not writable inside the sandbox` });
+  for (const dir of layout.readOnly.filter(isDir)) {
+    checks.push({ kind: "readonly", path: canaries.reserve(dir, "-r"), label: `${dir} is writable inside the sandbox` });
+  }
+  checks.push(
+    { kind: "env", path: "", label: "the session environment still holds TICKET_*, SSH_AUTH_SOCK, DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR or CLAUDECODE" },
+    { kind: "proc", path: String(process.pid), label: "the worker's process is visible in the sandbox's /proc" },
+  );
+
+  const args = sandboxArgs({ ...paths, hide: [...(paths.hide ?? []), ...fileCanaries.map(canary => canary.path)] });
+  const result = spawnSync(args[0], [...args.slice(1), "/bin/sh", "-c", PROBE, "sandbox-probe", canaries.token,
     ...checks.map(check => `${check.kind}:${check.path}`)], {
     env: sessionEnvAllow(env, layout.claudeHome), encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"],
   });
@@ -293,8 +341,46 @@ export function selfCheck(paths: SandboxPaths, env: Record<string, string | unde
       + "check the AppArmor profile /etc/apparmor.d/bwrap (deploy/systemd/README.md)" };
   }
   const failed = line.slice("SANDBOX-PROBE:".length).trim().split(/\s+/).filter(Boolean).map(Number);
-  if (failed.length) return { ok: false, reason: failed.map(index => checks[index - 1]?.label ?? `probe check ${index} failed`).join("; ") };
-  return { ok: true };
+  const reasons = failed.map(index => checks[index - 1]?.label ?? `probe check ${index} failed`);
+  // Outside: the canaries are still visible, and the write inside reached the real config dir.
+  const vanished = canaries.placed.filter(path => !existsSync(path));
+  if (vanished.length) reasons.push(`the sandbox canaries ${vanished.join(", ")} disappeared from the host`);
+  if (!failed.includes(checks.findIndex(check => check.path === written) + 1) && !existsSync(written)) {
+    reasons.push(`a write to the Claude config directory ${layout.claudeHome} inside the sandbox did not reach the host`);
+  }
+  return reasons.length ? { ok: false, reason: reasons.join("; ") } : { ok: true };
+}
+
+/**
+ * Prove the real sandbox with canaries only: the check creates a file with a random name in every
+ * hidden directory, next to every hidden file (masked like it), in the system tmp dirs, the working
+ * directory and the config dir, runs the sandbox around a probe that tests those canaries (by exit codes
+ * only), the filtered environment and the worker's absence from /proc, and removes every canary again
+ * in a finally block, also when a step fails. It never opens, reads or lists any other path. Returns ok
+ * or the reasons.
+ */
+export function selfCheck(paths: SandboxPaths, env: Record<string, string | undefined> = process.env): SandboxCheck {
+  let layout: SandboxLayout;
+  try {
+    layout = sandboxLayout(paths);
+  } catch (error) {
+    return { ok: false, reason: (error as Error).message };
+  }
+  const canaries = new Canaries();
+  let result: SandboxCheck;
+  let left: string[] = [];
+  try {
+    result = probeSandbox(paths, layout, env, canaries);
+  } catch (error) {
+    result = { ok: false, reason: (error as Error).message };
+  } finally {
+    left = canaries.remove();
+  }
+  if (left.length) {
+    const reason = `cannot remove the sandbox canaries ${left.join(", ")}`;
+    return { ok: false, reason: result.ok ? reason : `${result.reason}; ${reason}` };
+  }
+  return result;
 }
 
 /** Before taking tickets: bwrap exists, then the real sandbox passes selfCheck(). */
