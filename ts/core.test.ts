@@ -612,8 +612,9 @@ test("a clean stop survives broker reconstruction and suppresses offline alarms 
   expect((await sql`SELECT status FROM tickets WHERE id='release-notification'`)[0].status).toBe("queued");
 
   const notices: string[] = [];
+  // The broker (next) started now; the notifier's scans run 2 min later, past the 1 min threshold.
   const notifier = new Notifier({ sql, broker: next.forNotifications(), publicUrl: null,
-    now: () => Date.now() + 120_000,
+    now: () => Date.now() + 120_000, startedAt: Date.now(),
     settings: async () => normalizeNotifySettings({ events: { worker_offline: { enabled: true, minutes: 1 } } }),
     deliver: async notice => { notices.push(notice.key); return { sent: 1, failed: 0 }; },
   });
