@@ -87,6 +87,13 @@ Cả hai client báo mức dùng gói của tài khoản qua `POST /v1/usage`, v
   ```
 
   Nó in một dòng ngắn như `5h 42% · 7d 18%` (hoặc `$3.42 session` khi dùng API key). Nó cũng ghi giới hạn 5 giờ và 7 ngày, chi phí và số token vào `~/.ticket-channel/usage.json` (quyền 0600; đặt `TICKET_USAGE_FILE` để đổi chỗ). Watcher kiểm tra file đó 5 giây sau khi kết nối, rồi cứ mỗi 60 giây, và gửi đi khi file thay đổi.
+- **Giới hạn tuần của Claude Fable.** Status line không có cửa sổ cho giới hạn này, nên watcher có thể dò nó. Đặt setup token của Claude Code vào `~/.ticket-channel/claude-oauth.token` (một dòng, quyền 0600); Claude Code không truyền `CLAUDE_CODE_OAUTH_TOKEN` cho watcher. Tối đa mỗi 15 phút, watcher gửi một request một token tới model Fable (khoảng 34 token đầu vào) và đọc các header `anthropic-ratelimit-unified-7d_oi-*`. Kết quả thành cửa sổ `seven_day_fable` ("Fable · 7 days" trên dashboard), được thêm sau các cửa sổ của status line trong mọi báo cáo mức dùng cho tới khi cũ hơn 6 giờ. Giới hạn theo model khác mà header nêu tên sẽ hiện thành `unified_<claim>`, tổng cộng tối đa 4 cửa sổ. Không có file token thì không dò và không ghi log. Sau lỗi 401, 403, 429 hoặc lỗi mạng, watcher chờ gấp đôi, tối đa 6 giờ. Token chỉ dùng trong header `Authorization` của request đó và không bao giờ được ghi log.
+
+  | Biến | Mặc định | Ý nghĩa |
+  |---|---|---|
+  | `TICKET_CLAUDE_OAUTH_TOKEN_FILE` | `~/.ticket-channel/claude-oauth.token` | File setup token |
+  | `TICKET_FABLE_PROBE_SECONDS` | `900` | Số giây giữa hai lần dò; `0` tắt việc dò |
+  | `TICKET_FABLE_PROBE_MODEL` | `claude-fable-5-2` | Model dùng để dò |
 - **Codex.** Adapter đọc giới hạn của tài khoản từ chính phiên App Server của nó (`account/rateLimits/read` và `account/rateLimits/updated`). Với tài khoản API key, nó đọc số token và chi phí của thread worker (`account/usage/read`). Nó hỏi lại mỗi 5 phút (`--usage-poll SO_GIAY`) và gửi khi dữ liệu thay đổi, hoặc cứ mỗi 15 phút dù không đổi (`--usage-heartbeat SO_GIAY`).
 
 Lỗi khi báo mức dùng chỉ được ghi log một lần cho mỗi loại và không ảnh hưởng đến ticket.
