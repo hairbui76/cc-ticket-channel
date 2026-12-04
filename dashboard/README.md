@@ -16,6 +16,9 @@ uses is specified in `docs/superpowers/specs/2026-12-04-postgres-chat-dashboard-
   `/api/me` after sign-in. It displays the label and uses the actor ID in requests.
 - Only the coordinator token signs in. The page exchanges it for the `tc_session` cookie with
   `POST /api/session`. Every non-GET call sends `X-Ticket-Dashboard: 1`.
+- The tabs show the live connection and the latest update time. Under **Overview → Accounts**,
+  **Refresh** requests fresh usage reports. Use its menu to choose a refresh interval. The interval
+  is off by default and pauses while the browser tab is hidden.
 - Live updates come from `EventSource('/api/stream')`. After a disconnect the page reconnects and
   reloads what it shows.
 
@@ -50,7 +53,8 @@ bun dashboard/dev/mock-server.mjs            # or: node dashboard/dev/mock-serve
 
 Open the printed URL and sign in with `mock-a-token`. The mock accepts the Telegram test token
 `123456:TEST`. Pairing adds a mock chat after about five seconds, and test notifications are
-recorded in memory. The default coordinator ID and label are
+recorded in memory. Accounts refresh updates the mock usage after 1.5 seconds, with a shared
+10-second limit between requests. The default coordinator ID and label are
 `A`. To use `master` for both, run:
 
 ```sh

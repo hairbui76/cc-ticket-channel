@@ -164,7 +164,7 @@ describe("static UI", () => {
     expect(sub).toContain("-webkit-line-clamp: 2");
     expect(sub).toContain("overflow-wrap: anywhere");
     expect(sub).not.toContain("nowrap");
-    // Phones: tickets become cards below 640 px and the five tabs wrap instead of scrolling.
+    // Phones: tickets become cards below 640 px and the tabs wrap instead of scrolling.
     const phone = css.slice(css.indexOf("@media (max-width: 640px)"));
     expect(phone).toContain(".ticket-table tr");
     expect(phone).toContain("grid-template-columns: minmax(0, 1fr) auto");
@@ -199,13 +199,13 @@ describe("static UI", () => {
     expect(actions).toContain("margin-inline-start: auto");
     expect(css).toMatch(/\.theme-control \{[^}]*position: relative/);
     expect(css).toMatch(/\.theme-toggle \{[^}]*inline-size: 36px[^}]*min-block-size: 36px/);
-    expect(css).toMatch(/\.theme-menu \{[^}]*position: absolute[^}]*inset-inline-end: 0[^}]*inline-size: min\(/);
+    expect(css).toMatch(/\.radio-menu \{[^}]*position: absolute[^}]*inset-inline-end: 0[^}]*inline-size: min\(/);
     expect(css).toMatch(/:focus-visible \{[^}]*outline: 2px solid var\(--focus\)/);
     expect(css).not.toMatch(/\.theme-switch|\.theme-option/);
     // Other containers scroll only on the axis they mean to: tables sideways, never vertically.
     expect(css).toMatch(/\.table-wrap \{[^}]*overflow-x: auto; overflow-y: hidden/);
     const vertical = [...css.matchAll(/([^{}]+)\{([^{}]*overflow(?:-y)?\s*:\s*auto[^{}]*)\}/g)].map(m => m[1].trim());
-    expect(vertical.sort()).toEqual([".box", ".detail", ".thread-scroll"]);
+    expect(vertical.sort()).toEqual([".box", ".detail", ".radio-menu", ".thread-scroll"]);
   });
 
   test("theme button controls one menu with three radio items and a visible check mark", () => {
@@ -226,13 +226,13 @@ describe("static UI", () => {
     for (const [, choice, , markup] of items) {
       expect(markup).toMatch(/<svg aria-hidden="true"[^>]*>/);
       expect(markup).toContain(`<span class="theme-label">${choice[0].toUpperCase() + choice.slice(1)}</span>`);
-      expect(markup).toContain('<span class="theme-check" aria-hidden="true">✓</span>');
+      expect(markup).toContain('<span class="menu-check" aria-hidden="true">✓</span>');
     }
     const css = readFileSync(join(dashboard, "app.css"), "utf8");
-    expect(css).toMatch(/\.theme-check \{[^}]*visibility: hidden/);
-    expect(css).toMatch(/\.theme-item\[aria-checked="true"\] \.theme-check \{[^}]*visibility: visible/);
-    expect(app).toContain('themeToggle.setAttribute("aria-expanded", "true")');
-    expect(app).toContain('themeToggle.setAttribute("aria-expanded", "false")');
+    expect(css).toMatch(/\.menu-check \{[^}]*visibility: hidden/);
+    expect(css).toMatch(/\.radio-menu-item\[aria-checked="true"\] \.menu-check \{[^}]*visibility: visible/);
+    expect(app).toContain('toggle.setAttribute("aria-expanded", "true")');
+    expect(app).toContain('toggle.setAttribute("aria-expanded", "false")');
     expect(app).toContain('item.setAttribute("aria-checked", String(item.dataset.themeChoice === theme))');
   });
 
@@ -634,13 +634,13 @@ describe("static UI", () => {
   });
 
   test("logic.js: theme menu navigation wraps and supports Home and End", async () => {
-    const { themeMenuTarget } = await import(join(dashboard, "logic.js"));
+    const { radioMenuTarget } = await import(join(dashboard, "logic.js"));
     const choices = ["light", "dark", "system"];
-    expect(choices.map(choice => themeMenuTarget(choice, "ArrowDown"))).toEqual(["dark", "system", "light"]);
-    expect(choices.map(choice => themeMenuTarget(choice, "ArrowUp"))).toEqual(["system", "light", "dark"]);
-    expect(choices.map(choice => themeMenuTarget(choice, "Home"))).toEqual(["light", "light", "light"]);
-    expect(choices.map(choice => themeMenuTarget(choice, "End"))).toEqual(["system", "system", "system"]);
-    expect(themeMenuTarget("dark", "Tab")).toBeNull();
+    expect(choices.map(choice => radioMenuTarget(choices, choice, "ArrowDown"))).toEqual(["dark", "system", "light"]);
+    expect(choices.map(choice => radioMenuTarget(choices, choice, "ArrowUp"))).toEqual(["system", "light", "dark"]);
+    expect(choices.map(choice => radioMenuTarget(choices, choice, "Home"))).toEqual(["light", "light", "light"]);
+    expect(choices.map(choice => radioMenuTarget(choices, choice, "End"))).toEqual(["system", "system", "system"]);
+    expect(radioMenuTarget(choices, "dark", "Tab")).toBeNull();
   });
 
   test("logic.js: display names, presence text and theme choice", async () => {
@@ -722,11 +722,93 @@ describe("static UI", () => {
     expect(() => normalizeNotificationSettings({ max_per_minute: "2" })).toThrow(/whole number/);
   });
 
+  test("tab status places the timestamp beside the connection live region", () => {
+    const nav = index.match(/<nav class="tabs"[^>]*>([\s\S]*?)<\/nav>/)?.[1] ?? "";
+    expect(nav.indexOf('class="tabs-status"')).toBeGreaterThan(nav.indexOf('data-tab="settings"'));
+    expect(nav).toMatch(/<span id="live" class="live" role="status" aria-live="polite">[\s\S]*?<\/span>\s*<span id="updated" class="muted" hidden>Updated <time id="updated-time"><\/time>/);
+    expect(index.match(/<header[\s\S]*?<\/header>/)?.[0]).not.toMatch(/id="(?:live|updated)"/);
+    const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    expect(css).toMatch(/\.tabs-status \{[^}]*align-items: baseline[^}]*margin-inline-start: auto[^}]*font-variant-numeric: tabular-nums/);
+    expect(css).toMatch(/@media \(max-width: 720px\)[\s\S]*?\.tabs-status \{[^}]*flex-basis: 100%/);
+  });
+
+  test("Accounts refresh uses the authenticated POST, rereads data and exposes the interval menu", () => {
+    expect(app).toContain('const ACCOUNTS_REFRESH_KEY = "tc-accounts-refresh";');
+    expect(app).toMatch(/try \{ return accountsRefreshChoice\(localStorage.getItem\(ACCOUNTS_REFRESH_KEY\)\); \} catch/);
+    expect(app).toMatch(/try \{ localStorage.setItem\(ACCOUNTS_REFRESH_KEY, choice\); \} catch/);
+    expect(index).toMatch(/id="accounts-refresh-toggle"[^>]*aria-haspopup="menu" aria-expanded="false" aria-controls="accounts-refresh-menu"/);
+    expect(index).toMatch(/id="accounts-refresh-menu"[^>]*role="menu"/);
+    expect(app).toContain('role: "menuitemradio"');
+    expect(app).toContain('state.accounts = await api("/api/accounts")');
+    expect(app).toContain('state.overview = await api("/api/overview")');
+    expect(app).toMatch(/await api\("\/api\/usage\/refresh", \{ method: "POST" \}\);[\s\S]*?Promise.allSettled\(\[loadAccounts\(\), loadOverview\(\)\]\)/);
+  });
+
+  test("logic.js: Accounts refresh choices, labels, and visible or overdue delays", async () => {
+    const { ACCOUNTS_REFRESH_INTERVALS, accountsRefreshChoice, accountsRefreshLabel, accountsRefreshDelay } =
+      await import(join(dashboard, "logic.js"));
+    expect(Object.entries(ACCOUNTS_REFRESH_INTERVALS)).toEqual([
+      ["off", 0], ["10s", 10000], ["30s", 30000], ["1m", 60000], ["5m", 300000], ["10m", 600000], ["30m", 1800000],
+    ]);
+    expect([null, "", "30s", "1m", "60s", "toString"].map(accountsRefreshChoice)).toEqual(["off", "off", "30s", "1m", "off", "off"]);
+    expect(["off", "30s", "1m"].map(accountsRefreshLabel)).toEqual(["Off", "30s", "1m"]);
+    expect(accountsRefreshDelay(null, 200, false, false)).toBeNull();
+    expect(accountsRefreshDelay(300, 200, false, false)).toBe(100);
+    expect(accountsRefreshDelay(100, 200, false, false)).toBe(0);
+    expect(accountsRefreshDelay(100, 200, true, false)).toBeNull();
+    expect(accountsRefreshDelay(100, 200, false, true)).toBeNull();
+  });
+
+  test("Accounts refresh scheduler never overlaps and starts once when visible and overdue", async () => {
+    const { createAccountsRefreshScheduler } = await import(join(dashboard, "logic.js"));
+    let now = 0;
+    let last = 0;
+    const timers = new Map<number, { at: number; callback: () => void }>();
+    const runs: Array<{ started: number; finish: () => void }> = [];
+    const scheduler = createAccountsRefreshScheduler(() => new Promise<void>(finish => runs.push({ started: now, finish })), {
+      now: () => now,
+      setTimer: (callback: () => void, delay: number) => {
+        timers.set(++last, { at: now + delay, callback });
+        return last;
+      },
+      clearTimer: (id: number) => { timers.delete(id); },
+    });
+    function advance(to: number) {
+      now = to;
+      for (const [id, { at, callback }] of [...timers]) if (at <= now && timers.delete(id)) callback();
+    }
+    scheduler.setDelay(10000);
+    expect(runs).toHaveLength(0);
+    advance(10000);
+    expect(runs.map(run => run.started)).toEqual([10000]);
+    advance(25000);
+    await scheduler.refreshNow();
+    expect(runs).toHaveLength(1);
+    expect(timers.size).toBe(0);
+    runs[0].finish();
+    await Promise.resolve();
+    expect([...timers.values()].map(timer => timer.at)).toEqual([35000]);
+    scheduler.setHidden(true);
+    advance(40000);
+    expect(timers.size).toBe(0);
+    expect(runs).toHaveLength(1);
+    scheduler.setHidden(false);
+    expect(runs.map(run => run.started)).toEqual([10000, 40000]);
+    scheduler.setHidden(false);
+    expect(runs).toHaveLength(2);
+    runs[1].finish();
+    await Promise.resolve();
+    scheduler.setDelay(0);
+    expect(timers.size).toBe(0);
+    advance(60000);
+    expect(runs).toHaveLength(2);
+  });
+
   test("the UI only calls endpoints covered by these tests", () => {
     const paths = new Set([...app.matchAll(/[`"](\/api\/[a-z/-]*)/g)].map(match => match[1].replace(/\/$/, "")));
     expect([...paths].sort()).toEqual(["/api/accounts", "/api/actors", "/api/conversations", "/api/events", "/api/info", "/api/me", "/api/messages",
       "/api/notifications", "/api/notifications/log", "/api/notifications/pairing", "/api/notifications/recipients",
-      "/api/notifications/settings", "/api/notifications/test", "/api/notifications/token", "/api/overview", "/api/session", "/api/sessions", "/api/stream", "/api/tickets", "/api/workers"]);
+      "/api/notifications/settings", "/api/notifications/test", "/api/notifications/token", "/api/overview", "/api/session", "/api/sessions", "/api/stream", "/api/tickets", "/api/usage/refresh", "/api/workers"]);
   });
 });
 
@@ -963,6 +1045,32 @@ describe("API", () => {
     expect(times).toEqual([...times].sort());
     expect(history.next_since).toBe(times.at(-1));
     expect((await call("/api/usage/history?since=nope")).status).toBe(400);
+  });
+
+  test("POST /api/usage/refresh waits for reports, updates usage and enforces the shared limit", async () => {
+    const path = "/api/usage/refresh";
+    expect((await call(path, { method: "POST", auth: false })).status).toBe(401);
+    expect((await call(path, { method: "POST", csrf: false })).status).toBe(403);
+    const account = async () => (await call("/api/accounts")).data.find((a: Json) => a.account === "builds@example.com");
+    const previous = await account();
+    const started = Date.now();
+    const refreshed = await call(path, { method: "POST" });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1000);
+    expect(refreshed.status).toBe(200);
+    const { requested, reported, pending } = refreshed.data;
+    expect(requested).toBe(reported + pending.length);
+    expect(reported).toBeGreaterThan(0);
+    expect(pending).toContain("C");
+    const fresh = await account();
+    expect(Date.parse(fresh.observed_at)).toBeGreaterThan(Date.parse(previous.observed_at));
+    expect(fresh.usage.windows[0].used_percent).not.toBe(previous.usage.windows[0].used_percent);
+    const overview = (await call("/api/overview")).data;
+    expect(overview.workers.find((worker: Json) => worker.id === "B").usage.observed_at).toBe(fresh.observed_at);
+    const limited = await call(path, { method: "POST" });
+    expect(limited.status).toBe(429);
+    expect(limited.data.error).toBe("usage refresh limited");
+    expect(limited.data.retry_after).toBeGreaterThan(0);
+    expect(limited.data.retry_after).toBeLessThanOrEqual(10);
   });
 
   test("GET /api/sessions and POST /api/actors/:id/reset-session", async () => {

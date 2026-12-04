@@ -2,9 +2,10 @@
 // Every value from the broker is untrusted text: DOM is built with textContent, never parsed as HTML.
 
 import {
-  NOTIFICATION_EVENTS, NOTIFICATION_LIMITS, NOTIFICATION_MINUTES, SEVERITY_WORDS, TAGS, actorTag, arrangeWorkers, availabilityBadge, canAssign, cardMeta, clientLabel, defaultPeer, displayName, duration as span,
+  ACCOUNTS_REFRESH_INTERVALS, NOTIFICATION_EVENTS, NOTIFICATION_LIMITS, NOTIFICATION_MINUTES, SEVERITY_WORDS, TAGS, actorTag, arrangeWorkers, availabilityBadge, canAssign, cardMeta, clientLabel, defaultPeer, displayName, duration as span,
   firstLine, hasResult, isStale, limitName, meterLabel, presenceText, quotaOf, resetText, resolveTheme, severity,
-  accountTags, accountsViewChoice, sortAccounts, tagCounts, themeChoice, themeMenuTarget, usageMeters, usageStat, workerFilter, workerSort,
+  accountTags, accountsRefreshChoice, accountsRefreshLabel, accountsViewChoice, createAccountsRefreshScheduler, radioMenuTarget,
+  sortAccounts, tagCounts, themeChoice, usageMeters, usageStat, workerFilter, workerSort,
   notificationSettingsFromForm, telegramChatType, telegramCountdown, telegramErrorText, telegramPairingHref, telegramRecipientLabel,
 } from "./logic.js";
 
@@ -33,7 +34,6 @@ const state = {
   /** GET /api/accounts: one row per account with its freshest usage. */
   accounts: [],
   recent: [],
-  updated: null,
   tickets: { status: "", worker: "", q: "", items: [], next: null, selected: null, detail: null, drafts: {},
     reveal: false, returnTo: null },
   chat: { peer: null, threads: new Map(), unread: {}, peerTickets: [] },
@@ -119,6 +119,78 @@ function setCoordinator(info) {
   state.me = { actor: info.actor, label: info.label || info.actor };
 }
 
+/** Both header controls use native button activation and the same radio menu navigation. */
+function wireRadioMenu(toggle, menu, items, choose) {
+  const checked = () => items.find(item => item.getAttribute("aria-checked") === "true");
+
+  function focusItem(item) {
+    item.focus({ preventScroll: true });
+    const top = item.offsetTop;
+    const bottom = top + item.offsetHeight;
+    if (top < menu.scrollTop) menu.scrollTop = top;
+    else if (bottom > menu.scrollTop + menu.clientHeight) menu.scrollTop = bottom - menu.clientHeight;
+  }
+
+  function open(item = checked()) {
+    menu.hidden = false;
+    const anchor = toggle.getBoundingClientRect();
+    const below = innerHeight - anchor.bottom - 8;
+    const above = anchor.top - 8;
+    const openUp = menu.scrollHeight > below && above > below;
+    menu.dataset.placement = openUp ? "above" : "below";
+    menu.style.maxHeight = `${Math.max(0, openUp ? above : below)}px`;
+    toggle.setAttribute("aria-expanded", "true");
+    focusItem(item);
+  }
+
+  function close(returnFocus = false) {
+    if (menu.hidden) return;
+    menu.hidden = true;
+    toggle.setAttribute("aria-expanded", "false");
+    if (returnFocus) toggle.focus({ preventScroll: true });
+  }
+
+  toggle.addEventListener("click", () => {
+    if (menu.hidden) open();
+    else close(true);
+  });
+  toggle.addEventListener("keydown", event => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    open(event.key === "ArrowUp" ? items.at(-1) : checked());
+  });
+  menu.addEventListener("keydown", event => {
+    if (event.key === "Tab") {
+      // Resume native tab navigation from the trigger when this menu closes.
+      close(true);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      close(true);
+    } else {
+      const next = radioMenuTarget(items, document.activeElement, event.key);
+      if (next) {
+        event.preventDefault();
+        focusItem(next);
+      }
+    }
+  });
+  for (const item of items) {
+    item.addEventListener("click", () => {
+      choose(item);
+      close(true);
+    });
+  }
+
+  document.addEventListener("click", event => {
+    if (toggle.contains(event.target) || menu.contains(event.target)) return;
+    const active = document.activeElement;
+    close(active === null || active === document.body || menu.contains(active));
+  });
+  const closeOnViewportChange = () => close(menu.contains(document.activeElement));
+  window.addEventListener("resize", closeOnViewportChange);
+  window.addEventListener("scroll", closeOnViewportChange, { passive: true });
+}
+
 // ------------------------------------------------------------------ theme
 
 const THEME_KEY = "tc-theme";
@@ -144,62 +216,11 @@ function applyTheme() {
   for (const item of themeItems) item.setAttribute("aria-checked", String(item.dataset.themeChoice === theme));
 }
 
-function openThemeMenu(item = themeItem(theme)) {
-  themeMenu.hidden = false;
-  themeToggle.setAttribute("aria-expanded", "true");
-  item.focus({ preventScroll: true });
-}
-
-function closeThemeMenu(returnFocus = false) {
-  if (themeMenu.hidden) return;
-  themeMenu.hidden = true;
-  themeToggle.setAttribute("aria-expanded", "false");
-  if (returnFocus) themeToggle.focus({ preventScroll: true });
-}
-
-// Native button activation handles Enter and Space on the trigger and on the items.
-themeToggle.addEventListener("click", () => {
-  if (themeMenu.hidden) openThemeMenu();
-  else closeThemeMenu(true);
+wireRadioMenu(themeToggle, themeMenu, themeItems, item => {
+  theme = themeChoice(item.dataset.themeChoice);
+  try { localStorage.setItem(THEME_KEY, theme); } catch { /* not persisted */ }
+  applyTheme();
 });
-themeToggle.addEventListener("keydown", event => {
-  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-  event.preventDefault();
-  openThemeMenu(event.key === "ArrowUp" ? themeItems.at(-1) : themeItem(theme));
-});
-
-themeMenu.addEventListener("keydown", event => {
-  if (event.key === "Tab") {
-    // Resume native tab navigation from the trigger when this menu closes.
-    closeThemeMenu(true);
-  } else if (event.key === "Escape") {
-    event.preventDefault();
-    closeThemeMenu(true);
-  } else {
-    const next = themeMenuTarget(event.target.dataset.themeChoice, event.key);
-    if (next) {
-      event.preventDefault();
-      themeItem(next).focus({ preventScroll: true });
-    }
-  }
-});
-for (const item of themeItems) {
-  item.addEventListener("click", () => {
-    theme = themeChoice(item.dataset.themeChoice);
-    try { localStorage.setItem(THEME_KEY, theme); } catch { /* not persisted */ }
-    applyTheme();
-    closeThemeMenu(true);
-  });
-}
-
-document.addEventListener("click", event => {
-  if (themeToggle.parentElement.contains(event.target)) return;
-  const active = document.activeElement;
-  closeThemeMenu(active === null || active === document.body || themeMenu.contains(active));
-});
-const closeThemeOnViewportChange = () => closeThemeMenu(themeMenu.contains(document.activeElement));
-window.addEventListener("resize", closeThemeOnViewportChange);
-window.addEventListener("scroll", closeThemeOnViewportChange, { passive: true });
 
 // "System" follows the OS setting live; another tab's choice applies here too.
 prefersDark.addEventListener("change", () => { if (theme === "system") applyTheme(); });
@@ -279,6 +300,7 @@ function fail(error) {
 // ------------------------------------------------------------------ sign-in
 
 function showSignin() {
+  accountsRefreshScheduler.setHidden(true);
   leaveNotificationSettings();
   closeStream();
   $("app").hidden = true;
@@ -330,6 +352,8 @@ async function startApp(me) {
   await refreshAll();
   openStream();
   route();
+  applyAccountsRefreshInterval();
+  accountsRefreshScheduler.setHidden(document.hidden);
 }
 
 // ------------------------------------------------------------------ live stream
@@ -341,6 +365,7 @@ let streamBroken = false;
 
 function setLive(mode) {
   const live = $("live");
+  if (live.dataset.state === mode) return;
   live.dataset.state = mode;
   $("live-text").textContent = { live: "Live", connecting: "Connecting", reconnecting: "Reconnecting", down: "Broker unreachable" }[mode];
 }
@@ -449,9 +474,14 @@ function onUsage({ actor, usage }) {
   if (state.view === "workers" || state.view === "overview") renderCurrent();
 }
 
+const updatedClock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+
 function markUpdated() {
-  state.updated = new Date();
-  $("updated").textContent = `Updated ${state.updated.toLocaleTimeString()}`;
+  const at = new Date();
+  const time = $("updated-time");
+  time.dateTime = at.toISOString();
+  time.textContent = updatedClock.format(at);
+  $("updated").hidden = false;
 }
 
 // ------------------------------------------------------------------ data loading
@@ -1224,6 +1254,66 @@ function usageSection(usage, max) {
 
 /** Overview: one row per account with its rings, actors and updated time, plus a table view. */
 // Accounts view: Cards (default) or Table, kept in localStorage like the theme.
+const ACCOUNTS_REFRESH_KEY = "tc-accounts-refresh";
+const accountsRefreshButton = $("accounts-refresh-now");
+const accountsRefreshMenu = $("accounts-refresh-menu");
+
+function storedAccountsRefresh() {
+  try { return accountsRefreshChoice(localStorage.getItem(ACCOUNTS_REFRESH_KEY)); } catch { return "off"; }
+}
+
+let accountsRefreshInterval = storedAccountsRefresh();
+const accountsRefreshItems = Object.keys(ACCOUNTS_REFRESH_INTERVALS).map(choice =>
+  h("button", { class: "radio-menu-item", type: "button", role: "menuitemradio", tabindex: "-1", dataset: { choice } },
+    accountsRefreshLabel(choice), h("span", { class: "menu-check", "aria-hidden": "true", text: "✓" })));
+accountsRefreshMenu.replaceChildren(...accountsRefreshItems);
+
+function renderAccountsRefreshLabel(busy = false) {
+  const interval = accountsRefreshInterval === "off" ? "" : ` · ${accountsRefreshLabel(accountsRefreshInterval)}`;
+  $("accounts-refresh-label").textContent = `${busy ? "Refreshing…" : "Refresh"}${interval}`;
+  accountsRefreshButton.setAttribute("aria-busy", String(busy));
+  accountsRefreshButton.setAttribute("aria-disabled", String(busy));
+}
+
+function applyAccountsRefreshInterval() {
+  for (const item of accountsRefreshItems) item.setAttribute("aria-checked", String(item.dataset.choice === accountsRefreshInterval));
+  renderAccountsRefreshLabel(accountsRefreshButton.getAttribute("aria-busy") === "true");
+  accountsRefreshScheduler.setDelay(ACCOUNTS_REFRESH_INTERVALS[accountsRefreshInterval]);
+}
+
+async function refreshAccountsUsage() {
+  renderAccountsRefreshLabel(true);
+  try {
+    let error;
+    try {
+      await api("/api/usage/refresh", { method: "POST" });
+    } catch (caught) {
+      if (caught.status !== 429) error = caught;
+    }
+    if ($("app").hidden) return;
+    const reads = await Promise.allSettled([loadAccounts(), loadOverview()]);
+    if (state.view === "overview") renderAccounts();
+    error ??= reads.find(result => result.status === "rejected" && result.reason.status !== 429)?.reason;
+    const note = $("accounts-refresh-error");
+    const message = error && error.status !== 401 ? `Usage refresh failed. ${error.message}` : "";
+    if (note.textContent !== message) note.textContent = message;
+    note.hidden = !message;
+  } finally {
+    renderAccountsRefreshLabel();
+  }
+}
+
+const accountsRefreshScheduler = createAccountsRefreshScheduler(refreshAccountsUsage, { onError: fail });
+accountsRefreshScheduler.setHidden(true);
+applyAccountsRefreshInterval();
+accountsRefreshButton.addEventListener("click", () => accountsRefreshScheduler.refreshNow().catch(fail));
+wireRadioMenu($("accounts-refresh-toggle"), accountsRefreshMenu, accountsRefreshItems, item => {
+  const choice = item.dataset.choice;
+  accountsRefreshInterval = choice;
+  try { localStorage.setItem(ACCOUNTS_REFRESH_KEY, choice); } catch { /* not persisted */ }
+  applyAccountsRefreshInterval();
+});
+
 const ACCOUNTS_VIEW_KEY = "tc-accounts-view";
 let accountsView = accountsViewChoice(readSetting(ACCOUNTS_VIEW_KEY));
 for (const button of document.querySelectorAll("[data-accounts-view]")) {
@@ -1922,6 +2012,7 @@ $("notification-log").addEventListener("toggle", event => {
 
 $("thread-back")?.addEventListener("click", () => go("#chat"));
 document.addEventListener("visibilitychange", () => {
+  accountsRefreshScheduler.setHidden(document.hidden || $("app").hidden);
   if (settingsVisible()) {
     if (document.hidden) {
       stopPairingTimers();

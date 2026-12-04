@@ -29,8 +29,6 @@
     <header class="topbar">
       <div class="brand">
         <span class="brand-name">Ticket broker</span>
-        <span id="live" class="live" role="status" aria-live="polite"><span class="dot" aria-hidden="true"></span><span id="live-text">Connecting</span></span>
-        <span id="updated" class="muted small"></span>
       </div>
       <div class="topbar-actions">
         <button id="refresh" class="button ghost" type="button" aria-label="Refresh">
@@ -43,18 +41,18 @@
         <div class="theme-control">
           <button id="theme-toggle" class="button ghost theme-toggle" type="button" aria-label="Theme: Light" title="Theme: Light"
             aria-haspopup="menu" aria-expanded="false" aria-controls="theme-menu"></button>
-          <div id="theme-menu" class="theme-menu" role="menu" aria-label="Theme" hidden>
-            <button class="theme-item" type="button" role="menuitemradio" data-theme-choice="light" aria-checked="true" tabindex="-1">
+          <div id="theme-menu" class="theme-menu radio-menu" role="menu" aria-label="Theme" hidden>
+            <button class="radio-menu-item" type="button" role="menuitemradio" data-theme-choice="light" aria-checked="true" tabindex="-1">
               <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 1v1.6M8 13.4V15M1 8h1.6M13.4 8H15M3 3l1.1 1.1M11.9 11.9 13 13M3 13l1.1-1.1M11.9 4.1 13 3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-              <span class="theme-label">Light</span><span class="theme-check" aria-hidden="true">✓</span>
+              <span class="theme-label">Light</span><span class="menu-check" aria-hidden="true">✓</span>
             </button>
-            <button class="theme-item" type="button" role="menuitemradio" data-theme-choice="dark" aria-checked="false" tabindex="-1">
+            <button class="radio-menu-item" type="button" role="menuitemradio" data-theme-choice="dark" aria-checked="false" tabindex="-1">
               <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M13.5 9.6A5.6 5.6 0 0 1 6.4 2.5a5.6 5.6 0 1 0 7.1 7.1Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
-              <span class="theme-label">Dark</span><span class="theme-check" aria-hidden="true">✓</span>
+              <span class="theme-label">Dark</span><span class="menu-check" aria-hidden="true">✓</span>
             </button>
-            <button class="theme-item" type="button" role="menuitemradio" data-theme-choice="system" aria-checked="false" tabindex="-1">
+            <button class="radio-menu-item" type="button" role="menuitemradio" data-theme-choice="system" aria-checked="false" tabindex="-1">
               <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><rect x="1.8" y="2.5" width="12.4" height="8.5" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M5.5 14h5M8 11v3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-              <span class="theme-label">System</span><span class="theme-check" aria-hidden="true">✓</span>
+              <span class="theme-label">System</span><span class="menu-check" aria-hidden="true">✓</span>
             </button>
           </div>
         </div>
@@ -68,6 +66,10 @@
       <a href="#chat" data-tab="chat">Chat <span id="chat-unread" class="badge" hidden></span></a>
       <a href="#history" data-tab="history">History</a>
       <a href="#settings" data-tab="settings">Settings</a>
+      <div class="tabs-status">
+        <span id="live" class="live" role="status" aria-live="polite"><span class="dot" aria-hidden="true"></span><span id="live-text">Connecting</span></span>
+        <span id="updated" class="muted" hidden>Updated <time id="updated-time"></time></span>
+      </div>
     </nav>
 
     <main id="main" tabindex="-1">
@@ -88,12 +90,26 @@
         <section class="card" aria-labelledby="h-accounts">
           <div class="section-head">
             <h3 id="h-accounts">Accounts</h3>
-            <div class="segmented" role="group" aria-label="Accounts view">
-              <button type="button" class="segmented-option" data-accounts-view="cards" aria-pressed="true">Cards</button>
-              <button type="button" class="segmented-option" data-accounts-view="table" aria-pressed="false">Table</button>
+            <div class="accounts-controls">
+              <div class="segmented" role="group" aria-label="Accounts view">
+                <button type="button" class="segmented-option" data-accounts-view="cards" aria-pressed="true">Cards</button>
+                <button type="button" class="segmented-option" data-accounts-view="table" aria-pressed="false">Table</button>
+              </div>
+              <div class="accounts-refresh" role="group" aria-label="Accounts refresh">
+                <button id="accounts-refresh-now" class="button" type="button" aria-busy="false" aria-disabled="false">
+                  <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M12 1.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                  <span id="accounts-refresh-label">Refresh</span>
+                </button>
+                <button id="accounts-refresh-toggle" class="button" type="button" aria-label="Accounts refresh interval" title="Accounts refresh interval"
+                  aria-haspopup="menu" aria-expanded="false" aria-controls="accounts-refresh-menu">
+                  <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+                <div id="accounts-refresh-menu" class="radio-menu accounts-refresh-menu" role="menu" aria-label="Accounts refresh interval" hidden></div>
+              </div>
             </div>
           </div>
           <p class="muted small">Plan limits and spend each account reports, highest quota first.</p>
+          <p id="accounts-refresh-error" class="form-error" role="status" hidden></p>
           <div id="accounts" class="accounts-card"></div>
         </section>
         <section class="card" aria-labelledby="h-workers-short">

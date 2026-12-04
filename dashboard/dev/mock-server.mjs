@@ -116,16 +116,33 @@ for (const [actor, value] of Object.entries(usage)) {
   }
 }
 const usageView = actor => (usage[actor] ? { ...usage[actor] } : null);
+function publishUsage(actor) {
+  const value = usage[actor];
+  const first = value.windows[0];
+  if (first) first.used_percent = Math.min(100, first.used_percent + 1);
+  else if (value.spend?.limit_usd) value.spend.used_usd += 0.25;
+  value.observed_at = value.received_at = iso(Date.now());
+  const { observed_at, received_at, ...data } = value;
+  samples.push({ id: ++sampleId, actor, account: actors[actor].account, observed_at, data: structuredClone(data) });
+  broadcast("usage", { actor, account: actors[actor].account, usage: usageView(actor) });
+}
 if (simulate) {
   // B keeps working: its 5-hour window fills up a little every 20 seconds.
-  setInterval(() => {
-    const value = usage.B;
-    value.windows[0].used_percent = Math.min(100, value.windows[0].used_percent + 1);
-    value.observed_at = value.received_at = iso(Date.now());
-    const { observed_at, received_at, ...data } = value;
-    samples.push({ id: ++sampleId, actor: "B", account: actors.B.account, observed_at, data: structuredClone(data) });
-    broadcast("usage", { actor: "B", account: actors.B.account, usage: usageView("B") });
-  }, 20_000).unref();
+  setInterval(() => publishUsage("B"), 20_000).unref();
+}
+
+let lastUsageRefresh = -Infinity;
+async function refreshUsage(response) {
+  const now = Date.now();
+  const retryAfter = Math.ceil((lastUsageRefresh + 10_000 - now) / 1000);
+  if (retryAfter > 0) return send(response, 429, { error: "usage refresh limited", retry_after: retryAfter });
+
+  lastUsageRefresh = now;
+  const requested = workerIds.filter(id => usage[id] && presence(id).online);
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  const pending = requested.filter(id => id === "C" || !presence(id).online);
+  for (const id of requested) if (!pending.includes(id)) publishUsage(id);
+  return send(response, 200, { requested: requested.length, reported: requested.length - pending.length, pending });
 }
 
 // Each pin stores the account its session reported on its last connect.
@@ -808,6 +825,7 @@ async function api(request, response, url) {
   match = path.match(/^\/api\/actors\/([^/]+)\/reset-session$/);
   if (match && method === "POST") return send(response, 200, resetSession(decodeURIComponent(match[1])));
   if (path === "/api/accounts" && method === "GET") return send(response, 200, accountsView());
+  if (path === "/api/usage/refresh" && method === "POST") return refreshUsage(response);
   if (path === "/api/usage/history" && method === "GET") return send(response, 200, usageHistory(query));
   if (path === "/api/sessions" && method === "GET") {
     return send(response, 200, Object.keys(actors).map(sessionView).filter(Boolean));
