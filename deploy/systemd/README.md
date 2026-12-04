@@ -22,9 +22,9 @@ The templates set `NoNewPrivileges=yes` for unprivileged launches. If a VM's CLI
 
 ## Launchers
 
-The Codex and Gemini systemd templates expect the launchers named `ticket-codex` and
-`ticket-gemini` on their `ExecStart` paths under `%h/.local/bin`. The tracked sources are
-`deploy/bin/ticket-codex` and `deploy/bin/ticket-gemini`. Keep the executable bit when copying
+The systemd templates expect the launchers named `ticket-codex`, `ticket-gemini` and
+`ticket-claude-worker` on their `ExecStart` paths under `%h/.local/bin`. The tracked sources are
+`deploy/bin/ticket-codex`, `deploy/bin/ticket-gemini` and `deploy/bin/ticket-claude-worker`. Keep the executable bit when copying
 them as part of the operator's cutover. Linux Codex workers require `setpriv` from util-linux
 on PATH so the App Server dies if its adapter is killed.
 
@@ -36,13 +36,14 @@ so absolute paths are appropriate in the systemd environment file.
 
 | Environment variable | Applies to | Meaning |
 | --- | --- | --- |
-| `TICKET_ACTOR` | Both | Required actor ID |
-| `TICKET_BROKER` | Both | Required broker URL |
-| `TICKET_TOKEN_FILE` | Both | Required path to the bearer's token file |
-| `TICKET_CWD` | Both | Project directory when argument 1 is absent or empty |
-| `TICKET_COORDINATOR` | Both | Defaults to `master` |
-| `TICKET_RUNTIME` | Both | Checkout containing the Bun scripts. Defaults to `$HOME/ctc-runtime` |
-| `TICKET_TIMEOUT` | Both | Optional ticket timeout in seconds, passed as `--timeout` |
+| `TICKET_ACTOR` | All | Required actor ID |
+| `TICKET_BROKER` | All | Required broker URL |
+| `TICKET_TOKEN_FILE` | All | Required path to the bearer's token file |
+| `TICKET_CWD` | All | Project directory when argument 1 is absent or empty |
+| `TICKET_COORDINATOR` | All | Defaults to `master` |
+| `TICKET_RUNTIME` | All | Checkout containing the Bun scripts. Defaults to `$HOME/ctc-runtime` |
+| `TICKET_TIMEOUT` | All | Optional ticket timeout in seconds, passed as `--timeout` |
+| `CLAUDE_CODE_OAUTH_TOKEN` | Claude | Required: the existing login's OAuth token (or `ANTHROPIC_API_KEY` for an API key) |
 | `TICKET_CODEX_SANDBOX` | Codex | Optional sandbox choice consumed by `codex-worker` |
 | `TICKET_AGENT_PROFILE` | Gemini | Agent profile, `agy` by default or `gemini` |
 | `TICKET_AGENT_CMD` | Gemini | Optional adapter command override. Passed through as one environment value |
@@ -50,6 +51,13 @@ so absolute paths are appropriate in the systemd environment file.
 
 The launchers change into `TICKET_RUNTIME` and replace themselves with Bun, keeping the PID
 that systemd signals. The launchers pass the token path to the worker through the environment.
+
+The Claude worker's `CLAUDE_CODE_OAUTH_TOKEN` comes only from the private environment file (mode
+0600) that systemd reads; the launcher exits 2 without it. The launcher and the worker never read
+`~/.bashrc`, never print the token and never run `claude login` or `claude logout`. The worker
+passes the token to each headless session in its environment and runs the sessions with their own
+`CLAUDE_CONFIG_DIR` (`~/.ticket-channel/claude-worker-home` by default), so the interactive
+`~/.claude`, its plugins and its stored login are not used.
 
 ## Cut over one VM at a time
 

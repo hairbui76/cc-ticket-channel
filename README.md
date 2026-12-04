@@ -163,9 +163,9 @@ Without a live switch the change is reported as applying on restart. The Gemini 
 
 ## Run a Claude worker (headless, one session per ticket)
 
-`ts/claude-worker.ts` runs each ticket in a fresh headless Claude Code session (`claude -p`) instead of one long interactive session. The `channel.py` watcher stays for the interactive coordinator. It connects like the Codex worker: client `claude-worker`, the same pin, exit codes 3 (reset) and 4 (pinned elsewhere).
+`ts/claude-worker.ts` runs each ticket in a fresh headless Claude Code session (`claude -p`) instead of one long interactive session. The `channel.py` watcher stays for the interactive coordinator. It connects like the Codex worker: client `claude-worker` (session kind `claude`, so the broker sends it stop events), the same pin, exit codes 3 (reset) and 4 (pinned elsewhere).
 
-**Start it** with the launcher `deploy/bin/ticket-claude-worker` (install it as `~/.local/bin/ticket-claude-worker`). It runs `bun run claude-worker` from `TICKET_REPO` (default `~/ctc-runtime`). It needs `TICKET_ACTOR`, `TICKET_BROKER`, `TICKET_TOKEN_FILE`, the project directory (argument 1, else `TICKET_CWD`) and `CLAUDE_CODE_OAUTH_TOKEN`, the existing login's token (or `ANTHROPIC_API_KEY`). It exits 2 when one is missing. The worker passes the token to its sessions and never reads, prints or changes it, and nothing logs in or out. The account label comes from `TICKET_ACCOUNT`, else `~/.ticket-channel/<actor>.account`.
+**Start it** with the launcher `deploy/bin/ticket-claude-worker` (install it as `~/.local/bin/ticket-claude-worker`), normally from `ticket-claude-worker@<actor>.service` (see [Fresh context per ticket](#fresh-context-per-ticket)). It has the same environment contract as `ticket-codex` and `ticket-gemini` (`TICKET_ACTOR`, `TICKET_BROKER`, `TICKET_TOKEN_FILE`, the project directory as argument 1 or `TICKET_CWD`, `TICKET_RUNTIME`, `TICKET_TIMEOUT`) and also requires `CLAUDE_CODE_OAUTH_TOKEN`, the existing login's token (or `ANTHROPIC_API_KEY`), from the private systemd environment file (mode 0600). It exits 2 when a value is missing or invalid, then runs `bun run claude-worker` in `TICKET_RUNTIME` with `exec`. The worker passes the token to its sessions and never reads, prints or changes it, and nothing logs in or out. The account label comes from `TICKET_ACCOUNT`, else `~/.ticket-channel/<actor>.account`.
 
 ```sh
 bun run claude-worker --actor worker2 --cwd ~/work [--timeout 1800] [--chat-idle 1800] [--stop-grace 5] \
@@ -176,9 +176,9 @@ bun run claude-worker --actor worker2 --cwd ~/work [--timeout 1800] [--chat-idle
 - **Per ticket:** each ticket starts `claude -p --input-format stream-json --output-format stream-json --verbose --session-id <new uuid> --dangerously-skip-permissions --agents <subagents> --strict-mcp-config`, with `--model` and `--effort` when the operator set them, in `--cwd`. The ticket body is the first message. The last turn's result is the ticket result, done or failed (`is_error` decides: a failed run can still say `subtype: "success"`).
 - **Chat during a ticket** is written to that session's stdin as another turn. The session exits once a result arrives with nothing queued.
 - **Chat while idle** starts a chat-only session that answers each message, kept until `--chat-idle` seconds pass without a message or a ticket starts. Its tokens have no ticket (chat/idle).
-- **Stop** (a stop event, or the broker's "Operator asks you to stop work on X" message) and **timeout** (`--timeout`, default 1800 s) cancel the session: SIGINT, SIGTERM after half of `--stop-grace`, then SIGKILL.
+- **Stop** (the broker's stop event) and **timeout** (`--timeout`, default 1800 s) cancel the session: SIGINT, SIGTERM after half of `--stop-grace`, then SIGKILL. An operator message is always chat, whatever its words.
 - **No orphans.** Every session leads its own process group, and the whole group is SIGKILLed when its ticket or chat ends, so nothing it started outlives it.
-- **Clean stop:** on SIGTERM or SIGINT the worker claims nothing more, cancels the running session, reports its ticket failed "worker stopped", calls `POST /v1/session/release` (best effort, 5 s) and exits 0.
+- **Clean stop:** on SIGTERM or SIGINT the worker claims nothing more, cancels the running session, reports its ticket failed "worker stopped", calls `POST /v1/session/release` (best effort, 5 s) and exits 0. The broker then closes the worker's socket; that close is not taken for a reset.
 - **Isolated from the interactive setup.** Sessions run with `CLAUDE_CONFIG_DIR` set to a worker-owned directory, by default `<state-dir>/claude-worker-home` (mode 0700, never `~/.claude`).
   - The worker writes its `settings.json` itself: only `"attribution": {"commit": "", "pr": ""}`, so commits carry no attribution lines.
   - No key is copied from the user's settings: no `enabledPlugins` (no plugin is installed there either), no `hooks`, no `statusLine`, no `permissions` (the sessions skip them) and no `env` (the worker's environment is passed as is).
@@ -209,6 +209,43 @@ bun run claude-worker --actor worker2 --cwd ~/work [--timeout 1800] [--chat-idle
 - `--strict-mcp-config` connects no plugin MCP servers ("This session runs with --strict-mcp-config, which connects no plugin servers"), but it does not turn off plugin hooks: hence the separate `CLAUDE_CONFIG_DIR`;
 - `CLAUDE_CODE_OAUTH_TOKEN` in the environment is used before any stored credentials (only `ANTHROPIC_API_KEY` comes first), so a fresh `CLAUDE_CONFIG_DIR` needs no `.credentials.json`;
 - `--forward-subagent-text` forwards subagent text and thinking blocks (with `--print` and stream-json); its per-message usage is not documented, so the worker relies on `modelUsage` instead.
+
+## Fresh context per ticket
+
+Every adapter runs each ticket in a new agent context and never reuses it for another ticket:
+
+| Adapter | Per ticket | Idle chat | Keep the old long-lived behaviour |
+| --- | --- | --- | --- |
+| Codex (`codex-worker`) | a new ephemeral thread in the one App Server | its own thread, kept 30 minutes or until a ticket starts | `--reuse-thread` (`--thread-file PATH`) |
+| ACP (`gemini-worker`) | a new `session/new` in the one agent process | its own session, kept 30 minutes or until a ticket starts | `--reuse-session` (`--session-file PATH`) |
+| Claude (`claude-worker`) | a new `claude -p` process with a new `--session-id` | its own `claude -p` process, kept `--chat-idle` seconds or until a ticket starts | none (always fresh) |
+
+Chat, steer and stop during a ticket go to that ticket's thread or session. Idle chat tokens are reported with `ticket_id: null` (chat/idle). The old `.thread` and `.session` files are ignored and removed unless a reuse flag is set.
+
+**Clean stop and release.** On SIGTERM or SIGINT every adapter stops claiming, cancels or kills the running ticket's agent (5 s grace, then SIGKILL of its process group), reports the ticket failed "worker stopped", calls `POST /v1/session/release` with its session headers (best effort, 5 s) and exits 0.
+- **Ownership:** the broker releases the actor's pin only if it belongs to the calling session (otherwise 409).
+- **Running tickets:** a ticket still running at that point is marked failed "worker stopped (session released)", as a pin reset does.
+- **Audit:** the broker writes `session_released` and answers `{released: true}`.
+- **Afterwards:** the released session can never pin again (409, even after a broker restart), but a new process pins without an operator reset.
+- **Notifications:** the worker stays quiet for notifications until it pins again.
+
+Exit codes 3 (reset) and 4 (pinned elsewhere) are unchanged; they do not release.
+
+**No orphans.** Per-ticket agent processes (each Claude session, and anything an adapter starts per ticket) run in their own process group and are killed and reaped when their ticket ends (done, failed, stopped, timeout) or the adapter exits. Long-lived App Server and ACP processes die with their adapter (on Linux the Codex App Server through `setpriv --pdeathsig`).
+
+**Subagents.** Model-config reports carry `subagents: [{role, model, effort}]` (at most 8). The broker stores them and shows them in `GET /api/model-config` and, read-only, in `list_workers` `model_config.subagents`:
+- **Claude:** `hard` (Opus, effort high) and `bulk` (Sonnet, effort high), passed to every session with `--agents`;
+- **Codex:** `multi_agent_v2` with the newest Sol at effort medium and the newest Terra at effort high, resolved from `model/list` at start; the main model is unchanged;
+- **ACP:** none.
+
+**systemd and launchers.** `deploy/systemd/` has `ticket-codex@.service`, `ticket-gemini@.service` and `ticket-claude-worker@.service`.
+- **Units:** `%i` is the actor. Each reads `%h/.config/ticket-channel/%i.env` and runs the matching launcher from `deploy/bin/` (installed in `~/.local/bin`). They have `Restart=on-failure`, `RestartPreventExitStatus=3 4`, `KillMode=mixed` and `TimeoutStopSec=30`, and log to the journal.
+- **Launchers:** each checks its environment (exit 2 when a value is missing), changes into `TICKET_RUNTIME` and `exec`s Bun, so the adapter receives SIGTERM itself.
+- **Runbook:** [deploy/systemd/README.md](deploy/systemd/README.md) covers `loginctl enable-linger`, the environment files and the tmux-to-systemd cutover, one VM at a time. The operator does the cutover and any pin resets.
+
+**Migration 9.**
+- The pin kind `claude` joins `channel`, `codex`, `gemini` and `mcp`.
+- A new table, `released_sessions` (actor, session_id, released_at, stopped), records released sessions so they cannot pin again; `stopped` marks the current clean stop for notifications.
 
 ## Plan usage on the dashboard
 

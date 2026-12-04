@@ -789,4 +789,67 @@ Declared and streamed bodies are subject to the same limit.
 | `POST /oauth/token`, `POST /oauth/revoke` | Form fields with broker-issued codes, tokens and credentials, a registered redirect and up to 128 PKCE verifier characters | 128 KiB |
 
 Dashboard sign-out, ticket acknowledgement, session reset, usage refresh, Telegram pairing,
-test notification and deletion routes act on the path or session. They take no payload.
+test notification and deletion routes act on the path or session. They take no payload. So does
+`POST /v1/session/release`, which acts on the calling session's headers.
+
+## 11. Fresh context per ticket, clean stop and subagents (Goal 7, migration 9)
+
+**Fresh context.** Every ticket runs in a new agent context that is never reused for another ticket:
+- **Codex:** a new ephemeral thread in the adapter's one App Server.
+- **ACP:** a new `session/new` in the adapter's one agent process.
+- **Claude** (`claude-worker`): a new `claude -p` process with a new `--session-id`.
+
+Chat, steer and stop during a ticket go to that ticket's thread or session. Chat while idle starts a
+fresh chat-only thread or session, kept for follow-up chat until 30 minutes idle or until a ticket
+starts, then dropped; its tokens carry `ticket_id: null`. The old `.thread` and `.session` files are
+ignored and removed. `--reuse-thread` (Codex) and `--reuse-session` (ACP) keep the old long-lived
+behaviour; both default off. The Claude worker has no reuse mode.
+
+**Client kind `claude-worker`.** `X-Ticket-Client: claude-worker` pins with session kind `claude`. Like `codex-worker` and `gemini-worker` it is autonomous:
+- a dashboard stop sends it `{kind: "stop", ticket_id, message_id: null}`, not an operator message;
+- it may steer, so operator chat during a ticket goes into that ticket's session.
+
+**`POST /v1/session/release`.** Same bearer, `X-Ticket-Session` and pin rules as the other /v1 routes; no body.
+- It releases the actor's pin only if the pin is this session (otherwise 409).
+- In the same transaction, the actor's running tickets are marked failed "worker stopped (session released)" with `finished` events and result pushes, as a reset does.
+- It records the session in `released_sessions` and writes the audit event `session_released` `{actor, session_id_short, failed_tickets}`.
+- It closes that session's WebSocket (close code 4000) and answers `{released: true}`.
+- Afterwards the released session ID is refused (409 "session ended") on every route, even after a broker restart. Another session ID pins normally, without an operator reset.
+- Until a new session pins the actor, the notifier leaves it out, so a clean stop raises no offline notice.
+
+**Clean stop (adapters).** On SIGTERM or SIGINT an adapter:
+1. stops claiming;
+2. cancels or kills the running ticket's agent child (5 s grace, then SIGKILL of its process group);
+3. reports the ticket failed "worker stopped" itself;
+4. calls the release (best effort, 5 s);
+5. exits 0.
+
+Exit codes 3 (reset) and 4 (pinned elsewhere) are unchanged, and those paths do not release. The 4000 close that follows the adapter's own release is not a reset.
+
+**No orphans.** A per-ticket agent process, and any child an adapter spawns per ticket, runs in its
+own process group and is killed and reaped when its ticket ends (done, failed, stopped, timeout) or
+the adapter exits. Long-lived App Server and ACP processes die with the adapter.
+
+**Subagents.** `POST /v1/model-config` takes an optional `subagents: [{role, model, effort}]`:
+- **Limits:** at most 8 entries; `role` is 1..40 printable characters, `model` a model text, and `effort` a model text or null.
+- **Where it shows:** the broker stores the report and returns `subagents` in `GET /api/model-config` and, read-only, in `list_workers` `model_config.subagents` (empty when none was reported).
+- **Claude:** `hard` (opus, high) and `bulk` (sonnet, high).
+- **Codex:** the newest Sol at effort medium and the newest Terra at effort high, resolved from `model/list`.
+
+**Claude worker isolation.** Each session gets `CLAUDE_CONFIG_DIR` set to a worker-owned directory (0700). The worker writes its `settings.json` itself: only `attribution` (empty), and no key copied from the user's settings. Sessions also get:
+- `--strict-mcp-config`, which connects no MCP server, plugin servers included;
+- no `TICKET_*` variable;
+- `CLAUDE_CODE_OAUTH_TOKEN` from the launcher's environment, taken before any stored login.
+
+**Tokens.** Claude sessions report one event per finished main-session message (`<session>:<message id>`). At the session's end they add the rest of `result.modelUsage` per model as `<session>:rest:<model>` (subagents and auxiliary calls), clamped at zero, so nothing is counted twice.
+
+**systemd.** User units `ticket-codex@.service`, `ticket-gemini@.service` and `ticket-claude-worker@.service`:
+- `%i` is the actor, with `EnvironmentFile=%h/.config/ticket-channel/%i.env`;
+- `ExecStart` is the launcher in `~/.local/bin` with `${TICKET_CWD}`;
+- `Restart=on-failure`, `RestartPreventExitStatus=3 4`, `KillMode=mixed`, `TimeoutStopSec=30`, with logs to the journal.
+
+The launchers (`deploy/bin/`) need `TICKET_ACTOR`, `TICKET_BROKER`, `TICKET_TOKEN_FILE` and the project directory (argument 1 or `TICKET_CWD`); the Claude launcher also needs `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`. Each exits 2 when a value is missing, and otherwise `exec`s Bun in `TICKET_RUNTIME` (default `~/ctc-runtime`). The runbook (`deploy/systemd/README.md`) covers `loginctl enable-linger` and the tmux-to-systemd cutover.
+
+**Migration 9.**
+- `actor_sessions.kind` also allows `claude`.
+- New table `released_sessions(actor, session_id, released_at, stopped)`, primary key (actor, session_id), with a unique index on actor where `stopped`.
