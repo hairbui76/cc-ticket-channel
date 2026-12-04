@@ -1,11 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, preflight, sandboxArgs, sandboxEnabled, sandboxLayout,
-  selfCheck, sessionEnvAllow, type SandboxPaths,
+  CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, describeSandbox, preflight, removeStaleCanaries, sandboxArgs,
+  sandboxEnabled, sandboxLayout, selfCheck, sessionEnvAllow, type SandboxPaths,
 } from "./claude-sandbox";
 import { ProcTree } from "./proc-tree";
 
@@ -247,13 +247,20 @@ describe("sessionEnvAllow", () => {
 });
 
 describe("sandboxEnabled", () => {
-  test("on by default; off with --no-sandbox or TICKET_CLAUDE_SANDBOX=off; other values refused", () => {
-    expect(sandboxEnabled({}, {})).toBe(true);
-    expect(sandboxEnabled({}, { TICKET_CLAUDE_SANDBOX: "on" })).toBe(true);
-    expect(sandboxEnabled({}, { TICKET_CLAUDE_SANDBOX: "off" })).toBe(false);
-    expect(sandboxEnabled({ "no-sandbox": true }, { TICKET_CLAUDE_SANDBOX: "on" })).toBe(false);
+  test("on by default; off with --no-sandbox or TICKET_CLAUDE_SANDBOX=off, naming the switch; other values refused", () => {
+    expect(sandboxEnabled({}, {})).toEqual({ enabled: true });
+    expect(sandboxEnabled({}, { TICKET_CLAUDE_SANDBOX: " on " })).toEqual({ enabled: true });
+    expect(sandboxEnabled({}, { TICKET_CLAUDE_SANDBOX: "off" })).toEqual({ enabled: false, by: "env" });
+    expect(sandboxEnabled({ "no-sandbox": true }, { TICKET_CLAUDE_SANDBOX: "on" })).toEqual({ enabled: false, by: "flag" });
+    expect(sandboxEnabled({ "no-sandbox": true }, { TICKET_CLAUDE_SANDBOX: "off" })).toEqual({ enabled: false, by: "flag" });
     expect(() => sandboxEnabled({}, { TICKET_CLAUDE_SANDBOX: "maybe-secret" })).toThrow("TICKET_CLAUDE_SANDBOX must be on or off");
     expect(EXIT_SANDBOX_UNAVAILABLE).toBe(5);
+  });
+
+  test("describeSandbox names the switch that turned the sandbox off", () => {
+    expect(describeSandbox({ enabled: false, by: "flag" })).toBe("Claude sandbox: off (--no-sandbox); sessions see the whole home directory");
+    expect(describeSandbox({ enabled: false, by: "env" })).toBe("Claude sandbox: off (TICKET_CLAUDE_SANDBOX=off); sessions see the whole home directory");
+    expect(describeSandbox({ enabled: true })).toBe("Claude sandbox: bwrap");
   });
 });
 
@@ -351,6 +358,88 @@ describe("preflight", () => {
     } finally {
       chmodSync(locked, 0o700);
     }
+  });
+});
+
+/** Whether this process can give a file away (root only): then the foreign-owner case runs for real. */
+const canChown = (() => {
+  const probe = join(fixture, "chown-probe");
+  writeFileSync(probe, "");
+  try { chownSync(probe, 65534, 65534); return true; } catch { return false; } finally { rmSync(probe, { force: true }); }
+})();
+
+describe("stale canaries", () => {
+  const uid = process.getuid!();
+
+  /** A dir with stale canaries and the entries the sweep must leave alone. */
+  function staleDir(name: string) {
+    const dir = join(fixture, name);
+    mkdirSync(dir, { recursive: true });
+    const target = join(fixture, `${name}-target`);
+    writeFileSync(target, "target\n");
+    mkdirSync(join(fixture, `${name}-target-dir`));
+    const stale = {
+      file: join(dir, `${CANARY_PREFIX}0123456789abcdef-d`),
+      emptyDir: join(dir, `${CANARY_PREFIX}fedcba9876543210-w`),
+    };
+    writeFileSync(stale.file, "0123456789abcdef0123456789abcdef\n", { mode: 0o600 });
+    mkdirSync(stale.emptyDir);
+    const kept = {
+      similar: [".sbx-canary-0123456789abcdef-d", ".ticket-sandbox-canary", ".ticket-sandbox-canaryx-1", "ticket-sandbox-canary-1", "x.ticket-sandbox-canary-1"]
+        .map(entry => join(dir, entry)),
+      link: join(dir, `${CANARY_PREFIX}link-f`),
+      dirLink: join(dir, `${CANARY_PREFIX}link-d`),
+      fullDir: join(dir, `${CANARY_PREFIX}full-d`),
+    };
+    for (const path of kept.similar) writeFileSync(path, "not a canary\n");
+    symlinkSync(target, kept.link);
+    symlinkSync(join(fixture, `${name}-target-dir`), kept.dirLink);
+    mkdirSync(kept.fullDir);
+    writeFileSync(join(kept.fullDir, "inside"), "inside\n");
+    return { dir, target, stale, kept };
+  }
+
+  test("removes prefixed files and empty dirs it owns; leaves similar names, symlinks and non-empty dirs", () => {
+    const { dir, target, stale, kept } = staleDir("stale");
+    expect(removeStaleCanaries([dir, join(fixture, "stale-missing")]).sort()).toEqual([stale.emptyDir, stale.file].sort());
+    for (const path of Object.values(stale)) expect(existsSync(path)).toBe(false);
+    for (const path of kept.similar) expect(readFileSync(path, "utf8")).toBe("not a canary\n");
+    // The symlinks stay, and so do their targets.
+    expect(lstatSync(kept.link).isSymbolicLink()).toBe(true);
+    expect(lstatSync(kept.dirLink).isSymbolicLink()).toBe(true);
+    expect(readFileSync(target, "utf8")).toBe("target\n");
+    expect(existsSync(join(fixture, "stale-target-dir"))).toBe(true);
+    expect(readFileSync(join(kept.fullDir, "inside"), "utf8")).toBe("inside\n");
+  });
+
+  test("leaves canaries owned by another uid", () => {
+    const { dir, stale } = staleDir("stale-foreign");
+    // Every entry here is ours, so for another uid nothing is ours to remove.
+    expect(removeStaleCanaries([dir], uid + 1)).toEqual([]);
+    for (const path of Object.values(stale)) expect(existsSync(path)).toBe(true);
+  });
+
+  test.skipIf(!canChown)("leaves a prefixed file that really belongs to someone else", () => {
+    const { dir, stale } = staleDir("stale-chown");
+    chownSync(stale.file, 65534, 65534);
+    expect(removeStaleCanaries([dir])).toEqual([stale.emptyDir]);
+    expect(existsSync(stale.file)).toBe(true);
+  });
+
+  test("the self-check removes stale canaries in every canary location before it places new ones", () => {
+    const { home, claudeHome, cwd, paths } = fakeHome("stale-check");
+    const dirs = [join(home, ".gnupg"), join(home, ".ssh"), home, cwd, claudeHome, join(home, ".local")];
+    const stale = dirs.map(dir => join(dir, `${CANARY_PREFIX}0123456789abcdef-x`));
+    for (const path of stale) writeFileSync(path, "stale\n");
+    const similar = join(home, ".gnupg", ".sbx-canary-0123456789abcdef-x");
+    writeFileSync(similar, "old prefix\n");
+    const fake = fakeBwrap("stale-check", "exit 1");
+    expect(selfCheck({ ...paths, bwrap: fake.path }).ok).toBe(false);
+    for (const path of stale) expect(existsSync(path)).toBe(false);
+    expect(existsSync(similar)).toBe(true);
+    // The run's own canaries are new names, and they are gone too.
+    expect(canaryPaths(fake.argv()).some(path => stale.includes(path))).toBe(false);
+    expect(canariesUnder(home)).toEqual([]);
   });
 });
 

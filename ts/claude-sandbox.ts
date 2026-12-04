@@ -12,10 +12,11 @@
 // namespaces); bwrap works only with the AppArmor profile /etc/apparmor.d/bwrap (see
 // deploy/systemd/README.md). preflight() checks the real sandbox before the worker takes tickets, with
 // canary files it creates and removes itself (selfCheck): it never opens, reads or lists a real secret
-// (the layout only lists the names in HOME, to find ~/.claude.json*).
+// (the layout only lists the names in HOME, to find ~/.claude.json*, and the stale-canary sweep only
+// the names in the canary directories, keeping those with CANARY_PREFIX).
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, constants, existsSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
 /** The worker exits with this status when the sandbox is required but does not work (not retried by systemd). */
@@ -207,22 +208,26 @@ export function sessionEnvAllow(env: Record<string, string | undefined>, claudeH
 export const sandboxOptions = { "no-sandbox": { type: "boolean" } } as const;
 export const SANDBOX_USAGE = "[--no-sandbox]";
 
+/** Whether sessions run in the sandbox and, when not, which switch turned it off. */
+export type SandboxSwitch = { enabled: true } | { enabled: false; by: "flag" | "env" };
+
 /**
- * Whether sessions run in the sandbox: on unless --no-sandbox or TICKET_CLAUDE_SANDBOX=off.
- * Throws on another TICKET_CLAUDE_SANDBOX value; the message never repeats it.
+ * Whether sessions run in the sandbox: on unless --no-sandbox (by "flag", checked first) or
+ * TICKET_CLAUDE_SANDBOX=off (by "env"). Throws on another TICKET_CLAUDE_SANDBOX value; the message
+ * never repeats it.
  */
-export function sandboxEnabled(values: { "no-sandbox"?: boolean }, env: Record<string, string | undefined> = process.env): boolean {
-  if (values["no-sandbox"]) return false;
+export function sandboxEnabled(values: { "no-sandbox"?: boolean }, env: Record<string, string | undefined> = process.env): SandboxSwitch {
+  if (values["no-sandbox"]) return { enabled: false, by: "flag" };
   const value = (env.TICKET_CLAUDE_SANDBOX ?? "").trim();
-  if (value === "" || value === "on") return true;
-  if (value === "off") return false;
+  if (value === "" || value === "on") return { enabled: true };
+  if (value === "off") return { enabled: false, by: "env" };
   throw new Error("TICKET_CLAUDE_SANDBOX must be on or off");
 }
 
 export type SandboxCheck = { ok: true } | { ok: false; reason: string };
 
 /** The prefix of every canary file the self-check creates (and removes again). */
-export const CANARY_PREFIX = ".sbx-canary-";
+export const CANARY_PREFIX = ".ticket-sandbox-canary-";
 
 /**
  * One probe check, run inside the sandbox. Every path a check names is a canary of this run, never a
@@ -266,6 +271,46 @@ function bwrapMissing(bwrap: string): string | undefined {
 function systemTmpDirs(): string[] {
   const uid = process.getuid?.();
   return ["/tmp", "/var/tmp", "/dev/shm", ...(uid === undefined ? [] : [`/run/user/${uid}`])].filter(isDir);
+}
+
+/**
+ * Every directory a self-check puts a canary in (or lets the probe create one in): the hidden
+ * directories, the system tmp dirs, the directories of the hidden files, the working directory, the
+ * config dir and the read-only directories.
+ */
+function canaryDirs(layout: SandboxLayout): string[] {
+  return unique([
+    ...layout.maskedDirs, ...systemTmpDirs(), ...layout.maskedFiles.map(file => dirname(file)),
+    layout.cwd, layout.claudeHome, ...layout.readOnly.filter(isDir),
+  ]);
+}
+
+/**
+ * Delete the canaries an earlier self-check left behind (a worker killed mid-check). In each dir it
+ * reads the entry NAMES only and keeps those that start with CANARY_PREFIX; of those it lstats each
+ * (never following a symlink) and removes only a regular file or an empty directory owned by uid.
+ * Nothing else is opened or stat'ed. Best effort: an entry it cannot remove stays. Returns the
+ * removed paths.
+ */
+export function removeStaleCanaries(dirs: string[], uid: number | undefined = process.getuid?.()): string[] {
+  const removed: string[] = [];
+  if (uid === undefined) return removed;
+  for (const dir of dirs) {
+    let names: string[];
+    try { names = readdirSync(dir); } catch { continue; }
+    for (const name of names.filter(entry => entry.startsWith(CANARY_PREFIX))) {
+      const path = join(dir, name);
+      try {
+        const stat = lstatSync(path);
+        if (stat.uid !== uid) continue;
+        if (stat.isFile()) unlinkSync(path);
+        else if (stat.isDirectory()) rmdirSync(path); // fails on a non-empty directory: left alone
+        else continue;
+        removed.push(path);
+      } catch { /* gone, not empty or not ours to remove: left as it is */ }
+    }
+  }
+  return removed;
 }
 
 /**
@@ -368,11 +413,13 @@ function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<st
 }
 
 /**
- * Prove the real sandbox with canaries only: the check creates a file with a random name in every
+ * Prove the real sandbox with canaries only: the check first deletes the stale canaries of an earlier
+ * run that was killed (removeStaleCanaries: names with CANARY_PREFIX only), then creates a file with a random name in every
  * hidden directory, next to every hidden file (masked like it), in the system tmp dirs, the working
  * directory and the config dir, runs the sandbox around a probe that tests those canaries (by exit codes
  * only), the filtered environment and the worker's absence from /proc, and removes every canary again
- * in a finally block, also when a step fails. It never opens, reads or lists any other path. Returns ok
+ * in a finally block, also when a step fails. It never opens or reads any other path, and lists only
+ * the names in the canary directories (and in HOME, for ~/.claude.json*). Returns ok
  * or the reasons.
  */
 export function selfCheck(paths: SandboxPaths, env: Record<string, string | undefined> = process.env): SandboxCheck {
@@ -382,6 +429,7 @@ export function selfCheck(paths: SandboxPaths, env: Record<string, string | unde
   } catch (error) {
     return { ok: false, reason: (error as Error).message };
   }
+  removeStaleCanaries(canaryDirs(layout));
   const canaries = new Canaries();
   let result: SandboxCheck;
   let left: string[] = [];
@@ -407,8 +455,10 @@ export function preflight(paths: SandboxPaths, env: Record<string, string | unde
 }
 
 /** One line for the start log: paths only, never an environment value. */
-export function describeSandbox(enabled: boolean, paths?: SandboxPaths): string {
-  if (!enabled) return "Claude sandbox: off (--no-sandbox or TICKET_CLAUDE_SANDBOX=off); sessions see the whole home directory";
+export function describeSandbox(state: SandboxSwitch, paths?: SandboxPaths): string {
+  if (!state.enabled) {
+    return `Claude sandbox: off (${state.by === "flag" ? "--no-sandbox" : "TICKET_CLAUDE_SANDBOX=off"}); sessions see the whole home directory`;
+  }
   const layout = paths ? sandboxLayout(paths) : undefined;
   return `Claude sandbox: bwrap${layout ? `, ${layout.maskedDirs.length + layout.maskedFiles.length} paths hidden, config dir ${layout.claudeHome}` : ""}`;
 }
