@@ -95,8 +95,9 @@ this order.
      `ticket-claude-worker@`). The release frees the pin, and the new process pins a fresh session
      without an operator reset.
    - **Check:** the worker card is online again within seconds. This first restart is stopped by
-     the **old** adapter, which releases with no reason, so the card shows it briefly as offline
-     (History: "released its session", no suffix), not as Stopped. That is expected. Because the
+     the **old** adapter, which releases with no reason. The broker counts that as a crash, so the
+     card shows it briefly as offline, not as Stopped, and History says "released its session
+     (crash, offline)". That is expected. Because the
      worker is idle and back within the threshold, no `worker_offline` notice is sent. From now on
      a restart shows "Stopped (session released)" briefly, and History says "(clean stop)".
 4. **Post-checks** with throwaway ticket IDs:
