@@ -22,7 +22,7 @@
 // "answer"} pushes and question_delivered. ACP cannot add input to a running prompt, so an answer that comes after
 // its wait while the ticket still runs is queued like operator chat and sent as the next prompt of the same
 // session ("Late answer from master (question N): ...", reported late once the agent took that prompt: its first
-// turn update or its answer); one that cannot be sent any more (the ticket ended, was stopped or timed out first) or
+// turn update or its answer, not a "cancelled" answer without an update); one that cannot be sent any more (the ticket ended, was stopped or timed out first) or
 // that the agent refused is attached, and one that check_answer returned first (live) is dropped from the queue.
 // The bridge's job ends when the ticket ends, stops or times out; its close drops any relay connection still open
 // after a 1 s grace. Idle chat sessions get no relay.
@@ -902,8 +902,9 @@ export class GeminiSession {
       const request = conn.request<Json>("session/prompt", { sessionId: sid, prompt: [{ type: "text", text }] });
       timeoutTimer = setTimeout(() => cancel(this.options.cancelGrace, true), timeoutMs);
       const result = await Promise.race([
-        // The agent's own answer (any stop reason) means it took the prompt; an error answer does not.
-        request.then(value => { accepted(); return value; }, (error): Json => {
+        // The agent's own answer means it took the prompt; an error answer does not, nor does "cancelled" without
+        // any update for the prompt (an update already called accepted).
+        request.then(value => { if (value?.stopReason !== "cancelled") accepted(); return value; }, (error): Json => {
           if (cancelDeadline === Infinity) throw error;
           return { stopReason: "cancelled" };
         }),
@@ -1522,7 +1523,7 @@ export class Worker {
             while (result.usable && job.chats.length && !job.stop && !job.stopping && !job.ended && Date.now() < job.deadline) {
               const next = job.chats.shift()!;
               if (next.kind === "answer") {
-                // Late once the agent took the prompt (its first turn update or its answer); attached when it did not.
+                // Late once the agent took the prompt (its first turn update or its answer, unless that is "cancelled"); attached when it did not.
                 report(`Sending master's late answer as the next prompt of ticket ${id}`);
                 result = await this.runPrompt(job, ticketSessionId, next.text, id, () => next.sent(true));
                 next.sent(false);

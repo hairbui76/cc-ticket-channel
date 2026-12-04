@@ -3,7 +3,8 @@
 // and the History and timeline text of question_asked, question_answered, question_closed,
 // question_delivered and a claimed event's model_dropped. app.js mounts it at the hooks marked
 // "g12 questions". The list and the detail never wait for the questions: load and loadOpen say
-// whether what they show changed, and app.js redraws then.
+// whether what they show changed, and app.js redraws then: the list, or only the detail's Questions
+// section, in place (refreshSection), never the rest of the detail and its message composer.
 //
 // A question's body is the worker's output and an answer is free text: both are only ever set as
 // text (h's text prop, textContent), never parsed as HTML. The API is /api/questions (read) and
@@ -129,6 +130,9 @@ export function overviewText(count) {
     detail: n === 1 ? "A worker waits for an answer. Open its ticket to answer." : "Workers wait for answers. Open their tickets to answer." };
 }
 
+/** The ticket detail's Questions section (its element ID). */
+const SECTION = "detail-questions-section";
+
 export function createQuestionsUI(ctx) {
   const { h, api, toast, timeElement } = ctx;
   const name = naming(ctx.name);
@@ -141,29 +145,31 @@ export function createQuestionsUI(ctx) {
   /** question ID → the inline error shown under its answer box. */
   const errors = new Map();
   const busy = new Set();
-  /** Request order: a response older than one already applied is dropped (overlapping refreshes). */
+  /**
+   * Request order (overlapping refreshes): only the newest request's response is applied; an older one that
+   * answers while a newer one is in flight is dropped, and a failed one leaves what is shown.
+   */
   let requests = 0;
-  const appliedTicket = new Map();
-  let appliedOpen = 0;
+  const latestTicket = new Map();
+  let latestOpen = 0;
 
-  /** Load a ticket's questions: true when they changed (the detail needs a redraw); an older response is dropped. */
+  /** Load a ticket's questions: true when they changed (its Questions section needs a redraw). No questions is no change. */
   async function load(ticket) {
     const request = ++requests;
+    latestTicket.set(ticket, request);
     const data = await api(`/api/questions?ticket=${encodeURIComponent(ticket)}`);
-    if (request < (appliedTicket.get(ticket) ?? 0)) return false;
-    appliedTicket.set(ticket, request);
+    if (latestTicket.get(ticket) !== request) return false;
     const next = Array.isArray(data?.questions) ? data.questions : [];
-    const changed = !byTicket.has(ticket) || JSON.stringify(byTicket.get(ticket)) !== JSON.stringify(next);
+    const changed = JSON.stringify(byTicket.get(ticket) ?? []) !== JSON.stringify(next);
     byTicket.set(ticket, next);
     return changed;
   }
 
   /** Load the open questions (the list chips): true when they changed (the list needs a redraw). */
   async function loadOpen() {
-    const request = ++requests;
+    const request = latestOpen = ++requests;
     const data = await api("/api/questions?status=open");
-    if (request < appliedOpen) return false;
-    appliedOpen = request;
+    if (latestOpen !== request) return false;
     const next = new Map((data?.questions ?? []).map(q => [q.ticket_id, q]));
     const changed = JSON.stringify([...next]) !== JSON.stringify([...open]);
     open = next;
@@ -175,7 +181,7 @@ export function createQuestionsUI(ctx) {
     const built = answerBody(textarea.value);
     if (built.error) {
       errors.set(q.id, built.error);
-      ctx.rerender();
+      ctx.rerender(q.ticket_id);
       return;
     }
     busy.add(q.id);
@@ -190,7 +196,7 @@ export function createQuestionsUI(ctx) {
     } catch (error) {
       busy.delete(q.id);
       errors.set(q.id, answerError(error));
-      ctx.rerender();
+      ctx.rerender(q.ticket_id);
     }
   }
 
@@ -235,18 +241,45 @@ export function createQuestionsUI(ctx) {
       q.status === "open" ? answerForm(q) : null);
   }
 
+  /** The ticket detail's Questions section; empty and hidden while the ticket has none (the slot refreshSection fills). */
+  function detailSection(ticket) {
+    const questions = byTicket.get(ticket.id) ?? [];
+    const openCount = questions.filter(q => q.status === "open").length;
+    return h("section", { id: SECTION, class: "questions", hidden: !questions.length,
+      "aria-labelledby": questions.length ? "detail-questions" : undefined, dataset: { ticket: ticket.id } },
+    questions.length ? [
+      h("h4", { id: "detail-questions", text: openCount ? `Questions · ${openCount} open` : "Questions" }),
+      h("ol", { class: "question-list" }, questions.map(questionItem))] : []);
+  }
+
+  /** Keep a focused answer box (and its caret) across a redraw of the detail or of its Questions section. */
+  function keepFocus() {
+    const active = globalThis.document?.activeElement;
+    if (!active?.id?.startsWith("question-answer-")) return () => {};
+    const { id, selectionStart, selectionEnd } = active;
+    return () => {
+      const next = globalThis.document.getElementById(id);
+      if (!next || next === active) return;
+      next.focus({ preventScroll: true });
+      try { next.setSelectionRange(selectionStart, selectionEnd); } catch { /* not a text field */ }
+    };
+  }
+
   return {
-    load, loadOpen,
+    load, loadOpen, detailSection, keepFocus,
     /** The cached questions of a ticket (after load). */
     questionsOf: ticket => byTicket.get(ticket) ?? null,
-    /** The ticket detail's Questions section, or null when the ticket has none. */
-    detailSection(ticket) {
-      const questions = byTicket.get(ticket.id);
-      if (!questions?.length) return null;
-      const openCount = questions.filter(q => q.status === "open").length;
-      return h("section", { class: "questions", "aria-labelledby": "detail-questions" },
-        h("h4", { id: "detail-questions", text: openCount ? `Questions · ${openCount} open` : "Questions" }),
-        h("ol", { class: "question-list" }, questions.map(questionItem)));
+    /**
+     * Draw the shown ticket's Questions section again, in place: nothing else of the detail (the message composer,
+     * its text, focus and a pending send) is touched. False when that ticket's section is not on the page.
+     */
+    refreshSection(ticket) {
+      const current = globalThis.document?.getElementById(SECTION);
+      if (current?.dataset?.ticket !== ticket) return false;
+      const refocus = keepFocus();
+      current.replaceWith(detailSection({ id: ticket }));
+      refocus();
+      return true;
     },
     /** The ticket list's chip for a ticket with an open question, or null. */
     listChip(ticket) {
@@ -267,17 +300,5 @@ export function createQuestionsUI(ctx) {
     },
     eventText: event => questionEventText(event, name),
     droppedText,
-    /** Keep a focused answer box (and its caret) across a re-render of the detail. */
-    keepFocus() {
-      const active = globalThis.document?.activeElement;
-      if (!active?.id?.startsWith("question-answer-")) return () => {};
-      const { id, selectionStart, selectionEnd } = active;
-      return () => {
-        const next = globalThis.document.getElementById(id);
-        if (!next || next === active) return;
-        next.focus({ preventScroll: true });
-        try { next.setSelectionRange(selectionStart, selectionEnd); } catch { /* not a text field */ }
-      };
-    },
   };
 }

@@ -126,11 +126,13 @@ describe("the Questions section", () => {
     expect(find(items[0], n => n.class === "question-reply")).toBeUndefined();
   });
 
-  test("no questions, no section; the helpers", async () => {
+  test("no questions, an empty hidden section (the slot new questions fill in place); the helpers", async () => {
     const { ui } = makeUI([]);
     await ui.load("fix-1");
-    expect(ui.detailSection({ id: "fix-1" })).toBeNull();
-    expect(ui.detailSection({ id: "never-loaded" })).toBeNull();
+    for (const id of ["fix-1", "never-loaded"]) {
+      expect(ui.detailSection({ id })).toEqual({ tag: "section", id: "detail-questions-section", class: "questions", hidden: true,
+        "aria-labelledby": undefined, dataset: { ticket: id }, children: [] });
+    }
     expect(deliveredText(q({ status: "answered", delivered_how: "attached" }))).toBe(DELIVERED.attached);
     expect(deliveredText(q({ status: "answered", delivered_how: "late" }))).toBe("Delivered late, after the worker stopped waiting");
     expect(deliveredText(q())).toBe("");
@@ -299,19 +301,22 @@ describe("app.js: a slow or failed questions request never holds or breaks the t
     const { api, ui, pending } = slowQuestions();
     const state: any = { tickets: { selected: "fix-1", detail: null } };
     const sections: (unknown | null)[] = [];
-    const renderDetail = () => sections.push(state.tickets.detail ? (ui.detailSection(state.tickets.detail.ticket) ? "Questions" : "none") : "loading");
+    const shown = () => (ui.detailSection(state.tickets.detail.ticket).hidden ? "none" : "Questions");
+    const renderDetail = () => sections.push(state.tickets.detail ? `detail: ${shown()}` : "loading");
+    // The questions redraw only their own section, in place (never the whole detail, its message composer included).
+    const view = { ...ui, refreshSection: (id: string) => sections.push(`section ${id}: ${shown()}`) };
     const toasts: string[] = [];
     const loadDetail = appFunction("let detailRequest = 0;", "function timelineItems(", ["api", "questionsUI", "state", "adminUI", "toast", "go",
-      "renderDetail", "renderTickets"], "loadDetail")(api, ui, state, { onDetail() {} }, (text: string) => toasts.push(text), () => {}, renderDetail, () => {});
+      "renderDetail", "renderTickets"], "loadDetail")(api, view, state, { onDetail() {} }, (text: string) => toasts.push(text), () => {}, renderDetail, () => {});
     expect(await within(loadDetail("fix-1"))).toBe("settled");
     expect(state.tickets.detail.ticket).toEqual(ticket);
-    expect(sections).toEqual(["none"]);
+    expect(sections).toEqual(["detail: none"]);
     pending.find(p => p.path === "/api/questions?ticket=fix-1")!.reply.resolve({ questions: [q()] });
     await Bun.sleep(10);
-    expect(sections).toEqual(["none", "Questions"]);
+    expect(sections).toEqual(["detail: none", "section fix-1: Questions"]);
     // A refresh whose questions fail keeps the detail (and the last questions); nothing throws.
     expect(await within(loadDetail("fix-1"))).toBe("settled");
-    expect(sections).toEqual(["none", "Questions", "Questions"]);
+    expect(sections).toEqual(["detail: none", "section fix-1: Questions", "detail: Questions"]);
     pending.at(-1)!.reply.reject(new Error("Service unavailable"));
     await Bun.sleep(10);
     expect(sections).toHaveLength(3);
@@ -329,8 +334,9 @@ describe("app.js: a slow or failed questions request never holds or breaks the t
     const state: any = { tickets: { selected: "fix-1", detail: null } };
     const shown: string[] = [];
     const renderDetail = () => shown.push(ui.questionsOf("fix-1")?.[0]?.delivered_how ?? "none");
+    const view = { ...ui, refreshSection: renderDetail };
     const loadDetail = appFunction("let detailRequest = 0;", "function timelineItems(", ["api", "questionsUI", "state", "adminUI", "toast", "go",
-      "renderDetail", "renderTickets"], "loadDetail")(api, ui, state, { onDetail() {} }, () => {}, () => {}, renderDetail, () => {});
+      "renderDetail", "renderTickets"], "loadDetail")(api, view, state, { onDetail() {} }, () => {}, () => {}, renderDetail, () => {});
     const answered = q({ status: "answered", answer: "Yes", answered_by: "operator", answered_at: asked });
     await loadDetail("fix-1");
     pending[0].reply.resolve({ questions: [answered] });
@@ -357,6 +363,179 @@ describe("app.js: a slow or failed questions request never holds or breaks the t
     await Bun.sleep(10);
     expect(shown.at(-1)).toBe("late");
     expect(ui.questionsOf("fix-1")[0].delivered_how).toBe("late");
+  });
+
+  test("the questions never redraw the detail: a message being sent keeps its composer, text, focus and disabled Send", async () => {
+    const { api, ui, pending } = slowQuestions();
+    const state: any = { tickets: { selected: "fix-1", detail: null, drafts: {} }, me: { actor: "A" } };
+    // renderDetail as app.js's: a new composer (the draft as its text, Send enabled, not focused) and the Questions section.
+    let composer: any = null;
+    let renders = 0;
+    const renderDetail = () => {
+      renders++;
+      composer = { textarea: { value: state.tickets.drafts["fix-1"] ?? "", focused: false, focus() { this.focused = true; } }, send: { disabled: false } };
+    };
+    const refreshed: string[] = [];
+    const view = { ...ui, refreshSection: (id: string) => refreshed.push(id) };
+    const loadDetail = appFunction("let detailRequest = 0;", "function timelineItems(", ["api", "questionsUI", "state", "adminUI", "toast", "go",
+      "renderDetail", "renderTickets"], "loadDetail")(api, view, state, { onDetail() {} }, () => {}, () => {}, renderDetail, () => {});
+    const post = deferred<void>();
+    const toasts: string[] = [];
+    const sendTicketMessage = appFunction("async function sendTicketMessage(", "// ------------------------------------------------------------------ new ticket",
+      ["postMessage", "state", "toast", "name", "fail"], "sendTicketMessage")(() => post.promise, state, (text: string) => toasts.push(text), names, () => {});
+    await loadDetail("fix-1");
+    expect(renders).toBe(1);
+    // Typed and sent; the POST is held.
+    const { textarea, send } = composer;
+    textarea.focus();
+    textarea.value = state.tickets.drafts["fix-1"] = "Use the main branch";
+    const sending = sendTicketMessage({ preventDefault() {} }, ticket, textarea, send);
+    expect(send.disabled).toBe(true);
+    // The questions arrive (one open): only the Questions section is drawn again, in place.
+    pending[0].reply.resolve({ questions: [q()] });
+    await Bun.sleep(10);
+    expect(refreshed).toEqual(["fix-1"]);
+    expect(renders).toBe(1);
+    expect(composer.textarea).toBe(textarea);
+    expect(composer.send).toBe(send);
+    expect(textarea).toMatchObject({ value: "Use the main branch", focused: true });
+    expect(send.disabled).toBe(true);
+    // The POST settles: Send comes back, the text is cleared.
+    post.resolve();
+    await sending;
+    expect(send.disabled).toBe(false);
+    expect(textarea.value).toBe("");
+    expect(toasts).toEqual(["Sent to B; master got a note"]);
+  });
+
+  test("an empty questions list, or the same questions again, draws nothing", async () => {
+    const { api, ui, pending } = slowQuestions();
+    const state: any = { tickets: { selected: "fix-1", detail: null } };
+    const drawn: string[] = [];
+    const view = { ...ui, refreshSection: (id: string) => drawn.push(`section ${id}`) };
+    const loadDetail = appFunction("let detailRequest = 0;", "function timelineItems(", ["api", "questionsUI", "state", "adminUI", "toast", "go",
+      "renderDetail", "renderTickets"], "loadDetail")(api, view, state, { onDetail() {} }, () => {}, () => {}, () => drawn.push("detail"), () => {});
+    await loadDetail("fix-1");
+    expect(drawn).toEqual(["detail"]);
+    pending[0].reply.resolve({ questions: [] });
+    await Bun.sleep(10);
+    expect(drawn).toEqual(["detail"]);
+    // Questions, then the same questions again: one in-place redraw.
+    await loadDetail("fix-1");
+    pending[1].reply.resolve({ questions: [q()] });
+    await Bun.sleep(10);
+    await loadDetail("fix-1");
+    pending[2].reply.resolve({ questions: [q()] });
+    await Bun.sleep(10);
+    expect(drawn).toEqual(["detail", "detail", "section fix-1", "detail"]);
+  });
+});
+
+describe("the Questions section is redrawn in place", () => {
+  /** A document with the shown ticket's Questions section and the message composer beside it. */
+  function page(ticket: string) {
+    const composer = { id: "detail-message", value: "typed", selectionStart: 2, selectionEnd: 5 };
+    const doc: any = { activeElement: composer, nodes: new Map<string, any>() };
+    const place = (node: any) => {
+      doc.nodes.set(node.id, { ...node, dataset: node.dataset ?? {}, replaceWith(next: any) { doc.replaced.push(next); place(next); } });
+      for (const child of walk(node)) {
+        if (child.id && child !== node) doc.nodes.set(child.id, { ...child, focus() { doc.activeElement = this; },
+          setSelectionRange(start: number, end: number) { doc.caret = [start, end]; } });
+      }
+    };
+    doc.replaced = [] as any[];
+    doc.getElementById = (id: string) => doc.nodes.get(id) ?? null;
+    doc.place = place;
+    place({ tag: "section", id: "detail-questions-section", dataset: { ticket }, children: [] });
+    return { doc, composer };
+  }
+  const withDocument = async (doc: any, run: () => Promise<void> | void) => {
+    const before = (globalThis as any).document;
+    (globalThis as any).document = doc;
+    try { await run(); } finally { (globalThis as any).document = before; }
+  };
+
+  test("refreshSection replaces only the shown ticket's section; the composer keeps its focus", async () => {
+    const { ui } = makeUI([q()]);
+    await ui.load("fix-1");
+    const { doc, composer } = page("fix-1");
+    await withDocument(doc, () => {
+      expect(ui.refreshSection("other")).toBe(false);
+      expect(doc.replaced).toHaveLength(0);
+      expect(ui.refreshSection("fix-1")).toBe(true);
+    });
+    expect(doc.replaced).toHaveLength(1);
+    expect(doc.replaced[0]).toMatchObject({ tag: "section", id: "detail-questions-section", hidden: false, dataset: { ticket: "fix-1" } });
+    expect(find(doc.replaced[0], n => n.id === "question-answer-7")).toBeDefined();
+    expect(doc.activeElement).toBe(composer);
+    expect(composer.value).toBe("typed");
+  });
+
+  test("a focused answer box keeps its focus and caret across the in-place redraw", async () => {
+    const { ui } = makeUI([q()]);
+    await ui.load("fix-1");
+    const { doc } = page("fix-1");
+    doc.place(ui.detailSection({ id: "fix-1" }));
+    doc.activeElement = { id: "question-answer-7", selectionStart: 1, selectionEnd: 3 };
+    await withDocument(doc, () => { ui.refreshSection("fix-1"); });
+    expect(doc.replaced).toHaveLength(1);
+    expect(doc.activeElement).toBe(doc.getElementById("question-answer-7"));
+    expect(doc.caret).toEqual([1, 3]);
+  });
+
+  test("the answer form's inline errors redraw only the section", () => {
+    const app = read("app.js");
+    expect(app).toContain("rerender: ticket => questionsUI.refreshSection(ticket) });");
+    expect(app).not.toContain("rerender: () => renderDetail()");
+  });
+});
+
+describe("only the newest questions request is applied", () => {
+  /** The real questions UI on an api whose calls wait for the test. */
+  function held() {
+    const pending: ReturnType<typeof deferred<any>>[] = [];
+    const api = () => { const reply = deferred<any>(); pending.push(reply); return reply.promise; };
+    const ui = createQuestionsUI({ h, api, toast: () => {}, name: names, timeElement: () => ({ tag: "time", children: [] }),
+      reloadDetail: async () => {}, rerender: () => {} });
+    return { ui, pending };
+  }
+
+  test("a ticket's questions: an older response is dropped once a newer request is in flight; a failed newer one keeps what is shown", async () => {
+    const { ui, pending } = held();
+    const first = ui.load("fix-1");
+    pending[0].resolve({ questions: [q()] });
+    expect(await first).toBe(true);
+    const older = ui.load("fix-1");
+    const newer = ui.load("fix-1");
+    pending[1].resolve({ questions: [q({ status: "answered", answer: "Stale", answered_by: "A", answered_at: asked })] });
+    expect(await older).toBe(false);
+    expect(ui.questionsOf("fix-1")[0].status).toBe("open");
+    pending[2].reject(new Error("Service unavailable"));
+    await expect(newer).rejects.toThrow("Service unavailable");
+    expect(ui.questionsOf("fix-1")[0].status).toBe("open");
+    // Another ticket's request is its own: it does not drop this one's.
+    const mine = ui.load("fix-1");
+    const theirs = ui.load("other");
+    pending[3].resolve({ questions: [q({ status: "closed" })] });
+    pending[4].resolve({ questions: [q({ id: 8, ticket_id: "other" })] });
+    expect(await mine).toBe(true);
+    expect(await theirs).toBe(true);
+    expect(ui.questionsOf("fix-1")[0].status).toBe("closed");
+  });
+
+  test("the open questions (list chips): the same", async () => {
+    const { ui, pending } = held();
+    const first = ui.loadOpen();
+    pending[0].resolve({ questions: [q()] });
+    expect(await first).toBe(true);
+    const older = ui.loadOpen();
+    const newer = ui.loadOpen();
+    pending[1].resolve({ questions: [] });
+    expect(await older).toBe(false);
+    expect(ui.listChip({ id: "fix-1" })?.text).toBe("Question");
+    pending[2].reject(new Error("Service unavailable"));
+    await expect(newer).rejects.toThrow("Service unavailable");
+    expect(ui.listChip({ id: "fix-1" })?.text).toBe("Question");
   });
 });
 

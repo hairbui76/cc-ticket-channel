@@ -328,7 +328,7 @@ const tiersUI = createTiersUI({ h, $, api, toast, fail, name, state,
   modelReport: id => modelConfigs.rows.get(id)?.reported ?? null, modelRows: () => [...modelConfigs.rows.values()] });
 // g12 questions: ask_master questions (detail section and answer form, list chip, Overview row, event text) live in questions.js.
 const questionsUI = createQuestionsUI({ h, api, toast, name, timeElement,
-  reloadDetail: id => loadDetail(id), rerender: () => renderDetail() });
+  reloadDetail: id => loadDetail(id), rerender: ticket => questionsUI.refreshSection(ticket) });
 // g9 home: the Overview token usage card, home links and theme-color live in home.js.
 const homeUI = createHomeUI({ h, svg, $, api, hideTooltip, visible: () => state.view === "overview" && !$("app").hidden });
 
@@ -891,10 +891,11 @@ function renderTickets() {
 let detailRequest = 0;
 async function loadDetail(id) {
   const request = ++detailRequest;
-  // g12 questions: the Questions section. The detail never waits for it: drawn again when newer questions arrive
-  // changed while this ticket's detail is shown; a failed call leaves the detail (and the last questions) as they are.
+  // g12 questions: the Questions section. The detail never waits for it: only that section is drawn again, in place,
+  // when the questions arrive changed while this ticket's detail is shown (the message composer, its text, focus and a
+  // pending send are left alone); a failed call leaves the detail (and the last questions) as they are.
   questionsUI.load(id).then(changed => {
-    if (changed && state.tickets.selected === id && state.tickets.detail?.ticket?.id === id) renderDetail();
+    if (changed && state.tickets.selected === id && state.tickets.detail?.ticket?.id === id) questionsUI.refreshSection(id);
   }, () => {});
   try {
     const detail = await api(`/api/tickets/${encodeURIComponent(id)}`);

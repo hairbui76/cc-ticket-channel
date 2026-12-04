@@ -1350,6 +1350,25 @@ describe("agy worker: ask_master (Goal 12)", () => {
       .toEqual([`${LATE_ANSWER_PREFIX} (question 9):\nslow down`, `${LATE_ANSWER_PREFIX} (question 10):\nfail it`]);
   }, 40000);
 
+  test("a late answer's prompt cancelled before the agent sent any update for it is attached, not late", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    askOps(broker, 12);
+    start(1200, { ...agy, env: { FAKE_ACP_SLOW_MS: "1500" } });
+    await broker.connected();
+    broker.assign(ACTOR, "a7", "askmaster wait=1 slow");
+    await until(() => requests("asked").length === 1, "the ask_master result");
+    // The late answer's prompt: the agent sends no update for it and answers "cancelled" when the ticket is stopped.
+    answer(broker, 12, "a7", "quiethold");
+    await until(() => requests("session/prompt").length === 2, "the late answer's prompt", 10000);
+    await Bun.sleep(300);
+    expect(deliveries(broker)).toEqual([]);
+    broker.stopTicket("a7");
+    expect((await finished("a7")).body).toMatchObject({ status: "failed", result: "Stopped by operator" });
+    await broker.until(() => deliveries(broker).length === 1, 5000, "the delivery report");
+    expect(deliveries(broker)).toEqual([[12, "attached"]]);
+    expect(requests("session/cancel")).toHaveLength(1);
+  }, 40000);
+
   test("one delivery per question: check_answer returns a late answer still queued (live) and the queued prompt is dropped", async () => {
     const { broker, requests, start, finished, until } = setup();
     askOps(broker, 12);

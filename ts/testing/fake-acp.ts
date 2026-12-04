@@ -6,6 +6,7 @@
 //   slow        - like quick after $FAKE_ACP_SLOW_MS (default 800 ms)
 //   permission  - asks session/request_permission first, then answers "Permission <optionId>"
 //   hold        - runs until session/cancel, then stopReason "cancelled"
+//   quiethold   - like hold without its "Holding" chunk: no session/update at all before "cancelled"
 //   never       - never answers and ignores session/cancel
 //   quota       - JSON-RPC error 429 "... RESOURCE_EXHAUSTED ... quota ..."
 //   quotaretry  - like quota, with "Please retry in 1.2s" and a RetryInfo retryDelay "1s" in error.data
@@ -194,8 +195,8 @@ async function prompt(id: unknown, params: any) {
   if (has("ratelimit")) return fail(id, 429, "Rate limit exceeded. Try again later.");
   if (has("fail")) return fail(id, 500, "Internal error");
   if (has("never")) return;
-  if (has("hold")) {
-    chunk(sessionId, "Holding");
+  if (has("hold") || has("quiethold")) {
+    if (has("hold")) chunk(sessionId, "Holding");
     await new Promise<void>(resolve => running.set(sessionId, { cancel: resolve }));
     running.delete(sessionId);
     return reply(id, { stopReason: "cancelled" });
