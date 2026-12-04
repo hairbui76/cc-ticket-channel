@@ -142,6 +142,18 @@ CREATE TABLE model_config_reports (
   actor text PRIMARY KEY, data jsonb NOT NULL, received_at timestamptz NOT NULL DEFAULT now());
 `,
   },
+  {
+    // Notification severities: each Telegram recipient's minimum severity (default info, all
+    // notices as before), and the per-severity master switches written into stored settings
+    // (all on, as before). Goal 6's migration 6 lives on another branch; the integrator orders them.
+    version: 7,
+    sql: `
+ALTER TABLE telegram_recipients ADD COLUMN min_severity text NOT NULL DEFAULT 'info'
+  CHECK (min_severity IN ('info','warning','error'));
+UPDATE notify_settings SET settings = settings || '{"severities":{"error":true,"warning":true,"info":true}}'::jsonb
+  WHERE settings->'severities' IS NULL;
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */

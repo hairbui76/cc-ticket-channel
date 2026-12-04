@@ -9,7 +9,7 @@ import {
   BotApi, CONNECTED_TEXT, LOG_KEEP_ROWS, PAIRING_TTL_MS, TEST_TEXT, TelegramError, TelegramService,
   chatTitle, readTelegramConfig, redact, startCode, tokenHint,
 } from "./telegram";
-import { DEFAULT_NOTIFY_SETTINGS, normalizeNotifySettings } from "./notify";
+import { DEFAULT_NOTIFY_SETTINGS, EVENT_SEVERITIES, normalizeNotifySettings } from "./notify";
 import { FakeTelegram, reply } from "./testing/fake-telegram";
 import { createTestDatabase, dropTestDatabase, freePort, root } from "./testing";
 
@@ -295,7 +295,7 @@ describe("delivery", () => {
     const tg = service();
     await tg.setToken(TOKEN);
     await sql`INSERT INTO telegram_recipients(chat_id,title,chat_type,source) VALUES (701,'one','private','dashboard'), (-702,'two','group','dashboard')`;
-    const result = await tg.sendNotice({ key: "ticket_failed:t1", event: "ticket_failed", text: "❌ t1 failed\nhttps://x/dashboard/#tickets/t1" });
+    const result = await tg.sendNotice({ key: "ticket_failed:t1", event: "ticket_failed", severity: "error", text: "❌ t1 failed\nhttps://x/dashboard/#tickets/t1" });
     expect(result).toEqual({ sent: 2, failed: 0 });
     expect(fake.sent().map(c => c.params)).toEqual([701, -702].map(chat_id => ({ chat_id,
       text: "❌ t1 failed\nhttps://x/dashboard/#tickets/t1", link_preview_options: { is_disabled: true }, disable_web_page_preview: true })));
@@ -313,7 +313,7 @@ describe("delivery", () => {
     await tg.setToken(TOKEN);
     await sql`INSERT INTO telegram_recipients(chat_id,title,chat_type,source) VALUES (801,'Blocker','private','dashboard'), (802,'Fine','private','dashboard')`;
     fake.fail("sendMessage", reply(403, "Forbidden: bot was blocked by the user"), reply(500), reply(429, "slow", { parameters: { retry_after: 1 } }));
-    expect(await tg.sendNotice({ key: "k", event: "operator_message", text: "hello" })).toEqual({ sent: 1, failed: 1 });
+    expect(await tg.sendNotice({ key: "k", event: "operator_message", severity: "info", text: "hello" })).toEqual({ sent: 1, failed: 1 });
     const log = await tg.deliveryLog(10);
     expect(log.map(r => [r.ok, r.attempts])).toEqual([[true, 3], [false, 1]]);
     expect(log[1].error).toContain("403");
@@ -325,17 +325,17 @@ describe("delivery", () => {
 
   test("never throws: no token, no recipients, Telegram down, database gone", async () => {
     const tg = service();
-    expect(await tg.sendNotice({ key: "k", event: "test", text: "x" })).toEqual({ sent: 0, failed: 0 });
+    expect(await tg.sendNotice({ key: "k", event: "test", severity: "info", text: "x" })).toEqual({ sent: 0, failed: 0 });
     await tg.setToken(TOKEN);
-    expect(await tg.sendNotice({ key: "k", event: "test", text: "x" })).toEqual({ sent: 0, failed: 0 });
+    expect(await tg.sendNotice({ key: "k", event: "test", severity: "info", text: "x" })).toEqual({ sent: 0, failed: 0 });
     await sql`INSERT INTO telegram_recipients(chat_id,title,chat_type,source) VALUES (901,'x','private','dashboard')`;
     fake.always.set("sendMessage", reply(500));
-    expect(await tg.sendNotice({ key: "k", event: "test", text: "x" })).toEqual({ sent: 0, failed: 1 });
+    expect(await tg.sendNotice({ key: "k", event: "test", severity: "info", text: "x" })).toEqual({ sent: 0, failed: 1 });
     expect((await tg.deliveryLog(1))[0]).toMatchObject({ ok: false, attempts: 4 });
     const closedSql = connect(dbUrl, 1);
     await closedSql.close();
     const broken = new TelegramService(closedSql, { log: line => logs.push(line) });
-    expect(await broken.sendNotice({ key: "k", event: "test", text: "x" })).toEqual({ sent: 0, failed: 0 });
+    expect(await broken.sendNotice({ key: "k", event: "test", severity: "info", text: "x" })).toEqual({ sent: 0, failed: 0 });
     expect(logs.at(-1)).toContain("sending a notice failed");
   });
 
@@ -345,7 +345,7 @@ describe("delivery", () => {
     await tg.setToken(TOKEN);
     await sql`INSERT INTO telegram_recipients(chat_id,title,chat_type,source) VALUES (950,'x','private','dashboard')`;
     expect(await tg.test()).toEqual({ sent: 1, failed: 0 });
-    expect(fake.sent()[0].params.text).toBe(`${TEST_TEXT}\nhttps://tickets.example.test/dashboard/`);
+    expect(fake.sent()[0].params.text).toBe(`🔵 ${TEST_TEXT}\nhttps://tickets.example.test/dashboard/`);
     expect((await tg.deliveryLog(1))[0].event).toBe("test");
   });
 
@@ -358,6 +358,81 @@ describe("delivery", () => {
     expect([n, old]).toEqual([LOG_KEEP_ROWS, 0]);
     expect((await sql`SELECT count(*)::int AS n FROM notify_log WHERE key IN ('k1','k5')`)[0].n).toBe(0);
   });
+});
+
+describe("severities", () => {
+  test("a notice goes only to recipients whose minimum it meets; the count reflects that", async () => {
+    const tg = service();
+    await tg.setToken(TOKEN);
+    await sql`INSERT INTO telegram_recipients(chat_id,title,chat_type,source,min_severity) VALUES
+      (6001,'all','private','dashboard','info'), (-6002,'ops group','group','dashboard','error'), (6003,'mid','private','dashboard','warning')`;
+    const send = (severity: any) => tg.sendNotice({ key: `k-${severity}`, event: "ticket_failed", severity, text: "x" });
+    expect(await send("error")).toEqual({ sent: 3, failed: 0 });
+    expect(await send("warning")).toEqual({ sent: 2, failed: 0 });
+    expect(await send("info")).toEqual({ sent: 1, failed: 0 });
+    expect(fake.sent().map(c => c.params.chat_id)).toEqual([6001, -6002, 6003, 6001, 6003, 6001]);
+    // The group on error only got the error alone.
+    expect(fake.sent().filter(c => c.params.chat_id === -6002)).toHaveLength(1);
+    // Nobody at all (everyone above the notice): 0/0, which the notifier does not record.
+    await sql`UPDATE telegram_recipients SET min_severity='error'`;
+    expect(await send("info")).toEqual({ sent: 0, failed: 0 });
+  });
+
+  test("the test notice: each severity's prefix, the recipients' minimum, never the master switches", async () => {
+    const tg = service();
+    await tg.setToken(TOKEN);
+    await tg.putSettings({ severities: { error: false, warning: false, info: false } });
+    await sql`INSERT INTO telegram_recipients(chat_id,title,chat_type,source,min_severity) VALUES (7001,'a','private','dashboard','info'), (7002,'b','private','dashboard','warning')`;
+    expect(await tg.test()).toEqual({ sent: 1, failed: 0 });
+    expect(fake.sent().at(-1)!.params.text).toBe(`🔵 ${TEST_TEXT}`);
+    expect(await tg.test("warning")).toEqual({ sent: 2, failed: 0 });
+    expect(fake.sent().at(-1)!.params.text).toBe(`🟠 ${TEST_TEXT}`);
+    expect(await tg.test("error")).toEqual({ sent: 2, failed: 0 });
+    expect(fake.sent().at(-1)!.params.text).toBe(`🔴 ${TEST_TEXT}`);
+    await expect(tg.test("fatal")).rejects.toMatchObject({ status: 400, message: "severity must be one of info, warning, error" });
+  });
+
+  test("setRecipient: min_severity validated, file recipients too, unknown 404", async () => {
+    const tg = service();
+    await sql`INSERT INTO telegram_recipients(chat_id,title,chat_type,source) VALUES (8001,'d','private','dashboard'), (8002,'f','group','file')`;
+    const [d, f] = (await tg.view()).recipients;
+    expect([d.min_severity, f.min_severity]).toEqual(["info", "info"]);
+    expect(await tg.setRecipient(d.id, { min_severity: "error" })).toMatchObject({ id: d.id, min_severity: "error" });
+    expect((await tg.setRecipient(f.id, { min_severity: "warning" })).min_severity).toBe("warning");
+    await expect(tg.setRecipient(d.id, { min_severity: "loud" })).rejects.toMatchObject({ status: 400 });
+    await expect(tg.setRecipient(d.id, { min_severity: "info", title: "x" })).rejects.toMatchObject({ status: 400, message: "Unknown field: title" });
+    await expect(tg.setRecipient(999999, { min_severity: "info" })).rejects.toMatchObject({ status: 404 });
+  });
+
+  test("migration 7 keeps existing settings and recipients; old settings read with the default switches", async () => {
+    const { migrations } = await import("./db");
+    const url = await createTestDatabase("sev_migrate");
+    const db = connect(url, 2);
+    try {
+      // A database at schema 5 (before severities), with settings and a recipient.
+      await db.begin(async tx => {
+        await tx`CREATE TABLE schema_migrations (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`;
+        for (const m of migrations.filter(m => m.version <= 5)) {
+          await tx.unsafe(m.sql);
+          await tx`INSERT INTO schema_migrations(version) VALUES (${m.version})`;
+        }
+      });
+      const oldSettings: Record<string, unknown> = { cooldown_minutes: 12, events: { long_running: { enabled: false } } };
+      await db`INSERT INTO notify_settings(singleton,settings) VALUES (true, ${oldSettings})`;
+      await db`INSERT INTO telegram_recipients(chat_id,title,chat_type,source) VALUES (9001,'old','private','dashboard')`;
+      await migrate(db);
+      const [{ settings }] = await db`SELECT settings FROM notify_settings`;
+      expect(settings).toEqual({ cooldown_minutes: 12, events: { long_running: { enabled: false } }, severities: { error: true, warning: true, info: true } });
+      expect(normalizeNotifySettings(settings)).toMatchObject({ cooldown_minutes: 12, severities: { error: true, warning: true, info: true } });
+      expect([...await db`SELECT chat_id::int AS chat_id, title, min_severity FROM telegram_recipients`] as unknown[]).toEqual([{ chat_id: 9001, title: "old", min_severity: "info" }]);
+      await expect(db`UPDATE telegram_recipients SET min_severity='loud'`).rejects.toThrow();
+      // Old settings without severities (a file, or JSON stored before) read as all on.
+      expect(normalizeNotifySettings({ cooldown_minutes: 5 }).severities).toEqual({ error: true, warning: true, info: true });
+    } finally {
+      await db.close();
+      await dropTestDatabase(url);
+    }
+  }, 30000);
 });
 
 describe("--telegram-config", () => {
@@ -398,7 +473,7 @@ describe("--telegram-config", () => {
     await expect(tg.removeRecipient(view.recipients[1].id)).rejects.toMatchObject({ status: 409 });
     expect(await tg.removeRecipient(view.recipients[0].id)).toEqual({ ok: true });
     await expect(tg.removeRecipient(view.recipients[0].id)).rejects.toMatchObject({ status: 404 });
-    expect(await tg.sendNotice({ key: "f", event: "test", text: "x" })).toEqual({ sent: 2, failed: 0 });
+    expect(await tg.sendNotice({ key: "f", event: "test", severity: "info", text: "x" })).toEqual({ sent: 2, failed: 0 });
     // Pairing works with the file's bot too (its offset lives in memory).
     const code = codeOf((await tg.createPairing()).url);
     fake.pushMessage(`/start ${code}`, { id: 1003, type: "private", first_name: "Extra" });
@@ -412,7 +487,7 @@ describe("--telegram-config", () => {
     await waitFor(async () => (await tg.view()).telegram.last_error === "token rejected");
     expect(logs.join("\n")).toContain("token rejected");
     expect(logs.join("\n")).not.toContain(bad.split(":")[1]);
-    expect(await tg.sendNotice({ key: "x", event: "test", text: "x" })).toEqual({ sent: 0, failed: 1 });
+    expect(await tg.sendNotice({ key: "x", event: "test", severity: "info", text: "x" })).toEqual({ sent: 0, failed: 1 });
     expect(JSON.stringify(await tg.deliveryLog(5))).not.toContain(bad.split(":")[1]);
   });
 });
@@ -474,7 +549,7 @@ describe("/api/notifications routes", () => {
   test("every route end to end; Telegram failures never break the API", async () => {
     let view = await call("GET", "/api/notifications");
     expect(view).toEqual({ telegram: { configured: false, bot_username: null, token_hint: null, source: null, polling: false, last_error: null },
-      recipients: [], settings: DEFAULT_NOTIFY_SETTINGS, settings_source: "dashboard", pairing: null });
+      recipients: [], event_severities: EVENT_SEVERITIES, settings: DEFAULT_NOTIFY_SETTINGS, settings_source: "dashboard", pairing: null });
     await call("POST", "/api/notifications/pairing", undefined, 409);
     await call("POST", "/api/notifications/test", undefined, 409);
     expect((await call("PUT", "/api/notifications/token", { token: "garbage" }, 400)).error).toBeString();
@@ -495,7 +570,7 @@ describe("/api/notifications routes", () => {
     await call("PUT", "/api/notifications/settings", { settings: 5 }, 400);
     expect((await call("GET", "/api/notifications")).settings).toEqual(quiet);
     expect(await call("POST", "/api/notifications/test")).toEqual({ sent: 1, failed: 0 });
-    expect(fake.sent().at(-1)!.params.text).toBe(`${TEST_TEXT}\n${base}/dashboard/`);
+    expect(fake.sent().at(-1)!.params.text).toBe(`🔵 ${TEST_TEXT}\n${base}/dashboard/`);
     // Telegram refusing every send: the test reports it, the rest of the API is untouched.
     fake.always.set("sendMessage", reply(400, "Bad Request: chat not found"));
     expect(await call("POST", "/api/notifications/test")).toEqual({ sent: 0, failed: 1 });
@@ -506,6 +581,15 @@ describe("/api/notifications routes", () => {
     await call("GET", "/api/notifications/log?limit=0", undefined, 400);
     await call("DELETE", "/api/notifications/recipients/abc", undefined, 400);
     await call("DELETE", "/api/notifications/recipients/999999", undefined, 404);
+    // min_severity through the API; the test notice takes {severity}.
+    expect(recipient.min_severity).toBe("info");
+    expect((await call("PUT", `/api/notifications/recipients/${recipient.id}`, { min_severity: "warning" })).min_severity).toBe("warning");
+    await call("PUT", `/api/notifications/recipients/${recipient.id}`, { min_severity: "nope" }, 400);
+    await call("PUT", "/api/notifications/recipients/999999", { min_severity: "info" }, 404);
+    expect(await call("POST", "/api/notifications/test", { severity: "info" })).toEqual({ sent: 0, failed: 0 });
+    expect(await call("POST", "/api/notifications/test", { severity: "error" })).toEqual({ sent: 1, failed: 0 });
+    expect(fake.sent().at(-1)!.params.text).toStartWith("🔴 🔔 Test notification");
+    await call("POST", "/api/notifications/test", { severity: "loud" }, 400);
     expect(await call("DELETE", `/api/notifications/recipients/${recipient.id}`)).toEqual({ ok: true });
     view = await call("DELETE", "/api/notifications/token");
     expect(view.telegram.configured).toBe(false);
@@ -630,39 +714,39 @@ describe("notifications end to end", () => {
     await tool("A", "assign_task", { id: "e2e-fail", worker: "B", body: "x" });
     await tool("B", "claim_task", { id: "e2e-fail" });
     await tool("B", "finish_task", { id: "e2e-fail", status: "failed", result: "compile error\nsecond line" });
-    const failed = await arrives(t => t.startsWith("❌"), "ticket failed");
-    expect(failed).toBe(`❌ Ticket e2e-fail failed on B: compile error\n${base}/dashboard/#tickets/e2e-fail`);
+    const failed = await arrives(t => t.startsWith("🔴 ❌"), "ticket failed");
+    expect(failed).toBe(`🔴 ❌ Ticket e2e-fail failed on B: compile error\n${base}/dashboard/#tickets/e2e-fail`);
 
     // ⚠️ a forced assignment (C never connected).
     await tool("A", "assign_task", { id: "e2e-forced", worker: "C", body: "x" }, 409);
     await tool("A", "assign_task", { id: "e2e-forced", worker: "C", body: "x", force: true });
-    expect(await arrives(t => t.startsWith("⚠️"), "forced")).toBe(
-      `⚠️ Forced assignment: e2e-forced to C by A (offline)\n${base}/dashboard/#tickets/e2e-forced`);
+    expect(await arrives(t => t.startsWith("🟠 ⚠️"), "forced")).toBe(
+      `🟠 ⚠️ Forced assignment: e2e-forced to C by A (offline)\n${base}/dashboard/#tickets/e2e-forced`);
 
     // 💬 the coordinator's reply to the operator.
     await tool("A", "reply", { body: "Need a decision on e2e-forced" });
-    expect(await arrives(t => t.startsWith("💬"), "reply")).toBe(`💬 A: Need a decision on e2e-forced\n${base}/dashboard/#chat/A`);
+    expect(await arrives(t => t.startsWith("🔵 💬"), "reply")).toBe(`🔵 💬 A: Need a decision on e2e-forced\n${base}/dashboard/#chat/A`);
 
     // 📴 a pinned worker that disconnects with queued work, after the threshold; 🔌 when it is back.
     await tool("A", "assign_task", { id: "e2e-queued", worker: "B", body: "x" });
     await b.close();
-    expect(await arrives(t => t.startsWith("📴 B"), "B offline")).toMatch(/^📴 B offline for \d+ min with 1 queued, 0 running\n.*#workers$/);
+    expect(await arrives(t => t.startsWith("🔴 📴 B"), "B offline")).toMatch(/^🔴 📴 B offline for \d+ min with 1 queued, 0 running\n.*#workers$/);
     b = await watcher("B");
-    expect(await arrives(t => t.startsWith("🔌 B"), "B back")).toBe(`🔌 B back online\n${base}/dashboard/#workers`);
+    expect(await arrives(t => t.startsWith("🔵 🔌 B"), "B back")).toBe(`🔵 🔌 B back online\n${base}/dashboard/#workers`);
 
     // The cap: at most 1 per minute, then one summary of what it held back.
     await call("PUT", "/api/notifications/settings", { settings: { cooldown_minutes: 3, max_per_minute: 1,
       events: { worker_offline: { minutes: 1 }, long_running: { enabled: false }, unacked_result: { enabled: false } } } });
     await Bun.sleep(1200);
-    const before = withPrefix("❌").length;
+    const before = withPrefix("🔴 ❌").length;
     for (const id of ["e2e-cap-1", "e2e-cap-2", "e2e-cap-3"]) {
       await tool("A", "assign_task", { id, worker: "B", body: "x" });
       await tool("B", "claim_task", { id });
       await tool("B", "finish_task", { id, status: "failed", result: "x" });
     }
-    const summary = await arrives(t => t.startsWith("📦"), "summary");
-    const shown = withPrefix("❌").length - before;
-    expect(summary).toBe(`📦 ${3 - shown} more notification${3 - shown === 1 ? "" : "s"} suppressed (limit 1/min)\n${base}/dashboard/`);
+    const summary = await arrives(t => t.startsWith("🔴 📦"), "summary");
+    const shown = withPrefix("🔴 ❌").length - before;
+    expect(summary).toBe(`🔴 📦 ${3 - shown} more notification${3 - shown === 1 ? "" : "s"} suppressed (limit 1/min)\n${base}/dashboard/`);
     expect(shown).toBeLessThan(3);
     await call("PUT", "/api/notifications/settings", { settings: { cooldown_minutes: 3, max_per_minute: 20,
       events: { worker_offline: { minutes: 1 }, long_running: { enabled: false }, unacked_result: { enabled: false } } } });
@@ -671,18 +755,18 @@ describe("notifications end to end", () => {
     const since = new Date(Date.now() - 60_000).toISOString();
     const blocked = { reason: "credits", message: "out of credits", since };
     await usage("B", blocked);
-    await arrives(t => t.startsWith("⛔ B"), "B blocked");
+    await arrives(t => t.startsWith("🔴 ⛔ B"), "B blocked");
     await usage("B", null);
-    await arrives(t => t.startsWith("✅ B"), "B available");
+    await arrives(t => t.startsWith("🔵 ✅ B"), "B available");
     await usage("B", blocked);
     await Bun.sleep(800);
-    expect(withPrefix("⛔ B")).toHaveLength(1);
+    expect(withPrefix("🔴 ⛔ B")).toHaveLength(1);
     await Bun.sleep(2600);
     await usage("B", null);
-    await waitFor(() => withPrefix("✅ B").length === 2, 5000);
+    await waitFor(() => withPrefix("🔵 ✅ B").length === 2, 5000);
     await usage("B", blocked);
-    await waitFor(() => withPrefix("⛔ B").length === 2, 5000);
-    expect(withPrefix("⛔ B")[0]).toBe(`⛔ B unavailable: out of credits\n${base}/dashboard/#workers`);
+    await waitFor(() => withPrefix("🔴 ⛔ B").length === 2, 5000);
+    expect(withPrefix("🔴 ⛔ B")[0]).toBe(`🔴 ⛔ B unavailable: out of credits\n${base}/dashboard/#workers`);
     await b.close();
 
     // Every delivery is in the log; the token is in none of the API bodies, the broker's output or notify_log.
