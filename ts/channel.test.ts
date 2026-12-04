@@ -134,6 +134,7 @@ describe("channel.py", () => {
     const tools = (await rpc("tools/list")).tools as Json[];
     expect(tools.map(entry => entry.name).sort()).toEqual([
       "ack_result", "assign_task", "cancel_task", "get_task", "list_tasks", "list_workers", "reassign_task", "release_lease", "reply",
+      "set_worker_model",
     ]);
     // File leases: assign_task takes paths, release_lease frees a lease, and the instructions state the policy.
     const assign = tools.find(entry => entry.name === "assign_task")!;
@@ -214,7 +215,7 @@ describe("channel.py", () => {
     expect(note.meta).toEqual({ event: "message", message_id: String(id), ticket_id: "t1", sender: "operator", note: "true" });
     const names = ((await rpc("tools/list")).tools as Json[]).map(entry => entry.name).sort();
     expect(names).toEqual(["ack_result", "assign_task", "cancel_task", "get_task", "list_tasks", "list_workers", "reassign_task",
-      "release_lease", "reply"]);
+      "release_lease", "reply", "set_worker_model"]);
   }, 60000);
 
   test("an unreachable /v1/me is capped: after the wait the role comes from TICKET_COORDINATOR, logged once", async () => {

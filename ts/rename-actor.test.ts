@@ -19,7 +19,7 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const TABLES = ["tickets", "events", "messages", "dashboard_sessions", "actor_sessions", "released_sessions", "actor_usage", "usage_samples",
   "oauth_clients", "oauth_codes", "oauth_tokens", "model_config_desired", "model_config_reports", "token_events", "token_prices",
-  "ticket_leases", "schema_migrations"];
+  "ticket_leases", "model_tiers", "schema_migrations"];
 
 /**
  * A migrated throwaway database whose URL carries a password: the test role's own, or PASSWORD
@@ -46,6 +46,9 @@ async function seed(sql: SQL) {
   const usage = (actor: string) => ({ source: "claude-statusline", plan: null, windows: [], spend: null, tokens: null, note: actor });
   await sql`INSERT INTO tickets(id,worker,body,status,result) VALUES
     ('t-b','B','A asks B: review','done','A'), ('t-mc','master-codex','build','running',null), ('t-a','A','self','queued',null)`;
+  // Model tiers (migration 12): text that only looks like an actor stays.
+  await sql`UPDATE tickets SET tier='S', req_model='A', req_effort='high', model='A', effort='high', model_source='explicit' WHERE id='t-b'`;
+  await sql`UPDATE model_tiers SET model='A' WHERE kind='claude' AND tier='S'`;
   await sql`INSERT INTO events(kind,actor,ticket_id,data) VALUES
     ('assigned','A','t-b',${{ worker: "B", body: "A" }}),
     ('assigned','A','t-mc',${{ worker: "master-codex", body: "build" }}),
@@ -64,6 +67,9 @@ async function seed(sql: SQL) {
       { actor: "master-codex", ticket: "t-mc", paths: ["ts/*"], status: "running" }] }}),
     ('session_rejected','A',null,${{ session_id_short: "ffff0000", kind: "channel" }}),
     ('model_config_set','operator',null,${{ actor: "A", model: "opus", effort: "high", by: "operator" }}),
+    ('model_config_set','A',null,${{ actor: "B", model: "claude-sonnet-5-5", effort: "medium", by: "A" }}),
+    ('model_tiers_set','operator',null,${{ mapping: { claude: { S: { model: "A", effort: "low" } } }, by: "operator" }}),
+    ('assigned','A','t-a',${{ worker: "A", body: "self", tier: "S", model: "A", effort: "high" }}),
     ('ticket_reassigned','A','t-a',${{ ticket: "t-a", from: "B", to: "A", forced: false }}),
     ('ticket_reassigned','operator','t-mc',${{ ticket: "t-mc", from: "A", to: "master-codex", forced: true }}),
     ('assign_forced','A','t-mc',${{ worker: "master-codex", reason: "offline", by: "A" }}),
@@ -154,6 +160,32 @@ function noSecret(output: { stdout: string; stderr: string }, url: string) {
 }
 
 describe("rename-actor", () => {
+  test("migration 12 (model tiers) adds no actor columns", async () => {
+    const columns = async (max: number) => {
+      const url = await createTestDatabase("cols" + max);
+      databases.push(url);
+      const fresh = connect(url, 1);
+      try {
+        await fresh.begin(async tx => {
+          await tx`CREATE TABLE schema_migrations (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`;
+          for (const m of migrations.filter(m => m.version <= max)) await tx.unsafe(m.sql);
+        });
+        return new Set<string>((await fresh`SELECT table_name || '.' || column_name AS c FROM information_schema.columns
+          WHERE table_schema = 'public'`).map((r: any) => r.c as string));
+      } finally { await fresh.close(); }
+    };
+    const before = await columns(11), after = await columns(12);
+    const added = [...after].filter(c => !before.has(c)).sort();
+    expect(added).toEqual(["model_tiers.effort", "model_tiers.kind", "model_tiers.model", "model_tiers.tier", "model_tiers.updated_at",
+      "tickets.effort", "tickets.model", "tickets.model_source", "tickets.req_effort", "tickets.req_model", "tickets.tier"]);
+    const actorColumns = new Set(ACTOR_COLUMNS.map(c => `${c.table}.${c.column}`));
+    for (const column of added) {
+      expect(actorColumns.has(column)).toBe(false);
+      expect(["actor", "worker", "peer", "sender", "created_by", "assigned_by", "owner", "released_by", "updated_by"])
+        .not.toContain(column.split(".")[1]);
+    }
+  });
+
   test("renames A to master in every actor column and event field, leaving everything else alone", async () => {
     const db = await database("rename");
     await using_(db.url, seed);
@@ -174,19 +206,21 @@ describe("rename-actor", () => {
       }
     };
     for (const [table, rows] of Object.entries(after)) for (const row of rows) for (const [column, value] of Object.entries(row)) scan(value, `${table}.${column}`);
-    expect([...new Set(leftovers)].sort()).toEqual(["actor_usage.data.note", "events.data.body", "events.data.by", "events.data.from", "events.data.result", "events.data.to",
-      "messages.body", "model_config_reports.data.note", "oauth_clients.client_name", "ticket_leases.paths.0", "tickets.result", "token_events.key",
-      "usage_samples.data.note"]);
+    // Model tiers (migration 12) store model names, never actors.
+    expect([...new Set(leftovers)].sort()).toEqual(["actor_usage.data.note", "events.data.body", "events.data.by", "events.data.from",
+      "events.data.mapping.claude.S.model", "events.data.model", "events.data.result", "events.data.to",
+      "messages.body", "model_config_reports.data.note", "model_tiers.model", "oauth_clients.client_name", "ticket_leases.paths.0",
+      "tickets.model", "tickets.req_model", "tickets.result", "token_events.key", "usage_samples.data.note"]);
     // The per-location summary.
     const counts = Object.fromEntries(run.stdout.trim().split("\n").slice(1).map(line => line.trim().split(/\s+/)).map(([k, v]) => [k, Number(v)]));
     expect(counts).toEqual({
-      "tickets.worker": 1, "events.actor": 11, "messages.peer": 3, "messages.sender": 1, "actor_sessions.actor": 1, "released_sessions.actor": 1,
+      "tickets.worker": 1, "events.actor": 13, "messages.peer": 3, "messages.sender": 1, "actor_sessions.actor": 1, "released_sessions.actor": 1,
       "actor_usage.actor": 1, "usage_samples.actor": 2, "oauth_codes.actor": 1, "oauth_tokens.actor": 2,
       "model_config_desired.actor": 1, "model_config_reports.actor": 1, "token_events.actor": 2,
       "ticket_leases.actor": 1, "ticket_leases.released_by": 1,
-      "events.data.worker": 1, "events.data.peer": 2, "events.data.sender": 1, "events.data.actor": 2,
-      "events.data.from": 1, "events.data.to": 1, "events.data.by": 2,
-      "events.data.conflicts.actor": 1, total: 41 });
+      "events.data.worker": 2, "events.data.peer": 2, "events.data.sender": 1, "events.data.actor": 2,
+      "events.data.from": 1, "events.data.to": 1, "events.data.by": 3,
+      "events.data.conflicts.actor": 1, total: 45 });
     expect(run.stdout.split("\n")[0]).toBe("Renamed A to master");
     // Spot checks on what must stay: master-codex, B, free text, digests and the dashboard session.
     expect(after.tickets.find(t => t.id === "t-mc")!.worker).toBe("master-codex");
@@ -227,7 +261,7 @@ describe("rename-actor", () => {
     const once = await snapshot(db.url);
     const again = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
     expect(again).toMatchObject({ code: 0, stderr: "" });
-    expect(again.stdout.trim()).toBe("already renamed: no rows name A, 41 name master; nothing changed");
+    expect(again.stdout.trim()).toBe("already renamed: no rows name A, 45 name master; nothing changed");
     expect(await snapshot(db.url)).toEqual(once);
     // An empty database has nothing to rename.
     const empty = await database("empty");
@@ -248,7 +282,7 @@ describe("rename-actor", () => {
       const before = await snapshot(db.url);
       const run = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
       expect({ label, code: run.code, stdout: run.stdout }).toEqual({ label, code: 1, stdout: "" });
-      expect(run.stderr).toMatch(/^rename-actor: refused, nothing changed: master already has rows \(.+ 1\) while A has 41; refusing to merge two actors\n$/);
+      expect(run.stderr).toMatch(/^rename-actor: refused, nothing changed: master already has rows \(.+ 1\) while A has 45; refusing to merge two actors\n$/);
       noSecret(run, db.url);
       expect(await snapshot(db.url)).toEqual(before);
     }
@@ -292,7 +326,7 @@ describe("rename-actor", () => {
     const run = cli(["--database-url-file", db.file, "--from", "A", "--to", "master", "--dry-run"]);
     expect(run.code).toBe(0);
     expect(run.stdout.split("\n")[0]).toBe("Dry run (rolled back): would rename A to master");
-    expect(run.stdout).toMatch(/total\s+41/);
+    expect(run.stdout).toMatch(/total\s+45/);
     expect(await snapshot(db.url)).toEqual(before);
   }, 60000);
 

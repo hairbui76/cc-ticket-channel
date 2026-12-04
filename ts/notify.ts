@@ -3,12 +3,12 @@
 // Detection scans the tickets, events and messages tables and the workers' availability on an
 // interval; the broker's in-process bus only wakes the scan early. Nothing here throws into the
 // broker: every error is caught and logged by name.
-import type { Broker, Worker } from "./core";
+import { type Broker, type Worker, shortSession } from "./core";
 import { type Sql, iso } from "./db";
 
 export const NOTIFY_EVENTS = [
   "ticket_failed", "operator_message", "worker_availability", "assign_forced",
-  "long_running", "unacked_result", "worker_offline",
+  "long_running", "unacked_result", "worker_offline", "worker_model_set", "sandbox_off",
 ] as const;
 export type NotifyEvent = typeof NOTIFY_EVENTS[number];
 /** The events that fire after a threshold in minutes. */
@@ -27,12 +27,15 @@ export const SEVERITY_PREFIX: Record<Severity, string> = { error: "🔴 ", warni
  * - operator_message (the coordinator writes to the operator): info;
  * - worker_availability: error for credits or billing, warning for quota or rate_limit, info when available again;
  * - assign_forced, long_running, unacked_result: warning;
- * - worker_offline: error while it holds work, info when back online.
+ * - worker_offline: error while it holds work, info when back online;
+ * - worker_model_set (the coordinator changed a worker's default model with set_worker_model): info;
+ * - sandbox_off (a Claude worker session runs without its sandbox, once per session start): warning.
  * A summary takes the highest severity it contains; a test notice the one asked for (default info).
  */
 export const EVENT_SEVERITIES: Record<NotifyEvent, Severity[]> = {
   ticket_failed: ["error"], operator_message: ["info"], worker_availability: ["error", "warning", "info"],
   assign_forced: ["warning"], long_running: ["warning"], unacked_result: ["warning"], worker_offline: ["error", "info"],
+  worker_model_set: ["info"], sandbox_off: ["warning"],
 };
 
 export type NotifySettings = {
@@ -48,6 +51,7 @@ export const DEFAULT_NOTIFY_SETTINGS: NotifySettings = {
     ticket_failed: { enabled: true }, operator_message: { enabled: true }, worker_availability: { enabled: true },
     assign_forced: { enabled: true }, long_running: { enabled: true, minutes: 60 },
     unacked_result: { enabled: true, minutes: 30 }, worker_offline: { enabled: true, minutes: 5 },
+    worker_model_set: { enabled: true }, sandbox_off: { enabled: true },
   },
   severities: { error: true, warning: true, info: true },
   cooldown_minutes: 30,
@@ -118,7 +122,7 @@ export const RETRY_AFTER_MS = 5 * MINUTE_MS;
 /** At most this many notices wait for a retry; the oldest is dropped first. */
 const MAX_RETRIES = 100;
 /** Keys of conditions that hold over time; a retry is dropped once the condition ended. */
-const TIMED_KEY = /^(offline|long|unacked):/;
+const TIMED_KEY = /^(offline|long|unacked|sandbox_off):/;
 /** Events and messages are re-read this many ids back, for transactions that commit out of id order. */
 const LOOKBACK_IDS = 200;
 const BLOCKED_KINDS = new Set(["credits", "billing", "quota", "rate_limit"]);
@@ -327,7 +331,7 @@ export class Notifier {
     this.timer.unref?.();
     this.unsubscribe = this.broker.subscribe((kind, data) => {
       const relevant = kind === "presence" || kind === "usage"
-        || (kind === "event" && ["finished", "assign_forced"].includes((data as { kind?: string })?.kind ?? ""))
+        || (kind === "event" && ["finished", "assign_forced", "model_config_set"].includes((data as { kind?: string })?.kind ?? ""))
         || (kind === "message" && (data as { sender?: string })?.sender === this.coordinator);
       if (relevant) this.wake(this.wakeMs);
     });
@@ -407,6 +411,7 @@ export class Notifier {
       ["messages", () => this.scanMessages(settings)],
       ["availability", () => this.scanWorkers(settings, now)],
       ["tickets", () => this.scanTickets(settings, now)],
+      ["sandbox", () => this.scanSandbox(settings)],
     ];
     for (const [name, step] of steps) {
       try { notices.push(...await step()); } catch (error) { failed = true; this.fail(name, error); }
@@ -434,7 +439,7 @@ export class Notifier {
     const from = Math.max(this.eventFloor, this.eventCursor - LOOKBACK_IDS);
     const rows = await this.sql`SELECT e.id, e.kind, e.ticket_id, e.data, t.worker, t.result, t.finished_at, t.status
       FROM events e LEFT JOIN tickets t ON t.id = e.ticket_id
-      WHERE e.id > ${from} AND e.kind IN ('finished', 'assign_forced') ORDER BY e.id LIMIT 1000`;
+      WHERE e.id > ${from} AND e.kind IN ('finished', 'assign_forced', 'model_config_set') ORDER BY e.id LIMIT 1000`;
     const [{ max }] = await this.sql`SELECT coalesce(max(id), 0) AS max FROM events`;
     const notices: Notice[] = [];
     for (const row of rows) {
@@ -452,6 +457,12 @@ export class Notifier {
         notices.push({ key: `forced:${id}`, event: "assign_forced", severity: "warning",
           text: compose("warning", `⚠️ Forced assignment: ${row.ticket_id} to ${String(data.worker ?? row.worker ?? "?")} by ${String(data.by ?? "?")} (${reason})`,
             this.link(`#tickets/${encodeURIComponent(row.ticket_id)}`)) });
+      } else if (row.kind === "model_config_set" && data.by === this.coordinator && settings.events.worker_model_set.enabled) {
+        // Only the coordinator's changes (set_worker_model); the operator made the other ones itself.
+        const choice = [data.model, data.effort].filter(value => typeof value === "string").join(" · ") || "its own default";
+        notices.push({ key: `model:${id}`, event: "worker_model_set", severity: "info",
+          text: compose("info", `🎛️ ${this.coordinatorLabel} set ${String(data.actor ?? "?")}'s default model to ${firstLine(choice, LINE_MAX, this.options.env)}`,
+            this.link("#workers")) });
       }
     }
     // A full page leaves the rest for the next scan; otherwise skip to the end (the lookback covers late commits).
@@ -727,6 +738,30 @@ export class Notifier {
           text: compose("warning", `📭 Result of ${row.id} (${row.status}) not acked for ${Math.floor((now - Date.parse(finished)) / this.minuteMs)} min`,
             this.link(`#tickets/${encodeURIComponent(row.id)}`)) });
       }
+    }
+    return notices;
+  }
+
+  /**
+   * sandbox_off: a Claude worker whose model-config report says its sessions run without the
+   * sandbox (sandbox "off"), once per session start: the key is sandbox_off:<actor>:<the pin's
+   * short session id>, and only a report received since that pin counts (an older one is the
+   * previous session's). The key stays handled while the condition lasts.
+   */
+  private async scanSandbox(settings: NotifySettings): Promise<Notice[]> {
+    if (!settings.events.sandbox_off.enabled) return [];
+    const notices: Notice[] = [];
+    for (const row of await this.sql`SELECT r.actor, r.data->>'sandbox_by' AS by, s.session_id
+        FROM model_config_reports r JOIN actor_sessions s ON s.actor = r.actor
+        WHERE r.data->>'sandbox' = 'off' AND r.received_at >= s.pinned_at ORDER BY r.actor`) {
+      const key = `sandbox_off:${row.actor}:${shortSession(row.session_id)}`;
+      this.active.add(key);
+      if (this.handled.has(key)) continue;
+      this.handled.add(key);
+      const by = row.by === "flag" ? " (--no-sandbox)" : row.by === "env" ? " (environment)" : "";
+      notices.push({ key, event: "sandbox_off", severity: "warning",
+        text: compose("warning", `🔓 ${row.actor} runs Claude sessions WITHOUT the sandbox${by}: they see the whole home directory`,
+          this.link("#workers")) });
     }
     return notices;
   }

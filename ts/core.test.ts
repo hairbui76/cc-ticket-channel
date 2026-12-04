@@ -520,10 +520,12 @@ describe("model config (in process)", () => {
     ws.data.replaying = false;
     broker.connected.set("E", ws as any);
     await broker.reportModelConfig("E", report({ model: "pro", effort: null }));
-    expect(streamed.at(-1).model_config).toEqual({ desired: null, current: { model: "pro", effort: null }, status: "in_sync", subagents: [] });
+    expect(streamed.at(-1).model_config).toEqual({ desired: null, current: { model: "pro", effort: null }, status: "in_sync", subagents: [],
+      set_by: null, sandbox: null, sandbox_by: null });
     const view = await broker.setModelConfig("E", { model: "opus", effort: "high" });
     expect(view.status).toBe("pending");
-    expect(streamed.at(-1).model_config).toEqual({ desired: { model: "opus", effort: "high" }, current: { model: "pro", effort: null }, status: "pending", subagents: [] });
+    expect(streamed.at(-1).model_config).toEqual({ desired: { model: "opus", effort: "high" }, current: { model: "pro", effort: null }, status: "pending", subagents: [],
+      set_by: "operator", sandbox: null, sandbox_by: null });
     const push = ws.sent.find(event => event.kind === "model_config");
     expect(push).toEqual({ kind: "model_config", model: "opus", effort: "high", request_id: expect.any(String) });
     await broker.reportModelConfig("E", report({ model: "opus", effort: "high" }, new Date(Date.now() + 1000).toISOString()));

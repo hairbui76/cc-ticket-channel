@@ -113,7 +113,12 @@ export async function readTierMapping(db: Db): Promise<{ mapping: TierMapping; u
 
 /** A 400 whose JSON body also names the offending field ({error, field}). */
 export class FieldError extends RequestError {
-  constructor(message: string, readonly field: string) { super(400, message); }
+  /** errorBody (ts/leases.ts) adds it to the JSON body. */
+  readonly extra: { field: string };
+  constructor(message: string, readonly field: string) {
+    super(400, message);
+    this.extra = { field };
+  }
 }
 
 /**

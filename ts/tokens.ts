@@ -419,15 +419,15 @@ export async function withTokens<T extends { id: string }>(db: Db, tickets: T[])
 
 export const RANGES = { "24h": 24 * 3600e3, "7d": 7 * 24 * 3600e3, "30d": 30 * 24 * 3600e3, all: null } as const;
 export type Range = keyof typeof RANGES;
-export const GROUPS = ["actor", "account", "model", "ticket", "day"] as const;
+export const GROUPS = ["actor", "account", "model", "ticket", "tier", "day"] as const;
 export type Group = typeof GROUPS[number];
-export const BYS = ["actor", "model"] as const;
+export const BYS = ["actor", "model", "tier"] as const;
 export type By = typeof BYS[number];
 export type StatsQuery = { range: Range; group: Group; by: By | null; tz: string };
 
 /**
  * GET /api/tokens parameters: range (24h, 7d, 30d or all; default 7d), group (actor, account,
- * model, ticket or day; default actor), by (actor or model; only group=day uses it, default
+ * model, ticket, tier or day; default actor), by (actor, model or tier; only group=day uses it, default
  * actor) and tz (an IANA name; default UTC, checked against the database's zones separately).
  */
 export function parseStatsQuery(params: URLSearchParams): StatsQuery {
@@ -465,7 +465,16 @@ export type Stats = {
   totals: TokenTotals; kpi: Kpi; rows: StatsRow[] | DayRow[];
 };
 
-const GROUP_KEY: Record<Exclude<Group, "day">, string> = { actor: "actor", account: "account", model: "model", ticket: "ticket_id" };
+/**
+ * The tier key of a token event: its ticket's tier (S, M or L), 'untiered' for a ticket without one,
+ * null (chat/idle) without a ticket.
+ */
+const TIER_KEY = "CASE WHEN ticket_id IS NULL THEN NULL "
+  + "ELSE coalesce((SELECT t.tier FROM tickets t WHERE t.id = token_events.ticket_id), 'untiered') END";
+const GROUP_KEY: Record<Exclude<Group, "day">, string> = {
+  actor: "actor", account: "account", model: "model", ticket: "ticket_id", tier: TIER_KEY,
+};
+const BY_KEY: Record<By, string> = { actor: "actor", model: "model", tier: TIER_KEY };
 const ORDER = "ORDER BY sum(total) DESC, k0 COLLATE \"C\" NULLS LAST";
 
 /** Labels for keys; the caller supplies the coordinator's display name. */
@@ -518,7 +527,7 @@ async function stats(db: Db, query: StatsQuery, labels: Labels, now: number): Pr
   let rows: StatsRow[] | DayRow[];
   if (query.group === "day") {
     const tz = `$${params.length + 1}`;
-    const found = await aggregate(db, [`to_char(at AT TIME ZONE ${tz}, 'YYYY-MM-DD')`, query.by!], where, [...params, query.tz],
+    const found = await aggregate(db, [`to_char(at AT TIME ZONE ${tz}, 'YYYY-MM-DD')`, BY_KEY[query.by!]], where, [...params, query.tz],
       prices, "ORDER BY k0, k1 COLLATE \"C\" NULLS LAST");
     rows = found.map(row => ({ day: row.k0, key: row.k1 ?? null, total: Number(row.total),
       spent_usd: money(row.spent_usd), api_equivalent_usd: money(row.api_equivalent_usd) }));
@@ -529,7 +538,7 @@ async function stats(db: Db, query: StatsQuery, labels: Labels, now: number): Pr
     const label = (key: string | null): string => {
       if (group === "actor") return labels.actor?.(key!) ?? key!;
       if (key !== null) return key;
-      return group === "ticket" ? "chat/idle" : group === "account" ? "no account" : "unknown model";
+      return group === "ticket" || group === "tier" ? "chat/idle" : group === "account" ? "no account" : "unknown model";
     };
     rows = found.map(row => {
       const t = totalsOf(row);

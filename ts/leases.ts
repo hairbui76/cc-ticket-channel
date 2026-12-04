@@ -123,7 +123,8 @@ export class LeaseConflict extends RequestError {
 
 /** The JSON error body of a RequestError: {error} plus a LeaseConflict's extra fields. */
 export function errorBody(error: RequestError): Record<string, unknown> {
-  return { error: error.message, ...(error instanceof LeaseConflict ? error.extra : {}) };
+  const extra = (error as { extra?: unknown }).extra;
+  return { error: error.message, ...(extra !== null && typeof extra === "object" ? extra : {}) };
 }
 
 const iso = (value: unknown) => value instanceof Date ? value.toISOString() : value == null ? null : new Date(String(value)).toISOString();

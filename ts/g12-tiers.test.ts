@@ -1,0 +1,582 @@
+// Goal 12 (a), per-ticket model tiers in the broker: migration 12, assign_task's tier, model and
+// effort, the claim's run, finish_task's correction, /api/model-tiers, the tokens tier grouping,
+// set_worker_model and the sandbox_off notice. In process (Broker and Dashboard) on a throwaway
+// PostgreSQL database.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Auth, SignInLimiter, provision } from "./auth";
+import { Broker, type SessionKind, type Watcher } from "./core";
+import { Dashboard } from "./dashboard";
+import { connect, migrate, migrations, type Sql } from "./db";
+import { createTestDatabase, dropTestDatabase } from "./testing";
+import { parseModelConfigReport } from "./model-config";
+import { DEFAULT_TIERS } from "./model-tiers";
+import { type Notice, Notifier, normalizeNotifySettings } from "./notify";
+import { toolsFor } from "./mcp";
+import { insertTokens, parseTokens } from "./tokens";
+
+const dir = mkdtempSync(join(tmpdir(), "ticket-g12-"));
+const keys = join(dir, "keys");
+let dbUrl = "";
+let sql: Sql;
+let auth: Auth;
+let broker: Broker;
+let dashboard: Dashboard;
+let cookie = "";
+const databases: string[] = [];
+const fakeServer = { timeout() {} } as any;
+
+// B: a Claude worker; C: a Codex worker; G: a Gemini (agy) worker; D: never connected.
+const CLAUDE_MODELS = ["claude-sonnet-5-5", "claude-opus-5-5"].map(id =>
+  ({ id, label: id, efforts: ["low", "medium", "high", "xhigh", "max"], default_effort: "medium" }))
+  .concat([{ id: "claude-haiku-5-5", label: "Haiku", efforts: ["low", "medium"], default_effort: "low" }]);
+const CODEX_MODELS = [
+  { id: "gpt-5.4-sol", label: "GPT-5.4 Sol", efforts: ["minimal", "low", "medium", "high"], default_effort: "medium" },
+  { id: "gpt-5.5-sol", label: "GPT-5.5 Sol", efforts: ["minimal", "low", "medium", "high"], default_effort: "medium" },
+  { id: "gpt-5.3-codex", label: "GPT-5.3-Codex", efforts: ["low", "medium"], default_effort: "low" },
+];
+const GEMINI_MODELS = [{ id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", efforts: [], default_effort: null }];
+const sessions: Record<string, string> = {};
+const sockets: Record<string, ReturnType<typeof fakeSocket>> = {};
+
+function fakeSocket(actor: string, session: string, client: Watcher["client"], capabilities: string[]) {
+  return {
+    data: { actor, session, client, account: null, capabilities: new Set(capabilities), sent: new Set<number>(),
+      replaying: false, backlog: [] } as Watcher,
+    readyState: 1,
+    sent: [] as any[],
+    send(text: string) { this.sent.push(JSON.parse(text)); return text.length; },
+    close() { this.readyState = 3; },
+  };
+}
+
+const report = (models: unknown[], current: { model: string | null; effort: string | null }, extra: Record<string, unknown> = {}) =>
+  parseModelConfigReport({ current, models, applies: "next_turn", applied_request_id: null,
+    observed_at: new Date().toISOString(), ...extra });
+
+async function connectWorker(actor: string, kind: SessionKind, client: Watcher["client"], capabilities: string[] = []) {
+  const session = crypto.randomUUID();
+  sessions[actor] = session;
+  await broker.pin(actor, session, kind);
+  const ws = fakeSocket(actor, session, client, capabilities);
+  broker.connected.set(actor, ws as any);
+  sockets[actor] = ws;
+  return session;
+}
+
+const A = { actor: "A" };
+const assign = (args: Record<string, unknown>) => broker.dispatch(A, "assign_task", args) as Promise<any>;
+const claim = (actor: string, id: string, capabilities: string[] = ["ticket-model"]) =>
+  broker.dispatch({ actor }, "claim_task", { id }, sessions[actor], new Set(capabilities)) as Promise<any>;
+const stored = async (id: string) => (await sql`SELECT tier, req_model, req_effort, model, effort, model_source FROM tickets WHERE id=${id}`)[0];
+let seq = 0;
+const nextId = (label: string) => `${label}-${++seq}`;
+/** The notices these tests look at (D, never connected, also gets worker_offline ones). */
+const OURS = new Set(["worker_model_set", "sandbox_off"]);
+
+async function api(method: string, path: string, body?: unknown) {
+  const request = new Request(`http://x${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    headers: { cookie, "content-type": "application/json", "x-ticket-dashboard": "1" } });
+  const response = (await dashboard.handle(request, new URL(request.url), fakeServer))!;
+  return { status: response.status, body: await response.json() as any };
+}
+
+beforeAll(async () => {
+  provision(keys, ["B", "C", "G", "D"], false);
+  auth = new Auth(keys);
+  dbUrl = await createTestDatabase("g12tiers");
+  sql = connect(dbUrl, 10);
+  await migrate(sql);
+  broker = new Broker(sql, auth);
+  dashboard = new Dashboard(broker, new SignInLimiter(), false);
+  const token = readFileSync(join(keys, "A.token"), "utf8").trim();
+  const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token }),
+    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
+  const response = (await dashboard.handle(request, new URL(request.url), fakeServer))!;
+  cookie = response.headers.get("set-cookie")!.split(";")[0];
+  await connectWorker("B", "claude", "claude-worker");
+  await connectWorker("C", "codex", "codex-worker");
+  await connectWorker("G", "gemini", "gemini-worker");
+  await broker.reportModelConfig("B", report(CLAUDE_MODELS, { model: "claude-opus-5-5", effort: "high" }), sessions.B);
+  await broker.reportModelConfig("C", report(CODEX_MODELS, { model: "gpt-5.4-sol", effort: "medium" }), sessions.C);
+  await broker.reportModelConfig("G", report(GEMINI_MODELS, { model: "gemini-2.5-pro", effort: null }), sessions.G);
+});
+afterAll(async () => {
+  await broker?.settle();
+  await sql?.close();
+  for (const url of databases) await dropTestDatabase(url);
+  if (dbUrl) await dropTestDatabase(dbUrl);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("migration 12", () => {
+  test("on production-shaped data: old tickets stay untiered, model_tiers is seeded, the checks hold; a second start is a no-op", async () => {
+    const url = await createTestDatabase("g12mig");
+    databases.push(url);
+    const db = connect(url, 2);
+    try {
+      await db.begin(async tx => {
+        await tx`CREATE TABLE schema_migrations (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`;
+        for (const m of migrations.filter(m => m.version <= 11)) {
+          await tx.unsafe(m.sql);
+          await tx`INSERT INTO schema_migrations(version) VALUES (${m.version})`;
+        }
+      });
+      // Production-shaped rows from version 11: every status, a lease, events, a model report.
+      await db`INSERT INTO tickets(id,worker,body,status,result,acknowledged,claimed_at,finished_at) VALUES
+        ('q','B','queued work','queued',null,false,null,null), ('r','C','running','running',null,false,now(),null),
+        ('d','B','done','done','ok',true,now(),now()), ('f','C','failed','failed','no',false,now(),now()),
+        ('x','B','cancelled','cancelled',null,true,null,now())`;
+      await db`INSERT INTO ticket_leases(ticket_id,actor,paths) VALUES ('q','B',${["ts/**"]})`;
+      await db`INSERT INTO events(kind,actor,ticket_id,data) VALUES ('assigned','A','q',${{ worker: "B", body: "queued work" }})`;
+      await db`INSERT INTO model_config_reports(actor,data) VALUES ('B',${{ current: { model: "opus", effort: null } }})`;
+      const before = await db`SELECT id, worker, body, status, result FROM tickets ORDER BY id`;
+      await migrate(db);
+      expect((await db`SELECT max(version) AS v FROM schema_migrations`)[0].v).toBe(12);
+      const rows = await db`SELECT id, worker, body, status, result, tier, req_model, req_effort, model, effort, model_source
+        FROM tickets ORDER BY id`;
+      expect(rows.map((r: any) => ({ id: r.id, worker: r.worker, body: r.body, status: r.status, result: r.result })))
+        .toEqual(before.map((r: any) => ({ ...r })));
+      for (const row of rows) {
+        expect([row.tier, row.req_model, row.req_effort, row.model, row.effort, row.model_source]).toEqual([null, null, null, null, null, null]);
+      }
+      const tiers = await db`SELECT kind, tier, model, effort FROM model_tiers ORDER BY kind, tier`;
+      const expected = (["claude", "codex"] as const).flatMap(kind => (["L", "M", "S"] as const)
+        .map(tier => ({ kind, tier, ...DEFAULT_TIERS[kind][tier] })));
+      expect(tiers.map((r: any) => ({ ...r }))).toEqual(expected);
+      // The checks: tier, model_source, kind, and Codex without xhigh or max.
+      await expect(db`UPDATE tickets SET tier='XL' WHERE id='q'`).rejects.toThrow();
+      await expect(db`UPDATE tickets SET model_source='guess' WHERE id='q'`).rejects.toThrow();
+      await expect(db`UPDATE model_tiers SET effort='xhigh' WHERE kind='codex' AND tier='L'`).rejects.toThrow();
+      await expect(db`UPDATE model_tiers SET effort='max' WHERE kind='codex' AND tier='S'`).rejects.toThrow();
+      await expect(db`INSERT INTO model_tiers(kind,tier,model,effort) VALUES ('gemini','S','pro','low')`).rejects.toThrow();
+      await db`UPDATE model_tiers SET effort='xhigh' WHERE kind='claude' AND tier='L'`;
+      // A second start: nothing runs again, and the operator's edit stays.
+      const versions = await db`SELECT version, applied_at FROM schema_migrations ORDER BY version`;
+      await migrate(db);
+      expect(await db`SELECT version, applied_at FROM schema_migrations ORDER BY version`).toEqual(versions);
+      expect((await db`SELECT effort FROM model_tiers WHERE kind='claude' AND tier='L'`)[0].effort).toBe("xhigh");
+      expect((await db`SELECT count(*)::int AS n FROM model_tiers`)[0].n).toBe(6);
+    } finally {
+      await db.close();
+    }
+  });
+});
+
+describe("assign_task: tier, model and effort", () => {
+  test("stored at create, returned on the ticket, carried by the assigned event", async () => {
+    const id = nextId("assign");
+    const ticket = await assign({ id, worker: "B", body: "x", tier: "L", model: "claude-sonnet-5-5", effort: "max" });
+    expect(ticket).toMatchObject({ id, tier: "L", model: null, effort: null, model_source: null });
+    expect(await stored(id)).toMatchObject({ tier: "L", req_model: "claude-sonnet-5-5", req_effort: "max" });
+    const [event] = await sql`SELECT data FROM events WHERE kind='assigned' AND ticket_id=${id}`;
+    expect(event.data).toEqual({ worker: "B", body: "x", tier: "L", model: "claude-sonnet-5-5", effort: "max" });
+    // Without them: no fields in the event, nulls on the ticket.
+    const plain = nextId("assign");
+    expect(await assign({ id: plain, worker: "B", body: "x" })).toMatchObject({ tier: null });
+    expect((await sql`SELECT data FROM events WHERE kind='assigned' AND ticket_id=${plain}`)[0].data).toEqual({ worker: "B", body: "x" });
+  });
+
+  test("400s: a bad tier, an unknown model or effort, Codex xhigh or max, a model or effort for a Gemini worker", async () => {
+    const cases: [Record<string, unknown>, string][] = [
+      [{ worker: "B", tier: "XL" }, "tier must be S, M or L"],
+      [{ worker: "B", tier: "s" }, "tier must be S, M or L"],
+      [{ worker: "B", model: "" }, "model must be"],
+      [{ worker: "B", model: 5 }, "model must be"],
+      [{ worker: "B", effort: "turbo" }, "unknown effort for claude"],
+      [{ worker: "B", model: "claude-nonexistent" }, "unknown model: claude-nonexistent"],
+      [{ worker: "B", model: "claude-haiku-5-5", effort: "xhigh" }, "unknown effort for claude-haiku-5-5"],
+      [{ worker: "C", effort: "xhigh" }, "codex has no xhigh effort"],
+      [{ worker: "C", effort: "max", tier: "L" }, "codex has no max effort"],
+      [{ worker: "C", model: "claude-opus-5-5" }, "unknown model: claude-opus-5-5"],
+      [{ worker: "G", model: "gemini-2.5-pro" }, "G is a gemini worker: it takes a tier but no model or effort"],
+      [{ worker: "G", effort: "low", tier: "S" }, "G is a gemini worker"],
+      [{ worker: "A", tier: "S" }, "Unknown worker ID"],
+    ];
+    for (const [args, message] of cases) {
+      const id = nextId("bad");
+      const error = await assign({ id, body: "x", ...args }).catch(e => e);
+      expect({ args, status: error.status, message: error.message }).toMatchObject({ status: 400, message: expect.stringContaining(message) });
+      expect((await sql`SELECT count(*)::int AS n FROM tickets WHERE id=${id}`)[0].n).toBe(0);
+    }
+    // The same through the dashboard: 400 {error}.
+    const response = await api("POST", "/api/tickets", { id: nextId("bad"), worker: "C", body: "x", effort: "xhigh" });
+    expect(response).toEqual({ status: 400, body: { error: "codex has no xhigh effort" } });
+  });
+
+  test("accepted: a tier on a Gemini worker, an alias for Codex, a model for a worker that never reported", async () => {
+    expect(await assign({ id: nextId("ok"), worker: "G", body: "x", tier: "S" })).toMatchObject({ tier: "S" });
+    expect(await assign({ id: nextId("ok"), worker: "C", body: "x", model: "sol-latest", effort: "high" })).toMatchObject({ worker: "C" });
+    // D has neither a pin (kind unknown) nor a report: only the shapes are checked (force: D is offline).
+    expect(await assign({ id: nextId("ok"), worker: "D", body: "x", model: "anything", effort: "high", force: true }))
+      .toMatchObject({ worker: "D" });
+  });
+
+  test("a retry with the same fields answers the ticket; a different tier, model or effort is a 409", async () => {
+    const id = nextId("retry");
+    const first = await assign({ id, worker: "B", body: "x", tier: "M", effort: "high" });
+    expect(await assign({ id, worker: "B", body: "x", tier: "M", effort: "high" })).toEqual(first);
+    for (const change of [{ tier: "L" }, { tier: undefined }, { model: "claude-opus-5-5" }, { effort: "low" }, { effort: undefined }]) {
+      const error = await assign({ id, worker: "B", body: "x", tier: "M", effort: "high", ...change }).catch(e => e);
+      expect({ change, status: error.status, message: error.message })
+        .toEqual({ change, status: 409, message: "ID already belongs to a different assignment" });
+    }
+    // Through the dashboard too.
+    const response = await api("POST", "/api/tickets", { id, worker: "B", body: "x", tier: "S", effort: "high" });
+    expect(response.status).toBe(409);
+    expect(await stored(id)).toMatchObject({ tier: "M", req_model: null, req_effort: "high" });
+  });
+});
+
+describe("claim: the run and the effective columns", () => {
+  test("the precedence table end to end (assign, then claim with and without the capability)", async () => {
+    type Row = [string, Record<string, unknown>, string[], any, { model: string | null; effort: string | null; model_source: string }];
+    const capable = ["ticket-model"];
+    const table: Row[] = [
+      // Tier only: the tier mapping decides.
+      ["B", { tier: "S" }, capable, { model: "claude-sonnet-5-5", effort: "medium", tier: "S", source: "tier" },
+        { model: "claude-sonnet-5-5", effort: "medium", model_source: "tier" }],
+      ["B", { tier: "L" }, capable, { model: "claude-opus-5-5", effort: "high", tier: "L", source: "tier" },
+        { model: "claude-opus-5-5", effort: "high", model_source: "tier" }],
+      // An explicit effort beats the tier's; the model stays the tier's.
+      ["B", { tier: "M", effort: "max" }, capable, { model: "claude-opus-5-5", effort: "max", tier: "M", source: "explicit" },
+        { model: "claude-opus-5-5", effort: "max", model_source: "explicit" }],
+      // An explicit model beats the tier's; the tier's effort applies when the model offers it.
+      ["B", { tier: "L", model: "claude-sonnet-5-5" }, capable, { model: "claude-sonnet-5-5", effort: "high", tier: "L", source: "explicit" },
+        { model: "claude-sonnet-5-5", effort: "high", model_source: "explicit" }],
+      // ... and falls back to the model's default_effort when it does not.
+      ["B", { tier: "L", model: "claude-haiku-5-5" }, capable, { model: "claude-haiku-5-5", effort: "low", tier: "L", source: "explicit" },
+        { model: "claude-haiku-5-5", effort: "low", model_source: "explicit" }],
+      // An explicit model without a tier: the model's default effort.
+      ["B", { model: "claude-sonnet-5-5" }, capable, { model: "claude-sonnet-5-5", effort: "medium", tier: null, source: "explicit" },
+        { model: "claude-sonnet-5-5", effort: "medium", model_source: "explicit" }],
+      // Nothing asked: the worker's own default (stored as what it reports it runs).
+      ["B", {}, capable, { model: null, effort: null, tier: null, source: "default" },
+        { model: "claude-opus-5-5", effort: "high", model_source: "default" }],
+      // Without the capability: no run, source default, whatever was asked.
+      ["B", { tier: "S", model: "claude-sonnet-5-5", effort: "low" }, [], null,
+        { model: "claude-opus-5-5", effort: "high", model_source: "default" }],
+      ["C", { tier: "L" }, [], null, { model: "gpt-5.4-sol", effort: "medium", model_source: "default" }],
+      // Codex: sol-latest is the newest gpt-N-sol the worker reports.
+      ["C", { tier: "L" }, capable, { model: "gpt-5.5-sol", effort: "high", tier: "L", source: "tier" },
+        { model: "gpt-5.5-sol", effort: "high", model_source: "tier" }],
+      ["C", { tier: "S", model: "gpt-5.3-codex" }, capable, { model: "gpt-5.3-codex", effort: "medium", tier: "S", source: "explicit" },
+        { model: "gpt-5.3-codex", effort: "medium", model_source: "explicit" }],
+      ["C", { tier: "L", model: "gpt-5.3-codex" }, capable, { model: "gpt-5.3-codex", effort: "low", tier: "L", source: "explicit" },
+        { model: "gpt-5.3-codex", effort: "low", model_source: "explicit" }],
+      // Gemini takes a tier but runs its own default.
+      ["G", { tier: "S" }, capable, { model: null, effort: null, tier: "S", source: "default" },
+        { model: "gemini-2.5-pro", effort: null, model_source: "default" }],
+    ];
+    for (const [worker, fields, capabilities, run, columns] of table) {
+      const id = nextId("prec");
+      await assign({ id, worker, body: "x", ...fields });
+      const answer = await claim(worker, id, capabilities);
+      expect({ worker, fields, capabilities, answer }).toEqual({ worker, fields, capabilities,
+        answer: { claimed_now: true, status: "running", body: "x", run } });
+      expect({ worker, fields, capabilities, columns: await stored(id) })
+        .toMatchObject({ columns: { ...columns, tier: fields.tier ?? null } });
+      const ticket = (await api("GET", `/api/tickets/${id}`)).body.ticket;
+      expect(ticket).toMatchObject({ tier: fields.tier ?? null, ...columns });
+      // A second claim is no fresh start and carries no run.
+      expect(await claim(worker, id, capabilities)).toEqual({ claimed_now: false, status: "running", run: null });
+    }
+  });
+
+  test("the capability may come from the session's watcher (its upgrade header)", async () => {
+    sockets.B.data.capabilities = new Set(["model-config", "ticket-model"]);
+    try {
+      const id = nextId("watcher");
+      await assign({ id, worker: "B", body: "x", tier: "S" });
+      expect((await claim("B", id, [])).run).toEqual({ model: "claude-sonnet-5-5", effort: "medium", tier: "S", source: "tier" });
+    } finally {
+      sockets.B.data.capabilities = new Set();
+    }
+    // A Code Mode batch gets it too.
+    const id = nextId("batch");
+    await assign({ id, worker: "B", body: "x", tier: "L" });
+    const result: any = await broker.dispatch({ actor: "B" }, "execute", { code: `ticket.call("claim_task", {id: ${JSON.stringify(id)}})` },
+      sessions.B, new Set(["ticket-model"]));
+    expect(JSON.stringify(result)).toContain("claude-opus-5-5");
+    expect(await stored(id)).toMatchObject({ model: "claude-opus-5-5", effort: "high", model_source: "tier" });
+  });
+
+  test("reassign keeps the requested fields; the claim re-resolves for the new worker's kind", async () => {
+    // Claude-only effort and model, moved to Codex: the model is not reported there (the tier decides)
+    // and max is no Codex effort (the chosen model's default effort).
+    const id = nextId("move");
+    await assign({ id, worker: "B", body: "x", tier: "L", model: "claude-sonnet-5-5", effort: "max" });
+    const moved: any = await broker.dispatch(A, "reassign_task", { id, worker: "C" });
+    expect(moved).toMatchObject({ worker: "C", tier: "L" });
+    expect(await stored(id)).toMatchObject({ tier: "L", req_model: "claude-sonnet-5-5", req_effort: "max" });
+    expect((await claim("C", id)).run).toEqual({ model: "gpt-5.5-sol", effort: "medium", tier: "L", source: "tier" });
+    // And to Gemini: a tier only.
+    const other = nextId("move");
+    await assign({ id: other, worker: "C", body: "x", tier: "M", effort: "high" });
+    await broker.dispatch(A, "reassign_task", { id: other, worker: "G" });
+    expect((await claim("G", other)).run).toEqual({ model: null, effort: null, tier: "M", source: "default" });
+    // From Codex to Claude: the tier's Claude model.
+    const back = nextId("move");
+    await assign({ id: back, worker: "C", body: "x", tier: "S" });
+    await broker.dispatch(A, "reassign_task", { id: back, worker: "B" });
+    expect((await claim("B", back)).run).toEqual({ model: "claude-sonnet-5-5", effort: "medium", tier: "S", source: "tier" });
+  });
+
+  test("finish_task's model and effort overwrite the effective ones; a bad one is a 400", async () => {
+    const id = nextId("finish");
+    await assign({ id, worker: "B", body: "x", tier: "S" });
+    await claim("B", id);
+    const bad = await broker.dispatch({ actor: "B" }, "finish_task", { id, status: "done", result: "ok", model: "" }, sessions.B).catch(e => e) as any;
+    expect(bad.status).toBe(400);
+    const done: any = await broker.dispatch({ actor: "B" }, "finish_task",
+      { id, status: "done", result: "ok", model: "claude-opus-5-5", effort: "low" }, sessions.B);
+    expect(done).toMatchObject({ status: "done", tier: "S", model: "claude-opus-5-5", effort: "low", model_source: "tier" });
+    // Only the effort: the model stays.
+    const two = nextId("finish");
+    await assign({ id: two, worker: "B", body: "x", tier: "S" });
+    await claim("B", two);
+    expect(await broker.dispatch({ actor: "B" }, "finish_task", { id: two, status: "failed", result: "no", effort: "high" }, sessions.B))
+      .toMatchObject({ model: "claude-sonnet-5-5", effort: "high" });
+  });
+
+  test("list_tasks carries the tier and the effective fields", async () => {
+    const id = nextId("list");
+    await assign({ id, worker: "C", body: "x", tier: "M" });
+    await claim("C", id);
+    const { tasks } = await broker.dispatch(A, "list_tasks", {}) as any;
+    expect(tasks.find((t: any) => t.id === id)).toMatchObject({ tier: "M", model: "gpt-5.5-sol", effort: "medium", model_source: "tier" });
+  });
+});
+
+describe("/api/model-tiers", () => {
+  test("GET answers the seeded mapping; PUT validates, stores, audits and applies at the next claim", async () => {
+    expect((await api("GET", "/api/model-tiers")).body).toMatchObject({ mapping: DEFAULT_TIERS });
+    const errors: [unknown, string][] = [
+      [{ mapping: { codex: { S: { model: "sol-latest", effort: "xhigh" } } } }, "codex.S.effort"],
+      [{ mapping: { claude: { M: { model: "", effort: "low" } } } }, "claude.M.model"],
+      [{ mapping: { claude: { M: { model: "x", effort: "low", note: 1 } } } }, "claude.M.note"],
+      [{ mapping: { claude: { XL: { model: "x", effort: "low" } } } }, "claude.XL"],
+      [{ mapping: { gemini: {} } }, "gemini"],
+      [{ mapping: { claude: [] } }, "claude"],
+      [{ mapping: { claude: { S: "x" } } }, "claude.S"],
+      [{ mapping: [] }, "mapping"],
+      [{ mapping: {}, extra: 1 }, "mapping"],
+      [{}, "mapping"],
+    ];
+    for (const [body, field] of errors) {
+      const response = await api("PUT", "/api/model-tiers", body);
+      expect({ body, status: response.status, field: response.body.field, error: typeof response.body.error })
+        .toEqual({ body, status: 400, field, error: "string" });
+    }
+    expect((await api("GET", "/api/model-tiers")).body.mapping).toEqual(DEFAULT_TIERS);
+    // A partial mapping: what it leaves out gets the defaults.
+    const saved = await api("PUT", "/api/model-tiers", { mapping: { claude: { S: { model: "claude-haiku-5-5", effort: "low" } },
+      codex: { L: { model: "gpt-5.3-codex", effort: "medium" } } } });
+    const mapping = structuredClone(DEFAULT_TIERS);
+    mapping.claude.S = { model: "claude-haiku-5-5", effort: "low" };
+    mapping.codex.L = { model: "gpt-5.3-codex", effort: "medium" };
+    expect(saved).toMatchObject({ status: 200, body: { mapping, updated_at: expect.any(String) } });
+    expect((await api("GET", "/api/model-tiers")).body.mapping).toEqual(mapping);
+    const [event] = await sql`SELECT actor, data FROM events WHERE kind='model_tiers_set' ORDER BY id DESC LIMIT 1`;
+    expect({ actor: event.actor, data: event.data }).toEqual({ actor: "operator", data: { mapping, by: "operator" } });
+    // The next claims use it.
+    const s = nextId("mapped");
+    await assign({ id: s, worker: "B", body: "x", tier: "S" });
+    expect((await claim("B", s)).run).toEqual({ model: "claude-haiku-5-5", effort: "low", tier: "S", source: "tier" });
+    const l = nextId("mapped");
+    await assign({ id: l, worker: "C", body: "x", tier: "L" });
+    expect((await claim("C", l)).run).toEqual({ model: "gpt-5.3-codex", effort: "medium", tier: "L", source: "tier" });
+    // Reset to the defaults.
+    expect((await api("PUT", "/api/model-tiers", { mapping: {} })).body.mapping).toEqual(DEFAULT_TIERS);
+  });
+
+  test("needs sign-in and the dashboard header", async () => {
+    const anonymous = new Request("http://x/api/model-tiers", { method: "GET" });
+    expect((await dashboard.handle(anonymous, new URL(anonymous.url), fakeServer))!.status).toBe(401);
+    const noHeader = new Request("http://x/api/model-tiers", { method: "PUT", body: JSON.stringify({ mapping: {} }), headers: { cookie } });
+    expect((await dashboard.handle(noHeader, new URL(noHeader.url), fakeServer))!.status).toBe(403);
+  });
+});
+
+describe("GET /api/tokens?group=tier", () => {
+  test("groups S, M, L and untiered; no ticket is key null, labelled chat/idle; the by-day view too", async () => {
+    const at = new Date(Date.now() - 60_000).toISOString();
+    const s = nextId("tok"), l = nextId("tok"), none = nextId("tok");
+    await assign({ id: s, worker: "C", body: "x", tier: "S" });
+    await assign({ id: l, worker: "C", body: "x", tier: "L" });
+    await assign({ id: none, worker: "C", body: "x" });
+    // Earlier tests left no token events.
+    expect((await sql`SELECT count(*)::int AS n FROM token_events`)[0].n).toBe(0);
+    const event = (key: string, ticket: string | null, total: number) => ({ key, at, model: "gpt-5.5-sol", input: total, output: 0, ticket_id: ticket });
+    await sql.begin(tx => insertTokens(tx, "C", null, parseTokens({ billing: "subscription", events: [
+      event("k1", s, 100), event("k2", s, 50), event("k3", l, 400), event("k4", none, 30), event("k5", null, 7)] })));
+    const { status, body } = await api("GET", "/api/tokens?group=tier&range=all");
+    expect(status).toBe(200);
+    expect(body.group).toBe("tier");
+    expect(body.rows.map((r: any) => ({ key: r.key, label: r.label, total: r.total }))).toEqual([
+      { key: "L", label: "L", total: 400 }, { key: "S", label: "S", total: 150 },
+      { key: "untiered", label: "untiered", total: 30 }, { key: null, label: "chat/idle", total: 7 }]);
+    const days = await api("GET", "/api/tokens?group=day&by=tier&range=all");
+    expect(days.status).toBe(200);
+    expect(days.body.rows.map((r: any) => [r.key, r.total]).sort()).toEqual([["L", 400], ["S", 150], ["untiered", 30], [null, 7]].sort());
+    expect((await api("GET", "/api/tokens?group=tiers")).status).toBe(400);
+  });
+});
+
+describe("set_worker_model", () => {
+  const set = (args: Record<string, unknown>, actor = "A") => broker.dispatch({ actor }, "set_worker_model", args) as Promise<any>;
+  const lastSet = async () => (await sql`SELECT actor, data FROM events WHERE kind='model_config_set' ORDER BY id DESC LIMIT 1`)[0];
+
+  test("the allow-list, the refusals, the event, set_by, the push and the notice", async () => {
+    const notices: Notice[] = [];
+    const notifier = new Notifier({ sql, broker, publicUrl: null, startedAt: Date.now() - 600_000,
+      settings: async () => normalizeNotifySettings({}),
+      deliver: async notice => { if (OURS.has(notice.event)) notices.push(notice); return { sent: 1, failed: 0 }; } });
+    await notifier.tick();
+    notices.length = 0;
+
+    // Refusals change nothing.
+    const refusals: [Record<string, unknown>, string, number, string?][] = [
+      [{ worker: "B", model: "claude-opus-5-5", effort: "xhigh" }, "not allowed for a claude worker", 400],
+      [{ worker: "B", model: "claude-opus-5-5", effort: "low" }, "not allowed", 400],
+      [{ worker: "B", model: "claude-sonnet-5-5", effort: "high" }, "not allowed", 400],
+      [{ worker: "B", model: "claude-haiku-5-5", effort: "medium" }, "not allowed", 400],
+      [{ worker: "B", model: "sol-latest", effort: "medium" }, "not allowed", 400],
+      [{ worker: "C", model: "sol-latest", effort: "xhigh" }, "not allowed for a codex worker", 400],
+      [{ worker: "C", model: "gpt-5.5-sol", effort: "high" }, "not allowed", 400],
+      [{ worker: "C", model: "claude-opus-5-5", effort: "medium" }, "not allowed", 400],
+      [{ worker: "A", model: "claude-opus-5-5", effort: "medium" }, "cannot change the coordinator's own model", 400],
+      [{ worker: "G", model: "claude-opus-5-5", effort: "medium" }, "G is a gemini worker", 400],
+      [{ worker: "D", model: "claude-opus-5-5", effort: "medium" }, "D has no session", 409],
+      [{ worker: "Z", model: "claude-opus-5-5", effort: "medium" }, "Unknown worker ID", 400],
+      [{ worker: "B", model: "claude-opus-5-5" }, "Expected model and effort", 400],
+      [{ worker: "B", model: "claude-opus-5-5", effort: "medium" }, "Coordinator only", 403, "B"],
+    ];
+    const events = (await sql`SELECT count(*)::int AS n FROM events WHERE kind='model_config_set'`)[0].n;
+    for (const [args, message, status, actor] of refusals) {
+      const error = await set(args, actor).catch(e => e);
+      expect({ args, status: error.status, message: error.message }).toMatchObject({ args, status, message: expect.stringContaining(message) });
+    }
+    expect((await sql`SELECT count(*)::int AS n FROM events WHERE kind='model_config_set'`)[0].n).toBe(events);
+    expect(await sql`SELECT * FROM model_config_desired`).toHaveLength(0);
+
+    // Allowed: exactly like the operator's change, by the coordinator.
+    sockets.B.sent.length = 0;
+    sockets.B.data.capabilities = new Set(["model-config"]);
+    expect(await set({ worker: "B", model: "claude-sonnet-5-5", effort: "medium" }))
+      .toEqual({ worker: "B", model: "claude-sonnet-5-5", effort: "medium", set_by: "master" });
+    const event = await lastSet();
+    expect({ actor: event.actor, data: event.data })
+      .toEqual({ actor: "A", data: { actor: "B", model: "claude-sonnet-5-5", effort: "medium", by: "A" } });
+    expect([...await sql`SELECT actor, model, effort, updated_by FROM model_config_desired`] as unknown[])
+      .toEqual([{ actor: "B", model: "claude-sonnet-5-5", effort: "medium", updated_by: "A" }]);
+    expect(sockets.B.sent.find(e => e.kind === "model_config")).toMatchObject({ model: "claude-sonnet-5-5", effort: "medium" });
+    const overview = (await api("GET", "/api/overview")).body;
+    expect(overview.workers.find((w: any) => w.id === "B").model_config)
+      .toMatchObject({ set_by: "master", desired: { model: "claude-sonnet-5-5", effort: "medium" }, status: "pending" });
+    expect(overview.workers.find((w: any) => w.id === "C").model_config.set_by).toBeNull();
+    // Codex: the alias becomes the newest sol model it reports.
+    expect(await set({ worker: "C", model: "sol-latest", effort: "high" }))
+      .toEqual({ worker: "C", model: "gpt-5.5-sol", effort: "high", set_by: "master" });
+    // list_workers shows set_by too.
+    const { workers } = await broker.dispatch(A, "list_workers", {}) as any;
+    expect(workers.find((w: any) => w.id === "C").model_config.set_by).toBe("master");
+
+    await notifier.tick();
+    expect(notices.map(n => ({ event: n.event, severity: n.severity, text: n.text }))).toEqual([
+      { event: "worker_model_set", severity: "info", text: "🔵 🎛️ A set B's default model to claude-sonnet-5-5 · medium" },
+      { event: "worker_model_set", severity: "info", text: "🔵 🎛️ A set C's default model to gpt-5.5-sol · high" }]);
+    // The operator's own change: set_by operator, no notice.
+    notices.length = 0;
+    await api("PUT", "/api/workers/B/model-config", { model: null, effort: null });
+    expect((await api("GET", "/api/overview")).body.workers.find((w: any) => w.id === "B").model_config.set_by).toBe("operator");
+    await notifier.tick();
+    expect(notices).toEqual([]);
+    // The rule can be switched off.
+    const quiet = new Notifier({ sql, broker, publicUrl: null, startedAt: Date.now() - 600_000,
+      settings: async () => normalizeNotifySettings({ events: { worker_model_set: { enabled: false } } }),
+      deliver: async notice => { if (OURS.has(notice.event)) notices.push(notice); return { sent: 1, failed: 0 }; } });
+    await quiet.tick();
+    await set({ worker: "B", model: "claude-opus-5-5", effort: "high" });
+    await quiet.tick();
+    expect(notices).toEqual([]);
+    notifier.stop();
+    quiet.stop();
+    await api("PUT", "/api/workers/B/model-config", { model: null, effort: null });
+    await api("PUT", "/api/workers/C/model-config", { model: null, effort: null });
+    sockets.B.data.capabilities = new Set();
+  });
+
+  test("the coordinator's tool list has it with the one-line hint; workers' does not; Code Mode may call it", async () => {
+    const tool = toolsFor("A").find(t => t.name === "set_worker_model")!;
+    expect(tool.description).toContain("Prefer tiers; change a default only for a sustained same-tier run, and put it back.");
+    expect(tool.inputSchema).toMatchObject({ required: ["worker", "model", "effort"] });
+    expect(toolsFor("B").some(t => t.name === "set_worker_model")).toBe(false);
+    expect((toolsFor("A").find(t => t.name === "assign_task")!.inputSchema as any).properties).toHaveProperty("tier");
+    expect((toolsFor("B").find(t => t.name === "finish_task")!.inputSchema as any).properties).toHaveProperty("effort");
+    await broker.dispatch(A, "execute", { code: `ticket.call("set_worker_model", {worker: "B", model: "claude-opus-5-5", effort: "medium"})` });
+    expect((await lastSet()).data).toEqual({ actor: "B", model: "claude-opus-5-5", effort: "medium", by: "A" });
+    await api("PUT", "/api/workers/B/model-config", { model: null, effort: null });
+  });
+});
+
+describe("sandbox", () => {
+  test("the report keeps sandbox and sandbox_by; the Worker passes them through", async () => {
+    expect(report(GEMINI_MODELS, { model: null, effort: null }, { sandbox: "off", sandbox_by: "env" }))
+      .toMatchObject({ sandbox: "off", sandbox_by: "env" });
+    expect(report(GEMINI_MODELS, { model: null, effort: null }, { sandbox: "on", sandbox_by: "flag" })).not.toHaveProperty("sandbox_by");
+    expect(report(GEMINI_MODELS, { model: null, effort: null })).not.toHaveProperty("sandbox");
+    expect(() => report(GEMINI_MODELS, { model: null, effort: null }, { sandbox: "maybe" })).toThrow("sandbox");
+    expect(() => report(GEMINI_MODELS, { model: null, effort: null }, { sandbox: "off", sandbox_by: "cli" })).toThrow("sandbox_by");
+    await broker.reportModelConfig("B", report(CLAUDE_MODELS, { model: "claude-opus-5-5", effort: "high" }, { sandbox: "off", sandbox_by: "flag" }), sessions.B);
+    expect((await broker.worker("B")).model_config).toMatchObject({ sandbox: "off", sandbox_by: "flag" });
+    expect((await broker.worker("C")).model_config).toMatchObject({ sandbox: null, sandbox_by: null });
+    await broker.reportModelConfig("B", report(CLAUDE_MODELS, { model: "claude-opus-5-5", effort: "high" }, { sandbox: "on" }), sessions.B);
+  });
+
+  test("sandbox_off: one warning per session start, from a report sent since that pin", async () => {
+    const notices: Notice[] = [];
+    const notifier = new Notifier({ sql, broker, publicUrl: null, startedAt: Date.now() - 600_000,
+      settings: async () => normalizeNotifySettings({}),
+      deliver: async notice => { if (OURS.has(notice.event)) notices.push(notice); return { sent: 1, failed: 0 }; } });
+    const off = () => report(CLAUDE_MODELS, { model: "claude-opus-5-5", effort: "high" }, { sandbox: "off", sandbox_by: "flag" });
+    await notifier.tick();
+    expect(notices.filter(n => n.event === "sandbox_off")).toEqual([]);
+    await broker.reportModelConfig("B", off(), sessions.B);
+    await notifier.tick();
+    const first = sessions.B;
+    expect(notices.map(n => ({ key: n.key, event: n.event, severity: n.severity }))).toEqual([
+      { key: `sandbox_off:B:${first.slice(0, 8)}`, event: "sandbox_off", severity: "warning" }]);
+    expect(notices[0].text).toContain("B runs Claude sessions WITHOUT the sandbox (--no-sandbox)");
+    // More reports and scans in the same session: nothing more.
+    await broker.reportModelConfig("B", off(), sessions.B);
+    await notifier.tick();
+    await notifier.tick();
+    expect(notices).toHaveLength(1);
+    // A new session (a unit restart): the old report does not count; its own does, once.
+    await broker.releaseSession("B", first, "stop");
+    broker.connected.delete("B");
+    await Bun.sleep(5);
+    const second = await connectWorker("B", "claude", "claude-worker");
+    await notifier.tick();
+    expect(notices).toHaveLength(1);
+    await broker.reportModelConfig("B", off(), second);
+    await notifier.tick();
+    expect(notices.map(n => n.key)).toEqual([`sandbox_off:B:${first.slice(0, 8)}`, `sandbox_off:B:${second.slice(0, 8)}`]);
+    // On again: nothing; a fresh notifier (a broker restart) with the delivery log sends nothing again.
+    const restarted: Notice[] = [];
+    const again = new Notifier({ sql, broker, publicUrl: null, startedAt: Date.now() - 600_000,
+      lastSent: new Map(notices.map(n => [n.key, Date.now()])), settings: async () => normalizeNotifySettings({}),
+      deliver: async notice => { if (OURS.has(notice.event)) restarted.push(notice); return { sent: 1, failed: 0 }; } });
+    await again.tick();
+    await again.tick();
+    expect(restarted.filter(n => n.event === "sandbox_off")).toEqual([]);
+    await broker.reportModelConfig("B", report(CLAUDE_MODELS, { model: "claude-opus-5-5", effort: "high" }, { sandbox: "on" }), second);
+    await notifier.tick();
+    expect(notices).toHaveLength(2);
+    notifier.stop();
+    again.stop();
+  });
+});

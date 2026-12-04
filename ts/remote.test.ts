@@ -286,7 +286,7 @@ describe("/mcp with static bearer tokens", () => {
   test("tools are filtered by role", async () => {
     const names = async (t: string) => ((await (await mcp(t, "tools/list")).json()) as any).result.tools.map((x: any) => x.name).sort();
     expect(await names(tokens.A)).toEqual(["ack_result", "assign_task", "cancel_task", "execute", "get_task", "list_tasks", "list_workers",
-      "reassign_task", "release_lease", "reply"]);
+      "reassign_task", "release_lease", "reply", "set_worker_model"]);
     expect(await names(tokens.B)).toEqual(["claim_task", "execute", "finish_task", "get_task", "list_tasks", "reply"]);
     const denied = await (await mcp(tokens.B, "tools/call", { name: "assign_task", arguments: {} })).json() as any;
     expect(denied.error.code).toBe(-32602);

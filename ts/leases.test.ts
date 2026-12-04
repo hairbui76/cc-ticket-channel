@@ -217,7 +217,7 @@ describe("lease queries", () => {
   });
 
   test("migration 11: a lease may be released as cancelled, of a cancelled ticket; other reasons and statuses are refused", async () => {
-    expect((await sql`SELECT max(version)::int AS v FROM schema_migrations`)[0].v).toBe(11);
+    expect((await sql`SELECT max(version)::int AS v FROM schema_migrations`)[0].v).toBeGreaterThanOrEqual(11);
     await ticket("c", "B", "cancelled", true);
     await expect(ticket("z", "B", "stopped")).rejects.toThrow();
     await writeLease(sql, "c", "B", ["x/**"]);

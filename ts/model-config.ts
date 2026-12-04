@@ -28,6 +28,9 @@ export type ModelConfigReport = {
   applied_request_id: string | null;
   observed_at: string;
   subagents?: SubagentConfig[];
+  /** The Claude worker's session sandbox (Goal 11 phase 2b): on, or off with the switch that turned it off. */
+  sandbox?: "on" | "off";
+  sandbox_by?: "flag" | "env";
 };
 /** The operator's override; a null field means "the client's own default". */
 export type DesiredConfig = ModelChoice & { updated_at: string };
@@ -35,6 +38,10 @@ export type ModelConfigStatus = "in_sync" | "pending" | "restart" | "unsupported
 /** What list_workers and the dashboard's Worker carry. */
 export type ModelConfigSummary = {
   desired: ModelChoice | null; current: ModelChoice | null; status: ModelConfigStatus; subagents: SubagentConfig[];
+  /** Who made the last model_config_set for this actor: the coordinator ('master'), the operator, or nobody yet. */
+  set_by: "master" | "operator" | null;
+  /** The last report's sandbox fields (null when it sent none). */
+  sandbox: "on" | "off" | null; sandbox_by: "flag" | "env" | null;
 };
 
 const bad = (field: string) => new RequestError(400, `Invalid model-config field: ${field}`);
@@ -102,7 +109,8 @@ function subagents(value: unknown): SubagentConfig[] {
  * default_effort among them or null, applies, applied_request_id and observed_at (ISO, at most
  * 10 minutes ahead). Strings are 1..100 printable characters. An optional subagent list has
  * at most eight entries with unique roles of 1..40 printable characters and an explicit effort
- * (a string or null). Unknown top-level fields are dropped.
+ * (a string or null). An optional sandbox is "on" or "off"; sandbox_by ("flag" or "env", the
+ * switch that turned it off) is kept only with "off". Unknown top-level fields are dropped.
  */
 export function parseModelConfigReport(body: unknown, now = Date.now()): ModelConfigReport {
   if (!isObject(body)) throw new RequestError(400, "Expected a JSON object");
@@ -116,7 +124,17 @@ export function parseModelConfigReport(body: unknown, now = Date.now()): ModelCo
     applied_request_id: nullableText(body.applied_request_id, "applied_request_id"),
     observed_at: isoTime(body.observed_at, "observed_at", now),
     ...(body.subagents === undefined ? {} : { subagents: subagents(body.subagents) }),
+    ...sandbox(body),
   };
+}
+
+function sandbox(body: Record<string, unknown>): Pick<ModelConfigReport, "sandbox" | "sandbox_by"> {
+  if (body.sandbox === undefined || body.sandbox === null) return {};
+  if (body.sandbox !== "on" && body.sandbox !== "off") throw bad("sandbox");
+  if (body.sandbox === "on") return { sandbox: "on" };
+  const by = body.sandbox_by ?? null;
+  if (by !== null && by !== "flag" && by !== "env") throw bad("sandbox_by");
+  return { sandbox: "off", ...(by === null ? {} : { sandbox_by: by }) };
 }
 
 /** Read and validate a POST /v1/model-config body (at most MODEL_CONFIG_MAX_BYTES). */

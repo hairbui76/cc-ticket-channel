@@ -136,8 +136,8 @@ describe("ticket transitions", () => {
     expect((await tool("A", "assign_task", { id: "tr-1", worker: "B", body: "do it" })).seq).toBe(assigned.seq);
     await tool("A", "assign_task", { id: "tr-1", worker: "C", body: "do it" }, 409);
     await tool("A", "ack_result", { id: "tr-1" }, 409);
-    expect(await tool("B", "claim_task", { id: "tr-1" })).toEqual({ claimed_now: true, status: "running", body: "do it" });
-    expect(await tool("B", "claim_task", { id: "tr-1" })).toEqual({ claimed_now: false, status: "running" });
+    expect(await tool("B", "claim_task", { id: "tr-1" })).toEqual({ claimed_now: true, status: "running", body: "do it", run: null });
+    expect(await tool("B", "claim_task", { id: "tr-1" })).toEqual({ claimed_now: false, status: "running", run: null });
     const finished = await tool("B", "finish_task", { id: "tr-1", status: "done", result: "ok" });
     expect(finished).toMatchObject({ status: "done", result: "ok", acknowledged: 0 });
     expect(finished.finished_at).toBeString();
@@ -772,8 +772,8 @@ describe("dashboard API", () => {
     await api("POST", "/api/tickets/dash-2/ack", undefined, 409);
     await api("GET", "/api/tickets/nope-404", undefined, 404);
     const detail = await api("GET", "/api/tickets/dash-1");
-    expect(Object.keys(detail.ticket).sort()).toEqual(["acked_at", "acknowledged", "body", "claimed_at", "created_at",
-      "finished_at", "id", "lease", "paths", "result", "seq", "status", "tokens", "worker"]);
+    expect(Object.keys(detail.ticket).sort()).toEqual(["acked_at", "acknowledged", "body", "claimed_at", "created_at", "effort",
+      "finished_at", "id", "lease", "model", "model_source", "paths", "result", "seq", "status", "tier", "tokens", "worker"]);
     expect(detail.ticket.tokens).toBeNull();
     expect(detail.events.map((e: any) => e.kind)).toEqual(["assigned", "claimed", "finished", "acked"]);
     expect(Object.keys(detail.events[0]).sort()).toEqual(["actor", "at", "data", "id", "kind", "ticket_id"]);
@@ -1402,10 +1402,12 @@ describe("model config", () => {
     expect((await views()).D.status).toBe("restart");
     await post("B", reportBody({ current: { model: "opus", effort: "medium" } }));
     expect((await views()).B.status).toBe("in_sync");
+    // set_by: the operator made each one's last change; no report carries sandbox fields.
+    const unsandboxed = { set_by: "operator", sandbox: null, sandbox_by: null };
     expect(await listed()).toEqual({
-      B: { desired: { model: "opus", effort: null }, current: { model: "opus", effort: "medium" }, status: "in_sync", subagents: [] },
-      C: { desired: null, current: null, status: "unsupported", subagents: [] },
-      D: { desired: { model: "opus", effort: "high" }, current: { model: "opus", effort: "high" }, status: "restart", subagents: [] },
+      B: { desired: { model: "opus", effort: null }, current: { model: "opus", effort: "medium" }, status: "in_sync", subagents: [], ...unsandboxed },
+      C: { desired: null, current: null, status: "unsupported", subagents: [], ...unsandboxed },
+      D: { desired: { model: "opus", effort: "high" }, current: { model: "opus", effort: "high" }, status: "restart", subagents: [], ...unsandboxed },
     });
     // The coordinator has no operation that changes it, directly or in Code Mode.
     await tool("A", "set_model_config", { worker: "B", model: "sonnet" }, 404);
@@ -2002,8 +2004,8 @@ describe("reassign_task and cancel_task (Goal 10)", () => {
     const got: any[] = [];
     while (true) { try { got.push(await w.next(400)); } catch { return got; } }
   };
-  const TICKET_KEYS = ["acked_at", "acknowledged", "body", "claimed_at", "created_at", "finished_at", "id", "paths", "result", "seq",
-    "status", "worker"];
+  const TICKET_KEYS = ["acked_at", "acknowledged", "body", "claimed_at", "created_at", "effort", "finished_at", "id", "model",
+    "model_source", "paths", "result", "seq", "status", "tier", "worker"];
   beforeAll(async () => {
     await sql`UPDATE tickets SET status='failed', result='cleared', finished_at=now(), acknowledged=true, acked_at=now()
       WHERE status IN ('queued','running')`;
@@ -2012,8 +2014,8 @@ describe("reassign_task and cancel_task (Goal 10)", () => {
   afterAll(async () => { await sql`UPDATE ticket_leases SET released_at=now(), release_reason='released' WHERE released_at IS NULL`; });
 
   test("migration 11: the status and release_reason checks accept cancelled", async () => {
-    expect((await sql`SELECT max(version)::int AS v FROM schema_migrations`)[0].v).toBe(11);
-    expect(migrations.at(-1)!.version).toBe(11);
+    expect((await sql`SELECT max(version)::int AS v FROM schema_migrations`)[0].v).toBeGreaterThanOrEqual(11);
+    expect(migrations.some(m => m.version === 11)).toBe(true);
     await expect(sql`INSERT INTO tickets(id,worker,body,status) VALUES ('g10-bad','B','x','stopped')`).rejects.toThrow();
   });
 
@@ -2174,7 +2176,7 @@ describe("reassign_task and cancel_task (Goal 10)", () => {
     const stays = "ticket g10-s1 is cancelled; use Stop for a running ticket";
     expect(await raw("A", "cancel_task", { id: "g10-s1", reason: "again" })).toEqual({ status: 409, data: { error: stays } });
     expect(await raw("A", "reassign_task", { id: "g10-s1", worker: "C" })).toEqual({ status: 409, data: { error: stays } });
-    expect(await tool("B", "claim_task", { id: "g10-s1" })).toEqual({ claimed_now: false, status: "cancelled" });
+    expect(await tool("B", "claim_task", { id: "g10-s1" })).toEqual({ claimed_now: false, status: "cancelled", run: null });
     expect((await raw("B", "finish_task", { id: "g10-s1", status: "done", result: "x" })).status).toBe(409);
     expect((await raw("A", "ack_result", { id: "g10-s1" })).status).toBe(409);
     // A retry of the original assignment answers with the cancelled ticket; it does not come back.
@@ -2201,7 +2203,7 @@ describe("reassign_task and cancel_task (Goal 10)", () => {
         expect(await lease(id)).toMatchObject({ active: true });
         outcomes.add("claim");
       } else {
-        expect({ claim, cancel: cancel.status }).toEqual({ claim: { status: 200, data: { claimed_now: false, status: "cancelled" } }, cancel: 200 });
+        expect({ claim, cancel: cancel.status }).toEqual({ claim: { status: 200, data: { claimed_now: false, status: "cancelled", run: null } }, cancel: 200 });
         expect(row.status).toBe("cancelled");
         outcomes.add("cancel");
       }
