@@ -23,6 +23,9 @@ export class FakeBroker {
   readonly usage: Recorded[] = [];
   /** Every POST /v1/model-config, kept apart from tool calls. */
   readonly modelConfigs: Recorded[] = [];
+  /** Every POST /v1/tokens, including retry attempts. */
+  readonly tokens: Recorded[] = [];
+  tokensHandler?: (body: Record<string, unknown>) => Answer | Promise<Answer>;
   /** When set, answers POST /v1/usage instead of {ok: true}. */
   usageHandler?: (body: Record<string, unknown>) => Answer | Promise<Answer>;
   readonly connections: Connection[] = [];
@@ -66,6 +69,14 @@ export class FakeBroker {
         this.modelConfigs.push({ tool: "model-config", body, headers: pick(request), at: performance.now() });
         this.notify();
         return Response.json({ ok: true });
+      }
+      if (url.pathname === "/v1/tokens" && request.method === "POST") {
+        const body = await request.json() as Record<string, unknown>;
+        this.tokens.push({ tool: "tokens", body, headers: pick(request), at: performance.now() });
+        this.notify();
+        const custom = await this.tokensHandler?.(body);
+        return Response.json(custom?.json ?? { accepted: Array.isArray(body.events) ? body.events.length : 0,
+          duplicates: 0, unattributed: 0 }, { status: custom?.status ?? 200 });
       }
       const match = url.pathname.match(/^\/v1\/tools\/([a-z_]+)$/);
       if (!match || request.method !== "POST") return Response.json({ error: "not found" }, { status: 404 });

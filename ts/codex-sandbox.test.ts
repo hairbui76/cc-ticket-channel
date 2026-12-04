@@ -172,7 +172,7 @@ describe("CodexSession", () => {
     const lines = await runOneTurn(fake, { mode: "full" });
     const [resume] = fake.requests("thread/resume");
     expect(resume.params).toEqual({ threadId: saved, cwd: fake.cwd, sandbox: "danger-full-access", approvalPolicy: "never",
-      developerInstructions: expect.any(String), excludeTurns: true });
+      developerInstructions: expect.any(String), excludeTurns: false });
     expect(fake.requests("turn/start").map(entry => entry.params!.sandboxPolicy.type)).toEqual(["workspaceWrite", "dangerFullAccess"]);
     expect(lines).toContain(`Resumed Codex thread ${saved}`);
     // And back: a later start in workspace mode resumes with workspace-write again.

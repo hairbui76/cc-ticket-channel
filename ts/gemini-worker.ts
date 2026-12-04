@@ -22,7 +22,8 @@ import { accountLabel, fileAccount } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { DEFAULT_QUOTA_TTL_MINUTES, GeminiUsage, classifyGeminiError, retryHintMs, type GeminiBlockReason,
   type GeminiUsageBody } from "./gemini-usage";
-import { type AgentWindow, familyOf, parseModelList, readAgentUsage, redactLine, runCommand, withLimiting } from "./agy-usage";
+import { acpPromptTokenCounts, type AgentWindow, familyOf, parseModelList, readAgentUsage, redactLine, runCommand, withLimiting } from "./agy-usage";
+import { TokenQueue, tokenModel } from "./token-queue";
 import { basename } from "node:path";
 
 type Json = Record<string, unknown>;
@@ -762,6 +763,8 @@ export class Worker {
   exitCode?: number;
   private abort = new AbortController();
   private signal = this.abort.signal;
+  private readonly tokens: TokenQueue;
+  private warnedMissingTokens = false;
   private connected = false;
   private lastUsage?: string;
   private lastUsageAt = 0;
@@ -769,6 +772,14 @@ export class Worker {
   private heartbeat?: ReturnType<typeof setInterval>;
 
   constructor(private options: Options, private session: GeminiSession, private usage: GeminiUsage, external: AbortSignal) {
+    this.tokens = new TokenQueue({
+      broker: options.broker, socket: options.socket,
+      billing: options.profile.name === "agy" ? "subscription" : process.env.GEMINI_API_KEY?.trim() ? "api_key" : null,
+      log: report, state: { path: options.sessionFile, actor: options.actor, account: options.account },
+      authorize: () => ({ headers: this.headers(options.key) }),
+      onPinned: () => this.endSession("pinned"),
+    });
+    this.signal.addEventListener("abort", () => this.tokens.stop(), { once: true });
     if (external.aborted) this.abort.abort();
     else external.addEventListener("abort", () => this.abort.abort(), { once: true });
     // A new model can change which quota family limits the worker: report both.
@@ -957,8 +968,11 @@ export class Worker {
   }
 
   /** Runs one prompt of the job and turns its end into a ticket result. */
-  private async runPrompt(job: Job, text: string): Promise<Result> {
+  private async runPrompt(job: Job, text: string, ticketId: string | null): Promise<Result> {
     const remaining = Math.max(1, job.deadline - Date.now());
+    const session = this.session.id;
+    const key = `${session}:${randomUUID()}`;
+    const model = tokenModel(this.session.currentModel, this.session.currentEffort);
     let outcome: PromptOutcome;
     try {
       outcome = await this.session.prompt(text, remaining);
@@ -972,6 +986,13 @@ export class Worker {
       void this.postUsage();
       this.scheduleUnblock();
       return { status: "failed", result: `${this.label} error${code !== null ? ` ${code}` : ""}: ${message}${blocked ? ` (worker blocked: ${blocked})` : ""}. Inspect the workspace before retrying.` };
+    }
+    const counts = acpPromptTokenCounts(outcome.usage);
+    if (session && counts) {
+      this.tokens.enqueue({ ...counts, key, at: new Date().toISOString(), model, ticket_id: ticketId });
+    } else if (!this.warnedMissingTokens && !this.ended) {
+      this.warnedMissingTokens = true;
+      report("No token usage returned for an ACP prompt.");
     }
     if (outcome.stopReason !== "cancelled" || outcome.usage) {
       this.usage.promptSucceeded(outcome.usage);
@@ -1012,13 +1033,13 @@ export class Worker {
         } else if (!job.stop && !job.ended) {
           job.started = true;
           report(`Running ticket ${id} in ${this.label} session ${this.session.id}`);
-          result = await this.runPrompt(job, `Ticket ${id}\n\n${claim.body}\n\n---\n${INSTRUCTIONS}`);
+          result = await this.runPrompt(job, `Ticket ${id}\n\n${claim.body}\n\n---\n${INSTRUCTIONS}`, id);
           // Operator messages that came during the prompt: the next prompts of the same session, while
           // it can take them. The ticket's result is the last prompt's.
           while (result.usable && job.chats.length && !job.stop && !job.ended && Date.now() < job.deadline) {
             const message = job.chats.shift()!;
             report(`Sending the operator's message as the next prompt of ticket ${id}`);
-            result = await this.runPrompt(job, `Message from the operator about ticket ${id}:\n\n${message}`);
+            result = await this.runPrompt(job, `Message from the operator about ticket ${id}:\n\n${message}`, null);
           }
         }
         this.job = undefined;
@@ -1144,6 +1165,7 @@ export class Worker {
       ws.on("open", () => {
         report(`Connected as ${this.options.actor}`);
         this.connected = true;
+        this.tokens.start();
         // On every connect: the current usage and models (the broker may have restarted).
         this.lastModels = undefined;
         void this.refreshAgentUsage();
@@ -1198,6 +1220,7 @@ export class Worker {
   private endSession(kind: SessionEnd, detail?: string) {
     if (this.ended) return;
     this.ended = kind;
+    this.tokens.stop(true);
     this.exitCode = kind === "reset" ? EXIT_SESSION_RESET : EXIT_PINNED_ELSEWHERE;
     report(kind === "reset"
       ? "Session was reset by the operator. Not reconnecting; restart the worker to pin a new session."

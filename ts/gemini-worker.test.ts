@@ -182,7 +182,7 @@ describe("gemini worker", () => {
 
   test("operator chat during a prompt is queued and sent as the next prompt in the same session", async () => {
     const { broker, requests, start, finished, until } = setup();
-    start(30, { env: { FAKE_ACP_SLOW_MS: "1500" } });
+    start(30, { env: { FAKE_ACP_SLOW_MS: "1500", GEMINI_API_KEY: "fake-key" } });
     await broker.connected();
     broker.message(ACTOR, "Are you idle?");
     expect((await broker.call("reply")).body).toEqual({ body: "No running ticket; assign a ticket instead." });
@@ -197,7 +197,40 @@ describe("gemini worker", () => {
     expect(prompts[1].params.sessionId).toBe(prompts[0].params.sessionId);
     expect(prompts[1].params.prompt[0].text).toBe("Message from the operator about ticket c1:\n\nplease also say hi");
     expect(done.body).toMatchObject({ status: "done", result: "Echo: Message from the operator about ticket c1:\n\nplease also say hi" });
+    await broker.until(() => broker.tokens.flatMap(post => post.body.events as unknown[]).length === 2, 5000, "two prompt events");
+    expect(broker.tokens.flatMap(post => post.body.events as Record<string, unknown>[]).map(event => event.ticket_id))
+      .toEqual(["c1", null]);
+    expect(broker.tokens.every(post => post.body.billing === "api_key")).toBe(true);
   }, 30000);
+
+  test("agy maps the staged prompt response and reuses its prompt UUID after a 500", async () => {
+    const { broker, requests, start, finished } = setup();
+    broker.tokensHandler = () => broker.tokens.length === 1 ? { status: 500, json: {} } : undefined;
+    start(30, { program: false, env: { FAKE_ACP_AGY_TOKENS: "1" } });
+    await broker.connected();
+    broker.assign(ACTOR, "agy-token", "quick");
+    await finished("agy-token");
+    await broker.until(() => broker.tokens.length === 2, 6000, "the retried ACP prompt event");
+    const session = requests("session/prompt")[0].params.sessionId;
+    expect(broker.tokens[0].body).toEqual({ billing: "subscription", cost_source: null, events: [{
+      key: expect.stringMatching(new RegExp(`^${session}:[a-f0-9-]{36}$`)), at: expect.any(String), model: "auto",
+      input: 16183, cached_input: 22609, cache_creation: 0, output: 844, reasoning: 533,
+      source_total: 39636, ticket_id: "agy-token",
+    }] });
+    expect(broker.tokens[1].body).toEqual(broker.tokens[0].body);
+  }, 20000);
+
+  test("a prompt without usage logs once and sends no token events", async () => {
+    const { broker, start, finished } = setup();
+    const { partial } = start(30, { program: false, env: { FAKE_ACP_NO_TOKEN_USAGE: "1" } });
+    await broker.connected();
+    for (const ticket of ["no-tokens-1", "no-tokens-2"]) {
+      broker.assign(ACTOR, ticket, "quick");
+      await finished(ticket);
+    }
+    expect(broker.tokens).toHaveLength(0);
+    expect(partial().match(/No token usage returned for an ACP prompt/g)).toHaveLength(1);
+  }, 15000);
 
   test("a message that cannot be sent (the ticket was stopped) is answered as not delivered", async () => {
     const { broker, requests, start, finished, until } = setup();

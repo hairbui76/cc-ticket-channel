@@ -572,6 +572,62 @@ describe("codex worker", () => {
     }, 60000);
   });
 
+  describe("token events", () => {
+    const options = { FAKE_CODEX_TOKEN_SAMPLES: "1" };
+    const events = (broker: FakeBroker) => broker.tokens.flatMap(post => post.body.events as Record<string, unknown>[]);
+
+    test("posts one cumulative delta per turn, subtracting caches and keeping reasoning informational", async () => {
+      const { dir, broker, requests, start } = setup();
+      const auth = join(dir, "fake-codex-home");
+      mkdirSync(auth);
+      writeFileSync(join(auth, "auth.json"), JSON.stringify({ auth_mode: "apikey" }));
+      start(30, { env: { ...options, CODEX_HOME: auth, TICKET_ACCOUNT: "Test account" } });
+      await broker.connected();
+      for (const ticket of ["token-first", "token-second"]) {
+        broker.assign("B", ticket, "quick");
+        await broker.call("finish_task", call => call.body.id === ticket);
+      }
+      await broker.until(() => events(broker).length >= 2, 5000, "two per-turn events");
+      const threadId = requests("turn/start")[0].params.threadId;
+      const pid = requests("thread/start")[0].pid;
+      expect(events(broker)).toEqual(["token-first", "token-second"].map((ticket_id, i) => ({
+        key: `${threadId}:turn-${i + 1}-${pid}`, at: expect.any(String), model: "base-model-low",
+        input: 60, cached_input: 45, cache_creation: 15, output: 22, reasoning: 10, source_total: 142, ticket_id,
+      })));
+      for (const post of broker.tokens) {
+        expect(post.body.billing).toBe("api_key");
+        expect(post.body.cost_source).toBeNull();
+        expect(post.headers["x-ticket-session"]).toBe(broker.upgrades[0]["x-ticket-session"]);
+      }
+    }, 15000);
+
+    test("uses replayed history as the baseline and aborts a rejected token batch on reset", async () => {
+      const { broker, start } = setup();
+      const first = start(30, { env: options });
+      await broker.connected();
+      broker.assign("B", "history", "quick");
+      await broker.call("finish_task", call => call.body.id === "history");
+      await broker.until(() => events(broker).length === 1, 5000, "the history event");
+      first.worker.kill("SIGTERM");
+      await first.worker.exited;
+      await broker.until(() => broker.connections.length === 0, 5000, "disconnect");
+      let reject = true;
+      broker.tokensHandler = () => reject ? { status: 500, json: {} } : undefined;
+      const next = start(30, { env: options });
+      await broker.connected();
+      broker.assign("B", "after-resume", "quick");
+      await broker.until(() => events(broker).some(event => event.ticket_id === "after-resume"), 5000, "the new turn's event");
+      const attempt = broker.tokens.at(-1)!;
+      expect(attempt.body.billing).toBe("subscription");
+      expect(events(broker).find(event => event.ticket_id === "after-resume")).toMatchObject({ input: 60, source_total: 142 });
+      reject = false;
+      broker.closeAll(4000, "reset");
+      expect(await next.worker.exited).toBe(3);
+      await Bun.sleep(1200);
+      expect(broker.tokens.at(-1)).toBe(attempt);
+    }, 20000);
+  });
+
   describe("model configuration", () => {
     const models = [
       { id: "base", label: "Base", efforts: ["low", "medium", "high"], default_effort: "medium" },

@@ -5,6 +5,8 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { isObject, storableText } from "./auth";
 import { DEFAULT_SANDBOX, describeSandbox, threadSandbox, turnSandbox, type SandboxConfig } from "./codex-sandbox";
+import { codexTokenDelta, codexTokenTotals, ZERO_CODEX_TOKENS, type CodexTokenTotals } from "./codex-usage";
+import { tokenModel, type TokenEvent } from "./token-queue";
 
 type Process = ChildProcessByStdio<Writable, Readable, null>;
 /**
@@ -23,6 +25,7 @@ type RpcMessage = Record<string, unknown>;
 type Pending = { method: string; resolve: (value: RpcMessage) => void; reject: (error: Error) => void; timer?: ReturnType<typeof setTimeout> };
 type Turn = {
   answer: string;
+  tokens?: { start: CodexTokenTotals; end: CodexTokenTotals };
   completed?: RpcMessage;
   done?: () => void;
 };
@@ -125,7 +128,9 @@ export class CodexSession {
   private threadProvider: string | null = null;
   /** False until the thread ID is in the thread file; it is written once the first turn has started. */
   private saved = false;
-  private active?: { turnId: string; ticket: string };
+  private active?: { turnId: string; ticket: string; selection: ModelSelection };
+  private startingTurn = false;
+  private threadTokens = ZERO_CODEX_TOKENS;
   private contextShare = 0;
   private compaction?: { turnId?: string; done: () => void };
   private log: (message: string) => void;
@@ -135,6 +140,7 @@ export class CodexSession {
   /** Receives account/rateLimits/updated notifications (account-wide, without a thread ID). */
   onRateLimits?: (params: RpcMessage) => void;
   onAccountChanged?: () => void;
+  onTokens?: (event: TokenEvent) => void;
 
   private constructor(private child: Process, private options: SessionOptions) {
     this.log = options.log ?? (() => {});
@@ -190,7 +196,10 @@ export class CodexSession {
     const settings = { cwd, ...threadSandbox(this.sandbox), developerInstructions: DEVELOPER_INSTRUCTIONS };
     if (saved) {
       try {
-        this.recordThread(await this.call("thread/resume", { threadId: saved, ...settings, excludeTurns: true }));
+        // 0.173 replays the last persisted token snapshot after a resume that includes turns.
+        // Accept it even if it arrives in the same stdout chunk as the resume response.
+        this.thread = saved;
+        this.recordThread(await this.call("thread/resume", { threadId: saved, ...settings, excludeTurns: false }));
       } catch (error) {
         if (error instanceof AppServerExited) throw error;
         throw new Error(`Cannot resume Codex thread ${saved} from ${threadFile}: `
@@ -198,8 +207,6 @@ export class CodexSession {
           + "the owner decides whether to remove the thread file.");
       }
       this.saved = true;
-      // No request reports token usage. A thread/tokenUsage/updated notification around the resume, or
-      // the first turn, sets contextShare; until then the next compaction check sees 0.
       this.log(`Resumed Codex thread ${this.thread}`);
     } else {
       // The thread file is written only after the first turn starts, so a resume never points at a
@@ -334,10 +341,20 @@ export class CodexSession {
       turn.completed = params.turn;
       turn.done?.();
     } else if (method === "thread/tokenUsage/updated" && isObject(params.tokenUsage)) {
-      const { last, modelContextWindow } = params.tokenUsage;
+      const { last, total, modelContextWindow } = params.tokenUsage;
       if (isObject(last) && typeof last.totalTokens === "number"
           && typeof modelContextWindow === "number" && modelContextWindow > 0) {
         this.contextShare = last.totalTokens / modelContextWindow;
+      }
+      const snapshot = codexTokenTotals(total);
+      if (snapshot) {
+        const previous = this.threadTokens;
+        this.threadTokens = snapshot;
+        const { turnId } = params;
+        if (typeof turnId === "string" && (this.startingTurn || this.active?.turnId === turnId)) {
+          const turn = this.turn(turnId);
+          turn.tokens = { start: turn.tokens?.start ?? previous, end: snapshot };
+        }
       }
     }
   }
@@ -381,11 +398,17 @@ export class CodexSession {
   async startTurn(ticket: string, body: string, cwd: string, model?: ModelSelection): Promise<string> {
     if (this.active) throw new Error(`Ticket ${this.active.ticket} is still running`);
     this.turns.clear();
-    const turnId = id(object((await this.call("turn/start", {
-      threadId: this.thread, cwd, ...turnSandbox(this.sandbox, cwd), ...model,
-      input: [{ type: "text", text: `Ticket ${ticket}\n\n${body}`, text_elements: [] }],
-    })).turn).id);
-    this.active = { turnId, ticket };
+    this.startingTurn = true;
+    let turnId: string;
+    try {
+      turnId = id(object((await this.call("turn/start", {
+        threadId: this.thread, cwd, ...turnSandbox(this.sandbox, cwd), ...model,
+        input: [{ type: "text", text: `Ticket ${ticket}\n\n${body}`, text_elements: [] }],
+      })).turn).id);
+      this.active = { turnId, ticket, selection: model ?? this.threadModel };
+    } finally {
+      this.startingTurn = false;
+    }
     if (!this.saved) {
       writeThreadId(this.options.threadFile, this.thread);
       this.saved = true;
@@ -418,6 +441,13 @@ export class CodexSession {
       }
       const turn = this.turns.get(turnId)!;
       const completed = turn.completed!;
+      const counts = turn.tokens && codexTokenDelta(turn.tokens.start, turn.tokens.end);
+      if (counts) {
+        const model = tokenModel(active.selection.model, active.selection.effort);
+        try {
+          this.onTokens?.({ ...counts, key: `${this.thread}:${turnId}`, at: new Date().toISOString(), model, ticket_id: active.ticket });
+        } catch { /* reporting must not affect tickets */ }
+      }
       if (completed.status === "interrupted") {
         return { status: "failed", interrupted: true, result: timedOut
           ? `Codex timed out after ${seconds} seconds; turn ${turnId} was interrupted. Inspect the workspace before retrying.`
