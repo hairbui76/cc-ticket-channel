@@ -1,0 +1,54 @@
+/* Model tiers (dashboard/tiers.js): the New ticket tier fields and preview, the list chip and model
+   line, the detail facts and Settings → Model tiers. Theme colours come from app.css's variables
+   (light and dark). */
+
+/* New ticket / Assign: Advanced model and effort, and the effective preview. */
+.ticket-advanced { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
+.ticket-advanced > summary { cursor: pointer; font-weight: 600; color: var(--ink-2); }
+.ticket-advanced[open] > summary { margin-bottom: 8px; }
+.ticket-advanced-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+.ticket-advanced p:empty, #ticket-tier-hint:empty { display: none; }
+.ticket-advanced p { margin-top: 6px; }
+.tier-field { display: grid; gap: 4px; min-width: 0; font-size: 0.9rem; }
+.tier-field > span { color: var(--ink-2); }
+.tier-field select { width: 100%; min-width: 0; }
+.tier-preview { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.86rem; overflow-wrap: anywhere;
+  padding: 6px 10px; border-radius: 8px; background: var(--surface-2); color: var(--ink); }
+.tier-preview:empty { display: none; }
+@media (max-width: 480px) { .ticket-advanced-fields { grid-template-columns: minmax(0, 1fr); } }
+
+/* Ticket list: a small tier chip beside the id, and "model · effort" under the summary. */
+.tier-chip {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 1.5em; min-height: 18px; padding: 0 5px; margin-inline-start: 6px;
+  border-radius: 999px; border: 1px solid var(--line-strong); font-size: 0.72rem; font-weight: 700; line-height: 1; vertical-align: 1px;
+  color: var(--ink-2); background: var(--surface-2);
+}
+.tier-chip[data-tier="S"] { color: var(--ok); background: var(--ok-soft); border-color: transparent; }
+.tier-chip[data-tier="M"] { color: var(--info); background: var(--info-soft); border-color: transparent; }
+.tier-chip[data-tier="L"] { color: var(--warn); background: var(--warn-soft); border-color: transparent; }
+.ticket-model { display: block; color: var(--ink-2); font-size: 0.8rem; max-width: 42ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+@media (max-width: 640px) { .ticket-model { max-width: none; white-space: normal; overflow-wrap: anywhere; } }
+
+/* Ticket detail: tier, model, effort and source. */
+.tier-facts dd { white-space: normal; overflow-wrap: anywhere; }
+
+/* Settings → Model tiers: Claude and Codex × S, M and L, each cell a model and an effort select. */
+#tier-fields { margin: 0; min-width: 0; padding: 0; border: 0; }
+.tier-grid { display: grid; grid-template-columns: auto repeat(3, minmax(0, 1fr)); gap: 10px 14px; align-items: start; margin-bottom: 12px; }
+.tier-grid-head { font-weight: 650; color: var(--ink-2); font-size: 0.9rem; }
+.tier-grid-kind { font-weight: 650; padding-top: 1.6em; }
+.tier-cell { display: grid; gap: 6px; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.tier-cell-caption { display: none; font-weight: 650; font-size: 0.86rem; color: var(--ink-2); }
+.tier-cell select[aria-invalid="true"] { border-color: var(--danger); outline: 1px solid var(--danger); }
+.tier-cell-error { min-height: 0; margin: 0; font-size: 0.84rem; overflow-wrap: anywhere; }
+.tier-cell-error:empty, #tier-status:empty { display: none; }
+#tier-status { margin: 6px 0 0; }
+/* Phones: one column; each kind is a heading and each cell names its tier. */
+@media (max-width: 720px) {
+  .tier-grid { grid-template-columns: minmax(0, 1fr); }
+  .tier-grid-head, .tier-grid-corner { display: none; }
+  .tier-grid-kind { padding-top: 6px; }
+  .tier-cell-caption { display: block; }
+  .tier-cell .tier-field { grid-template-columns: 4.5em minmax(0, 1fr); align-items: center; }
+}

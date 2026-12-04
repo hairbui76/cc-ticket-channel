@@ -64,12 +64,17 @@ function expectAvailability(entry: Json) {
 }
 function expectTicket(ticket: Json) {
   // paths: the ticket's file lease globs or null; the detail also carries lease (docs/leases.md).
-  const keys = ["acked_at", "acknowledged", "body", "claimed_at", "created_at", "finished_at", "id", "paths", "result", "seq", "status",
-    "tokens", "worker"];
+  // g11 tiers: tier, and the effective model, effort and model_source (set at claim; null before).
+  const keys = ["acked_at", "acknowledged", "body", "claimed_at", "created_at", "effort", "finished_at", "id", "model", "model_source", "paths",
+    "result", "seq", "status", "tier", "tokens", "worker"];
   expect(Object.keys(ticket).sort()).toEqual(("lease" in ticket ? [...keys, "lease"] : keys).sort());
   expect(ticket.paths === null || (Array.isArray(ticket.paths) && ticket.paths.every((p: unknown) => typeof p === "string"))).toBe(true);
   expect([0, 1]).toContain(ticket.acknowledged);
   for (const key of ["created_at", "claimed_at", "finished_at", "acked_at"]) expect(iso(ticket[key])).toBe(true);
+  expect([null, "S", "M", "L"]).toContain(ticket.tier);
+  expect([null, "explicit", "tier", "default"]).toContain(ticket.model_source);
+  for (const key of ["model", "effort"]) expect(ticket[key] === null || typeof ticket[key] === "string").toBe(true);
+  if (ticket.claimed_at === null) expect([ticket.model, ticket.effort, ticket.model_source]).toEqual([null, null, null]);
 }
 function expectMessage(message: Json) {
   expect(Object.keys(message).sort()).toEqual(["at", "body", "delivered_at", "id", "kind", "peer", "sender", "ticket_id"]);
@@ -114,10 +119,11 @@ describe("static UI", () => {
   test("index.html loads its assets from the same origin", async () => {
     const assets = [...index.matchAll(/(?:src|href)="([^"#][^"]*)"/g)].map(match => match[1]).filter(ref => ref !== "https://t.me/BotFather");
     expect([...new Set(assets)].sort()).toEqual(["app.css", "app.js", "apple-touch-icon.png", "favicon-32.png", "favicon.svg", "home.css", "leases.css",
-      "manifest.webmanifest", "theme.js", "tickets-admin.css"]);
+      "manifest.webmanifest", "theme.js", "tickets-admin.css", "tiers.css"]);
     const types: Record<string, string> = { "app.css": "text/css", "app.js": "text/javascript", "favicon.svg": "image/svg+xml",
       "leases.css": "text/css", "theme.js": "text/javascript", "home.css": "text/css", "favicon-32.png": "image/png",
-      "apple-touch-icon.png": "image/png", "manifest.webmanifest": "application/manifest+json", "tickets-admin.css": "text/css" };
+      "apple-touch-icon.png": "image/png", "manifest.webmanifest": "application/manifest+json", "tickets-admin.css": "text/css",
+      "tiers.css": "text/css" }; // g11 tiers
     for (const asset of assets) {
       const response = await call(`/dashboard/${asset}`, { auth: false });
       expect(response.status).toBe(200);
@@ -125,7 +131,7 @@ describe("static UI", () => {
     }
     // Modules app.js imports are served from the same origin too.
     const imports = [...app.matchAll(/^import [^;]* from "\.\/([^"]+)";/gm)].map(match => match[1]);
-    expect(imports).toEqual(["logic.js", "leases.js", "home.js", "tickets-admin.js"]);
+    expect(imports).toEqual(["logic.js", "leases.js", "home.js", "tickets-admin.js", "tiers.js"]); // g11 tiers
     for (const module of imports) {
       const response = await call(`/dashboard/${module}`, { auth: false });
       expect(response.status).toBe(200);
@@ -425,8 +431,8 @@ describe("static UI", () => {
     expect(app).toMatch(/class: "pill availability-badge"[^\n]*[\s\S]*?"aria-hidden": "true", text: badge.icon[\s\S]*?text: badge.label/);
     expect(index).toMatch(/<input id="ticket-force" type="checkbox" aria-describedby="ticket-availability-reason"> Send anyway/);
     expect(app).toContain('const force = $("ticket-force").checked;');
-    // The leases UI adds the optional paths after force (dashboard/leases.js).
-    expect(app).toMatch(/api\("\/api\/tickets", \{ method: "POST", body: \{ id, worker, body, \.\.\.\(force \? \{ force: true \} : \{\}\), \.\.\.\(paths \? \{ paths \} : \{\}\) \} \}\)/);
+    // The leases UI adds the optional paths after force (dashboard/leases.js), then the tier, model and effort (dashboard/tiers.js).
+    expect(app).toMatch(/api\("\/api\/tickets", \{ method: "POST", body: \{ id, worker, body, \.\.\.\(force \? \{ force: true \} : \{\}\), \.\.\.\(paths \? \{ paths \} : \{\}\),\s*\.\.\.tiersUI\.assignBody\(worker\) \} \}\)/);
   });
 
   test("logic.js: availability labels use the local reset time and include a date after midnight", async () => {
@@ -1286,8 +1292,10 @@ describe("API", () => {
     expect(Object.keys(data.counts).sort()).toEqual(["awaiting_ack", "cancelled_today", "done_today", "failed_today", "queued", "running"]);
     for (const worker of data.workers) {
       // g10 admin: state ("online" | "stopped" | "offline") and stopped_at (ISO or null).
-      expect(Object.keys(worker).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "leases", "online", "queue_depth",
-        "session", "state", "stopped_at", "usage", ...availabilityKeys].sort());
+      expect(Object.keys(worker).sort()).toEqual(["account", "client", "current_ticket", "id", "last_seen", "leases", "model_config", "online", "queue_depth",
+        "session", "state", "stopped_at", "usage", ...availabilityKeys].sort()); // g11 tiers: model_config
+      expect(Object.keys(worker.model_config)).toEqual(["set_by"]);
+      expect([null, "master", "operator"]).toContain(worker.model_config.set_by);
       expect(worker.state).toBe(worker.online ? "online" : worker.stopped_at ? "stopped" : "offline");
       expect(iso(worker.stopped_at) && (worker.stopped_at === null) === (worker.state !== "stopped")).toBe(true);
       expect(Array.isArray(worker.leases) && Number.isInteger(worker.queue_depth)).toBe(true);
@@ -1295,6 +1303,7 @@ describe("API", () => {
       if (worker.session) expectSession(worker.session);
     }
     expect(data.workers.map((w: Json) => w.id)).not.toContain("master");
+    expect(data.workers.find((w: Json) => w.id === "C").model_config).toEqual({ set_by: "master" }); // g11 tiers: the mock's fixture
     for (const item of data.attention) {
       expect(Object.keys(item).sort()).toEqual(["detail", "reason", "ticket_id", "worker"]);
       expect(["failed", "awaiting_ack", "long_running", "worker_offline"]).toContain(item.reason);
@@ -1330,11 +1339,12 @@ describe("API", () => {
     expect(reasoning).toBeGreaterThan(0);
     expect("cost_usd" in all.totals).toBe(false);
     for (const range of ["24h", "7d", "30d", "all"]) {
-      for (const group of ["actor", "account", "model", "ticket"]) {
+      for (const group of ["actor", "account", "model", "ticket", "tier"]) { // g11 tiers: tier
         const { status, data } = await read(`range=${range}&group=${group}`);
         expect(status).toBe(200);
         expect(data).toMatchObject({ range, group, tz: "UTC" });
-        if (group === "ticket") expect(data.rows.some((row: Json) => row.key === null && row.label === "chat/idle")).toBe(true);
+        if (group === "ticket" || group === "tier") expect(data.rows.some((row: Json) => row.key === null && row.label === "chat/idle")).toBe(true);
+        if (group === "tier") for (const row of data.rows) expect([null, "S", "M", "L", "untiered"]).toContain(row.key);
       }
       for (const by of ["actor", "model"]) {
         const { data } = await read(`range=${range}&group=day&by=${by}&tz=America%2FLos_Angeles`);
@@ -1421,6 +1431,71 @@ describe("API", () => {
     expectTicket(acked.data);
     expect(acked.data.acknowledged).toBe(1);
     expect(iso(acked.data.acked_at) && acked.data.acked_at !== null).toBe(true);
+  });
+
+  test("g11 tiers: POST /api/tickets takes tier, model and effort; the effective values are set at claim", async () => {
+    const post = (body: object) => call("/api/tickets", { method: "POST", body: { body: "Tier check", ...body } });
+    const plain = await post({ id: "tier-none", worker: "worker1" });
+    expect(plain.data).toMatchObject({ tier: null, model: null, effort: null, model_source: null });
+    const tiered = await post({ id: "tier-s", worker: "worker1", tier: "S" });
+    expectTicket(tiered.data);
+    expect(tiered.data).toMatchObject({ tier: "S", model: null, effort: null, model_source: null });
+    expect((await post({ id: "tier-explicit", worker: "B", tier: "L", model: "gpt-5.4", effort: "low" })).status).toBe(200);
+    // 400 {error}: a bad tier, an unknown model or effort, codex xhigh or max.
+    for (const [body, error] of [
+      [{ worker: "C", tier: "XL" }, "tier must be S, M or L"],
+      [{ worker: "C", model: "claude-nope" }, "unknown model claude-nope for C"],
+      [{ worker: "C", effort: "turbo" }, "unknown effort turbo for claude"],
+      [{ worker: "B", effort: "xhigh" }, "codex has no xhigh effort"],
+      [{ worker: "B", tier: "S", effort: "max" }, "codex has no max effort"],
+    ] as const) {
+      const response = await post({ id: "tier-bad", ...body });
+      expect(response.status).toBe(400);
+      expect(response.data).toEqual({ error });
+    }
+    expect((await call("/api/tickets/tier-bad")).status).toBe(404);
+    // Fixtures that were claimed carry the effective values: from the tier, or explicit.
+    const ssl = (await call("/api/tickets/ssl-renew")).data.ticket;
+    expect(ssl).toMatchObject({ tier: "M", model: "claude-opus-5-5", effort: "medium", model_source: "tier" });
+    const dashboardUi = (await call("/api/tickets/dashboard-ui")).data.ticket;
+    expect(dashboardUi).toMatchObject({ tier: "L", model: "gpt-5.5-sol", effort: "high", model_source: "tier" });
+    expect((await call("/api/tickets/pg-migrate")).data.ticket).toMatchObject({ model: "opus", effort: "high", model_source: "explicit" });
+  });
+
+  test("g11 tiers: GET and PUT /api/model-tiers ({mapping}, 400 {error, field}, model_tiers_set)", async () => {
+    expect((await call("/api/model-tiers", { auth: false })).status).toBe(401);
+    expect((await call("/api/model-tiers", { method: "PUT", csrf: false, body: {} })).status).toBe(403);
+    const initial = (await call("/api/model-tiers")).data;
+    expect(Object.keys(initial)).toEqual(["mapping"]);
+    expect(Object.keys(initial.mapping).sort()).toEqual(["claude", "codex"]);
+    for (const kind of ["claude", "codex"]) {
+      expect(Object.keys(initial.mapping[kind]).sort()).toEqual(["L", "M", "S"]);
+      for (const entry of Object.values(initial.mapping[kind]) as Json[]) expect(Object.keys(entry).sort()).toEqual(["effort", "model"]);
+    }
+    expect(initial.mapping.claude.S).toEqual({ model: "claude-sonnet-5-5", effort: "medium" });
+    const put = (mapping: unknown) => call("/api/model-tiers", { method: "PUT", body: { mapping } });
+    for (const [mapping, field] of [
+      [{ codex: { S: { model: "sol-latest", effort: "xhigh" } } }, "codex.S.effort"],
+      [{ codex: { M: { model: "sol-latest", effort: "max" } } }, "codex.M.effort"],
+      [{ claude: { L: { model: "", effort: "high" } } }, "claude.L.model"],
+      [{ claude: { XL: { model: "x", effort: "high" } } }, "claude.XL"],
+      [{ gemini: {} }, "gemini"],
+    ] as const) {
+      const response = await put(mapping);
+      expect(response.status).toBe(400);
+      expect(response.data.field).toBe(field);
+      expect(typeof response.data.error).toBe("string");
+    }
+    const mapping = structuredClone(initial.mapping);
+    mapping.claude.S = { model: "claude-haiku-5-5", effort: "low" };
+    mapping.codex.L = { model: "terra-latest", effort: "high" };
+    const saved = await put(mapping);
+    expect(saved.status).toBe(200);
+    expect(saved.data).toEqual({ mapping });
+    expect((await call("/api/model-tiers")).data).toEqual({ mapping });
+    const event = (await call("/api/events?kind=model_tiers_set&limit=1")).data.events[0];
+    expect(event).toMatchObject({ kind: "model_tiers_set", actor: "operator", ticket_id: null, data: { mapping, by: "operator" } });
+    expect((await put(initial.mapping)).status).toBe(200);
   });
 
   test("POST /api/tickets rejects unavailable workers unless explicitly forced", async () => {

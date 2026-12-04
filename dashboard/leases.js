@@ -333,6 +333,7 @@ export function createLeasesUI(ctx) {
   async function resend(change, buttons, confirmForce = null) {
     if (ctx.isAssigning()) return;
     const built = resendBody(currentForm(), change);
+    if (built.body) Object.assign(built.body, ctx.assignExtras?.(built.body.worker) ?? {}); // g11 tiers: tier, model, effort
     if (built.error) {
       $("ticket-paths-error").textContent = built.error;
       $("ticket-paths").focus();

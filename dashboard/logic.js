@@ -1,5 +1,7 @@
 // Pure helpers for the dashboard (no DOM), so they can be unit-tested outside a browser.
 
+import { setByNote } from "./tiers.js"; // g11 tiers
+
 export const firstLine = text => (text ?? "").split("\n").find(line => line.trim()) ?? "";
 
 /** Minutes between two ISO times (or until now), or null when it never started. */
@@ -375,7 +377,13 @@ export function subagentsText(subagents) {
   return `Subagents: ${subagents.map(({ role, model, effort }) => `${role} (${model}${effort ? `, ${effort}` : ""})`).join(" · ")}`;
 }
 
-export function modelConfigStatus(entry) {
+/** worker: its /api/overview entry; " · set by master" ends the note when the coordinator made the last change (g11 tiers). */
+export function modelConfigStatus(entry, worker = null) {
+  const note = modelConfigNote(entry);
+  return note && entry?.status !== "unsupported" && entry?.reported ? note + setByNote(worker) : note; // g11 tiers
+}
+
+function modelConfigNote(entry) {
   const current = entry?.reported?.current;
   const model = reportedModel(entry, current?.model)?.label ?? current?.model ?? "Default (client setting)";
   const summary = current?.effort ? `${model} · effort ${current.effort}` : model;

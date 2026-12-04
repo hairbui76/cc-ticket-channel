@@ -17,6 +17,7 @@ import { dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { acceptsNotificationSeverity, EVENT_SEVERITIES, normalizeNotificationSettings, NOTIFICATION_MINIMUMS } from "../logic.js";
+import { ALIASES, DEFAULT_TIERS, EFFORTS, KINDS, TIERS, effective, isKind, isModelId, isTier } from "../tiers.js"; // g11 tiers
 
 const { values: options } = parseArgs({ options: {
   port: { type: "string", default: "8780" },
@@ -280,7 +281,9 @@ addMessage(coordinatorId, "operator", "note", "Operator messaged docs-3 on docs-
 
 const ticketView = t => ({ seq: t.seq, id: t.id, worker: t.worker, body: t.body, status: t.status, result: t.result,
   acknowledged: t.acknowledged, created_at: iso(t.created_at), claimed_at: iso(t.claimed_at),
-  finished_at: iso(t.finished_at), acked_at: iso(t.acked_at), tokens: ticketTokens(t.id), paths: t.lease?.paths ?? null });
+  finished_at: iso(t.finished_at), acked_at: iso(t.acked_at), tokens: ticketTokens(t.id), paths: t.lease?.paths ?? null,
+  // g11 tiers: the tier, and the effective model, effort and their source (set at claim; null before).
+  tier: t.tier ?? null, model: t.model ?? null, effort: t.effort ?? null, model_source: t.model_source ?? null });
 
 // ---------------------------------------------------------------- file leases (as the broker, docs/leases.md)
 
@@ -473,6 +476,7 @@ function claim(ticket) {
   if (ticket.status !== "queued" || !actors[ticket.worker].online || actors[ticket.worker].current) return;
   ticket.status = "running";
   ticket.claimed_at = Date.now();
+  applyEffective(ticket); // g11 tiers
   actors[ticket.worker].current = ticket.id;
   record("claimed", ticket.worker, ticket.id, {});
   emitPresence(ticket.worker);
@@ -481,10 +485,11 @@ function claim(ticket) {
   }, 8000).unref();
 }
 
-function assign({ id, worker, body, force, paths }) {
+function assign({ id, worker, body, force, paths, tier, model, effort }) {
   if (typeof id !== "string" || !ID.test(id)) throw new HttpError(400, "Expected a ticket ID of letters, digits, dot, underscore or dash");
   if (typeof worker !== "string" || !workerIds.includes(worker)) throw new HttpError(400, "Unknown worker");
   if (typeof body !== "string" || !body.trim() || body.length > 8000) throw new HttpError(400, "Expected a body of 1 to 8000 characters");
+  const requested = tierRequest(worker, { tier, model, effort }); // g11 tiers
   const existing = tickets.get(id);
   if (existing) {
     if (existing.worker === worker && existing.body === body) return existing;
@@ -508,9 +513,12 @@ function assign({ id, worker, body, force, paths }) {
   }
   const ticket = { seq: ++seq, id, worker, body, status: "queued", result: null, acknowledged: 0,
     created_at: Date.now(), claimed_at: null, finished_at: null, acked_at: null,
-    lease: wanted ? { paths: wanted, created_at: Date.now(), released_at: null, released_by: null, reason: null } : null };
+    lease: wanted ? { paths: wanted, created_at: Date.now(), released_at: null, released_by: null, reason: null } : null,
+    ...requested }; // g11 tiers
   tickets.set(id, ticket);
-  record("assigned", coordinatorId, id, { worker, body, ...(wanted ? { paths: wanted } : {}) });
+  record("assigned", coordinatorId, id, { worker, body, ...(wanted ? { paths: wanted } : {}),
+    ...(requested.tier ? { tier: requested.tier } : {}), ...(requested.req_model ? { model: requested.req_model } : {}),
+    ...(requested.req_effort ? { effort: requested.req_effort } : {}) }); // g11 tiers
   if (conflicts.length) record("lease_forced", "operator", id, { ticket: id, worker, conflicts });
   if (simulate) setTimeout(() => claim(ticket), 2000).unref();
   return ticket;
@@ -761,7 +769,8 @@ function overview() {
   const leases = activeLeases();
   return { counts, workers: workerIds.map(id => ({ ...workerView(id), ...availability(id), ...workerState(id), // g10 admin: state
     leases: leases.filter(l => l.actor === id).map(({ ticket, paths, status }) => ({ ticket, paths, status })),
-    queue_depth: all.filter(t => t.worker === id && t.status === "queued").length })), attention, throughput };
+    queue_depth: all.filter(t => t.worker === id && t.status === "queued").length,
+    model_config: { set_by: modelConfigSetBy(id) } })), attention, throughput }; // g11 tiers
 }
 
 function listTickets(query) {
@@ -977,11 +986,15 @@ async function notificationApi(request, response, { pathname: path, searchParams
 // ---------------------------------------------------------------- worker model settings
 
 const codexModels = [
+  { id: "gpt-5.5-sol", label: "GPT-5.5 Sol", efforts: ["minimal", "low", "medium", "high"], default_effort: "medium" }, // g11 tiers: sol-latest
   { id: "gpt-5.4", label: "GPT-5.4", efforts: ["minimal", "low", "medium", "high"], default_effort: "medium" },
   { id: "gpt-5.3-codex", label: "GPT-5.3-Codex", efforts: ["minimal", "low", "medium", "high"], default_effort: "medium" },
 ];
-const claudeModels = ["Sonnet", "Opus", "Haiku"].map(label =>
-  ({ id: label.toLowerCase(), label, efforts: ["low", "medium", "high"], default_effort: "medium" }));
+const claudeModels = [...["Sonnet", "Opus", "Haiku"].map(label =>
+  ({ id: label.toLowerCase(), label, efforts: ["low", "medium", "high"], default_effort: "medium" })),
+  // g11 tiers: the full ids the tier mapping names (as the Claude worker reports them).
+  ...[["claude-sonnet-5-5", "Sonnet 5.5"], ["claude-opus-5-5", "Opus 5.5"]].map(([id, label]) =>
+    ({ id, label, efforts: ["low", "medium", "high", "xhigh", "max"], default_effort: "medium" }))];
 const geminiModels = [
   { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", efforts: [], default_effort: null },
   { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", efforts: [], default_effort: null },
@@ -1001,6 +1014,92 @@ for (const [actor, models, model, effort, applies] of [
   } });
 }
 const desiredModels = new Map();
+
+// ---------------------------------------------------------------- g11 tiers: model tiers
+
+let tierMapping = structuredClone(DEFAULT_TIERS);
+const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+/** The mapping's kind of a worker: claude or codex, else null (Gemini, MCP: no tiers). */
+function tierKind(actor) {
+  const kind = pins.get(actor)?.kind ?? CLIENT_SESSION_KINDS[actors[actor]?.client] ?? null;
+  return { channel: "claude", claude: "claude", codex: "codex" }[kind] ?? null;
+}
+
+/** As the broker: validates a ticket's tier, model and effort (400 {error}); the stored request fields. */
+function tierRequest(worker, { tier, model, effort }) {
+  if (tier != null && !isTier(tier)) throw new HttpError(400, "tier must be S, M or L");
+  if (model != null && !isModelId(model)) throw new HttpError(400, "model must be 1 to 100 printable characters");
+  if (effort != null && typeof effort !== "string") throw new HttpError(400, "effort must be a string");
+  const kind = tierKind(worker);
+  const report = modelReports.get(worker)?.reported ?? null;
+  if (kind && model != null && report && !Object.hasOwn(ALIASES, model) && !report.models.some(entry => entry.id === model)) {
+    throw new HttpError(400, `unknown model ${model} for ${worker}`);
+  }
+  if (kind && effort != null) {
+    if (kind === "codex" && (effort === "xhigh" || effort === "max")) throw new HttpError(400, `codex has no ${effort} effort`);
+    if (!EFFORTS[kind].includes(effort)) throw new HttpError(400, `unknown effort ${effort} for ${kind}`);
+    const offered = model != null ? report?.models.find(entry => entry.id === model) : null;
+    if (offered && !offered.efforts.includes(effort)) throw new HttpError(400, `${model} has no ${effort} effort`);
+  }
+  return { tier: tier ?? null, req_model: model ?? null, req_effort: effort ?? null, model: null, effort: null, model_source: null };
+}
+
+/** At claim: the effective model and effort (explicit > tier > the worker's current setting) and the source. */
+function applyEffective(ticket) {
+  const report = modelReports.get(ticket.worker)?.reported ?? null;
+  const result = effective({ tier: ticket.tier ?? null, reqModel: ticket.req_model ?? null, reqEffort: ticket.req_effort ?? null },
+    tierKind(ticket.worker), tierMapping, report);
+  ticket.model = result.model ?? report?.current?.model ?? null;
+  ticket.effort = result.effort ?? (result.model === null ? report?.current?.effort ?? null : null);
+  ticket.model_source = result.source;
+}
+
+/** As the broker's parseTierMapping: {mapping} with defaults for what it leaves out, or 400 {error, field}. */
+function saveTierMapping(body) {
+  const bad = (field, message) => new HttpError(400, `Invalid tier mapping: ${message}`, { field });
+  if (!isObject(body) || Object.keys(body).some(key => key !== "mapping") || !isObject(body.mapping)) throw bad("mapping", "expected {mapping: {...}}");
+  const result = structuredClone(DEFAULT_TIERS);
+  for (const [kind, tiers] of Object.entries(body.mapping)) {
+    if (!isKind(kind)) throw bad(kind, `unknown kind ${JSON.stringify(kind)}`);
+    if (!isObject(tiers)) throw bad(kind, `${kind} must be an object`);
+    for (const [tier, entry] of Object.entries(tiers)) {
+      const at = `${kind}.${tier}`;
+      if (!isTier(tier)) throw bad(at, `unknown tier ${JSON.stringify(at)}`);
+      if (!isObject(entry)) throw bad(at, `${at} must be an object`);
+      const extra = Object.keys(entry).find(key => key !== "model" && key !== "effort");
+      if (extra !== undefined) throw bad(`${at}.${extra}`, `unknown field ${at}.${extra}`);
+      if (!isModelId(entry.model)) throw bad(`${at}.model`, `${at}.model must be 1 to 100 printable characters`);
+      if (typeof entry.effort !== "string" || !EFFORTS[kind].includes(entry.effort)) {
+        throw bad(`${at}.effort`, `${at}.effort must be one of ${EFFORTS[kind].join(", ")}`);
+      }
+      result[kind][tier] = { model: entry.model, effort: entry.effort };
+    }
+  }
+  tierMapping = result;
+  record("model_tiers_set", "operator", null, { mapping: result, by: "operator" });
+  return tierMapping;
+}
+
+/** model_config.set_by: who made the worker's last model_config_set ('master' | 'operator'), else null. */
+function modelConfigSetBy(actor) {
+  const last = events.findLast(event => event.kind === "model_config_set" && event.data?.actor === actor);
+  return ["master", "operator"].includes(last?.data?.by) ? last.data.by : null;
+}
+
+// Fixtures: the first round predates tiers; later rounds and the open tickets carry one. pg-migrate
+// asked for an explicit model, so its source is "explicit". The coordinator last set C's model.
+const FIXTURE_TIERS = { "docs-api": "S", "fix-login": "M", "review-pr-41": "S", "bench-ws": "L", "lint-ts": "S", "triage-12": "M",
+  "pg-index": "L", "copy-edit": "S" };
+for (const ticket of tickets.values()) {
+  const round = /^(.+)-([123])$/.exec(ticket.id);
+  ticket.tier = round && round[2] !== "1" ? FIXTURE_TIERS[round[1]] ?? null : null;
+}
+for (const [id, tier] of [["dashboard-ui", "L"], ["ssl-renew", "M"], ["docs-ops", "S"], ["ws-presence", "L"], ["ingress-notes", "M"]]) {
+  if (tickets.has(id)) tickets.get(id).tier = tier;
+}
+Object.assign(tickets.get("pg-migrate"), { req_model: "opus", req_effort: "high" });
+for (const ticket of tickets.values()) if (ticket.claimed_at != null && ticket.created_at != null) applyEffective(ticket);
+addEvent("model_config_set", coordinatorId, null, { actor: "C", model: "sonnet", effort: "medium", by: "master" }, start - 3 * HOUR);
 
 function modelConfigView(actor) {
   const reported = modelReports.get(actor)?.reported ?? null;
@@ -1193,7 +1292,7 @@ function tokensView(query) {
   const by = query.get("by") || "actor";
   const tz = query.get("tz") || "UTC";
   const rangeDays = { "24h": 1, "7d": 7, "30d": 30, all: Infinity };
-  const keys = { actor: "actor", account: "account", model: "model", ticket: "ticket_id" };
+  const keys = { actor: "actor", account: "account", model: "model", ticket: "ticket_id", tier: "tier" }; // g11 tiers
   if (!Object.hasOwn(rangeDays, range) || (!Object.hasOwn(keys, group) && group !== "day") || !["actor", "model"].includes(by)) {
     throw new HttpError(400, "Invalid token range or grouping");
   }
@@ -1223,11 +1322,13 @@ function tokensView(query) {
       return { day, key, total, spent_usd, api_equivalent_usd };
     }));
   } else {
-    for (const event of events) append(buckets, event[keys[group]], event);
+    // g11 tiers: a ticket's tier, "untiered" for a ticket without one, null (chat/idle) without a ticket.
+    const keyOf = event => group === "tier" ? (event.ticket_id ? tickets.get(event.ticket_id)?.tier ?? "untiered" : null) : event[keys[group]];
+    for (const event of events) append(buckets, keyOf(event), event);
     rows = [...buckets].map(([key, bucket]) => {
       const metrics = tokenTotals(bucket);
       const label = group === "actor" && key === coordinatorId ? coordinatorLabel
-        : key ?? (group === "ticket" ? "chat/idle" : group === "account" ? "no account" : "unknown model");
+        : key ?? (group === "ticket" || group === "tier" ? "chat/idle" : group === "account" ? "no account" : "unknown model"); // g11 tiers
       return { key, label, ...metrics,
         share: totals.total ? metrics.total / totals.total : 0 };
     }).sort((a, b) => b.total - a.total ||
@@ -1311,6 +1412,8 @@ async function api(request, response, url) {
   if (path === "/api/notifications" || path.startsWith("/api/notifications/")) return notificationApi(request, response, url);
   if (path === "/api/me" && method === "GET") return send(response, 200, { actor: coordinatorId, label: coordinatorLabel });
   if (path === "/api/model-config" && method === "GET") return send(response, 200, Object.keys(actors).map(modelConfigView));
+  if (path === "/api/model-tiers" && method === "GET") return send(response, 200, { mapping: tierMapping }); // g11 tiers
+  if (path === "/api/model-tiers" && method === "PUT") return send(response, 200, { mapping: saveTierMapping(await readJson(request)) }); // g11 tiers
   if (path === "/api/tokens" && method === "GET") return send(response, 200, tokensView(query));
   if (path === "/api/token-prices" && method === "GET") return send(response, 200, tokenPriceView());
   if (path === "/api/token-prices" && method === "PUT") return send(response, 200, saveMockTokenPrices(await readJson(request)));

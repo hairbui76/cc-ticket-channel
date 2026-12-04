@@ -15,6 +15,7 @@
   <link rel="stylesheet" href="leases.css"><!-- g8 leases -->
   <link rel="stylesheet" href="home.css"><!-- g9 home -->
   <link rel="stylesheet" href="tickets-admin.css"><!-- g10 admin -->
+  <link rel="stylesheet" href="tiers.css"><!-- g11 tiers -->
   <script src="theme.js"></script>
   <script type="module" src="app.js"></script>
 </head>
@@ -240,6 +241,7 @@
               <option>lease_forced</option><option>lease_released</option><!-- g8 leases -->
               <option>ticket_reassigned</option><option>ticket_cancelled</option><!-- g10 admin -->
               <option>offline_grace</option><!-- g11 notifier -->
+              <option>model_tiers_set</option><!-- g11 tiers -->
             </select>
           </label>
           <label class="field-inline"><span>Actor</span><select id="history-actor"><option value="">All actors</option><option>operator</option></select></label>
@@ -288,7 +290,7 @@
           <div class="section-head">
             <h3 id="h-token-breakdown">Token breakdown</h3>
             <label class="field-inline"><span>Group by</span>
-              <select id="token-group"><option value="actor">Worker</option><option value="account">Account</option><option value="model">Model</option></select>
+              <select id="token-group"><option value="actor">Worker</option><option value="account">Account</option><option value="model">Model</option><option value="tier">Tier</option></select><!-- g11 tiers: Tier -->
             </label>
           </div>
           <div class="table-scroll" tabindex="0" aria-label="Scrollable token breakdown">
@@ -319,6 +321,7 @@
         <nav class="settings-links" aria-label="Settings sections">
           <a id="settings-notifications-link" class="button ghost" href="#settings">Notifications</a>
           <a id="settings-prices-link" class="button ghost" href="#settings/prices">Prices</a>
+          <a id="settings-tiers-link" class="button ghost" href="#settings/tiers">Model tiers</a><!-- g11 tiers -->
         </nav>
         <div id="settings-notifications" class="notifications-stack">
           <h3 id="h-notifications" class="notifications-title">Notifications</h3>
@@ -430,6 +433,24 @@
             <p id="token-price-error" class="form-error" role="alert"></p>
           </form>
         </section>
+        <!-- g11 tiers: Settings → Model tiers, filled by tiers.js -->
+        <section id="settings-tiers" class="card" aria-labelledby="h-model-tiers" hidden>
+          <h3 id="h-model-tiers">Model tiers</h3>
+          <p class="muted small">A ticket's tier picks the model and effort its worker runs, per worker kind. An explicit model or
+            effort on the ticket wins; tickets without a tier use the worker's own setting. Changes apply to tickets claimed after you save.</p>
+          <form id="tier-form" novalidate>
+            <fieldset id="tier-fields" disabled>
+              <legend class="sr-only">Model and effort per worker kind and tier</legend>
+              <div id="tier-grid" class="tier-grid"></div>
+              <div class="actions">
+                <button id="tier-reset" class="button" type="button">Reset to defaults</button>
+                <button id="tier-save" class="button primary" type="submit">Save tiers</button>
+              </div>
+            </fieldset>
+            <p id="tier-status" class="muted small" role="status"></p>
+            <p id="tier-error" class="form-error" role="alert"></p>
+          </form>
+        </section>
       </section>
     </main>
   </div>
@@ -460,6 +481,21 @@
       <label for="ticket-body">Instructions</label>
       <textarea id="ticket-body" name="body" rows="8" maxlength="8000" required aria-describedby="ticket-body-count"></textarea>
       <p id="ticket-body-count" class="muted small">0 / 8000</p>
+      <!-- g11 tiers: the tier, Advanced model and effort, and the effective preview (tiers.js) -->
+      <label for="ticket-tier">Tier</label>
+      <select id="ticket-tier" name="tier" aria-describedby="ticket-tier-hint ticket-tier-preview">
+        <option value="">Worker default</option><option value="S">S · small</option><option value="M">M · medium</option><option value="L">L · large</option>
+      </select>
+      <p id="ticket-tier-hint" class="muted small"></p>
+      <details id="ticket-advanced" class="ticket-advanced">
+        <summary id="ticket-advanced-summary">Advanced</summary>
+        <div class="ticket-advanced-fields">
+          <label class="tier-field"><span>Model</span><select id="ticket-model" name="model"></select></label>
+          <label class="tier-field"><span>Effort</span><select id="ticket-effort" name="effort"></select></label>
+        </div>
+        <p id="ticket-advanced-note" class="muted small"></p>
+      </details>
+      <p id="ticket-tier-preview" class="tier-preview" role="status" aria-live="polite"></p>
       <!-- g8 leases: optional paths and the lease conflict panel (leases.js) -->
       <label for="ticket-paths">Paths <span class="muted small">(optional)</span></label>
       <textarea id="ticket-paths" name="paths" rows="3" class="mono" spellcheck="false" autocomplete="off" aria-describedby="ticket-paths-help ticket-paths-error" placeholder="ts/core.ts&#10;dashboard/"></textarea>
