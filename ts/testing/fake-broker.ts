@@ -18,6 +18,10 @@ function pick(request: Request) {
 
 export class FakeBroker {
   readonly calls: Recorded[] = [];
+  /** Every POST /v1/usage, kept apart from tool calls. */
+  readonly usage: Recorded[] = [];
+  /** When set, answers POST /v1/usage instead of {ok: true}. */
+  usageHandler?: (body: Record<string, unknown>) => Answer | Promise<Answer>;
   readonly connections: Connection[] = [];
   /** Every WebSocket upgrade attempt, accepted or not. */
   readonly upgrades: Record<string, string>[] = [];
@@ -37,6 +41,13 @@ export class FakeBroker {
         if (this.rejectUpgrade) return Response.json(this.rejectUpgrade.json, { status: this.rejectUpgrade.status });
         if (server.upgrade(request, { data: { headers: pick(request) } })) return;
         return new Response("upgrade required", { status: 426 });
+      }
+      if (url.pathname === "/v1/usage" && request.method === "POST") {
+        const body = await request.json() as Record<string, unknown>;
+        this.usage.push({ tool: "usage", body, headers: pick(request), at: performance.now() });
+        this.notify();
+        const custom = await this.usageHandler?.(body);
+        return Response.json(custom?.json ?? { ok: true }, { status: custom?.status ?? 200 });
       }
       const match = url.pathname.match(/^\/v1\/tools\/([a-z_]+)$/);
       if (!match || request.method !== "POST") return Response.json({ error: "not found" }, { status: 404 });

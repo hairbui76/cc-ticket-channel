@@ -82,6 +82,20 @@ CREATE INDEX oauth_tokens_family ON oauth_tokens(family);
     version: 2,
     sql: `ALTER TABLE actor_sessions ADD COLUMN account text;`,
   },
+  {
+    // Usage reports (POST /v1/usage): the latest per actor, and samples kept forever for charts.
+    version: 3,
+    sql: `
+CREATE TABLE actor_usage (
+  actor text PRIMARY KEY, account text, data jsonb NOT NULL,
+  observed_at timestamptz NOT NULL, received_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE usage_samples (
+  id bigserial PRIMARY KEY, actor text NOT NULL, account text,
+  observed_at timestamptz NOT NULL, data jsonb NOT NULL);
+CREATE INDEX usage_samples_account ON usage_samples(account, observed_at);
+CREATE INDEX usage_samples_actor ON usage_samples(actor, id);
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */

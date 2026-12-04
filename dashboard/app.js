@@ -2,8 +2,8 @@
 // Every value from the broker is untrusted text: DOM is built with textContent, never parsed as HTML.
 
 import {
-  cardMeta, clientLabel, defaultPeer, displayName, duration as span, firstLine, hasResult, presenceText,
-  resolveTheme, themeChoice,
+  SEVERITY_WORDS, cardMeta, clientLabel, defaultPeer, displayName, duration as span, firstLine, hasResult, isStale,
+  limitName, meterLabel, presenceText, resetText, resolveTheme, severity, themeChoice, usageMeters, usageStat,
 } from "./logic.js";
 
 const $ = id => document.getElementById(id);
@@ -28,6 +28,8 @@ const state = {
   overview: null,
   sessions: [],
   conversations: [],
+  /** GET /api/accounts: one row per account with its freshest usage. */
+  accounts: [],
   recent: [],
   updated: null,
   tickets: { status: "", worker: "", q: "", items: [], next: null, selected: null, detail: null, drafts: {},
@@ -289,6 +291,7 @@ function openStream() {
   stream.addEventListener("event", message => onEvent(JSON.parse(message.data)));
   stream.addEventListener("message", message => onMessage(JSON.parse(message.data)));
   stream.addEventListener("presence", message => onPresence(JSON.parse(message.data)));
+  stream.addEventListener("usage", message => onUsage(JSON.parse(message.data)));
 }
 
 const refreshOverviewSoon = debounce(() => loadOverview().catch(fail), 400);
@@ -333,12 +336,28 @@ function onPresence(worker) {
     else state.overview.workers.push(worker);
   }
   const conversation = state.conversations.find(c => c.peer === worker.id);
-  if (conversation) Object.assign(conversation, { online: worker.online, client: worker.client, last_seen: worker.last_seen, account: worker.account });
+  if (conversation) Object.assign(conversation, { online: worker.online, client: worker.client, last_seen: worker.last_seen,
+    account: worker.account, usage: worker.usage });
   if (worker.session !== undefined) {
     state.sessions = state.sessions.filter(s => s.actor !== worker.id);
     if (worker.session) state.sessions.push(worker.session);
   }
   renderCurrent();
+}
+
+const refreshAccountsSoon = debounce(() => loadAccounts().then(() => { if (state.view === "overview") renderOverview(); }).catch(fail), 400);
+
+/** A usage report arrived: update the actor everywhere it shows, then the accounts. */
+function onUsage({ actor, usage }) {
+  markUpdated();
+  const worker = state.overview?.workers.find(w => w.id === actor);
+  if (worker) worker.usage = usage;
+  const conversation = state.conversations.find(c => c.peer === actor);
+  if (conversation) conversation.usage = usage;
+  const session = state.sessions.find(s => s.actor === actor);
+  if (session) session.usage = usage;
+  refreshAccountsSoon();
+  if (state.view === "workers" || state.view === "overview") renderCurrent();
 }
 
 function markUpdated() {
@@ -377,8 +396,12 @@ async function loadRecent() {
   state.recent = (await api("/api/tickets?limit=200")).tickets;
 }
 
+async function loadAccounts() {
+  state.accounts = await api("/api/accounts");
+}
+
 async function refreshAll() {
-  await Promise.all([loadOverview(), loadSessions(), loadConversations(), loadRecent()]);
+  await Promise.all([loadOverview(), loadSessions(), loadConversations(), loadRecent(), loadAccounts()]);
   const tasks = [];
   if (state.view === "tickets") tasks.push(loadTickets(true));
   if (state.tickets.selected) tasks.push(loadDetail(state.tickets.selected));
@@ -465,6 +488,7 @@ function renderOverview() {
         h("span", { class: "row-sub", text: item.detail || "" }))))) : [h("li", { class: "empty", text: "Nothing needs attention." })]));
 
   renderChart($("chart"), data.throughput);
+  renderAccounts();
   $("overview-workers").replaceChildren(...data.workers.map(worker => h("li", {},
     h("button", { class: "row-button", type: "button", onClick: () => go(`#chat/${encodeURIComponent(worker.id)}`),
       "aria-label": `${name(worker.id)}, ${presenceText(worker, relative)}. Open chat.` },
@@ -815,7 +839,7 @@ function actorStatus(id) {
   if (id === "A") {
     const conversation = state.conversations.find(c => c.peer === "A");
     return { id: "A", online: conversation?.online ?? false, client: conversation?.client ?? null, current_ticket: null,
-      last_seen: conversation?.last_seen ?? null, account: conversation?.account ?? null };
+      last_seen: conversation?.last_seen ?? null, account: conversation?.account ?? null, usage: conversation?.usage ?? null };
   }
   return state.overview?.workers.find(w => w.id === id);
 }
@@ -864,6 +888,7 @@ function workerCard(id, worker) {
         : "Idle")),
     h("ul", { class: `counts ${coordinator ? "two" : "four"}`, "aria-label": coordinator ? "Coordinator tickets" : "Recent tickets" },
       counts.map(([value, label]) => h("li", {}, h("strong", { text: value }), h("span", { text: label })))),
+    usageSection(worker?.usage ?? null, 2),
     h("div", { class: session ? "pin" : "pin empty" },
       h("div", { class: "pin-id" }, session
         ? [h("span", { class: "sr-only", text: "Session " }), h("code", { text: session.session_id_short }), ` · ${session.kind}`]
@@ -874,6 +899,138 @@ function workerCard(id, worker) {
     h("div", { class: "actions" },
       coordinator ? null : h("button", { class: "button small", type: "button", text: "Assign", onClick: () => openTicketDialog({ worker: id }) }),
       h("button", { class: "button ghost small", type: "button", text: "Chat", onClick: () => go(`#chat/${encodeURIComponent(id)}`) })));
+}
+
+// ------------------------------------------------------------------ usage
+
+const formatTime = date => date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const formatDay = date => date.toLocaleDateString([], { weekday: "short" });
+const RING = { size: 64, stroke: 6 };
+const SEVERITY_ICONS = {
+  // A triangle with "!" for high, an octagon with "!" for near the limit.
+  high: "M8 1.8 15 14.2H1Z M8 6v3.6 M8 11.6v.4",
+  critical: "M5.2 1.5h5.6l3.7 3.7v5.6l-3.7 3.7H5.2l-3.7-3.7V5.2Z M8 4.6v4.2 M8 11v.4",
+};
+
+function updatedText(observedAt) {
+  return isStale(observedAt) ? `stale · updated ${relative(observedAt)}` : `updated ${relative(observedAt)}`;
+}
+
+/** The severity word with its icon, or an empty line of the same height. */
+function severityLine(percent) {
+  const level = severity(percent);
+  if (level === "normal") return h("span", { class: "meter-status", "aria-hidden": "true" });
+  const icon = svg("svg", { viewBox: "0 0 16 16", width: 12, height: 12, "aria-hidden": "true" });
+  icon.append(svg("path", { d: SEVERITY_ICONS[level], fill: "none", stroke: "currentColor", "stroke-width": 1.6,
+    "stroke-linecap": "round", "stroke-linejoin": "round" }));
+  return h("span", { class: "meter-status", dataset: { severity: level } }, icon, SEVERITY_WORDS[level]);
+}
+
+/**
+ * One radial meter: a 64 px ring (6 px stroke, round cap) filling clockwise from 12 o'clock, the
+ * percentage in the middle in text ink, then the label, the reset time and the severity line.
+ */
+function meterElement(meter, usage) {
+  const { size, stroke } = RING;
+  const radius = (size - stroke) / 2;
+  const length = 2 * Math.PI * radius;
+  const percent = Math.max(0, Math.min(100, meter.percent));
+  const level = severity(percent);
+  const ring = svg("svg", { class: "ring-svg", viewBox: `0 0 ${size} ${size}`, width: size, height: size, "aria-hidden": "true" });
+  ring.append(svg("circle", { class: "ring-track", cx: size / 2, cy: size / 2, r: radius, "stroke-width": stroke }));
+  if (percent > 0) {
+    ring.append(svg("circle", { class: "ring-fill", cx: size / 2, cy: size / 2, r: radius, "stroke-width": stroke,
+      "stroke-dasharray": `${(length * percent) / 100} ${length}`, transform: `rotate(-90 ${size / 2} ${size / 2})` }));
+  }
+  const stale = isStale(usage.observed_at);
+  const label = meterLabel(meter, formatTime, formatDay) + (stale ? `, stale, updated ${relative(usage.observed_at)}` : "");
+  const element = h("div", { class: "meter", role: "img", tabindex: 0, "aria-label": label, dataset: { severity: level } },
+    h("div", { class: "ring" }, ring, h("span", { class: "ring-value", "aria-hidden": "true", text: `${Math.round(percent)}%` })),
+    h("span", { class: "meter-label", "aria-hidden": "true", text: meter.kind === "spend" ? meter.caption : meter.label }),
+    h("span", { class: "meter-reset", "aria-hidden": "true",
+      text: meter.kind === "spend" ? meter.period ?? "API key" : resetText(meter.resets_at, Date.now(), formatTime, formatDay) || "\u00a0" }),
+    severityLine(percent));
+  const show = event => showUsageTooltip(event, element, meter, usage);
+  element.addEventListener("pointermove", show);
+  element.addEventListener("focus", show);
+  element.addEventListener("pointerleave", hideTooltip);
+  element.addEventListener("blur", hideTooltip);
+  return element;
+}
+
+function showUsageTooltip(event, target, meter, usage) {
+  const rows = [`${meter.percent.toFixed(1).replace(/\.0$/, "")}% used`];
+  if (meter.caption) rows.push(`${meter.caption}${meter.period ? ` ${meter.period}` : ""}`);
+  if (meter.resets_at) rows.push(`Resets ${absolute(meter.resets_at)}`);
+  if (meter.window_minutes) rows.push(`Window ${meter.window_minutes} min`);
+  if (usage.plan) rows.push(`Plan ${usage.plan}`);
+  rows.push(updatedText(usage.observed_at));
+  const tooltip = $("tooltip");
+  tooltip.replaceChildren(h("div", { class: "tt-title", text: limitName(meter) }), ...rows.map(row => h("div", { class: "tt-row", text: row })));
+  tooltip.hidden = false;
+  const box = target.getBoundingClientRect();
+  const x = event.clientX ?? box.left + box.width / 2;
+  const width = tooltip.offsetWidth;
+  tooltip.style.left = `${Math.min(window.innerWidth - width - 8, Math.max(8, x - width / 2))}px`;
+  const above = box.top - tooltip.offsetHeight - 8;
+  tooltip.style.top = `${above >= 8 ? above : box.bottom + 8}px`;
+}
+
+/** Up to max meters, else one stat figure, else "No usage reported yet". */
+function usageBody(usage, max) {
+  const meters = usageMeters(usage, max);
+  if (meters.length) return h("div", { class: "meters" }, meters.map(meter => meterElement(meter, usage)));
+  const stat = usageStat(usage);
+  if (stat) {
+    return h("div", { class: "usage-stat", role: "img", "aria-label": `${stat.value} ${stat.unit}` },
+      h("strong", { "aria-hidden": "true", text: stat.value }), h("span", { "aria-hidden": "true", text: stat.unit }));
+  }
+  return h("p", { class: "usage-empty", text: "No usage reported yet" });
+}
+
+/** A worker card's Usage section: always the same height, with or without data. */
+function usageSection(usage, max) {
+  const stale = usage && isStale(usage.observed_at);
+  return h("section", { class: `usage${stale ? " stale" : ""}`, "aria-label": "Usage" },
+    h("div", { class: "usage-head" }, h("span", { text: "Usage" }),
+      usage ? h("span", { class: "usage-updated", title: absolute(usage.observed_at), text: updatedText(usage.observed_at) }) : null),
+    h("div", { class: "usage-body" }, usageBody(usage, max)));
+}
+
+/** Overview: one row per account with its rings, actors and updated time, plus a table view. */
+function renderAccounts() {
+  const container = $("accounts");
+  const rows = state.accounts;
+  if (!rows.length) {
+    container.replaceChildren(h("p", { class: "usage-empty", text: "No usage reported yet" }));
+    return;
+  }
+  const list = h("ul", { class: "list accounts" }, rows.map(row => {
+    const stale = row.usage && isStale(row.observed_at);
+    return h("li", { class: `account-row${stale ? " stale" : ""}` },
+      h("div", { class: "account-info" },
+        h("span", { class: "account-name", title: row.account ?? "No account reported", text: row.account ?? "Unknown account" }),
+        h("span", { class: "account-actors" }, row.actors.map(actor => h("button", { class: "tag", type: "button", text: name(actor),
+          onClick: () => go(`#chat/${encodeURIComponent(actor)}`) }))),
+        h("span", { class: "usage-updated", title: row.observed_at ? absolute(row.observed_at) : "",
+          text: row.usage ? updatedText(row.observed_at) : "" })),
+      h("div", { class: "account-usage" }, usageBody(row.usage, 4)));
+  }));
+  const table = h("table", { class: "mini-table accounts-table" },
+    h("thead", {}, h("tr", {}, ["Account", "Actors", "Meter", "Used", "Resets", "Updated"].map(text => h("th", { scope: "col", text })))),
+    h("tbody", {}, rows.flatMap(row => {
+      const meters = usageMeters(row.usage, 4);
+      const stat = usageStat(row.usage);
+      const lines = meters.length ? meters.map(m => [limitName(m), `${Math.round(m.percent)}%${m.caption ? ` (${m.caption}${m.period ? ` ${m.period}` : ""})` : ""}`,
+        m.resets_at ? absolute(m.resets_at) : "—"])
+        : [[stat ? "Usage" : "—", stat ? `${stat.value} ${stat.unit}` : "No usage reported yet", "—"]];
+      return lines.map(([meter, used, resets]) => h("tr", {},
+        h("td", { text: row.account ?? "Unknown account" }), h("td", { text: row.actors.map(name).join(", ") }),
+        h("td", { text: meter }), h("td", { text: used }), h("td", { text: resets }),
+        h("td", { text: row.usage ? updatedText(row.observed_at) : "—" })));
+    })));
+  const open = container.querySelector("details")?.open ?? false;
+  container.replaceChildren(list, h("details", { open }, h("summary", { text: "Show as table" }), h("div", { class: "table-scroll" }, table)));
 }
 
 async function resetSession(actor) {

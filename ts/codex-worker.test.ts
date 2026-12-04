@@ -213,7 +213,7 @@ describe("codex worker", () => {
     broker.assign("B", "t1", "big");
     broker.assign("B", "t2", "quick");
     await broker.call("finish_task", call => call.body.id === "t2");
-    const methods = requests().map(entry => entry.method).filter(method => method !== "initialized");
+    const methods = requests().map(entry => entry.method).filter(method => method !== "initialized" && !method.startsWith("account/"));
     // The next turn starts only after the compaction turn completed.
     expect(methods).toEqual(["initialize", "thread/start", "turn/start", "thread/compact/start", "compaction/completed", "turn/start"]);
     expect(broker.calls.filter(call => call.tool === "finish_task").map(call => call.body.status)).toEqual(["done", "done"]);
@@ -550,5 +550,128 @@ describe("codex worker", () => {
       const notJson = await account(dir => { const env = codexHome(dir); writeFileSync(join(env.CODEX_HOME, "auth.json"), "{oops"); return env; });
       expect(notJson.headers).not.toHaveProperty("x-ticket-account");
     }, 60000);
+  });
+
+  describe("usage reports", () => {
+    const iso = (seconds: number) => new Date(seconds * 1000).toISOString().replace(".000Z", "Z");
+    const windows = (primary: number, primaryReset = 1_800_000_000) => [
+      { id: "primary", label: "5 hours", used_percent: primary, resets_at: iso(primaryReset), window_minutes: 300 },
+      { id: "secondary", label: "7 days", used_percent: 4, resets_at: iso(1_800_086_400), window_minutes: 10080 }];
+    const fast = (poll: number, heartbeat = 600) => ["--usage-poll", String(poll), "--usage-heartbeat", String(heartbeat)];
+
+    test("reports the mapped rate limits after connecting, and polling repeats nothing unchanged", async () => {
+      const { broker, requests, start, until } = setup();
+      start(30, { args: fast(0.2) });
+      await broker.until(() => broker.usage.length === 1, 15000, "a usage report");
+      const [first] = broker.usage;
+      expect(first.body).toEqual({ source: "codex-app-server", plan: "pro", observed_at: expect.any(String),
+        windows: windows(10), spend: null, tokens: null });
+      expect(Date.parse(String(first.body.observed_at))).toBeGreaterThan(Date.now() - 60000);
+      expect(first.headers["x-ticket-client"]).toBe("codex-worker");
+      expect(first.headers["x-ticket-session"]).toBe(broker.upgrades[0]["x-ticket-session"]);
+      expect(requests("account/read")).toHaveLength(1);
+      expect(requests("account/rateLimits/read")[0].params).toEqual({ excludeResetCreditDetails: true });
+      await until(() => requests("account/rateLimits/read").length >= 5, "several polls");
+      expect(broker.usage).toHaveLength(1);
+      expect(broker.calls).toHaveLength(0);
+    }, 30000);
+
+    test("polling reports every change", async () => {
+      const { broker, start } = setup();
+      start(30, { args: fast(0.2), env: { FAKE_CODEX_RATE_STEP: "5" } });
+      await broker.until(() => broker.usage.length >= 3, 15000, "three usage reports");
+      const used = broker.usage.map(entry => (entry.body.windows as { used_percent: number }[])[0].used_percent);
+      expect(used.slice(0, 3)).toEqual([10, 15, 20]);
+    }, 30000);
+
+    test("merges an account/rateLimits/updated notification and reports it", async () => {
+      const { broker, start } = setup();
+      start(30, { args: fast(600) });
+      await broker.until(() => broker.usage.length === 1, 15000, "a usage report");
+      broker.assign("B", "t1", "ratelimit");
+      await broker.until(() => broker.usage.length === 2, 15000, "the updated report");
+      // The update is sparse: the secondary window and the plan keep their earlier values.
+      expect(broker.usage[1].body).toEqual({ source: "codex-app-server", plan: "pro", observed_at: expect.any(String),
+        windows: windows(77, 1_800_000_060), spend: null, tokens: null });
+      expect((await broker.call("finish_task")).body.status).toBe("done");
+    }, 30000);
+
+    test("repeats unchanged usage as a heartbeat", async () => {
+      const { broker, start } = setup();
+      start(30, { args: fast(0.2, 0.7) });
+      await broker.until(() => broker.usage.length >= 3, 15000, "heartbeat reports");
+      const gaps = broker.usage.slice(1).map((entry, index) => entry.at - broker.usage[index].at);
+      for (const gap of gaps) expect(gap).toBeGreaterThanOrEqual(600);
+      expect(new Set(broker.usage.map(entry => JSON.stringify(entry.body.windows))).size).toBe(1);
+    }, 30000);
+
+    test("an API-key account reports the thread's tokens and cost from account/usage/read", async () => {
+      const { broker, requests, start, until } = setup();
+      const { worker, stderr } = start(30, { args: fast(0.2), env: { FAKE_CODEX_ACCOUNT: "apikey" } });
+      await broker.until(() => broker.usage.length === 1, 15000, "a usage report");
+      expect(broker.usage[0].body).toEqual({ source: "codex-app-server", plan: null, observed_at: expect.any(String), windows: [],
+        spend: { used_usd: 1.25, limit_usd: null, period: "session" },
+        tokens: { input: 1300, output: 300, total: 1600, period: "session" } });
+      const thread = `thread-${requests()[0].pid}`;
+      expect(requests("account/usage/read")[0].params).toEqual({ threadId: thread });
+      await until(() => requests("account/rateLimits/read").length >= 4, "several polls");
+      worker.kill();
+      await worker.exited;
+      expect((await stderr()).match(/Usage: account\/rateLimits\/read failed/g)).toHaveLength(1);
+      expect(broker.usage).toHaveLength(1);
+    }, 30000);
+
+    test("App Server and broker usage errors are logged once and never affect tickets", async () => {
+      const failing = setup();
+      const one = failing.start(30, { args: fast(0.2), env: { FAKE_CODEX_ACCOUNT: "fail" } });
+      await failing.broker.connected();
+      failing.broker.assign("B", "t1", "quick");
+      expect((await failing.broker.call("finish_task")).body.status).toBe("done");
+      await failing.until(() => failing.requests("account/rateLimits/read").length >= 4, "several polls");
+      one.worker.kill();
+      await one.worker.exited;
+      const log = await one.stderr();
+      expect(log.match(/Usage: account\/read failed/g)).toHaveLength(1);
+      expect(log.match(/Usage: account\/rateLimits\/read failed/g)).toHaveLength(1);
+      expect(failing.broker.usage).toHaveLength(0);
+
+      const rejected = setup();
+      rejected.broker.usageHandler = () => ({ status: 500, json: { error: "database down" } });
+      const two = rejected.start(30, { args: fast(0.2) });
+      await rejected.broker.until(() => rejected.broker.usage.length >= 3, 15000, "retried reports");
+      rejected.broker.assign("B", "t2", "quick");
+      expect((await rejected.broker.call("finish_task")).body.status).toBe("done");
+      rejected.broker.usageHandler = undefined;
+      const accepted = rejected.broker.usage.length;
+      await rejected.broker.until(() => rejected.broker.usage.length === accepted + 1, 15000, "the accepted report");
+      await Bun.sleep(800);
+      expect(rejected.broker.usage).toHaveLength(accepted + 1);
+      two.worker.kill();
+      await two.worker.exited;
+      expect((await two.stderr()).match(/Usage: post failed \(broker returned HTTP 500: database down\)/g)).toHaveLength(1);
+    }, 60000);
+
+    test("reports nothing after a session reset", async () => {
+      const { broker, start } = setup();
+      const { worker } = start(30, { args: fast(0.2), env: { FAKE_CODEX_RATE_STEP: "5" } });
+      await broker.until(() => broker.usage.length >= 2, 15000, "usage reports");
+      broker.assign("B", "t1", "hold");
+      await broker.call("claim_task");
+      const closed = performance.now();
+      broker.closeAll(4000, "session reset");
+      expect(await worker.exited).toBe(3);
+      await Bun.sleep(600);
+      // A report already in flight may land just after the close; nothing may start after it.
+      expect(broker.usage.filter(entry => entry.at > closed + 100)).toEqual([]);
+    }, 30000);
+
+    test("a pinned-out 409 on a usage report ends the session with exit 4", async () => {
+      const { broker, start } = setup();
+      broker.usageHandler = () => ({ status: 409, json: { error: "B is pinned to another session; reset it from the dashboard" } });
+      const { worker } = start(30, { args: fast(0.2) });
+      expect(await worker.exited).toBe(4);
+      expect(broker.usage).toHaveLength(1);
+      expect(broker.upgrades).toHaveLength(1);
+    }, 30000);
   });
 });

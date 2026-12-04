@@ -36,6 +36,11 @@
   --axis: #c2c2c2;
   --bubble-op: #1d5fc2;
   --bubble-op-ink: #ffffff;
+  /* Usage ring tracks: a lighter step of each fill's ramp (3:1 or more against the fill). */
+  --ring-track: #c9dbf5;
+  --ring-track-warn: #f3dcae;
+  --ring-track-danger: #f5c6c2;
+  --ring-track-idle: #e3e6ea;
   --shadow: 0 1px 2px rgb(0 0 0 / 0.06), 0 1px 1px rgb(0 0 0 / 0.04);
   --radius: 10px;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -76,6 +81,10 @@
   --axis: #474747;
   --bubble-op: #2b5ea8;
   --bubble-op-ink: #ffffff;
+  --ring-track: #24406a;
+  --ring-track-warn: #4f3b17;
+  --ring-track-danger: #5a2622;
+  --ring-track-idle: #2c3036;
   --shadow: none;
 }
 
@@ -363,6 +372,52 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 .pin-seen { grid-area: seen; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pin.empty .pin-id { color: var(--ink-2); }
 
+/*
+ * Usage (spec section 8). A meter is a 64 px ring (6 px stroke, round cap) filled clockwise from
+ * 12 o'clock: accent below 70%, warning to 89%, critical from 90%, always with an icon and a word
+ * past normal. The percentage uses the text ink. The usage area keeps one height on every card.
+ */
+.usage { display: grid; gap: 6px; min-width: 0; }
+.usage-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; min-width: 0; }
+.usage-head > span:first-child { color: var(--ink-2); font-size: 0.78rem; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; }
+.usage-updated { color: var(--ink-2); font-size: 0.8rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.usage-body { min-height: 128px; display: grid; align-items: center; min-width: 0; }
+.meters { display: flex; flex-wrap: wrap; gap: 10px 16px; }
+.meter { display: grid; justify-items: center; align-content: start; gap: 1px; width: 112px; min-width: 0; text-align: center; border-radius: 8px; padding: 2px 0; }
+.meter:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.ring { position: relative; width: 64px; height: 64px; }
+.ring-svg { display: block; }
+.ring-track { fill: none; stroke: var(--ring-track); }
+.ring-fill { fill: none; stroke: var(--accent); stroke-linecap: round; }
+.meter[data-severity="high"] .ring-track { stroke: var(--ring-track-warn); }
+.meter[data-severity="high"] .ring-fill { stroke: var(--warn); }
+.meter[data-severity="critical"] .ring-track { stroke: var(--ring-track-danger); }
+.meter[data-severity="critical"] .ring-fill { stroke: var(--danger); }
+.ring-value { position: absolute; inset: 0; display: grid; place-items: center; color: var(--ink); font-weight: 650; font-size: 0.95rem; font-variant-numeric: tabular-nums; }
+.meter-label { margin-top: 3px; color: var(--ink); font-size: 0.82rem; font-weight: 600; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.meter-reset { color: var(--ink-2); font-size: 0.78rem; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.meter-status { min-height: 1.3em; display: inline-flex; align-items: center; gap: 4px; font-size: 0.78rem; font-weight: 650; white-space: nowrap; }
+.meter-status[data-severity="high"] { color: var(--warn); }
+.meter-status[data-severity="critical"] { color: var(--danger); }
+/* Stale (older than 30 min): muted ring and figures, the words stay readable. */
+.stale .ring-fill { stroke: var(--ink-2); }
+.stale .ring-track { stroke: var(--ring-track-idle); }
+.stale .ring-value, .stale .usage-stat strong { color: var(--ink-2); }
+.usage-stat { display: grid; gap: 2px; align-content: center; }
+.usage-stat strong { font-size: 1.6rem; font-weight: 650; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.usage-stat span { color: var(--ink-2); font-size: 0.86rem; }
+.usage-empty { margin: 0; color: var(--ink-2); font-size: 0.88rem; }
+/* Overview accounts: who uses the account and when it reported, then its meters. */
+.account-row { display: grid; grid-template-columns: minmax(160px, 260px) minmax(0, 1fr); gap: 10px 20px; align-items: center; padding: 12px 4px; }
+.account-info { display: grid; gap: 4px; min-width: 0; align-content: center; }
+.account-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.account-actors { display: flex; flex-wrap: wrap; gap: 4px; }
+.account-usage { min-width: 0; }
+.accounts-card details { margin-top: 8px; font-size: 0.88rem; }
+.accounts-card summary { cursor: pointer; color: var(--accent); }
+.table-scroll { overflow-x: auto; overflow-y: hidden; }
+.accounts-table th, .accounts-table td { text-align: left; white-space: nowrap; }
+
 /* Chat */
 .chat { display: grid; gap: 16px; grid-template-columns: 260px minmax(0, 1fr); min-height: 520px; }
 .conversations { padding: 6px; align-self: start; }
@@ -407,6 +462,7 @@ dialog p { margin: 0; }
 @media (max-width: 1000px) {
   .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .grid-2 { grid-template-columns: minmax(0, 1fr); }
+  .account-row { grid-template-columns: minmax(0, 1fr); }
   .split.open { grid-template-columns: minmax(0, 1fr); }
   .detail { position: static; max-height: none; scroll-margin-top: 8px; }
   .stacked-only { display: inline-flex !important; }

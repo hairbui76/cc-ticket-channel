@@ -80,6 +80,21 @@ Queued tickets replay on reconnect. If the adapter stops after claiming a ticket
 
 [Codex App Server protocol](https://developers.openai.com/codex/app-server)
 
+## Plan usage on the dashboard
+
+Both clients report how much of the account's plan is used, through `POST /v1/usage` with the same session headers as tool calls. Nothing is sent after the session was reset or pinned out.
+
+- **Claude Code.** Set `statusline.py` from this repository as the status line command (it needs only Python 3) in `~/.claude/settings.json`:
+
+  ```json
+  { "statusLine": { "type": "command", "command": "python3 /absolute/path/to/cc-ticket-channel/statusline.py" } }
+  ```
+
+  It prints a short line such as `5h 42% · 7d 18%` (or `$3.42 session` with an API key). It also writes the 5-hour and 7-day limits, spend and token counts to `~/.ticket-channel/usage.json` (mode 0600; set `TICKET_USAGE_FILE` to move it). The watcher checks that file 5 s after connecting and then every 60 s, and reports it when it changed.
+- **Codex.** The adapter reads the account's rate limits from its own App Server session (`account/rateLimits/read` and `account/rateLimits/updated`). For an API-key account it reads the worker thread's tokens and cost (`account/usage/read`). It polls every 5 minutes (`--usage-poll SECONDS`) and reports when the data changed, or every 15 minutes regardless (`--usage-heartbeat SECONDS`).
+
+Usage errors are logged once per kind and never affect tickets.
+
 ## Remote MCP endpoint
 
 The broker can also serve MCP itself at `https://<host>/mcp` (Streamable HTTP, JSON responses). Clients connect by URL and install nothing locally. Start `serve` with `--public-url https://<host>` to enable the built-in OAuth server. Without that flag, `/mcp` accepts static bearer tokens only.

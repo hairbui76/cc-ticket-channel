@@ -1,0 +1,216 @@
+// Plan usage of the Codex account, read from the worker's own App Server session and reported to
+// the broker as a POST /v1/usage body. Shapes follow `codex app-server generate-json-schema`
+// (GetAccountRateLimitsResponse, AccountRateLimitsUpdatedNotification, GetAccountResponse,
+// GetAccountTokenUsageResponse).
+import { isObject } from "./auth";
+
+type Json = Record<string, unknown>;
+export type UsageWindow = { id: string; label: string; used_percent: number; resets_at: string | null; window_minutes: number | null };
+export type UsageBody = {
+  source: "codex-app-server";
+  plan: string | null;
+  observed_at: string;
+  windows: UsageWindow[];
+  spend: { used_usd: number | null; limit_usd: number | null; period: "session" | "month" | "day" | null } | null;
+  tokens: { input: number | null; output: number | null; total: number | null; period: "session" | "day" | "month" | null } | null;
+};
+
+/** The part of CodexSession the reporter uses. */
+export type UsageSource = {
+  call(method: string, params: Json): Promise<Json>;
+  readonly threadId: string;
+};
+
+const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+const count = (value: unknown) => finite(value) && value >= 0 ? Math.floor(value) : null;
+
+/** "5 hours" for 300, "7 days" for 10080, otherwise N minutes, hours or days. */
+export function windowLabel(minutes: number | null): string {
+  if (minutes === null || !Number.isInteger(minutes) || minutes <= 0) return "Window";
+  const unit = (n: number, name: string) => `${n} ${name}${n === 1 ? "" : "s"}`;
+  if (minutes % 1440 === 0) return unit(minutes / 1440, "day");
+  if (minutes % 60 === 0) return unit(minutes / 60, "hour");
+  return unit(minutes, "minute");
+}
+
+/** A RateLimitWindow (`usedPercent`, `windowDurationMins`, `resetsAt` in Unix seconds) as a contract window. */
+export function usageWindow(id: string, window: unknown): UsageWindow | undefined {
+  if (!isObject(window) || !finite(window.usedPercent)) return;
+  const minutes = finite(window.windowDurationMins) && Number.isInteger(window.windowDurationMins) && window.windowDurationMins > 0
+    ? window.windowDurationMins : null;
+  const resets = finite(window.resetsAt) && window.resetsAt > 0 ? new Date(window.resetsAt * 1000) : undefined;
+  return {
+    id, label: windowLabel(minutes), used_percent: Math.min(Math.max(window.usedPercent, 0), 100),
+    resets_at: resets && !Number.isNaN(resets.getTime()) ? resets.toISOString().replace(/\.\d{3}Z$/, "Z") : null,
+    window_minutes: minutes,
+  };
+}
+
+/**
+ * Merges a sparse RateLimitSnapshot into the last one: a window or plan that is null or missing in
+ * the update keeps its previous value, as the schema asks of account/rateLimits/updated.
+ */
+export function mergeSnapshot(previous: Json | undefined, update: Json): Json {
+  const merged: Json = { ...previous };
+  for (const [key, value] of Object.entries(update)) if (value !== null && value !== undefined) merged[key] = value;
+  return merged;
+}
+
+const plan = (value: unknown) => typeof value === "string" && value && value !== "unknown" ? value.slice(0, 40) : null;
+
+/** Spend and tokens from account/usage/read: the worker thread's usage, else today's account tokens. */
+export function apiKeyUsage(response: Json, today = new Date().toISOString().slice(0, 10)): Pick<UsageBody, "spend" | "tokens"> {
+  const thread = isObject(response.threadUsage) ? response.threadUsage : undefined;
+  if (thread) {
+    const groups = Array.isArray(thread.groups) ? thread.groups.filter(isObject) : [];
+    const sum = (field: string) => {
+      const values = groups.map(group => count(group[field])).filter((value): value is number => value !== null);
+      return values.length ? values.reduce((a, b) => a + b, 0) : null;
+    };
+    const micros = finite(thread.nativeUsageUsdMicros) ? thread.nativeUsageUsdMicros
+      : finite(thread.estimatedUsageUsdMicros) ? thread.estimatedUsageUsdMicros : null;
+    const tokens = { input: sum("inputTokens"), output: sum("outputTokens"), total: sum("totalTokens"), period: "session" as const };
+    return {
+      spend: micros !== null && micros >= 0 ? { used_usd: micros / 1e6, limit_usd: null, period: "session" } : null,
+      tokens: tokens.input === null && tokens.output === null && tokens.total === null ? null : tokens,
+    };
+  }
+  const buckets = Array.isArray(response.dailyUsageBuckets) ? response.dailyUsageBuckets.filter(isObject) : [];
+  const bucket = buckets.find(entry => entry.startDate === today);
+  const total = bucket ? count(bucket.tokens) : null;
+  return { spend: null, tokens: total === null ? null : { input: null, output: null, total, period: "day" } };
+}
+
+export type ReporterOptions = {
+  post: (body: UsageBody) => Promise<void>;
+  log: (message: string) => void;
+  /** Milliseconds between account/rateLimits/read polls (default 5 min). */
+  pollMs?: number;
+  /** Milliseconds after which unchanged usage is reported again (default 15 min). */
+  heartbeatMs?: number;
+};
+
+/**
+ * Reads the account's usage from the App Server on start, on every account/rateLimits/updated
+ * notification and every poll, and posts it when it changed or the heartbeat is due. Every error
+ * is logged once per kind and otherwise ignored; ticket handling never waits on this.
+ */
+export class UsageReporter {
+  private snapshot?: Json;
+  private plan: string | null = null;
+  private apiKey = false;
+  private extra: Pick<UsageBody, "spend" | "tokens"> = { spend: null, tokens: null };
+  private observedAt = new Date();
+  private sentKey?: string;
+  private sentAt = 0;
+  private timer?: ReturnType<typeof setInterval>;
+  private logged = new Set<string>();
+  private stopped = false;
+  /** Updates before start() are merged but not reported: reporting begins once the broker connected. */
+  private started = false;
+  private queue: Promise<void> = Promise.resolve();
+  private pollMs: number;
+  private heartbeatMs: number;
+
+  constructor(private source: UsageSource, private options: ReporterOptions) {
+    this.pollMs = options.pollMs ?? 5 * 60_000;
+    this.heartbeatMs = options.heartbeatMs ?? 15 * 60_000;
+  }
+
+  start() {
+    if (this.started) return;
+    this.started = true;
+    this.enqueue(async () => {
+      try {
+        const account = await this.source.call("account/read", { refreshToken: false });
+        const info = isObject(account.account) ? account.account : undefined;
+        this.apiKey = info?.type === "apiKey";
+        this.plan = plan(info?.planType) ?? this.plan;
+        this.logged.delete("account/read");
+      } catch (error) {
+        this.problem("account/read", error);
+      }
+      await this.read();
+    });
+    this.timer = setInterval(() => this.enqueue(() => this.read()), this.pollMs);
+  }
+
+  stop() {
+    this.stopped = true;
+    clearInterval(this.timer);
+  }
+
+  /** Handles an account/rateLimits/updated notification. */
+  updated(params: Json) {
+    if (!isObject(params.rateLimits)) return;
+    const update = params.rateLimits;
+    this.enqueue(async () => {
+      this.snapshot = mergeSnapshot(this.snapshot, update);
+      this.plan = plan(update.planType) ?? this.plan;
+      this.observedAt = new Date();
+      await this.report();
+    });
+  }
+
+  /** The body for what is known now, or undefined when nothing is. */
+  body(): UsageBody | undefined {
+    const windows = [usageWindow("primary", this.snapshot?.primary), usageWindow("secondary", this.snapshot?.secondary)]
+      .filter((window): window is UsageWindow => window !== undefined);
+    if (!windows.length && !this.extra.spend && !this.extra.tokens && this.plan === null) return;
+    return { source: "codex-app-server", plan: this.plan, observed_at: this.observedAt.toISOString(), windows, ...this.extra };
+  }
+
+  private enqueue(step: () => Promise<void>) {
+    this.queue = this.queue.then(() => this.stopped ? undefined : step()).catch(error => this.problem("internal", error));
+  }
+
+  private async read() {
+    let fresh = false;
+    try {
+      const response = await this.source.call("account/rateLimits/read", { excludeResetCreditDetails: true });
+      if (isObject(response.rateLimits)) {
+        this.snapshot = response.rateLimits;
+        this.plan = plan(response.rateLimits.planType) ?? this.plan;
+        fresh = true;
+      }
+      this.logged.delete("account/rateLimits/read");
+    } catch (error) {
+      this.problem("account/rateLimits/read", error);
+    }
+    if (this.apiKey) {
+      try {
+        const thread = this.source.threadId;
+        this.extra = apiKeyUsage(await this.source.call("account/usage/read", thread ? { threadId: thread } : {}));
+        fresh = true;
+        this.logged.delete("account/usage/read");
+      } catch (error) {
+        this.problem("account/usage/read", error);
+      }
+    }
+    if (fresh) this.observedAt = new Date();
+    await this.report();
+  }
+
+  private async report() {
+    const body = this.body();
+    if (!body || this.stopped || !this.started) return;
+    const { observed_at: _, ...data } = body;
+    const key = JSON.stringify(data);
+    if (key === this.sentKey && Date.now() - this.sentAt < this.heartbeatMs) return;
+    try {
+      await this.options.post(body);
+      this.sentKey = key;
+      this.sentAt = Date.now();
+      this.logged.delete("post");
+    } catch (error) {
+      this.problem("post", error);
+    }
+  }
+
+  /** Logs the first failure of each kind; a later success of that kind lets the next failure log again. */
+  private problem(kind: string, error: unknown) {
+    if (this.stopped || this.logged.has(kind)) return;
+    this.logged.add(kind);
+    this.options.log(`Usage: ${kind} failed (${error instanceof Error ? error.message : String(error)})`);
+  }
+}

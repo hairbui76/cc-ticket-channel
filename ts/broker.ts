@@ -6,6 +6,7 @@ import { Dashboard } from "./dashboard";
 import { connect, databaseUrl, migrate } from "./db";
 import { handleMcp } from "./mcp";
 import { migrateSqlite } from "./migrate-sqlite";
+import { readUsage } from "./usage";
 import { OAuthServer, SCOPE, validPublicUrl } from "./oauth";
 
 type RemoteOptions = { publicUrl?: string; allowOrigins: string[]; coordinatorLabel?: string };
@@ -93,7 +94,9 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         if (page) return page;
         const isSocket = request.method === "GET" && url.pathname === "/v1/events";
         const tool = request.method === "POST" && /^\/v1\/tools\/([a-z_]+)$/.exec(url.pathname);
-        if (!isSocket && !tool) throw new RequestError(404, "Unknown endpoint");
+        // Usage reports share /v1's auth, session header and pin rules, but are no tool.
+        const usage = request.method === "POST" && url.pathname === "/v1/usage";
+        if (!isSocket && !tool && !usage) throw new RequestError(404, "Unknown endpoint");
         const credentials = auth.identify(request.headers);
         const identity = credentials instanceof Promise ? await credentials : credentials;
         const session = v1Session(request.headers);
@@ -107,6 +110,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
           broker.connected.delete(identity.actor);
           throw new RequestError(400, "Expected a WebSocket upgrade");
         }
+        if (usage) return Response.json(await broker.reportUsage(identity.actor, await readUsage(request)));
         let args: unknown;
         try { args = await request.json(); }
         catch { throw new RequestError(400, "Invalid JSON"); }

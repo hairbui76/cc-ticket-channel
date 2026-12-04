@@ -8,6 +8,10 @@
 //   failstart   - turn/start returns a JSON-RPC error
 //   racecomplete - turn/interrupt completes the turn normally first, then fails as "no active turn"
 //   hangsteer   - turn/steer is never answered
+//   ratelimit   - sends a sparse account/rateLimits/updated (primary 77%, nothing else) and answers
+// Account methods: $FAKE_CODEX_ACCOUNT is "chatgpt" (default, plan "pro"), "apikey" or "fail" (every
+// account/* request fails). account/rateLimits/read reports primary 300 min and secondary 10080 min
+// windows; primary starts at 10% and grows by $FAKE_CODEX_RATE_STEP (default 0) on every read.
 // Compaction turns complete after $FAKE_CODEX_COMPACT_DELAY ms (default 0); "compaction/completed"
 // is logged just before their turn/completed.
 // Threads it starts are remembered in $FAKE_CODEX_LOG.threads, so thread/resume works across runs.
@@ -25,6 +29,10 @@ let thread = "";
 let running: { id: string; ticket: string; body: string } | undefined;
 const startDelay = Number(process.env.FAKE_CODEX_START_DELAY ?? 800);
 const compactDelay = Number(process.env.FAKE_CODEX_COMPACT_DELAY ?? 0);
+const accountMode = process.env.FAKE_CODEX_ACCOUNT ?? "chatgpt";
+const rateStep = Number(process.env.FAKE_CODEX_RATE_STEP ?? 0);
+let rateReads = 0;
+const RESETS = 1_800_000_000;
 
 function note(method: string) {
   appendFileSync(log, JSON.stringify({ pid, method, params: {} }) + "\n");
@@ -103,6 +111,22 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       note("compaction/completed");
       send({ method: "turn/completed", params: { threadId: thread, turn: { id: compact, status: "completed", items: [] } } });
     }, compactDelay);
+  } else if (method.startsWith("account/") && accountMode === "fail") {
+    fail(`${method} is unavailable`);
+  } else if (method === "account/read") {
+    reply(accountMode === "apikey" ? { account: { type: "apiKey" }, requiresOpenaiAuth: true }
+      : { account: { type: "chatgpt", email: "dev@example.com", planType: "pro" }, requiresOpenaiAuth: true });
+  } else if (method === "account/rateLimits/read") {
+    if (accountMode === "apikey") { fail("rate limits require ChatGPT sign-in"); continue; }
+    const used = 10 + rateStep * rateReads++;
+    reply({ rateLimits: { limitId: "codex", planType: "pro", credits: null,
+      primary: { usedPercent: used, windowDurationMins: 300, resetsAt: RESETS },
+      secondary: { usedPercent: 4, windowDurationMins: 10080, resetsAt: RESETS + 86400 } }, rateLimitsByLimitId: null });
+  } else if (method === "account/usage/read") {
+    reply({ summary: { lifetimeTokens: 5000 }, dailyUsageBuckets: [], threadUsage: params?.threadId ? {
+      threadId: params.threadId, estimatedUsageCreditsMicros: 0, estimatedUsageUsdMicros: 1_250_000, nativeUsageUsdMicros: null,
+      groups: [{ estimatedUsageCreditsMicros: 0, inputTokens: 1200, outputTokens: 300, totalTokens: 1500 },
+        { estimatedUsageCreditsMicros: 0, inputTokens: 100, outputTokens: null, totalTokens: 100 }] } : null });
   } else {
     send({ id, error: { code: -32601, message: `unknown method ${method}` } });
   }
@@ -117,5 +141,9 @@ function after(body: string) {
       total: { totalTokens: 90_000, inputTokens: 85_000, outputTokens: 5_000, cachedInputTokens: 0, reasoningOutputTokens: 0 },
       modelContextWindow: 100_000 } } });
   }
-  if (body.includes("quick") || body.includes("big")) complete("completed", `Done ${running.ticket}`);
+  if (body.includes("ratelimit")) {
+    send({ method: "account/rateLimits/updated", params: { rateLimits: {
+      primary: { usedPercent: 77, windowDurationMins: 300, resetsAt: RESETS + 60 }, secondary: null, planType: null } } });
+  }
+  if (body.includes("quick") || body.includes("big") || body.includes("ratelimit")) complete("completed", `Done ${running.ticket}`);
 }
