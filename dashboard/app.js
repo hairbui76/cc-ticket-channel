@@ -1760,8 +1760,12 @@ function renderChat({ scroll = false } = {}) {
     hint.replaceChildren(h("span", { text: `${name(peer)} is active via MCP, which is not sent messages. They stay queued until a watcher connects for it.` }));
   } else if (autonomous && !status?.current_ticket) {
     hint.hidden = false;
-    hint.replaceChildren(h("span", { text: `${name(peer)} is idle. A message starts a fresh chat-only session, kept for follow-ups`
-      + " until 30 minutes pass without a message or a ticket starts. Assign a ticket to give it work." }),
+    // Codex keeps an idle chat thread 30 minutes (fixed); the Gemini and Claude workers keep their chat
+    // session for --chat-idle (default 1800 s). With --reuse-thread/--reuse-session, chat uses the old long-lived context.
+    hint.replaceChildren(h("span", { text: `${name(peer)} is idle. A message starts a fresh chat-only session`
+      + (client === "codex-worker" ? " (a Codex thread), kept for follow-ups until 30 minutes pass without a message"
+        : ", kept for follow-ups until the worker's chat idle time passes without a message (30 minutes by default)")
+      + " or a ticket starts. Assign a ticket to give it work." }),
       h("button", { class: "button small", type: "button", text: "Assign a ticket", onClick: () => openTicketDialog({ worker: peer }) }));
   } else if (peer !== state.me.actor) {
     hint.hidden = false;
