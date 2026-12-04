@@ -363,19 +363,22 @@
             </div>
 
             <section class="card notifications-stack" aria-labelledby="h-events">
-              <h4 id="h-events">Notification events</h4>
-              <p id="notification-settings-file" class="muted small" hidden>These settings are read-only: they come from --telegram-config.</p>
+              <!-- The form holds the header row, so the limits and Save stay in its fieldset (disabled while saving or file-configured). -->
               <form id="notification-settings-form" novalidate>
                 <fieldset id="notification-fields" class="notifications-stack" aria-labelledby="h-events">
+                  <div class="notification-events-head">
+                    <h4 id="h-events">Notification events</h4>
+                    <div class="notification-events-controls">
+                      <div id="notification-limits" class="notification-limits"></div>
+                      <button id="notification-settings-save" class="button primary" type="submit">Save settings</button>
+                    </div>
+                  </div>
+                  <p id="notification-settings-file" class="muted small" hidden>These settings are read-only: they come from --telegram-config.</p>
                   <fieldset class="notification-severity-fields">
                     <legend>Severities</legend>
                     <div id="notification-severities" class="notification-severity-switches"></div>
                   </fieldset>
                   <div id="notification-events"></div>
-                  <div id="notification-limits" class="notification-limits"></div>
-                  <div class="actions">
-                    <button id="notification-settings-save" class="button primary" type="submit">Save settings</button>
-                  </div>
                 </fieldset>
                 <p id="notification-settings-error" class="form-error" role="alert"></p>
               </form>

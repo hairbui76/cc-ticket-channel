@@ -803,6 +803,25 @@ dialog p { margin: 0; }
 .recipient-notification-actions .field-inline { flex-wrap: wrap; min-width: 0; }
 .recipient-notification-actions select, .telegram-test-level select { max-width: 100%; }
 .notification-limits { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+/*
+ * Notification events header: the title on the left; Cooldown, Max/min and Save settings right-aligned
+ * on the same line, with compact inputs and inline captions. Below 720 px the controls wrap under the
+ * title as one row, with the captions above the inputs so the row fits a 390 px screen.
+ */
+.notification-events-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.notification-events-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-inline-start: auto; }
+.notification-events-head .notification-limits { flex-direction: row; flex-wrap: nowrap; gap: 12px; }
+#view-settings .notification-events-head .notification-number { display: inline-flex; align-items: center; gap: 6px; width: auto; }
+.notification-events-head .notification-number span { margin: 0; color: var(--ink-2); font-size: 0.85rem; white-space: nowrap; }
+.notification-events-head .notification-number input { inline-size: 80px; }
+@media (width < 720px) {
+  .notification-events-head { flex-direction: column; align-items: stretch; }
+  .notification-events-controls { flex-wrap: nowrap; align-items: end; margin-inline-start: 0; }
+  #view-settings .notification-events-head .notification-number { flex-direction: column; align-items: start; gap: 2px; }
+  .notification-events-head .notification-number span { font-size: 0.8rem; }
+  .notification-events-head .notification-number input { inline-size: 76px; }
+  .notification-events-controls .button { flex: none; }
+}
 #notification-log summary { cursor: pointer; font-weight: 650; }
 #notification-log[open] summary { margin-block-end: 4px; }
 .notification-deliveries { width: 100%; text-align: start; }

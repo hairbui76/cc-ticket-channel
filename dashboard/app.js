@@ -2007,7 +2007,14 @@ $("notification-events").replaceChildren(...NOTIFICATION_EVENTS.map(({ id, label
       h("div", { class: "notification-severity-chips" }),
       h("p", { id: `notify-${id}-muted`, class: "small muted notification-muted-reason", hidden: true })),
     minutes === undefined ? null : notificationNumber(`${id}_minutes`, "Threshold (minutes)", NOTIFICATION_MINUTES, `${label} threshold (minutes)`))));
-$("notification-limits").replaceChildren(...NOTIFICATION_LIMITS.map(limit => notificationNumber(limit.id, limit.label, limit)));
+// The limits sit in the events header row: a short visible caption, the full label as the input's name.
+const NOTIFICATION_LIMIT_CAPTIONS = { cooldown_minutes: "Cooldown", max_per_minute: "Max/min" };
+function notificationLimitField(limit) {
+  const field = notificationNumber(limit.id, NOTIFICATION_LIMIT_CAPTIONS[limit.id] ?? limit.label, limit, limit.label);
+  field.title = limit.label;
+  return field;
+}
+$("notification-limits").replaceChildren(...NOTIFICATION_LIMITS.map(notificationLimitField));
 
 function renderNotificationSeverities() {
   const switches = Object.fromEntries(Object.keys(NOTIFICATION_LEVELS).map(key => [key, notificationField(`severity_${key}`).checked]));
