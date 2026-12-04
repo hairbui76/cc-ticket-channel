@@ -100,6 +100,8 @@ Cả hai client báo mức dùng gói của tài khoản qua `POST /v1/usage`, v
 
 Lỗi khi báo mức dùng chỉ được ghi log một lần cho mỗi loại và không ảnh hưởng đến ticket.
 
+**Làm mới.** Nút Refresh ở Overview > Accounts yêu cầu các worker gửi số liệu mới. Nó gọi `POST /api/usage/refresh`, gửi sự kiện `usage_refresh` tới mọi worker đang kết nối mà client đã khai báo `X-Ticket-Capabilities: usage-refresh` khi kết nối. Broker chờ tối đa 5 giây để nhận báo cáo của các worker đó, rồi trả về `{requested, reported, pending}`, trong đó `pending` là các worker chưa trả lời kịp. Client không khai báo khả năng này không bao giờ nhận sự kiện, và coordinator không bao giờ bị hỏi. Mỗi 10 giây chỉ làm mới được một lần cho toàn hệ thống (nếu không sẽ nhận 429 kèm `retry_after`), và việc làm mới không thêm gì vào History.
+
 ## Worker sẵn sàng hay không
 
 Broker không bao giờ giao việc mới cho worker không làm được. Một worker **không sẵn sàng** khi nó offline (không kết nối và không có phiên được ghim), khi client báo nó bị chặn, hoặc khi một cửa sổ quota không phải Fable đạt 100% và chưa tới giờ reset. Cửa sổ đã qua giờ reset được coi là đã reset. Cửa sổ Fable đạt 100%, dữ liệu mức dùng cũ hơn 6 giờ và chưa có báo cáo mức dùng chỉ là cảnh báo.
@@ -172,7 +174,7 @@ Mỗi actor chỉ giữ một phiên. Watcher gửi `X-Ticket-Session` với id 
 
 ## Đổi tên coordinator
 
-`rename-actor` đổi một ID actor ở mọi bảng và trường sự kiện có lưu ID đó, trong một transaction, ví dụ đổi coordinator `A` thành `master`. Văn bản tự do như nội dung ticket và tin nhắn giữ nguyên. Hãy dừng broker trước: mỗi broker đang chạy giữ một advisory lock của PostgreSQL, và `rename-actor` từ chối khi lock đó đang bị giữ, khi còn client khác kết nối (trừ khi có `--ignore-other-connections`), khi không khóa được 8 bảng trong 5 giây, khi schema không phải phiên bản nó biết (migration 3), và khi ID mới đã có dữ liệu. Mã thoát là 0 khi đã đổi (hoặc không có gì để đổi, hoặc đã đổi từ trước), 1 khi từ chối hoặc lỗi, 2 khi dùng sai tham số. URL lấy từ `--database-url-file`, rồi `--database-url`, rồi `TICKET_DATABASE_URL`, rồi `DATABASE_URL`, và không bao giờ được in ra.
+`rename-actor` đổi một ID actor ở mọi bảng và trường sự kiện có lưu ID đó, trong một transaction, ví dụ đổi coordinator `A` thành `master`. Văn bản tự do như nội dung ticket và tin nhắn giữ nguyên. Hãy dừng broker trước: mỗi broker đang chạy giữ một advisory lock của PostgreSQL, và `rename-actor` từ chối khi lock đó đang bị giữ, khi còn client khác kết nối (trừ khi có `--ignore-other-connections`), khi không khóa được 8 bảng trong 5 giây, khi schema không phải phiên bản nó biết (migration 4), và khi ID mới đã có dữ liệu. Mã thoát là 0 khi đã đổi (hoặc không có gì để đổi, hoặc đã đổi từ trước), 1 khi từ chối hoặc lỗi, 2 khi dùng sai tham số. URL lấy từ `--database-url-file`, rồi `--database-url`, rồi `TICKET_DATABASE_URL`, rồi `DATABASE_URL`, và không bao giờ được in ra.
 
 ```bash
 pg_dump --format=custom --file "tickets-$(date +%F).dump" "$(cat ~/.ticket-channel/database-url)"

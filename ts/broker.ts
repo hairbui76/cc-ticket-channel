@@ -1,7 +1,7 @@
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision } from "./auth";
-import { Broker, type Watcher, accountHeader, clientKind, sessionId } from "./core";
+import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, sessionId } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
 import { handleMcp } from "./mcp";
@@ -31,7 +31,10 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   await migrate(sql);
   // Held until exit: rename-actor refuses while any broker holds it (see BROKER_LOCK).
   const brokerLock = await holdBrokerLock(sql);
-  const broker = new Broker(sql, auth);
+  // TICKET_USAGE_REFRESH_WAIT_MS shortens the refresh wait, for tests only (100..5000).
+  const refreshWait = Number(process.env.TICKET_USAGE_REFRESH_WAIT_MS);
+  const broker = new Broker(sql, auth, undefined, Number.isInteger(refreshWait) && refreshWait >= 100 && refreshWait <= 5000
+    ? { usageRefreshWaitMs: refreshWait } : {});
   const limiter = new SignInLimiter();
   const oauth = remote.publicUrl ? new OAuthServer(sql, auth, remote.publicUrl, limiter) : undefined;
   if (oauth) {
@@ -126,7 +129,8 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
           if (broker.connected.has(identity.actor)) throw new RequestError(409, "This identity already has a watcher");
           broker.connected.set(identity.actor, null);
           const account = accountHeader(request.headers.get("x-ticket-account"));
-          if (server.upgrade(request, { data: { ...identity, session, client, account, sent: new Set<number>(), replaying: true, backlog: [] } })) return;
+          const capabilities = capabilitiesHeader(request.headers.get("x-ticket-capabilities"));
+          if (server.upgrade(request, { data: { ...identity, session, client, account, capabilities, sent: new Set<number>(), replaying: true, backlog: [] } })) return;
           broker.connected.delete(identity.actor);
           throw new RequestError(400, "Expected a WebSocket upgrade");
         }

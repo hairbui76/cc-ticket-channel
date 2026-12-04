@@ -543,6 +543,23 @@ session). It is **not** an MCP tool and not reachable from Code Mode. The body i
   there, so de-duplicate by id.
 - SSE `event: usage` carries `{actor, account, usage}` after each stored report, followed by a
   `presence` event with the actor's Worker (so availability changes reach dashboards at once).
+- **Refresh on demand** (owner request C2). A watcher that can report on request sends
+  `X-Ticket-Capabilities: usage-refresh` on its `/v1/events` upgrade. The header is a
+  comma-separated token list of at most 200 characters; tokens are case-insensitive, unknown
+  tokens are ignored, and an over-long header declares nothing. The capabilities belong to that
+  connection and are listed per pin in `GET /api/sessions` items as `capabilities: [..]` (sorted;
+  `[]` when the pinned session is not connected).
+  - `POST /api/usage/refresh` (dashboard session and `X-Ticket-Dashboard`, no body) sends the live
+    event `{"kind":"usage_refresh","request_id":"<uuid>"}` only to connected workers that declared
+    `usage-refresh`, never to the coordinator. Older clients get nothing: `channel.py` turns an
+    unknown kind into a `get_task` notification.
+  - The client answers with an ordinary `POST /v1/usage`. The request waits, in memory and holding
+    no transaction or lock, until each asked worker has stored a report received after the request,
+    or 5 s at most.
+  - It returns `{requested, reported, pending: [worker ids]}`.
+  - It runs at most once per 10 s for all sessions together; otherwise it returns 429
+    `{"error":"usage refresh limited","retry_after": seconds}` with a `Retry-After` header.
+  - It writes no event, only one log line per refresh that asked anyone.
 
 **Availability** (`ts/availability.ts`). The owner's rule: never assign new work to a worker that
 is out of credits or has a quota window at 100%. The broker computes, for each worker,

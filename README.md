@@ -104,6 +104,8 @@ Both clients report how much of the account's plan is used, through `POST /v1/us
 
 Usage errors are logged once per kind and never affect tickets.
 
+**Refresh.** The Refresh button on Overview > Accounts asks the workers for fresh numbers. It calls `POST /api/usage/refresh`, which sends a `usage_refresh` event to every connected worker whose client declared `X-Ticket-Capabilities: usage-refresh` when it connected. It waits up to 5 s for their reports and returns `{requested, reported, pending}`, where `pending` lists the workers that did not answer in time. Clients without the capability are never sent the event, and the coordinator is never asked. Refreshes run at most once per 10 s overall (429 with `retry_after` otherwise) and add nothing to History.
+
 ## Worker availability
 
 The broker never gives new work to a worker that cannot do it. A worker is **unavailable** when it is offline (not connected and without a session pin), when its client reports it blocked, or when a quota window other than a Fable window is at 100% and has not reset yet. A window whose reset time has passed counts as reset. A Fable window at 100%, usage older than 6 hours and no usage report yet are only warnings.
@@ -228,7 +230,7 @@ claude mcp add --transport stdio --env MCP_PROTOCOL_NEGOTIATION=legacy ticket-ch
 
 ## Rename the coordinator
 
-`rename-actor` renames an actor ID in every table and event field that stores one, in one transaction, for example the coordinator `A` to `master`. Free text such as ticket bodies and messages stays unchanged. Stop the broker first: every running broker holds a PostgreSQL advisory lock, and `rename-actor` refuses while it is held, while other clients are connected (unless `--ignore-other-connections`), when it cannot lock its 8 tables within 5 s, when the schema is not the one it knows (migration 3), and when the new ID already has rows. It exits 0 when it renamed (or there was nothing to do, or it was already renamed), 1 when it refused or failed, and 2 on a usage error. The URL comes from `--database-url-file`, else `--database-url`, else `TICKET_DATABASE_URL`, else `DATABASE_URL`, and is never printed.
+`rename-actor` renames an actor ID in every table and event field that stores one, in one transaction, for example the coordinator `A` to `master`. Free text such as ticket bodies and messages stays unchanged. Stop the broker first: every running broker holds a PostgreSQL advisory lock, and `rename-actor` refuses while it is held, while other clients are connected (unless `--ignore-other-connections`), when it cannot lock its 8 tables within 5 s, when the schema is not the one it knows (migration 4), and when the new ID already has rows. It exits 0 when it renamed (or there was nothing to do, or it was already renamed), 1 when it refused or failed, and 2 on a usage error. The URL comes from `--database-url-file`, else `--database-url`, else `TICKET_DATABASE_URL`, else `DATABASE_URL`, and is never printed.
 
 ```bash
 pg_dump --format=custom --file "tickets-$(date +%F).dump" "$(cat ~/.ticket-channel/database-url)"

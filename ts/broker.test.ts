@@ -20,13 +20,15 @@ let tokens: Record<string, string> = {};
 let cookie = "";
 let sql: Sql;
 const sessions: Record<string, string> = {};
+/** A short usage-refresh wait keeps the silent-client case fast (tests only). */
+const BROKER_ENV = { TICKET_USAGE_REFRESH_WAIT_MS: "800" };
 
 beforeAll(async () => {
   const init = Bun.spawnSync(["bun", "ts/broker.ts", "init", "--keys", keys, "--worker", "B", "--worker", "C", "--worker", "D"], { cwd: root });
   expect(init.exitCode).toBe(0);
   tokens = Object.fromEntries(["A", "B", "C", "D"].map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
   dbUrl = await createTestDatabase("core");
-  broker = await startBroker(keys, dbUrl, dir);
+  broker = await startBroker(keys, dbUrl, dir, [], BROKER_ENV);
   base = broker.base;
   sql = connect(dbUrl, 2);
   cookie = await signIn();
@@ -876,11 +878,80 @@ describe("A key rotation", () => {
     await broker.stop();
     writeFileSync(join(keys, "A.token"), randomBytes(32).toString("hex") + "\n", { mode: 0o600 });
     tokens.A = readFileSync(join(keys, "A.token"), "utf-8").trim();
-    broker = await startBroker(keys, dbUrl, dir);
+    broker = await startBroker(keys, dbUrl, dir, [], BROKER_ENV);
     base = broker.base;
     expect((await fetch(base + "/api/me", { headers: { cookie: old } })).status).toBe(401);
     cookie = await signIn();
     expect((await fetch(base + "/api/me", { headers: { cookie } })).status).toBe(200);
+  });
+});
+
+describe("usage refresh", () => {
+  /** A watcher that keeps every event it gets and may answer usage_refresh with a usage report. */
+  async function client(actor: string, headers: Record<string, string>, answer = false) {
+    const events: any[] = [];
+    const ws = new WebSocket(base.replace("http", "ws") + "/v1/events", { headers: { authorization: "Bearer " + tokens[actor],
+      "x-ticket-session": sessions[actor], "x-ticket-client": "claude-channel", ...headers } } as any);
+    ws.onmessage = e => {
+      const event = JSON.parse(String(e.data));
+      events.push(event);
+      if (answer && event.kind === "usage_refresh") {
+        void fetch(base + "/v1/usage", { method: "POST", headers: { authorization: "Bearer " + tokens[actor],
+          "x-ticket-session": sessions[actor], "content-type": "application/json" },
+          body: JSON.stringify({ source: "codex-app-server", observed_at: new Date().toISOString(), windows: [] }) });
+      }
+    };
+    const closed = new Promise(resolve => { ws.onclose = resolve; });
+    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+    return { events, refreshes: () => events.filter(e => e.kind === "usage_refresh"), close: async () => { ws.close(); await closed; } };
+  }
+  const refresh = (headers: Record<string, string> = { cookie, "x-ticket-dashboard": "1" }) =>
+    fetch(base + "/api/usage/refresh", { method: "POST", headers });
+
+  test("POST /api/usage/refresh: only capable workers are asked; one answers, one stays silent; then 429", async () => {
+    // Auth and CSRF first (they do not use up the rate limit).
+    expect((await refresh({ "x-ticket-dashboard": "1" })).status).toBe(401);
+    expect((await refresh({ cookie })).status).toBe(403);
+    expect((await fetch(base + "/api/usage/refresh", { headers: { cookie } })).status).toBe(404);
+    const capable = { "x-ticket-capabilities": "something-new, usage-refresh" };
+    const watchers = {
+      A: await client("A", capable),                         // the coordinator is never asked
+      B: await client("B", { ...capable, "x-ticket-client": "codex-worker" }, true),
+      C: await client("C", { "x-ticket-capabilities": "usage-refresh" }),  // silent
+      D: await client("D", {}),                              // today's clients send no capabilities
+    };
+    try {
+      await until(async () => (await api("GET", "/api/sessions")).filter((p: any) => p.online).length === 4);
+      const pins = await api("GET", "/api/sessions");
+      expect(Object.fromEntries(pins.map((p: any) => [p.actor, p.capabilities])))
+        .toEqual({ A: ["something-new", "usage-refresh"], B: ["something-new", "usage-refresh"], C: ["usage-refresh"], D: [] });
+      const before = (await sql`SELECT count(*)::int AS n FROM events`)[0].n;
+      const started = Date.now();
+      const r = await refresh();
+      expect(r.status).toBe(200);
+      expect(await r.json()).toEqual({ requested: 2, reported: 1, pending: ["C"] });
+      expect(Date.now() - started).toBeGreaterThanOrEqual(750);
+      expect(watchers.B.refreshes()).toEqual([{ kind: "usage_refresh", request_id: expect.any(String) }]);
+      expect(watchers.C.refreshes()).toEqual(watchers.B.refreshes());
+      expect(watchers.A.refreshes()).toEqual([]);
+      expect(watchers.D.refreshes()).toEqual([]);
+      expect((await api("GET", "/api/sessions")).find((p: any) => p.actor === "B").usage.source).toBe("codex-app-server");
+      // Rate limited overall: any session, within 10 s.
+      const limited = await refresh({ cookie: await signIn(), "x-ticket-dashboard": "1" });
+      expect(limited.status).toBe(429);
+      const body = await limited.json() as any;
+      expect(body).toEqual({ error: "usage refresh limited", retry_after: expect.any(Number) });
+      expect(body.retry_after).toBeGreaterThanOrEqual(1);
+      expect(body.retry_after).toBeLessThanOrEqual(10);
+      expect(limited.headers.get("retry-after")).toBe(String(body.retry_after));
+      // No audit event for the refresh (B's report adds none either).
+      const added = await sql`SELECT kind FROM events ORDER BY id DESC LIMIT ${(await sql`SELECT count(*)::int AS n FROM events`)[0].n - before}`;
+      expect(added.map((e: any) => e.kind).filter((k: string) => k !== "presence")).toEqual([]);
+      await Bun.sleep(200);
+      expect(watchers.D.events.filter(e => e.kind === "usage_refresh")).toEqual([]);
+    } finally {
+      for (const w of Object.values(watchers)) await w.close();
+    }
   });
 });
 

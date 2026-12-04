@@ -30,6 +30,8 @@ export type Watcher = Identity & {
   client: ClientKind;
   /** The X-Ticket-Account the watcher sent on upgrade (accountHeader), or null. */
   account: string | null;
+  /** X-Ticket-Capabilities sent on upgrade (capabilitiesHeader); empty for older clients. */
+  capabilities: ReadonlySet<string>;
   session: string;
   expiryTimer?: ReturnType<typeof setTimeout>;
   /** Message ids already sent on this socket, so replay and live pushes never duplicate. */
@@ -101,6 +103,8 @@ export type Presence = { online: boolean; client: ClientKind | null; last_seen: 
 export type SessionInfo = {
   actor: string; session_id_short: string; kind: string; pinned_at: string; last_seen_at: string; online: boolean;
   account: string | null; usage: Usage | null;
+  /** What the pinned session's connected watcher declared in X-Ticket-Capabilities (sorted; [] when not connected). */
+  capabilities: string[];
 };
 export type Worker = {
   id: string; online: boolean; client: ClientKind | null; current_ticket: string | null;
@@ -171,6 +175,28 @@ export function accountHeader(value: string | null): string | null {
   return text;
 }
 
+/** The capability a watcher declares to receive usage_refresh events (POST /api/usage/refresh). */
+export const USAGE_REFRESH = "usage-refresh";
+/** POST /api/usage/refresh: at most once per this long (for all sessions together). */
+export const USAGE_REFRESH_EVERY_MS = 10_000;
+/** How long a refresh waits for the asked workers' reports. */
+export const USAGE_REFRESH_WAIT_MS = 5_000;
+
+/**
+ * X-Ticket-Capabilities: a comma-separated token list, at most 200 characters. Tokens are
+ * case-insensitive; unknown ones are kept (and ignored), malformed ones are dropped, and an
+ * over-long or absent header declares nothing.
+ */
+export function capabilitiesHeader(value: string | null): ReadonlySet<string> {
+  if (value === null || value.length > 200) return new Set();
+  return new Set(value.split(",").map(token => token.trim().toLowerCase()).filter(token => /^[a-z0-9][a-z0-9._-]{0,63}$/.test(token)));
+}
+
+/** A refresh refused by the rate limit: 429 with retry_after (seconds). */
+export class RefreshLimited extends RequestError {
+  constructor(readonly retryAfter: number) { super(429, "usage refresh limited"); }
+}
+
 export function clientKind(value: string | null): ClientKind {
   return value === "claude-channel" || value === "codex-worker" ? value : "unknown";
 }
@@ -189,12 +215,21 @@ export class Broker {
   private mcpExpiry = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly mcpActiveMs: number;
   private readonly mcpTouchMs: number;
+  /** Called with the actor after each stored usage report (refreshUsage waits on them). */
+  private usageStored = new Set<(actor: string) => void>();
+  /** When the last usage refresh was accepted (epoch ms). */
+  private lastUsageRefresh = -Infinity;
+  private readonly usageRefreshWaitMs: number;
+  private readonly usageRefreshEveryMs: number;
 
   constructor(readonly sql: Sql, readonly auth: Auth, private engine = new CodeEngine(),
-              options: { auditWindowMs?: number; mcpActiveMs?: number; mcpTouchMs?: number } = {}) {
+              options: { auditWindowMs?: number; mcpActiveMs?: number; mcpTouchMs?: number;
+                         usageRefreshWaitMs?: number; usageRefreshEveryMs?: number } = {}) {
     const window = options.auditWindowMs ?? AUDIT_WINDOW_MS;
     this.mcpActiveMs = options.mcpActiveMs ?? MCP_ACTIVE_MS;
     this.mcpTouchMs = options.mcpTouchMs ?? MCP_TOUCH_MS;
+    this.usageRefreshWaitMs = options.usageRefreshWaitMs ?? USAGE_REFRESH_WAIT_MS;
+    this.usageRefreshEveryMs = options.usageRefreshEveryMs ?? USAGE_REFRESH_EVERY_MS;
     // A connect and a disconnect pass at once; a flapping client is coalesced.
     this.presenceAudit = new AuditThrottle(window, 4);
     this.rejectionAudit = new AuditThrottle(window, 1);
@@ -586,7 +621,7 @@ export class Broker {
    * a usage event after commit.
    */
   async reportUsage(actor: string, report: UsageReport): Promise<{ ok: true }> {
-    await this.transaction(async ctx => {
+    const stored = await this.transaction(async ctx => {
       const [pin] = await ctx.db`SELECT account FROM actor_sessions WHERE actor=${actor}`;
       const account: string | null = pin?.account ?? null;
       const observed = new Date(report.observed_at);
@@ -597,7 +632,7 @@ export class Broker {
           observed_at=EXCLUDED.observed_at, received_at=EXCLUDED.received_at
         WHERE actor_usage.observed_at <= EXCLUDED.observed_at
         RETURNING *`;
-      if (!row) return;
+      if (!row) return false;
       const [last] = await ctx.db`SELECT data = ${report.data}::jsonb AS same, account, observed_at
         FROM usage_samples WHERE actor=${actor} ORDER BY id DESC LIMIT 1`;
       const due = !last || !last.same || last.account !== account
@@ -609,15 +644,62 @@ export class Broker {
       ctx.out.push({ type: "usage", actor, account, usage: usageRow(row) });
       // The report may change the actor's availability: dashboards get the Worker (with it) at once.
       ctx.out.push({ type: "presence", actor });
+      return true;
     });
+    if (stored) for (const listener of [...this.usageStored]) listener(actor);
     return { ok: true };
+  }
+
+  /**
+   * POST /api/usage/refresh: send {kind: "usage_refresh", request_id} to every connected worker
+   * whose watcher declared USAGE_REFRESH (never the coordinator; older clients would turn an
+   * unknown kind into a get_task notification), then wait until each has stored a report, or
+   * usageRefreshWaitMs. At most once per usageRefreshEveryMs overall, else RefreshLimited. It
+   * waits in memory only (no transaction or lock is held) and writes no event.
+   */
+  async refreshUsage(): Promise<{ requested: number; reported: number; pending: string[] }> {
+    const now = Date.now();
+    const wait = this.lastUsageRefresh + this.usageRefreshEveryMs - now;
+    if (wait > 0) throw new RefreshLimited(Math.ceil(wait / 1000));
+    this.lastUsageRefresh = now;
+    const targets = new Map<string, ServerWebSocket<Watcher>>();
+    for (const [actor, ws] of this.connected) {
+      if (ws && actor !== this.auth.coordinator && ws.data.capabilities.has(USAGE_REFRESH)) targets.set(actor, ws);
+    }
+    const pending = new Set(targets.keys());
+    let done = () => {};
+    const finished = new Promise<void>(resolve => { done = resolve; });
+    // Listening before sending: a report that answers at once still counts.
+    const listener = (actor: string) => { if (pending.delete(actor) && !pending.size) done(); };
+    this.usageStored.add(listener);
+    const request_id = crypto.randomUUID();
+    try {
+      // A failed send (slow or closing socket) just leaves the worker pending.
+      for (const ws of targets.values()) this.live(ws, { type: "event", event: { kind: "usage_refresh", request_id } });
+      if (pending.size) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([finished, new Promise<void>(resolve => { timer = setTimeout(resolve, this.usageRefreshWaitMs); })]);
+        clearTimeout(timer);
+      }
+    } finally {
+      this.usageStored.delete(listener);
+    }
+    const result = { requested: targets.size, reported: targets.size - pending.size, pending: [...pending].sort() };
+    if (targets.size) console.log(`Usage refresh: ${result.reported}/${result.requested} reported`);
+    return result;
   }
 
   private sessionInfo(row: any, usage = new Map<string, Usage>()): SessionInfo {
     return { actor: row.actor, session_id_short: shortSession(row.session_id), kind: row.kind,
       pinned_at: iso(row.pinned_at)!, last_seen_at: iso(row.last_seen_at)!,
       online: !!this.connected.get(row.actor) || this.mcpRecent(row.kind, row.last_seen_at),
-      account: row.account ?? null, usage: usage.get(row.actor) ?? null };
+      account: row.account ?? null, usage: usage.get(row.actor) ?? null, capabilities: this.capabilitiesOf(row.actor, row.session_id) };
+  }
+
+  /** The capabilities of the actor's connected watcher, when it is the given session's. */
+  capabilitiesOf(actor: string, session: string): string[] {
+    const ws = this.connected.get(actor);
+    return ws && ws.data.session === session ? [...ws.data.capabilities].sort() : [];
   }
 
   /** An /mcp pin seen within the activity window: the actor counts as online with client "mcp". */

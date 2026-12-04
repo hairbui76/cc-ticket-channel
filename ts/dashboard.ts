@@ -6,7 +6,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { join, sep } from "node:path";
 import { RequestError, SignInLimiter, actorId, digest, isObject, storableText } from "./auth";
-import { Broker, MESSAGE_MAX, requiredText, ticketId } from "./core";
+import { Broker, MESSAGE_MAX, RefreshLimited, requiredText, ticketId } from "./core";
 import { TICKET_COLUMNS, eventRow, iso, messageRow, ticketRow } from "./db";
 import { usageRow } from "./core";
 import { availability } from "./availability";
@@ -92,6 +92,10 @@ export class Dashboard {
     try {
       return await this.api(request, url, server);
     } catch (error) {
+      if (error instanceof RefreshLimited) {
+        return Response.json({ error: error.message, retry_after: error.retryAfter },
+          { status: 429, headers: { "cache-control": "no-store", "retry-after": String(error.retryAfter) } });
+      }
       if (error instanceof RequestError) {
         return Response.json({ error: error.message }, { status: error.status, headers: { "cache-control": "no-store" } });
       }
@@ -231,6 +235,8 @@ export class Dashboard {
     if (path === "/api/sessions" && get) return this.broker.sessions();
     if (path === "/api/accounts" && get) return this.accounts();
     if (path === "/api/usage/history" && get) return this.usageHistory(params);
+    // No body; rate limited overall; waits up to 5 s for the workers' reports, holding no lock.
+    if (path === "/api/usage/refresh" && post) return this.broker.refreshUsage();
     m = /^\/api\/actors\/([^/]+)\/reset-session$/.exec(path);
     if (m && post) return this.broker.resetSession(this.actor(segment(m[1])));
     if (path === "/api/notifications" || path.startsWith("/api/notifications/")) {
