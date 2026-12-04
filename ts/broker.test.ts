@@ -933,7 +933,7 @@ describe("migrate-sqlite", () => {
         expect([token.used, token.revoked, Number(token.expires_at)]).toEqual([true, false, 9999999999999]);
         const [fresh] = await target_sql`INSERT INTO tickets(id,worker,body) VALUES ('new-1','B','x') RETURNING seq::int`;
         expect(fresh.seq).toBe(3);
-        expect((await target_sql`SELECT version FROM schema_migrations`).map((r: any) => r.version)).toEqual(migrations.map(m => m.version));
+        expect((await target_sql`SELECT version FROM schema_migrations ORDER BY version`).map((r: any) => r.version)).toEqual(migrations.map(m => m.version));
       } finally { await target_sql.close(); }
     } finally {
       await dropTestDatabase(target);

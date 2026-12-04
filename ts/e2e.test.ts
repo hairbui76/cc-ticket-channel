@@ -275,15 +275,23 @@ describe("operator chat end to end", () => {
     expect((await pin("X")).kind).toBe("codex");
     expect((await api("GET", "/api/conversations")).find((c: any) => c.peer === "X"))
       .toMatchObject({ online: true, client: "codex-worker" });
-    // Idle: nothing to steer, and the worker says so.
-    await api("POST", "/api/messages", { peer: "X", body: "Anything running?" });
-    await until(async () => (await thread("X")).find(m => m.sender === "X"
-      && m.body === "No running turn to steer; assign a ticket instead."), "idle reply");
+    // Two idle messages get model replies in the same chat thread, without steering a ticket.
+    const chat = ["Anything running?", "Thanks for checking"];
+    for (const [index, body] of chat.entries()) {
+      await api("POST", "/api/messages", { peer: "X", body });
+      await until(async () => (await thread("X")).filter(m => m.sender === "X"
+        && m.body === "Done chat" && m.ticket_id === null).length === index + 1, "idle chat reply");
+    }
+    const idleTurns = codexRequests("turn/start").filter(r => chat.includes(r.params.input[0].text));
+    expect(idleTurns.map(r => r.params.input[0].text)).toEqual(chat);
+    expect(idleTurns[1].params.threadId).toBe(idleTurns[0].params.threadId);
     expect(codexRequests("turn/steer")).toEqual([]);
     await api("POST", "/api/tickets", { id: "cx-1", worker: "X", body: "hold" });
-    await until(() => codexRequests("turn/start").length, "turn/start");
+    const start = await until(() => codexRequests("turn/start").find(r => r.params.input[0].text === "Ticket cx-1\n\nhold"),
+      "ticket turn/start");
     await until(async () => (await api("GET", "/api/tickets/cx-1")).ticket.status === "running", "cx-1 running");
-    const [start] = codexRequests("turn/start");
+    expect(start.params.threadId).not.toBe(idleTurns[0].params.threadId);
+    expect(codexRequests("thread/unsubscribe").some(r => r.params.threadId === idleTurns[0].params.threadId)).toBe(true);
 
     const steer = await api("POST", "/api/messages", { peer: "X", body: "Also update the changelog", ticket_id: "cx-1" });
     const [steered] = await until(() => codexRequests("turn/steer").length > 0 && codexRequests("turn/steer"), "turn/steer");

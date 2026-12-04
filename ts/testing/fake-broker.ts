@@ -2,6 +2,7 @@
 // and lets a test push events to connected watchers. It does not implement the real store.
 import type { ServerWebSocket } from "bun";
 import { RequestError } from "../auth";
+import { readModelConfig } from "../model-config";
 import { readTokens } from "../tokens";
 
 export type Recorded = { tool: string; body: Record<string, unknown>; headers: Record<string, string>; at: number };
@@ -69,16 +70,18 @@ export class FakeBroker {
         return Response.json(custom?.json ?? { ok: true }, { status: custom?.status ?? 200 });
       }
       if (url.pathname === "/v1/model-config" && request.method === "POST") {
-        const body = await request.json() as Record<string, unknown>;
-        if (body.subagents !== undefined && !Array.isArray(body.subagents)) {
-          return Response.json({ error: "subagents must be an array" }, { status: 400 });
+        try { await readModelConfig(request.clone()); }
+        catch (error) {
+          if (error instanceof RequestError) return Response.json({ error: error.message }, { status: error.status });
+          throw error;
         }
+        const body = await request.json() as Record<string, unknown>;
         this.modelConfigs.push({ tool: "model-config", body, headers: pick(request), at: performance.now() });
         this.notify();
         return Response.json({ ok: true });
       }
       if (url.pathname === "/v1/session/release" && request.method === "POST") {
-        const body = await request.json() as Record<string, unknown>;
+        const body = await request.json().catch(() => ({})) as Record<string, unknown>;
         this.releases.push({ tool: "session/release", body, headers: pick(request), at: performance.now() });
         this.notify();
         return Response.json({ released: true });

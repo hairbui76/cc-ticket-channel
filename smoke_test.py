@@ -177,6 +177,8 @@ def send(payload):
 
 assert sys.argv[1:] == ["app-server", "--listen", "stdio://"]
 assert not any(key.startswith("TICKET_") for key in os.environ)
+thread_count = 0
+thread_id = None
 for line in sys.stdin:
     msg = json.loads(line)
     method, params = msg.get("method"), msg.get("params", {})
@@ -192,16 +194,21 @@ for line in sys.stdin:
         result = {}
     elif method == "thread/start":
         assert params["approvalPolicy"] == "never"
+        assert params["ephemeral"] is True
+        assert thread_id is None
+        thread_count += 1
+        thread_id = f"test-thread-{thread_count}"
         with Path("starts").open("a") as starts:
-            starts.write(method + "\n")
-        result = {"thread": {"id": "test-thread"}}
+            starts.write(thread_id + "\n")
+        result = {"thread": {"id": thread_id}}
     elif method == "turn/start":
         assert params["sandboxPolicy"]["networkAccess"] is False
         assert params["sandboxPolicy"]["writableRoots"] == [os.getcwd()]
+        assert thread_id is not None and params["threadId"] == thread_id
         ticket = params["input"][0]["text"].splitlines()[0].removeprefix("Ticket ")
         with Path("runs").open("a") as runs:
-            runs.write(ticket + "\n")
-        ids = {"threadId": "test-thread", "turnId": "test-turn"}
+            runs.write(f"{thread_id} {ticket}\n")
+        ids = {"threadId": thread_id, "turnId": "test-turn"}
         if ticket == "codex-review":
             send({"method": "item/completed", "params": {**ids,
                   "item": {"type": "agentMessage", "phase": "commentary", "text": "Working"}}})
@@ -210,6 +217,12 @@ for line in sys.stdin:
         turn = {"id": "test-turn", "status": "completed" if ticket == "codex-review" else "failed"}
         send({"method": "turn/completed", "params": {"threadId": "test-thread", "turn": turn}})
         result = {"turn": turn}
+    elif method == "thread/unsubscribe":
+        assert thread_id is not None and params["threadId"] == thread_id
+        with Path("unsubscribed").open("a") as stopped:
+            stopped.write(thread_id + "\n")
+        thread_id = None
+        result = {"status": "unsubscribed"}
     else:
         raise AssertionError(method)
     send({"id": msg["id"], "result": result})
@@ -240,6 +253,7 @@ for line in sys.stdin:
                 # reset fails the ticket the replaced session was running, and the coordinator hears at once.
                 await reset_sessions(url, files[self.coordinator].read_text().strip(), "B")
                 self.assertEqual((await lead.event())["ticket_id"], "already-running")
+                (root / "B.thread").write_text("legacy-thread\n")
                 worker = await asyncio.create_subprocess_exec(
                     BUN, str(Path(__file__).with_name("ts") / "codex-worker.ts"),
                     "--actor", "B", "--broker", url, "--token-file", str(files["B"]),
@@ -256,10 +270,13 @@ for line in sys.stdin:
                 orphan = await lead.tool("get_task", id="already-running")
                 self.assertEqual(orphan["status"], "failed")
                 self.assertTrue(orphan["result"].startswith("Session reset by operator"), orphan["result"])
-                self.assertEqual((root / "runs").read_text().splitlines(), ["codex-review", "codex-error"])
-                # One App Server process and one thread serve every ticket.
-                self.assertEqual((root / "starts").read_text().splitlines(), ["thread/start"])
-                self.assertEqual((root / "B.thread").read_text().strip(), "test-thread")
+                self.assertEqual((root / "runs").read_text().splitlines(),
+                                 ["test-thread-1 codex-review", "test-thread-2 codex-error"])
+                # The same App Server opens and unsubscribes one ephemeral thread per ticket.
+                starts = (root / "starts").read_text().splitlines()
+                self.assertEqual(starts, ["test-thread-1", "test-thread-2"])
+                self.assertEqual((root / "unsubscribed").read_text().splitlines(), starts)
+                self.assertFalse((root / "B.thread").exists())
 
     async def test_coordinator_workers(self):
         with tempfile.TemporaryDirectory() as temp:
