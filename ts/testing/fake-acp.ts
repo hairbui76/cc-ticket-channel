@@ -14,6 +14,13 @@
 //   fail        - JSON-RPC error 500 "Internal error"
 //   blocked     - answers "BLOCKED: missing credentials"
 //   die         - exits (code 3) while the prompt runs
+//   askmaster   - (Goal 12) like agy: starts the session/new mcpServers entry "ticket" (stdio, env as name/value
+//                 pairs over its own), announces a tool_call titled mcp_ticket_ask_master and calls the relay's
+//                 ask_master with the ticket body's first line as the question ("len=N": N x characters instead),
+//                 wait_seconds from "wait=N" (default 1) and agy's extra toolSummary argument. It logs "asked"
+//                 {text} and "relay" {server, environ, results}; then ("slow") waits $FAKE_ACP_SLOW_MS, and answers
+//                 "Done <ticket>: <tool text>". session/cancel ends it (stopReason "cancelled"; a waiting call's
+//                 answer is still logged when it comes within a second).
 //   anything else is echoed: "Echo: <text>"
 // $FAKE_ACP_NO_LOAD=1 turns loadSession off; $FAKE_ACP_NO_SET_MODEL=1 makes session/set_model
 // "method not found"; $FAKE_ACP_NO_MODELS=1 leaves `models` out of session/new and load;
@@ -103,6 +110,8 @@ let sessionCount = 0;
 let nextRequest = 1;
 const waiting = new Map<number, (result: any) => void>();
 const running = new Map<string, { cancel: () => void }>();
+/** session/new's mcpServers, per session. */
+const mcpServers = new Map<string, any[]>();
 
 function note(method: string, params: unknown) {
   appendFileSync(log, JSON.stringify({ pid, method, params, args }) + "\n");
@@ -167,6 +176,7 @@ async function prompt(id: unknown, params: any) {
     send({ method: "_fake/telemetry", params: { sessionId, value: 1 } });
     update(sessionId, { sessionUpdate: "brand_new_kind", detail: "ignored" });
   }
+  if (has("askmaster")) return askMaster(id, sessionId, ticket, text, promptUsage);
   if (has("die")) { chunk(sessionId, "About to crash"); setTimeout(() => process.exit(3), 50); return; }
   if (has("quotaretry")) {
     return send({ id, error: { code: 429, message: "You exceeded your current quota. RESOURCE_EXHAUSTED. Please retry in 1.2s.",
@@ -197,6 +207,68 @@ async function prompt(id: unknown, params: any) {
   done(`Echo: ${text}`);
 }
 
+/** Like agy with an MCP server from session/new: one ask_master call through the relay "ticket". */
+async function askMaster(id: unknown, sessionId: string, ticket: string, text: string, promptUsage: unknown) {
+  let cancelled!: () => void;
+  const cancel = new Promise<"cancelled">(resolve => { cancelled = () => resolve("cancelled"); });
+  running.set(sessionId, { cancel: cancelled });
+  const server = (mcpServers.get(sessionId) ?? []).find(entry => entry?.name === "ticket");
+  const texts: string[] = [];
+  const results: unknown[] = [];
+  let environ: string[] = [];
+  let relay: ReturnType<typeof spawn> | undefined;
+  try {
+    if (!server) texts.push("no ticket MCP server");
+    else {
+      const env = { ...process.env, ...Object.fromEntries((server.env ?? []).map((pair: any) => [pair.name, pair.value])) };
+      relay = spawn(server.command, server.args ?? [], { env, stdio: ["pipe", "pipe", "ignore"] });
+      const pending = new Map<number, (value: any) => void>();
+      createInterface({ input: relay.stdout! }).on("line", line => {
+        try { const message = JSON.parse(line); pending.get(message.id)?.(message); } catch { /* not ours */ }
+      });
+      let next = 1;
+      let last: Promise<any> = Promise.resolve();
+      const rpc = (method: string, params: unknown) => Promise.race([cancel, last = new Promise<any>(resolve => {
+        const rid = next++;
+        pending.set(rid, resolve);
+        relay!.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: rid, method, params }) + "\n");
+      })]);
+      if (await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-agy", version: "0" } }) === "cancelled") {
+        return reply(id, { stopReason: "cancelled" });
+      }
+      relay.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+      try { environ = readFileSync(`/proc/${relay.pid}/environ`, "utf8").split("\0").filter(Boolean); } catch { /* gone */ }
+      const length = /\blen=(\d+)/.exec(text)?.[1];
+      const question = length ? "x".repeat(Number(length)) : /^Ticket \S+\n\n([^\n]*)/.exec(text)?.[1] ?? text;
+      const wait = Number(/\bwait=(\d+)/.exec(text)?.[1] ?? 1);
+      update(sessionId, { sessionUpdate: "tool_call", toolCallId: "ask1", title: "mcp_ticket_ask_master", kind: "other", status: "pending" });
+      const asked = await rpc("tools/call", { name: "ask_master", arguments: { question, wait_seconds: wait, toolSummary: "Asking master" } });
+      if (asked === "cancelled") {
+        // What the relay answers after the cancel (within a second), or "cancelled".
+        const after = await Promise.race([last, Bun.sleep(1000).then(() => null)]);
+        note("relay", { server, environ, results: [after?.result ?? "cancelled"] });
+        return reply(id, { stopReason: "cancelled" });
+      }
+      texts.push(String(asked.result?.content?.[0]?.text ?? JSON.stringify(asked.error ?? null)));
+      results.push(asked.result ?? null);
+      update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "ask1", status: "completed" });
+    }
+    note("asked", { text: texts[0] });
+    note("relay", { server, environ, results });
+    if (/\bslow\b/.test(text) && await Promise.race([cancel, Bun.sleep(Number(process.env.FAKE_ACP_SLOW_MS ?? 800))]) === "cancelled") {
+      return reply(id, { stopReason: "cancelled" });
+    }
+    chunk(sessionId, "Working");
+    update(sessionId, { sessionUpdate: "tool_call", toolCallId: "t1", title: "Read file", kind: "read", status: "completed" });
+    chunk(sessionId, `Done ${ticket}: ${texts.join("\n")}`);
+    reply(id, { stopReason: "end_turn", usage: promptUsage });
+  } finally {
+    running.delete(sessionId);
+    relay?.stdin?.end();
+    relay?.kill();
+  }
+}
+
 createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line => {
   if (!line.trim()) return;
   const message = JSON.parse(line);
@@ -217,6 +289,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line =
       const sessionId = `sess-${pid}-${++sessionCount}`;
       const state = defaultState();
       sessionStates.set(sessionId, state);
+      mcpServers.set(sessionId, Array.isArray(params?.mcpServers) ? params.mcpServers : []);
       save(sessionId);
       return reply(id, { sessionId, modes, models: models(state), configOptions: configOptions(state) });
     }

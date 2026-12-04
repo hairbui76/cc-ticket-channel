@@ -6,9 +6,10 @@ import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, re
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, SESSION_GIT_CONFIG, STARTUP_DIRS, STARTUP_FILES, describeSandbox,
-  githubSshFiles, preflight, removeStaleCanaries, sandboxArgs, sandboxEnabled, sandboxLayout, selfCheck, sessionEnvAllow, type SandboxPaths,
+  ASK_CANARY_PREFIX, CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, SESSION_GIT_CONFIG, STARTUP_DIRS, STARTUP_FILES, describeSandbox,
+  askMountDir, githubSshFiles, preflight, removeStaleAskCanaries, removeStaleCanaries, sandboxArgs, sandboxEnabled, sandboxLayout, selfCheck, sessionEnvAllow, type SandboxPaths,
 } from "./claude-sandbox";
+import { AskBridge } from "./ask-bridge";
 import { ProcTree } from "./proc-tree";
 
 // Fixtures live in the worktree, not /tmp: /tmp is an empty tmpfs inside the sandbox.
@@ -463,6 +464,35 @@ Host alias
     expect(() => sandboxArgs({ ...paths, hide: [home] })).toThrow(/home directory/);
   });
 
+  test("ask_master: the session's ask dir is bound read-only at /run/user/<uid>/ticket-ask, last, after the /run/user tmpfs", () => {
+    const { home, paths } = fakeHome("ask-bind");
+    const stateDir = join(home, ".ticket-channel");
+    const askDir = join(stateDir, "ask", "0123456789abcdef");
+    mkdirSync(askDir, { recursive: true, mode: 0o700 });
+    const target = `/run/user/${process.getuid!()}/ticket-ask`;
+    expect(askMountDir()).toBe(target);
+    const args = sandboxArgs({ ...paths, askDir });
+    const bind = args.indexOf(askDir);
+    expect(args.slice(bind - 1, bind + 2)).toEqual(["--ro-bind", askDir, target]);
+    expect(args.slice(bind + 2)).toEqual(["--chdir", paths.cwd, "--"]);
+    if (existsSync("/run/user")) expect(args.indexOf("/run/user")).toBeLessThan(bind);
+    // The state dir (and so every other session's ask dir) stays masked.
+    expect(args.join("\n")).toContain(`--tmpfs\n${stateDir}\n`);
+    // Without an ask dir: no bind.
+    expect(sandboxArgs(paths)).not.toContain(target);
+    // Refused: outside the state dir, the state dir itself, missing, a file, or reached through a link.
+    const outside = join(home, "project", "ask-outside");
+    mkdirSync(outside);
+    expect(() => sandboxArgs({ ...paths, askDir: outside })).toThrow(/does not lie inside the state directory/);
+    expect(() => sandboxArgs({ ...paths, askDir: stateDir })).toThrow(/does not lie inside the state directory/);
+    expect(() => sandboxArgs({ ...paths, askDir: join(stateDir, "ask", "missing") })).toThrow(/is not a directory/);
+    writeFileSync(join(stateDir, "ask", "file"), "");
+    expect(() => sandboxArgs({ ...paths, askDir: join(stateDir, "ask", "file") })).toThrow(/is not a directory/);
+    symlinkSync(outside, join(stateDir, "ask", "link"));
+    expect(() => sandboxArgs({ ...paths, askDir: join(stateDir, "ask", "link") })).toThrow(/symbolic link/);
+    expect(() => sandboxArgs({ ...paths, askDir: "relative/ask" })).toThrow(/must be absolute/);
+  });
+
   test("the custom state dir is masked and may hold the config dir", () => {
     const { home, paths } = fakeHome("state-dir");
     const stateDir = join(fixture, "state-dir-custom");
@@ -555,15 +585,20 @@ describe("preflight", () => {
     const token = argv[script + 1];
     expect(token).toMatch(/^[0-9a-f]{32}$/);
     const specs = argv.slice(script + 2);
-    // Every path the probe tests is a canary of this run (same nonce), except the env and /proc checks.
+    // Every path the probe tests is a canary of this run (same nonce), except the env and /proc checks and the
+    // ask_master canary: its socket inside the sandbox, and its host path (absent) in <state dir>/ask/canary-<hex>.
     const nonce = canaryPaths(specs)[0].split("/").pop()!.slice(CANARY_PREFIX.length).split("-")[0];
+    const askCanary = new RegExp(`^${join(home, ".ticket-channel", "ask")}/${ASK_CANARY_PREFIX}[0-9a-f]{8}/s$`);
     for (const spec of specs) {
       const [kind, ...rest] = spec.split(":");
       const path = rest.join(":");
       if (kind === "env") expect(path).toBe("");
       else if (kind === "proc") expect(path).toBe(String(process.pid));
+      else if (kind === "connect") expect(path).toBe(`/run/user/${process.getuid!()}/ticket-ask/s`);
+      else if (askCanary.test(path)) expect(kind).toBe("absent");
       else expect(path.split("/").pop()!.startsWith(`${CANARY_PREFIX}${nonce}-`)).toBe(true);
     }
+    expect(specs.filter(spec => spec.startsWith("connect:") || askCanary.test(spec.slice(spec.indexOf(":") + 1)))).toHaveLength(2);
     const byKind = (kind: string) => specs.filter(spec => spec.startsWith(`${kind}:`)).map(spec => spec.slice(kind.length + 1));
     const dirOf = (path: string) => path.slice(0, path.lastIndexOf("/"));
     expect(byKind("absent").map(dirOf)).toEqual(expect.arrayContaining([...HIDDEN_DIRS, ".ssh"].map(dir => join(home, dir))));
@@ -677,6 +712,28 @@ describe("stale canaries", () => {
     expect(readFileSync(target, "utf8")).toBe("target\n");
     expect(existsSync(join(fixture, "stale-target-dir"))).toBe(true);
     expect(readFileSync(join(kept.fullDir, "inside"), "utf8")).toBe("inside\n");
+  });
+
+  test("removes a stale ask_master canary dir with its socket; leaves other names and dirs with other content", () => {
+    const askRoot = join(fixture, "stale-ask");
+    mkdirSync(askRoot, { recursive: true });
+    const stale = join(askRoot, `${ASK_CANARY_PREFIX}0123abcd`);
+    mkdirSync(stale);
+    // A real socket left behind (Python binds it and exits without unlinking).
+    const bound = spawnSync("python3", ["-I", "-c", "import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])", join(stale, "s")]);
+    expect(bound.status).toBe(0);
+    expect(lstatSync(join(stale, "s")).isSocket()).toBe(true);
+    const withFile = join(askRoot, `${ASK_CANARY_PREFIX}4567cdef`);
+    mkdirSync(withFile);
+    writeFileSync(join(withFile, "s"), "not a socket\n");
+    const session = join(askRoot, "0123456789abcdef");
+    mkdirSync(session);
+    const similar = join(askRoot, `${ASK_CANARY_PREFIX}xyz`);
+    mkdirSync(similar);
+    expect(removeStaleAskCanaries(askRoot)).toEqual([stale]);
+    expect(existsSync(stale)).toBe(false);
+    for (const dir of [withFile, session, similar]) expect(existsSync(dir)).toBe(true);
+    expect(removeStaleAskCanaries(join(fixture, "stale-ask-missing"))).toEqual([]);
   });
 
   test("leaves canaries owned by another uid", () => {
@@ -920,6 +977,96 @@ exec ${DEFAULT_BWRAP} "$@"`);
     expect(git(h, "--git-dir", remote, "log", "-1", "--format=%s", "feature")).toBe("two");
     expect(readFileSync(join(gitDir, "config"), "utf8")).toBe(config);
     expect(readFileSync(join(h, "wt-feature", "file"), "utf8")).toBe("two\n");
+  });
+
+  test("ask_master: the real relay inside reaches the bridge through the read-only bind; the socket cannot be removed; other sessions' ask dirs are invisible", async () => {
+    const other = fakeHome("ask-real");
+    const stateDir = other.paths.stateDir;
+    const questions: string[] = [];
+    const answer = (question: string) => ({ question_id: 41, answer: `answer to ${question}` });
+    const bridge = new AskBridge({ stateDir, session: "aaaaaaaaaaaaaaaa", ask: async (_ticket, question) => { questions.push(question); return answer(question); },
+      check: async () => ({ question_id: 41, answer: null }) });
+    const neighbour = new AskBridge({ stateDir, session: "bbbbbbbbbbbbbbbb", ask: async () => ({ question_id: 1, answer: "wrong" }),
+      check: async () => ({ question_id: 1, answer: null }) });
+    await bridge.listen();
+    await neighbour.listen();
+    try {
+      bridge.startJob({ ticketId: "t-ask", timeoutSeconds: 3600 });
+      const args = sandboxArgs({ ...other.paths, askDir: bridge.dir });
+      const inside = join(askMountDir(), "s");
+      const env = { ...sessionEnvAllow({ PATH: process.env.PATH, HOME: other.home }, other.claudeHome),
+        TICKET_ASK_SOCKET: inside, TICKET_ASK_NONCE: bridge.nonce };
+      // The relay runs in the sandbox with the worker's own bun; the bridge answers in this process.
+      const relay = Bun.spawn([...args, process.execPath, join(import.meta.dir, "ask-relay.ts")], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      const send = (message: unknown) => { relay.stdin.write(JSON.stringify(message) + "\n"); relay.stdin.flush(); };
+      send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
+      send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ask_master", arguments: { question: "which branch?", toolSummary: "x" } } });
+      relay.stdin.end();
+      const out = await new Response(relay.stdout).text();
+      expect(await relay.exited).toBe(0);
+      const responses = out.trim().split("\n").map(line => JSON.parse(line));
+      expect(responses.find(response => response.id === 2).result.content[0].text).toBe("Answer from master (question 41):\nanswer to which branch?");
+      expect(questions).toEqual(["which branch?"]);
+
+      // The session's view: only its own socket, read-only; the host paths of both ask dirs hidden.
+      const script = [
+        `ls -A ${q(askMountDir())}; echo "listed $?"`,
+        attempt("socket-remove", `rm -f ${q(inside)} && [ ! -e ${q(inside)} ]`),
+        attempt("dir-create", `: > ${q(join(askMountDir(), "x"))}`),
+        attempt("own-host-path-hidden", `[ ! -e ${q(bridge.socketPath)} ] && [ ! -e ${q(bridge.dir)} ]`),
+        attempt("neighbour-hidden", `[ ! -e ${q(neighbour.socketPath)} ] && [ ! -e ${q(neighbour.dir)} ]`),
+      ].join("\n");
+      const run = spawnSync(args[0], [...args.slice(1), "/bin/sh", "-c", script], { env, encoding: "utf8" });
+      expect(run.status).toBe(0);
+      const lines = run.stdout.trim().split("\n");
+      expect(lines[0]).toBe("s");
+      const codes = Object.fromEntries(lines.slice(1).map(line => line.split(" ")).map(([name, code]) => [name, Number(code)]));
+      expect(codes.listed).toBe(0);
+      expect(codes["socket-remove"]).not.toBe(0);
+      expect(codes["dir-create"]).not.toBe(0);
+      expect(codes["own-host-path-hidden"]).toBe(0);
+      expect(codes["neighbour-hidden"]).toBe(0);
+      expect(lstatSync(bridge.socketPath).isSocket()).toBe(true);
+      // A sandbox for the neighbour's session sees its own socket only, through the same mount point.
+      const neighbourArgs = sandboxArgs({ ...other.paths, askDir: neighbour.dir });
+      const own = spawnSync(neighbourArgs[0], [...neighbourArgs.slice(1), "/bin/sh", "-c",
+        `[ -S ${q(inside)} ] && [ ! -e ${q(bridge.dir)} ]; echo "neighbour-own $?"`], { env, encoding: "utf8" });
+      expect(own.stdout.trim()).toBe("neighbour-own 0");
+    } finally {
+      await bridge.close();
+      await neighbour.close();
+    }
+    expect(existsSync(bridge.dir)).toBe(false);
+  });
+
+  test("ask_master preflight: a canary socket bound like a session's accepts a connection inside, and is removed; without the bind the check fails", () => {
+    const other = fakeHome("ask-pre");
+    const askRoot = join(other.paths.stateDir, "ask");
+    const target = askMountDir();
+    const wrapper = fakeBwrap("ask-pre", `exec ${DEFAULT_BWRAP} "$@"`);
+    expect(preflight({ ...other.paths, bwrap: wrapper.path })).toEqual({ ok: true });
+    const argv = wrapper.argv();
+    const bind = argv.indexOf(target);
+    expect(argv[bind - 2]).toBe("--ro-bind");
+    expect(argv[bind - 1]).toMatch(new RegExp(`^${askRoot}/${ASK_CANARY_PREFIX}[0-9a-f]{8}$`));
+    expect(argv).toContain(`connect:${target}/s`);
+    expect(argv).toContain(`absent:${argv[bind - 1]}/s`);
+    // The canary dir and its socket are gone; the ask root stays (0700) for the sessions.
+    expect(existsSync(argv[bind - 1])).toBe(false);
+    expect(readdirSync(askRoot)).toEqual([]);
+    expect(lstatSync(askRoot).mode & 0o777).toBe(0o700);
+    // A sandbox that drops the bind: the connection fails, and the check says so.
+    const dropping = fakeBwrap("ask-drop", `skip=0; for a; do shift; if [ "$skip" -gt 0 ]; then skip=$((skip-1)); continue; fi
+  if [ "$a" = --ro-bind ] && [ "$2" = '${target}' ]; then skip=2; continue; fi; set -- "$@" "$a"; done
+exec ${DEFAULT_BWRAP} "$@"`);
+    const result = selfCheck({ ...other.paths, bwrap: dropping.path });
+    expect(result).toEqual({ ok: false, reason: `a socket in the ask_master directory cannot be reached at ${target}/s inside the sandbox with ${process.execPath}` });
+    expect(readdirSync(askRoot)).toEqual([]);
+    // A bun that cannot connect (not a bun at all) fails it too.
+    const notBun = selfCheck(other.paths, process.env, "/bin/false");
+    expect(notBun.ok).toBe(false);
+    expect(readdirSync(askRoot)).toEqual([]);
+    expect(canariesUnder(other.home)).toEqual([]);
   });
 
   test("a probe that exits non-zero after its report fails the check", () => {

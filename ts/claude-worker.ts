@@ -19,19 +19,36 @@
 // (EXIT_SANDBOX_UNAVAILABLE) when it does not work. Only --no-sandbox or TICKET_CLAUDE_SANDBOX=off run
 // sessions unsandboxed: then every session logs a WARNING, the model-config report carries
 // sandbox "off" with sandbox_by, and one chat reply per start tells the operator.
+// Goal 12 (per-ticket model tiers): the worker declares the "ticket-model" capability; a claim answer's
+// run {model, effort, tier, source} gives that ticket's fresh session --model and --effort (a null
+// field: the worker's default). The default itself (desired) never changes, and the session's init line
+// does not update the reported model while such an override runs. finish_task reports what ran: the
+// init line's model and the effort the session was given.
+// Goal 12 ask_master: the worker also declares "ask-master". Every ticket session gets its own AskBridge
+// (ts/ask-bridge.ts; socket <state-dir>/ask/<16 hex of the session ID>/s) and the ask-relay MCP server "ticket"
+// (--mcp-config; bun ts/ask-relay.ts with TICKET_ASK_SOCKET and TICKET_ASK_NONCE). Inside the sandbox the
+// session's ask directory is bound read-only to /run/user/<uid>/ticket-ask. The bridge's ask callback calls the
+// broker op ask_master {ticket_id, body, wait_seconds} and waits for the broker's {kind: "answer"} push with the
+// returned question_id (or the wait; none when the reply says master "unavailable": the note comes back at once);
+// check waits for an answer to a question of this session. An answer that comes after its wait, while the session
+// still takes input, is sent to it as a user message ("Late answer from master (question N): ..."); once the session
+// ends it is attached (not injected). Each delivery is reported once with question_delivered (live, late or
+// attached); a replay of a delivered answer is ignored. The questions and answers are the shared AskDesk's
+// (ts/ask-bridge.ts). The bridge's job ends when the ticket ends, stops or times out; chat sessions get no relay.
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import WebSocket from "ws";
 import { accountLabel, fileAccount } from "./account";
+import { AskBridge, AskDesk, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askRefusal } from "./ask-bridge";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { ClaudeProcess, ClaudeUsage, type Exit, type ModelOption, type Totals, type TurnResult, addTotals, claudeModels, headlessArgs,
   prepareClaudeHome, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
-import { EXIT_SANDBOX_UNAVAILABLE, SANDBOX_USAGE, type SandboxPaths, type SandboxSwitch, describeSandbox, preflight, sandboxArgs,
+import { EXIT_SANDBOX_UNAVAILABLE, SANDBOX_USAGE, type SandboxPaths, type SandboxSwitch, askSocketInside, describeSandbox, preflight, sandboxArgs,
   sandboxEnabled, sandboxLayout, sandboxOptions, sessionEnvAllow, within } from "./claude-sandbox";
 import { DEFAULT_QUOTA_TTL_MINUTES } from "./gemini-usage";
 import { ProcTree } from "./proc-tree";
@@ -61,6 +78,10 @@ export type Options = {
   /** Whether sessions run in the bubblewrap sandbox (sandboxEnabled), and its paths. */
   sandbox: SandboxSwitch;
   sandboxPaths: SandboxPaths;
+  /** The bun that runs the sessions' ask-relay (the worker's own, ~/.bun/bin/bun). */
+  bun: string;
+  /** The ask-relay script, <runtime>/ts/ask-relay.ts. */
+  relay: string;
 };
 
 const SESSION_ID = randomUUID();
@@ -76,7 +97,15 @@ export { EXIT_SANDBOX_UNAVAILABLE };
 const STOPPED = "worker stopped";
 
 type SessionEnd = "reset" | "pinned";
-type Job = { id: string; process?: ClaudeSession; stop: boolean; timedOut: boolean; ended?: SessionEnd };
+/** A ticket session's ask_master bridge (Goal 12); its questions and answers are the worker's AskDesk's. */
+type Ask = {
+  bridge: AskBridge;
+  ticket: string;
+  closed: boolean;
+};
+type Job = { id: string; process?: ClaudeSession; stop: boolean; timedOut: boolean; ended?: SessionEnd; ask?: Ask };
+/** What a session starts with: model and effort (null: Claude Code's own default) and whether a ticket's run set them. */
+type SessionModel = { model: string | null; effort: string | null; override: boolean };
 type Chat = { process: ClaudeSession; timer?: ReturnType<typeof setTimeout> };
 
 const report = (message: string) => console.error(`[ticket-claude] ${message}`);
@@ -84,6 +113,8 @@ const report = (message: string) => console.error(`[ticket-claude] ${message}`);
 class ClaudeSession extends ClaudeProcess {
   private readonly tree: ProcTree;
   private stopping?: Promise<Exit>;
+  /** The model its system/init line names (what really runs), once seen. */
+  initModel?: string;
 
   constructor(sessionId: string, command: string, args: string[], cwd: string, env: Record<string, string>) {
     const tree = new ProcTree(() => report("Some Claude session processes are still present after SIGKILL."), sessionId);
@@ -142,10 +173,28 @@ export type SessionCommand = { command: string; args: string[]; env: Record<stri
  * session (a new ~/.claude.json backup is masked too) and throws when it cannot protect it.
  */
 export function sessionCommand(options: Pick<Options, "claude" | "claudeHome" | "sandbox" | "sandboxPaths">, args: string[],
-                               env: Record<string, string | undefined>): SessionCommand {
+                               env: Record<string, string | undefined>, askDir?: string): SessionCommand {
   if (!options.sandbox.enabled) return { command: options.claude, args, env: sessionEnv(env, options.claudeHome) };
-  const [command, ...wrapper] = sandboxArgs(options.sandboxPaths);
+  const [command, ...wrapper] = sandboxArgs(askDir === undefined ? options.sandboxPaths : { ...options.sandboxPaths, askDir });
   return { command, args: [...wrapper, options.claude, ...args], env: sessionEnvAllow(env, options.claudeHome) };
+}
+
+// RELAY_TIMEOUT_MS is the relay's per-call "timeout" in the session's MCP config (ms): the longest ask_master wait
+// plus a minute, 960000. Claude Code (2.1.336) treats it as a hard wall-clock limit per call that progress
+// notifications do not extend; it ignores values under 1000.
+export { LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS };
+
+/** A session's ask directory name: 16 hex digits of its session ID (a short socket path, 64 bits). */
+export const askSessionName = (sessionId: string) => sessionId.replace(/-/g, "").slice(0, 16);
+
+/**
+ * The session's --mcp-config (Goal 12): the stdio server "ticket" runs the ask-relay with the bridge's socket
+ * (inside the sandbox: its read-only bind, askSocketInside) and nonce. Nothing else reaches the relay: no
+ * broker token, no TICKET_* setting of the worker.
+ */
+export function askMcpConfig(options: Pick<Options, "bun" | "relay" | "sandbox">, bridge: { socketPath: string; nonce: string }): string {
+  const env = { TICKET_ASK_SOCKET: options.sandbox.enabled ? askSocketInside() : bridge.socketPath, TICKET_ASK_NONCE: bridge.nonce };
+  return JSON.stringify({ mcpServers: { ticket: { type: "stdio", command: options.bun, args: [options.relay], env, timeout: RELAY_TIMEOUT_MS } } });
 }
 
 /** The model-config report's sandbox fields: "on", or "off" with the switch that turned it off. */
@@ -159,15 +208,47 @@ const switchName = (state: SandboxSwitch) => state.enabled ? "" : state.by === "
  * Before connecting: when the sandbox is on, the real sandbox must pass preflight() (canaries only) and
  * the Claude CLI must not lie in a hidden path. Returns the reason it cannot run, or undefined.
  */
-export function sandboxPreflight(options: Pick<Options, "claude" | "sandbox" | "sandboxPaths">,
+export function sandboxPreflight(options: Pick<Options, "claude" | "sandbox" | "sandboxPaths"> & Partial<Pick<Options, "bun">>,
                                  env: Record<string, string | undefined> = process.env): string | undefined {
   if (!options.sandbox.enabled) return undefined;
-  const check = preflight(options.sandboxPaths, env);
+  const check = preflight(options.sandboxPaths, env, options.bun);
   if (!check.ok) return check.reason;
   const layout = sandboxLayout(options.sandboxPaths);
   const claude = existsSync(options.claude) ? realpathSync(options.claude) : options.claude;
   const hidden = [...layout.maskedDirs, ...layout.maskedFiles].find(mask => within(claude, mask) || within(options.claude, mask));
   return hidden ? `the Claude CLI ${options.claude} lies inside the hidden path ${hidden}` : undefined;
+}
+
+/** The X-Ticket-Capabilities this worker declares, on its watcher's upgrade and on its requests. */
+export const CAPABILITIES = "usage-refresh, model-config, ticket-model, ask-master";
+
+const runText = (value: unknown) => typeof value === "string" && /^[A-Za-z0-9][\x20-\x7e]{0,99}$/.test(value) ? value : null;
+
+/**
+ * A ticket's session model from the claim answer's run (Goal 12) and the worker's default. A missing
+ * or null run (an older broker, or nothing to change) and a null field keep the default. A field the
+ * worker cannot use falls back to the default and is named in `ignored`: a model that is not one of
+ * `models` (this worker's report), an effort that the chosen model does not offer. The override flag
+ * says a run field was applied, so the default model is not learned from this session.
+ */
+export function ticketSessionModel(run: unknown, defaults: { model: string | null; effort: string | null },
+                                   models: readonly ModelOption[]): SessionModel & { ignored: string[] } {
+  const ignored: string[] = [];
+  if (!isObject(run)) return { ...defaults, override: false, ignored };
+  let model = defaults.model, effort = defaults.effort, override = false;
+  if (run.model !== undefined && run.model !== null) {
+    const value = runText(run.model);
+    if (value !== null && models.some(entry => entry.id === value)) [model, override] = [value, true];
+    else ignored.push("model");
+  }
+  if (run.effort !== undefined && run.effort !== null) {
+    const value = runText(run.effort);
+    const offered = model === null ? models.some(entry => entry.efforts.includes(value ?? ""))
+      : !!models.find(entry => entry.id === model)?.efforts.includes(value ?? "");
+    if (value !== null && offered) [effort, override] = [value, true];
+    else ignored.push("effort");
+  }
+  return { model, effort, override, ignored };
 }
 
 /** Subscription unless Claude Code runs on an API key (ANTHROPIC_API_KEY). */
@@ -237,7 +318,7 @@ function config(): Options | undefined {
     account: env.TICKET_ACCOUNT ? accountLabel(env.TICKET_ACCOUNT) : fileAccount(env, actor, report),
     chatIdle: seconds("chat-idle", values["chat-idle"], 86400), grace: seconds("stop-grace", values["stop-grace"], 60),
     usageHeartbeat: seconds("usage-heartbeat", values["usage-heartbeat"], 86400), quotaTtl: ttl * 60_000,
-    extra: values["claude-arg"] ?? [] };
+    extra: values["claude-arg"] ?? [], bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts") };
 }
 
 export class Worker {
@@ -291,11 +372,15 @@ export class Worker {
 
   private headers() {
     return { Authorization: "Bearer " + this.options.key, "X-Ticket-Actor": this.options.actor,
-      "X-Ticket-Client": CLIENT, "X-Ticket-Session": SESSION_ID };
+      "X-Ticket-Client": CLIENT, "X-Ticket-Session": SESSION_ID, "X-Ticket-Capabilities": CAPABILITIES };
   }
 
-  /** A broker tool call, retried on network and server errors until the worker is told to quit. */
-  private async operation(tool: string, payload: Record<string, unknown>, once = false): Promise<Record<string, unknown>> {
+  /**
+   * A broker tool call, retried on network and server errors until the worker is told to quit. refuse: the op's own
+   * error for a refusal (its status and body), thrown as is and never retried (ask_master: askRefusal).
+   */
+  private async operation(tool: string, payload: Record<string, unknown>, once = false,
+                          refuse?: (status: number, text: string) => Error | undefined): Promise<Record<string, unknown>> {
     let delay = 1000;
     while (true) {
       if (this.ended) throw new RequestError(409, `Session ended (${this.ended}); not calling the broker`);
@@ -307,11 +392,14 @@ export class Worker {
           signal: AbortSignal.any([this.signal, AbortSignal.timeout(once ? 5000 : 15000)]),
         });
         if (!response.ok) {
-          const error = brokerError(await response.text());
+          const text = await response.text();
+          const error = brokerError(text);
           if (response.status === 409 && error.includes(PINNED)) {
             this.endSession("pinned", error);
             throw new RequestError(409, error);
           }
+          const refused = refuse?.(response.status, text);
+          if (refused) throw refused;
           if (![408, 429].includes(response.status) && response.status < 500) throw new RequestError(response.status, error);
           throw new Error(`Broker returned HTTP ${response.status}`);
         }
@@ -319,7 +407,7 @@ export class Worker {
         if (!isObject(data)) throw new Error("Invalid broker response");
         return data;
       } catch (error) {
-        if (error instanceof RequestError || once) throw error;
+        if (error instanceof RequestError || error instanceof AskRefused || once) throw error;
         if (this.signal.aborted) throw error;
         report(`${tool} interrupted. Retrying.`);
       }
@@ -344,9 +432,12 @@ export class Worker {
     return this.operation("reply", ticket ? { body, ticket_id: ticket } : { body }, this.stopping).then(() => {});
   }
 
-  private async finish(id: string, status: "done" | "failed", result: string) {
+  /** finish_task; ran: the model and effort that really ran (Goal 12), each sent when known. */
+  private async finish(id: string, status: "done" | "failed", result: string,
+                       ran: { model: string | null; effort: string | null } = { model: null, effort: null }) {
     const text = Array.from(result.trim() || (status === "done" ? "Done." : "Failed.")).slice(0, 12000).join("");
-    await this.operation("finish_task", { id, status, result: text }, this.stopping);
+    await this.operation("finish_task", { id, status, result: text,
+      ...(ran.model ? { model: ran.model } : {}), ...(ran.effort ? { effort: ran.effort } : {}) }, this.stopping);
     report(`Reported ticket ${id} as ${status}`);
   }
 
@@ -404,13 +495,15 @@ export class Worker {
   }
 
   /**
-   * Start a fresh session; ticket null for chat. Its tokens, usage and cost flow to the broker. Throws
-   * when the sandbox cannot be set up for it (sandboxArgs).
+   * Start a fresh session; ticket null for chat. It starts with the worker's default model and effort,
+   * or a ticket's (Goal 12 run). Its tokens, usage and cost flow to the broker. Throws when the sandbox
+   * cannot be set up for it (sandboxArgs).
    */
-  private startSession(ticket: string | null): ClaudeSession {
-    const sessionId = randomUUID();
-    const args = headlessArgs({ sessionId, model: this.desired.model, effort: this.desired.effort, extra: this.options.extra });
-    const spawn = sessionCommand(this.options, args, this.env);
+  private startSession(ticket: string | null, spec: SessionModel = { ...this.desired, override: false },
+                       sessionId: string = randomUUID(), ask?: AskBridge): ClaudeSession {
+    const args = headlessArgs({ sessionId, model: spec.model, effort: spec.effort, extra: this.options.extra,
+      ...(ask ? { mcpConfig: askMcpConfig(this.options, ask) } : {}) });
+    const spawn = sessionCommand(this.options, args, this.env, ask?.dir);
     if (!this.options.sandbox.enabled) {
       report(`WARNING: Claude session ${sessionId} runs WITHOUT the sandbox (${switchName(this.options.sandbox)}): it sees the whole home directory.`);
     }
@@ -421,9 +514,13 @@ export class Worker {
       for (const event of remainderEvents(process.results.at(-1)?.modelUsage, reported, sessionId, ticket)) this.tokens.enqueue(event);
     });
     process.onLine = line => {
-      if (line.type === "system" && line.subtype === "init" && typeof line.model === "string" && line.model !== this.lastModel) {
-        this.lastModel = line.model;
-        this.reportModels();
+      if (line.type === "system" && line.subtype === "init" && typeof line.model === "string") {
+        process.initModel = line.model;
+        // A ticket's own model (Goal 12 run) is not the worker's default: report nothing from it.
+        if (!spec.override && line.model !== this.lastModel) {
+          this.lastModel = line.model;
+          this.reportModels();
+        }
       }
       if (line.type === "rate_limit_event" && this.usage.rateLimit(line.rate_limit_info)) this.reportUsage(true);
       if (line.type === "assistant" && line.error) {
@@ -458,15 +555,34 @@ export class Worker {
       cached_input: null, cache_creation: null, output: null, reasoning: null, cost_usd: (micros - last) / 1_000_000, ticket_id: ticket });
   }
 
-  /** Runs one ticket in its own session and reports it. */
-  private async runTicket(id: string, body: string) {
+  /** Runs one ticket in its own session and reports it; run is the claim answer's (Goal 12; absent from older brokers). */
+  private async runTicket(id: string, body: string, run?: unknown) {
+    const startedAt = Date.now();
     const job: Job = { id, stop: false, timedOut: false };
     this.job = job;
     this.dropChat("a ticket started");
+    const spec = ticketSessionModel(run, this.desired, this.models);
+    if (spec.ignored.length) report(`Ticket ${id}: ignoring the broker's ${spec.ignored.join(" and ")} for this ticket; using the default`);
+    if (spec.override) report(`Ticket ${id} runs with model ${spec.model ?? "default"}, effort ${spec.effort ?? "default"}`);
+    const sessionId = randomUUID();
+    job.ask = await this.openAsk(id, sessionId, startedAt);
+    if (job.stop) {
+      // Stopped (or the worker's session ended) while the ask bridge was set up: no session was started.
+      await this.closeAsk(job);
+      this.job = undefined;
+      if (job.ended) report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
+      else if (this.stopping) await this.finish(id, "failed", STOPPED);
+      else {
+        await this.finish(id, "failed", "Stopped by operator");
+        await this.reply(`Stopped ticket ${id} before its Claude session started; the ticket was reported as failed.`, id);
+      }
+      return;
+    }
     let process: ClaudeSession;
     try {
-      process = this.startSession(id);
+      process = this.startSession(id, spec, sessionId, job.ask?.bridge);
     } catch (error) {
+      await this.closeAsk(job);
       this.job = undefined;
       const reason = error instanceof Error ? error.message : "error";
       report(`Ticket ${id}: cannot start the sandboxed session: ${reason}`);
@@ -482,30 +598,36 @@ export class Worker {
       if (queued <= 0) process.endInput();
     })(process.onResult);
     process.send(body);
-    const timer = setTimeout(() => { job.timedOut = true; void process.stop(this.options.grace); }, this.options.timeout * 1000);
+    const timer = setTimeout(() => {
+      job.timedOut = true;
+      job.ask?.bridge.endJob();
+      void process.stop(this.options.grace);
+    }, this.options.timeout * 1000);
     let exit;
     try { exit = await process.exited; }
-    finally { clearTimeout(timer); await process.cleanup(); }
+    finally { clearTimeout(timer); await process.cleanup(); await this.closeAsk(job); }
     this.job = undefined;
     const last = process.results.at(-1);
+    // What really ran: the init line's model (else the one it was given) and the effort it was given.
+    const ran = { model: process.initModel ?? spec.model, effort: spec.effort };
     if (job.ended) {
       report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
     } else if (this.stopping && job.stop) {
-      await this.finish(id, "failed", STOPPED);
+      await this.finish(id, "failed", STOPPED, ran);
     } else if (job.stop) {
-      await this.finish(id, "failed", "Stopped by operator");
+      await this.finish(id, "failed", "Stopped by operator", ran);
       await this.reply(`Stopped ticket ${id}: its Claude session was cancelled and the ticket reported as failed.`, id);
     } else if (job.timedOut) {
       await this.finish(id, "failed", `Timed out after ${this.options.timeout} s; the Claude session was killed. `
-        + "Inspect the workspace before retrying.");
+        + "Inspect the workspace before retrying.", ran);
     } else if (last && !last.isError) {
-      await this.finish(id, "done", last.text);
+      await this.finish(id, "done", last.text, ran);
     } else if (last) {
       await this.finish(id, "failed", `Claude Code error${last.apiError ? ` (${last.apiError})` : ""}: ${last.text || "no result"}. `
-        + "Inspect the workspace before retrying.");
+        + "Inspect the workspace before retrying.", ran);
     } else {
       await this.finish(id, "failed", `Claude Code exited (${exit.signal ?? `code ${exit.code}`}) without a result. `
-        + "Inspect the workspace before retrying.");
+        + "Inspect the workspace before retrying.", ran);
     }
   }
 
@@ -523,7 +645,7 @@ export class Worker {
           await this.finish(id, "failed", STOPPED);
           break;
         }
-        await this.runTicket(id, claim.body);
+        await this.runTicket(id, claim.body, claim.run);
       } catch (error) {
         if (this.signal.aborted) break;
         report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);
@@ -531,6 +653,49 @@ export class Worker {
         this.pending.delete(id);
       }
     }
+  }
+
+  // ---------- ask_master (Goal 12) ----------
+
+  /**
+   * The worker's ask_master state (ts/ask-bridge.ts, shared with the Codex worker): the running ticket's questions,
+   * the answer pushes and their question_delivered reports. A late answer goes to the still-running ticket session
+   * as a user message.
+   */
+  private readonly desk = new AskDesk({ log: report,
+    askMaster: payload => this.operation("ask_master", payload, true, askRefusal),
+    delivered: payload => this.operation("question_delivered", payload),
+    inject: (ticket, text) => {
+      const job = this.job;
+      return job?.id === ticket && !job.stop && !job.timedOut && job.ask?.closed !== true && job.process?.send(text) === true;
+    } });
+
+  /**
+   * The ticket session's ask bridge, listening and running the ticket (its ID, timeout and start). When it
+   * cannot be set up, the session runs without ask_master (logged): the tool is an aid, not a requirement.
+   */
+  private async openAsk(ticket: string, sessionId: string, startedAt: number): Promise<Ask | undefined> {
+    let bridge: AskBridge | undefined;
+    this.desk.begin(ticket);
+    try {
+      bridge = new AskBridge({ stateDir: resolve(this.options.stateDir), session: askSessionName(sessionId), ...this.desk.callbacks });
+      await bridge.listen();
+      bridge.startJob({ ticketId: ticket, timeoutSeconds: this.options.timeout, startedAt });
+      return { bridge, ticket, closed: false };
+    } catch (error) {
+      report(`Ticket ${ticket}: ask_master is not available in this session: ${error instanceof Error ? error.message : "error"}`);
+      await bridge?.close().catch(() => {});
+      return undefined;
+    }
+  }
+
+  /** The ticket is over: wake any waiting call, stop the bridge and remove its socket directory. */
+  private async closeAsk(job: Job) {
+    this.desk.end();
+    const state = job.ask;
+    if (!state || state.closed) return;
+    state.closed = true;
+    try { await state.bridge.close(); } catch { report(`Ticket ${job.id}: could not close its ask bridge.`); }
   }
 
   // ---------- operator chat and stop ----------
@@ -589,6 +754,7 @@ export class Worker {
     if (job?.id !== ticket) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to stop.`, ticket);
     if (job.stop) return;
     job.stop = true;
+    job.ask?.bridge.endJob();
     report(`Stopping ticket ${ticket}`);
     await job.process?.stop(this.options.grace);
   }
@@ -605,6 +771,7 @@ export class Worker {
     if (!isObject(event) || this.ended) return;
     if (event.kind === "usage_refresh") return this.reportUsage(true);
     if (event.kind === "model_config") return this.applyModelPush(event);
+    if (event.kind === "answer") return void this.desk.answer(event).catch(() => {});
     if (event.kind === "stop" && typeof event.ticket_id === "string" && ticketId.test(event.ticket_id)) {
       const ticket = event.ticket_id;
       report(`Operator asked to stop ticket ${ticket}`);
@@ -641,7 +808,7 @@ export class Worker {
     const socketPath = this.options.socket;
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(url, {
-        headers: { ...this.headers(), "X-Ticket-Capabilities": "usage-refresh, model-config",
+        headers: { ...this.headers(),
           ...this.options.account ? { "X-Ticket-Account": this.options.account } : {} },
         handshakeTimeout: 15000, maxPayload: 65536,
         ...(socketPath ? { createConnection: () => createConnection(socketPath) } : {}),
@@ -700,6 +867,7 @@ export class Worker {
     if (this.job) {
       this.job.ended = kind;
       this.job.stop = true;
+      this.job.ask?.bridge.endJob();
       void this.job.process?.stop(this.options.grace);
     }
     this.dropChat("the session ended");
@@ -725,6 +893,7 @@ export class Worker {
     this.queue.length = 0;
     if (this.job) {
       this.job.stop = true;
+      this.job.ask?.bridge.endJob();
       void this.job.process?.stop(this.options.grace);
     }
     this.dropChat("the worker is stopping");

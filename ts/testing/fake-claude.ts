@@ -10,11 +10,17 @@
 //   "fail"        an error result (is_error true, subtype still "success");
 //   "cost"        the result carries total_cost_usd 0.25 per turn so far;
 //   "subagent"    a subagent (Sonnet) also runs: one forwarded subagent message with
-//                 parent_tool_use_id, and its tokens in modelUsage.
+//                 parent_tool_use_id, and its tokens in modelUsage;
+//   "askmaster"   (Goal 12) starts the --mcp-config server "ticket" (the ask-relay) like Claude Code does
+//                 (its env over the session's), calls ask_master with the message as the question,
+//                 wait_seconds from "wait=N" (default 1) and an extra toolSummary argument (agy adds one), and
+//                 with "check" then check_answer for the returned question_id ("checkwait=N", default 20).
+//                 It logs a "relay" entry (the config, the relay's /proc environ, the tool results) and puts
+//                 the tool texts into its answer. The ask comes before "slow".
 // Every result carries modelUsage: the cumulative per-model totals of the session.
 // Otherwise it answers "Done: <message>". It exits when stdin closes, after the queued turns.
 import { spawn } from "node:child_process";
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const args = process.argv.slice(2);
@@ -48,9 +54,47 @@ let pending = 0;
 const usage = (input: number, output: number) => ({ input_tokens: input, output_tokens: output, cache_creation_input_tokens: 40,
   cache_read_input_tokens: 300, cache_creation: { ephemeral_1h_input_tokens: 10, ephemeral_5m_input_tokens: 30 }, service_tier: "standard" });
 
+/** Run the ask-relay from --mcp-config and call its tools; returns the tool texts. */
+async function askThroughRelay(text: string): Promise<string[]> {
+  const config = JSON.parse(flag("--mcp-config") ?? "{}");
+  const server = config?.mcpServers?.ticket;
+  if (!server) return ["no ticket MCP server"];
+  const relay = spawn(server.command, server.args ?? [], { env: { ...process.env, ...server.env }, stdio: ["pipe", "pipe", "ignore"] });
+  const pending = new Map<number, (value: any) => void>();
+  createInterface({ input: relay.stdout! }).on("line", line => {
+    try { const message = JSON.parse(line); pending.get(message.id)?.(message); } catch { /* not ours */ }
+  });
+  let next = 1;
+  const rpc = (method: string, params: unknown) => new Promise<any>(resolve => {
+    const id = next++;
+    pending.set(id, resolve);
+    relay.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+  });
+  await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-claude", version: "0" } });
+  relay.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+  let environ: string[] = [];
+  try { environ = readFileSync(`/proc/${relay.pid}/environ`, "utf8").split("\0").filter(Boolean); } catch { /* gone */ }
+  const wait = Number(/\bwait=(\d+)/.exec(text)?.[1] ?? 1);
+  const asked = await rpc("tools/call", { name: "ask_master", arguments: { question: text, wait_seconds: wait, toolSummary: "Asking master" } });
+  const texts = [String(asked.result?.content?.[0]?.text ?? JSON.stringify(asked.error ?? null))];
+  const results = [asked.result ?? null];
+  log({ event: "asked", text: texts[0] });
+  if (text.includes("check") && asked.result?.structuredContent?.question_id !== undefined) {
+    const checkWait = Number(/\bcheckwait=(\d+)/.exec(text)?.[1] ?? 20);
+    const checked = await rpc("tools/call", { name: "check_answer",
+      arguments: { question_id: asked.result.structuredContent.question_id, wait_seconds: checkWait } });
+    texts.push(String(checked.result?.content?.[0]?.text ?? JSON.stringify(checked.error ?? null)));
+    results.push(checked.result ?? null);
+  }
+  relay.stdin!.end();
+  log({ event: "relay", server, environ, results });
+  return texts;
+}
+
 async function turn(text: string) {
   turns++;
   log({ event: "message", text });
+  const told = text.includes("askmaster") ? await askThroughRelay(text) : [];
   if (text.includes("grandchild")) {
     const child = spawn("sleep", ["300"], { stdio: "ignore" });
     if (process.env.FAKE_CLAUDE_GRANDCHILD) writeFileSync(process.env.FAKE_CLAUDE_GRANDCHILD, String(child.pid));
@@ -86,7 +130,7 @@ async function turn(text: string) {
     used("claude-sonnet-5-5", 500, 50, 1000, 0, 0);
   }
   used(model, 100, 20 * turns, 300, 40, 10);
-  const answer = text.includes("fail") ? "Something went wrong" : `Done: ${text}`;
+  const answer = text.includes("fail") ? "Something went wrong" : [`Done: ${text}`, ...told].join("\n");
   out({ type: "assistant", message: { id, model, role: "assistant", stop_reason: "end_turn", type: "message", usage: usage(100, 20 * turns),
     content: [{ type: "text", text: answer }] }, parent_tool_use_id: null, timestamp: new Date().toISOString() });
   out({ type: "result", subtype: "success", is_error: text.includes("fail"), result: answer, api_error: null,
