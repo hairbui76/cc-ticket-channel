@@ -28,7 +28,21 @@ export async function dropTestDatabase(url: string) {
   const name = decodeURIComponent(new URL(url).pathname.slice(1));
   if (!name.startsWith(PREFIX) || !/^[a-z0-9_]+$/.test(name)) throw new Error("Refusing to drop a non-test database");
   const admin = new SQL(adminUrl(), { max: 1 });
-  try { await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`); }
+  try {
+    // WITH (FORCE) ends our own connections, but the test role may not end another role's: an
+    // autovacuum worker visiting the fresh database makes the drop fail with 42501 (or 55006, being
+    // accessed by other users). Such a visit is short, so try again for a few seconds.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+        return;
+      } catch (error) {
+        const code = (error as { errno?: string }).errno;
+        if (attempt >= 25 || (code !== "42501" && code !== "55006")) throw error;
+        await Bun.sleep(200);
+      }
+    }
+  }
   finally { await admin.close(); }
 }
 
