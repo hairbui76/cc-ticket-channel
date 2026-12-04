@@ -76,6 +76,21 @@ Tin nhắn của operator gửi lúc ticket đang chạy được thêm vào tur
 
 Worker ở xa đặt `TICKET_BROKER=https://tickets.example.com`. Có thể dùng `TICKET_OAUTH_CONFIG` thay cho `TICKET_TOKEN_FILE`, hoặc đặt `TICKET_SOCKET` khi nối qua socket cục bộ. Adapter báo tài khoản cho dashboard theo cách tương tự: `TICKET_ACCOUNT` nếu được đặt, nếu không thì file tài khoản, nếu không nữa thì "API key" khi đăng nhập bằng API key, hoặc email của lần đăng nhập trong `$CODEX_HOME/auth.json` (mặc định `~/.codex/auth.json`). Email được đọc từ ID token chỉ để hiển thị; adapter không bao giờ gửi hay ghi log token. Ticket chưa claim được giao lại khi kết nối. Với ticket đã claim trước khi tiến trình dừng, kiểm tra thread trong log và workspace trước khi giao lại.
 
+## Mức dùng gói trên dashboard
+
+Cả hai client báo mức dùng gói của tài khoản qua `POST /v1/usage`, với cùng các header phiên như khi gọi tool. Không có gì được gửi sau khi phiên bị reset hoặc bị từ chối vì đã ghim vào phiên khác.
+
+- **Claude Code.** Đặt `statusline.py` trong repo này làm lệnh status line (chỉ cần Python 3) trong `~/.claude/settings.json`:
+
+  ```json
+  { "statusLine": { "type": "command", "command": "python3 /duong/dan/tuyet/doi/toi/cc-ticket-channel/statusline.py" } }
+  ```
+
+  Nó in một dòng ngắn như `5h 42% · 7d 18%` (hoặc `$3.42 session` khi dùng API key). Nó cũng ghi giới hạn 5 giờ và 7 ngày, chi phí và số token vào `~/.ticket-channel/usage.json` (quyền 0600; đặt `TICKET_USAGE_FILE` để đổi chỗ). Watcher kiểm tra file đó 5 giây sau khi kết nối, rồi cứ mỗi 60 giây, và gửi đi khi file thay đổi.
+- **Codex.** Adapter đọc giới hạn của tài khoản từ chính phiên App Server của nó (`account/rateLimits/read` và `account/rateLimits/updated`). Với tài khoản API key, nó đọc số token và chi phí của thread worker (`account/usage/read`). Nó hỏi lại mỗi 5 phút (`--usage-poll SO_GIAY`) và gửi khi dữ liệu thay đổi, hoặc cứ mỗi 15 phút dù không đổi (`--usage-heartbeat SO_GIAY`).
+
+Lỗi khi báo mức dùng chỉ được ghi log một lần cho mỗi loại và không ảnh hưởng đến ticket.
+
 ## Endpoint MCP từ xa
 
 Broker cũng có thể tự làm MCP server tại `https://<host>/mcp` (Streamable HTTP, trả JSON). Client kết nối bằng URL và không cần cài gì trên máy. Chạy `serve` với `--public-url https://<host>` để bật máy chủ OAuth tích hợp. Không có cờ này, `/mcp` chỉ nhận bearer token tĩnh.
