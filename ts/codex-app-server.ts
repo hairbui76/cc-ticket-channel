@@ -7,6 +7,7 @@ import type { Readable, Writable } from "node:stream";
 import { isObject, storableText } from "./auth";
 import { DEFAULT_SANDBOX, describeSandbox, threadSandbox, turnSandbox, type SandboxConfig } from "./codex-sandbox";
 import { codexTokenDelta, codexTokenTotals, ZERO_CODEX_TOKENS, type CodexTokenTotals } from "./codex-usage";
+import { EFFORTS, resolveAlias } from "./model-tiers";
 import { ProcTree } from "./proc-tree";
 import { tokenModel, type TokenEvent } from "./token-queue";
 
@@ -18,6 +19,8 @@ type Process = ChildProcessByStdio<Writable, Readable, null>;
 export type Outcome = {
   status: "done" | "failed"; result: string; interrupted?: boolean; completed?: boolean;
   failure?: { message: string; codexErrorInfo: unknown };
+  /** The model and effort the turn ran with (its selection at turn/start). */
+  ran?: ModelSelection;
 };
 export type ModelSelection = { model: string | null; effort: string | null };
 export type ModelOption = { id: string; label: string; efforts: string[]; default_effort: string | null };
@@ -30,21 +33,56 @@ const SUBAGENT_ROLES = [
   { role: "terra", effort: "high", description: "Use for difficult reasoning and independent validation." },
 ] as const;
 
+/** The newest gpt-N-sol or gpt-N-terra in the catalog (model-tiers' resolveAlias of sol-latest or terra-latest). */
 function newestForRole(models: CatalogEntry[], role: SubagentModel["role"]): CatalogEntry | undefined {
-  let newest: CatalogEntry | undefined;
-  let version: number[] = [];
-  for (const entry of models) {
-    const match = /^gpt-([0-9]+(?:\.[0-9]+)*)-(sol|terra)$/.exec(entry.option.id);
-    if (!match || match[2] !== role) continue;
-    const candidate = match[1].split(".").map(Number);
-    const comparison = Array.from({ length: Math.max(candidate.length, version.length) },
-      (_, i) => (candidate[i] ?? 0) - (version[i] ?? 0)).find(value => value !== 0) ?? 0;
-    if (!newest || comparison > 0) {
-      newest = entry;
-      version = candidate;
-    }
+  const id = resolveAlias(`${role}-latest`, models.map(entry => entry.option.id));
+  return id === null ? undefined : models.find(entry => entry.option.id === id);
+}
+
+const runText = (value: unknown) => typeof value === "string" && /^[A-Za-z0-9][\x20-\x7e]{0,99}$/.test(value) ? value : null;
+/** Efforts a ticket's run may give a Codex turn: the tier mapping's Codex efforts (never xhigh or max). */
+const RUN_EFFORTS: readonly string[] = EFFORTS.codex;
+
+/**
+ * A ticket's model selection from the claim answer's run (Goal 12) and the worker's default (its model
+ * override; it never changes). A missing or null run (an older broker, or nothing to change) and a null field
+ * keep the default. run.model goes through resolveAlias (sol-latest: the newest gpt-N-sol in the catalog) and
+ * must be a catalog model, else it is ignored. The effort must be one the chosen model offers and never xhigh
+ * or max; otherwise it is clamped to the model's default_effort. `ignored` names the fields not used as given;
+ * `override` says a run field was applied.
+ */
+export function ticketRunSelection(run: unknown, catalog: ModelCatalog | undefined, defaults: ModelSelection)
+  : { selection: ModelSelection; ignored: string[]; override: boolean } {
+  const ignored: string[] = [];
+  if (!isObject(run) || (run.model == null && run.effort == null)) return { selection: defaults, ignored, override: false };
+  const models = catalog?.models ?? [];
+  const find = (id: string | null) => id === null ? undefined
+    : models.find(entry => entry.option.id === id) ?? models.find(entry => entry.slug === id);
+  let model = defaults.model;
+  let override = false;
+  if (run.model != null) {
+    const text = runText(run.model);
+    const entry = text === null ? undefined : find(resolveAlias(text, models.map(item => item.option.id)));
+    if (entry) [model, override] = [entry.option.id, true];
+    else ignored.push("model");
   }
-  return newest;
+  // The chosen model's catalog entry: the run's, else the worker default's (or the catalog default).
+  const entry = find(model) ?? (model === null ? models.find(item => item.isDefault) : undefined);
+  const allowed = (effort: string | null) => effort !== null && RUN_EFFORTS.includes(effort) && !!entry?.option.efforts.includes(effort);
+  const fallback = entry?.option.default_effort && RUN_EFFORTS.includes(entry.option.default_effort) ? entry.option.default_effort : null;
+  let effort = defaults.effort;
+  if (run.effort != null) {
+    const text = runText(run.effort);
+    if (allowed(text)) [effort, override] = [text, true];
+    else {
+      ignored.push("effort");
+      if (entry) [effort, override] = [fallback, true];
+    }
+  } else if (override && effort !== null && !allowed(effort)) {
+    // The worker's default effort does not fit the ticket's model: that model's own default.
+    effort = fallback;
+  }
+  return { selection: { model, effort }, ignored, override };
 }
 type RpcMessage = Record<string, unknown>;
 type Pending = { method: string; resolve: (value: RpcMessage) => void; reject: (error: Error) => void; timer?: ReturnType<typeof setTimeout> };
@@ -96,6 +134,8 @@ function catalogEntries(data: unknown[]): CatalogEntry[] {
 /** The App Server process ended. The worker exits instead of starting another session. */
 export class AppServerExited extends Error {}
 
+const errorText = (error: unknown) => error instanceof Error ? error.message : "request failed";
+
 function object(value: unknown): RpcMessage {
   if (!isObject(value)) throw new Error("Invalid response from Codex App Server");
   return value;
@@ -124,6 +164,25 @@ function writeThreadId(path: string, thread: string) {
   renameSync(temporary, path);
 }
 
+/** A dynamic tool the thread offers (thread/start dynamicTools; experimental API). */
+export type DynamicToolSpec = { name: string; description: string; inputSchema: Record<string, unknown> };
+/** What an item/tool/call request is answered with, as text. */
+export type ToolCallResult = { success: boolean; text: string };
+/** The stdio MCP server config.mcp_servers.ticket names when the App Server refuses dynamic tools. */
+export type McpServerConfig = { command: string; args: string[]; env: Record<string, string>; [key: string]: unknown };
+/** Which way the thread offers ask_master: App Server dynamic tools, the ask-relay MCP server, or not at all. */
+export type AskPath = "dynamicTools" | "mcp" | "none";
+export type SessionTools = {
+  specs: DynamicToolSpec[];
+  /** Answers one item/tool/call request; its arguments are an object (empty when the request had none). */
+  call(tool: string, args: Record<string, unknown>, context: { threadId: string; turnId: string | null; callId: string | null }): Promise<ToolCallResult>;
+  /**
+   * When the App Server refuses experimentalApi or dynamicTools: the MCP server to configure instead
+   * (config.mcp_servers.ticket). Without it, or when it fails, the thread has no ask_master.
+   */
+  fallback?: () => Promise<McpServerConfig>;
+};
+
 export type SessionOptions = {
   command: string;
   cwd: string;
@@ -139,6 +198,8 @@ export type SessionOptions = {
   compactTimeout?: number;
   /** Sandbox for the thread and every turn (default: workspace-write on cwd, network off). */
   sandbox?: SandboxConfig;
+  /** ask_master (Goal 12): tools every thread offers, as dynamic tools with an MCP fallback. */
+  tools?: SessionTools;
 };
 
 /**
@@ -171,6 +232,8 @@ export class CodexSession {
   private rpcTimeout: number;
   private compactTimeout: number;
   private sandbox: SandboxConfig;
+  private askPathValue: AskPath = "none";
+  private mcpServer?: McpServerConfig;
   /** Receives account/rateLimits/updated notifications (account-wide, without a thread ID). */
   onRateLimits?: (params: RpcMessage) => void;
   onAccountChanged?: () => void;
@@ -239,9 +302,24 @@ export class CodexSession {
   /** The ticket whose turn is running now, after turn/start returned. */
   get activeTicket() { return this.active?.ticket; }
   get alive() { return !this.dead; }
+  /** How threads offer the session's tools (SessionOptions.tools): dynamicTools, the MCP fallback, or none. */
+  get askPath(): AskPath { return this.askPathValue; }
 
   private async open() {
-    await this.call("initialize", { clientInfo: { name: "ticket-channel", version: "0.2.0" } });
+    const clientInfo = { name: "ticket-channel", version: "0.2.0" };
+    if (this.options.tools) {
+      // Dynamic tools are experimental API: the client opts in when it initializes.
+      try {
+        await this.call("initialize", { clientInfo, capabilities: { experimentalApi: true } });
+        this.askPathValue = "dynamicTools";
+      } catch (error) {
+        if (error instanceof AppServerExited) throw error;
+        await this.useMcp(`initialize with experimentalApi failed (${errorText(error)})`);
+        await this.call("initialize", { clientInfo });
+      }
+    } else {
+      await this.call("initialize", { clientInfo });
+    }
     await this.notify("initialized", {});
     const { threadFile } = this.options;
     this.log(describeSandbox(this.sandbox));
@@ -270,6 +348,22 @@ export class CodexSession {
     }
   }
 
+  /** The App Server refused the experimental API or dynamic tools: offer the tools as the MCP server instead. */
+  private async useMcp(reason: string) {
+    this.askPathValue = "none";
+    const fallback = this.options.tools?.fallback;
+    if (fallback) {
+      try {
+        this.mcpServer = await fallback();
+        this.askPathValue = "mcp";
+      } catch (error) {
+        this.log(`ask_master: the MCP fallback could not start: ${errorText(error)}`);
+      }
+    }
+    this.log(`ask_master: ${reason}; ${this.askPathValue === "mcp"
+      ? "offering it through the ask-relay MCP server (config.mcp_servers.ticket)" : "threads have no ask_master"}`);
+  }
+
   private threadSettings() {
     const agents: Record<string, { config_file: string; description: string }> = {};
     for (const selection of this.roles) {
@@ -279,16 +373,25 @@ export class CodexSession {
         description: SUBAGENT_ROLES.find(entry => entry.role === selection.role)!.description };
     }
     return { cwd: this.options.cwd, ...threadSandbox(this.sandbox),
-      config: { features: { multi_agent_v2: true }, agents },
+      config: { features: { multi_agent_v2: true }, agents, ...(this.mcpServer ? { mcp_servers: { ticket: this.mcpServer } } : {}) },
       developerInstructions: DEVELOPER_INSTRUCTIONS };
   }
 
   private async openThread() {
     this.threadTokens = ZERO_CODEX_TOKENS;
     this.contextShare = 0;
-    this.recordThread(await this.call("thread/start", {
+    const start = () => this.call("thread/start", {
       ...this.threadSettings(), ...(this.options.reuseThread ? {} : { ephemeral: true }),
-    }));
+      ...(this.askPathValue === "dynamicTools" ? { dynamicTools: this.options.tools!.specs } : {}),
+    });
+    let result: RpcMessage;
+    try { result = await start(); }
+    catch (error) {
+      if (error instanceof AppServerExited || this.askPathValue !== "dynamicTools") throw error;
+      await this.useMcp(`thread/start with dynamicTools failed (${errorText(error)})`);
+      result = await start();
+    }
+    this.recordThread(result);
     this.log(`Started Codex thread ${this.thread}`);
   }
 
@@ -426,6 +529,10 @@ export class CodexSession {
     try { message = JSON.parse(line); } catch { return; }
     if (!isObject(message)) return;
     if ("id" in message && "method" in message) {
+      if (message.method === "item/tool/call" && this.askPathValue === "dynamicTools") {
+        void this.toolCall(message.id, message.params);
+        return;
+      }
       this.send({ id: message.id, error: { code: -32601, message: "Interactive client requests are unavailable" } })
         .catch(() => {});
       return;
@@ -488,6 +595,27 @@ export class CodexSession {
         }
       }
     }
+  }
+
+  /** Answers an item/tool/call server request: {success, contentItems: [{type: "inputText", text}]}. */
+  private async toolCall(requestId: unknown, params: unknown) {
+    const tools = this.options.tools!;
+    const request = isObject(params) ? params : {};
+    const tool = typeof request.tool === "string" ? request.tool : "";
+    let result: ToolCallResult;
+    if (!tools.specs.some(spec => spec.name === tool)) result = { success: false, text: `Unknown tool: ${tool.slice(0, 100)}` };
+    else {
+      const args = isObject(request.arguments) ? request.arguments : {};
+      const text = (value: unknown) => typeof value === "string" ? value : null;
+      try {
+        result = await tools.call(tool, args, { threadId: text(request.threadId) ?? this.thread,
+          turnId: text(request.turnId), callId: text(request.callId) });
+      } catch (error) {
+        result = { success: false, text: `${tool} failed: ${errorText(error).slice(0, 200)}` };
+      }
+    }
+    await this.send({ id: requestId, result: { success: result.success, contentItems: [{ type: "inputText", text: result.text }] } })
+      .catch(() => {});
   }
 
   private waitFor(turnId: string, milliseconds: number, signal?: AbortSignal): Promise<boolean> {
@@ -565,7 +693,13 @@ export class CodexSession {
   }
 
   /** Wait for completion, interrupt on stop or timeout, and tear down an unresponsive server. */
-  async finishTurn(seconds: number, stop?: { signal: AbortSignal; onInterruptError: (error: unknown) => void }): Promise<Outcome> {
+  async finishTurn(seconds: number, stop?: { signal: AbortSignal; onInterruptError: (error: unknown) => void; onTimeout?: () => void }): Promise<Outcome> {
+    const active = this.active;
+    if (!active) throw new Error("No turn is running");
+    return { ...await this.endTurn(seconds, stop), ran: active.selection };
+  }
+
+  private async endTurn(seconds: number, stop?: { signal: AbortSignal; onInterruptError: (error: unknown) => void; onTimeout?: () => void }): Promise<Outcome> {
     const active = this.active;
     if (!active) throw new Error("No turn is running");
     const { turnId } = active;
@@ -574,6 +708,9 @@ export class CodexSession {
       if (!await this.waitFor(turnId, seconds * 1000, stop?.signal)) {
         if (this.dead) throw this.dead;
         timedOut = !stop?.signal.aborted;
+        if (timedOut) {
+          try { stop?.onTimeout?.(); } catch { /* the interrupt goes ahead */ }
+        }
         try { await this.interrupt(); }
         catch (error) {
           if (error instanceof AppServerExited) throw error;

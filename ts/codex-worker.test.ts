@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
+import { STOP_TEXT, timeoutText } from "./ask-bridge";
 
 const root = join(import.meta.dir, "..");
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -170,7 +171,7 @@ describe("codex worker", () => {
       input: [{ type: "text", text: "Also update the README", text_elements: [] }] });
     broker.message("B", "finish now");
     const finished = await broker.call("finish_task");
-    expect(finished.body).toEqual({ id: "t1", status: "done", result: "Finished after steer: finish now" });
+    expect(finished.body).toEqual({ id: "t1", status: "done", result: "Finished after steer: finish now", model: "base-model", effort: "low" });
   }, 30000);
 
   test("stop interrupts the turn, reports failure, then replies", async () => {
@@ -182,7 +183,7 @@ describe("codex worker", () => {
     broker.stopTicket("t1");
     const reply = await broker.call("reply");
     const finished = broker.calls.find(call => call.tool === "finish_task")!;
-    expect(finished.body).toEqual({ id: "t1", status: "failed", result: "Stopped by operator" });
+    expect(finished.body).toEqual({ id: "t1", status: "failed", result: "Stopped by operator", model: "base-model", effort: "low" });
     expect(finished.at).toBeLessThan(reply.at);
     expect(reply.body.ticket_id).toBe("t1");
     expect(String(reply.body.body)).toContain("Stopped ticket t1");
@@ -305,7 +306,7 @@ sh -c 'setsid env -i sleep 120 </dev/null >/dev/null 2>&1 & echo "$!"; exec slee
     await broker.connected();
     broker.assign("B", "t1", "hold racecomplete");
     const finished = await broker.call("finish_task");
-    expect(finished.body).toEqual({ id: "t1", status: "done", result: "Done t1" });
+    expect(finished.body).toEqual({ id: "t1", status: "done", result: "Done t1", model: "base-model", effort: "low" });
     expect(requests("turn/interrupt")).toHaveLength(1);
   }, 30000);
 
@@ -317,7 +318,7 @@ sh -c 'setsid env -i sleep 120 </dev/null >/dev/null 2>&1 & echo "$!"; exec slee
     await until(() => requests("turn/start").length === 1, "turn/start");
     broker.stopTicket("t1");
     const finished = await broker.call("finish_task");
-    expect(finished.body).toEqual({ id: "t1", status: "failed", result: "Stopped by operator" });
+    expect(finished.body).toEqual({ id: "t1", status: "failed", result: "Stopped by operator", model: "base-model", effort: "low" });
     const reply = await broker.call("reply");
     expect(reply.body).toEqual({ body: "Stopped ticket t1: the turn was interrupted and the ticket reported as failed.", ticket_id: "t1" });
     expect(requests("turn/interrupt")).toHaveLength(1);
@@ -335,7 +336,7 @@ sh -c 'setsid env -i sleep 120 </dev/null >/dev/null 2>&1 & echo "$!"; exec slee
     const reply = await broker.call("reply");
     expect(reply.body).toEqual({ body: "Steer delivered to the running turn.", ticket_id: "t1" });
     const finished = await broker.call("finish_task");
-    expect(finished.body).toEqual({ id: "t1", status: "done", result: "Finished after steer: finish please" });
+    expect(finished.body).toEqual({ id: "t1", status: "done", result: "Finished after steer: finish please", model: "base-model", effort: "low" });
   }, 30000);
 
   test("a stop during compaction skips the turn", async () => {
@@ -703,7 +704,7 @@ sh -c 'setsid env -i sleep 120 </dev/null >/dev/null 2>&1 & echo "$!"; exec slee
       await initial(broker);
       const [report] = broker.modelConfigs;
       expect(broker.upgrades[0]["x-ticket-capabilities"].split(",").map(token => token.trim()).sort())
-        .toEqual(["model-config", "usage-refresh"]);
+        .toEqual(["ask-master", "model-config", "ticket-model", "usage-refresh"]);
       expect(report.headers["x-ticket-session"]).toBe(broker.upgrades[0]["x-ticket-session"]);
       expect(report.body).toEqual({ current: { model: "base", effort: "low" }, models, subagents: [], applies: "next_turn",
         applied_request_id: null, observed_at: expect.any(String) });
@@ -1320,5 +1321,234 @@ describe("Codex context lifecycle", () => {
     broker.assign("B", "one-role", "quick");
     await broker.call("finish_task");
     expect(Object.keys(requests("thread/start")[0].params.config.agents)).toEqual(["sol"]);
+  }, 30000);
+});
+
+describe("Goal 12: per-ticket model tiers", () => {
+  const ready = (broker: FakeBroker) => broker.until(() => broker.modelConfigs.length > 0, 7000, "the initial model report");
+  const choice = (entry: Logged) => ({ model: entry.params.model, effort: entry.params.effort });
+
+  test("a claim's run picks the ticket's model and effort; chat and the default stay; finish reports what ran", async () => {
+    const { broker, requests, start, until } = setup();
+    start(30, { env: { FAKE_CODEX_SUBAGENTS: "gpt-5.9-sol,gpt-5.10-sol" } });
+    await ready(broker);
+    broker.assign("B", "t1", "quick", { model: "sol-latest", effort: "high", tier: "L", source: "tier" });
+    const first = await broker.call("finish_task", call => call.body.id === "t1");
+    expect(first.body).toEqual({ id: "t1", status: "done", result: "Done t1", model: "gpt-5.10-sol", effort: "high" });
+    expect(choice(requests("turn/start")[0])).toEqual({ model: "gpt-5.10-sol", effort: "high" });
+    expect(broker.calls.find(call => call.tool === "claim_task")!.headers["x-ticket-capabilities"].split(", "))
+      .toEqual(["usage-refresh", "model-config", "ticket-model", "ask-master"]);
+
+    // Codex never runs xhigh or max: the model's default effort instead.
+    broker.assign("B", "t2", "quick", { model: "sol-latest", effort: "xhigh", tier: null, source: "explicit" });
+    const second = await broker.call("finish_task", call => call.body.id === "t2");
+    expect(second.body).toMatchObject({ model: "gpt-5.10-sol", effort: "medium" });
+    expect(choice(requests("turn/start")[1])).toEqual({ model: "gpt-5.10-sol", effort: "medium" });
+
+    // Chat turns keep the worker default; so does an older broker's claim without a run.
+    broker.message("B", "quick chat");
+    await broker.call("reply");
+    expect(choice(requests("turn/start")[2])).toEqual({ model: "base-model", effort: "low" });
+    broker.assign("B", "t3", "quick");
+    const third = await broker.call("finish_task", call => call.body.id === "t3");
+    expect(third.body).toEqual({ id: "t3", status: "done", result: "Done t3", model: "base-model", effort: "low" });
+    expect(choice(requests("turn/start")[3])).toEqual({ model: "base-model", effort: "low" });
+    await until(() => requests("turn/start").length === 4, "four turns");
+    for (const report of broker.modelConfigs) expect(report.body.current).toEqual({ model: "base", effort: "low" });
+  }, 30000);
+
+  test("a run model the catalog lacks is ignored; the run's effort still applies to the default model", async () => {
+    const { broker, requests, start } = setup();
+    start();
+    await ready(broker);
+    broker.assign("B", "t1", "quick", { model: "sol-latest", effort: "high", tier: "L", source: "tier" });
+    const finished = await broker.call("finish_task");
+    expect(finished.body).toMatchObject({ model: "base-model", effort: "high" });
+    expect(choice(requests("turn/start")[0])).toEqual({ model: "base-model", effort: "high" });
+  }, 30000);
+});
+
+describe("Goal 12: ask_master as App Server dynamic tools", () => {
+  /**
+   * The broker answers ask_master with question 7 in its reply shape (master "notified", or "unavailable" with a note),
+   * or refuses it; delay holds the answer back (ms).
+   */
+  function askBroker(broker: FakeBroker, delay = 0, mode: { note?: string; refuse?: { status: number; json: unknown } } = {}) {
+    broker.handler = async (tool, body) => {
+      if (tool !== "ask_master") return undefined;
+      if (delay) await Bun.sleep(delay);
+      if (mode.refuse) return mode.refuse;
+      return { json: { question_id: 7, ticket_id: body.ticket_id, wait_until: new Date(Date.now() + Number(body.wait_seconds) * 1000).toISOString(),
+        ...(mode.note ? { master: "unavailable", note: mode.note } : { master: "notified" }) } };
+    };
+  }
+  /** The question_delivered reports, as [question_id, how]. */
+  const deliveries = (broker: FakeBroker) => broker.calls.filter(call => call.tool === "question_delivered")
+    .map(call => [call.body.question_id, call.body.how]);
+  const toolResponses = (requests: (method?: string) => Logged[]) =>
+    requests("client/response").map(entry => entry.params.result).filter(Boolean);
+
+  test("registers the tools and answers a call from the broker's answer push, with no broker token in the tool path", async () => {
+    const { broker, log, requests, start } = setup();
+    askBroker(broker);
+    start(1800);
+    await broker.connected();
+    broker.assign("B", "a1", "ask:900");
+    const asked = await broker.call("ask_master");
+    // Unknown tool arguments are ignored; the wait is capped by the ticket's budget (30 min ticket: 10 min).
+    expect(asked.body).toEqual({ ticket_id: "a1", body: "Which database?", wait_seconds: 600 });
+    expect(asked.headers["x-ticket-capabilities"]).toContain("ask-master");
+    broker.push({ kind: "answer", question_id: 7, ticket_id: "a1", body: "Use Postgres" });
+    const finished = await broker.call("finish_task");
+    expect(finished.body.result).toBe("Tool said: Answer from master (question 7):\nUse Postgres");
+    expect(requests("initialize")[0].params.capabilities).toEqual({ experimentalApi: true });
+    expect(requests("thread/start")[0].params.dynamicTools.map((tool: any) => tool.name)).toEqual(["ask_master", "check_answer"]);
+    expect(toolResponses(requests)).toEqual([{ success: true,
+      contentItems: [{ type: "inputText", text: "Answer from master (question 7):\nUse Postgres" }] }]);
+    expect(readFileSync(log, "utf8")).not.toContain("test-token-B");
+    expect(deliveries(broker)).toEqual([[7, "live"]]);
+  }, 30000);
+
+  test("no answer within the wait gives the fixed timeout text; check_answer then reads a pushed answer", async () => {
+    const { broker, requests, start } = setup();
+    askBroker(broker);
+    start(1800);
+    await broker.connected();
+    broker.assign("B", "a1", "ask:1");
+    const finished = await broker.call("finish_task");
+    expect(finished.body.result).toBe(`Tool said: ${timeoutText("7")}`);
+
+    broker.assign("B", "a2", "ask:1 check");
+    await broker.call("ask_master", call => call.body.ticket_id === "a2");
+    const checked = await broker.call("finish_task", call => call.body.id === "a2");
+    // The check (wait 0) finds no answer yet: the same fixed text.
+    expect(checked.body.result).toBe(`Tool said: ${timeoutText("7")}`);
+  }, 30000);
+
+  test("a late answer is steered into the running turn", async () => {
+    const { broker, requests, start, until } = setup();
+    askBroker(broker);
+    start(1800);
+    await broker.connected();
+    broker.assign("B", "a1", "ask:1 hold");
+    await until(() => toolResponses(requests).length === 1, "the timeout answer");
+    expect(toolResponses(requests)[0].contentItems[0].text).toBe(timeoutText("7"));
+    broker.push({ kind: "answer", question_id: 7, ticket_id: "a1", body: "Use Postgres" });
+    await until(() => requests("turn/steer").length === 1, "the late answer's steer");
+    expect(requests("turn/steer")[0].params.input).toEqual([{ type: "text",
+      text: "Late answer from master (question 7):\nUse Postgres", text_elements: [] }]);
+    // A replay of the same answer is not steered again, and one for another ticket is not delivered (attached).
+    broker.push({ kind: "answer", question_id: 7, ticket_id: "a1", body: "Use Postgres" });
+    broker.push({ kind: "answer", question_id: 8, ticket_id: "other", body: "No" });
+    broker.message("B", "finish now");
+    const finished = await broker.call("finish_task");
+    expect(finished.body).toMatchObject({ id: "a1", status: "done", result: "Finished after steer: finish now" });
+    expect(requests("turn/steer")).toHaveLength(2);
+    expect(deliveries(broker)).toEqual([[7, "late"], [8, "attached"]]);
+  }, 30000);
+
+  test("master unavailable: the call returns at once with the note; a refusal is the tool's error, not retried", async () => {
+    const note = "Master cannot receive questions right now; do not wait.";
+    const { broker, requests, start, until } = setup();
+    askBroker(broker, 0, { note });
+    start(1800);
+    await broker.connected();
+    broker.assign("B", "u1", "ask:600");
+    const finished = await broker.call("finish_task");
+    expect(finished.body.result).toBe(`Tool said: ${timeoutText("7")}\n${note}`);
+    expect(finished.at - broker.calls.find(call => call.tool === "ask_master")!.at).toBeLessThan(5000);
+    askBroker(broker, 0, { refuse: { status: 429, json: { error: "ask_master: at most one question per 30 s; try again in 12 s", retry_after: 12 } } });
+    broker.assign("B", "u2", "ask:60");
+    await until(() => toolResponses(requests).length === 2, "the refusal");
+    expect(toolResponses(requests)[1]).toEqual({ success: false, contentItems: [{ type: "inputText",
+      text: "could not ask master: ask_master: at most one question per 30 s; try again in 12 s" }] });
+    await broker.call("finish_task", call => call.body.id === "u2");
+    expect(broker.calls.filter(call => call.tool === "ask_master")).toHaveLength(2);
+    expect(deliveries(broker)).toEqual([]);
+  }, 30000);
+
+  test("a stop answers a waiting call with the stop text", async () => {
+    const { broker, requests, start, until } = setup();
+    askBroker(broker);
+    start(1800);
+    await broker.connected();
+    broker.assign("B", "a1", "ask:60 hold");
+    await broker.call("ask_master");
+    broker.stopTicket("a1");
+    await until(() => toolResponses(requests).length === 1, "the stop answer");
+    expect(toolResponses(requests)[0]).toEqual({ success: false, contentItems: [{ type: "inputText", text: STOP_TEXT }] });
+    const finished = await broker.call("finish_task");
+    expect(finished.body).toMatchObject({ id: "a1", status: "failed", result: "Stopped by operator" });
+  }, 30000);
+
+  test("a ticket timeout answers a waiting call with the stop text", async () => {
+    const { broker, requests, start, until } = setup();
+    askBroker(broker, 4000);
+    start(1);
+    await broker.connected();
+    broker.assign("B", "a1", "ask:60 hold");
+    await broker.call("ask_master");
+    await until(() => toolResponses(requests).length === 1, "the stop answer");
+    expect(toolResponses(requests)[0]).toEqual({ success: false, contentItems: [{ type: "inputText", text: STOP_TEXT }] });
+    const finished = await broker.call("finish_task");
+    expect(finished.body.status).toBe("failed");
+    expect(String(finished.body.result)).toContain("timed out");
+  }, 30000);
+
+  test("a chat turn's call is refused: no ticket is running", async () => {
+    const { broker, requests, start, until } = setup();
+    askBroker(broker);
+    start();
+    await broker.connected();
+    broker.message("B", "please ask");
+    await broker.call("reply");
+    await until(() => toolResponses(requests).length === 1, "the tool answer");
+    expect(toolResponses(requests)[0]).toEqual({ success: false,
+      contentItems: [{ type: "inputText", text: "no ticket is running in this session" }] });
+    expect(broker.calls.some(call => call.tool === "ask_master")).toBe(false);
+  }, 30000);
+
+  test("falls back to the ask-relay MCP server when dynamicTools is refused", async () => {
+    const { broker, log, requests, start, until } = setup();
+    askBroker(broker);
+    const { worker, stderr } = start(1800, { env: { FAKE_CODEX_REFUSE: "dynamicTools" } });
+    await broker.connected();
+    broker.assign("B", "m1", "hold");
+    await until(() => requests("turn/start").length === 1, "turn/start");
+    const started = requests("thread/start");
+    expect(started).toHaveLength(2);
+    const server = started[1].params.config.mcp_servers.ticket;
+    expect(server).toEqual({ command: process.execPath, args: [join(root, "ts", "ask-relay.ts")],
+      env: { TICKET_ASK_SOCKET: expect.stringMatching(/\/state\/ask\/[0-9a-f]{16}\/s$/), TICKET_ASK_NONCE: expect.stringMatching(/^[0-9a-f]{32}$/) },
+      tool_timeout_sec: 960 });
+    expect(started[1].params.dynamicTools).toBeUndefined();
+    expect(readFileSync(log, "utf8")).not.toContain("test-token-B");
+
+    // The relay, as Codex would run it, reaches the worker's bridge and the broker.
+    const relay = Bun.spawn([server.command, ...server.args], { env: { PATH: process.env.PATH ?? "", ...server.env },
+      stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+    cleanup.push(() => relay.kill());
+    relay.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "ask_master", arguments: { question: "Which database?", wait_seconds: 30 } } }) + "\n");
+    relay.stdin.flush();
+    const asked = await broker.call("ask_master");
+    expect(asked.body).toEqual({ ticket_id: "m1", body: "Which database?", wait_seconds: 30 });
+    broker.push({ kind: "answer", question_id: 7, ticket_id: "m1", body: "Use Postgres" });
+    const reader = relay.stdout.getReader();
+    let text = "";
+    while (!text.includes("\n")) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += new TextDecoder().decode(value);
+    }
+    reader.releaseLock();
+    relay.kill();
+    await relay.exited;
+    expect(JSON.parse(text).result.content).toEqual([{ type: "text", text: "Answer from master (question 7):\nUse Postgres" }]);
+    broker.message("B", "finish now");
+    await broker.call("finish_task");
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+    expect(await stderr()).toContain("offering it through the ask-relay MCP server");
   }, 30000);
 });

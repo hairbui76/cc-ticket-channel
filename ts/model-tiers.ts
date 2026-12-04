@@ -84,7 +84,7 @@ export const ALIASES: Readonly<Record<string, "sol" | "terra">> = { "sol-latest"
 /**
  * 'sol-latest' and 'terra-latest' give the highest gpt-N-sol or gpt-N-terra in `models` (versions
  * compare numerically part by part, so gpt-5.10-sol beats gpt-5.9-sol), or null when the list has
- * none. Any other id passes through unchanged. (The same rule as codex-app-server's newestForRole.)
+ * none. Any other id passes through unchanged. (codex-app-server's subagent roles and ticket runs use it too.)
  */
 export function resolveAlias(spec: string, models: readonly (string | { id: string })[]): string | null {
   const role = Object.hasOwn(ALIASES, spec) ? ALIASES[spec] : undefined;

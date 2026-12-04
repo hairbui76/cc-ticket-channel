@@ -42,7 +42,8 @@ export class FakeBroker {
   readonly meCalls: Record<string, string>[] = [];
   /** When set, upgrades are refused with this status and JSON body. */
   rejectUpgrade?: { status: number; json: unknown };
-  readonly tickets = new Map<string, { body: string; status: string }>();
+  /** run: the claim answer's run (Goal 12); a ticket without one is claimed as an older broker does, with no run. */
+  readonly tickets = new Map<string, { body: string; status: string; run?: unknown }>();
   private waiters: { test: () => boolean; resolve: () => void }[] = [];
   private nextMessage = 1;
   handler?: Handler;
@@ -135,7 +136,7 @@ export class FakeBroker {
       case "claim_task":
         if (ticket?.status !== "queued") return { claimed_now: false, status: ticket?.status ?? "missing" };
         ticket.status = "running";
-        return { claimed_now: true, status: "running", body: ticket.body };
+        return { claimed_now: true, status: "running", body: ticket.body, ...(ticket.run !== undefined ? { run: ticket.run } : {}) };
       case "finish_task":
         if (ticket) ticket.status = String(body.status);
         return { id, status: body.status };
@@ -181,8 +182,8 @@ export class FakeBroker {
     this.push({ kind: "usage_refresh", request_id });
   }
 
-  assign(worker: string, id: string, body: string) {
-    this.tickets.set(id, { body, status: "queued" });
+  assign(worker: string, id: string, body: string, run?: unknown) {
+    this.tickets.set(id, { body, status: "queued", ...(run !== undefined ? { run } : {}) });
     this.push({ kind: "assigned", id, worker, status: "queued" });
   }
 

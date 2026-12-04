@@ -1,15 +1,30 @@
+// Goal 12 (per-ticket model tiers): the worker declares the "ticket-model" capability; a claim answer's run
+// {model, effort, tier, source} gives that ticket's turn its model and effort (ticketRunSelection: sol-latest is
+// the newest gpt-N-sol in the App Server's model list; never xhigh or max). Chat turns and the worker's default
+// (its model override) are unchanged. finish_task reports the model and effort the turn ran with.
+// Goal 12 ask_master: the worker also declares "ask-master". The App Server is initialized with
+// capabilities.experimentalApi and every thread offers the dynamic tools ask_master and check_answer; their
+// item/tool/call requests go to an in-process AskCore (ts/ask-bridge.ts: the same wait budget and texts as the
+// Claude worker's bridge) whose ask callback is the broker op ask_master {ticket_id, body, wait_seconds}; the
+// answer comes as the broker's {kind: "answer"} push. A late answer (no call waits for it) is steered into the
+// ticket's running turn. The questions, answers and delivery reports (question_delivered: live, late or attached;
+// master "unavailable": no wait) are the shared AskDesk's. When the App Server refuses the experimental API or
+// dynamic tools, the threads get the ask-relay MCP server instead (config.mcp_servers.ticket, an AskBridge socket
+// under the thread file's directory).
 import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import WebSocket from "ws";
 import { accountLabel, codexAccount } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
-import { AppServerExited, CodexSession, modelConfigText, type ModelCatalog, type ModelOption,
-  type ModelSelection, type Outcome, type SubagentModel } from "./codex-app-server";
+import { AskBridge, AskCore, AskDesk, type AskDeskOptions, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askRefusal, toolRequest } from "./ask-bridge";
+import { TOOLS } from "./ask-relay";
+import { AppServerExited, CodexSession, modelConfigText, ticketRunSelection, type McpServerConfig, type ModelCatalog, type ModelOption,
+  type ModelSelection, type Outcome, type SessionTools, type SubagentModel } from "./codex-app-server";
 import { parseSandbox, SANDBOX_USAGE, sandboxOptions, type SandboxConfig } from "./codex-sandbox";
 import { codexTokenBilling, UsageReporter, type UsageBody } from "./codex-usage";
 import { TokenQueue } from "./token-queue";
@@ -83,6 +98,9 @@ type Options = {
   usageHeartbeat: number;
   /** Codex sandbox for the thread and every turn (--sandbox, TICKET_CODEX_SANDBOX). */
   sandbox: SandboxConfig;
+  /** The bun that runs the ask-relay MCP fallback (the worker's own) and the relay script. */
+  bun: string;
+  relay: string;
 };
 
 /** One session ID per worker process, sent on the WebSocket and on every tool call. */
@@ -102,6 +120,89 @@ type ModelConfigReport = {
   subagents: readonly SubagentModel[];
 };
 type RequestedModel = { selection: ModelSelection; requestId: string };
+
+/** The X-Ticket-Capabilities on the watcher's upgrade and on tool calls (not on usage or model reports). */
+export const CAPABILITIES = "usage-refresh, model-config, ticket-model, ask-master";
+export { LATE_ANSWER_PREFIX };
+/** The relay's per-call timeout in the MCP fallback: the longest ask_master wait plus a minute. */
+const RELAY_TIMEOUT_SECONDS = RELAY_TIMEOUT_MS / 1000;
+
+/**
+ * ask_master for the session's threads (Goal 12). One AskCore per worker process runs the ticket that is
+ * running now (startJob per ticket, so its wait budget is per ticket); the ticket's questions, answers and
+ * delivery reports live in an AskDesk (ts/ask-bridge.ts, shared with the Claude worker). In the MCP fallback the
+ * core is an AskBridge whose socket the relay reaches.
+ */
+class AskHub {
+  private core: AskCore;
+  private bridge?: AskBridge;
+  private job?: { ticketId: string; timeoutSeconds: number; startedAt: number };
+  readonly desk: AskDesk;
+  /** Set by the worker: ask_master (no retry; a refusal is AskRefused), question_delivered and the late answer's steer. */
+  link?: Pick<AskDeskOptions, "askMaster" | "delivered" | "inject">;
+
+  constructor(private options: Pick<Options, "threadFile" | "bun" | "relay">) {
+    const linked = () => {
+      if (!this.link) throw new Error("no ticket is running in this session");
+      return this.link;
+    };
+    this.desk = new AskDesk({ log: report, askMaster: payload => linked().askMaster(payload),
+      delivered: payload => linked().delivered(payload), inject: (ticket, text) => linked().inject(ticket, text) });
+    this.core = new AskCore(this.desk.callbacks);
+  }
+
+  /** The App Server's tools: the relay's ask_master and check_answer, answered in process. */
+  get tools(): SessionTools {
+    return {
+      specs: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+      call: async (tool, args) => {
+        const request = toolRequest(tool, args);
+        if (!request) return { success: false, text: `Unknown tool: ${tool}` };
+        const response = await this.core.handle(request);
+        return response.ok ? { success: true, text: response.text } : { success: false, text: response.error };
+      },
+      fallback: () => this.fallback(),
+    };
+  }
+
+  /** The MCP fallback: an AskBridge socket under the thread file's directory, and the relay that reaches it. */
+  private async fallback(): Promise<McpServerConfig> {
+    const bridge = new AskBridge({ ...this.desk.callbacks,
+      stateDir: resolve(dirname(this.options.threadFile)), session: randomUUID().replace(/-/g, "").slice(0, 16) });
+    await bridge.listen();
+    this.core.shut();
+    this.core = this.bridge = bridge;
+    if (this.job) bridge.startJob(this.job);
+    return { command: this.options.bun, args: [this.options.relay], env: bridge.env(), tool_timeout_sec: RELAY_TIMEOUT_SECONDS };
+  }
+
+  /** The ticket started running in this session (its timeout counts from startedAt). */
+  begin(ticketId: string, timeoutSeconds: number, startedAt: number) {
+    this.end();
+    this.job = { ticketId, timeoutSeconds, startedAt };
+    this.desk.begin(ticketId);
+    this.core.startJob(this.job);
+  }
+
+  /** The ticket is stopped, timed out or over: a waiting call gets the stop text, a later one is refused. */
+  end() {
+    this.job = undefined;
+    this.core.endJob();
+    this.desk.end();
+  }
+
+  /** The worker is exiting. */
+  async close() {
+    this.end();
+    if (this.bridge) await this.bridge.close().catch(() => {});
+    else this.core.shut();
+  }
+
+  /** A pushed {kind: "answer"}: live, late (steered) or attached, reported with question_delivered (AskDesk). */
+  answer(event: Record<string, unknown>): Promise<void> {
+    return this.desk.answer(event);
+  }
+}
 
 /** A claimed ticket. Operator steers wait in `steers` until its turn starts; `stop` skips or interrupts it. */
 type Job = { id: string; stop: boolean; started: boolean; steers: string[]; stopRequest: AbortController; ended?: SessionEnd };
@@ -186,7 +287,8 @@ function config(): Options | undefined {
   }
   return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, codex, threadFile,
     reuseThread: values["reuse-thread"], rpcTimeout: rpcTimeout * 1000, credential, account: codexAccount(actor, process.env, report),
-    usagePoll: usagePoll * 1000, usageHeartbeat: usageHeartbeat * 1000, sandbox };
+    usagePoll: usagePoll * 1000, usageHeartbeat: usageHeartbeat * 1000, sandbox,
+    bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts") };
 }
 
 class Worker {
@@ -236,7 +338,9 @@ class Worker {
   /** Called with every turn's outcome, for the usage reporter's blocked state. */
   onOutcome?: (outcome: Outcome) => void;
 
-  constructor(private options: Options, private session: CodexSession, external: AbortSignal) {
+  constructor(private options: Options, private session: CodexSession, external: AbortSignal, private ask?: AskHub) {
+    if (ask) ask.link = { askMaster: payload => this.operation("ask_master", payload, true, askRefusal),
+      delivered: payload => this.operation("question_delivered", payload), inject: (ticket, text) => this.lateAnswer(ticket, text) };
     this.tokens = new TokenQueue({
       broker: options.broker, socket: options.socket, billing: codexTokenBilling(), log: report,
       state: { path: options.threadFile, actor: options.actor, account: options.account },
@@ -261,7 +365,12 @@ class Worker {
     };
   }
 
-  private async operation(tool: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  /**
+   * A broker tool call, retried on network and server errors; once: a single try with a 5 s timeout. refuse: the op's
+   * own error for a refusal (its status and body), thrown as is and never retried (ask_master: askRefusal).
+   */
+  private async operation(tool: string, payload: Record<string, unknown>, once = false,
+                          refuse?: (status: number, text: string) => Error | undefined): Promise<Record<string, unknown>> {
     let delay = 1000;
     const subject = typeof payload.id === "string" ? payload.id : typeof payload.ticket_id === "string" ? payload.ticket_id : "the operator";
     while (true) {
@@ -274,18 +383,21 @@ class Worker {
         const key = await this.options.credential.get();
         if (this.stopping || this.ended) throw new Error("Worker session is ending");
         const response = await fetch(new URL("v1/tools/" + tool, this.options.broker), {
-          method: "POST", headers: { ...this.headers(key), "content-type": "application/json" },
+          method: "POST", headers: { ...this.headers(key), "X-Ticket-Capabilities": CAPABILITIES, "content-type": "application/json" },
           body: JSON.stringify(payload), redirect: "error", unix: this.options.socket,
-          signal: AbortSignal.any([this.signal, AbortSignal.timeout(15000)]),
+          signal: AbortSignal.any([this.signal, AbortSignal.timeout(once ? 5000 : 15000)]),
         });
         if (response.status === 401) this.options.credential.invalidate(key);
         if (!response.ok) {
-          if (response.status === 409) {
-            const error = brokerError(await response.text());
-            if (error.includes(PINNED)) {
+          if (response.status === 409 || refuse) {
+            const text = await response.text();
+            const error = brokerError(text);
+            if (response.status === 409 && error.includes(PINNED)) {
               this.endSession("pinned", error);
               throw new RequestError(409, `Broker returned HTTP 409: ${error}`);
             }
+            const refused = refuse?.(response.status, text);
+            if (refused) throw refused;
           } else {
             await response.body?.cancel();
           }
@@ -299,7 +411,7 @@ class Worker {
         if (!isObject(data)) throw new Error("Invalid broker response");
         return data;
       } catch (error) {
-        if (error instanceof RequestError || this.stopping || this.ended) throw error;
+        if (error instanceof RequestError || error instanceof AskRefused || this.stopping || this.ended || once) throw error;
         this.signal.throwIfAborted();
         report(`${tool} for ${subject} interrupted. Retrying.`);
       }
@@ -435,8 +547,10 @@ class Worker {
     await this.operation("reply", ticket ? { body, ticket_id: ticket } : { body });
   }
 
-  private async finish(id: string, status: "done" | "failed", result: string) {
-    await this.operation("finish_task", { id, status, result: Array.from(result.trim()).slice(0, 12000).join("") });
+  /** finish_task; ran: the model and effort the turn ran with (Goal 12), each sent when known. */
+  private async finish(id: string, status: "done" | "failed", result: string, ran?: ModelSelection) {
+    await this.operation("finish_task", { id, status, result: Array.from(result.trim()).slice(0, 12000).join(""),
+      ...(ran?.model ? { model: ran.model } : {}), ...(ran?.effort ? { effort: ran.effort } : {}) });
     report(`Reported ticket ${id} as ${status}`);
   }
 
@@ -463,6 +577,7 @@ class Worker {
         const job: Job = { id, stop: false, started: false, steers: [], stopRequest: new AbortController() };
         this.job = job;
         const { cwd, timeout } = this.options;
+        this.ask?.begin(id, timeout, Date.now());
         let outcome: Outcome | undefined;
         try {
           await this.idleTurn;
@@ -471,13 +586,18 @@ class Worker {
           await this.modelDiscovery;
           while (!job.stop && this.pendingModelPush) await this.pendingModelPush;
           if (!job.stop && !this.stopping) {
-            const { params } = this.session.resolveModel(this.modelCatalog, this.modelOverride);
+            // The claim's run (Goal 12; absent from older brokers) picks this ticket's model; the default stays.
+            const spec = ticketRunSelection(claim.run, this.modelCatalog, this.modelOverride);
+            if (spec.ignored.length) report(`Ticket ${id}: not using the broker's ${spec.ignored.join(" and ")} as given for this ticket`);
+            const { params } = this.session.resolveModel(this.modelCatalog, spec.selection);
+            if (spec.override) report(`Ticket ${id} runs with model ${params.model ?? "default"}, effort ${params.effort ?? "default"}`);
             const turn = await this.session.startTurn(id, claim.body, cwd, params, () => job.stop || this.stopping);
             if (turn) {
               job.started = true;
               if (!job.stop) this.serialize(() => this.flushSteers(job));
               outcome = await this.session.finishTurn(timeout, {
                 signal: job.stopRequest.signal, onInterruptError: error => this.reportInterruptFailure(job, error),
+                onTimeout: () => this.ask?.end(),
               });
             }
           }
@@ -493,6 +613,7 @@ class Worker {
           outcome = { status: "failed", result: `Codex App Server error: ${message}. Inspect the workspace before retrying.`,
             failure: { message, codexErrorInfo: null } };
         }
+        this.ask?.end();
         if (this.stopping) break;
         // The turn is finished even if the broker's finish response is still in flight.
         this.job = undefined;
@@ -505,12 +626,12 @@ class Worker {
           report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
         } else if (job.stop) {
           await this.finish(id, "failed", !job.started || outcome?.interrupted ? "Stopped by operator"
-            : `Stopped by operator. The turn had already finished:\n\n${outcome?.result.trim() ?? ""}`);
+            : `Stopped by operator. The turn had already finished:\n\n${outcome?.result.trim() ?? ""}`, outcome?.ran);
           await this.reply(!job.started ? `Stopped ticket ${id} before its turn started; it was reported as failed.`
             : outcome?.interrupted ? `Stopped ticket ${id}: the turn was interrupted and the ticket reported as failed.`
             : `Ticket ${id} finished before the stop took effect; it was reported as failed with its result attached.`, id);
         } else {
-          await this.finish(id, outcome!.status, outcome!.result);
+          await this.finish(id, outcome!.status, outcome!.result, outcome!.ran);
         }
         for (const _ of undelivered) await this.reply(`Ticket ${id} ended before its turn could be steered; message not delivered.`, id);
       } catch (error) {
@@ -519,6 +640,7 @@ class Worker {
       } finally {
         this.pending.delete(id);
         if (this.job?.id === id) this.job = undefined;
+        if (!this.job) this.ask?.end();
       }
     }
   }
@@ -602,7 +724,14 @@ class Worker {
     }
     if (job.stop) return;
     job.stop = true;
+    this.ask?.end();
     job.stopRequest.abort();
+  }
+
+  /** A late answer (Goal 12 ask_master) goes into the ticket's running turn as a steer: true when it was steered. */
+  private async lateAnswer(ticket: string, text: string): Promise<boolean> {
+    try { return this.job?.id === ticket && !this.job.stop && this.session.activeTicket === ticket && await this.session.steer(text); }
+    catch { return false; }
   }
 
   /** Runs chat and stop handling one at a time, in arrival order. */
@@ -648,6 +777,10 @@ class Worker {
       this.applyModelPush(event);
       return;
     }
+    if (event.kind === "answer") {
+      void this.ask?.answer(event).catch(() => {});
+      return;
+    }
     if (event.kind === "message" || event.kind === "stop") {
       this.consumeOperator(event);
       return;
@@ -675,7 +808,7 @@ class Worker {
     const socketPath = this.options.socket;
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(url, {
-        headers: { ...this.headers(key), "X-Ticket-Capabilities": "usage-refresh, model-config",
+        headers: { ...this.headers(key), "X-Ticket-Capabilities": CAPABILITIES,
           ...this.options.account ? { "X-Ticket-Account": this.options.account } : {} },
         handshakeTimeout: 15000, maxPayload: 65536,
         ...(socketPath ? { createConnection: () => createConnection(socketPath) } : {}),
@@ -759,6 +892,7 @@ class Worker {
       job.ended = kind;
       job.stop = true;
     }
+    this.ask?.end();
     void this.session.stop();
     void this.fail();
   }
@@ -810,6 +944,7 @@ class Worker {
     this.tokens.stop();
     const job = this.job;
     if (job) job.stop = true;
+    this.ask?.end();
     try {
       try { await this.session.stop(); } catch { report("Could not close the Codex App Server cleanly."); }
       if (job) await this.cleanupPost("v1/tools/finish_task", { id: job.id, status: "failed", result: "worker stopped" });
@@ -896,13 +1031,15 @@ try {
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
     let session: CodexSession | undefined;
+    const ask = new AskHub(options);
     try {
       await checkWorkerRole(options, abort.signal);
       session = await CodexSession.start({ command: options.codex, cwd: options.cwd, threadFile: options.threadFile, log: report,
         reuseThread: options.reuseThread, rpcTimeout: options.rpcTimeout, sandbox: options.sandbox,
-        signal: abort.signal });
+        signal: abort.signal, tools: ask.tools });
+      report(`ask_master path: ${session.askPath}`);
       const running = session;
-      const worker = new Worker(options, session, abort.signal);
+      const worker = new Worker(options, session, abort.signal, ask);
       // Usage reporting shares the App Server session and never affects ticket handling.
       const usage = new UsageReporter(running, { post: body => worker.postUsage(body), log: report,
         pollMs: options.usagePoll, heartbeatMs: options.usageHeartbeat });
@@ -932,6 +1069,7 @@ try {
     } finally {
       abort.abort();
       await session?.close();
+      await ask.close();
       process.removeListener("SIGINT", stop);
       process.removeListener("SIGTERM", stop);
     }
