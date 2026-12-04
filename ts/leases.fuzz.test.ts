@@ -131,7 +131,7 @@ test.each([
   expect(globsOverlap(right, left)).toBe(true);
 });
 
-test.failing("a 199-character directory glob must round-trip if accepted", () => {
+test("a 199-character directory glob must round-trip if accepted", () => {
   const raw = "a".repeat(PATH_MAX - 2) + "/";
   let normalized: string;
   try {

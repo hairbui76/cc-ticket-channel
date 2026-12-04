@@ -35,6 +35,22 @@ describe("normalizeGlob and parsePaths", () => {
     }
   });
 
+  test("the 200-character limit holds after normalizing, so normalizing is idempotent", () => {
+    // 198 + "/" normalizes to 198 + "/**" = 201 characters: refused.
+    expect(status(() => normalizeGlob("a".repeat(198) + "/"))).toBe(400);
+    expect(() => normalizeGlob("a".repeat(198) + "/")).toThrow("longer than 200 characters once normalized");
+    // 197 + "/" becomes exactly 200 characters: accepted, and stable.
+    const edge = normalizeGlob("a".repeat(197) + "/");
+    expect(edge).toBe("a".repeat(197) + "/**");
+    expect([...edge].length).toBe(200);
+    expect(normalizeGlob(edge)).toBe(edge);
+    expect(globsOverlap(edge, "**")).toBe(true);
+    for (const glob of ["./ts/./core.ts", "dashboard/", "a/**/**/b", "x".repeat(200), "./" + "y".repeat(197) + "/"]) {
+      const once = normalizeGlob(glob);
+      expect({ glob, twice: normalizeGlob(once) }).toEqual({ glob, twice: once });
+    }
+  });
+
   test("parsePaths: absent is null; 1..50 globs, normalized, duplicates dropped; errors name the index", () => {
     expect(parsePaths(undefined)).toBeNull();
     expect(parsePaths(null)).toBeNull();

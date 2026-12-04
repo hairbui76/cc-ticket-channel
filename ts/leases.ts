@@ -21,7 +21,8 @@ const bad = (index: number, why: string) => new RequestError(400, `Invalid paths
 
 /**
  * Normalize one glob: "./" segments collapse, a trailing "/" means "/**", repeated "**" segments
- * collapse into one. Refused: anything but 1..200 printable characters, a leading "/", backslashes,
+ * collapse into one. Refused: anything but 1..200 printable characters (before and after
+ * normalizing), a leading "/", backslashes,
  * ".." or empty segments, "**" mixed with other characters in a segment, and the unsupported glob
  * characters [ ] { } (they would be taken literally and hide an overlap).
  */
@@ -45,7 +46,11 @@ export function normalizeGlob(raw: unknown, index = 0): string {
   }
   if (directory && segments.at(-1) !== "**") segments.push("**");
   if (!segments.length) throw bad(index, "empty path");
-  return segments.join("/");
+  // The limit also holds after normalizing (a trailing "/" adds "**"), so a normalized glob is
+  // always valid input again: normalizeGlob(normalizeGlob(x)) === normalizeGlob(x).
+  const glob = segments.join("/");
+  if ([...glob].length > PATH_MAX) throw bad(index, `longer than ${PATH_MAX} characters once normalized`);
+  return glob;
 }
 
 /** assign_task's optional paths: 1..50 globs, normalized, duplicates dropped; null when absent. */
