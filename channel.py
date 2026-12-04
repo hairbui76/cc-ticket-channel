@@ -17,6 +17,7 @@ from mcp.server.stdio import stdio_server
 from mcp.shared.message import SessionMessage
 
 from oauth import TokenSource, load_config
+from quota_probe import QuotaProbe
 
 ID = {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"}
 ACTOR_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -30,8 +31,9 @@ PINNED = "pinned to another session"
 # X-Ticket-Account: a display label for the signed-in account, sent on WebSocket upgrades only.
 # Header values stay ASCII, so the client sends 1..200 printable ASCII characters or nothing.
 ACCOUNT_LABEL = re.compile(r"[\x20-\x7e]{1,200}")
-# POST /v1/usage takes at most 8 KiB.
+# POST /v1/usage takes at most 8 KiB and 4 windows.
 USAGE_LIMIT = 8192
+USAGE_WINDOWS = 4
 
 
 def tool(name, roles, description, properties, required=()):
@@ -105,6 +107,22 @@ def account_label(value):
         return None
     value = value.strip()
     return value if ACCOUNT_LABEL.fullmatch(value) else None
+
+
+def merge_windows(body, extra):
+    """The usage body with the probe's windows appended after the status line's, skipping ids that
+    are already there and keeping at most USAGE_WINDOWS."""
+    if not extra:
+        return body
+    windows = [window for window in body.get("windows") or [] if isinstance(window, dict)]
+    ids = {window.get("id") for window in windows}
+    for window in extra:
+        if len(windows) >= USAGE_WINDOWS:
+            break
+        if window["id"] not in ids:
+            windows.append(window)
+            ids.add(window["id"])
+    return {**body, "windows": windows}
 
 
 def usage_seconds(text):
@@ -261,6 +279,8 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
         usage_interval = usage_seconds(os.getenv("TICKET_USAGE_INTERVAL"))
         usage = {"sent": None, "logged": set()}
         connected = asyncio.Event()
+        # Per-model weekly limits (the Fable quota) that the status line does not show.
+        probe = QuotaProbe.from_env()
 
         def usage_problem(kind, message):
             if kind not in usage["logged"]:
@@ -270,23 +290,33 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
         async def report_usage():
             if ended["tool_error"]:
                 return
+            extra = probe.windows() if probe else []
             try:
                 mtime = usage_path.stat().st_mtime_ns
                 content = usage_path.read_bytes()
             except FileNotFoundError:
-                return
+                mtime = content = None
             except OSError as exc:
                 return usage_problem("read", f"cannot read {usage_path} ({type(exc).__name__})")
-            if (mtime, content) == usage["sent"]:
+            marker = (mtime, content, json.dumps(extra, sort_keys=True))
+            if marker == usage["sent"]:
                 return
-            if len(content) > USAGE_LIMIT:
-                return usage_problem("size", f"{usage_path} is larger than {USAGE_LIMIT} bytes")
-            try:
-                body = json.loads(content)
-            except ValueError:
-                body = None
-            if not isinstance(body, dict):
-                return usage_problem("json", f"{usage_path} is not a JSON object")
+            if content is None:
+                if not extra:
+                    return
+                # No status line file: report the probe's windows on their own.
+                body = {"source": "claude-statusline", "plan": None, "observed_at": probe.observed_at,
+                        "windows": [], "spend": None, "tokens": None}
+            else:
+                if len(content) > USAGE_LIMIT:
+                    return usage_problem("size", f"{usage_path} is larger than {USAGE_LIMIT} bytes")
+                try:
+                    body = json.loads(content)
+                except ValueError:
+                    body = None
+                if not isinstance(body, dict):
+                    return usage_problem("json", f"{usage_path} is not a JSON object")
+            body = merge_windows(body, extra)
             try:
                 token = await tokens.get() if tokens else key
                 async with http.post(f"{base}/v1/usage", json=body, headers=headers(token),
@@ -301,7 +331,7 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
                         return usage_problem(f"http {response.status}", f"broker answered HTTP {response.status} {error}".rstrip())
             except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as exc:
                 return usage_problem(type(exc).__name__, f"{type(exc).__name__}; will retry")
-            usage["sent"] = (mtime, content)
+            usage["sent"] = marker
             usage["logged"].clear()
 
         async def usage_loop():
@@ -386,11 +416,19 @@ async def run(actor, base, key, oauth=None, socket_path=None, code_mode=False):
         async with stdio_server() as (incoming, outgoing):
             listener = asyncio.create_task(listen(outgoing))
             reporter = asyncio.create_task(usage_loop())
+
+            async def probe_loop():
+                await ready.wait()
+                await probe.run(lambda: bool(ended["tool_error"]))
+
+            prober = asyncio.create_task(probe_loop()) if probe else None
             try:
                 opts = server.create_initialization_options(experimental_capabilities={"claude/channel": {}})
                 await server.run(incoming, outgoing, opts)
             finally:
-                for task in (listener, reporter):
+                for task in (listener, reporter, prober):
+                    if task is None:
+                        continue
                     task.cancel()
                     with suppress(asyncio.CancelledError):
                         await task

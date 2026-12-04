@@ -434,6 +434,15 @@ session). It is **not** an MCP tool and not reachable from Code Mode. The body i
 - Window ids: for Claude, `five_hour` ("5 hours") and `seven_day` ("7 days"). For Codex, the App
   Server rate-limit windows, labelled from `window_minutes`: 300 is "5 hours", 10080 is "7 days",
   otherwise "N minutes", "N hours" or "N days".
+- Claude per-model limits come from the watcher's optional probe (a one-token request to the
+  Fable model with the setup token in `~/.ticket-channel/claude-oauth.token`, at most every
+  15 minutes), which reads the `anthropic-ratelimit-unified-<claim>-utilization` and `-reset`
+  headers. The claim `7d_oi` is `seven_day_fable` ("7 days · Fable", `window_minutes` 10080);
+  any other claim except `5h` and `7d` is `unified_<claim>` labelled with the claim (cut to 32
+  and 40 characters). The watcher appends these after the status line windows, skips ids already
+  present, keeps at most 4 windows, and drops a probe result once it is 6 hours old. The broker
+  accepts them like any other window; the dashboard labels `seven_day_fable` "Fable · 7 days",
+  and worker cards show up to 3 meters.
 
 **Storage** (migration 3).
 
@@ -475,6 +484,6 @@ session). It is **not** an MCP tool and not reachable from Code Mode. The body i
   ("$3.42 this session", or "1.2M tokens") instead of a ring.
 - No report reads "No usage reported yet" (muted). A report older than 30 minutes is muted and
   reads "stale · updated 2 h ago".
-- Worker cards get a Usage section after the counts with up to 2 meters, the same height on every
-  card (reserved when empty). The overview has an **Accounts** card: one row per account with its
+- Worker cards get a Usage section after the counts with up to 3 meters on one row, the same
+  height on every card (reserved when empty). The overview has an **Accounts** card: one row per account with its
   meters, the actors using it and the updated time, and a "Show as table" view of the same numbers.

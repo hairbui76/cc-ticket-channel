@@ -77,8 +77,9 @@ const events = async (query: string) => (await api("GET", `/api/events?limit=200
 async function channel(actor: string) {
   const tokenFile = join(dir, `${actor}-${crypto.randomUUID()}.token`);
   writeFileSync(tokenFile, tokens[actor] + "\n", { mode: 0o600 });
+  // No Fable probe: this machine may hold a real setup token.
   const child = Bun.spawn([...python, "channel.py", "--actor", actor, "--broker", base, "--token-file", tokenFile],
-    { cwd: root, env: cleanEnv(), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    { cwd: root, env: { ...cleanEnv(), TICKET_FABLE_PROBE_SECONDS: "0" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   let stderr = "";
   (async () => { for await (const c of child.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(c); })();
   const responses = new Map<number, (message: Json) => void>();

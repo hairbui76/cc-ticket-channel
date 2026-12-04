@@ -77,6 +77,8 @@ class Peer:
         process = await asyncio.create_subprocess_exec(
             sys.executable, str(Path(__file__).with_name("channel.py")), "--actor", actor,
             "--broker", url, "--token-file", str(keyfile), *(["--code-mode"] if code_mode else []),
+            # No Fable probe: this machine may hold a real setup token.
+            env={**os.environ, "TICKET_FABLE_PROBE_SECONDS": "0"},
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         peer = cls(process)
         stack.push_async_callback(peer.close)
