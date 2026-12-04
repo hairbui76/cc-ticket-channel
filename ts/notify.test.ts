@@ -1625,4 +1625,158 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     await run.tickAt(S);
     expect(offlineKeys(run.all)).toEqual([`offline:D:${(created as Date).toISOString()}`]);
   });
+  // Goal 13 (a) round 1.
+  /** Sets the time of the ticket's assignment events (assigned, ticket_reassigned). */
+  async function assignedAtTime(id: string, at: number) {
+    await sql`UPDATE events SET at=${new Date(at)} WHERE ticket_id=${id} AND kind IN ('assigned', 'ticket_reassigned')`;
+  }
+  /** The notifier's database handle with the assignment-history query counted, and failing while `fail` is set. */
+  function historySql() {
+    const state = { queries: 0, fail: false };
+    const db = ((strings: TemplateStringsArray, ...values: unknown[]) => {
+      if (strings.join("?").includes("ticket_reassigned")) {
+        state.queries++;
+        if (state.fail) return Promise.reject(new Error("injected history failure"));
+      }
+      return (sql as any)(strings, ...values);
+    }) as unknown as Sql;
+    return { state, db };
+  }
+  const graceRecords = async () => (await sql`SELECT count(*)::int AS n FROM events WHERE kind='offline_grace'`)[0].n as number;
+
+  test("g13 (a) A1: a restart a minute after the first gives a never-seen worker with an old assignment a reconnect window: no notice when it reconnects within it", async () => {
+    await assign("g13-r1", "D", true);
+    await backdate("g13-r1");
+    const run = processes();
+    const S = Date.now();
+    run.restart(S);
+    await run.tickAt(S);
+    await run.tickAt(S + 30_000);
+    expect(await graceRecords()).toBe(1); // the first process's grace, recorded against the assignment
+    run.restart(S + MIN);
+    await run.tickAt(S + MIN);
+    expect(offlineKeys(run.all)).toEqual([]);
+    await pin("D"); // its watcher reconnects to the new process
+    await run.tickAt(S + MIN + 30_000);
+    await run.tickAt(S + 10 * MIN);
+    expect(offlineKeys(run.all)).toEqual([]);
+  });
+
+  test("g13 (a) A1: a restart loop spaced wider than the reconnect window still reports a never-seen worker, once, on the first scan past the window", async () => {
+    await assign("g13-r2", "D", true);
+    await backdate("g13-r2");
+    const assigned = await assignedAt("g13-r2");
+    const run = processes();
+    const S = Date.now();
+    // The first process gives its grace (90 s) but restarts after 1 min; the second one's first scan is within its window.
+    const reportedAt = await restartLoop(run, S, 4, MIN, 30_000);
+    expect(offlineKeys(run.all)).toEqual([`offline:D:${assigned}`]);
+    expect(reportedAt).toBe(S + MIN + 30_000);
+  });
+
+  test("g13 (a) A2: cancelling or reassigning each oldest ticket before 5 min does not move an observed start later while work stays pending", async () => {
+    const run = processes();
+    const S = Date.now();
+    run.restart(S - 2 * MIN); // past the startup grace: nothing records the start
+    await assign("g13-c1", "D", true);
+    await assignedAtTime("g13-c1", S);
+    await run.tickAt(S);
+    await run.tickAt(S + MIN);
+    // A newer ticket arrives and the oldest one is moved to another worker.
+    await assign("g13-c2", "D", true);
+    await assignedAtTime("g13-c2", S + 2 * MIN);
+    await broker.dispatch(A, "reassign_task", { id: "g13-c1", worker: "C", force: true });
+    await run.tickAt(S + 2 * MIN);
+    // Again: a newer one, and the (now) oldest one cancelled.
+    await assign("g13-c3", "D", true);
+    await assignedAtTime("g13-c3", S + 4 * MIN);
+    await broker.dispatch(A, "cancel_task", { id: "g13-c2", reason: "moved" });
+    await run.tickAt(S + 4 * MIN);
+    await run.tickAt(S + 5 * MIN);
+    // (C, never seen either, now holds g13-c1: only D is checked.)
+    const ofD = () => offlineKeys(run.all).filter(key => key.startsWith("offline:D:"));
+    expect(ofD()).toEqual([]);
+    await run.tickAt(S + 5 * MIN + 30_000);
+    expect(ofD()).toEqual([`offline:D:${new Date(S).toISOString()}`]);
+  });
+
+  test("g13 (a) A2/A4: the observed start resets once the pending work drops to zero; new work is timed from its own assignment", async () => {
+    const run = processes();
+    const S = Date.now();
+    run.restart(S - 2 * MIN);
+    await assign("g13-c4", "D", true);
+    await assignedAtTime("g13-c4", S);
+    await run.tickAt(S);
+    await run.tickAt(S + 2 * MIN);
+    await broker.dispatch(A, "cancel_task", { id: "g13-c4", reason: "dropped" });
+    await run.tickAt(S + 3 * MIN); // no pending work: the start is forgotten
+    await assign("g13-c5", "D", true);
+    await assignedAtTime("g13-c5", S + 4 * MIN);
+    await run.tickAt(S + 4 * MIN);
+    await run.tickAt(S + 5 * MIN + 30_000);
+    await run.tickAt(S + 9 * MIN);
+    expect(offlineKeys(run.all)).toEqual([]);
+    await run.tickAt(S + 9 * MIN + 30_000);
+    expect(offlineKeys(run.all)).toEqual([`offline:D:${new Date(S + 4 * MIN).toISOString()}`]);
+  });
+
+  test("g13 (a) A3: the assignment query runs only for never-seen workers without an established period while the rule is on", async () => {
+    await assign("g13-q1", "D", true);
+    const assigned = Date.parse(await assignedAt("g13-q1"));
+    const { state, db } = historySql();
+    const run = processes(db);
+    const S = Date.now();
+    // The rule off, also within the startup grace: no query, and no grace record that would fix the process start.
+    const t = run.restart(S);
+    t.settings.value = { events: { worker_offline: { enabled: false, minutes: 5 }, long_running: { enabled: false } } };
+    await run.tickAt(S);
+    await run.tickAt(S + 2 * MIN);
+    expect(state.queries).toBe(0);
+    expect(await graceRecords()).toBe(0);
+    t.settings.value = settings;
+    await run.tickAt(S + 3 * MIN);
+    expect(state.queries).toBe(1);
+    await run.tickAt(assigned + 5 * MIN + 30_000);
+    expect(offlineKeys(run.all)).toEqual([`offline:D:${new Date(assigned).toISOString()}`]);
+    // Its notice went out: the period is fixed, no further query.
+    const queries = state.queries;
+    await run.tickAt(assigned + 6 * MIN);
+    expect(state.queries).toBe(queries);
+    // A later process with that period in the delivery log, or with a grace recorded while never seen: no query.
+    run.restart(assigned + 7 * MIN);
+    await run.tickAt(assigned + 7 * MIN);
+    await run.tickAt(assigned + 9 * MIN);
+    expect(state.queries).toBe(queries);
+    await sql`DELETE FROM events WHERE kind='offline_grace'`;
+    await sql`INSERT INTO events(kind, actor, ticket_id, data) VALUES ('offline_grace', 'D', NULL,
+      ${{ actor: "D", since: new Date(assigned - MIN).toISOString(), seen: false }})`;
+    const fresh = processes(db);
+    fresh.restart(assigned + 10 * MIN);
+    await fresh.tickAt(assigned + 10 * MIN);
+    await fresh.tickAt(assigned + 11 * MIN);
+    expect(state.queries).toBe(queries);
+  });
+
+  test("g13 (a) A3: a failing assignment query does not stop the other workers' evaluation; the never-seen worker falls back to the process start", async () => {
+    await pin("B");
+    await assign("g13-q2", "B");
+    await broker.closed(broker.connected.get("B")!);
+    const down = (await broker.worker("B")).last_seen!;
+    await assign("g13-q3", "D", true);
+    await backdate("g13-q3");
+    const { state, db } = historySql();
+    state.fail = true;
+    const run = processes(db);
+    const S = Date.parse(down) + 10 * MIN;
+    const t = run.restart(S);
+    await run.tickAt(S);
+    await run.tickAt(S + 2 * MIN);
+    expect(state.queries).toBeGreaterThan(0);
+    expect(t.logs).toContain("Notifier assignment history failed: Error");
+    expect(offlineKeys(run.all)).toEqual([`offline:B:${down}`]);
+    await run.tickAt(S + 5 * MIN);
+    expect(offlineKeys(run.all)).toEqual([`offline:B:${down}`]);
+    await run.tickAt(S + 5 * MIN + 30_000);
+    expect(offlineKeys(run.all)).toEqual([`offline:B:${down}`, `offline:D:${new Date(S).toISOString()}`]);
+  });
 });
