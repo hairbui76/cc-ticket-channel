@@ -115,8 +115,15 @@ describe("the write queue under load", () => {
         if (op === "test_queue_unblock") {
           unblock();
           const results = await pending;
+          // The notifier can still be writing after the fixture's jobs settle.
+          const deadline = performance.now() + 5_000;
+          let stats = this.queue.stats();
+          while ((stats.depth > 0 || stats.running !== null) && performance.now() < deadline) {
+            await Bun.sleep(10);
+            stats = this.queue.stats();
+          }
           return { failures: results.filter(r => r.status === "rejected").map(r => String(r.reason)),
-            stats: this.queue.stats() };
+            stats };
         }
         if (op === "test_queue_stats") return this.queue.stats();
         return dispatch.call(this, identity, op, ...args);
