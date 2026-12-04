@@ -542,11 +542,54 @@ describe("static UI", () => {
     expect(logic.tagCounts(entries)).toEqual({ all: 8, claude: 4, codex: 2, gemini: 0 });
     expect([null, "claude", "codex", "mcp", "all"].map(logic.workerFilter)).toEqual(["all", "claude", "codex", "all", "all"]);
     expect([null, "tag", "quota-desc", "quota-asc", "name", "x"].map(logic.workerSort)).toEqual(["tag", "tag", "quota-desc", "quota-asc", "name", "tag"]);
-    // Accounts: quota descending, rows without usage last, then by account.
+    // Accounts without tags: one group, quota descending, rows without usage last, unknown after named.
     const row = (account: string | null, actor: string, usage: any) => ({ account, actors: [actor], usage, observed_at: null });
     const sorted = logic.sortAccounts([row("b@x", "B", { windows: [w(42)] }), row(null, "A", { windows: [], spend: { used_usd: 3, limit_usd: null } }),
       row("c@x", "C", { windows: [w(93), w(35)] }), row("m@x", "M", { windows: [], spend: { used_usd: 12.4, limit_usd: 50 } }), row("a@x", "R", null)]);
     expect(sorted.map((r: any) => r.account)).toEqual(["c@x", "b@x", "m@x", "a@x", null]);
+  });
+
+  test("logic.js: accounts sort by tag group, API-key and unknown accounts last in theirs, then quota", async () => {
+    const { sortAccounts, compareAccounts, isKeyOrUnknownAccount } = await import(join(dashboard, "logic.js"));
+    const w = (used_percent: number) => ({ id: String(used_percent), label: "x", used_percent, resets_at: null, window_minutes: null });
+    const usage = (quota: number | null) => (quota === null ? null : { windows: [w(quota)] });
+    const row = (account: string | null, actor: string, quota: number | null, tags: string[]) => ({ account, actors: [actor], usage: usage(quota), observed_at: null, tags });
+    const tagsOf = (r: any) => r.tags;
+    const ids = (rows: any[]) => sortAccounts(rows, tagsOf).map((r: any) => r.actors[0]);
+    // Tag order: Claude, Codex, Gemini, whatever the quota; an account with several tags joins its first group.
+    expect(ids([row("g@x", "g", 99, ["gemini"]), row("x@x", "x", 10, ["codex"]), row("c@x", "c", 5, ["claude"]),
+      row("both@x", "both", 1, ["codex", "gemini"])])).toEqual(["c", "x", "both", "g"]);
+    // API-key and unknown accounts close their own group; with no Claude/Codex/Gemini tag they go last.
+    expect(["API key", "api-key", " API_KEY ", null, undefined, "owner@example.com", "keyless@x"].map(isKeyOrUnknownAccount))
+      .toEqual([true, true, true, true, true, false, false]);
+    expect(ids([
+      row(null, "mcp-unknown", 90, ["mcp"]), row("API key", "claude-key", 95, ["claude"]), row("m@x", "mcp-named", 10, ["mcp"]),
+      row("API key", "gemini-key", 80, ["gemini"]), row(null, "codex-unknown", 99, ["codex"]), row("c@x", "claude-a", 20, ["claude"]),
+      row("x@x", "codex-a", 1, ["codex"]), row(null, "untagged", 50, []), row("g@x", "gemini-a", null, ["gemini"]),
+    ])).toEqual(["claude-a", "claude-key", "codex-a", "codex-unknown", "gemini-a", "gemini-key", "mcp-named", "mcp-unknown", "untagged"]);
+    // Inside a group: quota highest first, no data last (in both the signed-in and the API-key part).
+    expect(ids([row("a@x", "a", 40, ["claude"]), row("b@x", "b", null, ["claude"]), row("c@x", "c", 93, ["claude"]),
+      row("d@x", "d", 0, ["claude"]), row(null, "k1", null, ["claude"]), row("API key", "k2", 12, ["claude"])])).toEqual(["c", "a", "d", "b", "k2", "k1"]);
+    // Spend against a limit counts as quota; spend without a limit is no data.
+    expect(sortAccounts([{ account: "s@x", actors: ["s"], usage: { windows: [], spend: { used_usd: 3, limit_usd: null } }, tags: ["codex"] },
+      { account: "m@x", actors: ["m"], usage: { windows: [], spend: { used_usd: 30, limit_usd: 50 } }, tags: ["codex"] }], tagsOf)
+      .map((r: any) => r.account)).toEqual(["m@x", "s@x"]);
+    // Ties: equal group and quota fall back to the name (then actor), whatever the input order...
+    const tied = [row("b@x", "b", 50, ["codex"]), row("A@x", "a", 50, ["codex"]), row(null, "z", 50, ["codex"]), row(null, "y", 50, ["codex"])];
+    const expected = ["a", "b", "y", "z"];
+    expect(ids(tied)).toEqual(expected);
+    expect(ids([...tied].reverse())).toEqual(expected);
+    // ...and entries that tie on every key keep their input order; the input is not mutated.
+    const twins = [{ ...row("t@x", "t", 7, ["gemini"]), n: 1 }, { ...row("t@x", "t", 7, ["gemini"]), n: 2 }];
+    expect(sortAccounts(twins, tagsOf).map((r: any) => r.n)).toEqual([1, 2]);
+    expect(sortAccounts([...twins].reverse(), tagsOf).map((r: any) => r.n)).toEqual([2, 1]);
+    const input = [...tied];
+    sortAccounts(input, tagsOf);
+    expect(input).toEqual(tied);
+    const key = { account: "t@x", tags: ["gemini"], quota: 7, name: "t@x", id: "t" };
+    expect(compareAccounts(key, { ...key })).toBe(0);
+    // Without a tagsOf every account is in one group (the old quota order).
+    expect(sortAccounts([row("a@x", "a", null, ["claude"]), row("b@x", "b", 5, ["gemini"])]).map((r: any) => r.actors[0])).toEqual(["b", "a"]);
   });
 
   test("logic.js: Gemini client and session identities, filter matching and counts", async () => {
@@ -674,8 +717,9 @@ describe("static UI", () => {
     expect(css).toContain('.tag-chip[data-tag="claude"] { background: var(--tag-claude-soft); color: var(--tag-claude); }');
     expect(css).toContain('.tag-chip[data-tag="codex"] { background: var(--tag-codex-soft); color: var(--tag-codex); }');
     expect(css).toMatch(/\.workers-toolbar \{[^}]*flex-wrap: wrap/);
-    // The Accounts card sorts by quota.
-    expect(app).toContain("const rows = sortAccounts(state.accounts);");
+    // The Accounts card sorts by tag (both views share the rows), then quota.
+    expect(app).toContain("const rows = sortAccounts(state.accounts, accountRowTags);");
+    expect(app).toContain("const tags = accountRowTags(row);");
   });
 
   test("accounts: card grid by default, a Cards | Table toggle kept in localStorage, three rings fit", async () => {

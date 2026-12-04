@@ -1433,10 +1433,13 @@ for (const button of document.querySelectorAll("[data-accounts-view]")) {
   });
 }
 
+/** The tags of the actors using an account, in tag order. */
+const accountRowTags = row => accountTags(row.actors.map(actor => actorTag(actor, actorStatus(actor), state.sessions.find(s => s.actor === actor) ?? null).tag));
+
 /** One account as a card: the email with its tags and actors, the rings side by side, then the time. */
 function accountCard(row) {
   const stale = row.usage && isStale(row.observed_at);
-  const tags = accountTags(row.actors.map(actor => actorTag(actor, actorStatus(actor), state.sessions.find(s => s.actor === actor) ?? null).tag));
+  const tags = accountRowTags(row);
   const label = row.account ?? "Unknown account";
   const wide = (row.usage?.windows?.length ?? 0) >= 4;
   return h("li", { class: `account-card${stale ? " stale" : ""}${wide ? " account-card-wide" : ""}` },
@@ -1457,7 +1460,7 @@ function renderAccounts() {
   for (const button of document.querySelectorAll("[data-accounts-view]")) {
     button.setAttribute("aria-pressed", String(button.dataset.accountsView === accountsView));
   }
-  const rows = sortAccounts(state.accounts);
+  const rows = sortAccounts(state.accounts, accountRowTags);
   if (!rows.length) {
     container.replaceChildren(h("p", { class: "usage-empty", text: "No usage reported yet" }));
     return;
