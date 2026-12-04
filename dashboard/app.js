@@ -5,7 +5,8 @@ import {
   ACCOUNTS_REFRESH_INTERVALS, NOTIFICATION_EVENTS, NOTIFICATION_LIMITS, NOTIFICATION_MINUTES, SEVERITY_WORDS, TAGS, actorTag, arrangeWorkers, availabilityBadge, canAssign, cardMeta, clientLabel, defaultPeer, displayName, duration as span,
   firstLine, hasResult, isStale, limitName, meterLabel, presenceText, quotaOf, resetText, resolveTheme, severity,
   accountTags, accountsRefreshChoice, accountsRefreshLabel, accountsViewChoice, createAccountsRefreshScheduler, radioMenuTarget,
-  sortAccounts, tagCounts, themeChoice, usageMeters, usageStat, workerFilter, workerSort,
+  sortAccounts, tagCounts, themeChoice, usageMeters, usageStat, WORKER_FILTERS, workerFilter, workerSort,
+  modelConfigChange, modelConfigOptions, modelConfigSelection, modelConfigStatus,
   notificationSettingsFromForm, telegramChatType, telegramCountdown, telegramErrorText, telegramFailureText, telegramPairingHref, telegramRecipientLabel,
 } from "./logic.js";
 
@@ -300,6 +301,7 @@ function fail(error) {
 // ------------------------------------------------------------------ sign-in
 
 function showSignin() {
+  resetModelConfigs();
   accountsRefreshScheduler.setHidden(true);
   leaveNotificationSettings();
   closeStream();
@@ -408,6 +410,7 @@ function openStream() {
 const refreshOverviewSoon = debounce(() => loadOverview().catch(fail), 400);
 const refreshTicketsSoon = debounce(() => loadTickets(true).catch(fail), 400);
 const refreshSessionsSoon = debounce(() => loadSessions().then(renderCurrent).catch(fail), 400);
+const refreshModelConfigsSoon = debounce(loadModelConfigs, 300);
 
 function onEvent(event) {
   markUpdated();
@@ -415,6 +418,7 @@ function onEvent(event) {
   if (state.view === "tickets") refreshTicketsSoon();
   if (event.ticket_id && event.ticket_id === state.tickets.selected) loadDetail(event.ticket_id).catch(fail);
   if (["presence", "session_reset", "session_rejected"].includes(event.kind)) refreshSessionsSoon();
+  if (event.kind === "model_config_set") refreshModelConfigsSoon();
   const filters = state.history;
   if ((!filters.kind || filters.kind === event.kind) && (!filters.actor || filters.actor === event.actor)
       && (!filters.ticket || filters.ticket === event.ticket_id) && !filters.items.some(e => e.id === event.id)) {
@@ -441,6 +445,7 @@ function onMessage(message) {
 
 function onPresence(worker) {
   markUpdated();
+  refreshModelConfigsSoon();
   if (state.overview && worker.id !== state.me.actor) {
     const index = state.overview.workers.findIndex(w => w.id === worker.id);
     if (index >= 0) state.overview.workers[index] = { ...state.overview.workers[index], ...worker };
@@ -463,6 +468,7 @@ const refreshAccountsSoon = debounce(() => loadAccounts().then(() => { if (state
 /** A usage report arrived: update the actor everywhere it shows, then the accounts. */
 function onUsage({ actor, usage }) {
   markUpdated();
+  refreshModelConfigsSoon();
   const worker = state.overview?.workers.find(w => w.id === actor);
   if (worker) worker.usage = usage;
   const conversation = state.conversations.find(c => c.peer === actor);
@@ -520,7 +526,7 @@ async function loadAccounts() {
 }
 
 async function refreshAll() {
-  await Promise.all([loadOverview(), loadSessions(), loadConversations(), loadRecent(), loadAccounts()]);
+  await Promise.all([loadOverview(), loadSessions(), loadConversations(), loadRecent(), loadAccounts(), loadModelConfigs()]);
   const tasks = [];
   if (state.view === "tickets") tasks.push(loadTickets(true));
   if (state.tickets.selected) tasks.push(loadDetail(state.tickets.selected));
@@ -566,6 +572,7 @@ function route() {
     loadNotifications();
     if ($("notification-log").open) loadNotificationLog();
   } else if (state.view === "workers") {
+    loadModelConfigs();
     loadRecent().then(renderWorkers).catch(fail);
     renderWorkers();
   } else {
@@ -1058,10 +1065,10 @@ function workerEntries() {
 
 function renderWorkerToolbar(entries) {
   const counts = tagCounts(entries);
-  $("worker-filter").replaceChildren(...[["all", "All"], ["claude", TAGS.claude], ["codex", TAGS.codex]].map(([value, label]) =>
+  $("worker-filter").replaceChildren(...WORKER_FILTERS.map(value =>
     h("button", { class: "chip", type: "button", "aria-pressed": String(workersView.filter === value),
       onClick: () => { workersView.filter = value; writeSetting(WORKER_FILTER_KEY, value); renderWorkers(); } },
-    label, h("span", { class: "count", text: counts[value] }))));
+    TAGS[value] ?? "All", h("span", { class: "count", text: counts[value] }))));
   $("worker-sort").value = workersView.sort;
 }
 
@@ -1107,8 +1114,8 @@ function accountLine(account) {
 
 /**
  * Every card has the same sections in the same order, each one line tall, so cards in a row
- * line up: header, account, status, current ticket, availability, counts, usage, session pin box,
- * actions (bottom).
+ * line up: header, account, status, current ticket, availability, model settings, counts, usage,
+ * session pin box, actions (bottom).
  */
 function workerCard(id, worker, entry = actorTag(id, worker, null)) {
   const session = state.sessions.find(s => s.actor === id) ?? null;
@@ -1138,6 +1145,7 @@ function workerCard(id, worker, entry = actorTag(id, worker, null)) {
           onClick: () => go(`#tickets/${encodeURIComponent(current)}`) })
         : "Idle")),
     availabilityStatus(worker),
+    modelConfigControls(id),
     h("ul", { class: `counts ${coordinator ? "two" : "four"}`, "aria-label": coordinator ? "Coordinator tickets" : "Recent tickets" },
       counts.map(([value, label]) => h("li", {}, h("strong", { text: value }), h("span", { text: label })))),
     usageSection(worker?.usage ?? null, 3),
@@ -1384,6 +1392,153 @@ function renderAccounts() {
     h("details", { open }, h("summary", { text: "Show as table" }), h("div", { class: "table-scroll" }, table)));
 }
 
+// ------------------------------------------------------------------ worker model settings
+
+const modelConfigs = {
+  rows: new Map(), saving: new Map(), errors: new Map(), load: null, queued: false, generation: 0, timer: null,
+  savedRevision: 0, loadedRevision: 0, loadError: "",
+};
+const modelStatusIcons = { in_sync: "✓", pending: "◔", restart: "↻", unsupported: "!", offline: "○", error: "!" };
+
+function resetModelConfigs() {
+  clearTimeout(modelConfigs.timer);
+  modelConfigs.generation++;
+  modelConfigs.load = null;
+  modelConfigs.queued = false;
+  modelConfigs.savedRevision = modelConfigs.loadedRevision = 0;
+  modelConfigs.loadError = "";
+  modelConfigs.rows.clear();
+  modelConfigs.saving.clear();
+  modelConfigs.errors.clear();
+}
+
+function loadModelConfigs() {
+  if ($("app").hidden) return;
+  clearTimeout(modelConfigs.timer);
+  if (modelConfigs.load) {
+    modelConfigs.queued = true;
+    return modelConfigs.load;
+  }
+
+  const generation = modelConfigs.generation;
+  const load = (async () => {
+    do {
+      modelConfigs.queued = false;
+      const revision = modelConfigs.savedRevision;
+      try {
+        const rows = await api("/api/model-config");
+        if (generation !== modelConfigs.generation) return;
+        modelConfigs.rows = new Map(rows.map(row => [row.actor, row]));
+        modelConfigs.loadError = "";
+        modelConfigs.loadedRevision = revision;
+      } catch (error) {
+        if (generation !== modelConfigs.generation) return;
+        modelConfigs.loadError = `Could not load model settings. ${error.message}`;
+      }
+      syncModelConfigCards();
+    } while (modelConfigs.queued);
+  })().finally(() => {
+    if (modelConfigs.load !== load) return;
+    modelConfigs.load = null;
+    const pending = [...modelConfigs.rows.values()].some(row => row.status === "pending");
+    if (!$("app").hidden && (pending || modelConfigs.savedRevision !== modelConfigs.loadedRevision)) {
+      modelConfigs.timer = setTimeout(loadModelConfigs, 1000);
+    }
+  });
+  modelConfigs.load = load;
+  return load;
+}
+
+function modelConfigField(id, field, label) {
+  return h("label", {}, label,
+    h("select", { name: field, dataset: { focusKey: field }, onChange: event => saveModelConfig(id, field, event.currentTarget) }));
+}
+
+function modelConfigControls(id) {
+  const controls = h("fieldset", { class: "model-config", "aria-label": "Model settings" },
+    h("div", { class: "model-config-fields" }, modelConfigField(id, "model", "Model"), modelConfigField(id, "effort", "Effort")),
+    h("p", { class: "model-config-status", role: "status" },
+      h("span", { class: "model-config-icon", "aria-hidden": "true" }), h("span", { "data-model-text": "" })));
+  updateModelConfig(controls, id);
+  return controls;
+}
+
+function updateModelOptions(select, options, selected, disabled) {
+  const value = selected ?? "";
+  if (!options.some(option => option.value === value)) {
+    options = [...options, { value, label: `${value} (unavailable)`, disabled: true }];
+  }
+  if (select.options.length !== options.length || options.some((option, index) => {
+    const current = select.options[index];
+    return current.value !== option.value || current.label !== option.label || current.disabled !== !!option.disabled;
+  })) {
+    select.replaceChildren(...options.map(option => h("option", { value: option.value, text: option.label, disabled: option.disabled })));
+  }
+  if (select.value !== value) select.value = value;
+  select.disabled = disabled;
+  select.title = select.selectedOptions[0]?.label ?? "";
+}
+
+function updateModelConfig(controls, id) {
+  const entry = modelConfigs.rows.get(id);
+  const saving = modelConfigs.saving.get(id);
+  const selection = saving ?? modelConfigSelection(entry);
+  const options = modelConfigOptions(entry, selection);
+  const disabled = !!saving || entry?.status === "unsupported" || options.models.length <= 1;
+  controls.setAttribute("aria-busy", String(!!saving));
+  updateModelOptions(controls.elements.namedItem("model"), options.models, selection.model, disabled);
+  updateModelOptions(controls.elements.namedItem("effort"), options.efforts, selection.effort, disabled || options.efforts.length <= 1);
+
+  const status = controls.querySelector(".model-config-status");
+  const text = status.querySelector("[data-model-text]");
+  const error = modelConfigs.errors.get(id) || (!entry && modelConfigs.loadError);
+  const kind = error ? "error" : saving ? "pending" : entry?.status ?? "";
+  const label = error || (saving ? "Saving model settings…" : modelConfigStatus(entry));
+  status.dataset.state = kind;
+  status.title = label;
+  status.querySelector(".model-config-icon").textContent = modelStatusIcons[kind] ?? "○";
+  if (text.textContent !== label) text.textContent = label;
+}
+
+function syncModelConfigCards() {
+  if (state.view !== "workers") return;
+  for (const card of $("worker-cards").querySelectorAll(".worker-card")) {
+    updateModelConfig(card.querySelector(".model-config"), card.dataset.actor);
+  }
+}
+
+async function saveModelConfig(id, field, select) {
+  const entry = modelConfigs.rows.get(id);
+  const value = select.value || null;
+  if (select.disabled || modelConfigs.saving.has(id) || modelConfigSelection(entry)[field] === value) return;
+
+  const restoreFocus = document.activeElement === select;
+  // Move focus before disabling the select so a delayed native blur cannot displace restored focus.
+  if (restoreFocus) select.blur();
+  const change = modelConfigChange(entry, field, value);
+  modelConfigs.errors.delete(id);
+  modelConfigs.saving.set(id, change);
+  syncModelConfigCards();
+  try {
+    await api(`/api/workers/${encodeURIComponent(id)}/model-config`, { method: "PUT", body: change });
+    if (modelConfigs.saving.get(id) === change) {
+      modelConfigs.savedRevision++;
+      await loadModelConfigs();
+    }
+  } catch (error) {
+    if (modelConfigs.saving.get(id) === change) modelConfigs.errors.set(id, error.message);
+  } finally {
+    if (modelConfigs.saving.get(id) === change) {
+      modelConfigs.saving.delete(id);
+      syncModelConfigCards();
+      if (restoreFocus && document.activeElement === document.body && state.view === "workers") {
+        const card = [...$("worker-cards").querySelectorAll(".worker-card")].find(card => card.dataset.actor === id);
+        card?.querySelector(`select[name="${field}"]`)?.focus({ preventScroll: true });
+      }
+    }
+  }
+}
+
 async function resetSession(actor) {
   const running = actor === state.me.actor ? null : actorStatus(actor)?.current_ticket;
   const who = name(actor);
@@ -1517,7 +1672,8 @@ function renderChat({ scroll = false } = {}) {
   accountElement.title = account ?? "No account reported";
   accountElement.replaceChildren(h("span", { class: "sr-only", text: "Account: " }), account ?? "—");
   const codex = client === "codex-worker";
-  stop.hidden = !(codex && online && status?.current_ticket);
+  const canStop = codex || client === "gemini-worker";
+  stop.hidden = !(canStop && online && status?.current_ticket);
   stop.textContent = status?.current_ticket ? `Stop turn (${status.current_ticket})` : "Stop turn";
   const mode = chatMode({ ...status, online, client });
   if (!online) {

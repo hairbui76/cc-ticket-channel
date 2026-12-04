@@ -60,7 +60,9 @@ const actors = {
   "credits-5": { online: true, client: "codex-worker", last_seen: start, account: "credits@example.com", outOfCredits: true },
   "quota-6": { online: true, client: "claude-channel", last_seen: start, account: "quota@example.com" },
   "fable-7": { online: true, client: "claude-channel", last_seen: start, account: "fable@example.com" },
+  "worker1-gemini": { online: true, client: "gemini-worker", last_seen: start, account: "gemini@example.com" },
 };
+const CLIENT_SESSION_KINDS = { "codex-worker": "codex", "claude-channel": "channel", "gemini-worker": "gemini", mcp: "mcp" };
 const workerIds = Object.keys(actors).filter(id => id !== coordinatorId);
 const pins = new Map([
   [coordinatorId, { session: "mcp:static", kind: "mcp", pinned_at: start - 3 * 24 * HOUR, last_seen_at: start - 2 * MINUTE }],
@@ -72,6 +74,7 @@ const pins = new Map([
   ["credits-5", { session: randomUUID(), kind: "codex", pinned_at: start, last_seen_at: start }],
   ["quota-6", { session: randomUUID(), kind: "channel", pinned_at: start, last_seen_at: start }],
   ["fable-7", { session: randomUUID(), kind: "channel", pinned_at: start, last_seen_at: start }],
+  ["worker1-gemini", { session: randomUUID(), kind: "gemini", pinned_at: start, last_seen_at: start }],
 ]);
 // Usage reports (POST /v1/usage, spec section 8): the latest per actor, and samples for charts.
 const ago = ms => iso(start - ms);
@@ -463,18 +466,18 @@ function stop(worker, { ticket_id }) {
   if (!ticket || ticket.worker !== worker || ticket.status !== "running") {
     throw new HttpError(409, "That ticket is not running on this worker");
   }
-  const codex = actors[worker].online && actors[worker].client === "codex-worker";
-  if (!codex) say(worker, "operator", "chat", `Operator asks you to stop work on ${ticket.id}`, ticket.id);
+  const canStop = actors[worker].online && ["codex-worker", "gemini-worker"].includes(actors[worker].client);
+  if (!canStop) say(worker, "operator", "chat", `Operator asks you to stop work on ${ticket.id}`, ticket.id);
   record("stop", "operator", ticket.id, { worker });
   say(coordinatorId, "operator", "note", `Operator stopped ${worker} on ${ticket.id}`, ticket.id);
-  if (codex && simulate) {
+  if (canStop && simulate) {
     setTimeout(() => {
       if (ticket.status !== "running") return;
       finish(ticket, "failed", "Stopped by operator");
       say(worker, worker, "chat", `Stopped ticket ${ticket.id}: the turn was interrupted and the ticket reported as failed.`, ticket.id);
     }, 1000).unref();
   }
-  return { ok: true, delivered: codex ? "stop" : "message" };
+  return { ok: true, delivered: canStop ? "stop" : "message" };
 }
 
 const RESET_RESULT = "Session reset by operator: the session that claimed this ticket was replaced. "
@@ -505,7 +508,7 @@ function resetSession(actor) {
     // writes no presence row, a watcher's connect does.
     setTimeout(() => {
       const mcp = pin?.kind === "mcp";
-      pins.set(actor, { session: mcp ? "mcp:static" : randomUUID(), kind: mcp ? "mcp" : actors[actor].client === "claude-channel" ? "channel" : "codex",
+      pins.set(actor, { session: mcp ? "mcp:static" : randomUUID(), kind: mcp ? "mcp" : CLIENT_SESSION_KINDS[actors[actor].client],
         pinned_at: Date.now(), last_seen_at: Date.now(), account: mcp ? null : actors[actor].account });
       if (!mcp) {
         actors[actor].online = true;
@@ -513,6 +516,7 @@ function resetSession(actor) {
         record("presence", actor, null, { worker: actor, online: true, client: actors[actor].client });
       }
       emitPresence(actor);
+      scheduleModelApply(actor);
     }, 3000).unref();
   }
   return { ok: true, actor, failed_tickets: failedTickets };
@@ -777,6 +781,82 @@ async function notificationApi(request, response, { pathname: path, searchParams
   throw new HttpError(404, "Not found");
 }
 
+// ---------------------------------------------------------------- worker model settings
+
+const codexModels = [
+  { id: "gpt-5.4", label: "GPT-5.4", efforts: ["minimal", "low", "medium", "high"], default_effort: "medium" },
+  { id: "gpt-5.3-codex", label: "GPT-5.3-Codex", efforts: ["minimal", "low", "medium", "high"], default_effort: "medium" },
+];
+const claudeModels = ["Sonnet", "Opus", "Haiku"].map(label =>
+  ({ id: label.toLowerCase(), label, efforts: ["low", "medium", "high"], default_effort: "medium" }));
+const geminiModels = [
+  { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", efforts: [], default_effort: null },
+  { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", efforts: [], default_effort: null },
+];
+const modelReports = new Map();
+for (const [actor, models, model, effort, applies] of [
+  [coordinatorId, claudeModels, "opus", "high", "restart"],
+  ["B", codexModels, "gpt-5.4", "medium", "next_turn"],
+  ["C", claudeModels, "sonnet", "medium", "restart"],
+  ["docs-3", claudeModels, "sonnet", "low", "restart"],
+  ["worker1-gemini", geminiModels, "gemini-2.5-pro", null, "live"],
+]) {
+  const current = { model, effort };
+  const observed = iso(actors[actor].last_seen);
+  modelReports.set(actor, { defaults: current, reported: {
+    current, models, applies, applied_request_id: null, observed_at: observed, received_at: observed,
+  } });
+}
+const desiredModels = new Map();
+
+function modelConfigView(actor) {
+  const reported = modelReports.get(actor)?.reported ?? null;
+  const saved = desiredModels.get(actor);
+  let status = "in_sync";
+  if (!presence(actor).online) status = "offline";
+  else if (!reported) status = "unsupported";
+  else if (saved) {
+    // A report acknowledges the effective default as well as any concrete override.
+    if (reported.applied_request_id !== saved.request) status = "pending";
+    else if (reported.applies === "restart") status = "restart";
+  }
+  return {
+    actor, kind: pins.get(actor)?.kind ?? CLIENT_SESSION_KINDS[actors[actor].client] ?? null,
+    desired: saved?.desired ?? null, reported, status,
+  };
+}
+
+function scheduleModelApply(actor) {
+  const saved = desiredModels.get(actor);
+  const report = modelReports.get(actor);
+  if (!saved || !report || !presence(actor).online || report.reported.applied_request_id === saved.request) return;
+  setTimeout(() => {
+    if (desiredModels.get(actor) !== saved || !presence(actor).online) return;
+    const { model, effort } = saved.desired;
+    const selected = report.reported.models.find(option => option.id === model);
+    const at = iso(Date.now());
+    report.reported = {
+      ...report.reported,
+      current: { model: model ?? report.defaults.model, effort: effort ?? (selected ? selected.default_effort : report.defaults.effort) },
+      applied_request_id: saved.request, observed_at: at, received_at: at,
+    };
+  }, 2000).unref();
+}
+
+function setMockModelConfig(actor, { model, effort }) {
+  if (!Object.hasOwn(actors, actor)) throw new HttpError(404, "Unknown actor");
+  const report = modelReports.get(actor)?.reported;
+  if (!report) throw new HttpError(409, "worker has not reported its models");
+  const selected = report.models.find(option => option.id === model);
+  if (model !== null && !selected) throw new HttpError(400, "Unknown model for this worker");
+  if (effort !== null && !selected?.efforts.includes(effort)) throw new HttpError(400, "Unsupported effort for this model");
+
+  desiredModels.set(actor, { desired: { model, effort, updated_at: iso(Date.now()) }, request: randomUUID() });
+  record("model_config_set", "operator", null, { actor, model, effort, by: "operator" });
+  scheduleModelApply(actor);
+  return modelConfigView(actor);
+}
+
 async function api(request, response, url) {
   const { pathname: path, searchParams: query } = url;
   const method = request.method;
@@ -803,6 +883,7 @@ async function api(request, response, url) {
   }
   if (path === "/api/notifications" || path.startsWith("/api/notifications/")) return notificationApi(request, response, url);
   if (path === "/api/me" && method === "GET") return send(response, 200, { actor: coordinatorId, label: coordinatorLabel });
+  if (path === "/api/model-config" && method === "GET") return send(response, 200, Object.keys(actors).map(modelConfigView));
   if (path === "/api/overview" && method === "GET") return send(response, 200, overview());
   if (path === "/api/tickets" && method === "GET") return send(response, 200, listTickets(query));
   if (path === "/api/tickets" && method === "POST") return send(response, 200, ticketView(assign(await readJson(request))));
@@ -820,6 +901,8 @@ async function api(request, response, url) {
   if (path === "/api/conversations" && method === "GET") return send(response, 200, conversations());
   if (path === "/api/messages" && method === "GET") return send(response, 200, listMessages(query));
   if (path === "/api/messages" && method === "POST") return send(response, 200, postMessage(await readJson(request)));
+  match = path.match(/^\/api\/workers\/([^/]+)\/model-config$/);
+  if (match && method === "PUT") return send(response, 200, setMockModelConfig(decodeURIComponent(match[1]), await readJson(request)));
   match = path.match(/^\/api\/workers\/([^/]+)\/stop$/);
   if (match && method === "POST") return send(response, 200, stop(decodeURIComponent(match[1]), await readJson(request)));
   match = path.match(/^\/api\/actors\/([^/]+)\/reset-session$/);
