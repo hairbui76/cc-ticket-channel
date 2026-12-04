@@ -4,7 +4,7 @@
 import {
   SEVERITY_WORDS, TAGS, actorTag, arrangeWorkers, availabilityBadge, canAssign, cardMeta, clientLabel, defaultPeer, displayName, duration as span,
   firstLine, hasResult, isStale, limitName, meterLabel, presenceText, quotaOf, resetText, resolveTheme, severity,
-  accountTags, accountsViewChoice, sortAccounts, tagCounts, themeChoice, usageMeters, usageStat, workerFilter, workerSort,
+  accountTags, accountsViewChoice, sortAccounts, tagCounts, themeChoice, themeMenuTarget, usageMeters, usageStat, workerFilter, workerSort,
 } from "./logic.js";
 
 const $ = id => document.getElementById(id);
@@ -122,7 +122,10 @@ function setCoordinator(info) {
 
 const THEME_KEY = "tc-theme";
 const prefersDark = window.matchMedia("(prefers-color-scheme: dark)");
-const themeButtons = [...document.querySelectorAll("[data-theme-choice]")];
+const themeToggle = $("theme-toggle");
+const themeMenu = $("theme-menu");
+const themeItems = [...themeMenu.querySelectorAll("[data-theme-choice]")];
+const themeItem = choice => themeItems.find(item => item.dataset.themeChoice === choice);
 
 function storedTheme() {
   try { return themeChoice(localStorage.getItem(THEME_KEY)); } catch { return "light"; }
@@ -132,19 +135,77 @@ let theme = storedTheme();
 
 function applyTheme() {
   document.documentElement.dataset.theme = resolveTheme(theme, prefersDark.matches);
-  for (const button of themeButtons) button.setAttribute("aria-pressed", String(button.dataset.themeChoice === theme));
+  const selected = themeItem(theme);
+  const label = `Theme: ${selected.querySelector(".theme-label").textContent}`;
+  themeToggle.setAttribute("aria-label", label);
+  themeToggle.title = label;
+  themeToggle.replaceChildren(selected.querySelector("svg").cloneNode(true));
+  for (const item of themeItems) item.setAttribute("aria-checked", String(item.dataset.themeChoice === theme));
 }
 
-for (const button of themeButtons) {
-  button.addEventListener("click", () => {
-    theme = themeChoice(button.dataset.themeChoice);
+function openThemeMenu(item = themeItem(theme)) {
+  themeMenu.hidden = false;
+  themeToggle.setAttribute("aria-expanded", "true");
+  item.focus({ preventScroll: true });
+}
+
+function closeThemeMenu(returnFocus = false) {
+  if (themeMenu.hidden) return;
+  themeMenu.hidden = true;
+  themeToggle.setAttribute("aria-expanded", "false");
+  if (returnFocus) themeToggle.focus({ preventScroll: true });
+}
+
+// Native button activation handles Enter and Space on the trigger and on the items.
+themeToggle.addEventListener("click", () => {
+  if (themeMenu.hidden) openThemeMenu();
+  else closeThemeMenu(true);
+});
+themeToggle.addEventListener("keydown", event => {
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+  event.preventDefault();
+  openThemeMenu(event.key === "ArrowUp" ? themeItems.at(-1) : themeItem(theme));
+});
+
+themeMenu.addEventListener("keydown", event => {
+  if (event.key === "Tab") {
+    // Resume native tab navigation from the trigger when this menu closes.
+    closeThemeMenu(true);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    closeThemeMenu(true);
+  } else {
+    const next = themeMenuTarget(event.target.dataset.themeChoice, event.key);
+    if (next) {
+      event.preventDefault();
+      themeItem(next).focus({ preventScroll: true });
+    }
+  }
+});
+for (const item of themeItems) {
+  item.addEventListener("click", () => {
+    theme = themeChoice(item.dataset.themeChoice);
     try { localStorage.setItem(THEME_KEY, theme); } catch { /* not persisted */ }
     applyTheme();
+    closeThemeMenu(true);
   });
 }
+
+document.addEventListener("click", event => {
+  if (!themeToggle.parentElement.contains(event.target)) closeThemeMenu();
+});
+const closeThemeOnViewportChange = () => closeThemeMenu(themeMenu.contains(document.activeElement));
+window.addEventListener("resize", closeThemeOnViewportChange);
+window.addEventListener("scroll", closeThemeOnViewportChange, { passive: true });
+
 // "System" follows the OS setting live; another tab's choice applies here too.
 prefersDark.addEventListener("change", () => { if (theme === "system") applyTheme(); });
-window.addEventListener("storage", event => { if (event.key === THEME_KEY) { theme = storedTheme(); applyTheme(); } });
+window.addEventListener("storage", event => {
+  if (event.key === THEME_KEY || event.key === null) {
+    theme = storedTheme();
+    applyTheme();
+  }
+});
 applyTheme();
 
 let toastTimer;

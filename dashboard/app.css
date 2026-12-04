@@ -159,17 +159,38 @@ label { font-weight: 550; font-size: 0.9rem; }
 .topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 14px 0 10px; overflow: visible; }
 .brand { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; }
 .brand-name { font-weight: 700; font-size: 1.1rem; }
-.topbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.actor-chip { color: var(--ink-2); font-size: 0.9rem; padding: 0 6px; }
+.topbar-actions {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px;
+  min-width: 0; margin-inline-start: auto;
+}
+.actor-chip { color: var(--ink-2); font-size: 0.9rem; padding: 0 6px; overflow-wrap: anywhere; }
 .actor-chip strong { color: var(--ink); }
-.theme-switch, .segmented { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 8px; padding: 2px; gap: 2px; background: var(--surface); }
-.theme-option, .segmented-option {
+.segmented { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 8px; padding: 2px; gap: 2px; background: var(--surface); }
+.segmented-option {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 30px; min-width: 32px;
   padding: 3px 9px; border: 0; border-radius: 6px; background: transparent; color: var(--ink-2); font: inherit;
   font-size: 0.86rem; font-weight: 550; cursor: pointer;
 }
-.theme-option:hover, .segmented-option:hover { background: var(--surface-2); color: var(--ink); }
-.theme-option[aria-pressed="true"], .segmented-option[aria-pressed="true"] { background: var(--accent-soft); color: var(--ink); box-shadow: inset 0 0 0 1px var(--accent); }
+.segmented-option:hover { background: var(--surface-2); color: var(--ink); }
+.segmented-option[aria-pressed="true"] { background: var(--accent-soft); color: var(--ink); box-shadow: inset 0 0 0 1px var(--accent); }
+.theme-control { position: relative; flex: none; }
+.theme-toggle { inline-size: 36px; min-block-size: 36px; padding: 0; }
+.theme-toggle[aria-expanded="true"] { background: var(--surface-2); }
+.theme-menu {
+  position: absolute; z-index: 5; inset-block-start: calc(100% + 6px); inset-inline-end: 0;
+  inline-size: min(11rem, calc(100vw - 20px)); padding: 4px; border: 1px solid var(--line-strong);
+  border-radius: 8px; background: var(--surface); box-shadow: var(--shadow);
+}
+.theme-item {
+  display: grid; grid-template-columns: 16px minmax(0, 1fr) 16px; align-items: center; gap: 8px;
+  width: 100%; min-height: 36px; padding: 6px 10px; border: 0; border-radius: 5px;
+  background: var(--surface); color: var(--ink); font: inherit; font-size: 0.9rem; text-align: start; cursor: pointer;
+}
+.theme-item:hover, .theme-item:focus-visible { background: var(--surface-2); }
+.theme-item:focus-visible { outline-offset: -2px; }
+.theme-item[aria-checked="true"] { background: var(--accent-soft); }
+.theme-check { visibility: hidden; font-weight: 700; text-align: center; }
+.theme-item[aria-checked="true"] .theme-check { visibility: visible; }
 /* A card's title row with a control at its right (the Accounts Cards | Table toggle). */
 .section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
 .card > .section-head h3 { margin: 0; }
@@ -542,8 +563,7 @@ dialog p { margin: 0; }
   .hide-narrow { display: none; }
   .label-wide { display: none; }
   .actor-chip { display: none; }
-  .topbar-actions .button { padding: 6px 10px; }
-  .theme-option { padding: 3px 7px; }
+  .topbar-actions .button:not(.theme-toggle) { padding: 6px 10px; }
   .chat { grid-template-columns: minmax(0, 1fr); }
   .chat.has-peer .conversations { display: none; }
   .chat:not(.has-peer) .thread { display: none; }

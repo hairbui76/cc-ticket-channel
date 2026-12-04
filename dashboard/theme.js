@@ -1,5 +1,5 @@
 // Applies the stored theme before the first paint (a classic script, so it runs before the body
-// renders). app.js owns the Light / Dark / System control; keep this in step with themeChoice and
+// renders). app.js owns the theme menu; keep this in step with themeChoice and
 // resolveTheme in logic.js. No stored choice means light.
 (() => {
   let choice = "light";
