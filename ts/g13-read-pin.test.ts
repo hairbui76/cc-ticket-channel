@@ -1,17 +1,19 @@
-// Goal 13, read pin ticket 1 (docs/design/g13-read-pin.md, option A): on a cache miss (a /v1
-// session after a restart, /mcp after its touch window) a pin row that already names the session is
-// read on the pool, so reads neither wait for nor fail on a full or blocked write queue. New pins
-// and conflicts still pin through the queue; a reset or release racing the read fills nothing.
-// T1-T6 of the design's test plan (T7 is the existing suites). Its own database.
+// Goal 13, read pin ticket 1 (docs/design/g13-read-pin.md, option A, as narrowed in round 1): on a
+// cache miss (a /v1 session after a restart, /mcp after its touch window) a PURE READ whose pin row
+// already names the session is admitted by a read on the pool, so reads neither wait for nor fail
+// on a full or blocked write queue. The check admits that one request only; the queued pin it would
+// have run is started in the background. Writes, WebSocket upgrades and Code Mode take the queued
+// pin (409, 503) as before. T1-T7 of the design's test plan, R1-R5 for the round 1 findings. Its own
+// database.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth, type Identity, RequestError, provision } from "./auth";
-import { Broker } from "./core";
+import { Broker, pinAccessMcp, pinAccessV1 } from "./core";
 import { connect, migrate, type Sql } from "./db";
 import { handleMcp } from "./mcp";
-import { createTestDatabase, dropTestDatabase } from "./testing";
+import { createTestDatabase, dropTestDatabase, startBroker } from "./testing";
 import { WriteQueue, WriteQueueBlocked, WriteQueueFull } from "./write-queue";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-g13-pin-"));
@@ -75,7 +77,7 @@ function mcpRequest(method: string, params: Record<string, unknown> = {}) {
 }
 
 describe("g13 read pin: a cold pin check on the pool", () => {
-  test("T1: after a restart, a pinned /v1 session reads on a full queue without a queued pin; its write still gets 503", async () => {
+  test("T1: after a restart, a pinned /v1 session's reads are admitted on a full queue (nothing cached); its writes get 503", async () => {
     const ticket = fresh("t1");
     await new Broker(sql, auth).dispatch(A, "assign_task", { id: ticket, worker: "B", body: ticket, force: true });
     const sessionB = await pinFresh("B");
@@ -87,24 +89,22 @@ describe("g13 read pin: a cold pin check on the pool", () => {
     const blocked = fillQueue(queue);
     expect(await isFull(queue)).toBe(true);
     try {
-      await broker.pin("B", sessionB, "channel");
-      expect(cached(broker, "B")).toBe(sessionB);
-      expect(broker.presenceSeq("B")).toBe(seq + 1);
+      await broker.pin("B", sessionB, "channel", "read");
+      expect(cached(broker, "B")).toBeUndefined();
+      expect(broker.presenceSeq("B")).toBe(seq);
       const list = await broker.dispatch({ actor: "B" }, "list_tasks", { limit: 5 }, sessionB) as any;
       expect(Array.isArray(list.tasks)).toBe(true);
+      await broker.pin("B", sessionB, "channel", "read");
       const got = await broker.dispatch({ actor: "B" }, "get_task", { id: ticket }, sessionB) as any;
       expect(JSON.stringify(got)).toContain(ticket);
-      await broker.pin("A", sessionA, "channel");
+      await broker.pin("A", sessionA, "channel", "read");
       const workers = await broker.dispatch(A, "list_workers", {}, sessionA) as any;
       expect(JSON.stringify(workers)).toContain("\"B\"");
-      // The hot path afterwards queues nothing either.
-      await broker.pin("B", sessionB, "channel");
-      expect(broker.presenceSeq("B")).toBe(seq + 2);
-      // A write still needs the queue.
-      await broker.pin("B", sessionB, "channel");
-      const write = await outcome(broker.dispatch({ actor: "B" }, "claim_task", { id: ticket }, sessionB));
+      // A write (or a WebSocket upgrade) takes the queued pin: 503.
+      const write = await outcome(broker.pin("B", sessionB, "channel"));
       expect(write.status).toBe(503);
       expect(write.error).toBeInstanceOf(WriteQueueFull);
+      expect(cached(broker, "B")).toBeUndefined();
     } finally {
       blocked.release();
       await blocked.done;
@@ -112,32 +112,37 @@ describe("g13 read pin: a cold pin check on the pool", () => {
     expect(pins(queue)).toBe(before);
   });
 
-  test("T1: last_seen_at is touched in the background once the queue is free (the refused touch is ignored)", async () => {
+  test("T1: an admitted cold read starts the queued pin in the background; it fills the cache once it commits, a refusal is ignored", async () => {
     const session = await pinFresh("C");
     await sql`UPDATE actor_sessions SET last_seen_at=now() - interval '1 hour' WHERE actor='C'`;
     const first = await lastSeen("C");
-    // Free queue: the cold check starts the touch at once.
+    // Free queue: the queued pin runs at once, after the read was admitted.
     const queue = new WriteQueue(sql, { limit: 1 });
-    const broker = new Broker(sql, auth, undefined, { queue, pinTouchMs: 150 });
-    await broker.pin("C", session, "channel");
-    await until(async () => (await lastSeen("C")) > first, "the background touch");
-    expect(queue.stats().labels.pin_touch.count).toBe(1);
-    expect(pins(queue)).toBe(0);
+    const broker = new Broker(sql, auth, undefined, { queue });
+    await broker.pin("C", session, "channel", "read");
+    await until(async () => (await lastSeen("C")) > first, "the background pin");
+    await until(() => cached(broker, "C") === session, "the cache filled by the queued pin");
+    expect(pins(queue)).toBe(1);
     expect((await broker.worker("C")).last_seen).toBe(new Date(await lastSeen("C")).toISOString());
-    // Full queue on another fresh broker: the touch is refused, the request is not.
+    // The hot path afterwards: nothing queued but the coalesced touch.
+    await broker.pin("C", session, "channel");
+    expect(pins(queue)).toBe(1);
+    // Full queue on another fresh broker: the background pin is refused, the read is not.
     await sql`UPDATE actor_sessions SET last_seen_at=now() - interval '1 hour' WHERE actor='C'`;
     const stale = await lastSeen("C");
     const queue2 = new WriteQueue(sql, { limit: 1 });
-    const broker2 = new Broker(sql, auth, undefined, { queue: queue2, pinTouchMs: 150 });
+    const broker2 = new Broker(sql, auth, undefined, { queue: queue2 });
     const blocked = fillQueue(queue2);
-    await broker2.pin("C", session, "channel");
+    await broker2.pin("C", session, "channel", "read");
     blocked.release();
     await blocked.done;
     expect(await lastSeen("C")).toBe(stale);
-    await Bun.sleep(200);
-    await broker2.pin("C", session, "channel");
-    await until(async () => (await lastSeen("C")) > stale, "the next touch after the interval");
-    expect(pins(queue2)).toBe(0);
+    expect(cached(broker2, "C")).toBeUndefined();
+    // The next read tries again.
+    await broker2.pin("C", session, "channel", "read");
+    await until(async () => (await lastSeen("C")) > stale, "the next background pin");
+    await until(() => cached(broker2, "C") === session, "the cache filled");
+    expect(pins(queue2)).toBe(1);
   });
 
   test("T2: a blocked queue (WriteQueueBlocked) does not fail a cold read", async () => {
@@ -148,66 +153,67 @@ describe("g13 read pin: a cold pin check on the pool", () => {
     const refused: string[] = [];
     queue.run = ((label: string) => { refused.push(label); return Promise.reject(new WriteQueueBlocked()); }) as typeof queue.run;
     try {
-      await broker.pin("D", session, "channel");
+      await broker.pin("D", session, "channel", "read");
       const list = await broker.dispatch({ actor: "D" }, "list_tasks", { limit: 1 }, session) as any;
       expect(Array.isArray(list.tasks)).toBe(true);
-      const write = await outcome(broker.dispatch({ actor: "D" }, "claim_task", { id: fresh("none") }, session));
+      const write = await outcome(broker.pin("D", session, "channel"));
       expect(write.error).toBeInstanceOf(WriteQueueBlocked);
-      // A new session still meets the queue (and its 503).
-      const other = await outcome(broker.pin("D", crypto.randomUUID(), "channel"));
+      // A new session's read still meets the queue (and its 503).
+      const other = await outcome(broker.pin("D", crypto.randomUUID(), "channel", "read"));
       expect(other.error).toBeInstanceOf(WriteQueueBlocked);
     } finally {
       queue.run = run as typeof queue.run;
     }
-    expect(refused.filter(label => label === "pin_touch")).toHaveLength(1);
-    expect(refused.filter(label => label !== "pin_touch")).toEqual(["claim_task", "pin"]);
+    // The background pin of the admitted read, the write's pin, the new session's pin.
+    expect(refused).toEqual(["pin", "pin", "pin"]);
   });
 
-  test("T3: /mcp after its touch window answers on a full queue; last_seen_at catches up once the queue is free", async () => {
+  test("T3: /mcp after its touch window: reads are answered on a full queue without moving the window; last_seen_at catches up after", async () => {
     await sql`DELETE FROM actor_sessions WHERE actor='A'`;
     const queue = new WriteQueue(sql, { limit: 1 });
     const broker = new Broker(sql, auth, undefined, { queue, mcpTouchMs: 100 });
     await broker.pin("A", "mcp:static", "mcp");
     expect(pins(queue)).toBe(1);
     const first = await lastSeen("A");
+    const window = (broker as any).mcpSeen.get("A");
     await Bun.sleep(150);
     const identity: Identity = { actor: "A", session: "mcp:static" };
     const dispatch = (who: Identity, op: string, args: unknown) => broker.dispatch(who, op, args);
     const blocked = fillQueue(queue);
     try {
-      await broker.pin("A", "mcp:static", "mcp");
+      await broker.pin("A", "mcp:static", "mcp", "read");
       const tools = await (await handleMcp(mcpRequest("tools/list"), identity, dispatch, {})).json() as any;
       expect(tools.result.tools.some((t: any) => t.name === "list_workers")).toBe(true);
+      await broker.pin("A", "mcp:static", "mcp", "read");
       const call = await (await handleMcp(mcpRequest("tools/call", { name: "list_workers", arguments: {} }), identity, dispatch, {})).json() as any;
       expect(call.result.isError).toBeUndefined();
       expect(call.result.content[0].text).toContain("\"B\"");
-      // Within the new window: nothing at all.
-      await broker.pin("A", "mcp:static", "mcp");
-      expect(await lastSeen("A")).toBe(first);
+      expect((broker as any).mcpSeen.get("A")).toBe(window);
+      expect((await outcome(broker.pin("A", "mcp:static", "mcp"))).error).toBeInstanceOf(WriteQueueFull);
     } finally {
       blocked.release();
       await blocked.done;
     }
     expect(pins(queue)).toBe(1);
     expect(await lastSeen("A")).toBe(first);
-    // Once the queue is free, the next request after the window touches last_seen_at.
-    await Bun.sleep(150);
-    await broker.pin("A", "mcp:static", "mcp");
-    await until(async () => (await lastSeen("A")) > first, "the /mcp touch lands");
-    expect(pins(queue)).toBe(1);
-    expect((await broker.sessions()).find(s => s.actor === "A")).toBeDefined();
+    // Once the queue is free, the next read's background pin refreshes last_seen_at and the window.
+    await broker.pin("A", "mcp:static", "mcp", "read");
+    await until(async () => (await lastSeen("A")) > first, "the /mcp background pin lands");
+    expect(pins(queue)).toBe(2);
+    expect((broker as any).mcpSeen.get("A")).not.toBe(window);
     await sql`DELETE FROM actor_sessions WHERE actor='A'`;
   });
 
-  test("T3: a cold /mcp check after a restart (no in-memory window at all)", async () => {
+  test("T3: a cold /mcp read after a restart (no in-memory window at all)", async () => {
     await sql`DELETE FROM actor_sessions WHERE actor='A'`;
     await new Broker(sql, auth).pin("A", "mcp:static", "mcp");
     const queue = new WriteQueue(sql, { limit: 1 });
     const broker = new Broker(sql, auth, undefined, { queue });
     const blocked = fillQueue(queue);
     try {
-      await broker.pin("A", "mcp:static", "mcp");
+      await broker.pin("A", "mcp:static", "mcp", "read");
       expect((await broker.dispatch(A, "list_workers", {}) as any)).toBeDefined();
+      expect((broker as any).mcpSeen.get("A")).toBeUndefined();
     } finally {
       blocked.release();
       await blocked.done;
@@ -216,7 +222,7 @@ describe("g13 read pin: a cold pin check on the pool", () => {
     await sql`DELETE FROM actor_sessions WHERE actor='A'`;
   });
 
-  test("T4: a reset that commits while a cold check is in flight: the check fills nothing; the next request pins through the queue", async () => {
+  test("T4: a reset that commits while a cold check is in flight: that read is admitted, nothing is cached, a write gets 503 or pins through the queue", async () => {
     const session = await pinFresh("E");
     const queue = new WriteQueue(sql, { limit: 1 });
     const broker = new Broker(sql, auth, undefined, { queue });
@@ -224,72 +230,65 @@ describe("g13 read pin: a cold pin check on the pool", () => {
     const inHook = new Promise<void>(resolve => { entered = resolve; });
     const resumed = new Promise<void>(resolve => { resume = resolve; });
     broker.coldPinHook = async () => { broker.coldPinHook = undefined; entered(); await resumed; };
-    const pinning = outcome(broker.pin("E", session, "channel"));
+    const reading = outcome(broker.pin("E", session, "channel", "read"));
     await inHook; // The check read the row (this session's), and waits.
     await broker.resetSession("E");
     expect(await sql`SELECT 1 FROM actor_sessions WHERE actor='E'`).toHaveLength(0);
-    // With a full queue, a fill would show as success; the request instead falls back to the queued pin.
     const blocked = fillQueue(queue);
     resume();
-    const result = await pinning;
+    expect((await reading).status).toBe(200);
+    expect(cached(broker, "E")).toBeUndefined();
+    // The read's own pin check (a /v1 read) sees the reset.
+    const read = await outcome(broker.dispatch({ actor: "E" }, "list_tasks", { limit: 1 }, session));
+    expect([read.status, read.message]).toEqual([409, "session ended"]);
+    const write = await outcome(broker.pin("E", session, "channel"));
+    expect(write.error).toBeInstanceOf(WriteQueueFull);
     blocked.release();
     await blocked.done;
-    expect(result.error).toBeInstanceOf(WriteQueueFull);
-    expect(cached(broker, "E")).toBeUndefined();
-    // The next request of the session goes through the queued pin.
     const before = pins(queue);
     await broker.pin("E", session, "channel");
     expect(pins(queue)).toBe(before + 1);
     expect(cached(broker, "E")).toBe(session);
   });
 
-  test("T4: a check that fills just before the reset's commit is undone by the reset", async () => {
+  test("T4: a read while a reset is queued but not committed: admitted, fills nothing; the reset still clears the pin", async () => {
     const session = await pinFresh("E");
-    const queue = new WriteQueue(sql, { limit: 1 });
+    const queue = new WriteQueue(sql, { limit: 10 });
     const broker = new Broker(sql, auth, undefined, { queue });
     let resume!: () => void;
     const resumed = new Promise<void>(resolve => { resume = resolve; });
-    // Hold the reset's job until the check has filled the cache.
     const gate = queue.run("blocker", "test", async () => { await resumed; });
     const resetting = broker.resetSession("E");
-    await broker.pin("E", session, "channel");
-    expect(cached(broker, "E")).toBe(session);
+    await broker.pin("E", session, "channel", "read");
+    expect(cached(broker, "E")).toBeUndefined();
     resume();
     await gate;
     await resetting;
-    expect(cached(broker, "E")).toBeUndefined();
-    const before = pins(queue);
-    await broker.pin("E", session, "channel");
-    expect(pins(queue)).toBe(before + 1);
+    // The background pin ran after the reset (queue order): with no pin left, it pinned the session
+    // again, as that request's queued pin would have.
+    await until(() => cached(broker, "E") === session, "the background pin after the reset");
+    expect((await sql`SELECT session_id FROM actor_sessions WHERE actor='E'`)[0].session_id).toBe(session);
   });
 
-  test("T4: a release that commits while a cold check is in flight: the check fills nothing; the session gets 409", async () => {
+  test("T4: a release that commits while a cold check is in flight: the read's own check and the next request get 409", async () => {
     const session = await pinFresh("F");
     const queue = new WriteQueue(sql, { limit: 1 });
     const broker = new Broker(sql, auth, undefined, { queue });
-    const releaser = new Broker(sql, auth);
     let entered!: () => void, resume!: () => void;
     const inHook = new Promise<void>(resolve => { entered = resolve; });
     const resumed = new Promise<void>(resolve => { resume = resolve; });
     broker.coldPinHook = async () => { broker.coldPinHook = undefined; entered(); await resumed; };
-    const pinning = outcome(broker.pin("F", session, "channel"));
+    const reading = outcome(broker.pin("F", session, "channel", "read"));
     await inHook;
-    // The release is committed by this very broker (the epoch) ...
     await broker.releaseSession("F", session, "crash");
     resume();
-    const result = await pinning;
-    expect(result.status).toBe(409);
-    expect(result.message).toBe("session ended");
-    expect(cached(broker, "F")).toBeUndefined();
-    const next = await outcome(broker.pin("F", session, "channel"));
-    expect([next.status, next.message]).toEqual([409, "session ended"]);
-    // ... and a release committed by another process meets the read's own pin check.
-    const other = await pinFresh("F");
-    await broker.pin("F", other, "channel");
-    expect(cached(broker, "F")).toBe(other);
-    await releaser.releaseSession("F", other, "crash");
-    const read = await outcome(broker.dispatch({ actor: "F" }, "list_tasks", { limit: 1 }, other));
+    expect((await reading).status).toBe(200);
+    const read = await outcome(broker.dispatch({ actor: "F" }, "list_tasks", { limit: 1 }, session));
     expect([read.status, read.message]).toEqual([409, "session ended"]);
+    expect(cached(broker, "F")).toBeUndefined();
+    const next = await outcome(broker.pin("F", session, "channel", "read"));
+    expect([next.status, next.message]).toEqual([409, "session ended"]);
+    expect(cached(broker, "F")).toBeUndefined();
   });
 
   test("T5: no row, another session's row, a released session: the queued pin decides (503 on a full queue, never a silent success)", async () => {
@@ -300,25 +299,25 @@ describe("g13 read pin: a cold pin check on the pool", () => {
     const owner = crypto.randomUUID(), intruder = crypto.randomUUID();
     // Full queue first.
     let blocked = fillQueue(queue);
-    const none = await outcome(broker.pin("B", owner, "channel"));
+    const none = await outcome(broker.pin("B", owner, "channel", "read"));
     expect(none.error).toBeInstanceOf(WriteQueueFull);
     blocked.release();
     await blocked.done;
     expect(await sql`SELECT 1 FROM actor_sessions WHERE actor='B'`).toHaveLength(0);
     // Free queue: no row, a queued pin creates it.
     let before = pins(queue);
-    await broker.pin("B", owner, "channel");
+    await broker.pin("B", owner, "channel", "read");
     expect(pins(queue)).toBe(before + 1);
     expect((await sql`SELECT session_id FROM actor_sessions WHERE actor='B'`)[0].session_id).toBe(owner);
     // Another session's row: full queue gives 503, free queue 409 with one audit row.
     const audits = await rejections("B");
     blocked = fillQueue(queue);
-    const busy = await outcome(broker.pin("B", intruder, "channel"));
+    const busy = await outcome(broker.pin("B", intruder, "channel", "read"));
     expect(busy.error).toBeInstanceOf(WriteQueueFull);
     blocked.release();
     await blocked.done;
     before = pins(queue);
-    const refused = await outcome(broker.pin("B", intruder, "channel"));
+    const refused = await outcome(broker.pin("B", intruder, "channel", "read"));
     expect(refused.status).toBe(409);
     expect(refused.message).toContain("pinned to another session");
     expect(pins(queue)).toBe(before + 1);
@@ -327,11 +326,11 @@ describe("g13 read pin: a cold pin check on the pool", () => {
     await broker.releaseSession("B", owner, "stop");
     const cold = new Broker(sql, auth, undefined, { queue });
     blocked = fillQueue(queue);
-    const released = await outcome(cold.pin("B", owner, "channel"));
+    const released = await outcome(cold.pin("B", owner, "channel", "read"));
     expect(released.error).toBeInstanceOf(WriteQueueFull);
     blocked.release();
     await blocked.done;
-    const ended = await outcome(cold.pin("B", owner, "channel"));
+    const ended = await outcome(cold.pin("B", owner, "channel", "read"));
     expect([ended.status, ended.message]).toEqual([409, "session ended"]);
   });
 
@@ -341,7 +340,7 @@ describe("g13 read pin: a cold pin check on the pool", () => {
     await sql`INSERT INTO released_sessions(actor,session_id,stopped) VALUES ('C',${session},false)`;
     const queue = new WriteQueue(sql, { limit: 1 });
     const broker = new Broker(sql, auth, undefined, { queue });
-    const ended = await outcome(broker.pin("C", session, "channel"));
+    const ended = await outcome(broker.pin("C", session, "channel", "read"));
     expect([ended.status, ended.message]).toEqual([409, "session ended"]);
     expect(pins(queue)).toBe(1);
     // A stopped flag left for the actor: the queued pin runs (and clears it).
@@ -349,18 +348,18 @@ describe("g13 read pin: a cold pin check on the pool", () => {
     await sql`INSERT INTO released_sessions(actor,session_id,stopped) VALUES ('C',${crypto.randomUUID()},true)`;
     const broker2 = new Broker(sql, auth, undefined, { queue });
     const before = pins(queue);
-    await broker2.pin("C", second, "channel");
+    await broker2.pin("C", second, "channel", "read");
     expect(pins(queue)).toBe(before + 1);
     expect(await sql`SELECT 1 FROM released_sessions WHERE actor='C' AND stopped`).toHaveLength(0);
     // And a row of another kind goes through the queue too.
     const broker3 = new Broker(sql, auth, undefined, { queue });
     await sql`UPDATE actor_sessions SET kind='codex' WHERE actor='C'`;
     const third = pins(queue);
-    await broker3.pin("C", second, "channel");
+    await broker3.pin("C", second, "channel", "read");
     expect(pins(queue)).toBe(third + 1);
   });
 
-  test("T6: after release(S1, stop) and pin(S2), no stopped flag remains while the pin names S2; S2's cold check holds", async () => {
+  test("T6: after release(S1, stop) and pin(S2), no stopped flag remains while the pin names S2; S2's cold read is admitted", async () => {
     const first = await pinFresh("D");
     const broker = new Broker(sql, auth);
     await broker.pin("D", first, "channel");
@@ -375,8 +374,8 @@ describe("g13 read pin: a cold pin check on the pool", () => {
     const cold = new Broker(sql, auth, undefined, { queue });
     const blocked = fillQueue(queue);
     try {
-      await cold.pin("D", second, "channel");
-      expect(cached(cold, "D")).toBe(second);
+      await cold.pin("D", second, "channel", "read");
+      expect(cached(cold, "D")).toBeUndefined();
     } finally {
       blocked.release();
       await blocked.done;
@@ -384,4 +383,234 @@ describe("g13 read pin: a cold pin check on the pool", () => {
     expect(pins(queue)).toBe(0);
     expect(await sql`SELECT 1 FROM released_sessions WHERE actor='D' AND stopped`).toHaveLength(0);
   });
+
+  test("Access: only the pure reads of each route are \"read\"", () => {
+    for (const tool of ["list_workers", "get_task", "list_tasks"]) expect(pinAccessV1(tool)).toBe("read");
+    for (const tool of [undefined, "claim_task", "finish_task", "execute", "assign_task", "reply"]) expect(pinAccessV1(tool)).toBe("write");
+    const rpc = (method: string, params?: unknown) => ({ jsonrpc: "2.0", id: 1, method, params });
+    expect(pinAccessMcp(rpc("initialize"))).toBe("read");
+    expect(pinAccessMcp(rpc("tools/list"))).toBe("read");
+    expect(pinAccessMcp(rpc("tools/call", { name: "get_task", arguments: {} }))).toBe("read");
+    for (const message of [rpc("tools/call", { name: "execute", arguments: { code: "1" } }), rpc("tools/call", { name: "claim_task" }),
+      rpc("tools/call", {}), rpc("tools/call"), rpc("ping"), rpc("notifications/initialized"), rpc("resources/list"),
+      [rpc("tools/list")], undefined, null, "tools/list", { method: "tools/call", params: { name: ["list_tasks"] } }]) {
+      expect(pinAccessMcp(message)).toBe("write");
+    }
+  });
+});
+
+// Round 1 review fixes (master-codex on 54ca249): the cold check applies only to pure reads
+// (list_workers, get_task, list_tasks; /mcp initialize, tools/list and those read tools). It admits
+// that one request only: no pin cache, no /mcp window, no postponed expiry push. Every write, every
+// WebSocket upgrade and Code Mode take the queued pin as production does (409 or 503).
+describe("g13 read pin round 1: the cold check admits one read only", () => {
+  test("R1 (HIGH): reset and replacement queued ahead: an /mcp write of the old session gets 409 and never runs", async () => {
+    await sql`DELETE FROM actor_sessions WHERE actor='A'`;
+    await new Broker(sql, auth).pin("A", "mcp:static", "mcp");
+    const queue = new WriteQueue(sql, { limit: 10 });
+    const broker = new Broker(sql, auth, undefined, { queue });
+    let resume!: () => void;
+    const gate = queue.run("blocker", "test", () => new Promise<void>(resolve => { resume = resolve; }));
+    const resetting = broker.resetSession("A");
+    const replacing = broker.pin("A", "mcp:family-new", "mcp");
+    const ticket = fresh("r1");
+    // The MCP route: pin, then dispatch without the session id (as broker.ts does for /mcp).
+    let admitted = false;
+    const write = outcome(broker.pin("A", "mcp:static", "mcp").then(() => {
+      admitted = true;
+      return broker.dispatch(A, "assign_task", { id: ticket, worker: "B", body: "x", force: true });
+    }));
+    await Bun.sleep(100);
+    expect(admitted).toBe(false);
+    resume();
+    await gate;
+    await resetting;
+    await replacing;
+    const result = await write;
+    expect(result.status).toBe(409);
+    expect(result.message).toContain("pinned to another session");
+    expect(admitted).toBe(false);
+    expect(await sql`SELECT 1 FROM tickets WHERE id=${ticket}`).toHaveLength(0);
+    expect((await sql`SELECT session_id FROM actor_sessions WHERE actor='A'`)[0].session_id).toBe("mcp:family-new");
+    await sql`DELETE FROM actor_sessions WHERE actor='A'`;
+  });
+
+  test("R2: another process resets and replaces the pin during a cold read: nothing is cached; the next write gets 409", async () => {
+    await sql`DELETE FROM actor_sessions WHERE actor='A'`;
+    await new Broker(sql, auth).pin("A", "mcp:static", "mcp");
+    const queue = new WriteQueue(sql, { limit: 10 });
+    const broker = new Broker(sql, auth, undefined, { queue });
+    const other = new Broker(sql, auth); // another broker process
+    let entered!: () => void, resume!: () => void;
+    const inHook = new Promise<void>(resolve => { entered = resolve; });
+    const resumed = new Promise<void>(resolve => { resume = resolve; });
+    broker.coldPinHook = async () => { broker.coldPinHook = undefined; entered(); await resumed; };
+    const reading = broker.pin("A", "mcp:static", "mcp", "read");
+    await inHook; // the check read the old row, and waits
+    await other.resetSession("A");
+    await other.pin("A", "mcp:family-new", "mcp");
+    resume();
+    await reading; // that one read is admitted (it read a row naming its session) ...
+    expect((broker as any).mcpSeen.get("A")).toBeUndefined(); // ... and fills nothing
+    expect(cached(broker, "A")).toBeUndefined();
+    const write = await outcome(broker.pin("A", "mcp:static", "mcp"));
+    expect(write.status).toBe(409);
+    // The /v1 cache is not filled by a cold read either.
+    const session = await pinFresh("B");
+    const blocked = fillQueue(queue);
+    try {
+      await broker.pin("B", session, "channel", "read");
+      expect(cached(broker, "B")).toBeUndefined();
+    } finally {
+      blocked.release();
+      await blocked.done;
+    }
+    await sql`DELETE FROM actor_sessions WHERE actor='A'`;
+  });
+
+  test("R3: on a full queue an /mcp write past its touch window gets 503 from the pin; an /mcp read is answered", async () => {
+    await sql`DELETE FROM actor_sessions WHERE actor='A'`;
+    const queue = new WriteQueue(sql, { limit: 1 });
+    const broker = new Broker(sql, auth, undefined, { queue, mcpTouchMs: 100 });
+    await broker.pin("A", "mcp:static", "mcp");
+    await Bun.sleep(150);
+    const blocked = fillQueue(queue);
+    try {
+      const write = await outcome(broker.pin("A", "mcp:static", "mcp"));
+      expect(write.error).toBeInstanceOf(WriteQueueFull);
+      await broker.pin("A", "mcp:static", "mcp", "read");
+    } finally {
+      blocked.release();
+      await blocked.done;
+    }
+    await sql`DELETE FROM actor_sessions WHERE actor='A'`;
+  });
+
+  test("R4: cold reads while the queue refuses every write do not postpone the /mcp expiry push", async () => {
+    await sql`DELETE FROM actor_sessions WHERE actor='F'`;
+    const queue = new WriteQueue(sql, { limit: 1 });
+    const broker = new Broker(sql, auth, undefined, { queue, mcpActiveMs: 400, mcpTouchMs: 100 });
+    const pushes: any[] = [];
+    broker.subscribe((kind, data) => { if (kind === "presence" && (data as any).id === "F") pushes.push(data); });
+    const start = Date.now();
+    await broker.pin("F", "mcp:static", "mcp");
+    await until(() => pushes.length === 1, "the push on activity");
+    const blocked = fillQueue(queue);
+    let expiredAt = 0;
+    try {
+      // Reads every 100 ms for 2.2 s; the expiry push is due 400 + 1000 ms after the pin.
+      while (Date.now() - start < 2200) {
+        await broker.pin("F", "mcp:static", "mcp", "read");
+        if (!expiredAt && pushes.some(p => p.online === false)) expiredAt = Date.now();
+        await Bun.sleep(100);
+      }
+    } finally {
+      blocked.release();
+      await blocked.done;
+    }
+    expect(expiredAt).toBeGreaterThan(0);
+    expect(expiredAt - start).toBeLessThan(2000);
+    expect(pushes.find(p => p.online === false)).toMatchObject({ id: "F", online: false });
+    await sql`DELETE FROM actor_sessions WHERE actor='F'`;
+  });
+
+  test("R5: a cold WebSocket-upgrade pin (a write) on a full queue gets 503", async () => {
+    const session = await pinFresh("C");
+    const queue = new WriteQueue(sql, { limit: 1 });
+    const broker = new Broker(sql, auth, undefined, { queue });
+    const blocked = fillQueue(queue);
+    try {
+      const upgrade = await outcome(broker.pin("C", session, "channel"));
+      expect(upgrade.error).toBeInstanceOf(WriteQueueFull);
+      expect(cached(broker, "C")).toBeUndefined();
+    } finally {
+      blocked.release();
+      await blocked.done;
+    }
+  });
+});
+
+describe("g13 read pin round 1: the HTTP routes on a full queue (a real broker, queue limit 1)", () => {
+  const token = (actor: string) => readFileSync(join(keys, `${actor}.token`), "utf8").trim();
+
+  /** The raw status line of a WebSocket upgrade request (101 or an HTTP error). */
+  async function upgradeStatus(port: number, headers: Record<string, string>): Promise<number> {
+    let text = "";
+    const done = Promise.withResolvers<void>();
+    const socket = await Bun.connect({ hostname: "127.0.0.1", port, socket: {
+      data(_s, chunk) { text += new TextDecoder().decode(chunk); if (text.includes("\r\n")) done.resolve(); },
+      close() { done.resolve(); }, error() { done.resolve(); },
+    } });
+    socket.write(["GET /v1/events HTTP/1.1", `Host: 127.0.0.1:${port}`, "Upgrade: websocket", "Connection: Upgrade",
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version: 13",
+      ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`), "", ""].join("\r\n"));
+    await Promise.race([done.promise, Bun.sleep(3000)]);
+    socket.end();
+    return Number(/^HTTP\/1\.1 (\d{3})/.exec(text)?.[1] ?? 0);
+  }
+
+  test("findings 3 and 5: /mcp and /v1 writes and a WebSocket upgrade get 503; reads are answered", async () => {
+    await sql`DELETE FROM actor_sessions WHERE actor IN ('A','B','F')`;
+    await sql`DELETE FROM released_sessions WHERE actor IN ('A','B','F')`;
+    // Pinned by another process, so the broker under test has nothing cached (a restart).
+    await new Broker(sql, auth).pin("A", "mcp:static", "mcp");
+    const sessionB = crypto.randomUUID();
+    await new Broker(sql, auth).pin("B", sessionB, "channel");
+    const server = await startBroker(keys, dbUrl, dir, [], { TICKET_WRITE_QUEUE_LIMIT: "1" });
+    const port = Number(new URL(server.base).port);
+    const v1 = (actor: string, tool: string, args: unknown, session = crypto.randomUUID()) =>
+      fetch(`${server.base}/v1/tools/${tool}`, { method: "POST", body: JSON.stringify(args),
+        headers: { authorization: `Bearer ${token(actor)}`, "x-ticket-session": session, "content-type": "application/json" } });
+    const mcp = (method: string, params: Record<string, unknown> = {}) => fetch(`${server.base}/mcp`, { method: "POST",
+      headers: { authorization: `Bearer ${token("A")}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    // Fill the queue: F's pin job runs and waits for F's session lock, held here; a second one waits.
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let locked!: () => void;
+    const lockTaken = new Promise<void>(resolve => { locked = resolve; });
+    const holder = sql.begin(async tx => {
+      await tx`SELECT pg_advisory_xact_lock(7210364, hashtext('F'))`;
+      locked();
+      await held;
+    });
+    await lockTaken;
+    const fillers = [v1("F", "claim_task", { id: "none" }), Bun.sleep(150).then(() => v1("F", "claim_task", { id: "none" }))];
+    try {
+      await until(async () => (await sql`SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted`).length > 0, "the blocked pin job");
+      await Bun.sleep(300);
+      expect((await v1("F", "claim_task", { id: "none" })).status).toBe(503); // the queue is full
+      // Finding 3: /mcp writes (a tool, Code Mode) get HTTP 503 at the pin.
+      const write = await mcp("tools/call", { name: "assign_task", arguments: { id: fresh("r3"), worker: "B", body: "x", force: true } });
+      expect(write.status).toBe(503);
+      const execute = await mcp("tools/call", { name: "execute", arguments: { code: "return 1" } });
+      expect(execute.status).toBe(503);
+      expect((await mcp("ping")).status).toBe(503);
+      // /mcp reads are answered.
+      for (const [method, params] of [["initialize", { protocolVersion: "2025-06-18" }], ["tools/list", {}],
+        ["tools/call", { name: "list_workers", arguments: {} }], ["tools/call", { name: "list_tasks", arguments: {} }]] as const) {
+        const response = await mcp(method, params);
+        expect(response.status).toBe(200);
+        const body = await response.json() as any;
+        expect(body.error).toBeUndefined();
+        expect(body.result.isError).toBeUndefined();
+      }
+      // Finding 5: a cold WebSocket upgrade gets 503 (no socket, no replay).
+      expect(await upgradeStatus(port, { authorization: `Bearer ${token("B")}`, "x-ticket-session": sessionB })).toBe(503);
+      // /v1: the read is answered, the write gets 503.
+      expect((await v1("B", "list_tasks", { limit: 1 }, sessionB)).status).toBe(200);
+      expect((await v1("B", "claim_task", { id: "none" }, sessionB)).status).toBe(503);
+    } finally {
+      release();
+      await holder;
+      await Promise.allSettled(fillers);
+    }
+    try {
+      // The raw upgrade itself works once the queue is free (the control for the 503 above).
+      await until(async () => (await sql`SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted`).length === 0, "the queue drains");
+      expect(await upgradeStatus(port, { authorization: `Bearer ${token("B")}`, "x-ticket-session": sessionB })).toBe(101);
+    } finally {
+      await server.stop();
+    }
+  }, 30_000);
 });

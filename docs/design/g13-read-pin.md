@@ -207,3 +207,36 @@ Each test uses its own `WriteQueue({ limit: 1 })`, made full by a held job plus 
     visible a stale cache entry would be without the epoch guard.
   - How often the queue is full in production. I looked at no production data.
   - Option D's advisory lock in a `READ ONLY` transaction.
+
+## 7. As built (ticket 1 after review round 1)
+
+Review round 1 of 54ca249 found that a cold check filling the caches is unsafe. A check that ran
+before a queued reset could let an /mcp write of the old session through, and /mcp drops the
+session id, so the write skipped the ownership check. A reset by another broker process could leave
+a stale cache for 30 s. Writes and WebSocket upgrades also lost their 503. The cold path is now
+narrowed:
+
+- **Only pure reads** are admitted by the cold check: `list_workers`, `get_task`, `list_tasks` on
+  /v1, and on /mcp `initialize`, `tools/list` and `tools/call` of those three tools.
+  - The routes say which access they need: `pinAccessV1` and `pinAccessMcp` in `ts/core.ts`, called
+    by `ts/broker.ts`. /mcp parses a copy of the body.
+  - Every other request takes the queued pin, exactly as in production 4937c35 (409, 503). That
+    covers every write, every WebSocket upgrade, Code Mode `execute`, the reports, `ping` and
+    notifications.
+- **The check admits that one request only.** It changes no state:
+  - it fills no cache (`pinnedSessions`, the /mcp window `mcpSeen`);
+  - it does not move the presence sequence;
+  - it does not postpone the /mcp expiry push.
+
+  A /v1 read still checks the pin itself (`sessionRead`).
+- **Background queued pin.** The queued pin that the read would have run is started in the
+  background (`backgroundPin`): not awaited, at most one per actor and session at a time.
+  - It refreshes `last_seen_at`, and it fills the caches in queue order, as a request's queued pin
+    does. A read-only /mcp client therefore stays present while the queue works.
+  - A refusal (full or blocked queue), a 409 or a released session is ignored.
+- **No epoch.** Without a cache fill the epoch guard has nothing left to protect, so it was removed.
+  The test hook `coldPinHook` stays for the race tests.
+- **Tests.** `ts/g13-read-pin.test.ts` covers T1-T6 for reads, and R1-R5 for the five findings.
+  - It includes an HTTP test against a real broker with `TICKET_WRITE_QUEUE_LIMIT=1`, a tests-only
+    knob in `ts/broker.ts` (1..999).
+  - `ts/core.test.ts` is back to 4937c35.
