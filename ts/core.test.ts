@@ -11,6 +11,7 @@ import { Broker, RefreshLimited, type Watcher, capabilitiesHeader } from "./core
 import { Dashboard } from "./dashboard";
 import { connect, migrate, type Sql } from "./db";
 import { createTestDatabase, dropTestDatabase } from "./testing";
+import { parseModelConfigReport } from "./model-config";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-inproc-"));
 const keys = join(dir, "keys");
@@ -483,5 +484,75 @@ describe("usage refresh", () => {
     const started = Date.now();
     expect(await broker.refreshUsage()).toEqual({ requested: 0, reported: 0, pending: [] });
     expect(Date.now() - started).toBeLessThan(200);
+  });
+});
+
+describe("migration 5", () => {
+  test("actor_sessions accepts kind gemini (and still refuses unknown kinds); the model config tables exist", async () => {
+    await sql`DELETE FROM actor_sessions WHERE actor='F'`;
+    await sql`INSERT INTO actor_sessions(actor,session_id,kind) VALUES ('F','sess-gemini','gemini')`;
+    let error: unknown;
+    try { await sql`UPDATE actor_sessions SET kind='robot' WHERE actor='F'`; } catch (e) { error = e; }
+    expect((error as { errno?: string })?.errno).toBe("23514");
+    await sql`DELETE FROM actor_sessions WHERE actor='F'`;
+    const columns = await sql`SELECT table_name, column_name FROM information_schema.columns
+      WHERE table_name IN ('model_config_desired', 'model_config_reports') ORDER BY table_name, ordinal_position`;
+    expect(columns.map((c: any) => `${c.table_name}.${c.column_name}`)).toEqual([
+      "model_config_desired.actor", "model_config_desired.model", "model_config_desired.effort", "model_config_desired.request_id",
+      "model_config_desired.updated_at", "model_config_desired.updated_by",
+      "model_config_reports.actor", "model_config_reports.data", "model_config_reports.received_at"]);
+  });
+});
+
+describe("model config (in process)", () => {
+  const report = (current: { model: string | null; effort: string | null }, observedAt = new Date().toISOString()) =>
+    parseModelConfigReport({ current, models: [{ id: "opus", label: "Opus", efforts: ["high"], default_effort: null },
+      { id: "pro", label: "Gemini Pro", efforts: [] }], applies: "live", applied_request_id: null, observed_at: observedAt });
+
+  test("a report and a desired change each stream the actor's Worker with its model_config", async () => {
+    await sql`DELETE FROM model_config_desired WHERE actor='E'`;
+    await sql`DELETE FROM model_config_reports WHERE actor='E'`;
+    const broker = new Broker(sql, auth);
+    const streamed: any[] = [];
+    broker.subscribe((kind, data: any) => { if (kind === "presence" && data.id === "E") streamed.push(data); });
+    const ws = fakeSocket("E", crypto.randomUUID(), "gemini-worker", ["model-config"]);
+    ws.data.replaying = false;
+    broker.connected.set("E", ws as any);
+    await broker.reportModelConfig("E", report({ model: "pro", effort: null }));
+    expect(streamed.at(-1).model_config).toEqual({ desired: null, current: { model: "pro", effort: null }, status: "in_sync" });
+    const view = await broker.setModelConfig("E", { model: "opus", effort: "high" });
+    expect(view.status).toBe("pending");
+    expect(streamed.at(-1).model_config).toEqual({ desired: { model: "opus", effort: "high" }, current: { model: "pro", effort: null }, status: "pending" });
+    const push = ws.sent.find(event => event.kind === "model_config");
+    expect(push).toEqual({ kind: "model_config", model: "opus", effort: "high", request_id: expect.any(String) });
+    await broker.reportModelConfig("E", report({ model: "opus", effort: "high" }, new Date(Date.now() + 1000).toISOString()));
+    expect(streamed.at(-1).model_config.status).toBe("in_sync");
+    // A stale report (older observed_at) changes nothing and streams nothing.
+    const count = streamed.length;
+    await broker.reportModelConfig("E", report({ model: "pro", effort: null }, new Date(Date.now() - 60_000).toISOString()));
+    expect(streamed.length).toBe(count);
+    expect((await broker.worker("E")).model_config.current).toEqual({ model: "opus", effort: "high" });
+    broker.connected.delete("E");
+    await sql`DELETE FROM model_config_desired WHERE actor='E'`;
+    await sql`DELETE FROM model_config_reports WHERE actor='E'`;
+  });
+
+  test("a socket without the capability never gets the push; a replay sends it to one that has it", async () => {
+    const broker = new Broker(sql, auth);
+    await sql`DELETE FROM actor_sessions WHERE actor='E'`;
+    await broker.reportModelConfig("E", report({ model: "pro", effort: null }));
+    const plain = fakeSocket("E", crypto.randomUUID(), "codex-worker");
+    plain.data.replaying = false;
+    broker.connected.set("E", plain as any);
+    await broker.setModelConfig("E", { model: "opus", effort: null });
+    expect(plain.sent).toEqual([]);
+    broker.connected.delete("E");
+    const capable = fakeSocket("E", crypto.randomUUID(), "gemini-worker", ["usage-refresh", "model-config"]);
+    await broker.opened(capable as any);
+    expect(capable.sent.filter(event => event.kind === "model_config"))
+      .toEqual([{ kind: "model_config", model: "opus", effort: null, request_id: expect.any(String) }]);
+    await broker.closed(capable as any);
+    await sql`DELETE FROM model_config_desired WHERE actor='E'`;
+    await sql`DELETE FROM model_config_reports WHERE actor='E'`;
   });
 });

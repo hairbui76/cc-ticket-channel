@@ -714,7 +714,7 @@ describe("dashboard API", () => {
     expect(o.counts.done_today).toBeGreaterThanOrEqual(1);
     expect(o.workers.map((w: any) => w.id)).toEqual(["B", "C", "D"]);
     const b = o.workers.find((w: any) => w.id === "B");
-    expect(Object.keys(b).sort()).toEqual(["account", "available", "client", "current_ticket", "id", "kind", "last_seen", "online",
+    expect(Object.keys(b).sort()).toEqual(["account", "available", "client", "current_ticket", "id", "kind", "last_seen", "model_config", "online",
       "reason", "session", "since", "until", "usage", "warnings"]);
     expect(b.current_ticket).toBeString();
     expect(b.session).toMatchObject({ actor: "B", kind: "channel" });
@@ -1000,7 +1000,7 @@ describe("availability", () => {
     expect((await report("D", { windows: [{ id: "five_hour", label: "5 hours", used_percent: 100, resets_at: ahead(3_600_000), window_minutes: 300 },
       { id: "seven_day_fable", label: "7 days · Fable", used_percent: 100, resets_at: ahead(86_400_000), window_minutes: 10080 }] })).status).toBe(200);
     const listed = await workers();
-    expect(Object.keys(listed.D).sort()).toEqual(["account", "available", "id", "kind", "online", "reason", "since", "until", "usage", "warnings"]);
+    expect(Object.keys(listed.D).sort()).toEqual(["account", "available", "id", "kind", "model_config", "online", "reason", "since", "until", "usage", "warnings"]);
     expect(Object.keys(listed.D.usage).sort()).toEqual(["age_seconds", "blocked", "observed_at", "spend", "windows"]);
     expect(listed.D.usage.windows[0]).toEqual({ id: "five_hour", label: "5 hours", used_percent: 100, resets_at: expect.any(String) });
     expect(listed.D).toMatchObject({ available: false, kind: "quota", until: listed.D.usage.windows[0].resets_at });
@@ -1067,5 +1067,212 @@ describe("availability", () => {
     expect((await tool("D", "finish_task", { id: "av-run", status: "done", result: "ok" })).status).toBe("done");
     expect((await eventsFor("av-retry")).map(e => e.kind)).toEqual(["assigned"]);
     await clear();
+  });
+});
+
+describe("gemini workers", () => {
+  test("gemini-worker pins kind gemini, shows client gemini-worker, gets stop events and is reset like Codex", async () => {
+    await present("B", "C");
+    const gemini = await watch("D", "gemini-worker");
+    const pin = (await api("GET", "/api/sessions")).find((p: any) => p.actor === "D");
+    expect(pin).toMatchObject({ kind: "gemini", online: true });
+    const overview = (await api("GET", "/api/overview")).workers.find((w: any) => w.id === "D");
+    expect(overview).toMatchObject({ client: "gemini-worker", session: { kind: "gemini" } });
+    expect((await api("GET", "/api/conversations")).find((c: any) => c.peer === "D").client).toBe("gemini-worker");
+    await tool("A", "assign_task", { id: "gm-1", worker: "D", body: "x" });
+    expect(await gemini.next()).toMatchObject({ kind: "assigned", id: "gm-1" });
+    await tool("D", "claim_task", { id: "gm-1" });
+    expect(await api("POST", "/api/workers/D/stop", { ticket_id: "gm-1" })).toEqual({ ok: true, delivered: "stop" });
+    expect(await gemini.next()).toEqual({ kind: "stop", ticket_id: "gm-1", message_id: null });
+    // No operator message was written for the stop, only the note for A.
+    expect((await api("GET", "/api/tickets/gm-1")).messages.map((m: any) => m.kind)).toEqual(["note"]);
+    // A presence row records the client.
+    const presence = (await api("GET", "/api/events?kind=presence&actor=D&limit=1")).events[0];
+    expect(presence.data).toMatchObject({ worker: "D", online: true, client: "gemini-worker" });
+    const reset = await api("POST", "/api/actors/D/reset-session");
+    expect(reset).toEqual({ ok: true, actor: "D", failed_tickets: ["gm-1"] });
+    expect(await gemini.closed).toBe(4000);
+    expect((await api("GET", "/api/sessions")).find((p: any) => p.actor === "D")).toBeUndefined();
+    // The next session pins again, still as gemini.
+    sessions.D = crypto.randomUUID();
+    const again = await watch("D", "gemini-worker");
+    expect((await api("GET", "/api/sessions")).find((p: any) => p.actor === "D")).toMatchObject({ kind: "gemini", online: true });
+    await again.close();
+  });
+
+  test("a Gemini usage report: source gemini, no windows, tokens and blocked; availability follows", async () => {
+    await present("D");
+    const post = (body: Record<string, unknown>) => fetch(base + "/v1/usage", { method: "POST", body: JSON.stringify(body), headers: {
+      authorization: "Bearer " + tokens.D, "x-ticket-session": sessions.D, "x-ticket-client": "gemini-worker", "content-type": "application/json" } });
+    const at = (ms: number) => new Date(Date.now() + ms).toISOString();
+    const body = { source: "gemini", plan: null, observed_at: at(1000), windows: [], spend: null,
+      tokens: { input: 5000, output: 700, total: 5700, period: "session" }, blocked: null };
+    expect((await post(body)).status).toBe(200);
+    const [stored] = await sql`SELECT data FROM actor_usage WHERE actor='D'`;
+    expect(stored.data).toEqual({ source: "gemini", plan: null, windows: [], spend: null,
+      tokens: { input: 5000, output: 700, total: 5700, period: "session" }, blocked: null });
+    let d = (await tool("A", "list_workers")).workers.find((w: any) => w.id === "D");
+    expect(d).toMatchObject({ available: true, kind: "ok", usage: { windows: [], blocked: null } });
+    expect(d.warnings).toEqual([]);
+    expect((await post({ ...body, observed_at: at(2000), blocked: { reason: "quota", message: "Gemini daily quota reached", since: at(0) } })).status).toBe(200);
+    d = (await tool("A", "list_workers")).workers.find((w: any) => w.id === "D");
+    expect(d).toMatchObject({ available: false, kind: "quota" });
+    expect((await post({ ...body, observed_at: at(3000) })).status).toBe(200);
+    expect((await tool("A", "list_workers")).workers.find((w: any) => w.id === "D").available).toBe(true);
+    expect((await post({ ...body, observed_at: at(4000), source: "gemini-cli" })).status).toBe(400);
+  });
+});
+
+describe("model config", () => {
+  const CAPABLE = { "x-ticket-capabilities": "usage-refresh, model-config" };
+  let tick = Date.now();
+  const models = [
+    { id: "opus", label: "Opus", efforts: ["low", "medium", "high"], default_effort: "medium" },
+    { id: "sonnet", label: "Sonnet", efforts: ["low", "high"], default_effort: null },
+    { id: "flash", label: "Gemini Flash", efforts: [], default_effort: null },
+  ];
+  const reportBody = (extra: Record<string, unknown> = {}) => ({ current: { model: "sonnet", effort: "low" }, models,
+    applies: "next_turn", applied_request_id: null, observed_at: new Date(tick = Math.max(tick + 1000, Date.now())).toISOString(), ...extra });
+  const post = async (actor: string, body: unknown, headers: Record<string, string> = {}) => {
+    const r = await fetch(base + "/v1/model-config", { method: "POST", body: typeof body === "string" ? body : JSON.stringify(body), headers: {
+      authorization: "Bearer " + tokens[actor], "x-ticket-session": sessions[actor], "content-type": "application/json", ...headers } });
+    return { status: r.status, data: await r.json() as any };
+  };
+  const put = (actor: string, body: unknown, expected = 200) => api("PUT", `/api/workers/${actor}/model-config`, body, expected);
+  const views = async () => Object.fromEntries((await api("GET", "/api/model-config")).map((v: any) => [v.actor, v]));
+  const listed = async () => Object.fromEntries((await tool("A", "list_workers")).workers.map((w: any) => [w.id, w.model_config]));
+  const cleanup = async () => { await sql`DELETE FROM model_config_desired`; await sql`DELETE FROM model_config_reports`; };
+  beforeEach(cleanup);
+  afterAll(cleanup);
+
+  test("POST /v1/model-config: /v1 auth, session and pin rules, validation and the 8 KiB cap", async () => {
+    expect((await post("B", reportBody())).data).toEqual({ ok: true });
+    const [row] = await sql`SELECT data, received_at FROM model_config_reports WHERE actor='B'`;
+    expect(row.data).toEqual({ ...reportBody({ observed_at: row.data.observed_at }) });
+    expect((await post("B", reportBody(), { "x-ticket-session": crypto.randomUUID() })).status).toBe(409);
+    expect((await post("B", reportBody(), { authorization: "Bearer nope" })).status).toBe(401);
+    const noSession = await fetch(base + "/v1/model-config", { method: "POST", body: JSON.stringify(reportBody()),
+      headers: { authorization: "Bearer " + tokens.B } });
+    expect(noSession.status).toBe(400);
+    expect((await fetch(base + "/v1/model-config", { headers: { authorization: "Bearer " + tokens.B, "x-ticket-session": sessions.B } })).status).toBe(404);
+    expect((await post("B", "{not json")).status).toBe(400);
+    for (const bad of [{ ...reportBody(), applies: "soon" }, { ...reportBody(), models: [{ id: "x" }] }, { ...reportBody(), current: null }]) {
+      expect((await post("B", bad)).status).toBe(400);
+    }
+    const big = reportBody({ models: Array.from({ length: 100 }, (_, i) => ({ id: `model-${i}`, label: "L".repeat(90), efforts: [] })) });
+    expect(JSON.stringify(big).length).toBeGreaterThan(8192);
+    expect((await post("B", big)).status).toBe(413);
+    // An older report than the stored one is ignored.
+    const older = reportBody({ observed_at: new Date(Date.now() - 3_600_000).toISOString(), current: { model: "opus", effort: null } });
+    expect((await post("B", older)).status).toBe(200);
+    expect((await sql`SELECT data FROM model_config_reports WHERE actor='B'`)[0].data.current).toEqual({ model: "sonnet", effort: "low" });
+  });
+
+  test("PUT: dashboard only (session and CSRF header), 409 without a report, 400 for unknown model or effort", async () => {
+    await present("B");
+    expect((await put("B", { model: "opus", effort: "high" }, 409)).error).toBe("worker has not reported its models");
+    await post("B", reportBody());
+    const noHeader = await fetch(base + "/api/workers/B/model-config", { method: "PUT", body: JSON.stringify({ model: "opus" }),
+      headers: { cookie, "content-type": "application/json" } });
+    expect(noHeader.status).toBe(403);
+    const noCookie = await fetch(base + "/api/workers/B/model-config", { method: "PUT", body: JSON.stringify({ model: "opus" }),
+      headers: { "x-ticket-dashboard": "1", "content-type": "application/json" } });
+    expect(noCookie.status).toBe(401);
+    expect((await put("B", { model: "gpt" }, 400)).error).toBe("unknown model: gpt");
+    expect((await put("B", { model: "sonnet", effort: "medium" }, 400)).error).toBe("unknown effort for sonnet: medium");
+    expect((await put("B", { model: "flash", effort: "high" }, 400)).error).toBe("model flash has no effort setting");
+    await put("B", { model: "opus", effort: "high", extra: true }, 400);
+    await put("B", { model: "", effort: null }, 400);
+    await put("B", "opus", 400);
+    await put("nobody", { model: "opus" }, 404);
+    expect((await sql`SELECT * FROM model_config_desired`).length).toBe(0);
+    expect((await api("GET", "/api/events?kind=model_config_set&limit=5")).events).toEqual([]);
+  });
+
+  test("a change is stored, audited and pushed only to capable sessions, and again on reconnect", async () => {
+    const b = await watch("B", "claude-channel", CAPABLE);
+    const c = await watch("C", "codex-worker", { "x-ticket-capabilities": "usage-refresh" });
+    await post("B", reportBody());
+    await post("C", reportBody());
+    const set = await put("B", { model: "opus", effort: "high" });
+    expect(set).toMatchObject({ actor: "B", kind: "channel", desired: { model: "opus", effort: "high" }, status: "pending",
+      reported: { current: { model: "sonnet", effort: "low" }, applies: "next_turn" } });
+    const pushed = await b.next();
+    expect(pushed).toEqual({ kind: "model_config", model: "opus", effort: "high", request_id: expect.any(String) });
+    const [row] = await sql`SELECT * FROM model_config_desired WHERE actor='B'`;
+    expect(row).toMatchObject({ model: "opus", effort: "high", request_id: pushed.request_id, updated_by: "operator" });
+    const [audit] = (await api("GET", "/api/events?kind=model_config_set&limit=1")).events;
+    expect(audit).toMatchObject({ actor: "operator", ticket_id: null, data: { actor: "B", model: "opus", effort: "high", by: "operator" } });
+    await put("C", { model: "opus", effort: null });
+    await c.none();
+    expect((await views()).C.status).toBe("unsupported");
+    // The client applies it and reports back.
+    await post("B", reportBody({ current: { model: "opus", effort: "high" }, applied_request_id: pushed.request_id }));
+    expect((await views()).B).toMatchObject({ status: "in_sync", reported: { applied_request_id: pushed.request_id } });
+    // Reconnect: the capable session gets the desired config again after its replay; the other gets nothing.
+    await b.close();
+    await c.close();
+    const b2 = await watch("B", "claude-channel", CAPABLE);
+    expect(await b2.next()).toEqual({ kind: "model_config", model: "opus", effort: "high", request_id: pushed.request_id });
+    const c2 = await watch("C", "codex-worker");
+    await c2.none();
+    // Clearing the override (both null) pushes nulls and removes the desired config.
+    const cleared = await put("B", { model: null, effort: null });
+    expect(cleared).toMatchObject({ desired: null, status: "in_sync" });
+    expect(await b2.next()).toEqual({ kind: "model_config", model: null, effort: null, request_id: expect.any(String) });
+    await b2.close();
+    const b3 = await watch("B", "claude-channel", CAPABLE);
+    await b3.none();
+    await b3.close();
+    await c2.close();
+  });
+
+  test("statuses: offline, unsupported, pending, in_sync and restart; list_workers carries them read-only", async () => {
+    await post("B", reportBody());
+    await post("D", reportBody({ applies: "restart" }));
+    await put("B", { model: "opus", effort: null });
+    let v = await views();
+    expect(v.B.status).toBe("offline");
+    expect(v.C).toEqual({ actor: "C", kind: null, desired: null, reported: null, status: "offline" });
+    const b = await watch("B", "claude-channel", CAPABLE);
+    expect((await b.next()).kind).toBe("model_config");
+    const d = await watch("D", "claude-channel", CAPABLE);
+    const c = await watch("C", "claude-channel");
+    v = await views();
+    expect([v.B.status, v.C.status, v.D.status]).toEqual(["pending", "unsupported", "in_sync"]);
+    await put("D", { model: "opus", effort: "high" });
+    expect((await d.next()).kind).toBe("model_config");
+    expect((await views()).D.status).toBe("pending");
+    // Claude saves it but runs it only in a new session: restart.
+    await post("D", reportBody({ applies: "restart", current: { model: "opus", effort: "high" } }));
+    expect((await views()).D.status).toBe("restart");
+    await post("B", reportBody({ current: { model: "opus", effort: "medium" } }));
+    expect((await views()).B.status).toBe("in_sync");
+    expect(await listed()).toEqual({
+      B: { desired: { model: "opus", effort: null }, current: { model: "opus", effort: "medium" }, status: "in_sync" },
+      C: { desired: null, current: null, status: "unsupported" },
+      D: { desired: { model: "opus", effort: "high" }, current: { model: "opus", effort: "high" }, status: "restart" },
+    });
+    // The coordinator has no operation that changes it, directly or in Code Mode.
+    await tool("A", "set_model_config", { worker: "B", model: "sonnet" }, 404);
+    await tool("A", "model_config", { worker: "B", model: "sonnet" }, 404);
+    const script = await fetch(`${base}/v1/tools/execute`, { method: "POST", headers: { authorization: "Bearer " + tokens.A,
+      "x-ticket-session": sessions.A, "content-type": "application/json" },
+      body: JSON.stringify({ code: 'ticket.call("set_model_config", {worker: "B", model: "sonnet"})' }) });
+    expect(script.status).not.toBe(200);
+    expect((await sql`SELECT model FROM model_config_desired WHERE actor='B'`)[0].model).toBe("opus");
+    for (const w of [b, c, d]) await w.close();
+  });
+
+  test("the coordinator's own config works the same way", async () => {
+    const a = await watch("A", "claude-channel", CAPABLE);
+    await post("A", reportBody({ applies: "restart", current: { model: "sonnet", effort: null } }));
+    await put("A", { model: "opus", effort: "high" });
+    // A's socket first replays earlier unacknowledged results; the push follows them.
+    let event = await a.next();
+    while (event.kind !== "model_config") event = await a.next();
+    expect(event).toMatchObject({ model: "opus", effort: "high" });
+    expect((await views()).A).toMatchObject({ kind: "channel", status: "pending" });
+    await a.close();
   });
 });
