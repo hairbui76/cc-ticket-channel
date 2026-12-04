@@ -35,9 +35,13 @@ export function cardMeta(ticket, relative, now = Date.now()) {
 /** Only finished tickets have a result or an ack state to show. */
 export const hasResult = ticket => ticket.status === "done" || ticket.status === "failed";
 
-export const CLIENTS = { "codex-worker": "Codex worker", "gemini-worker": "Gemini worker", "claude-channel": "Claude Code", mcp: "MCP", unknown: "Unknown client" };
-/** Clients that run tickets on their own: they take stop, and chat during a ticket (Codex steers the turn, Gemini queues the next prompt). */
-export const AUTONOMOUS_CLIENTS = new Set(["codex-worker", "gemini-worker"]);
+export const CLIENTS = { "codex-worker": "Codex worker", "gemini-worker": "Gemini worker", "claude-worker": "Claude worker",
+  "claude-channel": "Claude Code", mcp: "MCP", unknown: "Unknown client" };
+/**
+ * Clients that run tickets on their own: they take stop, and chat during a ticket (Codex and the
+ * Claude worker steer the ticket's turn or session, Gemini queues the next prompt).
+ */
+export const AUTONOMOUS_CLIENTS = new Set(["codex-worker", "gemini-worker", "claude-worker"]);
 export const isAutonomous = client => AUTONOMOUS_CLIENTS.has(client);
 export const clientLabel = client => CLIENTS[client] ?? "Not connected yet";
 
@@ -254,12 +258,12 @@ const TAG_ORDER = { claude: 0, codex: 1, gemini: 2, mcp: 3 };
  */
 export function actorTag(id, worker, session) {
   const client = worker?.client;
-  if (client === "claude-channel") return { tag: "claude", inferred: false };
+  if (client === "claude-channel" || client === "claude-worker") return { tag: "claude", inferred: false };
   if (client === "codex-worker") return { tag: "codex", inferred: false };
   if (client === "gemini-worker") return { tag: "gemini", inferred: false };
   if (client === "mcp") return { tag: "mcp", inferred: false };
   const kind = session?.kind ?? worker?.session?.kind;
-  if (kind === "channel") return { tag: "claude", inferred: false };
+  if (kind === "channel" || kind === "claude") return { tag: "claude", inferred: false };
   if (kind === "codex") return { tag: "codex", inferred: false };
   if (kind === "gemini") return { tag: "gemini", inferred: false };
   if (kind === "mcp") return { tag: "mcp", inferred: false };
@@ -342,6 +346,12 @@ export function modelConfigChange(entry, field, value) {
   return { model: value, effort: reportedModel(entry, value)?.efforts.includes(effort) ? effort : null };
 }
 
+/** "Subagents: hard (opus, high) · bulk (sonnet, high)", or "" when the worker reports none. */
+export function subagentsText(subagents) {
+  if (!Array.isArray(subagents) || !subagents.length) return "";
+  return `Subagents: ${subagents.map(({ role, model, effort }) => `${role} (${model}${effort ? `, ${effort}` : ""})`).join(" · ")}`;
+}
+
 export function modelConfigStatus(entry) {
   const current = entry?.reported?.current;
   const model = reportedModel(entry, current?.model)?.label ?? current?.model ?? "Default (client setting)";
@@ -351,7 +361,9 @@ export function modelConfigStatus(entry) {
     case "restart": return "Saved · applies when the session restarts";
     case "unsupported": return "Update this worker's plugin to change its model";
     case "offline": return "Applies when the worker reconnects";
-    default: return current ? `Model: ${summary}` : "Waiting for this worker to report its models";
+    // Fresh-context workers (Codex, the Claude worker) start each ticket with the chosen model.
+    default: return current ? `Model: ${summary}${entry?.reported?.applies === "next_turn" ? " · from the next ticket or chat" : ""}`
+      : "Waiting for this worker to report its models";
   }
 }
 

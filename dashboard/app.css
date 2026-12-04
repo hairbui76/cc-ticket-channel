@@ -444,8 +444,17 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
   .model-config-status[data-state="pending"] .model-config-icon { animation: model-config-spin 1.4s linear infinite; }
 }
 @keyframes model-config-spin { to { transform: rotate(1turn); } }
+/* Read-only subagent models reported by the worker; one line with an ellipsis on phones. */
+.model-config-subagents {
+  margin: 0; padding-left: calc(1em + 5px); color: var(--ink-2); font-size: 0.8rem; line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.model-config-subagents[hidden] { display: none; }
 @media (max-width: 520px) {
   .model-config-fields { grid-template-columns: minmax(0, 1fr); }
+}
+@media (width < 720px) {
+  .model-config-subagents { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; overflow-wrap: normal; }
 }
 
 /* Counts: the number over its label, four equal columns (two wide ones for the coordinator). */

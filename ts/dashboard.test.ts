@@ -604,6 +604,30 @@ describe("static UI", () => {
     expect(modelConfigStatus({ status: "in_sync", reported: null })).toBe("Waiting for this worker to report its models");
   });
 
+  test("logic.js: Goal 7 Claude worker client, next_turn note and read-only subagents", async () => {
+    const { actorTag, clientLabel, isAutonomous, modelConfigStatus, subagentsText } = await import(join(dashboard, "logic.js"));
+    expect(clientLabel("claude-worker")).toBe("Claude worker");
+    expect(isAutonomous("claude-worker")).toBe(true);
+    expect(actorTag("worker1-cw", { client: "claude-worker" }, null)).toEqual({ tag: "claude", inferred: false });
+    expect(actorTag("worker1-cw", { client: null }, { kind: "claude" })).toEqual({ tag: "claude", inferred: false });
+    const reported = { current: { model: "large", effort: "high" }, models: [{ id: "large", label: "Large" }], applies: "next_turn" };
+    expect(modelConfigStatus({ status: "in_sync", reported })).toBe("Model: Large · effort high · from the next ticket or chat");
+    expect(subagentsText([{ role: "hard", model: "opus", effort: "high" }, { role: "bulk", model: "sonnet", effort: "high" }]))
+      .toBe("Subagents: hard (opus, high) · bulk (sonnet, high)");
+    expect(subagentsText([{ role: "sol", model: "gpt-6.2-sol", effort: null }])).toBe("Subagents: sol (gpt-6.2-sol)");
+    expect([undefined, null, [], "x"].map(subagentsText)).toEqual(["", "", "", ""]);
+  });
+
+  test("app.js: subagents line, session_released history and the idle chat hint", () => {
+    const css = readFileSync(join(dashboard, "app.css"), "utf8");
+    expect(app).toContain('h("p", { class: "model-config-subagents", hidden: true })');
+    expect(app).toContain("subagentsText(entry?.reported?.subagents)");
+    expect(app).toContain('case "session_released": return `${name(d.actor ?? event.actor)} released its session (clean stop)`');
+    expect(app).toContain("A message starts a fresh chat-only session");
+    expect(app).not.toContain("is an idle Codex worker");
+    expect(css).toMatch(/@media \(width < 720px\) \{\n  \.model-config-subagents \{ overflow: hidden; white-space: nowrap; text-overflow: ellipsis;/);
+  });
+
   test("worker cards wire labelled selects and send model changes as PUTs", () => {
     const css = readFileSync(join(dashboard, "app.css"), "utf8");
     expect(app).toContain('api("/api/model-config")');

@@ -6,7 +6,7 @@ import {
   firstLine, hasResult, isStale, limitName, meterLabel, presenceText, quotaOf, resetText, resolveTheme, severity,
   accountTags, accountsRefreshChoice, accountsRefreshLabel, accountsViewChoice, createAccountsRefreshScheduler, radioMenuTarget,
   sortAccounts, tagCounts, themeChoice, usageMeters, usageStat, WORKER_FILTERS, workerFilter, workerSort,
-  modelConfigChange, modelConfigOptions, modelConfigSelection, modelConfigStatus,
+  modelConfigChange, modelConfigOptions, modelConfigSelection, modelConfigStatus, subagentsText,
   isAutonomous, notificationSettingsFromForm, telegramChatType, telegramCountdown, telegramErrorText, telegramFailureText, telegramPairingHref, telegramRecipientLabel,
   dashboardSection, drawerFocusTarget, drawerSwipe, mobileDrawerState,
   formatTokens, formatTokenMoney, ticketTokenMoney, tokenChartSeries, tokenModelOrder, tokenSeriesColor, tokenSeriesSlots, tokenShare,
@@ -1512,7 +1512,8 @@ function modelConfigControls(id) {
   const controls = h("fieldset", { class: "model-config", "aria-label": "Model settings" },
     h("div", { class: "model-config-fields" }, modelConfigField(id, "model", "Model"), modelConfigField(id, "effort", "Effort")),
     h("p", { class: "model-config-status", role: "status" },
-      h("span", { class: "model-config-icon", "aria-hidden": "true" }), h("span", { "data-model-text": "" })));
+      h("span", { class: "model-config-icon", "aria-hidden": "true" }), h("span", { "data-model-text": "" })),
+    h("p", { class: "model-config-subagents", hidden: true }));
   updateModelConfig(controls, id);
   return controls;
 }
@@ -1552,6 +1553,12 @@ function updateModelConfig(controls, id) {
   status.title = label;
   status.querySelector(".model-config-icon").textContent = modelStatusIcons[kind] ?? "○";
   if (text.textContent !== label) text.textContent = label;
+  // Read-only: the subagent models the worker reports (set in the worker's own configuration).
+  const subagents = controls.querySelector(".model-config-subagents");
+  const subagentLine = subagentsText(entry?.reported?.subagents);
+  subagents.hidden = !subagentLine;
+  if (subagents.textContent !== subagentLine) subagents.textContent = subagentLine;
+  subagents.title = subagentLine;
 }
 
 function syncModelConfigCards() {
@@ -1753,14 +1760,14 @@ function renderChat({ scroll = false } = {}) {
     hint.replaceChildren(h("span", { text: `${name(peer)} is active via MCP, which is not sent messages. They stay queued until a watcher connects for it.` }));
   } else if (autonomous && !status?.current_ticket) {
     hint.hidden = false;
-    hint.replaceChildren(h("span", { text: gemini
-      ? `${peer} is an idle Gemini worker. During a ticket, messages are sent as its next prompt; assign one to give it work.`
-      : `${peer} is an idle Codex worker. It can only be steered during a ticket; assign one to give it work.` }),
+    hint.replaceChildren(h("span", { text: `${name(peer)} is idle. A message starts a fresh chat-only session, kept for follow-ups`
+      + " until 30 minutes pass without a message or a ticket starts. Assign a ticket to give it work." }),
       h("button", { class: "button small", type: "button", text: "Assign a ticket", onClick: () => openTicketDialog({ worker: peer }) }));
   } else if (peer !== state.me.actor) {
     hint.hidden = false;
     hint.replaceChildren(h("span", { text: mode === "steer"
       ? (gemini ? `Messages are queued and sent as the next prompt of the running ticket. ${name(state.me.actor)} also gets a note.`
+        : client === "claude-worker" ? `Messages are sent into the running ticket's session. ${name(state.me.actor)} also gets a note.`
         : `Messages steer the running turn. ${name(state.me.actor)} also gets a note.`)
       : `${name(state.me.actor)} also gets a note of each message.` }));
   } else {
@@ -1875,6 +1882,8 @@ function eventDetails(event) {
     case "stop": return `Stop requested for ${name(d.worker)}`;
     case "presence": return `${name(d.worker ?? event.actor)} ${d.online ? "connected" : "disconnected"}${d.client ? ` (${clientLabel(d.client)})` : ""}`;
     case "session_reset": return `Session pin removed${d.actor ? ` for ${name(d.actor)}` : ""}`;
+    case "session_released": return `${name(d.actor ?? event.actor)} released its session (clean stop)`
+      + (d.failed_tickets?.length ? `; failed: ${d.failed_tickets.join(", ")}` : "");
     case "assign_forced": return `Forced onto ${name(d.worker)} by ${name(d.by)}: ${d.reason}`;
     case "claimed": case "acked": return "";
     default: return Object.keys(d).length ? JSON.stringify(d) : "";
