@@ -39,7 +39,8 @@ const HOUR = 60 * MINUTE;
 const MCP_ACTIVE = 5 * MINUTE;
 
 class HttpError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
+  /** extra: more fields for the JSON body (a lease conflict's conflicts and suggestion). */
+  constructor(status, message, extra = {}) { super(message); this.status = status; this.extra = extra; }
 }
 
 const iso = ms => (ms == null ? null : new Date(ms).toISOString());
@@ -247,6 +248,12 @@ fixture("dashboard-ui", "B", "Build the dashboard UI from the approved mockup.\n
 fixture("ssl-renew", "C", "Renew the staging certificate and check the ingress", "running", { created: 9, claimed: 8 });
 fixture("docs-ops", "docs-3", "Write the operator guide for Reset session", "queued", { created: 21 });
 fixture("review-pr-44", "review-4", "Review pull request 44", "queued", { created: 2 });
+// File leases on the open tickets (the Leases view; docs/leases.md).
+for (const [id, paths] of [["dashboard-ui", ["dashboard/**"]], ["ssl-renew", ["deploy/ingress/**", "deploy/certs/staging.pem"]],
+  ["docs-ops", ["docs/ops.md"]], ["pg-migrate", ["ts/migrate-sqlite.ts", "ts/db.ts"]], ["review-pr-44", ["ts/dashboard.ts"]]]) {
+  const ticket = tickets.get(id);
+  ticket.lease = { paths, created_at: ticket.created_at ?? start, released_at: null, released_by: null, reason: null };
+}
 actors.B.current = "dashboard-ui";
 actors.C.current = "ssl-renew";
 
@@ -264,7 +271,64 @@ addMessage(coordinatorId, "operator", "note", "Operator messaged docs-3 on docs-
 
 const ticketView = t => ({ seq: t.seq, id: t.id, worker: t.worker, body: t.body, status: t.status, result: t.result,
   acknowledged: t.acknowledged, created_at: iso(t.created_at), claimed_at: iso(t.claimed_at),
-  finished_at: iso(t.finished_at), acked_at: iso(t.acked_at), tokens: ticketTokens(t.id) });
+  finished_at: iso(t.finished_at), acked_at: iso(t.acked_at), tokens: ticketTokens(t.id), paths: t.lease?.paths ?? null });
+
+// ---------------------------------------------------------------- file leases (as the broker, docs/leases.md)
+
+/** Normalized globs ("./" collapses, a trailing "/" is "/**"), or a 400 naming the bad one. */
+function leasePaths(value) {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value) || value.length < 1 || value.length > 50) throw new HttpError(400, "paths must be a list of 1..50 globs");
+  return [...new Set(value.map((raw, index) => {
+    const bad = why => new HttpError(400, `Invalid paths[${index}]: ${why}`);
+    if (typeof raw !== "string" || !raw || raw.length > 200) throw bad("expected 1..200 characters");
+    if (raw.includes("\\")) throw bad("backslashes are not allowed");
+    if (raw.startsWith("/")) throw bad("expected a repo-relative path (no leading /)");
+    const directory = raw.endsWith("/");
+    const segments = [];
+    for (const part of (directory ? raw.slice(0, -1) : raw).split("/")) {
+      if (part === ".") continue;
+      if (part === "") throw bad("empty path segment");
+      if (part === "..") throw bad('".." is not allowed');
+      if (part.includes("**") && part !== "**") throw bad('"**" must be a whole path segment');
+      if (!(part === "**" && segments.at(-1) === "**")) segments.push(part);
+    }
+    if (directory && segments.at(-1) !== "**") segments.push("**");
+    if (!segments.length) throw bad("empty path");
+    return segments.join("/");
+  }))];
+}
+
+function segmentsOverlap(p, q, i = 0, j = 0) {
+  if (i === p.length && j === q.length) return true;
+  if (p[i] === "*") return segmentsOverlap(p, q, i + 1, j) || (j < q.length && segmentsOverlap(p, q, i, j + 1));
+  if (q[j] === "*") return segmentsOverlap(p, q, i, j + 1) || (i < p.length && segmentsOverlap(p, q, i + 1, j));
+  if (i === p.length || j === q.length) return false;
+  return (p[i] === "?" || q[j] === "?" || p[i] === q[j]) && segmentsOverlap(p, q, i + 1, j + 1);
+}
+function globsOverlap(a, b) {
+  const x = a.split("/"), y = b.split("/");
+  const go = (i, j) => {
+    if (i === x.length && j === y.length) return true;
+    if (x[i] === "**") return go(i + 1, j) || (j < y.length && go(i, j + 1));
+    if (y[j] === "**") return go(i, j + 1) || (i < x.length && go(i + 1, j));
+    if (i === x.length || j === y.length) return false;
+    return segmentsOverlap(x[i], y[j]) && go(i + 1, j + 1);
+  };
+  return go(0, 0);
+}
+
+const leaseActive = t => Boolean(t.lease && t.lease.released_at == null && !t.acknowledged);
+const leaseView = t => t.lease ? { active: leaseActive(t), paths: t.lease.paths, created_at: iso(t.lease.created_at),
+  released_at: iso(t.lease.released_at), released_by: t.lease.released_by, reason: t.lease.reason } : null;
+const activeLeases = () => [...tickets.values()].filter(leaseActive).sort((a, b) => a.seq - b.seq)
+  .map(t => ({ ticket: t.id, actor: t.worker, paths: t.lease.paths, status: t.status, created_at: iso(t.lease.created_at) }));
+
+function releaseLease(ticket, by, reason) {
+  if (!ticket.lease || ticket.lease.released_at != null) return false;
+  Object.assign(ticket.lease, { released_at: Date.now(), released_by: by, reason });
+  return true;
+}
 const eventView = e => ({ ...e, at: iso(e.at) });
 const messageView = m => ({ ...m, at: iso(m.at), delivered_at: iso(m.delivered_at) });
 /** As the broker: a watcher's presence, or for an /mcp pin, active while seen in the last 5 minutes. */
@@ -401,7 +465,7 @@ function claim(ticket) {
   }, 8000).unref();
 }
 
-function assign({ id, worker, body, force }) {
+function assign({ id, worker, body, force, paths }) {
   if (typeof id !== "string" || !ID.test(id)) throw new HttpError(400, "Expected a ticket ID of letters, digits, dot, underscore or dash");
   if (typeof worker !== "string" || !workerIds.includes(worker)) throw new HttpError(400, "Unknown worker");
   if (typeof body !== "string" || !body.trim() || body.length > 8000) throw new HttpError(400, "Expected a body of 1 to 8000 characters");
@@ -412,10 +476,26 @@ function assign({ id, worker, body, force }) {
   }
   const status = availability(worker);
   if (!status.available && force !== true) throw new HttpError(409, `worker unavailable: ${status.reason}`);
+  // File leases: another worker's active lease on these paths refuses the assignment unless forced.
+  const wanted = leasePaths(paths);
+  const conflicts = !wanted ? [] : [...tickets.values()].filter(t => leaseActive(t) && t.worker !== worker
+    && t.lease.paths.some(held => wanted.some(path => globsOverlap(path, held))))
+    .sort((a, b) => a.seq - b.seq).map(t => ({ actor: t.worker, ticket: t.id, paths: t.lease.paths, status: t.status }));
+  if (conflicts.length && force !== true) {
+    const holders = new Set(conflicts.map(c => c.actor));
+    const holder = conflicts[0].actor;
+    const queued = [...tickets.values()].filter(t => t.worker === holder && t.status === "queued").length;
+    const suggestion = holders.size === 1 && availability(holder).available && queued <= 1
+      ? `assign to ${holder} as a follow-up (it has ${queued} waiting)`
+      : "split the ticket by files, or use a wip branch and a merge ticket";
+    throw new HttpError(409, `paths leased by ${holder} (${conflicts[0].ticket})`, { conflicts, suggestion });
+  }
   const ticket = { seq: ++seq, id, worker, body, status: "queued", result: null, acknowledged: 0,
-    created_at: Date.now(), claimed_at: null, finished_at: null, acked_at: null };
+    created_at: Date.now(), claimed_at: null, finished_at: null, acked_at: null,
+    lease: wanted ? { paths: wanted, created_at: Date.now(), released_at: null, released_by: null, reason: null } : null };
   tickets.set(id, ticket);
-  record("assigned", coordinatorId, id, { worker, body });
+  record("assigned", coordinatorId, id, { worker, body, ...(wanted ? { paths: wanted } : {}) });
+  if (conflicts.length) record("lease_forced", "operator", id, { ticket: id, worker, conflicts });
   if (simulate) setTimeout(() => claim(ticket), 2000).unref();
   return ticket;
 }
@@ -427,6 +507,7 @@ function acknowledge(id) {
   if (!ticket.acknowledged) {
     ticket.acknowledged = 1;
     ticket.acked_at = Date.now();
+    releaseLease(ticket, "operator", "acked");
     record("acked", coordinatorId, id, {});
   }
   return ticket;
@@ -597,7 +678,10 @@ function overview() {
     throughput.push({ hour: iso(from), done: inHour.filter(t => t.status === "done").length,
       failed: inHour.filter(t => t.status === "failed").length });
   }
-  return { counts, workers: workerIds.map(id => ({ ...workerView(id), ...availability(id) })), attention, throughput };
+  const leases = activeLeases();
+  return { counts, workers: workerIds.map(id => ({ ...workerView(id), ...availability(id),
+    leases: leases.filter(l => l.actor === id).map(({ ticket, paths, status }) => ({ ticket, paths, status })),
+    queue_depth: all.filter(t => t.worker === id && t.status === "queued").length })), attention, throughput };
 }
 
 function listTickets(query) {
@@ -1157,12 +1241,21 @@ async function api(request, response, url) {
   if (match && method === "GET") {
     const ticket = tickets.get(decodeURIComponent(match[1]));
     if (!ticket) throw new HttpError(404, "Ticket not found");
-    return send(response, 200, { ticket: ticketView(ticket),
+    return send(response, 200, { ticket: { ...ticketView(ticket), lease: leaseView(ticket) },
       events: events.filter(e => e.ticket_id === ticket.id).map(eventView),
       messages: messages.filter(m => m.ticket_id === ticket.id).map(messageView) });
   }
   match = path.match(/^\/api\/tickets\/([^/]+)\/ack$/);
   if (match && method === "POST") return send(response, 200, ticketView(acknowledge(decodeURIComponent(match[1]))));
+  match = path.match(/^\/api\/tickets\/([^/]+)\/release-lease$/);
+  if (match && method === "POST") {
+    const ticket = tickets.get(decodeURIComponent(match[1]));
+    if (!ticket) throw new HttpError(404, "Ticket not found");
+    const released = releaseLease(ticket, "operator", "released");
+    if (released) record("lease_released", "operator", ticket.id, { ticket: ticket.id, worker: ticket.worker, reason: "released" });
+    return send(response, 200, { id: ticket.id, released, lease: leaseView(ticket) });
+  }
+  if (path === "/api/leases" && method === "GET") return send(response, 200, { leases: activeLeases() });
   if (path === "/api/events" && method === "GET") return send(response, 200, listEvents(query));
   if (path === "/api/conversations" && method === "GET") return send(response, 200, conversations());
   if (path === "/api/messages" && method === "GET") return send(response, 200, listMessages(query));
@@ -1201,7 +1294,7 @@ const server = createServer(async (request, response) => {
     throw new HttpError(404, "Not found");
   } catch (error) {
     if (response.headersSent) return response.end();
-    if (error instanceof HttpError) return send(response, error.status, { error: error.message });
+    if (error instanceof HttpError) return send(response, error.status, { error: error.message, ...error.extra });
     console.error(error);
     send(response, 500, { error: "Internal error" });
   }
