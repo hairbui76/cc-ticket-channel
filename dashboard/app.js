@@ -1479,6 +1479,7 @@ function eventDetails(event) {
     case "stop": return `Stop requested for ${name(d.worker)}`;
     case "presence": return `${name(d.worker ?? event.actor)} ${d.online ? "connected" : "disconnected"}${d.client ? ` (${clientLabel(d.client)})` : ""}`;
     case "session_reset": return `Session pin removed${d.actor ? ` for ${name(d.actor)}` : ""}`;
+    case "assign_forced": return `Forced onto ${name(d.worker)} by ${name(d.by)}: ${d.reason}`;
     case "claimed": case "acked": return "";
     default: return Object.keys(d).length ? JSON.stringify(d) : "";
   }

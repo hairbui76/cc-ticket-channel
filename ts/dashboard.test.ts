@@ -547,6 +547,11 @@ describe("static UI", () => {
     expect(logic.accountTags(["mcp"])).toEqual(["mcp"]);
   });
 
+  test("History names forced assignments and can filter them", () => {
+    expect(index).toContain("<option>assign_forced</option>");
+    expect(app).toContain('case "assign_forced": return `Forced onto ${name(d.worker)} by ${name(d.by)}: ${d.reason}`;');
+  });
+
   test("wording and navigation fixes in the UI", () => {
     expect(index).toContain("Last 12 hours");
     expect(index).not.toContain("full hours");
