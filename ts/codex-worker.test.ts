@@ -684,6 +684,24 @@ describe("codex worker", () => {
       expect(broker.usage.filter(entry => entry.at > closed + 100)).toEqual([]);
     }, 30000);
 
+    test("a reset that lands while claim_task is in flight starts no turn", async () => {
+      const { broker, requests, start } = setup();
+      // The claim is answered only after the broker closed the session (code 4000).
+      broker.handler = async tool => {
+        if (tool !== "claim_task") return undefined;
+        broker.closeAll(4000, "session reset");
+        await Bun.sleep(300);
+        return { json: { claimed_now: true, status: "running", body: "hold" } };
+      };
+      const { worker, stderr } = start(30);
+      await broker.connected();
+      broker.assign("B", "t1", "hold");
+      expect(await worker.exited).toBe(3);
+      expect(requests("turn/start")).toEqual([]);
+      expect(await stderr()).toContain("Ticket t1 not started: this worker's session was reset");
+      expect(broker.calls.filter(call => call.tool === "finish_task")).toEqual([]);
+    }, 30000);
+
     test("a pinned-out 409 on a usage report ends the session with exit 4", async () => {
       const { broker, start } = setup();
       broker.usageHandler = () => ({ status: 409, json: { error: "B is pinned to another session; reset it from the dashboard" } });

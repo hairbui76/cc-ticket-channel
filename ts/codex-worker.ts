@@ -289,6 +289,12 @@ class Worker {
           report(`Ticket ${id} was already claimed or finished`);
           continue;
         }
+        // The session may have ended while the claim was in flight: start nothing then (the broker
+        // fails the actor's running tickets itself on a reset).
+        if (this.ended) {
+          report(`Ticket ${id} not started: this worker's session ${this.ended === "reset" ? "was reset" : "is pinned out"}`);
+          break;
+        }
         if (!this.session.alive) {
           await this.finish(id, "failed", "Codex App Server exited before the ticket started. The worker stopped and does not respawn it.");
           break;
