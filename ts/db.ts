@@ -142,6 +142,66 @@ CREATE TABLE model_config_reports (
   actor text PRIMARY KEY, data jsonb NOT NULL, received_at timestamptz NOT NULL DEFAULT now());
 `,
   },
+  {
+    // Token usage (POST /v1/tokens, ts/tokens.ts, Goal 6 with amendment 1): one row per client
+    // event, kept forever like usage_samples. key is the client's idempotency key, unique per
+    // actor; total is computed by the broker; ticket_id is the broker's attribution; account,
+    // billing and cost_source are stamped at insert; cost_usd is a client's reported spend delta.
+    // tickets_worker_claimed serves the running-ticket lookup of the attribution.
+    // token_prices: the operator's list prices in USD per million tokens (editable in Settings),
+    // with an optional long-context tier (lc_*: over lc_threshold prompt tokens).
+    version: 6,
+    sql: `
+CREATE TABLE token_events (
+  id bigserial PRIMARY KEY, actor text NOT NULL, key text NOT NULL, at timestamptz NOT NULL, model text,
+  input bigint, cached_input bigint, cache_creation bigint, cache_creation_1h bigint, output bigint, reasoning bigint,
+  total bigint NOT NULL, source_total bigint, cost_usd double precision, ticket_id text, account text,
+  billing text CHECK (billing IN ('api_key','subscription')), cost_source text CHECK (cost_source IN ('client')),
+  received_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (actor, key));
+CREATE INDEX token_events_at ON token_events(at);
+CREATE INDEX token_events_actor_at ON token_events(actor, at);
+CREATE INDEX token_events_ticket ON token_events(ticket_id);
+CREATE INDEX tickets_worker_claimed ON tickets(worker, claimed_at);
+CREATE TABLE token_prices (
+  model text PRIMARY KEY, input double precision NOT NULL, output double precision NOT NULL,
+  cache_read double precision, cache_write double precision, cache_write_1h double precision,
+  lc_threshold bigint, lc_input double precision, lc_output double precision,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CHECK ((lc_threshold IS NULL) = (lc_input IS NULL) AND (lc_input IS NULL) = (lc_output IS NULL)));
+-- Seeded list prices (USD per million tokens). Empty cache write prices mean 1.25x (5 minutes)
+-- and 2x (1 hour) the input price (ts/tokens.ts). Models not listed stay unpriced.
+-- Claude: the owner's list (Goal 6 amendment 1), which matches
+-- https://platform.claude.com/docs/en/about-claude/pricing as read on 2026-12-04.
+INSERT INTO token_prices(model,input,output,cache_read,lc_threshold,lc_input,lc_output) VALUES
+  ('claude-opus-5-5', 4, 20, 0.20, NULL, NULL, NULL),
+  ('claude-sonnet-5-5', 2, 10, 0.10, NULL, NULL, NULL),
+  ('claude-haiku-5-5', 0.10, 0.50, NULL, 100000, 0.50, 2.50),
+  ('claude-fable-5-2', 8, 40, 0.20, NULL, NULL, NULL);
+-- OpenAI GPT-6 models (Codex), Standard tier, from https://developers.openai.com/api/docs/pricing
+-- as read on 2026-12-04: cached input as cache_read; long context over 272K input tokens. The
+-- long-context cached input price is not modelled (the tier keeps the base cache_read).
+INSERT INTO token_prices(model,input,output,cache_read,lc_threshold,lc_input,lc_output) VALUES
+  ('gpt-6.2-astra', 8, 40, 0.40, 272000, 16, 60),
+  ('gpt-6.2-sol', 2, 10, 0.10, 272000, 4, 15),
+  ('gpt-6.1-sol', 2, 10, 0.10, 272000, 4, 15),
+  ('gpt-6.1-terra', 1, 5, 0.05, 272000, 2, 7.50),
+  ('gpt-6-astra', 10, 50, 1.00, 272000, 20, 75),
+  ('gpt-6-sol', 2, 10, 0.20, 272000, 4, 15),
+  ('gpt-6-luna', 0.10, 0.50, 0.01, 272000, 0.20, 0.75);
+-- Gemini models (agy), Standard paid tier, from https://ai.google.dev/gemini-api/docs/pricing
+-- (now served at https://aistudio.google.com/docs/pricing) as read on 2026-12-04: the context
+-- caching price as cache_read (storage per hour is not modelled); gemini-3.1-pro-preview's
+-- prompts over 200k tokens as the long-context tier. Models with scheduled price changes
+-- (gemini-3.6-flash, gemini-3.8-flash) are left empty.
+INSERT INTO token_prices(model,input,output,cache_read,lc_threshold,lc_input,lc_output) VALUES
+  ('gemini-4-carbon', 4, 20, 0.20, NULL, NULL, NULL),
+  ('gemini-4-neon', 3, 15, 0.15, NULL, NULL, NULL),
+  ('gemini-4-hydrogen', 1.50, 7.50, 0.075, NULL, NULL, NULL),
+  ('gemini-4-argon', 4, 20, 0.20, NULL, NULL, NULL),
+  ('gemini-3.1-pro-preview', 2, 12, 0.20, 200000, 4, 18);
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */
@@ -156,8 +216,12 @@ export function databaseUrl(file?: string): string {
   return value;
 }
 
+/**
+ * A connection pool. JIT is off for its sessions: the broker's queries are short, and compiling
+ * the larger token aggregates (ts/tokens.ts) costs more time than it saves.
+ */
 export function connect(url: string, max = 10): Sql {
-  return new SQL(url, { max, idleTimeout: 30, connectionTimeout: 10 });
+  return new SQL(url, { max, idleTimeout: 30, connectionTimeout: 10, connection: { jit: "off" } });
 }
 
 /**

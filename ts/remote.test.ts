@@ -178,6 +178,14 @@ describe("coordinator label", () => {
           const sessions = await (await fetch(other.base + "/api/sessions", { headers: { cookie: own } })).json() as any[];
           expect(sessions.map(s => s.actor)).toContain("A");
           await fetch(other.base + "/api/actors/A/reset-session", { method: "POST", headers: { cookie: own, "x-ticket-dashboard": "1" } });
+          // Token statistics key rows by the actor ID and label the coordinator's row with its name.
+          const posted = await fetch(other.base + "/v1/tokens", { method: "POST", headers: { "content-type": "application/json",
+            authorization: "Bearer " + tokens.A, "x-ticket-session": crypto.randomUUID() },
+            body: JSON.stringify({ events: [{ key: crypto.randomUUID(), at: new Date().toISOString(), model: null, input: 5, output: 1 }] }) });
+          expect(posted.status).toBe(200);
+          const stats = await (await fetch(other.base + "/api/tokens?range=24h&group=actor", { headers: { cookie: own } })).json() as any;
+          expect(stats.rows.find((r: any) => r.key === "A")).toMatchObject({ key: "A", label: "master" });
+          await fetch(other.base + "/api/actors/A/reset-session", { method: "POST", headers: { cookie: own, "x-ticket-dashboard": "1" } });
         } finally { await other.stop(); }
       }
       // A label that names another actor, or spans lines, is refused at startup.
