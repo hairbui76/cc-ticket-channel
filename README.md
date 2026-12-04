@@ -223,15 +223,21 @@ The broker can send a Telegram message when something needs your attention. You 
 
 You can connect several chats, remove one, and send a test message from the same page. The delivery log lists the last sends with their attempts and errors.
 
-| Event | Sent when | Message | Default |
-|---|---|---|---|
-| `ticket_failed` | a ticket finishes as failed | ❌ Ticket t1 failed on B: first line of the result | on |
-| `operator_message` | the coordinator replies to you (its `reply` tool) | 💬 A: first line of the reply | on |
-| `worker_availability` | a worker becomes unavailable (out of credits, billing, rate limited, quota at 100%), and again when it is available | ⛔ B unavailable: out of credits · ⏳ B quota reached until 14:20 UTC · ✅ B available again | on |
-| `assign_forced` | a ticket is forced onto an unavailable worker | ⚠️ Forced assignment: t2 to C by A (offline) | on |
-| `long_running` | a ticket has been running for N minutes since it was claimed (once per claim) | 🐢 Ticket t3 running for 61 min on B | on, 60 min |
-| `unacked_result` | a result has waited N minutes for acknowledgement (once per result) | 📭 Result of t4 (done) not acked for 31 min | on, 30 min |
-| `worker_offline` | a worker with queued or running tickets has not been connected for N minutes, even while its session is still pinned; when it reconnects after that, a back-online notice | 📴 B offline for 6 min with 1 queued, 0 running · 🔌 B back online | on, 5 min |
+| Event | Sent when | Severity | Message | Default |
+|---|---|---|---|---|
+| `ticket_failed` | a ticket finishes as failed | error | 🔴 ❌ Ticket t1 failed on B: first line of the result | on |
+| `operator_message` | the coordinator replies to you (its `reply` tool) | info | 🔵 💬 A: first line of the reply | on |
+| `worker_availability` | a worker becomes unavailable, and again when it is available | error (out of credits, billing), warning (quota at 100%, rate limited), info (available again) | 🔴 ⛔ B unavailable: out of credits · 🟠 ⏳ B quota reached until 14:20 UTC · 🔵 ✅ B available again | on |
+| `assign_forced` | a ticket is forced onto an unavailable worker | warning | 🟠 ⚠️ Forced assignment: t2 to C by A (offline) | on |
+| `long_running` | a ticket has been running for N minutes since it was claimed (once per claim) | warning | 🟠 🐢 Ticket t3 running for 61 min on B | on, 60 min |
+| `unacked_result` | a result has waited N minutes for acknowledgement (once per result) | warning | 🟠 📭 Result of t4 (done) not acked for 31 min | on, 30 min |
+| `worker_offline` | a worker with queued or running tickets has not been connected for N minutes, even while its session is still pinned; when it reconnects after that, a back-online notice | error (offline with work), info (back online) | 🔴 📴 B offline for 6 min with 1 queued, 0 running · 🔵 🔌 B back online | on, 5 min |
+
+**Severities.** Every notice is an error (🔴), a warning (🟠) or info (🔵), shown before the event's own emoji.
+- **Master switches:** `severities` in the settings has one switch per severity, all on by default. A notice goes out only if both its event and its severity are on. A notice skipped for its severity is not recorded as sent and does not count toward the per-minute cap. A long-running ticket or an offline worker is announced once its severity is switched on while the condition still holds.
+- **Per chat:** each connected chat has a minimum severity (`min_severity`, default `info`: everything), which you set on the recipient. A notice goes only to the chats whose minimum it meets. For example, a group set to `error` gets only errors.
+- **The 📦 summary** takes the highest severity among the notices the cap held back.
+- **Send test notification** takes a severity (default info), uses its prefix and respects each chat's minimum. It ignores the master switches, so you can check a chat even while a severity is off.
 
 - The first time the broker sees a worker sets its baseline, so a restart does not re-announce states that already held.
 - Each notice names its condition (for example this ticket's failure, or this worker's offline period). The same condition is sent at most once per `cooldown_minutes` (30). Successful sends are read back from the delivery log at start, so a restart does not repeat them.

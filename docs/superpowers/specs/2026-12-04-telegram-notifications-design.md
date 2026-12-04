@@ -85,6 +85,35 @@ so it sends no backlog. A worker's first observation is its baseline.
   Environment values, Bearer credentials, sk-/pk-/rk- keys, JWTs, bot tokens and runs of 40 or more
   token characters are redacted.
 
+## 2b. Severities (migration 7)
+
+Every notice has a severity, and its text starts with that severity's prefix, before the event's own emoji:
+
+| Severity | Prefix | Notices |
+|---|---|---|
+| error | `🔴 ` | `ticket_failed`; `worker_availability` for credits or billing; `worker_offline` while the worker holds work |
+| warning | `🟠 ` | `worker_availability` for quota or rate_limit; `long_running`; `unacked_result`; `assign_forced` |
+| info | `🔵 ` | `operator_message`; `worker_availability` available again; `worker_offline` back online |
+
+- `EVENT_SEVERITIES` (in `ts/notify.ts`, also returned by `GET /api/notifications` as `event_severities`)
+  lists the severities each event can carry.
+- The 📦 summary takes the highest severity among the notices the cap held back. A test notice takes
+  the severity asked for (default info).
+- **Master switches.** `settings.severities` is `{error, warning, info}`, all `true` by default. A notice
+  goes out only if its event is enabled and its severity is on.
+  - A notice skipped for its severity is not recorded as sent and does not count toward the cap.
+  - A timed condition (long running, unacked, offline) skipped this way fires once its severity is on
+    again while the condition still holds.
+  - Settings stored or read from a file without `severities` read as all on.
+- **Per recipient.** `telegram_recipients.min_severity` is `info`, `warning` or `error` (default `info`).
+  A notice is sent only to recipients whose minimum it meets (info < warning < error). Recipients
+  above the notice's severity get nothing, and a notice no recipient takes counts as `{sent: 0,
+  failed: 0}`, which the notifier does not record. File recipients can have a minimum too; it is a
+  dashboard preference, not part of the file.
+- **Migration 7** adds the `min_severity` column (default `info`, checked) and writes
+  `severities: {error: true, warning: true, info: true}` into stored settings that lack it. Goal 6's
+  migration 6 is on another branch; the integrator orders them.
+
 ## 3. Storage (migration 4)
 
 | Table | Contents |
@@ -165,13 +194,14 @@ and a missing header gives 403.
 
 | Route | Result |
 |---|---|
-| `GET /api/notifications` | `{telegram: {configured, bot_username, token_hint, source, polling, last_error}, recipients: [{id, title, chat_type, source, added_at}], settings, settings_source, pairing: {url, group_url, expires_at} \| null}` |
+| `GET /api/notifications` | `{telegram: {configured, bot_username, token_hint, source, polling, last_error}, recipients: [{id, title, chat_type, source, added_at, min_severity}], event_severities, settings, settings_source, pairing: {url, group_url, expires_at} \| null}`; `settings.severities` holds the master switches |
 | `PUT /api/notifications/token {token}` | checked with `getMe`, then the GET shape; 400 malformed or rejected; 502 Telegram unreachable; 409 file |
 | `DELETE /api/notifications/token` | removes the token, the dashboard recipients and the pairing codes; GET shape; 409 file |
 | `POST /api/notifications/pairing` | `{url, group_url, expires_at}`; 409 without a token |
 | `DELETE /api/notifications/recipients/:id` | `{ok: true}`; 400 bad ID, 404 unknown, 409 file recipient |
+| `PUT /api/notifications/recipients/:id {min_severity}` | the recipient `{id, title, chat_type, source, added_at, min_severity}`; 400 for an unknown field or severity, 404 unknown; allowed for file recipients |
 | `PUT /api/notifications/settings {settings}` | normalized settings; 400 invalid; 409 file settings |
-| `POST /api/notifications/test` | sends "🔔 Test notification from ticket broker" and the dashboard link to every recipient; `{sent, failed}`; 409 without a token |
+| `POST /api/notifications/test {severity?}` | sends "<prefix>🔔 Test notification from ticket broker" and the dashboard link to every recipient whose `min_severity` the severity meets (default info); it ignores the master switches; `{sent, failed}`; 400 for an unknown severity, 409 without a token |
 | `GET /api/notifications/log?limit=50` | newest first, `[{at, event, key, recipient_id, ok, attempts, error}]`, limit 1..200 |
 
 - `token_hint` is `••••` followed by the last 4 characters.
