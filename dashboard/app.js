@@ -2007,10 +2007,15 @@ $("notification-events").replaceChildren(...NOTIFICATION_EVENTS.map(({ id, label
       h("div", { class: "notification-severity-chips" }),
       h("p", { id: `notify-${id}-muted`, class: "small muted notification-muted-reason", hidden: true })),
     minutes === undefined ? null : notificationNumber(`${id}_minutes`, "Threshold (minutes)", NOTIFICATION_MINUTES, `${label} threshold (minutes)`))));
-// The limits sit in the events header row: a short visible caption, the full label as the input's name.
-const NOTIFICATION_LIMIT_CAPTIONS = { cooldown_minutes: "Cooldown", max_per_minute: "Max/min" };
+// The limits sit in the events header row: a short visible caption, an accessible name that contains it
+// (WCAG 2.5.3, label in name), and the full label as the tooltip.
+const NOTIFICATION_LIMIT_CAPTIONS = {
+  cooldown_minutes: { caption: "Cooldown", name: "Cooldown (minutes)" },
+  max_per_minute: { caption: "Max/min", name: "Max/min (maximum notifications per minute)" },
+};
 function notificationLimitField(limit) {
-  const field = notificationNumber(limit.id, NOTIFICATION_LIMIT_CAPTIONS[limit.id] ?? limit.label, limit, limit.label);
+  const { caption = limit.label, name = limit.label } = NOTIFICATION_LIMIT_CAPTIONS[limit.id] ?? {};
+  const field = notificationNumber(limit.id, caption, limit, name);
   field.title = limit.label;
   return field;
 }
@@ -2316,7 +2321,8 @@ notificationForm.addEventListener("submit", async event => {
     });
   } catch (error) {
     notificationError("notification-settings-error", error.message);
-    notificationForm.querySelector(":invalid")?.focus();
+    // Only an input: the fieldsets around the fields match :invalid too, come first, and cannot take focus.
+    notificationForm.querySelector("input:invalid")?.focus();
     return;
   }
   fields.disabled = true;

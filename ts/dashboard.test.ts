@@ -855,7 +855,7 @@ describe("static UI", () => {
     }
   });
 
-  test("app.js: the header-row limits keep their names and full labels, with short visible captions", async () => {
+  test("app.js: the header-row limits keep their names, with short visible captions contained in their accessible names", async () => {
     const app = readFileSync(join(dashboard, "app.js"), "utf8");
     const { NOTIFICATION_LIMITS } = await import(join(dashboard, "logic.js"));
     const block = (start: string, end: string) => { const from = app.indexOf(start); return app.slice(from, app.indexOf(end, from) + end.length); };
@@ -867,9 +867,14 @@ describe("static UI", () => {
     const fields: Node[] = NOTIFICATION_LIMITS.map(build);
     expect(fields.map(field => [field.tag, field.children[0].attrs.text, field.title])).toEqual([
       ["label", "Cooldown", "Cooldown (minutes)"], ["label", "Max/min", "Maximum per minute"]]);
-    // The input is inside its label and named by the full label; name, range and required are as before.
-    expect(fields.map(field => field.children[1].attrs)).toEqual(NOTIFICATION_LIMITS.map((limit: any) => ({
-      type: "number", name: limit.id, min: limit.min, max: limit.max, step: 1, required: true, "aria-label": limit.label })));
+    // The input is inside its label; its accessible name contains the visible caption (WCAG 2.5.3, label in name).
+    // Name, range and required are as before; the tooltip keeps the full label.
+    const names = ["Cooldown (minutes)", "Max/min (maximum notifications per minute)"];
+    expect(fields.map(field => field.children[1].attrs)).toEqual(NOTIFICATION_LIMITS.map((limit: any, index: number) => ({
+      type: "number", name: limit.id, min: limit.min, max: limit.max, step: 1, required: true, "aria-label": names[index] })));
+    for (const field of fields) {
+      expect((field.children[1].attrs["aria-label"] as string).startsWith(field.children[0].attrs.text as string)).toBe(true);
+    }
     expect(NOTIFICATION_LIMITS.map((limit: any) => [limit.id, limit.label]))
       .toEqual([["cooldown_minutes", "Cooldown (minutes)"], ["max_per_minute", "Maximum per minute"]]);
     expect(app).toContain(`$("notification-limits").replaceChildren(...NOTIFICATION_LIMITS.map(notificationLimitField));`);
@@ -887,7 +892,7 @@ describe("static UI", () => {
       "has: name => notificationField(name).checked,",
       "get: name => notificationField(name).value,",
       `notificationError("notification-settings-error", error.message);`,
-      `notificationForm.querySelector(":invalid")?.focus();`,
+      `notificationForm.querySelector("input:invalid")?.focus();`,
       "fields.disabled = true;",
       `const button = $("notification-settings-save");`,
       `const saved = await changeNotifications(button, "notification-settings-error", async () => {`,
@@ -901,6 +906,22 @@ describe("static UI", () => {
     ]) expect(handler).toContain(line);
     expect(app).toContain(`const notificationForm = $("notification-settings-form");`);
     expect(app).toContain("const notificationField = name => notificationForm.elements.namedItem(name);");
+  });
+
+  test("app.js: an invalid save focuses the first invalid input, not a fieldset around it", () => {
+    const app = readFileSync(join(dashboard, "app.js"), "utf8");
+    const from = app.indexOf(`notificationForm.addEventListener("submit", async event => {`);
+    const handler = app.slice(from, app.indexOf("\n});\n", from));
+    const failed = handler.slice(handler.indexOf("} catch (error) {"), handler.indexOf("fields.disabled = true;"));
+    expect(failed).toContain(`notificationForm.querySelector("input:invalid")?.focus();`);
+    expect(failed).not.toMatch(/querySelector\(":invalid"\)/);
+    // Why the element type matters: the form's fields sit inside fieldsets, which match :invalid whenever an input
+    // inside them does, come first in document order, and cannot take focus.
+    const index = readFileSync(join(dashboard, "index.html"), "utf8");
+    const form = index.slice(index.indexOf(`<form id="notification-settings-form" novalidate>`), index.indexOf("</form>",
+      index.indexOf(`<form id="notification-settings-form"`)));
+    expect(form.indexOf(`<fieldset id="notification-fields"`)).toBeGreaterThan(0);
+    expect(form.indexOf(`<fieldset id="notification-fields"`)).toBeLessThan(form.indexOf(`<div id="notification-limits"`));
   });
 
   test("app.css: the header row is right-aligned on wide screens and wraps under the title as one row below 720 px", () => {
