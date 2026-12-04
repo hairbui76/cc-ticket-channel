@@ -215,7 +215,7 @@ for line in sys.stdin:
             send({"method": "item/completed", "params": {**ids,
                   "item": {"type": "agentMessage", "phase": "final_answer", "text": "Review complete"}}})
         turn = {"id": "test-turn", "status": "completed" if ticket == "codex-review" else "failed"}
-        send({"method": "turn/completed", "params": {"threadId": "test-thread", "turn": turn}})
+        send({"method": "turn/completed", "params": {"threadId": thread_id, "turn": turn}})
         result = {"turn": turn}
     elif method == "thread/unsubscribe":
         assert thread_id is not None and params["threadId"] == thread_id
