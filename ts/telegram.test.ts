@@ -193,6 +193,94 @@ describe("token and settings", () => {
   });
 });
 
+/**
+ * Goal 11's normalizeNotifySettings (ts/notify.ts at wip/g11-wire-1), copied: what a rollback reads
+ * the stored settings JSON with. It throws on anything it does not know (the broker then falls back
+ * to the defaults).
+ */
+const G11_EVENTS = ["ticket_failed", "operator_message", "worker_availability", "assign_forced", "long_running", "unacked_result", "worker_offline"];
+const G11_TIMED = ["long_running", "unacked_result", "worker_offline"];
+function goal11Normalize(input: unknown): any {
+  const isPlain = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  const integer = (value: unknown, name: string, min: number, max: number) => {
+    if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) throw new Error(`${name} must be an integer ${min}..${max}`);
+    return value;
+  };
+  const result: any = {
+    events: { ticket_failed: { enabled: true }, operator_message: { enabled: true }, worker_availability: { enabled: true },
+      assign_forced: { enabled: true }, long_running: { enabled: true, minutes: 60 },
+      unacked_result: { enabled: true, minutes: 30 }, worker_offline: { enabled: true, minutes: 5 } },
+    severities: { error: true, warning: true, info: true }, cooldown_minutes: 30, max_per_minute: 20,
+  };
+  if (input === undefined || input === null) return result;
+  if (!isPlain(input)) throw new Error("Notification settings must be a JSON object");
+  for (const key of Object.keys(input)) {
+    if (!["events", "severities", "cooldown_minutes", "max_per_minute"].includes(key)) throw new Error(`Unknown setting: ${key}`);
+  }
+  if (input.events !== undefined) {
+    if (!isPlain(input.events)) throw new Error("events must be an object");
+    for (const [name, value] of Object.entries(input.events)) {
+      if (!G11_EVENTS.includes(name)) throw new Error(`Unknown event: ${name}`);
+      if (!isPlain(value)) throw new Error(`events.${name} must be an object`);
+      for (const [field, fieldValue] of Object.entries(value)) {
+        if (field === "enabled") {
+          if (typeof fieldValue !== "boolean") throw new Error(`events.${name}.enabled must be a boolean`);
+          result.events[name].enabled = fieldValue;
+        } else if (field === "minutes" && G11_TIMED.includes(name)) {
+          result.events[name].minutes = integer(fieldValue, `events.${name}.minutes`, 1, 10080);
+        } else throw new Error(`Unknown setting: events.${name}.${field}`);
+      }
+    }
+  }
+  if (input.severities !== undefined) {
+    if (!isPlain(input.severities)) throw new Error("severities must be an object");
+    for (const [name, value] of Object.entries(input.severities)) {
+      if (!["info", "warning", "error"].includes(name)) throw new Error(`Unknown severity: ${name}`);
+      if (typeof value !== "boolean") throw new Error(`severities.${name} must be a boolean`);
+      result.severities[name] = value;
+    }
+  }
+  if (input.cooldown_minutes !== undefined) result.cooldown_minutes = integer(input.cooldown_minutes, "cooldown_minutes", 1, 1440);
+  if (input.max_per_minute !== undefined) result.max_per_minute = integer(input.max_per_minute, "max_per_minute", 1, 60);
+  return result;
+}
+
+describe("settings across a rollback to Goal 11", () => {
+  test("the stored settings JSON keeps Goal 11's shape: its parser reads it without falling back; Goal 12's events are kept apart", async () => {
+    const tg = service();
+    const custom = {
+      events: { ticket_failed: { enabled: false }, long_running: { enabled: true, minutes: 90 }, worker_offline: { minutes: 12 },
+        worker_model_set: { enabled: false }, sandbox_off: { enabled: false }, worker_question: { enabled: false } },
+      severities: { info: false }, cooldown_minutes: 7, max_per_minute: 3,
+    };
+    const saved = await tg.putSettings(custom);
+    expect(saved).toMatchObject({ cooldown_minutes: 7, events: { worker_model_set: { enabled: false }, sandbox_off: { enabled: false } } });
+    expect(await tg.settings()).toEqual(saved);
+    // Goal 11 reads the settings column: no error (no fallback to the defaults), and exactly the custom values.
+    const [{ settings }] = await sql`SELECT settings FROM notify_settings`;
+    const { worker_model_set: _m, sandbox_off: _s, worker_question: _q, ...goal11Events } = saved.events;
+    expect((await sql`SELECT extra_events FROM notify_settings`)[0].extra_events)
+      .toEqual({ worker_model_set: { enabled: false }, sandbox_off: { enabled: false }, worker_question: { enabled: false } });
+    expect(goal11Normalize(settings)).toEqual({ ...saved, events: goal11Events });
+    // A PUT still replaces every setting (here back to the defaults but one), and the JSON stays Goal 11's.
+    expect(await tg.putSettings({ cooldown_minutes: 8 })).toMatchObject({ cooldown_minutes: 8, events: { sandbox_off: { enabled: true } } });
+    const [again] = await sql`SELECT settings FROM notify_settings`;
+    expect(goal11Normalize(again.settings)).toMatchObject({ cooldown_minutes: 8 });
+    await tg.putSettings(custom);
+    // Goal 11 writes its own JSON while rolled back (an upsert of the settings column): Goal 12 then
+    // reads it with the new events as Goal 12 last stored them.
+    await sql`INSERT INTO notify_settings(singleton,settings,updated_at) VALUES (true,${goal11Normalize({ cooldown_minutes: 9 })},now())
+      ON CONFLICT (singleton) DO UPDATE SET settings=EXCLUDED.settings, updated_at=now()`;
+    expect(await service().settings()).toMatchObject({ cooldown_minutes: 9,
+      events: { ticket_failed: { enabled: true }, worker_model_set: { enabled: false }, sandbox_off: { enabled: false },
+        worker_question: { enabled: false } } });
+    // An event a later version keeps in extra_events (after a rollback to this one) is ignored, not a reason to fall back.
+    await sql`UPDATE notify_settings SET extra_events = extra_events || '{"later_event": {"enabled": false, "x": 1}}'::jsonb`;
+    expect(await service().settings()).toMatchObject({ cooldown_minutes: 9, events: { sandbox_off: { enabled: false } } });
+    expect(logs.filter(line => line.includes("invalid"))).toEqual([]);
+  });
+});
+
 describe("pairing", () => {
   test("a valid code in a private chat adds the recipient once and replies", async () => {
     const tg = service();
@@ -478,6 +566,26 @@ describe("--telegram-config", () => {
     const code = codeOf((await tg.createPairing()).url);
     fake.pushMessage(`/start ${code}`, { id: 1003, type: "private", first_name: "Extra" });
     await waitFor(async () => (await recipients()).some(r => r.chat_id === 1003));
+  });
+
+  test("Goal 12 events in the file are accepted, with one rollback warning at start", async () => {
+    const warning = (line: string) => line.includes("telegram-config contains Goal 12 events");
+    // Without them: no warning.
+    logs.length = 0;
+    await service({ file: readTelegramConfig(write("g11.json", { bot_token: TOKEN, settings: { events: { long_running: { minutes: 9 } } } })) }).start();
+    expect(logs.filter(warning)).toEqual([]);
+    const file = readTelegramConfig(write("g12.json", { bot_token: TOKEN, chat_ids: [1001],
+      settings: { events: { sandbox_off: { enabled: false }, long_running: { minutes: 9 }, worker_model_set: { enabled: true } } } }));
+    const tg = service({ file });
+    await tg.start();
+    expect(logs.filter(warning)).toEqual(["Telegram: WARNING: --telegram-config contains Goal 12 events "
+      + "worker_model_set, sandbox_off; remove them before rolling back to Goal 11"]);
+    expect(logs.join("\n")).not.toContain(TOKEN.split(":")[1]);
+    const view = await tg.view();
+    expect(view.settings.events).toMatchObject({ sandbox_off: { enabled: false }, worker_model_set: { enabled: true }, long_running: { minutes: 9 } });
+    // Once: only at start, not on later reads.
+    await tg.view();
+    expect(logs.filter(warning)).toHaveLength(1);
   });
 
   test("a rejected file token is logged and the service keeps going", async () => {

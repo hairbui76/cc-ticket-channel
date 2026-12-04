@@ -19,7 +19,7 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const TABLES = ["tickets", "events", "messages", "dashboard_sessions", "actor_sessions", "released_sessions", "actor_usage", "usage_samples",
   "oauth_clients", "oauth_codes", "oauth_tokens", "model_config_desired", "model_config_reports", "token_events", "token_prices",
-  "ticket_leases", "model_tiers", "schema_migrations"];
+  "ticket_leases", "model_tiers", "ticket_questions", "schema_migrations"];
 
 /**
  * A migrated throwaway database whose URL carries a password: the test role's own, or PASSWORD
@@ -75,7 +75,16 @@ async function seed(sql: SQL) {
     ('assign_forced','A','t-mc',${{ worker: "master-codex", reason: "offline", by: "A" }}),
     ('ticket_cancelled','A','t-b',${{ ticket: "t-b", worker: "B", reason: "A is done", by: "A" }}),
     ('lease_released','A','t-b',${{ ticket: "t-b", worker: "B", reason: "cancelled" }}),
-    ('note','operator','t-b',${{ message_id: 5, from: "A", to: "A", by: "A" }})`;
+    ('note','operator','t-b',${{ message_id: 5, from: "A", to: "A", by: "A" }}),
+    ('question_asked','A','t-a',${{ question_id: 2, worker: "A", body: "A", wait_until: "2026-12-04T00:10:00.000Z", master_state: "offline" }}),
+    ('question_answered','A','t-mc',${{ question_id: 1, worker: "master-codex", by: "A", late: false }}),
+    ('question_answered','operator','t-b',${{ question_id: 3, worker: "B", by: "operator", late: true }}),
+    ('question_closed','operator','t-a',${{ question_id: 2, worker: "A", reason: "reset" }})`;
+  // ask_master (migration 13): the asking worker and who answered are actors; question and answer are text.
+  await sql`INSERT INTO ticket_questions(id,ticket_id,worker,body,wait_until,status,answer,answered_by,answered_at,delivered_at,delivered_how) VALUES
+    (1,'t-mc','master-codex','Which branch?',now(),'answered','A','A',now(),now(),'live'),
+    (2,'t-a','A','A',now(),'closed',null,null,null,null,null),
+    (3,'t-b','B','Ask A?',now(),'answered','Yes','operator',now(),null,null)`;
   await sql`INSERT INTO messages(peer,sender,kind,body,ticket_id) VALUES
     ('A','operator','chat','Hello A','t-b'), ('A','A','chat','Hi','t-b'), ('A','operator','note','Operator messaged B: A','t-b'),
     ('master-codex','master-codex','chat','done',null), ('B','operator','chat','A',null)`;
@@ -88,7 +97,7 @@ async function seed(sql: SQL) {
   const report = (actor: string) => ({ current: { model: "opus", effort: null }, models: [], applies: "restart",
     applied_request_id: null, observed_at: "2026-12-04T00:00:00.000Z", note: actor });
   await sql`INSERT INTO model_config_desired(actor,model,effort,request_id,updated_by) VALUES
-    ('A','opus','high','req-a','operator'), ('B',null,'low','req-b','operator')`;
+    ('A','opus','high','req-a','operator'), ('B',null,'low','req-b','A')`;
   await sql`INSERT INTO model_config_reports(actor,data) VALUES ('A',${report("A")}), ('worker1-gemini',${report("worker1-gemini")})`;
   // Token events: the actor column changes, the ticket references stay (and keep pointing at the same tickets).
   await sql`INSERT INTO token_events(actor,key,at,model,input,output,total,ticket_id,account,billing) VALUES
@@ -119,7 +128,7 @@ async function seed(sql: SQL) {
 type Snapshot = Record<string, Record<string, unknown>[]>;
 /** Tables keyed by actor sort by something the rename does not change. */
 const ORDER: Record<string, string> = { actor_sessions: "session_id", released_sessions: "session_id", actor_usage: "data->>'note'",
-  model_config_desired: "request_id", model_config_reports: "data->>'note'", token_events: "id", ticket_leases: "ticket_id" };
+  model_config_desired: "request_id", model_config_reports: "data->>'note'", token_events: "id", ticket_leases: "ticket_id", ticket_questions: "id" };
 async function snapshot(url: string): Promise<Snapshot> {
   return using_(url, async sql => {
     const out: Snapshot = {};
@@ -177,13 +186,37 @@ describe("rename-actor", () => {
     const before = await columns(11), after = await columns(12);
     const added = [...after].filter(c => !before.has(c)).sort();
     expect(added).toEqual(["model_tiers.effort", "model_tiers.kind", "model_tiers.model", "model_tiers.tier", "model_tiers.updated_at",
-      "tickets.effort", "tickets.model", "tickets.model_source", "tickets.req_effort", "tickets.req_model", "tickets.tier"]);
+      "notify_settings.extra_events",
+      "tickets.effort", "tickets.model", "tickets.model_source", "tickets.req_effort", "tickets.req_model", "tickets.tier"].sort());
     const actorColumns = new Set(ACTOR_COLUMNS.map(c => `${c.table}.${c.column}`));
     for (const column of added) {
       expect(actorColumns.has(column)).toBe(false);
       expect(["actor", "worker", "peer", "sender", "created_by", "assigned_by", "owner", "released_by", "updated_by"])
         .not.toContain(column.split(".")[1]);
     }
+  });
+
+  test("migration 13 (ask_master) adds ticket_questions, whose actor columns worker and answered_by are both renamed", async () => {
+    const columns = async (max: number) => {
+      const url = await createTestDatabase("cols" + max);
+      databases.push(url);
+      const fresh = connect(url, 1);
+      try {
+        await fresh.begin(async tx => {
+          await tx`CREATE TABLE schema_migrations (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`;
+          for (const m of migrations.filter(m => m.version <= max)) await tx.unsafe(m.sql);
+        });
+        return new Set<string>((await fresh`SELECT table_name || '.' || column_name AS c FROM information_schema.columns
+          WHERE table_schema = 'public'`).map((r: any) => r.c as string));
+      } finally { await fresh.close(); }
+    };
+    const before = await columns(12), after = await columns(13);
+    const added = [...after].filter(c => !before.has(c)).sort();
+    expect(added).toEqual(["answer", "answered_at", "answered_by", "asked_at", "body", "delivered_at", "delivered_how", "id", "notified_at",
+      "status", "ticket_id", "wait_until", "worker"].map(c => `ticket_questions.${c}`).sort());
+    const actorColumns = new Set(ACTOR_COLUMNS.map(c => `${c.table}.${c.column}`));
+    expect(added.filter(c => actorColumns.has(c))).toEqual(["ticket_questions.answered_by", "ticket_questions.worker"]);
+    expect(EVENT_DATA_KEYS.find(k => k.key === "by")!.kinds).toContain("question_answered");
   });
 
   test("renames A to master in every actor column and event field, leaving everything else alone", async () => {
@@ -210,17 +243,18 @@ describe("rename-actor", () => {
     expect([...new Set(leftovers)].sort()).toEqual(["actor_usage.data.note", "events.data.body", "events.data.by", "events.data.from",
       "events.data.mapping.claude.S.model", "events.data.model", "events.data.result", "events.data.to",
       "messages.body", "model_config_reports.data.note", "model_tiers.model", "oauth_clients.client_name", "ticket_leases.paths.0",
+      "ticket_questions.answer", "ticket_questions.body",
       "tickets.model", "tickets.req_model", "tickets.result", "token_events.key", "usage_samples.data.note"]);
     // The per-location summary.
     const counts = Object.fromEntries(run.stdout.trim().split("\n").slice(1).map(line => line.trim().split(/\s+/)).map(([k, v]) => [k, Number(v)]));
     expect(counts).toEqual({
-      "tickets.worker": 1, "events.actor": 13, "messages.peer": 3, "messages.sender": 1, "actor_sessions.actor": 1, "released_sessions.actor": 1,
+      "tickets.worker": 1, "events.actor": 15, "messages.peer": 3, "messages.sender": 1, "actor_sessions.actor": 1, "released_sessions.actor": 1,
       "actor_usage.actor": 1, "usage_samples.actor": 2, "oauth_codes.actor": 1, "oauth_tokens.actor": 2,
-      "model_config_desired.actor": 1, "model_config_reports.actor": 1, "token_events.actor": 2,
-      "ticket_leases.actor": 1, "ticket_leases.released_by": 1,
-      "events.data.worker": 2, "events.data.peer": 2, "events.data.sender": 1, "events.data.actor": 2,
-      "events.data.from": 1, "events.data.to": 1, "events.data.by": 3,
-      "events.data.conflicts.actor": 1, total: 45 });
+      "model_config_desired.actor": 1, "model_config_desired.updated_by": 1, "model_config_reports.actor": 1, "token_events.actor": 2,
+      "ticket_leases.actor": 1, "ticket_leases.released_by": 1, "ticket_questions.worker": 1, "ticket_questions.answered_by": 1,
+      "events.data.worker": 4, "events.data.peer": 2, "events.data.sender": 1, "events.data.actor": 2,
+      "events.data.from": 1, "events.data.to": 1, "events.data.by": 4,
+      "events.data.conflicts.actor": 1, total: 53 });
     expect(run.stdout.split("\n")[0]).toBe("Renamed A to master");
     // Spot checks on what must stay: master-codex, B, free text, digests and the dashboard session.
     expect(after.tickets.find(t => t.id === "t-mc")!.worker).toBe("master-codex");
@@ -237,7 +271,9 @@ describe("rename-actor", () => {
     expect(after.actor_sessions.map(s => s.actor).sort()).toEqual(["B", "master", "master-codex", "worker1-gemini"]);
     expect(after.released_sessions.map(s => [s.actor, s.session_id, s.stopped]))
       .toEqual([["master", "released-a", false], ["B", "released-b", true]]);
-    expect(after.model_config_desired.map(r => [r.actor, r.model, r.effort])).toEqual([["master", "opus", "high"], ["B", null, "low"]]);
+    // Who set a desired config: the coordinator's ID is renamed too ("operator" is no actor and stays).
+    expect(after.model_config_desired.map(r => [r.actor, r.model, r.effort, r.updated_by]))
+      .toEqual([["master", "opus", "high", "operator"], ["B", null, "low", "master"]]);
     expect(after.model_config_reports.map(r => r.actor)).toEqual(["master", "worker1-gemini"]);
     expect(after.token_events.map(r => [r.actor, r.key, r.ticket_id])).toEqual([["master", "A:1", null], ["master", "A:2", "t-b"],
       ["B", "B:1", "t-b"], ["master-codex", "A", "t-mc"]]);
@@ -250,6 +286,12 @@ describe("rename-actor", () => {
       .toEqual([["tk-a1", "kdA", "fam1"], ["tk-a2", "kdA", "fam1"]]);
     expect(after.oauth_clients).toEqual(before.oauth_clients);
     expect(after.dashboard_sessions).toEqual(before.dashboard_sessions);
+    // ask_master: the asking worker and the coordinator as the answerer are renamed; "operator", B and the texts stay.
+    expect(after.ticket_questions.map(r => [r.id, r.worker, r.body, r.answer, r.answered_by])).toEqual([
+      ["1", "master-codex", "Which branch?", "A", "master"], ["2", "master", "A", null, null], ["3", "B", "Ask A?", "Yes", "operator"]]);
+    expect(after.events.filter(e => String(e.kind).startsWith("question_")).map(e => [e.kind, e.actor, (e.data as any).worker, (e.data as any).by]))
+      .toEqual([["question_asked", "master", "master", undefined], ["question_answered", "master", "master-codex", "master"],
+        ["question_answered", "operator", "B", "operator"], ["question_closed", "operator", "master", undefined]]);
     // The usage report's JSON is data the client sent: unchanged.
     expect((after.actor_usage.find(u => u.actor === "master")!.data as any).note).toBe("A");
   }, 60000);
@@ -261,7 +303,7 @@ describe("rename-actor", () => {
     const once = await snapshot(db.url);
     const again = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
     expect(again).toMatchObject({ code: 0, stderr: "" });
-    expect(again.stdout.trim()).toBe("already renamed: no rows name A, 45 name master; nothing changed");
+    expect(again.stdout.trim()).toBe("already renamed: no rows name A, 53 name master; nothing changed");
     expect(await snapshot(db.url)).toEqual(once);
     // An empty database has nothing to rename.
     const empty = await database("empty");
@@ -282,7 +324,7 @@ describe("rename-actor", () => {
       const before = await snapshot(db.url);
       const run = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
       expect({ label, code: run.code, stdout: run.stdout }).toEqual({ label, code: 1, stdout: "" });
-      expect(run.stderr).toMatch(/^rename-actor: refused, nothing changed: master already has rows \(.+ 1\) while A has 45; refusing to merge two actors\n$/);
+      expect(run.stderr).toMatch(/^rename-actor: refused, nothing changed: master already has rows \(.+ 1\) while A has 53; refusing to merge two actors\n$/);
       noSecret(run, db.url);
       expect(await snapshot(db.url)).toEqual(before);
     }
@@ -326,7 +368,7 @@ describe("rename-actor", () => {
     const run = cli(["--database-url-file", db.file, "--from", "A", "--to", "master", "--dry-run"]);
     expect(run.code).toBe(0);
     expect(run.stdout.split("\n")[0]).toBe("Dry run (rolled back): would rename A to master");
-    expect(run.stdout).toMatch(/total\s+45/);
+    expect(run.stdout).toMatch(/total\s+53/);
     expect(await snapshot(db.url)).toEqual(before);
   }, 60000);
 

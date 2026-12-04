@@ -12,7 +12,10 @@ import type { Db, Sql } from "./db";
 import { iso } from "./db";
 import { WriteQueue } from "./write-queue";
 
-import { EVENT_SEVERITIES, SEVERITIES, SEVERITY_PREFIX, severityRank, type Notice, type NotifySettings, type Severity } from "./notify";
+import {
+  EVENT_SEVERITIES, LATER_EVENTS, SEVERITIES, SEVERITY_PREFIX, joinNotifySettings, severityRank, splitNotifySettings, type Notice, type NotifySettings,
+  type Severity,
+} from "./notify";
 
 export type { Notice, NotifySettings };
 export type SendResult = { sent: number; failed: number };
@@ -297,6 +300,11 @@ export class TelegramService {
   /** Sync the file's recipients, validate the file's token, prune, and poll if a code is active. */
   async start() {
     if (this.file) {
+      // Goal 11's parser refuses unknown events, so a rolled-back broker would not start with this file.
+      const later = this.fileLaterEvents();
+      if (later.length) {
+        this.log(`Telegram: WARNING: --telegram-config contains Goal 12 events ${later.join(", ")}; remove them before rolling back to Goal 11`);
+      }
       await this.write("telegram_file_sync", async tx => {
         await tx`DELETE FROM telegram_recipients WHERE source='file' AND NOT (chat_id = ANY(${this.file!.chatIds}))`;
         for (const chatId of this.file!.chatIds) {
@@ -312,6 +320,13 @@ export class TelegramService {
     this.pruneTimer = setInterval(() => this.prune().catch(() => this.log("Telegram: pruning the delivery log failed")), 60 * 60 * 1000);
     this.pruneTimer.unref?.();
     await this.ensurePolling();
+  }
+
+  /** The events added after Goal 11 (LATER_EVENTS) that the file's settings name. */
+  private fileLaterEvents(): string[] {
+    const settings = this.file?.settings;
+    const events = isObject(settings) && isObject(settings.events) ? settings.events : {};
+    return LATER_EVENTS.filter(name => Object.hasOwn(events, name));
   }
 
   async stop() {
@@ -347,9 +362,9 @@ export class TelegramService {
 
   async settings(): Promise<NotifySettings> {
     if (this.fileSettings) return this.fileSettings;
-    const [row] = await this.sql`SELECT settings FROM notify_settings`;
+    const [row] = await this.sql`SELECT settings, extra_events FROM notify_settings`;
     if (row) {
-      try { return this.normalize(row.settings); }
+      try { return this.normalize(joinNotifySettings(row.settings, row.extra_events)); }
       catch { this.log("Telegram: stored notification settings are invalid; using the defaults"); }
     }
     return this.normalize({});
@@ -360,8 +375,11 @@ export class TelegramService {
     let settings: NotifySettings;
     try { settings = this.normalize(input); }
     catch (error) { throw new RequestError(400, error instanceof Error ? error.message : "Invalid settings"); }
-    await this.write("telegram_settings", tx => tx`INSERT INTO notify_settings(singleton,settings,updated_at) VALUES (true,${settings},now())
-      ON CONFLICT (singleton) DO UPDATE SET settings=EXCLUDED.settings, updated_at=now()`);
+    // The settings column keeps Goal 11's shape (a rollback reads it); the later events go to extra_events.
+    const stored = splitNotifySettings(settings);
+    await this.write("telegram_settings", tx => tx`INSERT INTO notify_settings(singleton,settings,extra_events,updated_at)
+      VALUES (true,${stored.settings},${stored.extra_events},now())
+      ON CONFLICT (singleton) DO UPDATE SET settings=EXCLUDED.settings, extra_events=EXCLUDED.extra_events, updated_at=now()`);
     return settings;
   }
 
