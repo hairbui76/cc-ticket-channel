@@ -132,9 +132,15 @@ import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const base = "claude-sonnet-5-5";
+const opus = "claude-opus-test";
+const behavior = process.env.SONNET_TICKETS;
 const availableModels = [
   ...["low", "medium", "high"].map(level => ({ modelId: base + "-" + level, name: "Claude Sonnet 5.5 (" + level + ")" })),
   { modelId: "standalone-high", name: "Standalone High" },
+  ...(behavior ? [
+    ...(behavior === "hidden" ? [] : [{ modelId: opus, name: "Opus Test" }]),
+    { modelId: opus + "-high", name: "Opus Test (high)" },
+  ] : []),
 ];
 const config = process.env.SONNET_CONFIG;
 const configModels = config === "base"
@@ -161,8 +167,19 @@ createInterface({ input: process.stdin }).on("line", line => {
       return reply({ sessionId, models: { currentModelId, availableModels }, configOptions: configOptions(currentModelId) });
     }
     case "session/set_model":
-      if (availableModels.some(m => m.modelId === modelId)) {
+      if (modelId === opus + "-high" && behavior === "hang") return;
+      if (modelId === opus + "-high" && behavior === "reject") break;
+      if (modelId === base + "-medium" && behavior === "restore-reject") break;
+      if (modelId === base + "-high" && behavior === "operator-hang") return;
+      if (availableModels.some(m => m.modelId === modelId) || (behavior === "hidden" && modelId === opus)) {
         sessions.set(sessionId, modelId);
+        if (behavior === "notify" && modelId === opus + "-high") {
+          send({ method: "session/update", params: { sessionId, update: {
+            sessionUpdate: "config_option_update",
+            configOptions: [{ id: "model", category: "model", type: "select",
+              currentValue: modelId, options: availableModels.map(m => ({ value: m.modelId, name: m.name })) }],
+          } } });
+        }
         return reply({});
       }
       break;
@@ -1072,6 +1089,68 @@ describe("agy usage, model families and model sources", () => {
     expect(partial()).toContain("Ignoring effort high: the agent has no effort setting");
     expect(await configure(base, "high", "sonnet-again")).toEqual({ model: base, effort: "high" });
   }, 30000);
+
+  test.each([
+    { config: "models", behavior: "hidden", args: [], restored: [] },
+    { config: "variants", behavior: "1", args: [], restored: [] },
+    { config: "models", behavior: "notify", args: ["--reuse-session"], restored: ["claude-sonnet-5-5-medium"] },
+  ])("agy uses a ticket's Claude effort for that ticket (%j)", async ({ config, behavior, args, restored }) => {
+    const { dir, broker, requests, start, finished } = setup();
+    const { partial } = start(30, { program: false, args: ["--agent-cmd", sonnetAgent(dir), ...args],
+      env: { SONNET_CONFIG: config, SONNET_TICKETS: behavior } });
+    await broker.connected();
+    const base = "claude-opus-test";
+    broker.assign(ACTOR, "high", "quick", { model: base, effort: "high", tier: "S", source: "tier" });
+    expect((await finished("high")).body).toMatchObject({ status: "done", result: `${base}-high` });
+    broker.assign(ACTOR, "missing", "quick", { model: base, effort: "low", tier: "S", source: "explicit" });
+    expect((await finished("missing")).body).toMatchObject({ status: "done", result: base });
+    expect(partial().match(/Ticket missing: agy did not advertise/g)).toHaveLength(1);
+    broker.assign(ACTOR, "default", "quick");
+    expect((await finished("default")).body.result).toBe("claude-sonnet-5-5-medium");
+    const method = config === "variants" ? "session/set_config_option" : "session/set_model";
+    expect(requests(method).map(r => r.params.value ?? r.params.modelId)).toEqual([`${base}-high`, ...restored, base, ...restored]);
+    expect(broker.modelConfigs.map(report => report.body.current)).not.toContainEqual({ model: `${base}-high`, effort: null });
+  });
+
+  test.each([
+    ["reject", "claude-opus-test"],
+    ["hang", "claude-sonnet-5-5-medium"],
+    ["gemini", "claude-sonnet-5-5-medium"],
+    ["agy-gemini", "claude-sonnet-5-5-medium"],
+  ])("a ticket still runs when the effort selection is skipped or fails (%s)", async (behavior, expected) => {
+    const { dir, broker, requests, start, finished } = setup();
+    const profile = behavior === "gemini" ? "gemini" : "agy";
+    start(2, { program: false, args: ["--profile", profile, "--agent-cmd", sonnetAgent(dir)],
+      env: { SONNET_CONFIG: "models", SONNET_TICKETS: behavior } });
+    await broker.connected();
+    broker.assign(ACTOR, "ticket", "quick", { model: behavior === "agy-gemini" ? "gemini-3-pro" : "claude-opus-test", effort: "high" });
+    expect((await finished("ticket")).body).toMatchObject({ status: "done", result: expected });
+    if (behavior.endsWith("gemini")) expect(requests("session/set_model")).toEqual([]);
+  });
+
+  test("a failed shared agy model restore preserves the result and replaces the tainted session", async () => {
+    const { dir, broker, requests, start, finished } = setup();
+    start(10, { program: false, args: ["--agent-cmd", sonnetAgent(dir), "--reuse-session"],
+      env: { SONNET_CONFIG: "models", SONNET_TICKETS: "restore-reject" } });
+    await broker.connected();
+    broker.assign(ACTOR, "high", "quick", { model: "claude-opus-test", effort: "high" });
+    expect((await finished("high")).body).toMatchObject({ status: "done", result: "claude-opus-test-high" });
+    broker.assign(ACTOR, "next", "quick");
+    expect((await finished("next")).body).toMatchObject({ status: "done", result: "claude-sonnet-5-5-medium" });
+    expect(requests("session/new")).toHaveLength(2);
+  });
+
+  test("a pending operator model change does not consume an agy ticket's prompt time", async () => {
+    const { dir, broker, requests, start, finished, until } = setup();
+    start(2, { program: false, args: ["--agent-cmd", sonnetAgent(dir), "--reuse-session"],
+      env: { SONNET_CONFIG: "models", SONNET_TICKETS: "operator-hang" } });
+    await broker.connected();
+    broker.push({ kind: "model_config", model: "claude-sonnet-5-5", effort: "high", request_id: "operator" });
+    await until(() => requests("session/set_model").length === 1, "operator model request");
+    broker.assign(ACTOR, "ticket", "quick", { model: "claude-opus-test", effort: "high" });
+    expect((await finished("ticket")).body).toMatchObject({ status: "done", result: "claude-sonnet-5-5-medium" });
+    expect(requests("session/set_model")).toHaveLength(1);
+  });
 
   test("ACP config options win over models (as agy sends them): per-model efforts, set live with session/set_config_option", async () => {
     const { broker, requests, start, finished, until } = setup();
