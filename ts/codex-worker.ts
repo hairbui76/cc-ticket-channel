@@ -31,7 +31,7 @@ import { accountLabel, codexAccount } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { AskBridge, AskCore, AskDesk, type AskDeskOptions, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askRefusal, toolRequest } from "./ask-bridge";
 import { TOOLS } from "./ask-relay";
-import { AppServerExited, CodexSession, modelConfigText, ticketRunSelection, type McpServerConfig, type ModelCatalog, type ModelOption,
+import { AppServerExited, CodexSession, ContinuationActiveTurn, modelConfigText, ticketRunSelection, type McpServerConfig, type ModelCatalog, type ModelOption,
   type ModelSelection, type Outcome, type SessionTools, type SubagentModel } from "./codex-app-server";
 import { parseSandbox, SANDBOX_USAGE, sandboxOptions, type SandboxConfig } from "./codex-sandbox";
 import { codexTokenBilling, UsageReporter, type UsageBody } from "./codex-usage";
@@ -169,7 +169,9 @@ class AskHub {
   get tools(): SessionTools {
     return {
       specs: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
-      call: async (tool, args) => {
+      call: async (tool, args, { ticketId }) => {
+        if (ticketId === null) return { success: false, text: "no ticket is running in this session" };
+        if (ticketId !== this.job?.ticketId) return { success: false, text: "stale turn" };
         const request = toolRequest(tool, args);
         if (!request) return { success: false, text: `Unknown tool: ${tool}` };
         const response = await this.core.handle(request);
@@ -637,6 +639,7 @@ class Worker {
           if (!ready) note = "context";
         } catch (error) {
           if (error instanceof AppServerExited) throw error;
+          if (error instanceof ContinuationActiveTurn) note = "active turn";
         }
         if (ready && !cancelled()) {
           job.continuation = { continued: "resumed" };
@@ -644,10 +647,12 @@ class Worker {
             const outcome = await run(body, true, `Follow-up ticket ${job.id} (continues ${continuation.of}):\n\n${body}`);
             const failure = outcome?.failure;
             if (cancelled() || !failure || !contextLengthError(failure.message, failure.codexErrorInfo)) return outcome;
+            note = "context";
           } catch (error) {
-            if (!(error instanceof Error) || error instanceof AppServerExited || !contextLengthError(error.message)) throw error;
+            if (error instanceof ContinuationActiveTurn) note = "active turn";
+            else if (error instanceof Error && !(error instanceof AppServerExited) && contextLengthError(error.message)) note = "context";
+            else throw error;
           }
-          note = "context";
           job.started = false;
         }
       }

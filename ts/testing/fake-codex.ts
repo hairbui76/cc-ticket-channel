@@ -5,6 +5,8 @@
 //   big    - answers and reports 90% of the context window used
 //   die    - exits while the turn runs
 //   slowstart   - answers turn/start after $FAKE_CODEX_START_DELAY ms (default 800)
+//   loststart   - starts the turn without answering turn/start
+//   earlytool   - sends the tool call before answering turn/start
 //   failstart   - turn/start returns a JSON-RPC error
 //   racecomplete - turn/interrupt completes the turn normally first, then fails as "no active turn"
 //   hangsteer   - turn/steer is never answered
@@ -36,6 +38,10 @@
 // Compaction turns complete after $FAKE_CODEX_COMPACT_DELAY ms (default 0); "compaction/completed"
 // is logged just before their turn/completed.
 // Threads it starts are remembered in $FAKE_CODEX_LOG.threads, so thread/resume works across runs.
+// $FAKE_CODEX_RESUME_TURN controls how a retained turn appears in the resume snapshot:
+// tracked (omitted), steer (an old ID in history), status-only (active, no ID), unconfirmed (interrupt has no completion),
+// or late (an unanswered start becomes active after the next turn/start arrives).
+// $FAKE_CODEX_REPLAY_TOOL replays the old turn's ask at resume and again when the follow-up starts.
 // Every log entry has the process's own pid (inside the worker's bwrap pid namespace, a namespace pid: the same
 // for every contained run) and run, "<pid>-<6 hex>", unique per process, which its thread and turn IDs carry.
 import { randomBytes } from "node:crypto";
@@ -56,7 +62,13 @@ let thread = "";
 const subscribed = new Set<string>();
 let resumed = "";
 const resumeError = process.env.FAKE_CODEX_RESUME_ERROR;
-let running: { id: string; ticket: string; body: string } | undefined;
+const resumeTurn = process.env.FAKE_CODEX_RESUME_TURN;
+const replayTool = process.env.FAKE_CODEX_REPLAY_TOOL === "1";
+type FakeTurn = { id: string; threadId: string; ticket: string; body: string };
+let running: FakeTurn | undefined;
+let lastTurn: FakeTurn | undefined;
+let lateTurn: FakeTurn | undefined;
+let replay: Pick<FakeTurn, "id" | "threadId"> | undefined;
 let mcpServer: { command: string; args: string[]; env: Record<string, string> } | undefined;
 const refuse = process.env.FAKE_CODEX_REFUSE ?? "";
 let serverRequests = 0;
@@ -66,6 +78,10 @@ function serverRequest(method: string, params: Record<string, unknown>): Promise
   const id = `srv-${++serverRequests}`;
   send({ id, method, params });
   return new Promise(resolve => responseWaiters.set(id, resolve));
+}
+function replayAsk(turn: Pick<FakeTurn, "id" | "threadId">) {
+  void serverRequest("item/tool/call", { threadId: turn.threadId, turnId: turn.id, tool: "ask_master", callId: "replayed-call",
+    arguments: { question: "Old question", wait_seconds: 30 } });
 }
 const startDelay = Number(process.env.FAKE_CODEX_START_DELAY ?? 800);
 const compactDelay = Number(process.env.FAKE_CODEX_COMPACT_DELAY ?? 0);
@@ -113,7 +129,7 @@ function send(message: Record<string, unknown>) {
 
 function complete(status: string, answer?: string) {
   if (!running) return;
-  const { id } = running;
+  const { id, threadId, body } = running;
   if (tokenSamples) {
     const first = { ...special.total };
     for (const field of tokenFields) first[field] -= special.last[field];
@@ -127,7 +143,8 @@ function complete(status: string, answer?: string) {
       item: { type: "agentMessage", phase: "final_answer", text: answer } } });
   }
   running = undefined;
-  send({ method: "turn/completed", params: { threadId: thread, turn: { id, status, items: [], error: null } } });
+  if (body.includes("loststart")) note("turn/completed", { threadId, turnId: id });
+  send({ method: "turn/completed", params: { threadId, turn: { id, status, items: [], error: null } } });
 }
 
 for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
@@ -169,7 +186,16 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     else {
       thread = resumed = params.threadId;
       subscribed.add(thread);
-      reply({ thread: { id: thread }, model: baseSlug, reasoningEffort: configuredEffort ?? "medium", modelProvider: "openai" });
+      const live = running?.threadId === thread ? running : undefined;
+      const active = resumeTurn === "status-only" || (live && resumeTurn !== "steer" && resumeTurn !== "tracked");
+      const turns = live && !params.excludeTurns && resumeTurn !== "status-only" && resumeTurn !== "tracked"
+        ? [{ id: live.id, status: active ? "inProgress" : "completed", items: [] }] : [];
+      if (replayTool && lastTurn?.threadId === thread) {
+        replay = lastTurn;
+        replayAsk(replay);
+      }
+      reply({ thread: { id: thread, turns, status: active ? { type: "active", activeFlags: [] } : { type: "idle" } },
+        model: baseSlug, reasoningEffort: configuredEffort ?? "medium", modelProvider: "openai" });
       if (process.env.FAKE_CODEX_RESUME_CONTEXT && !params.excludeTurns) {
         const snapshot = { method: "thread/tokenUsage/updated", params: { threadId: thread, turnId: "prior-turn",
           tokenUsage: { last: { totalTokens: Number(process.env.FAKE_CODEX_RESUME_CONTEXT) }, modelContextWindow: 100_000 } } };
@@ -187,22 +213,45 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
   } else if (method === "turn/start") {
     if (!subscribed.has(params.threadId)) { fail("unknown thread"); continue; }
     thread = params.threadId;
+    if (lateTurn) {
+      const old = lateTurn;
+      lateTurn = undefined;
+      send({ method: "turn/started", params: { threadId: old.threadId, turn: { id: old.id, status: "inProgress", items: [] } } });
+      if (old.threadId === thread) running = old;
+    }
     if (thread === resumed && resumeError === "start context") { fail("context length exceeded"); continue; }
+    if (running?.threadId === thread) {
+      if (replay?.id === running.id) replayAsk(replay);
+      reply({ turn: { id: running.id, status: "inProgress", items: [] } });
+      // A steer is delivered to the old turn. Its answer is never the follow-up's result.
+      const old = running;
+      setTimeout(() => { if (running === old) complete("completed", `Done ${old.ticket}`); }, 100);
+      continue;
+    }
     const text: string = params.input[0].text;
     const assignment = /^(?:Ticket ([^\n]+)|Follow-up ticket ([^\n]+) \(continues [^\n]+\):)\n\n([\s\S]*)$/.exec(text);
     const ticket = assignment?.[1] ?? assignment?.[2] ?? "chat";
     const body = assignment?.[3] ?? (text + " quick");
     if (body.includes("failstart")) { fail("turn/start refused: another turn is still active"); continue; }
-    const turn = { id: `turn-${++turns}-${run}`, ticket, body };
+    const turn = { id: `turn-${++turns}-${run}`, threadId: thread, ticket, body };
     const begin = () => {
-      running = turn;
-      reply({ turn: { id: turn.id, status: "inProgress", items: [] } });
-      send({ method: "turn/started", params: { threadId: thread, turn: { id: turn.id, status: "inProgress", items: [] } } });
+      const started = { id: turn.id, status: "inProgress", items: [] };
+      const lostStart = body.includes("loststart");
+      if (lostStart && resumeTurn === "late") {
+        lateTurn = turn;
+        return;
+      }
+      running = lastTurn = turn;
+      const earlyTool = body.includes("earlytool");
+      if (!lostStart && !earlyTool) reply({ turn: started });
+      send({ method: "turn/started", params: { threadId: turn.threadId, turn: started } });
+      if (replay?.threadId === turn.threadId) replayAsk(replay);
       if (thread === resumed && resumeError === "turn context") {
         failTurn("The model cannot process this request", "contextWindowExceeded");
       } else {
         after(body);
       }
+      if (earlyTool) setTimeout(() => reply({ turn: started }), 50);
     };
     if (body.includes("slowstart")) setTimeout(begin, startDelay);
     else begin();
@@ -212,12 +261,13 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     reply({ turnId: running.id });
     if (params.input[0].text.includes("finish")) complete("completed", `Finished after steer: ${params.input[0].text}`);
   } else if (method === "turn/interrupt") {
+    if (!running || params.turnId !== running.id || params.threadId !== running.threadId) { fail("no active turn"); continue; }
+    if (resumeTurn === "unconfirmed" && running.body.includes("loststart")) { reply({}); continue; }
     if (running?.body.includes("racecomplete")) {
       complete("completed", `Done ${running.ticket}`);
       fail("no active turn to interrupt");
       continue;
     }
-    if (!running || params.turnId !== running.id || params.threadId !== thread) { fail("no active turn"); continue; }
     reply({});
     complete("interrupted");
   } else if (method === "thread/compact/start") {
@@ -327,7 +377,8 @@ async function relayAsk(turn: { id: string }) {
 }
 
 function after(body: string) {
-  if (running && (/\bask\b|\bask:|toolcall:|approval/.test(body))) void tools(body, running);
+  const callsTool = /\bask\b|\bask:|toolcall:|approval/.test(body);
+  if (running && callsTool) void tools(body, running);
   if (running && /\bmcpask\b/.test(body)) void relayAsk(running);
   if (/\bdetach\b/.test(body)) {
     Bun.spawnSync(["/bin/sh", "-c", `setsid sh -c 'echo $$ >> "$0"; exec sleep 120' "${log}.detached" </dev/null >/dev/null 2>&1 &`],
@@ -364,5 +415,7 @@ function after(body: string) {
     send({ method: "account/rateLimits/updated", params: { rateLimits: {
       primary: { usedPercent: 77, windowDurationMins: 300, resetsAt: RESETS + 60 }, secondary: null, planType: null } } });
   }
-  if (body.includes("quick") || body.includes("big") || body.includes("ratelimit")) complete("completed", `Done ${running.ticket}`);
+  if (!callsTool && (body.includes("quick") || body.includes("big") || body.includes("ratelimit"))) {
+    complete("completed", `Done ${running.ticket}`);
+  }
 }

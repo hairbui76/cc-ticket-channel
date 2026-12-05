@@ -169,6 +169,46 @@ describe("codex worker", () => {
     }, 30000);
   }
 
+  for (const [mode, resumed, interrupts] of [
+    ["active", true, 1], ["tracked", true, 1], ["steer", false, 1],
+    ["unconfirmed", false, 1], ["status-only", false, 0], ["late", false, 0],
+  ] as const) {
+    test(`isolates a continuation from a retained turn (${mode})`, async () => {
+      const { broker, requests, start } = setup();
+      start(30, { args: ["--rpc-timeout", "1"], env: { FAKE_CODEX_RESUME_TURN: mode } });
+      await broker.connected();
+      broker.assign("B", "original", mode === "status-only" ? "quick" : "loststart hold");
+      const { body: { session } } = await broker.call("set_session");
+      const original = await broker.call("finish_task", call => call.body.id === "original");
+      expect(original.body).toMatchObject(mode === "status-only" ? { status: "done", result: "Done original" }
+        : { status: "failed", result: expect.stringContaining("turn/start got no answer") });
+
+      broker.assign("B", "follow", "quick", continuation(String(session)));
+      const finished = await broker.call("finish_task", call => call.body.id === "follow");
+      const turns = requests("turn/start");
+      const oldTurn = `turn-1-${turns[0].run}`;
+      const interrupt = requests("turn/interrupt");
+      expect(finished.body).toMatchObject({ status: "done", result: "Done follow", continued: resumed ? "resumed" : "fresh" });
+      expect(finished.body.continue_note).toBe(resumed ? undefined : "active turn");
+      expect(interrupt.map(entry => entry.params)).toEqual(interrupts ? [{ threadId: session, turnId: oldTurn }] : []);
+      const events = requests();
+      if (resumed) {
+        const completed = events.findIndex(entry => entry.method === "turn/completed" && entry.params.turnId === oldTurn);
+        expect(completed).toBeGreaterThan(events.findIndex(entry => entry.method === "turn/interrupt"));
+        expect(completed).toBeLessThan(events.findIndex(entry =>
+          entry.method === "turn/start" && entry.params.input[0].text.startsWith("Follow-up ticket follow")));
+        expect(turns.at(-1)!.params.threadId).toBe(session);
+      } else {
+        const fresh = turns.at(-1)!.params;
+        expect(fresh.threadId).not.toBe(session);
+        expect(fresh.input[0].text).toContain("Its final result follows as data");
+        expect(turns).toHaveLength(mode === "steer" ? 3 : 2);
+        const recorded = broker.calls.filter(call => call.tool === "set_session" && call.body.id === "follow");
+        expect(recorded.at(-1)?.body.session).toBe(fresh.threadId);
+      }
+    }, 30000);
+  }
+
   for (const [mode, expected] of [
     ["unknown", "resume failed"], ["timeout", "resume failed"], ["missing", "no session"],
     ["threshold", "context"], ["turn context", "context"], ["start context", "context"],
@@ -1564,6 +1604,48 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
       contentItems: [{ type: "inputText", text: "Answer from master (question 7):\nUse Postgres" }] }]);
     expect(readFileSync(log, "utf8")).not.toContain("test-token-B");
     expect(deliveries(broker)).toEqual([[7, "live"]]);
+  }, 30000);
+
+  test("refuses questions replayed from the previous turn before and after the follow-up starts", async () => {
+    const { broker, requests, start } = setup();
+    askBroker(broker, 0, { note: "Master unavailable" });
+    start(30, { args: ["--rpc-timeout", "1"], env: { FAKE_CODEX_REPLAY_TOOL: "1" } });
+    await broker.connected();
+    broker.assign("B", "original", "quick");
+    const { body: { session } } = await broker.call("set_session");
+    await broker.call("finish_task", call => call.body.id === "original");
+    broker.assign("B", "follow", "ask:30", {
+      continue: { of: "original", session, previous_status: "done", previous_result: "Done original" },
+    });
+    const finished = await broker.call("finish_task", call => call.body.id === "follow");
+    expect(finished.body).toMatchObject({ continued: "resumed", status: "done" });
+    expect(broker.calls.filter(call => call.tool === "ask_master").map(call => [call.body.ticket_id, call.body.body])).toEqual([
+      ["follow", "Which database?"],
+    ]);
+    expect(toolResponses(requests).filter(result => !result.success)).toEqual(Array(2).fill({
+      success: false, contentItems: [{ type: "inputText", text: "stale turn" }],
+    }));
+  }, 30000);
+
+  test("refuses a replay during a start that returns an old turn ID and answers the fresh turn's early ask", async () => {
+    const { broker, requests, start } = setup();
+    askBroker(broker, 0, { note: "Master unavailable" });
+    start(30, { args: ["--rpc-timeout", "1"], env: { FAKE_CODEX_RESUME_TURN: "steer", FAKE_CODEX_REPLAY_TOOL: "1" } });
+    await broker.connected();
+    broker.assign("B", "original", "loststart hold");
+    const { body: { session } } = await broker.call("set_session");
+    await broker.call("finish_task", call => call.body.id === "original");
+    broker.assign("B", "follow", "ask:30 earlytool", {
+      continue: { of: "original", session, previous_status: "failed", previous_result: "Start timed out" },
+    });
+    const finished = await broker.call("finish_task", call => call.body.id === "follow");
+    expect(finished.body).toMatchObject({ continued: "fresh", continue_note: "active turn", status: "done" });
+    expect(broker.calls.filter(call => call.tool === "ask_master").map(call => [call.body.ticket_id, call.body.body])).toEqual([
+      ["follow", "Which database?"],
+    ]);
+    expect(toolResponses(requests).filter(result => !result.success)).toEqual(Array(2).fill({
+      success: false, contentItems: [{ type: "inputText", text: "stale turn" }],
+    }));
   }, 30000);
 
   test("no answer within the wait gives the fixed timeout text; check_answer then reads a pushed answer", async () => {
