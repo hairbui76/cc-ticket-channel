@@ -91,11 +91,18 @@ export function agentsJson(): string {
     [role, { description, prompt, model, effort }])));
 }
 
-export type SessionSpec = { sessionId: string; model: string | null; effort: string | null; extra?: string[];
+type ValidatedClaudeExtraArgs = readonly string[] & { readonly validatedClaudeExtraArgs: unique symbol };
+
+export type SessionSpec = { sessionId: string; model: string | null; effort: string | null; extra?: ValidatedClaudeExtraArgs;
   /** The --mcp-config JSON (Goal 12: the ask-relay server "ticket"); the session starts no other MCP server. */
   mcpConfig?: string;
   /** Goal 15: resume this recorded session (--resume, never --fork-session) instead of naming a new one. */
   resume?: string };
+
+export function validateClaudeExtraArgs(extra: readonly string[]): ValidatedClaudeExtraArgs {
+  if (extra.includes("--")) throw new Error("Invalid --claude-arg: the -- option terminator would hide the scheduling deny list");
+  return Object.freeze([...extra]) as ValidatedClaudeExtraArgs;
+}
 
 /**
  * The argv after the command: one fresh session (--session-id), or with spec.resume the recorded session
@@ -114,7 +121,9 @@ export function headlessArgs(spec: SessionSpec): string[] {
     // must not start inside a worker's session. --mcp-config takes several values: a flag must follow it.
     ...(spec.mcpConfig ? ["--mcp-config", spec.mcpConfig] : []),
     "--strict-mcp-config",
-    ...(spec.extra ?? [])];
+    ...(spec.extra ?? []),
+    // Keep the scheduling deny rules after all --claude-arg values so an earlier option cannot displace them.
+    "--disallowedTools", "ScheduleWakeup", "CronCreate", "CronDelete", "CronList"];
 }
 
 // ---------- Goal 15: continue_of ----------
@@ -451,6 +460,7 @@ export type Exit = { code: number | null; signal: NodeJS.Signals | null };
 export class ClaudeProcess {
   readonly child: ChildProcess;
   readonly exited: Promise<Exit>;
+  readonly outputClosed: Promise<void>;
   /** The session's model, from its init message. */
   model: string | null = null;
   results: TurnResult[] = [];
@@ -475,6 +485,7 @@ export class ClaudeProcess {
     // stderr is drained and dropped: it may carry paths or account details.
     this.child.stderr!.resume();
     const lines = createInterface({ input: this.child.stdout!, crlfDelay: Infinity });
+    this.outputClosed = new Promise(resolve => lines.once("close", resolve));
     lines.on("line", text => {
       let line: unknown;
       try { line = JSON.parse(text); } catch { return; }
