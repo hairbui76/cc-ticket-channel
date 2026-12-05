@@ -5,17 +5,38 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AFFINITY, checkAssignment, discover, ISOLATED, parseJunit, parseOutput, shardEnv, split } from "./test-sharded";
+import { AFFINITY, checkAssignment, discover, ISOLATED, parseJunit, parseOutput, shardEnv, split, strippedTicketVars, TEST_INPUTS } from "./test-sharded";
 
 describe("discover", () => {
-  test("finds the ts/ test files bun test finds, sorted, and nothing else", () => {
+  test("finds every repo test file bun test runs (ts/ and scripts/), sorted", () => {
     const files = discover();
-    expect(files.length).toBeGreaterThanOrEqual(53);
-    expect(files.every(file => file.startsWith("ts/") && /\.test\.ts$/.test(file))).toBe(true);
-    expect(files).toEqual([...files].sort());
+    expect(files.length).toBeGreaterThanOrEqual(54);
     expect(files).toContain("ts/e2e.test.ts");
     expect(files).toContain("ts/leases.fuzz.test.ts");
+    expect(files).toContain("scripts/test-sharded.test.ts");
+    expect(files.some(file => file.includes("node_modules/"))).toBe(false);
+    expect(files).toEqual([...files].sort());
   });
+
+  test("matches bun's own discovery on a fixture tree: dot files kept, dot dirs and node_modules skipped, bun's extensions only", () => {
+    const top = mkdtempSync(join(tmpdir(), "sharded-discover-"));
+    const names = ["ts/a.test.ts", "ts/.dot.test.ts", "ts/sub/b_test.ts", "ts/.hid/c.test.ts", "scripts/d.test.ts", "other/e.spec.js",
+      ".hdir/f.test.ts", "node_modules/x/g.test.ts", "ts/h.test.mjs", "ts/i.test.cjs", "ts/j.test.mts", "ts/k.test.cts", "ts/l.test.tsx",
+      "ts/m.test.jsx", "ts/n.spec.ts", "ts/o_spec.ts", "ts/p.test.mjsx", "ts/q.test.py"];
+    try {
+      for (const name of names) {
+        mkdirSync(join(top, name, ".."), { recursive: true });
+        writeFileSync(join(top, name), 'import { test } from "bun:test"; test("x", () => {});\n');
+      }
+      const junit = join(top, "j.xml");
+      const run = Bun.spawnSync([process.execPath, "test", "--reporter=junit", `--reporter-outfile=${junit}`], { cwd: top, env: { ...process.env } });
+      expect(run.exitCode).toBe(0);
+      const ran = Object.keys(parseJunit(readFileSync(junit, "utf8"))).sort();
+      expect(discover(top)).toEqual(ran);
+      expect(ran).toContain("ts/.dot.test.ts");
+      expect(ran).not.toContain("ts/.hid/c.test.ts");
+    } finally { rmSync(top, { recursive: true, force: true }); }
+  }, 30_000);
 
   test("ISOLATED entries name real files and give a reason", () => {
     const files = discover();
@@ -95,10 +116,16 @@ describe("checkAssignment", () => {
 });
 
 describe("shardEnv", () => {
-  test("strips TICKET_*, pins the Fable probe off and gives the shard its own scratch dirs", () => {
-    const env = shardEnv({ PATH: "/bin", TICKET_BROKER: "http://x", TICKET_FABLE_PROBE_SECONDS: "60", TMPDIR: "/tmp", TEST_DATABASE_URL: "postgres://h/d" }, "/s/tmp", "s2");
-    expect(env).toEqual({ PATH: "/bin", TEST_DATABASE_URL: "postgres://h/d", TICKET_FABLE_PROBE_SECONDS: "0",
-      TMPDIR: "/s/tmp", TMP: "/s/tmp", TEMP: "/s/tmp", TEST_SHARD: "s2" });
+  test("strips TICKET_* (test inputs kept when set), pins the Fable probe off, own scratch dirs and marker", () => {
+    const base = { PATH: "/bin", TICKET_BROKER: "http://x", TICKET_FABLE_PROBE_SECONDS: "60", TMPDIR: "/tmp", TEST_DATABASE_URL: "postgres://h/d",
+      TICKET_REQUIRE_SANDBOX: "1", TICKET_PYTHON: "/usr/bin/python3", TICKET_STATUSLINE_PYTHON: "/opt/py" };
+    expect(shardEnv(base, "/s/tmp", "s2", "run-s2")).toEqual({ PATH: "/bin", TEST_DATABASE_URL: "postgres://h/d", TICKET_FABLE_PROBE_SECONDS: "0",
+      TICKET_REQUIRE_SANDBOX: "1", TICKET_PYTHON: "/usr/bin/python3", TICKET_STATUSLINE_PYTHON: "/opt/py",
+      TMPDIR: "/s/tmp", TMP: "/s/tmp", TEMP: "/s/tmp", TEST_SHARD: "s2", TEST_FULL_RUN: "run-s2" });
+    expect(TEST_INPUTS).toEqual(["TICKET_REQUIRE_SANDBOX", "TICKET_PYTHON", "TICKET_STATUSLINE_PYTHON"]);
+    expect(strippedTicketVars(base)).toEqual(["TICKET_BROKER", "TICKET_FABLE_PROBE_SECONDS"]);
+    // Unset inputs stay unset.
+    expect(shardEnv({ PATH: "/bin" }, "/t", "s1")).toEqual({ PATH: "/bin", TICKET_FABLE_PROBE_SECONDS: "0", TMPDIR: "/t", TMP: "/t", TEMP: "/t", TEST_SHARD: "s1" });
   });
 });
 
@@ -132,7 +159,7 @@ describe("the runner", () => {
     for (const [name, body] of Object.entries(fixtures)) writeFileSync(join(top, "ts", name), body);
     return new Promise<{ out: string; code: number | null; top: string }>(resolve => {
       const child = spawn(process.execPath, [join(top, "scripts", "test-sharded.ts"), ...args],
-        { cwd: top, env: { ...process.env, TICKET_PROBE_ME: "leak" }, stdio: ["ignore", "pipe", "pipe"] });
+        { cwd: top, env: { ...process.env, TICKET_PROBE_ME: "leak-value-7f3a", TICKET_REQUIRE_SANDBOX: "kept-1", TEST_FULL_SWEEP_GRACE_MS: "1000" }, stdio: ["ignore", "pipe", "pipe"] });
       let out = "";
       child.stdout.on("data", chunk => { out += chunk; });
       child.stderr.on("data", chunk => { out += chunk; });
@@ -143,6 +170,7 @@ describe("the runner", () => {
 
   const passing = (n: number) => `import { test, expect } from "bun:test";
 test("env ${n}", () => { expect(process.env.TICKET_PROBE_ME).toBeUndefined(); expect(process.env.TICKET_FABLE_PROBE_SECONDS).toBe("0");
+  expect(process.env.TICKET_REQUIRE_SANDBOX).toBe("kept-1"); expect(process.env.TEST_FULL_RUN).toEndWith("-" + process.env.TEST_SHARD);
   expect(process.env.TMPDIR).toContain("/s" + process.env.TEST_SHARD!.slice(1) + "/tmp"); });
 test.skip("skipped ${n}", () => {});\n`;
 
@@ -150,6 +178,10 @@ test.skip("skipped ${n}", () => {});\n`;
     const { out, code, top } = await run({ "a.test.ts": passing(1), "b.test.ts": passing(2), "c.test.ts": passing(3) }, ["--shards", "2"]);
     expect(code).toBe(0);
     expect(out).toContain("3 test files: 2 shards");
+    // Names of the stripped TICKET_* variables, never their values.
+    expect(out).toContain("not passed to the shards: TICKET_PROBE_ME");
+    expect(out).not.toContain("leak-value-7f3a");
+    expect(out).toContain("test inputs passed through: TICKET_REQUIRE_SANDBOX");
     expect(out).toMatch(/total\s+3\s+3\s+3\s+0\s+0/);
     rmSync(top, { recursive: true, force: true });
   }, 30_000);
@@ -171,38 +203,92 @@ test.skip("skipped ${n}", () => {});\n`;
     rmSync(top, { recursive: true, force: true });
   }, 30_000);
 
-  test("a hanging shard is killed at its timeout, with the processes it started", async () => {
-    // The test starts a detached-from-bun sleeper and then hangs; the runner must kill both.
+  /**
+   * A test that starts a plain child and a REALLY detached one (its own session via setsid, SIGTERM
+   * ignored, then exec sleep), writes both pids to `${file}-<shard>`, and hangs.
+   */
+  const stubborn = (file: string) => `import { test } from "bun:test"; import { spawn } from "node:child_process"; import { existsSync, readFileSync, writeFileSync } from "node:fs";
+test("hangs", async () => {
+  const plain = spawn("sleep", ["600"], { stdio: "ignore" });
+  const pidFile = ${JSON.stringify(file)} + "-" + process.env.TEST_SHARD + ".detached";
+  spawn("setsid", ["sh", "-c", 'trap "" TERM; echo $$ > "$0"; exec sleep 600', pidFile], { stdio: "ignore" });
+  while (!existsSync(pidFile) || !readFileSync(pidFile, "utf8").trim()) await Bun.sleep(20);
+  writeFileSync(${JSON.stringify(file)} + "-" + process.env.TEST_SHARD, plain.pid + " " + readFileSync(pidFile, "utf8").trim());
+  await new Promise(() => {});
+}, 600_000);\n`;
+  /** The pids a stubborn() test wrote, killed here whatever the outcome (so a failing run leaves nothing). */
+  const stubbornPids = (file: string, shard: string) => {
+    const pids = readFileSync(`${file}-${shard}`, "utf8").trim().split(" ").map(Number);
+    return { pids, cleanup: () => { for (const pid of pids) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } } };
+  };
+
+  test("a hanging shard is killed at its timeout, with a detached, TERM-ignoring descendant: no survivor", async () => {
     const marker = join(tmpdir(), `sharded-hang-${process.pid}-${Date.now()}`);
-    const hang = `import { test } from "bun:test"; import { spawn } from "node:child_process"; import { writeFileSync } from "node:fs";
-test("hangs", async () => { const c = spawn("sleep", ["600"], { stdio: "ignore" }); writeFileSync(${JSON.stringify(marker)}, String(c.pid));
-  await new Promise(() => {}); }, 600_000);\n`;
-    const { out, code, top } = await run({ "a.test.ts": passing(1), "hang.test.ts": hang }, ["--shards", "2", "--shard-timeout", "0.05"]);
-    expect(code).toBe(1);
-    expect(out).toContain("timed out");
-    expect(out).toContain("TIMEOUT");
-    expect(alive(Number(readFileSync(marker, "utf8")))).toBe(false);
-    rmSync(marker, { force: true });
-    rmSync(top, { recursive: true, force: true });
+    const { out, code, top } = await run({ "a.test.ts": passing(1), "hang.test.ts": stubborn(marker) }, ["--shards", "2", "--shard-timeout", "0.05"]);
+    const shard = existsSync(`${marker}-s1`) ? "s1" : "s2";
+    const { pids, cleanup } = stubbornPids(marker, shard);
+    try {
+      expect(code).toBe(1);
+      expect(out).toContain("timed out");
+      expect(out).toContain("TIMEOUT");
+      // The detached one really left the shard's session and ignores SIGTERM; it must be gone anyway.
+      expect(pids.map(alive)).toEqual([false, false]);
+    } finally {
+      cleanup();
+      for (const name of [`${marker}-${shard}`, `${marker}-${shard}.detached`]) rmSync(name, { force: true });
+      rmSync(top, { recursive: true, force: true });
+    }
   }, 60_000);
 
-  test("SIGINT stops every shard and their children, exit 130", async () => {
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const) test(`${signal} stops every shard and their detached, TERM-ignoring descendants, exit 130`, async () => {
     const marker = join(tmpdir(), `sharded-int-${process.pid}-${Date.now()}`);
-    const hang = `import { test } from "bun:test"; import { spawn } from "node:child_process"; import { writeFileSync } from "node:fs";
-test("hangs", async () => { const c = spawn("sleep", ["600"], { stdio: "ignore" }); writeFileSync(${JSON.stringify(marker)} + "-" + process.env.TEST_SHARD, String(c.pid));
-  await new Promise(() => {}); }, 600_000);\n`;
     let runner = 0;
-    const done = run({ "h1.test.ts": hang, "h2.test.ts": hang }, ["--shards", "2"], pid => { runner = pid; });
+    const done = run({ "h1.test.ts": stubborn(marker), "h2.test.ts": stubborn(marker) }, ["--shards", "2"], pid => { runner = pid; });
     const deadline = Date.now() + 20_000;
     while (!(existsSync(marker + "-s1") && existsSync(marker + "-s2")) && Date.now() < deadline) await Bun.sleep(100);
-    process.kill(runner, "SIGINT");
+    process.kill(runner, signal);
     const { out, code, top } = await done;
-    expect(code).toBe(130);
-    expect(out).toContain("stopping every shard");
-    for (const shard of ["s1", "s2"]) {
-      expect(alive(Number(readFileSync(`${marker}-${shard}`, "utf8")))).toBe(false);
-      rmSync(`${marker}-${shard}`, { force: true });
+    const all = ["s1", "s2"].map(shard => stubbornPids(marker, shard));
+    try {
+      expect(code).toBe(130);
+      expect(out).toContain("stopping every shard");
+      for (const { pids } of all) expect(pids.map(alive)).toEqual([false, false]);
+    } finally {
+      for (const { cleanup } of all) cleanup();
+      for (const shard of ["s1", "s2"]) for (const name of [`${marker}-${shard}`, `${marker}-${shard}.detached`]) rmSync(name, { force: true });
+      rmSync(top, { recursive: true, force: true });
     }
-    rmSync(top, { recursive: true, force: true });
+  }, 60_000);
+
+  test("--shard-timeout must be finite and positive: Infinity, 0, NaN and -1 are refused (exit 2)", async () => {
+    for (const bad of ["Infinity", "0", "NaN", "-1", "abc"]) {
+      const { out, code, top } = await run({ "a.test.ts": passing(1) }, [`--shard-timeout=${bad}`]);
+      expect([bad, code]).toEqual([bad, 2]);
+      expect(out).toContain("--shard-timeout must be a finite positive number");
+      rmSync(top, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test.skipIf(!existsSync("/usr/bin/setpriv"))("a SIGKILLed runner takes its shards' bun processes with it (pdeathsig)", async () => {
+    const marker = join(tmpdir(), `sharded-kill-${process.pid}-${Date.now()}`);
+    const hang = `import { test } from "bun:test"; import { writeFileSync } from "node:fs";
+test("hangs", async () => { writeFileSync(${JSON.stringify(marker)} + "-" + process.env.TEST_SHARD, String(process.pid)); await new Promise(() => {}); }, 600_000);\n`;
+    let runner = 0;
+    const done = run({ "h1.test.ts": hang }, ["--shards", "1"], pid => { runner = pid; });
+    const deadline = Date.now() + 20_000;
+    while (!existsSync(marker + "-s1") && Date.now() < deadline) await Bun.sleep(100);
+    const shardBun = Number(readFileSync(marker + "-s1", "utf8"));
+    try {
+      expect(alive(shardBun)).toBe(true);
+      process.kill(runner, "SIGKILL");
+      const { top } = await done;
+      const end = Date.now() + 5_000;
+      while (alive(shardBun) && Date.now() < end) await Bun.sleep(50);
+      expect(alive(shardBun)).toBe(false);
+      rmSync(top, { recursive: true, force: true });
+    } finally {
+      try { process.kill(shardBun, "SIGKILL"); } catch { /* gone */ }
+      rmSync(marker + "-s1", { force: true });
+    }
   }, 60_000);
 });

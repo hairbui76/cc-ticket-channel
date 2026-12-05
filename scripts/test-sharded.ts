@@ -8,19 +8,27 @@
 // (ts/testing.ts), so shards never share a database either. Files in ISOLATED run alone after the
 // shards. The environment follows the integrations: TICKET_* stripped, TICKET_FABLE_PROBE_SECONDS=0.
 //
-// Each shard runs in its own process group with a timeout; on a timeout, Ctrl-C or SIGTERM the
-// runner kills the whole group (and any descendant that left it). Shard logs stay in the run
-// directory it prints. Exit status: 0 when every shard passed, 1 otherwise, 2 for a usage error.
+// Each shard runs in its own process group under `setpriv --pdeathsig KILL` (it dies with the
+// runner), with a timeout and a per-shard TEST_FULL_RUN marker in its environment, which every
+// process it starts inherits. On a timeout, Ctrl-C, SIGTERM, SIGHUP or SIGQUIT, and when the shard's
+// `bun test` exits, the runner sweeps every process carrying the marker (also ones that left the
+// group or the session): SIGTERM, then SIGKILL after a grace, to completion; closing a shard never
+// cancels a sweep. Shard logs stay in the run directory it prints. Exit status: 0 when every shard
+// passed, 1 otherwise, 2 for a usage error, 130 when interrupted.
 import { spawn, type ChildProcess } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { parseArgs } from "node:util";
 
 const root = join(import.meta.dir, "..");
+/** TICKET_* variables the tests read as inputs: passed through when set, unlike every other TICKET_*. */
+export const TEST_INPUTS = ["TICKET_REQUIRE_SANDBOX", "TICKET_PYTHON", "TICKET_STATUSLINE_PYTHON"];
+const SETPRIV = "/usr/bin/setpriv";
+/** How long a swept process gets after SIGTERM before SIGKILL. */
+const SWEEP_GRACE_MS = Number(process.env.TEST_FULL_SWEEP_GRACE_MS ?? 5_000);
 const durationsFile = join(root, "scripts", "test-durations.json");
-/** The directory the serial full suite runs (`bun test ts/`). */
-const testRoot = "ts";
 
 /**
  * Files that need the machine to themselves; they run alone, after the shards. Every entry needs a
@@ -45,18 +53,23 @@ export const AFFINITY: { files: string[]; reason: string }[] = [
   },
 ];
 
-// Bun's own test file patterns (bun test discovers *.test.*, *_test.*, *.spec.*, *_spec.*).
-const TEST_FILE = /(\.|_)(test|spec)\.[cm]?[jt]sx?$/;
+// Bun's test file patterns: *.test.*, *_test.*, *.spec.*, *_spec.* with bun's extensions.
+const TEST_FILE = /(\.|_)(test|spec)\.(ts|tsx|js|jsx|mts|cts|mjs|cjs)$/;
 
-/** Every test file under ts/, as `bun test ts/` finds them (node_modules and dot dirs skipped). */
-export function discover(dir = join(root, testRoot)): string[] {
+/**
+ * Every test file of the repository that `bun test` runs: dot directories and node_modules are
+ * skipped, dot files are kept (as bun does).
+ */
+export function discover(base = root): string[] {
   const found: string[] = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
-    const path = join(dir, entry.name);
-    if (entry.isDirectory()) found.push(...discover(path));
-    else if (entry.isFile() && TEST_FILE.test(entry.name)) found.push(relative(root, path));
-  }
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) { if (!entry.name.startsWith(".") && entry.name !== "node_modules") walk(path); }
+      else if (entry.isFile() && TEST_FILE.test(entry.name)) found.push(relative(base, path));
+    }
+  };
+  walk(base);
   return found.sort();
 }
 
@@ -109,10 +122,18 @@ export function checkAssignment(files: string[], groups: string[][]) {
   if (problems.length) throw new Error("Bad shard assignment: " + problems.join("; "));
 }
 
-/** The environment every shard gets: the caller's, minus TICKET_*, plus its own scratch dirs. */
-export function shardEnv(base: NodeJS.ProcessEnv, tmp: string, shard: string): Record<string, string> {
-  const env = Object.fromEntries(Object.entries(base).filter(([name, value]) => !name.startsWith("TICKET_") && value !== undefined)) as Record<string, string>;
-  return { ...env, TICKET_FABLE_PROBE_SECONDS: "0", TMPDIR: tmp, TMP: tmp, TEMP: tmp, TEST_SHARD: shard };
+/** The names of the TICKET_* variables a shard does not get: every one but TEST_INPUTS. */
+export const strippedTicketVars = (base: NodeJS.ProcessEnv) =>
+  Object.keys(base).filter(name => name.startsWith("TICKET_") && !TEST_INPUTS.includes(name)).sort();
+
+/**
+ * The environment every shard gets: the caller's minus TICKET_* (TEST_INPUTS kept), plus its own
+ * scratch dirs and its marker (TEST_FULL_RUN), which every process it starts inherits.
+ */
+export function shardEnv(base: NodeJS.ProcessEnv, tmp: string, shard: string, mark = ""): Record<string, string> {
+  const stripped = new Set(strippedTicketVars(base));
+  const env = Object.fromEntries(Object.entries(base).filter(([name, value]) => !stripped.has(name) && value !== undefined)) as Record<string, string>;
+  return { ...env, TICKET_FABLE_PROBE_SECONDS: "0", TMPDIR: tmp, TMP: tmp, TEMP: tmp, TEST_SHARD: shard, ...(mark ? { TEST_FULL_RUN: mark } : {}) };
 }
 
 export type Counts = { pass: number; skip: number; fail: number; todo: number; tests: number };
@@ -151,32 +172,59 @@ type Shard = {
   name: string; files: string[]; dir: string; log: string; junit: string;
   child?: ChildProcess; started: number; wall: number; exit: number | null; signal: string | null; timedOut: boolean;
   output: string;
+  /** TEST_FULL_RUN value of this shard. */
+  mark: string;
+  /** The leader's exit has been observed: its pid (and group id) are never signalled again. */
+  exited: boolean;
+  /** The sweep in progress, if any; the shard is not over until it ends. */
+  sweeping?: Promise<void>;
 };
 
-/** Every live descendant of pid (from /proc), so a child that left the process group dies too. */
-function descendants(pid: number): number[] {
-  const children = new Map<number, number[]>();
-  for (const entry of readdirSync("/proc")) {
-    if (!/^\d+$/.test(entry)) continue;
+/** Live (not zombie) processes whose environment holds TEST_FULL_RUN=mark, the runner excluded. */
+export function marked(mark: string): number[] {
+  const entry = `TEST_FULL_RUN=${mark}`;
+  const found: number[] = [];
+  for (const name of readdirSync("/proc")) {
+    if (!/^\d+$/.test(name) || Number(name) === process.pid) continue;
     try {
-      const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
-      const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
-      children.set(ppid, [...(children.get(ppid) ?? []), Number(entry)]);
-    } catch { /* gone */ }
+      if (/\) Z /.test(readFileSync(`/proc/${name}/stat`, "utf8"))) continue;
+      if (readFileSync(`/proc/${name}/environ`, "utf8").split("\0").includes(entry)) found.push(Number(name));
+    } catch { /* gone or not ours to read */ }
   }
-  const out: number[] = [];
-  const walk = (p: number) => { for (const c of children.get(p) ?? []) { out.push(c); walk(c); } };
-  walk(pid);
-  return out;
+  return found;
 }
 
-/** Signal a shard's process group and every descendant still alive. */
-function killShard(shard: Shard, signal: NodeJS.Signals) {
-  const pid = shard.child?.pid;
-  if (!pid || shard.exit !== null || shard.signal !== null) return;
-  const tree = existsSync("/proc") ? descendants(pid) : [];
-  try { process.kill(-pid, signal); } catch { /* group gone */ }
-  for (const p of tree) { try { process.kill(p, signal); } catch { /* gone */ } }
+/**
+ * Signal every process that carries mark. The marker is read just before each signal, so a pid
+ * reused by an unrelated process (no marker) is left alone.
+ */
+function signalMarked(mark: string, signal: NodeJS.Signals) {
+  for (const pid of marked(mark)) { try { process.kill(pid, signal); } catch { /* gone */ } }
+}
+
+/**
+ * Stop everything of a shard: its group (only while the leader's exit is unobserved) and every
+ * marked process: SIGTERM, then SIGKILL after the grace, until none is left. Runs to completion;
+ * a second call joins the running sweep. `now` skips the grace (a second Ctrl-C).
+ */
+function sweep(shard: Shard, graceMs = SWEEP_GRACE_MS): Promise<void> {
+  if (shard.sweeping) return shard.sweeping;
+  shard.sweeping = (async () => {
+    const pid = shard.child?.pid;
+    if (pid && !shard.exited) { try { process.kill(-pid, "SIGTERM"); } catch { /* group gone */ } }
+    signalMarked(shard.mark, "SIGTERM");
+    const end = performance.now() + graceMs;
+    while (marked(shard.mark).length && performance.now() < end) await Bun.sleep(100);
+    // SIGKILL until nothing is left (bounded: SIGKILL cannot be ignored, zombies are not counted).
+    for (let pass = 0; pass < 50; pass++) {
+      if (pid && !shard.exited) { try { process.kill(-pid, "SIGKILL"); } catch { /* group gone */ } }
+      const left = marked(shard.mark);
+      if (!left.length) break;
+      signalMarked(shard.mark, "SIGKILL");
+      await Bun.sleep(100);
+    }
+  })();
+  return shard.sweeping;
 }
 
 /** Run one group of files as `bun test`; resolves when it ends (or is killed after its timeout). */
@@ -186,9 +234,11 @@ function runShard(shard: Shard, timeoutMs: number, stream: boolean): Promise<voi
   // "./" makes each argument an exact path; a bare name is a substring filter in bun test.
   const args = ["test", "--reporter=junit", `--reporter-outfile=${shard.junit}`, ...shard.files.map(file => "./" + file)];
   shard.started = performance.now();
+  // setpriv --pdeathsig KILL: the shard's bun dies if the runner itself is killed (SIGKILL included).
+  const argv = existsSync(SETPRIV) ? [SETPRIV, "--pdeathsig", "KILL", "--", process.execPath, ...args] : [process.execPath, ...args];
   return new Promise(resolve => {
-    const child = spawn(process.execPath, args, {
-      cwd: root, env: shardEnv(process.env, join(shard.dir, "tmp"), shard.name),
+    const child = spawn(argv[0], argv.slice(1), {
+      cwd: root, env: shardEnv(process.env, join(shard.dir, "tmp"), shard.name, shard.mark),
       stdio: ["ignore", "pipe", "pipe"], detached: true,
     });
     shard.child = child;
@@ -204,20 +254,21 @@ function runShard(shard: Shard, timeoutMs: number, stream: boolean): Promise<voi
     };
     child.stdout!.on("data", onData);
     child.stderr!.on("data", onData);
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
     const timer = setTimeout(() => {
       shard.timedOut = true;
-      console.log(`[${shard.name}] timed out after ${Math.round(timeoutMs / 60000)} min; killing its process group`);
-      killShard(shard, "SIGTERM");
-      killTimer = setTimeout(() => killShard(shard, "SIGKILL"), 10_000);
+      console.log(`[${shard.name}] timed out after ${duration(timeoutMs)}; stopping its processes`);
+      void sweep(shard);
     }, timeoutMs);
     child.on("error", error => { shard.output += `\nspawn failed: ${error.message}\n`; });
-    // When bun test itself exits, kill what it left in its group; if something outside the group
-    // still holds the output pipes, stop waiting for them after a few seconds.
+    // When bun test itself exits: never signal its pid or group again, and sweep what it left (a
+    // marked process anywhere). If something still holds the output pipes after that, stop waiting.
     let pipeTimer: ReturnType<typeof setTimeout> | undefined;
     child.on("exit", () => {
-      try { process.kill(-child.pid!, "SIGKILL"); } catch { /* group empty */ }
-      pipeTimer = setTimeout(() => { child.stdout!.destroy(); child.stderr!.destroy(); child.emit("close", child.exitCode, child.signalCode); }, 5_000);
+      shard.exited = true;
+      clearTimeout(timer);
+      void sweep(shard).then(() => {
+        pipeTimer = setTimeout(() => { child.stdout!.destroy(); child.stderr!.destroy(); child.emit("close", child.exitCode, child.signalCode); }, 2_000);
+      });
     });
     let closed = false;
     child.on("close", (code, signal) => {
@@ -225,16 +276,18 @@ function runShard(shard: Shard, timeoutMs: number, stream: boolean): Promise<voi
       closed = true;
       if (pipeTimer) clearTimeout(pipeTimer);
       clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
+      shard.exited = true;
       shard.exit = code;
       shard.signal = signal;
       shard.wall = performance.now() - shard.started;
-      out.end(() => resolve());
+      // Closing never cancels a sweep: the shard ends when its sweep (always started) has ended.
+      void sweep(shard).then(() => out.end(() => resolve()));
     });
   });
 }
 
 const seconds = (ms: number) => (ms / 1000).toFixed(1) + "s";
+const duration = (ms: number) => ms >= 60_000 ? `${Math.round(ms / 60_000)} min` : seconds(ms);
 
 async function main() {
   const { values, positionals } = parseArgs({
@@ -255,7 +308,7 @@ async function main() {
   const shardCount = Number(values.shards);
   const timeoutMin = Number(values["shard-timeout"]);
   if (!Number.isInteger(shardCount) || shardCount < 1) { console.error("--shards must be a positive integer"); return 2; }
-  if (!(timeoutMin > 0)) { console.error("--shard-timeout must be a positive number of minutes"); return 2; }
+  if (!Number.isFinite(timeoutMin) || timeoutMin <= 0) { console.error("--shard-timeout must be a finite positive number of minutes"); return 2; }
 
   const all = discover();
   const files = positionals.length ? all.filter(file => positionals.some(filter => file.includes(filter))) : all;
@@ -279,11 +332,16 @@ async function main() {
   const make = (name: string, group: string[]): Shard => ({
     name, files: group, dir: join(runDir, name), log: join(runDir, name + ".log"), junit: join(runDir, name, "junit.xml"),
     started: 0, wall: 0, exit: null, signal: null, timedOut: false, output: "",
+    mark: `${runDir.split("/").pop()}-${randomBytes(4).toString("hex")}-${name}`, exited: false,
   });
   const shards = bins.map((bin, i) => make(`s${i + 1}`, bin.files));
   const isolated = isolatedFiles.map((file, i) => make(`iso${i + 1}`, [file]));
   console.log(`${files.length} test files${positionals.length ? ` (of ${all.length}, filtered)` : ""}: `
     + `${shards.length} shards${isolated.length ? ` + ${isolated.length} isolated` : ""}; logs in ${runDir}`);
+  const stripped = strippedTicketVars(process.env);
+  if (stripped.length) console.log(`  not passed to the shards: ${stripped.join(", ")}`);
+  const kept = TEST_INPUTS.filter(name => process.env[name] !== undefined);
+  if (kept.length) console.log(`  test inputs passed through: ${kept.join(", ")}`);
   for (const [i, shard] of shards.entries()) console.log(`  ${shard.name}: ${shard.files.length} files, ~${seconds(bins[i].weight)} expected`);
   for (const entry of ISOLATED.filter(e => isolatedFiles.includes(e.file))) console.log(`  isolated: ${entry.file} (${entry.reason})`);
   for (const group of AFFINITY) {
@@ -294,23 +352,29 @@ async function main() {
   let interrupted = false;
   const everything = () => [...shards, ...isolated];
   const onSignal = (signal: NodeJS.Signals) => {
-    if (interrupted) return;
+    if (interrupted) {
+      // A second signal: SIGKILL every marked process now (the sweeps still run to completion).
+      console.log(`\n${signal} again: killing every shard now`);
+      for (const shard of everything()) signalMarked(shard.mark, "SIGKILL");
+      return;
+    }
     interrupted = true;
     console.log(`\n${signal}: stopping every shard`);
-    for (const shard of everything()) killShard(shard, "SIGTERM");
-    setTimeout(() => { for (const shard of everything()) killShard(shard, "SIGKILL"); }, 5_000).unref();
+    for (const shard of everything()) void sweep(shard);
   };
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
-  process.on("SIGHUP", onSignal);
-  // Last resort (an exception in the runner): never leave a shard group behind.
-  process.on("exit", () => { for (const shard of everything()) killShard(shard, "SIGKILL"); });
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const) process.on(signal, onSignal);
+  // Last resort (an exception in the runner): no marked process outlives it. Marked pids only: a
+  // shard leader whose exit was observed is never signalled.
+  process.on("exit", () => { for (const shard of everything()) signalMarked(shard.mark, "SIGKILL"); });
 
   const timeoutMs = timeoutMin * 60_000;
   const started = performance.now();
   await Promise.all(shards.map(shard => runShard(shard, timeoutMs, values.stream)));
+  // Sweeps started by a signal for shards that never ran (isolated ones) end here too.
+  await Promise.all(everything().map(shard => shard.sweeping));
   const shardWall = performance.now() - started;
   for (const shard of isolated) if (!interrupted) await runShard(shard, timeoutMs, values.stream);
+  await Promise.all(everything().map(shard => shard.sweeping));
   const totalWall = performance.now() - started;
 
   // Results.

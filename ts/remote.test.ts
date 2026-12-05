@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { provision } from "./auth";
-import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
+import { createTestDatabase, dropTestDatabase, freePort, root, startBroker } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-remote-"));
 const keys = join(dir, "keys");
@@ -850,3 +850,24 @@ describe("public-write client address (--trusted-proxy)", () => {
     expect(await registerAt(at, "203.0.113.61")).toBe(201);
   });
 });
+
+test("startBroker tries a new port when the one it picked was taken in the gap (a parallel test run)", async () => {
+  const taken = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("someone else") });
+  const db = await createTestDatabase("portretry");
+  const pdir = mkdtempSync(join(tmpdir(), "ticket-port-retry-"));
+  const picked: number[] = [];
+  const ports = () => { const port = picked.length ? freePort() : taken.port!; picked.push(port); return port; };
+  let retried: Awaited<ReturnType<typeof startBroker>> | undefined;
+  try {
+    retried = await startBroker(keys, db, pdir, [], {}, ports);
+    expect(picked.length).toBe(2);
+    expect(picked[0]).toBe(taken.port!);
+    expect(retried.base).toBe(`http://127.0.0.1:${picked[1]}`);
+    expect((await fetch(retried.base + "/api/info")).ok).toBe(true);
+  } finally {
+    await retried?.stop();
+    taken.stop(true);
+    await dropTestDatabase(db);
+    rmSync(pdir, { recursive: true, force: true });
+  }
+}, 60_000);

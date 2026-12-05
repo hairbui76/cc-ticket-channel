@@ -55,25 +55,35 @@ export function freePort() {
 
 export const root = join(import.meta.dir, "..");
 
-/** Start `broker.ts serve` on a free port and wait for its Listening line. */
+/**
+ * Start `broker.ts serve` on a free port and wait for its Listening line. freePort() releases its
+ * probe before the broker binds, so another process (a parallel test run) can take the port in that
+ * gap: a broker that does not start is tried again on a new port, up to 3 times in all. `ports`
+ * picks each port (tests use it to hand out a taken one).
+ */
 export async function startBroker(keys: string, databaseUrl: string, dir: string, extra: string[] = [],
-                                  env: Record<string, string> = {}) {
+                                  env: Record<string, string> = {}, ports: () => number = freePort) {
   const urlFile = join(dir, "database-url");
   writeFileSync(urlFile, databaseUrl + "\n", { mode: 0o600 });
-  const port = freePort();
-  const base = `http://127.0.0.1:${port}`;
-  const child = Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", keys, "--database-url-file", urlFile,
-    "--port", String(port), ...extra.map(arg => arg.replaceAll("{base}", base))],
-    { cwd: root, stdout: "pipe", stderr: "inherit",
-      // Never inherit a real deployment's TICKET_* settings (database, public URL, broker).
-      env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_"))),
-        ...Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v.replaceAll("{base}", base)])) } });
-  const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
-  const { value } = await reader.read();
-  reader.releaseLock();
-  const line = new TextDecoder().decode(value);
-  if (!line.includes("Listening")) throw new Error("Broker did not start: " + line);
-  return { base, child, stop: async () => { child.kill(); await child.exited; } };
+  let lastLine = "";
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const port = ports();
+    const base = `http://127.0.0.1:${port}`;
+    const child = Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", keys, "--database-url-file", urlFile,
+      "--port", String(port), ...extra.map(arg => arg.replaceAll("{base}", base))],
+      { cwd: root, stdout: "pipe", stderr: "inherit",
+        // Never inherit a real deployment's TICKET_* settings (database, public URL, broker).
+        env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_"))),
+          ...Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v.replaceAll("{base}", base)])) } });
+    const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
+    const { value } = await reader.read();
+    reader.releaseLock();
+    lastLine = value ? new TextDecoder().decode(value) : "";
+    if (lastLine.includes("Listening")) return { base, child, stop: async () => { child.kill(); await child.exited; } };
+    child.kill();
+    await child.exited;
+  }
+  throw new Error("Broker did not start after 3 tries: " + lastLine);
 }
 
 // CLI for smoke_test.py: `bun ts/testing.ts create LABEL` prints a URL; `drop URL` removes it.

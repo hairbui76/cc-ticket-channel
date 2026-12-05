@@ -1075,9 +1075,9 @@ describe("claude worker sandbox (Goal 11 b)", () => {
   /** Canary entries (names with CANARY_PREFIX) left in the given directories. */
   const canariesIn = (...dirs: string[]) => dirs.flatMap(dir => { try { return readdirSync(dir).filter(name => name.startsWith(CANARY_PREFIX)).map(name => join(dir, name)); } catch { return []; } });
   /**
-   * Canaries left behind: present now and still present 2 s later. /tmp, /var/tmp and /dev/shm are
-   * the machine's, and another test process (a parallel run) may be in the middle of its own real
-   * self-check; its canaries carry their own nonce and are gone within milliseconds.
+   * For the machine's shared dirs only (/tmp, /var/tmp, /dev/shm): canaries present now and still
+   * present 2 s later. Another test process (a parallel run) may be in the middle of its own real
+   * self-check there; its canaries carry their own nonce and are gone within milliseconds.
    */
   const leftCanaries = async (...dirs: string[]) => {
     const first = canariesIn(...dirs);
@@ -1187,7 +1187,9 @@ describe("claude worker sandbox (Goal 11 b)", () => {
       for (const path of [hiddenDir, stateDir, project, config]) rmSync(path, { force: true });
     }
     // The preflight's own canaries are gone too.
-    expect(await leftCanaries(dir, paths.stateDir, paths.claudeHome, join(dir, ".claude"), "/tmp", "/var/tmp", "/dev/shm")).toEqual([]);
+    // Private fixture dirs: nothing at all, at once. The machine's shared tmp dirs: nothing that lingers.
+    expect(canariesIn(dir, paths.stateDir, paths.claudeHome, join(dir, ".claude"))).toEqual([]);
+    expect(await leftCanaries("/tmp", "/var/tmp", "/dev/shm")).toEqual([]);
   }, 40000);
 
   test("fail closed: the sandbox cannot protect the layout -> exit 5 before anything reaches the broker", async () => {
@@ -1212,7 +1214,8 @@ describe("claude worker sandbox (Goal 11 b)", () => {
     expect(await worker.exited).toBe(EXIT_SANDBOX_UNAVAILABLE);
     expect(await stderr()).toContain(`the Claude CLI ${hidden} lies inside the hidden path`);
     nothingReached(broker);
-    expect(await leftCanaries(dir, join(dir, "state"), join(dir, "state", "claude-worker-home"), "/tmp", "/var/tmp", "/dev/shm")).toEqual([]);
+    expect(canariesIn(dir, join(dir, "state"), join(dir, "state", "claude-worker-home"))).toEqual([]);
+    expect(await leftCanaries("/tmp", "/var/tmp", "/dev/shm")).toEqual([]);
   }, 20000);
 
   test("an invalid TICKET_CLAUDE_SANDBOX exits 1 without echoing it or calling the broker", async () => {
