@@ -106,6 +106,8 @@ function setup(finalAnswer?: string) {
 }
 
 describe("broker text validation", () => {
+  const missingFinalResponse = /^Codex completed turn \S+ in thread \S+ without a final response\.$/;
+
   function validateText(tool: string, body: Record<string, unknown>) {
     try {
       if (tool === "finish_task") requiredText(body, "result", 12000);
@@ -116,15 +118,15 @@ describe("broker text validation", () => {
     }
   }
 
-  async function finishResult(answer: string, expected: string) {
+  async function finishResult(answer: string, expected: string | RegExp, status: "done" | "failed" = "done") {
     const { broker, start } = setup(answer);
     broker.handler = validateText;
     start();
     await broker.connected();
     broker.assign("B", "result", "quick");
     const { body } = await broker.call("finish_task");
-    expect(broker.tickets.get("result")?.status).toBe("done");
-    expect(body.result).toBe(expected);
+    expect(broker.tickets.get("result")?.status).toBe(status);
+    expect(body.result).toEqual(typeof expected === "string" ? expected : expect.stringMatching(expected));
   }
 
   test("finishes a result containing NUL and lone surrogates", async () => {
@@ -154,14 +156,14 @@ describe("broker text validation", () => {
     await finishResult(prefix + "\0😀yz", prefix + "😀y");
   }, 30000);
 
-  test("reports a fallback when removing NUL leaves an empty result", async () => {
-    await finishResult(" \0 ", "Done.");
+  test("fails a ticket without a final response when removing NUL leaves an empty answer", async () => {
+    await finishResult(" \0 ", missingFinalResponse, "failed");
   }, 30000);
 
   const replyAtCap = " " + "x".repeat(MESSAGE_MAX - 3) + "😀 ";
   for (const [name, answer, expected] of [
     ["sanitizes an idle reply", " \0 Hello\uD800 😀 ", "  Hello\uFFFD 😀 "],
-    ["reports a fallback for a reply emptied by sanitizing", " \0 ", "(no answer)"],
+    ["reports a missing final response when removing NUL leaves an empty idle answer", " \0 ", expect.stringMatching(missingFinalResponse)],
     ["preserves a clean reply at the code-point cap", replyAtCap, replyAtCap],
     ["caps an oversized reply by code points after sanitizing it", "\0" + replyAtCap + "!", replyAtCap],
     ["reports a fallback for a blank capped reply", " ".repeat(MESSAGE_MAX) + "x", "(no answer)"],
@@ -173,7 +175,7 @@ describe("broker text validation", () => {
       await broker.connected();
       broker.message("B", "quick");
       const { body } = await broker.call("reply");
-      expect(body.body).toBe(expected);
+      expect(body.body).toEqual(expected);
     }, 30000);
   }
 });

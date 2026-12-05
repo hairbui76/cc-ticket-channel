@@ -24,6 +24,11 @@ export type Outcome = {
   /** The model and effort the turn ran with (its selection at turn/start). */
   ran?: ModelSelection;
 };
+function sanitizeResultText(text: string): string {
+  // Match codex-worker's finish sanitizer, including replacement before NUL removal.
+  return text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", "");
+}
+
 export type ModelSelection = { model: string | null; effort: string | null };
 export type ModelOption = { id: string; label: string; efforts: string[]; default_effort: string | null };
 type CatalogEntry = { option: ModelOption; slug: string; isDefault: boolean; defaultEffort: string | null };
@@ -926,10 +931,11 @@ export class CodexSession {
           ...(error !== undefined && isObject(completed.error)
             ? { failure: { message: error, codexErrorInfo: completed.error.codexErrorInfo ?? null } } : {}) };
       }
-      if (!turn.answer.trim()) {
+      const answer = sanitizeResultText(turn.answer);
+      if (!answer.trim()) {
         return { status: "failed", completed: true, result: `Codex completed turn ${turnId} in thread ${this.thread} without a final response.` };
       }
-      return { status: turn.answer.trimStart().startsWith("BLOCKED:") ? "failed" : "done", completed: true, result: turn.answer };
+      return { status: answer.trimStart().startsWith("BLOCKED:") ? "failed" : "done", completed: true, result: turn.answer };
     } finally {
       if ((timedOut || stop?.signal.aborted) && !this.closing) await this.tree.cleanDescendants(PROCESS_TERM_GRACE);
       this.active = undefined;
