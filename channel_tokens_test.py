@@ -342,3 +342,26 @@ def test_goal15_guidance_goes_to_the_right_role():
         assert FILES_POLICY in worker and FILES_POLICY not in coordinator
     assert "continue_of: <the original ticket id>" in CONTINUE_POLICY
     assert "a review-fix ticket changes code and does not" in SELF_REVIEW_POLICY
+
+
+def test_goal19_message_ticket_and_owner_rules():
+    from channel import OWNER_POLICY, TOOLS, channel_instructions, notification_params
+    roles, spec = TOOLS["message_ticket"]
+    assert roles == "coordinator"
+    assert spec.description.startswith("Steer a running ticket; use for trims and time warnings.")
+    assert spec.inputSchema["required"] == ["ticket_id", "body"]
+    assert spec.inputSchema["properties"]["body"]["maxLength"] == 12000
+    for code_mode in (False, True):
+        coordinator = channel_instructions("A", "coordinator", "A", code_mode)
+        worker = channel_instructions("B", "worker", "A", code_mode)
+        assert OWNER_POLICY in coordinator and OWNER_POLICY not in worker
+    for rule in ("bun run test:full --shards 8", "fast lane", "bulk subagent in the background", "S 10, M 25, L 45 minutes",
+                 "push early", "'left for follow-up' list", "Tickets say what to skip", "message_ticket for trims"):
+        assert rule in OWNER_POLICY
+    # The worker's channel names who sent the chat: the operator, or the coordinator (message_ticket).
+    event = {"kind": "message", "body": "trim it", "ticket_id": "t1", "message_id": 7, "peer": "B"}
+    assert notification_params({**event, "sender": "operator"}, "B", False)["content"].startswith(
+        'Operator message about ticket "t1": "trim it"')
+    steer = notification_params({**event, "sender": "master"}, "B", False)
+    assert steer["content"].startswith('Coordinator "master" message about ticket "t1": "trim it"')
+    assert steer["meta"]["sender"] == "master"

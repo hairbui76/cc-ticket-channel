@@ -42,7 +42,8 @@ const PRICE_BODY_MAX = 384 * 1024;
 
 function requestBodyLimit(method: string, path: string): number {
   if (method === "PUT" && path === "/api/token-prices") return PRICE_BODY_MAX;
-  if (method === "POST" && ["/mcp", "/api/messages", "/v1/tools/finish_task", "/v1/tools/reply"].includes(path)) {
+  if (method === "POST" && ["/mcp", "/api/messages", "/v1/tools/finish_task", "/v1/tools/reply",
+    "/v1/tools/message_ticket"].includes(path)) {
     return LONG_TEXT_BODY_MAX;
   }
   return BODY_MAX;

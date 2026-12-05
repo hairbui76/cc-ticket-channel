@@ -252,9 +252,10 @@ export function usageRow(row: any): Usage {
 }
 
 const allTools = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "claim_task", "finish_task", "ack_result",
-  "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model", "answer_question", "ask_master", "question_delivered", "set_session"]);
+  "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model", "answer_question", "ask_master", "question_delivered", "set_session",
+  "message_ticket"]);
 export const aTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "ack_result",
-  "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model", "answer_question"]);
+  "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model", "answer_question", "message_ticket"]);
 /** cancel_task's reason: 1..CANCEL_REASON_MAX characters. */
 export const CANCEL_REASON_MAX = 500;
 /** A worker's Code Mode operations. ask_master and question_delivered are not among them: they need the worker's /v1 session. */
@@ -968,6 +969,10 @@ export class Broker {
       if (ctx.session === undefined) throw new RequestError(403, `${op} needs the worker's pinned /v1 session`);
       return op === "ask_master" ? this.askMaster(ctx, actor, args) : this.questionDelivered(ctx, actor, args);
     }
+    if (op === "message_ticket") {
+      if (!lead) throw new RequestError(403, "Coordinator only");
+      return this.messageTicket(ctx, args);
+    }
     const { id } = args;
     if (typeof id !== "string" || !ticketId.test(id)) throw new RequestError(400, "Expected a short ASCII ticket ID");
     if (op === "assign_task") {
@@ -1496,6 +1501,35 @@ export class Broker {
     const note = await this.insertMessage(ctx, this.auth.coordinator, "operator", "note", body, ticket);
     await this.event(ctx, "note", "operator", ticket, { message_id: note.id });
     return note;
+  }
+
+  /**
+   * message_ticket {ticket_id, body} (Goal 19): the coordinator steers a running ticket. The message
+   * takes operator chat's path (operatorMessage) to the ticket's worker, with the same body limits,
+   * but its sender is the coordinator. A note in the coordinator's own conversation (sender and peer
+   * the coordinator, so it is never pushed back to it) shows the operator what was sent.
+   */
+  private async messageTicket(ctx: Ctx, args: Record<string, unknown>) {
+    const { db } = ctx;
+    const ticket = args.ticket_id;
+    if (typeof ticket !== "string" || !ticketId.test(ticket)) throw new RequestError(400, "Expected a short ASCII ticket ID");
+    const body = requiredText(args, "body", MESSAGE_MAX);
+    const coordinator = this.auth.coordinator;
+    // The lease lock before the ticket's row (the coordinator's lock order); the row lock holds the
+    // ticket running, on its worker, until the message is stored.
+    await leaseLock(db);
+    const [row] = await db`SELECT worker, status FROM tickets WHERE id=${ticket} FOR NO KEY UPDATE`;
+    if (!row) throw missing();
+    const worker = row.worker as string | null;
+    if (row.status !== "running" || !worker || worker === coordinator || !this.auth.actors.has(worker)) {
+      throw new RequestError(409, `ticket ${ticket} is ${row.status}; message_ticket needs a running ticket assigned to a worker`);
+    }
+    const message = await this.insertMessage(ctx, worker, coordinator, "chat", body, ticket);
+    await this.event(ctx, "message", coordinator, ticket, { message_id: message.id, peer: worker, sender: coordinator });
+    const note = await this.insertMessage(ctx, coordinator, coordinator, "note",
+      `${coordinator} messaged ${worker} on ${ticket}: ${body}`, ticket, true);
+    await this.event(ctx, "note", coordinator, ticket, { message_id: note.id });
+    return { id: message.id, at: message.at, ticket_id: ticket, worker, note_id: note.id };
   }
 
   /** Operator chat from the dashboard. A message to a worker also leaves a note for A. */
