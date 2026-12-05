@@ -29,6 +29,7 @@ type Logged = { pid: number; event: string; args?: string[]; text?: string; env?
   /** From the session's wrapper line (start entries only): its pid namespace, environment names and canary probe. */
   pidns?: string; envNames?: string[]; probe?: Probe[] };
 
+const schedulingBlock = ["--disallowedTools", "ScheduleWakeup", "CronCreate", "CronDelete", "CronList"];
 const ownPidns = readlinkSync("/proc/self/ns/pid");
 const procStatus = (pid: number | string, field: string) => {
   try { return readFileSync(`/proc/${pid}/status`, "utf8").split("\n").find(line => line.startsWith(field + ":"))?.split(/\s+/).slice(1) ?? []; }
@@ -270,7 +271,7 @@ describe("claude-headless (pure)", () => {
     expect(args.slice(0, 8)).toEqual(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--session-id", "s-1"]);
     expect(args).toContain("--dangerously-skip-permissions");
     expect(args).toContain("--strict-mcp-config");
-    expect(args.slice(-2)).toEqual(["--add-dir", "/x"]);
+    expect(args.slice(-2 - schedulingBlock.length)).toEqual(["--add-dir", "/x", ...schedulingBlock]);
     expect(headlessArgs({ sessionId: "s", model: null, effort: null })).not.toContain("--model");
     expect(JSON.parse(agentsJson())).toEqual({
       hard: { description: expect.any(String), prompt: expect.any(String), model: "opus", effort: "high" },
@@ -284,6 +285,28 @@ describe("claude-headless (pure)", () => {
 });
 
 describe("claude worker", () => {
+  test.each([1000, 12500])("reports the original report followed by the reminder response (report length %i)", async length => {
+    const { broker, start, finished } = setup();
+    start({ sandbox: false, env: { FAKE_CLAUDE_REMINDER_RESULT: "1" } });
+    await broker.connected();
+    const report = "Report starts here. " + "📝".repeat(length) + " Report ends here.";
+    broker.assign("B", "report", report);
+    const done = await finished("report");
+    const combined = `Done: ${report}\n\n---\n\nSee my previous result for the full report.`;
+    expect(done).toMatchObject({ status: "done", result: Array.from(combined).slice(-12000).join("") });
+  });
+
+  test("keeps the report when the last result is an error", async () => {
+    const { broker, start, finished } = setup();
+    start({ sandbox: false, env: { FAKE_CLAUDE_REMINDER_RESULT: "error" } });
+    await broker.connected();
+    const report = "📝".repeat(12500);
+    broker.assign("B", "report", report);
+    const error = "Claude Code error: Reminder turn failed. Inspect the workspace before retrying.";
+    const combined = `Done: ${report}\n\n---\n\n${error}`;
+    expect(await finished("report")).toMatchObject({ status: "failed", result: Array.from(combined).slice(-12000).join("") });
+  });
+
   test("a fresh session per ticket, with the verified flags, headers and environment", async () => {
     const { dir, broker, logged, start, finished, sessionOf } = setup();
     start();
@@ -348,7 +371,7 @@ describe("claude worker", () => {
     await until(() => logged("start").length === 1, "the ticket session");
     broker.message("B", "also check the tests", { ticket_id: "c1" });
     await broker.call("reply", call => String(call.body.body).includes("delivered"));
-    expect(await finished("c1")).toMatchObject({ status: "done", result: "Done: also check the tests" });
+    expect(await finished("c1")).toMatchObject({ status: "done", result: "Done: slow work\n\n---\n\nDone: also check the tests" });
     const ticketPid = logged("start")[0].pid;
     expect(logged("message").map(entry => [entry.pid, entry.text])).toEqual([[ticketPid, "slow work"], [ticketPid, "also check the tests"]]);
     // Idle: a new chat-only session answers, and keeps the follow-up.
@@ -356,7 +379,9 @@ describe("claude worker", () => {
     await broker.call("reply", call => call.body.body === "Done: hello");
     broker.message("B", "and again");
     await broker.call("reply", call => call.body.body === "Done: and again");
-    const chat = logged("start")[1].pid;
+    const chatStart = logged("start")[1];
+    expect(chatStart.args).not.toContain("--disallowedTools");
+    const chat = chatStart.pid;
     expect(chat).not.toBe(ticketPid);
     expect(logged("message").slice(2).map(entry => entry.pid)).toEqual([chat, chat]);
     // A ticket starts: the chat session goes, the ticket gets a third one.
@@ -796,7 +821,8 @@ describe("claude worker: ask_master (Goal 12)", () => {
     await until(() => logged("asked").length === 1, "the ask_master result");
     expect(logged("asked")[0].text).toBe(timeoutText("9"));
     answer(broker, 9, "a2", "late body");
-    expect(await finished("a2")).toMatchObject({ status: "done", result: `Done: ${LATE_ANSWER_PREFIX} (question 9):\nlate body` });
+    expect(await finished("a2")).toMatchObject({ status: "done",
+      result: `Done: askmaster wait=1 slow\n${timeoutText("9")}\n\n---\n\nDone: ${LATE_ANSWER_PREFIX} (question 9):\nlate body` });
     expect(logged("message").map(entry => entry.text)).toEqual(["askmaster wait=1 slow", "Late answer from master (question 9):\nlate body"]);
     // After the session ended: a replay, a new answer for that ticket, one for another ticket: none is injected;
     // the replay is not reported again, the other two are reported attached.
@@ -1110,7 +1136,7 @@ describe("claude worker: continue_of (Goal 15)", () => {
     expect(done).not.toHaveProperty("continue_note");
     const mcp = entry.args![entry.args!.indexOf("--mcp-config") + 1];
     expect(entry.args).toEqual(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--session-id", session,
-      "--dangerously-skip-permissions", "--agents", agentsJson(), "--append-system-prompt", `${SELF_REVIEW_POLICY} ${FILES_POLICY}`, "--mcp-config", mcp, "--strict-mcp-config"]);
+      "--dangerously-skip-permissions", "--agents", agentsJson(), "--append-system-prompt", `${SELF_REVIEW_POLICY} ${FILES_POLICY}`, "--mcp-config", mcp, "--strict-mcp-config", ...schedulingBlock]);
     expect(logged("message").map(message => message.text)).toEqual(["slow plain body"]);
   }, 40000);
 
@@ -1130,6 +1156,7 @@ describe("claude worker: continue_of (Goal 15)", () => {
     expect(resumed.args).not.toContain("--session-id");
     expect(resumed.args).not.toContain("--fork-session");
     expect(resumed.args).toContain("--strict-mcp-config");
+    expect(resumed.args!.slice(-schedulingBlock.length)).toEqual(schedulingBlock);
     expect([resumed.configDir, (resumed as any).cwd]).toEqual([first.configDir, (first as any).cwd]);
     expect(resumed.configDir).toBe(join(dir, "state", "claude-worker-home"));
     if (sandbox) expect(resumed.pidns).not.toBe(ownPidns);
@@ -1226,6 +1253,7 @@ describe("claude worker: continue_of (Goal 15)", () => {
     expect(failed.args).toContain("--resume");
     expect(logged("resume-unknown")).toHaveLength(1);
     expect(fresh.args).not.toContain("--resume");
+    expect(fresh.args!.slice(-schedulingBlock.length)).toEqual(schedulingBlock);
     const session = sessionOf(fresh);
     expect(logged("message").map(message => message.text)).toEqual([preamble("p1", "done") + "carry on"]);
     // set_session carries the fresh session's ID only (the failed resume never sent an init line).

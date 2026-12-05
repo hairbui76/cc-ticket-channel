@@ -155,8 +155,9 @@ describe("claude worker ask_master on the real broker", () => {
     await until(() => logged("asked").length === 2, "the second ask_master result");
     expect(logged("asked")[1].text).toBe(timeoutText(String(late.question_id)));
     await master.answer(late.question_id, "late body");
+    // g16-t4: both the original turn and the late-answer turn belong in the final report.
     expect(await finished("q-late")).toMatchObject({ status: "done",
-      result: `Done: Late answer from master (question ${late.question_id}):\nlate body` });
+      result: `Done: askmaster wait=1 slow\n${timeoutText(String(late.question_id))}\n\n---\n\nDone: Late answer from master (question ${late.question_id}):\nlate body` });
     expect((await question(late.question_id)).delivered_how).toBe("late");
 
     // A refusal: within 30 s of the last question the broker answers 429; the agent sees its message, nothing retries.

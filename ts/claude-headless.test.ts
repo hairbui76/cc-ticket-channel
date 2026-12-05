@@ -11,11 +11,24 @@ const fixtures = join(import.meta.dir, "..", ".test-sandbox");
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
 
+const schedulingBlock = ["--disallowedTools", "ScheduleWakeup", "CronCreate", "CronDelete", "CronList"];
+
 describe("continue_of argv and prompts", () => {
+  test.each([{ mode: "fresh", resume: undefined }, { mode: "resumed", resume: "0b7c-resumed" }])(
+    "blocks scheduling after extra args for a $mode ticket", ({ resume }) => {
+      const extra = ["--disallowed-tools", "Edit", "--add-dir", "/x"];
+      const args = headlessArgs({ sessionId: "s-1", model: null, effort: null, resume, extra });
+      expect(args.slice(-(extra.length + schedulingBlock.length))).toEqual([...extra, ...schedulingBlock]);
+    });
+
+  test("rejects an option terminator that would hide the scheduling block", () => {
+    expect(() => headlessArgs({ sessionId: "s-1", model: null, effort: null, extra: ["--"] })).toThrow("option terminator");
+  });
+
   test("a ticket without continue: the production argv plus --append-system-prompt", () => {
     expect(headlessArgs({ sessionId: "s-1", model: null, effort: null, mcpConfig: "{}" })).toEqual(["-p", "--input-format", "stream-json",
       "--output-format", "stream-json", "--verbose", "--session-id", "s-1", "--dangerously-skip-permissions", "--agents", agentsJson(),
-      "--append-system-prompt", `${SELF_REVIEW_POLICY} ${FILES_POLICY}`, "--mcp-config", "{}", "--strict-mcp-config"]);
+      "--append-system-prompt", `${SELF_REVIEW_POLICY} ${FILES_POLICY}`, "--mcp-config", "{}", "--strict-mcp-config", ...schedulingBlock]);
   });
 
   test("every session, fresh or resumed, carries the policy as one --append-system-prompt argument", () => {
@@ -32,7 +45,7 @@ describe("continue_of argv and prompts", () => {
     expect(args).not.toContain("--session-id");
     expect(args).not.toContain("--fork-session");
     expect(args).not.toContain("s-1");
-    expect(args.slice(-2)).toEqual(["--add-dir", "/x"]);
+    expect(args.slice(-2 - schedulingBlock.length)).toEqual(["--add-dir", "/x", ...schedulingBlock]);
     for (const bad of ["--help", "-x", "", "a b", "a\nb", "x".repeat(201)]) {
       expect(() => headlessArgs({ sessionId: "s", model: null, effort: null, resume: bad })).toThrow("Invalid session to resume");
     }

@@ -17,6 +17,7 @@
 //                 with "check" then check_answer for the returned question_id ("checkwait=N", default 20).
 //                 It logs a "relay" entry (the config, the relay's /proc environ, the tool results) and puts
 //                 the tool texts into its answer. The ask comes before "slow".
+// FAKE_CLAUDE_REMINDER_RESULT emits a second result, like a reminder already queued inside Claude.
 // Every result carries modelUsage: the cumulative per-model totals of the session.
 // Sessions (Goal 15): every --session-id it starts is remembered in $FAKE_CLAUDE_LOG.sessions, so --resume <id> works
 // across runs; --resume of an unknown ID writes "No conversation found with session ID: <id>" to stderr and exits 1
@@ -177,9 +178,17 @@ async function turn(text: string) {
   const answer = text.includes("fail") ? "Something went wrong" : [`Done: ${text}`, ...told].join("\n");
   out({ type: "assistant", message: { id, model, role: "assistant", stop_reason: "end_turn", type: "message", usage: usage(100, 20 * turns),
     content: [{ type: "text", text: answer }] }, parent_tool_use_id: null, timestamp: new Date().toISOString() });
+  const reminderMode = process.env.FAKE_CLAUDE_REMINDER_RESULT;
+  const reminder = reminderMode === "1" || reminderMode === "error";
   out({ type: "result", subtype: "success", is_error: text.includes("fail"), result: answer, api_error: null,
     total_cost_usd: text.includes("cost") ? 0.25 * turns : 0, usage: usage(100, 20), modelUsage, stop_reason: "end_turn",
-    terminal_reason: "completed", ...base });
+    terminal_reason: "completed", ...base, queued_turn_count: base.queued_turn_count + Number(reminder) });
+  if (reminder) {
+    const isError = reminderMode === "error";
+    out({ type: "result", subtype: "success", is_error: isError,
+      result: isError ? "Reminder turn failed" : "See my previous result for the full report.",
+      modelUsage, ...base, result_index: base.result_index + 1 });
+  }
 }
 
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });

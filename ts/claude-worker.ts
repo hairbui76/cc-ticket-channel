@@ -105,6 +105,16 @@ export const EXIT_SESSION_RESET = 3;
 export const EXIT_PINNED_ELSEWHERE = 4;
 export { EXIT_SANDBOX_UNAVAILABLE };
 const STOPPED = "worker stopped";
+const RESULT_MAX = 12000;
+const RESULT_DIVIDER = "\n\n---\n\n";
+
+/** Keep the newest text if a ticket's combined results exceed the broker report limit. */
+function ticketResult(results: TurnResult[], lastText: string): string {
+  if (results.length === 1) return lastText;
+  const combined = [...results.slice(0, -1).map(result => result.text), lastText].join(RESULT_DIVIDER);
+  return Array.from(combined.trim()).slice(-RESULT_MAX).join("");
+}
+
 /** Goal 15: how long finish_task waits for the ticket's set_session still in flight (Worker.awaitSessionRecord). */
 export const SESSION_RECORD_WAIT_MS = 2000;
 
@@ -462,7 +472,7 @@ export class Worker {
   private async finish(id: string, status: "done" | "failed", result: string,
                        ran: { model: string | null; effort: string | null } = { model: null, effort: null },
                        continued?: Continued) {
-    const text = Array.from(result.trim() || (status === "done" ? "Done." : "Failed.")).slice(0, 12000).join("");
+    const text = Array.from(result.trim() || (status === "done" ? "Done." : "Failed.")).slice(0, RESULT_MAX).join("");
     const note = continued?.note ? Array.from(continued.note).slice(0, 300).join("") : "";
     await this.awaitSessionRecord(id);
     await this.operation("finish_task", { id, status, result: text,
@@ -533,7 +543,7 @@ export class Worker {
                        sessionId: string = randomUUID(), ask?: AskBridge, resume?: string): ClaudeSession {
     // sessionId also keys the process tree, the ask directory and the token events; a resumed session keeps a fresh
     // one for them, so its events never collide with those of the run it resumes.
-    const args = headlessArgs({ sessionId, model: spec.model, effort: spec.effort, extra: this.options.extra,
+    const args = headlessArgs({ sessionId, model: spec.model, effort: spec.effort, extra: this.options.extra, ticket: ticket !== null,
       ...(ask ? { mcpConfig: askMcpConfig(this.options, ask) } : {}), ...(resume !== undefined ? { resume } : {}) });
     const spawn = sessionCommand(this.options, args, this.env, ask?.dir);
     if (!this.options.sandbox.enabled) {
@@ -776,10 +786,11 @@ export class Worker {
       await this.finish(id, "failed", `Timed out after ${this.options.timeout} s; the Claude session was killed. `
         + "Inspect the workspace before retrying.", ran, continued);
     } else if (last && !last.isError) {
-      await this.finish(id, "done", last.text, ran, continued);
+      await this.finish(id, "done", ticketResult(process.results, last.text), ran, continued);
     } else if (last) {
-      await this.finish(id, "failed", `Claude Code error${last.apiError ? ` (${last.apiError})` : ""}: ${last.text || "no result"}. `
-        + "Inspect the workspace before retrying.", ran, continued);
+      const error = `Claude Code error${last.apiError ? ` (${last.apiError})` : ""}: ${last.text || "no result"}. `
+        + "Inspect the workspace before retrying.";
+      await this.finish(id, "failed", ticketResult(process.results, error), ran, continued);
     } else {
       await this.finish(id, "failed", `Claude Code exited (${exit.signal ?? `code ${exit.code}`}) without a result. `
         + "Inspect the workspace before retrying.", ran, continued);

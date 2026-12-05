@@ -95,7 +95,9 @@ export type SessionSpec = { sessionId: string; model: string | null; effort: str
   /** The --mcp-config JSON (Goal 12: the ask-relay server "ticket"); the session starts no other MCP server. */
   mcpConfig?: string;
   /** Goal 15: resume this recorded session (--resume, never --fork-session) instead of naming a new one. */
-  resume?: string };
+  resume?: string;
+  /** Headless sessions are ticket sessions unless the worker is opening idle chat. */
+  ticket?: boolean };
 
 /**
  * The argv after the command: one fresh session (--session-id), or with spec.resume the recorded session
@@ -104,6 +106,8 @@ export type SessionSpec = { sessionId: string; model: string | null; effort: str
  */
 export function headlessArgs(spec: SessionSpec): string[] {
   if (spec.resume !== undefined && !resumableSession.test(spec.resume)) throw new Error("Invalid session to resume");
+  const blockScheduling = spec.ticket !== false;
+  if (blockScheduling && spec.extra?.includes("--")) throw new Error("Ticket Claude arguments cannot contain the -- option terminator");
   return ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
     ...(spec.resume !== undefined ? ["--resume", spec.resume] : ["--session-id", spec.sessionId]),
     ...(spec.model ? ["--model", spec.model] : []), ...(spec.effort ? ["--effort", spec.effort] : []),
@@ -114,7 +118,10 @@ export function headlessArgs(spec: SessionSpec): string[] {
     // must not start inside a worker's session. --mcp-config takes several values: a flag must follow it.
     ...(spec.mcpConfig ? ["--mcp-config", spec.mcpConfig] : []),
     "--strict-mcp-config",
-    ...(spec.extra ?? [])];
+    ...(spec.extra ?? []),
+    // A ticket has no later turn to wake into. Keep the required deny rules after all --claude-arg
+    // values so a later disallowed-tools option cannot displace them.
+    ...(blockScheduling ? ["--disallowedTools", "ScheduleWakeup", "CronCreate", "CronDelete", "CronList"] : [])];
 }
 
 // ---------- Goal 15: continue_of ----------
