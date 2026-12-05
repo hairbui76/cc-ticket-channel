@@ -297,6 +297,8 @@ Exit codes 3 (reset) and 4 (pinned elsewhere) are unchanged; they do not release
 
 For review-fix and integration-fix rounds, assign the follow-up to the original worker with `assign_task` and set `continue_of` to the original ticket's ID. The original ticket must be done or failed.
 
+The dashboard API also accepts `continue_of` in `POST /api/tickets` and validates it using the same rules as `assign_task`. The dashboard form has no field for it.
+
 The worker tries to resume the recorded session. If it cannot resume, or the original ticket ran on another worker, it starts a fresh session with the previous result attached as context. Ticket detail shows `Continues <id>: resumed` or `Continues <id>: fresh (note)`. See the [Goal 15 design](docs/design/g15-continue-of.md).
 
 ## File leases

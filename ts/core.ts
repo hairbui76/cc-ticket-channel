@@ -1277,11 +1277,12 @@ export class Broker {
   }
 
   /**
-   * set_session {id, session} (Goal 15): the ticket's own worker records its agent's session or
-   * thread ID while the ticket runs, so a later follow-up on this worker can resume it; a later call
-   * overwrites. 400 for a bad value, 404 for a missing or inaccessible ticket, 409
-   * unless running. The row is locked first, so a concurrent finish or stop cannot slip between
-   * the checks and the write.
+   * set_session {id, session, if_unset?} (Goal 15) lets the ticket's own worker record its agent's
+   * session or thread ID while the ticket runs, so a follow-up on the same worker can resume it.
+   * With if_unset: true, an already recorded session is kept and returned. When if_unset is
+   * omitted or false, a later call overwrites it. A bad value gets 400. Another worker's ticket
+   * gets the same 404 as an unknown ticket. A ticket that is not running gets 409. The row is locked first,
+   * so a concurrent finish or stop cannot slip between the checks and the write.
    */
   private async setSession(ctx: Ctx, actor: string, id: string, args: Record<string, unknown>) {
     const { db } = ctx;
