@@ -582,6 +582,12 @@ The rollout is staged by the operator (op 303):
    because migration 14 is additive. Restore the Goal 14 worker runtime and unit templates,
    reload the systemd user manager with `systemctl --user daemon-reload`, and restart the workers
    while idle.
+   After this rollback, the production `rename-actor` (Goal 14, `bbb6c76`) refuses the schema 14
+   database: it knows only up to schema 13, so it changes nothing and says so (it fails safe). A
+   rename then needs the Goal 15 code.
+   The Goal 14 broker ignores `continue_of`, so a follow-up then runs as a plain fresh ticket without
+   the previous result; put master back on plugin 0.13.0 or stop using `continue_of` until Goal 15 is
+   deployed again.
 
 ## Claude session sandbox (Goal 11 b)
 
@@ -772,7 +778,7 @@ copy all of them together with `requirements.txt`, then check:
 PLUGIN_DIR=/path/to/installed/ticket-channel   # the directory that holds .claude-plugin/plugin.json
 ls "$PLUGIN_DIR"/channel.py "$PLUGIN_DIR"/statusline.py "$PLUGIN_DIR"/oauth.py \
    "$PLUGIN_DIR"/quota_probe.py "$PLUGIN_DIR"/requirements.txt
-grep '"version"' "$PLUGIN_DIR"/.claude-plugin/plugin.json   # "0.13.0"
+grep '"version"' "$PLUGIN_DIR"/.claude-plugin/plugin.json   # "0.14.0"
 ```
 
 ## Prepare a VM
