@@ -1459,6 +1459,52 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     expect(t.sent.map(n => n.key)).toEqual([down, `online:B:${new Date(t0).toISOString()}`]);
   });
 
+  test("g16 item 2: a reconnect and disconnect behind a stuck earlier write: the new outage is not timed from that write", async () => {
+    await pin("B");
+    await assign("g16-2", "B");
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } } });
+    (t.notifier as any).pendingMaxMs = 200;
+    const t0 = t.clock.at;
+    await t.notifier.tick();
+    // B disconnects; its disconnect write is stuck. Judged past the bound: reported from t0.
+    const stuck = gate();
+    (broker as any).chainPresence("B", async () => { await stuck.promise; await seenAt("B", t0 + 100); });
+    disconnect("B"); await seenAt("B", t0);
+    t.clock.at = t0 + 6 * MIN;
+    await t.notifier.tick();
+    await Bun.sleep(250);
+    await t.notifier.tick();
+    const since = new Date(t0).toISOString();
+    expect(t.sent.map(n => n.key)).toEqual([`offline:B:${since}`]);
+    t.clock.at = t0 + 7 * MIN;
+    await t.notifier.tick();
+    const before = t.clock.at;
+    // Between scans B reconnects (at t0 + 7.5 min) and disconnects again: both writes queue behind the stuck one.
+    const rest = gate();
+    const back = t0 + 7.5 * MIN;
+    (broker as any).chainPresence("B", async () => { await rest.promise; await seenAt("B", back); });
+    (broker as any).chainPresence("B", async () => { await seenAt("B", back + 1000); });
+    // The stuck write lands (last_seen t0 + 100 ms, after the period's start); the later ones are still pending.
+    stuck.open();
+    await Bun.sleep(10);
+    expect((await broker.worker("B")).last_seen).toBe(new Date(t0 + 100).toISOString());
+    expect(broker.presencePending("B")).toBe(true);
+    t.clock.at = t0 + 8 * MIN;
+    await t.notifier.tick();
+    // The reconnect ends the period; the new outage starts no earlier than the scan before it.
+    expect(t.sent.map(n => n.key)).toEqual([`offline:B:${since}`, `online:B:${since}`]);
+    // The later writes land and the chain clears: no sighting, no new period.
+    rest.open();
+    await Bun.sleep(10);
+    expect(broker.presencePending("B")).toBe(false);
+    t.clock.at = before + 5 * MIN;
+    await t.notifier.tick();
+    expect(t.sent).toHaveLength(2);
+    t.clock.at = before + 5 * MIN + 30_000;
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.key).slice(2)).toEqual([`offline:B:${new Date(before).toISOString()}`]);
+  });
+
   test("round 2 item 2: a real reconnect between scans, after the late write settled, ends the period", async () => {
     await pin("B");
     await assign("g11-r3", "B");
@@ -1630,6 +1676,57 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     await run.tickAt(S);
     await run.tickAt(S + 5 * MIN);
     expect(offlineKeys(run.all)).toEqual([]);
+    await run.tickAt(S + 5 * MIN + 30_000);
+    expect(offlineKeys(run.all)).toEqual([`offline:D:${new Date(S).toISOString()}`]);
+  });
+
+  test("g16 item 1: undated work, failing grace records and a restart every minute: still reported, timed from the first start (the worker's earliest event)", async () => {
+    // D's watcher was last seen by an earlier broker without a pin (an unpinned connection): its
+    // presence audit row is all that persists. That broker's start is the first start, S.
+    const [{ at }] = await sql`INSERT INTO events(kind, actor, ticket_id, data)
+      VALUES ('presence', 'D', NULL, ${{ worker: "D", online: false }}) RETURNING at`;
+    const S = Date.parse((at as Date).toISOString());
+    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g16-1', 'D', 'imported', NULL)`;
+    const { counter, hook } = failingGrace();
+    const run = processes(undefined, hook);
+    const reportedAt = await restartLoop(run, S, 10, MIN, 30_000);
+    expect(counter.failures).toBeGreaterThan(0);
+    expect((await sql`SELECT count(*)::int AS n FROM events WHERE kind='offline_grace'`)[0].n).toBe(0);
+    expect(offlineKeys(run.all)).toEqual([`offline:D:${new Date(S).toISOString()}`]);
+    expect(reportedAt).toBe(S + 5 * MIN + 30_000);
+  });
+
+  test("g16 item 1: a failing earliest-event read leaves a dated worker's assignment start as it is", async () => {
+    await assign("g16-1c", "D", true);
+    const assigned = await assignedAt("g16-1c");
+    const T = Date.parse(assigned);
+    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g16-1c-undated', 'C', 'imported', NULL)`;
+    let failures = 0;
+    const db = new Proxy(sql, {
+      apply(target, self, args) {
+        if (Array.isArray(args[0]) && (args[0] as string[]).join("?").includes("min(at) AS at FROM events WHERE actor")) {
+          failures++;
+          return Promise.reject(new Error("injected earliest-event failure"));
+        }
+        return Reflect.apply(target as any, self, args);
+      },
+    }) as Sql;
+    const { hook } = failingGrace();
+    const run = processes(db, hook);
+    const reportedAt = await restartLoop(run, T, 10, MIN, 30_000);
+    expect(failures).toBeGreaterThan(0);
+    expect(offlineKeys(run.all)).toEqual([`offline:D:${assigned}`]);
+    expect(reportedAt).toBe(T + 5 * MIN + 30_000);
+  });
+
+  test("g16 item 1: the worker's earliest event never moves the start later than the process start", async () => {
+    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g16-1b', 'D', 'imported', NULL)`;
+    const run = processes();
+    const S = Date.now() - 30 * MIN;
+    // An event of D's after the process start (an offline_grace from another process, say).
+    await sql`INSERT INTO events(kind, actor, ticket_id, data, at) VALUES ('presence', 'D', NULL, '{}', ${new Date(S + 2 * MIN)})`;
+    run.restart(S);
+    await run.tickAt(S);
     await run.tickAt(S + 5 * MIN + 30_000);
     expect(offlineKeys(run.all)).toEqual([`offline:D:${new Date(S).toISOString()}`]);
   });

@@ -310,7 +310,8 @@ export class Notifier {
   /**
    * worker_question keys this process sent (question:<id>). The database records each too
    * (ticket_questions.notified_at, see recordQuestion), which the scan reads: no process sends a
-   * question's notice twice, whatever the rule toggles, the cooldown or the delivery log say.
+   * question's notice twice, whatever the rule toggles, the cooldown or the delivery log say; a
+   * later process may send it once more only within the accepted single-resend window (see recordQuestion).
    */
   private questionSent = new Set<string>();
   /** Per worker, the outage period that a previous process already gave its startup grace (offline_grace events). */
@@ -348,6 +349,20 @@ export class Notifier {
    * never moves the start later. Forgotten once the worker has no pending work (or is seen).
    */
   private unseenFloor = new Map<string, string>();
+  /**
+   * Per never-seen worker without a dated assignment, the time of its earliest event in the events
+   * table (null: none), read once per process: a persistent floor under the process start, so a
+   * broker that restarts often still times its outage from the first start (see periodStart).
+   */
+  private firstEvent = new Map<string, string | null>();
+  /** Per worker, the presence sequence (broker.presenceSeq) the last scan read, and that scan's time. */
+  private seqRead = new Map<string, { seq: number; at: number }>();
+  /**
+   * Per worker, a time no later than the start of its latest last_seen write: the time of the last
+   * scan that read a lower presence sequence (a write's sequence grows when it starts, after that
+   * scan's clock was read). Unknown until a scan has seen the sequence move.
+   */
+  private seqStartedAfter = new Map<string, number>();
   private initialized = false;
   private eventFloor = 0;
   private eventCursor = 0;
@@ -613,6 +628,10 @@ export class Notifier {
     for (const worker of workers) {
       const name = worker.id;
       if (name === this.coordinator) continue;
+      const seq = this.broker.presenceSeq(name);
+      const read = this.seqRead.get(name);
+      if (read && seq > read.seq) this.seqStartedAfter.set(name, read.at);
+      this.seqRead.set(name, { seq, at: now });
       // A clean stop (session released) is not an outage: no worker_offline, and its period ends
       // without a back-online notice. The worker's availability is not tracked until it is back.
       if (worker.state === "stopped") {
@@ -637,7 +656,7 @@ export class Notifier {
       // A never-seen worker within this process's reconnect window (see RECONNECT_WINDOW_MS).
       const reconnecting = !worker.online && Number.isNaN(this.sighting(worker)) && now - (this.startedAt ?? now) < this.reconnectMs;
       notices.push(...this.offline(worker, rule, work, now, suppressed,
-        waiting ? "waiting" : pendingMs !== null ? "overdue" : "settled", this.broker.presenceSeq(name), reconnecting));
+        waiting ? "waiting" : pendingMs !== null ? "overdue" : "settled", seq, reconnecting));
       // Offline (not connected and not pinned) never changes the availability state.
       if (worker.kind === "offline") continue;
       const previous = this.availState.get(name);
@@ -714,6 +733,22 @@ export class Notifier {
     } catch (error) {
       this.assignedSince.clear();
       this.fail("assignment history", error);
+      return;
+    }
+    // Undated work (no assignment event, no created_at): the worker's earliest event, once per
+    // process. Its own failure (logged, read again next scan) touches only those workers: they keep
+    // the process start for this scan, the dated ones their assignment.
+    const undated = unseen.filter(name => !this.assignedSince.has(name) && !this.firstEvent.has(name));
+    if (!undated.length) return;
+    try {
+      const first = new Map<string, string | null>(undated.map(name => [name, null]));
+      for (const row of await this.sql`SELECT actor, min(at) AS at FROM events WHERE actor = ANY(${undated}) GROUP BY actor`) {
+        const at = iso(row.at);
+        if (at && !Number.isNaN(Date.parse(at))) first.set(row.actor, at);
+      }
+      for (const [name, at] of first) this.firstEvent.set(name, at);
+    } catch (error) {
+      this.fail("earliest event", error);
     }
   }
 
@@ -743,7 +778,10 @@ export class Notifier {
    * period last announced for it, else one that an earlier process (or this one) gave its grace
    * while it was never seen, else the oldest current assignment to it (assignedSince: the same in
    * every process, so restarts and failing grace records cannot keep resetting the clock), else the
-   * broker's start (no dated work, the rule off, or the assignment query failed). Within this
+   * broker's start (no dated work, the rule off, or the assignment query failed), or the worker's
+   * earliest event when that is earlier (firstEvent: persistent, so a broker restarting often,
+   * whose grace records fail, still times the outage from its first start; never later than the
+   * broker's start; a worker with no event at all keeps the broker's start). Within this
    * process a floating start never moves later while the worker's work stays pending (unseenFloor).
    * seen: whether it comes from a sighting; floating: whether it comes from the assignments or the
    * broker's start (nothing recorded fixes it yet).
@@ -753,7 +791,9 @@ export class Notifier {
     if (!Number.isNaN(seen)) return { since: new Date(seen).toISOString(), seen: true, floating: false };
     const established = this.established(worker.id);
     if (established !== undefined) return { since: established, seen: false, floating: false };
-    const candidate = this.assignedSince.get(worker.id) ?? new Date(Math.min(this.startedAt ?? now, now)).toISOString();
+    const first = this.firstEvent.get(worker.id);
+    const candidate = this.assignedSince.get(worker.id)
+      ?? new Date(Math.min(this.startedAt ?? now, now, first ? Date.parse(first) : Infinity)).toISOString();
     const floor = this.unseenFloor.get(worker.id);
     return { seen: false, floating: true,
       since: floor !== undefined && Date.parse(floor) < Date.parse(candidate) ? floor : candidate };
@@ -824,6 +864,11 @@ export class Notifier {
    * A sent worker_question notice, recorded as ticket_questions.notified_at (one write of the
    * broker's queue); the scan skips a question that has it. A failed write is logged: this process
    * still never sends it again (questionSent), a later one may once more, the lesser harm.
+   * notified_at is written after the delivery, on purpose and left so: the accepted single-resend
+   * window. A process that stops between the delivery and this write (or whose write fails) leaves
+   * the question unmarked; a later process may then send its notice once more, when the delivery
+   * log does not hold its key either (a key in the log counts as handled). Writing before the
+   * delivery would instead lose the notice when the delivery fails.
    */
   private async recordQuestion(key: string) {
     this.questionSent.add(key);
@@ -864,7 +909,8 @@ export class Notifier {
    * queue or the rule off); one whose notice failed is retried only while its condition holds
    * (rule on, work, past the current threshold), also while a presence write is pending. A worker never seen
    * (no pin, nothing recorded) continues the period last announced for it (or graced while never
-   * seen), else is offline since its oldest current assignment, else since the broker start (the
+   * seen), else is offline since its oldest current assignment, else since the broker start or its
+   * earliest event, whichever is earlier (the
    * grace still lets it reconnect first); see periodStart. It is not reported within this
    * process's reconnect window (reconnecting, RECONNECT_WINDOW_MS). Being seen again ends the period: a scan
    * that finds it connected, or a last_seen later than the period's start (a reconnect between scans). An ended period sends a
@@ -900,7 +946,10 @@ export class Notifier {
     // The current period: this process's, else the one announced before this process (so a
     // recovery seen first within the startup grace, or at the first scan, still gets its notice).
     const stored = this.offlineSince.get(name) ?? this.loggedOffline.get(name);
+    // The period ended by a sighting between scans (a reconnect), not by finding the worker connected.
+    let reseen = false;
     if (stored !== undefined && (worker.online || (sighting && from! > Date.parse(stored)))) {
+      reseen = !worker.online;
       this.offlineSince.delete(name);
       this.floating.delete(name);
       this.gracedUnseen.delete(name);
@@ -919,6 +968,15 @@ export class Notifier {
     if (since === undefined) {
       const start = this.periodStart(worker, now);
       since = start.since;
+      // A reconnect and a new disconnect seen through last_seen while presence writes are still
+      // pending: last_seen may be a write that started before that disconnect (an earlier write
+      // stuck in the chain), older than the new outage. Its start is then no earlier than the last
+      // scan before the sequence moved (the reconnect started after it); the writes that land
+      // later count as no sighting (judgedAtSeq below).
+      const after = this.seqStartedAfter.get(name);
+      if (reseen && presence === "overdue" && start.seen && after !== undefined && after > Date.parse(since)) {
+        since = new Date(after).toISOString();
+      }
       if (start.floating) this.floating.add(name); else this.floating.delete(name);
     }
     this.offlineSince.set(name, since);
@@ -1013,7 +1071,8 @@ export class Notifier {
    * coordinator was not connected, or its client does not take questions), or because it is still
    * unanswered QUESTION_NOTICE_MINUTES after it was asked. One notice per question (key
    * question:<id>), ever: a sent one is recorded (notified_at, see recordQuestion) and never sent
-   * again, also after the rule was off a while or a restart. None for a question that is answered
+   * again, also after the rule was off a while or a restart (except once within the accepted
+   * single-resend window, see recordQuestion). None for a question that is answered
    * or closed first. It names the worker, the
    * ticket and the question's first QUESTION_EXCERPT characters, and the question id the operator
    * answers with (POST /api/questions/<id>/answer).
