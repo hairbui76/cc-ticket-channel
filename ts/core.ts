@@ -1,6 +1,7 @@
 // Broker core on PostgreSQL: ticket operations, the append-only events log, operator messages,
 // watcher presence and the one-session-per-actor pin. Every state change runs in one transaction
 // that also writes its events row; WebSocket and SSE pushes happen only after the commit.
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { ServerWebSocket } from "bun";
 import { Auth, Identity, RequestError, isObject, storableText } from "./auth";
 import { CodeEngine } from "./code-mode";
@@ -463,6 +464,8 @@ export class Broker {
   private poolClosing = false;
   /** The tail of the post-commit fan-outs: one after the other, in commit order. */
   private flushTail: Promise<void> = Promise.resolve();
+  /** The top-level transaction() whose job is running: its nested calls' post-commit work, which it awaits. */
+  private postCommit = new AsyncLocalStorage<{ open: boolean; work: Promise<void>[] }>();
   /**
    * Per actor, the /v1 session this process has pinned it to (set after a pin committed, removed
    * by a reset, a release or a refused pin). A request from it queues nothing (see pin).
@@ -519,17 +522,26 @@ export class Broker {
    * chain inside a job, and a fan-out never awaits a queue job: the delivered_at write of a message
    * it sent (and its retries) runs off the chain, so a slow one holds up neither a later commit's
    * response nor its pushes. The commit's own caller still waits for its first attempt.
+   * A nested call's hook adds its post-commit work to the top-level call's list (kept calls only:
+   * a rolled-back savepoint drops its hooks), so a Code Mode batch resolves after the fan-out,
+   * delivery attempts and notifications of every call it kept, as one transaction would.
    */
   async transaction<T>(fn: (ctx: Ctx) => Promise<T>, label = "transaction", caller = "broker"): Promise<T> {
-    let flushed: Promise<void> | undefined;
-    const result = await this.queue.run(label, caller, async (tx, job) => {
-      const out: Push[] = [];
-      const value = await fn({ db: tx, out });
-      job.afterCommit(() => { flushed = this.chainFlush(out); });
-      return value;
-    });
-    if (flushed) await flushed;
-    return result;
+    const store = this.queue.inJob ? this.postCommit.getStore() : undefined;
+    const parent = store?.open ? store : undefined;
+    const own = parent ?? { open: true, work: [] };
+    try {
+      const result = await this.queue.run(label, caller, async (tx, job) => {
+        const out: Push[] = [];
+        const value = await (parent ? fn({ db: tx, out }) : this.postCommit.run(own, () => fn({ db: tx, out })));
+        job.afterCommit(() => { own.work.push(this.chainFlush(out)); });
+        return value;
+      });
+      if (!parent) await Promise.all(own.work);
+      return result;
+    } finally {
+      if (!parent) own.open = false;
+    }
   }
 
   private chainFlush(out: Push[]): Promise<void> {

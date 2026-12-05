@@ -184,6 +184,36 @@ describe("engine: isolated calls over write-queue savepoints", () => {
     expect(notes).toEqual([[true, "TicketError", 409, "refused b", "undefined", true, true, false, false]]);
   });
 
+  test("the refusal's properties ignore descriptor accessors the script installed on Object.prototype", async () => {
+    await run(`
+      globalThis.touched = [];
+      for (const key of ["get", "set", "value", "writable", "enumerable", "configurable"]) {
+        Object.defineProperty(Object.prototype, key, { get() { globalThis.touched.push(key); return key === "get" || key === "set" ? () => "hijacked" : false; }, configurable: true, __proto__: null });
+      }
+      let seen;
+      try { ticket.call("refuse", {k: "b"}); } catch (e) {
+        const own = Object.getOwnPropertyDescriptors(e);
+        seen = [e.name, e.status, e.message, "value" in Object.getOwnPropertyDescriptor(e, "status"), own.status.writable === true, own.status.enumerable === true];
+      }
+      const touched = globalThis.touched.length;
+      for (const key of ["get", "set", "value", "writable", "enumerable", "configurable"]) delete Object.prototype[key];
+      ticket.call("note", {value: [seen, touched]});`);
+    // The reads in the catch block itself see the own data properties; the factory read nothing inherited.
+    expect(notes).toEqual([[["TicketError", 409, "refused b", true, true, true], 0]]);
+  });
+
+  test("an uncaught refusal wins over a budget failure a finally block caught after it", async () => {
+    const error = await run(`
+      for (let i = 0; i < ${LIMITS.calls - 1}; i++) ticket.call("insert", {k: "a" + i});
+      try { ticket.call("conflict", {actor: "m"}); }
+      finally { try { ticket.call("insert", {k: "late"}); } catch {} }`).catch(e => e);
+    expect(error).toBeInstanceOf(LeaseConflict);
+    expect(error.status).toBe(409);
+    expect(errorBody(error)).toEqual({ error: "paths leased by m (t-1)",
+      conflicts: [{ actor: "m", ticket: "t-1", paths: ["ts/**"], status: "running" }], suggestion: "split it" });
+    expect(await rows()).toEqual([]);
+  });
+
   test("a refusal whose savepoint cannot be undone is fatal, with the cleanup error", async () => {
     const error = await run(`
       let seen = "nothing";
@@ -354,6 +384,50 @@ describe("broker: execute", () => {
     expect(late?.[1]).toBeInstanceOf(RequestError);
     expect((late?.[1] as RequestError).status).toBe(503);
     expect((await sql`SELECT body FROM messages WHERE body LIKE ${tag + "%"}`).length).toBe(0);
+  });
+
+  test("a kept call's live delivery (delivered_at and its SSE) is done when execute returns, as for a plain call", async () => {
+    const broker = new Broker(sql, auth);
+    const ws = { data: { actor: "E", session: crypto.randomUUID(), client: "claude-channel", account: null, capabilities: new Set<string>(),
+      sent: new Set<number>(), replaying: true, backlog: [] }, readyState: 1, sent: [] as any[],
+      send(text: string) { this.sent.push(JSON.parse(text)); return text.length; }, close() { this.readyState = 3; } };
+    broker.connected.set("E", ws as any);
+    await broker.opened(ws as any);
+    const b = broker as any;
+    // No tool sends a live message by itself: this reply also messages E's live session (as the
+    // dashboard's operator chat does), and its delivered_at write is slow.
+    const operate = broker.operate.bind(broker);
+    broker.operate = async (...args: Parameters<Broker["operate"]>) => {
+      const value = await operate(...args);
+      if (args[2] === "reply") await b.insertMessage(args[0], "E", "operator", "chat", (args[3] as any).body, null);
+      if (args[2] === "reply" && (args[3] as any).refuse) throw new RequestError(409, "refused after writing");
+      return value;
+    };
+    const markDelivered = b.markDelivered.bind(broker);
+    b.markDelivered = async (message: unknown) => { await Bun.sleep(150); return markDelivered(message); };
+    const streamed: string[] = [];
+    const stop = broker.subscribe((kind, data: any) => { if (kind === "message" && data.peer === "E") streamed.push(data.body); });
+    const tag = fresh("live");
+    const delivered = async (body: string) =>
+      (await sql`SELECT delivered_at FROM messages WHERE body=${body} AND peer='E'`)[0]?.delivered_at ?? null;
+    try {
+      await broker.dispatch({ actor: "A" }, "reply", { body: `${tag} plain` });
+      expect(await delivered(`${tag} plain`)).not.toBeNull();
+      expect(streamed).toEqual([`${tag} plain`]);
+      // The kept calls' deliveries are all awaited; the refused call's hooks never run.
+      await broker.dispatch({ actor: "A" }, "execute", { code: `
+        ticket.call("reply", {body: "${tag} one"});
+        try { ticket.call("reply", {body: "${tag} refused", refuse: true}); } catch {}
+        ticket.call("reply", {body: "${tag} two"});` });
+      expect(await delivered(`${tag} one`)).not.toBeNull();
+      expect(await delivered(`${tag} two`)).not.toBeNull();
+      expect(streamed).toEqual([`${tag} plain`, `${tag} one`, `${tag} two`]);
+      expect(ws.sent.map(m => m.body).filter(Boolean)).toEqual([`${tag} plain`, `${tag} one`, `${tag} two`]);
+    } finally {
+      stop();
+      broker.operate = operate;
+      broker.connected.delete("E");
+    }
   });
 
   test("the budget still applies to caught refusals", async () => {

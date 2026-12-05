@@ -11,7 +11,9 @@ import { RequestError } from "./auth";
 // The bootstrap runs before the script and evaluates to the refusal factory, which the host keeps
 // (the script never sees it). The factory uses the Error and Object.defineProperty captured here and
 // defines name, message and status as own data properties, so no setter or accessor the script
-// installs later (on Error.prototype, say) can change or hide them.
+// installs later (on Error.prototype, say) can change or hide them. The descriptors have a null
+// prototype (the __proto__ literal syntax, no lookup), so defineProperty reads no field (get, value,
+// ...) a script installed on Object.prototype.
 const bootstrap = `
 (() => {
   const call = globalThis.__ticketCall;
@@ -29,9 +31,9 @@ const bootstrap = `
   });
   return (status, message) => {
     const error = new NativeError(message);
-    define(error, "name", { value: "TicketError", writable: true, enumerable: false, configurable: true });
-    define(error, "message", { value: message, writable: true, enumerable: false, configurable: true });
-    define(error, "status", { value: status, writable: true, enumerable: true, configurable: true });
+    define(error, "name", { __proto__: null, value: "TicketError", writable: true, enumerable: false, configurable: true });
+    define(error, "message", { __proto__: null, value: message, writable: true, enumerable: false, configurable: true });
+    define(error, "status", { __proto__: null, value: status, writable: true, enumerable: true, configurable: true });
     return error;
   };
 })();
@@ -189,9 +191,11 @@ async function execute(module: QuickJSAsyncWASMModule, source: string, operation
     const uncaught = outcome.error && thrown.find(t => context.sameValue(t.handle, outcome.error!))?.error;
     if (outcome.error) outcome.error.dispose();
     else if (outcome.value) outcome.value.dispose();
+    // An uncaught refusal comes first: it was created before any fatal failure (after one, no call
+    // reaches the broker), and without isolated calls it would have ended the batch right there.
+    if (uncaught) throw uncaught;
     if (failure instanceof SyntaxError) throw new RequestError(400, "Tool arguments must be valid JSON");
     if (failure) throw failure;
-    if (uncaught) throw uncaught;
     if (bytes > LIMITS.bytes) throw tooLarge();
     if (rejected || overBudget()) throw new RequestError(400, "Code failed or exceeded its budget");
     if (runtime.hasPendingJob()) throw new RequestError(400, "Asynchronous scripts are not supported");
