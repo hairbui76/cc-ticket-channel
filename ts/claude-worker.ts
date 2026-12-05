@@ -120,8 +120,7 @@ function joinResultTexts(texts: string[], limit = RESULT_MAX): string {
 
 function ticketResult(results: TurnResult[], lastText: string): string {
   if (results.length === 1) return lastText;
-  // Keep joined reports trimmed even when the tail cut exposes leading whitespace.
-  return joinResultTexts([...results.slice(0, -1).map(result => result.text), lastText]).trimStart();
+  return joinResultTexts([...results.slice(0, -1).map(result => result.text), lastText]);
 }
 
 function interruptedResult(reason: string, results: TurnResult[]): string {
@@ -498,10 +497,8 @@ export class Worker {
   private async finish(id: string, status: "done" | "failed", result: string,
                        ran: { model: string | null; effort: string | null } = { model: null, effort: null },
                        continued?: Continued) {
-    let text = sanitizeResultText(result);
-    const trimmed = text.trim();
-    if (!trimmed) text = status === "done" ? "Done." : "Failed.";
-    else if (Array.from(text).length > RESULT_MAX) text = Array.from(trimmed).slice(0, RESULT_MAX).join("");
+    const trimmed = sanitizeResultText(result).trim();
+    const text = Array.from(trimmed || (status === "done" ? "Done." : "Failed.")).slice(0, RESULT_MAX).join("");
     const note = continued?.note ? Array.from(continued.note).slice(0, 300).join("") : "";
     await this.awaitSessionRecord(id);
     await this.operation("finish_task", { id, status, result: text,
