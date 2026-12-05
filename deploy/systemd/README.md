@@ -753,6 +753,23 @@ and agy adapters are unchanged and still send their results unsanitized.
    is no further post-check; `ts/claude-worker.test.ts` ("the broker finishes a ticket with a single
    result") checks the fix against the broker's own text check.
 
+## Goal 17 Codex follow-up deploy
+
+This follow-up changes only the Codex worker adapter.
+
+1. **Update `~/ctc-runtime`** on the worker VMs to the follow-up build and run
+   `bun install --frozen-lockfile`.
+2. **Restart every `ticket-codex@` unit while its worker is idle**
+   (`worker1-codex`, `worker2-codex`, and `master-codex`). The broker, Claude, and agy
+   keep running. This deploy requires no plugin change, migration, or `daemon-reload`.
+3. **If a NUL already left a Codex ticket stuck `running`,** proceed with the restart
+   without waiting for that ticket. The broker fails it with `worker stopped (session released)`.
+   Re-run the ticket if needed.
+4. **Post-check:** verify that each Codex unit comes online and that a tiny Codex ticket sent to
+   each worker finishes `done`.
+5. **Rollback:** restore `~/ctc-runtime` to `7eca0d0`, run `bun install --frozen-lockfile`,
+   and restart the Codex units while idle.
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every
