@@ -187,8 +187,47 @@ function codexWorker(actor: string, env: Record<string, string> = {}) {
   (async () => { for await (const c of child.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(c); })();
   const stop = async () => { child.kill(); await child.exited; };
   stops.push(stop);
-  return { stop, exited: child.exited, stderr: () => stderr, kill: (signal: NodeJS.Signals) => child.kill(signal) };
+  return { pid: child.pid, stop, exited: child.exited, stderr: () => stderr, kill: (signal: NodeJS.Signals) => child.kill(signal) };
 }
+
+/** A process's parent, start time and state from its stat (undefined once it is gone). */
+function procStat(pid: number): { parent: number; started: number; state: string } | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return { state: fields[0], parent: Number(fields[1]), started: Number(fields[19]) };
+  } catch { return undefined; }
+}
+/**
+ * The host pid and start time of root's live descendant whose innermost pid is pid. A contained agent (Goal 14: a
+ * bwrap pid namespace) logs the pid it sees itself (the App Server or ACP agent is 2 there), so it is mapped through
+ * the NSpid line of /proc/<pid>/status (its last field is the innermost namespace's pid); uncontained it is the same.
+ */
+function hostProcess(root: number, pid: number): { pid: number; started: number } | undefined {
+  const children = new Map<number, number[]>();
+  for (const name of readdirSync("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    const parent = procStat(Number(name))?.parent;
+    if (parent !== undefined) children.set(parent, [...children.get(parent) ?? [], Number(name)]);
+  }
+  const queue = [root];
+  while (queue.length) {
+    for (const child of children.get(queue.shift()!) ?? []) {
+      queue.push(child);
+      let innermost: number;
+      try { innermost = Number(/^NSpid:\s+(.*)$/m.exec(readFileSync(`/proc/${child}/status`, "utf8"))?.[1].trim().split(/\s+/).at(-1)); }
+      catch { continue; }
+      const stat = procStat(child);
+      if (innermost === pid && stat && stat.state !== "Z") return { pid: child, started: stat.started };
+    }
+  }
+  return undefined;
+}
+/** Whether that process still runs (same pid and start time, not a zombie). */
+const stillRuns = (proc: { pid: number; started: number }) => {
+  const stat = procStat(proc.pid);
+  return stat !== undefined && stat.started === proc.started && stat.state !== "Z";
+};
 
 const codexRequests = (method: string): Json[] => existsSync(codexLog)
   ? readFileSync(codexLog, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(e => e.method === method)
@@ -980,13 +1019,16 @@ describe("clean stop end to end: Codex and Gemini workers", () => {
     // The App Server that runs this ticket's turn: the shared log also holds earlier tests' servers.
     const appServer = await until(() => codexRequests("turn/start").find(e => e.params?.input?.[0]?.text === "Ticket stop-cx-1\n\nhold"),
       "the stop-cx-1 turn");
+    // It logged its own pid, a namespace pid when contained: find it on the host while it runs.
+    const appServerHost = hostProcess(worker.pid, appServer.pid);
+    expect(appServerHost).toBeDefined();
     worker.kill("SIGTERM");
     expect(await worker.exited).toBe(0);
     expect(worker.stderr()).not.toContain("Session was reset by the operator");
     expect(await ticket("stop-cx-1")).toMatchObject({ status: "failed", result: "worker stopped" });
     expect(await pin("CX")).toBeUndefined();
     expect(await released("CX")).toHaveLength(1);
-    expect(alive(appServer.pid)).toBe(false);
+    expect(stillRuns(appServerHost!)).toBe(false);
 
     const again = codexWorker("CX", subagents);
     await until(async () => (await pin("CX"))?.online, "CX online again");
@@ -1027,13 +1069,16 @@ describe("clean stop end to end: Codex and Gemini workers", () => {
     await api("POST", "/api/tickets", { id: "stop-gm-1", worker: "GM", body: "hold", force: true });
     await running("stop-gm-1");
     await until(() => existsSync(log) && readFileSync(log, "utf8").includes("session/prompt"), "the stop-gm-1 prompt");
+    // The agent logs its own pid, a namespace pid when contained: find the running agent on the host first.
+    const agentsHost = agentPids().map(pid => hostProcess(worker.child.pid, pid)).filter(proc => proc !== undefined);
+    expect(agentsHost.length).toBeGreaterThan(0);
     worker.child.kill("SIGTERM");
     expect(await worker.child.exited).toBe(0);
     expect(worker.stderr()).not.toContain("Session was reset by the operator");
     expect(await ticket("stop-gm-1")).toMatchObject({ status: "failed", result: "worker stopped" });
     expect(await pin("GM")).toBeUndefined();
     expect(await released("GM")).toHaveLength(1);
-    for (const pid of agentPids()) expect(alive(pid)).toBe(false);
+    for (const proc of agentsHost) expect(stillRuns(proc)).toBe(false);
 
     const again = start();
     await until(async () => (await pin("GM"))?.online, "GM online again");
