@@ -379,6 +379,30 @@ while :; do sleep 1; done
     });
   });
 
+  test.each([
+    ["malformed", "Report 📝 \0\uD800", "Report 📝 \uFFFD"],
+    ["clean", "  Report 📝\n\n  indented\ttext\n", "  Report 📝\n\n  indented\ttext\n"],
+    ["NUL-only", "\0", "Done."],
+  ])("the broker finishes a ticket with a %s single result", async (_kind, result, expected) => {
+    const line = JSON.stringify({ type: "result", subtype: "success", is_error: false, result });
+    const { broker, start, finished, until } = setup(`printf '%s\\n' '${line}'\nexit 0`);
+    broker.handler = (tool, body) => {
+      if (tool !== "finish_task") return;
+      try {
+        requiredText(body, "result", 12000);
+      } catch (error) {
+        if (!(error instanceof RequestError)) throw error;
+        return { status: error.status, json: { error: error.message } };
+      }
+    };
+    start({ sandbox: false });
+    await broker.connected();
+    broker.assign("B", "single-result", "work");
+    const done = await finished("single-result");
+    await until(() => broker.tickets.get("single-result")?.status === "done", "the broker to finish the ticket", 2000);
+    expect(done).toMatchObject({ status: "done", result: expected });
+  });
+
   test.each([1000, 12500])("reports the original report followed by the reminder response (report length %i)", async length => {
     const { broker, start, finished } = setup();
     start({ sandbox: false, env: { FAKE_CLAUDE_REMINDER_RESULT: "1" } });
