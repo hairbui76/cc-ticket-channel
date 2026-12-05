@@ -10,6 +10,9 @@
 //   hold        - runs until session/cancel, then stopReason "cancelled"
 //                 with canceltrail, exercise late output and relay calls on the next load and prompt
 //   quiethold   - like hold without its "Holding" chunk: no session/update at all before "cancelled"
+//   timeout-report - streams a report, then waits for cancel; timeout-stub streams a waiting stub,
+//                    timeout-reset discards a retried segment, timeout-long emits a large chunk,
+//                    timeout-end-turn replies end_turn to cancellation, and timeout-stall ignores it
 //   never       - never answers and ignores session/cancel
 //   quota       - JSON-RPC error 429 "... RESOURCE_EXHAUSTED ... quota ..."
 //   quotaretry  - like quota, with "Please retry in 1.2s" and a RetryInfo retryDelay "1s" in error.data
@@ -238,10 +241,45 @@ async function prompt(id: unknown, params: any) {
   if (has("ratelimit")) return fail(id, 429, "Rate limit exceeded. Try again later.");
   if (has("fail")) return fail(id, 500, "Internal error");
   if (has("never")) return;
-  if (has("hold") || has("quiethold")) {
+  if (has("hold") || has("quiethold") || has("timeout-report")) {
+    if (has("timeout-report")) {
+      chunk(sessionId, "Started work on the ticket.");
+      update(sessionId, { sessionUpdate: "tool_call", toolCallId: "report", status: "completed" });
+      chunk(sessionId, "Waiting on integration. ");
+      chunk(sessionId, "Pushed the working branch.");
+      chunk(sessionId, "   ");
+    }
+    if (has("timeout-stub")) {
+      update(sessionId, { sessionUpdate: "tool_call", toolCallId: "wait", status: "completed" });
+      chunk(sessionId, "Waiting");
+      chunk(sessionId, " for integration");
+      chunk(sessionId, "...");
+    }
     if (has("hold")) chunk(sessionId, "Holding");
+    if (has("timeout-reset")) {
+      update(sessionId, { sessionUpdate: "tool_call", toolCallId: "t1", status: "completed" });
+      chunk(sessionId, "Discarded progress from a retried stream.");
+      update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Working" },
+        _meta: { reset: true } });
+    }
+    if (has("timeout-long")) chunk(sessionId, "\0\uD800" + "🚀".repeat(12000));
+    if (has("timeout-stall")) {
+      // Stay alive through stdin closure so termination can emit an update during worker cleanup.
+      const keepAlive = setTimeout(() => process.exit(0), 3000);
+      process.once("SIGTERM", () => {
+        clearTimeout(keepAlive);
+        chunk(sessionId, "Output after cancellation grace expired.");
+        note("timeout-cleanup-chunk", { sessionId });
+        process.exitCode = 0;
+      });
+      return;
+    }
     await new Promise<void>(resolve => running.set(sessionId, { cancel: resolve }));
     running.delete(sessionId);
+    if (has("timeout-end-turn")) {
+      note("timeout-end-turn", { sessionId });
+      return reply(id, { stopReason: "end_turn", usage: promptUsage });
+    }
     if (has("canceltrail")) {
       const relay = relayOf(sessionId);
       if (relay) cancelledRelays.set(sessionId, relay);
