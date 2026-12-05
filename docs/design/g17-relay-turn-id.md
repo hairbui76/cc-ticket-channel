@@ -93,7 +93,12 @@ identity must come with each call.
 
 ### Q1: Does Codex pass per-call identity to an MCP server?
 
-**Yes, in `params._meta` of every `tools/call`, including a plain stdio server like the relay.**
+**Yes for model-issued calls: `params._meta` of a `tools/call` that the model makes to a plain stdio
+server like the relay carries the call, thread and turn identity. It is not true of every call.**
+The App Server's direct client path (`mcpServer/tool/call`, `codex: app-server/src/request_processors/mcp_processor.rs:795-815`,
+`with_mcp_tool_call_thread_id_meta` at `:851`) injects only the thread identity (`threadId`) into
+the caller's `_meta`. It adds no `callId` and no turn identity. The worker never makes such calls,
+but the relay must not assume the turn identity is there (section 5.3, rule 4).
 
 - `build_mcp_tool_call_request_meta` (`codex: core/src/mcp_tool_call.rs:1484-1558`) always sets
   `"callId": <call_id>` (`:1491-1495`). It also sets
@@ -214,59 +219,93 @@ request then has no identity. If both values are valid, the bridge request gains
 `"thread_id": thread, "turn_id": turn`. The relay forwards nothing else from `_meta`: no question
 text and no other keys. `callId` is not used for decisions. It may be forwarded as `call_id`, under
 the same rule, for logging only. A non-object `_meta` is ignored and never answered with an error,
-because Claude Code and agy may send their own `_meta`.
+because Claude Code and agy may send their own `_meta`. A call with a valid thread but no valid
+turn identity (the direct App Server path above, or a future Codex that drops the nested
+metadata) forwards **neither** value: the bridge sees no identity and behaves as production
+(section 5.3, rule 4).
 
 ### 5.2 Bridge (`ts/ask-bridge.ts`)
 
-- `AskCoreOptions` gains an optional `admit(identity: {thread_id?: string; turn_id?: string}) =>
-  Promise<string | null>`. A non-null result is the refusal text. Without `admit` (the Claude
-  worker, agy, and the Codex in-process core), behaviour is unchanged. Unknown request fields are
-  already ignored (`handle` reads only known keys), so an old bridge with a new relay works, and so
-  does a new bridge with an old relay.
-- In `handle`, the `admit` call goes **after** the existing job check (`:172`) and **before** the
-  in-flight check and claim (`:173-187`). Production's texts therefore stay the same for every
-  case production already refuses: `no ticket is running in this session` during recovery or with
-  no ticket. After `admit` resolves, `handle` checks that the bridge's job is still the same ticket
-  it captured. If not, it answers `no ticket is running in this session` and posts nothing.
-- `admit` is called only when the request carries both `thread_id` and `turn_id`.
+- `AskCoreOptions` gains an optional `admit(identity: {thread_id: string; turn_id: string}, signal:
+  AbortSignal) => Promise<string | null>`. A non-null result is the refusal text. Without `admit`
+  (the Claude worker, agy, the Codex in-process core) behaviour is unchanged. Unknown request
+  fields are already ignored, so an old bridge with a new relay works, and so does a new bridge
+  with an old relay.
+- `admit` runs only when the request carries **both** `thread_id` and `turn_id`.
+- Placement in `handle` (`:150-200`): **after** the closed check, the request validation and the
+  existing job check (`:172`), and **before** the in-flight check (`:173`) and the grant. Texts
+  production already gives stay the same. In particular a request with no job (a continuation
+  turn before it is confirmed, no ticket running) gets `no ticket is running in this session`
+  without reaching `admit`.
+- **Captured job object (the rebound ticket).** `handle` captures the `Running` object
+  (`this.job`, created fresh by every `startJob`, `:124-135`) before calling `admit`. After
+  `admit` resolves it requires `this.closed === false && this.job === captured` (object identity,
+  not a ticket ID comparison). If not, it answers `no ticket is running in this session` and posts
+  nothing. So the same ticket restarted or rebound while the call waited (`AskHub.end` then
+  `begin`, `ts/codex-worker.ts:237-249`; a restart in `runTicket`, `:685-715`) does not receive a
+  call admitted for the earlier binding. The grant, the in-flight check and the callback then run
+  against the captured job as today.
+- `endJob` and `shut` abort the signal handed to every `admit` still waiting (a set of controllers
+  next to `inFlight`), so a stop or timeout wakes an admission at once. The refusal is the stop
+  text.
 
 ### 5.3 Admission rule (`CodexSession.relayAdmission`, `ts/codex-app-server.ts`)
 
-`AskHub` builds each bridge with `admit: id => session.relayAdmission(id.thread_id, id.turn_id)`.
-The worker passes the session to `AskHub` after it creates it (`ts/codex-worker.ts:1252-1257`). Let
-`T = this.thread` (the ticket's current thread) and `known` = every thread ID this App Server
-connection started or resumed (`recordThread`), kept for the session's lifetime with a cap of
-1,000, oldest dropped first.
+`AskHub` builds each bridge with `admit: (id, signal) => session.relayAdmission(id.thread_id,
+id.turn_id, signal)`. The worker passes the session to `AskHub` after it creates it
+(`ts/codex-worker.ts:1252-1257`). Let `T = this.thread`. The session keeps two bounded sets, each
+capped at 1,000 entries with the oldest dropped first:
 
-1. **Same thread** (`thread_id === T`): the shared `toolCall` logic, factored into one private
-   method used by both paths. If a `turn/start` is pending and `turn_id` is not one of
-   `previousTurns`, wait for `starting.accepted`. That promise settles on the reply or the RPC
-   timeout (`--rpc-timeout`), and settles at once if the App Server exits. Then accept only if
-   `active` exists, `turn_id === active.turnId` and that turn has not completed. Otherwise refuse
-   with `stale turn`.
-2. **Another thread the worker opened** (`thread_id !== T` and `thread_id ∈ known`): refuse with
+- `seenThreads`: every thread ID this connection started or resumed (`recordThread`);
+- `seenTurns`: per thread, every turn ID the connection has seen: from `turn/started` and
+  `turn/completed` notifications (`:696-722`), from `turn/start` replies (`:849`), and from a
+  resume's `thread.turns` list (`:493-496`).
+
+The rule refuses only a call the worker **positively knows** is stale. Everything it cannot decide
+is accepted, as production does.
+
+1. **Same thread** (`thread_id === T`), with `active` the active turn (set when the `turn/start`
+   reply is validated, `:852-856`):
+   a. `turn_id` equals `active.turnId` and that turn has not completed: accept.
+   b. `active` exists and `turn_id !== active.turnId`, or it equals the active turn and the turn has
+      completed: refuse `stale turn` (as the dynamicTools check at `:752-753`).
+   c. `active` is unset and `turn_id ∈ seenTurns[T]` (an earlier turn, or this ticket's turn
+      after it finished): refuse `stale turn`.
+   d. `active` is unset, a `turn/start` is pending, and `turn_id` is **unknown**: wait for the reply
+      (`starting.accepted`) for at most `ADMIT_WAIT_MS` (below) or until `signal` aborts, then
+      re-evaluate with a. to c. If it is still undecided at the bound, **accept** (fail open;
+      section 5.7).
+   e. `active` is unset, no `turn/start` is pending (it timed out or never began) and `turn_id` is
+      unknown: accept, as production. This is case 7.
+2. **Another thread the worker opened** (`thread_id !== T` and `thread_id ∈ seenThreads`): refuse
    `stale turn`. These are earlier tickets' threads (the parked `--reuse-thread` thread, earlier
    fresh threads sharing the session bridge). The worker runs one ticket turn at a time, so a
    legitimate call never comes from them.
-3. **Unknown thread** (a subagent thread from `multi_agent_v2`, nested at any depth, or any thread
-   Codex created itself): accept, as production does. Its `parent_thread_id` is not required.
-4. **No identity** (Codex without the `_meta` fields, malformed values, an old relay): accept, as
-   production does. The worker logs `ask_master: an MCP relay call carried no Codex turn
-   identity` once per bridge.
+3. **Unknown thread** (a subagent thread from `multi_agent_v2`, or any thread Codex created
+   itself): accept, as production does.
+4. **No identity** (the request has no `thread_id` or no `turn_id`: Codex without the nested turn
+   metadata, malformed or mismatched `_meta`, the direct App Server path that injects only
+   `threadId`, an old relay): the bridge never calls `admit`, so the call is accepted exactly as
+   production does, whatever thread is named. The worker logs `ask_master: an MCP relay call
+   carried no Codex turn identity` once per bridge. A thread without a turn is **not** used for
+   rule 2: that keeps the no-turn case identical to production.
 
 Each refusal writes one log line with the ticket ID, the two IDs and `stale turn`, never the
-question. Nothing is posted to the broker.
+question. A refused call posts nothing to the broker and, for `check_answer`, reads nothing.
 
 ### 5.4 Why the follow-up always keeps ask_master where production has it
 
 - The relay command, socket, nonce and `mcp_servers` config on every `thread/start` and
   `thread/resume` stay exactly as at `d0a3987`. Whichever relay Codex keeps, it reaches the same
   bridge, holding the same job, as in production.
-- The only new refusals are rules 1 and 2. A call from the follow-up's own turn carries that
-  turn's `sub_id` (Q1), which equals `active.turnId` once `turn/start` is accepted. A call that
-  arrives before the reply waits for it (rule 1). So rule 1 refuses a follow-up call only when the
-  dynamicTools path would refuse it too. Rule 2 never applies to the current thread.
-- Everything else falls through to production behaviour.
+- The only new refusals are rules 1b, 1c and 2, and each needs the worker to hold positive
+  evidence. A call from the follow-up's own turn carries that turn's `sub_id` (Q1), which equals
+  `active.turnId` once `turn/start` is accepted (1a). Rule 2 never applies to the current thread.
+- For a continuation, the job exists only after the follow-up turn is confirmed
+  (`onStarted`, `ts/codex-worker.ts:685-687`), so `active` is always set when `admit` runs
+  (1d and 1e cannot occur). A continuation call before confirmation gets production's
+  `no ticket is running in this session`.
+- Everything else falls through to production behaviour (1d at its bound, 1e, 3 and 4).
 
 ### 5.5 Behaviour in every case
 
@@ -275,86 +314,169 @@ delayed request from turn `tA` of the previous ticket; "new" is a request from f
 
 | # | Case | Relay Codex uses for the follow-up | Prod: old request | Prod: new request | A: old request | A: new request |
 |---|---|---|---|---|---|---|
-| 1 | Same-thread resume, idle thread, clean reload | thread's bridge (or session bridge) | during recovery: refused (`no ticket…`); after `tB` confirmed: **posted under B** | posted | recovery: `no ticket…`; after: **`stale turn`** | posted |
+| 1 | Same-thread resume, idle thread, clean (cold) reload | thread's bridge (or session bridge), possibly a new process | before `tB` confirmed: `no ticket…`; after: **posted under B** | posted | before: `no ticket…`; after: **`stale turn`** (1b) | posted (1a) |
 | 2 | rev-1: old turn active at resume, interrupted | old relay (same bridge) | as #1 | posted | as #1 | posted |
 | 3 | rev-1: `thread/unsubscribe` failed | old relay (same bridge) | as #1 | posted | as #1 | posted |
 | 4 | rev-2: idle thread, Codex shutdown timed out (10 s) | old relay (same bridge) | as #1 | posted | as #1 | posted |
-| 5 | Follow-up's ask before the `turn/start` reply | same | — | posted once begun | — | waits for the reply, then posted |
-| 6 | Plain ticket's ask before the `turn/start` reply (`earlymcp`) | session bridge | — | posted | — | waits, then posted |
-| 7 | `turn/start` never answers (`loststart`) and the turn really runs | same | — | posted under the ticket that is failing | — | `stale turn` after the RPC timeout (as dynamicTools) |
+| 5 | Follow-up (continue_of) ask before its `turn/start` reply is accepted | same | — | `no ticket…` (no job yet, `ts/codex-worker.ts:686-687`) | — | `no ticket…` (unchanged; `admit` is not reached) |
+| 6 | Plain ticket's ask before the `turn/start` reply, new turn id | session bridge | — | posted | — | waits for the reply (1d, at most `ADMIT_WAIT_MS`), then posted (1a) |
+| 6b | As 6, the reply shows a different active turn | session bridge | — | posted | `stale turn` (1b) | — |
+| 7 | Plain ticket, `turn/start` never answers (`loststart`), the turn really runs | same | — | posted | — | posted: after the bound (1d), or at once once the start has timed out (1e). **Never refused.** |
 | 8 | Fresh continuation after a failed resume | new fresh-thread bridge | the old thread's relay reaches its own bridge, which has no job: refused | posted | same (rule 2 as well) | posted |
-| 9 | `--reuse-thread`: ticket N-1's late ask during ticket N | session bridge | **posted under N** | posted | `stale turn` (rule 1) | posted |
+| 9 | `--reuse-thread`: ticket N-1's late ask during ticket N | session bridge | **posted under N** | posted | `stale turn` (1b/1c) | posted |
 | 10 | Earlier fresh plain thread's late ask, shared session bridge | session bridge | **posted under the running ticket** | posted | `stale turn` (rule 2) | posted |
 | 11 | Subagent of the follow-up asks | inherited relay | — | posted | — | posted (rule 3) |
 | 12 | Subagent of the **old** turn still running asks | same | **posted under B** | — | **posted under B** (rule 3, unchanged) | — |
-| 13 | Codex without `_meta` identity | same | as Prod | posted | as Prod (rule 4, logged) | posted |
-| 14 | Stop, timeout or end while `admit` waits | — | — | — | `no ticket…` (job re-check) | same |
+| 13 | Codex without turn identity, or a direct App Server call with `threadId` only | same | as Prod | posted | as Prod (rule 4, logged) | posted |
+| 14 | Stop, timeout or end while `admit` waits | — | — | — | `ticket is being stopped` (the signal aborts `admit`) | same |
+| 14b | The same ticket is rebound while `admit` waits | — | — | — | `no ticket…` (object identity re-check) | — |
 | 15 | Old relay retries after the worker evicted that thread's bridge (>20) | — | socket gone: relay error | — | unchanged | — |
-| 16 | `check_answer` from the old turn | as above | same as `ask_master` | | same rules: `stale turn` | posted |
+| 16 | `check_answer` from the old turn | as above | read under B | | `stale turn`, nothing read | posted |
 
-Cases 2-4 are the review cases. A neither loses ask_master there nor misattributes. The "old"
-column shows production's misattribution removed, without guessing which relay Codex kept.
+Cases 2-4 are the review cases. A neither loses ask_master there nor misattributes: the follow-up
+keeps production's relay, and only the old turn's call, which names its own turn, is refused.
 
-### 5.6 Tests (the build adds them; each fix has one)
+### 5.6 Time budget (admission plus ask always fits the tool deadline)
+
+Codex enforces `tool_timeout_sec = 960` (`RELAY_TIMEOUT_MS`, `ts/ask-bridge.ts:47-48`,
+`ts/codex-worker.ts:141,195`) on the whole `tools/call` as a hard limit, from the moment the
+request is prepared (`codex: codex-mcp/src/binding.rs:459-535`). The bridge's own limit is the
+granted wait (at most `MAX_WAIT_SECONDS` = 900 s) plus `CALLBACK_GRACE_MS` = 5 s
+(`ts/ask-bridge.ts:184`). `--rpc-timeout` can be up to 3,600 s (`ts/codex-worker.ts:341`), so an
+admission that waited for the `turn/start` RPC could consume the whole 960 s. The design therefore
+bounds admission independently of `--rpc-timeout`:
+
+- `ADMIT_WAIT_MS = min(rpcTimeout, 15 s)`. This is the only wait `admit` performs (rule 1d), and
+  it applies to plain tickets only (a continuation never waits, section 5.4).
+- The grant is computed **after** `admit` returns, and admission time is not charged to the
+  ticket's wait budget (`used`).
+- The bridge records the request's arrival time and clamps the grant so that the whole call fits:
+  `granted = min(grant(job, wait), floor((RELAY_TIMEOUT_MS − elapsedSinceArrival −
+  CALLBACK_GRACE_MS − SLACK_MS) / 1000))`, with `SLACK_MS` = 10 s. A clamp that reaches 0 behaves
+  as an exhausted wait budget does today (the existing "no answer yet" text for `check_answer`,
+  the existing acknowledge-timeout text for `ask_master`).
+- The invariant is `ADMIT_WAIT_MS + MAX_WAIT_SECONDS·1000 + CALLBACK_GRACE_MS + SLACK_MS ≤
+  RELAY_TIMEOUT_MS`: 15 + 900 + 5 + 10 = 930 s ≤ 960 s. A unit test asserts it from the exported
+  constants, so a change to any of them that breaks it fails the build. With the invariant, the
+  clamp never shortens a full 900 s ask in practice. It is a second line of defence, for example
+  for a slow relay start or a loaded bridge.
+- Time before the request reaches the bridge (relay start-up, Codex's own preparation) is outside
+  the bridge's view. It exists in production too, and the 25 s of slack beyond the 930 s covers it
+  as it does today.
+
+### 5.7 Fail-open points and why a plain ticket is never worse than production
+
+A plain ticket (not `continue_of`) has the job from claim, so its asks can reach the bridge before
+the `turn/start` reply. Production posts every such ask. Under this design:
+
+- If the ask names the turn the reply confirms, it is posted, delayed by at most the time the
+  reply takes, bounded by `ADMIT_WAIT_MS` (cases 6, 7).
+- If the start never answers, or answers after the bound, the ask is **posted** (1d at the bound,
+  1e). Case 7 (`loststart`) is therefore no longer dropped. The ticket ends with
+  `turn/start got no answer` as in production, and its ask is posted as in production.
+- The only plain-ticket asks refused are those the worker knows are stale: an earlier turn on the
+  same thread (`--reuse-thread`), an earlier thread (rule 2), or, once the reply is in, any turn
+  that is not the active one. A call dropped here is one production would have misfiled under the
+  running ticket.
+- One residual delay remains: the wait of at most 15 s before an early plain-ticket ask is posted
+  when the reply is late. It is the price of refusing an unknown old turn when the reply does
+  arrive in time (6b). If the owner prefers zero added latency, 1d can be changed to accept at
+  once, which leaves only the 6b protection, and does not change anything else in this design.
+
+### 5.8 Tests (the build adds them; each fix has one)
 
 Fake Codex (`ts/testing/fake-codex.ts`): `relayAsk` (`:384-402`) sends a 0.173-shaped `_meta`
 (`callId`, `threadId`, `sessionId`, `x-codex-turn-metadata.{thread_id, turn_id, codex_version}`)
-for the turn it runs in. New switches: `FAKE_CODEX_MCP_META=none|malformed|mismatch`; a keyword
-(e.g. `lateask`) that holds an `mcpask` request until the next turn on the same thread is
-confirmed, then sends it with the old turn ID through the relay the fake kept (`oldMcpServer`);
-and `FAKE_CODEX_RESUME_KEEPS_RELAY=1`, which on resume keeps the thread's previous relay whatever
-config arrives (warm resume: cases 2-4).
+for the turn it runs in, and can call `check_answer` (new keyword `checkask`). New switches:
+
+- `FAKE_CODEX_MCP_META=none|thread-only|malformed|mismatch`;
+- `lateask`: holds an `mcpask` request until the next turn on the same thread is confirmed, then
+  sends it with the old turn ID through the relay process the fake kept;
+- `FAKE_CODEX_RESUME_KEEPS_RELAY=1`: on resume, keep the thread's previous relay process whatever
+  config arrives (the warm resume of cases 2-4);
+- `FAKE_CODEX_RESUME_RELOAD=1`: on a resume that follows a successful `thread/unsubscribe`, start
+  a **new** relay process from the config in the resume (a genuine cold reload, case 1), and kill
+  the old one;
+- `earlymcp` keeps its current form (the fake waits for the relay answer before it replies to
+  `turn/start`, `:255-270`). Under 1d that blocks until the bound, so a new `earlymcp-reply`
+  variant replies to `turn/start` 100 ms after the ask arrives, without waiting for the answer. A
+  worker option `admitWaitMs` (set from a test-only env variable, `TICKET_ASK_ADMIT_WAIT_MS`,
+  clamped to at most 15 s) shortens the bound for the stuck-start tests.
 
 Unit tests (`ts/ask-relay.test.ts`, `ts/ask-bridge.test.ts`):
 
 - The relay forwards `thread_id` and `turn_id` from a 0.173 `_meta`. It forwards neither when
-  `_meta` is missing, not an object, has values that are too long or use other characters, or has
-  a mismatched nested `thread_id`. It never forwards other `_meta` keys.
+  `_meta` is missing, not an object, thread-only, has values that are too long or use other
+  characters, or has a mismatched nested `thread_id`. It never forwards other `_meta` keys.
 - `AskCore` with `admit`: a refusal text is returned and nothing is posted; `admit` is not called
-  without identity or without a job (production text kept); a job that changes during `admit`
-  gives `no ticket…`; two calls waiting in `admit` still get the one-in-flight rule.
+  without identity or without a job (production text kept); `endJob` and `shut` abort a waiting
+  `admit` with the stop text; two calls waiting in `admit` still get the one-in-flight rule after.
+- **Rebound job:** `startJob` for the same ticket while `admit` waits gives `no ticket…` and
+  posts nothing (object identity, not ticket ID); `endJob` then `startJob` likewise.
+- **Budget:** the invariant holds for the exported constants; a bridge whose `admit` takes 30 s
+  (fake clock) and a request for 900 s grants at most `960 − 30 − 5 − 10` s and the call returns
+  before `RELAY_TIMEOUT_MS`; `--rpc-timeout 3600` with a start that never answers returns the
+  post at `ADMIT_WAIT_MS`, not at 3,600 s.
 - `AskCore` without `admit` (the Claude path) ignores the new fields.
 
-Session tests (`ts/codex-app-server.test.ts`) for `relayAdmission`: same thread with the active
-turn is accepted; same thread with an earlier turn is refused; a pending start for the right turn
-waits and is accepted; a pending start that times out is refused, and the wait ends at the RPC
-timeout; a known other thread is refused; an unknown thread is accepted; the App Server exits
-during the wait and the call is refused promptly.
+Session tests (`ts/codex-app-server.test.ts`) for `relayAdmission`: 1a accept; 1b a different
+turn, and the same turn after completion; 1c an earlier turn with no active turn; 1d a pending
+start for the right turn waits and is accepted, for a different turn is refused, and for an
+unresolved start is accepted at the bound, with the wait ending early on abort or App Server exit;
+1e a timed-out start accepts an unknown turn; rule 2 a known other thread; rule 3 an unknown
+thread; `seenTurns` and `seenThreads` stay bounded.
 
-Worker tests (`ts/codex-worker.test.ts`, `FAKE_CODEX_REFUSE=dynamicTools`):
+Worker tests (`ts/codex-worker.test.ts`, `FAKE_CODEX_REFUSE=dynamicTools`), with both orderings
+spelled out:
 
-- Cases 1-4: a delayed old-turn ask after `tB` is confirmed gets `stale turn` and posts nothing,
-  and the follow-up's own `mcpask` is posted under B. Run once per mode: `active`, a failed
-  unsubscribe (fake unsubscribe error), and `FAKE_CODEX_RESUME_KEEPS_RELAY=1` with an idle resume.
-- Cases 5 and 6: the existing "posts a plain ticket's MCP ask before the turn/start reply" test
-  passes unchanged with `_meta`, plus a continuation variant.
-- Case 7: `loststart` with `mcpask` gives `stale turn`.
-- Case 9: `--reuse-thread`, ticket N-1's late ask during N gives `stale turn`.
-- Case 10: two plain tickets; the first thread's late ask during the second gives `stale turn`.
+- **Ordering A, plain ticket, ask before the `turn/start` reply** (job exists, `active` unset):
+  `earlymcp-reply` with the same turn is posted once the reply arrives (6); with a reply naming a
+  different turn the ask gets `stale turn` and nothing is posted (6b); the existing `earlymcp`
+  test stays and passes with `admitWaitMs` small, the ask posted at the bound (1d, fail open); and
+  `loststart` plus `mcpask` posts the ask (case 7, a pinned regression test: a plain ticket is
+  never worse than production), also with `--rpc-timeout 3600` and the default bound.
+- **Ordering B, continuation ticket:** an ask before its start is confirmed gets `no ticket is
+  running in this session` and is not posted (case 5; the existing `probeStart` check in "refuses
+  retained MCP asks during continuation recovery" covers it and stays); an ask after confirmation
+  is admitted at once with no wait; the old turn's late ask after confirmation gets `stale turn`
+  and posts nothing (cases 1-4).
+- Cases 1-4, each a pair of runs with `lateask`, the follow-up's own `mcpask` posted under B and
+  the old turn's ask refused: `FAKE_CODEX_RESUME_TURN=active`; a failed unsubscribe (fake
+  unsubscribe error); `FAKE_CODEX_RESUME_KEEPS_RELAY=1` with an idle resume (rev-2, shutdown
+  timed out); and **`FAKE_CODEX_RESUME_RELOAD=1`, a genuine cold reload**, in which the new
+  relay process's ask is posted and a late ask through the **old** relay (kept by the test) is
+  refused.
+- **Stale `check_answer` (case 16):** after the follow-up is confirmed, the old turn's
+  `check_answer` for a question of the follow-up gets `stale turn` and the fake broker sees no
+  `check_answer` call; the follow-up's own `check_answer` is answered.
+- Case 9 (`--reuse-thread`) and case 10 (two plain tickets, the first thread's late ask during
+  the second): `stale turn`.
 - Case 11: a request whose `threadId` is unknown is posted.
-- Case 13: `FAKE_CODEX_MCP_META=none` reproduces production exactly, including the late ask being
-  posted under B (a pinned regression test that documents the residual), and logs once.
-- The existing test "refuses retained MCP asks during continuation recovery" and the eviction and
-  SIGTERM tests pass unchanged.
+- Case 13: `FAKE_CODEX_MCP_META=none` and `thread-only` reproduce production exactly, including
+  the late ask posted under B (a pinned test documenting the residual), and log once.
+- Case 14b: a restart of the same ticket while `admit` waits.
+- The existing eviction and SIGTERM tests pass unchanged.
 
 ## 6. Risks versus production
 
-**Missed (a legitimate call refused).** The only paths are rules 1 and 2.
+**Missed (a legitimate call refused).** The only paths are rules 1b, 1c and 2, each needing
+positive evidence.
 
-- Rule 1 refuses a call from the active turn only if Codex stamped a turn ID different from the
+- Rule 1b refuses a call from the active turn only if Codex stamped a turn ID different from the
   one `turn/start` returned. Q1 shows they are the same `sub_id`, and production's dynamicTools
   path already depends on that.
-- Case 7 is a deliberate change: the ticket is already failing with `turn/start got no answer`,
-  and dynamicTools refuses the same call.
 - Rule 2 needs a worker-opened thread other than the current one, and a ticket's turn never runs
   there.
-- If a future Codex stamps a different ID (for example a root turn ID for review turns), rule 1
-  would refuse. The pinned fake-Codex `_meta` shape and an integration check on Codex upgrades
-  (section 7) guard against that. A Codex that drops the fields falls back to production.
+- If a future Codex stamps a different ID (for example a root turn ID for review turns), rule 1b
+  would refuse. The pinned fake-Codex `_meta` shape and the T3 real-binary check guard against
+  that. A Codex that drops the fields falls back to production.
+- A plain ticket's ask is never dropped for lack of an answer to `turn/start` (section 5.7).
+  Admission cannot make a valid ask run out of tool deadline (section 5.6).
 
 **Wrongly attributed (stale call accepted).** What remains is a subset of production's exposure:
 
-- no identity (rule 4);
+- no identity, including a thread without a turn (rule 4);
+- an old turn not in `seenTurns` while its replacement's start is unresolved (1d at the bound, 1e);
 - a subagent still running from the old turn (rule 3, case 12; whether Codex closes an interrupted
   turn's subagents was not verified in this design);
 - a malformed or mismatched `_meta`.
@@ -363,26 +485,29 @@ Each of these behaves as production does.
 
 **Other risks.**
 
-- The `admit` wait adds a bounded wait (at most `--rpc-timeout`) only while a `turn/start` is
-  pending, as the dynamicTools path does.
-- `known` is bounded (1,000 entries).
+- The only wait added is `ADMIT_WAIT_MS` (at most 15 s) on a plain ticket's early ask, and it
+  ends on abort. It is outside the ticket's wait budget and inside the tool deadline.
+- `seenTurns` and `seenThreads` are bounded (1,000 entries each).
 - The relay forwards only validated ID strings, so no worker text or `_meta` content reaches the
   bridge, the broker or logs beyond the two IDs.
 
 ## 7. Ticket split and tiers
 
-1. **T1, relay and bridge (tier S).** Section 5.1 and 5.2, `ts/ask-relay.ts` and
-   `ts/ask-bridge.ts`, with their unit tests. No behaviour change without `admit`.
-2. **T2, admission and worker (tier M).** `CodexSession.relayAdmission`, with the `toolCall` check
-   factored into one method, the `known` set, `AskHub` wiring, fake-Codex `_meta`, `lateask`,
-   `FAKE_CODEX_RESUME_KEEPS_RELAY` and `FAKE_CODEX_MCP_META`, and the session and worker tests in
-   5.6. It also updates `docs/design/g15-continue-of.md:61-65` and the Codex row of
-   `docs/ask-master.md`. It depends on T1.
-3. **T3, integration (tier S).** Merge, run the full suite, and run one owner-approved staging
-   check of the MCP fallback against real codex-cli 0.173.0 that logs one relay request's `_meta`
-   keys, never values beyond the IDs. This confirms Q1 on the deployed binary. If the check shows
-   no identity, A degrades to production behaviour (rule 4) and the goal reports that rather than
-   shipping a guess.
+1. **T1, relay and bridge (tier S).** Sections 5.1, 5.2 and 5.6, `ts/ask-relay.ts` and
+   `ts/ask-bridge.ts`: the forwarded identity, `admit` with the abort signal and the captured-job
+   re-check, the arrival-time clamp and the exported budget constants, with their unit tests. No
+   behaviour change without `admit`.
+2. **T2, admission and worker (tier M).** `CodexSession.relayAdmission` with `seenTurns` and
+   `seenThreads`, the shared `toolCall` check factored into one method, `AskHub` wiring with
+   `admitWaitMs`, the fake-Codex additions in 5.8, and the session and worker tests. It also
+   updates `docs/design/g15-continue-of.md:61-65` and the Codex row of `docs/ask-master.md`. It
+   depends on T1.
+3. **T3, integration (tier S).** Merge, run the full suite, and run one **owner-approved**
+   staging check of the MCP fallback against real codex-cli 0.173.0 that logs one relay request's
+   `_meta` keys, never values beyond the IDs, for both a model-issued call and, if practical, a
+   call after a same-thread resume. This confirms Q1 on the deployed binary. Master asks the
+   owner before this runs. If the check shows no identity, A degrades to production behaviour
+   (rule 4) and the goal reports that rather than shipping a guess.
 
 Out of scope: changing which relay serves a thread, per-turn bridges, and the Claude and agy
 paths.
