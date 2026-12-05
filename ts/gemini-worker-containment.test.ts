@@ -40,6 +40,31 @@ function pidnsMembers(pidns: string, strict = false): number[] {
     }
   });
 }
+/**
+ * The processes of a pid namespace still running once it has had `ms` to end ([] as soon as none
+ * is left). The namespace's members die asynchronously after its init, which takes a while on a
+ * loaded machine (a parallel test run). Another test can make Bun a subreaper: an adopted
+ * namespace init can then remain visible in /proc as a zombie although the namespace has stopped
+ * running, so zombies do not count.
+ */
+async function namespaceSurvivors(pidns: string, ms = 10_000) {
+  const deadline = performance.now() + ms;
+  for (;;) {
+    const survivors = pidnsMembers(pidns, true).flatMap(pid => {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+        const end = stat.lastIndexOf(")");
+        const [state, parent] = stat.slice(end + 2).split(" ");
+        return state === "Z" ? [] : [{ pid, comm: stat.slice(stat.indexOf("(") + 1, end), state, parent: Number(parent) }];
+      } catch (error) {
+        if (isMissingProcess(error)) return [];
+        throw error;
+      }
+    });
+    if (!survivors.length || performance.now() >= deadline) return survivors;
+    await Bun.sleep(25);
+  }
+}
 /** The host pid of a process the fake logged (its pid is its namespace's), or -1 when it no longer runs. */
 function hostPid(pidns: string, inner: number): number {
   if (pidns === ownPidns) return isAlive(inner) ? inner : -1;
@@ -188,7 +213,7 @@ describe("session containment (Goal 14): the agent in the real bwrap pid namespa
     expect(warnings(broker)).toEqual([]);
     worker.kill("SIGTERM");
     expect(await worker.exited).toBe(0);
-    expect(pidnsMembers(init.pidns)).toEqual([]);
+    expect(await namespaceSurvivors(init.pidns)).toEqual([]);
   }, 30000);
 
   test("the Gemini CLI profile runs contained too", async () => {
@@ -290,7 +315,7 @@ describe("session containment (Goal 14): the agent in the real bwrap pid namespa
       if (reuse) expect(new Set(requests("session/prompt").map(p => p.params.sessionId)).size).toBe(1);
       worker.kill("SIGTERM");
       expect(await worker.exited).toBe(0);
-      expect(pidnsMembers(entry.pidns)).toEqual([]);
+      expect(await namespaceSurvivors(entry.pidns)).toEqual([]);
     }, 30000);
   }
 
@@ -309,7 +334,7 @@ describe("session containment (Goal 14): the agent in the real bwrap pid namespa
     worker.kill("SIGTERM");
     expect(await worker.exited).toBe(0);
     expect(await gone(sleeper)).toBe(true);
-    expect(pidnsMembers(entry.pidns)).toEqual([]);
+    expect(await namespaceSurvivors(entry.pidns)).toEqual([]);
   }, 30000);
 
   test("a worker killed outright (SIGKILL) takes the namespace with it (--die-with-parent)", async () => {
@@ -321,27 +346,7 @@ describe("session containment (Goal 14): the agent in the real bwrap pid namespa
     const { entry } = detachedOf(requests);
     worker.kill("SIGKILL");
     expect(await worker.exited).toBe(137);
-    // Another test can make Bun a subreaper. An adopted namespace init can remain
-    // visible in /proc as a zombie even though the namespace has stopped running.
-    const deadline = performance.now() + 5000;
-    for (;;) {
-      const survivors = pidnsMembers(entry.pidns, true).flatMap(pid => {
-        try {
-          const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-          const end = stat.lastIndexOf(")");
-          const [state, parent] = stat.slice(end + 2).split(" ");
-          return state === "Z" ? [] : [{ pid, comm: stat.slice(stat.indexOf("(") + 1, end), state, parent: Number(parent) }];
-        } catch (error) {
-          if (isMissingProcess(error)) return [];
-          throw error;
-        }
-      });
-      if (!survivors.length || performance.now() >= deadline) {
-        expect(survivors).toEqual([]);
-        break;
-      }
-      await Bun.sleep(25);
-    }
+    expect(await namespaceSurvivors(entry.pidns)).toEqual([]);
   }, 30000);
 
   test("the switch off: a warning the broker rejects is posted on the next connection, and accepted exactly once", async () => {

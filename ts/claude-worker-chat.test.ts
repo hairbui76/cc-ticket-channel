@@ -396,6 +396,9 @@ describe("claude worker", () => {
     expect(releases[0].body).toEqual({ reason: "stop" });
     expect(releases[0].headers).toMatchObject({ "x-ticket-client": "claude-worker",
       "x-ticket-session": broker.calls[0].headers["x-ticket-session"], authorization: "Bearer test-token-B" });
+    // The sandbox's inner processes die after the outer bwrap the worker waited for: on a loaded
+    // machine (a parallel test run) that takes a moment, so the end is polled for.
+    await until(() => !sessionAlive(logged("start")[0]), "the session's sandbox to end", 10_000);
     expect(sessionAlive(logged("start")[0])).toBe(false);
     expect(innerAlive(logged("start")[0], Number(readFileSync(grandchild, "utf8")))).toBe(false);
     // The OAuth token is passed to the session and never printed.
@@ -421,6 +424,9 @@ describe("claude worker", () => {
     expect(await finished("rs1")).toMatchObject({ status: "failed", result: "worker stopped" });
     expect(await worker.exited).toBe(3);
     expect(releases).toHaveLength(0);
+    // The sandbox's inner processes die after the outer bwrap the worker waited for: on a loaded
+    // machine (a parallel test run) that takes a moment, so the end is polled for.
+    await until(() => !sessionAlive(logged("start")[0]), "the session's sandbox to end", 10_000);
     expect(sessionAlive(logged("start")[0])).toBe(false);
   }, 40000);
 
@@ -432,6 +438,9 @@ describe("claude worker", () => {
     await until(() => logged("start").length === 1, "the session");
     broker.closeAll(4000, "Session reset by operator");
     expect(await first.worker.exited).toBe(3);
+    // The sandbox's inner processes die after the outer bwrap the worker waited for: on a loaded
+    // machine (a parallel test run) that takes a moment, so the end is polled for.
+    await until(() => !sessionAlive(logged("start")[0]), "the session's sandbox to end", 10_000);
     expect(sessionAlive(logged("start")[0])).toBe(false);
     expect(broker.calls.filter(call => call.tool === "finish_task")).toEqual([]);
     broker.rejectUpgrade = { status: 409, json: { error: "B is pinned to another session; reset it from the dashboard" } };

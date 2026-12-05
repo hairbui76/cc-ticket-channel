@@ -646,7 +646,7 @@ describe("g13 read pin round 1: the HTTP routes on a full queue (a real broker, 
     socket.write(["GET /v1/events HTTP/1.1", `Host: 127.0.0.1:${port}`, "Upgrade: websocket", "Connection: Upgrade",
       "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version: 13",
       ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`), "", ""].join("\r\n"));
-    await Promise.race([done.promise, Bun.sleep(3000)]);
+    await Promise.race([done.promise, Bun.sleep(10_000)]);
     socket.end();
     return Number(/^HTTP\/1\.1 (\d{3})/.exec(text)?.[1] ?? 0);
   }
@@ -677,10 +677,14 @@ describe("g13 read pin round 1: the HTTP routes on a full queue (a real broker, 
       await held;
     });
     await lockTaken;
-    const fillers = [v1("F", "claim_task", { id: "none" }), Bun.sleep(150).then(() => v1("F", "claim_task", { id: "none" }))];
+    // The second filler goes in once the first pin job is blocked, and the queue counts as full once
+    // the broker reports it waiting (polled: under load either step can take well over a second).
+    const fillers = [v1("F", "claim_task", { id: "none" })];
+    const queued = async () => ((await (await fetch(`${server.base}/api/info`)).json()) as { write_queue: { depth: number; limit: number } }).write_queue;
     try {
-      await until(async () => (await sql`SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`).length > 0, "the blocked pin job");
-      await Bun.sleep(300);
+      await until(async () => (await sql`SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`).length > 0, "the blocked pin job", 15_000);
+      fillers.push(v1("F", "claim_task", { id: "none" }));
+      await until(async () => { const { depth, limit } = await queued(); return depth >= limit; }, "the queue to be full", 15_000);
       expect((await v1("F", "claim_task", { id: "none" })).status).toBe(503); // the queue is full
       // Finding 3: /mcp writes (a tool, Code Mode) get HTTP 503 at the pin.
       const write = await mcp("tools/call", { name: "assign_task", arguments: { id: fresh("r3"), worker: "B", body: "x", force: true } });
@@ -718,10 +722,10 @@ describe("g13 read pin round 1: the HTTP routes on a full queue (a real broker, 
     }
     try {
       // The raw upgrade itself works once the queue is free (the control for the 503 above).
-      await until(async () => (await sql`SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`).length === 0, "the queue drains");
+      await until(async () => (await sql`SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`).length === 0, "the queue drains", 15_000);
       expect(await upgradeStatus(port, { authorization: `Bearer ${token("B")}`, "x-ticket-session": sessionB })).toBe(101);
     } finally {
       await server.stop();
     }
-  }, 30_000);
+  }, 60_000);
 });

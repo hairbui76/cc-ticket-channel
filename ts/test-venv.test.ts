@@ -1,3 +1,7 @@
+// scripts/test-venv.ts: two builders racing on a broken cache (a dangling or stale <hash>.current
+// link) repair it atomically, both get the winner's python, and a later start reuses it. Moved from
+// .integration/g19/, where the Goal 19 integration committed it and no test run (bun test, test:full)
+// found it: both skip dot directories.
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -40,7 +44,7 @@ if (process.argv[2] === "venv") {
     writeFileSync(join(bin, "uv"), `#!/bin/sh\nexec "${process.execPath}" "${fakeUv}" "$@"\n`, { mode: 0o700 });
     const python = Bun.which("python3");
     expect(python).toBeTruthy();
-    const module = join(import.meta.dir, "../../scripts/test-venv.ts");
+    const module = join(import.meta.dir, "../scripts/test-venv.ts");
     const start = () => Bun.spawn([process.execPath, "-e", `import { testPython } from ${JSON.stringify(module)};
       console.log(testPython(process.argv.at(-1)));`, requirements], {
       env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TEST_VENV_CACHE: cache, VENV_REAL_PYTHON: python! },

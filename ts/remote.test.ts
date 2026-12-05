@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { provision } from "./auth";
-import { createTestDatabase, dropTestDatabase, freePort, root, startBroker } from "./testing";
+import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-remote-"));
 const keys = join(dir, "keys");
@@ -804,13 +804,23 @@ describe("public-write client address (--trusted-proxy)", () => {
     const stream = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new TextEncoder().encode(body)); c.close(); } });
     return fetch(at + "/oauth/register", { method: "POST", headers, body: chunked ? stream : body }).then(r => r.status);
   }
-  /** The registration bucket's burst is 20 per address: 20 are admitted, the 21st gets 429. */
+  /**
+   * The registration bucket's burst is 20 per address: 20 are admitted, the 21st gets 429. The 20
+   * go in waves of 4 (the gate admits 8 public writes in flight) and the 21st after they are all
+   * answered: the bucket refills one token every 6 s, which 21 sequential round trips on a loaded
+   * machine (a parallel test run) can exceed.
+   */
   async function burst(send: (i: number) => Promise<number>) {
     const statuses: number[] = [];
-    for (let i = 0; i < 21; i++) statuses.push(await send(i));
+    for (let wave = 0; wave < 20; wave += 4) {
+      statuses.push(...await Promise.all([0, 1, 2, 3].map(j => send(wave + j))));
+    }
+    statuses.push(await send(20));
     return statuses;
   }
   const admittedThenLimited = [...Array(20).fill(201), 429];
+  /** A broker start and 21+ sequential registrations: well past the 5 s default on a loaded machine. */
+  const BURST_MS = 30_000;
 
   test("forwardedClient: the peer unless it is trusted; then the right-most untrusted entry; malformed falls back", async () => {
     const { forwardedClient, trustedProxies } = await import("./dashboard");
@@ -836,13 +846,13 @@ describe("public-write client address (--trusted-proxy)", () => {
   test("a chunked request keeps its address: the 21st chunked registration from one peer gets 429", async () => {
     const at = await proxied();
     expect(await burst(() => registerAt(at, undefined, true))).toEqual(admittedThenLimited);
-  });
+  }, BURST_MS);
 
   test("a spoofed X-Forwarded-For from an untrusted peer is ignored", async () => {
     const at = await proxied("10.19.46.1");
     expect(await burst(i => registerAt(at, `198.51.100.${i}`))).toEqual(admittedThenLimited);
     expect(await registerAt(at, "198.51.100.99", true)).toBe(429);
-  });
+  }, BURST_MS);
 
   test("a trusted peer with a chain: the right-most untrusted entry is the client (chunked too)", async () => {
     const at = await proxied("127.0.0.1", "10.19.46.1");
@@ -851,7 +861,7 @@ describe("public-write client address (--trusted-proxy)", () => {
     expect(await registerAt(at, "203.0.113.40")).toBe(429);
     expect(await registerAt(at, "203.0.113.41, 10.19.46.1", true)).toBe(201);
     expect(await registerAt(at, "203.0.113.42")).toBe(201);
-  });
+  }, BURST_MS);
 
   test("a malformed X-Forwarded-For from a trusted peer falls back to the peer", async () => {
     const at = await proxied("127.0.0.1");
@@ -860,15 +870,26 @@ describe("public-write client address (--trusted-proxy)", () => {
     // Without the header the peer (127.0.0.1) is the client too: the same, exhausted bucket.
     expect(await registerAt(at)).toBe(429);
     expect(await registerAt(at, "203.0.113.61")).toBe(201);
-  });
+  }, BURST_MS);
 });
+
+/** A port in 20000-32767 that is free right now (bind probe); no test binds a fixed port there. */
+function portBelowEphemeral(): number {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const port = 20_000 + Math.floor(Math.random() * 12_768);
+    try { Bun.serve({ port, hostname: "127.0.0.1", fetch: () => new Response() }).stop(true); return port; } catch { /* in use */ }
+  }
+  throw new Error("no free port below the ephemeral range");
+}
 
 test("startBroker tries a new port when the one it picked was taken in the gap (a parallel test run)", async () => {
   const taken = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("someone else") });
   const db = await createTestDatabase("portretry");
   const pdir = mkdtempSync(join(tmpdir(), "ticket-port-retry-"));
   const picked: number[] = [];
-  const ports = () => { const port = picked.length ? freePort() : taken.port!; picked.push(port); return port; };
+  // The retry's port comes from below the kernel's ephemeral range (32768 and up): other shards'
+  // freePort() probes and client sockets never take it in the gap, so exactly one retry is needed.
+  const ports = () => { const port = picked.length ? portBelowEphemeral() : taken.port!; picked.push(port); return port; };
   let retried: Awaited<ReturnType<typeof startBroker>> | undefined;
   try {
     retried = await startBroker(keys, db, pdir, [], {}, ports);
