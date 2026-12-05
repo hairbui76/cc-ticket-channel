@@ -668,6 +668,45 @@ file-access rule for workers (`FILES_POLICY`), `continue_of` accepted by the das
    - One `continue_of` follow-up per kind on the same worker still says `Continues <id>: resumed`
      (agy only once `worker1-gemini` is back, as in the Goal 15 step 5).
 
+## Goal 16 deploy
+
+On top of the Goal 15 hardening deploy (`2c333a5`). Goal 16 changes the behaviour of the Claude worker
+adapter only (`ts/claude-worker.ts`, `ts/claude-headless.ts`): it guarantees the final report. The rest
+of Goal 16 is comments, docs and tests.
+
+1. **Nothing else to deploy.** The broker (`ts/core.ts` and `ts/notify.ts` changed in comments only)
+   and the Codex (`ticket-codex@`) and agy (`ticket-gemini@`) adapters need no restart. There is no
+   plugin change (it stays 0.14.1), no migration (the schema stays at 14), and the unit templates and
+   launchers are unchanged, so no `daemon-reload` is needed and nothing is copied.
+2. **Check the Claude units for `--claude-arg=--` first.** The worker now validates its `--claude-arg`
+   values once at startup. An option terminator (`--`) among them stops it before it contacts the
+   broker: exit 1 with `Invalid --claude-arg` in the journal. Exit 1 is not in
+   `RestartPreventExitStatus`, so the unit would restart every 10 s. Before the update, read each
+   actor's env file (`~/.config/ticket-channel/<actor>.env`) and the unit with its drop-ins
+   (`systemctl --user cat ticket-claude-worker@<actor>`), and remove any `--claude-arg=--` (or a
+   `--claude-arg` whose value is `--`).
+3. **Update `~/ctc-runtime`** on the worker VMs to the Goal 16 build (`bun install --frozen-lockfile`).
+   Running Codex and agy units keep the code they loaded, and their code is the same in the new
+   build, so a later restart of one of them is harmless.
+4. **Restart every `ticket-claude-worker@` unit while its worker is idle** (a running unit keeps the
+   code it loaded until it restarts), then check that each comes online. From then on:
+   - every headless session, idle chat included, runs with `--disallowedTools ScheduleWakeup
+     CronCreate CronDelete CronList` after the extra Claude arguments;
+   - several turn results are joined in arrival order with a `---` divider, keeping the newest text
+     within 12,000 code points. This also applies after a stop, a timeout or a worker shutdown,
+     where the interruption reason comes first;
+   - each result is sanitized (no NUL characters, no lone surrogates) before it is reported.
+5. **Rollback:** put `~/ctc-runtime` back on `2c333a5` (`bun install --frozen-lockfile`) and restart
+   the Claude workers while idle. Nothing else changed, so nothing else is rolled back.
+6. **Post-check.**
+   - Two results: on one Claude worker, start a ticket and send the worker a chat message while
+     the ticket runs (it becomes another turn of the same session). The ticket result contains both
+     turn results, separated by `---`.
+   - No wakeup from idle chat: with the worker idle, send it a chat that asks it to schedule a
+     wakeup or a cron job. It cannot do that: the tools are denied. While that chat session runs,
+     `pgrep -af -- --disallowedTools` shows the session's command line ending with the
+     `--disallowedTools` list.
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every
