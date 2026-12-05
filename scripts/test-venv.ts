@@ -3,7 +3,8 @@
 // friends: `uv run --with-requirements` per spawn costs about a second each. The venv lives under
 // $TEST_VENV_CACHE (default ~/.cache/ticket-test-venv), keyed by requirements.txt's hash, so it is
 // built once and reused by every later run and shard. Concurrent builders race safely: each builds
-// in its own temporary directory, the first rename wins and the others use the winner.
+// in its own temporary directory, the first rename wins and the others use the winner. Set
+// TICKET_PYTHON (or TEST_VENV_CACHE) when ~/.cache is not writable.
 // As a script it prints the venv's python, e.g. `export TICKET_PYTHON=$(bun scripts/test-venv.ts)`.
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -18,13 +19,16 @@ export function testPython(requirements = join(root, "requirements.txt")): strin
   const cache = process.env.TEST_VENV_CACHE ?? join(homedir(), ".cache", "ticket-test-venv");
   const venv = join(cache, hash);
   const python = join(venv, "bin", "python");
-  if (existsSync(join(venv, ".complete"))) return python;
+  // existsSync follows the symlink: a venv whose base interpreter has gone (an OS or uv Python
+  // upgrade) is rebuilt instead of failing every spawn with ENOENT.
+  if (existsSync(join(venv, ".complete")) && existsSync(python)) return python;
+  if (existsSync(venv)) rmSync(venv, { recursive: true, force: true });
   mkdirSync(cache, { recursive: true });
   const building = mkdtempSync(join(cache, `${hash}.build-`));
   try {
     const run = (command: string[]) => {
-      const result = Bun.spawnSync(command, { cwd: root, stdout: "pipe", stderr: "pipe" });
-      if (result.exitCode !== 0) {
+      const result = Bun.spawnSync(command, { cwd: root, stdout: "pipe", stderr: "pipe", timeout: 300_000 });
+      if (result.exitCode !== 0 || result.exitedDueToTimeout) {
         throw new Error(`${command.join(" ")} failed (${result.exitCode}): ${result.stderr.toString()}`);
       }
     };
