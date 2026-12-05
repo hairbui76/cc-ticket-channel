@@ -54,6 +54,10 @@ Session histories live in each worker's own home. An adapter restart leaves
 Codex and agy sessions on disk. A follow-up assigned to another worker has
 access only to the previous result as continuation context.
 
+Rollback limits: a rolled-back (Goal 14) broker accepts `continue_of` and silently ignores it,
+queued follow-ups then lose their continuation context at claim, and its `rename-actor` refuses
+schema 14 (see the rollback steps in the deployment draft).
+
 ## Owner decisions
 
 - **D1.** Use additive migration 14.
