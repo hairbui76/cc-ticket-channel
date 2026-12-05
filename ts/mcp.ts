@@ -4,6 +4,7 @@ import { DEFAULT_COORDINATOR, Identity, RequestError, isObject } from "./auth";
 import { errorBody } from "./leases";
 import { COORDINATOR_SETTABLE, EFFORTS } from "./model-tiers";
 import { ANSWER_BODY_MAX } from "./questions";
+import { SELF_REVIEW_POLICY } from "./worker-policy";
 
 /** Who the coordinator is: its actor ID and display label (both "A" by default). */
 export type Coordinator = { coordinator: string; label: string };
@@ -72,14 +73,9 @@ export const CONTINUE_POLICY = "For a review-fix or integration-fix round, assig
   + "ticket, never for unrelated work. The result shows whether the session was resumed or started fresh. "
   + "continue_of changes no other rule: availability, leases, force (only on the operator's explicit instruction) and "
   + "reviews apply as to any assign_task.";
-/** Owner rule R2 (self-review), shared by the worker instructions of /mcp and channel.py. */
-export const SELF_REVIEW_POLICY = "When a ticket changes code, before you report done run an adversarial review of your "
-  + "own diff (a subagent if you have one: Claude your hard subagent, Codex your Terra high subagent; otherwise a separate "
-  + "review pass) with this checklist: races and lock order; process cleanup and pid reuse; escaping and injection of "
-  + "worker text; fail-open paths; regressions versus production behaviour; unbounded waits; a missing test for each fix. "
-  + "Fix what it finds in the same session; your final message lists what it found and what you fixed. Read-only, review "
-  + "and docs-only tickets skip this; a review-fix ticket changes code and does not. The review never widens the ticket: "
-  + "fix only within its scope and paths, and list anything outside them in your final message instead.";
+/** Owner rule R2 (self-review): one source, ts/worker-policy.ts (also the headless adapters' prompts); channel.py keeps
+ * a word-for-word copy, compared by ts/channel.test.ts. */
+export { SELF_REVIEW_POLICY };
 /** Goal 15: assign_task's continue_of, set_session's session and finish_task's continued and continue_note. */
 const CONTINUE_OF = { ...ID, description: "The ID of an earlier done or failed ticket this one continues. On the same "
   + "worker its agent session is resumed when possible; on another worker the new session gets that ticket's result." };
