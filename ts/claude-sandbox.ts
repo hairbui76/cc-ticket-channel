@@ -676,14 +676,18 @@ function readOnlyDirs(layout: SandboxLayout): string[] {
   return unique([...layout.readOnly.filter(isDir), layout.ssh.dir, ...layout.placeholderDirs]);
 }
 
+/** A canary younger than this (by mtime) may belong to a self-check running right now: never swept. */
+export const STALE_CANARY_AGE_MS = 10 * 60 * 1000;
+
 /**
  * Delete the canaries an earlier self-check left behind (a worker killed mid-check). In each dir it
  * reads the entry NAMES only and keeps those that start with CANARY_PREFIX; of those it lstats each
- * (never following a symlink) and removes only a regular file or an empty directory owned by uid.
- * Nothing else is opened or stat'ed. Best effort: an entry it cannot remove stays. Returns the
- * removed paths.
+ * (never following a symlink) and removes only a regular file or an empty directory owned by uid
+ * whose mtime is at least STALE_CANARY_AGE_MS before now: a fresh one may be the live canary of a
+ * concurrent self-check (another worker or test shard). Nothing else is opened or stat'ed. Best
+ * effort: an entry it cannot remove stays. Returns the removed paths.
  */
-export function removeStaleCanaries(dirs: string[], uid: number | undefined = process.getuid?.()): string[] {
+export function removeStaleCanaries(dirs: string[], uid: number | undefined = process.getuid?.(), now: number = Date.now()): string[] {
   const removed: string[] = [];
   if (uid === undefined) return removed;
   for (const dir of dirs) {
@@ -694,6 +698,7 @@ export function removeStaleCanaries(dirs: string[], uid: number | undefined = pr
       try {
         const stat = lstatSync(path);
         if (stat.uid !== uid) continue;
+        if (!(now - stat.mtimeMs >= STALE_CANARY_AGE_MS)) continue; // fresh (or a bad clock): maybe live
         if (stat.isFile()) unlinkSync(path);
         else if (stat.isDirectory()) rmdirSync(path); // fails on a non-empty directory: left alone
         else continue;
@@ -885,7 +890,7 @@ function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<st
 
 /**
  * Prove the real sandbox with canaries only: the check first deletes the stale canaries of an earlier
- * run that was killed (removeStaleCanaries: names with CANARY_PREFIX only), then creates a file with a random name in every
+ * run that was killed (removeStaleCanaries: names with CANARY_PREFIX only, older than 10 minutes), then creates a file with a random name in every
  * hidden directory, next to every hidden file (masked like it), in the system tmp dirs, the working
  * directory and the config dir, runs the sandbox around a probe that tests those canaries (by exit codes
  * only), the filtered environment and the worker's absence from /proc, and that a Unix socket in a canary
