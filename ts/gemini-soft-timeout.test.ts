@@ -54,6 +54,7 @@ async function runTicket(body: string, action?: "stop" | "shutdown" | "follow-up
       expect(methods.filter(method => method === "session/prompt" || method === "session/cancel"))
         .toEqual(["session/prompt", "session/cancel"]);
       if (action) expect(methods).toContain("timeout-cleanup-chunk");
+      if (body.includes("timeout-end-turn")) expect(methods).toContain("timeout-end-turn");
     }
     if (action === "stop") {
       const reply = await broker.call("reply", call => call.body.ticket_id === "ticket", 1000);
@@ -68,7 +69,7 @@ async function runTicket(body: string, action?: "stop" | "shutdown" | "follow-up
   }
 }
 
-test("hard timeout returns the last substantive ACP message chunk", async () => {
+test("hard timeout keeps a multi-chunk ACP report whole", async () => {
   expect(await runTicket("timeout-report")).toMatchObject({
     status: "failed", result: `${reportPrefix}${lastReport}`,
   });
@@ -78,14 +79,20 @@ test("hard timeout with no ACP message keeps the existing result", async () => {
   expect(await runTicket("quiethold")).toMatchObject({ status: "failed", result: timeoutNote });
 });
 
-test("hard timeout skips ACP progress stubs", async () => {
+test("hard timeout skips a split ACP stub after a substantive report", async () => {
   expect(await runTicket("timeout-report timeout-stub")).toMatchObject({
     status: "failed", result: `${reportPrefix}${lastReport}`,
   });
 });
 
-test("hard timeout with only ACP stubs keeps the existing note", async () => {
-  expect(await runTicket("quiethold timeout-stub")).toMatchObject({ status: "failed", result: timeoutNote });
+test("hard timeout with only an ACP stub falls back to the production partial answer", async () => {
+  expect(await runTicket("quiethold timeout-stub")).toMatchObject({
+    status: "failed", result: `${timeoutNote}\n\nPartial answer:\nWaiting for integration...`,
+  });
+});
+
+test("end_turn during the cancel grace still fails the ticket as timed out", async () => {
+  expect(await runTicket("quiethold timeout-end-turn")).toMatchObject({ status: "failed", result: timeoutNote });
 });
 
 test("hard timeout skips text discarded by an ACP stream reset", async () => {

@@ -10,9 +10,9 @@
 //   hold        - runs until session/cancel, then stopReason "cancelled"
 //                 with canceltrail, exercise late output and relay calls on the next load and prompt
 //   quiethold   - like hold without its "Holding" chunk: no session/update at all before "cancelled"
-//   timeout-report - emits progress chunks, then waits for cancel; timeout-stub adds progress stubs,
+//   timeout-report - streams a report, then waits for cancel; timeout-stub streams a waiting stub,
 //                    timeout-reset discards a retried segment, timeout-long emits a large chunk,
-//                    and timeout-stall ignores the cancel
+//                    timeout-end-turn replies end_turn to cancellation, and timeout-stall ignores it
 //   never       - never answers and ignores session/cancel
 //   quota       - JSON-RPC error 429 "... RESOURCE_EXHAUSTED ... quota ..."
 //   quotaretry  - like quota, with "Please retry in 1.2s" and a RetryInfo retryDelay "1s" in error.data
@@ -244,13 +244,16 @@ async function prompt(id: unknown, params: any) {
   if (has("hold") || has("quiethold") || has("timeout-report")) {
     if (has("timeout-report")) {
       chunk(sessionId, "Started work on the ticket.");
-      chunk(sessionId, "Waiting on integration. Pushed the working branch.");
+      update(sessionId, { sessionUpdate: "tool_call", toolCallId: "report", status: "completed" });
+      chunk(sessionId, "Waiting on integration. ");
+      chunk(sessionId, "Pushed the working branch.");
       chunk(sessionId, "   ");
     }
     if (has("timeout-stub")) {
-      chunk(sessionId, "Working");
-      chunk(sessionId, "Waiting for integration...");
-      chunk(sessionId, ".");
+      update(sessionId, { sessionUpdate: "tool_call", toolCallId: "wait", status: "completed" });
+      chunk(sessionId, "Waiting");
+      chunk(sessionId, " for integration");
+      chunk(sessionId, "...");
     }
     if (has("hold")) chunk(sessionId, "Holding");
     if (has("timeout-reset")) {
@@ -273,6 +276,10 @@ async function prompt(id: unknown, params: any) {
     }
     await new Promise<void>(resolve => running.set(sessionId, { cancel: resolve }));
     running.delete(sessionId);
+    if (has("timeout-end-turn")) {
+      note("timeout-end-turn", { sessionId });
+      return reply(id, { stopReason: "end_turn", usage: promptUsage });
+    }
     if (has("canceltrail")) {
       const relay = relayOf(sessionId);
       if (relay) cancelledRelays.set(sessionId, relay);

@@ -476,7 +476,14 @@ const MODEL_EFFORT_LEVELS = ["low", "medium", "high"];
 /** session/update kinds that are the agent's work on the running prompt: the agent took the prompt. */
 const TURN_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
 
-type Collector = { segment: string; transcript: string; segmentReport?: string; previousReport?: string };
+type Collector = { segment: string; transcript: string; previousReport?: string };
+
+function substantiveReport(message: string): string | undefined {
+  const text = message.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", "").trim();
+  const stub = /^(?:working|waiting(?: on| for)?)[.!…]*$/i.test(text)
+    || /^waiting (?:on|for) [^\r\n.!?…]+(?:\.{3}|…)$/i.test(text);
+  return /[\p{L}\p{N}\p{S}]/u.test(text) && !stub ? text : undefined;
+}
 
 /**
  * One ACP agent child at a time, restarted with backoff when it exits. By default each ticket
@@ -999,24 +1006,16 @@ export class GeminiSession {
       const content = isObject(update.content) ? update.content : undefined;
       if (content?.type !== "text" || typeof content.text !== "string") return;
       // After a retried stream the first chunk says reset: what came before it is discarded.
-      if (isObject(update._meta) && update._meta.reset === true) {
-        this.collector.segment = "";
-        this.collector.segmentReport = undefined;
-      }
+      if (isObject(update._meta) && update._meta.reset === true) this.collector.segment = "";
       this.collector.segment += content.text;
       this.collector.transcript += content.text;
-      if (this.options.profile.name === "agy") {
-        const text = content.text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", "").trim();
-        const stub = /^(?:working|waiting(?: on| for)?)[.!…]*$/i.test(text)
-          || /^waiting (?:on|for) [^\r\n.!?…]+(?:\.{3}|…)$/i.test(text);
-        if (/[\p{L}\p{N}\p{S}]/u.test(text) && !stub) this.collector.segmentReport = text;
-      }
     } else if (kind === "tool_call") {
-      // The final message is what the agent says after its last tool call.
+      // A tool call ends the current message. Classify the assembled text so stubs can span chunks.
       if (this.collector.segment.trim()) this.collector.transcript += "\n";
+      if (this.options.profile.name === "agy") {
+        this.collector.previousReport = substantiveReport(this.collector.segment) ?? this.collector.previousReport;
+      }
       this.collector.segment = "";
-      this.collector.previousReport = this.collector.segmentReport ?? this.collector.previousReport;
-      this.collector.segmentReport = undefined;
     }
   }
 
@@ -1087,7 +1086,8 @@ export class GeminiSession {
       this.activeCancel = undefined;
       const timing = timedOut ? { timedOut: true } : {};
       // Capture the report before asynchronous cancellation cleanup can receive any late updates.
-      const lastReport = collector.segmentReport ?? collector.previousReport;
+      const lastReport = this.options.profile.name === "agy"
+        ? substantiveReport(collector.segment) ?? collector.previousReport : undefined;
       if (result === "grace") {
         this.log(`The cancelled prompt did not end; killing ${this.label}`);
         await conn.close(PROCESS_TERM_GRACE_MS);
@@ -1682,11 +1682,12 @@ export class Worker {
     if (outcome.lastReport) job.lastReport = outcome.lastReport;
     if (outcome.timedOut) {
       const result = `${this.label} timed out after ${this.options.timeout} seconds; the prompt was cancelled. Inspect the workspace before retrying.`;
+      const partialAnswer = outcome.text ? `\n\nPartial answer:\n${outcome.text}` : "";
       if (this.options.profile.name === "agy") {
         return { status: "failed", timedOut: true, result: result
-          + (job.lastReport ? ` Last report from the session:\n\n${job.lastReport}` : "") };
+          + (job.lastReport ? ` Last report from the session:\n\n${job.lastReport}` : partialAnswer) };
       }
-      return { status: "failed", stopped: true, result: result + (outcome.text ? `\n\nPartial answer:\n${outcome.text}` : "") };
+      return { status: "failed", stopped: true, result: result + partialAnswer };
     }
     if (outcome.stopReason === "cancelled") return { status: "failed", stopped: true, result: "Stopped by operator" };
     if (outcome.stopReason === "refusal") return { status: "failed", usable: true, result: `${this.label} refused the request.${outcome.text ? `\n\n${outcome.text}` : ""}` };
