@@ -1801,24 +1801,44 @@ describe("continue_of (Goal 15): the worker side", () => {
     return { ...ctx, worker, stderr, session };
   }
 
-  test("a ticket without continue: set_session after session/new (before the prompt), the production prompt, no continued fields", async () => {
+  test("a ticket without continue: set_session after session/new, the production prompt, no continued fields", async () => {
     const { broker, requests, start, finished } = setup();
-    // At the moment the broker sees set_session, the agent has the session and no prompt yet.
-    const seen: { sessions: number; prompts: number }[] = [];
-    broker.handler = tool => { if (tool === "set_session") seen.push({ sessions: requests("session/new").length, prompts: requests("session/prompt").length }); return undefined; };
+    const seen: number[] = [];
+    broker.handler = tool => { if (tool === "set_session") seen.push(requests("session/new").length); return undefined; };
     start();
     await broker.connected();
     broker.assign(ACTOR, "t1", "quick");
     const done = await finished("t1");
     const probe = requests("initialize")[0].pid;
     expect(sessionCalls(broker)).toEqual([{ id: "t1", session: `sess-${probe}-2` }]);
-    expect(seen).toEqual([{ sessions: 2, prompts: 0 }]);
+    expect(seen).toEqual([2]);
     expect(done.body).toEqual({ id: "t1", status: "done", result: "Done t1 with auto" });
     expect(requests("session/load")).toEqual([]);
     expect(requests("session/new")).toHaveLength(2);
     expect(requests("session/prompt").map(entry => entry.params.prompt[0].text)).toEqual([`Ticket t1\n\nquick\n\n---\n${INSTR} Keep your changes scoped to the ticket. If you are blocked or need clarification, start your final answer with BLOCKED: and explain why. Report your changes and how you verified them in your final answer. Messages from the authenticated human operator may follow as later prompts about this ticket.`]);
     expect(broker.calls.findIndex(call => call.tool === "set_session")).toBeLessThan(broker.calls.findIndex(call => call.tool === "finish_task"));
   }, 30000);
+
+  test("a hanging set_session leaves the plain prompt's start and deadline unchanged", async () => {
+    const { broker, requests, start, until, finished } = setup();
+    const recording = Promise.withResolvers<undefined>();
+    broker.handler = tool => tool === "set_session" ? recording.promise : undefined;
+    start(2);
+    await broker.connected();
+    broker.assign(ACTOR, "t1", "hold");
+    try {
+      const claim = await broker.call("claim_task", call => call.body.id === "t1");
+      await broker.call("set_session", call => call.body.id === "t1");
+      await until(() => requests("session/prompt").length === 1, "prompt while set_session is hanging", 1200);
+      await until(() => requests("session/cancel").length === 1, "original prompt deadline", 2800);
+      const elapsed = performance.now() - claim.at;
+      expect(elapsed).toBeGreaterThanOrEqual(1800);
+      expect(elapsed).toBeLessThan(3200);
+    } finally {
+      recording.resolve(undefined);
+    }
+    expect((await finished("t1")).body).toMatchObject({ status: "failed", result: expect.stringContaining("timed out after 2 seconds") });
+  }, 10000);
 
   test("a failing set_session (an old broker, a refusal) is logged and never fails the ticket", async () => {
     const { broker, start, finished } = setup();
@@ -1925,7 +1945,7 @@ describe("continue_of (Goal 15): the worker side", () => {
     expect(await stderr()).toContain("Ticket m1: ignoring a malformed run.continue");
   }, 30000);
 
-  test("a stopped continued ticket still reports continued, and its session was recorded before the prompt ran", async () => {
+  test("a stopped continued ticket records the resumed session and still reports continued", async () => {
     const { broker, requests, finished, session, until } = await afterFirst();
     broker.assign(ACTOR, "c2", "hold", prior("c1", session));
     await until(() => requests("session/prompt").length === 2, "the held prompt");
@@ -1933,6 +1953,32 @@ describe("continue_of (Goal 15): the worker side", () => {
     broker.stopTicket("c2");
     expect((await finished("c2")).body).toMatchObject({ status: "failed", result: "Stopped by operator", continued: "resumed" });
   }, 40000);
+
+  test("continuing a cancelled prompt in the same agy isolates late updates and relay calls", async () => {
+    const { broker, requests, start, until, finished } = setup();
+    broker.handler = (tool, body) => tool !== "ask_master" ? undefined
+      : { json: { question_id: 1, ticket_id: body.ticket_id, master: "unavailable" } };
+    start(30, agy);
+    await broker.connected();
+    broker.assign(ACTOR, "c1", "hold canceltrail");
+    const session = (await broker.call("set_session", call => call.body.id === "c1")).body.session as string;
+    await until(() => promptOf(requests, session).length === 1, "predecessor prompt");
+    broker.stopTicket("c1");
+    expect((await finished("c1")).body).toMatchObject({ status: "failed", result: "Stopped by operator" });
+    broker.assign(ACTOR, "c2", "askmaster wait=0", prior("c1", session, { previous_status: "failed" }));
+    expect((await finished("c2")).body).toMatchObject({
+      status: "done", continued: "resumed", result: expect.stringMatching(/^Done c2: /),
+    });
+    expect(requests("initialize")).toHaveLength(1);
+    expect(requests("session/cancel").map(entry => entry.params.sessionId)).toEqual([session]);
+    expect(requests("session/load").map(entry => entry.params.sessionId)).toEqual([session]);
+    expect(promptOf(requests, session)).toHaveLength(2);
+    expect(requests("late-relay").map(entry => entry.params)).toEqual([
+      { phase: "load", refused: true }, { phase: "follow-up", refused: true },
+    ]);
+    expect(broker.calls.filter(call => call.tool === "ask_master").map(call => [call.body.ticket_id, call.body.body]))
+      .toEqual([["c2", "askmaster wait=0"]]);
+  }, 20000);
 
   test("a stop during a load that hangs: no fresh session is started, the ticket is reported stopped", async () => {
     const { broker, requests, finished, session, until } = await afterFirst({ args: ["--rpc-timeout", "2"], env: { FAKE_ACP_LOAD_HANG: "1" } });
@@ -1956,16 +2002,70 @@ describe("continue_of (Goal 15): the worker side", () => {
 
   test("a broker that refuses finish_task with the continue fields gets it again without them: the ticket does not stay running", async () => {
     const { broker, requests, finished, session, stderr, worker } = await afterFirst();
-    broker.handler = (tool, body) => tool === "finish_task" && body.continued !== undefined ? { status: 400, json: { error: "unknown field" } } : undefined;
+    const rejection = { error: "unknown field", details: "Broker validation. ".repeat(15) + "Extra properties rejected.", echoed_key: "test-token-G" };
+    broker.handler = (tool, body) => tool === "finish_task" && body.continued !== undefined ? { status: 400, json: rejection } : undefined;
     broker.assign(ACTOR, "c2", "quick", prior("c1", session));
     const done = await broker.call("finish_task", call => call.body.id === "c2" && call.body.continued === undefined);
     expect(done.body).toEqual({ id: "c2", status: "done", result: "Done c2 with auto" });
     expect(broker.calls.filter(call => call.tool === "finish_task" && call.body.id === "c2").map(call => call.body.continued)).toEqual(["resumed", undefined]);
     worker.kill("SIGTERM");
     await worker.exited;
-    expect(await stderr()).toContain("Ticket c2: finish_task with continued was refused (HTTP 400)");
+    const log = await stderr();
+    expect(log).toContain(`Ticket c2: finish_task with continued was refused (HTTP 400): ${JSON.stringify({ ...rejection, echoed_key: "[redacted]" })}`);
+    expect(log).not.toContain(rejection.echoed_key);
     expect(requests("session/load")).toHaveLength(1);
   }, 40000);
+
+  test("SIGTERM retries finish_task on continuation validation within shutdown, before release", async () => {
+    const { broker, requests, start, until } = setup();
+    broker.handler = (tool, body) => tool === "finish_task" && body.continued !== undefined
+      ? { status: 400, json: { error: "Unknown field: continue_note" } } : undefined;
+    const { worker, stderr } = start(30, agy);
+    await broker.connected();
+    broker.assign(ACTOR, "c2", "hold", prior("c1", null));
+    await until(() => requests("session/prompt").length === 1, "continued prompt");
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+    const calls = broker.calls.filter(call => call.tool === "finish_task" && call.body.id === "c2");
+    const plain = { id: "c2", status: "failed", result: "worker stopped" };
+    expect(calls.map(call => call.body)).toEqual([
+      { ...plain, continued: "fresh", continue_note: "no session was recorded for the previous ticket on this worker" }, plain,
+    ]);
+    expect(calls[1].at).toBeLessThan(broker.releases[0].at);
+    expect(await stderr()).toContain("Unknown field: continue_note");
+  }, 20000);
+
+  for (const [status, error] of [[403, "forbidden by broker"], [400, "invalid ticket id"], [400, "Unknown field: result"]] as const) {
+    test(`finish_task keeps ${status} ${error} terminal and logs the broker's error`, async () => {
+      const { broker, finished, start, until } = setup();
+      broker.handler = (tool, body) => tool === "finish_task" && body.id === "c2" ? { status, json: { error } } : undefined;
+      const { partial } = start(30, agy);
+      await broker.connected();
+      broker.assign(ACTOR, "c2", "quick", prior("c1", null));
+      await finished("c2");
+      await until(() => partial().includes(`Ticket c2: Broker returned HTTP ${status}: ${JSON.stringify({ error })}`), "original broker error", 1500);
+      broker.assign(ACTOR, "next", "quick");
+      await finished("next");
+      expect(broker.calls.filter(call => call.tool === "finish_task" && call.body.id === "c2").map(call => call.body.continued)).toEqual(["fresh"]);
+    }, 15000);
+  }
+
+  test("finish_task preserves production retries on 408, 429 and 503 with the continuation fields", async () => {
+    const { broker, start, until } = setup();
+    const statuses = [408, 429, 503];
+    broker.handler = (tool, body) => {
+      if (tool !== "finish_task" || body.id !== "c2") return;
+      const status = statuses.shift();
+      if (status) return { status, json: { error: "Unknown field: continued", details: `temporary refusal ${status}` } };
+    };
+    const { partial } = start(30, agy);
+    await broker.connected();
+    broker.assign(ACTOR, "c2", "quick", prior("c1", null));
+    await until(() => broker.tickets.get("c2")?.status === "done", "the fourth finish attempt", 12000);
+    expect(broker.calls.filter(call => call.tool === "finish_task" && call.body.id === "c2").map(call => call.body.continued))
+      .toEqual(["fresh", "fresh", "fresh", "fresh"]);
+    for (const status of [408, 429, 503]) expect(partial()).toContain(`temporary refusal ${status}`);
+  }, 20000);
 
   describe("--reuse-session", () => {
     test("session null: a new session (not the long-lived one) with the preamble, continued fresh", async () => {

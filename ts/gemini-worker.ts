@@ -207,6 +207,28 @@ function brokerError(text: string) {
   return text.slice(0, 200);
 }
 
+/** Keep broker diagnostics on one line with credentials redacted. */
+function redactBrokerBody(text: string, key: string): string {
+  return text.replaceAll(key, "[redacted]")
+    .replace(/\bBearer\s+[^\s"\\]+/gi, "Bearer [redacted]")
+    .replace(/\bya29\.[A-Za-z0-9._-]+/g, "[redacted]")
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+){0,2}/g, "[redacted]")
+    .replace(/\b[A-Za-z0-9+/_-]{32,}={0,2}/g, "[redacted]")
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").trim();
+}
+
+class FinishValidationError extends RequestError {
+  constructor(readonly detail: string) { super(400, `Broker returned HTTP 400: ${detail}`); }
+}
+
+/** An older broker can name a continuation field or give a generic schema refusal. */
+function continuationValidationError(error: string): boolean {
+  const detail = error.trim();
+  return /^(?:(?:unknown|unexpected|unrecognized|unsupported|additional) (?:field|property|key)s?|validation (?:error|failed)|invalid (?:arguments?|params|parameters))\.?$/i.test(detail)
+    || (/\b(?:continued|continue_note)\b/i.test(detail)
+      && /\b(?:unknown|unexpected|unrecognized|unsupported|additional|invalid|validation|must|not allowed)\b/i.test(detail));
+}
+
 /** 1..100 printable characters (the model-config contract), or undefined. */
 function label(value: unknown): string | undefined {
   if (typeof value !== "string") return;
@@ -1280,7 +1302,8 @@ export class Worker {
    * error for a refusal (its status and body), thrown as is and never retried (ask_master: askRefusal).
    */
   private async operation(tool: string, payload: Record<string, unknown>, extraSignal?: AbortSignal,
-                          mode: { once?: boolean; refuse?: (status: number, text: string) => Error | undefined } = {}): Promise<Record<string, unknown>> {
+                          mode: { once?: boolean; refuse?: (status: number, text: string) => Error | undefined;
+                            finish?: "normal" | "shutdown" } = {}): Promise<Record<string, unknown>> {
     let delay = 1000;
     const subject = typeof payload.id === "string" ? payload.id : typeof payload.ticket_id === "string" ? payload.ticket_id : "the operator";
     const opSignal = extraSignal ? AbortSignal.any([this.signal, extraSignal]) : this.signal;
@@ -1294,22 +1317,42 @@ export class Worker {
           signal: AbortSignal.any([opSignal, AbortSignal.timeout(mode.once ? 5000 : 15000)]),
         });
         if (!response.ok) {
-          if (response.status === 409 || mode.refuse) {
-            const text = await response.text();
+          const terminal = ![408, 429].includes(response.status) && response.status < 500;
+          let detail = "";
+          if (response.status === 409 || mode.refuse || mode.finish === "shutdown" || (mode.finish && terminal)) {
+            // A broken response body must not turn an already-known terminal finish refusal into a retry.
+            const text = mode.finish === "normal" && response.status !== 409
+              ? await response.text().catch(() => "") : await response.text();
             const error = brokerError(text);
             if (response.status === 409 && error.includes(PINNED)) {
-              this.endSession("pinned", error);
-              throw new RequestError(409, `Broker returned HTTP 409: ${error}`);
+              detail = mode.finish ? redactBrokerBody(text, this.options.key) : error;
+              this.endSession("pinned", detail);
+              throw new RequestError(409, `Broker returned HTTP 409: ${detail}`);
             }
             const refused = mode.refuse?.(response.status, text);
             if (refused) throw refused;
+            if (mode.finish) {
+              detail = redactBrokerBody(text, this.options.key);
+              if (response.status === 400 && continuationValidationError(error)) throw new FinishValidationError(detail);
+            }
+          } else if (mode.finish) {
+            // The response can be read within the fetch timeout while production's retry backoff runs.
+            void response.text().then(text => {
+              const body = redactBrokerBody(text, this.options.key);
+              if (body && !opSignal.aborted) report(`${tool} for ${subject}: Broker returned HTTP ${response.status}: ${body}`);
+            }, () => {});
           } else {
             await response.body?.cancel();
           }
-          if (![408, 429].includes(response.status) && response.status < 500) {
-            throw new RequestError(response.status, `Broker returned HTTP ${response.status}`);
+          const message = `Broker returned HTTP ${response.status}${detail ? `: ${detail}` : ""}`;
+          if (terminal || mode.finish === "shutdown") {
+            throw new RequestError(response.status, message);
           }
-          throw new Error(`Broker returned HTTP ${response.status}`);
+          throw new Error(message);
+        }
+        if (mode.finish === "shutdown") {
+          await response.body?.cancel();
+          return {};
         }
         const data: unknown = await response.json();
         if (!isObject(data)) throw new Error("Invalid broker response");
@@ -1501,39 +1544,28 @@ export class Worker {
     catch (error) { if (!this.signal.aborted) report(`Ticket ${id}: could not record session ${sessionId}: ${error instanceof Error ? error.message : "error"}`); }
   }
 
-  private async finish(id: string, status: "done" | "failed", result: string, job?: Job) {
+  private async finish(id: string, status: "done" | "failed", result: string, job?: Job, shutdownSignal?: AbortSignal) {
     const payload = { id, status, result: Array.from(result.trim()).slice(0, 12000).join("") };
     const extra = this.continueFields(job);
+    const send = (body: Record<string, unknown>) => this.operation("finish_task", body, shutdownSignal,
+      shutdownSignal ? { once: true, finish: "shutdown" } : { finish: "normal" });
     try {
-      await this.operation("finish_task", { ...payload, ...extra });
+      await send({ ...payload, ...extra });
     } catch (error) {
-      // A broker that refuses the continue fields (not a pin or an ended session) must not leave the ticket running.
-      if (!(error instanceof RequestError) || error.status === 409 || !Object.keys(extra).length) throw error;
-      report(`Ticket ${id}: finish_task with continued was refused (HTTP ${error.status}); reporting it without`);
-      await this.operation("finish_task", payload);
+      if (!(error instanceof FinishValidationError) || !job?.continued) throw error;
+      report(`Ticket ${id}: finish_task with continued was refused (HTTP ${error.status}): ${error.detail}; retrying without continuation fields`);
+      await send(payload);
     }
-    report(`Reported ticket ${id} as ${status}`);
+    report(`Reported ticket ${id} as ${status}${shutdownSignal ? " (worker stopped)" : ""}`);
   }
 
   /** Best-effort finish_task during clean shutdown (bounded to 5 s so shutdown cannot stall). */
   private async finishForShutdown(id: string, job?: Job) {
     if (this.ended) return;
     try {
-      const response = await fetch(new URL("v1/tools/finish_task", this.options.broker), {
-        method: "POST", headers: { ...this.headers(this.options.key), "content-type": "application/json" },
-        body: JSON.stringify({ id, status: "failed", result: "worker stopped", ...this.continueFields(job) }), redirect: "error",
-        unix: this.options.socket, signal: AbortSignal.timeout(SHUTDOWN_GRACE_MS),
-      });
-      if (response.ok) {
-        await response.body?.cancel();
-        report(`Reported ticket ${id} as failed (worker stopped)`);
-      } else {
-        const error = brokerError(await response.text());
-        if (response.status === 409 && error.includes(PINNED)) this.endSession("pinned", error);
-        else report(`Could not report ticket ${id} failed on shutdown: HTTP ${response.status}: ${error}`);
-      }
+      await this.finish(id, "failed", "worker stopped", job, AbortSignal.timeout(SHUTDOWN_GRACE_MS));
     } catch (error) {
-      report(`Could not report ticket ${id} failed on shutdown: ${error instanceof Error ? error.message : "error"}`);
+      if (!this.ended) report(`Could not report ticket ${id} failed on shutdown: ${error instanceof Error ? error.message : "error"}`);
     }
   }
 
@@ -1661,6 +1693,7 @@ export class Worker {
         current = job;
         if (this.idleChatRun) await this.idleChatRun;
         let result: Result | undefined;
+        let recording: Promise<void> | undefined;
         if (job.stopping || this.stopping) {
           // Shutdown arrived while waiting for an idle chat prompt to finish.
         } else if (!await this.session.whenReady(this.options.rpcTimeout)) {
@@ -1668,8 +1701,9 @@ export class Worker {
             result = { status: "failed", result: `${this.label} is not ready (${this.session.lastError}). The ticket was not started.` };
           }
         } else if (!job.stop && !job.stopping && !job.ended) {
+          const startedAt = job.deadline - this.options.timeout * 1000;
           if (askEnabled(this.options)) {
-            job.ask = await this.openAsk(id, job.deadline - this.options.timeout * 1000);
+            job.ask = await this.openAsk(id, cont ? undefined : startedAt);
             // A waiting ask_master call ends at the ticket's deadline (the prompt is cancelled then).
             if (job.ask) askTimer = setTimeout(() => job.ask?.bridge.endJob(), Math.max(0, job.deadline - Date.now()));
           }
@@ -1688,7 +1722,7 @@ export class Worker {
             } else {
               ({ sessionId: ticketSessionId } = await this.session.newSession(mcpServers));
             }
-            await this.recordSession(id, ticketSessionId);
+            recording = this.recordSession(id, ticketSessionId);
           } catch (error) {
             if (!job.stopping && !this.stopping) {
               const message = error instanceof Error ? error.message : "could not start session";
@@ -1698,6 +1732,8 @@ export class Worker {
           if (ticketSessionId && !job.stop && !job.stopping && !job.ended) {
             job.sessionId = ticketSessionId;
             job.started = true;
+            // A continued session gets new relay credentials during load, but replay is outside its new turn.
+            if (cont && Date.now() < job.deadline) job.ask?.bridge.startJob({ ticketId: id, timeoutSeconds: this.options.timeout, startedAt });
             report(`Running ticket ${id} in ${this.label} session ${ticketSessionId}`);
             result = await this.runPrompt(job, ticketSessionId, ticketPrompt(id, claim.body, cont, resumed), id);
             // Operator messages and master's late answers that came during the prompt: the next prompts of the
@@ -1722,6 +1758,8 @@ export class Worker {
         for (const item of undelivered) if (item.kind === "answer") item.sent(false);
         clearTimeout(askTimer);
         await this.closeAsk(job);
+        // Keep the broker's record ordered before finish without spending any prompt time on it.
+        await recording;
         if (job.ended) {
           report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
         } else if (job.stopping || this.stopping) {
@@ -1782,16 +1820,16 @@ export class Worker {
     } });
 
   /**
-   * The ticket session's ask bridge, listening and running the ticket (its ID, timeout and start). When it cannot
+   * The ticket session's ask bridge, listening and, if startedAt is supplied, running the ticket. When it cannot
    * be set up, the session runs without ask_master (logged): the tool is an aid, not a requirement.
    */
-  private async openAsk(ticket: string, startedAt: number): Promise<Ask | undefined> {
+  private async openAsk(ticket: string, startedAt?: number): Promise<Ask | undefined> {
     let bridge: AskBridge | undefined;
     this.desk.begin(ticket);
     try {
       bridge = new AskBridge({ stateDir: resolve(this.options.stateDir), session: randomBytes(8).toString("hex"), ...this.desk.callbacks });
       await bridge.listen();
-      bridge.startJob({ ticketId: ticket, timeoutSeconds: this.options.timeout, startedAt });
+      if (startedAt !== undefined) bridge.startJob({ ticketId: ticket, timeoutSeconds: this.options.timeout, startedAt });
       return { bridge, closed: false };
     } catch (error) {
       report(`Ticket ${ticket}: ask_master is not available in this session: ${error instanceof Error ? error.message : "error"}`);

@@ -8,6 +8,7 @@
 //   slow        - like quick after $FAKE_ACP_SLOW_MS (default 800 ms)
 //   permission  - asks session/request_permission first, then answers "Permission <optionId>"
 //   hold        - runs until session/cancel, then stopReason "cancelled"
+//                 with canceltrail, exercise late output and relay calls on the next load and prompt
 //   quiethold   - like hold without its "Holding" chunk: no session/update at all before "cancelled"
 //   never       - never answers and ignores session/cancel
 //   quota       - JSON-RPC error 429 "... RESOURCE_EXHAUSTED ... quota ..."
@@ -51,6 +52,7 @@ import { createConnection } from "node:net";
 import { appendFileSync, existsSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { AGY_PROMPT_RESPONSE } from "./fake-token-frames";
+import { handleMessage } from "../ask-relay";
 
 const log = process.env.FAKE_ACP_LOG!;
 const store = log + ".sessions";
@@ -126,6 +128,20 @@ const waiting = new Map<number, (result: any) => void>();
 const running = new Map<string, { cancel: () => void }>();
 /** session/new's mcpServers, per session. */
 const mcpServers = new Map<string, any[]>();
+const cancelledRelays = new Map<string, { socket: string; nonce: string }>();
+
+function relayOf(sessionId: string) {
+  const server = mcpServers.get(sessionId)?.find(entry => entry?.name === "ticket");
+  const socket = server?.env?.find((entry: { name: string }) => entry.name === "TICKET_ASK_SOCKET")?.value;
+  const nonce = server?.env?.find((entry: { name: string }) => entry.name === "TICKET_ASK_NONCE")?.value;
+  return typeof socket === "string" && typeof nonce === "string" ? { socket, nonce } : undefined;
+}
+
+async function lateRelay(bridge: { socket: string; nonce: string }, phase: "load" | "follow-up") {
+  const response = await handleMessage(bridge, { jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "ask_master", arguments: { question: "Late question from the cancelled prompt", wait_seconds: 0 } } });
+  note("late-relay", { phase, refused: (response as { result?: { isError?: boolean } })?.result?.isError === true });
+}
 
 function note(method: string, params: unknown) {
   appendFileSync(log, JSON.stringify({ pid, pidns, instance, method, params, args }) + "\n");
@@ -171,6 +187,11 @@ async function prompt(id: unknown, params: any) {
   save(sessionId, text);
   // Goal 15: a continued ticket's prompt starts with the follow-up line or the previous result's preamble.
   const ticket = /^(?:Follow-up ticket [^\n]*\n\n|This ticket continues ticket [^\n]*\n\n(`{3,})\n[\s\S]*?\n\1\n\n)?Ticket (\S+)/.exec(text)?.[2] ?? "chat";
+  const oldRelay = cancelledRelays.get(sessionId);
+  if (oldRelay) {
+    cancelledRelays.delete(sessionId);
+    await lateRelay(oldRelay, "follow-up");
+  }
   const has = (word: string) => new RegExp(`\\b${word}\\b`).test(text);
   const promptUsage = process.env.FAKE_ACP_NO_TOKEN_USAGE === "1" ? undefined
     : process.env.FAKE_ACP_AGY_TOKENS === "1" ? AGY_PROMPT_RESPONSE.result.usage : usage;
@@ -219,6 +240,11 @@ async function prompt(id: unknown, params: any) {
     if (has("hold")) chunk(sessionId, "Holding");
     await new Promise<void>(resolve => running.set(sessionId, { cancel: resolve }));
     running.delete(sessionId);
+    if (has("canceltrail")) {
+      const relay = relayOf(sessionId);
+      if (relay) cancelledRelays.set(sessionId, relay);
+      chunk(sessionId, "Late output before cancellation completed");
+    }
     return reply(id, { stopReason: "cancelled" });
   }
   if (has("permission")) {
@@ -312,7 +338,7 @@ async function askMaster(id: unknown, sessionId: string, ticket: string, text: s
   }
 }
 
-createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line => {
+createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", async line => {
   if (!line.trim()) return;
   const message = JSON.parse(line);
   if (message.method === undefined) {
@@ -345,6 +371,11 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line =
       // Like session/new: the loaded session runs the MCP servers of this request (the log has them as params too).
       mcpServers.set(String(params.sessionId), Array.isArray(params?.mcpServers) ? params.mcpServers : []);
       const state = stateOf(String(params.sessionId));
+      if (cancelledRelays.has(params.sessionId)) {
+        chunk(params.sessionId, "Late output during session load");
+        const relay = relayOf(params.sessionId);
+        if (relay) await lateRelay(relay, "load");
+      }
       // Gemini replays the history as session/update notifications before it answers.
       for (const text of saved.messages) update(params.sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text } });
       chunk(params.sessionId, "(history)");
