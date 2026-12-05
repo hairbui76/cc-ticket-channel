@@ -102,6 +102,17 @@ Queued tickets replay on reconnect. If the adapter stops after claiming a ticket
 
 [Codex App Server protocol](https://developers.openai.com/codex/app-server)
 
+### Session containment (Goal 14)
+
+On Linux the Codex App Server runs inside a bubblewrap pid namespace: `setpriv --pdeathsig KILL -- /usr/bin/bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc -- codex app-server --listen stdio://`. Background processes that a session detaches (`setsid`, `nohup`, a double fork) stay inside the namespace, so a **Stop** or a ticket **timeout** kills them with the rest of the session's tree, and they die with the agent or the worker. Design and evidence: [docs/design/g13-session-containment.md](docs/design/g13-session-containment.md).
+
+- **What it does not do.** It masks no files: the session sees the same filesystem, network and credentials as before (`--dev-bind / /`). It is not a security boundary.
+- **When cleanup runs.** On Stop and on timeout only. After a normal ticket end, a detached process stays alive until the agent restarts, as before.
+- **`sudo` and setuid programs do not work inside**, because the session runs with no-new-privileges. The owner accepted this. The systemd units already set `NoNewPrivileges=yes`.
+- **Exit 5.** At start the worker runs a preflight (a new pid namespace, and a detached canary that must die with the wrapper). If bwrap is missing, its AppArmor profile is absent, or the check fails, the worker logs the reason and exits 5. The unit does not restart on 5. The worker never falls back to an uncontained agent.
+- **Emergency switch.** `TICKET_SESSION_CONTAINMENT=off` (in the actor's env file) or `--no-containment` runs the agent uncontained. The worker logs `WARNING: session containment is off ...` at start and posts it once to the dashboard chat. Remove the switch to contain again.
+- **Residual escapes.** A deliberate escape still works through the user manager (`systemd-run --user` over D-Bus) or `ssh localhost`. `crontab` and `at` are blocked by no-new-privileges.
+
 ## Run an ACP agent worker (Antigravity or Gemini CLI)
 
 An ACP agent worker runs tickets with an agent that speaks the Agent Client Protocol over stdio. **The owner uses Google's Antigravity CLI (`agy`)**, the default profile. Gemini CLI with an API key is the alternative profile. The broker sees it as a Gemini worker either way: client `gemini-worker`, session kind `gemini`, usage source `gemini`.
@@ -176,6 +187,10 @@ Without a live switch the change is reported as applying on restart. The Gemini 
 - whether `session/set_model` exists;
 - the `agy models` output format;
 - the quota error text of a prompt.
+
+### Session containment (Goal 14)
+
+The ACP agent (`agy acp ...` or `gemini --acp ...`) is wrapped the same way, with the same exit 5, switch and limits: see [Session containment](#session-containment-goal-14) under the Codex worker. The wrapper's agent argv is `agy acp --dangerously-skip-permissions --disable-telemetry`.
 
 ## Run a Claude worker (headless, one session per ticket)
 

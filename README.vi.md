@@ -94,6 +94,17 @@ Worker ở xa đặt `TICKET_BROKER=https://tickets.example.com`. Có thể dùn
 
 **ask_master và tier.** Như mọi adapter, worker Codex cho agent của nó tool `ask_master` (một dynamic tool qua `experimentalApi`, dự phòng bằng relay MCP; xem [docs/ask-master.md](docs/ask-master.md#the-worker-adapters), tiếng Anh), và chạy `tier` của ticket theo bảng tier Codex của người vận hành ([Mức model](#cài-plugin-claude-code)).
 
+### Giam giữ phiên (Goal 14)
+
+Trên Linux, App Server của Codex chạy trong một pid namespace của bubblewrap: `setpriv --pdeathsig KILL -- /usr/bin/bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc -- codex app-server --listen stdio://`. Tiến trình nền mà phiên tách ra (`setsid`, `nohup`, double fork) vẫn nằm trong namespace, nên **Stop** hoặc **timeout** của ticket sẽ diệt chúng cùng cả cây tiến trình của phiên, và chúng chết cùng agent hoặc worker. Thiết kế và bằng chứng (tiếng Anh): [docs/design/g13-session-containment.md](docs/design/g13-session-containment.md).
+
+- **Không làm gì.** Không che file nào: phiên thấy cùng hệ thống file, mạng và thông tin đăng nhập như trước (`--dev-bind / /`). Đây không phải ranh giới bảo mật.
+- **Khi nào dọn dẹp.** Chỉ khi Stop và khi timeout. Sau khi ticket kết thúc bình thường, tiến trình đã tách ra vẫn sống cho đến khi agent khởi động lại, như trước.
+- **`sudo` và chương trình setuid không dùng được bên trong**, vì phiên chạy với no-new-privileges. Chủ sở hữu đã chấp nhận. Các unit systemd đã đặt `NoNewPrivileges=yes`.
+- **Mã thoát 5.** Khi khởi động, worker chạy preflight (pid namespace mới, và một canary tách rời phải chết cùng wrapper). Nếu thiếu bwrap, thiếu profile AppArmor của nó, hoặc kiểm tra thất bại, worker ghi lý do và thoát với mã 5. Unit không khởi động lại khi gặp mã 5. Worker không bao giờ quay về agent không giam giữ.
+- **Công tắc khẩn cấp.** `TICKET_SESSION_CONTAINMENT=off` (trong file env của actor) hoặc `--no-containment` chạy agent không giam giữ. Worker ghi `WARNING: session containment is off ...` khi khởi động và gửi một lần vào chat dashboard. Gỡ công tắc để giam giữ lại.
+- **Đường thoát còn lại.** Vẫn có thể thoát có chủ ý qua user manager (`systemd-run --user` qua D-Bus) hoặc `ssh localhost`. `crontab` và `at` bị no-new-privileges chặn.
+
 ## Chạy worker agent ACP (Antigravity hoặc Gemini CLI)
 
 Worker agent ACP chạy ticket bằng một agent nói Agent Client Protocol qua stdio. **Chủ sở hữu dùng Antigravity CLI của Google (`agy`)**, là profile mặc định. Gemini CLI với API key là profile thay thế. Với broker, worker luôn là worker Gemini: client `gemini-worker`, loại phiên `gemini`, nguồn mức dùng `gemini`.
@@ -155,6 +166,10 @@ Nếu không đổi ngay được, thay đổi được báo là có hiệu lự
 - có `session/set_model` không;
 - định dạng đầu ra của `agy models`;
 - nội dung lỗi quota của prompt.
+
+### Giam giữ phiên (Goal 14)
+
+Agent ACP (`agy acp ...` hoặc `gemini --acp ...`) được bọc theo cách tương tự, cùng mã thoát 5, công tắc và giới hạn: xem [Giam giữ phiên](#giam-giữ-phiên-goal-14) ở phần worker Codex. Argv của agent trong wrapper là `agy acp --dangerously-skip-permissions --disable-telemetry`.
 
 ## Chạy worker Claude (headless, mỗi ticket một phiên)
 

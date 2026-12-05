@@ -395,6 +395,41 @@ empty), so there is nothing to copy and no `daemon-reload`. Do the steps in this
    - only if the data itself must go back, restore the `pg_dump -Fc` backup (it loses every ticket and
      event since the backup).
 
+## Goal 14 deploy order (session containment) — DRAFT
+
+Goal 14 runs the Codex App Server and the agy/Gemini ACP agent in a bubblewrap pid namespace
+(`ts/session-pidns.ts`, [design](../../docs/design/g13-session-containment.md), README
+[Session containment](../../README.md#session-containment-goal-14)). Two unit templates changed
+(`ticket-codex@.service`, `ticket-gemini@.service`): `RestartPreventExitStatus=3 4 5` and
+`Environment=... TICKET_SESSION_CONTAINMENT=on`. No migration, no broker change, no new
+dependency beyond `/usr/bin/bwrap` with its AppArmor profile (the Claude workers already need both) and
+`setpriv`. **If Goal 13 is not deployed yet, follow the Goal 13 deploy order first.** The rollout is
+staged by the operator (op 303):
+
+1. **Runtime and units.** On each worker VM update `~/ctc-runtime` to the Goal 14 commit and run
+   `bun install --frozen-lockfile`. Copy `deploy/systemd/ticket-codex@.service` and
+   `ticket-gemini@.service` to `~/.config/systemd/user/`, then `systemctl --user daemon-reload`. Nothing
+   restarts yet.
+2. **Restart `worker1-codex` and `worker1-gemini` only, while they are idle.**
+   `systemctl --user restart ticket-codex@worker1-codex ticket-gemini@worker1-gemini`. In
+   `journalctl --user -u ticket-codex@worker1-codex -n 30` the start log shows
+   `Session containment: on (/usr/bin/bwrap pid namespace)`. Exit 5 means the preflight failed: the
+   journal line before it names the reason (missing bwrap, no AppArmor profile, no new pid namespace,
+   a canary that survived). The unit does not restart on 5.
+3. **Real binaries in the wrapper** (the operator, as `ubuntu`, with the real logins; steps in
+   [deploy/staging/README.md](../staging/README.md#session-containment-real-binary-check)). Run `codex app-server`
+   `initialize` and `thread/start`, and agy ACP `initialize`, each through the exact wrapper argv.
+4. **One no-op post-check ticket on each worker.** The ticket starts a detached `setsid sleep 300 &` and
+   then waits about 3 minutes. The operator presses **Stop** and confirms with
+   `ps -eo pid,ppid,cmd | grep '[s]leep 300'` that the sleep is gone. Repeat with a short ticket timeout
+   (`--timeout 60`) in place of Stop: the sleep must be gone after the timeout too. A sleep left
+   after a normal ticket end is expected (cleanup runs on Stop and timeout only).
+5. **Then `worker2-codex` and `master-codex`**, the same restart and start-log check.
+6. **If a unit misbehaves.** Put `TICKET_SESSION_CONTAINMENT=off` in its env file
+   (`~/.config/ticket-channel/<actor>.env`; it overrides the unit's `Environment=`) and restart it. The
+   worker logs a warning and posts it once to the dashboard chat. Then we fix forward. **Rollback:** the
+   Goal 13 unit templates and runtime (`~/ctc-runtime` at the Goal 13 commit), `daemon-reload`, restart.
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every
