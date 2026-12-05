@@ -11,6 +11,7 @@ import { EFFORTS, resolveAlias } from "./model-tiers";
 import { ProcTree } from "./proc-tree";
 import { containedArgv, DEFAULT_BWRAP, type ContainmentSwitch } from "./session-pidns";
 import { tokenModel, type TokenEvent } from "./token-queue";
+import { SELF_REVIEW_POLICY } from "./worker-policy";
 
 type Process = ChildProcessByStdio<Writable, Readable, null>;
 /**
@@ -99,7 +100,7 @@ const DEVELOPER_INSTRUCTIONS = "Handle each broker ticket in the assigned worksp
   + "Answer idle operator chat as conversation. Keep changes scoped to the current ticket. If blocked or clarification is needed, "
   + "start your final answer with BLOCKED: and explain why. Report changes and verification in your final answer. "
   + "Input that arrives during a turn comes from the authenticated human operator: act on it within the ticket "
-  + "and your normal permissions.";
+  + "and your normal permissions. " + SELF_REVIEW_POLICY;
 /** Compact before the next ticket once the last request used this share of the context window. */
 const COMPACT_AT = 0.8;
 // The replay comes immediately after resume, but can arrive in a separate stdout read.

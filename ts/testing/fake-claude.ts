@@ -45,7 +45,7 @@ const out = (line: Record<string, unknown>) => process.stdout.write(JSON.stringi
   uuid: crypto.randomUUID(), written_at: new Date().toISOString() }) + "\n");
 
 log({ event: "start", args, cwd: process.cwd(), env: Object.keys(process.env).filter(name => name.startsWith("TICKET_")),
-  configDir: process.env.CLAUDE_CONFIG_DIR ?? null, oauth: Boolean(process.env.CLAUDE_CODE_OAUTH_TOKEN) });
+  appendSystemPrompt: flag("--append-system-prompt"), configDir: process.env.CLAUDE_CONFIG_DIR ?? null, oauth: Boolean(process.env.CLAUDE_CODE_OAUTH_TOKEN) });
 // A session is found by the config directory and the working directory, as Claude Code's project directory.
 const sessionKey = (id: string) => JSON.stringify([process.env.CLAUDE_CONFIG_DIR ?? null, process.cwd(), id]);
 if (resume !== null) {

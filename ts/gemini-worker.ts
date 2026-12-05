@@ -44,6 +44,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import WebSocket from "ws";
+import { SELF_REVIEW_POLICY } from "./worker-policy";
 import { AskBridge, AskDesk, AskRefused, askRefusal } from "./ask-bridge";
 import { AcpConnection, AcpError, AcpExited, ACP_PROTOCOL_VERSION, METHOD_NOT_FOUND } from "./acp-client";
 import { accountLabel, fileAccount } from "./account";
@@ -134,7 +135,7 @@ const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const INSTRUCTIONS = "This is a ticket from the broker; you run unattended in this workspace. Keep your changes "
   + "scoped to the ticket. If you are blocked or need clarification, start your final answer with BLOCKED: and "
   + "explain why. Report your changes and how you verified them in your final answer. Messages from the "
-  + "authenticated human operator may follow as later prompts about this ticket.";
+  + "authenticated human operator may follow as later prompts about this ticket. " + SELF_REVIEW_POLICY;
 
 // ---- Goal 15 continue_of: what claim_task's run.continue says about the ticket this one continues ----
 /** The session id a broker records for a ticket (set_session); an agent's own session ids are a subset of it. */

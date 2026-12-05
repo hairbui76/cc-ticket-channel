@@ -1,6 +1,7 @@
 // Goal 15 (continue_of), the pure and process pieces of ts/claude-headless.ts: the --resume argv, run.continue,
 // the two prompts, and watchResume against the fake `claude` (ts/testing/fake-claude.ts) with --resume.
 import { afterEach, describe, expect, test } from "bun:test";
+import { SELF_REVIEW_POLICY } from "./worker-policy";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ClaudeProcess, agentsJson, continueOf, freshContinuePrompt, headlessArgs, resumedPrompt, watchResume } from "./claude-headless";
@@ -11,10 +12,18 @@ const cleanup: (() => unknown)[] = [];
 afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
 
 describe("continue_of argv and prompts", () => {
-  test("a ticket without continue: the production argv, byte for byte", () => {
+  test("a ticket without continue: the production argv plus --append-system-prompt", () => {
     expect(headlessArgs({ sessionId: "s-1", model: null, effort: null, mcpConfig: "{}" })).toEqual(["-p", "--input-format", "stream-json",
       "--output-format", "stream-json", "--verbose", "--session-id", "s-1", "--dangerously-skip-permissions", "--agents", agentsJson(),
-      "--mcp-config", "{}", "--strict-mcp-config"]);
+      "--append-system-prompt", SELF_REVIEW_POLICY, "--mcp-config", "{}", "--strict-mcp-config"]);
+  });
+
+  test("every session, fresh or resumed, carries the policy as one --append-system-prompt argument", () => {
+    for (const resume of [undefined, "0b7c-resumed"]) {
+      const args = headlessArgs({ sessionId: "s-1", model: null, effort: null, resume });
+      expect(args.filter(arg => arg === "--append-system-prompt")).toHaveLength(1);
+      expect(args[args.indexOf("--append-system-prompt") + 1]).toBe(SELF_REVIEW_POLICY);
+    }
   });
 
   test("resume: --resume <session> in place of --session-id, never --fork-session; an ID that could read as a flag is refused", () => {
@@ -74,6 +83,15 @@ describe("watchResume against the fake claude", () => {
     return { dir, log, run, logged };
   }
   const base = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"];
+
+  test("the fake claude records the appended system prompt", async () => {
+    const { run, logged } = setup();
+    const process = run(headlessArgs({ sessionId: "11111111-2222-4333-8444-555555555555", model: null, effort: null }));
+    process.send("hello");
+    process.endInput();
+    await process.exited;
+    expect(logged()[0].appendSystemPrompt).toBe(SELF_REVIEW_POLICY);
+  }, 20000);
 
   test("a known session resumes (null), keeps its ID in the init line; an unknown one exits 1 with no output", async () => {
     const { run, logged } = setup();
