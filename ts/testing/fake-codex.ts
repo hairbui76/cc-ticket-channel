@@ -53,6 +53,9 @@ const run = `${pid}-${randomBytes(3).toString("hex")}`;
 let turns = 0;
 let threadStarts = 0;
 let thread = "";
+const subscribed = new Set<string>();
+let resumed = "";
+const resumeError = process.env.FAKE_CODEX_RESUME_ERROR;
 let running: { id: string; ticket: string; body: string } | undefined;
 let mcpServer: { command: string; args: string[]; env: Record<string, string> } | undefined;
 const refuse = process.env.FAKE_CODEX_REFUSE ?? "";
@@ -156,35 +159,50 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       note("agent/config", { role, toml: readFileSync(config_file, "utf8") });
     }
     for (const field of tokenFields) cumulative[field] = 0;
+    subscribed.add(thread);
     if (!params.ephemeral) appendFileSync(threads, thread + "\n");
     reply({ thread: { id: thread }, model: baseSlug, reasoningEffort: configuredEffort ?? "medium", modelProvider: "openai" });
   } else if (method === "thread/resume") {
+    if (resumeError === "timeout") continue;
     const known = existsSync(threads) && readFileSync(threads, "utf8").split("\n").includes(params.threadId);
     if (!known) fail(`no rollout found for thread id ${params.threadId}`);
     else {
-      thread = params.threadId;
+      thread = resumed = params.threadId;
+      subscribed.add(thread);
       reply({ thread: { id: thread }, model: baseSlug, reasoningEffort: configuredEffort ?? "medium", modelProvider: "openai" });
+      if (process.env.FAKE_CODEX_RESUME_CONTEXT && !params.excludeTurns) {
+        const snapshot = { method: "thread/tokenUsage/updated", params: { threadId: thread, turnId: "prior-turn",
+          tokenUsage: { last: { totalTokens: Number(process.env.FAKE_CODEX_RESUME_CONTEXT) }, modelContextWindow: 100_000 } } };
+        setTimeout(() => send(snapshot), 20);
+      }
       if (tokenSamples && !params.excludeTurns) {
         cumulative = { ...special.total };
         tokenUpdate("prior-turn", special.last, false);
       }
     }
   } else if (method === "thread/unsubscribe") {
+    subscribed.delete(params.threadId);
     if (thread === params.threadId) thread = "";
     reply({ status: "unsubscribed" });
   } else if (method === "turn/start") {
-    if (params.threadId !== thread) { fail("unknown thread"); continue; }
+    if (!subscribed.has(params.threadId)) { fail("unknown thread"); continue; }
+    thread = params.threadId;
+    if (thread === resumed && resumeError === "start context") { fail("context length exceeded"); continue; }
     const text: string = params.input[0].text;
-    const assignment = /^Ticket ([^\n]+)\n\n([\s\S]*)$/.exec(text);
-    const ticket = assignment?.[1] ?? "chat";
-    const body = assignment?.[2] ?? (text + " quick");
+    const assignment = /^(?:Ticket ([^\n]+)|Follow-up ticket ([^\n]+) \(continues [^\n]+\):)\n\n([\s\S]*)$/.exec(text);
+    const ticket = assignment?.[1] ?? assignment?.[2] ?? "chat";
+    const body = assignment?.[3] ?? (text + " quick");
     if (body.includes("failstart")) { fail("turn/start refused: another turn is still active"); continue; }
     const turn = { id: `turn-${++turns}-${run}`, ticket, body };
     const begin = () => {
       running = turn;
       reply({ turn: { id: turn.id, status: "inProgress", items: [] } });
       send({ method: "turn/started", params: { threadId: thread, turn: { id: turn.id, status: "inProgress", items: [] } } });
-      after(body);
+      if (thread === resumed && resumeError === "turn context") {
+        failTurn("The model cannot process this request", "contextWindowExceeded");
+      } else {
+        after(body);
+      }
     };
     if (body.includes("slowstart")) setTimeout(begin, startDelay);
     else begin();

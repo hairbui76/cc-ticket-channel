@@ -101,6 +101,8 @@ const DEVELOPER_INSTRUCTIONS = "Handle each broker ticket in the assigned worksp
   + "and your normal permissions.";
 /** Compact before the next ticket once the last request used this share of the context window. */
 const COMPACT_AT = 0.8;
+// The replay comes immediately after resume, but can arrive in a separate stdout read.
+const RESUME_USAGE_GRACE = 100;
 const INTERRUPT_GRACE = 60_000;
 const PROCESS_TERM_GRACE = 500;
 const MODEL_LIST_LIMIT = 100;
@@ -230,7 +232,7 @@ export function appServerArgv(options: Pick<SessionOptions, "command" | "contain
 }
 
 /**
- * One App Server per worker. Tickets get ephemeral threads by default and idle chat can reuse its
+ * One App Server per worker. Tickets get persisted threads by default and idle chat can reuse its
  * own thread. The process is never respawned: when it exits, `exited` resolves and every
  * pending call fails with AppServerExited.
  */
@@ -241,6 +243,9 @@ export class CodexSession {
   private turns = new Map<string, Turn>();
   private dead?: AppServerExited;
   private thread = "";
+  private parkedThread?: { id: string; model: ModelSelection; provider: string | null;
+    tokens: CodexTokenTotals; share: number };
+  private onResumeUsage?: () => void;
   private threadModel: ModelSelection = { model: null, effort: null };
   private configured: ModelSelection = { model: null, effort: null };
   private threadProvider: string | null = null;
@@ -406,11 +411,11 @@ export class CodexSession {
       developerInstructions: DEVELOPER_INSTRUCTIONS };
   }
 
-  private async openThread() {
+  private async openThread(ticket = false) {
     this.threadTokens = ZERO_CODEX_TOKENS;
     this.contextShare = 0;
     const start = () => this.call("thread/start", {
-      ...this.threadSettings(), ...(this.options.reuseThread ? {} : { ephemeral: true }),
+      ...this.threadSettings(), ...(this.options.reuseThread ? {} : { ephemeral: !ticket }),
       ...(this.askPathValue === "dynamicTools" ? { dynamicTools: this.options.tools!.specs } : {}),
     });
     let result: RpcMessage;
@@ -424,13 +429,68 @@ export class CodexSession {
     this.log(`Started Codex thread ${this.thread}`);
   }
 
-  /** Release a finished ephemeral thread without touching a newer thread or any persistent rollout. */
-  async dropThread(thread = this.thread) {
-    if (!thread || thread !== this.thread || this.options.reuseThread || this.active) return;
+  /** Leave the worker-wide reuse thread subscribed while a continuation selects its own thread. */
+  async withContinuation<T>(run: () => Promise<T>): Promise<T> {
+    if (!this.options.reuseThread) return run();
+    const parked = { id: this.thread, model: this.threadModel, provider: this.threadProvider,
+      tokens: this.threadTokens, share: this.contextShare };
+    this.parkedThread = parked;
+    this.clearThread();
+    try { return await run(); }
+    finally {
+      if (!this.closing) await this.dropThread();
+      this.thread = parked.id;
+      this.threadModel = parked.model;
+      this.threadProvider = parked.provider;
+      this.threadTokens = parked.tokens;
+      this.contextShare = parked.share;
+      this.parkedThread = undefined;
+    }
+  }
+
+  /** Subscribe to a ticket rollout and accept its replayed token snapshot. */
+  async resumeTicket(threadId: string): Promise<boolean> {
+    await this.dropThread();
+    this.thread = threadId;
+    let sawUsage = false;
+    let receiveUsage: (() => void) | undefined;
+    this.onResumeUsage = () => {
+      sawUsage = true;
+      receiveUsage?.();
+    };
+    try {
+      const result = await this.call("thread/resume", { threadId, ...this.threadSettings(), excludeTurns: false });
+      if (object(result.thread).id !== threadId) throw new Error("Unexpected resumed thread ID");
+      this.recordThread(result);
+      this.recordContextShare(result.tokenUsage);
+      if (!sawUsage) {
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, Math.min(RESUME_USAGE_GRACE, this.rpcTimeout));
+          receiveUsage = () => { clearTimeout(timer); resolve(); };
+        });
+      }
+      if (this.dead) throw this.dead;
+      return this.contextShare < COMPACT_AT;
+    } catch (error) {
+      await this.dropThread();
+      throw error;
+    } finally {
+      this.onResumeUsage = undefined;
+    }
+  }
+
+  private clearThread() {
     this.thread = "";
     this.threadModel = { model: null, effort: null };
     this.contextShare = 0;
     this.threadTokens = ZERO_CODEX_TOKENS;
+  }
+
+  /** Unsubscribe from a thread while keeping its rollout on disk. */
+  async dropThread(thread = this.thread) {
+    if (!thread || thread !== this.thread || (this.options.reuseThread && this.parkedThread === undefined) || this.active) return;
+    this.clearThread();
+    if (thread === this.parkedThread?.id) return;
     try { await this.call("thread/unsubscribe", { threadId: thread }, Math.min(this.rpcTimeout, 5000)); }
     catch (error) {
       if (!this.dead && !this.closing) this.log(`Could not unsubscribe Codex thread ${thread}: ${String(error)}`);
@@ -553,6 +613,16 @@ export class CodexSession {
     return turn;
   }
 
+  private recordContextShare(usage: unknown) {
+    if (!isObject(usage)) return;
+    const { last, modelContextWindow } = usage;
+    if (isObject(last) && typeof last.totalTokens === "number" && Number.isFinite(last.totalTokens) && last.totalTokens >= 0
+        && typeof modelContextWindow === "number" && Number.isFinite(modelContextWindow) && modelContextWindow > 0) {
+      this.contextShare = last.totalTokens / modelContextWindow;
+      this.onResumeUsage?.();
+    }
+  }
+
   private handle(line: string) {
     let message: unknown;
     try { message = JSON.parse(line); } catch { return; }
@@ -608,12 +678,8 @@ export class CodexSession {
       turn.completed = params.turn;
       turn.done?.();
     } else if (method === "thread/tokenUsage/updated" && isObject(params.tokenUsage)) {
-      const { last, total, modelContextWindow } = params.tokenUsage;
-      if (isObject(last) && typeof last.totalTokens === "number"
-          && typeof modelContextWindow === "number" && modelContextWindow > 0) {
-        this.contextShare = last.totalTokens / modelContextWindow;
-      }
-      const snapshot = codexTokenTotals(total);
+      this.recordContextShare(params.tokenUsage);
+      const snapshot = codexTokenTotals(params.tokenUsage.total);
       if (snapshot) {
         const previous = this.threadTokens;
         this.threadTokens = snapshot;
@@ -690,11 +756,13 @@ export class CodexSession {
   }
 
   /** Start a ticket or an idle chat turn. Null tickets use the separate chat context. */
-  async startTurn(ticket: string | null, body: string, cwd: string, model?: ModelSelection, cancelled = () => false): Promise<string | null> {
+  async startTurn(ticket: string | null, body: string, cwd: string, model?: ModelSelection, cancelled = () => false,
+                  options?: { resumed?: boolean; onThread?: (thread: string) => Promise<void>; input?: string }): Promise<string | null> {
     if (this.active) throw new Error("A Codex turn is still running");
-    if (ticket !== null) await this.dropThread();
+    if (ticket !== null && !options?.resumed) await this.dropThread();
     if (cancelled()) return null;
-    if (!this.thread) await this.openThread();
+    if (!this.thread) await this.openThread(ticket !== null);
+    if (options?.onThread) await options.onThread(this.thread);
     if (cancelled()) {
       if (ticket !== null) await this.dropThread();
       return null;
@@ -705,7 +773,7 @@ export class CodexSession {
     try {
       turnId = id(object((await this.call("turn/start", {
         threadId: this.thread, cwd, ...turnSandbox(this.sandbox, cwd), ...model,
-        input: [{ type: "text", text: ticket === null ? body : `Ticket ${ticket}\n\n${body}`, text_elements: [] }],
+        input: [{ type: "text", text: options?.input ?? (ticket === null ? body : `Ticket ${ticket}\n\n${body}`), text_elements: [] }],
       })).turn).id);
       this.active = { turnId, ticket, selection: {
         model: model?.model ?? this.threadModel.model, effort: model?.effort ?? this.threadModel.effort,
@@ -713,7 +781,7 @@ export class CodexSession {
     } finally {
       this.startingTurn = false;
     }
-    if (this.options.reuseThread && !this.saved) {
+    if (this.options.reuseThread && this.parkedThread === undefined && !this.saved) {
       writeThreadId(this.options.threadFile, this.thread);
       this.saved = true;
     }
@@ -780,6 +848,10 @@ export class CodexSession {
       if ((timedOut || stop?.signal.aborted) && !this.closing) await this.tree.cleanDescendants(PROCESS_TERM_GRACE);
       this.active = undefined;
       this.turns.delete(turnId);
+      if (this.parkedThread?.id === this.thread) {
+        this.parkedThread.tokens = this.threadTokens;
+        this.parkedThread.share = this.contextShare;
+      }
       if (active.ticket !== null && !this.closing) await this.dropThread();
     }
   }

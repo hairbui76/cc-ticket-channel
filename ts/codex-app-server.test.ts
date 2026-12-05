@@ -101,6 +101,23 @@ async function session(env: Record<string, string> = {}, tools?: Partial<Session
   return { ...fake, codex, calls, logs };
 }
 
+test("reports the persistent ticket thread before sending the production-shaped turn", async () => {
+  const { codex, dir, requests } = await session();
+  let recorded = "";
+  await codex.startTurn("normal", "quick", dir, undefined, undefined, {
+    onThread: async thread => {
+      expect(requests("thread/start")[0].params.ephemeral).toBe(false);
+      expect(requests("turn/start")).toEqual([]);
+      recorded = thread;
+    },
+  });
+  expect(requests("turn/start")[0].params).toMatchObject({
+    threadId: recorded, cwd: dir, input: [{ type: "text", text: "Ticket normal\n\nquick", text_elements: [] }],
+  });
+  expect((await codex.finishTurn(10)).result).toBe("Done normal");
+  expect(requests("thread/unsubscribe").map(entry => entry.params.threadId)).toEqual([recorded]);
+}, 20000);
+
 describe("ask_master as App Server dynamic tools", () => {
   test("initializes with experimentalApi and registers ask_master and check_answer on thread/start", async () => {
     const { codex, dir, requests } = await session();
