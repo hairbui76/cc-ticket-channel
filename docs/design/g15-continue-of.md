@@ -59,21 +59,30 @@ that arrives after the check can miss the 80% fallback. A context-length error
 from the follow-up turn can still trigger a fresh attempt.
 
 The MCP relay (the fallback when dynamic tools are unavailable) carries no
-thread or turn ID. Since Goal 16, each continuation turn on that path gets its
-own ask bridge, with a fresh socket and nonce. The fresh path sends it with
-`thread/start`, and a same-thread resume sends it with `thread/resume`. A
-bridge serves only its own turn, and only once that turn is confirmed. A
-request from an earlier turn's relay is refused and not posted, even when it
-arrives after the follow-up's turn is confirmed. When a resume replaces a
-thread's bridge, the worker closes the old bridge. Codex 0.173 cold-resumes an
-idle thread with the new `mcp_servers`. It keeps the old relay only when the
-old turn is still running at `thread/resume` (the active-turn recovery). In
-that case the follow-up's own asks through the old relay are refused too. The
-follow-up still resumes. Plain tickets keep the session's relay. With
-`--reuse-thread`, the worker-wide thread stays subscribed, so Codex keeps its
-session relay. A follow-up of that thread therefore keeps the session bridge,
-and the old ambiguity remains in that mode. The worker keeps the bridges for
-the last 20 threads and closes older sockets.
+thread or turn ID. Since Goal 16, the fresh path gives each continuation turn
+on that path its own ask bridge, with a fresh socket and nonce, sent with
+`thread/start`. A same-thread resume gets its own bridge only when the worker
+knows that Codex 0.173 will reload the thread with the new `mcp_servers`. Codex
+reloads a thread that has no subscriber, is idle and has no active turn. The
+worker therefore requires that its `thread/unsubscribe` of the thread
+succeeded, that it knows of no running or unconfirmed turn of the thread, and
+that the `thread/resume` response shows no active turn. In that case a bridge
+serves only its own turn, and only once that turn is confirmed. A request from
+the earlier turn's relay is refused and not posted, even when it arrives after
+the follow-up's turn is confirmed. The worker closes the replaced bridge.
+
+In every other case, Codex keeps the old relay, and the follow-up keeps the
+thread's existing bridge, as before Goal 16. These cases include an old turn
+that was still active at the resume, a failed unsubscribe, and the parked
+`--reuse-thread` thread, which stays subscribed. The new bridge is closed
+unused. A delayed request from the previous turn that arrives after the
+follow-up's turn is confirmed can then be accepted as part of the follow-up.
+If Codex cannot finish shutting down the idle thread (a 10 s timeout), it also
+keeps the old relay, and that turn's asks are refused. The worker cannot
+observe this case. A fresh follow-up that is the first to find that dynamic
+tools are unsupported retries `thread/start` with the session's bridge, which
+plain tickets share. Plain tickets keep the session's relay. The worker keeps
+the bridges for the last 20 threads and closes older sockets.
 
 ## Security and limits
 

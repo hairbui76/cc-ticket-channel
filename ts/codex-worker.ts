@@ -204,10 +204,9 @@ class AskHub {
   }
 
   /**
-   * Each continuation turn on the MCP path gets its own bridge (a fresh socket and nonce), on a fresh thread
-   * (thread/start) and on a resumed one (thread/resume) alike, so a relay of an earlier turn cannot reach it. Codex
-   * 0.173 cold-resumes an idle thread with the new config.mcp_servers; it keeps the old relay only while the old turn
-   * is still running, and the follow-up's asks through it are then refused (the old bridge never gets a ticket).
+   * A continuation turn's own bridge (a fresh socket and nonce), so a relay of an earlier turn cannot reach it: on a
+   * fresh thread (thread/start), and on a resumed one when Codex reloads it with the new config.mcp_servers. The
+   * bridge is the thread's once record runs; unrecorded, it is closed.
    */
   async withTurnBridge<T>(run: (server: McpServerConfig, record: (thread: string) => void) => Promise<T>): Promise<T> {
     const bridge = await this.openBridge();
@@ -225,6 +224,12 @@ class AskHub {
       // A recorded bridge stays the thread's until a later turn replaces it or it is evicted.
       if (!recorded) await bridge.close();
     }
+  }
+
+  /** The thread's existing bridge (none: the session's), for a resume that keeps the thread's old relay. */
+  relayForThread(thread: string): McpServerConfig | undefined {
+    const bridge = this.threadBridges.get(thread);
+    return bridge && this.relayConfig(bridge);
   }
 
   /** Close a bridge no turn can be bound to any more; AskBridge.close bounds the time a relay can hold it open. */
@@ -718,19 +723,23 @@ class Worker {
     };
     if (!continuation) return run(body);
     // The MCP fallback: this turn's own relay (AskHub.withTurnBridge), never an earlier turn's.
-    // The parked --reuse-thread thread stays subscribed, so Codex keeps its session relay on a resume: binding a new
-    // bridge there would refuse every ask, so that thread keeps the session bridge (and its plain-ticket sharing).
-    const withBridge = <T>(go: (server?: McpServerConfig, record?: (thread: string) => void) => Promise<T>, thread?: string): Promise<T> =>
-      this.session.askPath === "mcp" && this.ask && (!thread || thread !== this.session.parkedThreadId) ? this.ask.withTurnBridge(go) : go();
+    const withBridge = <T>(go: (server?: McpServerConfig, record?: (thread: string) => void) => Promise<T>, own = true): Promise<T> =>
+      own && this.session.askPath === "mcp" && this.ask ? this.ask.withTurnBridge(go) : go();
     return this.session.withContinuation(async () => {
       let note = "no session";
       if (continuation.session && !cancelled()) {
         const session = continuation.session;
-        const resumed = await withBridge(async (server, record): Promise<{ outcome: Outcome | undefined } | { note: string }> => {
+        // Its own bridge only when Codex will reload the thread with the new relay (CodexSession.resumeReloads, and
+        // no old turn still active at the resume). Otherwise Codex keeps the old relay, so the follow-up keeps the
+        // thread's existing bridge (as before Goal 16: a late request of the old turn can then be posted under it).
+        const reloads = this.session.resumeReloads(session);
+        const resumed = await withBridge(async (server, ownRecord): Promise<{ outcome: Outcome | undefined } | { note: string }> => {
           let ready = false;
           let note = "resume failed";
+          let record: typeof ownRecord;
           try {
-            ready = await this.session.resumeTicket(session, server);
+            ready = await this.session.resumeTicket(session, server ?? this.ask?.relayForThread(session));
+            if (!this.session.resumeFoundActiveTurn) record = ownRecord;
             if (!ready) note = "context";
           } catch (error) {
             if (error instanceof AppServerExited) throw error;
@@ -750,7 +759,7 @@ class Worker {
           }
           job.started = false;
           return { note };
-        }, session);
+        }, reloads);
         if ("outcome" in resumed) return resumed.outcome;
         note = resumed.note;
       }

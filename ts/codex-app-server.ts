@@ -254,6 +254,10 @@ export class CodexSession {
   private runningTurns = new Map<string, string>();
   /** A start that timed out before announcing a turn can still reach the runtime after an idle resume snapshot. */
   private unconfirmedStarts = new Set<string>();
+  /** Threads this connection may still be subscribed to: started or resumed, and no successful thread/unsubscribe since. */
+  private subscribedThreads = new Set<string>();
+  /** The last resumeTicket found the old turn still active (and interrupted it). */
+  private resumeActiveTurn = false;
   private resumedTurns?: Set<string>;
   private dead?: AppServerExited;
   private thread = "";
@@ -443,8 +447,19 @@ export class CodexSession {
     this.log(`Started Codex thread ${this.thread}`);
   }
 
-  /** The worker-wide reuse thread a running continuation parked (it stays subscribed and keeps its config). */
-  get parkedThreadId(): string | undefined { return this.parkedThread?.id || undefined; }
+  /**
+   * Whether Codex 0.173 will cold-resume threadId with thread/resume's config (so with a new config.mcp_servers):
+   * it does so for a thread that has no subscriber, is idle and has no active turn; otherwise it keeps the loaded
+   * thread and its old MCP relay. True only when this connection is known to be unsubscribed (the unsubscribe
+   * succeeded) and no turn of the thread is known to be running or unconfirmed.
+   */
+  resumeReloads(threadId: string): boolean {
+    return !this.subscribedThreads.has(threadId) && !this.runningTurns.has(threadId) && !this.unconfirmedStarts.has(threadId)
+      && threadId !== this.parkedThread?.id;
+  }
+
+  /** The last resumeTicket found the thread's old turn still active: Codex kept the loaded thread and its relay. */
+  get resumeFoundActiveTurn(): boolean { return this.resumeActiveTurn; }
 
   /** Leave the worker-wide reuse thread subscribed while a continuation selects its own thread. */
   async withContinuation<T>(run: () => Promise<T>): Promise<T> {
@@ -472,6 +487,8 @@ export class CodexSession {
     this.turns.clear();
     const tracked = this.runningTurns.get(threadId);
     const previousTurns = this.resumedTurns = new Set(tracked ? [tracked] : []);
+    this.resumeActiveTurn = false;
+    this.subscribedThreads.add(threadId);
     let sawUsage = false;
     let receiveUsage: (() => void) | undefined;
     this.onResumeUsage = () => {
@@ -502,6 +519,7 @@ export class CodexSession {
       const active = typeof reported === "string" ? reported : terminal ? undefined : loaded;
       if (terminal) this.runningTurns.delete(threadId);
       if (active) {
+        this.resumeActiveTurn = true;
         if (!this.turns.get(active)?.completed && !await this.interruptPreviousTurn(active)) throw new ContinuationActiveTurn();
       } else if ((isObject(thread.status) && thread.status.type === "active") || turns.some(turn => turn.status === "inProgress")) {
         throw new ContinuationActiveTurn();
@@ -529,8 +547,10 @@ export class CodexSession {
     if (!thread || thread !== this.thread || (this.options.reuseThread && this.parkedThread === undefined) || this.active) return;
     this.clearThread();
     if (thread === this.parkedThread?.id) return;
-    try { await this.call("thread/unsubscribe", { threadId: thread }, Math.min(this.rpcTimeout, 5000)); }
-    catch (error) {
+    try {
+      await this.call("thread/unsubscribe", { threadId: thread }, Math.min(this.rpcTimeout, 5000));
+      this.subscribedThreads.delete(thread);
+    } catch (error) {
       if (!this.dead && !this.closing) this.log(`Could not unsubscribe Codex thread ${thread}: ${String(error)}`);
     }
   }
@@ -558,6 +578,7 @@ export class CodexSession {
 
   private recordThread(result: RpcMessage) {
     this.thread = id(object(result.thread).id);
+    this.subscribedThreads.add(this.thread);
     this.threadModel = { model: modelConfigText(result.model), effort: modelConfigText(result.reasoningEffort) };
     this.threadProvider = modelConfigText(result.modelProvider);
   }

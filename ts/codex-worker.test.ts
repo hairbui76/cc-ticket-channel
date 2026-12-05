@@ -1829,16 +1829,11 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
         expect(response).toMatchObject({ isError: true, content: [{ text: "no ticket is running in this session" }] });
       }
       if (continued === "resumed") {
-        // The old turn was still running at thread/resume, so Codex (0.173, like the fake) keeps the old relay for
-        // the follow-up; that relay's bridge never gets a ticket, so even the follow-up's ask through it is refused.
-        expect(finished.body).toMatchObject({ status: "done", continued, result: expect.stringContaining("no ticket is running in this session") });
-        expect(responses.at(-1).isError).toBe(true);
-        expect(broker.calls.some(call => call.tool === "ask_master")).toBe(false);
+        // The old turn was still running at thread/resume, so Codex keeps the old relay: the follow-up keeps the
+        // thread's existing bridge (no new relay is offered) and its own ask is posted.
         const [resume] = requests("thread/resume");
         const [start] = requests("thread/start").filter(entry => entry.params.config?.mcp_servers?.ticket);
-        expect(resume.params.config.mcp_servers.ticket.env.TICKET_ASK_SOCKET)
-          .not.toBe(start.params.config.mcp_servers.ticket.env.TICKET_ASK_SOCKET);
-        return;
+        expect(resume.params.config.mcp_servers.ticket.env).toEqual(start.params.config.mcp_servers.ticket.env);
       }
       expect(finished.body).toMatchObject({ status: "done", continued, result: expect.stringContaining("Master unavailable") });
       expect(broker.calls.filter(call => call.tool === "ask_master").map(call => call.body)).toEqual([
@@ -1937,6 +1932,54 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
     expect(new Set(sockets).size).toBe(21);
     await until(() => !existsSync(dirname(sockets[0])), "the oldest relay to close");
     expect(sockets.map(socket => existsSync(socket))).toEqual([false, ...Array(20).fill(true)]);
+  }, 20000);
+
+  test("a follow-up of a thread whose unsubscribe failed keeps its old relay and posts its ask", async () => {
+    const { broker, dir, requests, start } = setup();
+    // A test-local stub in front of the fake: thread/unsubscribe fails, so the thread stays subscribed and Codex keeps
+    // its loaded thread (and its old relay) at thread/resume.
+    const stub = join(dir, "unsubscribe-fails.ts");
+    writeFileSync(stub, `import { createInterface } from "node:readline";
+const child = Bun.spawn([process.execPath, ${JSON.stringify(join(import.meta.dir, "testing", "fake-codex.ts"))}, ...Bun.argv.slice(2)],
+  { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+const write = (line: string) => process.stdout.write(line + "\\n");
+(async () => {
+  let buffered = "";
+  const decoder = new TextDecoder();
+  for await (const chunk of child.stdout) {
+    buffered += decoder.decode(chunk, { stream: true });
+    for (let end = buffered.indexOf("\\n"); end >= 0; end = buffered.indexOf("\\n")) {
+      write(buffered.slice(0, end));
+      buffered = buffered.slice(end + 1);
+    }
+  }
+  process.exit(await child.exited);
+})();
+for await (const line of createInterface({ input: process.stdin })) {
+  const message = JSON.parse(line);
+  if (message.method === "thread/unsubscribe") write(JSON.stringify({ id: message.id, error: { code: -32603, message: "stub: unsubscribe failed" } }));
+  else { child.stdin.write(line + "\\n"); child.stdin.flush(); }
+}
+child.stdin.end();
+`);
+    writeFileSync(join(dir, "fake-codex"), `#!/bin/sh\nexec "${process.execPath}" "${stub}" "$@"\n`);
+    askBroker(broker, 0, { note: "Master unavailable" });
+    const { stderr, worker } = start(1800, { env: { FAKE_CODEX_REFUSE: "dynamicTools" } });
+    await Promise.race([broker.connected(), worker.exited.then(async () => { throw new Error(await stderr()); })]);
+    broker.assign("B", "p", "quick");
+    await broker.call("finish_task", call => call.body.id === "p");
+    const { body: { session } } = await broker.call("set_session", call => call.body.id === "p");
+    broker.assign("B", "f", "mcpask", { continue: { of: "p", session, previous_status: "done", previous_result: "P done" } });
+    expect((await broker.call("finish_task", call => call.body.id === "f")).body)
+      .toMatchObject({ status: "done", continued: "resumed", result: expect.stringContaining("Master unavailable") });
+    expect(broker.calls.filter(call => call.tool === "ask_master").map(call => call.body)).toEqual([
+      { ticket_id: "f", body: "Which database?", wait_seconds: 30 },
+    ]);
+    const relayed = (method: string) => requests(method).filter(entry => entry.params.config?.mcp_servers?.ticket);
+    expect(relayed("thread/resume")[0].params.config.mcp_servers.ticket.env)
+      .toEqual(relayed("thread/start")[0].params.config.mcp_servers.ticket.env);
+    worker.kill();
+    expect(await stderr()).toContain("Could not unsubscribe Codex thread");
   }, 20000);
 
   test("a --reuse-thread follow-up of a plain ticket keeps the session relay and posts its ask", async () => {
