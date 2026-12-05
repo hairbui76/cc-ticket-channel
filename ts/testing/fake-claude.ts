@@ -18,14 +18,20 @@
 //                 It logs a "relay" entry (the config, the relay's /proc environ, the tool results) and puts
 //                 the tool texts into its answer. The ask comes before "slow".
 // Every result carries modelUsage: the cumulative per-model totals of the session.
+// Sessions (Goal 15): every --session-id it starts is remembered in $FAKE_CLAUDE_LOG.sessions, so --resume <id> works
+// across runs; --resume of an unknown ID writes "No conversation found with session ID: <id>" to stderr and exits 1
+// before any output, as Claude Code does. $FAKE_CLAUDE_RESUME is "error" (a known session answers an error result
+// before its first assistant turn, as for a context that is full) or "silent" (no output at all until killed).
 // Otherwise it answers "Done: <message>". It exits when stdin closes, after the queued turns.
 import { spawn } from "node:child_process";
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const args = process.argv.slice(2);
 const flag = (name: string) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] ?? null : null; };
-const session = flag("--session-id") ?? "00000000-0000-4000-8000-000000000000";
+const resume = flag("--resume");
+const session = resume ?? flag("--session-id") ?? "00000000-0000-4000-8000-000000000000";
+const sessions = process.env.FAKE_CLAUDE_LOG ? process.env.FAKE_CLAUDE_LOG + ".sessions" : undefined;
 const model = ({ opus: "claude-opus-5-5", sonnet: "claude-sonnet-5-5", haiku: "claude-haiku-5-5" } as Record<string, string>)[flag("--model") ?? ""]
   ?? flag("--model") ?? "claude-opus-5-5";
 const log = (entry: Record<string, unknown>) => {
@@ -36,6 +42,23 @@ const out = (line: Record<string, unknown>) => process.stdout.write(JSON.stringi
 
 log({ event: "start", args, cwd: process.cwd(), env: Object.keys(process.env).filter(name => name.startsWith("TICKET_")),
   configDir: process.env.CLAUDE_CONFIG_DIR ?? null, oauth: Boolean(process.env.CLAUDE_CODE_OAUTH_TOKEN) });
+// A session is found by the config directory and the working directory, as Claude Code's project directory.
+const sessionKey = (id: string) => JSON.stringify([process.env.CLAUDE_CONFIG_DIR ?? null, process.cwd(), id]);
+if (resume !== null) {
+  const known = sessions !== undefined && existsSync(sessions) && readFileSync(sessions, "utf8").split("\n").includes(sessionKey(resume));
+  if (!known) {
+    log({ event: "resume-unknown", session: resume });
+    process.stderr.write(`No conversation found with session ID: ${resume}\n`);
+    process.exit(1);
+  }
+  if (process.env.FAKE_CLAUDE_RESUME === "silent") {
+    log({ event: "resume-silent", session: resume });
+    process.on("SIGINT", () => { log({ event: "sigint" }); process.exit(130); });
+    process.on("SIGTERM", () => { log({ event: "sigterm" }); process.exit(143); });
+    setInterval(() => {}, 1000);
+    await new Promise(() => {});
+  }
+} else if (sessions !== undefined) appendFileSync(sessions, sessionKey(session) + "\n");
 out({ type: "system", subtype: "init", cwd: process.cwd(), tools: [], mcp_servers: [], model, permissionMode: "bypassPermissions",
   apiKeySource: "none", claude_code_version: "2.1.336", agents: ["claude", "Explore", "general-purpose", "Plan"] });
 
@@ -95,7 +118,13 @@ async function askThroughRelay(text: string): Promise<string[]> {
 
 async function turn(text: string) {
   turns++;
-  log({ event: "message", text });
+  log({ event: "message", text, session, resumed: resume !== null });
+  if (resume !== null && turns === 1 && process.env.FAKE_CLAUDE_RESUME === "error") {
+    pending--;
+    out({ type: "result", subtype: "success", is_error: true, result: "Prompt is too long", api_error: null, total_cost_usd: 0,
+      usage: usage(0, 0), modelUsage, terminal_reason: "api_error", duration_ms: 5, num_turns: 1, queued_turn_count: Math.max(0, pending) });
+    return;
+  }
   const told = text.includes("askmaster") ? await askThroughRelay(text) : [];
   if (text.includes("grandchild")) {
     const child = spawn("sleep", ["300"], { stdio: "ignore" });
