@@ -2,11 +2,18 @@
 // message per line (NDJSON), as `gemini --acp` speaks it (@agentclientprotocol/sdk, protocol
 // version 1). The client sends requests and notifications to the agent and answers the agent's own
 // requests (session/request_permission) through `onRequest`. It knows no ACP method itself.
+// Goal 14: with containment on, the agent runs in a bubblewrap pid namespace (ts/session-pidns.ts): the
+// spawned process is setpriv --pdeathsig KILL, which execs the outer bwrap (same pid), the agent is the
+// namespace init's child, and a process the agent
+// detaches stays in the namespace (ProcTree finds it and cleanDescendants kills it, sparing the spine).
+// A spawn that fails (bwrap gone, bwrap error) ends this connection like an agent exit; it never retries
+// the agent without the wrapper.
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { isObject } from "./auth";
 import { ProcTree } from "./proc-tree";
+import { containedArgv, type ContainmentSwitch } from "./session-pidns";
 
 type Json = Record<string, unknown>;
 type Process = ChildProcessByStdio<Writable, Readable, null>;
@@ -37,6 +44,10 @@ export type AcpOptions = {
   onNotification?: (method: string, params: Json) => void;
   /** Where the agent's stderr goes (default: inherited). */
   stderr?: "inherit" | "ignore";
+  /** Whether the agent runs in the pid-namespace wrapper (containedArgv); always stated by the caller. */
+  containment: ContainmentSwitch;
+  /** The bwrap of the wrapper (default /usr/bin/bwrap). */
+  bwrap?: string;
 };
 
 export class AcpConnection {
@@ -65,7 +76,13 @@ export class AcpConnection {
       else if (this.detached && this.pid) this.signal("SIGKILL");
     });
     const reader = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    reader.on("line", line => this.handle(line));
+    let observed = false;
+    reader.on("line", line => {
+      // The agent runs: record its tree now (with containment: the namespace init and the agent, the spine), so
+      // the init that outlives a quick agent exit by a moment is the tree's to clean, not an unknown adoptee.
+      if (!observed) { observed = true; this.tree.observe(); }
+      this.handle(line);
+    });
     this.exited = new Promise(resolve => {
       child.once("close", (code, signal) => {
         process.removeListener("exit", onParentExit);
@@ -79,11 +96,16 @@ export class AcpConnection {
     });
   }
 
-  /** Start the agent in its own process group. Its stderr is inherited (the CLI logs there), stdout carries only ACP. */
+  /**
+   * Start the agent in its own process group, through the pid-namespace wrapper when options.containment is on
+   * (then pid is the outer bwrap's, exec'd by setpriv). Its stderr is inherited (the CLI logs there), stdout carries only ACP; bwrap
+   * passes the environment and fds 0-2 through.
+   */
   static spawn(command: string, args: string[], options: AcpOptions): AcpConnection {
     const detached = process.platform !== "win32";
     const tree = new ProcTree(() => options.log?.("Some ACP agent processes are still present after SIGKILL."));
-    const child = spawn(command, args, {
+    const [program, ...argv] = containedArgv([command, ...args], options.containment, options.bwrap);
+    const child = spawn(program, argv, {
       cwd: options.cwd, stdio: ["pipe", "pipe", options.stderr ?? "inherit"],
       env: tree.env(options.env ?? process.env), detached,
     }) as unknown as Process;

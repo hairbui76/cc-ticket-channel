@@ -517,8 +517,10 @@ export class ProcTree {
     const timer = new AbortController();
     await Promise.race([exited, sleep(graceMs, undefined, { signal: timer.signal }).catch(() => {})]);
     timer.abort();
-    // The leader can exit promptly while another member is still using its grace period.
-    if (performance.now() < deadline && this.scan().size) await sleep(Math.max(0, deadline - performance.now()));
+    // The leader can exit promptly while another member is still using its grace period: wait for the members
+    // until the deadline, but no longer than they live (a bwrap root's namespace init outlives the outer bwrap by
+    // a moment: it is being killed, and must not hold the stop for the whole grace).
+    while (performance.now() < deadline && this.scan().size) await sleep(Math.min(50, Math.max(0, deadline - performance.now())));
     await this.killRemaining(true);
   }
 
