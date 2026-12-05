@@ -780,10 +780,45 @@ describe("stale canaries", () => {
     mkdirSync(session);
     const similar = join(askRoot, `${ASK_CANARY_PREFIX}xyz`);
     mkdirSync(similar);
+    for (const dir of [stale, withFile, session, similar]) age(dir, OLD);
     expect(removeStaleAskCanaries(askRoot)).toEqual([stale]);
     expect(existsSync(stale)).toBe(false);
     for (const dir of [withFile, session, similar]) expect(existsSync(dir)).toBe(true);
     expect(removeStaleAskCanaries(join(fixture, "stale-ask-missing"))).toEqual([]);
+  });
+
+  /** A Unix socket left in dir by a process that exited without unlinking it. */
+  const leftSocket = (dir: string) => expect(spawnSync("python3", ["-I", "-c", "import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])", join(dir, "s")]).status).toBe(0);
+
+  test("an ask_master canary dir is swept only when old: a fresh, 9-minute-old or future one is kept", () => {
+    const askRoot = join(fixture, "stale-ask-age");
+    mkdirSync(askRoot, { recursive: true });
+    const dirs = { fresh: "11111111", almost: "22222222", future: "33333333", old: "44444444" };
+    const path = (key: keyof typeof dirs) => join(askRoot, ASK_CANARY_PREFIX + dirs[key]);
+    for (const key of Object.keys(dirs) as (keyof typeof dirs)[]) { mkdirSync(path(key)); leftSocket(path(key)); }
+    age(path("almost"), STALE_CANARY_AGE_MS - 60_000);
+    age(path("future"), -OLD);
+    age(path("old"), OLD);
+    expect(removeStaleAskCanaries(askRoot)).toEqual([path("old")]);
+    for (const key of ["fresh", "almost", "future"] as const) { expect(existsSync(path(key))).toBe(true); expect(lstatSync(join(path(key), "s")).isSocket()).toBe(true); }
+    // Against a later clock the fresh ones are stale too.
+    expect(removeStaleAskCanaries(askRoot, uid, Date.now() + STALE_CANARY_AGE_MS + 1000).sort()).toEqual([path("almost"), path("fresh")].sort());
+    expect(existsSync(path("future"))).toBe(true);
+  });
+
+  test("an ask_master canary symlink is never followed, old or fresh", () => {
+    const askRoot = join(fixture, "stale-ask-links");
+    mkdirSync(askRoot, { recursive: true });
+    const target = join(fixture, "stale-ask-links-target");
+    mkdirSync(target);
+    leftSocket(target);
+    age(target, OLD);
+    const link = join(askRoot, `${ASK_CANARY_PREFIX}55555555`);
+    symlinkSync(target, link);
+    age(link, OLD);
+    expect(removeStaleAskCanaries(askRoot)).toEqual([]);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(target, "s")).isSocket()).toBe(true);
   });
 
   test("leaves canaries owned by another uid", () => {

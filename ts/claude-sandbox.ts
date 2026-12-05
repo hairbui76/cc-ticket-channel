@@ -799,9 +799,9 @@ function present(path: string): boolean {
 /**
  * Delete the ask_master canaries an earlier self-check left behind in <state dir>/ask: a directory named
  * ASK_CANARY_PREFIX + 8 hex of this uid (lstat, never a link), after its socket ASK_SOCKET_NAME (a socket of this
- * uid). Anything else in it keeps the directory. Best effort; returns the removed directories.
+ * uid), only when the directory is at least STALE_CANARY_AGE_MS old by mtime. Anything else in it keeps the directory. Best effort; returns the removed directories.
  */
-export function removeStaleAskCanaries(askRoot: string, uid: number | undefined = process.getuid?.()): string[] {
+export function removeStaleAskCanaries(askRoot: string, uid: number | undefined = process.getuid?.(), now: number = Date.now()): string[] {
   const removed: string[] = [];
   if (uid === undefined) return removed;
   let entries: string[];
@@ -811,6 +811,8 @@ export function removeStaleAskCanaries(askRoot: string, uid: number | undefined 
     try {
       const stat = lstatSync(dir);
       if (!stat.isDirectory() || stat.uid !== uid) continue;
+      // Younger than STALE_CANARY_AGE_MS (or a future/unreadable mtime): maybe the live canary of a concurrent check.
+      if (!(now - stat.mtimeMs >= STALE_CANARY_AGE_MS)) continue;
       const socket = join(dir, ASK_SOCKET_NAME);
       const inner = lstatSync(socket, { throwIfNoEntry: false });
       if (inner && inner.isSocket() && inner.uid === uid) unlinkSync(socket);
