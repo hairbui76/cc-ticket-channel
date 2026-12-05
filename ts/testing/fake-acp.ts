@@ -192,7 +192,9 @@ async function prompt(id: unknown, params: any) {
     cancelledRelays.delete(sessionId);
     await lateRelay(oldRelay, "follow-up");
   }
-  const has = (word: string) => new RegExp(`\\b${word}\\b`).test(text);
+  // The adapter's own instructions (which hold words like "fail" and "never") are not part of the ticket's script.
+  const scripted = scriptOf(text);
+  const has = (word: string) => new RegExp(`\\b${word}\\b`).test(scripted);
   const promptUsage = process.env.FAKE_ACP_NO_TOKEN_USAGE === "1" ? undefined
     : process.env.FAKE_ACP_AGY_TOKENS === "1" ? AGY_PROMPT_RESPONSE.result.usage : usage;
   const done = async (answer: string) => {
@@ -262,6 +264,8 @@ async function prompt(id: unknown, params: any) {
 }
 
 /** Like agy with an MCP server from session/new: one ask_master call through the relay "ticket". */
+/** A prompt without the adapter's own trailing instructions. */
+const scriptOf = (text: string) => text.split("\n\n---\nThis is a ticket from the broker")[0];
 async function askMaster(id: unknown, sessionId: string, ticket: string, text: string, promptUsage: unknown) {
   let cancelled!: () => void;
   const cancel = new Promise<"cancelled">(resolve => { cancelled = () => resolve("cancelled"); });
@@ -276,7 +280,7 @@ async function askMaster(id: unknown, sessionId: string, ticket: string, text: s
     else {
       const env = { ...process.env, ...Object.fromEntries((server.env ?? []).map((pair: any) => [pair.name, pair.value])) };
       relay = spawn(server.command, server.args ?? [], { env, stdio: ["pipe", "pipe", "ignore"] });
-      if (/\bholdsocket\b/.test(text)) {
+      if (/\bholdsocket\b/.test(scriptOf(text))) {
         const held = createConnection({ path: env.TICKET_ASK_SOCKET!, allowHalfOpen: true }, () => held.write('{"nonce":'));
         held.on("error", () => {});
         heldSockets.push(held);
@@ -297,9 +301,9 @@ async function askMaster(id: unknown, sessionId: string, ticket: string, text: s
       }
       relay.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
       try { environ = readFileSync(`/proc/${relay.pid}/environ`, "utf8").split("\0").filter(Boolean); } catch { /* gone */ }
-      const length = /\blen=(\d+)/.exec(text)?.[1];
-      const question = length ? "x".repeat(Number(length)) : /(?:^|\n)Ticket \S+\n\n([^\n]*)/.exec(text)?.[1] ?? text;
-      const wait = Number(/\bwait=(\d+)/.exec(text)?.[1] ?? 1);
+      const length = /\blen=(\d+)/.exec(scriptOf(text))?.[1];
+      const question = length ? "x".repeat(Number(length)) : /(?:^|\n)Ticket \S+\n\n([^\n]*)/.exec(scriptOf(text))?.[1] ?? text;
+      const wait = Number(/\bwait=(\d+)/.exec(scriptOf(text))?.[1] ?? 1);
       update(sessionId, { sessionUpdate: "tool_call", toolCallId: "ask1", title: "mcp_ticket_ask_master", kind: "other", status: "pending" });
       const asked = await rpc("tools/call", { name: "ask_master", arguments: { question, wait_seconds: wait, toolSummary: "Asking master" } });
       if (asked === "cancelled") {
@@ -311,7 +315,7 @@ async function askMaster(id: unknown, sessionId: string, ticket: string, text: s
       texts.push(String(asked.result?.content?.[0]?.text ?? JSON.stringify(asked.error ?? null)));
       results.push(asked.result ?? null);
       update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "ask1", status: "completed" });
-      const checkAfter = /\bcheckafter=(\d+)/.exec(text)?.[1];
+      const checkAfter = /\bcheckafter=(\d+)/.exec(scriptOf(text))?.[1];
       if (checkAfter) {
         note("asked", { text: texts[0] });
         if (await Promise.race([cancel, Bun.sleep(Number(checkAfter))]) === "cancelled") return reply(id, { stopReason: "cancelled" });
@@ -324,7 +328,7 @@ async function askMaster(id: unknown, sessionId: string, ticket: string, text: s
     }
     if (!/\bcheckafter=\d+/.test(text)) note("asked", { text: texts[0] });
     note("relay", { server, environ, results });
-    if (/\bslow\b/.test(text) && await Promise.race([cancel, Bun.sleep(Number(process.env.FAKE_ACP_SLOW_MS ?? 800))]) === "cancelled") {
+    if (/\bslow\b/.test(scriptOf(text)) && await Promise.race([cancel, Bun.sleep(Number(process.env.FAKE_ACP_SLOW_MS ?? 800))]) === "cancelled") {
       return reply(id, { stopReason: "cancelled" });
     }
     chunk(sessionId, "Working");
