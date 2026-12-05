@@ -320,7 +320,7 @@ function config(): Options | undefined {
     "rpc-timeout": { type: "string", default: "60" },
     "usage-poll": { type: "string", default: "300" },
     "usage-heartbeat": { type: "string", default: "900" },
-    timeout: { type: "string", default: "1800" }, help: { type: "boolean" },
+    timeout: { type: "string", default: "2700" }, help: { type: "boolean" },
     // No defaults: parseSandbox falls back to TICKET_CODEX_SANDBOX, then workspace.
     ...sandboxOptions,
     ...containmentOptions,
@@ -700,6 +700,7 @@ class Worker {
     const onStarted = continuation ? (thread: string) => {
       if (!cancelled()) this.ask?.begin(job.id, timeout, Date.now(), thread);
     } : undefined;
+    const softWarning = { attempted: false };
     const run = async (prompt: string, resumed = false, input?: string, mcpServer?: McpServerConfig, record?: (thread: string) => void) => {
       const turn = await this.session.startTurn(job.id, prompt, cwd, params, cancelled, {
         resumed, input, onStarted, mcpServer, onThread: async thread => {
@@ -713,7 +714,7 @@ class Worker {
       try {
         return await this.session.finishTurn(timeout, {
           signal: job.stopRequest.signal, onInterruptError: error => this.reportInterruptFailure(job, error),
-          onTimeout: () => this.ask?.end(),
+          onTimeout: () => this.ask?.end(), softWarning,
         });
       } finally {
         if (continuation) this.ask?.end();
@@ -807,7 +808,8 @@ class Worker {
             this.job = undefined;
             await this.awaitSessionRecord(job);
             if (this.ended) break;
-            await this.finish(id, "failed", `${error.message}. The worker stopped and does not respawn it; inspect the workspace before retrying.`, undefined, job.continuation);
+            await this.finish(id, "failed", error.ticketResult
+              ?? `${error.message}. The worker stopped and does not respawn it; inspect the workspace before retrying.`, undefined, job.continuation);
             break;
           }
           await this.session.dropThread();
