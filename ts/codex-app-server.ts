@@ -9,6 +9,7 @@ import { DEFAULT_SANDBOX, describeSandbox, threadSandbox, turnSandbox, type Sand
 import { codexTokenDelta, codexTokenTotals, ZERO_CODEX_TOKENS, type CodexTokenTotals } from "./codex-usage";
 import { EFFORTS, resolveAlias } from "./model-tiers";
 import { ProcTree } from "./proc-tree";
+import { containedArgv, DEFAULT_BWRAP, type ContainmentSwitch } from "./session-pidns";
 import { tokenModel, type TokenEvent } from "./token-queue";
 
 type Process = ChildProcessByStdio<Writable, Readable, null>;
@@ -200,7 +201,31 @@ export type SessionOptions = {
   sandbox?: SandboxConfig;
   /** ask_master (Goal 12): tools every thread offers, as dynamic tools with an MCP fallback. */
   tools?: SessionTools;
+  /**
+   * Goal 14 session containment (ts/session-pidns.ts): on (the default) runs the App Server in a bwrap pid
+   * namespace; off runs it as before, under setpriv --pdeathsig. The worker preflights it before it starts.
+   */
+  containment?: ContainmentSwitch;
+  /** The bwrap of the containment wrapper (default /usr/bin/bwrap). */
+  bwrap?: string;
 };
+
+/**
+ * The argv that starts the App Server. Contained (the default): `bwrap --die-with-parent --unshare-pid ...
+ * -- <command> app-server --listen stdio://` (ts/session-pidns.ts); --die-with-parent replaces setpriv, and
+ * Codex's own command sandbox runs unchanged inside the namespace. Uncontained: on Linux under
+ * `setpriv --pdeathsig KILL`, so the kernel also kills the App Server if the adapter cannot run its
+ * shutdown handler.
+ */
+export function appServerArgv(options: Pick<SessionOptions, "command" | "containment" | "bwrap">): string[] {
+  const agent = [options.command, "app-server", "--listen", "stdio://"];
+  const containment = options.containment ?? { enabled: true };
+  if (containment.enabled) return containedArgv(agent, containment, options.bwrap ?? DEFAULT_BWRAP);
+  if (process.platform !== "linux") return agent;
+  const setpriv = Bun.which("setpriv");
+  if (!setpriv) throw new Error("Codex worker requires setpriv from util-linux");
+  return [setpriv, "--pdeathsig", "KILL", "--", ...agent];
+}
 
 /**
  * One App Server per worker. Tickets get ephemeral threads by default and idle chat can reuse its
@@ -270,12 +295,11 @@ export class CodexSession {
       try { unlinkSync(options.threadFile); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     }
-    const args = ["app-server", "--listen", "stdio://"];
-    // On Linux the kernel also kills the App Server if the adapter cannot run its shutdown handler.
-    const setpriv = process.platform === "linux" ? Bun.which("setpriv") : undefined;
-    if (process.platform === "linux" && !setpriv) throw new Error("Codex worker requires setpriv from util-linux");
+    const [file, ...args] = appServerArgv(options);
     const tree = new ProcTree(() => options.log?.("Some App Server processes are still present after SIGKILL."));
-    const child = spawn(setpriv ?? options.command, setpriv ? ["--pdeathsig", "KILL", "--", options.command, ...args] : args, {
+    // A spawn failure (bwrap gone since the preflight) fails the start like any other: the worker exits and
+    // its unit restarts it with backoff. It never falls back to an uncontained App Server.
+    const child = spawn(file, args, {
       cwd: options.cwd, stdio: ["pipe", "pipe", "inherit"], detached: process.platform !== "win32",
       env: tree.env(Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")))),
     });
@@ -285,6 +309,9 @@ export class CodexSession {
     options.signal?.addEventListener("abort", stop, { once: true });
     try {
       await session.open();
+      // The App Server answered, so it runs: record its tree now (with a bwrap root, the spine that per-ticket
+      // cleanup spares), not only at the next periodic sweep.
+      tree.observe();
       options.signal?.throwIfAborted();
       return session;
     } catch (error) {

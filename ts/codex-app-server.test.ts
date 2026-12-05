@@ -5,7 +5,8 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TOOLS } from "./ask-relay";
-import { CodexSession, ticketRunSelection, type ModelCatalog, type SessionTools } from "./codex-app-server";
+import { appServerArgv, CodexSession, ticketRunSelection, type ModelCatalog, type SessionTools } from "./codex-app-server";
+import { DEFAULT_BWRAP, PIDNS_OPTIONS } from "./session-pidns";
 
 type Logged = { pid: number; method: string; params: Record<string, any> };
 const cleanup: (() => unknown)[] = [];
@@ -204,4 +205,29 @@ describe("ask_master as App Server dynamic tools", () => {
     await codex.startTurn("t2", "quick", dir);
     expect((await codex.finishTurn(10)).ran).toEqual({ model: "base-model", effort: "low" });
   }, 20000);
+});
+
+describe("Goal 14: the App Server argv", () => {
+  const agent = ["/opt/codex", "app-server", "--listen", "stdio://"];
+  test("contained by default and when on: the bwrap pid-namespace wrapper, without setpriv", () => {
+    for (const options of [{ command: "/opt/codex" }, { command: "/opt/codex", containment: { enabled: true as const } }]) {
+      expect(appServerArgv(options)).toEqual([DEFAULT_BWRAP, ...PIDNS_OPTIONS, "--", ...agent]);
+    }
+    expect(appServerArgv({ command: "/opt/codex", bwrap: "/x/bwrap" })).toEqual(["/x/bwrap", ...PIDNS_OPTIONS, "--", ...agent]);
+  });
+
+  test.skipIf(process.platform !== "linux")("off: under setpriv --pdeathsig KILL, as before", () => {
+    for (const by of ["flag", "env"] as const) {
+      expect(appServerArgv({ command: "/opt/codex", containment: { enabled: false, by } }))
+        .toEqual([Bun.which("setpriv")!, "--pdeathsig", "KILL", "--", ...agent]);
+    }
+  });
+
+  test("a wrapper that cannot be spawned fails the start; nothing runs uncontained", async () => {
+    const { codex, dir, requests } = fakeCodex();
+    const logs: string[] = [];
+    await expect(CodexSession.start({ command: codex, cwd: dir, threadFile: join(dir, "thread"), log: line => logs.push(line),
+      bwrap: join(dir, "no-bwrap") })).rejects.toThrow("Codex App Server exited");
+    expect(requests()).toEqual([]);
+  });
 });

@@ -23,6 +23,11 @@
 //   namespace[:null] - with ask or toolcall: the item/tool/call params also carry namespace "ticket" (or null),
 //                 as codex-cli 0.173.0's DynamicToolCallParams may
 //   approval    - sends the server request item/commandExecution/requestApproval and answers with its response
+//   detach      - (with hold or quick) starts `setsid sh -c 'echo $$ >> $FAKE_CODEX_LOG.detached; exec sleep 120'`
+//                 through a shell that exits at once, so the sleep is orphaned before any sweep sees it
+//   mcpask      - runs the thread's config.mcp_servers.ticket (the ask-relay MCP server) as Codex would, calls
+//                 its ask_master ("Which database?", wait_seconds 30) and completes with "Relay said: <text>"
+//                 (the relay's response is logged as "relay/response")
 // Dynamic tools (experimental API): $FAKE_CODEX_REFUSE is "experimental" (initialize with
 // capabilities.experimentalApi fails) or "dynamicTools" (thread/start with dynamicTools fails).
 // Account methods: $FAKE_CODEX_ACCOUNT is "chatgpt" (default, plan "pro"), "apikey" or "fail" (every
@@ -31,6 +36,9 @@
 // Compaction turns complete after $FAKE_CODEX_COMPACT_DELAY ms (default 0); "compaction/completed"
 // is logged just before their turn/completed.
 // Threads it starts are remembered in $FAKE_CODEX_LOG.threads, so thread/resume works across runs.
+// Every log entry has the process's own pid (inside the worker's bwrap pid namespace, a namespace pid: the same
+// for every contained run) and run, "<pid>-<6 hex>", unique per process, which its thread and turn IDs carry.
+import { randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { CODEX_TOKEN_NOTIFICATION } from "./fake-token-frames";
@@ -41,10 +49,12 @@ if (Bun.argv.slice(2).join(" ") !== "app-server --listen stdio://") process.exit
 if (Object.keys(process.env).some(name => name.startsWith("TICKET_"))) process.exit(65);
 
 const pid = process.pid;
+const run = `${pid}-${randomBytes(3).toString("hex")}`;
 let turns = 0;
 let threadStarts = 0;
 let thread = "";
 let running: { id: string; ticket: string; body: string } | undefined;
+let mcpServer: { command: string; args: string[]; env: Record<string, string> } | undefined;
 const refuse = process.env.FAKE_CODEX_REFUSE ?? "";
 let serverRequests = 0;
 const responseWaiters = new Map<string, (message: Record<string, any>) => void>();
@@ -91,7 +101,7 @@ function tokenUpdate(turnId: string, last: typeof special.total, add = true) {
 }
 
 function note(method: string, params: Record<string, unknown> = {}) {
-  appendFileSync(log, JSON.stringify({ pid, method, params }) + "\n");
+  appendFileSync(log, JSON.stringify({ pid, run, method, params }) + "\n");
 }
 
 function send(message: Record<string, unknown>) {
@@ -127,7 +137,7 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     waiter?.(message);
     continue;
   }
-  appendFileSync(log, JSON.stringify({ pid, method, params }) + "\n");
+  appendFileSync(log, JSON.stringify({ pid, run, method, params }) + "\n");
   if (id === undefined) continue;
   const reply = (result: unknown) => send({ id, result });
   const fail = (text: string) => send({ id, error: { code: -32600, message: text } });
@@ -139,7 +149,8 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     fail("Invalid params: unknown field `dynamicTools`");
   } else if (method === "thread/start") {
     const count = ++threadStarts;
-    thread = count === 1 ? `thread-${pid}` : `thread-${pid}-${count}`;
+    mcpServer = params.config?.mcp_servers?.ticket ?? mcpServer;
+    thread = count === 1 ? `thread-${run}` : `thread-${run}-${count}`;
     for (const [role, definition] of Object.entries(params.config?.agents ?? {})) {
       const { config_file } = definition as { config_file: string };
       note("agent/config", { role, toml: readFileSync(config_file, "utf8") });
@@ -168,7 +179,7 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     const ticket = assignment?.[1] ?? "chat";
     const body = assignment?.[2] ?? (text + " quick");
     if (body.includes("failstart")) { fail("turn/start refused: another turn is still active"); continue; }
-    const turn = { id: `turn-${++turns}-${pid}`, ticket, body };
+    const turn = { id: `turn-${++turns}-${run}`, ticket, body };
     const begin = () => {
       running = turn;
       reply({ turn: { id: turn.id, status: "inProgress", items: [] } });
@@ -193,7 +204,7 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     complete("interrupted");
   } else if (method === "thread/compact/start") {
     reply({});
-    const compact = `compact-${++turns}-${pid}`;
+    const compact = `compact-${++turns}-${run}`;
     send({ method: "turn/started", params: { threadId: thread, turn: { id: compact, status: "inProgress", items: [] } } });
     setTimeout(() => {
       note("compaction/completed");
@@ -276,8 +287,34 @@ async function tools(body: string, turn: { id: string; ticket: string }) {
   if (running?.id === turn.id && !body.includes("hold")) complete("completed", `Tool said: ${text}`);
 }
 
+/** The mcpask keyword: one ask_master call through the ask-relay MCP server, run here like Codex runs it. */
+async function relayAsk(turn: { id: string }) {
+  if (!mcpServer) return complete("completed", "Relay said: no MCP server configured");
+  const relay = Bun.spawn([mcpServer.command, ...mcpServer.args], { env: { PATH: process.env.PATH ?? "", ...mcpServer.env },
+    stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+  relay.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "ask_master", arguments: { question: "Which database?", wait_seconds: 30 } } }) + "\n");
+  relay.stdin.flush();
+  let text = "";
+  const decoder = new TextDecoder();
+  for await (const chunk of relay.stdout) {
+    text += decoder.decode(chunk, { stream: true });
+    if (text.includes("\n")) break;
+  }
+  relay.kill();
+  await relay.exited;
+  const response = text ? JSON.parse(text.split("\n")[0]) : {};
+  note("relay/response", response);
+  if (running?.id === turn.id) complete("completed", `Relay said: ${response.result?.content?.[0]?.text ?? JSON.stringify(response.error ?? null)}`);
+}
+
 function after(body: string) {
   if (running && (/\bask\b|\bask:|toolcall:|approval/.test(body))) void tools(body, running);
+  if (running && /\bmcpask\b/.test(body)) void relayAsk(running);
+  if (/\bdetach\b/.test(body)) {
+    Bun.spawnSync(["/bin/sh", "-c", `setsid sh -c 'echo $$ >> "$0"; exec sleep 120' "${log}.detached" </dev/null >/dev/null 2>&1 &`],
+      { stdio: ["ignore", "ignore", "ignore"] });
+  }
   if (body.includes("new-catalog")) {
     models = [...models, { ...alternateModel, id: "new", model: "new-model", displayName: "New" }];
     if (subagentFixtures.length) models.push(familyModel("gpt-6.11-sol"));
