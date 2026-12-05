@@ -267,18 +267,30 @@ describe("/mcp with static bearer tokens", () => {
     const latest = await (await mcp(tokens.A, "initialize", { protocolVersion: "1999-01-01" })).json() as any;
     expect(latest.result.protocolVersion).toBe("2025-11-25");
   });
-  test("plugin 0.13.0: serverInfo, the tiers and ask_master guidance, and the Goal 12 tool schemas", async () => {
-    const { ASK_MASTER_POLICY, TIER_POLICY } = await import("./mcp");
+  test("plugin 0.14.0: serverInfo, the tiers, ask_master, continue and self-review guidance, and the tool schemas", async () => {
+    const { ASK_MASTER_POLICY, CONTINUE_POLICY, SELF_REVIEW_POLICY, TIER_POLICY } = await import("./mcp");
     const plugin = JSON.parse(readFileSync(join(root, ".claude-plugin/plugin.json"), "utf8"));
-    expect(plugin.version).toBe("0.13.0");
+    expect(plugin.version).toBe("0.14.0");
     const r = await (await mcp(tokens.A, "initialize", { protocolVersion: "2025-06-18" })).json() as any;
     expect(r.result.serverInfo).toEqual({ name: "ticket-channel", title: "Ticket Channel", version: plugin.version });
-    for (const text of [TIER_POLICY, ASK_MASTER_POLICY, "questions are not pushed to this connection either", "release_lease",
+    for (const text of [TIER_POLICY, ASK_MASTER_POLICY, CONTINUE_POLICY, "questions are not pushed to this connection either", "release_lease",
       "reassign_task", "cancel_task", "Answer the operator with reply"]) expect(r.result.instructions).toContain(text);
     expect(TIER_POLICY).toContain("Only the allow-listed values work (Claude: claude-sonnet-5-5 medium, claude-opus-5-5 medium or high; "
       + "Codex: sol-latest medium or high).");
     const worker = await (await mcp(tokens.B, "initialize", {})).json() as any;
     expect(worker.result.instructions).not.toContain(TIER_POLICY);
+    expect(r.result.instructions).not.toContain(SELF_REVIEW_POLICY);
+    // Goal 15: the coordinator sends a fix round to the same worker with continue_of; workers self-review (owner rule R2).
+    expect(CONTINUE_POLICY).toContain("assign the fix to the SAME worker with continue_of: <the original ticket id>");
+    expect(CONTINUE_POLICY).toContain("never for unrelated work");
+    expect(CONTINUE_POLICY).toContain("continue_of changes no other rule: availability, leases, force");
+    expect(SELF_REVIEW_POLICY).toContain("fix only within its scope and paths");
+    expect(worker.result.instructions).toContain(SELF_REVIEW_POLICY);
+    expect(worker.result.instructions).not.toContain(CONTINUE_POLICY);
+    for (const text of ["races and lock order", "process cleanup and pid reuse", "escaping and injection of worker text",
+      "fail-open paths", "regressions versus production behaviour", "unbounded waits", "a missing test for each fix",
+      "Claude your hard subagent", "Codex your Terra high subagent", "a review-fix ticket changes code and does not"])
+      expect(SELF_REVIEW_POLICY).toContain(text);
     expect(worker.result.instructions).not.toContain("answer_question");
     const tools = Object.fromEntries(((await (await mcp(tokens.A, "tools/list")).json() as any).result.tools as any[]).map(t => [t.name, t]));
     expect(tools.assign_task.inputSchema.properties.tier.enum).toEqual(["S", "M", "L"]);
@@ -287,6 +299,8 @@ describe("/mcp with static bearer tokens", () => {
     expect(tools.set_worker_model.inputSchema.properties).toMatchObject({
       model: { enum: ["claude-sonnet-5-5", "claude-opus-5-5", "sol-latest"] }, effort: { enum: ["medium", "high"] } });
     expect(tools.answer_question.description).toContain("never a secret");
+    // The Code Mode execute description lists assign_task's optional fields, continue_of included (g15).
+    expect(tools.execute.description).toContain("assign_task with optional paths, tier and continue_of");
     // The schema matches the broker: an allow-listed pair passes it, a disallowed pair is still refused by the broker.
     const refused = await (await mcp(tokens.A, "tools/call", { name: "set_worker_model",
       arguments: { worker: "B", model: "claude-sonnet-5-5", effort: "high" } })).json() as any;

@@ -61,7 +61,9 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.13.0 for this release).
+**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.14.0 for this release).
+
+**Changes in 0.14.0.** Ticket continuation (Goal 15): `assign_task` takes `continue_of` (see [Continue a ticket](#continue-a-ticket-goal-15)), the coordinator guidance says to send a review-fix or integration-fix round to the same worker with `continue_of`, and the worker instructions of `/mcp` and `channel.py` ask for an adversarial self-review of a code change before reporting done (owner rule R2; the headless adapters get the same rule separately). Reconnect the watcher once with `/mcp` after the update.
 
 **Changes in 0.13.0.** Code Mode refusals are catchable: in `execute`, a call the broker refuses (4xx) throws an Error with `status` and `message` that the script may catch, and only that call is undone; an uncaught error still rolls back the batch (the `execute` description says so, see [Code Mode](#code-mode)). Released with the broker's read pin (a pure read from a session the broker has not cached answers while the write queue is full) and text-only `ask_master` relay results (a worker's agent now reads master's answer text, not only a question id).
 

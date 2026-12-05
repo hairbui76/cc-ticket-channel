@@ -566,6 +566,12 @@ The rollout is staged by the operator (op 303):
 
 1. **Back up the broker database.** Take a PostgreSQL backup with `pg_dump -Fc` before updating.
 2. **Update and restart the broker.** Deploy the Goal 15 broker build. Migration 14 runs at startup.
+   Its `ALTER TABLE` takes an `ACCESS EXCLUSIVE` lock on `tickets` while it adds the columns and
+   validates the CHECKs. The table is small, so expect a short pause, but a long open transaction
+   that has touched `tickets` makes the migration wait, and everything else queues behind it. Restart
+   the broker when none is open: `SELECT pid, state, now() - xact_start AS age, left(query, 60) FROM
+   pg_stat_activity WHERE xact_start IS NOT NULL AND pid <> pg_backend_pid() ORDER BY xact_start;`
+   should show nothing older than a few seconds.
    Confirm that `SELECT max(version) FROM schema_migrations` returns 14 and the dashboard loads.
 3. **Update master to plugin 0.14.0.** After the plugin update, reconnect
    `plugin:ticket-channel:watcher` once through `/mcp` (D6).
@@ -579,9 +585,34 @@ The rollout is staged by the operator (op 303):
    a follow-up with `continue_of` pointing to a completed ticket from another worker. Check that
    it runs with the previous result as context and reports `fresh`.
 6. **Rollback.** Redeploy and restart the Goal 14 broker at `bbb6c76`. It runs on schema 14
-   because migration 14 is additive. Restore the Goal 14 worker runtime and unit templates,
-   reload the systemd user manager with `systemctl --user daemon-reload`, and restart the workers
-   while idle.
+   because migration 14 is additive. Do these steps in this order:
+   1. **Stop `continue_of` first.** The Goal 14 broker accepts `continue_of` on `assign_task` and
+      silently ignores it, so a follow-up would run as a plain fresh ticket without the previous
+      result. Roll the coordinator's plugin back to 0.13.0 (or pause it), or tell master to stop
+      using `continue_of`, before the broker goes back.
+   2. **Check the queue for continuations.** Run
+      `SELECT id, worker FROM tickets WHERE status='queued' AND continue_of IS NOT NULL;`
+      A ticket listed here loses its continuation context at claim on the Goal 14 broker (it runs
+      fresh, with no previous result and no resume). Cancel and re-assign each one without
+      `continue_of`, or leave it and let it run fresh knowingly.
+   3. Redeploy and restart the broker, restore the Goal 14 worker runtime and unit templates,
+      reload the systemd user manager with `systemctl --user daemon-reload`, and restart the
+      workers while idle.
+
+   **`rename-actor` after the rollback.** The production `rename-actor` (Goal 14, `bbb6c76`)
+   knows only up to schema 13 and refuses a schema 14 database: it changes nothing and says so (it
+   fails safe). Keep the Goal 15 runtime's `rename-actor` available for this case, for example as a
+   separate checkout (`~/ctc-runtime-g15`, with `bun install --frozen-lockfile`) that the rollback
+   does not overwrite. Use it **only** when a rename is needed while the database is on schema 14
+   and the Goal 14 broker is deployed. It is the same tool: stop the broker first (it refuses
+   while a broker holds the advisory lock), then from that checkout run
+   `bun run broker rename-actor --from OLD --to NEW --database-url-file PATH --dry-run`, and
+   again without `--dry-run`. It renames the actor columns in one transaction; migration 14 added no
+   actor column, so it changes the same fields as the Goal 14 tool would. Start the broker
+   again afterwards. Do not run the Goal 14 tool against schema 14.
+
+   If the broker is deployed again at Goal 15, no migration runs (schema 14 is already applied) and
+   the continuation columns written before the rollback are kept.
 
 ## Claude session sandbox (Goal 11 b)
 
@@ -772,7 +803,7 @@ copy all of them together with `requirements.txt`, then check:
 PLUGIN_DIR=/path/to/installed/ticket-channel   # the directory that holds .claude-plugin/plugin.json
 ls "$PLUGIN_DIR"/channel.py "$PLUGIN_DIR"/statusline.py "$PLUGIN_DIR"/oauth.py \
    "$PLUGIN_DIR"/quota_probe.py "$PLUGIN_DIR"/requirements.txt
-grep '"version"' "$PLUGIN_DIR"/.claude-plugin/plugin.json   # "0.13.0"
+grep '"version"' "$PLUGIN_DIR"/.claude-plugin/plugin.json   # "0.14.0"
 ```
 
 ## Prepare a VM

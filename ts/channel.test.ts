@@ -157,11 +157,13 @@ describe("channel.py", () => {
     for (const codeMode of [false, true]) {
       const { init, rpc } = await launch("A", { codeMode });
       // The same guidance, word for word, as the /mcp instructions; every earlier instruction stays.
-      for (const text of [mcp.TIER_POLICY, mcp.ASK_MASTER_POLICY, "assign_task paths", "release_lease after merging",
+      for (const text of [mcp.TIER_POLICY, mcp.ASK_MASTER_POLICY, mcp.CONTINUE_POLICY, "assign_task paths", "release_lease after merging",
         "use reassign_task", "cancel_task with a reason", "A result event means get_task", "operator note",
         'Messages with sender "operator"']) expect(init.instructions).toContain(text);
       expect(mcp.instructions("A")).toContain(mcp.TIER_POLICY);
       expect(mcp.instructions("A")).toContain(mcp.ASK_MASTER_POLICY);
+      expect(mcp.instructions("A")).toContain(mcp.CONTINUE_POLICY);
+      expect(init.instructions).not.toContain(mcp.SELF_REVIEW_POLICY);
       expect(init.instructions).not.toContain("read-only for you");
       if (codeMode) {
         expect(init.instructions).toContain("Code Mode is enabled");
@@ -184,6 +186,13 @@ describe("channel.py", () => {
     const worker = await launch("B", { identity: { actor: "B", coordinator: "A", label: "A", role: "worker" } });
     expect(worker.init.instructions).not.toContain(mcp.TIER_POLICY);
     expect(worker.init.instructions).not.toContain("question event");
+    // Goal 15: the worker self-review rule (owner rule R2), word for word as /mcp's worker instructions; no continue policy.
+    expect(worker.init.instructions).toContain(mcp.SELF_REVIEW_POLICY);
+    expect(mcp.instructions("B")).toContain(mcp.SELF_REVIEW_POLICY);
+    expect(worker.init.instructions).not.toContain(mcp.CONTINUE_POLICY);
+    const codeWorker = await launch("B", { codeMode: true, identity: { actor: "B", coordinator: "A", label: "A", role: "worker" } });
+    expect(codeWorker.init.instructions).toContain(mcp.SELF_REVIEW_POLICY);
+    expect(codeWorker.init.instructions).not.toContain(mcp.CONTINUE_POLICY);
   }, 60000);
 
   test.each(["master-codex", "A"])("worker %s sends client and session headers and answers with reply", async actor => {
