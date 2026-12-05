@@ -458,9 +458,10 @@ unit (`ticket-claude-worker@`, `ticket-codex@`, `ticket-gemini@`) needs a restar
      not exist (`get_task` gives 404), and the other call's write is committed. Without the `try`, the
      same batch fails with 409 and commits nothing;
    - **Shutdown log:** stop and start the broker once more (`systemctl --user restart` of the broker
-     unit, or the system unit), and read the stop's log: it may contain lines ending
-     `skipped: the broker is shutting down (...)`, and must contain **no** `presence failed` line and
-     no `PostgresError`.
+     unit, or the system unit), and read the stop's log: with watchers connected it shows one
+     `Ticket broker presence: disconnect of <actor> not recorded: the broker is shutting down` line
+     per watcher, and it may contain lines with `skipped: the broker is shutting down`. It must
+     contain **no** `presence failed` line and no `PostgresError`.
 5. **Rollback.** Goal 12 (4937c35) runs as is: Goal 13 has no schema change (tested: the Goal 12
    broker starts on a database the Goal 13 broker used). Deploy 4937c35 for the broker and
    `~/ctc-runtime`, restart the broker; the adapter units need no restart either way. The plugin may
