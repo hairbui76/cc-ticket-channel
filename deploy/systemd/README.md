@@ -469,40 +469,93 @@ unit (`ticket-claude-worker@`, `ticket-codex@`, `ticket-gemini@`) needs a restar
    catchable refusals that the Goal 12 broker does not have (any refusal rolls back the batch).
    Nothing to restore.
 
-## Goal 14 deploy order (session containment) — DRAFT
+## Goal 14 deploy order (session containment)
 
 Goal 14 runs the Codex App Server and the agy/Gemini ACP agent in a bubblewrap pid namespace
 (`ts/session-pidns.ts`, [design](../../docs/design/g13-session-containment.md), README
-[Session containment](../../README.md#session-containment-goal-14)). Two unit templates changed
-(`ticket-codex@.service`, `ticket-gemini@.service`): `RestartPreventExitStatus=3 4 5` and
-`Environment=... TICKET_SESSION_CONTAINMENT=on`. No migration, no broker change, no new
-dependency beyond `/usr/bin/bwrap` with its AppArmor profile (the Claude workers already need both) and
-`setpriv`. **If Goal 13 is not deployed yet, follow the Goal 13 deploy order first.** The rollout is
-staged by the operator (op 303):
+[Session containment](../../README.md#session-containment-goal-14)):
+`setpriv --pdeathsig KILL -- /usr/bin/bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc -- <agent>`.
+A process a ticket detaches (`setsid`, `nohup`, a double fork) stays in the namespace, so **Stop** and a
+ticket **timeout** kill it, and it dies with the agent or the worker. **Deploy Goal 13 first** (the
+section above); Goal 14 is built on it.
 
-1. **Runtime and units.** On each worker VM update `~/ctc-runtime` to the Goal 14 commit and run
-   `bun install --frozen-lockfile`. Copy `deploy/systemd/ticket-codex@.service` and
-   `ticket-gemini@.service` to `~/.config/systemd/user/`, then `systemctl --user daemon-reload`. Nothing
-   restarts yet.
-2. **Restart `worker1-codex` and `worker1-gemini` only, while they are idle.**
-   `systemctl --user restart ticket-codex@worker1-codex ticket-gemini@worker1-gemini`. In
-   `journalctl --user -u ticket-codex@worker1-codex -n 30` the start log shows
-   `Session containment: on (/usr/bin/bwrap pid namespace)`. Exit 5 means the preflight failed: the
-   journal line before it names the reason (missing bwrap, no AppArmor profile, no new pid namespace,
-   a canary that survived). The unit does not restart on 5.
-3. **Real binaries in the wrapper** (the operator, as `ubuntu`, with the real logins; steps in
-   [deploy/staging/README.md](../staging/README.md#session-containment-real-binary-check)). Run `codex app-server`
-   `initialize` and `thread/start`, and agy ACP `initialize`, each through the exact wrapper argv.
-4. **One no-op post-check ticket on each worker.** The ticket starts a detached `setsid sleep 300 &` and
-   then waits about 3 minutes. The operator presses **Stop** and confirms with
-   `ps -eo pid,ppid,cmd | grep '[s]leep 300'` that the sleep is gone. Repeat with a short ticket timeout
-   (`--timeout 60`) in place of Stop: the sleep must be gone after the timeout too. A sleep left
-   after a normal ticket end is expected (cleanup runs on Stop and timeout only).
-5. **Then `worker2-codex` and `master-codex`**, the same restart and start-log check.
-6. **If a unit misbehaves.** Put `TICKET_SESSION_CONTAINMENT=off` in its env file
-   (`~/.config/ticket-channel/<actor>.env`; it overrides the unit's `Environment=`) and restart it. The
-   worker logs a warning and posts it once to the dashboard chat. Then we fix forward. **Rollback:** the
-   Goal 13 unit templates and runtime (`~/ctc-runtime` at the Goal 13 commit), `daemon-reload`, restart.
+- **Changed:** the adapters only (`ts/codex-worker.ts`, `ts/codex-app-server.ts`, `ts/gemini-worker.ts`,
+  `ts/acp-client.ts`, `ts/proc-tree.ts`, the new `ts/session-pidns.ts`) and two unit templates:
+  `ticket-codex@.service` and `ticket-gemini@.service` get `RestartPreventExitStatus=3 4 5` and
+  `TICKET_SESSION_CONTAINMENT=on` in `Environment=`, so **`daemon-reload` is needed**.
+  `ticket-claude-worker@.service` and `deploy/bin` are unchanged.
+- **Not changed:** no migration (`SELECT max(version) FROM schema_migrations` stays 13), no broker
+  code, no dashboard file, no plugin change (`channel.py` is unchanged; master stays on 0.13.0). The
+  broker is not restarted.
+- **Needs** `/usr/bin/bwrap` with its AppArmor profile (the Claude workers already need both, see
+  [Claude session sandbox](#claude-session-sandbox-goal-11-b)) and `/usr/bin/setpriv` (util-linux; the
+  Codex worker already ran its App Server under it).
+- **Side effects the owner accepted (op 301):** no `sudo` or setuid program works inside (the units
+  already set `NoNewPrivileges=yes`), root-owned files show as `nobody`, and `ps` inside a session shows
+  only its own namespace. Nothing is masked: the session sees the same files, network and credentials.
+- **`ticket-claude-worker@`** imports `ts/proc-tree.ts` too: its stop no longer sleeps out the whole grace
+  once nothing but a just-killed bwrap is left, and a process a walk of `/proc` misses stays signalled. It
+  needs no restart and picks this up at its next one.
+
+The rollout is staged by the operator (op 303):
+
+1. **Runtime and units, on each worker VM** (worker1 and worker2). Check the tools first:
+   `/usr/bin/bwrap --version` and `/usr/bin/setpriv --version`. Update `~/ctc-runtime` to the Goal 14
+   commit, run `bun install --frozen-lockfile`, copy `deploy/systemd/ticket-codex@.service` and
+   `deploy/systemd/ticket-gemini@.service` to `~/.config/systemd/user/`, then
+   `systemctl --user daemon-reload`. Nothing restarts yet: a running unit keeps its old process (and the
+   code it loaded) until it restarts. From now on any start of these units, an automatic restart after a
+   failure included, is contained.
+2. **Restart `worker1-codex` and `worker1-gemini` only, while they are idle:**
+   `systemctl --user restart ticket-codex@worker1-codex ticket-gemini@worker1-gemini`. Check:
+   - `journalctl --user -u ticket-codex@worker1-codex -n 30` shows
+     `[ticket-codex] Session containment: on (/usr/bin/bwrap pid namespace)`, and the gemini unit's journal
+     shows `[ticket-gemini] Session containment: on (/usr/bin/bwrap pid namespace)`; both come online on the
+     dashboard;
+   - `systemd-cgls --user-unit ticket-codex@worker1-codex` shows the worker (`bun`), below it a `bwrap`
+     (setpriv exec'd it), its namespace init (a second `bwrap`) and `codex app-server`; the gemini unit
+     likewise with `agy acp ...`;
+   - **exit 5** means the start preflight failed; the unit does not restart on 5 (`systemctl --user status`
+     shows `status=5`). The reason is in the journal line `Session containment unavailable: <reason>.`
+     (Codex adds `Not starting the Codex App Server uncontained; exiting 5.`, the gemini worker
+     `Not connecting (exit 5).`), for example bwrap or setpriv missing, a bwrap error such as
+     `setting up uid map: Permission denied` (no AppArmor profile), `not in a new pid namespace`, a
+     detached canary that outlived the wrapper, or a timeout. The worker never falls back to an uncontained
+     agent and reaches nothing on the broker before the check passes. Fix the cause and restart, or use
+     step 6.
+3. **The real binaries in the wrapper** (the operator, as `ubuntu`, with the real logins): Codex
+   `initialize` and `thread/start`, agy ACP `initialize`, each through the exact wrapper argv, and the
+   canary next to each binary: [deploy/staging/README.md](../staging/README.md#session-containment-real-binary-check).
+   The integration run could not do this part (neither binary was reachable from its sandbox), so this is
+   the first run of the real binaries inside the wrapper.
+4. **One no-op post-check ticket on each restarted worker** (`worker1-codex`, `worker1-gemini`), for
+   example: "Run `setsid sleep 300 </dev/null >/dev/null 2>&1 &` in the shell, then wait in the
+   foreground for about 3 minutes (`sleep 180`), then reply done."
+   - While it waits, `ps -eo pid,ppid,cmd | grep '[s]leep 300'` on that VM shows the sleep; its parent
+     (`ps -o pid,cmd -p <ppid>`) is a `bwrap`, the namespace init. Then press **Stop** on the dashboard.
+     The ticket ends `Stopped by operator` and the same `ps` shows nothing: the sleep is gone.
+   - **The timeout variant:** put `TICKET_TIMEOUT=60` in `~/.config/ticket-channel/<actor>.env` (the
+     launcher passes it as `--timeout`; it is the worker's ticket timeout), restart the unit while idle,
+     send the same ticket and do not press Stop. After the timeout (60 s; the gemini worker first gives the
+     agent its cancel grace, up to 30 s more) the ticket fails as timed out and `ps` shows no `sleep 300`.
+     Remove `TICKET_TIMEOUT` again and restart the unit while idle.
+   - A detached process left after a **normal** ticket end is expected: cleanup runs on Stop and on timeout
+     only, and the process stays until the agent restarts (as before Goal 14). Kill such a test sleep by
+     its pid.
+5. **Then `worker2-codex` and `master-codex`** (and any other `ticket-codex@` or `ticket-gemini@` unit):
+   the same idle restart and the step 2 checks.
+6. **If a unit misbehaves.** Put `TICKET_SESSION_CONTAINMENT=off` in that actor's env file
+   (`~/.config/ticket-channel/<actor>.env`; `EnvironmentFile=` overrides the unit's `Environment=`) and
+   restart it while idle. The launchers pass no other flags, so the env file is the switch for a unit
+   (`--no-containment` is for a worker started by hand). The worker then logs
+   `Session containment: off (TICKET_SESSION_CONTAINMENT=off)` and `WARNING: session containment is off
+   on <actor> ...`, and posts the warning once per start to the dashboard chat. Then we fix forward;
+   remove the line and restart to contain again.
+7. **Rollback.** Goal 13 runs as is (no schema change): put `~/ctc-runtime` back on the Goal 13 commit
+   (`bun install --frozen-lockfile`), copy the Goal 13 `ticket-codex@.service` and
+   `ticket-gemini@.service` back (`git show <goal13-commit>:deploy/systemd/ticket-codex@.service`),
+   `systemctl --user daemon-reload`, and restart the Codex and gemini units while idle. The broker,
+   the plugin and the Claude units are not involved. Nothing to restore.
 
 ## Claude session sandbox (Goal 11 b)
 

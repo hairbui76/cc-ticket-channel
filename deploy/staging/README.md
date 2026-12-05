@@ -152,25 +152,45 @@ status: 0 when the sandbox works, 1 when it does not, 2 on a usage error.
 ## Session containment: real-binary check
 
 Goal 14 wraps the Codex App Server and agy in a pid namespace
-([deploy/systemd/README.md](../systemd/README.md#goal-14-deploy-order-session-containment--draft), step 3).
+([deploy/systemd/README.md](../systemd/README.md#goal-14-deploy-order-session-containment), step 3).
 The automated tests use fakes, so the operator runs the real binaries once inside the exact wrapper, as
 `ubuntu`, with the real logins. Each command speaks JSON-RPC on stdio; type or pipe the lines, never
-paste a token.
+paste a token. The requests below are the ones the adapters send (`ts/codex-app-server.ts`,
+`ts/gemini-worker.ts`). They have not been seen against the real binaries yet: the Goal 14 integration
+could not reach either binary from its sandbox, so record the exact replies you get.
 
 ```sh
 W="setpriv --pdeathsig KILL -- /usr/bin/bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc --"
-# Codex: initialize, then thread/start (the reply carries a thread id; expect no error)
+# Codex: initialize (as the worker does, opting in to the experimental API for dynamic tools), then thread/start
+# (the reply carries a thread id; expect no error)
 printf '%s\n' \
-  '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"containment-check","version":"1"}}}' \
-  '{"method":"initialized"}' \
+  '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"ticket-channel","version":"0.2.0"},"capabilities":{"experimentalApi":true}}}' \
+  '{"method":"initialized","params":{}}' \
   '{"id":2,"method":"thread/start","params":{"ephemeral":true}}' \
   | (cat; sleep 15) | $W codex app-server --listen stdio://
-# agy: ACP initialize (expect a result with the protocol version)
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}' \
+# agy: ACP initialize (expect a result with protocolVersion and agentCapabilities)
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"ticket-acp-worker","version":"1"}}}' \
   | (cat; sleep 15) | $W agy acp --dangerously-skip-permissions --disable-telemetry
 ```
 
-Pass when each prints a successful reply (no `error`) and `ps` shows no leftover `codex`, `agy` or
-`bwrap` afterwards. Also try, inside the wrapper, a Codex `workspace-write` command, and note anything
-that needed `sudo` (it fails by design). Record the outcome in the deployment report; this check never
-touches production actors' state.
+The worker sends `initialize` with `jsonrpc` for ACP and without it for the App Server, as above. It
+reads only `agentCapabilities.loadSession` from agy's reply; the fakes answer
+`{"userAgent": ...}` (Codex) and `{"protocolVersion":1,"authMethods":[],"agentInfo":{...},"agentCapabilities":{"loadSession":true,...}}`
+(ACP); the real replies may carry more or other fields.
+
+**The canary next to each binary:** start a detached sleep inside the wrapper beside the binary. It must
+die when the wrapper ends (the binary exits when its stdin closes after 15 s; press Ctrl-C if it does not):
+
+```sh
+printf '%s\n' '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"ticket-channel","version":"0.2.0"}}}' \
+  | (cat; sleep 15) | $W sh -c 'setsid sleep 301 </dev/null >/dev/null 2>&1 & exec codex app-server --listen stdio://'
+ps -eo pid,ppid,cmd | grep '[s]leep 301'    # prints nothing
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}' \
+  | (cat; sleep 15) | $W sh -c 'setsid sleep 302 </dev/null >/dev/null 2>&1 & exec agy acp --dangerously-skip-permissions --disable-telemetry'
+ps -eo pid,ppid,cmd | grep '[s]leep 302'    # prints nothing
+```
+
+Pass when each prints a successful reply (no `error`), the canary sleeps are gone, and `ps` shows no
+leftover `codex`, `agy` or `bwrap` afterwards. Also try, inside the wrapper, a Codex `workspace-write`
+command, and note anything that needed `sudo` (it fails by design). Record the outcome in the deployment
+report; this check never touches production actors' state.

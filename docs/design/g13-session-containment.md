@@ -9,8 +9,11 @@ Status: built (Goal 14).
 - The preflight proves a new pid namespace: the probe's own pid is small (a namespace init's child) and
   `/proc/self/ns/pid` differs from the worker's. Readiness comes from the detached canary (a `setsid` sleep
   that holds a pipe open), which must be gone shortly after the wrapper exits. A "bwrap" that runs the command
-  without a namespace fails both checks.
-- The final sweep (`cleanDescendants`) repeats until two consecutive sweeps find nothing.
+  without a namespace fails both checks. Only a clean EOF on the pipe counts: a read error fails the check.
+- The final sweep (`cleanDescendants`) repeats until two consecutive sweeps find nothing. A process the tree
+  saw before stays a member, and is signalled, while it lives with the same start time, even when a walk of
+  `/proc` omits it, so two walks that miss a live process cannot end the cleanup. The stop waits for the
+  members in 50 ms steps until the grace deadline, not for the whole grace.
 - The spine (outer bwrap, the namespace init, the agent) is recorded at first sight, with NSpid 2 (the agent is
   the init's first child) as the tie-break. Stop and timeout cleanup spare it and never kill an unowned pid.
 - Exit 5 (`EXIT_SANDBOX_UNAVAILABLE`) is not restarted by the units; the switch and its warning are as
