@@ -32,8 +32,9 @@ test.each(["codex", "claude-worker", "gemini"])("ticket-%s user service configur
     Type: "exec",
     Restart: "on-failure",
     RestartSec: "10",
-    // The Claude worker also exits 5 when its session sandbox is unavailable (ts/claude-sandbox.ts).
-    RestartPreventExitStatus: kind === "claude-worker" ? "3 4 5" : "3 4",
+    // Every worker exits 5 when its session sandbox (ts/claude-sandbox.ts) or session containment
+    // (ts/session-pidns.ts, Codex and agy/Gemini) is unavailable: systemd must not retry it.
+    RestartPreventExitStatus: "3 4 5",
     KillMode: "mixed",
     KillSignal: "SIGTERM",
     TimeoutStopSec: "45",
@@ -52,4 +53,14 @@ test("the Claude unit sets TICKET_CLAUDE_SANDBOX=on itself, so a manager environ
   expect(service.EnvironmentFile).toBe("%h/.config/ticket-channel/%i.env");
   expect(service.ExecStart).not.toContain("--no-sandbox");
   for (const kind of ["codex", "gemini"]) expect(readUnit(kind).Service.Environment).not.toContain("TICKET_CLAUDE_SANDBOX");
+});
+
+test.each(["codex", "gemini"])("the %s unit sets TICKET_SESSION_CONTAINMENT=on itself and never retries exit 5", kind => {
+  // As for the Claude sandbox: a manager environment cannot turn containment off; the actor's env file can.
+  const service = readUnit(kind).Service;
+  expect(service.Environment.split(" ")).toContain("TICKET_SESSION_CONTAINMENT=on");
+  expect(service.RestartPreventExitStatus.split(" ")).toContain("5");
+  expect(service.EnvironmentFile).toBe("%h/.config/ticket-channel/%i.env");
+  expect(service.ExecStart).not.toContain("--no-containment");
+  expect(readUnit("claude-worker").Service.Environment).not.toContain("TICKET_SESSION_CONTAINMENT");
 });

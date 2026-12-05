@@ -11,6 +11,14 @@
 // master "unavailable": no wait) are the shared AskDesk's. When the App Server refuses the experimental API or
 // dynamic tools, the threads get the ask-relay MCP server instead (config.mcp_servers.ticket, an AskBridge socket
 // under the thread file's directory).
+// Goal 14 session containment (ts/session-pidns.ts): the App Server runs in a bwrap pid namespace
+// (`setpriv --pdeathsig KILL -- bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc -- codex
+// app-server ...`; setpriv execs bwrap), so a process a ticket detaches (setsid, nohup, a double fork) stays in the tree and
+// dies on stop, on timeout (ProcTree.cleanDescendants spares the outer bwrap, the namespace init and the App
+// Server) and with the App Server. Codex's own command sandbox runs unchanged inside the namespace. Before it
+// connects, the worker proves the wrapper with preflightContainment() and exits 5 (EXIT_SANDBOX_UNAVAILABLE)
+// when it fails; it never falls back to an uncontained App Server. Only --no-containment or
+// TICKET_SESSION_CONTAINMENT=off run it uncontained: the start log and one chat reply per start warn.
 import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -27,6 +35,8 @@ import { AppServerExited, CodexSession, modelConfigText, ticketRunSelection, typ
   type ModelSelection, type Outcome, type SessionTools, type SubagentModel } from "./codex-app-server";
 import { parseSandbox, SANDBOX_USAGE, sandboxOptions, type SandboxConfig } from "./codex-sandbox";
 import { codexTokenBilling, UsageReporter, type UsageBody } from "./codex-usage";
+import { CONTAINMENT_USAGE, containmentEnabled, containmentOptions, containmentWarning, DEFAULT_BWRAP, describeContainment,
+  EXIT_SANDBOX_UNAVAILABLE, preflightContainment, type ContainmentSwitch } from "./session-pidns";
 import { TokenQueue } from "./token-queue";
 
 type Credential = {
@@ -101,6 +111,10 @@ type Options = {
   /** The bun that runs the ask-relay MCP fallback (the worker's own) and the relay script. */
   bun: string;
   relay: string;
+  /** Goal 14: whether the App Server runs in a bwrap pid namespace (--no-containment, TICKET_SESSION_CONTAINMENT). */
+  containment: ContainmentSwitch;
+  /** The bwrap of the containment wrapper and its preflight (--bwrap, default /usr/bin/bwrap). */
+  bwrap: string;
 };
 
 /** One session ID per worker process, sent on the WebSocket and on every tool call. */
@@ -241,9 +255,12 @@ function config(): Options | undefined {
     timeout: { type: "string", default: "1800" }, help: { type: "boolean" },
     // No defaults: parseSandbox falls back to TICKET_CODEX_SANDBOX, then workspace.
     ...sandboxOptions,
+    ...containmentOptions,
+    bwrap: { type: "string", default: DEFAULT_BWRAP },
   } });
   if (values.help) {
-    console.log("Usage: bun run codex-worker --actor ID --cwd PROJECT [--broker URL] [--token-file PATH | --oauth-config PATH] [--socket PATH] [--codex COMMAND] [--timeout SECONDS] [--reuse-thread] [--thread-file PATH] [--rpc-timeout SECONDS] [--usage-poll SECONDS] [--usage-heartbeat SECONDS] " + SANDBOX_USAGE);
+    console.log("Usage: bun run codex-worker --actor ID --cwd PROJECT [--broker URL] [--token-file PATH | --oauth-config PATH] [--socket PATH] [--codex COMMAND] [--timeout SECONDS] [--reuse-thread] [--thread-file PATH] [--rpc-timeout SECONDS] [--usage-poll SECONDS] [--usage-heartbeat SECONDS] " + SANDBOX_USAGE
+      + ` ${CONTAINMENT_USAGE} [--bwrap PATH]`);
     return;
   }
   const { actor } = values;
@@ -282,13 +299,15 @@ function config(): Options | undefined {
   }
   const threadFile = values["thread-file"] ?? join(homedir(), ".ticket-channel", actor + ".thread");
   const sandbox = parseSandbox(values);
+  const containment = containmentEnabled(values, process.env);
+  if (!values.bwrap?.startsWith("/")) throw new Error("Expected an absolute --bwrap path");
   if (process.env.TICKET_ACCOUNT && !accountLabel(process.env.TICKET_ACCOUNT)) {
     report("TICKET_ACCOUNT is not 1..200 printable ASCII characters; not sending X-Ticket-Account");
   }
   return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, codex, threadFile,
     reuseThread: values["reuse-thread"], rpcTimeout: rpcTimeout * 1000, credential, account: codexAccount(actor, process.env, report),
     usagePoll: usagePoll * 1000, usageHeartbeat: usageHeartbeat * 1000, sandbox,
-    bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts") };
+    bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts"), containment, bwrap: values.bwrap };
 }
 
 class Worker {
@@ -333,6 +352,8 @@ class Worker {
   private modelPostFailed = false;
   /** Called once, when the first WebSocket connection opens. */
   onFirstConnect?: () => void;
+  /** A chat reply sent once, when the first WebSocket connection opens (the containment-off warning). */
+  startNotice?: string;
   /** A live broker request for fresh account usage. */
   onUsageRefresh?: () => void;
   /** Called with every turn's outcome, for the usage reporter's blocked state. */
@@ -824,6 +845,9 @@ class Worker {
         const first = this.onFirstConnect;
         this.onFirstConnect = undefined;
         first?.();
+        const notice = this.startNotice;
+        this.startNotice = undefined;
+        if (notice) void this.reply(notice).catch(() => report("Could not send the session containment notice."));
         this.modelConnection = ws;
         this.refreshModels(true);
         modelPoll = setInterval(() => this.refreshModels(), MODEL_POLL_MS);
@@ -1023,9 +1047,27 @@ async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "sock
   }
 }
 
+/**
+ * Goal 14 at start: log the containment state. On, prove the wrapper (preflightContainment) and return false
+ * after logging the reason when it fails: the worker then exits 5 and its unit does not restart it. Off, log
+ * the warning; the worker posts it to the dashboard chat once it connects.
+ */
+async function containmentReady(options: Pick<Options, "containment" | "bwrap" | "actor">): Promise<boolean> {
+  report(describeContainment(options.containment, options.bwrap));
+  if (!options.containment.enabled) {
+    report(containmentWarning(options.containment, options.actor, "Codex")!);
+    return true;
+  }
+  const check = await preflightContainment({ bwrap: options.bwrap });
+  if (check.ok) return true;
+  report(`Session containment unavailable: ${check.reason}. Not starting the Codex App Server uncontained; exiting ${EXIT_SANDBOX_UNAVAILABLE}.`);
+  return false;
+}
+
 try {
   const options = config();
-  if (options) {
+  if (options && !await containmentReady(options)) process.exitCode = EXIT_SANDBOX_UNAVAILABLE;
+  else if (options) {
     const abort = new AbortController();
     const stop = () => abort.abort();
     process.once("SIGINT", stop);
@@ -1036,10 +1078,11 @@ try {
       await checkWorkerRole(options, abort.signal);
       session = await CodexSession.start({ command: options.codex, cwd: options.cwd, threadFile: options.threadFile, log: report,
         reuseThread: options.reuseThread, rpcTimeout: options.rpcTimeout, sandbox: options.sandbox,
-        signal: abort.signal, tools: ask.tools });
+        signal: abort.signal, tools: ask.tools, containment: options.containment, bwrap: options.bwrap });
       report(`ask_master path: ${session.askPath}`);
       const running = session;
       const worker = new Worker(options, session, abort.signal, ask);
+      worker.startNotice = containmentWarning(options.containment, options.actor, "Codex");
       // Usage reporting shares the App Server session and never affects ticket handling.
       const usage = new UsageReporter(running, { post: body => worker.postUsage(body), log: report,
         pollMs: options.usagePoll, heartbeatMs: options.usageHeartbeat });

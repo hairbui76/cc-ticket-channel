@@ -1,11 +1,8 @@
 # Goal 13 design 1: contain Codex and Gemini/agy sessions (pid namespace or cgroup)
 
-Status: **on hold, not built.** It waits for the owner's decision on the `sudo` and setuid change: a pid-namespace wrapper sets
-no-new-privileges, so Codex and agy sessions lose `sudo` and other setuid programs, and whether any ticket relies on them is
-unknown. No code changed. Until then Codex and agy sessions stay as in Goal 12: cleanup by `ProcTree`, and a process that calls
-`setsid` and loses its parent between two sweeps is logged as "left alone" and lives until the unit stops.
+Status: approved by the owner (op 301), being built.
 
-Design only. Code references are to `github/wip/g12-codex` (Codex) and `github/wip/g12-agy-ask` (agy,
+Code references are to `github/wip/g12-codex` (Codex) and `github/wip/g12-agy-ask` (agy,
 Gemini); `ts/proc-tree.ts` and `ts/claude-sandbox.ts` are the same on `wip/g12-docs`. Probes ran on
 worker2 on 2026-12-04. Anything marked **(unverified)** was not tested.
 
@@ -149,6 +146,10 @@ matches the Claude sandbox. It needs no unit delegation and can be tested wherev
 | 3 | agy and Gemini: the same for `AcpConnection` | `ts/acp-client.ts`, `ts/acp-client.test.ts`, `ts/gemini-worker.ts`, `ts/gemini-worker.test.ts`, `deploy/systemd/ticket-gemini@.service`, `ts/systemd-units.test.ts` | M | Claude, with a fake ACP agent; after 1, in parallel with 2 (both touch `systemd-units.test.ts`, so merge in order) |
 | 4 | Docs: containment, the switch, exit 5, the sudo change, residual escapes | `README.md`, `README.vi.md`, `deploy/systemd/README.md`, `deploy/staging/README.md` | S | any; after 2 and 3 |
 | 5 | Staging check with the real CLIs on a throwaway actor, never production | `deploy/staging/README.md` (results only) | S | operator, or a worker allowed to run codex and agy |
+
+Built as Goal 14: ticket 1 also carries the unit changes (`5` in `RestartPreventExitStatus`,
+`Environment=... TICKET_SESSION_CONTAINMENT=on`, asserted in `ts/systemd-units.test.ts`), so tickets 2 and 3 do not
+touch `deploy/systemd/` or `ts/systemd-units.test.ts`.
 
 ## Test plan
 

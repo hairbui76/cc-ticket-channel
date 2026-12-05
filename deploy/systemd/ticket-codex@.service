@@ -3,12 +3,15 @@ Description=Ticket Channel Codex worker (%i)
 
 [Service]
 Type=exec
-Environment=TICKET_ACTOR=%i PATH=%h/.local/bin:%h/.bun/bin:%h/.local/node/bin:/usr/local/bin:/usr/bin:/bin
+# Goal 14: sessions run in a bwrap pid namespace (ts/session-pidns.ts); without it the worker exits 5.
+# Only TICKET_SESSION_CONTAINMENT=off in the actor's env file (EnvironmentFile overrides Environment)
+# or --no-containment on ExecStart turns it off.
+Environment=TICKET_ACTOR=%i PATH=%h/.local/bin:%h/.bun/bin:%h/.local/node/bin:/usr/local/bin:/usr/bin:/bin TICKET_SESSION_CONTAINMENT=on
 EnvironmentFile=%h/.config/ticket-channel/%i.env
 ExecStart=%h/.local/bin/ticket-codex ${TICKET_CWD}
 Restart=on-failure
 RestartSec=10
-RestartPreventExitStatus=3 4
+RestartPreventExitStatus=3 4 5
 KillMode=mixed
 KillSignal=SIGTERM
 TimeoutStopSec=45
