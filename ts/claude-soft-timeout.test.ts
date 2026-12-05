@@ -68,6 +68,8 @@ describe("soft timeout: timing and report helpers", () => {
     }
     expect(isStubReport("Waiting on tests turned out to be the bug: " + "x".repeat(200))).toBe(false);
     expect(isStubReport("Implemented the fix; tests pass.")).toBe(false);
+    expect(isStubReport("Waiting on CI; branch wip/x pushed, fix done")).toBe(false);
+    expect(isStubReport("Standing by for review: pushed")).toBe(false);
     const line = (text: string, extra: Record<string, unknown> = {}) => ({ type: "assistant", parent_tool_use_id: null,
       message: { content: [{ type: "thinking", thinking: "" }, { type: "text", text }] }, ...extra });
     expect(assistantReport(line("Report"))).toBe("Report");

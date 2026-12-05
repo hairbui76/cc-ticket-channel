@@ -461,7 +461,7 @@ export function prepareClaudeHome(dir: string, home = homedir()): string {
 const STUB = /^(?:(?:still |now |i'?m |i am )?(?:waiting|standing by|will report|i'?ll report|checking back)\b|done\.?$)/i;
 export function isStubReport(text: string): boolean {
   const trimmed = text.trim();
-  return trimmed.length === 0 || (Array.from(trimmed).length <= 200 && STUB.test(trimmed));
+  return trimmed.length === 0 || (Array.from(trimmed).length <= 60 && !/[:;]/.test(trimmed) && STUB.test(trimmed));
 }
 
 /** The text of a finished top-level assistant message worth keeping as the session's last report, else null. */
