@@ -722,6 +722,28 @@ of Goal 16 is comments, docs and tests.
      shows `--disallowedTools ScheduleWakeup CronCreate CronDelete CronList` at the end of each
      command line (with the sandbox on, the bwrap processes match too).
 
+## Goal 17 deploy
+
+On top of the Goal 16 deploy (`d0a3987`). Goal 17 changes the Claude worker adapter only
+(`ts/claude-worker.ts`): every `finish_task` result, a single turn's result included, is now sanitized
+(lone surrogates replaced with U+FFFD, NUL characters removed) before production's trim and
+12,000-code-point cap. Before, a NUL in a single result made the broker answer 400 and the ticket
+stayed `running`. This replaces the Goal 16 note that a single turn's result is reported unsanitized.
+The rest of Goal 17 is two design documents (`docs/design/g17-*.md`, not built) and tests.
+
+1. **Nothing else to deploy.** No broker, Codex (`ticket-codex@`) or agy (`ticket-gemini@`) restart,
+   no plugin change (it stays 0.14.1), no migration, and the unit templates and launchers are
+   unchanged, so no `daemon-reload` is needed and nothing is copied.
+2. **Update `~/ctc-runtime`** on the worker VMs to the Goal 17 build (`bun install --frozen-lockfile`).
+3. **Restart every `ticket-claude-worker@` unit while its worker is idle** (a running unit keeps the
+   code it loaded until it restarts), and check that each comes online.
+4. **Rollback:** put `~/ctc-runtime` back on `d0a3987` (`bun install --frozen-lockfile`) and restart
+   the Claude workers while idle. Nothing else changed, so nothing else is rolled back. After a
+   rollback, a single result with a NUL is again refused by the broker and its ticket stays `running`.
+5. **Post-check:** if you can produce one, a Claude ticket whose final message contains a NUL
+   character finishes `done`, with the NUL removed from its result. Otherwise there is no post-check
+   beyond the units coming online.
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every
