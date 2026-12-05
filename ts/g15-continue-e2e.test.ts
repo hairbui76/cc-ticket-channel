@@ -9,9 +9,8 @@
 //    session ID in the shape its real agent uses). The gemini-worker (agy) declares no "ticket-model", so its
 //    follow-up claims get a run with only `continue` in it. These run now.
 // 2. "adapter": the real adapter (claude-worker, codex-worker, gemini-worker --profile agy) on its fake agent
-//    (fake-claude, fake-codex, fake-acp). Each needs its adapter branch (wip/g15-claude, wip/g15-codex, wip/g15-agy):
-//    until that is merged its case is a test.todo. A kind counts as merged once its adapter source calls set_session
-//    (ADAPTER_MERGED), so the merge itself turns its case on; nothing has to be flipped by hand.
+//    (fake-claude, fake-codex, fake-acp). All three adapter branches (wip/g15-claude, wip/g15-codex, wip/g15-agy) are
+//    merged (Goal 15 integration, part 3), so every kind's case runs; none is a todo any more.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -28,8 +27,6 @@ type Kind = "claude" | "codex" | "agy";
 const KINDS: Kind[] = ["claude", "codex", "agy"];
 const SOURCE: Record<Kind, string> = { claude: "claude-worker.ts", codex: "codex-worker.ts", agy: "gemini-worker.ts" };
 const source = (kind: Kind) => readFileSync(join(import.meta.dir, SOURCE[kind]), "utf8");
-/** Whether the adapter branch of a kind is merged here: its worker records sessions (set_session, Goal 15). */
-const ADAPTER_MERGED = Object.fromEntries(KINDS.map(kind => [kind, source(kind).includes('"set_session"')])) as Record<Kind, boolean>;
 /** The X-Ticket-Capabilities each adapter declares, read from its source (the codex worker cannot be imported: it runs on import). */
 const declared = (kind: Kind): string[] => {
   if (kind === "agy") return workerCapabilities({ profile: agentProfile("agy"), reuseSession: false }).split(",").map(s => s.trim());
@@ -421,7 +418,8 @@ describe("Goal 15 continue_of: each adapter on its fake agent", () => {
       }
     };
     // Its waits add up to 60 s + 5 x 45 s + 20 s for the stop: within this timeout, so the body never outlives it.
-    if (ADAPTER_MERGED[kind]) test(name, body, 360_000);
-    else test.todo(`${name} [todo until wip/g15-${kind} is merged]`, body);
+    test(name, body, 360_000);
   }
+  // Each adapter records its sessions (set_session); a source that lost the call fails here, not only in its case.
+  test.each(KINDS)("%s: the adapter source calls set_session", kind => expect(source(kind)).toContain('"set_session"'));
 });
