@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
 import { statSync } from "node:fs";
-import { ClaudeUsage, GENERATED_SETTINGS, type Totals, addTotals, agentsJson, claudeModels, classifyClaudeError, headlessArgs,
+import { ClaudeUsage, GENERATED_SETTINGS, type Totals, addTotals, agentsJson, claudeModels, classifyClaudeError, headlessArgs, validateClaudeExtraArgs,
   prepareClaudeHome, rateLimitWindows, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
 import { CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, sandboxArgs, sessionEnvAllow } from "./claude-sandbox";
 import { CAPABILITIES, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askMcpConfig, askSessionName, sandboxReport, sessionCommand, sessionEnv,
@@ -267,7 +267,7 @@ describe("claude-headless (pure)", () => {
   });
 
   test("argv, subagents and models", () => {
-    const args = headlessArgs({ sessionId: "s-1", model: "opus", effort: "high", extra: ["--add-dir", "/x"] });
+    const args = headlessArgs({ sessionId: "s-1", model: "opus", effort: "high", extra: validateClaudeExtraArgs(["--add-dir", "/x"]) });
     expect(args.slice(0, 8)).toEqual(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--session-id", "s-1"]);
     expect(args).toContain("--dangerously-skip-permissions");
     expect(args).toContain("--strict-mcp-config");
@@ -285,6 +285,62 @@ describe("claude-headless (pure)", () => {
 });
 
 describe("claude worker", () => {
+  test("rejects a Claude option terminator before contacting the broker", async () => {
+    const { broker, logged, start, until } = setup();
+    const { worker, stderr } = start({ args: ["--claude-arg=--"], sandbox: false });
+    await until(() => worker.exitCode !== null || broker.meCalls.length > 0, "configuration rejection");
+    expect(broker.meCalls).toHaveLength(0);
+    expect(await worker.exited).toBe(1);
+    expect(await stderr()).toContain("Invalid --claude-arg: the -- option terminator");
+    expect(broker.upgrades).toHaveLength(0);
+    expect(broker.calls).toHaveLength(0);
+    expect(logged("start")).toHaveLength(0);
+  });
+
+  test.each([
+    ["stop", "Stopped by operator", "Completed report"],
+    ["timeout", "Timed out after 3 s; the Claude session was killed. Inspect the workspace before retrying.", "📝".repeat(12500)],
+    ["shutdown", "worker stopped", "Completed report"],
+  ])("keeps accumulated results on %s", async (end, reason, report) => {
+    const results = [report, "A later turn"].map(result =>
+      JSON.stringify({ type: "result", subtype: "success", is_error: false, result, queued_turn_count: 1 }));
+    // Emit two completed turns before the fake CLI takes over and hangs on the pending turn.
+    const { broker, logged, start, finished, until } = setup(`printf '%s\\n' '${results.join("' '")}'`);
+    const { worker } = start({ sandbox: false, args: ["--timeout", "3"] });
+    await broker.connected();
+    broker.assign("B", "partial", "slow");
+    await until(() => logged("message").length > 0, "the pending turn");
+    if (end === "stop") broker.stopTicket("partial");
+    if (end === "shutdown") worker.kill("SIGTERM");
+    const prefix = `${reason}\n\n---\n\n`;
+    const combined = `${report}\n\n---\n\nA later turn`;
+    expect(await finished("partial")).toMatchObject({
+      status: "failed", result: prefix + Array.from(combined).slice(-(12000 - prefix.length)).join(""),
+    });
+    if (end === "shutdown") expect(await worker.exited).toBe(0);
+  }, 15000);
+
+  test("keeps a result written as the cancelled session exits", async () => {
+    const result = JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "Report at exit" });
+    const { broker, logged, start, finished, until } = setup(`
+emit_result() {
+  printf '%s\\n' '${result}'
+  exit 0
+}
+trap emit_result INT TERM
+printf '{"event":"ready","pid":%s}\\n' "$$" >> "$FAKE_CLAUDE_LOG"
+while :; do sleep 1; done
+`);
+    start({ sandbox: false });
+    await broker.connected();
+    broker.assign("B", "exit-report", "work");
+    await until(() => logged("ready").length > 0, "the cancellation handler");
+    broker.stopTicket("exit-report");
+    expect(await finished("exit-report")).toMatchObject({
+      status: "failed", result: "Stopped by operator\n\n---\n\nReport at exit",
+    });
+  });
+
   test.each([1000, 12500])("reports the original report followed by the reminder response (report length %i)", async length => {
     const { broker, start, finished } = setup();
     start({ sandbox: false, env: { FAKE_CLAUDE_REMINDER_RESULT: "1" } });
@@ -365,7 +421,8 @@ describe("claude worker", () => {
   test("chat during a ticket goes to that ticket's session; idle chat gets its own session, dropped when a ticket starts", async () => {
     const { broker, logged, start, finished, alive, until } = setup();
     // Unsandboxed: this test tells sessions apart by the fake's pid, which repeats across bwrap's pid namespaces.
-    start({ env: { FAKE_CLAUDE_SLOW_MS: "1500" }, sandbox: false });
+    const extra = ["--add-dir", "/x"];
+    start({ args: extra.map(arg => `--claude-arg=${arg}`), env: { FAKE_CLAUDE_SLOW_MS: "1500" }, sandbox: false });
     await broker.connected();
     broker.assign("B", "c1", "slow work");
     await until(() => logged("start").length === 1, "the ticket session");
@@ -380,7 +437,7 @@ describe("claude worker", () => {
     broker.message("B", "and again");
     await broker.call("reply", call => call.body.body === "Done: and again");
     const chatStart = logged("start")[1];
-    expect(chatStart.args).not.toContain("--disallowedTools");
+    expect(chatStart.args!.slice(-(extra.length + schedulingBlock.length))).toEqual([...extra, ...schedulingBlock]);
     const chat = chatStart.pid;
     expect(chat).not.toBe(ticketPid);
     expect(logged("message").slice(2).map(entry => entry.pid)).toEqual([chat, chat]);
@@ -754,7 +811,7 @@ describe("claude worker: ask_master (Goal 12)", () => {
       .toEqual({ TICKET_ASK_SOCKET: bridge.socketPath, TICKET_ASK_NONCE: bridge.nonce });
     // --mcp-config takes several values: the next argument is a flag, and --strict-mcp-config stays.
     const config = askMcpConfig({ ...relay, sandbox: { enabled: true } }, bridge);
-    const args = headlessArgs({ sessionId: "s-1", model: null, effort: null, mcpConfig: config, extra: ["--x"] });
+    const args = headlessArgs({ sessionId: "s-1", model: null, effort: null, mcpConfig: config, extra: validateClaudeExtraArgs(["--x"]) });
     expect(args.slice(args.indexOf("--mcp-config"), args.indexOf("--mcp-config") + 3)).toEqual(["--mcp-config", config, "--strict-mcp-config"]);
     expect(headlessArgs({ sessionId: "s-1", model: null, effort: null })).not.toContain("--mcp-config");
     // The bind: the session's own ask dir, read-only at /run/user/<uid>/ticket-ask, right before --chdir.
@@ -1299,6 +1356,21 @@ describe("claude worker: continue_of (Goal 15)", () => {
     expect(broker.calls.filter(call => call.tool === "set_session" && call.body.id === "e1").map(call => call.body.session))
       .toEqual(mode === "silent" ? [sessionOf(fresh)] : [session, sessionOf(fresh)]);
   }, 60000);
+
+  test("keeps a failed resume's result if its fresh fallback is stopped", async () => {
+    const { broker, logged, start, finished, sessionOf, until } = setup();
+    start({ env: { FAKE_CLAUDE_RESUME: "error" }, sandbox: false });
+    await broker.connected();
+    broker.assign("B", "p1", "first");
+    await finished("p1");
+    broker.assign("B", "stop-fallback", "slow", continueRun(sessionOf(logged("start")[0])));
+    await until(() => logged("message").some(message => message.text === preamble("p1", "done") + "slow"),
+      "the running fallback turn");
+    broker.stopTicket("stop-fallback");
+    expect(await finished("stop-fallback")).toMatchObject({
+      status: "failed", result: "Stopped by operator\n\n---\n\nPrompt is too long", continued: "fresh",
+    });
+  });
 
   test("a stalled resumed-session record cannot hold up recording the replacement", async () => {
     const { broker, logged, start, finished, sessionOf } = setup();

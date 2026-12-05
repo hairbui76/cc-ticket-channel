@@ -55,7 +55,7 @@ import { AskBridge, AskDesk, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, a
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { ClaudeProcess, ClaudeUsage, type Exit, type ModelOption, RESUME_INIT_MS, type Totals, type TurnResult, addTotals,
   claudeModels, continueOf, freshContinuePrompt, headlessArgs, prepareClaudeHome, remainderEvents, resumableSession, resumedPrompt,
-  subagentReport, tokenEventOf, watchResume } from "./claude-headless";
+  subagentReport, tokenEventOf, validateClaudeExtraArgs, watchResume } from "./claude-headless";
 import { EXIT_SANDBOX_UNAVAILABLE, SANDBOX_USAGE, type SandboxPaths, type SandboxSwitch, askSocketInside, describeSandbox, preflight, sandboxArgs,
   sandboxEnabled, sandboxLayout, sandboxOptions, sessionEnvAllow, within } from "./claude-sandbox";
 import { DEFAULT_QUOTA_TTL_MINUTES } from "./gemini-usage";
@@ -82,7 +82,7 @@ export type Options = {
   usageHeartbeat: number;
   quotaTtl: number;
   /** Extra arguments for every session (--claude-arg, repeatable). */
-  extra: string[];
+  extra: ReturnType<typeof validateClaudeExtraArgs>;
   /** Whether sessions run in the bubblewrap sandbox (sandboxEnabled), and its paths. */
   sandbox: SandboxSwitch;
   sandboxPaths: SandboxPaths;
@@ -108,11 +108,20 @@ const STOPPED = "worker stopped";
 const RESULT_MAX = 12000;
 const RESULT_DIVIDER = "\n\n---\n\n";
 
-/** Keep the newest text if a ticket's combined results exceed the broker report limit. */
+/** Keep the newest text if the joined results exceed the available report space. */
+function joinResultTexts(texts: string[], limit = RESULT_MAX): string {
+  return Array.from(texts.join(RESULT_DIVIDER).trim()).slice(-limit).join("");
+}
+
 function ticketResult(results: TurnResult[], lastText: string): string {
   if (results.length === 1) return lastText;
-  const combined = [...results.slice(0, -1).map(result => result.text), lastText].join(RESULT_DIVIDER);
-  return Array.from(combined.trim()).slice(-RESULT_MAX).join("");
+  return joinResultTexts([...results.slice(0, -1).map(result => result.text), lastText]);
+}
+
+function interruptedResult(reason: string, results: TurnResult[]): string {
+  if (results.length === 0) return reason;
+  const prefix = reason + RESULT_DIVIDER;
+  return prefix + joinResultTexts(results.map(result => result.text), RESULT_MAX - Array.from(prefix).length);
 }
 
 /** Goal 15: how long finish_task waits for the ticket's set_session still in flight (Worker.awaitSessionRecord). */
@@ -157,6 +166,16 @@ class ClaudeSession extends ClaudeProcess {
     this.endInput();
     await this.tree.stop(graceMs, this.exited);
     return this.exited;
+  }
+
+  /** Drain already-written results without waiting indefinitely for a leaked stdout descriptor. */
+  async drainResults() {
+    const timer = new AbortController();
+    try {
+      await Promise.race([this.outputClosed, sleep(250, undefined, { signal: timer.signal })]);
+    } finally {
+      timer.abort();
+    }
   }
 
   /** Record the session's process tree now (ProcTree.observe). */
@@ -308,6 +327,7 @@ function config(): Options | undefined {
       + "Sessions run in a bubblewrap sandbox; --no-sandbox or TICKET_CLAUDE_SANDBOX=off runs them without it.");
     return;
   }
+  const extra = validateClaudeExtraArgs(values["claude-arg"] ?? []);
   const { actor } = values;
   if (!actor || !actorId.test(actor)) throw new Error("Set a registered worker ID, for example B");
   const broker = new URL(values.socket ? "http://localhost" : values.broker);
@@ -347,7 +367,7 @@ function config(): Options | undefined {
     account: env.TICKET_ACCOUNT ? accountLabel(env.TICKET_ACCOUNT) : fileAccount(env, actor, report),
     chatIdle: seconds("chat-idle", values["chat-idle"], 86400), grace: seconds("stop-grace", values["stop-grace"], 60),
     usageHeartbeat: seconds("usage-heartbeat", values["usage-heartbeat"], 86400), quotaTtl: ttl * 60_000,
-    extra: values["claude-arg"] ?? [], bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts"), resumeInit };
+    extra, bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts"), resumeInit };
 }
 
 export class Worker {
@@ -543,7 +563,7 @@ export class Worker {
                        sessionId: string = randomUUID(), ask?: AskBridge, resume?: string): ClaudeSession {
     // sessionId also keys the process tree, the ask directory and the token events; a resumed session keeps a fresh
     // one for them, so its events never collide with those of the run it resumes.
-    const args = headlessArgs({ sessionId, model: spec.model, effort: spec.effort, extra: this.options.extra, ticket: ticket !== null,
+    const args = headlessArgs({ sessionId, model: spec.model, effort: spec.effort, extra: this.options.extra,
       ...(ask ? { mcpConfig: askMcpConfig(this.options, ask) } : {}), ...(resume !== undefined ? { resume } : {}) });
     const spawn = sessionCommand(this.options, args, this.env, ask?.dir);
     if (!this.options.sandbox.enabled) {
@@ -719,6 +739,7 @@ export class Worker {
     }
     job.process = process;
     // Watched before the first message, so not even the earliest line is missed.
+    let failedResume: ClaudeSession | undefined;
     const resumed = resume !== undefined ? watchResume(process, this.options.resumeInit ?? RESUME_INIT_MS, {
       session: resume,
       onInit: () => { if (!job.stop && !job.timedOut) this.recordSession(id, resume, true); },
@@ -759,6 +780,7 @@ export class Worker {
             await sandboxFailed(error, continued);
             return;
           }
+          failedResume = process;
           process = fresh;
           job.process = fresh;
           continued.note += ` Started a fresh session with the result of ticket ${cont.of}.`;
@@ -771,20 +793,25 @@ export class Worker {
       }
       exit = await process.exited;
     } finally { clearTimeout(timer); await process.cleanup(); await this.closeAsk(job); }
+    if (!job.ended && (job.stop || job.timedOut)) {
+      await Promise.all([failedResume?.drainResults(), process.drainResults()]);
+    }
     this.job = undefined;
+    const interruptionResults = () => failedResume ? [...failedResume.results, ...process.results] : process.results;
     const last = process.results.at(-1);
     // What really ran: the init line's model (else the one it was given) and the effort it was given.
     const ran = { model: process.initModel ?? spec.model, effort: spec.effort };
     if (job.ended) {
       report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
     } else if (this.stopping && job.stop) {
-      await this.finish(id, "failed", STOPPED, ran, continued);
+      await this.finish(id, "failed", interruptedResult(STOPPED, interruptionResults()), ran, continued);
     } else if (job.stop) {
-      await this.finish(id, "failed", "Stopped by operator", ran, continued);
+      await this.finish(id, "failed", interruptedResult("Stopped by operator", interruptionResults()), ran, continued);
       await this.reply(`Stopped ticket ${id}: its Claude session was cancelled and the ticket reported as failed.`, id);
     } else if (job.timedOut) {
-      await this.finish(id, "failed", `Timed out after ${this.options.timeout} s; the Claude session was killed. `
-        + "Inspect the workspace before retrying.", ran, continued);
+      const reason = `Timed out after ${this.options.timeout} s; the Claude session was killed. `
+        + "Inspect the workspace before retrying.";
+      await this.finish(id, "failed", interruptedResult(reason, interruptionResults()), ran, continued);
     } else if (last && !last.isError) {
       await this.finish(id, "done", ticketResult(process.results, last.text), ran, continued);
     } else if (last) {
