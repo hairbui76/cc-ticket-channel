@@ -757,8 +757,8 @@ and agy adapters are unchanged and still send their results unsanitized.
 
 This follow-up changes only the Codex worker adapter.
 
-1. **Update `~/ctc-runtime`** on the worker VMs to the follow-up build and run
-   `bun install --frozen-lockfile`.
+1. **Update `~/ctc-runtime`** on the worker1 and worker2 VMs and on the master VM
+   for `master-codex`. Check out the follow-up build and run `bun install --frozen-lockfile`.
 2. **Restart every `ticket-codex@` unit while its worker is idle**
    (`worker1-codex`, `worker2-codex`, and `master-codex`). The broker, Claude, and agy
    keep running. This deploy requires no plugin change, migration, or `daemon-reload`.
@@ -769,6 +769,18 @@ This follow-up changes only the Codex worker adapter.
    each worker finishes `done`.
 5. **Rollback:** restore `~/ctc-runtime` to `7eca0d0`, run `bun install --frozen-lockfile`,
    and restart the Codex units while idle.
+
+## Goal 17 Codex status follow-up deploy
+
+1. **Update `~/ctc-runtime`** to the status follow-up build on the worker1 and worker2
+   VMs and on the master VM for `master-codex`. Run `bun install --frozen-lockfile` on each VM.
+2. **Restart each `ticket-codex@` unit while idle** (`worker1-codex`, `worker2-codex`, and
+   `master-codex`). Keep the broker, Claude, and agy running. This deploy requires no plugin
+   change, migration, or `daemon-reload`.
+3. **Post-check.** Verify that each Codex unit comes online and that a tiny Codex ticket
+   sent to each worker finishes `done`.
+4. **Rollback.** Restore `~/ctc-runtime` to `ff39db1` on those VMs, run
+   `bun install --frozen-lockfile`, and restart the Codex units while idle.
 
 ## Claude session sandbox (Goal 11 b)
 
