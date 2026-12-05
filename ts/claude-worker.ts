@@ -112,7 +112,9 @@ type Ask = {
   ticket: string;
   closed: boolean;
 };
-type Job = { id: string; process?: ClaudeSession; stop: boolean; timedOut: boolean; ended?: SessionEnd; ask?: Ask };
+type Job = { id: string; process?: ClaudeSession; stop: boolean; timedOut: boolean; ended?: SessionEnd; ask?: Ask;
+  /** Goal 15: set while a failed resume is replaced by a fresh session; operator messages wait here for it. */
+  switching?: string[] };
 /** What a session starts with: model and effort (null: Claude Code's own default) and whether a ticket's run set them. */
 type SessionModel = { model: string | null; effort: string | null; override: boolean };
 type Chat = { process: ClaudeSession; timer?: ReturnType<typeof setTimeout> };
@@ -126,6 +128,8 @@ class ClaudeSession extends ClaudeProcess {
   private stopping?: Promise<Exit>;
   /** The model its system/init line names (what really runs), once seen. */
   initModel?: string;
+  /** The session ID its system/init line names (Goal 15: what a resumed session is recorded as). */
+  initSession?: string;
 
   constructor(sessionId: string, command: string, args: string[], cwd: string, env: Record<string, string>) {
     const tree = new ProcTree(() => report("Some Claude session processes are still present after SIGKILL."), sessionId);
@@ -319,8 +323,9 @@ function config(): Options | undefined {
   if (env.TICKET_ACCOUNT && !accountLabel(env.TICKET_ACCOUNT)) {
     report("TICKET_ACCOUNT is not 1..200 printable ASCII characters; not sending X-Ticket-Account");
   }
-  const resumeInit = Number(env.TICKET_CLAUDE_RESUME_INIT_SECONDS ?? RESUME_INIT_MS / 1000) * 1000;
-  if (!Number.isFinite(resumeInit) || resumeInit <= 0 || resumeInit > 600_000) throw new Error("TICKET_CLAUDE_RESUME_INIT_SECONDS must be 0..600 seconds");
+  // Goal 15: how long a resumed session has to send its init line (a test setting; empty or unset: 60 s).
+  const resumeInit = Number(env.TICKET_CLAUDE_RESUME_INIT_SECONDS || RESUME_INIT_MS / 1000) * 1000;
+  if (!Number.isFinite(resumeInit) || resumeInit < 1000 || resumeInit > 600_000) throw new Error("TICKET_CLAUDE_RESUME_INIT_SECONDS must be 1..600 seconds");
   const ttl = Number(env.TICKET_CLAUDE_QUOTA_TTL_MINUTES ?? DEFAULT_QUOTA_TTL_MINUTES);
   if (!Number.isFinite(ttl) || ttl <= 0 || ttl > 7 * 1440) throw new Error("TICKET_CLAUDE_QUOTA_TTL_MINUTES must be 1..10080 minutes");
   const stateDir = values["state-dir"] ?? join(homedir(), ".ticket-channel");
@@ -579,26 +584,39 @@ export class Worker {
   /** set_session (Goal 15): record the ticket's session ID with the broker, in the background; a refusal is only logged. */
   private recordSession(id: string, session: string) {
     if (!resumableSession.test(session)) return;
-    void this.operation("set_session", { id, session }).catch(error => {
-      if (!this.signal.aborted) report(`Ticket ${id}: could not record its session (${error instanceof Error ? error.message : "error"})`);
-    });
+    // At most three tries (a refusal, such as an older broker's 404 or a finished ticket's 409, ends it at once):
+    // nothing waits on it, and a ticket records at most one session (a resumed one only once it is confirmed).
+    void (async () => {
+      for (let attempt = 1; ; attempt++) {
+        try { await this.operation("set_session", { id, session }, true); return; }
+        catch (error) {
+          if (this.signal.aborted || this.ended) return;
+          if (error instanceof RequestError || attempt >= 3) {
+            report(`Ticket ${id}: could not record its session (${error instanceof Error ? error.message : "error"})`);
+            return;
+          }
+        }
+        try { await sleep(1000 * attempt, undefined, { signal: this.signal }); } catch { return; }
+      }
+    })();
   }
 
   /**
    * A ticket session: fresh (its ID recorded right after the spawn) or resuming `resume` (the ID its init line
-   * reports recorded once). Throws when the sandbox cannot be set up (startSession).
+   * reports is kept in initSession; runTicket records it once the resume is confirmed). A resumed session keeps
+   * what is sent to it, for a fallback. Throws when the sandbox cannot be set up (startSession).
    */
   private startTicketSession(id: string, spec: SessionModel, sessionId: string, ask?: AskBridge, resume?: string): ClaudeSession {
     const process = this.startSession(id, spec, sessionId, ask, resume);
     if (resume === undefined) this.recordSession(id, sessionId);
     else {
-      let recorded = false;
+      process.sent = [];
       const original = process.onLine;
       process.onLine = line => {
         original?.(line);
-        if (!recorded && line.type === "system" && line.subtype === "init" && typeof line.session_id === "string") {
-          recorded = true;
-          this.recordSession(id, line.session_id);
+        if (process.initSession === undefined && line.type === "system" && line.subtype === "init" && typeof line.session_id === "string") {
+          process.initSession = line.session_id;
+          if (line.session_id !== resume) report(`Ticket ${id}: resuming session ${resume} reported session ${line.session_id.slice(0, 200)}`);
         }
       };
     }
@@ -624,7 +642,11 @@ export class Worker {
     // Goal 15: a ticket that continues another (absent: exactly the production path).
     const cont = continueOf(run);
     let continued: Continued | undefined = cont === undefined ? undefined : cont.session !== null ? { how: "resumed" }
-      : { how: "fresh", note: `No session of ticket ${cont.of} to resume on this worker; started a fresh session with its result.` };
+      : { how: "fresh", note: cont.sessionUnusable ? `The session of ticket ${cont.of} is not a usable session ID; started a fresh session with its result.`
+        : `No session of ticket ${cont.of} to resume on this worker; started a fresh session with its result.` };
+    if (!cont && isObject(run) && run.continue !== undefined && run.continue !== null) {
+      report(`Ticket ${id}: ignoring an unusable continue from the broker; running it as a plain ticket`);
+    }
     if (cont) report(`Ticket ${id} continues ticket ${cont.of}: ${cont.session !== null ? `resuming session ${cont.session}` : "fresh session"}`);
     const sessionId = randomUUID();
     job.ask = await this.openAsk(id, sessionId, startedAt);
@@ -633,19 +655,26 @@ export class Worker {
       await this.closeAsk(job);
       this.job = undefined;
       if (job.ended) report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
-      else if (this.stopping) await this.finish(id, "failed", STOPPED);
+      else if (this.stopping) await this.finish(id, "failed", STOPPED, undefined, cont && { how: "fresh", note: "Stopped before any session started." });
       else {
-        await this.finish(id, "failed", "Stopped by operator");
+        await this.finish(id, "failed", "Stopped by operator", undefined, cont && { how: "fresh", note: "Stopped before any session started." });
         await this.reply(`Stopped ticket ${id} before its Claude session started; the ticket was reported as failed.`, id);
       }
       return;
     }
-    const sandboxFailed = async (error: unknown) => {
+    const sandboxFailed = async (error: unknown, after?: Continued) => {
       await this.closeAsk(job);
       this.job = undefined;
       const reason = error instanceof Error ? error.message : "error";
       report(`Ticket ${id}: cannot start the sandboxed session: ${reason}`);
-      await this.finish(id, "failed", `Could not start the Claude session in its sandbox: ${reason}. The worker took no action.`);
+      if (after) {
+        // The resume ran (and failed); its fallback could not start.
+        await this.finish(id, "failed", `Could not start the fresh Claude session in its sandbox after the resume failed: ${reason}. `
+          + "Inspect the workspace before retrying.", undefined, { how: "fresh", note: `${after.note ?? ""} The fresh session could not start.` });
+      } else {
+        await this.finish(id, "failed", `Could not start the Claude session in its sandbox: ${reason}. The worker took no action.`, undefined,
+          cont && { how: "fresh", note: "No session could start." });
+      }
     };
     const resume = cont?.session ?? undefined;
     let process: ClaudeSession;
@@ -667,28 +696,42 @@ export class Worker {
     let exit;
     try {
       const failed = resumed && await resumed;
+      if (resumed && failed === null) {
+        // Confirmed: record the session the init line named (the requested one if it named none).
+        this.recordSession(id, process.initSession ?? resume!);
+        process.sent = undefined;
+      } else if (resumed && continued) {
+        continued.note = `The resume of session ${resume} was not confirmed (${failed}).`;
+      }
       if (failed && cont && !job.stop && !job.timedOut) {
         // D2: the resume failed. Kill it (the normal stop and cleanup path), then ONCE a fresh session with the
-        // preamble; what was sent after the first message (operator chat, a late answer) is sent again.
+        // preamble; what was sent after the first message (operator chat) is sent again, and chat that comes
+        // during the kill waits in job.switching for the fresh session.
         report(`Ticket ${id}: could not resume session ${resume}: ${failed}. Starting a fresh session.`);
         continued = { how: "fresh", note: `Resuming session ${resume} failed: ${failed}.` };
-        const replay = process.sent.slice(1);
+        job.switching = [];
+        process.endInput();
+        const replay = (process.sent ?? []).slice(1);
         await process.stop(this.options.grace);
         await process.cleanup();
+        const waiting = job.switching;
+        job.switching = undefined;
         if (!job.stop && !job.timedOut) {
           let fresh: ClaudeSession;
           try {
             fresh = this.startTicketSession(id, spec, randomUUID(), job.ask?.bridge);
           } catch (error) {
             clearTimeout(timer);
-            await sandboxFailed(error);
+            await sandboxFailed(error, continued);
             return;
           }
           process = fresh;
           job.process = fresh;
           continued.note += ` Started a fresh session with the result of ticket ${cont.of}.`;
           fresh.send(freshContinuePrompt(cont, body));
-          for (const text of replay) fresh.send(text);
+          for (const text of [...replay, ...waiting]) fresh.send(text);
+        } else if (waiting.length) {
+          await this.reply(`Ticket ${id} was stopped; ${waiting.length} message(s) not delivered.`, id).catch(() => {});
         }
       }
       exit = await process.exited;
@@ -803,6 +846,10 @@ export class Worker {
     if (job) {
       if (ticket && ticket !== job.id) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to deliver.`, ticket);
       if (job.stop) return this.reply(`Ticket ${job.id} is being stopped; message not delivered.`, job.id);
+      if (job.switching) {
+        job.switching.push(body);
+        return this.reply(`Ticket ${job.id} is switching to a fresh session; the message will be delivered to it.`, job.id);
+      }
       return this.reply(job.process?.send(body) ? `Message delivered to ticket ${job.id}'s session.`
         : `Ticket ${job.id} is finishing; message not delivered.`, job.id);
     }

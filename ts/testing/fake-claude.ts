@@ -21,7 +21,9 @@
 // Sessions (Goal 15): every --session-id it starts is remembered in $FAKE_CLAUDE_LOG.sessions, so --resume <id> works
 // across runs; --resume of an unknown ID writes "No conversation found with session ID: <id>" to stderr and exits 1
 // before any output, as Claude Code does. $FAKE_CLAUDE_RESUME is "error" (a known session answers an error result
-// before its first assistant turn, as for a context that is full) or "silent" (no output at all until killed).
+// before its first assistant turn, as for a context that is full), "apierror" (an assistant API error message
+// first), "otherid" (the init line names another session) or "silent" (no output at all; SIGINT and SIGTERM are
+// logged and ignored, so only the stop's SIGKILL ends it).
 // Otherwise it answers "Done: <message>". It exits when stdin closes, after the queued turns.
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -30,7 +32,9 @@ import { createInterface } from "node:readline";
 const args = process.argv.slice(2);
 const flag = (name: string) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] ?? null : null; };
 const resume = flag("--resume");
-const session = resume ?? flag("--session-id") ?? "00000000-0000-4000-8000-000000000000";
+const resumeMode = resume !== null ? process.env.FAKE_CLAUDE_RESUME ?? "" : "";
+const session = resumeMode === "otherid" ? "0therid0-0000-4000-8000-000000000000"
+  : resume ?? flag("--session-id") ?? "00000000-0000-4000-8000-000000000000";
 const sessions = process.env.FAKE_CLAUDE_LOG ? process.env.FAKE_CLAUDE_LOG + ".sessions" : undefined;
 const model = ({ opus: "claude-opus-5-5", sonnet: "claude-sonnet-5-5", haiku: "claude-haiku-5-5" } as Record<string, string>)[flag("--model") ?? ""]
   ?? flag("--model") ?? "claude-opus-5-5";
@@ -51,10 +55,10 @@ if (resume !== null) {
     process.stderr.write(`No conversation found with session ID: ${resume}\n`);
     process.exit(1);
   }
-  if (process.env.FAKE_CLAUDE_RESUME === "silent") {
+  if (resumeMode === "silent") {
     log({ event: "resume-silent", session: resume });
-    process.on("SIGINT", () => { log({ event: "sigint" }); process.exit(130); });
-    process.on("SIGTERM", () => { log({ event: "sigterm" }); process.exit(143); });
+    process.on("SIGINT", () => { log({ event: "sigint" }); });
+    process.on("SIGTERM", () => { log({ event: "sigterm" }); });
     setInterval(() => {}, 1000);
     await new Promise(() => {});
   }
@@ -119,7 +123,16 @@ async function askThroughRelay(text: string): Promise<string[]> {
 async function turn(text: string) {
   turns++;
   log({ event: "message", text, session, resumed: resume !== null });
-  if (resume !== null && turns === 1 && process.env.FAKE_CLAUDE_RESUME === "error") {
+  if (turns === 1 && resumeMode === "apierror") {
+    pending--;
+    out({ type: "assistant", message: { id: crypto.randomUUID(), model: "<synthetic>", role: "assistant", stop_reason: "stop_sequence",
+      type: "message", usage: usage(0, 0), content: [{ type: "text", text: "Prompt is too long" }] },
+      parent_tool_use_id: null, timestamp: new Date().toISOString(), error: "invalid_request", is_api_error_message: true });
+    out({ type: "result", subtype: "success", is_error: true, result: "Prompt is too long", api_error: null, total_cost_usd: 0,
+      usage: usage(0, 0), modelUsage, terminal_reason: "api_error", duration_ms: 5, num_turns: 1, queued_turn_count: Math.max(0, pending) });
+    return;
+  }
+  if (turns === 1 && resumeMode === "error") {
     pending--;
     out({ type: "result", subtype: "success", is_error: true, result: "Prompt is too long", api_error: null, total_cost_usd: 0,
       usage: usage(0, 0), modelUsage, terminal_reason: "api_error", duration_ms: 5, num_turns: 1, queued_turn_count: Math.max(0, pending) });

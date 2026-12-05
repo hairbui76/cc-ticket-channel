@@ -126,7 +126,9 @@ const PREVIOUS_STATUS = ["done", "failed", "missing"] as const;
 /** The broker caps previous_result at 8000 characters plus a "[truncated]" marker; anything longer is cut here too. */
 const PREVIOUS_RESULT_MAX = 8000;
 
-export type Continue = { of: string; session: string | null; previousStatus: (typeof PREVIOUS_STATUS)[number]; previousResult: string };
+export type Continue = { of: string; session: string | null; previousStatus: (typeof PREVIOUS_STATUS)[number]; previousResult: string;
+  /** A session was given but is not a resumable ID (so session is null). */
+  sessionUnusable?: true };
 
 /**
  * The claim answer's run.continue (Goal 15), or undefined when there is none (or its ticket ID is unusable).
@@ -142,7 +144,8 @@ export function continueOf(run: unknown): Continue | undefined {
   let previousResult = typeof value.previous_result === "string" ? value.previous_result : "";
   const chars = Array.from(previousResult);
   if (chars.length > PREVIOUS_RESULT_MAX + 20) previousResult = chars.slice(0, PREVIOUS_RESULT_MAX).join("") + "\n[truncated]";
-  return { of: value.of, session, previousStatus, previousResult };
+  return { of: value.of, session, previousStatus, previousResult,
+    ...(session === null && value.session !== null && value.session !== undefined ? { sessionUnusable: true as const } : {}) };
 }
 
 /**
@@ -433,8 +436,11 @@ export class ClaudeProcess {
   /** The session's model, from its init message. */
   model: string | null = null;
   results: TurnResult[] = [];
-  /** Every user message sent, in order (Goal 15: a failed resume's messages are replayed to its fresh session). */
-  readonly sent: string[] = [];
+  /**
+   * Set (to []) for a session whose messages may have to be sent again: every user message sent, in order (Goal 15:
+   * a failed resume's messages are replayed to its fresh session). Undefined (nothing kept) otherwise.
+   */
+  sent?: string[];
   private inputOpen = true;
   private done = false;
   onLine?: (line: Record<string, unknown>) => void;
@@ -475,7 +481,7 @@ export class ClaudeProcess {
   /** One user message; false when the session no longer takes input. */
   send(text: string): boolean {
     if (!this.accepting) return false;
-    this.sent.push(text);
+    this.sent?.push(text);
     this.child.stdin!.write(JSON.stringify({ type: "user", message: { role: "user", content: text } }) + "\n");
     return true;
   }

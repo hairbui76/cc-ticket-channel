@@ -1071,7 +1071,8 @@ describe("claude worker: continue_of (Goal 15)", () => {
 
   test("a ticket without continue: the production argv and prompt, set_session with its --session-id while it runs, no continued fields", async () => {
     const { broker, logged, start, finished, sessionOf, until } = setup();
-    start({ env: { FAKE_CLAUDE_SLOW_MS: "1500" } });
+    // An empty TICKET_CLAUDE_RESUME_INIT_SECONDS is unset (60 s), not a start-up error.
+    start({ env: { FAKE_CLAUDE_SLOW_MS: "1500", TICKET_CLAUDE_RESUME_INIT_SECONDS: "" } });
     await broker.connected();
     broker.assign("B", "n1", "slow plain body");
     await until(() => logged("start").length === 1, "the session");
@@ -1141,11 +1142,12 @@ describe("claude worker: continue_of (Goal 15)", () => {
     expect(sessionAlive(fresh)).toBe(false);
   }, 40000);
 
-  for (const mode of ["error", "silent"]) test(`a resume that ${mode === "error" ? "answers an error before its first turn" : "sends no init line in time"} is killed and replaced by a fresh session; a message sent to it is sent again`, async () => {
+  for (const mode of ["error", "apierror", "silent"]) test(`a resume that ${mode === "silent" ? "sends no init line in time" : `answers an ${mode === "error" ? "error result" : "API error message"} before its first turn`} is killed and replaced by a fresh session; a message sent to it is sent again`, async () => {
     const { broker, logged, start, finished, sessionOf, sessionAlive, until } = setup();
     // Unsandboxed: the messages are told apart by the fake's pid, which repeats across bwrap's pid namespaces.
     // The fake applies FAKE_CLAUDE_RESUME to --resume runs only.
-    start({ env: { TICKET_CLAUDE_RESUME_INIT_SECONDS: "2", FAKE_CLAUDE_RESUME: mode }, sandbox: false });
+    // A 4 s grace: the silent fake ignores SIGINT and SIGTERM, so its kill waits for the SIGKILL, long enough to chat during it.
+    start({ env: { TICKET_CLAUDE_RESUME_INIT_SECONDS: "2", FAKE_CLAUDE_RESUME: mode }, sandbox: false, args: ["--stop-grace", "4"] });
     await broker.connected();
     broker.assign("B", "p1", "first");
     await finished("p1");
@@ -1155,17 +1157,26 @@ describe("claude worker: continue_of (Goal 15)", () => {
     if (mode === "silent") {
       broker.message("B", "operator note", { ticket_id: "e1" });
       await broker.call("reply", call => String(call.body.body).includes("delivered to ticket e1"));
+      // During the kill: the message waits for the fresh session.
+      await until(() => logged("sigterm").length > 0, "the stop of the failed resume", 10000);
+      broker.message("B", "during the switch", { ticket_id: "e1" });
+      await broker.call("reply", call => String(call.body.body).includes("switching to a fresh session"));
     }
     const done = await finished("e1");
     expect(done).toMatchObject({ status: "done", continued: "fresh" });
-    expect(String(done.continue_note)).toContain(mode === "error" ? "it reported an error result before its first turn" : "no init event within 2 s");
+    expect(String(done.continue_note)).toContain({ error: "it reported an error result before its first turn",
+      apierror: "it reported an error (invalid_request) before its first turn", silent: "no init event within 2 s" }[mode]!);
     const [, failed, fresh] = logged("start");
     expect(failed.args).toContain("--resume");
     expect(fresh.args).not.toContain("--resume");
     expect(logged("message").filter(message => message.pid === fresh.pid).map(message => message.text))
-      .toEqual([preamble("p1", "done") + "go on", ...mode === "silent" ? ["operator note"] : []]);
+      .toEqual([preamble("p1", "done") + "go on", ...mode === "silent" ? ["operator note", "during the switch"] : []]);
     expect(sessionAlive(failed)).toBe(false);
     expect(logged("start")).toHaveLength(3);
+    // Only the fresh session is recorded: the failed resume never is, not even when it sent an init line.
+    await broker.call("set_session", call => call.body.id === "e1");
+    expect(broker.calls.filter(call => call.tool === "set_session" && call.body.id === "e1").map(call => call.body.session))
+      .toEqual([sessionOf(fresh)]);
   }, 60000);
 
   test("session null (another worker, or none recorded): a fresh session with the preamble, finished fresh", async () => {
@@ -1180,5 +1191,75 @@ describe("claude worker: continue_of (Goal 15)", () => {
     expect(logged("start")).toHaveLength(1);
     expect(entry.args).not.toContain("--resume");
     expect((await broker.call("set_session", call => call.body.id === "f1")).body).toEqual({ id: "f1", session: sessionOf(entry) });
+  }, 40000);
+
+  test("a stop while the resume is not yet confirmed: no fallback, finished resumed with a note, nothing left, nothing recorded", async () => {
+    const { broker, logged, start, finished, sessionOf, sessionAlive, until } = setup();
+    start({ env: { TICKET_CLAUDE_RESUME_INIT_SECONDS: "30", FAKE_CLAUDE_RESUME: "silent" } });
+    await broker.connected();
+    broker.assign("B", "p1", "first");
+    await finished("p1");
+    broker.assign("B", "s1", "go on", continueRun(sessionOf(logged("start")[0])));
+    await until(() => logged("resume-silent").length === 1, "the resume");
+    broker.stopTicket("s1");
+    const done = await finished("s1");
+    expect(done).toMatchObject({ status: "failed", result: "Stopped by operator", continued: "resumed",
+      continue_note: expect.stringContaining("was not confirmed") });
+    expect(logged("start")).toHaveLength(2);
+    expect(sessionAlive(logged("start")[1])).toBe(false);
+    expect(broker.calls.filter(call => call.tool === "set_session" && call.body.id === "s1")).toEqual([]);
+  }, 40000);
+
+  test("the fallback cannot start (the sandbox refuses a vanished cwd): failed, continued fresh with a note, the resume killed", async () => {
+    const { dir, broker, logged, start, finished, sessionOf, sessionAlive, until } = setup();
+    const project = join(dir, "project");
+    mkdirSync(project);
+    start({ cwd: project, env: { TICKET_CLAUDE_RESUME_INIT_SECONDS: "2", FAKE_CLAUDE_RESUME: "silent" } });
+    await broker.connected();
+    broker.assign("B", "p1", "first");
+    await finished("p1");
+    broker.assign("B", "v1", "go on", continueRun(sessionOf(logged("start")[0])));
+    await until(() => logged("resume-silent").length === 1, "the resume");
+    rmSync(project, { recursive: true });
+    const done = await finished("v1");
+    expect(done).toMatchObject({ status: "failed", continued: "fresh",
+      result: expect.stringContaining("Could not start the fresh Claude session in its sandbox after the resume failed") });
+    expect(String(done.continue_note)).toContain("no init event within 2 s");
+    expect(String(done.continue_note)).toContain("The fresh session could not start.");
+    expect(logged("start")).toHaveLength(2);
+    expect(sessionAlive(logged("start")[1])).toBe(false);
+  }, 40000);
+
+  test("a resume whose init line names another session records that one; an older broker's 404 on set_session is tried once", async () => {
+    const { broker, logged, start, finished, sessionOf } = setup();
+    let refuse = false;
+    broker.handler = tool => tool === "set_session" && refuse ? { status: 404, json: { error: "not found" } } : undefined;
+    start({ env: { FAKE_CLAUDE_RESUME: "otherid" } });
+    await broker.connected();
+    broker.assign("B", "p1", "first");
+    await finished("p1");
+    broker.assign("B", "o1", "next", continueRun(sessionOf(logged("start")[0])));
+    expect(await finished("o1")).toMatchObject({ status: "done", continued: "resumed" });
+    expect((await broker.call("set_session", call => call.body.id === "o1")).body)
+      .toEqual({ id: "o1", session: "0therid0-0000-4000-8000-000000000000" });
+    refuse = true;
+    broker.assign("B", "o2", "plain");
+    expect(await finished("o2")).toMatchObject({ status: "done" });
+    await Bun.sleep(2500);
+    expect(broker.calls.filter(call => call.tool === "set_session" && call.body.id === "o2")).toHaveLength(1);
+  }, 40000);
+
+  test("an unusable continue: a bad ticket ID runs as a plain ticket; a bad session is a fresh session with its own note", async () => {
+    const { broker, logged, start, finished } = setup();
+    start();
+    await broker.connected();
+    broker.assign("B", "x1", "plain", { continue: { of: "../etc", session: "abc", previous_status: "done", previous_result: "r" } });
+    const plain = await finished("x1");
+    expect(plain).toMatchObject({ status: "done", result: "Done: plain" });
+    expect(plain).not.toHaveProperty("continued");
+    broker.assign("B", "x2", "bad session", continueRun("--fork-session"));
+    expect(await finished("x2")).toMatchObject({ status: "done", continued: "fresh",
+      continue_note: expect.stringContaining("not a usable session ID") });
+    expect(logged("start").every(entry => !entry.args!.includes("--resume") && !entry.args!.includes("--fork-session"))).toBe(true);
   }, 40000);
 });

@@ -37,8 +37,9 @@ describe("continue_of argv and prompts", () => {
       .toEqual({ of: "t1", session: "abc-1", previousStatus: "done", previousResult: "ok" });
     // A session that is no resumable ID is null (fresh); an unknown status is "missing"; no result is "".
     expect(continueOf({ continue: { of: "t1", session: "-rf", previous_status: "weird" } }))
-      .toEqual({ of: "t1", session: null, previousStatus: "missing", previousResult: "" });
+      .toEqual({ of: "t1", session: null, previousStatus: "missing", previousResult: "", sessionUnusable: true });
     expect(continueOf({ continue: { of: "t1", session: null, previous_status: "failed", previous_result: 5 } })?.session).toBeNull();
+    expect(continueOf({ continue: { of: "t1", session: null, previous_status: "failed" } })).not.toHaveProperty("sessionUnusable");
     const long = continueOf({ continue: { of: "t1", session: null, previous_status: "done", previous_result: "é".repeat(9000) } })!;
     expect(Array.from(long.previousResult)).toHaveLength(8000 + "\n[truncated]".length);
     expect(long.previousResult.endsWith("\n[truncated]")).toBe(true);
@@ -107,6 +108,12 @@ describe("watchResume against the fake claude", () => {
     const watched = watchResume(failing, 5000);
     failing.send("go");
     expect(await watched).toBe("it reported an error result before its first turn");
+    const apiError = run([...base, "--resume", "s-err"], { FAKE_CLAUDE_RESUME: "apierror" });
+    const watchedApi = watchResume(apiError, 5000);
+    apiError.send("go");
+    expect(await watchedApi).toBe("it reported an error (invalid_request) before its first turn");
+    // Only a session the worker marks keeps its messages.
+    expect(apiError.sent).toBeUndefined();
     const silent = run([...base, "--resume", "s-err"], { FAKE_CLAUDE_RESUME: "silent" });
     const started = performance.now();
     expect(await watchResume(silent, 300)).toBe("no init event within 0.3 s");
