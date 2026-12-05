@@ -169,6 +169,24 @@ describe("codex worker", () => {
     await broker.call("finish_task");
   }, 30000);
 
+  test("a reconnect re-reads the coordinator: the new name steers and the old one is ignored", async () => {
+    const { broker, requests, start, until } = setup();
+    Object.defineProperty(broker, "me", { get: () => ({ json: { actor: "B", coordinator: broker.meCalls.length <= 1 ? "lead" : "newlead", role: "worker" } }) });
+    start();
+    await broker.connected();
+    broker.assign("B", "t1", "hold");
+    await until(() => requests("turn/start").length === 1, "turn/start");
+    broker.closeAll(1011);
+    await until(() => broker.meCalls.length === 3 && broker.connections.length > 0, "the reconnect");
+    broker.message("B", "Old coordinator", { sender: "lead", ticket_id: "t1" });
+    broker.message("B", "New coordinator", { sender: "newlead", ticket_id: "t1" });
+    await broker.call("reply", call => call.body.body === "Steer delivered to the running turn.");
+    expect(requests("turn/steer").map(entry => entry.params.input[0].text))
+      .toEqual(["Message from the coordinator about ticket t1:\n\nNew coordinator"]);
+    broker.message("B", "finish now");
+    await broker.call("finish_task");
+  }, 30000);
+
   test("stop interrupts the turn, reports failure, then replies", async () => {
     const { broker, requests, start, until } = setup();
     start();

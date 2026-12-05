@@ -299,6 +299,23 @@ fi
     await until(() => partial().includes(`Coordinator message ${message} about ticket c1`), "coordinator message log");
   }, 30000);
 
+  test("agy re-reads the coordinator on reconnect: the new name is queued and the old one ignored", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    Object.defineProperty(broker, "me", { get: () => ({ json: { actor: ACTOR, coordinator: broker.meCalls.length <= 1 ? "lead" : "newlead", role: "worker" } }) });
+    start(30, { program: false, env: { FAKE_ACP_SLOW_MS: "2500" } });
+    await broker.connected();
+    broker.assign(ACTOR, "c1", "slow");
+    await until(() => requests("session/prompt").length === 1, "the prompt");
+    broker.closeAll(1011);
+    await until(() => broker.meCalls.length === 3 && broker.connections.length > 0, "the reconnect");
+    broker.message(ACTOR, "Old coordinator", { sender: "lead", ticket_id: "c1" });
+    broker.message(ACTOR, "New coordinator", { sender: "newlead", ticket_id: "c1" });
+    await finished("c1");
+    const prompts = requests("session/prompt");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1].params.prompt[0].text).toBe("Message from the coordinator about ticket c1:\n\nNew coordinator");
+  }, 30000);
+
   test("idle chat uses a fresh chat-only session, reuses it within the idle window, then starts a new one; tickets drop it", async () => {
     const { broker, requests, start, finished, until } = setup();
     start(30, { program: false, args: ["--chat-idle", "0.6"], env: { FAKE_ACP_CONFIG_OPTIONS: "1" } });

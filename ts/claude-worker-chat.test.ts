@@ -252,6 +252,24 @@ describe("claude worker", () => {
     expect(await stderr()).toContain(`Coordinator message ${message} about ticket c1`);
   }, 40000);
 
+  test("a reconnect re-reads the coordinator: the new name is delivered and the old one ignored", async () => {
+    const { broker, logged, start, finished, until } = setup();
+    Object.defineProperty(broker, "me", { get: () => ({ json: { actor: "B", coordinator: broker.meCalls.length <= 2 ? "lead" : "newlead", role: "worker" } }) });
+    const { worker } = start({ env: { FAKE_CLAUDE_SLOW_MS: "2500" } });
+    await broker.connected();
+    broker.assign("B", "n1", "slow work");
+    await until(() => logged("message").length === 1, "the ticket prompt");
+    broker.closeAll(1011);
+    await until(() => broker.meCalls.length === 3 && broker.connections.length > 0, "the reconnect", 15000);
+    broker.message("B", "From the old coordinator", { sender: "lead", ticket_id: "n1" });
+    broker.message("B", "From the new coordinator", { sender: "newlead", ticket_id: "n1" });
+    const steer = "Message from the coordinator about ticket n1:\n\nFrom the new coordinator";
+    expect(await finished("n1")).toMatchObject({ status: "done", result: expect.stringContaining(steer) });
+    expect(logged("message").map(entry => entry.text)).toEqual(["slow work", steer]);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+  }, 40000);
+
   test("exits if the role retry identifies the actor as the coordinator", async () => {
     const { broker, start } = setup();
     Object.defineProperty(broker, "me", { get: () => broker.meCalls.length === 1

@@ -490,7 +490,7 @@ export function substantiveReport(message: string): string | undefined {
   const text = message.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", "").trim();
   // Match the short holding-message rule used by the other workers.
   const stub = Array.from(text).length <= 80 && !/[:;]|[.!?][\s.!?…]*[^\s.!?…]/u.test(text)
-    && /^(?:(?:still|now|i'?m|i am)\s+)?(?:waiting|standing by|will report|i'?ll report|checking back)\b/i.test(text);
+    && /^(?:(?:still|now|i'?m|i am)\s+)?(?:waiting|standing by|will report|i'?ll report|checking back)\b|^working[.!…]*$/i.test(text);
   return /[\p{L}\p{N}\p{S}]/u.test(text) && !stub ? text : undefined;
 }
 
@@ -2101,8 +2101,9 @@ export class Worker {
   }
 
   private async connect(): Promise<void> {
-    // A worker can start while the broker is down. Retry discovery before accepting events.
-    this.coordinator ??= await checkWorkerRole(this.options, this.signal);
+    // Re-read the coordinator on every (re)connect: it can be renamed while the worker runs. A failed lookup
+    // (already reported by checkWorkerRole) keeps the last known value.
+    this.coordinator = (await checkWorkerRole(this.options, this.signal)) ?? this.coordinator;
     this.signal.throwIfAborted();
     const url = new URL("v1/events", this.options.broker);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";

@@ -94,6 +94,8 @@ test("hard timeout with only an ACP stub falls back to the production partial an
 test.each([
   ["Waiting caused duplicate charges. Fixed and verified.", false],
   ["I'm waiting on tests.", true],
+  ["Working...", true],
+  ["Working on the fix.", false],
   ["I'm waiting on tests. I fixed the bug.", false],
   ["Waiting on tests: the fix is in.", false],
   ["Waiting on tests; the fix is in.", false],
@@ -108,9 +110,9 @@ test("end_turn during the cancel grace still fails the ticket as timed out", asy
 });
 
 test("hard timeout skips text discarded by an ACP stream reset", async () => {
-  // The reset replaces the discarded text with "Working". ACP's holding-stub rule keeps that message.
+  // The reset replaces the discarded text with a bare "Working", a holding stub: the earlier report stays.
   expect(await runTicket("timeout-report timeout-reset")).toMatchObject({
-    status: "failed", result: `${reportPrefix}Working`,
+    status: "failed", result: `${reportPrefix}Waiting on integration. Pushed the working branch.`,
   });
 });
 

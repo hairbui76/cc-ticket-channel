@@ -1076,8 +1076,9 @@ export class Worker {
   }
 
   private async connect(): Promise<void> {
-    // A worker can start while the broker is down. Retry discovery before accepting events.
-    this.coordinator ??= await checkWorkerRole(this.options, this.signal);
+    // Re-read the coordinator on every (re)connect: it can be renamed while the worker runs. A failed lookup
+    // (already reported by checkWorkerRole) keeps the last known value.
+    this.coordinator = (await checkWorkerRole(this.options, this.signal)) ?? this.coordinator;
     this.signal.throwIfAborted();
     const url = new URL("v1/events", this.options.broker);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
