@@ -8,7 +8,7 @@ import { Auth, provision } from "./auth";
 import { Broker } from "./core";
 import { connect, migrate, type Sql } from "./db";
 import {
-  DEFAULT_NOTIFY_SETTINGS, EVENT_SEVERITIES, NOTICE_MAX, NOTIFY_EVENTS, Notifier, OWN_EVENT_RETRY_MS, OWN_EVENT_TIMEOUT_MS, type Notice, type NotifySettings, compose, firstLine, joinNotifySettings, normalizeNotifySettings, redact, splitNotifySettings, utcTime,
+  DEFAULT_NOTIFY_SETTINGS, EVENT_SEVERITIES, NOTICE_MAX, NOTIFY_EVENTS, Notifier, type Notice, type NotifySettings, compose, firstLine, joinNotifySettings, normalizeNotifySettings, redact, splitNotifySettings, utcTime,
 } from "./notify";
 import { createTestDatabase, dropTestDatabase } from "./testing";
 import { parseUsage } from "./usage";
@@ -1464,7 +1464,7 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     expect(t.sent.map(n => n.key)).toEqual([down, `online:B:${new Date(t0).toISOString()}`]);
   });
 
-  test("g16b item 1 (production pinned): a cached /v1 request moves the presence sequence without a new last_seen; the stuck disconnect write then times the new outage, and it is reported before the watcher returns", async () => {
+  test("g16c (production pinned, round 1): a cached /v1 request moves the presence sequence without a new last_seen; the stuck disconnect write then times the new outage, and it is reported before the watcher returns", async () => {
     await pin("B");
     await assign("g16-2", "B");
     const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } } });
@@ -1686,221 +1686,38 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     expect(offlineKeys(run.all)).toEqual([`offline:D:${new Date(S).toISOString()}`]);
   });
 
-  test("g16 item 1: undated work, failing grace records and a restart every minute: still reported, timed from the first start (the worker's latest own event)", async () => {
-    // D's watcher was last seen by an earlier broker without a pin (an unpinned connection): its
-    // presence audit row is all that persists. That broker's start is the first start, S.
-    const [{ at }] = await sql`INSERT INTO events(kind, actor, ticket_id, data)
-      VALUES ('presence', 'D', NULL, ${{ worker: "D", online: false }}) RETURNING at`;
-    const S = Date.parse((at as Date).toISOString());
-    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g16-1', 'D', 'imported', NULL)`;
-    const { counter, hook } = failingGrace();
-    const run = processes(undefined, hook);
-    const reportedAt = await restartLoop(run, S, 10, MIN, 30_000);
-    expect(counter.failures).toBeGreaterThan(0);
-    expect((await sql`SELECT count(*)::int AS n FROM events WHERE kind='offline_grace'`)[0].n).toBe(0);
-    expect(offlineKeys(run.all)).toEqual([`offline:D:${new Date(S).toISOString()}`]);
-    expect(reportedAt).toBe(S + 5 * MIN + 30_000);
-  });
-
-  test("g16b item 2: a hung own-event read delays no notice; the outage is timed from the event once the read completes", async () => {
-    // D: undated work, last seen (its own presence row) 10 min ago. C: a failed ticket.
+  // g16c (production pinned, the cap and the handled-key path, reviews g16-t2-rev-1/2): a never-seen
+  // worker with undated work is timed from the process start; whether its alert is delivered
+  // depends on whether the cap is full when it comes due. Any earlier start must keep this.
+  async function capScenario(fillOffset: number) {
     const S = Date.now();
-    await sql`INSERT INTO events(kind, actor, ticket_id, data, at) VALUES ('presence', 'D', NULL, '{}', ${new Date(S - 10 * MIN)})`;
-    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g16-1h', 'D', 'imported', NULL)`;
-    const hung = gate();
-    let reads = 0;
-    const db = new Proxy(sql, {
-      get(target, prop, receiver) {
-        if (prop === "begin") return (...args: any[]) => { reads++; return hung.promise.then(() => (target.begin as any)(...args)); };
-        return Reflect.get(target, prop, receiver);
-      },
-    }) as Sql;
-    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } }, sql: db, startedAt: S - 2 * MIN });
+    const fillAt = S + fillOffset;
+    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g16-c1', 'D', 'imported', NULL)`;
+    const t = setup({ settings: { max_per_minute: 1, events: { worker_offline: { minutes: 5 } } }, startedAt: S - 2 * MIN });
     t.clock.at = S;
     await t.notifier.tick();
-    await assign("g16-1h-c", "C", true); await claim("g16-1h-c", "C"); await finish("g16-1h-c", "C", "failed", "boom");
-    t.clock.at = S + 30_000;
+    t.clock.at = fillAt;
     await t.notifier.tick();
-    expect(reads).toBe(1);
-    // The scans finished while the read hangs; C's forced assignment and failure went out, D (timed from the process start) is not due.
-    expect(t.sent.map(n => n.key.split(":")[0])).toEqual(["forced", "failed"]);
-    expect((t.notifier as any).ownEventRead).toBeDefined();
-    // One read at a time: a later scan starts no second one.
-    t.clock.at = S + 60_000;
-    await t.notifier.tick();
-    expect(reads).toBe(1);
-    hung.open();
-    await (t.notifier as any).ownEventRead;
-    t.clock.at = S + 90_000;
-    await t.notifier.tick();
-    expect(t.sent.map(n => n.key).slice(2)).toEqual([`offline:D:${new Date(S - 10 * MIN).toISOString()}`]);
+    // One notice fills the cap of 1 per minute (a failed ticket of the connected C).
+    await pin("C");
+    await fail("g16-c2", "C", "boom");
+    for (let i = 0; i <= 12; i++) {
+      t.clock.at = fillAt + 2000 + i * 30_000;
+      await t.notifier.tick();
+    }
+    return { S, t };
+  }
+
+  test("g16c: an offline alert that comes due after the cap cleared is delivered (production)", async () => {
+    // The cap is full early (when an earlier start would already have made the alert due).
+    const { S, t } = await capScenario(30_000);
+    expect(t.sent.map(n => n.key.split(":")[0])).toEqual(["failed", "offline"]);
+    expect(t.sent[1].key).toBe(`offline:D:${new Date(S - 2 * MIN).toISOString()}`);
   });
 
-  test("g16b item 3: only the worker's own events count, and its latest: not the notifier's records, not other actors' events, not an older own event", async () => {
-    const S = Date.now() - 30 * MIN;
-    // D's own rows: S - 90 min and S - 60 min (the latest). Newer, but not D's own: the notifier's
-    // records about D and another actor's event naming D.
-    await sql`INSERT INTO events(kind, actor, ticket_id, data, at) VALUES
-      ('presence', 'D', NULL, '{}', ${new Date(S - 90 * MIN)}),
-      ('presence', 'D', NULL, '{}', ${new Date(S - 60 * MIN)}),
-      ('sandbox_off_sent', 'D', NULL, '{"actor": "D", "session": "x"}', ${new Date(S - 2 * MIN)}),
-      ('offline_grace', 'D', NULL, ${{ actor: "D", since: new Date(S - 50 * MIN).toISOString(), seen: true }}, ${new Date(S - 3 * MIN)}),
-      ('stop', 'operator', NULL, '{"worker": "D"}', ${new Date(S - 4 * MIN)})`;
-    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g16-3', 'D', 'imported', NULL)`;
-    const run = processes();
-    run.restart(S);
-    await run.tickAt(S + 2 * MIN);
-    expect(offlineKeys(run.all)).toEqual([]);
-    await run.tickAt(S + 2.5 * MIN);
-    expect(offlineKeys(run.all)).toEqual([`offline:D:${new Date(S - 60 * MIN).toISOString()}`]);
-  });
-
-  test("g16b item 3: an own event after the process start never moves the start later (the work drained and came back)", async () => {
-    const S = Date.now() - 30 * MIN;
-    await sql`INSERT INTO events(kind, actor, ticket_id, data, at) VALUES ('presence', 'D', NULL, '{}', ${new Date(S + MIN)})`;
-    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g16-3c', 'D', 'imported', NULL)`;
-    const run = processes();
-    run.restart(S);
-    await run.tickAt(S + 2 * MIN);
-    // The work drains (the floor is forgotten) and comes back.
-    await sql`UPDATE tickets SET status='cancelled' WHERE id='g16-3c'`;
-    await run.tickAt(S + 2.5 * MIN);
-    await sql`UPDATE tickets SET status='queued' WHERE id='g16-3c'`;
-    await run.tickAt(S + 3 * MIN);
-    await run.tickAt(S + 5 * MIN + 30_000);
-    expect(offlineKeys(run.all)).toEqual([`offline:D:${new Date(S).toISOString()}`]);
-  });
-
-  test("g16b item 2: a landed own-event read wakes a scan by itself", async () => {
-    const S = Date.now();
-    await sql`INSERT INTO events(kind, actor, ticket_id, data, at) VALUES ('presence', 'D', NULL, '{}', ${new Date(S - 10 * MIN)})`;
-    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g16-1w', 'D', 'imported', NULL)`;
-    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } }, startedAt: S - 2 * MIN });
-    t.clock.at = S;
-    (t.notifier as any).wakeMs = 5;
-    await t.notifier.start();
-    try {
-      expect(t.sent).toEqual([]);
-      await (t.notifier as any).ownEventRead;
-      await Bun.sleep(100);
-      expect(offlineKeys(t.sent)).toEqual([`offline:D:${new Date(S - 10 * MIN).toISOString()}`]);
-    } finally { t.notifier.stop(); }
-  });
-
-  test("g16b item 2: a read past the statement_timeout fails open, is logged, and is not retried for OWN_EVENT_RETRY_MS", async () => {
-    let reads = 0;
-    const db = new Proxy(sql, {
-      get(target, prop, receiver) {
-        if (prop === "begin") return (fn: (tx: any) => unknown) => { reads++; return (target.begin as any)((tx: any) => fn(new Proxy(tx, {
-          apply(t2, self, args) { return (async () => { await t2`SELECT pg_sleep(3)`; return Reflect.apply(t2, self, args); })(); },
-        }))); };
-        return Reflect.get(target, prop, receiver);
-      },
-    }) as Sql;
-    const S = Date.now();
-    await sql`INSERT INTO events(kind, actor, ticket_id, data, at) VALUES ('presence', 'D', NULL, '{}', ${new Date(S - 10 * MIN)})`;
-    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g16-1s', 'D', 'imported', NULL)`;
-    const t = setup({ settings: { events: { worker_offline: { minutes: 30 } } }, sql: db, startedAt: S - 2 * MIN });
-    t.clock.at = S;
-    const started = performance.now();
-    await t.notifier.tick();
-    expect(performance.now() - started).toBeLessThan(1000);
-    await (t.notifier as any).ownEventRead;
-    expect(t.logs.some(line => line.includes("own event read failed") && /statement timeout/i.test(line))).toBe(true);
-    // Fail open: timed from the process start (as before); and no second read within the retry window.
-    t.clock.at = S + 2 * MIN;
-    await t.notifier.tick();
-    expect(reads).toBe(1);
-    expect((t.notifier as any).ownEvent.has("D")).toBe(false);
-    expect((t.notifier as any).offlineSince.get("D")).toBe(new Date(S - 2 * MIN).toISOString());
-    t.clock.at = S + OWN_EVENT_RETRY_MS + 1000;
-    await t.notifier.tick();
-    expect(reads).toBe(2);
-    await (t.notifier as any).ownEventRead;
-  }, 15_000);
-
-  test("g16b item 2: an unusable own-event timestamp (infinity) is skipped; the read never rejects", async () => {
-    await sql`INSERT INTO events(kind, actor, ticket_id, data, at) VALUES ('presence', 'D', NULL, '{}', 'infinity')`;
-    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g16-1i', 'D', 'imported', NULL)`;
-    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } } });
-    await t.notifier.tick();
-    await (t.notifier as any).ownEventRead;
-    // Read (no unhandled rejection), and the infinite timestamp is not D's own event.
-    expect((t.notifier as any).ownEvent.has("D")).toBe(true);
-    expect((t.notifier as any).ownEvent.get("D")).toBeNull();
-  });
-
-  test("g16b item 2: a grace denied for a never-seen worker is not given again when the own-event read moves its start", async () => {
-    const S = Date.now();
-    await sql`INSERT INTO events(kind, actor, ticket_id, data, at) VALUES ('presence', 'D', NULL, '{}', ${new Date(S - 10 * MIN)})`;
-    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g16-1g', 'D', 'imported', NULL)`;
-    // Only the first grace record fails.
-    let graceWrites = 0;
-    const queue = broker.queue;
-    const original = queue.run.bind(queue);
-    queue.run = ((label: string, caller: string, job: Parameters<typeof original>[2]) => label !== "offline_grace" || graceWrites++ > 0
-      ? original(label, caller, job)
-      : original(label, caller, async () => { throw new Error("injected grace record failure"); })) as typeof queue.run;
-    const t = setup({ settings: { events: { worker_offline: { minutes: 1 } } }, startedAt: S });
-    t.clock.at = S + 30_000;
-    await t.notifier.tick();
-    await (t.notifier as any).ownEventRead;
-    t.clock.at = S + 60_000;
-    await t.notifier.tick();
-    expect(graceWrites).toBe(1);
-    expect(offlineKeys(t.sent)).toEqual([`offline:D:${new Date(S - 10 * MIN).toISOString()}`]);
-  });
-
-  test("g16b item 2: the bound: the read runs under a statement_timeout of OWN_EVENT_TIMEOUT_MS", async () => {
-    const statements: string[] = [];
-    const db = new Proxy(sql, {
-      get(target, prop, receiver) {
-        if (prop === "begin") return (fn: (tx: any) => unknown) => (target.begin as any)((tx: any) => fn(new Proxy(tx, {
-          get(t2, p2, r2) {
-            if (p2 === "unsafe") return (text: string) => { statements.push(text); return t2.unsafe(text); };
-            return Reflect.get(t2, p2, r2);
-          },
-        })));
-        return Reflect.get(target, prop, receiver);
-      },
-    }) as Sql;
-    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g16-1t', 'D', 'imported', NULL)`;
-    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } }, sql: db });
-    await t.notifier.tick();
-    await (t.notifier as any).ownEventRead;
-    expect(statements).toEqual([`SET LOCAL statement_timeout = ${OWN_EVENT_TIMEOUT_MS}`]);
-  });
-
-  test("g16b item 2: a failing own-event read leaves a dated worker's assignment start as it is", async () => {
-    await assign("g16-1c", "D", true);
-    const assigned = await assignedAt("g16-1c");
-    const T = Date.parse(assigned);
-    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g16-1c-undated', 'C', 'imported', NULL)`;
-    let failures = 0;
-    const db = new Proxy(sql, {
-      get(target, prop, receiver) {
-        if (prop === "begin") return () => { failures++; return Promise.reject(new Error("injected own-event failure")); };
-        return Reflect.get(target, prop, receiver);
-      },
-    }) as Sql;
-    const { hook } = failingGrace();
-    const run = processes(db, hook);
-    const reportedAt = await restartLoop(run, T, 10, MIN, 30_000);
-    expect(failures).toBeGreaterThan(0);
-    expect(offlineKeys(run.all)).toEqual([`offline:D:${assigned}`]);
-    expect(reportedAt).toBe(T + 5 * MIN + 30_000);
-  });
-
-  test("g16 item 1: the worker's own event never moves the start later than the process start", async () => {
-    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g16-1b', 'D', 'imported', NULL)`;
-    const run = processes();
-    const S = Date.now() - 30 * MIN;
-    // An event of D's after the process start (an offline_grace from another process, say).
-    await sql`INSERT INTO events(kind, actor, ticket_id, data, at) VALUES ('presence', 'D', NULL, '{}', ${new Date(S + 2 * MIN)})`;
-    run.restart(S);
-    await run.tickAt(S);
-    await run.tickAt(S + 5 * MIN + 30_000);
-    expect(offlineKeys(run.all)).toEqual([`offline:D:${new Date(S).toISOString()}`]);
+  test("g16c: an offline alert that comes due while the cap is full is counted in a summary and not delivered later (production)", async () => {
+    const { t } = await capScenario(3 * MIN - 1000);
+    expect(t.sent.map(n => n.key.split(":")[0])).toEqual(["failed", "summary"]);
   });
 
   test("g13 (a): a dated ticket without assignment history (a legacy import) is timed from created_at", async () => {
