@@ -562,30 +562,48 @@ The rollout is staged by the operator (op 303):
 
 ## Goal 15 deploy order
 
-**DRAFT.** See the [Goal 15 continuation design](../../docs/design/g15-continue-of.md).
+See the [Goal 15 continuation design](../../docs/design/g15-continue-of.md). Checked against the merged
+Goal 15 integration (broker, the three adapters, the guidance and plugin 0.14.0). The unit templates and
+the launchers do not change in Goal 15, so no unit file is copied and no `daemon-reload` is needed.
 
 1. **Back up the broker database.** Take a PostgreSQL backup with `pg_dump -Fc` before updating.
-2. **Update and restart the broker.** Deploy the Goal 15 broker build. Migration 14 runs at startup.
-   Its `ALTER TABLE` takes an `ACCESS EXCLUSIVE` lock on `tickets` while it adds the columns and
-   validates the CHECKs. The table is small, so expect a short pause, but a long open transaction
-   that has touched `tickets` makes the migration wait, and everything else queues behind it. Restart
-   the broker when none is open: `SELECT pid, state, now() - xact_start AS age, left(query, 60) FROM
+2. **Update and restart the broker.** Deploy the Goal 15 broker build. Migration 14 runs at startup
+   (`broker.ts serve` migrates before it listens): one `ALTER TABLE tickets` that adds the nullable
+   columns `continue_of`, `agent_session`, `continued` and `continue_note` with their CHECKs. It takes
+   an `ACCESS EXCLUSIVE` lock on `tickets`. The table is small, so expect a short pause, but a long open
+   transaction that has touched `tickets` makes the migration wait, and everything else queues behind it.
+   Restart the broker when none is open: `SELECT pid, state, now() - xact_start AS age, left(query, 60) FROM
    pg_stat_activity WHERE xact_start IS NOT NULL AND pid <> pg_backend_pid() ORDER BY xact_start;`
    should show nothing older than a few seconds.
    Confirm that `SELECT max(version) FROM schema_migrations` returns 14 and the dashboard loads.
+   Workers not yet restarted keep working: they record no session and ignore a claim's `run.continue`,
+   so a `continue_of` ticket sent to one of them runs as a plain ticket (its body only, no previous result).
 3. **Update master to plugin 0.14.0.** After the plugin update, reconnect
-   `plugin:ticket-channel:watcher` once through `/mcp` (D6).
+   `plugin:ticket-channel:watcher` once through `/mcp` (D6); `/plugin` shows 0.14.0. The coordinator
+   guidance now sends a review-fix or integration-fix round to the same worker with `continue_of`; until
+   step 4 is done for a worker, do not give it `continue_of` tickets (see step 2).
 4. **Update worker runtimes and restart each adapter kind while idle.** Put the Goal 15 build in
-   `~/ctc-runtime` on the worker VMs and run `bun install --frozen-lockfile`. Restart the Claude
-   (`ticket-claude-worker@`), Codex (`ticket-codex@`), and Gemini/agy (`ticket-gemini@`) units
-   when their workers are idle. Check that each comes online.
-5. **Verify continuation.** On a worker of each kind, run a ticket to completion, then assign a
-   follow-up to the same worker with `continue_of` set to the first ticket's ID. Each follow-up
-   must show `Continues <id>: resumed` in dashboard ticket detail. For one forced fallback, assign
-   a follow-up with `continue_of` pointing to a completed ticket from another worker. Check that
-   it runs with the previous result as context and reports `fresh`.
+   `~/ctc-runtime` on the worker VMs and run `bun install --frozen-lockfile`. Restart every Claude
+   (`ticket-claude-worker@`), Codex (`ticket-codex@`) and Gemini/agy (`ticket-gemini@`) unit while its
+   worker is idle (a running unit keeps the code it loaded until it restarts). Check that each comes
+   online. The restarted adapters record their sessions (`set_session`), resume on a `continue_of`
+   claim and carry the self-review rule (owner rule R2) in their prompts. One optional new variable:
+   `TICKET_CLAUDE_RESUME_INIT_SECONDS` (Claude only; default 60) bounds the wait for a resumed
+   session's init line before the worker falls back to a fresh session.
+5. **Verify continuation, per kind** (Claude, Codex, agy). On one worker of each kind, run a ticket to
+   completion, then assign a follow-up to the **same** worker with `continue_of` set to the first ticket's
+   ID. The follow-up's ticket detail shows `Continues <id>: resumed` (in its Model section, or a
+   Follow-up section when it has no model facts), and `get_task` shows `continued: "resumed"` with the
+   same `agent_session` as the first ticket. Then one forced fallback per kind: assign a follow-up with
+   `continue_of` pointing to a completed ticket of **another** worker. It runs in a fresh session with
+   the previous result as data and shows `Continues <id>: fresh (<note>)`.
+   **agy:** `worker1-gemini` rests until 11 Dec (owner), so the real agy resume check happens after
+   that; until then agy is covered by the fake-agent contract test only (`ts/g15-continue-e2e.test.ts`).
+   Restart its unit while idle when it is back, then run this step for agy.
 6. **Rollback.** Redeploy and restart the Goal 14 broker at `bbb6c76`. It runs on schema 14
-   because migration 14 is additive. Do these steps in this order:
+   because migration 14 is additive (`deploy/staging/g15-rollback-check.sh` checks this on a scratch
+   database: the old broker serves the Goal 15 rows, a Goal 15 follow-up runs there as a plain ticket,
+   and a later roll forward keeps the Goal 15 columns). Do these steps in this order:
    1. **Stop `continue_of` first.** The Goal 14 broker accepts `continue_of` on `assign_task` and
       silently ignores it, so a follow-up would run as a plain fresh ticket without the previous
       result. Roll the coordinator's plugin back to 0.13.0 (or pause it), or tell master to stop
@@ -595,9 +613,11 @@ The rollout is staged by the operator (op 303):
       A ticket listed here loses its continuation context at claim on the Goal 14 broker (it runs
       fresh, with no previous result and no resume). Cancel and re-assign each one without
       `continue_of`, or leave it and let it run fresh knowingly.
-   3. Redeploy and restart the broker, restore the Goal 14 worker runtime and unit templates,
-      reload the systemd user manager with `systemctl --user daemon-reload`, and restart the
-      workers while idle.
+   3. Redeploy and restart the broker, then put `~/ctc-runtime` back on the Goal 14 commit
+      (`bun install --frozen-lockfile`) and restart the workers while idle. The unit templates are the
+      same, so there is nothing else to restore. A Goal 15 worker that still runs against the Goal 14
+      broker keeps working until its restart: `set_session` is refused (404), logged, and never fails a
+      ticket.
 
    **`rename-actor` after the rollback.** The production `rename-actor` (Goal 14, `bbb6c76`)
    knows only up to schema 13 and refuses a schema 14 database: it changes nothing and says so (it

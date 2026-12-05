@@ -56,7 +56,7 @@ access only to the previous result as continuation context.
 
 Rollback limits: a rolled-back (Goal 14) broker accepts `continue_of` and silently ignores it,
 queued follow-ups then lose their continuation context at claim, and its `rename-actor` refuses
-schema 14 (see the rollback steps in the deployment draft).
+schema 14 (see the rollback steps in the deploy order).
 
 ## Owner decisions
 
@@ -67,4 +67,4 @@ schema 14 (see the rollback steps in the deployment draft).
 - **D5.** The owner accepts the cost of self-review.
 - **D6.** Update master to plugin 0.14.0 and reconnect once through `/mcp`.
 
-See the [Goal 15 deployment draft](../../deploy/systemd/README.md#goal-15-deploy-order).
+See the [Goal 15 deploy order](../../deploy/systemd/README.md#goal-15-deploy-order).
