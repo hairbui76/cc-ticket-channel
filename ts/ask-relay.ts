@@ -10,7 +10,7 @@ const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const RESPONSE_LIMIT = 64 * 1024;
 /** The broker's question limit (characters), as ts/ask-bridge.ts QUESTION_LIMIT; the bridge refuses a longer one. */
 export const QUESTION_MAX = 2000;
-const WAIT = { type: "integer", minimum: 0, maximum: 900,
+const WAIT = { type: ["integer", "null"], minimum: 0, maximum: 900,
   description: "Seconds to wait for the answer (default 300, at most 900; the ticket's wait budget may shorten it)." };
 
 export const ASK_MASTER_DESCRIPTION

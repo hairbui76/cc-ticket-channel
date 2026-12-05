@@ -81,8 +81,8 @@ export type AskJob = { ticketId: string; timeoutSeconds: number; startedAt?: num
 
 /** A request line from the relay. */
 export type AskRequest =
-  | { nonce: string; op: "ask"; question: string; wait_seconds?: number }
-  | { nonce: string; op: "check"; question_id: string | number; wait_seconds?: number };
+  | { nonce: string; op: "ask"; question: string; wait_seconds?: number | null }
+  | { nonce: string; op: "check"; question_id: string | number; wait_seconds?: number | null };
 /** A response line to the relay; text is what the agent sees. */
 export type AskResponse =
   | { ok: true; answered: boolean; question_id: string; text: string }
@@ -151,7 +151,7 @@ export class AskCore {
     if (this.closed) return { ok: false, error: STOP_TEXT };
     const op = message.op;
     if (op !== "ask" && op !== "check") return { ok: false, error: "unknown op (expected ask or check)" };
-    const wait = message.wait_seconds;
+    const wait = message.wait_seconds ?? undefined;
     if (wait !== undefined && !(typeof wait === "number" && Number.isFinite(wait) && wait >= 0)) {
       return { ok: false, error: "wait_seconds must be a number >= 0" };
     }
