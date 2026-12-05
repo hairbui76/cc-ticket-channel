@@ -946,7 +946,8 @@ describe("claude worker end to end", () => {
     await assign("cl-3", "slow work");
     await until(() => logged("start").length === 3, "the third session");
     await api("POST", "/api/messages", { peer: "CL", body: "also check the docs", ticket_id: "cl-3" });
-    expect(await finished("cl-3")).toMatchObject({ status: "done", result: "Done: also check the docs" });
+    // Goal 16 T4: each turn result is kept; the chat's turn is joined after the first with a --- divider.
+    expect(await finished("cl-3")).toMatchObject({ status: "done", result: "Done: slow work\n\n---\n\nDone: also check the docs" });
     const third = logged("start")[2].pid;
     expect(logged("message").filter(entry => entry.pid === third).map(entry => entry.text)).toEqual(["slow work", "also check the docs"]);
     expect((await thread("CL")).some((m: any) => m.sender === "CL" && m.body === "Message delivered to ticket cl-3's session.")).toBe(true);
