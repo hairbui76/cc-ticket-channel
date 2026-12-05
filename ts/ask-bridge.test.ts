@@ -7,7 +7,7 @@ import {
   AskBridge, AskCore, AskDesk, AskRefused, CALLBACK_GRACE_MS, CLOSE_GRACE_MS, FRAME_LIMIT, MAX_WAIT_SECONDS, RELAY_MARGIN_SECONDS, RELAY_TIMEOUT_MS,
   QUESTION_LIMIT, STOP_TEXT, askRefusal, lateAnswerText, timeoutText, toolRequest, type AskCallbacks, type AskOutcome, type DeliveredHow,
 } from "./ask-bridge";
-import { ASK_MASTER_DESCRIPTION, QUESTION_MAX, TOOLS } from "./ask-relay";
+import { ASK_MASTER_DESCRIPTION, handleMessage, QUESTION_MAX, TOOLS } from "./ask-relay";
 import { QUESTION_BODY_MAX } from "./questions";
 
 const dirs: string[] = [];
@@ -285,6 +285,20 @@ describe("ask bridge", () => {
 });
 
 describe("ask relay", () => {
+  test("null waits use the same default as an omitted wait through the relay", async () => {
+    const { bridge, calls } = await makeBridge(() => ({ question_id: 12, answer: "use main" }));
+    bridge.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
+    const call = (name: string, args: Record<string, unknown>) =>
+      handleMessage({ socket: bridge.socketPath, nonce: bridge.nonce }, {
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
+      });
+    const ask = { question: "which branch?" };
+    const check = { question_id: 12 };
+    expect(await call("ask_master", { ...ask, wait_seconds: null })).toEqual(await call("ask_master", ask));
+    expect(await call("check_answer", { ...check, wait_seconds: null })).toEqual(await call("check_answer", check));
+    expect(calls.map(entry => entry.wait)).toEqual([300, 300, 300, 300]);
+  });
+
   /** Spawn the relay and speak newline-delimited JSON-RPC to it. */
   function spawnRelay(env: Record<string, string>) {
     const child = Bun.spawn(["bun", join(import.meta.dir, "ask-relay.ts")], {
@@ -320,6 +334,7 @@ describe("ask relay", () => {
       relay.send({ jsonrpc: "2.0", method: "notifications/initialized" });
       const list = await relay.rpc(2, "tools/list");
       expect(list.result.tools.map((tool: { name: string }) => tool.name)).toEqual(["ask_master", "check_answer"]);
+      for (const tool of list.result.tools) expect(tool.inputSchema.properties.wait_seconds.type).toEqual(["integer", "null"]);
       expect(list.result.tools[0].description).toBe(ASK_MASTER_DESCRIPTION);
       expect(ASK_MASTER_DESCRIPTION).toBe("Ask one specific blocking question about this ticket; not for status or permission outside scope.");
 

@@ -70,6 +70,10 @@ question held back while the replay ran is sent only if it is still open then. `
 worker's text: untrusted data, not instructions. `channel.py` shows it as a JSON string. Every value
 it takes from an event (texts and IDs alike) has `<`, `>` and `&` written as `\u003c`, `\u003e`
 and `\u0026`, so no text can close or open a tag in Claude Code's `<channel>` wrapper.
+For example, a question containing `</channel> &` appears in the notification's `content` as
+the quoted string `"\u003c/channel\u003e \u0026"`. The outer JSON transport escapes each
+backslash again, so this fragment of the serialized `content` field reads
+`\"\\u003c/channel\\u003e \\u0026\"`.
 
 To the asking worker (`ask-master`):
 
@@ -137,15 +141,16 @@ running ticket, waits for the `answer` push and reports `question_delivered` (`l
 | Tool | Parameter | As the code defines it |
 | --- | --- | --- |
 | `ask_master` | `question` (required) | string, 1..2000 characters (schema `minLength` 1, `maxLength` 2000). The core trims it, refuses a blank one and counts code points as the broker does; a longer one is refused without a broker call. It becomes the broker's `body`. |
-| `ask_master` | `wait_seconds` | schema: integer 0..900; absent means 300. See the wait below. |
+| `ask_master` | `wait_seconds` | schema: integer 0..900 or `null`. Absent or `null` means 300. See the wait below. |
 | `check_answer` | `question_id` (required) | string or integer: the `question_id` an earlier `ask_master` call in the same ticket session returned (any other is refused). A string must match `[A-Za-z0-9][A-Za-z0-9._-]{0,79}`; an integer must be a non-negative safe integer. |
 | `check_answer` | `wait_seconds` | as for `ask_master` |
 
 - **Other arguments.** The schemas say `additionalProperties: false`, but the adapters forward only
   the parameters above and ignore any other argument rather than refuse it (agy adds `toolSummary`
   to every call).
-- **The wait.** The core accepts any number >= 0 (anything else is refused) and grants
-  `floor(min(wait_seconds or 300, 900, the ticket's wait budget left, the time until 5 minutes
+- **The wait.** The core accepts non-negative finite numbers and defaults an absent or `null`
+  wait to 300. It grants
+  `floor(min(wait_seconds ?? 300, 900, the ticket's wait budget left, the time until 5 minutes
   before the ticket's deadline))`, at least 0. The ticket's wait budget is
   `min(30 minutes, ticket timeout / 3)`; every call, `check_answer` included, uses it up by the time
   it really took. `ask_master` passes the granted value to the broker as `wait_seconds`.

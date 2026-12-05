@@ -358,7 +358,8 @@ describe("operator chat end to end", () => {
       "ticket turn/start");
     await until(async () => (await api("GET", "/api/tickets/cx-1")).ticket.status === "running", "cx-1 running");
     expect(start.params.threadId).not.toBe(idleTurns[0].params.threadId);
-    expect(codexRequests("thread/unsubscribe").some(r => r.params.threadId === idleTurns[0].params.threadId)).toBe(true);
+    await until(() => codexRequests("thread/unsubscribe").some(r => r.params.threadId === idleTurns[0].params.threadId),
+      "idle thread unsubscribe");
 
     const steer = await api("POST", "/api/messages", { peer: "X", body: "Also update the changelog", ticket_id: "cx-1" });
     const [steered] = await until(() => codexRequests("turn/steer").length > 0 && codexRequests("turn/steer"), "turn/steer");
@@ -366,7 +367,8 @@ describe("operator chat end to end", () => {
     expect(steered.params.input[0].text).toBe("Also update the changelog");
     await until(async () => (await thread("X")).find(m => m.sender === "X" && m.body === "Steer delivered to the running turn."),
       "steer reply");
-    expect((await thread("X")).find(m => m.id === steer.message.id).delivered_at).toBeString();
+    await until(async () => typeof (await thread("X")).find(m => m.id === steer.message.id)?.delivered_at === "string",
+      "steer message delivered_at");
     await a.next(n => n.content === 'Operator note: "Operator messaged X on cx-1: Also update the changelog"', "steer note");
 
     expect(await api("POST", "/api/workers/X/stop", { ticket_id: "cx-1" })).toEqual({ ok: true, delivered: "stop" });
