@@ -593,7 +593,8 @@ the launchers do not change in Goal 15, so no unit file is copied and no `daemon
 5. **Verify continuation, per kind** (Claude, Codex, agy). On one worker of each kind, run a ticket to
    completion, then assign a follow-up to the **same** worker with `continue_of` set to the first ticket's
    ID. The follow-up's ticket detail shows `Continues <id>: resumed` in its own Follow-up section
-   (after the Model section, when there is one), and `get_task` shows `continued: "resumed"` with the
+   (after the Model section, when there is one; on the `009a80c` dashboard it sat in the Model
+   section, or in a Follow-up section when there were no model facts), and `get_task` shows `continued: "resumed"` with the
    same `agent_session` as the first ticket. Then one forced fallback per kind: assign a follow-up with
    `continue_of` pointing to a completed ticket of **another** worker. It runs in a fresh session with
    the previous result as data and shows `Continues <id>: fresh (<note>)`.
@@ -637,29 +638,33 @@ the launchers do not change in Goal 15, so no unit file is copied and no `daemon
 ## Goal 15 hardening deploy
 
 On top of the Goal 15 deploy (`009a80c`): the continuation and session-recording hardening, the
-file-access rule for workers (`FILES_POLICY`), `continue_of` on the dashboard's new-ticket form, and
-plugin 0.14.1.
+file-access rule for workers (`FILES_POLICY`), `continue_of` accepted by the dashboard API
+(`POST /api/tickets`; the new-ticket form has no such field), and plugin 0.14.1.
 
 1. **Nothing to migrate, no unit change.** The schema stays at 14, and the unit templates and launchers
    are unchanged: no `daemon-reload`, nothing to copy.
-2. **Restart the broker** on the new build. It brings `set_session`'s `if_unset`, another worker's
-   ticket answered 404 (hidden) instead of 403, the worker guidance of `/mcp` with `FILES_POLICY`,
+2. **Restart the broker** on the new build. It brings `set_session`'s `if_unset`, `set_session` on another
+   worker's ticket answered 404 (hidden, as the other tools already did) instead of 403, the worker guidance of `/mcp` with `FILES_POLICY`,
    `continue_of` on `POST /api/tickets`, and the dashboard's separate Follow-up section.
 3. **Update master to plugin 0.14.1** (`/plugin` shows 0.14.1), then reconnect
    `plugin:ticket-channel:watcher` once through `/mcp`.
 4. **Update `~/ctc-runtime`** on the worker VMs (`bun install --frozen-lockfile`) and **restart every
    adapter while idle**: `ticket-claude-worker@`, `ticket-codex@` and `ticket-gemini@`. Check that
    each comes online.
-5. **Channel-mode workers** (Claude Code with the plugin's `channel.py` watcher) update to 0.14.1 and
-   reconnect once through `/mcp` (or restart the session) to get `FILES_POLICY` in their instructions.
-   Until then they keep working with the 0.14.0 text.
+5. **Channel-mode workers**, if any (a Claude Code worker session with the plugin's `channel.py`
+   watcher; today master is the only watcher): update to 0.14.1 and reconnect once through `/mcp` (or
+   restart the session) to get `FILES_POLICY` in their instructions. Until then they keep working with
+   the 0.14.0 text. Master's coordinator text is unchanged in 0.14.1.
 6. **Rollback:** redeploy `009a80c` (broker, then `~/ctc-runtime` and the adapters, restarted while
    idle) and plugin 0.14.0. There is no schema to undo. Adapters of either build work with either
-   broker: an older broker ignores `if_unset` and writes the session as before.
+   broker: an older broker ignores `if_unset` and writes the session as before, so a new adapter there
+   loses only the hardening's race fix (a late resumed write can overwrite a fresh fallback's session).
+   Rolling the plugin back is optional: `FILES_POLICY` works with either broker.
 7. **Post-check.**
    - Optional: one Codex ticket whose adapter is stopped right after its turn completes
      (`systemctl --user restart ticket-codex@<actor>` at that moment) still reports its result
-     (`done`, not discarded).
+     (`done`, not discarded). The window is short (at most about 2 s, the session-record wait before
+     `finish_task`), so a manual try rarely hits it; `ts/codex-worker.test.ts` covers it.
    - One `continue_of` follow-up per kind on the same worker still says `Continues <id>: resumed`
      (agy only once `worker1-gemini` is back, as in the Goal 15 step 5).
 
