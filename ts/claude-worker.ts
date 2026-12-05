@@ -705,7 +705,7 @@ export class Worker {
       original?.(result, line);
       const queued = typeof line.queued_turn_count === "number" ? line.queued_turn_count : 0;
       // The turn before the queued soft warning: a success here is the ticket's final result, whatever the warning's turn does.
-      if (process.warnTurns !== undefined && process.results.length === process.warnTurns && !result.isError && process.finalCount === undefined) {
+      if (process.warnTurns !== undefined && process.accepting && process.results.length === process.warnTurns && !result.isError && process.finalCount === undefined) {
         process.completed = true;
         process.finalCount = process.results.length;
       }

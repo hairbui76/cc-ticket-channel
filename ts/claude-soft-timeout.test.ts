@@ -161,4 +161,13 @@ describe("soft timeout: the Claude worker", () => {
     broker.assign("B", "latesuccess", "quick");
     expect(await finished("latesuccess")).toMatchObject({ status: "done", result: "Done: quick" });
   }, 20000);
+
+  test("a result flushed by the hard timeout's cancel, for the turn before the warning, does not make the ticket done", async () => {
+    // The turn (3 s) outlives the box (2 s); the warning (1.4 s) is queued behind it; the cancel flushes a late success.
+    const { broker, start, finished } = setup({ FAKE_CLAUDE_SLOW_MS: "3000", FAKE_CLAUDE_SIGINT_RESULT: "success" });
+    start("2");
+    await broker.connected();
+    broker.assign("B", "flushed", "slow");
+    expect(await finished("flushed")).toMatchObject({ status: "failed", result: expect.stringContaining("Timed out after 2 s") });
+  }, 20000);
 });
