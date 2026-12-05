@@ -31,7 +31,8 @@
 //                 shell that exits at once (logged "detached" {childPid}, a pid of the agent's namespace), then goes
 //                 on with the rest of the text (with "hold" it holds, with "quick" it ends normally)
 //   anything else is echoed: "Echo: <text>"
-// $FAKE_ACP_NO_LOAD=1 turns loadSession off; $FAKE_ACP_NO_SET_MODEL=1 makes session/set_model
+// $FAKE_ACP_NO_LOAD=1 turns loadSession off; $FAKE_ACP_LOAD_HANG=1 makes session/load never answer; an unknown
+// session id in session/load is a JSON-RPC error; $FAKE_ACP_NO_SET_MODEL=1 makes session/set_model
 // "method not found"; $FAKE_ACP_NO_MODELS=1 leaves `models` out of session/new and load;
 // $FAKE_ACP_UNKNOWN=1 sends an unknown notification and an unknown session/update kind with every
 // prompt. The model comes from -m/--model, else "auto". It runs as `--acp` (Gemini) or with the
@@ -168,7 +169,8 @@ async function prompt(id: unknown, params: any) {
   if (!sessions()[sessionId]) return fail(id, -32602, `Session not found: ${sessionId}`);
   const text = (params.prompt ?? []).filter((block: any) => block.type === "text").map((block: any) => block.text).join("");
   save(sessionId, text);
-  const ticket = /^Ticket (\S+)/.exec(text)?.[1] ?? "chat";
+  // Goal 15: a continued ticket's prompt starts with the follow-up line or the previous result's preamble.
+  const ticket = /^(?:Follow-up ticket [^\n]*\n\n|This ticket continues ticket [^\n]*\n\n(`{3,})\n[\s\S]*?\n\1\n\n)?Ticket (\S+)/.exec(text)?.[2] ?? "chat";
   const has = (word: string) => new RegExp(`\\b${word}\\b`).test(text);
   const promptUsage = process.env.FAKE_ACP_NO_TOKEN_USAGE === "1" ? undefined
     : process.env.FAKE_ACP_AGY_TOKENS === "1" ? AGY_PROMPT_RESPONSE.result.usage : usage;
@@ -270,7 +272,7 @@ async function askMaster(id: unknown, sessionId: string, ticket: string, text: s
       relay.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
       try { environ = readFileSync(`/proc/${relay.pid}/environ`, "utf8").split("\0").filter(Boolean); } catch { /* gone */ }
       const length = /\blen=(\d+)/.exec(text)?.[1];
-      const question = length ? "x".repeat(Number(length)) : /^Ticket \S+\n\n([^\n]*)/.exec(text)?.[1] ?? text;
+      const question = length ? "x".repeat(Number(length)) : /(?:^|\n)Ticket \S+\n\n([^\n]*)/.exec(text)?.[1] ?? text;
       const wait = Number(/\bwait=(\d+)/.exec(text)?.[1] ?? 1);
       update(sessionId, { sessionUpdate: "tool_call", toolCallId: "ask1", title: "mcp_ticket_ask_master", kind: "other", status: "pending" });
       const asked = await rpc("tools/call", { name: "ask_master", arguments: { question, wait_seconds: wait, toolSummary: "Asking master" } });
@@ -336,8 +338,12 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line =
     }
     case "session/load": {
       if (process.env.FAKE_ACP_NO_LOAD === "1") return fail(id, -32601, "Method not found: session/load");
+      // $FAKE_ACP_LOAD_HANG=1: never answers (a timeout test).
+      if (process.env.FAKE_ACP_LOAD_HANG === "1") return;
       const saved = sessions()[params.sessionId];
       if (!saved) return fail(id, -32603, `No previous session found with ID ${params.sessionId}`);
+      // Like session/new: the loaded session runs the MCP servers of this request (the log has them as params too).
+      mcpServers.set(String(params.sessionId), Array.isArray(params?.mcpServers) ? params.mcpServers : []);
       const state = stateOf(String(params.sessionId));
       // Gemini replays the history as session/update notifications before it answers.
       for (const text of saved.messages) update(params.sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text } });
