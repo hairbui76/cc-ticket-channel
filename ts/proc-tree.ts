@@ -28,6 +28,14 @@ function procStat(pid: number): ProcStat | undefined {
   } catch { return undefined; } // The process exited or its proc entry is inaccessible.
 }
 
+/** The pid of a process in its own (innermost) pid namespace, from the NSpid line of its status. */
+function namespacePid(pid: number): number | undefined {
+  try {
+    const fields = /^NSpid:\s*(.*)$/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1].trim().split(/\s+/);
+    return fields?.length ? Number(fields[fields.length - 1]) : undefined;
+  } catch { return undefined; }
+}
+
 // ---------------------------------------------------------------- the child subreaper
 
 const PR_SET_CHILD_SUBREAPER = 36;
@@ -96,13 +104,10 @@ function childrenOf(pid: number, scan: () => Map<number, number[]>): number[] {
   return children;
 }
 
-/**
- * This process's descendants with their stat, from a walk down the parent links starting at the
- * worker itself. Only stat files are read (never another process's environment or command line).
- */
-function descendants(): { stats: Map<number, ProcStat>; children: Map<number, number[]> } {
+/** A lazy scan of every process's parent (read once, on first use): childrenOf's fallback. */
+function parentScan(): () => Map<number, number[]> {
   let parents: Map<number, number[]> | undefined;
-  const scan = () => {
+  return () => {
     if (parents) return parents;
     parents = new Map();
     for (const name of readdirSync("/proc")) {
@@ -114,12 +119,29 @@ function descendants(): { stats: Map<number, ProcStat>; children: Map<number, nu
     }
     return parents;
   };
+}
+
+/** Tests: called by the walk right after it read a process's children (to stage a reparenting race). */
+let afterChildren: ((pid: number, children: number[]) => void) | undefined;
+
+/**
+ * This process's descendants with their stat, from a walk down the parent links starting at the
+ * worker itself. Only stat files are read (never another process's environment or command line; the
+ * spine reads a status's NSpid line at most, ProcTree.recordSpine).
+ * One walk is not a consistent snapshot: a process reparented while it runs (its parent exits after the
+ * new parent's children were read and before the old parent's were) is missing from it, so the final kill
+ * sweep is confirmed by another walk (ProcTree.killRemaining).
+ */
+function descendants(): { stats: Map<number, ProcStat>; children: Map<number, number[]> } {
+  const scan = parentScan();
   const stats = new Map<number, ProcStat>();
   const children = new Map<number, number[]>();
   const queue = [process.pid];
   while (queue.length) {
     const pid = queue.shift()!;
-    for (const child of childrenOf(pid, scan)) {
+    const found = childrenOf(pid, scan);
+    afterChildren?.(pid, found);
+    for (const child of found) {
       if (stats.has(child) || child === process.pid) continue;
       const info = procStat(child);
       if (!info || info.parent !== pid) continue;
@@ -242,14 +264,21 @@ const tick = {
   },
 };
 
-/** Tests: the sweep interval and the log. */
-export function configureProcTree(options: { scanMs?: number; log?: (message: string) => void }) {
+/** Tests: the sweep interval, the log, and a hook the walk calls after reading a process's children (null clears it). */
+export function configureProcTree(options: {
+  scanMs?: number; log?: (message: string) => void; afterChildren?: ((pid: number, children: number[]) => void) | null;
+}) {
   if (options.scanMs !== undefined && options.scanMs !== tick.ms) {
     tick.ms = options.scanMs;
     if (tick.timer) { tick.stop(); tick.start(); }
   }
   if (options.log) log = options.log;
+  if (options.afterChildren !== undefined) afterChildren = options.afterChildren ?? undefined;
 }
+
+/** How long, and how often, a just-attached root is watched so a wrapper's spine is recorded at first sight. */
+const SPINE_WATCH_MS = 3000;
+const SPINE_WATCH_EVERY_MS = 10;
 
 /** A Linux process tree identified by ancestry, from a walk that starts at the worker (a child subreaper). */
 export class ProcTree {
@@ -259,12 +288,18 @@ export class ProcTree {
   private root?: number;
   private rootStat?: ProcStat;
   /**
-   * The spine below a bwrap root (pid and start time, each recorded once, the first time a sweep finds it):
-   * the namespace init (the root's earliest child, also named bwrap) and the agent (the init's earliest
-   * child). Orphans in the namespace are reparented to the init later, so they never come first. A recorded
+   * The spine below a bwrap root (pid and start time, recorded once, at first sight, and kept for the life
+   * of the tree; never re-derived, never by sorting): the namespace init (the root's only child, also named
+   * bwrap) and the agent (the init's only child the first time it has one). attach() watches the new root
+   * closely (watchSpine), so the first sight normally comes right after the spawn, before anything the agent
+   * detaches can be reparented to the init. An agent that detaches within milliseconds can still beat it:
+   * then the agent is the child that is pid 2 in the namespace (bwrap's init is 1 and forks the agent first;
+   * no orphan can hold pid 2 while the agent lives). If even that cannot be read, all of the init's children
+   * at first sight are recorded (and spared): killing the agent is worse than sparing an orphan. A recorded
    * process is never replaced: once the agent is gone the namespace dies, and no orphan inherits its place.
    */
-  private spine: { init?: [number, number]; agent?: [number, number] } = {};
+  private spine: { init?: [number, number]; agents?: [number, number][] } = {};
+  private spineWatch?: ReturnType<typeof setInterval>;
   private stopping?: Promise<void>;
   private killing?: Promise<void>;
 
@@ -289,6 +324,49 @@ export class ProcTree {
     }
     live.add(this);
     tick.start();
+    this.watchSpine();
+  }
+
+  /** Look at the new root every SPINE_WATCH_EVERY_MS for up to SPINE_WATCH_MS, until its spine is recorded. */
+  private watchSpine() {
+    if (this.spineWatch || !childrenFiles) return;
+    const until = performance.now() + SPINE_WATCH_MS;
+    const look = () => {
+      let more = false;
+      try { more = !this.spine.agents && live.has(this) && performance.now() < until && this.lookAtSpine(); } catch { /* stop */ }
+      if (!more && this.spineWatch) {
+        clearInterval(this.spineWatch);
+        this.spineWatch = undefined;
+      }
+      return more;
+    };
+    if (!look()) return;
+    this.spineWatch = setInterval(look, SPINE_WATCH_EVERY_MS);
+    this.spineWatch.unref?.();
+  }
+
+  /** One look at the root, its children and its wrapper child's children; false once the root is gone. */
+  private lookAtSpine(): boolean {
+    const root = this.root;
+    const info = root === undefined ? undefined : procStat(root);
+    if (root === undefined || !info || info.started !== this.rootStat?.started) return false;
+    const stats = new Map([[root, info]]);
+    const children = new Map<number, number[]>();
+    const scan = parentScan();
+    const add = (parent: number) => {
+      const list: number[] = [];
+      for (const child of childrenOf(parent, scan)) {
+        const stat = procStat(child);
+        if (stat?.parent !== parent) continue;
+        stats.set(child, stat);
+        list.push(child);
+      }
+      children.set(parent, list);
+      return list;
+    };
+    for (const child of add(root)) if (stats.get(child)!.comm === WRAPPER_COMM) add(child);
+    this.recordSpine(stats, children);
+    return true;
   }
 
   /**
@@ -307,6 +385,7 @@ export class ProcTree {
 
   /** Compute this tree's members from a sweep's snapshot (zombies included); returns their pids. */
   update({ stats, children }: { stats: Map<number, ProcStat>; children: Map<number, number[]> }): number[] {
+    const previous = this.known;
     const members = new Map<number, ProcStat>();
     // The processes seen in this tree before (the root first): still the same process, wherever they are now.
     for (const [pid, started] of this.known) {
@@ -331,32 +410,50 @@ export class ProcTree {
       }
     }
     this.known = new Map(Array.from(members, ([pid, info]) => [pid, info.started]));
+    // A process this walk missed (reparented while it ran, see descendants) stays known while it lives with
+    // the same start time, so the next walk still takes it, wherever it was reparented to.
+    for (const [pid, started] of previous) {
+      if (!this.known.has(pid) && procStat(pid)?.started === started) this.known.set(pid, started);
+    }
     this.members = members;
-    this.recordSpine(members);
+    this.recordSpine(stats, children);
     return [...members.keys()];
   }
 
-  /** Record the spine of a bwrap root from the members' stat (comm, parent and start time only). */
-  private recordSpine(members: Map<number, ProcStat>) {
-    if (this.root === undefined || this.spine.agent) return;
-    if (members.get(this.root)?.comm !== WRAPPER_COMM) return;
-    const earliestChild = (parent: number, comm?: string): [number, number] | undefined => {
-      let found: [number, number] | undefined;
-      for (const [pid, info] of members) {
-        if (info.parent !== parent || (comm !== undefined && info.comm !== comm)) continue;
-        if (!found || info.started < found[1] || (info.started === found[1] && pid < found[0])) found = [pid, info.started];
-      }
-      return found;
-    };
-    this.spine.init ??= earliestChild(this.root, WRAPPER_COMM);
-    if (this.spine.init && members.get(this.spine.init[0])?.started === this.spine.init[1]) {
-      this.spine.agent = earliestChild(this.spine.init[0]);
+  /**
+   * Record the spine of a bwrap root from a snapshot (comm, parent and start time; the NSpid line of a
+   * status only to tell several first children apart), at first sight: the init when it is the root's only
+   * wrapper child, the agent when the init first has children.
+   */
+  private recordSpine(stats: Map<number, ProcStat>, children: Map<number, number[]>) {
+    if (this.root === undefined || this.spine.agents) return;
+    const root = stats.get(this.root);
+    if (root?.comm !== WRAPPER_COMM || root.started !== this.rootStat?.started) return;
+    if (!this.spine.init) {
+      const inits = (children.get(this.root) ?? []).filter(pid => stats.get(pid)?.comm === WRAPPER_COMM && stats.get(pid)!.started >= root.started);
+      if (inits.length !== 1) return;
+      this.spine.init = [inits[0], stats.get(inits[0])!.started];
     }
+    const [init, initStarted] = this.spine.init;
+    if (stats.get(init)?.started !== initStarted) return;
+    const seen = (children.get(init) ?? []).filter(pid => (stats.get(pid)?.started ?? -1) >= initStarted);
+    if (!seen.length) return;
+    const second = seen.length > 1 ? seen.filter(pid => namespacePid(pid) === 2) : [];
+    const agents = seen.length === 1 ? seen : second.length === 1 ? second : seen;
+    this.spine.agents = agents.map(pid => [pid, stats.get(pid)!.started]);
+    if (agents.length > 1) {
+      log(`The namespace init (pid ${init}) had ${agents.length} children when first seen and none is provably the agent: per-ticket cleanup spares them all.`);
+    }
+  }
+
+  /** The recorded spine of a bwrap root, as [pid, start time]: the namespace init, then the agent (tests). */
+  spineIdentities(): [number, number][] {
+    return [...(this.spine.init ? [this.spine.init] : []), ...(this.spine.agents ?? [])];
   }
 
   /** Whether pid (with this stat) is the recorded namespace init or agent of a bwrap root. */
   private inSpine(pid: number, info: ProcStat): boolean {
-    return [this.spine.init, this.spine.agent].some(entry => entry?.[0] === pid && entry[1] === info.started);
+    return this.spineIdentities().some(([spinePid, started]) => spinePid === pid && started === info.started);
   }
 
   /**
@@ -425,11 +522,22 @@ export class ProcTree {
     await this.killRemaining(true);
   }
 
+  /**
+   * KILL every live member and re-scan for forks that happened during the grace period or while sending
+   * signals, until a sweep that finds nothing is confirmed by another full sweep that finds nothing: a
+   * process reparented while a sweep ran (to the namespace init or the worker) is missed by that sweep only
+   * (see descendants), so it is always seen by the next one. Members still found after 500 ms are reported
+   * stuck.
+   */
   private async killRemaining(includeRoot: boolean) {
     const deadline = performance.now() + 500;
     try {
-      // Re-scan for forks that happened during the grace period or while sending signals.
-      while (this.signalTree("SIGKILL", includeRoot)) {
+      for (let quiet = 0; quiet < 2;) {
+        if (!this.signalTree("SIGKILL", includeRoot)) {
+          quiet++;
+          continue;
+        }
+        quiet = 0;
         if (performance.now() >= deadline) {
           this.reportStuck();
           return;
