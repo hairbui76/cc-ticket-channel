@@ -278,6 +278,8 @@ export class Dashboard {
       return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "assign_task",
         { id: body.id, worker: body.worker, body: body.body, ...(body.force === undefined ? {} : { force: body.force }),
           ...(body.paths === undefined ? {} : { paths: body.paths }),
+          // Goal 15: the earlier ticket this one continues, checked by assign_task (400 malformed, self or unknown; 409 not finished).
+          ...(body.continue_of === undefined ? {} : { continue_of: body.continue_of }),
           // Model tiers: optional tier ('S'|'M'|'L'), model and effort, as assign_task takes them.
           ...Object.fromEntries((["tier", "model", "effort"] as const).filter(key => body[key] !== undefined).map(key => [key, body[key]])) },
         "operator"),
