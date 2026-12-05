@@ -560,6 +560,29 @@ The rollout is staged by the operator (op 303):
    `systemctl --user daemon-reload`, and restart the Codex and gemini units while idle. The broker,
    the plugin and the Claude units are not involved. Nothing to restore.
 
+## Goal 15 deploy order
+
+**DRAFT.** See the [Goal 15 continuation design](../../docs/design/g15-continue-of.md).
+
+1. **Back up the broker database.** Take a PostgreSQL backup with `pg_dump -Fc` before updating.
+2. **Update and restart the broker.** Deploy the Goal 15 broker build. Migration 14 runs at startup.
+   Confirm that `SELECT max(version) FROM schema_migrations` returns 14 and the dashboard loads.
+3. **Update master to plugin 0.14.0.** After the plugin update, reconnect
+   `plugin:ticket-channel:watcher` once through `/mcp` (D6).
+4. **Update worker runtimes and restart each adapter kind while idle.** Put the Goal 15 build in
+   `~/ctc-runtime` on the worker VMs and run `bun install --frozen-lockfile`. Restart the Claude
+   (`ticket-claude-worker@`), Codex (`ticket-codex@`), and Gemini/agy (`ticket-gemini@`) units
+   when their workers are idle. Check that each comes online.
+5. **Verify continuation.** On a worker of each kind, run a ticket to completion, then assign a
+   follow-up to the same worker with `continue_of` set to the first ticket's ID. Each follow-up
+   must show `Continues <id>: resumed` in dashboard ticket detail. For one forced fallback, assign
+   a follow-up with `continue_of` pointing to a completed ticket from another worker. Check that
+   it runs with the previous result as context and reports `fresh`.
+6. **Rollback.** Redeploy and restart the Goal 14 broker at `bbb6c76`. It runs on schema 14
+   because migration 14 is additive. Restore the Goal 14 worker runtime and unit templates,
+   reload the systemd user manager with `systemctl --user daemon-reload`, and restart the workers
+   while idle.
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every
