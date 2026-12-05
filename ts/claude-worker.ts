@@ -35,6 +35,12 @@
 // ends it is attached (not injected). Each delivery is reported once with question_delivered (live, late or
 // attached); a replay of a delivered answer is ignored. The questions and answers are the shared AskDesk's
 // (ts/ask-bridge.ts). The bridge's job ends when the ticket ends, stops or times out; chat sessions get no relay.
+// Goal 15 (continue_of): every ticket session's ID goes to the broker (set_session) as soon as it is known: a fresh
+// session's right after the spawn, a resumed one's from its init line. A claim answer's run.continue with a session
+// resumes it (--resume, same cwd and CLAUDE_CONFIG_DIR) with the body prefixed "Follow-up ticket <id> (continues <of>):".
+// A resume that exits or reports an error before its first assistant turn, or sends no init line within 60 s, is
+// killed and replaced ONCE by a fresh session; a fresh session of a continue ticket (also with a null session) gets the
+// preamble and the previous result in a fenced block. finish_task then says continued "resumed" or "fresh" (with a note).
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -46,8 +52,9 @@ import WebSocket from "ws";
 import { accountLabel, fileAccount } from "./account";
 import { AskBridge, AskDesk, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askRefusal } from "./ask-bridge";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
-import { ClaudeProcess, ClaudeUsage, type Exit, type ModelOption, type Totals, type TurnResult, addTotals, claudeModels, headlessArgs,
-  prepareClaudeHome, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
+import { ClaudeProcess, ClaudeUsage, type Exit, type ModelOption, RESUME_INIT_MS, type Totals, type TurnResult, addTotals,
+  claudeModels, continueOf, freshContinuePrompt, headlessArgs, prepareClaudeHome, remainderEvents, resumableSession, resumedPrompt,
+  subagentReport, tokenEventOf, watchResume } from "./claude-headless";
 import { EXIT_SANDBOX_UNAVAILABLE, SANDBOX_USAGE, type SandboxPaths, type SandboxSwitch, askSocketInside, describeSandbox, preflight, sandboxArgs,
   sandboxEnabled, sandboxLayout, sandboxOptions, sessionEnvAllow, within } from "./claude-sandbox";
 import { DEFAULT_QUOTA_TTL_MINUTES } from "./gemini-usage";
@@ -82,6 +89,8 @@ export type Options = {
   bun: string;
   /** The ask-relay script, <runtime>/ts/ask-relay.ts. */
   relay: string;
+  /** Milliseconds a resumed session has to send its init line (Goal 15; TICKET_CLAUDE_RESUME_INIT_SECONDS, default 60). */
+  resumeInit?: number;
 };
 
 const SESSION_ID = randomUUID();
@@ -103,10 +112,14 @@ type Ask = {
   ticket: string;
   closed: boolean;
 };
-type Job = { id: string; process?: ClaudeSession; stop: boolean; timedOut: boolean; ended?: SessionEnd; ask?: Ask };
+type Job = { id: string; process?: ClaudeSession; stop: boolean; timedOut: boolean; ended?: SessionEnd; ask?: Ask;
+  /** Goal 15: set while a failed resume is replaced by a fresh session; operator messages wait here for it. */
+  switching?: string[] };
 /** What a session starts with: model and effort (null: Claude Code's own default) and whether a ticket's run set them. */
 type SessionModel = { model: string | null; effort: string | null; override: boolean };
 type Chat = { process: ClaudeSession; timer?: ReturnType<typeof setTimeout> };
+/** finish_task's continued and continue_note (Goal 15). */
+type Continued = { how: "resumed" | "fresh"; note?: string };
 
 const report = (message: string) => console.error(`[ticket-claude] ${message}`);
 
@@ -115,6 +128,8 @@ class ClaudeSession extends ClaudeProcess {
   private stopping?: Promise<Exit>;
   /** The model its system/init line names (what really runs), once seen. */
   initModel?: string;
+  /** The session ID its system/init line names (Goal 15: what a resumed session is recorded as). */
+  initSession?: string;
 
   constructor(sessionId: string, command: string, args: string[], cwd: string, env: Record<string, string>) {
     const tree = new ProcTree(() => report("Some Claude session processes are still present after SIGKILL."), sessionId);
@@ -308,6 +323,9 @@ function config(): Options | undefined {
   if (env.TICKET_ACCOUNT && !accountLabel(env.TICKET_ACCOUNT)) {
     report("TICKET_ACCOUNT is not 1..200 printable ASCII characters; not sending X-Ticket-Account");
   }
+  // Goal 15: how long a resumed session has to send its init line (a test setting; empty or unset: 60 s).
+  const resumeInit = Number(env.TICKET_CLAUDE_RESUME_INIT_SECONDS || RESUME_INIT_MS / 1000) * 1000;
+  if (!Number.isFinite(resumeInit) || resumeInit < 1000 || resumeInit > 600_000) throw new Error("TICKET_CLAUDE_RESUME_INIT_SECONDS must be 1..600 seconds");
   const ttl = Number(env.TICKET_CLAUDE_QUOTA_TTL_MINUTES ?? DEFAULT_QUOTA_TTL_MINUTES);
   if (!Number.isFinite(ttl) || ttl <= 0 || ttl > 7 * 1440) throw new Error("TICKET_CLAUDE_QUOTA_TTL_MINUTES must be 1..10080 minutes");
   const stateDir = values["state-dir"] ?? join(homedir(), ".ticket-channel");
@@ -318,7 +336,7 @@ function config(): Options | undefined {
     account: env.TICKET_ACCOUNT ? accountLabel(env.TICKET_ACCOUNT) : fileAccount(env, actor, report),
     chatIdle: seconds("chat-idle", values["chat-idle"], 86400), grace: seconds("stop-grace", values["stop-grace"], 60),
     usageHeartbeat: seconds("usage-heartbeat", values["usage-heartbeat"], 86400), quotaTtl: ttl * 60_000,
-    extra: values["claude-arg"] ?? [], bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts") };
+    extra: values["claude-arg"] ?? [], bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts"), resumeInit };
 }
 
 export class Worker {
@@ -432,12 +450,18 @@ export class Worker {
     return this.operation("reply", ticket ? { body, ticket_id: ticket } : { body }, this.stopping).then(() => {});
   }
 
-  /** finish_task; ran: the model and effort that really ran (Goal 12), each sent when known. */
+  /**
+   * finish_task; ran: the model and effort that really ran (Goal 12), each sent when known; continued: how a
+   * continue ticket's session started (Goal 15), sent only for a ticket whose run had a continue.
+   */
   private async finish(id: string, status: "done" | "failed", result: string,
-                       ran: { model: string | null; effort: string | null } = { model: null, effort: null }) {
+                       ran: { model: string | null; effort: string | null } = { model: null, effort: null },
+                       continued?: Continued) {
     const text = Array.from(result.trim() || (status === "done" ? "Done." : "Failed.")).slice(0, 12000).join("");
+    const note = continued?.note ? Array.from(continued.note).slice(0, 300).join("") : "";
     await this.operation("finish_task", { id, status, result: text,
-      ...(ran.model ? { model: ran.model } : {}), ...(ran.effort ? { effort: ran.effort } : {}) }, this.stopping);
+      ...(ran.model ? { model: ran.model } : {}), ...(ran.effort ? { effort: ran.effort } : {}),
+      ...(continued ? { continued: continued.how, ...(note ? { continue_note: note } : {}) } : {}) }, this.stopping);
     report(`Reported ticket ${id} as ${status}`);
   }
 
@@ -500,9 +524,11 @@ export class Worker {
    * cannot be set up for it (sandboxArgs).
    */
   private startSession(ticket: string | null, spec: SessionModel = { ...this.desired, override: false },
-                       sessionId: string = randomUUID(), ask?: AskBridge): ClaudeSession {
+                       sessionId: string = randomUUID(), ask?: AskBridge, resume?: string): ClaudeSession {
+    // sessionId also keys the process tree, the ask directory and the token events; a resumed session keeps a fresh
+    // one for them, so its events never collide with those of the run it resumes.
     const args = headlessArgs({ sessionId, model: spec.model, effort: spec.effort, extra: this.options.extra,
-      ...(ask ? { mcpConfig: askMcpConfig(this.options, ask) } : {}) });
+      ...(ask ? { mcpConfig: askMcpConfig(this.options, ask) } : {}), ...(resume !== undefined ? { resume } : {}) });
     const spawn = sessionCommand(this.options, args, this.env, ask?.dir);
     if (!this.options.sandbox.enabled) {
       report(`WARNING: Claude session ${sessionId} runs WITHOUT the sandbox (${switchName(this.options.sandbox)}): it sees the whole home directory.`);
@@ -555,6 +581,55 @@ export class Worker {
       cached_input: null, cache_creation: null, output: null, reasoning: null, cost_usd: (micros - last) / 1_000_000, ticket_id: ticket });
   }
 
+  /** set_session (Goal 15): record the ticket's session ID with the broker, in the background; a refusal is only logged. */
+  private recordSession(id: string, session: string) {
+    if (!resumableSession.test(session)) return;
+    // At most three tries (a refusal, such as an older broker's 404 or a finished ticket's 409, ends it at once):
+    // nothing waits on it, and a ticket records at most one session (a resumed one only once it is confirmed).
+    void (async () => {
+      for (let attempt = 1; ; attempt++) {
+        try { await this.operation("set_session", { id, session }, true); return; }
+        catch (error) {
+          if (this.signal.aborted || this.ended) return;
+          if (error instanceof RequestError || attempt >= 3) {
+            report(`Ticket ${id}: could not record its session (${error instanceof Error ? error.message : "error"})`);
+            return;
+          }
+        }
+        try { await sleep(1000 * attempt, undefined, { signal: this.signal }); } catch { return; }
+      }
+    })();
+  }
+
+  /**
+   * A ticket session: fresh (its ID recorded right after the spawn) or resuming `resume` (the ID its init line
+   * reports is kept in initSession; runTicket records it once the resume is confirmed). A resumed session keeps
+   * what is sent to it, for a fallback. Throws when the sandbox cannot be set up (startSession).
+   */
+  private startTicketSession(id: string, spec: SessionModel, sessionId: string, ask?: AskBridge, resume?: string): ClaudeSession {
+    const process = this.startSession(id, spec, sessionId, ask, resume);
+    if (resume === undefined) this.recordSession(id, sessionId);
+    else {
+      process.sent = [];
+      const original = process.onLine;
+      process.onLine = line => {
+        original?.(line);
+        if (process.initSession === undefined && line.type === "system" && line.subtype === "init" && typeof line.session_id === "string") {
+          process.initSession = line.session_id;
+          if (line.session_id !== resume) report(`Ticket ${id}: resuming session ${resume} reported session ${line.session_id.slice(0, 200)}`);
+        }
+      };
+    }
+    // A turn's result ends the ticket once nothing more is queued: closing stdin lets Claude Code
+    // finish what it already read (a chat message just sent included) and exit.
+    process.onResult = (original => (result: TurnResult, line: Record<string, unknown>) => {
+      original?.(result, line);
+      const queued = typeof line.queued_turn_count === "number" ? line.queued_turn_count : 0;
+      if (queued <= 0) process.endInput();
+    })(process.onResult);
+    return process;
+  }
+
   /** Runs one ticket in its own session and reports it; run is the claim answer's (Goal 12; absent from older brokers). */
   private async runTicket(id: string, body: string, run?: unknown) {
     const startedAt = Date.now();
@@ -564,6 +639,15 @@ export class Worker {
     const spec = ticketSessionModel(run, this.desired, this.models);
     if (spec.ignored.length) report(`Ticket ${id}: ignoring the broker's ${spec.ignored.join(" and ")} for this ticket; using the default`);
     if (spec.override) report(`Ticket ${id} runs with model ${spec.model ?? "default"}, effort ${spec.effort ?? "default"}`);
+    // Goal 15: a ticket that continues another (absent: exactly the production path).
+    const cont = continueOf(run);
+    let continued: Continued | undefined = cont === undefined ? undefined : cont.session !== null ? { how: "resumed" }
+      : { how: "fresh", note: cont.sessionUnusable ? `The session of ticket ${cont.of} is not a usable session ID; started a fresh session with its result.`
+        : `No session of ticket ${cont.of} to resume on this worker; started a fresh session with its result.` };
+    if (!cont && isObject(run) && run.continue !== undefined && run.continue !== null) {
+      report(`Ticket ${id}: ignoring an unusable continue from the broker; running it as a plain ticket`);
+    }
+    if (cont) report(`Ticket ${id} continues ticket ${cont.of}: ${cont.session !== null ? `resuming session ${cont.session}` : "fresh session"}`);
     const sessionId = randomUUID();
     job.ask = await this.openAsk(id, sessionId, startedAt);
     if (job.stop) {
@@ -571,41 +655,87 @@ export class Worker {
       await this.closeAsk(job);
       this.job = undefined;
       if (job.ended) report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
-      else if (this.stopping) await this.finish(id, "failed", STOPPED);
+      else if (this.stopping) await this.finish(id, "failed", STOPPED, undefined, cont && { how: "fresh", note: "Stopped before any session started." });
       else {
-        await this.finish(id, "failed", "Stopped by operator");
+        await this.finish(id, "failed", "Stopped by operator", undefined, cont && { how: "fresh", note: "Stopped before any session started." });
         await this.reply(`Stopped ticket ${id} before its Claude session started; the ticket was reported as failed.`, id);
       }
       return;
     }
-    let process: ClaudeSession;
-    try {
-      process = this.startSession(id, spec, sessionId, job.ask?.bridge);
-    } catch (error) {
+    const sandboxFailed = async (error: unknown, after?: Continued) => {
       await this.closeAsk(job);
       this.job = undefined;
       const reason = error instanceof Error ? error.message : "error";
       report(`Ticket ${id}: cannot start the sandboxed session: ${reason}`);
-      await this.finish(id, "failed", `Could not start the Claude session in its sandbox: ${reason}. The worker took no action.`);
+      if (after) {
+        // The resume ran (and failed); its fallback could not start.
+        await this.finish(id, "failed", `Could not start the fresh Claude session in its sandbox after the resume failed: ${reason}. `
+          + "Inspect the workspace before retrying.", undefined, { how: "fresh", note: `${after.note ?? ""} The fresh session could not start.` });
+      } else {
+        await this.finish(id, "failed", `Could not start the Claude session in its sandbox: ${reason}. The worker took no action.`, undefined,
+          cont && { how: "fresh", note: "No session could start." });
+      }
+    };
+    const resume = cont?.session ?? undefined;
+    let process: ClaudeSession;
+    try {
+      process = this.startTicketSession(id, spec, sessionId, job.ask?.bridge, resume);
+    } catch (error) {
+      await sandboxFailed(error);
       return;
     }
     job.process = process;
-    // A turn's result ends the ticket once nothing more is queued: closing stdin lets Claude Code
-    // finish what it already read (a chat message just sent included) and exit.
-    process.onResult = (original => (result: TurnResult, line: Record<string, unknown>) => {
-      original?.(result, line);
-      const queued = typeof line.queued_turn_count === "number" ? line.queued_turn_count : 0;
-      if (queued <= 0) process.endInput();
-    })(process.onResult);
-    process.send(body);
+    // Watched before the first message, so not even the earliest line is missed.
+    const resumed = resume !== undefined ? watchResume(process, this.options.resumeInit ?? RESUME_INIT_MS) : undefined;
+    process.send(cont === undefined ? body : resume !== undefined ? resumedPrompt(id, cont, body) : freshContinuePrompt(cont, body));
     const timer = setTimeout(() => {
       job.timedOut = true;
       job.ask?.bridge.endJob();
-      void process.stop(this.options.grace);
+      void job.process?.stop(this.options.grace);
     }, this.options.timeout * 1000);
     let exit;
-    try { exit = await process.exited; }
-    finally { clearTimeout(timer); await process.cleanup(); await this.closeAsk(job); }
+    try {
+      const failed = resumed && await resumed;
+      if (resumed && failed === null) {
+        // Confirmed: record the session the init line named (the requested one if it named none).
+        this.recordSession(id, process.initSession ?? resume!);
+        process.sent = undefined;
+      } else if (resumed && continued) {
+        continued.note = `The resume of session ${resume} was not confirmed (${failed}).`;
+      }
+      if (failed && cont && !job.stop && !job.timedOut) {
+        // D2: the resume failed. Kill it (the normal stop and cleanup path), then ONCE a fresh session with the
+        // preamble; what was sent after the first message (operator chat) is sent again, and chat that comes
+        // during the kill waits in job.switching for the fresh session.
+        report(`Ticket ${id}: could not resume session ${resume}: ${failed}. Starting a fresh session.`);
+        continued = { how: "fresh", note: `Resuming session ${resume} failed: ${failed}.` };
+        job.switching = [];
+        process.endInput();
+        const replay = (process.sent ?? []).slice(1);
+        await process.stop(this.options.grace);
+        await process.cleanup();
+        const waiting = job.switching;
+        job.switching = undefined;
+        if (!job.stop && !job.timedOut) {
+          let fresh: ClaudeSession;
+          try {
+            fresh = this.startTicketSession(id, spec, randomUUID(), job.ask?.bridge);
+          } catch (error) {
+            clearTimeout(timer);
+            await sandboxFailed(error, continued);
+            return;
+          }
+          process = fresh;
+          job.process = fresh;
+          continued.note += ` Started a fresh session with the result of ticket ${cont.of}.`;
+          fresh.send(freshContinuePrompt(cont, body));
+          for (const text of [...replay, ...waiting]) fresh.send(text);
+        } else if (waiting.length) {
+          await this.reply(`Ticket ${id} was stopped; ${waiting.length} message(s) not delivered.`, id).catch(() => {});
+        }
+      }
+      exit = await process.exited;
+    } finally { clearTimeout(timer); await process.cleanup(); await this.closeAsk(job); }
     this.job = undefined;
     const last = process.results.at(-1);
     // What really ran: the init line's model (else the one it was given) and the effort it was given.
@@ -613,21 +743,21 @@ export class Worker {
     if (job.ended) {
       report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
     } else if (this.stopping && job.stop) {
-      await this.finish(id, "failed", STOPPED, ran);
+      await this.finish(id, "failed", STOPPED, ran, continued);
     } else if (job.stop) {
-      await this.finish(id, "failed", "Stopped by operator", ran);
+      await this.finish(id, "failed", "Stopped by operator", ran, continued);
       await this.reply(`Stopped ticket ${id}: its Claude session was cancelled and the ticket reported as failed.`, id);
     } else if (job.timedOut) {
       await this.finish(id, "failed", `Timed out after ${this.options.timeout} s; the Claude session was killed. `
-        + "Inspect the workspace before retrying.", ran);
+        + "Inspect the workspace before retrying.", ran, continued);
     } else if (last && !last.isError) {
-      await this.finish(id, "done", last.text, ran);
+      await this.finish(id, "done", last.text, ran, continued);
     } else if (last) {
       await this.finish(id, "failed", `Claude Code error${last.apiError ? ` (${last.apiError})` : ""}: ${last.text || "no result"}. `
-        + "Inspect the workspace before retrying.", ran);
+        + "Inspect the workspace before retrying.", ran, continued);
     } else {
       await this.finish(id, "failed", `Claude Code exited (${exit.signal ?? `code ${exit.code}`}) without a result. `
-        + "Inspect the workspace before retrying.", ran);
+        + "Inspect the workspace before retrying.", ran, continued);
     }
   }
 
@@ -716,6 +846,10 @@ export class Worker {
     if (job) {
       if (ticket && ticket !== job.id) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to deliver.`, ticket);
       if (job.stop) return this.reply(`Ticket ${job.id} is being stopped; message not delivered.`, job.id);
+      if (job.switching) {
+        job.switching.push(body);
+        return this.reply(`Ticket ${job.id} is switching to a fresh session; the message will be delivered to it.`, job.id);
+      }
       return this.reply(job.process?.send(body) ? `Message delivered to ticket ${job.id}'s session.`
         : `Ticket ${job.id} is finishing; message not delivered.`, job.id);
     }
