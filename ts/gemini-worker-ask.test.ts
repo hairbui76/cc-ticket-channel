@@ -1,18 +1,13 @@
 // The Gemini worker against a fake broker and the fake ACP agent (ts/testing/fake-acp.ts), spawned
 // like `gemini --acp`. No real Gemini CLI runs and nothing touches ~/.gemini. The worker runs with session
-// containment on unless a test turns it off (as the units do): the agent runs in the real bwrap pid namespace,
-// so the pids the fake logs are its namespace's (hostPid maps them).
-import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { FILES_POLICY, SELF_REVIEW_POLICY } from "./worker-policy";
+// containment on unless a test turns it off.
+import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { GeminiUsage, RATE_LIMIT_CLEARS_MS, classifyGeminiError, retryHintMs } from "./gemini-usage";
 import { LATE_ANSWER_PREFIX, STOP_TEXT, timeoutText } from "./ask-bridge";
-import { PROFILES, agentAccount, agentProfile, agentRetryHintMs, allowOption, askEnabled, askMcpServers, continueNote, continuePreamble,
-  geminiAccount, limitNotice, parseContinue, splitCommand, ticketPrompt, workerCapabilities } from "./gemini-worker";
+import { PROFILES, askEnabled, askMcpServers, workerCapabilities } from "./gemini-worker";
 import { FakeBroker } from "./testing/fake-broker";
-import { DEFAULT_BWRAP, DEFAULT_SETPRIV, EXIT_SANDBOX_UNAVAILABLE, PDEATHSIG_OPTIONS, pidnsArgv } from "./session-pidns";
 
 const root = join(import.meta.dir, "..");
 const ACTOR = "worker1-gemini";
@@ -20,46 +15,8 @@ const EMAIL = "owner@example.com";
 const SECRET = "ya29.SECRET-ACCESS-TOKEN-should-never-appear";
 type Logged = { pid: number; pidns: string; instance: string; method: string; params: any; args: string[] };
 
-function isAlive(pid: number): boolean {
-  if (!(pid > 0)) return false;
-  try { process.kill(pid, 0); return true; }
-  catch { return false; }
-}
-
 const ownPidns = readlinkSync("/proc/self/ns/pid");
 const procPids = () => readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(Number);
-function isMissingProcess(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException).code;
-  return code === "ENOENT" || code === "ESRCH";
-}
-
-/** The host pids of the processes in a pid namespace ([] once it is gone). */
-function pidnsMembers(pidns: string, strict = false): number[] {
-  return procPids().filter(pid => {
-    try { return readlinkSync(`/proc/${pid}/ns/pid`) === pidns; }
-    catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      // /proc also lists processes owned by other users whose namespace links are protected.
-      if (!strict || isMissingProcess(error) || code === "EACCES" || code === "EPERM") return false;
-      throw error;
-    }
-  });
-}
-/** The host pid of a process the fake logged (its pid is its namespace's), or -1 when it no longer runs. */
-function hostPid(pidns: string, inner: number): number {
-  if (pidns === ownPidns) return isAlive(inner) ? inner : -1;
-  return pidnsMembers(pidns).find(pid => {
-    try { return /^NSpid:.*\s(\d+)$/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1] === String(inner); } catch { return false; }
-  }) ?? -1;
-}
-const hostPidOf = (entry: Logged) => hostPid(entry.pidns, entry.pid);
-/** Parent pid and session id from /proc/<pid>/stat. */
-function procIds(pid: number): { parent: number; session: number } {
-  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-  return { parent: Number(fields[1]), session: Number(fields[3]) };
-}
-const comm = (pid: number) => { try { return readFileSync(`/proc/${pid}/comm`, "utf8").trim(); } catch { return ""; } };
 /** The FAKE_ACP_LOG of every setup in this test process. */
 const ownLogs = new Set<string>();
 /** The fake's detached `sleep 3171` processes of this test process's setups still running (killed when found). */
@@ -74,14 +31,46 @@ function leftoverSleeps(): number[] {
   for (const pid of found) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
   return found;
 }
-afterAll(() => { expect(leftoverSleeps()).toEqual([]); });
 
-const cleanup: (() => unknown)[] = [];
-afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
+type Setup = () => ReturnType<typeof setup>;
+const pendingCleanups = new Set<() => Promise<void>>();
+afterAll(async () => {
+  // Bun can time out a test while its callback is still waiting.
+  const settled = await Promise.allSettled([...pendingCleanups].map(dispose => dispose()));
+  const errors = settled.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+  try { expect(leftoverSleeps()).toEqual([]); }
+  catch (error) { errors.push(error); }
+  if (errors.length) throw new AggregateError(errors, "Worker test fixture cleanup failed");
+}, 20000);
 
-function setup() {
+function withSetup(run: (setup: Setup) => Promise<void>) {
+  return async () => {
+    const cleanup: (() => unknown)[] = [];
+    let disposal: Promise<void> | undefined;
+    const dispose = () => disposal ??= (async () => {
+      const errors: unknown[] = [];
+      for (const step of cleanup.reverse()) {
+        try { await step(); }
+        catch (error) { errors.push(error); }
+      }
+      pendingCleanups.delete(dispose);
+      if (errors.length) throw new AggregateError(errors, "Worker test fixture cleanup failed");
+    })();
+    pendingCleanups.add(dispose);
+    try {
+      await run(() => setup(cleanup, () => disposal !== undefined));
+    } finally {
+      await dispose();
+    }
+  };
+}
+
+function setup(cleanup: (() => unknown)[], disposed: () => boolean) {
+  if (disposed()) throw new Error("Worker test fixture already disposed");
   const dir = mkdtempSync(join(tmpdir(), "ticket-gemini-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const broker = new FakeBroker();
+  cleanup.push(() => broker.stop());
   const gemini = join(dir, "fake-gemini");
   writeFileSync(gemini, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-acp.ts")}" "$@"\n`);
   chmodSync(gemini, 0o700);
@@ -96,7 +85,6 @@ function setup() {
   const log = join(dir, "acp.log");
   ownLogs.add(log);
   const sessionFile = join(dir, "state", `${ACTOR}.session`);
-  cleanup.push(() => broker.stop(), () => rmSync(dir, { recursive: true, force: true }));
   const requests = (method?: string): Logged[] => existsSync(log)
     // A line the fake is still writing is skipped.
     ? readFileSync(log, "utf8").split("\n").flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } })
@@ -112,6 +100,7 @@ function setup() {
   const pathWithShims = `${bin}:${process.env.PATH}`;
   /** extra.program false: no --gemini, the profile's (or --agent-cmd's) command is used, with the shims on PATH. */
   function start(timeout = 30, extra: { args?: string[]; env?: Record<string, string>; program?: false } = {}) {
+    if (disposed()) throw new Error("Worker test fixture already disposed");
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
     const worker = Bun.spawn(["bun", "ts/gemini-worker.ts", "--actor", ACTOR, "--broker", broker.url,
       "--token-file", join(dir, "token"), "--cwd", work, ...(extra.program === false ? [] : ["--gemini", gemini]), "--timeout", String(timeout),
@@ -124,7 +113,18 @@ function setup() {
     const collected = (async () => {
       for await (const chunk of worker.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk);
     })();
-    cleanup.push(async () => { worker.kill(); await worker.exited; });
+    cleanup.push(async () => {
+      worker.kill();
+      const exited = () => worker.exitCode !== null || worker.signalCode !== null;
+      const what = `worker ${worker.pid} to exit`;
+      try {
+        await until(exited, what, 5000);
+      } catch (error) {
+        worker.kill("SIGKILL");
+        await until(exited, what, 2000);
+        throw error;
+      }
+    });
     return { worker, stderr: async () => { await collected; return stderr; }, partial: () => stderr };
   }
   async function until(test: () => boolean, what: string, milliseconds = 15000) {
@@ -166,7 +166,7 @@ describe("agy worker: ask_master (Goal 12)", () => {
   };
   const socketOf = (server: RelayEntry["server"]) => server.env.find(pair => pair.name === "TICKET_ASK_SOCKET")!.value;
 
-  test("the capability: agy declares ask-master; the Gemini CLI profile and --reuse-session do not; the mcpServers entry", async () => {
+  test("the capability: agy declares ask-master; the Gemini CLI profile and --reuse-session do not; the mcpServers entry", withSetup(async setup => {
     expect(workerCapabilities({ profile: PROFILES.agy, reuseSession: false })).toBe("usage-refresh,model-config,ask-master");
     expect(workerCapabilities({ profile: PROFILES.gemini, reuseSession: false })).toBe("usage-refresh,model-config");
     expect(workerCapabilities({ profile: PROFILES.agy, reuseSession: true })).toBe("usage-refresh,model-config");
@@ -189,9 +189,9 @@ describe("agy worker: ask_master (Goal 12)", () => {
     broker.assign(ACTOR, "q1", "quick");
     expect((await finished("q1")).body.status).toBe("done");
     expect(requests("session/new").map(entry => entry.params.mcpServers.length)).toEqual([0, 1]);
-  }, 40000);
+  }), 40000);
 
-  test("session/new carries the relay (the worker's bun, the socket and nonce, no token); agy's mcp_ticket_ask_master with toolSummary is answered live; the wait budget", async () => {
+  test("session/new carries the relay (the worker's bun, the socket and nonce, no token); agy's mcp_ticket_ask_master with toolSummary is answered live; the wait budget", withSetup(async setup => {
     const { dir, broker, requests, start, finished, log } = setup();
     askOps(broker, 7);
     // A 20-minute ticket: at most 400 s of waiting in all (a third), so wait=900 becomes 400.
@@ -232,9 +232,9 @@ describe("agy worker: ask_master (Goal 12)", () => {
     const text = await stderr();
     expect(text).not.toContain("test-token-G");
     expect(text).not.toContain(nonce);
-  }, 40000);
+  }), 40000);
 
-  test("no answer within the wait gives the fixed text; the late answer is the next prompt of the same session (late); after the ticket: attached; a replay is ignored", async () => {
+  test.concurrent("no answer within the wait gives the fixed text; the late answer is the next prompt of the same session (late); after the ticket: attached; a replay is ignored", withSetup(async setup => {
     const { broker, requests, start, finished, until } = setup();
     askOps(broker, 9);
     const { worker, stderr } = start(1200, { ...agy, env: { FAKE_ACP_SLOW_MS: "3000" } });
@@ -265,9 +265,9 @@ describe("agy worker: ask_master (Goal 12)", () => {
     expect(text).toContain("Sending master's late answer as the next prompt of ticket a2");
     expect(text).toContain("Ticket a2: late answer to question 9 sent to its session");
     expect(text).toContain("Answer to question 10: ticket a2's session is not running here; attached, not injected.");
-  }, 40000);
+  }), 40000);
 
-  test("a late answer is reported late only once the agent took its prompt; a late prompt that fails is attached", async () => {
+  test.concurrent("a late answer is reported late only once the agent took its prompt; a late prompt that fails is attached", withSetup(async setup => {
     const { broker, requests, start, finished, until } = setup();
     askOps(broker, 9);
     start(1200, { ...agy, env: { FAKE_ACP_SLOW_MS: "2500" } });
@@ -291,9 +291,9 @@ describe("agy worker: ask_master (Goal 12)", () => {
     expect(deliveries(broker)).toEqual([[9, "late"], [10, "attached"]]);
     expect(requests("session/prompt").map(entry => entry.params.prompt[0].text).filter(text => text.startsWith(LATE_ANSWER_PREFIX)))
       .toEqual([`${LATE_ANSWER_PREFIX} (question 9):\nslow down`, `${LATE_ANSWER_PREFIX} (question 10):\nfail it`]);
-  }, 40000);
+  }), 40000);
 
-  test("a late answer's prompt cancelled before the agent sent any update for it is attached, not late", async () => {
+  test.concurrent("a late answer's prompt cancelled before the agent sent any update for it is attached, not late", withSetup(async setup => {
     const { broker, requests, start, finished, until } = setup();
     askOps(broker, 12);
     start(1200, { ...agy, env: { FAKE_ACP_SLOW_MS: "1500" } });
@@ -310,9 +310,9 @@ describe("agy worker: ask_master (Goal 12)", () => {
     await broker.until(() => deliveries(broker).length === 1, 5000, "the delivery report");
     expect(deliveries(broker)).toEqual([[12, "attached"]]);
     expect(requests("session/cancel")).toHaveLength(1);
-  }, 40000);
+  }), 40000);
 
-  test("one delivery per question: check_answer returns a late answer still queued (live) and the queued prompt is dropped", async () => {
+  test.concurrent("one delivery per question: check_answer returns a late answer still queued (live) and the queued prompt is dropped", withSetup(async setup => {
     const { broker, requests, start, finished, until } = setup();
     askOps(broker, 12);
     start(1200, agy);
@@ -328,9 +328,9 @@ describe("agy worker: ask_master (Goal 12)", () => {
     expect(deliveries(broker)).toEqual([[12, "live"]]);
     // Only the ticket's own prompt ran: the queued late answer was dropped.
     expect(requests("session/prompt")).toHaveLength(1);
-  }, 40000);
+  }), 40000);
 
-  test("a relay connection that is never closed does not hold the ticket's end, the next ticket or the shutdown", async () => {
+  test("a relay connection that is never closed does not hold the ticket's end, the next ticket or the shutdown", withSetup(async setup => {
     const { broker, requests, start, finished } = setup();
     askOps(broker, 50);
     const { worker } = start(1200, { ...agy, env: { FAKE_ACP_SLOW_MS: "20000" } });
@@ -354,9 +354,9 @@ describe("agy worker: ask_master (Goal 12)", () => {
     worker.kill("SIGTERM");
     expect(await worker.exited).toBe(0);
     expect(performance.now() - terminated).toBeLessThan(8000);
-  }, 60000);
+  }), 60000);
 
-  test("a late answer still queued when the ticket is stopped is attached, not sent", async () => {
+  test("a late answer still queued when the ticket is stopped is attached, not sent", withSetup(async setup => {
     const { broker, requests, start, finished, until } = setup();
     askOps(broker, 30);
     start(1200, { ...agy, env: { FAKE_ACP_SLOW_MS: "20000" } });
@@ -371,12 +371,12 @@ describe("agy worker: ask_master (Goal 12)", () => {
     await broker.until(() => deliveries(broker).length === 1, 5000, "the delivery report");
     expect(deliveries(broker)).toEqual([[30, "attached"]]);
     expect(requests("session/prompt")).toHaveLength(1);
-  }, 40000);
+  }), 40000);
 
-  for (const end of ["stop", "timeout"] as const) test(`the bridge closes when the ticket ${end === "stop" ? "is stopped" : "times out"}`, async () => {
+  for (const end of ["stop", "timeout"] as const) test(`the bridge closes when the ticket ${end === "stop" ? "is stopped" : "times out"}`, withSetup(async setup => {
     const { broker, requests, start, finished, until } = setup();
     askOps(broker, 20);
-    start(end === "timeout" ? 3 : 1200, { ...agy, args: [...agy.args, "--cancel-grace", "2"], env: { FAKE_ACP_SLOW_MS: "20000" } });
+    const { partial } = start(end === "timeout" ? 3 : 1200, { ...agy, args: [...agy.args, "--cancel-grace", "2"], env: { FAKE_ACP_SLOW_MS: "20000" } });
     await broker.connected();
     broker.assign(ACTOR, "c1", "askmaster wait=60 slow");
     const call = await broker.call("ask_master");
@@ -386,7 +386,7 @@ describe("agy worker: ask_master (Goal 12)", () => {
     expect(existsSync(socket)).toBe(true);
     if (end === "stop") {
       // The call waits until the stop, which answers it with the stop text.
-      await Bun.sleep(300);
+      await until(() => partial().includes("Ticket c1: asked master (question 20)"), "the question to reach the ask desk", 5000);
       broker.stopTicket("c1");
       expect((await finished("c1")).body).toMatchObject({ status: "failed", result: "Stopped by operator" });
       expect(requests("session/cancel")).toHaveLength(1);
@@ -402,9 +402,9 @@ describe("agy worker: ask_master (Goal 12)", () => {
     answer(broker, 20, "c1", "after");
     await broker.until(() => deliveries(broker).length === 1, 5000, "the delivery report");
     expect(deliveries(broker)).toEqual([[20, "attached"]]);
-  }, 40000);
+  }), 40000);
 
-  test("the 2000-character limit: 2001 is the tool's error without a broker call; 2000 is asked", async () => {
+  test("the 2000-character limit: 2001 is the tool's error without a broker call; 2000 is asked", withSetup(async setup => {
     const { broker, requests, start, finished, until } = setup();
     askOps(broker, 40);
     start(30, agy);
@@ -419,5 +419,5 @@ describe("agy worker: ask_master (Goal 12)", () => {
     const call = await broker.call("ask_master");
     expect(call.body).toEqual({ ticket_id: "l2", body: "x".repeat(2000), wait_seconds: 0 });
     await until(() => requests("relay").length === 2, "the second relay entry");
-  }, 40000);
+  }), 40000);
 });

@@ -1,22 +1,14 @@
 // Codex worker against a fake broker and App Server: ticket and chat threads, steering and shutdown.
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { once } from "node:events";
-import { createConnection } from "node:net";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { RequestError } from "./auth";
-import { MESSAGE_MAX, requiredText } from "./core";
+import { join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
-import { STOP_TEXT, timeoutText } from "./ask-bridge";
-import { DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PIDNS_OPTIONS } from "./session-pidns";
 
 /** The complete lines of a log a fake may be in the middle of appending to (seen on a busy machine). */
 const completeLines = (text: string) => text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean);
 
 const root = join(import.meta.dir, "..");
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 type Logged = { pid: number; run: string; method: string; params: Record<string, any> };
 
 const cleanup: (() => unknown)[] = [];
@@ -61,21 +53,11 @@ function alive(pid: number, started: number): boolean {
   return stat !== undefined && stat.started === started && stat.state !== "Z";
 }
 
-function setup(finalAnswer?: string) {
+function setup() {
   const dir = mkdtempSync(join(tmpdir(), "ticket-codex-"));
   const broker = new FakeBroker();
   const codex = join(dir, "fake-codex");
-  const fixture = join(import.meta.dir, "testing", "fake-codex.ts");
-  let appServer = fixture;
-  if (finalAnswer !== undefined) {
-    appServer = join(dir, "fake-codex.ts");
-    const source = readFileSync(fixture, "utf8");
-    const finalMessage = 'phase: "final_answer", text: answer';
-    if (!source.includes(finalMessage)) throw new Error("Fake Codex final message fixture changed");
-    writeFileSync(appServer, source
-      .replace('"./fake-token-frames"', JSON.stringify(join(import.meta.dir, "testing", "fake-token-frames.ts")))
-      .replace(finalMessage, () => `phase: "final_answer", text: ${JSON.stringify(finalAnswer)}`));
-  }
+  const appServer = join(import.meta.dir, "testing", "fake-codex.ts");
   writeFileSync(codex, `#!/bin/sh\nexec "${process.execPath}" "${appServer}" "$@"\n`);
   chmodSync(codex, 0o700);
   writeFileSync(join(dir, "B.token"), "test-token-B\n");
@@ -96,7 +78,7 @@ function setup(finalAnswer?: string) {
       for await (const chunk of worker.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk);
     })();
     cleanup.push(async () => { worker.kill(); await worker.exited; });
-    return { worker, stderr: async () => { await collected; return stderr; } };
+    return { worker, stderr: async () => { await collected; return stderr; }, partial: () => stderr };
   }
   async function until(test: () => boolean, what: string, milliseconds = 15000) {
     const deadline = performance.now() + milliseconds;
@@ -379,21 +361,27 @@ sh -c 'setsid env -i sleep 120 </dev/null >/dev/null 2>&1 & echo "$!"; exec slee
 
   test("claims nothing after the App Server died", async () => {
     const { broker, requests, start, until } = setup();
-    let release = () => {};
-    // A slow reply keeps the worker busy, so it waits before exiting after the App Server dies.
-    broker.handler = tool => tool === "reply"
-      ? new Promise(resolve => { release = () => resolve(undefined); setTimeout(release, 5000); })
-      : undefined;
-    const { worker, stderr } = start();
-    await broker.connected();
-    await until(() => requests("initialize").length === 1, "initialize");
-    broker.message("B", "Are you there?");
-    await broker.call("reply");
-    process.kill(hostPid(worker.pid, requests("initialize")[0].pid)!, "SIGKILL");
-    await Bun.sleep(300);
-    broker.assign("B", "t2", "quick");
-    await Bun.sleep(500);
-    release();
+    const reply = Promise.withResolvers<void>();
+    // A pending reply keeps the worker busy until the post-crash assignment has had time to arrive.
+    broker.handler = async tool => {
+      if (tool === "reply") await reply.promise;
+      return undefined;
+    };
+    const { worker, stderr, partial } = start();
+    try {
+      await broker.connected();
+      await until(() => requests("initialize").length === 1, "initialize");
+      broker.message("B", "Are you there?");
+      await broker.call("reply");
+      const appPid = hostPid(worker.pid, requests("initialize")[0].pid);
+      expect(appPid).toBeDefined();
+      process.kill(appPid!, "SIGKILL");
+      await until(() => partial().includes("Not respawning"), "the worker to observe the App Server exit", 3000);
+      broker.assign("B", "t2", "quick");
+      await Bun.sleep(500);
+    } finally {
+      reply.resolve();
+    }
     expect(await worker.exited).not.toBe(0);
     expect(await stderr()).toContain("Not respawning");
     expect(broker.calls.filter(call => call.tool === "claim_task")).toHaveLength(0);

@@ -1,18 +1,13 @@
 // The Gemini worker against a fake broker and the fake ACP agent (ts/testing/fake-acp.ts), spawned
 // like `gemini --acp`. No real Gemini CLI runs and nothing touches ~/.gemini. The worker runs with session
-// containment on unless a test turns it off (as the units do): the agent runs in the real bwrap pid namespace,
-// so the pids the fake logs are its namespace's (hostPid maps them).
+// containment on unless a test turns it off.
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { FILES_POLICY, SELF_REVIEW_POLICY } from "./worker-policy";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { GeminiUsage, RATE_LIMIT_CLEARS_MS, classifyGeminiError, retryHintMs } from "./gemini-usage";
-import { LATE_ANSWER_PREFIX, STOP_TEXT, timeoutText } from "./ask-bridge";
-import { PROFILES, agentAccount, agentProfile, agentRetryHintMs, allowOption, askEnabled, askMcpServers, continueNote, continuePreamble,
-  geminiAccount, limitNotice, parseContinue, splitCommand, ticketPrompt, workerCapabilities } from "./gemini-worker";
+import { GeminiUsage } from "./gemini-usage";
+import { PROFILES, agentRetryHintMs, limitNotice } from "./gemini-worker";
 import { FakeBroker } from "./testing/fake-broker";
-import { DEFAULT_BWRAP, DEFAULT_SETPRIV, EXIT_SANDBOX_UNAVAILABLE, PDEATHSIG_OPTIONS, pidnsArgv } from "./session-pidns";
 
 const root = join(import.meta.dir, "..");
 const ACTOR = "worker1-gemini";
@@ -20,46 +15,7 @@ const EMAIL = "owner@example.com";
 const SECRET = "ya29.SECRET-ACCESS-TOKEN-should-never-appear";
 type Logged = { pid: number; pidns: string; instance: string; method: string; params: any; args: string[] };
 
-function isAlive(pid: number): boolean {
-  if (!(pid > 0)) return false;
-  try { process.kill(pid, 0); return true; }
-  catch { return false; }
-}
-
-const ownPidns = readlinkSync("/proc/self/ns/pid");
 const procPids = () => readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(Number);
-function isMissingProcess(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException).code;
-  return code === "ENOENT" || code === "ESRCH";
-}
-
-/** The host pids of the processes in a pid namespace ([] once it is gone). */
-function pidnsMembers(pidns: string, strict = false): number[] {
-  return procPids().filter(pid => {
-    try { return readlinkSync(`/proc/${pid}/ns/pid`) === pidns; }
-    catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      // /proc also lists processes owned by other users whose namespace links are protected.
-      if (!strict || isMissingProcess(error) || code === "EACCES" || code === "EPERM") return false;
-      throw error;
-    }
-  });
-}
-/** The host pid of a process the fake logged (its pid is its namespace's), or -1 when it no longer runs. */
-function hostPid(pidns: string, inner: number): number {
-  if (pidns === ownPidns) return isAlive(inner) ? inner : -1;
-  return pidnsMembers(pidns).find(pid => {
-    try { return /^NSpid:.*\s(\d+)$/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1] === String(inner); } catch { return false; }
-  }) ?? -1;
-}
-const hostPidOf = (entry: Logged) => hostPid(entry.pidns, entry.pid);
-/** Parent pid and session id from /proc/<pid>/stat. */
-function procIds(pid: number): { parent: number; session: number } {
-  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-  return { parent: Number(fields[1]), session: Number(fields[3]) };
-}
-const comm = (pid: number) => { try { return readFileSync(`/proc/${pid}/comm`, "utf8").trim(); } catch { return ""; } };
 /** The FAKE_ACP_LOG of every setup in this test process. */
 const ownLogs = new Set<string>();
 /** The fake's detached `sleep 3171` processes of this test process's setups still running (killed when found). */

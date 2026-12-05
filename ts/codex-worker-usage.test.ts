@@ -1,90 +1,64 @@
 // Codex worker against a fake broker and App Server: ticket and chat threads, steering and shutdown.
-import { afterEach, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { once } from "node:events";
-import { createConnection } from "node:net";
+import { afterAll, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { RequestError } from "./auth";
-import { MESSAGE_MAX, requiredText } from "./core";
+import { join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
-import { STOP_TEXT, timeoutText } from "./ask-bridge";
-import { DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PIDNS_OPTIONS } from "./session-pidns";
 
 /** The complete lines of a log a fake may be in the middle of appending to (seen on a busy machine). */
 const completeLines = (text: string) => text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean);
 
 const root = join(import.meta.dir, "..");
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 type Logged = { pid: number; run: string; method: string; params: Record<string, any> };
 
-const cleanup: (() => unknown)[] = [];
-afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step();
-});
+type Setup = () => ReturnType<typeof setup>;
+const pendingCleanups = new Set<() => Promise<void>>();
+afterAll(async () => {
+  // Bun can time out a test while its callback is still waiting.
+  const settled = await Promise.allSettled([...pendingCleanups].map(dispose => dispose()));
+  const errors = settled.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+  if (errors.length) throw new AggregateError(errors, "Timed-out worker test fixture cleanup failed");
+}, 20000);
 
-// Goal 14: the App Server runs in a bwrap pid namespace by default, so the pid the fake logs is its namespace
-// pid. These read stat and status only (never another process's command line or environment).
-type Stat = { parent: number; started: number; comm: string; state: string };
-function procStat(pid: number): Stat | undefined {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    return { state: fields[0], parent: Number(fields[1]), started: Number(fields[19]), comm: stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")")) };
-  } catch { return undefined; }
-}
-/** The pid of a process in each pid namespace it belongs to, outermost (this /proc's) first. */
-function nsPids(pid: number): number[] {
-  try { return /^NSpid:\s+(.*)$/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1].trim().split(/\s+/).map(Number) ?? []; }
-  catch { return []; }
-}
-function descendantsOf(root: number): number[] {
-  const children = new Map<number, number[]>();
-  for (const name of readdirSync("/proc")) {
-    if (!/^\d+$/.test(name)) continue;
-    const parent = procStat(Number(name))?.parent;
-    if (parent !== undefined) children.set(parent, [...children.get(parent) ?? [], Number(name)]);
-  }
-  const found: number[] = [];
-  const queue = [root];
-  while (queue.length) for (const child of children.get(queue.shift()!) ?? []) { found.push(child); queue.push(child); }
-  return found;
-}
-/** The host pid of root's descendant whose innermost pid is pid (the pid it sees itself, as the fake logs). */
-function hostPid(root: number, pid: number): number | undefined {
-  return descendantsOf(root).find(candidate => nsPids(candidate).at(-1) === pid && procStat(candidate)?.state !== "Z");
-}
-/** Whether pid still runs as the process that started at started (not gone, not a zombie, not reused). */
-function alive(pid: number, started: number): boolean {
-  const stat = procStat(pid);
-  return stat !== undefined && stat.started === started && stat.state !== "Z";
+function withSetup(run: (setup: Setup) => Promise<void>) {
+  return async () => {
+    const cleanup: (() => unknown)[] = [];
+    let disposal: Promise<void> | undefined;
+    const dispose = () => disposal ??= (async () => {
+      const errors: unknown[] = [];
+      for (const step of cleanup.reverse()) {
+        try { await step(); }
+        catch (error) { errors.push(error); }
+      }
+      pendingCleanups.delete(dispose);
+      if (errors.length) throw new AggregateError(errors, "Worker test fixture cleanup failed");
+    })();
+    pendingCleanups.add(dispose);
+    try {
+      await run(() => setup(cleanup, () => disposal !== undefined));
+    } finally {
+      await dispose();
+    }
+  };
 }
 
-function setup(finalAnswer?: string) {
+function setup(cleanup: (() => unknown)[], disposed: () => boolean) {
+  if (disposed()) throw new Error("Worker test fixture already disposed");
   const dir = mkdtempSync(join(tmpdir(), "ticket-codex-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const broker = new FakeBroker();
+  cleanup.push(() => broker.stop());
   const codex = join(dir, "fake-codex");
-  const fixture = join(import.meta.dir, "testing", "fake-codex.ts");
-  let appServer = fixture;
-  if (finalAnswer !== undefined) {
-    appServer = join(dir, "fake-codex.ts");
-    const source = readFileSync(fixture, "utf8");
-    const finalMessage = 'phase: "final_answer", text: answer';
-    if (!source.includes(finalMessage)) throw new Error("Fake Codex final message fixture changed");
-    writeFileSync(appServer, source
-      .replace('"./fake-token-frames"', JSON.stringify(join(import.meta.dir, "testing", "fake-token-frames.ts")))
-      .replace(finalMessage, () => `phase: "final_answer", text: ${JSON.stringify(finalAnswer)}`));
-  }
+  const appServer = join(import.meta.dir, "testing", "fake-codex.ts");
   writeFileSync(codex, `#!/bin/sh\nexec "${process.execPath}" "${appServer}" "$@"\n`);
   chmodSync(codex, 0o700);
   writeFileSync(join(dir, "B.token"), "test-token-B\n");
   const log = join(dir, "codex.log");
-  cleanup.push(() => broker.stop(), () => rmSync(dir, { recursive: true, force: true }));
   const requests = (method?: string): Logged[] => existsSync(log)
     ? completeLines(readFileSync(log, "utf8")).map(line => JSON.parse(line)).filter(entry => !method || entry.method === method)
     : [];
   function start(timeout = 30, extra: { args?: string[]; env?: Record<string, string> } = {}) {
+    if (disposed()) throw new Error("Worker test fixture already disposed");
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
     const worker = Bun.spawn(["bun", "ts/codex-worker.ts", "--actor", "B", "--broker", broker.url,
       "--token-file", join(dir, "B.token"), "--cwd", dir, "--codex", codex, "--timeout", String(timeout),
@@ -95,7 +69,18 @@ function setup(finalAnswer?: string) {
     const collected = (async () => {
       for await (const chunk of worker.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk);
     })();
-    cleanup.push(async () => { worker.kill(); await worker.exited; });
+    cleanup.push(async () => {
+      worker.kill();
+      const exited = () => worker.exitCode !== null || worker.signalCode !== null;
+      const what = `worker ${worker.pid} to exit`;
+      try {
+        await until(exited, what, 5000);
+      } catch (error) {
+        worker.kill("SIGKILL");
+        await until(exited, what, 2000);
+        throw error;
+      }
+    });
     return { worker, stderr: async () => { await collected; return stderr; } };
   }
   async function until(test: () => boolean, what: string, milliseconds = 15000) {
@@ -116,7 +101,7 @@ describe("codex worker", () => {
       { id: "secondary", label: "7 days", used_percent: 4, resets_at: iso(1_800_086_400), window_minutes: 10080 }];
     const fast = (poll: number, heartbeat = 600) => ["--usage-poll", String(poll), "--usage-heartbeat", String(heartbeat)];
 
-    test("advertises usage refresh and reads and posts unchanged limits without starting a turn", async () => {
+    test("advertises usage refresh and reads and posts unchanged limits without starting a turn", withSetup(async setup => {
       const { broker, requests, start } = setup();
       start(30, { args: fast(600) });
       await broker.until(() => broker.usage.length === 1, 5000, "the initial usage report");
@@ -134,9 +119,9 @@ describe("codex worker", () => {
       ]);
       expect(requests("turn/start")).toHaveLength(0);
       expect(broker.calls).toEqual([]);
-    }, 15000);
+    }), 15000);
 
-    test("coalesces a burst of five usage refreshes while a running ticket completes normally", async () => {
+    test.concurrent("coalesces a burst of five usage refreshes while a running ticket completes normally", withSetup(async setup => {
       const { broker, requests, start, until } = setup();
       start(30, { args: fast(600), env: { FAKE_CODEX_RATE_STEP: "5" } });
       await broker.until(() => broker.usage.length === 1, 5000, "the initial usage report");
@@ -164,9 +149,9 @@ describe("codex worker", () => {
       expect(requests("account/rateLimits/read")).toHaveLength(3);
       expect(requests("turn/start")).toHaveLength(1);
       expect(requests("turn/interrupt")).toHaveLength(0);
-    }, 18000);
+    }), 18000);
 
-    test("reports the mapped rate limits after connecting, and polling repeats nothing unchanged", async () => {
+    test.concurrent("reports the mapped rate limits after connecting, and polling repeats nothing unchanged", withSetup(async setup => {
       const { broker, requests, start, until } = setup();
       start(30, { args: fast(0.2) });
       await broker.until(() => broker.usage.length === 1, 15000, "a usage report");
@@ -181,17 +166,17 @@ describe("codex worker", () => {
       await until(() => requests("account/rateLimits/read").length >= 5, "several polls");
       expect(broker.usage).toHaveLength(1);
       expect(broker.calls).toHaveLength(0);
-    }, 30000);
+    }), 30000);
 
-    test("polling reports every change", async () => {
+    test("polling reports every change", withSetup(async setup => {
       const { broker, start } = setup();
       start(30, { args: fast(0.2), env: { FAKE_CODEX_RATE_STEP: "5" } });
       await broker.until(() => broker.usage.length >= 3, 15000, "three usage reports");
       const used = broker.usage.map(entry => (entry.body.windows as { used_percent: number }[])[0].used_percent);
       expect(used.slice(0, 3)).toEqual([10, 15, 20]);
-    }, 30000);
+    }), 30000);
 
-    test("merges an account/rateLimits/updated notification and reports it", async () => {
+    test("merges an account/rateLimits/updated notification and reports it", withSetup(async setup => {
       const { broker, start } = setup();
       start(30, { args: fast(600) });
       await broker.until(() => broker.usage.length === 1, 15000, "a usage report");
@@ -201,18 +186,18 @@ describe("codex worker", () => {
       expect(broker.usage[1].body).toEqual({ source: "codex-app-server", plan: "pro", observed_at: expect.any(String),
         windows: windows(77, 1_800_000_060), spend: null, tokens: null, blocked: null });
       expect((await broker.call("finish_task")).body.status).toBe("done");
-    }, 30000);
+    }), 30000);
 
-    test("repeats unchanged usage as a heartbeat", async () => {
+    test.concurrent("repeats unchanged usage as a heartbeat", withSetup(async setup => {
       const { broker, start } = setup();
       start(30, { args: fast(0.2, 0.7) });
       await broker.until(() => broker.usage.length >= 3, 15000, "heartbeat reports");
       const gaps = broker.usage.slice(1).map((entry, index) => entry.at - broker.usage[index].at);
       for (const gap of gaps) expect(gap).toBeGreaterThanOrEqual(600);
       expect(new Set(broker.usage.map(entry => JSON.stringify(entry.body.windows))).size).toBe(1);
-    }, 30000);
+    }), 30000);
 
-    test("an API-key account reports the thread's tokens and cost from account/usage/read", async () => {
+    test.concurrent("an API-key account reports the thread's tokens and cost from account/usage/read", withSetup(async setup => {
       const { broker, requests, start, until } = setup();
       const { worker, stderr } = start(30, { args: ["--reuse-thread", ...fast(0.2)], env: { FAKE_CODEX_ACCOUNT: "apikey" } });
       await broker.until(() => broker.usage.length === 1, 15000, "a usage report");
@@ -226,9 +211,9 @@ describe("codex worker", () => {
       await worker.exited;
       expect((await stderr()).match(/Usage: account\/rateLimits\/read failed/g)).toHaveLength(1);
       expect(broker.usage).toHaveLength(1);
-    }, 30000);
+    }), 30000);
 
-    test("App Server and broker usage errors are logged once and never affect tickets", async () => {
+    test.concurrent("App Server and broker usage errors are logged once and never affect tickets", withSetup(async setup => {
       const failing = setup();
       const one = failing.start(30, { args: fast(0.2), env: { FAKE_CODEX_ACCOUNT: "fail" } });
       await failing.broker.connected();
@@ -256,9 +241,9 @@ describe("codex worker", () => {
       two.worker.kill();
       await two.worker.exited;
       expect((await two.stderr()).match(/Usage: post failed \(broker returned HTTP 500: database down\)/g)).toHaveLength(1);
-    }, 60000);
+    }), 60000);
 
-    test("reports nothing after a session reset", async () => {
+    test("reports nothing after a session reset", withSetup(async setup => {
       const { broker, start } = setup();
       const { worker } = start(30, { args: fast(0.2), env: { FAKE_CODEX_RATE_STEP: "5" } });
       await broker.until(() => broker.usage.length >= 2, 15000, "usage reports");
@@ -270,9 +255,9 @@ describe("codex worker", () => {
       await Bun.sleep(600);
       // A report already in flight may land just after the close; nothing may start after it.
       expect(broker.usage.filter(entry => entry.at > closed + 100)).toEqual([]);
-    }, 30000);
+    }), 30000);
 
-    test("a reset that lands while claim_task is in flight starts no turn", async () => {
+    test("a reset that lands while claim_task is in flight starts no turn", withSetup(async setup => {
       const { broker, requests, start } = setup();
       // The claim is answered only after the broker closed the session (code 4000).
       broker.handler = async tool => {
@@ -288,23 +273,23 @@ describe("codex worker", () => {
       expect(requests("turn/start")).toEqual([]);
       expect(await stderr()).toContain("Ticket t1 not started: this worker's session was reset");
       expect(broker.calls.filter(call => call.tool === "finish_task")).toEqual([]);
-    }, 30000);
+    }), 30000);
 
-    test("a pinned-out 409 on a usage report ends the session with exit 4", async () => {
+    test("a pinned-out 409 on a usage report ends the session with exit 4", withSetup(async setup => {
       const { broker, start } = setup();
       broker.usageHandler = () => ({ status: 409, json: { error: "B is pinned to another session; reset it from the dashboard" } });
       const { worker } = start(30, { args: fast(0.2) });
       expect(await worker.exited).toBe(4);
       expect(broker.usage).toHaveLength(1);
       expect(broker.upgrades).toHaveLength(1);
-    }, 30000);
+    }), 30000);
   });
 });
 
 describe("codex worker blocked state", () => {
   type Blocked = { reason: string; message: string; since: string } | null;
   const last = (broker: FakeBroker) => broker.usage.at(-1)!.body as { blocked: Blocked; windows: { id: string; used_percent: number }[] };
-  async function boot(env: Record<string, string> = {}) {
+  async function boot(setup: Setup, env: Record<string, string> = {}) {
     const fixture = setup();
     const run = fixture.start(30, { args: ["--usage-poll", "600"], env });
     await fixture.broker.until(() => fixture.broker.usage.length === 1, 15000, "the first usage report");
@@ -313,8 +298,8 @@ describe("codex worker blocked state", () => {
   }
   const finished = (broker: FakeBroker, id: string) => broker.call("finish_task", call => call.body.id === id);
 
-  test("an out-of-credits turn blocks at once; a rate-limit update does not clear it, a completed turn does", async () => {
-    const { broker } = await boot();
+  test("an out-of-credits turn blocks at once; a rate-limit update does not clear it, a completed turn does", withSetup(async setup => {
+    const { broker } = await boot(setup);
     broker.assign("B", "t1", "nocredits");
     expect((await finished(broker, "t1")).body.status).toBe("failed");
     await broker.until(() => last(broker).blocked !== null, 15000, "a blocked report");
@@ -329,10 +314,10 @@ describe("codex worker blocked state", () => {
     broker.assign("B", "t3", "quick");
     await finished(broker, "t3");
     await broker.until(() => last(broker).blocked === null, 15000, "the cleared report");
-  }, 30000);
+  }), 30000);
 
-  test("a quota failure blocks; a rate-limit update with every window below 100% clears it", async () => {
-    const { broker } = await boot();
+  test("a quota failure blocks; a rate-limit update with every window below 100% clears it", withSetup(async setup => {
+    const { broker } = await boot(setup);
     broker.assign("B", "t1", "quotafail");
     await finished(broker, "t1");
     await broker.until(() => last(broker).blocked?.reason === "quota", 15000, "a quota block");
@@ -345,21 +330,21 @@ describe("codex worker blocked state", () => {
     // The ordinary failure that followed did not block again.
     await Bun.sleep(300);
     expect(last(broker).blocked).toBeNull();
-  }, 30000);
+  }), 30000);
 
-  test("an ordinary failure does not block", async () => {
-    const { broker } = await boot();
+  test("an ordinary failure does not block", withSetup(async setup => {
+    const { broker } = await boot(setup);
     broker.assign("B", "t1", "plainfail");
     expect((await finished(broker, "t1")).body.result).toContain("Internal server error");
     broker.assign("B", "t2", "quick");
     await finished(broker, "t2");
     await Bun.sleep(300);
     expect(broker.usage.every(entry => (entry.body as { blocked: Blocked }).blocked === null)).toBe(true);
-  }, 30000);
+  }), 30000);
 
-  test("the blocked message holds no token or environment value and stays one line of at most 300 characters", async () => {
+  test("the blocked message holds no token or environment value and stays one line of at most 300 characters", withSetup(async setup => {
     const secret = "fake-codex-secret-value-12345";
-    const { broker, worker, stderr } = await boot({ FAKE_CODEX_SECRET: secret });
+    const { broker, worker, stderr } = await boot(setup, { FAKE_CODEX_SECRET: secret });
     broker.assign("B", "t1", "secretfail");
     await finished(broker, "t1");
     await broker.until(() => last(broker).blocked !== null, 15000, "a blocked report");
@@ -372,5 +357,5 @@ describe("codex worker blocked state", () => {
     await worker.exited;
     expect(JSON.stringify(broker.usage)).not.toContain(secret);
     expect(await stderr()).not.toContain(secret);
-  }, 30000);
+  }), 30000);
 });

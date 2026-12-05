@@ -3,14 +3,9 @@
 // containment on unless a test turns it off (as the units do): the agent runs in the real bwrap pid namespace,
 // so the pids the fake logs are its namespace's (hostPid maps them).
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { FILES_POLICY, SELF_REVIEW_POLICY } from "./worker-policy";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { GeminiUsage, RATE_LIMIT_CLEARS_MS, classifyGeminiError, retryHintMs } from "./gemini-usage";
-import { LATE_ANSWER_PREFIX, STOP_TEXT, timeoutText } from "./ask-bridge";
-import { PROFILES, agentAccount, agentProfile, agentRetryHintMs, allowOption, askEnabled, askMcpServers, continueNote, continuePreamble,
-  geminiAccount, limitNotice, parseContinue, splitCommand, ticketPrompt, workerCapabilities } from "./gemini-worker";
 import { FakeBroker } from "./testing/fake-broker";
 import { DEFAULT_BWRAP, DEFAULT_SETPRIV, EXIT_SANDBOX_UNAVAILABLE, PDEATHSIG_OPTIONS, pidnsArgv } from "./session-pidns";
 
@@ -300,7 +295,7 @@ describe("session containment (Goal 14): the agent in the real bwrap pid namespa
   }
 
   test("a normal end leaves the detached process alone, as before; the agent's end (worker stop) takes it down", async () => {
-    const { broker, requests, start, finished, until } = setup();
+    const { broker, requests, start, finished } = setup();
     const { worker } = start();
     await broker.connected();
     broker.assign(ACTOR, "n1", "detach quick");

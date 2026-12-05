@@ -1,22 +1,17 @@
 // Codex worker against a fake broker and App Server: ticket and chat threads, steering and shutdown.
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { RequestError } from "./auth";
-import { MESSAGE_MAX, requiredText } from "./core";
 import { FakeBroker } from "./testing/fake-broker";
 import { STOP_TEXT, timeoutText } from "./ask-bridge";
-import { DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PIDNS_OPTIONS } from "./session-pidns";
 
 /** The complete lines of a log a fake may be in the middle of appending to (seen on a busy machine). */
 const completeLines = (text: string) => text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean);
 
 const root = join(import.meta.dir, "..");
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 type Logged = { pid: number; run: string; method: string; params: Record<string, any> };
 
 const cleanup: (() => unknown)[] = [];
@@ -24,58 +19,11 @@ afterEach(async () => {
   for (const step of cleanup.splice(0).reverse()) await step();
 });
 
-// Goal 14: the App Server runs in a bwrap pid namespace by default, so the pid the fake logs is its namespace
-// pid. These read stat and status only (never another process's command line or environment).
-type Stat = { parent: number; started: number; comm: string; state: string };
-function procStat(pid: number): Stat | undefined {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    return { state: fields[0], parent: Number(fields[1]), started: Number(fields[19]), comm: stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")")) };
-  } catch { return undefined; }
-}
-/** The pid of a process in each pid namespace it belongs to, outermost (this /proc's) first. */
-function nsPids(pid: number): number[] {
-  try { return /^NSpid:\s+(.*)$/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1].trim().split(/\s+/).map(Number) ?? []; }
-  catch { return []; }
-}
-function descendantsOf(root: number): number[] {
-  const children = new Map<number, number[]>();
-  for (const name of readdirSync("/proc")) {
-    if (!/^\d+$/.test(name)) continue;
-    const parent = procStat(Number(name))?.parent;
-    if (parent !== undefined) children.set(parent, [...children.get(parent) ?? [], Number(name)]);
-  }
-  const found: number[] = [];
-  const queue = [root];
-  while (queue.length) for (const child of children.get(queue.shift()!) ?? []) { found.push(child); queue.push(child); }
-  return found;
-}
-/** The host pid of root's descendant whose innermost pid is pid (the pid it sees itself, as the fake logs). */
-function hostPid(root: number, pid: number): number | undefined {
-  return descendantsOf(root).find(candidate => nsPids(candidate).at(-1) === pid && procStat(candidate)?.state !== "Z");
-}
-/** Whether pid still runs as the process that started at started (not gone, not a zombie, not reused). */
-function alive(pid: number, started: number): boolean {
-  const stat = procStat(pid);
-  return stat !== undefined && stat.started === started && stat.state !== "Z";
-}
-
-function setup(finalAnswer?: string) {
+function setup() {
   const dir = mkdtempSync(join(tmpdir(), "ticket-codex-"));
   const broker = new FakeBroker();
   const codex = join(dir, "fake-codex");
-  const fixture = join(import.meta.dir, "testing", "fake-codex.ts");
-  let appServer = fixture;
-  if (finalAnswer !== undefined) {
-    appServer = join(dir, "fake-codex.ts");
-    const source = readFileSync(fixture, "utf8");
-    const finalMessage = 'phase: "final_answer", text: answer';
-    if (!source.includes(finalMessage)) throw new Error("Fake Codex final message fixture changed");
-    writeFileSync(appServer, source
-      .replace('"./fake-token-frames"', JSON.stringify(join(import.meta.dir, "testing", "fake-token-frames.ts")))
-      .replace(finalMessage, () => `phase: "final_answer", text: ${JSON.stringify(finalAnswer)}`));
-  }
+  const appServer = join(import.meta.dir, "testing", "fake-codex.ts");
   writeFileSync(codex, `#!/bin/sh\nexec "${process.execPath}" "${appServer}" "$@"\n`);
   chmodSync(codex, 0o700);
   writeFileSync(join(dir, "B.token"), "test-token-B\n");
@@ -192,7 +140,7 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
   }, 30000);
 
   test("no answer within the wait gives the fixed timeout text; check_answer then reads a pushed answer", async () => {
-    const { broker, requests, start } = setup();
+    const { broker, start } = setup();
     askBroker(broker);
     start(1800);
     await broker.connected();
