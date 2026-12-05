@@ -2,6 +2,7 @@
 // the two prompts, and watchResume against the fake `claude` (ts/testing/fake-claude.ts) with --resume.
 import { afterEach, describe, expect, test } from "bun:test";
 import { FILES_POLICY, SELF_REVIEW_POLICY } from "./worker-policy";
+import { TEST_BUDGET_POLICY } from "./claude-headless";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ClaudeProcess, agentsJson, continueOf, freshContinuePrompt, headlessArgs, resumedPrompt, validateClaudeExtraArgs, watchResume } from "./claude-headless";
@@ -32,14 +33,14 @@ describe("continue_of argv and prompts", () => {
   test("a ticket without continue: the production argv plus --append-system-prompt", () => {
     expect(headlessArgs({ sessionId: "s-1", model: null, effort: null, mcpConfig: "{}" })).toEqual(["-p", "--input-format", "stream-json",
       "--output-format", "stream-json", "--verbose", "--session-id", "s-1", "--dangerously-skip-permissions", "--agents", agentsJson(),
-      "--append-system-prompt", `${SELF_REVIEW_POLICY} ${FILES_POLICY}`, "--mcp-config", "{}", "--strict-mcp-config", ...schedulingBlock]);
+      "--append-system-prompt", `${SELF_REVIEW_POLICY} ${FILES_POLICY} ${TEST_BUDGET_POLICY}`, "--mcp-config", "{}", "--strict-mcp-config", ...schedulingBlock]);
   });
 
   test("every session, fresh or resumed, carries the policy as one --append-system-prompt argument", () => {
     for (const resume of [undefined, "0b7c-resumed"]) {
       const args = headlessArgs({ sessionId: "s-1", model: null, effort: null, resume });
       expect(args.filter(arg => arg === "--append-system-prompt")).toHaveLength(1);
-      expect(args[args.indexOf("--append-system-prompt") + 1]).toBe(`${SELF_REVIEW_POLICY} ${FILES_POLICY}`);
+      expect(args[args.indexOf("--append-system-prompt") + 1]).toBe(`${SELF_REVIEW_POLICY} ${FILES_POLICY} ${TEST_BUDGET_POLICY}`);
     }
   });
 
@@ -107,7 +108,7 @@ describe("watchResume against the fake claude", () => {
     process.send("hello");
     process.endInput();
     await process.exited;
-    expect(logged()[0].appendSystemPrompt).toBe(`${SELF_REVIEW_POLICY} ${FILES_POLICY}`);
+    expect(logged()[0].appendSystemPrompt).toBe(`${SELF_REVIEW_POLICY} ${FILES_POLICY} ${TEST_BUDGET_POLICY}`);
   }, 20000);
 
   test("a known session resumes (null), keeps its ID in the init line; an unknown one exits 1 with no output", async () => {

@@ -17,6 +17,12 @@
 //                 with "check" then check_answer for the returned question_id ("checkwait=N", default 20).
 //                 It logs a "relay" entry (the config, the relay's /proc environ, the tool results) and puts
 //                 the tool texts into its answer. The ask comes before "slow".
+//   "progress"    (Goal 19) a finished assistant text "Progress report: <message>" before the turn goes on;
+//   "stubafter"   (Goal 19) after that report, a stub assistant text "Waiting on tests." ("slow" then waits).
+// FAKE_CLAUDE_WARNING_FAIL=1: the turn of a "MASTER: time is almost up" message answers an error result.
+// FAKE_CLAUDE_SIGINT_RESULT=error|success: SIGINT or SIGTERM first writes one more result (as a session flushing at cancel), then exits.
+// FAKE_CLAUDE_LOG_RECEIVED=1 also logs every user message when it arrives ("received"), before its turn runs.
+// FAKE_CLAUDE_EXIT_DELAY_MS keeps the process alive that long after stdin closes and the queued turns ended.
 // FAKE_CLAUDE_REMINDER_RESULT emits a second result, like a reminder already queued inside Claude.
 // Every result carries modelUsage: the cumulative per-model totals of the session.
 // Sessions (Goal 15): every --session-id it starts is remembered in $FAKE_CLAUDE_LOG.sessions, so --resume <id> works
@@ -139,6 +145,11 @@ async function turn(text: string) {
       usage: usage(0, 0), modelUsage, terminal_reason: "api_error", duration_ms: 5, num_turns: 1, queued_turn_count: Math.max(0, pending) });
     return;
   }
+  const say = (said: string) => out({ type: "assistant", message: { id: crypto.randomUUID(), model, role: "assistant",
+    stop_reason: "end_turn", type: "message", usage: usage(10, 1), content: [{ type: "text", text: said }] },
+    parent_tool_use_id: null, timestamp: new Date().toISOString() });
+  if (text.includes("progress")) say(`Progress report: ${text}`);
+  if (text.includes("stubafter")) say("Waiting on tests.");
   const told = text.includes("askmaster") ? await askThroughRelay(text) : [];
   if (text.includes("grandchild")) {
     const child = spawn("sleep", ["300"], { stdio: "ignore" });
@@ -147,6 +158,13 @@ async function turn(text: string) {
   }
   if (text.includes("slow") || (resumeMode === "noinit" && text.includes("askmaster"))) await new Promise(resolve => setTimeout(resolve, Number(process.env.FAKE_CLAUDE_SLOW_MS ?? 60000)));
   pending--;
+  if (process.env.FAKE_CLAUDE_WARNING_FAIL === "1" && text.startsWith("MASTER: time is almost up")) {
+    pending--;
+    out({ type: "result", subtype: "success", is_error: true, result: "You've hit your limit · resets 3pm", api_error: "rate_limit",
+      total_cost_usd: 0, usage: usage(0, 0), modelUsage, terminal_reason: "api_error", duration_ms: 5, num_turns: turns,
+      queued_turn_count: Math.max(0, pending) });
+    return;
+  }
   const base = { duration_ms: 5, num_turns: turns, session_id: session, queued_turn_count: Math.max(0, pending), result_index: turns - 1 };
   if (text.includes("ratelimit") || text.includes("throttle")) {
     const resets = Math.floor(Date.now() / 1000) + 3600;
@@ -197,14 +215,24 @@ lines.on("line", raw => {
   try { line = JSON.parse(raw); } catch { return; }
   if (line?.type !== "user" || typeof line.message?.content !== "string") return;
   pending++;
+  if (process.env.FAKE_CLAUDE_LOG_RECEIVED === "1") log({ event: "received", text: line.message.content });
   queue = queue.then(() => turn(line.message.content));
 });
-lines.on("close", () => { void queue.then(() => process.exit(0)); });
+lines.on("close", () => { void queue.then(async () => {
+  await new Promise(resolve => setTimeout(resolve, Number(process.env.FAKE_CLAUDE_EXIT_DELAY_MS ?? 0)));
+  process.exit(0);
+}); });
 process.on("SIGINT", () => {
   log({ event: "sigint" });
+  const late = process.env.FAKE_CLAUDE_SIGINT_RESULT;
+  if (late) out({ type: "result", subtype: "success", is_error: late === "error", result: late === "error" ? "Late cancel error" : "Late cancel report",
+    modelUsage, duration_ms: 5, num_turns: turns, queued_turn_count: 0 });
   if (resumeMode !== "noinit") process.exit(130);
 });
 process.on("SIGTERM", () => {
   log({ event: "sigterm" });
+  const late = process.env.FAKE_CLAUDE_SIGINT_RESULT;
+  if (late) out({ type: "result", subtype: "success", is_error: late === "error", result: late === "error" ? "Late cancel error" : "Late cancel report",
+    modelUsage, duration_ms: 5, num_turns: turns, queued_turn_count: 0 });
   if (resumeMode !== "noinit") process.exit(143);
 });

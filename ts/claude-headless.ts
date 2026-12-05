@@ -104,6 +104,14 @@ export function validateClaudeExtraArgs(extra: readonly string[]): ValidatedClau
   return Object.freeze([...extra]) as ValidatedClaudeExtraArgs;
 }
 
+/** Owner rules R7-R11 (Goal 19): the test budget and the time box, in the Claude worker guidance. */
+export const TEST_BUDGET_POLICY = "Test budget: while iterating run only the affected tests by name; run the affected files "
+  + "once after the final edit; no repeat-run proofs; a flake gets one re-run of that test and is reported. Run the full "
+  + "suite only when the ticket says so, as `bun run test:full --shards 8` in the background. Self-review with a cheap "
+  + "subagent in the background during your final test run unless the ticket says otherwise. Respect the ticket's time "
+  + "box: push your wip branch at the first working state and before the final report; at 70% of the box stop adding "
+  + "scope and report with a 'left for follow-up' list. Skip what the ticket says to skip.";
+
 /**
  * The argv after the command: one fresh session (--session-id), or with spec.resume the recorded session
  * resumed (--resume <id>, which Claude Code finds by CLAUDE_CONFIG_DIR and the cwd's project directory);
@@ -116,7 +124,7 @@ export function headlessArgs(spec: SessionSpec): string[] {
     ...(spec.model ? ["--model", spec.model] : []), ...(spec.effort ? ["--effort", spec.effort] : []),
     "--dangerously-skip-permissions", "--agents", agentsJson(),
     // Pass both worker policies as one argv value. spawn() takes argv without a shell.
-    "--append-system-prompt", `${SELF_REVIEW_POLICY} ${FILES_POLICY}`,
+    "--append-system-prompt", `${SELF_REVIEW_POLICY} ${FILES_POLICY} ${TEST_BUDGET_POLICY}`,
     // Only MCP servers the launcher names: the user's own (the ticket-channel watcher among them)
     // must not start inside a worker's session. --mcp-config takes several values: a flag must follow it.
     ...(spec.mcpConfig ? ["--mcp-config", spec.mcpConfig] : []),
@@ -449,6 +457,28 @@ export function prepareClaudeHome(dir: string, home = homedir()): string {
 
 // ---------- the process ----------
 
+/**
+ * A holding message, not a report (the rule shared by the Claude, Codex and agy adapters): ONE sentence of at most 80
+ * characters, no ":" or ";", opening like "Waiting on tests.", "Still waiting for the build...", "Standing by."
+ */
+const STUB = /^(?:(?:still|now|i'?m|i am)\s+)?(?:waiting|standing by|will report|i'?ll report|checking back)\b/i;
+export function isStubReport(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return true;
+  return Array.from(trimmed).length <= 80 && !/[:;]/.test(trimmed) && !/[.!?]\s+\S/.test(trimmed) && STUB.test(trimmed);
+}
+
+/** The text of a finished top-level assistant message worth keeping as the session's last report, else null. */
+export function assistantReport(line: Record<string, unknown>): string | null {
+  if (line.type !== "assistant" || line.is_api_error_message === true || line.error) return null;
+  if (line.parent_tool_use_id !== null && line.parent_tool_use_id !== undefined) return null;
+  const message = line.message;
+  if (!isObject(message) || !Array.isArray(message.content)) return null;
+  const text = message.content.filter((part): part is { type: "text"; text: string } =>
+    isObject(part) && part.type === "text" && typeof part.text === "string").map(part => part.text).join("\n").trim();
+  return text && !isStubReport(text) ? text : null;
+}
+
 export type TurnResult = { text: string; isError: boolean; apiError: string | null; costUsd: number | null; modelUsage: unknown };
 export type Exit = { code: number | null; signal: NodeJS.Signals | null };
 
@@ -464,6 +494,18 @@ export class ClaudeProcess {
   /** The session's model, from its init message. */
   model: string | null = null;
   results: TurnResult[] = [];
+  /**
+   * Goal 19: the last substantive text of a finished top-level assistant message (not an API error, not a short
+   * stub such as "Waiting on tests."); a stub never replaces an earlier report.
+   */
+  lastReport: string | null = null;
+  /** Goal 19: set by the ticket worker when the session's final result (nothing queued, not an error) arrived. */
+  completed = false;
+  /** Goal 19: how many of `results` are the ticket's own (set with `completed`); later results never count. */
+  finalCount?: number;
+  /** User messages sent so far, and the count when the soft warning was sent (its turn's result is the next one). */
+  userMessages = 0;
+  warnTurns?: number;
   /**
    * Set (to []) for a session whose messages may have to be sent again: every user message sent, in order (Goal 15:
    * a failed resume's messages are replayed to its fresh session). Undefined (nothing kept) otherwise.
@@ -492,6 +534,10 @@ export class ClaudeProcess {
       if (!isObject(line)) return;
       if (line.type === "system" && line.subtype === "init" && typeof line.model === "string") this.model = line.model;
       try { this.onLine?.(line); } catch { this.log("A stream handler failed."); }
+      if (line.type === "assistant") {
+        const text = assistantReport(line);
+        if (text !== null) this.lastReport = text;
+      }
       if (line.type === "result") {
         const result: TurnResult = { text: typeof line.result === "string" ? line.result : "",
           isError: line.is_error === true, apiError: typeof line.api_error === "string" ? line.api_error : null,
@@ -511,6 +557,7 @@ export class ClaudeProcess {
   send(text: string): boolean {
     if (!this.accepting) return false;
     this.sent?.push(text);
+    this.userMessages++;
     this.child.stdin!.write(JSON.stringify({ type: "user", message: { role: "user", content: text } }) + "\n");
     return true;
   }
