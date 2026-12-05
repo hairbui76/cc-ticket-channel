@@ -1897,8 +1897,11 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
         await Bun.sleep(25);
       }
       expect(own).toMatchObject({ ok: true, text: expect.stringContaining("Master unavailable") });
-      // A delayed request from the old turn's relay, after the confirmation: refused, not posted.
-      expect(await ask(old, "Old question")).toMatchObject({ ok: false });
+      // A delayed request from the old turn's relay, after the confirmation: refused, not posted. A replaced
+      // continuation bridge is closed; the session's bridge stays for plain tickets but has no ticket now.
+      if (origin === "fallback") await until(() => !existsSync(old.TICKET_ASK_SOCKET), "the old bridge to close");
+      expect(await ask(old, "Old question")).toMatchObject({ ok: false,
+        error: origin === "plain" ? "no ticket is running in this session" : expect.stringContaining("unreachable") });
       broker.message("B", "finish now");
       expect((await broker.call("finish_task", call => call.body.id === "follow")).body).toMatchObject({ status: "done", continued: "resumed" });
       expect(broker.calls.filter(call => call.tool === "ask_master").map(call => call.body)).toEqual([
@@ -1935,6 +1938,50 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
     await until(() => !existsSync(dirname(sockets[0])), "the oldest relay to close");
     expect(sockets.map(socket => existsSync(socket))).toEqual([false, ...Array(20).fill(true)]);
   }, 20000);
+
+  test("a --reuse-thread follow-up of a plain ticket keeps the session relay and posts its ask", async () => {
+    const { broker, requests, start } = setup();
+    askBroker(broker, 0, { note: "Master unavailable" });
+    start(1800, { args: ["--reuse-thread"], env: { FAKE_CODEX_REFUSE: "dynamicTools" } });
+    await broker.connected();
+    broker.assign("B", "p", "quick");
+    await broker.call("finish_task", call => call.body.id === "p");
+    const { body: { session } } = await broker.call("set_session", call => call.body.id === "p");
+    broker.assign("B", "f", "mcpask", { continue: { of: "p", session, previous_status: "done", previous_result: "P done" } });
+    expect((await broker.call("finish_task", call => call.body.id === "f")).body)
+      .toMatchObject({ status: "done", continued: "resumed", result: expect.stringContaining("Master unavailable") });
+    expect(broker.calls.filter(call => call.tool === "ask_master").map(call => call.body.ticket_id)).toEqual(["f"]);
+    const socket = (entry: Logged) => entry.params.config.mcp_servers.ticket.env.TICKET_ASK_SOCKET;
+    const relayed = (method: string) => requests(method).filter(entry => entry.params.config?.mcp_servers?.ticket);
+    expect(socket(relayed("thread/resume")[0])).toBe(socket(relayed("thread/start")[0]));
+  }, 20000);
+
+  test("follow-ups that record a resumed and a fresh thread keep only the last 20 relay bridges", async () => {
+    const { broker, requests, start, until } = setup();
+    start(1800, { env: { FAKE_CODEX_REFUSE: "dynamicTools", FAKE_CODEX_RESUME_ERROR: "turn context" } });
+    await broker.connected();
+    const sessions: string[] = [];
+    for (let n = 0; n < 11; n++) {
+      broker.assign("B", `plain-${n}`, "quick");
+      await broker.call("finish_task", call => call.body.id === `plain-${n}`);
+      sessions.push(String((await broker.call("set_session", call => call.body.id === `plain-${n}`)).body.session));
+    }
+    for (let n = 0; n < 11; n++) {
+      broker.assign("B", `follow-${n}`, "quick", {
+        continue: { of: `plain-${n}`, session: sessions[n], previous_status: "done", previous_result: "Done" },
+      });
+      expect((await broker.call("finish_task", call => call.body.id === `follow-${n}`)).body)
+        .toMatchObject({ status: "done", continued: "fresh", continue_note: "context" });
+    }
+    const socket = (entry: Logged) => entry.params.config.mcp_servers.ticket.env.TICKET_ASK_SOCKET as string;
+    const relayed = (method: string) => requests(method).filter(entry => entry.params.config?.mcp_servers?.ticket);
+    const session = socket(relayed("thread/start")[0]);
+    const sockets = [...relayed("thread/resume"), ...relayed("thread/start")].map(socket).filter(path => path !== session);
+    expect(new Set(sockets).size).toBe(22);
+    await until(() => sockets.filter(path => existsSync(path)).length === 20, "20 open relay bridges");
+    await Bun.sleep(200);
+    expect(sockets.filter(path => existsSync(path))).toHaveLength(20);
+  }, 30000);
 
   test("SIGTERM during a stalled relay eviction preserves the completed fallback result", async () => {
     const { broker, requests, start } = setup();

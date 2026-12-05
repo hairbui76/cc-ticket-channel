@@ -236,10 +236,12 @@ class AskHub {
 
   /** Evict after reporting the ticket. */
   evictOldestRelay() {
-    if (this.threadBridges.size <= 20) return;
-    const [thread, bridge] = this.threadBridges.entries().next().value!;
-    this.threadBridges.delete(thread);
-    this.retire(bridge);
+    // A follow-up can record two threads (a resumed one, then a fresh one), so evict down to the bound.
+    while (this.threadBridges.size > 20) {
+      const [thread, bridge] = this.threadBridges.entries().next().value!;
+      this.threadBridges.delete(thread);
+      this.retire(bridge);
+    }
   }
 
   /** The ticket started running in this session (its timeout counts from startedAt). */
@@ -716,8 +718,10 @@ class Worker {
     };
     if (!continuation) return run(body);
     // The MCP fallback: this turn's own relay (AskHub.withTurnBridge), never an earlier turn's.
-    const withBridge = <T>(go: (server?: McpServerConfig, record?: (thread: string) => void) => Promise<T>): Promise<T> =>
-      this.session.askPath === "mcp" && this.ask ? this.ask.withTurnBridge(go) : go();
+    // The parked --reuse-thread thread stays subscribed, so Codex keeps its session relay on a resume: binding a new
+    // bridge there would refuse every ask, so that thread keeps the session bridge (and its plain-ticket sharing).
+    const withBridge = <T>(go: (server?: McpServerConfig, record?: (thread: string) => void) => Promise<T>, thread?: string): Promise<T> =>
+      this.session.askPath === "mcp" && this.ask && (!thread || thread !== this.session.parkedThreadId) ? this.ask.withTurnBridge(go) : go();
     return this.session.withContinuation(async () => {
       let note = "no session";
       if (continuation.session && !cancelled()) {
@@ -746,7 +750,7 @@ class Worker {
           }
           job.started = false;
           return { note };
-        });
+        }, session);
         if ("outcome" in resumed) return resumed.outcome;
         note = resumed.note;
       }

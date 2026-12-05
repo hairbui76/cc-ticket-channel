@@ -443,6 +443,9 @@ export class CodexSession {
     this.log(`Started Codex thread ${this.thread}`);
   }
 
+  /** The worker-wide reuse thread a running continuation parked (it stays subscribed and keeps its config). */
+  get parkedThreadId(): string | undefined { return this.parkedThread?.id || undefined; }
+
   /** Leave the worker-wide reuse thread subscribed while a continuation selects its own thread. */
   async withContinuation<T>(run: () => Promise<T>): Promise<T> {
     if (!this.options.reuseThread) return run();

@@ -69,8 +69,11 @@ thread's bridge, the worker closes the old bridge. Codex 0.173 cold-resumes an
 idle thread with the new `mcp_servers`. It keeps the old relay only when the
 old turn is still running at `thread/resume` (the active-turn recovery). In
 that case the follow-up's own asks through the old relay are refused too. The
-follow-up still resumes. Plain tickets keep the session's relay. The worker
-keeps the bridges for the last 20 threads and closes older sockets.
+follow-up still resumes. Plain tickets keep the session's relay. With
+`--reuse-thread`, the worker-wide thread stays subscribed, so Codex keeps its
+session relay. A follow-up of that thread therefore keeps the session bridge,
+and the old ambiguity remains in that mode. The worker keeps the bridges for
+the last 20 threads and closes older sockets.
 
 ## Security and limits
 
