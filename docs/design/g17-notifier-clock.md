@@ -1,35 +1,56 @@
 # Goal 17 design 3: a restart-proof offline clock for a never-connected worker
 
-Status: **design only, for one review. A later goal builds it.** Owner decision D1 = B: design first, and a migration only if
-unavoidable. This design needs none.
+Status: **design only, revision 2 (g17-t3b) of the version that review g17-t3-rev-1 rejected on `110cbc9`.** No code. A later goal
+may build it, but this revision **recommends shelving it** (§11). Owner decision D1 = B: a migration only if unavoidable; this
+design needs none.
 
-All code references are to `d0a3987` (`github/wip/g16-final`, production). The dropped Goal 16 attempts are `54532a5` and
-`213d62f` (`wip/g16-t2` history). The production behaviour they had to keep is pinned by `1369a3f`.
+All code references are to `d0a3987` (`github/wip/g16-final`, production) unless stated. The dropped Goal 16 attempts are
+`54532a5` and `213d62f` (`wip/g16-t2` history). The production behaviour they had to keep is pinned by `1369a3f`.
+
+## 0. What changed in this revision
+
+The core idea stands: production's offline alert is not touched, and a separate "clock alert" covers the restart loop. The
+first version still **shared production resources** with the clock: the serialized scan, the retry map, the cap window and the
+delivery-log budget. Review g17-t3-rev-1 found six defects, all of that kind. This revision removes the sharing.
+
+| Review point | Fix | Sections |
+| --- | --- | --- |
+| 1 HIGH: awaited clock reads and sends delay production scans | The clock is a separate watcher with its own timer, its own database connection and its own bounds. Nothing in `ts/notify.ts` changes, so scan timing is that of `d0a3987` by construction. | §5.1, §5.5, §6 |
+| 2 HIGH: a failed clock send can evict a production retry; the `none` path refunds a slot it never charged | The clock has its own bounded retry store. It has no charge to the production cap, so nothing is refunded. | §5.6 |
+| 3 HIGH: clock attempts consume the 10,000-row delivery-log budget | Clock deliveries write nothing to `notify_log`. Their record is an `events` row with its own pruning. Rollback is clean. | §5.2, §5.6, §5.9 |
+| 4 MEDIUM: a fresh database cannot discover its first eligible worker | The clock's own discovery query finds eligible workers directly, with no prior clock. | §5.3 |
+| 5 MEDIUM: connecting during the send loop; a second back-online; rename leaves keys under the old actor | Re-check right before sending. No back-online from the clock at all. All clock state lives in `events` rows, which `rename-actor` renames. | §5.5, §5.7, §5.8 |
+| 6 MEDIUM: missing cases; the "clock off" arm must run no clock code | New cases for slow reads and sends, retry and log saturation, multi-scan recovery and rename after delivery. The off arm never loads the clock module. | §7 |
+
+Two things the owner should know before reading on:
+
+1. **The clock no longer goes through the production notification cap or handled-key path.** The owner's rule was that a fix
+   must go through them. That rule exists to protect production alerts from loss, and sharing them is exactly what caused
+   rev-2 and the new findings. The clock has its own cap and its own durable handled records instead (§5.6). This is a
+   deliberate deviation, listed as decision D-a in §9.
+2. **Full isolation still needs two additive edits in production files** (one new method in `ts/telegram.ts` and the wiring in
+   `ts/broker.ts`). Neither changes an existing production path, but they are edits to production files (§5.9).
 
 ## 1. Summary
 
-A never-connected worker that holds undated work takes the current broker process's start as the start of its offline
-period. If nothing recorded that start, every broker restart moves it later, and in a restart loop the alert may never
-fire. Both Goal 16 attempts moved the start of the production alert earlier. Any earlier start changes when that alert
-comes due, so it can land while the notification cap is full. The alert is then marked handled, counted in the summary
-and never delivered, where production would have delivered it after the cap cleared (review g16-t2-rev-2).
+A never-connected worker that holds undated work takes the current broker process's start as the start of its offline period.
+If nothing recorded that start, every broker restart moves it later, and in a restart loop the alert may never fire.
 
-**Recommendation (option 3): leave the production alert exactly as it is and add a separate "clock alert".**
+**Recommendation if built (option 3): a separate `ClockWatch`.** It is a small component in a new file, `ts/notify-clock.ts`,
+and it runs beside the notifier, not inside it:
 
-- **The clock is a durable record.** A new `offline_clock` event, `{actor, since}`, holds the earliest period start that
-  any process observed for the worker. Each scan tries to write it until the write lands. Writing it is never tied to the
-  startup grace or to the grace decision, and no scan waits for the write.
-- **The clock alert has its own key**, `offline_clock:<worker>:<since>`. It runs through the handled-key path (handled,
-  active, held, retries, cooldown, the delivery log) and the cap check: it is not sent while the last minute already holds
-  `max_per_minute` sends. It is **never charged** to the cap. When the cap holds it back it is **not** marked handled and is
-  **not** counted in the summary, so the next scan offers it again.
-- **It is sent after the scan's other notices.** It goes out only if the production alert for the same period has not
-  gone out.
+- It has its own timer, its own database connection (`connect(url, 1)`), its own statement and send timeouts, and its own
+  retry store. It reads no notifier state and writes none.
+- It finds never-connected workers with undated pending work by its own query. It records the first time it saw each as an
+  `offline_clock` event, and records each alert it delivers as an `offline_clock_sent` event.
+- It sends one alert per worker and outage, only from a process **other than** the one that wrote the clock, only when the
+  worker is still unseen, and only when production has not already delivered an offline alert for that worker.
+- It sends no back-online notice.
 
-Every production notice therefore keeps its timing, its key, its charge to the cap, its summary count and its
-handled-key state. The only change is one extra notice: an earlier alert, plus at most one back-online notice, for one
-outage of one worker. That notice cannot take a cap slot from any other notice. Shelved case (b) is **not** covered; it
-concerns workers that have been seen (§9).
+`ts/notify.ts` is unchanged: `git diff d0a3987 -- ts/notify.ts ts/notify.test.ts` is empty. Every production notice keeps its
+timing, key, cap charge, summary count and handled-key state, because that code does not run differently.
+
+Shelved case (b) is **not** covered (§10).
 
 ## 2. The problem
 
@@ -44,8 +65,8 @@ concerns workers that have been seen (§9).
      `ts/notify.ts:479-483`);
    - else one that this process wrote (`gracedUnseen`, `:804`).
 3. **The oldest current assignment** (`assignedSince`, from `readAssignedSince`, `ts/notify.ts:698-719`; the query is at
-   `:707-710`). This is the latest `assigned` or `ticket_reassigned` event of each queued or running ticket, else the
-   ticket's `created_at`.
+   `:707-710`). This is the latest `assigned` or `ticket_reassigned` event of each queued or running ticket, else the ticket's
+   `created_at`.
 4. **The process start**, `ts/notify.ts:764`:
    `this.assignedSince.get(worker.id) ?? new Date(Math.min(this.startedAt ?? now, now)).toISOString()`.
    Within one process, `unseenFloor` keeps this start from moving later (`:765-767`, `:735-740`).
@@ -54,40 +75,39 @@ The known-limit comment from `1369a3f` is at `ts/notify.ts:757-763`.
 
 ### 2.2 When the fallback is used and nothing establishes it
 
-The process-start fallback is used for a never-seen, offline, non-stopped worker with pending work and no dated pending
-work. It is also used, for one scan, when the assignment query fails (`:715-718`). Within the startup grace,
-`graceAllowed` (`ts/notify.ts:786-812`) writes an `offline_grace` record `{since: <process start>, seen: false}`, and that
-record establishes the start for every later process. The fallback therefore survives a restart only when that record
-is never written:
+The process-start fallback is used for a never-seen, offline, non-stopped worker with pending work and no dated pending work.
+It is also used, for one scan, when the assignment query fails (`:715-718`). Within the startup grace, `graceAllowed`
+(`ts/notify.ts:786-812`) writes an `offline_grace` record `{since: <process start>, seen: false}`, and that record establishes
+the start for every later process. The fallback therefore survives a restart only when that record is never written:
 
 - **The process crashes or restarts before its first scan's grace write.**
-- **The grace write fails** (`:805-808`). This process then does not try again (`:797`, `this.graces`), and judges the
-  period at once.
-- **The rule is off, or the worker has no work, during the 90 s grace.** `graceAllowed` grants without recording
-  (`:792`), and it is only called within the grace (`ts/notify.ts:636-637`), so no later scan of that process records the
-  start. This case is not named in the brief, but it has the same effect.
+- **The grace write fails** (`:805-808`). This process then does not try again (`:797`, `this.graces`), and judges the period
+  at once.
+- **The rule is off, or the worker has no work, during the 90 s grace.** `graceAllowed` grants without recording (`:792`),
+  and it is only called within the grace (`ts/notify.ts:636-637`), so no later scan of that process records the start. This
+  case is not named in the brief, but it has the same effect.
 
-In each of these cases the next process starts with `startedAt` as the start again. With the default 5-minute threshold,
-a broker that restarts more often than every 5 minutes (plus one scan) never reports the worker.
+In each of these cases the next process starts with its own `startedAt` as the start again. With the default 5-minute
+threshold, a broker that restarts more often than every 5 minutes (plus one scan) never reports the worker.
 
 ### 2.3 Which work is undated
 
 Undated work comes only from the SQLite import:
 
-- `ts/migrate-sqlite.ts:30-31` inserts every ticket with `created_at` `NULL`. The import refuses a target that already
-  holds tickets at the same positions, so it fills a new database.
-- Every ticket the broker creates is dated. `assign_task` inserts with the column default `now()`
-  (`ts/core.ts:1021-1023`, `ts/db.ts:22`) and writes an `assigned` event (`ts/core.ts:1037`).
+- `ts/migrate-sqlite.ts:30-31` inserts every ticket with `created_at` `NULL`. The import refuses a target that already holds
+  tickets at the same positions, so it fills a new database.
+- Every ticket the broker creates is dated. `assign_task` inserts with the column default `now()` (`ts/core.ts:1021-1023`,
+  `ts/db.ts:22`) and writes an `assigned` event (`ts/core.ts:1037`).
 - Reassignment writes `ticket_reassigned` (`ts/core.ts:1431-1435`), so it dates the ticket too.
-- No path sets a ticket back to `queued` or `running`. The only status updates are the claim (`ts/core.ts:1081`), finish
-  and cancel (`:1454`).
+- No path sets a ticket back to `queued` or `running`. The only status updates are the claim (`ts/core.ts:1081`), finish and
+  cancel (`:1454`).
 
-So the set of undated pending tickets is fixed when the import runs and can only get smaller. It belongs to workers that
-have not connected to the PostgreSQL broker since then.
+So the set of undated pending tickets is fixed when the import runs and can only get smaller. It belongs to workers that have
+not connected to the PostgreSQL broker since then. **This is why the problem is rare** (§11).
 
-A worker is "never seen" only while no pin and no pin-reset sighting exists (`sighting`, `ts/notify.ts:686-689`). A
-connection creates a pin, a pin reset keeps the old `last_seen_at` in its event (`ts/core.ts:1773-1780`), and a release
-makes the worker `stopped`. After its first connection, a worker never counts as never-seen again.
+A worker is "never seen" only while no pin and no pin-reset sighting exists (`sighting`, `ts/notify.ts:686-689`). A connection
+creates a pin, a pin reset keeps the old `last_seen_at` in its event (`ts/core.ts:1773-1780`), and a release writes a
+`released_sessions` row (`ts/core.ts:1806`). After its first connection, a worker never counts as never-seen again.
 
 The existing test `ts/notify.test.ts:1677-1687` pins today's fallback for undated imports.
 
@@ -96,301 +116,389 @@ The existing test `ts/notify.test.ts:1677-1687` pins today's fallback for undate
 | Attempt | What it did | Finding | Root cause |
 | --- | --- | --- | --- |
 | `54532a5` | Used the worker's **earliest** event as a floor under the process start (`SELECT actor, min(at) FROM events WHERE actor = ANY(...)`). Also bounded a reconnect start from scan times (`seqStartedAfter`). | **g16-t2-rev-1:** (1) the reconnect bound could be later than the real disconnect: a cached `/v1` request moves `presenceSeq` without refreshing `last_seen`, so an alert was missed. That behaviour is now pinned at `ts/notify.test.ts:1467`. (2) The events query has no `actor` index (`ts/db.ts:30-39` only indexes `(ticket_id, id)` and `(kind, id)`), so the aggregate scans the table inside the serialized scan and blocks every notice. | It inferred an outage start from data that does not measure it (scan times, presence sequence), and it ran an unbounded query inside the scan. |
-| `213d62f` | Reverted the reconnect bound. Read the **latest own** event in the background under a 2 s `statement_timeout`, cached it, and retried after a backoff. Never gave the grace again once it was denied. | **g16-t2-rev-2:** the earlier start makes the **production key's** alert due earlier. If the cap is full at that moment, `offline()` has already added the key to `handled` (`ts/notify.ts:953-954`) and `send()` only counts it (`:1079-1091`). The key stays handled while the period lasts (`:522`), so the alert is summarised and never delivered. With production's later start, the alert would come due after the cap cleared and be delivered. Pinned at `ts/notify.test.ts:1689-1721`. | It changed the start, and with it the timing of the alert that production delivers. A shared cap that counts and forgets cannot absorb a timing change safely. |
-| Goal 13 (b), shelved | n/a (`docs/design/g13-notifier-edges.md`) | A failed alert can be retried with the age of the previous outage after a reconnect and disconnect overlap a pending presence write: churn in the presence sequence. | It concerns workers that have been seen. See §9. |
+| `213d62f` | Reverted the reconnect bound. Read the **latest own** event in the background under a 2 s `statement_timeout`. | **g16-t2-rev-2:** the earlier start makes the production key's alert due earlier. If the cap is full at that moment, `offline()` has already added the key to `handled` (`ts/notify.ts:953-954`) and `send()` only counts it (`:1079-1091`). The key stays handled while the period lasts (`:522`), so the alert is summarised and never delivered. Production's later start would deliver it after the cap cleared. Pinned at `ts/notify.test.ts:1689-1721`. | It changed the start of an alert production delivers, and a shared cap that counts and forgets cannot absorb a timing change. |
+| Goal 13 (b), shelved | n/a (`docs/design/g13-notifier-edges.md`) | A failed alert can retry with the previous outage's age after overlapping presence writes. | It concerns seen workers (§10). |
 
-Owner constraint: any fix must go through the notification cap and the handled-key path, and it must never suppress,
-delay or summarise away an offline alert that production delivers.
+### 3.1 Why the first version of this design (`110cbc9`) failed
 
-The lesson from both reviews is that **changing the start of the production key cannot be made safe**. In a full minute,
-whichever notice comes due first takes the last slot, so moving one alert earlier can cost either that alert (rev-2) or
-another notice its slot. The recommendation therefore does not move the production key at all.
+Review g17-t3-rev-1 found that, although the production alert was untouched, the clock alert still ran **inside the notifier**
+and used its shared resources:
+
+- **Scan serialization.** `tick()` chains scans (`ts/notify.ts:451-454`) and each scan awaits its sends (`:536`). Awaited clock
+  reads and sends therefore delayed production sends, and awaited clock deliveries delayed later scans. A delivery also writes
+  to `notify_log` through the broker queue (`ts/telegram.ts:557-559`). An index does not rule out lock waits.
+- **Retry map.** `send()` keeps one retry map for all keys and evicts the oldest at 100 entries (`ts/notify.ts:1112`). A failed
+  clock send could evict a production retry. The `none` path (`:1103`) refunds a slot that the uncharged clock never took.
+- **Delivery-log budget.** Every attempt writes a `notify_log` row, and `prune` keeps the newest 10,000 rows
+  (`ts/telegram.ts:34-35`, `:576-579`). Clock attempts could evict production's dedup and recovery history, and a rollback
+  inherits the pruned history.
+- Plus a discovery gap, a connect race in the send loop, an expiring recovery suppression and a rename gap (§0 table).
+
+The lesson: **any state or await shared with the production scan can hurt production.** The only safe clock owns all of its
+own.
 
 ## 4. Options
 
 ### Option 1: a floor from the worker's own events (the Goal 16 approach, repaired)
 
-Read `min` or `max(at)` of the worker's own events, made fast with a new index `events(actor, id)` (a migration), and
-use it as an earlier start for the production key.
+Read `min` or `max(at)` of the worker's own events, made fast with a new index `events(actor, id)` (a migration), and use it as
+an earlier start for the production key.
 
-- **For:** no new record. It also covers a process that crashed before its first scan, if the worker ever produced an
-  event.
-- **Against:**
-  - It needs a migration, which D1 allows only if unavoidable, and an index on the busiest table.
-  - A never-connected imported worker usually has no own events, so the floor is rarely there.
-  - Above all, it moves the production key earlier, so the rev-2 cap loss returns. The only way to fix that is to change
-    how the cap treats offline keys, which changes production for every offline alert.
+- **Against:** it needs a migration and an index on the busiest table. A never-connected imported worker usually has no own
+  events. Above all, it moves the production key earlier, so the rev-2 cap loss returns.
 - **Verdict:** rejected.
 
-### Option 2: make the production start durable (a retried `offline_grace`, a separate record that feeds `established`, or a migration that dates the imported tickets)
+### Option 2: make the production start durable (a retried `offline_grace`, or a migration that dates the imported tickets)
 
-Write the period start until it lands, and use it as the production key's start. A variant uses a migration to backfill
-`created_at` on undated tickets, so that `assignedSince` always has a date.
+Write the period start until it lands, and use it as the production key's start. A variant backfills `created_at` on undated
+tickets.
 
-- **For:** a single alert, with the key and age a process would have had if its grace write had succeeded. The migration
-  variant needs no notifier change at all.
-- **Against:**
-  - The production key's start still moves earlier in exactly the failure cases, which is the rev-2 problem.
-  - A retried `offline_grace` would also change grace semantics: `priorGraces` denies a grace for that period in the next
-    process, `ts/notify.ts:795`.
-  - The backfill rewrites ticket data that the dashboard shows. It needs a migration, and the date it gives (the time of
-    the migration) has no meaning.
-- **Verdict:** rejected unless the owner accepts a change to how the cap handles offline keys for every alert. It cannot
-  meet the "never summarise away" rule on its own.
+- **Against:** the production key's start still moves earlier in exactly the failure cases, which is rev-2. A retried
+  `offline_grace` also changes grace semantics (`priorGraces` denies a grace in the next process, `ts/notify.ts:795`). The
+  backfill rewrites ticket data, needs a migration, and the date it gives has no meaning.
+- **Verdict:** rejected.
 
-### Option 3 (recommended): a durable clock record plus a separate, uncharged clock alert
+### Option 3a: the clock alert inside the notifier (design version 1, `110cbc9`)
 
-Keep the production path unchanged. Add a durable clock, and a second alert that is timed by the clock and only adds
-deliveries (§5).
+Rejected by review g17-t3-rev-1 (§3.1).
 
-- **For:**
-  - Production notices keep their timing, keys, charges, summary counts and handled-key state, so there is no regression
-    by construction.
-  - No migration: the clock read uses the existing `events_kind (kind, id)` index.
-  - The clock write is outside the grace logic and is retried every scan, so a failed write is healed by a later one.
-  - Old code ignores the new event kind and the new key prefix, so a rollback is clean.
-- **Against:**
-  - More code paths in an already dense file: an `uncharged` flag in `send()` and a clock pass after the sends.
-  - When a process lives past the production threshold, one outage can get two alerts: the early clock alert, then
-    production's own alert. Suppressing production's alert would break the owner's rule, so this design keeps both (D-b).
-  - The clock alert does not use up a cap slot, so a saturated minute can carry one message over the limit per affected
-    worker and outage. There are few such workers: only never-connected workers holding imported work.
+### Option 3 (this revision): an isolated `ClockWatch`
+
+Production's notifier is untouched. A separate watcher with its own loop, connection, bounds, retry store and records finds
+the never-connected worker and sends one extra alert when a restart loop would hide the outage (§5).
+
+- **For:** production notices cannot be changed by it (§6). No migration. A rollback is clean. Switching it off loads no
+  clock code.
+- **Against:** a new component, a new Telegram send method, new wiring, a dedicated database connection, and two new event
+  kinds, all for a rare case (§11). It may produce one duplicate alert per outage (§5.4, D-b).
 
 ## 5. The recommended design in detail
 
-The new names below are proposals for the build.
+The new names are proposals for the build.
 
-### 5.1 The clock record
+### 5.1 Isolation rule and layout
 
-- **Kind and content.** An `offline_clock` event: `actor` = the worker, `ticket_id` NULL,
-  `data = {actor, since}` (`since` in ISO format, in database time like every period start).
-  - `rename-actor` already renames `events.actor` (`ts/rename-actor.ts:8`) and `data.actor` for every kind
-    (`ts/rename-actor.ts:45-48`). It needs no change, only a test.
-- **When it is written.** A scan writes it for a worker when all of these hold:
-  - the worker is not online, not stopped and has no sighting;
-  - the `worker_offline` rule is on;
-  - the worker holds undated pending work (§5.3);
-  - this process knows no clock for the worker (none was read at init, and none was written by this process).
+**No clock read, write or send runs inside, or is awaited by, the production scan or any other production path.**
 
-  The record's `since` is the start that production uses in that scan: `periodStart(...).since` when it is floating,
-  otherwise the established start. It is never earlier than an observation.
-- **How it is written.** One job on the broker's write queue, label `offline_clock`. It is **not awaited by the scan**: a
-  write still in flight is flagged and not started again. On success, the in-memory clock is set to `since`. On failure,
-  the error is logged and the next scan tries again.
-  - The write is idempotent in effect, because a reader takes the minimum.
-  - With this rule a stalled queue cannot hold up the serialized scan, unlike `graceAllowed`'s awaited write
-    (`ts/notify.ts:801`).
-- **How it is read.** One query, run at the first scan, in its own `try`:
-  ```sql
-  SELECT data->>'actor' AS actor, min(data->>'since') AS since
-  FROM events WHERE kind = 'offline_clock' GROUP BY 1
-  ```
-  - It uses the existing `events_kind` index. The rows are few: one per affected worker, plus one per process whose
-    write succeeded but whose acknowledgement was lost.
-  - ISO strings of equal format sort like times. Rows that do not parse are ignored.
-  - If the read fails, it is logged and retried at the next scan. Until it succeeds, the process neither writes clocks nor
-    sends clock alerts. This fails open to production behaviour.
-  - The read never runs in `init()`. An `init()` failure would block every notice (`ts/notify.ts:497`), so it must not
-    gain a new failure mode.
+- **New file `ts/notify-clock.ts`**, with a class `ClockWatch`. `ts/notify.ts` does not import it and has no reference to it.
+  `ts/notify-clock.ts` may import pure helpers (`compose`, `SEVERITY_PREFIX`, `iso`) and nothing with state.
+- **Own timer.** `setInterval` every `CLOCK_INTERVAL_MS` (30 s), `unref`'d, started by `broker.ts` after the notifier starts.
+  It does not subscribe to the broker's bus. A pass is **single-flight**: a tick that finds the previous pass still running
+  returns at once. A pass has a hard deadline (`CLOCK_PASS_MS`, 45 s): when it is exceeded the pass is abandoned (its
+  pending awaits are ignored) and the next tick starts a new one.
+- **Own database connection.** `broker.ts:87` creates the pool with `connect(url)`. The clock gets its own,
+  `connect(url, 1)` (`ts/db.ts:377-379`, `max` is a parameter). Production's pool of 10 is never used by the clock for
+  clock queries, so the clock cannot starve it and a stuck clock query holds only its own connection.
+- **Own bounds.** Every clock query runs in a transaction that starts with
+  `SET LOCAL statement_timeout = 2000; SET LOCAL lock_timeout = 1000` (`CLOCK_QUERY_MS`, 2 s; `CLOCK_LOCK_MS`, 1 s), and
+  is also raced against a JS timer of 5 s, which covers connection acquisition. A query that times out fails the pass step
+  that needed it: nothing is sent on a step that failed (fail-closed for the extra alert).
+- **Own send bound.** A delivery is raced against a 30 s timer (`CLOCK_SEND_MS`). On timeout the pass treats the send as
+  failed. The send itself is not cancelled; it may still arrive, and the worst case is the benign duplicate of §5.6.
+- **Own state.** All in-memory state (`backoff`, the hourly send count, the process id) is private to `ClockWatch`. It reads
+  no field of `Notifier` and no field of `Broker` except the synchronous map `broker.connected` (§5.5), which involves no
+  await, no lock and no queue.
+- **Lifecycle.** `stop()` clears the timer. Errors in a pass are caught and logged by name, like the notifier's
+  (`ts/notify.ts:456-459`). The watcher never throws into the broker.
+- **Switch.** Constructed only when `TICKET_NOTIFY_CLOCK` is not `0`, and loaded by a dynamic `import()` inside that branch.
+  With the switch off, `ts/notify-clock.ts` is never loaded: no clock code runs, which is the "clock off" arm of §7.
 
-  The clock of a worker is the minimum of what was read and what this process wrote.
+### 5.2 The records
 
-### 5.2 What the clock guarantees and what it does not
+Two event kinds, both in `events`, both with `actor` = the worker and `ticket_id` NULL. Neither uses `notify_log`.
 
-`since` is a time at which some process observed the worker never-seen, offline and holding undated pending work. By
-§2.3, that work has been pending, and the worker unseen, since before `since`. **The real outage is at least `now - since`
-old, so the clock never overstates the age.** It can understate the age: the clock starts at the first process that
-completed a scan and a write.
+- **`offline_clock`**, `data = {actor, since, proc}`: the first time any pass saw this worker never-seen with undated pending
+  work. `since` is the database time of that pass (ISO). `proc` is the random id of the writing process's `ClockWatch`.
+- **`offline_clock_sent`**, `data = {actor, since, how}`: this clock's alert is done. `how` is `sent` (delivered) or
+  `covered` (production had already delivered an offline alert for the worker, so none was needed).
 
-Nothing can do better without a migration that dates the work, and that date would mean nothing either (option 2). A
-process that crashes before its first scan observes nothing. That process could not alert in any design.
+Both are written on the clock's own connection by a plain `INSERT INTO events(kind,actor,ticket_id,data)`, **not** through the
+broker's write queue (`broker.queue.run`). The queue is a shared resource that a stalled write could hold up, and the clock
+needs none of its ordering: the rows are append-only and read as a minimum or an existence check. The build ticket confirms
+that no consumer needs these rows on the broker's event bus (the dashboard history reads the table).
 
-### 5.3 Who is eligible for a clock alert
+**Pruning** is the clock's own, once an hour, on its own connection and under the same timeouts:
 
-The clock alert is evaluated in `scanWorkers`. A worker W qualifies in a scan when all of these hold:
+- delete clock and sent rows of workers that are no longer eligible (§5.4 conditions 1 and 2 false for them) and older than
+  30 days;
+- keep at most 1,000 rows of these two kinds (`DELETE ... WHERE kind IN (...) AND id <= (SELECT id FROM events WHERE kind IN
+  (...) ORDER BY id DESC OFFSET 1000 LIMIT 1)`).
 
-1. W is not online, not stopped and has no sighting. A sighting ends eligibility for good (§2.3).
-2. The `worker_offline` rule is on, and W holds at least one **undated** pending ticket: queued or running, `created_at`
-   NULL, and no `assigned` or `ticket_reassigned` event.
-   - This comes from one query per scan, only for workers with a known clock and only while any clock is known. It uses
-     `tickets_worker_pending` and `events_ticket`.
-   - If it fails, nobody qualifies in that scan (fail-open).
-   - Dated work held beside it does not matter. Production's start then comes from the dated assignment, which is later
-     than the clock.
-3. The presence state is `settled`. A never-seen worker has no presence writes, so this always holds; it is stated for
-   completeness. The worker is also not `suppressed` by production's startup grace and not `reconnecting`, using the same
-   values `offline()` gets (`ts/notify.ts:636-641`, `:930`, `:948`). The clock alert never fires earlier in a process's
-   life than production would let a due alert fire.
-4. `clock < production's since` for W in this scan (the value `offline()` stored in `offlineSince`), and
-   `now - clock > rule.minutes`. This is `due(clock)` in the terms of `:894`.
-5. Production's key for W's current period, `offline:W:<since>`, has **not been announced**:
-   `announced` (`ts/notify.ts:854-856`) is false.
+Both limits are on `events` rows of the clock's two kinds only, so no production budget is touched. A pruned row of a still
+eligible worker would restart that worker's clock at the next pass, which is the same as production's behaviour today.
 
-If production's alert already went out, no clock alert is needed.
+The clock is written **once per worker** (not once per process): a pass writes one only when the worker has none. Concurrent
+duplicates are harmless because every reader takes the minimum `since`.
 
-### 5.4 The clock alert's path (cap, summary and handled keys)
+### 5.3 Discovery (review point 4)
 
-- **Key and text.**
-  - Key: `offline_clock:W:<clock>`. It is fixed across restarts, because the clock is durable.
-  - Event: `worker_offline`. Severity: `error`. The event's rule and the severity toggles apply as for production
-    (`ts/notify.ts:1064-1075`).
-  - Text: `📴 W offline for at least N min (never connected; timed from the first broker start that saw it) with Q queued,
-    R running`, plus the workers link.
-  - The prefix is not `offline:`, so `offlineKey` (`ts/notify.ts:195-198`), `loggedOffline`, `offlineSent`, back-online
-    detection and `established()` never see it. Production's state stays exactly as it is today. `TIMED_KEY`
-    (`ts/notify.ts:165`) gains `offline_clock` and `online_clock`, so a retry is dropped once the condition ends.
-- **Handled keys.** `scanWorkers` puts the key in `active` while W qualifies. It is added to `handled` when it is
-  emitted. It is put in `held` while W still meets conditions 1 and 2 and the key has been announced. That includes
-  within the startup grace, mirroring `ts/notify.ts:613` and `:945`.
-  - "Announced" means a new in-memory `clockSent` set holds the key, or `lastSent` does. `clockSent` is seeded at init
-    from `lastSent`, because `prune` drops `lastSent` entries after 60 minutes (`ts/notify.ts:1164-1166`).
-  - `lastSent` is seeded from the 7-day delivery log (`ts/broker.ts:128`, `ts/telegram.ts:570-572`), and at init every
-    seeded key is handled (`ts/notify.ts:467`). A delivered clock alert is therefore not repeated by later processes
-    within 7 days. That is the same horizon production has for its own offline keys.
-  - The generic pruning at `:522` then needs no change.
-- **When it is sent.** In a **clock pass after the main send loop** (`ts/notify.ts:536`). `scanWorkers` only collects the
-  candidates. Before each send, the clock pass checks condition 5 again, because production's alert for W may have gone
-  out earlier in this scan, in which case the clock alert is skipped. A clock alert that is due for a retry is sent in
-  this pass too, never in `dueRetries`' place at the front.
-- **The cap.** The clock alert gets a flag, `uncharged`, in `send()`:
-  - **Cap check:** it is not sent while `sentTimes` (the last minute) holds `max_per_minute` entries, the same check as
-    `:1078-1079`.
-  - **When the cap is full:** `handled.delete(key)` and return. It is **not** added to `suppressed`, does not raise
-    `suppressedSeverity`, and does not start the summary timer. The next scan emits it again while it qualifies. It is
-    held back, not summarised: it will be delivered.
-  - **When it is sent:** **no `sentTimes` entry.** It never takes a slot, so it cannot cause another notice to be
-    suppressed. `sentTimes` contains exactly what production's would.
-  - **Other outcomes** are as for any notice. Cooldown: `:1076-1077`. `"sent"`: record it in `lastSent` and `clockSent`.
-    `"none"`: unhandle it, so it is emitted again (`:1100-1105`). `"failed"`: schedule a retry (`:1106-1112`), and the
-    retry is uncharged too.
-- **The summary.** It does not change: `flushSummary` (`ts/notify.ts:1136-1144`) counts exactly the notices production
-  counts.
-- **Back-online.**
-  - When W is first seen again (online, or a sighting later than the clock) and the clock alert was announced, the clock
-    pass sends `online_clock:W:<clock>` ("🔌 W back online") once, uncharged and cap-checked. This happens only if
-    production sends no back-online for W's period in this scan (`ts/notify.ts:916-927`).
-  - After a restart, "announced" comes from `lastSent`/`clockSent`. `online_clock:W:<clock>` in `lastSent` means it
-    already went out. If the cap holds it back, it is offered again in the next scan while W stays seen. There is no
-    deadline: W never counts as never-seen again.
+The clock finds eligible workers itself, on every pass, with no prior clock and no state of the notifier. On a fresh database
+the first pass finds the first one.
 
-### 5.5 Why this cannot suppress, delay or summarise away a production alert
+```sql
+-- candidates: pending undated work, worker never seen (all on the clock's own connection)
+SELECT t.worker, count(*) FILTER (WHERE t.status = 'queued') AS queued,
+       count(*) FILTER (WHERE t.status = 'running') AS running
+FROM tickets t
+WHERE t.status IN ('queued', 'running') AND t.created_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM events e WHERE e.ticket_id = t.id AND e.kind IN ('assigned', 'ticket_reassigned'))
+  AND NOT EXISTS (SELECT 1 FROM actor_sessions s WHERE s.actor = t.worker)
+  AND NOT EXISTS (SELECT 1 FROM released_sessions r WHERE r.actor = t.worker)
+  AND NOT EXISTS (SELECT 1 FROM actor_usage u WHERE u.actor = t.worker)
+GROUP BY t.worker
+```
 
-Production's state is the sets `handled`/`active`/`held`, `offlineSince`, `offlineSent`, `loggedOffline`, `graces`,
-`retries` for its keys, and `sentTimes`/`suppressed`.
+- It uses `tickets_worker_pending` (`ts/db.ts:27`) for the pending set, `events_ticket` (`ts/db.ts:38`) for the event check,
+  and the primary keys of the other tables. The pending set is small, and in the case this design serves it holds only
+  undated imported work.
+- A second query excludes workers that had a pin reset (a reset deletes the pin, `ts/core.ts:1773-1780`, so the first
+  conditions would call a reset worker never-seen):
+  `SELECT DISTINCT data->>'actor' FROM events WHERE kind IN ('session_reset', 'session_released')`, which uses `events_kind`
+  and returns few rows. The clock drops those workers from the candidates.
+- **The two clock reads** are `SELECT data->>'actor' AS actor, min(data->>'since') AS since, (array_agg(data->>'proc'
+  ORDER BY id))[1] AS proc FROM events WHERE kind = 'offline_clock' GROUP BY 1` and the `offline_clock_sent` rows
+  (`actor`, `since`). Both use `events_kind` and return a row per affected worker.
+- A worker with no clock gets one written in the same pass, `since` = the database `now()` that the pass's first query read.
+  A failed write is retried by the next pass.
+- If any of these reads fails or times out, the pass does nothing else (no write, no send).
 
-- The clock code writes none of it, except `sentTimes`, which an uncharged notice never touches. It also adds its own
-  `handled` keys, which do not overlap with production's.
-- The new delivery log rows use different keys, and production reads only the `offline:` and `online:` keys it parses.
+This is a plain read of the current state; it does not wait for a clock to exist. Conservative bias: every extra exclusion
+only removes a worker from eligibility, so the clock alert can only be missed for a worker that is not actually never-seen,
+and that worker is production's.
 
-So every production decision (when a key comes due, whether the cap admits it, what the summary counts, what is
-retried, and what the next process establishes) is the same as on `d0a3987`. The clock adds deliveries; it never
-removes or moves one.
+### 5.4 When a clock alert is sent
 
-One exception is shared by any notice: the clock pass awaits Telegram, which adds time to a scan. The scan's `now` is
-read once (`:501`), so no rule's timing changes. Telegram's own request bounds limit the extra time, as for any
-production notice.
+A worker W gets a clock alert in a pass when **all** of these hold:
 
-For W's own alert, the clock alert comes due no later than production's (`clock < since`). Production's alert is still
-delivered whenever production would deliver it. The operator therefore hears about W no later than with production and,
-in the restart-loop case, at all.
+1. W is a candidate (§5.3): undated pending work, no pin, release, usage row or reset. `broker.connected` does not hold W.
+2. The `worker_offline` rule is on and the `error` severity is on. The clock reads them through the injected `settings()`
+   (the same function the notifier gets), raced against 5 s. A failed read means no send this pass.
+3. W has a clock row, `dbNow - since > rule.minutes` (the threshold, in the same minutes the notifier uses), and the clock was
+   written by **another process**: `proc` differs from this watcher's own id. In the process that wrote the clock the
+   production alert starts from the same moment (its start is that process's start), so production alone covers it, and the
+   clock alert only exists for the case where a restart moved production's start.
+4. W has no `offline_clock_sent` row for this `since`.
+5. Production has not already delivered an offline alert for W: a read-only check of the delivery log on the clock's own
+   connection, `SELECT 1 FROM notify_log WHERE ok AND key ~ '^offline:<W escaped>:' LIMIT 1` (bounded by the 10,000-row table;
+   `notify_log_sent` cannot serve a prefix match in every collation, and the table is small). If one exists, the clock writes
+   `offline_clock_sent {how: 'covered'}` and sends nothing. A failed or timed-out check means no send this pass.
+6. W is not in the clock's backoff (§5.6), and the pass and hour budgets are not used up (§5.6).
 
-### 5.6 Migration, rollback and the dashboard
+If production delivered nothing for W (including when the cap summarised its alert away), the clock alert delivers it. That
+only adds a delivery.
 
-- **No migration.** The clock lives in `events` and the key in `notify_log`. The clock read uses an existing index.
-- **Rollback to `d0a3987`.** Old code ignores:
-  - `offline_clock` events. The `offline_grace` query filters by kind (`ts/notify.ts:479-481`).
-  - `offline_clock:` and `online_clock:` keys in the log. They become handled keys that never match a production key.
+**Duplicate by design (D-b).** If the process that evaluates W lives on until production's own alert is due, production
+delivers its alert later than the clock alert. That is one extra message per outage at most, because production's own key is
+stable and its delivery is logged. Suppressing it would suppress an alert that production delivers, which the owner forbids.
 
-  The dashboard history shows an unknown kind as raw JSON.
-- **The dashboard** gets a text for `offline_clock`, like `offline_grace`'s (`dashboard/tickets-admin.js:146-151`,
-  `dashboard/app.js:1985`), and a filter option (`dashboard/index.html:244`).
+### 5.5 The send, and the connect race (review point 5a)
 
-## 6. Behaviour in every case the reviews raised, and the tests that prove it
+Immediately before sending, the pass **re-evaluates W once more**: a fresh run of the §5.3 candidate query restricted to W, the
+coverage check, and a synchronous `broker.connected.has(W)`. Any of these failing cancels the send. This closes the window in
+which W connects (or production delivers) while the pass was waiting on other workers or on the settings read. A connection
+that lands during the Bot API call itself is not preventable and is not harmful: the outage was true when the message was
+sent, as with any production notice.
 
-All of these tests go in `ts/notify.test.ts` and use the existing fixtures:
+The message is composed with the pure `compose` helper (`ts/notify.ts:243-249`): severity `error`, event `worker_offline`,
+key `offline_clock:<W>:<since>`, text
+`📴 W offline for at least N min (never connected; timed from the first broker start that saw it) with Q queued, R running`,
+plus the workers link. It is delivered by `deliver`, which `broker.ts` sets to the new Telegram method of §5.9, **not**
+`sendNotice`.
 
-- `processes` (`:988`), `restartLoop` (`:1143`), `failingGrace` (`:1597-1607`) and `capScenario` (`:1692-1709`);
-- an undated import inserted as at `:1678`;
-- a new `failingClock` hook that fails the `offline_clock` queue label, and a `clockReadFails` wrapper in the style of
-  `historySql` (`:1736-1747`).
+### 5.6 Cap, retry store and delivery record (review points 2 and 3)
 
-**Differential check.** Every test marked **[diff]** runs its script twice:
+The clock has no use of the production cap, so it cannot charge or refund it. It has its own bounded limits:
 
-- once with the clock disabled: no `offline_clock` rows, and the clock read made to fail;
-- once with the clock enabled.
+- **Own rate limit:** at most 3 clock deliveries per pass and at most 10 per hour (`CLOCK_MAX_PER_PASS`, `CLOCK_MAX_PER_HOUR`,
+  in-memory, per process). A worker over the limit stays eligible and is offered again in a later pass. It is deferred, never
+  dropped and never summarised. A restart resets the in-memory count, which bounds the burst to 10 per process start.
+- **Own retry store:** `backoff`, a `Map<worker, {attempts, nextAt}>` private to `ClockWatch`, at most 100 entries. It is
+  rebuilt from the candidates each pass (entries for workers no longer eligible are removed first, so it can never grow past
+  the number of eligible workers). After a failed or empty send the worker waits `CLOCK_RETRY_MS` (5 min). After 6 failed
+  attempts in this process it is not tried again until the process restarts. This map is not the notifier's `retries` map
+  (`ts/notify.ts:377`, `:1112`), so a clock failure cannot evict a production retry.
+- **Outcomes** of the new send method: `sent` (at least one recipient got it) writes `offline_clock_sent {how:'sent'}`;
+  `failed` or `none` (no bot or no recipients, or every recipient failed) backs the worker off. There is no cap slot to
+  refund.
+- **Delivery record:** the `offline_clock_sent` event (§5.2). **The clock writes nothing to `notify_log`.** The new send method
+  (§5.9) skips the log row. The 10,000-row log budget (`ts/telegram.ts:34-35`, `:576-579`) therefore sees no clock attempt,
+  and production's dedup and recovery history (`recentKeys`, `ts/telegram.ts:569-572`) is exactly what it would have been.
+  The dashboard's delivery log does not list clock alerts; its event history lists them (`offline_clock_sent`).
+- **Duplicate on a lost record.** If the process dies between delivery and the sent record, or the record write fails
+  (logged), a later process may deliver the same clock alert once more. This is the same accepted single-resend window that
+  `ts/notify.ts:831-851` documents for questions. Writing the record before delivery would instead lose the alert when
+  delivery fails.
 
-It asserts that the notices other than `offline_clock`/`online_clock` (key, scan time and text), the summary texts and
-the `offline_grace` rows are identical in both runs. This is the executable form of §5.5.
+### 5.7 No back-online from the clock (review point 5b)
+
+The clock sends **no back-online notice**. The earlier version's recovery suppression was an in-memory flag that expired after
+one scan, so a worker that connected during a cap-held or retried send could get a second back-online. With no clock
+back-online there is nothing to suppress and nothing to expire. A recovery notice still comes from production when
+production's own offline alert went out for that outage (`ts/notify.ts:916-927`). When only the clock alert went out, the
+operator sees the worker online on the dashboard, and the clock alert's text says so (it says "never connected").
+
+This is decision D-e (§9). A durable once-only clock back-online is possible (a third record kind) but it would send a
+second back-online whenever production also alerted, and the clock cannot see production's recovery state without sharing it.
+
+### 5.8 Rename (review point 5c)
+
+All clock state is in `events` rows with `actor` = the worker and `data.actor` = the worker. `rename-actor` renames
+`events.actor` (`ts/rename-actor.ts:15-35`, the `events.actor` entry) and `data.actor` of every event kind
+(`ts/rename-actor.ts:44-48`, `:153-163`). So `offline_clock` and `offline_clock_sent` follow the rename, and a delivered
+alert stays delivered after `D` becomes `E`: the new process reads `E`'s sent row and sends nothing. The clock keeps **no key
+under the old actor name** (no `notify_log` key, no in-memory key that survives a restart), unlike production's `offline:` log
+keys, which stay under the old name after a rename (an existing production limitation, not changed here). `rename-actor`
+needs no code change, only a test (§7, case 17). The rename tool refuses to run while a broker holds the lock
+(`ts/rename-actor.ts:126`), so no `ClockWatch` is running during it.
+
+### 5.9 What production files change, and rollback
+
+`ts/notify.ts`, `ts/notify.test.ts`, `ts/core.ts`, `ts/db.ts` and every existing test file are **unchanged**. Two production
+files get an **addition** that no existing path calls:
+
+- **`ts/telegram.ts`: a new method `sendNoticeUnlogged(notice)`.** It does what `sendNotice` does (`ts/telegram.ts:530-565`:
+  the bot, the recipients, the per-recipient severity filter, the send, the error state) but writes no `notify_log` row, and
+  it is written as a separate method, not as a flag inside `sendNotice`, so `sendNotice`, `recentKeys` and `prune` stay
+  byte-identical. It still shares Telegram's `bot()` and recipients reads (two small queries on the shared pool) and the
+  Bot API's own rate limits. These shared reads happen once per delivered clock alert and are bounded by the clock's send
+  timeout, and the notifier's scan never awaits them (§6).
+- **`ts/broker.ts`: the wiring.** Create `connect(url, 1)`, construct `ClockWatch` after `notifier.start()` (`ts/broker.ts:126-129`), pass `deliver: n => telegram.sendNoticeUnlogged(n)` and `settings: () => telegram.settings()`, stop it where the
+  notifier stops. Behind `TICKET_NOTIFY_CLOCK`.
+
+If the owner requires **no edit at all** to production files, full isolation cannot be had: the clock must send through
+Telegram without writing the delivery log, and it must get its own connection. In that case the item should be shelved.
+
+**Rollback to `d0a3987`:** the old code never reads `offline_clock` or `offline_clock_sent` (the `offline_grace` query filters
+by kind, `ts/notify.ts:479-481`), and it never sees a clock key because clock alerts have no `notify_log` row. The delivery
+log and `recentKeys` hold exactly production's history, unpruned by the clock. The rows left in `events` are inert. The
+dashboard shows an unknown kind as raw JSON. `TICKET_NOTIFY_CLOCK=0` stops the clock without a code rollback.
+
+**Dashboard:** text for the two kinds, like `offline_grace`'s (`dashboard/tickets-admin.js:146-151`, `dashboard/app.js:1985`),
+and a filter option (`dashboard/index.html:244`).
+
+## 6. Why production's scan cannot be affected
+
+- **No shared await.** The clock's timer, queries, writes and deliveries are separate promise chains. `Notifier.tick`
+  (`ts/notify.ts:451-454`) is not touched and never awaits them. `ts/notify.ts` is unchanged, so every await inside a scan is
+  the one on `d0a3987`.
+- **No shared connection.** The clock's queries use its own `connect(url, 1)` connection. It cannot hold one of production's
+  10 pool connections and cannot be queued behind production's pool users.
+- **No shared queue.** The clock's writes bypass `broker.queue` (§5.2), so a stalled or long write job cannot be held up by
+  the clock and the clock cannot hold up a job.
+- **No lock waits that matter.** The clock's queries take only ordinary read locks (`ACCESS SHARE`), and its `INSERT`s into
+  `events` take row locks on new rows only. `lock_timeout` is 1 s and `statement_timeout` 2 s, so even a pathological wait ends
+  inside those bounds and fails only the clock pass.
+- **No shared retry state, cap window or log budget.** §5.6.
+- **What is still shared, plainly:** the Postgres server's CPU and I/O (a few indexed queries every 30 s); the JavaScript event
+  loop (microseconds of work per pass); the two Telegram reads and the Bot API limits per delivered clock alert (§5.9); and the
+  `settings()` read per pass (one small query, 5 s bound, on the Telegram sql pool). None is awaited by a production scan, so
+  none can delay one.
+
+This is checked by a structural test (`ts/notify.ts` unchanged) and a timing-parity test (§7, cases 1 and 2).
+
+## 7. Behaviour in every case, and the tests that prove it
+
+All new tests go in `ts/notify-clock.test.ts`, with these fixtures (copied from `ts/notify.test.ts`, which is not edited):
+`processes` (`:988`), `restartLoop` (`:1143`), `failingGrace` (`:1597-1607`), `capScenario` (`:1692-1709`), the undated import
+inserted as at `:1678`. New helpers: a `ClockWatch` constructed with an injected clock, `deliver`, `settings` and a handle
+to its own connection, so a test can **stall, fail or slow** each of its queries, writes and sends independently.
+
+**The "clock off" arm** of every parity test never imports `ts/notify-clock.ts`. Case 1 proves this (the module is not in the
+import graph and not loaded when `TICKET_NOTIFY_CLOCK=0`). So the baseline arm runs **no** clock code and equals `d0a3987`.
 
 | # | Case | Expected behaviour | Test |
 | --- | --- | --- | --- |
-| 1 | The brief's problem: an undated import for never-seen D, a restart every minute, scans every 30 s, every grace write failing | The clock is written in the first process, at P1. Exactly one `offline_clock:D:<P1>` alert, on the first scan after P1 + 5 min outside the reconnect window. No production `offline:` key, because each process's own start never gets 5 min old. No repeat in later restarts. | `g17: restart loop with failing grace records reports a never-connected worker once from the first observation` **[diff]** |
-| 2 | A crash before the first scan | The processes that never scanned leave nothing. The clock is the start of the first process that completed a scan and a write, and one alert follows from it. | `g17: processes that never scan leave no clock; the first observing process starts it` |
-| 3 | The clock write fails in some processes, then lands | Production behaviour until a write lands; afterwards as in case 1 from that write's `since`. If it never lands, exactly production's notices (the `:1677` expectations). | `g17: failing clock writes fall back to production; a later landed write starts the clock` **[diff]** |
-| 4 | The clock read fails | No clock alert and no clock write until a read succeeds. Production notices are unchanged. | `g17: a failing clock read is retried and changes nothing meanwhile` **[diff]** |
-| 5 | rev-2: the clock alert is due while the cap is full | It is not sent, not counted in the summary and not handled. It is sent at the first scan with room, uncharged. Production's sends and summary are exactly the two pinned g16c outcomes (`:1711-1721`): production delivers after the cap clears in one, and summarises in the other. In the second outcome the clock alert is still delivered. | `g17: rev-2 cap scenarios: production's outcomes unchanged, the clock alert held back and then delivered` **[diff]** (both `capScenario` offsets) |
-| 6 | A saturated cap with other offline alerts in the same minute (worker E seen, alert due beside D's clock alert) | E's alert and every other notice get the same cap decision as without the clock. The clock alert takes no slot. | `g17: the clock alert never takes a cap slot from another notice` **[diff]** |
-| 7 | rev-1(2): query cost | The clock read uses `events_kind`: `EXPLAIN` shows no seq scan on events, on a table seeded with 50k rows of other kinds. The scan never waits for the clock write: with the write queue stalled, scans keep running and production notices still go out. | `g17: the clock read is an index scan on events_kind`; `g17: a stalled write queue does not stall scans` |
-| 8 | rev-1(1): starts from scan times or `presenceSeq` | Not used. A worker with a sighting never qualifies, so the pinned test `:1467` stays as it is. | the existing test, unchanged; `g17: a seen worker never gets a clock alert or record` |
-| 9 | The startup grace and the reconnect window | No clock alert while production's grace suppresses D or D is `reconnecting`. If D connects within the window, there is no alert and no back-online. | `g17: no clock alert within the grace or the reconnect window` **[diff]** |
-| 10 | Production's alert goes out first, or in the same scan | No clock alert (condition 5, checked again in the clock pass). | `g17: production's alert in the same scan pre-empts the clock alert` **[diff]** |
-| 11 | Clock alert first, and the process lives past production's threshold | Production's alert is still delivered: the accepted duplicate (D-b). Back-online: production's only, not the clock's as well. | `g17: production's later alert is still delivered after a clock alert; one back-online` **[diff]** |
-| 12 | Back-online after only the clock alert, including across a restart and while the cap is full | One `online_clock:D:<clock>`, uncharged, offered again until delivered, never repeated after it went out (`lastSent`). | `g17: back-online for a clock alert, once, across a restart` |
-| 13 | The undated work ends (finished, cancelled, or reassigned, which dates it) | D stops qualifying. A pending retry is dropped (`TIMED_KEY`), and there is no further clock alert. | `g17: the clock ends with the undated work` |
-| 14 | An established later start (grace record at P2 after the clock at P1) | The clock alert is due from P1. Production keeps P2. | `g17: a later grace-established start still gets the earlier clock alert` **[diff]** |
-| 15 | Rule off, severity off, no recipients, delivery failed | The same as production for each case. A failed clock alert retries uncharged until its give-up time, and only while it qualifies. | `g17: clock alert under rule/severity toggles and delivery outcomes` |
-| 16 | `rename-actor` | The `offline_clock` actor and `data.actor` are renamed, and the clock follows the new name. | `ts/rename-actor.test.ts`: `renames offline_clock records` |
-| 17 | Dashboard history | The `offline_clock` event reads as text: `<actor>: offline clock started at <time>`. | `ts/dashboard-tickets-admin.test.ts` |
+| 1 | The off arm and the structure | `git diff d0a3987 -- ts/notify.ts` is empty; `ts/notify.ts` has no reference to the clock; with `TICKET_NOTIFY_CLOCK=0`, `ts/notify-clock.ts` is not loaded (a loaded-modules check). | `g17: the notifier is unchanged and the off arm loads no clock code` |
+| 2 | Timing parity (review point 1) | The same scripted scans (several workers, a pending alert, retries, a full cap) run three ways: no clock, a healthy clock, and a clock whose every query hangs and every send hangs. The production notices (key, scan time, text), summaries, `sentTimes`, and each scan's real wall duration (within noise, no scan longer than the no-clock arm's maximum plus a fixed tolerance) are identical in all three. | `g17: production scans are unaffected by a healthy, hung or slow clock` |
+| 3 | A slow read | A clock query that takes longer than 2 s is cancelled by `statement_timeout` and the pass sends nothing. A hung connection fails the 5 s race. The next pass tries again. Production notices as in case 2. | `g17: a slow or hung clock read changes no production notice` |
+| 4 | A slow send | A delivery that never returns fails the 30 s bound. The worker is backed off. Later passes still run (single-flight, 45 s deadline). Production's later scans and sends continue meanwhile. | `g17: a hung clock delivery never delays a production scan or send` |
+| 5 | Retry saturation (review point 2) | Fill the notifier's retry map with 100 failing production notices, then fail 200 clock sends. The production retries are all present and are retried as on `d0a3987`. The clock's `backoff` never exceeds the number of eligible workers, and a `none` outcome changes no production counter. | `g17: clock failures never evict a production retry` |
+| 6 | Log saturation (review point 3) | Seed `notify_log` with 9,999 production rows and run 500 clock attempts. `notify_log` row count and content are unchanged, `recentKeys` returns the same map, and `prune` deletes exactly what it would have. The `events` table gains only `offline_clock`/`offline_clock_sent` rows, capped at 1,000 by the clock's own pruning. | `g17: clock deliveries write nothing to notify_log; its own records are bounded` |
+| 7 | Discovery on a fresh database (review point 4) | A database with only an imported undated ticket for `D` and no `offline_clock` rows: the first pass writes `D`'s clock. A worker with dated work, a pin, a release, usage or a reset is not discovered. | `g17: the first pass discovers a never-connected worker with no prior clock` |
+| 8 | The brief's problem | An undated import for never-seen `D`, a restart every minute, every grace write failing: exactly one `offline_clock` row, and one clock alert on the first pass after clock + 5 min from a process other than the writer. No repeat in later restarts. Production's own notices equal the no-clock arm's (none, as on `d0a3987`). | `g17: restart loop with failing grace records reports a never-connected worker once` |
+| 9 | Same process | The process that wrote the clock sends no clock alert; production alone alerts when it is due. | `g17: the writing process leaves the alert to production` |
+| 10 | Production already alerted | An `offline:D:<t>` row with `ok` in `notify_log` (from an earlier process): the clock writes `offline_clock_sent {how:'covered'}` and sends nothing, and a later process also sends nothing even after `notify_log` is pruned. | `g17: a production alert already delivered covers the clock alert durably` |
+| 11 | Production's alert was summarised away (the rev-2 cap scenario) | Both `capScenario` offsets: production's sends and summary text equal the no-clock arm's. In the case where production's alert is counted in the summary and never delivered, the clock alert is delivered (nothing in `notify_log`). | `g17: rev-2 cap scenarios: production unchanged, the clock alert delivered where production summarised` |
+| 12 | A connect during the pass (review point 5a) | `D` connects (a) before the final re-check, (b) after it but before the send call. (a) no send; (b) the message goes out and is not repeated. In both, `D` is never alerted a second time. | `g17: a worker that connects during the pass is re-checked right before the send` |
+| 13 | Multi-scan recovery (review point 5b) | `D` connects after the clock alert: across 10 passes and 2 restarts, no message of any kind is sent by the clock. With production's alert also delivered, exactly one back-online (production's). | `g17: the clock never sends a back-online, across passes and restarts` |
+| 14 | Delivery failure and `none` | A failed send backs `D` off for 5 min and tries again, up to 6 times per process, and writes no sent record until one succeeds. `none` (no recipients) does the same and affects no counter. | `g17: failed and empty clock sends are retried within bounds` |
+| 15 | Settings | Rule off, `error` severity off, threshold raised, or `settings()` failing: no clock alert. Turned back on: sent once. | `g17: the clock follows the offline rule and the error severity` |
+| 16 | Own limits | 20 eligible workers: at most 3 per pass and 10 per hour. All 20 are eventually alerted and none is dropped or summarised. | `g17: the clock's own rate limits defer, never drop` |
+| 17 | Rename after delivery (review point 5c) | Deliver the clock alert for `D`, stop the broker, run `rename-actor D E`, restart: the clock rows are under `E`, no alert is sent for `E`. A rename before delivery moves the clock and times the alert from the same `since`. | `ts/rename-actor.test.ts`: `renames offline_clock and offline_clock_sent`; `g17: a delivered clock alert stays delivered after a rename` |
+| 18 | End of the undated work | The undated tickets finish, are cancelled or reassigned: `D` stops being a candidate, no alert, and the rows are pruned after 30 days. | `g17: the clock ends with the undated work` |
+| 19 | Dashboard | The two kinds read as text. | `ts/dashboard-tickets-admin.test.ts` |
+| 20 | Rollback | Run `d0a3987`'s `ts/notify.test.ts` and a startup of the old code over a database with clock rows and a populated `notify_log`: no error, identical `recentKeys`. | `g17: d0a3987 runs over a database written by the clock` (in the build's verification, not a unit test) |
 
-All existing tests in `ts/notify.test.ts` must pass unchanged, in particular `:1401`, `:1611-1687` and `:1689-1721`. The
-build ticket must also run the new tests against `d0a3987`'s `notify.ts`: the restart-loop tests (1, 2) must fail there,
-and the **[diff]** baselines must equal `d0a3987`'s output.
+All existing tests must pass unchanged, in particular `ts/notify.test.ts:1401`, `:1611-1687` and `:1689-1721`. The build
+ticket must also run the new tests against `d0a3987`: the restart-loop test (case 8) must fail there.
 
-## 7. Risks of missed or wrongly attributed events, compared with production
+## 8. Risks of missed or wrongly attributed events, compared with production
 
 | Risk | Production (`d0a3987`) | With this design |
 | --- | --- | --- |
-| Missed offline alert for a never-connected worker in a restart loop | Missed whenever no grace record lands (§2.2) | Delivered once the clock lands. Still missed if every clock write fails forever, or if every process dies before its first scan. In both cases no durable record exists, so nothing could do better. |
-| A production alert suppressed, delayed or summarised away | n/a | None. The clock code only adds deliveries and never charges the cap (§5.5, cases 5 and 6). |
-| Age overstated, or the alert attributed to the wrong outage | n/a | The clock is a lower bound (§5.2). Eligibility is limited to never-seen workers with imported undated work, which cannot come back once it ends (§2.3). A stale record can therefore never apply to a later outage. A renamed worker keeps its clock, and a new worker taking the old name has no undated work. |
-| Duplicate alerts | One per period, plus production's own restart cases | At most one clock alert plus production's own alert per outage (case 11), and one back-online. |
-| Messages beyond `max_per_minute` | Never | Up to one clock alert or clock back-online per affected worker and outage, only in a minute that already has room at the check. It is never sent while the cap is full, but it does not count toward the limit (D-a). |
-| Scan blocked | The grace write is awaited (`:801`) | Unchanged. The clock write is not awaited, and its read is indexed and failure-isolated. |
-| Wrong start for dated work after an assignment-query failure in the first scan | The grace record freezes the process start, which is later than the assignment, so the alert is delayed. Pre-existing. | Unchanged, and outside this scope: the clock covers only undated work. Listed for the owner. |
-| Shelved case (b) | Present | Unchanged (§9) |
+| Missed offline alert for a never-connected worker in a restart loop | Missed whenever no grace record lands (§2.2) | Delivered once, once the clock lands, from the first observation. Still missed if every clock write fails for good, or every process dies before its first pass. No design could do better. |
+| A production alert suppressed, delayed, evicted or summarised away | n/a | None by construction: no change to `ts/notify.ts`, no shared state, no shared await (§6). |
+| Production's dedup history evicted | n/a | None. The clock writes nothing to `notify_log` (§5.6). |
+| Age overstated or wrongly attributed | n/a | The clock is a lower bound: the real outage is at least as old as the clock (§2.3). Eligibility is limited to workers with no pin, release, usage or reset and undated work, which cannot reappear once it ends. A renamed worker keeps its clock (§5.8). |
+| False "never connected" for a seen worker | n/a | Possible only if a worker was seen without any of the recorded traces (§5.3). The text then overstates "never connected" but the outage is still real. Production's `sighting` stays authoritative for its own alert. |
+| Duplicate alerts | One per period | At most one clock alert plus production's own alert per outage (D-b), and one back-online (production's). |
+| Messages beyond `max_per_minute` | Never | Up to 3 clock messages per 30 s pass and 10 per hour, outside the production cap and never charged to it (D-a). |
+| A clock delivery lost to a crash | n/a | A crash between send and record causes a duplicate, not a loss (§5.6). |
+| Scan blocked | The grace write is awaited (`ts/notify.ts:801`) | Unchanged. The clock is not awaited by any scan (§6). |
+| Dated work after an assignment-query failure in the first scan | The grace record freezes the process start, so the alert is late. Pre-existing. | Unchanged and out of scope: the clock covers only undated work. Listed for the owner. |
+| Shelved case (b) | Present | Unchanged (§10). |
 
-## 8. Owner decisions for the review
+## 9. Owner decisions for the review
 
-- **D-a: the clock alert is cap-checked but uncharged (recommended).** The alternative is to charge it like any notice.
-  That reads "through the cap" more literally, but it moves a slot earlier, and a saturated minute can then summarise
-  away another notice that production delivers. That breaks the owner's rule, so charging is not recommended.
-- **D-b: keep production's later alert after a clock alert (recommended).** The alternative is to suppress it. That
-  avoids the duplicate, but suppresses an alert that production delivers.
-- **D-c: no migration.** Option 3 needs none. Option 1 would need one (an index), and option 2's backfill would too.
+- **D-a: the clock has its own cap and its own handled records, outside the production cap and handled-key path
+  (recommended).** The owner's rule asked for the production path. Sharing it is what caused rev-2 and the three HIGH findings
+  of g17-t3-rev-1, so the isolated design cannot use it. Decide whether this deviation is accepted.
+- **D-b: keep production's later alert after a clock alert (recommended).** Suppressing it would suppress an alert that
+  production delivers.
+- **D-c: no migration.** The design needs none.
+- **D-d: two additive edits to production files** (`ts/telegram.ts`, `ts/broker.ts`; §5.9). Without them, shelve the item.
+- **D-e: no clock back-online** (§5.7).
 
-## 9. Shelved case (b)
+## 10. Shelved case (b)
 
-**Not covered. D3 keeps it shelved.** Case (b) and its related LOW concern workers **with** a sighting whose presence
-writes overlap a reconnect and a second disconnect (`docs/design/g13-notifier-edges.md`). They need a change to
-`ts/core.ts`. This design touches only never-seen workers with undated work, and it reads neither `presenceSeq` nor
-`last_seen` for them. The existing tests for those paths stay as they are.
+**Not covered. D3 keeps it shelved.** Case (b) and its related LOW concern workers **with** a sighting whose presence writes
+overlap a reconnect and a second disconnect (`docs/design/g13-notifier-edges.md`). They need a change to `ts/core.ts`. This
+design reads and changes none of that: it covers only workers that were never seen, and it reads neither `presenceSeq` nor
+`last_seen`.
 
-## 10. Ticket split and tiers for the build
+## 11. Recommendation, and the ticket split if built
+
+**Recommendation: shelve it.** Keep this document as the ready design.
+
+- **The isolation is achievable:** a separate watcher with its own loop, connection, bounds, retry store and records leaves
+  `ts/notify.ts` unchanged and shares no awaited resource with production (§6).
+- **The case is very rare.** It needs imported undated pending tickets (§2.3, only from the SQLite import), a worker that has
+  never connected since, and a broker that restarts more often than every 5 minutes with no grace record landing. The import
+  happened once, and after any worker's first connection the problem cannot occur for it.
+- **The cost is not small for such a case:** a new component, a new event pair, a new Telegram send method, a dedicated
+  database connection, extra duplicates (D-b) and two additive edits to production files (D-d), plus a rollback surface.
+- **When to build instead:** if a real deployment has such a worker and a restart loop (or the owner wants the guarantee), build
+  as below. If the owner forbids any edit to production files, shelve for good.
+
+If built:
 
 | Ticket | Paths | Tier | Worker kind |
 | --- | --- | --- | --- |
-| **T1:** clock record (write, read), eligibility query, clock alert, uncharged `send()` path, clock pass, clock back-online; tests 1-15 with the [diff] harness | `ts/notify.ts`, `ts/notify.test.ts` | M | Claude worker (built the Goal 16 notifier attempts and the g16c pins) |
-| **T2:** dashboard text and filter for `offline_clock`; rename-actor test | `dashboard/tickets-admin.js`, `dashboard/app.js`, `dashboard/index.html`, `ts/dashboard-tickets-admin.test.ts`, `ts/rename-actor.test.ts` | S | any |
-| **T3:** integration and runbook note (no migration; rollback as in §5.6; how to read an `offline_clock` alert) | `deploy/` docs | S | any |
+| **T1:** `ClockWatch` (records, discovery, eligibility, pass, own limits and retry store, pruning) and its tests, cases 1-16 and 18 | `ts/notify-clock.ts`, `ts/notify-clock.test.ts` | M | Claude worker |
+| **T2:** `sendNoticeUnlogged` and the `broker.ts` wiring behind `TICKET_NOTIFY_CLOCK`; tests that `sendNotice`, `recentKeys` and `prune` are unchanged and that no `notify_log` row is written | `ts/telegram.ts`, `ts/broker.ts`, `ts/telegram.test.ts` | S | Claude worker |
+| **T3:** dashboard text and filter; rename-actor test (cases 17 and 19) | `dashboard/tickets-admin.js`, `dashboard/app.js`, `dashboard/index.html`, `ts/dashboard-tickets-admin.test.ts`, `ts/rename-actor.test.ts` | S | any |
+| **T4:** integration, rollback check (case 20) and a runbook note | `deploy/` docs | S | any |
 
-T1 lands first. T2 and T3 can run in parallel after it. T1's review should rerun the [diff] tests against `d0a3987`'s
-`notify.ts`.
+T1 and T2 can run in parallel (T2 only needs the method's signature). T3 and T4 follow. Each build ticket's review checks that
+`git diff d0a3987 -- ts/notify.ts` stays empty.
 
-## 11. Verification of this document
+## 12. Verification of this document
 
-- The repository at `d0a3987` was read: `ts/notify.ts`, `ts/notify.test.ts`, `ts/db.ts`, `ts/core.ts`,
-  `ts/migrate-sqlite.ts`, `ts/telegram.ts`, `ts/broker.ts`, `ts/rename-actor.ts` and the dashboard files cited. So were
-  the `54532a5` and `213d62f` diffs.
-- The baseline `bun test ts/notify.test.ts` on `d0a3987` with the test database: 84 pass, 0 fail.
+- The repository at `d0a3987` was read: `ts/notify.ts`, `ts/notify.test.ts`, `ts/db.ts`, `ts/core.ts`, `ts/migrate-sqlite.ts`,
+  `ts/telegram.ts`, `ts/broker.ts`, `ts/rename-actor.ts` and the dashboard files cited, and the `54532a5` and `213d62f` diffs.
+- The baseline `bun test ts/notify.test.ts` on `d0a3987` with the test database: 84 pass, 0 fail (from the first version of
+  this task; the revision changed no code).
 - No external sources were used.
-- The proposed tests, the clock read's plan and the clock alert's behaviour have **not** been built or run.
+- The proposed tests, the clock's queries and plans, and the clock alert's behaviour have **not** been built or run. Open
+  points for the build: that no consumer needs the clock's rows on the event bus (§5.2), and that the queries' plans use the
+  indexes named in §5.3.
