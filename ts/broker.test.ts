@@ -1723,6 +1723,11 @@ test("body limits accept fully escaped long results and chat on MCP, /v1 and the
     const id = `body-limit-${worker}`;
     await tool("A", "assign_task", { id, worker, body: "Check the report" });
     expect(await send("claim_task", { id })).toMatchObject({ claimed_now: true });
+    // Goal 19: the coordinator's message_ticket on /v1 takes the long-text limit, as reply does.
+    const steer = await fetch(base + "/v1/tools/message_ticket", { method: "POST", headers: headers("A"),
+      body: escapedJson({ ticket_id: id, body: long }) });
+    expect(steer.status).toBe(200);
+    expect(await steer.json()).toMatchObject({ ticket_id: id, worker });
     expect(await send("finish_task", { id, status: "done", result: long })).toMatchObject({ result: long });
     expect(await send("reply", { ticket_id: id, body: long })).toMatchObject({ id: expect.any(Number) });
   }
