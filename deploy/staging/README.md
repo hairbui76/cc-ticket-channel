@@ -156,8 +156,18 @@ Goal 14 wraps the Codex App Server and agy in a pid namespace
 The automated tests use fakes, so the operator runs the real binaries once inside the exact wrapper, as
 `ubuntu`, with the real logins. Each command speaks JSON-RPC on stdio; type or pipe the lines, never
 paste a token. The requests below are the ones the adapters send (`ts/codex-app-server.ts`,
-`ts/gemini-worker.ts`). They have not been seen against the real binaries yet: the Goal 14 integration
-could not reach either binary from its sandbox, so record the exact replies you get.
+`ts/gemini-worker.ts`).
+
+**VERIFIED** against the real binaries on 2026-12-05 (worker1, as `ubuntu`, real logins, this exact
+wrapper): codex-cli 0.173 `app-server` answered `initialize` (with `experimentalApi`) with a result
+carrying `codexHome`, `platformFamily`, `platformOs`, `userAgent`; after `initialized`, `thread/start`
+with `{ephemeral:true}` returned a thread id (notifications seen: `thread/started`,
+`mcpServer/startupStatus/updated`, `account/updated`, `remoteControl/status/changed`). `agy acp`
+`initialize` returned `protocolVersion` 1 and `agentCapabilities.loadSession` true (also `load_session`,
+`promptCapabilities`, `sessionCapabilities` with resume/close/load/list). Canaries: a `setsid sleep`
+beside codex and one beside agy were both gone after the wrapper ended, the uncontained control survived
+(then was removed), and no bwrap was left behind. Re-run this only after upgrading either binary;
+compare the replies with the keys above.
 
 ```sh
 W="setpriv --pdeathsig KILL -- /usr/bin/bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc --"

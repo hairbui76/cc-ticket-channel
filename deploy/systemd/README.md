@@ -526,8 +526,11 @@ The rollout is staged by the operator (op 303):
 3. **The real binaries in the wrapper** (the operator, as `ubuntu`, with the real logins): Codex
    `initialize` and `thread/start`, agy ACP `initialize`, each through the exact wrapper argv, and the
    canary next to each binary: [deploy/staging/README.md](../staging/README.md#session-containment-real-binary-check).
-   The integration run could not do this part (neither binary was reachable from its sandbox), so this is
-   the first run of the real binaries inside the wrapper.
+   **Done (2026-12-05, before the deploy):** the operator ran it on worker1 as `ubuntu` with the real
+   logins and the exact wrapper: codex-cli 0.173 and agy both answered, and both canaries were gone after
+   the wrapper ended. The unit-level checks at deploy stay (steps 2 and 4: the `Session containment: on`
+   log, the process tree, the Stop/timeout ticket with `ps`). Repeat this step only after upgrading
+   either binary.
 4. **One no-op post-check ticket on each restarted worker** (`worker1-codex`, `worker1-gemini`), for
    example: "Run `setsid sleep 300 </dev/null >/dev/null 2>&1 &` in the shell, then wait in the
    foreground for about 3 minutes (`sleep 180`), then reply done."

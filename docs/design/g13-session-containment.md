@@ -6,6 +6,8 @@ Status: built (Goal 14).
 - The wrapper is `setpriv --pdeathsig KILL -- bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc -- <agent argv>`
   (`ts/session-pidns.ts`). bwrap does not replace `setpriv`: setpriv stays outermost, so the worker's death
   kills bwrap, and `--die-with-parent` with the namespace init then takes the rest.
+- The real binaries were verified inside this wrapper on 2026-12-05 (codex-cli 0.173 app-server
+  `initialize` + `thread/start`, agy acp `initialize`; canaries gone), see deploy/staging/README.md.
 - The preflight proves a new pid namespace: the probe's own pid is small (a namespace init's child) and
   `/proc/self/ns/pid` differs from the worker's. Readiness comes from the detached canary (a `setsid` sleep
   that holds a pipe open), which must be gone shortly after the wrapper exits. A "bwrap" that runs the command
