@@ -1,6 +1,9 @@
 // A fake `codex app-server --listen stdio://` for worker tests. It logs every request to
 // $FAKE_CODEX_LOG and acts on the ticket body:
 //   quick  - answers at once
+//   timeout-report - emits progress text followed by a waiting stub and blank text
+//   rejectsteer - rejects turn/steer; die-on-interrupt exits when interrupted
+//   slow-interrupt - delays completion on interrupt so an operator stop can race it
 //   hold   - keeps the turn running until turn/steer with "finish" or turn/interrupt
 //   big    - answers and reports 90% of the context window used
 //   die    - exits while the turn runs
@@ -9,6 +12,9 @@
 //   earlytool   - sends the tool call before answering turn/start
 //   failstart   - turn/start returns a JSON-RPC error
 //   racecomplete - turn/interrupt completes the turn normally first, then fails as "no active turn"
+//   raceblocked  - same race with a BLOCKED: answer; raceempty completes without an answer
+//   racecomplete-exit - completes normally, then exits before answering turn/interrupt
+//   race-steer-error - completes the turn before rejecting the warning steer
 //   hangsteer   - turn/steer is never answered
 //   ratelimit   - sends a sparse account/rateLimits/updated (primary 77%, nothing else) and answers
 //   nocredits   - the turn fails: "Your workspace is out of credits. Add credits to continue."
@@ -281,20 +287,32 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     else begin();
   } else if (method === "turn/steer") {
     if (running?.body.includes("hangsteer")) continue;
+    if (running?.body.includes("rejectsteer")) { fail("steer refused\nfor testing"); continue; }
     if (!running || params.expectedTurnId !== running.id || params.threadId !== thread) { fail("no active turn"); continue; }
+    if (running.body.includes("race-steer-error")) {
+      complete("completed", `Done ${running.ticket}`);
+      fail("steer rejected after completion");
+      continue;
+    }
     reply({ turnId: running.id });
     if (params.input[0].text.includes("finish")) complete("completed", `Finished after steer: ${params.input[0].text}`);
   } else if (method === "turn/interrupt") {
     if (!running || params.turnId !== running.id || params.threadId !== running.threadId) { fail("no active turn"); continue; }
     if (replayMcp && running.body.includes("loststart")) await relayAsk("Old question during interrupt");
     if (resumeTurn === "unconfirmed" && running.body.includes("loststart")) { reply({}); continue; }
-    if (running?.body.includes("racecomplete")) {
-      complete("completed", `Done ${running.ticket}`);
+    if (running.body.includes("die-on-interrupt")) process.exit(3);
+    const race = /\brace(complete|blocked|empty)\b/.exec(running.body)?.[1];
+    if (race) {
+      const answer = race === "blocked" ? "BLOCKED: missing input" : race === "complete" ? `Done ${running.ticket}` : undefined;
+      const exits = running.body.includes("racecomplete-exit");
+      complete("completed", answer);
+      if (exits) process.exit(3);
       fail("no active turn to interrupt");
       continue;
     }
     reply({});
-    complete("interrupted");
+    if (running.body.includes("slow-interrupt")) setTimeout(() => complete("interrupted"), 600);
+    else complete("interrupted");
   } else if (method === "thread/compact/start") {
     reply({});
     const compact = `compact-${++turns}-${run}`;
@@ -434,7 +452,15 @@ function after(body: string) {
     return failTurn(`Out of credits for key sk-live-ABCDEFGH12345678 (Authorization: Bearer abc.def.ghi) `
       + `with ${process.env.FAKE_CODEX_SECRET}\nsecond line ${"x".repeat(400)}`, null);
   }
-  if (body.includes("die")) process.exit(3);
+  if (body.includes("die") && !body.includes("die-on-interrupt")) process.exit(3);
+  if (body.includes("timeout-report")) {
+    const messages = ["Earlier progress", "Pushed the working branch.", "Waiting on tests...", "Working...", "  "];
+    if (body.includes("timeout-report-short-stub")) messages.push("Waiting on tests.");
+    for (const text of messages) {
+      send({ method: "item/completed", params: { threadId: thread, turnId: running.id,
+        item: { type: "agentMessage", phase: "commentary", text } } });
+    }
+  }
   if (body.includes("big")) {
     send({ method: "thread/tokenUsage/updated", params: { threadId: thread, turnId: running.id, tokenUsage: {
       last: { totalTokens: 90_000, inputTokens: 85_000, outputTokens: 5_000, cachedInputTokens: 0, reasoningOutputTokens: 0 },

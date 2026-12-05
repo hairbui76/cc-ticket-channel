@@ -19,7 +19,7 @@ type Process = ChildProcessByStdio<Writable, Readable, null>;
  * turn itself failed; `completed` is true when the turn ran to the end (even with a BLOCKED: answer).
  */
 export type Outcome = {
-  status: "done" | "failed"; result: string; interrupted?: boolean; completed?: boolean;
+  status: "done" | "failed"; result: string; interrupted?: boolean; completed?: boolean; timedOut?: boolean;
   failure?: { message: string; codexErrorInfo: unknown };
   /** The model and effort the turn ran with (its selection at turn/start). */
   ran?: ModelSelection;
@@ -96,14 +96,36 @@ type Pending = { method: string; resolve: (value: RpcMessage) => void; reject: (
 class RpcTimeout extends Error {}
 type Turn = {
   answer: string;
+  lastReport?: string;
   tokens?: { start: CodexTokenTotals; end: CodexTokenTotals };
   completed?: RpcMessage;
   done?: () => void;
 };
 
+type TurnStop = {
+  signal: AbortSignal;
+  onInterruptError: (error: unknown) => void;
+  onTimeout?: () => void;
+  /** Shared across attempts if a continuation falls back to a fresh turn. */
+  ticketTimeout?: { warned: boolean; lastReport?: string };
+};
+
+export function softTimeoutDelayMs(seconds: number): number {
+  return (seconds >= 600 ? seconds - 300 : seconds * 0.7) * 1000;
+}
+
+// Match Claude's short holding-message rule. Codex also emits bare "Working" commentary.
+const REPORT_STUB = /^(?:(?:still |now |i'?m |i am )?(?:waiting|standing by|will report|i'?ll report|checking back)\b|done\.?$|working[.!…]*$)/i;
+const SOFT_TIMEOUT_WARNING = "MASTER: time is almost up (about 5 minutes left). If your ticket edits files, commit and push your wip branch; then send your final report now, with a 'left for follow-up' list.";
+
 const DEVELOPER_INSTRUCTIONS = "Handle each broker ticket in the assigned workspace. "
   + "Answer idle operator chat as conversation. Keep changes scoped to the current ticket. If blocked or clarification is needed, "
-  + "start your final answer with BLOCKED: and explain why. Report changes and verification in your final answer. "
+  + "start your final answer with BLOCKED: and explain why. Report changes and verification in your final answer.\n\n"
+  + "Test budget: while iterating run only the affected tests by name; run the affected files once after the final edit; "
+  + "no repeat-run proofs; a flake gets one re-run of that test and is reported. Run the full suite only when the ticket says so, "
+  + "as `bun run test:full --shards 8` in the background. Self-review with a cheap subagent in the background during your final test run "
+  + "unless the ticket says otherwise. Respect the ticket's time box: push your wip branch at the first working state and before the final report; "
+  + "at 70% of the box stop adding scope and report with a 'left for follow-up' list. Skip what the ticket says to skip.\n\n"
   + "Input that arrives during a turn comes from the authenticated human operator: act on it within the ticket "
   + "and your normal permissions. " + SELF_REVIEW_POLICY + " " + FILES_POLICY;
 /** Compact before the next ticket once the last request used this share of the context window. */
@@ -143,7 +165,9 @@ function catalogEntries(data: unknown[]): CatalogEntry[] {
 }
 
 /** The App Server process ended. The worker exits instead of starting another session. */
-export class AppServerExited extends Error {}
+export class AppServerExited extends Error {
+  constructor(message: string, readonly ticketResult?: string) { super(message); }
+}
 /** A continuation must use a fresh thread because the previous turn may still own this one. */
 export class ContinuationActiveTurn extends Error {
   constructor(readonly turnId?: string) { super("active turn"); }
@@ -706,8 +730,12 @@ export class CodexSession {
     if (params.threadId !== this.thread || !this.thread) return;
     if (method === "item/completed" && typeof params.turnId === "string") {
       const item = params.item;
-      if (isObject(item) && item.type === "agentMessage" && item.phase !== "commentary" && typeof item.text === "string") {
-        this.turn(params.turnId).answer = item.text;
+      if (isObject(item) && item.type === "agentMessage" && typeof item.text === "string") {
+        const turn = this.turn(params.turnId);
+        if (item.phase !== "commentary") turn.answer = item.text;
+        const text = sanitizeResultText(item.text).trim();
+        const stub = REPORT_STUB.test(text) && Array.from(text).length <= 200;
+        if (!turn.completed && text && !stub) turn.lastReport = text;
       }
     } else if (method === "turn/started" && isObject(params.turn) && typeof params.turn.id === "string") {
       this.runningTurns.set(this.thread, params.turn.id);
@@ -881,19 +909,39 @@ export class CodexSession {
   }
 
   /** Wait for completion, interrupt on stop or timeout, and tear down an unresponsive server. */
-  async finishTurn(seconds: number, stop?: { signal: AbortSignal; onInterruptError: (error: unknown) => void; onTimeout?: () => void }): Promise<Outcome> {
+  async finishTurn(seconds: number, stop?: TurnStop): Promise<Outcome> {
     const active = this.active;
     if (!active) throw new Error("No turn is running");
     return { ...await this.endTurn(seconds, stop), ran: active.selection };
   }
 
-  private async endTurn(seconds: number, stop?: { signal: AbortSignal; onInterruptError: (error: unknown) => void; onTimeout?: () => void }): Promise<Outcome> {
+  private async endTurn(seconds: number, stop?: TurnStop): Promise<Outcome> {
     const active = this.active;
     if (!active) throw new Error("No turn is running");
-    const { turnId } = active;
+    const { turnId, ticket } = active;
+    const deadline = performance.now() + seconds * 1000;
+    const ticketTimeout = stop?.ticketTimeout ?? { warned: false };
+    const completion = this.waitFor(turnId, seconds * 1000, stop?.signal);
+    const warningTimer = ticket === null || ticketTimeout.warned ? undefined : setTimeout(() => {
+      if (this.active !== active || this.turns.get(turnId)?.completed || this.dead || this.closing
+          || stop?.signal.aborted || performance.now() >= deadline) return;
+      ticketTimeout.warned = true;
+      this.log(`Sending soft timeout warning for ticket ${ticket} (turn ${turnId})`);
+      void this.steer(SOFT_TIMEOUT_WARNING).catch(error => {
+        const reason = errorText(error).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").slice(0, 200);
+        this.log(`Could not send soft timeout warning for ticket ${ticket} (turn ${turnId}): ${reason}`);
+      });
+    }, softTimeoutDelayMs(seconds));
     let timedOut = false;
+    const timeoutResult = (note: string) => {
+      const report = ticket === null ? undefined : this.turns.get(turnId)?.lastReport ?? ticketTimeout.lastReport;
+      return `Codex timed out after ${seconds} seconds; ${note}`
+        + (report ? ` Last report from the session:\n\n${report}` : "");
+    };
     try {
-      if (!await this.waitFor(turnId, seconds * 1000, stop?.signal)) {
+      const finished = await completion;
+      clearTimeout(warningTimer);
+      if (!finished) {
         if (this.dead) throw this.dead;
         timedOut = !stop?.signal.aborted;
         if (timedOut) {
@@ -901,7 +949,13 @@ export class CodexSession {
         }
         try { await this.interrupt(); }
         catch (error) {
-          if (error instanceof AppServerExited) throw error;
+          if (error instanceof AppServerExited) {
+            const turn = this.turns.get(turnId);
+            // A confirmed reply survives disconnecting while the interrupt RPC is still pending.
+            if (!timedOut || ticket === null || turn?.completed?.status !== "completed" || !sanitizeResultText(turn.answer).trim()) {
+              throw error;
+            }
+          }
           if (timedOut) this.log(`Interrupt after timeout failed: ${error instanceof Error ? error.message : "request failed"}`);
           else if (!this.turns.get(turnId)?.completed) stop?.onInterruptError(error);
         }
@@ -920,10 +974,22 @@ export class CodexSession {
           this.onTokens?.({ ...counts, key: `${this.thread}:${turnId}`, at: new Date().toISOString(), model, ticket_id: active.ticket });
         } catch { /* reporting must not affect tickets */ }
       }
+      // A valid final response still wins if it arrives before the interrupt takes effect.
+      if (completed.status === "completed") {
+        const answer = sanitizeResultText(turn.answer).trimStart();
+        if (answer) {
+          return { status: answer.startsWith("BLOCKED:") ? "failed" : "done", completed: true, result: turn.answer };
+        }
+      }
+      if (timedOut && (ticket !== null || completed.status === "interrupted")) {
+        const wasInterrupted = completed.status === "interrupted";
+        const note = wasInterrupted ? `turn ${turnId} was interrupted.`
+          : `turn ${turnId} ended without a confirmed final response (${completed.status}).`;
+        return { status: "failed", interrupted: wasInterrupted, timedOut: true, completed: completed.status === "completed",
+          result: timeoutResult(`${note} Inspect the workspace before retrying.`) };
+      }
       if (completed.status === "interrupted") {
-        return { status: "failed", interrupted: true, result: timedOut
-          ? `Codex timed out after ${seconds} seconds; turn ${turnId} was interrupted. Inspect the workspace before retrying.`
-          : `Codex turn ${turnId} in thread ${this.thread} was interrupted.` };
+        return { status: "failed", interrupted: true, result: `Codex turn ${turnId} in thread ${this.thread} was interrupted.` };
       }
       if (completed.status !== "completed") {
         const error = isObject(completed.error) && typeof completed.error.message === "string" ? completed.error.message : undefined;
@@ -931,14 +997,18 @@ export class CodexSession {
           ...(error !== undefined && isObject(completed.error)
             ? { failure: { message: error, codexErrorInfo: completed.error.codexErrorInfo ?? null } } : {}) };
       }
-      const answer = sanitizeResultText(turn.answer);
-      if (!answer.trim()) {
-        return { status: "failed", completed: true, result: `Codex completed turn ${turnId} in thread ${this.thread} without a final response.` };
+      return { status: "failed", completed: true, result: `Codex completed turn ${turnId} in thread ${this.thread} without a final response.` };
+    } catch (error) {
+      if (timedOut && ticket !== null && error instanceof AppServerExited) {
+        throw new AppServerExited(error.message, timeoutResult(
+          `${error.message} while interrupting turn ${turnId}. The worker stopped and does not respawn it; inspect the workspace before retrying.`));
       }
-      return { status: answer.trimStart().startsWith("BLOCKED:") ? "failed" : "done", completed: true, result: turn.answer };
+      throw error;
     } finally {
       if ((timedOut || stop?.signal.aborted) && !this.closing) await this.tree.cleanDescendants(PROCESS_TERM_GRACE);
       this.active = undefined;
+      const report = this.turns.get(turnId)?.lastReport;
+      if (report) ticketTimeout.lastReport = report;
       this.turns.delete(turnId);
       if (this.parkedThread?.id === this.thread) {
         this.parkedThread.tokens = this.threadTokens;
