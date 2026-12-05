@@ -286,7 +286,7 @@ function contextLengthError(message: string, info?: unknown) {
     || /context(?:_|[ -])(?:window|length)(?:_|[ -])(?:is |was )?(?:exceed|limit|full|too long)|exceed[s]? (?:the |its |your )?(?:maximum |model.s )?context (?:window|length)/i.test(message);
 }
 
-/** A claimed ticket. Operator steers wait in `steers` until its turn starts; `stop` skips or interrupts it. */
+/** A claimed ticket. Steers wait in `steers` until its turn starts; `stop` skips or interrupts it. */
 type Job = { sessionRecord?: Promise<void>; continuation?: ContinuationReport; id: string; stop: boolean; started: boolean; steers: string[]; stopRequest: AbortController; ended?: SessionEnd };
 type SessionEnd = "reset" | "pinned";
 
@@ -433,7 +433,8 @@ class Worker {
   /** Called with every turn's outcome, for the usage reporter's blocked state. */
   onOutcome?: (outcome: Outcome) => void;
 
-  constructor(private options: Options, private session: CodexSession, external: AbortSignal, private ask?: AskHub) {
+  constructor(private options: Options, private session: CodexSession, external: AbortSignal,
+              private coordinator: string | undefined, private ask?: AskHub) {
     if (ask) ask.link = { askMaster: payload => this.operation("ask_master", payload, true, askRefusal),
       delivered: payload => this.operation("question_delivered", payload), inject: (ticket, text) => this.lateAnswer(ticket, text) };
     this.tokens = new TokenQueue({
@@ -854,7 +855,7 @@ class Worker {
     }
   }
 
-  /** Steers one operator message into the job's running turn and confirms. */
+  /** Steers one message into the job's running turn and confirms. */
   private async steer(job: Job, body: string) {
     let answer: string;
     try {
@@ -950,7 +951,7 @@ class Worker {
     });
   }
 
-  private consumeOperator(event: Record<string, unknown>) {
+  private consumeControl(event: Record<string, unknown>) {
     const messageId = typeof event.message_id === "number" || typeof event.message_id === "string" ? String(event.message_id) : undefined;
     if (messageId) {
       if (this.seenMessages.has(messageId)) return;
@@ -958,12 +959,14 @@ class Worker {
       if (this.seenMessages.size > 1024) this.seenMessages.delete(this.seenMessages.values().next().value!);
     }
     if (event.kind === "message") {
-      // Only operator chat is acted on; the worker's own replies and notes never trigger an answer.
-      if (event.peer !== this.options.actor || event.sender !== "operator" || event.note === true
+      const source = event.sender === "operator" ? "Operator"
+        : this.coordinator && event.sender === this.coordinator ? "Coordinator" : undefined;
+      if (event.peer !== this.options.actor || !source || event.note === true
           || typeof event.body !== "string" || !messageId) return;
       const ticket = typeof event.ticket_id === "string" && ticketId.test(event.ticket_id) ? event.ticket_id : undefined;
-      const body = event.body;
-      report(`Operator message ${messageId}${ticket ? ` about ticket ${ticket}` : ""}`);
+      if (!ticket && (source === "Coordinator" || event.ticket_id != null)) return;
+      const body = source === "Coordinator" ? `Message from the coordinator about ticket ${ticket}:\n\n${event.body}` : event.body;
+      report(`${source} message ${messageId}${ticket ? ` about ticket ${ticket}` : ""}`);
       this.serialize(() => this.onMessage(body, ticket));
     } else if (typeof event.ticket_id === "string" && ticketId.test(event.ticket_id)) {
       const ticket = event.ticket_id;
@@ -991,7 +994,7 @@ class Worker {
       return;
     }
     if (event.kind === "message" || event.kind === "stop") {
-      this.consumeOperator(event);
+      this.consumeControl(event);
       return;
     }
     if (event.worker !== this.options.actor || typeof event.id !== "string"
@@ -1010,6 +1013,8 @@ class Worker {
   }
 
   private async connect(): Promise<void> {
+    // A worker can start while the broker is down. Retry discovery before accepting events.
+    this.coordinator ??= await checkWorkerRole(this.options, this.signal);
     const key = await this.options.credential.get();
     this.signal.throwIfAborted();
     const url = new URL("v1/events", this.options.broker);
@@ -1213,7 +1218,7 @@ class Worker {
  * asked, the worker starts anyway (the broker still keeps coordinator and worker tools apart).
  */
 async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "socket" | "credential">, signal: AbortSignal) {
-  let coordinator = DEFAULT_COORDINATOR;
+  let coordinator: string | undefined;
   let role: unknown;
   try {
     const key = await options.credential.get();
@@ -1224,22 +1229,27 @@ async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "sock
     });
     if (response.ok) {
       const data: unknown = await response.json();
-      if (isObject(data) && typeof data.coordinator === "string") ({ coordinator, role } = data);
+      if (isObject(data)) {
+        role = data.role;
+        if (typeof data.coordinator === "string" && actorId.test(data.coordinator)) coordinator = data.coordinator;
+      }
     } else {
       await response.body?.cancel();
       if (response.status !== 404) {
         report(`Could not check this worker's role (broker returned HTTP ${response.status}); starting anyway.`);
         return;
       }
+      coordinator = DEFAULT_COORDINATOR;
     }
   } catch {
     signal.throwIfAborted();
     report("Could not reach the broker to check this worker's role; starting anyway.");
     return;
   }
-  if (role === "coordinator" || options.actor === coordinator) {
+  if (role === "coordinator" || options.actor === (coordinator ?? DEFAULT_COORDINATOR)) {
     throw new Error(`${options.actor} is the broker's coordinator; a Codex worker must run as a worker`);
   }
+  return coordinator;
 }
 
 /**
@@ -1270,13 +1280,13 @@ try {
     let session: CodexSession | undefined;
     const ask = new AskHub(options);
     try {
-      await checkWorkerRole(options, abort.signal);
+      const coordinator = await checkWorkerRole(options, abort.signal);
       session = await CodexSession.start({ command: options.codex, cwd: options.cwd, threadFile: options.threadFile, log: report,
         reuseThread: options.reuseThread, rpcTimeout: options.rpcTimeout, sandbox: options.sandbox,
         signal: abort.signal, tools: ask.tools, containment: options.containment, bwrap: options.bwrap });
       report(`ask_master path: ${session.askPath}`);
       const running = session;
-      const worker = new Worker(options, session, abort.signal, ask);
+      const worker = new Worker(options, session, abort.signal, coordinator, ask);
       worker.startNotice = containmentWarning(options.containment, options.actor, "Codex");
       // Usage reporting shares the App Server session and never affects ticket handling.
       const usage = new UsageReporter(running, { post: body => worker.postUsage(body), log: report,

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CodexSession, softTimeoutDelayMs } from "./codex-app-server";
+import { CodexSession, isReportStub, softTimeoutDelayMs } from "./codex-app-server";
 import { FakeBroker } from "./testing/fake-broker";
 
 const warning = "MASTER: time is almost up (about 5 minutes left). If your ticket edits files, commit and push your wip branch; then send your final report now, with a 'left for follow-up' list.";
@@ -119,6 +119,18 @@ test("a short waiting stub with a period does not overwrite the timeout report",
       status: "failed", result: expect.stringContaining(`Last report from the session:\n\n${report}`),
     });
   });
+});
+
+test.each([
+  ["Waiting caused duplicate charges. Fixed and verified.", false],
+  ["I'm waiting on tests.", true],
+  ["I'm waiting on tests. I fixed the bug.", false],
+  ["Waiting on tests: the fix is in.", false],
+  ["Waiting on tests; the fix is in.", false],
+  ["Waiting " + "x".repeat(72), true],
+  ["Waiting " + "x".repeat(73), false],
+] as const)("classifies the Codex timeout message %s", (message, stub) => {
+  expect(isReportStub(message)).toBe(stub);
 });
 
 test("a warning steer rejected after completion only logs the error", async () => {

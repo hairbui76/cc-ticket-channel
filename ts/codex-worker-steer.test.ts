@@ -144,6 +144,31 @@ describe("codex worker", () => {
     expect(finished.body).toEqual({ id: "t1", status: "done", result: "Finished after steer: finish now", model: "base-model", effort: "low" });
   }, 30000);
 
+  test("labels steering from the broker's coordinator and ignores other senders", async () => {
+    const { broker, requests, start, until } = setup();
+    Object.defineProperty(broker, "me", { get: () => broker.meCalls.length === 1
+      ? { status: 503, json: {} } : { json: { actor: "B", coordinator: "lead", role: "worker" } } });
+    const { partial } = start();
+    await broker.connected();
+    expect(broker.meCalls).toHaveLength(2);
+    broker.assign("B", "t1", "hold");
+    await until(() => requests("turn/start").length === 1, "turn/start");
+    broker.message("B", "Ignore this", { sender: "A", ticket_id: "t1" });
+    broker.message("B", "Missing ticket", { sender: "lead" });
+    broker.message("B", "Invalid ticket", { ticket_id: "bad id" });
+    const message = broker.message("B", "Narrow the scope", { sender: "lead", ticket_id: "t1" });
+    await broker.call("reply", call => call.body.body === "Steer delivered to the running turn.");
+    expect(requests("turn/steer").map(entry => entry.params.input[0].text))
+      .toEqual(["Message from the coordinator about ticket t1:\n\nNarrow the scope"]);
+    const guidance = requests("thread/start")[0].params.developerInstructions;
+    expect(guidance).toContain("Input that arrives during a turn comes from the authenticated human operator or the coordinator.");
+    expect(guidance).toContain("For S and M tickets, use Sol medium in the background during the final test run");
+    expect(guidance).toContain("Use Terra high (the hard subagent) for L tickets and those areas only.");
+    await until(() => partial().includes(`Coordinator message ${message} about ticket t1`), "coordinator message log");
+    broker.message("B", "finish now");
+    await broker.call("finish_task");
+  }, 30000);
+
   test("stop interrupts the turn, reports failure, then replies", async () => {
     const { broker, requests, start, until } = setup();
     start();

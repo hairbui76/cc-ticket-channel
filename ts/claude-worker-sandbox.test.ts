@@ -6,7 +6,8 @@
 // the bwrap argv, the allow-listed environment, canaries, and the off switch with its warnings.
 import { afterEach, describe, expect, test } from "bun:test";
 import { FILES_POLICY, SELF_REVIEW_POLICY } from "./worker-policy";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
@@ -187,17 +188,24 @@ describe("claude worker sandbox (Goal 11 b)", () => {
   };
   /** Canary entries (names with CANARY_PREFIX) left in the given directories. */
   const canariesIn = (...dirs: string[]) => dirs.flatMap(dir => { try { return readdirSync(dir).filter(name => name.startsWith(CANARY_PREFIX)).map(name => join(dir, name)); } catch { return []; } });
-  /**
-   * For the machine's shared dirs only (/tmp, /var/tmp, /dev/shm): canaries present now and still
-   * present 2 s later. Another test process (a parallel run) may be in the middle of its own real
-   * self-check there; its canaries carry their own nonce and are gone within milliseconds.
-   */
-  const leftCanaries = async (...dirs: string[]) => {
-    const first = canariesIn(...dirs);
-    if (!first.length) return [];
-    await Bun.sleep(2000);
-    const now = new Set(canariesIn(...dirs));
-    return first.filter(path => now.has(path));
+  /** Record the worker's nonce from the canary created in its private working directory. */
+  const trackCanaries = (dir: string) => {
+    const noncePattern = new RegExp(`^(${CANARY_PREFIX}[0-9a-f]{16})-c$`);
+    const nonce = Promise.withResolvers<string>();
+    const watcher = watch(dir, (_event, name) => {
+      const prefix = name && noncePattern.exec(name)?.[1];
+      if (prefix) nonce.resolve(prefix);
+    });
+    cleanup.push(() => watcher.close());
+
+    return async () => {
+      const prefix = await Promise.race([nonce.promise, Bun.sleep(1000).then(() => undefined)]);
+      expect(prefix).toBeDefined();
+      const dirs = ["/tmp", "/var/tmp", "/dev/shm", `/run/user/${process.getuid!()}`];
+      for (const shared of dirs) {
+        expect(lstatSync(join(shared, prefix + "-d"), { throwIfNoEntry: false })).toBeUndefined();
+      }
+    };
   };
   const nothingReached = (broker: FakeBroker) => expect([broker.upgrades, broker.meCalls, broker.calls, broker.usage, broker.modelConfigs,
     broker.tokens, broker.releases].map(list => list.length)).toEqual([0, 0, 0, 0, 0, 0, 0]);
@@ -230,6 +238,10 @@ describe("claude worker sandbox (Goal 11 b)", () => {
   test("on: the session runs as bwrap <sandboxArgs> -- claude ..., sees the allow-listed environment, and the canaries show the masks", async () => {
     const { dir, broker, claude, logged, workerEnv, probeList, start, finished, sessionAlive, until, sessionOf } = setup();
     mkdirSync(join(dir, ".claude"));
+    const freshOrphan = join("/tmp", `${CANARY_PREFIX}${randomUUID().replaceAll("-", "").slice(0, 16)}-d`);
+    writeFileSync(freshOrphan, "test canary\n", { flag: "wx", mode: 0o600 });
+    cleanup.push(() => rmSync(freshOrphan, { force: true }));
+    const expectCanariesRemoved = trackCanaries(dir);
     const { worker, stderr } = start();
     await broker.connected();
     await broker.until(() => broker.modelConfigs.length > 0);
@@ -300,9 +312,9 @@ describe("claude worker sandbox (Goal 11 b)", () => {
       for (const path of [hiddenDir, stateDir, project, config]) rmSync(path, { force: true });
     }
     // The preflight's own canaries are gone too.
-    // Private fixture dirs: nothing at all, at once. The machine's shared tmp dirs: nothing that lingers.
     expect(canariesIn(dir, paths.stateDir, paths.claudeHome, join(dir, ".claude"))).toEqual([]);
-    expect(await leftCanaries("/tmp", "/var/tmp", "/dev/shm")).toEqual([]);
+    await expectCanariesRemoved();
+    expect(existsSync(freshOrphan)).toBe(true);
   }, 40000);
 
   test("fail closed: the sandbox cannot protect the layout -> exit 5 before anything reaches the broker", async () => {
@@ -323,12 +335,13 @@ describe("claude worker sandbox (Goal 11 b)", () => {
     mkdirSync(join(dir, "state"), { recursive: true });
     const hidden = join(dir, "state", "fake-claude");
     writeFileSync(hidden, readFileSync(claude), { mode: 0o700 });
+    const expectCanariesRemoved = trackCanaries(dir);
     const { worker, stderr } = start({ claude: hidden });
     expect(await worker.exited).toBe(EXIT_SANDBOX_UNAVAILABLE);
     expect(await stderr()).toContain(`the Claude CLI ${hidden} lies inside the hidden path`);
     nothingReached(broker);
     expect(canariesIn(dir, join(dir, "state"), join(dir, "state", "claude-worker-home"))).toEqual([]);
-    expect(await leftCanaries("/tmp", "/var/tmp", "/dev/shm")).toEqual([]);
+    await expectCanariesRemoved();
   }, 20000);
 
   test("an invalid TICKET_CLAUDE_SANDBOX exits 1 without echoing it or calling the broker", async () => {

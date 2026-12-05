@@ -45,7 +45,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import WebSocket from "ws";
-import { FILES_POLICY, SELF_REVIEW_POLICY } from "./worker-policy";
+import { FILES_POLICY } from "./worker-policy";
 import { AskBridge, AskDesk, AskRefused, askRefusal } from "./ask-bridge";
 import { AcpConnection, AcpError, AcpExited, ACP_PROTOCOL_VERSION, METHOD_NOT_FOUND } from "./acp-client";
 import { accountLabel, fileAccount } from "./account";
@@ -133,14 +133,22 @@ export function askMcpServers(options: Pick<Options, "bun" | "relay">, bridge: {
 const SHUTDOWN_GRACE_MS = 5000;
 const PROCESS_TERM_GRACE_MS = 500;
 const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+const SELF_REVIEW_POLICY = "When a ticket changes code, review your own diff adversarially. For S and M tickets, "
+  + "use a cheap subagent in the background during the final test run, except for sandbox, containment, write queue, auth or migrations. "
+  + "Use a hard subagent for L tickets and those areas only. If no subagent is available, review the diff in a separate pass. "
+  + "Check races and lock order, process cleanup and pid reuse, escaping and injection of worker text, fail-open paths, "
+  + "regressions versus production behaviour, unbounded waits, and a missing test for each fix. Fix findings within the "
+  + "ticket's scope and paths in the same session. Report what you found and fixed, and list findings outside scope. "
+  + "Read-only, review and docs-only tickets skip this. Review-fix tickets that change code require it.";
 const INSTRUCTIONS = "This is a ticket from the broker; you run unattended in this workspace. Keep your changes "
   + "scoped to the ticket. If you are blocked or need clarification, start your final answer with BLOCKED: and "
   + "explain why. Report your changes and how you verified them in your final answer. Messages from the "
-  + "authenticated human operator may follow as later prompts about this ticket. " + SELF_REVIEW_POLICY + " " + FILES_POLICY + "\n\n"
+  + "authenticated human operator or the coordinator may follow as later prompts about this ticket. "
+  + SELF_REVIEW_POLICY + " " + FILES_POLICY + "\n\n"
   + "Test budget: while iterating run only the affected tests by name; run the affected files once after the final edit; "
   + "no repeat-run proofs; a flake gets one re-run of that test and is reported. Run the full suite only when the ticket says so, "
-  + "as `bun run test:full --shards 8` in the background. Self-review with a cheap subagent in the background during your final test run "
-  + "unless the ticket says otherwise. Respect the ticket's time box: push your wip branch at the first working state and before the final report; "
+  + "as `bun run test:full --shards 8` in the background. Follow the self-review rule above. "
+  + "Respect the ticket's time box: push your wip branch at the first working state and before the final report; "
   + "at 70% of the box stop adding scope and report with a 'left for follow-up' list. Skip what the ticket says to skip.";
 
 // ---- Goal 15 continue_of: what claim_task's run.continue says about the ticket this one continues ----
@@ -478,10 +486,11 @@ const TURN_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "too
 
 type Collector = { segment: string; transcript: string; previousReport?: string };
 
-function substantiveReport(message: string): string | undefined {
+export function substantiveReport(message: string): string | undefined {
   const text = message.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", "").trim();
-  const stub = /^(?:working|waiting(?: on| for)?)[.!…]*$/i.test(text)
-    || /^waiting (?:on|for) [^\r\n.!?…]+(?:\.{3}|…)$/i.test(text);
+  // Match the short holding-message rule used by the other workers.
+  const stub = Array.from(text).length <= 80 && !/[:;]|[.!?][\s.!?…]*[^\s.!?…]/u.test(text)
+    && /^(?:(?:still|now|i'?m|i am)\s+)?(?:waiting|standing by|will report|i'?ll report|checking back)\b/i.test(text);
   return /[\p{L}\p{N}\p{S}]/u.test(text) && !stub ? text : undefined;
 }
 
@@ -1252,10 +1261,11 @@ export class GeminiSession {
 // ---------------------------------------------------------------- the broker side
 
 /**
- * What waits for the next prompt of a ticket session: an operator message, or master's late answer (sent(true) once
+ * What waits for the next prompt of a ticket session: operator or coordinator chat, or master's late answer (sent(true) once
  * the agent took it as a prompt, sent(false) when it did not or the ticket ended first; the first call counts).
  */
-type Queued = { kind: "operator"; text: string } | { kind: "answer"; text: string; sent: (ok: boolean) => void };
+type ChatSource = "operator" | "coordinator";
+type Queued = { kind: ChatSource; text: string } | { kind: "answer"; text: string; sent: (ok: boolean) => void };
 /** A ticket session's ask_master bridge (Goal 12); its questions and answers are the worker's AskDesk's. */
 type Ask = { bridge: AskBridge; closed: boolean };
 type Job = { id: string; stop: boolean; stopping: boolean; started: boolean; sessionId?: string; chats: Queued[]; ended?: SessionEnd;
@@ -1301,7 +1311,8 @@ export class Worker {
   private containmentNoticeSent = false;
   private containmentNoticeSending = false;
 
-  constructor(private options: Options, private session: GeminiSession, private usage: GeminiUsage, external: AbortSignal) {
+  constructor(private options: Options, private session: GeminiSession, private usage: GeminiUsage, external: AbortSignal,
+              private coordinator?: string) {
     this.tokens = new TokenQueue({
       broker: options.broker, socket: options.socket,
       billing: options.profile.name === "agy" ? "subscription" : process.env.GEMINI_API_KEY?.trim() ? "api_key" : null,
@@ -1771,7 +1782,7 @@ export class Worker {
             if (cont && Date.now() < job.deadline) job.ask?.bridge.startJob({ ticketId: id, timeoutSeconds: this.options.timeout, startedAt });
             report(`Running ticket ${id} in ${this.label} session ${ticketSessionId}`);
             result = await this.runPrompt(job, ticketSessionId, ticketPrompt(id, claim.body, cont, resumed), id);
-            // Operator messages and master's late answers that came during the prompt: the next prompts of the
+            // Control messages and master's late answers that came during the prompt: the next prompts of the
             // same session, while it can take them. The ticket's result is the last prompt's.
             while (result.usable && job.chats.length && !job.stop && !job.stopping && !job.ended && Date.now() < job.deadline) {
               const next = job.chats.shift()!;
@@ -1781,8 +1792,8 @@ export class Worker {
                 result = await this.runPrompt(job, ticketSessionId, next.text, id, () => next.sent(true));
                 next.sent(false);
               } else {
-                report(`Sending the operator's message as the next prompt of ticket ${id}`);
-                result = await this.runPrompt(job, ticketSessionId, `Message from the operator about ticket ${id}:\n\n${next.text}`, null);
+                report(`Sending the ${next.kind}'s message as the next prompt of ticket ${id}`);
+                result = await this.runPrompt(job, ticketSessionId, `Message from the ${next.kind} about ticket ${id}:\n\n${next.text}`, null);
               }
             }
           }
@@ -1820,7 +1831,7 @@ export class Worker {
         }
         if (!job.stopping && !this.stopping && !job.ended) {
           for (const item of undelivered) {
-            if (item.kind === "operator") await this.reply(`Ticket ${id} ended before your message could be sent as a prompt; not delivered.`, id);
+            if (item.kind !== "answer") await this.reply(`Ticket ${id} ended before your message could be sent as a prompt; not delivered.`, id);
           }
         }
       } catch (error) {
@@ -1893,17 +1904,17 @@ export class Worker {
   }
 
   /**
-   * Operator chat: during a ticket, queued as the next prompt in that ticket's session; while idle
+   * During a ticket, chat is queued as the next prompt in that ticket's session. Idle operator chat
    * (no ticket_id), runs in a fresh chat-only session kept for up to 30 minutes idle or until a
    * ticket starts.
    */
-  private async onMessage(body: string, ticket: string | undefined) {
+  private async onMessage(body: string, ticket: string | undefined, source: ChatSource) {
     if (this.stopping || this.ended) return;
     const job = this.job;
     if (job) {
       if (ticket && ticket !== job.id) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to send it to.`, ticket);
       if (job.stop || job.stopping) return this.reply(`Ticket ${job.id} is being stopped; message not delivered.`, job.id);
-      job.chats.push({ kind: "operator", text: body });
+      job.chats.push({ kind: source, text: body });
       await this.reply(`Queued for ticket ${job.id}: ${this.label} cannot take input during a prompt, so your message is sent as the `
         + "next prompt in the same session when the current one ends.", job.id);
       return;
@@ -1923,7 +1934,7 @@ export class Worker {
     }
     if (this.stopping || this.ended) return;
     if (this.job) {
-      await this.onMessage(body, undefined);
+      await this.onMessage(body, undefined, "operator");
       return;
     }
     let chat = this.idleChat;
@@ -2030,7 +2041,7 @@ export class Worker {
     });
   }
 
-  private consumeOperator(event: Json) {
+  private consumeControl(event: Json) {
     const messageId = typeof event.message_id === "number" || typeof event.message_id === "string" ? String(event.message_id) : undefined;
     if (messageId) {
       if (this.seenMessages.has(messageId)) return;
@@ -2038,12 +2049,15 @@ export class Worker {
       if (this.seenMessages.size > 1024) this.seenMessages.delete(this.seenMessages.values().next().value!);
     }
     if (event.kind === "message") {
-      if (event.peer !== this.options.actor || event.sender !== "operator" || event.note === true
+      const source = event.sender === "operator" ? "operator"
+        : this.coordinator && event.sender === this.coordinator ? "coordinator" : undefined;
+      if (event.peer !== this.options.actor || !source || event.note === true
           || typeof event.body !== "string" || !messageId) return;
       const ticket = typeof event.ticket_id === "string" && ticketId.test(event.ticket_id) ? event.ticket_id : undefined;
+      if (!ticket && (source === "coordinator" || event.ticket_id != null)) return;
       const body = event.body;
-      report(`Operator message ${messageId}${ticket ? ` about ticket ${ticket}` : ""}`);
-      this.serialize(() => this.onMessage(body, ticket));
+      report(`${source === "operator" ? "Operator" : "Coordinator"} message ${messageId}${ticket ? ` about ticket ${ticket}` : ""}`);
+      this.serialize(() => this.onMessage(body, ticket, source));
     } else if (typeof event.ticket_id === "string" && ticketId.test(event.ticket_id)) {
       const ticket = event.ticket_id;
       report(`Operator asked to stop ticket ${ticket}`);
@@ -2064,7 +2078,7 @@ export class Worker {
       return;
     }
     if (event.kind === "message" || event.kind === "stop") {
-      this.consumeOperator(event);
+      this.consumeControl(event);
       return;
     }
     if (event.kind === "answer") {
@@ -2087,6 +2101,8 @@ export class Worker {
   }
 
   private async connect(): Promise<void> {
+    // A worker can start while the broker is down. Retry discovery before accepting events.
+    this.coordinator ??= await checkWorkerRole(this.options, this.signal);
     this.signal.throwIfAborted();
     const url = new URL("v1/events", this.options.broker);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -2333,31 +2349,37 @@ function config(): Options | undefined {
 }
 
 /** Refuse to run as the coordinator (GET /v1/me; a broker without it answers 404 and its coordinator is A). */
-async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "socket" | "key">) {
-  let coordinator = DEFAULT_COORDINATOR;
+async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "socket" | "key">, signal: AbortSignal) {
+  let coordinator: string | undefined;
   let role: unknown;
   try {
     const response = await fetch(new URL("v1/me", options.broker), {
       headers: { Authorization: "Bearer " + options.key, "X-Ticket-Actor": options.actor }, redirect: "error",
-      unix: options.socket, signal: AbortSignal.timeout(15000),
+      unix: options.socket, signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
     });
     if (response.ok) {
       const data: unknown = await response.json();
-      if (isObject(data) && typeof data.coordinator === "string") ({ coordinator, role } = data);
+      if (isObject(data)) {
+        role = data.role;
+        if (typeof data.coordinator === "string" && actorId.test(data.coordinator)) coordinator = data.coordinator;
+      }
     } else {
       await response.body?.cancel();
       if (response.status !== 404) {
         report(`Could not check this worker's role (broker returned HTTP ${response.status}); starting anyway.`);
         return;
       }
+      coordinator = DEFAULT_COORDINATOR;
     }
   } catch {
+    signal.throwIfAborted();
     report("Could not reach the broker to check this worker's role; starting anyway.");
     return;
   }
-  if (role === "coordinator" || options.actor === coordinator) {
+  if (role === "coordinator" || options.actor === (coordinator ?? DEFAULT_COORDINATOR)) {
     throw new Error(`${options.actor} is the broker's coordinator; an ACP agent worker must run as a worker`);
   }
+  return coordinator;
 }
 
 if (import.meta.main) {
@@ -2378,14 +2400,14 @@ if (import.meta.main) {
       report(`Session containment unavailable: ${unavailable}. Not connecting (exit ${EXIT_SANDBOX_UNAVAILABLE}).`);
       process.exitCode = EXIT_SANDBOX_UNAVAILABLE;
     } else if (options) {
-      await checkWorkerRole(options);
       const abort = new AbortController();
+      const coordinator = await checkWorkerRole(options, abort.signal);
       const session = new GeminiSession(options);
       const ttl = Number(process.env.TICKET_GEMINI_QUOTA_TTL_MINUTES ?? DEFAULT_QUOTA_TTL_MINUTES);
       if (!Number.isFinite(ttl) || ttl <= 0 || ttl > 7 * 1440) throw new Error("TICKET_GEMINI_QUOTA_TTL_MINUTES must be 1..10080 minutes");
       const usage = new GeminiUsage(Date.now, process.env, ttl, options.profile);
       report(`Agent: ${options.profile.label} (profile ${options.profile.name}), command ${options.command.map(a => JSON.stringify(a)).join(" ")}`);
-      const worker = new Worker(options, session, usage, abort.signal);
+      const worker = new Worker(options, session, usage, abort.signal, coordinator);
       const stop = () => { void worker.shutdown(); };
       process.once("SIGINT", stop);
       process.once("SIGTERM", stop);
