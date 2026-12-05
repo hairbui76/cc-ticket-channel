@@ -165,7 +165,9 @@ tool("assign_task", "coordinator", "Assign one ticket. Reuse its ID when retryin
                 "(an alias such as sol-latest resolves against its report). Claude and Codex workers only."},
       "effort": {"type": "string", "minLength": 1, "maxLength": 100,
                  "description": f"Override the tier's effort for this ticket only ({EFFORT_VALUES}), "
-                 "one the chosen model offers. Claude and Codex workers only."}},
+                 "one the chosen model offers. Claude and Codex workers only."},
+      "continue_of": {**ID, "description": "The ID of an earlier done or failed ticket this one continues. On the same "
+                      "worker its agent session is resumed when possible; on another worker the new session gets that ticket's result."}},
      ["id", "worker", "body"])
 tool("ack_result", "coordinator", "Acknowledge the result after recording it in the coordinator session. This also releases its file lease.",
      {"id": ID}, ["id"])
@@ -197,7 +199,11 @@ tool("claim_task", "worker", "Start a queued ticket and return its body in the s
 tool("finish_task", "worker", "Report success or failure for a claimed ticket, with a result or reason. "
      "Optional model and effort: what really ran.",
      {"id": ID, "status": {"enum": ["done", "failed"]}, "result": {**TEXT, "maxLength": 12000},
-      "model": {"type": "string", "minLength": 1, "maxLength": 100}, "effort": {"type": "string", "minLength": 1, "maxLength": 100}},
+      "model": {"type": "string", "minLength": 1, "maxLength": 100}, "effort": {"type": "string", "minLength": 1, "maxLength": 100},
+      "continued": {"enum": ["resumed", "fresh"], "description": "For a ticket whose claim carried run.continue: whether its "
+                    "agent session resumed the earlier one or started fresh."},
+      "continue_note": {**TEXT, "maxLength": 300, "description": "For a ticket whose claim carried run.continue: a short note, "
+                        "for example why the resume failed."}},
      ["id", "status", "result"])
 tool("reply", "all", "Answer the operator in your conversation with them, optionally about one ticket.",
      {"body": {**TEXT, "maxLength": 12000}, "ticket_id": ID}, ["body"])

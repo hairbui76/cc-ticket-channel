@@ -169,7 +169,7 @@ describe("channel.py", () => {
       }
       const tools = Object.fromEntries(((await rpc("tools/list")).tools as Json[]).map(entry => [entry.name, entry]));
       // tier, model and effort, set_worker_model's enums and answer_question's schema are the same as /mcp's.
-      for (const field of ["tier", "model", "effort"]) {
+      for (const field of ["tier", "model", "effort", "continue_of"]) { // g15: continue_of
         expect(tools.assign_task.inputSchema.properties[field]).toEqual(remote.assign_task.inputSchema.properties[field]);
       }
       for (const field of ["model", "effort"]) {
@@ -203,6 +203,12 @@ describe("channel.py", () => {
     expect(tools.map(entry => entry.name).sort()).toEqual(["claim_task", "finish_task", "get_task", "list_tasks", "reply"]);
     const reply = tools.find(entry => entry.name === "reply")!;
     expect(reply.inputSchema.required).toEqual(["body"]);
+    // g15: finish_task's continued and continue_note are the same as /mcp's.
+    const remoteFinish = (await import("./mcp")).toolsFor(actor, "master").find(entry => entry.name === "finish_task")! as Json;
+    const finishTool = tools.find(entry => entry.name === "finish_task")!;
+    for (const field of ["continued", "continue_note"]) {
+      expect(finishTool.inputSchema.properties[field]).toEqual(remoteFinish.inputSchema.properties[field]);
+    }
     expect(reply.inputSchema.properties.body.maxLength).toBe(12000);
 
     expect(await tool("reply", { body: "On it", ticket_id: "t1" })).toEqual({ id: 1, at: expect.any(String) });

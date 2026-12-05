@@ -224,6 +224,20 @@ export function detailFacts(ticket) {
   ];
 }
 
+/**
+ * Goal 15: the detail's continue_of line as [term, value], or null: "g1-x: resumed", "g1-x: fresh
+ * (why)", or just "g1-x" until the follow-up reports how it continued. Every value is plain text
+ * (the caller renders it with textContent); the note is the worker's own words.
+ */
+export function continueFact(ticket) {
+  const of = typeof ticket?.continue_of === "string" && ticket.continue_of ? ticket.continue_of : null;
+  if (!of) return null;
+  const how = ticket.continued === "resumed" || ticket.continued === "fresh" ? ticket.continued : null;
+  const note = typeof ticket.continue_note === "string" && ticket.continue_note.trim() ? ticket.continue_note.trim() : null;
+  if (!how) return ["Continues", note ? `${of} (${note})` : of];
+  return ["Continues", `${of}: ${how}${note ? ` (${note})` : ""}`];
+}
+
 /** The worker card's model-note suffix: " · set by master" when the coordinator made the last change. */
 export const setByNote = worker => (worker?.model_config?.set_by === "master" ? " · set by master" : "");
 
@@ -581,9 +595,13 @@ export function createTiersUI(ctx) {
     },
     /** The ticket detail's Model section (tier, model, effort, source), or null. */
     detailSection(ticket) {
-      if (!showsModelSection(ticket)) return null;
-      return h("section", { class: "tier-detail" }, h("h4", { text: "Model" }),
-        h("dl", { class: "facts tier-facts" }, detailFacts(ticket).flatMap(([term, value]) =>
+      // g15 continue_of: one more fact, "Continues <id>: resumed / fresh (note)".
+      const cont = continueFact(ticket);
+      if (!showsModelSection(ticket) && !cont) return null;
+      const model = showsModelSection(ticket);
+      const facts = [...(model ? detailFacts(ticket) : []), ...(cont ? [cont] : [])];
+      return h("section", { class: "tier-detail" }, h("h4", { text: model ? "Model" : "Follow-up" }),
+        h("dl", { class: "facts tier-facts" }, facts.flatMap(([term, value]) =>
           [h("dt", { text: term }), h("dd", { text: value, title: value })])));
     },
     setByNote: worker => setByNote(worker),

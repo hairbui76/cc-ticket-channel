@@ -772,8 +772,9 @@ describe("dashboard API", () => {
     await api("POST", "/api/tickets/dash-2/ack", undefined, 409);
     await api("GET", "/api/tickets/nope-404", undefined, 404);
     const detail = await api("GET", "/api/tickets/dash-1");
-    expect(Object.keys(detail.ticket).sort()).toEqual(["acked_at", "acknowledged", "body", "claimed_at", "created_at", "effort",
-      "finished_at", "id", "lease", "model", "model_source", "paths", "result", "seq", "status", "tier", "tokens", "worker"]);
+    expect(Object.keys(detail.ticket).sort()).toEqual(["acked_at", "acknowledged", "agent_session", "body", "claimed_at", "continue_note",
+      "continue_of", "continued", "created_at", "effort", "finished_at", "id", "lease", "model", "model_source", "paths", "result", "seq",
+      "status", "tier", "tokens", "worker"]);
     expect(detail.ticket.tokens).toBeNull();
     expect(detail.events.map((e: any) => e.kind)).toEqual(["assigned", "claimed", "finished", "acked"]);
     expect(Object.keys(detail.events[0]).sort()).toEqual(["actor", "at", "data", "id", "kind", "ticket_id"]);
@@ -2004,8 +2005,8 @@ describe("reassign_task and cancel_task (Goal 10)", () => {
     const got: any[] = [];
     while (true) { try { got.push(await w.next(400)); } catch { return got; } }
   };
-  const TICKET_KEYS = ["acked_at", "acknowledged", "body", "claimed_at", "created_at", "effort", "finished_at", "id", "model",
-    "model_source", "paths", "result", "seq", "status", "tier", "worker"];
+  const TICKET_KEYS = ["acked_at", "acknowledged", "agent_session", "body", "claimed_at", "continue_note", "continue_of", "continued",
+    "created_at", "effort", "finished_at", "id", "model", "model_source", "paths", "result", "seq", "status", "tier", "worker"];
   beforeAll(async () => {
     await sql`UPDATE tickets SET status='failed', result='cleared', finished_at=now(), acknowledged=true, acked_at=now()
       WHERE status IN ('queued','running')`;
@@ -2291,5 +2292,26 @@ describe("reassign_task and cancel_task (Goal 10)", () => {
       .toEqual({ error: "ticket g10-d2 is running; use Stop for a running ticket" });
     expect(await api("POST", "/api/tickets/g10-d2/reassign", { worker: "C" }, 409))
       .toEqual({ error: "ticket g10-d2 is running; use Stop for a running ticket" });
+  });
+});
+
+describe("continue_of over /v1 (Goal 15)", () => {
+  test("set_session, the claim's run.continue and finish_task's continued through /v1/tools", async () => {
+    await present("B", "C");
+    await tool("A", "assign_task", { id: "g15-v1-a", worker: "B", body: "first", force: true });
+    expect((await tool("B", "claim_task", { id: "g15-v1-a" })).claimed_now).toBe(true);
+    expect(await tool("B", "set_session", { id: "g15-v1-a", session: "thread-1" })).toEqual({ id: "g15-v1-a", session: "thread-1" });
+    await tool("C", "set_session", { id: "g15-v1-a", session: "x" }, 403);
+    await tool("A", "set_session", { id: "g15-v1-a", session: "x" }, 403);
+    await tool("B", "set_session", { id: "g15-v1-a", session: "-x" }, 400);
+    await tool("B", "finish_task", { id: "g15-v1-a", status: "done", result: "r1" });
+    await tool("B", "set_session", { id: "g15-v1-a", session: "late" }, 409);
+    await tool("A", "assign_task", { id: "g15-v1-b", worker: "B", body: "second", force: true, continue_of: "g15-v1-b" }, 400);
+    await tool("A", "assign_task", { id: "g15-v1-b", worker: "B", body: "second", force: true, continue_of: "g15-v1-a" });
+    // No "ticket-model" capability: the run carries only continue.
+    expect((await tool("B", "claim_task", { id: "g15-v1-b" })).run)
+      .toEqual({ continue: { of: "g15-v1-a", session: "thread-1", previous_status: "done", previous_result: "r1" } });
+    expect(await tool("B", "finish_task", { id: "g15-v1-b", status: "done", result: "r2", continued: "resumed" }))
+      .toMatchObject({ id: "g15-v1-b", continue_of: "g15-v1-a", continued: "resumed", continue_note: null });
   });
 });

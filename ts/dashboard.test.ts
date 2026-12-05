@@ -65,8 +65,9 @@ function expectAvailability(entry: Json) {
 function expectTicket(ticket: Json) {
   // paths: the ticket's file lease globs or null; the detail also carries lease (docs/leases.md).
   // g11 tiers: tier, and the effective model, effort and model_source (set at claim; null before).
-  const keys = ["acked_at", "acknowledged", "body", "claimed_at", "created_at", "effort", "finished_at", "id", "model", "model_source", "paths",
-    "result", "seq", "status", "tier", "tokens", "worker"];
+  // g15: continue_of, agent_session, continued and continue_note (null unless the ticket continues another).
+  const keys = ["acked_at", "acknowledged", "agent_session", "body", "claimed_at", "continue_note", "continue_of", "continued", "created_at",
+    "effort", "finished_at", "id", "model", "model_source", "paths", "result", "seq", "status", "tier", "tokens", "worker"];
   expect(Object.keys(ticket).sort()).toEqual(("lease" in ticket ? [...keys, "lease"] : keys).sort());
   expect(ticket.paths === null || (Array.isArray(ticket.paths) && ticket.paths.every((p: unknown) => typeof p === "string"))).toBe(true);
   expect([0, 1]).toContain(ticket.acknowledged);

@@ -252,13 +252,13 @@ export function usageRow(row: any): Usage {
 }
 
 const allTools = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "claim_task", "finish_task", "ack_result",
-  "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model", "answer_question", "ask_master", "question_delivered"]);
+  "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model", "answer_question", "ask_master", "question_delivered", "set_session"]);
 export const aTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "ack_result",
   "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model", "answer_question"]);
 /** cancel_task's reason: 1..CANCEL_REASON_MAX characters. */
 export const CANCEL_REASON_MAX = 500;
 /** A worker's Code Mode operations. ask_master and question_delivered are not among them: they need the worker's /v1 session. */
-export const workerTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "claim_task", "finish_task", "reply"]);
+export const workerTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "claim_task", "finish_task", "reply", "set_session"]);
 /**
  * The /v1 and MCP tools that only read. Called on their own they run outside the write queue, on the
  * pool (reads are concurrent); inside a Code Mode batch they run on the batch's transaction.
@@ -313,6 +313,58 @@ export function requiredText(args: Record<string, unknown>, name: string, max: n
   }
   if (!storableText(value)) throw new RequestError(400, "Text must not contain NUL characters or unpaired surrogates");
   return value;
+}
+
+/**
+ * Goal 15: an agent session or thread ID (set_session): the contract's ^[A-Za-z0-9._:-]{1,200}$,
+ * and it starts with a letter or digit, so an adapter never passes "-x" or ".." on as an option or path.
+ */
+export const agentSession = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
+/** finish_task's continue_note: at most this many characters. */
+export const CONTINUE_NOTE_MAX = 300;
+/** A follow-up's previous_result: at most this many characters, the marker included when cut. */
+export const PREVIOUS_RESULT_MAX = 8000;
+export const TRUNCATED_MARKER = "\n[truncated]";
+
+/** assign_task's optional continue_of: null when absent; another ticket's ID, else 400. */
+export function parseContinueOf(value: unknown, id: string): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || !ticketId.test(value)) throw new RequestError(400, "continue_of must be a ticket ID");
+  if (value === id) throw new RequestError(400, "continue_of must name another ticket");
+  return value;
+}
+
+/** A new follow-up's earlier ticket must exist (400) and be done or failed (409). */
+async function checkContinuable(db: Db, of: string): Promise<void> {
+  const [row] = await db`SELECT status FROM tickets WHERE id=${of}`;
+  if (!row) throw new RequestError(400, `continue_of: ticket ${of} not found`);
+  if (row.status !== "done" && row.status !== "failed") {
+    throw new RequestError(409, `continue_of: ticket ${of} is ${row.status}; only a done or failed ticket can be continued`);
+  }
+}
+
+/** Cut a text to max code points, the marker included, when longer. */
+export function capText(text: string, max = PREVIOUS_RESULT_MAX, marker = TRUNCATED_MARKER): string {
+  const points = [...text];
+  if (points.length <= max) return text;
+  return points.slice(0, max - [...marker].length).join("") + marker;
+}
+
+/** What a follow-up continues, as the claim's run.continue tells its worker. */
+export type Continuation = { of: string; session: string | null; previous_status: "done" | "failed" | "missing"; previous_result: string };
+
+/**
+ * At claim (inside the claim's transaction): the earlier ticket's status and capped result, and its
+ * agent session only when it ran on the claiming worker. A ticket deleted since (or an ID reused by
+ * a ticket that has not finished) is "missing", with no session and an empty result.
+ */
+async function continuation(db: Db, actor: string, of: string): Promise<Continuation> {
+  const [row] = await db`SELECT worker, status, result, agent_session FROM tickets WHERE id=${of}`;
+  if (!row || (row.status !== "done" && row.status !== "failed")) {
+    return { of, session: null, previous_status: "missing", previous_result: "" };
+  }
+  return { of, session: row.worker === actor ? row.agent_session ?? null : null, previous_status: row.status,
+    previous_result: capText(row.result ?? "") };
 }
 
 export const shortSession = (id: string) => id.startsWith("mcp:") ? "mcp:" + id.slice(4, 12) : id.slice(0, 8);
@@ -891,7 +943,7 @@ export class Broker {
         throw new RequestError(400, "Expected limit 1..100 and a nonnegative safe integer offset");
       }
       const columns = "seq,id,worker,status,acknowledged,created_at,claimed_at,finished_at,acked_at,tier,model,effort,model_source,"
-        + "(SELECT l.paths FROM ticket_leases l WHERE l.ticket_id = tickets.id) AS paths";
+        + "continue_of,agent_session,continued,continue_note,(SELECT l.paths FROM ticket_leases l WHERE l.ticket_id = tickets.id) AS paths";
       const rows = lead
         ? await db.unsafe(`SELECT ${columns} FROM tickets ORDER BY seq DESC LIMIT $1 OFFSET $2`, [limit, offset])
         : await db.unsafe(`SELECT ${columns} FROM tickets WHERE worker=$1 ORDER BY seq DESC LIMIT $2 OFFSET $3`, [actor, limit, offset]);
@@ -929,6 +981,8 @@ export class Broker {
       const paths = parsePaths(args.paths);
       // Model tiers (ts/ticket-model.ts): the tier and an explicit model and effort, part of the assignment.
       const request = parseTicketRequest(args);
+      // Goal 15: the earlier ticket this one continues (checked against the database for a new ticket only).
+      const continueOf = parseContinueOf(args.continue_of, id);
       // New work only goes to an available worker; force overrides on the operator's instruction.
       // A retry of an existing ticket ID is answered as before, whatever the worker's state.
       let forced: string | null = null;
@@ -936,7 +990,8 @@ export class Broker {
       // retry reads the current assignee, not one that a concurrent reassignment is moving.
       await leaseLock(db);
       const existing = await this.lookup(db, id, true);
-      if (existing && (existing.worker !== worker || existing.body !== body || !await this.sameRequest(db, id, request))) {
+      if (existing && (existing.worker !== worker || existing.body !== body || existing.continue_of !== continueOf
+          || !await this.sameRequest(db, id, request))) {
         throw new RequestError(409, "ID already belongs to a different assignment");
       }
       if (!existing) {
@@ -947,6 +1002,7 @@ export class Broker {
           checkTicketRequest(worker, pin?.kind ?? null, request, report ? report.data as ModelConfigReport : null,
             (await readTierMapping(db)).mapping);
         }
+        if (continueOf !== null) await checkContinuable(db, continueOf);
         forced = await this.checkAvailable(db, worker, args.force === true);
       }
       // Leases: paths overlapping another actor's active lease are refused, unless forced. The
@@ -963,12 +1019,13 @@ export class Broker {
         return (await this.lookup(db, id))!;
       }
       const [created] = await db.unsafe(
-        `INSERT INTO tickets(id,worker,body,tier,req_model,req_effort) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING RETURNING ${TICKET_COLUMNS}`,
-        [id, worker, body, request.tier, request.model, request.effort]);
+        `INSERT INTO tickets(id,worker,body,tier,req_model,req_effort,continue_of) VALUES ($1,$2,$3,$4,$5,$6,$7)
+          ON CONFLICT (id) DO NOTHING RETURNING ${TICKET_COLUMNS}`,
+        [id, worker, body, request.tier, request.model, request.effort, continueOf]);
       if (!created) {
         // A concurrent assignment of the same ID won: answered like a retry.
         const row = (await this.lookup(db, id))!;
-        if (row.worker !== worker || row.body !== body || !await this.sameRequest(db, id, request)) {
+        if (row.worker !== worker || row.body !== body || row.continue_of !== continueOf || !await this.sameRequest(db, id, request)) {
           throw new RequestError(409, "ID already belongs to a different assignment");
         }
         if (!leases) return row;
@@ -979,7 +1036,7 @@ export class Broker {
       if (leases) await writeLease(db, id, worker, paths!);
       await this.event(ctx, "assigned", by, id, { worker, body, ...(paths ? { paths } : {}),
         ...(request.tier ? { tier: request.tier } : {}), ...(request.model !== null ? { model: request.model } : {}),
-        ...(request.effort !== null ? { effort: request.effort } : {}) });
+        ...(request.effort !== null ? { effort: request.effort } : {}), ...(continueOf !== null ? { continue_of: continueOf } : {}) });
       if (forced !== null) await this.event(ctx, "assign_forced", by, id, { worker, reason: forced, by });
       if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
       ctx.out.push({ type: "ticket", delivery: delivery({ id, worker, status: "queued" }) });
@@ -990,6 +1047,10 @@ export class Broker {
       return op === "reassign_task" ? this.reassign(ctx, id, args, by) : this.cancel(ctx, id, args, by);
     }
     if (op === "get_task") return this.getTask(db, id, lead ? null : actor);
+    if (op === "set_session") {
+      if (lead) throw new RequestError(403, "Worker only");
+      return this.setSession(ctx, actor, id, args);
+    }
     // The coordinator's ticket writes take the lease lock before any ticket row (one lock order).
     if (lead && (op === "ack_result" || op === "release_lease")) await leaseLock(db);
     const row = await this.lookup(db, id);
@@ -1018,16 +1079,20 @@ export class Broker {
     if (op === "claim_task") {
       // The worker is part of the condition: a reassignment may commit between the lookup and this update.
       const [claimed] = await db`UPDATE tickets SET status='running', claimed_at=now()
-        WHERE id=${id} AND worker=${actor} AND status='queued' RETURNING body, tier, req_model, req_effort`;
+        WHERE id=${id} AND worker=${actor} AND status='queued' RETURNING body, tier, req_model, req_effort, continue_of`;
       if (!claimed) {
         const current = await this.lookup(db, id);
         if (!current || current.worker !== actor) throw missing();
         return { claimed_now: false, status: current.status, run: null };
       }
       const { run, dropped } = await this.claimRun(ctx, actor, id, claimed);
+      // Goal 15: a follow-up's run carries what it continues, read in this same transaction. A
+      // session without "ticket-model" (run null) gets a run with only that.
+      const cont = claimed.continue_of == null ? null : await continuation(db, actor, claimed.continue_of);
+      const answer = cont === null ? run : { ...(run ?? {}), continue: cont };
       // An explicit model the claim dropped (resolveRun) is logged on the claimed event.
       await this.event(ctx, "claimed", by, id, dropped ? { model_dropped: dropped.model, reason: dropped.reason } : {});
-      return { claimed_now: true, status: "running", body: claimed.body, run };
+      return { claimed_now: true, status: "running", body: claimed.body, run: answer };
     }
     const { status } = args;
     if (status !== "done" && status !== "failed") throw new RequestError(400, "Expected done or failed");
@@ -1039,13 +1104,22 @@ export class Broker {
       }
     }
     const ranModel = (args.model ?? null) as string | null, ranEffort = (args.effort ?? null) as string | null;
+    // Goal 15: a follow-up's adapter reports whether it resumed the earlier session or started fresh, and why.
+    const continued = args.continued ?? null;
+    if (continued !== null && continued !== "resumed" && continued !== "fresh") throw new RequestError(400, "continued must be resumed or fresh");
+    const note = args.continue_note ?? null;
+    if (note !== null && (typeof note !== "string" || !note.trim() || [...note].length > CONTINUE_NOTE_MAX || !storableText(note))) {
+      throw new RequestError(400, `continue_note must be 1 to ${CONTINUE_NOTE_MAX} characters`);
+    }
     // The worker is part of the condition, as for claim_task: a reassignment (and the new worker's
     // claim) may commit between the lookup and this update.
     const [finished] = await db.unsafe(`UPDATE tickets SET status=$2, result=$3, finished_at=now(),
-        model=coalesce($5, model), effort=coalesce($6, effort)
-      WHERE id=$1 AND worker=$4 AND status='running' RETURNING ${TICKET_COLUMNS}`, [id, status, result, actor, ranModel, ranEffort]);
+        model=coalesce($5, model), effort=coalesce($6, effort), continued=$7, continue_note=$8
+      WHERE id=$1 AND worker=$4 AND status='running' RETURNING ${TICKET_COLUMNS}`,
+      [id, status, result, actor, ranModel, ranEffort, continued, note]);
     if (finished) {
-      await this.event(ctx, "finished", by, id, { status, result });
+      await this.event(ctx, "finished", by, id, { status, result, ...(continued !== null ? { continued } : {}),
+        ...(note !== null ? { continue_note: note } : {}) });
       await this.closeQuestions(ctx, id, by, "finished");
       ctx.out.push({ type: "ticket", delivery: delivery({ id, worker: row.worker, status }) });
       return ticketRow(finished);
@@ -1054,6 +1128,10 @@ export class Broker {
     if (current.worker !== actor) throw new RequestError(409, `ticket ${id} is no longer assigned to ${actor}`);
     if (current.status !== status || current.result !== result) {
       throw new RequestError(409, "Claim the ticket first; a final result is immutable");
+    }
+    // A repeated finish may leave continued and continue_note out; sent, they must match what was stored.
+    if ((continued !== null && continued !== current.continued) || (note !== null && note !== current.continue_note)) {
+      throw new RequestError(409, "continued and continue_note of a finished ticket are immutable");
     }
     return current;
   }
@@ -1196,6 +1274,27 @@ export class Broker {
     for (const row of rows) {
       await this.event(ctx, "question_closed", by, ticket, { question_id: Number(row.id), worker: row.worker, reason });
     }
+  }
+
+  /**
+   * set_session {id, session} (Goal 15): the ticket's own worker records its agent's session or
+   * thread ID while the ticket runs, so a later follow-up on this worker can resume it; a later call
+   * overwrites. 400 for a bad value, 404 for an unknown ticket, 403 for another worker's ticket, 409
+   * unless running. The row is locked first, so a concurrent finish or stop cannot slip between
+   * the checks and the write.
+   */
+  private async setSession(ctx: Ctx, actor: string, id: string, args: Record<string, unknown>) {
+    const { db } = ctx;
+    const { session } = args;
+    if (typeof session !== "string" || !agentSession.test(session)) {
+      throw new RequestError(400, "session must be 1 to 200 characters: letters, digits, '.', '_', ':' or '-', starting with a letter or digit");
+    }
+    const [row] = await db`SELECT worker, status FROM tickets WHERE id=${id} FOR NO KEY UPDATE`;
+    if (!row) throw missing();
+    if (row.worker !== actor) throw new RequestError(403, "Assigned worker only");
+    if (row.status !== "running") throw new RequestError(409, `ticket ${id} is ${row.status}, not running`);
+    await db`UPDATE tickets SET agent_session=${session} WHERE id=${id} AND worker=${actor} AND status='running'`;
+    return { id, session };
   }
 
   /** Whether a stored ticket has exactly this tier, explicit model and explicit effort (assign_task's retry check). */
