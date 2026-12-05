@@ -310,7 +310,8 @@ export class Notifier {
   /**
    * worker_question keys this process sent (question:<id>). The database records each too
    * (ticket_questions.notified_at, see recordQuestion), which the scan reads: no process sends a
-   * question's notice twice, whatever the rule toggles, the cooldown or the delivery log say.
+   * question's notice twice, whatever the rule toggles, the cooldown or the delivery log say; a
+   * later process may send it once more only within the accepted single-resend window (see recordQuestion).
    */
   private questionSent = new Set<string>();
   /** Per worker, the outage period that a previous process already gave its startup grace (offline_grace events). */
@@ -753,6 +754,13 @@ export class Notifier {
     if (!Number.isNaN(seen)) return { since: new Date(seen).toISOString(), seen: true, floating: false };
     const established = this.established(worker.id);
     if (established !== undefined) return { since: established, seen: false, floating: false };
+    // Known limit (Goal 16, reviews g16-t2-rev-1 and -2): a never-connected worker with undated
+    // work (no assignment event, no created_at) restarts its clock at each broker restart that
+    // comes before a grace record of its period was written (a crash before the first scan, a
+    // failing grace write); once one exists, established() keeps the start. Any fix (an earlier
+    // start from the events table) must go through the notification cap and the handled-key path:
+    // an earlier start that lands while the cap is full marks the alert handled and only counts it
+    // in a summary, where today's later start is delivered once the cap has cleared.
     const candidate = this.assignedSince.get(worker.id) ?? new Date(Math.min(this.startedAt ?? now, now)).toISOString();
     const floor = this.unseenFloor.get(worker.id);
     return { seen: false, floating: true,
@@ -824,6 +832,11 @@ export class Notifier {
    * A sent worker_question notice, recorded as ticket_questions.notified_at (one write of the
    * broker's queue); the scan skips a question that has it. A failed write is logged: this process
    * still never sends it again (questionSent), a later one may once more, the lesser harm.
+   * notified_at is written after the delivery, on purpose and left so: the accepted single-resend
+   * window. A process that stops between the delivery and this write (or whose write fails) leaves
+   * the question unmarked; a later process may then send its notice once more, when the delivery
+   * log does not hold its key either (a key in the log counts as handled). Writing before the
+   * delivery would instead lose the notice when the delivery fails.
    */
   private async recordQuestion(key: string) {
     this.questionSent.add(key);
@@ -1013,7 +1026,8 @@ export class Notifier {
    * coordinator was not connected, or its client does not take questions), or because it is still
    * unanswered QUESTION_NOTICE_MINUTES after it was asked. One notice per question (key
    * question:<id>), ever: a sent one is recorded (notified_at, see recordQuestion) and never sent
-   * again, also after the rule was off a while or a restart. None for a question that is answered
+   * again, also after the rule was off a while or a restart (except once within the accepted
+   * single-resend window, see recordQuestion). None for a question that is answered
    * or closed first. It names the worker, the
    * ticket and the question's first QUESTION_EXCERPT characters, and the question id the operator
    * answers with (POST /api/questions/<id>/answer).

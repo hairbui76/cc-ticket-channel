@@ -999,7 +999,12 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
         current.clock.at = at;
         return current;
       },
-      async tickAt(at: number) { current!.clock.at = at; await current!.notifier.tick(); },
+      async tickAt(at: number) {
+        current!.clock.at = at;
+        await current!.notifier.tick();
+        // The background read of a never-seen worker's latest own event (g16), if one started.
+        await (current!.notifier as any).ownEventRead;
+      },
     };
   }
 
@@ -1459,6 +1464,53 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     expect(t.sent.map(n => n.key)).toEqual([down, `online:B:${new Date(t0).toISOString()}`]);
   });
 
+  test("g16c (production pinned, round 1): a cached /v1 request moves the presence sequence without a new last_seen; the stuck disconnect write then times the new outage, and it is reported before the watcher returns", async () => {
+    await pin("B");
+    await assign("g16-2", "B");
+    const t = setup({ settings: { events: { worker_offline: { minutes: 5 } } } });
+    (t.notifier as any).pendingMaxMs = 200;
+    const t0 = t.clock.at;
+    await t.notifier.tick();
+    // B disconnects; its disconnect write (the real disconnect, t0 + 100 ms) is stuck behind
+    // another write. Judged past the bound from the older last_seen (t0).
+    const stuck = gate(), rest = gate();
+    (broker as any).chainPresence("B", async () => { await stuck.promise; await seenAt("B", t0 + 100); });
+    (broker as any).chainPresence("B", () => rest.promise);
+    disconnect("B"); await seenAt("B", t0);
+    t.clock.at = t0 + 6 * MIN;
+    await t.notifier.tick();
+    await Bun.sleep(250);
+    await t.notifier.tick();
+    const since = new Date(t0).toISOString();
+    expect(t.sent.map(n => n.key)).toEqual([`offline:B:${since}`]);
+    t.clock.at = t0 + 7 * MIN;
+    await t.notifier.tick();
+    // A /v1 request of B's pinned session (the cached path): the sequence moves, last_seen does not
+    // (its touch is throttled).
+    (broker as any).pinTouched.set("B", performance.now());
+    const seq = broker.presenceSeq("B");
+    await broker.pin("B", sessions.get("B")!, "channel", "read");
+    expect(broker.presenceSeq("B")).toBe(seq + 1);
+    // The stuck write lands; the other is still pending.
+    stuck.open();
+    await Bun.sleep(10);
+    expect((await broker.worker("B")).last_seen).toBe(new Date(t0 + 100).toISOString());
+    expect(broker.presencePending("B")).toBe(true);
+    t.clock.at = t0 + 8 * MIN;
+    await t.notifier.tick();
+    // As in production: the late write counts as a sighting and the new outage starts at its
+    // last_seen (the real disconnect), already past the threshold: reported at once.
+    const real = new Date(t0 + 100).toISOString();
+    expect(t.sent.map(n => n.key)).toEqual([`offline:B:${since}`, `online:B:${since}`, `offline:B:${real}`]);
+    // The watcher returns at t0 + 10 min (before a deadline counted from the scan at t0 + 7 min).
+    rest.open();
+    await Bun.sleep(10);
+    await pin("B");
+    t.clock.at = t0 + 10 * MIN;
+    await t.notifier.tick();
+    expect(t.sent.map(n => n.key).slice(3)).toEqual([`online:B:${real}`]);
+  });
+
   test("round 2 item 2: a real reconnect between scans, after the late write settled, ends the period", async () => {
     await pin("B");
     await assign("g11-r3", "B");
@@ -1632,6 +1684,40 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     expect(offlineKeys(run.all)).toEqual([]);
     await run.tickAt(S + 5 * MIN + 30_000);
     expect(offlineKeys(run.all)).toEqual([`offline:D:${new Date(S).toISOString()}`]);
+  });
+
+  // g16c (production pinned, the cap and the handled-key path, reviews g16-t2-rev-1/2): a never-seen
+  // worker with undated work is timed from the process start; whether its alert is delivered
+  // depends on whether the cap is full when it comes due. Any earlier start must keep this.
+  async function capScenario(fillOffset: number) {
+    const S = Date.now();
+    const fillAt = S + fillOffset;
+    await sql`INSERT INTO tickets(id, worker, body, created_at) VALUES ('g16-c1', 'D', 'imported', NULL)`;
+    const t = setup({ settings: { max_per_minute: 1, events: { worker_offline: { minutes: 5 } } }, startedAt: S - 2 * MIN });
+    t.clock.at = S;
+    await t.notifier.tick();
+    t.clock.at = fillAt;
+    await t.notifier.tick();
+    // One notice fills the cap of 1 per minute (a failed ticket of the connected C).
+    await pin("C");
+    await fail("g16-c2", "C", "boom");
+    for (let i = 0; i <= 12; i++) {
+      t.clock.at = fillAt + 2000 + i * 30_000;
+      await t.notifier.tick();
+    }
+    return { S, t };
+  }
+
+  test("g16c: an offline alert that comes due after the cap cleared is delivered (production)", async () => {
+    // The cap is full early (when an earlier start would already have made the alert due).
+    const { S, t } = await capScenario(30_000);
+    expect(t.sent.map(n => n.key.split(":")[0])).toEqual(["failed", "offline"]);
+    expect(t.sent[1].key).toBe(`offline:D:${new Date(S - 2 * MIN).toISOString()}`);
+  });
+
+  test("g16c: an offline alert that comes due while the cap is full is counted in a summary and not delivered later (production)", async () => {
+    const { t } = await capScenario(3 * MIN - 1000);
+    expect(t.sent.map(n => n.key.split(":")[0])).toEqual(["failed", "summary"]);
   });
 
   test("g13 (a): a dated ticket without assignment history (a legacy import) is timed from created_at", async () => {
