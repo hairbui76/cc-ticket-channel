@@ -4,7 +4,7 @@
 // real bubblewrap sandbox (ts/claude-sandbox.ts) unless a test turns it off: the worker's preflight,
 // the bwrap argv, the allow-listed environment, canaries, and the off switch with its warnings.
 import { afterEach, describe, expect, test } from "bun:test";
-import { SELF_REVIEW_POLICY } from "./worker-policy";
+import { FILES_POLICY, SELF_REVIEW_POLICY } from "./worker-policy";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -333,7 +333,7 @@ describe("claude worker", () => {
     broker.assign("B", "m1", "model");
     await finished("m1");
     const args = logged("start")[0].args!;
-    expect(args[args.indexOf("--append-system-prompt") + 1]).toBe(SELF_REVIEW_POLICY);
+    expect(args[args.indexOf("--append-system-prompt") + 1]).toBe(`${SELF_REVIEW_POLICY} ${FILES_POLICY}`);
     expect(args.slice(args.indexOf("--model"), args.indexOf("--model") + 2)).toEqual(["--model", "sonnet"]);
     expect(args.slice(args.indexOf("--effort"), args.indexOf("--effort") + 2)).toEqual(["--effort", "high"]);
     expect(broker.modelConfigs.at(-1)!.body).toMatchObject({ applied_request_id: request_id, current: { model: "sonnet", effort: "high" } });
@@ -1110,7 +1110,7 @@ describe("claude worker: continue_of (Goal 15)", () => {
     expect(done).not.toHaveProperty("continue_note");
     const mcp = entry.args![entry.args!.indexOf("--mcp-config") + 1];
     expect(entry.args).toEqual(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--session-id", session,
-      "--dangerously-skip-permissions", "--agents", agentsJson(), "--append-system-prompt", SELF_REVIEW_POLICY, "--mcp-config", mcp, "--strict-mcp-config"]);
+      "--dangerously-skip-permissions", "--agents", agentsJson(), "--append-system-prompt", `${SELF_REVIEW_POLICY} ${FILES_POLICY}`, "--mcp-config", mcp, "--strict-mcp-config"]);
     expect(logged("message").map(message => message.text)).toEqual(["slow plain body"]);
   }, 40000);
 

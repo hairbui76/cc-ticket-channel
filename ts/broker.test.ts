@@ -2301,7 +2301,8 @@ describe("continue_of over /v1 (Goal 15)", () => {
     await tool("A", "assign_task", { id: "g15-v1-a", worker: "B", body: "first", force: true });
     expect((await tool("B", "claim_task", { id: "g15-v1-a" })).claimed_now).toBe(true);
     expect(await tool("B", "set_session", { id: "g15-v1-a", session: "thread-1" })).toEqual({ id: "g15-v1-a", session: "thread-1" });
-    await tool("C", "set_session", { id: "g15-v1-a", session: "x" }, 403);
+    // Another worker's ticket is hidden (404, as an unknown one); the coordinator has no set_session (403).
+    await tool("C", "set_session", { id: "g15-v1-a", session: "x" }, 404);
     await tool("A", "set_session", { id: "g15-v1-a", session: "x" }, 403);
     await tool("B", "set_session", { id: "g15-v1-a", session: "-x" }, 400);
     await tool("B", "finish_task", { id: "g15-v1-a", status: "done", result: "r1" });
