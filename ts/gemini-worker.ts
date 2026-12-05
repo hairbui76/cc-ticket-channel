@@ -476,7 +476,7 @@ const MODEL_EFFORT_LEVELS = ["low", "medium", "high"];
 /** session/update kinds that are the agent's work on the running prompt: the agent took the prompt. */
 const TURN_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
 
-type Collector = { segment: string; transcript: string; lastReport?: string };
+type Collector = { segment: string; transcript: string; segmentReport?: string; previousReport?: string };
 
 /**
  * One ACP agent child at a time, restarted with backoff when it exits. By default each ticket
@@ -999,19 +999,24 @@ export class GeminiSession {
       const content = isObject(update.content) ? update.content : undefined;
       if (content?.type !== "text" || typeof content.text !== "string") return;
       // After a retried stream the first chunk says reset: what came before it is discarded.
-      if (isObject(update._meta) && update._meta.reset === true) this.collector.segment = "";
+      if (isObject(update._meta) && update._meta.reset === true) {
+        this.collector.segment = "";
+        this.collector.segmentReport = undefined;
+      }
       this.collector.segment += content.text;
       this.collector.transcript += content.text;
       if (this.options.profile.name === "agy") {
         const text = content.text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", "").trim();
         const stub = /^(?:working|waiting(?: on| for)?)[.!…]*$/i.test(text)
           || /^waiting (?:on|for) [^\r\n.!?…]+(?:\.{3}|…)$/i.test(text);
-        if (text && !stub) this.collector.lastReport = text;
+        if (/[\p{L}\p{N}\p{S}]/u.test(text) && !stub) this.collector.segmentReport = text;
       }
     } else if (kind === "tool_call") {
       // The final message is what the agent says after its last tool call.
       if (this.collector.segment.trim()) this.collector.transcript += "\n";
       this.collector.segment = "";
+      this.collector.previousReport = this.collector.segmentReport ?? this.collector.previousReport;
+      this.collector.segmentReport = undefined;
     }
   }
 
@@ -1081,17 +1086,19 @@ export class GeminiSession {
       clearTimeout(cancelTimer);
       this.activeCancel = undefined;
       const timing = timedOut ? { timedOut: true } : {};
+      // Capture the report before asynchronous cancellation cleanup can receive any late updates.
+      const lastReport = collector.segmentReport ?? collector.previousReport;
       if (result === "grace") {
         this.log(`The cancelled prompt did not end; killing ${this.label}`);
         await conn.close(PROCESS_TERM_GRACE_MS);
-        return { stopReason: "cancelled", text: collector.transcript.trim(), lastReport: collector.lastReport, ...timing };
+        return { stopReason: "cancelled", text: collector.transcript.trim(), lastReport, ...timing };
       }
       if (cancelDeadline !== Infinity) await conn.cleanDescendants(PROCESS_TERM_GRACE_MS);
       return {
         stopReason: typeof result?.stopReason === "string" ? result.stopReason : "end_turn",
         text: collector.segment.trim() || collector.transcript.trim(),
         usage: result?.usage,
-        lastReport: collector.lastReport,
+        lastReport,
         ...timing,
       };
     } finally {

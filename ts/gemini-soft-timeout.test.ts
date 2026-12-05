@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ticketPrompt } from "./gemini-worker";
@@ -8,9 +8,18 @@ import { FakeBroker } from "./testing/fake-broker";
 const actor = "worker1-codex";
 const timeout = 0.5;
 const timeoutNote = `Antigravity (agy) timed out after ${timeout} seconds; the prompt was cancelled. Inspect the workspace before retrying.`;
+const reportPrefix = `${timeoutNote} Last report from the session:\n\n`;
 const lastReport = "Waiting on integration. Pushed the working branch.";
 
-async function runTicket(body: string) {
+async function waitForAcp(log: string, method: string) {
+  const deadline = performance.now() + 2000;
+  while (!existsSync(log) || !readFileSync(log, "utf8").includes(`"method":"${method}"`)) {
+    if (performance.now() >= deadline) throw new Error(`ACP did not receive ${method}`);
+    await Bun.sleep(10);
+  }
+}
+
+async function runTicket(body: string, action?: "stop" | "shutdown" | "follow-up") {
   const dir = mkdtempSync(join(tmpdir(), "gemini-soft-timeout-"));
   const broker = new FakeBroker();
   const fake = join(dir, "agy");
@@ -22,16 +31,37 @@ async function runTicket(body: string) {
   const worker = Bun.spawn([process.execPath, join(import.meta.dir, "gemini-worker.ts"), "--actor", actor,
     "--profile", "agy", "--gemini", fake, "--broker", broker.url, "--token-file", token, "--cwd", dir,
     "--session-file", join(dir, "session"), "--state-dir", join(dir, "state"), "--timeout", String(timeout),
-    "--rpc-timeout", "1", "--cancel-grace", "0.3", "--no-containment"], {
-    env: { PATH: process.env.PATH, HOME: dir, TICKET_ACCOUNT_FILE: join(dir, "account"), FAKE_ACP_LOG: log },
+    "--rpc-timeout", "1", "--cancel-grace", "0.8", "--no-containment"], {
+    env: { PATH: process.env.PATH, HOME: dir, TEST_FULL_RUN: process.env.TEST_FULL_RUN,
+      TICKET_ACCOUNT_FILE: join(dir, "account"), FAKE_ACP_LOG: log, FAKE_ACP_SLOW_MS: "200" },
     stdout: "ignore", stderr: "inherit",
   });
   try {
     await broker.connected(2000);
     broker.assign(actor, "ticket", body);
-    return (await broker.call("finish_task", call => call.body.id === "ticket", 3000)).body;
+    if (action === "follow-up") {
+      await waitForAcp(log, "session/prompt");
+      broker.message(actor, "quiethold", { ticket_id: "ticket" });
+    } else if (action) {
+      await waitForAcp(log, "session/cancel");
+      if (action === "stop") broker.stopTicket("ticket");
+      else worker.kill();
+    }
+    const finished = await broker.call("finish_task", call => call.body.id === "ticket", 3000);
+    if (action === "shutdown") expect(await worker.exited).toBe(0);
+    if (action !== "follow-up") {
+      const methods = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line).method);
+      expect(methods.filter(method => method === "session/prompt" || method === "session/cancel"))
+        .toEqual(["session/prompt", "session/cancel"]);
+      if (action) expect(methods).toContain("timeout-cleanup-chunk");
+    }
+    if (action === "stop") {
+      const reply = await broker.call("reply", call => call.body.ticket_id === "ticket", 1000);
+      expect(reply.body.body).toBe("Ticket ticket had already timed out when the stop arrived.");
+    }
+    return finished.body;
   } finally {
-    worker.kill();
+    if (worker.exitCode === null) worker.kill();
     await worker.exited;
     broker.stop();
     rmSync(dir, { recursive: true, force: true });
@@ -40,7 +70,7 @@ async function runTicket(body: string) {
 
 test("hard timeout returns the last substantive ACP message chunk", async () => {
   expect(await runTicket("timeout-report")).toMatchObject({
-    status: "failed", result: `${timeoutNote} Last report from the session:\n\n${lastReport}`,
+    status: "failed", result: `${reportPrefix}${lastReport}`,
   });
 });
 
@@ -50,9 +80,39 @@ test("hard timeout with no ACP message keeps the existing result", async () => {
 
 test("hard timeout skips ACP progress stubs", async () => {
   expect(await runTicket("timeout-report timeout-stub")).toMatchObject({
-    status: "failed", result: `${timeoutNote} Last report from the session:\n\n${lastReport}`,
+    status: "failed", result: `${reportPrefix}${lastReport}`,
   });
 });
+
+test("hard timeout with only ACP stubs keeps the existing note", async () => {
+  expect(await runTicket("quiethold timeout-stub")).toMatchObject({ status: "failed", result: timeoutNote });
+});
+
+test("hard timeout skips text discarded by an ACP stream reset", async () => {
+  expect(await runTicket("timeout-report timeout-reset")).toMatchObject({
+    status: "failed", result: `${reportPrefix}${lastReport}`,
+  });
+});
+
+test("hard timeout sanitizes and caps a long ACP report by code point", async () => {
+  expect(await runTicket("quiethold timeout-long")).toMatchObject({
+    status: "failed", result: `${reportPrefix}�${"🚀".repeat(12000 - reportPrefix.length - 1)}`,
+  });
+});
+
+test("hard timeout keeps the report from an earlier prompt in the same ticket", async () => {
+  expect(await runTicket("slow", "follow-up")).toMatchObject({
+    status: "failed", result: `${reportPrefix}Done ticket with auto`,
+  });
+});
+
+for (const action of ["stop", "shutdown"] as const) {
+  test(`hard timeout keeps its report when ${action} arrives during cancellation`, async () => {
+    expect(await runTicket("timeout-report timeout-stall", action)).toMatchObject({
+      status: "failed", result: `${reportPrefix}${lastReport}`,
+    });
+  }, 6000);
+}
 
 test("ACP ticket prompt includes the Codex R7–R11 guidance paragraph", () => {
   expect(ticketPrompt("ticket", "body")).toContain(

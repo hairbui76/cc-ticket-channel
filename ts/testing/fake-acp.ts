@@ -10,7 +10,9 @@
 //   hold        - runs until session/cancel, then stopReason "cancelled"
 //                 with canceltrail, exercise late output and relay calls on the next load and prompt
 //   quiethold   - like hold without its "Holding" chunk: no session/update at all before "cancelled"
-//   timeout-report [timeout-stub] - emits progress chunks before waiting for cancel
+//   timeout-report - emits progress chunks, then waits for cancel; timeout-stub adds progress stubs,
+//                    timeout-reset discards a retried segment, timeout-long emits a large chunk,
+//                    and timeout-stall ignores the cancel
 //   never       - never answers and ignores session/cancel
 //   quota       - JSON-RPC error 429 "... RESOURCE_EXHAUSTED ... quota ..."
 //   quotaretry  - like quota, with "Please retry in 1.2s" and a RetryInfo retryDelay "1s" in error.data
@@ -248,8 +250,27 @@ async function prompt(id: unknown, params: any) {
     if (has("timeout-stub")) {
       chunk(sessionId, "Working");
       chunk(sessionId, "Waiting for integration...");
+      chunk(sessionId, ".");
     }
     if (has("hold")) chunk(sessionId, "Holding");
+    if (has("timeout-reset")) {
+      update(sessionId, { sessionUpdate: "tool_call", toolCallId: "t1", status: "completed" });
+      chunk(sessionId, "Discarded progress from a retried stream.");
+      update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Working" },
+        _meta: { reset: true } });
+    }
+    if (has("timeout-long")) chunk(sessionId, "\0\uD800" + "🚀".repeat(12000));
+    if (has("timeout-stall")) {
+      // Stay alive through stdin closure so termination can emit an update during worker cleanup.
+      const keepAlive = setTimeout(() => process.exit(0), 3000);
+      process.once("SIGTERM", () => {
+        clearTimeout(keepAlive);
+        chunk(sessionId, "Output after cancellation grace expired.");
+        note("timeout-cleanup-chunk", { sessionId });
+        process.exitCode = 0;
+      });
+      return;
+    }
     await new Promise<void>(resolve => running.set(sessionId, { cancel: resolve }));
     running.delete(sessionId);
     if (has("canceltrail")) {
