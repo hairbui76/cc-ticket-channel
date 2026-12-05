@@ -36,8 +36,9 @@
 // attached); a replay of a delivered answer is ignored. The questions and answers are the shared AskDesk's
 // (ts/ask-bridge.ts). The bridge's job ends when the ticket ends, stops or times out; chat sessions get no relay.
 // Goal 15 (continue_of): every ticket session's ID goes to the broker (set_session) as soon as it is known: a fresh
-// session's right after the spawn, a resumed one's from its init line. A claim answer's run.continue with a session
-// resumes it (--resume, same cwd and CLAUDE_CONFIG_DIR) with the body prefixed "Follow-up ticket <id> (continues <of>):".
+// session's right after the spawn, a resumed one's from its init line; finish_task waits at most 2 s for one still in
+// flight (never while stopping: a stop ends that wait), so a fast ticket's session is recorded before it finishes.
+// A claim answer's run.continue with a session resumes it (--resume, same cwd and CLAUDE_CONFIG_DIR) with the body prefixed "Follow-up ticket <id> (continues <of>):".
 // A resume that exits or reports an error before its first assistant turn, or sends no init line within 60 s, is
 // killed and replaced ONCE by a fresh session; a fresh session of a continue ticket (also with a null session) gets the
 // preamble and the previous result in a fenced block. finish_task then says continued "resumed" or "fresh" (with a note).
@@ -104,6 +105,8 @@ export const EXIT_SESSION_RESET = 3;
 export const EXIT_PINNED_ELSEWHERE = 4;
 export { EXIT_SANDBOX_UNAVAILABLE };
 const STOPPED = "worker stopped";
+/** Goal 15: how long finish_task waits for the ticket's set_session still in flight (Worker.awaitSessionRecord). */
+export const SESSION_RECORD_WAIT_MS = 2000;
 
 type SessionEnd = "reset" | "pinned";
 /** A ticket session's ask_master bridge (Goal 12); its questions and answers are the worker's AskDesk's. */
@@ -350,6 +353,10 @@ export class Worker {
   private ended?: SessionEnd;
   /** Set on SIGTERM/SIGINT: claim nothing more, finish the running ticket as "worker stopped". */
   private stopping = false;
+  /** Goal 15: each ticket's set_session attempt still in flight (recordSession), awaited briefly before its finish_task. */
+  private sessionRecords = new Map<string, Promise<unknown>>();
+  /** The resolvers of the awaitSessionRecord waits in progress, so a stop ends them (endSessionWait). */
+  private sessionWaits = new Set<() => void>();
   /**
    * The broker closes the socket with 4000 both for an operator reset and after this worker's own
    * POST /v1/session/release. Only a release that answered ok makes a 4000 close ours; one that comes
@@ -459,6 +466,7 @@ export class Worker {
                        continued?: Continued) {
     const text = Array.from(result.trim() || (status === "done" ? "Done." : "Failed.")).slice(0, 12000).join("");
     const note = continued?.note ? Array.from(continued.note).slice(0, 300).join("") : "";
+    await this.awaitSessionRecord(id);
     await this.operation("finish_task", { id, status, result: text,
       ...(ran.model ? { model: ran.model } : {}), ...(ran.effort ? { effort: ran.effort } : {}),
       ...(continued ? { continued: continued.how, ...(note ? { continue_note: note } : {}) } : {}) }, this.stopping);
@@ -581,12 +589,15 @@ export class Worker {
       cached_input: null, cache_creation: null, output: null, reasoning: null, cost_usd: (micros - last) / 1_000_000, ticket_id: ticket });
   }
 
-  /** set_session (Goal 15): record the ticket's session ID with the broker, in the background; a refusal is only logged. */
+  /**
+   * set_session (Goal 15): record the ticket's session ID with the broker, in the background; a refusal is only logged.
+   * The attempt is kept in sessionRecords until it ends, so that finish waits a little for it (awaitSessionRecord).
+   */
   private recordSession(id: string, session: string) {
     if (!resumableSession.test(session)) return;
     // At most three tries (a refusal, such as an older broker's 404 or a finished ticket's 409, ends it at once):
-    // nothing waits on it, and a ticket records at most one session (a resumed one only once it is confirmed).
-    void (async () => {
+    // only finish waits on it (at most 2 s), and a ticket records at most one session (a resumed one only once it is confirmed).
+    const attempt = (async () => {
       for (let attempt = 1; ; attempt++) {
         try { await this.operation("set_session", { id, session }, true); return; }
         catch (error) {
@@ -598,7 +609,34 @@ export class Worker {
         }
         try { await sleep(1000 * attempt, undefined, { signal: this.signal }); } catch { return; }
       }
-    })();
+    })().catch(() => {});
+    const previous = this.sessionRecords.get(id);
+    const entry: Promise<unknown> = previous ? Promise.all([previous, attempt]) : attempt;
+    this.sessionRecords.set(id, entry);
+    void entry.finally(() => { if (this.sessionRecords.get(id) === entry) this.sessionRecords.delete(id); });
+  }
+
+  /**
+   * Before finish_task: a fast ticket can end before its background set_session got an answer, and a finished
+   * ticket refuses set_session, so its session would never be recorded and a follow-up could not resume it. Wait
+   * for that pending attempt for at most SESSION_RECORD_WAIT_MS; never while stopping or after this worker's session
+   * ended (a stop or session end during the wait ends it: endSessionWait), and whatever it does, the ticket's
+   * outcome stays the same.
+   */
+  private async awaitSessionRecord(id: string) {
+    const pending = this.sessionRecords.get(id);
+    if (!pending || this.stopping || this.ended || this.signal.aborted) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cut!: () => void;
+    const waited = new Promise<void>(resolve => { cut = resolve; timer = setTimeout(resolve, SESSION_RECORD_WAIT_MS); });
+    this.sessionWaits.add(cut);
+    try { await Promise.race([pending, waited]); } finally { clearTimeout(timer); this.sessionWaits.delete(cut); }
+  }
+
+  /** Ends every awaitSessionRecord wait at once: SIGTERM/SIGINT (shutdown) or a session reset or pin-out (endSession). */
+  private endSessionWait() {
+    for (const cut of this.sessionWaits) cut();
+    this.sessionWaits.clear();
   }
 
   /**
@@ -992,6 +1030,7 @@ export class Worker {
   private endSession(kind: SessionEnd, detail?: string) {
     if (this.ended) return;
     this.ended = kind;
+    this.endSessionWait();
     this.tokens.stop(true);
     this.exitCode = kind === "reset" ? EXIT_SESSION_RESET : EXIT_PINNED_ELSEWHERE;
     report(kind === "reset"
@@ -1023,6 +1062,7 @@ export class Worker {
   async shutdown() {
     if (this.stopping || this.ended) return;
     this.stopping = true;
+    this.endSessionWait();
     report("Stopping: no new tickets.");
     this.queue.length = 0;
     if (this.job) {

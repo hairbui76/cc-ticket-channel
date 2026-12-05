@@ -20,7 +20,12 @@ separate ticket with its own outcome.
   `previous_result` is capped at 8,000 characters.
 - The worker calls `set_session { id, session }` as soon as the agent session
   or thread ID is known. A stopped ticket can then be resumed once it is
-  marked failed, provided its session is available.
+  marked failed, provided its session is available. The Claude worker records
+  in the background and waits at most 2 s for that call before `finish_task`,
+  so a fast ticket's session is recorded first; it does not wait while the
+  worker is stopping, so a ticket stopped (SIGTERM) within about its first
+  second may finish before its session is recorded, and a follow-up then
+  starts fresh.
 - For a continuation, `finish_task` accepts `continued` as `resumed` or
   `fresh`, and `continue_note` for the reason when applicable. The dashboard
   ticket detail shows `Continues <id>: resumed` or `Continues <id>: fresh (note)`,

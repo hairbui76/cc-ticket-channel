@@ -14,7 +14,7 @@ import { ClaudeUsage, GENERATED_SETTINGS, type Totals, addTotals, agentsJson, cl
   prepareClaudeHome, rateLimitWindows, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
 import { CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, sandboxArgs, sessionEnvAllow } from "./claude-sandbox";
 import { CAPABILITIES, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askMcpConfig, askSessionName, sandboxReport, sessionCommand, sessionEnv,
-  ticketSessionModel } from "./claude-worker";
+  ticketSessionModel, SESSION_RECORD_WAIT_MS } from "./claude-worker";
 import { timeoutText } from "./ask-bridge";
 import { lstatSync } from "node:fs";
 
@@ -1119,6 +1119,77 @@ describe("claude worker: continue_of (Goal 15)", () => {
     // The resumed session's ID, from its init line.
     expect((await broker.call("set_session", call => call.body.id === "r1")).body).toEqual({ id: "r1", session });
     expect(broker.calls.filter(call => call.tool === "set_session" && call.body.id === "r1")).toHaveLength(1);
+  }, 40000);
+
+  // Integration fix b: set_session runs in the background, so a fast ticket's finish_task could reach the broker first
+  // (a finished ticket refuses set_session) and a follow-up could not resume. finish_task now waits for it, at most 2 s.
+  test("a fast ticket's session is recorded before its finish (fresh and resumed): finish_task waits for set_session in flight", async () => {
+    const { broker, logged, start, finished, sessionOf } = setup();
+    const answered = new Map<string, number>();
+    broker.handler = async (tool, body) => {
+      if (tool !== "set_session") return undefined;
+      await Bun.sleep(800); // slower than the fast fake's whole turn
+      answered.set(String(body.id), performance.now());
+      return undefined;
+    };
+    start({ sandbox: false });
+    await broker.connected();
+    broker.assign("B", "w1", "first");
+    expect(await finished("w1")).toMatchObject({ status: "done", result: "Done: first" });
+    const session = sessionOf(logged("start")[0]);
+    const finishAt = (id: string) => broker.calls.find(call => call.tool === "finish_task" && call.body.id === id)!.at;
+    expect((await broker.call("set_session", call => call.body.id === "w1")).body).toEqual({ id: "w1", session });
+    expect(answered.get("w1")).toBeLessThan(finishAt("w1"));
+    // The resumed session is recorded once its resume is confirmed; that too is answered before the finish.
+    broker.assign("B", "w2", "next", continueRun(session, "w1"));
+    expect(await finished("w2")).toMatchObject({ status: "done", continued: "resumed" });
+    expect((await broker.call("set_session", call => call.body.id === "w2")).body).toEqual({ id: "w2", session });
+    expect(answered.get("w2")).toBeLessThan(finishAt("w2"));
+  }, 40000);
+
+  test("the wait for set_session is bounded (2 s) and changes nothing; a stopping worker does not wait at all", async () => {
+    const { broker, logged, start, finished, until } = setup();
+    broker.handler = async tool => {
+      if (tool === "set_session") await Bun.sleep(8000); // hangs past the wait (the worker gives up after its 5 s timeout)
+      return undefined;
+    };
+    const { worker } = start({ sandbox: false });
+    await broker.connected();
+    broker.assign("B", "h1", "first");
+    expect(await finished("h1")).toEqual({ id: "h1", status: "done", result: "Done: first", model: "claude-opus-5-5" });
+    const at = (tool: string, id: string) => broker.calls.find(call => call.tool === tool && call.body.id === id)!.at;
+    const waited = at("finish_task", "h1") - at("set_session", "h1");
+    expect(waited).toBeGreaterThanOrEqual(SESSION_RECORD_WAIT_MS - 100);
+    expect(waited).toBeLessThan(SESSION_RECORD_WAIT_MS + 1500);
+    // SIGTERM while a slow ticket's set_session still hangs: "worker stopped" goes out without the wait.
+    broker.assign("B", "h2", "slow stop");
+    await until(() => logged("start").length === 2 && broker.calls.some(call => call.tool === "set_session" && call.body.id === "h2"), "the second session");
+    const killedAt = performance.now();
+    worker.kill("SIGTERM");
+    expect(await finished("h2")).toMatchObject({ status: "failed", result: "worker stopped" });
+    expect(at("finish_task", "h2") - killedAt).toBeLessThan(SESSION_RECORD_WAIT_MS - 300);
+    expect(await worker.exited).toBe(0);
+  }, 40000);
+
+  test("a SIGTERM during the wait for set_session ends the wait; the ticket keeps its outcome", async () => {
+    const { broker, start, finished, until } = setup();
+    broker.handler = async tool => {
+      if (tool === "set_session") await Bun.sleep(8000);
+      return undefined;
+    };
+    const { worker } = start({ sandbox: false });
+    await broker.connected();
+    broker.assign("B", "k1", "first");
+    await until(() => broker.calls.some(call => call.tool === "set_session" && call.body.id === "k1"), "set_session");
+    await Bun.sleep(500); // the fast turn is over (~50 ms): the worker now waits for set_session before finish_task
+    expect(broker.calls.some(call => call.tool === "finish_task")).toBe(false);
+    const killedAt = performance.now();
+    worker.kill("SIGTERM");
+    // The result is the session's own (done), not "worker stopped": the stop only cut the wait short.
+    expect(await finished("k1")).toEqual({ id: "k1", status: "done", result: "Done: first", model: "claude-opus-5-5" });
+    const finishAt = broker.calls.find(call => call.tool === "finish_task" && call.body.id === "k1")!.at;
+    expect(finishAt - killedAt).toBeLessThan(SESSION_RECORD_WAIT_MS - 1000);
+    expect(await worker.exited).toBe(0);
   }, 40000);
 
   for (const sandbox of [true, false]) test(`an unknown session falls back ONCE to a fresh session with the preamble; finished fresh with a note (sandbox ${sandbox ? "on" : "off"})`, async () => {
