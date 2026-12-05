@@ -137,8 +137,8 @@ describe("channel.py", () => {
     expect(init.instructions).toContain("use force only on the operator's explicit instruction");
     const tools = (await rpc("tools/list")).tools as Json[];
     expect(tools.map(entry => entry.name).sort()).toEqual([
-      "ack_result", "answer_question", "assign_task", "cancel_task", "get_task", "list_tasks", "list_workers", "reassign_task",
-      "release_lease", "reply", "set_worker_model",
+      "ack_result", "answer_question", "assign_task", "cancel_task", "get_task", "list_tasks", "list_workers",
+      "message_ticket", "reassign_task", "release_lease", "reply", "set_worker_model",
     ]);
     // File leases: assign_task takes paths, release_lease frees a lease, and the instructions state the policy.
     const assign = tools.find(entry => entry.name === "assign_task")!;
@@ -180,6 +180,7 @@ describe("channel.py", () => {
       }
       expect(tools.set_worker_model.inputSchema.required).toEqual(["worker", "model", "effort"]);
       expect(tools.answer_question.inputSchema).toEqual(remote.answer_question.inputSchema);
+      expect(tools.message_ticket.inputSchema).toEqual(remote.message_ticket.inputSchema);
       expect(tools.set_worker_model.description).toBe(remote.set_worker_model.description);
       expect(tools.assign_task.description).toContain("Give a tier on every assignment");
       expect(tools.answer_question.description).toContain("never a secret");
@@ -277,7 +278,7 @@ describe("channel.py", () => {
     expect(note.meta).toEqual({ event: "message", message_id: String(id), ticket_id: "t1", sender: "operator", note: "true" });
     const names = ((await rpc("tools/list")).tools as Json[]).map(entry => entry.name).sort();
     expect(names).toEqual(["ack_result", "answer_question", "assign_task", "cancel_task", "get_task", "list_tasks", "list_workers",
-      "reassign_task", "release_lease", "reply", "set_worker_model"]);
+      "message_ticket", "reassign_task", "release_lease", "reply", "set_worker_model"]);
   }, 60000);
 
   test("an unreachable /v1/me is capped: after the wait the role comes from TICKET_COORDINATOR, logged once", async () => {

@@ -267,10 +267,10 @@ describe("/mcp with static bearer tokens", () => {
     const latest = await (await mcp(tokens.A, "initialize", { protocolVersion: "1999-01-01" })).json() as any;
     expect(latest.result.protocolVersion).toBe("2025-11-25");
   });
-  test("plugin 0.14.1: serverInfo, the tiers, ask_master, continue and worker guidance, and the tool schemas", async () => {
+  test("plugin 0.14.2: serverInfo, the tiers, ask_master, continue and worker guidance, and the tool schemas", async () => {
     const { ASK_MASTER_POLICY, CONTINUE_POLICY, FILES_POLICY, SELF_REVIEW_POLICY, TIER_POLICY } = await import("./mcp");
     const plugin = JSON.parse(readFileSync(join(root, ".claude-plugin/plugin.json"), "utf8"));
-    expect(plugin.version).toBe("0.14.1");
+    expect(plugin.version).toBe("0.14.2");
     const r = await (await mcp(tokens.A, "initialize", { protocolVersion: "2025-06-18" })).json() as any;
     expect(r.result.serverInfo).toEqual({ name: "ticket-channel", title: "Ticket Channel", version: plugin.version });
     for (const text of [TIER_POLICY, ASK_MASTER_POLICY, CONTINUE_POLICY, "questions are not pushed to this connection either", "release_lease",
@@ -343,12 +343,19 @@ describe("/mcp with static bearer tokens", () => {
     expect((await mcp(tokens.A, "ping", {}, { origin: base })).status).toBe(200);
   });
   test("tools are filtered by role", async () => {
-    const names = async (t: string) => ((await (await mcp(t, "tools/list")).json()) as any).result.tools.map((x: any) => x.name).sort();
-    expect(await names(tokens.A)).toEqual(["ack_result", "answer_question", "assign_task", "cancel_task", "execute", "get_task", "list_tasks", "list_workers",
-      "reassign_task", "release_lease", "reply", "set_worker_model"]);
-    expect(await names(tokens.B)).toEqual(["claim_task", "execute", "finish_task", "get_task", "list_tasks", "reply", "set_session"]);
+    const tools = async (t: string) => ((await (await mcp(t, "tools/list")).json()) as any).result.tools as
+      { name: string; description: string }[];
+    const names = (entries: Awaited<ReturnType<typeof tools>>) => entries.map(entry => entry.name).sort();
+    const coordinatorTools = await tools(tokens.A);
+    expect(names(coordinatorTools)).toEqual(["ack_result", "answer_question", "assign_task", "cancel_task", "execute", "get_task", "list_tasks", "list_workers",
+      "message_ticket", "reassign_task", "release_lease", "reply", "set_worker_model"]);
+    expect(coordinatorTools.find(tool => tool.name === "execute")?.description).toContain("message_ticket");
+    expect(names(await tools(tokens.B))).toEqual(["claim_task", "execute", "finish_task", "get_task", "list_tasks", "reply", "set_session"]);
     const denied = await (await mcp(tokens.B, "tools/call", { name: "assign_task", arguments: {} })).json() as any;
     expect(denied.error.code).toBe(-32602);
+    const messageDenied = await (await mcp(tokens.B, "tools/call", { name: "message_ticket",
+      arguments: { ticket_id: "t-1", body: "update" } })).json() as any;
+    expect(messageDenied.error.code).toBe(-32602);
   });
   test("tool calls and tool errors", async () => {
     const workers = await call(tokens.A, "list_workers");
@@ -389,6 +396,11 @@ describe("/mcp with static bearer tokens", () => {
     expect(pinned.error).toBe("B is pinned to another session; reset it from the dashboard");
     await resetSession("B");
     expect((await call(tokens.B, "claim_task", { id: "t-1" })).structuredContent).toMatchObject({ claimed_now: true, body: "say hi" });
+    const message = await call(tokens.A, "message_ticket", { ticket_id: "t-1", body: "Keep it brief" });
+    expect(message.structuredContent).toMatchObject({ ticket_id: "t-1", worker: "B" });
+    expect((await call(tokens.A, "execute", {
+      code: 'ticket.call("message_ticket", {ticket_id: "t-1", body: "Mention the result"})',
+    })).structuredContent.results).toMatchObject([{ operation: "message_ticket", result: { ticket_id: "t-1", worker: "B" } }]);
     await call(tokens.B, "finish_task", { id: "t-1", status: "done", result: "hi" });
     expect((await call(tokens.A, "get_task", { id: "t-1" })).structuredContent).toMatchObject({ status: "done", result: "hi" });
     expect((await call(tokens.A, "ack_result", { id: "t-1" })).structuredContent.acknowledged).toBe(1);

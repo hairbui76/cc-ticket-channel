@@ -61,7 +61,9 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.14.1 cho bản này).
+**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.14.2 cho bản này).
+
+**Thay đổi trong 0.14.2.** Coordinator có thể dùng `message_ticket` để báo thay đổi phạm vi hoặc nhắc thời hạn cho worker đang xử lý ticket. Người vận hành thấy ghi chú trên dashboard.
 
 **Thay đổi trong 0.14.1.** Hướng dẫn cho worker của `/mcp` và `channel.py` thêm quy tắc truy cập tệp (`FILES_POLICY`: không bao giờ đọc `~/.codex` ngoại trừ nội dung skill và plugin đã cài, không bao giờ đọc `~/.claude` hay `~/.ticket-channel`; một skill không bao giờ mở rộng phạm vi ticket), và schema `set_session` của `/mcp` trên broker liệt kê tham số tùy chọn `if_unset` (chỉ ghi khi chưa có session nào được ghi). Sau khi cập nhật, kết nối lại watcher một lần bằng `/mcp`.
 
@@ -431,6 +433,8 @@ bun run broker serve --keys ~/.ticket-channel --database-url-file ~/.ticket-chan
 Mỗi actor chỉ giữ một phiên. Watcher gửi `X-Ticket-Session` với id tạo một lần cho mỗi tiến trình, và broker ghim actor vào phiên đầu tiên. Tiến trình watcher khởi động lại sẽ bị từ chối (409) cho tới khi chủ hệ thống bấm **Reset session** trên dashboard tại `/dashboard/` (chỉ token của coordinator đăng nhập được). Test cần `TEST_DATABASE_URL` trỏ tới role PostgreSQL có quyền tạo database. Nếu chuyển về broker Rust, khởi động watcher ở chế độ tool trực tiếp. Mỗi database chỉ dùng với một broker tại một thời điểm. [Lệnh chạy lại benchmark và đăng ký watcher cho từng project](README.md#native-install-upgrade-and-compare-with-rust)
 
 ### Chạy test
+
+Các test của channel dùng `scripts/test-venv.ts` để tạo và dùng lại môi trường Python ảo có sẵn các gói trong `requirements.txt`. Đặt `TICKET_PYTHON` để dùng Python đã cài các gói đó, hoặc chạy `export TICKET_PYTHON="$(bun scripts/test-venv.ts)"` để các shard dùng chung Python trong bộ nhớ đệm.
 
 `bun run test:full` chạy mọi file test mà `bun test` sẽ chạy trong repo (trong `ts/` và `scripts/`; số file được in ra), chia thành các shard chạy cùng lúc (mặc định 4, đổi bằng `--shards N`). Giống các lần chạy tích hợp, lệnh này bỏ các biến `TICKET_*` (in ra tên của chúng) và đặt `TICKET_FABLE_PROBE_SECONDS=0`. Các biến đầu vào của test `TICKET_REQUIRE_SANDBOX`, `TICKET_PYTHON` và `TICKET_STATUSLINE_PYTHON` được giữ lại khi đã đặt. Mỗi shard là một tiến trình `bun test` riêng với `TMPDIR` (và `TMP`, `TEMP`) riêng, và mỗi file test vẫn tự tạo database `tc_test_*` tên ngẫu nhiên của mình. Runner in số test pass, skip, fail và thời gian chạy của từng shard và tổng cộng, ghi tên từng test lỗi kèm shard của nó, và thoát với mã khác 0 nếu có shard lỗi, crash hoặc quá thời gian (`--shard-timeout MIN`, mặc định 30). Mọi tiến trình mà một shard khởi động đều mang dấu `TEST_FULL_RUN`. Khi quá thời gian, khi bấm Ctrl-C, khi nhận SIGTERM, SIGHUP hoặc SIGQUIT, và khi một shard kết thúc, runner dừng mọi tiến trình mang dấu đó, kể cả tiến trình đã rời session của shard: SIGTERM, rồi SIGKILL sau vài giây. Các shard cũng chết theo runner (`setpriv --pdeathsig KILL`). Log của các shard nằm trong thư mục `test-full-*` mà runner in ra.
 

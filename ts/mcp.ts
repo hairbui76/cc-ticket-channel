@@ -10,7 +10,7 @@ import { FILES_POLICY, SELF_REVIEW_POLICY } from "./worker-policy";
 export type Coordinator = { coordinator: string; label: string };
 const DEFAULT: Coordinator = { coordinator: DEFAULT_COORDINATOR, label: DEFAULT_COORDINATOR };
 
-export const SERVER_VERSION = "0.14.1";
+export const SERVER_VERSION = "0.14.2";
 export const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
 const ID = { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$" };
@@ -140,6 +140,11 @@ const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker"
       + "secret. The answer is pushed to the worker; an answered or closed question is refused with 409, an unknown one with 404. "
       + "Returns the question.",
     inputSchema: object({ question_id: { type: "integer", minimum: 1 }, body: { ...TEXT, maxLength: ANSWER_BODY_MAX } }, ["question_id", "body"]) },
+  message_ticket: { roles: "coordinator", name: "message_ticket",
+    description: "Steer a running ticket with a message to its worker, for example to narrow the scope or give a time warning. "
+      + "The message is sent as the coordinator, and the operator sees a note. A queued or finished ticket returns 409; "
+      + "an unknown ticket returns 404.",
+    inputSchema: object({ ticket_id: ID, body: { ...TEXT, maxLength: 12000 } }, ["ticket_id", "body"]) },
   claim_task: { roles: "worker", name: "claim_task",
     description: "Start a queued ticket and return its body. Only claimed_now=true grants a fresh start.",
     inputSchema: object({ id: ID }, ["id"]) },
@@ -159,7 +164,7 @@ const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker"
   execute: { roles: "all", name: "execute",
     description: "Run synchronous JavaScript using ticket.call(operation, args) with this role's operations (for the "
       + "coordinator: list_tasks, get_task, list_workers, assign_task with optional paths, tier and continue_of, ack_result, release_lease, "
-      + "reassign_task, cancel_task, set_worker_model, answer_question and reply). Up to 32 calls, committed together in one transaction. A refused call (4xx) throws an Error with status and message that the script may catch; only that call is undone. An uncaught error rolls back the batch.",
+      + "reassign_task, cancel_task, set_worker_model, answer_question, message_ticket and reply). Up to 32 calls, committed together in one transaction. A refused call (4xx) throws an Error with status and message that the script may catch; only that call is undone. An uncaught error rolls back the batch.",
     inputSchema: object({ code: { type: "string", minLength: 1, maxLength: 8192 } }, ["code"]) },
 };
 
