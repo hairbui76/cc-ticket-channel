@@ -1222,7 +1222,11 @@ export class Worker {
         const started = performance.now();
         try { await this.connect(); }
         catch (error) {
-          if (error instanceof CoordinatorRoleError) throw error;
+          if (error instanceof CoordinatorRoleError) {
+            // A reconnect learned this actor is the coordinator: stop any running ticket before exiting.
+            await this.shutdown();
+            throw error;
+          }
           if (!this.signal.aborted) report(error instanceof Error ? error.message : "Broker disconnected");
         }
         if (performance.now() - started > 20000) delay = 1000;

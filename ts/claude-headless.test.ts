@@ -124,6 +124,25 @@ describe("watchResume against the fake claude", () => {
     expect(logged()[0].appendSystemPrompt).toBe(`${TICKET_INPUT_POLICY} ${SELF_REVIEW_POLICY} ${FILES_POLICY} ${TEST_BUDGET_POLICY}`);
   }, 20000);
 
+  test("a genuine message after the warning reopens a ticket the turn before the warning had finished", async () => {
+    const { run } = setup();
+    const process = run(headlessArgs({ sessionId: "11111111-2222-4333-8444-555555555556", model: null, effort: null }));
+    process.send("first");
+    process.warnTurns = 1;
+    process.send("warning");
+    // The worker's onResult marks the turn before the warning as the ticket's final result.
+    process.completed = true;
+    process.finalCount = 1;
+    process.send("more work");
+    expect(process.completed).toBe(false);
+    expect(process.finalCount).toBeUndefined();
+    // Once reopened, a later message leaves the state alone.
+    process.send("even more");
+    expect(process.completed).toBe(false);
+    process.endInput();
+    await process.exited;
+  }, 20000);
+
   test("a known session resumes (null), keeps its ID in the init line; an unknown one exits 1 with no output", async () => {
     const { run, logged } = setup();
     const first = run([...base, "--session-id", "11111111-2222-4333-8444-555555555555"]);

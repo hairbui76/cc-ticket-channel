@@ -263,6 +263,21 @@ describe("claude worker", () => {
     expect(broker.upgrades).toHaveLength(0);
   }, 10000);
 
+  test("a reconnect that finds the actor is the coordinator stops the running ticket and exits", async () => {
+    const { broker, logged, start, finished, until } = setup();
+    Object.defineProperty(broker, "me", { get: () => broker.meCalls.length <= 2
+      ? { status: 503, json: {} } : { json: { actor: "B", coordinator: "B", role: "coordinator" } } });
+    const { worker, stderr } = start({ sandbox: false, env: { FAKE_CLAUDE_SLOW_MS: "30000" } });
+    await broker.connected();
+    broker.assign("B", "r1", "slow work");
+    await until(() => logged("message").length === 1, "the ticket prompt");
+    broker.closeAll(1011);
+    expect(await finished("r1")).toMatchObject({ status: "failed", result: expect.stringContaining("worker stopped") });
+    expect(await worker.exited).toBe(1);
+    expect(await stderr()).toContain("B is the broker's coordinator; a Claude worker must run as a worker");
+    expect(broker.meCalls).toHaveLength(3);
+  }, 20000);
+
   for (const sandbox of [true, false]) test(`stop cancels the session's whole process group; timeout fails the ticket; no grandchild outlives its ticket (sandbox ${sandbox ? "on" : "off"})`, async () => {
     const { broker, grandchild, logged, start, finished, sessionAlive, innerAlive, until } = setup();
     start({ args: ["--timeout", "2"], sandbox });
