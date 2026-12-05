@@ -7,7 +7,9 @@
 // that itself goes through the queue) does NOT wait in line: that would deadlock, because the outer
 // job holds the queue until it returns. The nested call runs inline, in the outer job's transaction,
 // inside its own SAVEPOINT. A nested throw rolls back only the nested work and propagates to the
-// caller, exactly like a top-level throw rolls back only its own job. This keeps core functions
+// caller, exactly like a top-level throw rolls back only its own job. If that rollback to the
+// savepoint itself fails, the nested call rejects with the rollback error instead, and the outer
+// job can no longer commit. This keeps core functions
 // composable: each one may wrap itself in run(), and the Code Mode batch (one outer job) still runs
 // all of them in its single transaction. Nested calls started by the same job (or the same nested
 // call) are serialized FIFO on that caller's own chain, so Promise.all over nested run()s is safe:
@@ -702,7 +704,12 @@ export class WriteQueue {
         try {
           await raw.unsafe(`ROLLBACK TO SAVEPOINT ${name}`);
           await raw.unsafe(`RELEASE SAVEPOINT ${name}`);
-        } catch (rollbackError) { attempt.broken ??= { error: rollbackError }; }
+        } catch (rollbackError) {
+          // The call's writes could not be undone and the transaction is broken: the caller gets
+          // the cleanup error (never its own, possibly recoverable, failure), as the job will.
+          attempt.broken ??= { error: rollbackError };
+          throw rollbackError;
+        }
       }
       throw error;
     }

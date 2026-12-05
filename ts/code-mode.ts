@@ -8,19 +8,32 @@
 import { newQuickJSAsyncWASMModule, type QuickJSAsyncWASMModule, type QuickJSHandle } from "quickjs-emscripten";
 import { RequestError } from "./auth";
 
+// The bootstrap runs before the script and evaluates to the refusal factory, which the host keeps
+// (the script never sees it). The factory uses the Error and Object.defineProperty captured here and
+// defines name, message and status as own data properties, so no setter or accessor the script
+// installs later (on Error.prototype, say) can change or hide them.
 const bootstrap = `
 (() => {
   const call = globalThis.__ticketCall;
   const stringify = JSON.stringify;
   const parse = JSON.parse;
+  const NativeError = Error;
+  const define = Object.defineProperty;
   delete globalThis.__ticketCall;
-  Object.defineProperty(globalThis, "ticket", {
+  define(globalThis, "ticket", {
     value: Object.freeze({
       // A refused call throws (from the host) an Error with status and message; a fatal failure
       // returns undefined, so parse throws and the batch fails whatever the script catches.
       call: (operation, args = {}) => parse(call(operation, stringify(args)))
     })
   });
+  return (status, message) => {
+    const error = new NativeError(message);
+    define(error, "name", { value: "TicketError", writable: true, enumerable: false, configurable: true });
+    define(error, "message", { value: message, writable: true, enumerable: false, configurable: true });
+    define(error, "status", { value: status, writable: true, enumerable: true, configurable: true });
+    return error;
+  };
 })();
 `;
 
@@ -116,6 +129,8 @@ async function execute(module: QuickJSAsyncWASMModule, source: string, operation
   const results: CallResult[] = [];
   let bytes = 0;
   let failure: unknown;
+  let refusal: QuickJSHandle | undefined;
+  const tooLarge = () => new RequestError(400, "Code Mode response exceeds 256 KiB");
   // The error objects thrown into the script for catchable refusals, so an uncaught one fails the
   // batch with the broker's own error (status and body), exactly as before isolated calls.
   const thrown: { handle: QuickJSHandle; error: RequestError }[] = [];
@@ -123,6 +138,9 @@ async function execute(module: QuickJSAsyncWASMModule, source: string, operation
     const callback = context.newAsyncifiedFunction("__ticketCall", async (operation, args) => {
       if (failure) return context.undefined;
       try {
+        // A caught refusal counts toward the size once the script goes on past it (here, or when the
+        // script ends); an uncaught one fails the batch with the broker's own error instead.
+        if (bytes > LIMITS.bytes) throw tooLarge();
         if (results.length >= LIMITS.calls || overBudget()) {
           throw new RequestError(400, "Code Mode budget exceeded");
         }
@@ -137,21 +155,24 @@ async function execute(module: QuickJSAsyncWASMModule, source: string, operation
         try { value = await call(name, parsed); }
         catch (error) {
           if (!isolated || !catchable(error)) throw error;
-          const refusal = { status: error.status, message: error.message };
-          bytes += Buffer.byteLength(JSON.stringify(refusal)) + Buffer.byteLength(name);
-          if (bytes > LIMITS.bytes) throw new RequestError(400, "Code Mode response exceeds 256 KiB");
-          results.push({ operation: name, error: refusal });
-          const handle = context.newError({ name: "TicketError", message: error.message });
+          const entry = { status: error.status, message: error.message };
+          bytes += Buffer.byteLength(JSON.stringify(entry)) + Buffer.byteLength(name);
+          results.push({ operation: name, error: entry });
           const status = context.newNumber(error.status);
-          context.setProp(handle, "status", status);
+          const text = context.newString(error.message);
+          const made = context.callFunction(refusal!, context.undefined, status, text);
           status.dispose();
+          text.dispose();
+          // The factory was stopped (budget or memory): the script cannot catch the refusal.
+          if (made.error) { made.error.dispose(); throw error; }
+          const handle = made.value;
           thrown.push({ handle: handle.dup(), error });
           return { error: handle };
         }
         finally { waited += performance.now() - before; }
         const encoded = JSON.stringify(value);
         bytes += Buffer.byteLength(encoded) + Buffer.byteLength(name);
-        if (bytes > LIMITS.bytes) throw new RequestError(400, "Code Mode response exceeds 256 KiB");
+        if (bytes > LIMITS.bytes) throw tooLarge();
         results.push({ operation: name, result: value });
         return context.newString(encoded);
       } catch (error) {
@@ -161,7 +182,7 @@ async function execute(module: QuickJSAsyncWASMModule, source: string, operation
     });
     context.setProp(context.global, "__ticketCall", callback);
     callback.dispose();
-    context.unwrapResult(await context.evalCodeAsync(bootstrap)).dispose();
+    refusal = context.unwrapResult(await context.evalCodeAsync(bootstrap));
     const outcome = await context.evalCodeAsync(source, "ticket-code.js");
     // No pending promise jobs are run. Calls must complete synchronously.
     const rejected = Boolean(outcome.error);
@@ -171,12 +192,14 @@ async function execute(module: QuickJSAsyncWASMModule, source: string, operation
     if (failure instanceof SyntaxError) throw new RequestError(400, "Tool arguments must be valid JSON");
     if (failure) throw failure;
     if (uncaught) throw uncaught;
+    if (bytes > LIMITS.bytes) throw tooLarge();
     if (rejected || overBudget()) throw new RequestError(400, "Code failed or exceeded its budget");
     if (runtime.hasPendingJob()) throw new RequestError(400, "Asynchronous scripts are not supported");
     if (!results.length) throw new RequestError(400, "Call at least one ticket operation synchronously");
     return { results };
   } finally {
     for (const t of thrown) t.handle.dispose();
+    refusal?.dispose();
     context.dispose();
   }
 }

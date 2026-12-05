@@ -8,11 +8,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth, RequestError, provision } from "./auth";
-import { CodeEngine, LIMITS, type RunOptions } from "./code-mode";
+import { CodeEngine, LIMITS, type CallResult, type RunOptions } from "./code-mode";
 import { Broker } from "./core";
 import { connect, migrate, type Db, type Sql } from "./db";
+import { errorBody, LeaseConflict } from "./leases";
 import { createTestDatabase, dropTestDatabase } from "./testing";
-import { WriteQueue } from "./write-queue";
+import { WriteQueue, WriteQueueTimeout } from "./write-queue";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-codemode-"));
 let url = "";
@@ -36,17 +37,23 @@ afterAll(async () => {
 describe("engine: isolated calls over write-queue savepoints", () => {
   const engine = new CodeEngine(2);
   const queue = () => new WriteQueue(sql);
-  const operations = new Set(["insert", "refuse", "crash", "unavailable", "dberror", "rows"]);
-  beforeEach(async () => { await sql`DELETE FROM cm_rows`; });
+  const operations = new Set(["insert", "refuse", "crash", "unavailable", "dberror", "rows", "conflict", "unsave", "note"]);
+  /** What the script passed to "note": kept outside the database and the queue, so it survives a rollback or a broken transaction. */
+  const notes: unknown[] = [];
+  beforeEach(async () => { await sql`DELETE FROM cm_rows`; notes.length = 0; });
 
   /** Each operation writes first, then answers or fails as its name says. */
   async function operate(db: Db, name: string, args: any) {
     if (name === "rows") return (await db`SELECT k FROM cm_rows ORDER BY seq`).map((r: any) => r.k);
-    await db`INSERT INTO cm_rows(k) VALUES (${args.k})`;
+    await db`INSERT INTO cm_rows(k) VALUES (${args.k ?? name})`;
     if (name === "refuse") throw new RequestError(args.status ?? 409, `refused ${args.k}`);
     if (name === "crash") throw new Error(`internal ${args.k}`);
     if (name === "unavailable") throw new RequestError(503, "The broker is busy");
     if (name === "dberror") await db`SELECT 1/0`;
+    // A lease conflict naming args.actor: its message is as long as that name.
+    if (name === "conflict") throw new LeaseConflict([{ actor: args.actor, ticket: "t-1", paths: ["ts/**"], status: "running" }], "split it");
+    // Drop the call's own savepoint (the batch's first call: write_queue_1), so undoing the call fails.
+    if (name === "unsave") { await db.unsafe("RELEASE SAVEPOINT write_queue_1"); throw new RequestError(409, `refused ${args.k}`); }
     return { k: args.k };
   }
 
@@ -54,7 +61,8 @@ describe("engine: isolated calls over write-queue savepoints", () => {
   function run(source: string, options: RunOptions = { isolatedCalls: true }, q = queue()) {
     let outer: Db | undefined;
     return engine.run(source, operations,
-      (name, args) => options.isolatedCalls
+      async (name, args: any) => name === "note" ? (notes.push(args.value), {})
+        : options.isolatedCalls
         ? q.run(name, "test", tx => operate(tx, name, args))
         : operate(outer!, name, args),
       body => q.run("codemode_batch", "test", async tx => { outer = tx; return body(); }), options);
@@ -124,12 +132,69 @@ describe("engine: isolated calls over write-queue savepoints", () => {
     };
     expect((await fatal(`ticket.call("crash", {k: "b"})`)).message).toBe("internal b");
     expect((await fatal(`ticket.call("unavailable", {k: "b"})`)).status).toBe(503);
+    const unauthorized = await fatal(`ticket.call("refuse", {k: "b", status: 401})`);
+    expect([unauthorized.status, unauthorized.message]).toEqual([401, "refused b"]);
     expect((await fatal(`ticket.call("dberror", {k: "b"})`)).message).toBe("division by zero");
     expect((await fatal(`ticket.call("nope", {})`)).message).toBe("Unknown ticket operation");
     expect((await fatal(`ticket.call("insert", {k: "x".repeat(${LIMITS.bytes})})`)).message).toBe("Code Mode response exceeds 256 KiB");
     expect((await fatal(`ticket.call("refuse", {k: "m".repeat(${LIMITS.bytes})})`)).message).toBe("Code Mode response exceeds 256 KiB");
     const syntax = await run(`ticket.call("insert", {k: "a"}); try { ticket.call(" }`).catch(e => e);
     expect(syntax.status).toBe(400);
+  });
+
+  test("an uncaught refusal that takes the results over 256 KiB still fails with the original error and its details", async () => {
+    const big = Math.floor(LIMITS.bytes / 2);
+    const check = (error: any) => {
+      expect(error).toBeInstanceOf(LeaseConflict);
+      expect(error.status).toBe(409);
+      expect(errorBody(error)).toEqual({ error: expect.stringMatching(/^paths leased by m+ \(t-1\)$/),
+        conflicts: [{ actor: expect.any(String), ticket: "t-1", paths: ["ts/**"], status: "running" }], suggestion: "split it" });
+    };
+    // The accumulated results cross the limit only with the refusal; no catch.
+    check(await run(`ticket.call("insert", {k: "x".repeat(${big})}); ticket.call("conflict", {actor: "m".repeat(${big})});`).catch(e => e));
+    expect(await rows()).toEqual([]);
+    // The refusal alone is over the limit; caught and rethrown is still uncaught.
+    check(await run(`ticket.call("conflict", {actor: "m".repeat(${LIMITS.bytes})});`).catch(e => e));
+    check(await run(`try { ticket.call("conflict", {actor: "m".repeat(${LIMITS.bytes})}); } catch (e) { throw e; }`).catch(e => e));
+    // Caught: the script goes on past it, so the size limit applies (next call, or the end of the script).
+    for (const after of [`ticket.call("insert", {k: "z"});`, ``]) {
+      const error = await run(`ticket.call("insert", {k: "a"});
+        try { ticket.call("conflict", {actor: "m".repeat(${LIMITS.bytes})}); } catch {} ${after}`).catch(e => e);
+      expect([error.status, error.message]).toEqual([400, "Code Mode response exceeds 256 KiB"]);
+      expect(await rows()).toEqual([]);
+    }
+    // Under the limit a caught refusal still commits the rest.
+    const out = await run(`try { ticket.call("conflict", {actor: "m".repeat(${big})}); } catch {} ticket.call("insert", {k: "a"});`);
+    expect(out.results.length).toBe(2);
+    expect(await rows()).toEqual(["a"]);
+  });
+
+  test("the thrown refusal's name, message and status are own data properties, whatever setters the script installed", async () => {
+    await run(`
+      for (const key of ["status", "message", "name"]) {
+        Object.defineProperty(Error.prototype, key, { get() { return "hijacked"; }, set(v) { globalThis.leaked = v; }, configurable: true });
+      }
+      let seen;
+      try { ticket.call("refuse", {k: "b"}); } catch (e) {
+        const own = k => Object.getOwnPropertyDescriptor(e, k);
+        seen = [e instanceof Error, e.name, e.status, e.message, typeof globalThis.leaked,
+                own("status")?.writable, own("status")?.enumerable, own("message")?.enumerable, own("name")?.enumerable];
+      }
+      ticket.call("note", {value: seen});`);
+    expect(notes).toEqual([[true, "TicketError", 409, "refused b", "undefined", true, true, false, false]]);
+  });
+
+  test("a refusal whose savepoint cannot be undone is fatal, with the cleanup error", async () => {
+    const error = await run(`
+      let seen = "nothing";
+      try { ticket.call("unsave", {k: "b"}); } catch (e) { seen = String(e.status); }
+      ticket.call("note", {value: seen});
+      ticket.call("insert", {k: "c"});`).catch(e => e);
+    // The script never saw the refusal as catchable, and nothing after it ran.
+    expect(notes).toEqual([]);
+    expect(error).not.toBeInstanceOf(RequestError);
+    expect(String(error.message)).toContain("write_queue_1");
+    expect(await rows()).toEqual([]);
   });
 
   test("the call budget counts caught refusals and stays fatal", async () => {
@@ -211,6 +276,84 @@ describe("broker: execute", () => {
       stop();
       broker.operate = operate;
     }
+  });
+
+  test("a caught refusal leaves no audit rows from that call", async () => {
+    const broker = new Broker(sql, auth);
+    const refused = fresh("cm-refused"), kept = fresh("cm-kept");
+    const operate = broker.operate.bind(broker);
+    // A forced assignment to an offline worker writes the ticket, its events and the assign_forced audit row, then is refused.
+    broker.operate = async (...args: Parameters<Broker["operate"]>) => {
+      const value = await operate(...args);
+      if (args[2] === "assign_task" && (args[3] as any).id === refused) throw new RequestError(409, "refused after auditing");
+      return value;
+    };
+    const out: any = await broker.dispatch({ actor: "A" }, "execute", { code: `
+      try { ticket.call("assign_task", {id: "${refused}", worker: "E", body: "x", force: true}); } catch {}
+      ticket.call("assign_task", {id: "${kept}", worker: "E", body: "x", force: true});` });
+    expect(out.results[0]).toEqual({ operation: "assign_task", error: { status: 409, message: "refused after auditing" } });
+    const kinds = async (id: string) => (await sql`SELECT kind FROM events WHERE ticket_id=${id} OR data::text LIKE ${"%" + id + "%"} ORDER BY id`)
+      .map((r: any) => r.kind);
+    expect(await kinds(kept)).toContain("assign_forced");
+    expect(await kinds(refused)).toEqual([]);
+    expect(await status(refused)).toBeUndefined();
+  });
+
+  test("a deadlock in a call retries the whole batch once, with the right result", async () => {
+    const broker = new Broker(sql, auth);
+    const tag = fresh("dl");
+    const operate = broker.operate.bind(broker);
+    let deadlocks = 0;
+    broker.operate = async (...args: Parameters<Broker["operate"]>) => {
+      if (args[2] === "reply" && (args[3] as any).body === `${tag} middle` && deadlocks++ === 0) {
+        await args[0].db.unsafe(`DO $$ BEGIN RAISE EXCEPTION 'injected deadlock' USING ERRCODE = 'deadlock_detected'; END $$`);
+      }
+      return operate(...args);
+    };
+    // Not catchable: the try/catch does not keep the batch going on the first attempt.
+    const out: any = await broker.dispatch({ actor: "A" }, "execute", { code: `
+      ticket.call("reply", {body: "${tag} first"});
+      try { ticket.call("reply", {body: "${tag} middle"}); } catch {}
+      ticket.call("reply", {body: "${tag} last"});` });
+    expect(deadlocks).toBe(2);
+    expect(out.results.map((r: CallResult) => [r.operation, "result" in r])).toEqual([["reply", true], ["reply", true], ["reply", true]]);
+    const bodies = (await sql`SELECT body FROM messages WHERE body LIKE ${tag + "%"} ORDER BY id`).map((r: any) => r.body);
+    expect(bodies).toEqual([`${tag} first`, `${tag} middle`, `${tag} last`]);
+    expect(broker.queue.stats().labels.codemode_batch).toMatchObject({ count: 1, retries: 1, failed: 0 });
+  });
+
+  test("a call made after the batch timed out gets 503 and nothing is committed", async () => {
+    const failures: [string, unknown][] = [];
+    class Spy extends CodeEngine {
+      override run<R>(...[source, operations, call, around, options]: Parameters<CodeEngine["run"]>): Promise<R> {
+        return super.run<R>(source, operations, (name, args) => call(name, args).catch(error => {
+          failures.push([name, error]);
+          throw error;
+        }), around as any, options);
+      }
+    }
+    const broker = new Broker(sql, auth, new Spy(1), { queue: new WriteQueue(sql, { jobTimeoutMs: 400, log: () => {} }) });
+    const tag = fresh("late");
+    const operate = broker.operate.bind(broker);
+    // Writes, outlives the job's time limit, then is refused: the script catches that and calls again.
+    broker.operate = async (...args: Parameters<Broker["operate"]>) => {
+      const value = await operate(...args);
+      if (args[2] === "reply" && (args[3] as any).body === `${tag} slow`) {
+        await Bun.sleep(900);
+        throw new RequestError(409, "refused late");
+      }
+      return value;
+    };
+    const error: any = await broker.dispatch({ actor: "A" }, "execute", { code: `
+      ticket.call("reply", {body: "${tag} early"});
+      try { ticket.call("reply", {body: "${tag} slow"}); } catch {}
+      ticket.call("reply", {body: "${tag} late"});` }).catch(e => e);
+    expect(error).toBeInstanceOf(WriteQueueTimeout);
+    expect(error.status).toBe(503);
+    const late = failures.find(([name, e]) => name === "reply" && (e as any)?.message === "The Code Mode batch has ended");
+    expect(late?.[1]).toBeInstanceOf(RequestError);
+    expect((late?.[1] as RequestError).status).toBe(503);
+    expect((await sql`SELECT body FROM messages WHERE body LIKE ${tag + "%"}`).length).toBe(0);
   });
 
   test("the budget still applies to caught refusals", async () => {
