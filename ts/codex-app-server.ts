@@ -203,7 +203,8 @@ export type SessionOptions = {
   tools?: SessionTools;
   /**
    * Goal 14 session containment (ts/session-pidns.ts): on (the default) runs the App Server in a bwrap pid
-   * namespace; off runs it as before, under setpriv --pdeathsig. The worker preflights it before it starts.
+   * namespace (setpriv --pdeathsig KILL outside bwrap); off runs it as before, under setpriv --pdeathsig alone.
+   * The worker preflights it before it starts.
    */
   containment?: ContainmentSwitch;
   /** The bwrap of the containment wrapper (default /usr/bin/bwrap). */
@@ -211,9 +212,10 @@ export type SessionOptions = {
 };
 
 /**
- * The argv that starts the App Server. Contained (the default): `bwrap --die-with-parent --unshare-pid ...
- * -- <command> app-server --listen stdio://` (ts/session-pidns.ts); --die-with-parent replaces setpriv, and
- * Codex's own command sandbox runs unchanged inside the namespace. Uncontained: on Linux under
+ * The argv that starts the App Server. Contained (the default): `setpriv --pdeathsig KILL -- bwrap
+ * --die-with-parent --unshare-pid ... -- <command> app-server --listen stdio://` (ts/session-pidns.ts): the
+ * death signal is set before bwrap runs, --die-with-parent takes the namespace down after it, and Codex's own
+ * command sandbox runs unchanged inside the namespace. Uncontained: on Linux under
  * `setpriv --pdeathsig KILL`, so the kernel also kills the App Server if the adapter cannot run its
  * shutdown handler.
  */

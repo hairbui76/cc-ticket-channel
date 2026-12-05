@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TOOLS } from "./ask-relay";
 import { appServerArgv, CodexSession, ticketRunSelection, type ModelCatalog, type SessionTools } from "./codex-app-server";
-import { DEFAULT_BWRAP, PIDNS_OPTIONS } from "./session-pidns";
+import { DEFAULT_BWRAP, DEFAULT_SETPRIV, PDEATHSIG_OPTIONS, PIDNS_OPTIONS } from "./session-pidns";
 
 type Logged = { pid: number; method: string; params: Record<string, any> };
 const cleanup: (() => unknown)[] = [];
@@ -209,11 +209,11 @@ describe("ask_master as App Server dynamic tools", () => {
 
 describe("Goal 14: the App Server argv", () => {
   const agent = ["/opt/codex", "app-server", "--listen", "stdio://"];
-  test("contained by default and when on: the bwrap pid-namespace wrapper, without setpriv", () => {
+  test("contained by default and when on: setpriv --pdeathsig outside the bwrap pid-namespace wrapper", () => {
     for (const options of [{ command: "/opt/codex" }, { command: "/opt/codex", containment: { enabled: true as const } }]) {
-      expect(appServerArgv(options)).toEqual([DEFAULT_BWRAP, ...PIDNS_OPTIONS, "--", ...agent]);
+      expect(appServerArgv(options)).toEqual([DEFAULT_SETPRIV, ...PDEATHSIG_OPTIONS, "--", DEFAULT_BWRAP, ...PIDNS_OPTIONS, "--", ...agent]);
     }
-    expect(appServerArgv({ command: "/opt/codex", bwrap: "/x/bwrap" })).toEqual(["/x/bwrap", ...PIDNS_OPTIONS, "--", ...agent]);
+    expect(appServerArgv({ command: "/opt/codex", bwrap: "/x/bwrap" })).toEqual([DEFAULT_SETPRIV, ...PDEATHSIG_OPTIONS, "--", "/x/bwrap", ...PIDNS_OPTIONS, "--", ...agent]);
   });
 
   test.skipIf(process.platform !== "linux")("off: under setpriv --pdeathsig KILL, as before", () => {

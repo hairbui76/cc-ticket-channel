@@ -1621,7 +1621,7 @@ describe.skipIf(!bwrapWorks)("Goal 14: Codex session containment", () => {
   }
   const warnings = (broker: FakeBroker) => broker.calls.filter(call => call.tool === "reply" && String(call.body.body).startsWith("WARNING: session containment is off"));
 
-  test("spawns the App Server through the wrapper (no setpriv) and the ask-relay MCP server answers from inside it", async () => {
+  test("spawns the App Server through the wrapper (setpriv execs bwrap) and the ask-relay MCP server answers from inside it", async () => {
     const { broker, dir, log, requests, start, until } = setup();
     broker.handler = async (tool, body) => tool === "ask_master"
       ? { json: { question_id: 7, ticket_id: body.ticket_id, master: "notified",
@@ -1632,7 +1632,8 @@ describe.skipIf(!bwrapWorks)("Goal 14: Codex session containment", () => {
     await until(() => requests("initialize").length === 1, "initialize");
     const codex = join(dir, "fake-codex");
 
-    // worker -> outer bwrap (the argv) -> namespace init (bwrap) -> the App Server, one pid namespace deeper.
+    // worker -> outer bwrap (setpriv exec'd it with the argv after its options) -> namespace init (bwrap) -> the
+    // App Server, one pid namespace deeper.
     const outer = descendantsOf(worker.pid).filter(pid => procStat(pid)?.parent === worker.pid && procStat(pid)?.comm === "bwrap");
     expect(outer).toHaveLength(1);
     expect(readFileSync(`/proc/${outer[0]}/cmdline`, "utf8").split("\0").slice(0, -1))
@@ -1669,12 +1670,12 @@ describe.skipIf(!bwrapWorks)("Goal 14: Codex session containment", () => {
       return path;
     };
     const failing = script("bwrap-fails", 'echo "bwrap: setting up uid map: Permission denied" >&2\nexit 1');
-    // Runs the command without any namespace: the canary's detached process survives the check.
+    // Runs the command without any namespace: the canary's shell reports the worker's own pid namespace.
     const noNamespace = script("bwrap-none", 'while [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"');
     for (const [bwrap, reason] of [
       ["/nonexistent/bwrap", "bwrap not found or not executable at /nonexistent/bwrap"],
       [failing, `${failing} failed (exit 1): bwrap: setting up uid map: Permission denied`],
-      [noNamespace, `a process detached inside ${noNamespace} outlived it: no working pid namespace`],
+      [noNamespace, `the command inside ${noNamespace} is not in a new pid namespace`],
     ]) {
       const { worker, stderr } = start(30, { args: ["--bwrap", bwrap] });
       expect(await worker.exited).toBe(EXIT_SANDBOX_UNAVAILABLE);

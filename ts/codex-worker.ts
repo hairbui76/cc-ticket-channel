@@ -12,8 +12,8 @@
 // dynamic tools, the threads get the ask-relay MCP server instead (config.mcp_servers.ticket, an AskBridge socket
 // under the thread file's directory).
 // Goal 14 session containment (ts/session-pidns.ts): the App Server runs in a bwrap pid namespace
-// (`bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc -- codex app-server ...`, replacing
-// setpriv --pdeathsig), so a process a ticket detaches (setsid, nohup, a double fork) stays in the tree and
+// (`setpriv --pdeathsig KILL -- bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc -- codex
+// app-server ...`; setpriv execs bwrap), so a process a ticket detaches (setsid, nohup, a double fork) stays in the tree and
 // dies on stop, on timeout (ProcTree.cleanDescendants spares the outer bwrap, the namespace init and the App
 // Server) and with the App Server. Codex's own command sandbox runs unchanged inside the namespace. Before it
 // connects, the worker proves the wrapper with preflightContainment() and exits 5 (EXIT_SANDBOX_UNAVAILABLE)
