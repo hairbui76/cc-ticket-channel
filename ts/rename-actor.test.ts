@@ -14,7 +14,7 @@ import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testi
 const dir = mkdtempSync(join(tmpdir(), "ticket-rename-"));
 const PASSWORD = "s3cret-rename-pw";
 const databases: string[] = [];
-afterEach(async () => { for (const url of databases.splice(0)) await dropTestDatabase(url); });
+afterEach(async () => { for (const url of databases.splice(0)) await dropTestDatabase(url); }, 30_000);
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const TABLES = ["tickets", "events", "messages", "dashboard_sessions", "actor_sessions", "released_sessions", "actor_usage", "usage_samples",
@@ -152,9 +152,9 @@ function renamed(before: Snapshot, from: string, to: string): Snapshot {
   return after;
 }
 
-function cli(args: string[], env: Record<string, string> = {}) {
+function cli(args: string[], env: Record<string, string> = {}, timeout?: number) {
   const clean = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_") && name !== "DATABASE_URL"));
-  const result = Bun.spawnSync(["bun", "ts/broker.ts", "rename-actor", ...args], { cwd: root, env: { ...clean, ...env } });
+  const result = Bun.spawnSync(["bun", "ts/broker.ts", "rename-actor", ...args], { cwd: root, env: { ...clean, ...env }, timeout, killSignal: "SIGKILL" });
   return { code: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
 }
 
@@ -395,34 +395,51 @@ describe("rename-actor", () => {
     await using_(db.url, seed);
     const before = await snapshot(db.url);
     // An idle connection (a running broker keeps a pool) makes it refuse.
-    const other = connect(db.url, 1);
-    await other`SELECT 1`;
-    const busy = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
-    expect(busy.code).toBe(1);
-    expect(busy.stderr).toContain("1 other connection(s) to this database: is the broker still running? Stop it first");
-    expect(await snapshot(db.url)).toEqual(before);
-    // A transaction holding a lock on a touched table: it waits 5 s for the lock, then refuses.
-    let release = () => {};
-    const held = new Promise<void>(resolve => { release = resolve; });
-    let locked = () => {};
-    const isLocked = new Promise<void>(resolve => { locked = resolve; });
-    const holder = other.begin(async tx => {
-      await tx`UPDATE tickets SET result=result WHERE id='t-b'`;
-      locked();
-      await held;
-    });
-    await isLocked;
-    const started = performance.now();
-    const blocked = cli(["--database-url-file", db.file, "--from", "A", "--to", "master", "--ignore-other-connections"]);
-    expect(blocked.code).toBe(1);
-    expect(blocked.stderr).toContain("The tables stayed locked for 5s: a broker is probably still running. Stop it first.");
-    expect(performance.now() - started).toBeGreaterThan(4500);
-    release();
-    await holder;
-    expect(await snapshot(db.url)).toEqual(before);
-    // With the lock gone, --ignore-other-connections lets it run beside that idle connection.
-    expect(cli(["--database-url-file", db.file, "--from", "A", "--to", "master", "--ignore-other-connections"]).code).toBe(0);
-    await other.close();
+    const other = new SQL(db.url, { max: 1, idleTimeout: 0, connectionTimeout: 10, connection: { statement_timeout: "10000" } });
+    try {
+      // close() completes on the client before PostgreSQL necessarily removes
+      // the seed and snapshot connections from pg_stat_activity.
+      const deadline = performance.now() + 10_000;
+      for (;;) {
+        const [{ n }] = await other`SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'`;
+        if (n === 0) break;
+        if (performance.now() >= deadline) throw new Error(`${n} fixture connections still visible in pg_stat_activity`);
+        await Bun.sleep(25);
+      }
+      const args = ["--database-url-file", db.file, "--from", "A", "--to", "master"];
+      const ignoreOther = [...args, "--ignore-other-connections"];
+      const busy = cli(args, {}, 15_000);
+      expect(busy.code).toBe(1);
+      expect(busy.stderr).toContain("1 other connection(s) to this database: is the broker still running? Stop it first");
+      expect(await snapshot(db.url)).toEqual(before);
+      // A transaction holding a lock on a touched table: it waits 5 s for the lock, then refuses.
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      let locked!: () => void;
+      const isLocked = new Promise<void>(resolve => { locked = resolve; });
+      const holder = other.begin(async tx => {
+        await tx`UPDATE tickets SET result=result WHERE id='t-b'`;
+        locked();
+        await held;
+      });
+      try {
+        await Promise.race([isLocked, holder]);
+        const started = performance.now();
+        const blocked = cli(ignoreOther, {}, 15_000);
+        expect(blocked.code).toBe(1);
+        expect(blocked.stderr).toContain("The tables stayed locked for 5s: a broker is probably still running. Stop it first.");
+        expect(performance.now() - started).toBeGreaterThan(4500);
+      } finally {
+        release();
+        await holder;
+      }
+      expect(await snapshot(db.url)).toEqual(before);
+      // With the lock gone, --ignore-other-connections lets it run beside that idle connection.
+      expect(cli(ignoreOther, {}, 15_000).code).toBe(0);
+    } finally {
+      await other.close();
+    }
     expect(await snapshot(db.url)).toEqual(renamed(before, "A", "master"));
   }, 60000);
 

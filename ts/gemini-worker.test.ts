@@ -28,9 +28,22 @@ function isAlive(pid: number): boolean {
 
 const ownPidns = readlinkSync("/proc/self/ns/pid");
 const procPids = () => readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(Number);
+function isMissingProcess(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "ESRCH";
+}
+
 /** The host pids of the processes in a pid namespace ([] once it is gone). */
-function pidnsMembers(pidns: string): number[] {
-  return procPids().filter(pid => { try { return readlinkSync(`/proc/${pid}/ns/pid`) === pidns; } catch { return false; } });
+function pidnsMembers(pidns: string, strict = false): number[] {
+  return procPids().filter(pid => {
+    try { return readlinkSync(`/proc/${pid}/ns/pid`) === pidns; }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      // /proc also lists processes owned by other users whose namespace links are protected.
+      if (!strict || isMissingProcess(error) || code === "EACCES" || code === "EPERM") return false;
+      throw error;
+    }
+  });
 }
 /** The host pid of a process the fake logged (its pid is its namespace's), or -1 when it no longer runs. */
 function hostPid(pidns: string, inner: number): number {
@@ -1715,16 +1728,35 @@ describe("session containment (Goal 14): the agent in the real bwrap pid namespa
   }, 30000);
 
   test("a worker killed outright (SIGKILL) takes the namespace with it (--die-with-parent)", async () => {
-    const { broker, requests, start, finished, until } = setup();
+    const { broker, requests, start, finished } = setup();
     const { worker } = start();
     await broker.connected();
     broker.assign(ACTOR, "k1", "detach quick");
     expect((await finished("k1")).body.status).toBe("done");
-    const { entry, sleeper } = detachedOf(requests);
+    const { entry } = detachedOf(requests);
     worker.kill("SIGKILL");
-    await worker.exited;
-    expect(await gone(sleeper)).toBe(true);
-    await until(() => pidnsMembers(entry.pidns).length === 0, "the namespace to empty after SIGKILL", 5000);
+    expect(await worker.exited).toBe(137);
+    // Another test can make Bun a subreaper. An adopted namespace init can remain
+    // visible in /proc as a zombie even though the namespace has stopped running.
+    const deadline = performance.now() + 5000;
+    for (;;) {
+      const survivors = pidnsMembers(entry.pidns, true).flatMap(pid => {
+        try {
+          const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+          const end = stat.lastIndexOf(")");
+          const [state, parent] = stat.slice(end + 2).split(" ");
+          return state === "Z" ? [] : [{ pid, comm: stat.slice(stat.indexOf("(") + 1, end), state, parent: Number(parent) }];
+        } catch (error) {
+          if (isMissingProcess(error)) return [];
+          throw error;
+        }
+      });
+      if (!survivors.length || performance.now() >= deadline) {
+        expect(survivors).toEqual([]);
+        break;
+      }
+      await Bun.sleep(25);
+    }
   }, 30000);
 
   test("the switch off: a warning the broker rejects is posted on the next connection, and accepted exactly once", async () => {

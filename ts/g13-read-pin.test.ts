@@ -28,12 +28,15 @@ beforeAll(async () => {
   dbUrl = await createTestDatabase("g13pin");
   sql = connect(dbUrl, 10);
   await migrate(sql);
-});
+}, 30_000);
 afterAll(async () => {
-  await sql?.close();
-  if (dbUrl) await dropTestDatabase(dbUrl);
-  rmSync(dir, { recursive: true, force: true });
-});
+  try {
+    await sql?.close();
+    if (dbUrl) await dropTestDatabase(dbUrl);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);
 
 const A = { actor: "A" };
 const fresh = (prefix: string) => `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
@@ -60,6 +63,12 @@ async function until(fn: () => unknown, what: string, ms = 5000) {
     if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
     await Bun.sleep(10);
   }
+}
+
+async function settlePinFixture(jobs: Promise<unknown>[]) {
+  let settled = false;
+  void Promise.allSettled(jobs).then(() => { settled = true; });
+  await until(() => settled, "the pin fixture to drain");
 }
 
 /** A clean pin of `actor` to a new /v1 session, made by a throwaway broker (the "before restart"). */
@@ -554,19 +563,30 @@ describe("g13 read pin round 2: queue order and classification as in production"
     const queue = new WriteQueue(sql, { limit: 10 });
     const broker = new Broker(sql, auth, undefined, { queue });
     let resumeGate!: () => void;
-    const gate = queue.run("blocker", "test", () => new Promise<void>(resolve => { resumeGate = resolve; }));
-    let entered!: () => void, resume!: () => void;
-    const inHook = new Promise<void>(resolve => { entered = resolve; });
+    const held = new Promise<void>(resolve => { resumeGate = resolve; });
+    const gate = queue.run("blocker", "test", () => held);
+    let entered = false;
+    let resume!: () => void;
     const resumed = new Promise<void>(resolve => { resume = resolve; });
-    broker.coldPinHook = async () => { broker.coldPinHook = undefined; entered(); await resumed; };
-    const reading = outcome(broker.pin("E", session, "channel", "read"));
-    await inHook; // the read started (production enqueues its pin now) and its cold lookup waits
-    const resetting = broker.resetSession("E");
-    resume();
-    expect((await reading).status).toBe(200);
-    resumeGate();
-    await gate;
-    await resetting;
+    broker.coldPinHook = async () => { entered = true; await resumed; };
+    let settled = false;
+    const reading = outcome(broker.pin("E", session, "channel", "read")).finally(() => { settled = true; });
+    let resetResult: ReturnType<typeof outcome> | undefined;
+    try {
+      await until(() => entered, "the cold lookup");
+      resetResult = outcome(broker.resetSession("E"));
+      resume();
+      await until(() => settled, "the read to be admitted with the queue held");
+      expect((await reading).status).toBe(200);
+      resumeGate();
+      await gate;
+      expect((await resetResult).status).toBe(200);
+    } finally {
+      broker.coldPinHook = undefined;
+      resume();
+      resumeGate();
+      await settlePinFixture([gate, reading, ...(resetResult ? [resetResult] : [])]);
+    }
     await queue.run("probe", "test", async () => {}); // everything queued before it has run
     expect(await sql`SELECT 1 FROM actor_sessions WHERE actor='E'`).toHaveLength(0);
     expect(cached(broker, "E")).toBeUndefined();
@@ -576,7 +596,7 @@ describe("g13 read pin round 2: queue order and classification as in production"
     const old = await outcome(broker.pin("E", session, "channel", "read"));
     expect(old.status).toBe(409);
     expect((await sql`SELECT session_id FROM actor_sessions WHERE actor='E'`)[0].session_id).toBe(replacement);
-  });
+  }, 30_000);
 
   test("item 1: a cold read that is not admitted waits for the pin it queued at its start (one pin job, not two)", async () => {
     await sql`DELETE FROM actor_sessions WHERE actor='D'`;
@@ -584,10 +604,32 @@ describe("g13 read pin round 2: queue order and classification as in production"
     const queue = new WriteQueue(sql, { limit: 10 });
     const broker = new Broker(sql, auth, undefined, { queue });
     const session = crypto.randomUUID();
-    await broker.pin("D", session, "channel", "read"); // no row: the queued pin creates it
+    // Hold the queue until the cold lookup has observed the missing row. Otherwise
+    // the queued insert can win, causing the read to return before the cache is filled.
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const gate = queue.run("blocker", "test", () => held);
+    let lookedUp = false;
+    broker.coldPinHook = async () => { lookedUp = true; };
+    let settled = false;
+    const reading = outcome(broker.pin("D", session, "channel", "read")).finally(() => { settled = true; });
+    try {
+      await until(() => lookedUp || settled, "the cold lookup to see no row");
+      expect(lookedUp).toBe(true);
+      // Drain the microtasks from returning out of the lookup hook with the gate still held.
+      await Bun.sleep(0);
+      expect(settled).toBe(false);
+      release();
+      await gate;
+      expect((await reading).status).toBe(200);
+    } finally {
+      broker.coldPinHook = undefined;
+      release();
+      await settlePinFixture([gate, reading]);
+    }
     expect(pins(queue)).toBe(1);
     expect(cached(broker, "D")).toBe(session);
-  });
+  }, 30_000);
 });
 
 describe("g13 read pin round 1: the HTTP routes on a full queue (a real broker, queue limit 1)", () => {
