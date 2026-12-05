@@ -63,12 +63,14 @@ describe("ticketRunSelection", () => {
   });
 });
 
-function fakeCodex(env: Record<string, string> = {}) {
+function fakeCodex(env: Record<string, string> = {}, source?: string) {
   const dir = mkdtempSync(join(tmpdir(), "ticket-codex-session-"));
   const log = join(dir, "codex.log");
   const codex = join(dir, "fake-codex");
   const exports = Object.entries({ FAKE_CODEX_LOG: log, ...env }).map(([name, value]) => `${name}=${JSON.stringify(value)}`).join(" ");
-  writeFileSync(codex, `#!/bin/sh\nexport ${exports}\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-codex.ts")}" "$@"\n`);
+  const script = source === undefined ? join(import.meta.dir, "testing", "fake-codex.ts") : join(dir, "fake-codex.ts");
+  if (source !== undefined) writeFileSync(script, source);
+  writeFileSync(codex, `#!/bin/sh\nexport ${exports}\nexec "${process.execPath}" "${script}" "$@"\n`);
   chmodSync(codex, 0o700);
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const requests = (method?: string): Logged[] => existsSync(log)
@@ -118,6 +120,46 @@ test("reports the persistent ticket thread before sending the production-shaped 
   expect((await codex.finishTurn(10)).result).toBe("Done normal");
   expect(requests("thread/unsubscribe").map(entry => entry.params.threadId)).toEqual([recorded]);
 }, 20000);
+
+describe("final answer classification", () => {
+  test.each([
+    { name: "NUL before BLOCKED", answer: "\0BLOCKED: x", status: "failed" },
+    { name: "NUL and whitespace before BLOCKED", answer: "\n\0 BLOCKED: x", status: "failed" },
+    { name: "NUL and whitespace only", answer: " \0\n", status: "failed", empty: true },
+    { name: "NUL after a normal answer", answer: "ok\0", status: "done" },
+    { name: "plain BLOCKED", answer: " \nBLOCKED: x", status: "failed" },
+    { name: "plain normal answer", answer: "ok", status: "done" },
+    { name: "lone surrogate and NUL before BLOCKED", answer: "\uD800\0BLOCKED: x", status: "done" },
+  ])("classifies $name as $status", async ({ answer, status, empty }) => {
+    const fake = fakeCodex({}, `
+      import { createInterface } from "node:readline";
+
+      const send = message => process.stdout.write(JSON.stringify(message) + "\\n");
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { id, method } = JSON.parse(line);
+        if (id === undefined) continue;
+        if (method === "thread/start") {
+          send({ id, result: { thread: { id: "test-thread" } } });
+        } else if (method === "turn/start") {
+          send({ id, result: { turn: { id: "test-turn", status: "inProgress", items: [] } } });
+          send({ method: "item/completed", params: { threadId: "test-thread", turnId: "test-turn",
+            item: { type: "agentMessage", phase: "final_answer", text: ${JSON.stringify(answer)} } } });
+          send({ method: "turn/completed", params: { threadId: "test-thread",
+            turn: { id: "test-turn", status: "completed", items: [], error: null } } });
+        } else {
+          send({ id, result: {} });
+        }
+      }
+    `);
+    const codex = await CodexSession.start({ command: fake.codex, cwd: fake.dir, threadFile: join(fake.dir, "thread") });
+    cleanup.push(() => codex.close());
+    await codex.startTurn("classification", "quick", fake.dir);
+    expect(await codex.finishTurn(10)).toMatchObject({
+      status, completed: true,
+      result: empty ? "Codex completed turn test-turn in thread test-thread without a final response." : answer,
+    });
+  }, 20000);
+});
 
 describe("ask_master as App Server dynamic tools", () => {
   test("initializes with experimentalApi and registers ask_master and check_answer on thread/start", async () => {
