@@ -430,6 +430,19 @@ bun run broker serve --keys ~/.ticket-channel --database-url-file ~/.ticket-chan
 
 Mỗi actor chỉ giữ một phiên. Watcher gửi `X-Ticket-Session` với id tạo một lần cho mỗi tiến trình, và broker ghim actor vào phiên đầu tiên. Tiến trình watcher khởi động lại sẽ bị từ chối (409) cho tới khi chủ hệ thống bấm **Reset session** trên dashboard tại `/dashboard/` (chỉ token của coordinator đăng nhập được). Test cần `TEST_DATABASE_URL` trỏ tới role PostgreSQL có quyền tạo database. Nếu chuyển về broker Rust, khởi động watcher ở chế độ tool trực tiếp. Mỗi database chỉ dùng với một broker tại một thời điểm. [Lệnh chạy lại benchmark và đăng ký watcher cho từng project](README.md#native-install-upgrade-and-compare-with-rust)
 
+### Chạy test
+
+`bun run test:full` chạy 53 file test trong `ts/`, chia thành các shard chạy cùng lúc (mặc định 4, đổi bằng `--shards N`). Giống các lần chạy tích hợp, lệnh này bỏ mọi biến `TICKET_*` và đặt `TICKET_FABLE_PROBE_SECONDS=0`. Mỗi shard là một tiến trình `bun test` riêng với `TMPDIR` (và `TMP`, `TEMP`) riêng, và mỗi file test vẫn tự tạo database `tc_test_*` tên ngẫu nhiên của mình. Runner in số test pass, skip, fail và thời gian chạy của từng shard và tổng cộng, ghi tên từng test lỗi kèm shard của nó, và thoát với mã khác 0 nếu có shard lỗi, crash hoặc quá thời gian (`--shard-timeout MIN`, mặc định 30). Khi quá thời gian hoặc bấm Ctrl-C, runner kill toàn bộ process group của shard. Log của các shard nằm trong thư mục `test-full-*` mà runner in ra.
+
+```bash
+TEST_DATABASE_URL=... bun run test:full                # 4 shard
+TEST_DATABASE_URL=... bun run test:full --shards 8
+TEST_DATABASE_URL=... bun run test:full worker e2e     # chỉ các file có "worker" hoặc "e2e" trong đường dẫn
+TEST_DATABASE_URL=... bun run test:full --record       # cập nhật thêm scripts/test-durations.json
+```
+
+Các shard được cân bằng theo thời gian chạy từng file trong `scripts/test-durations.json` (theo kích thước file nếu file chưa có trong đó). Chạy lại với `--record` sau khi thêm hoặc sửa test chậm. Không có nhóm isolated: mọi file đều chạy trong một shard. Có một nhóm affinity luôn nằm chung một shard: `claude-sandbox.test.ts`, `claude-worker.test.ts` và `launchers.test.ts` chạy self-check thật của sandbox Claude, dùng chung `/tmp`, `/var/tmp` và `/dev/shm` của máy. Shard đó vẫn chạy song song với các shard khác. Test của chính runner chạy bằng `bun test scripts/`. `bun test ts/` coi `ts/` là bộ lọc đường dẫn, nên cũng chạy cả `scripts/test-sharded.test.ts`.
+
 ## Đổi tên coordinator
 
 `rename-actor` đổi một ID actor ở mọi bảng và trường sự kiện có lưu ID đó, trong một transaction, ví dụ đổi coordinator `A` thành `master`. Văn bản tự do như nội dung ticket và tin nhắn giữ nguyên. Hãy dừng broker trước: mỗi broker đang chạy giữ một advisory lock của PostgreSQL, và `rename-actor` từ chối khi lock đó đang bị giữ, khi còn client khác kết nối (trừ khi có `--ignore-other-connections`), khi không khóa được 11 bảng trong 5 giây, khi schema không phải phiên bản nó biết (migration 8), và khi ID mới đã có dữ liệu. Mã thoát là 0 khi đã đổi (hoặc không có gì để đổi, hoặc đã đổi từ trước), 1 khi từ chối hoặc lỗi, 2 khi dùng sai tham số. URL lấy từ `--database-url-file`, rồi `--database-url`, rồi `TICKET_DATABASE_URL`, rồi `DATABASE_URL`, và không bao giờ được in ra.

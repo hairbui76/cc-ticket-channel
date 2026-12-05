@@ -1206,6 +1206,9 @@ describe("gemini workers", () => {
   test("gemini-worker pins kind gemini, shows client gemini-worker, gets stop events and is reset like Codex", async () => {
     await present("B", "C");
     const gemini = await watch("D", "gemini-worker");
+    // The socket opens before the broker records the new client (D was a claude-worker in the
+    // previous test); on a busy machine a single read came too early.
+    await until(async () => (await api("GET", "/api/overview")).workers.find((w: any) => w.id === "D")?.client === "gemini-worker");
     const pin = (await api("GET", "/api/sessions")).find((p: any) => p.actor === "D");
     expect(pin).toMatchObject({ kind: "gemini", online: true });
     const overview = (await api("GET", "/api/overview")).workers.find((w: any) => w.id === "D");

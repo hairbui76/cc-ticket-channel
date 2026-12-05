@@ -445,9 +445,10 @@ describe("usage refresh", () => {
     // F is connecting (no socket yet): skipped.
     broker.connected.set("F", null);
     const send = sockets.B.send.bind(sockets.B);
+    let reportB: Promise<unknown> | undefined;
     sockets.B.send = (text: string) => {
       const n = send(text);
-      if (JSON.parse(text).kind === "usage_refresh") void broker.reportUsage("B", report());
+      if (JSON.parse(text).kind === "usage_refresh") reportB = broker.reportUsage("B", report());
       return n;
     };
     const started = Date.now();
@@ -455,9 +456,22 @@ describe("usage refresh", () => {
     // Other work goes on while the refresh waits.
     await broker.reportUsage("D", report());
     expect(await broker.transaction(ctx => broker.operate(ctx, "A", "list_workers", {}))).toBeDefined();
-    const [{ n }] = await sql`SELECT count(*)::int AS n FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-      WHERE a.datname = current_database() AND l.locktype IN ('relation','tuple','transactionid') AND a.pid <> pg_backend_pid()`;
+    // While the refresh still waits (for C, up to 400 ms) no lock is held. B's own report runs
+    // beside it and on a busy machine (a parallel run) may still be committing, so wait for that
+    // report and then for a moment with no lock, which must come before the refresh is over.
+    let over = false;
+    void refreshing.finally(() => { over = true; });
+    await reportB;
+    let n = -1, waitingThen = false;
+    for (const end = Date.now() + 300; n !== 0 && Date.now() < end && !over;) {
+      const before = !over;
+      [{ n }] = await sql`SELECT count(*)::int AS n FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+        WHERE a.datname = current_database() AND l.locktype IN ('relation','tuple','transactionid') AND a.pid <> pg_backend_pid()`;
+      waitingThen = before && !over;
+      if (n !== 0) await Bun.sleep(10);
+    }
     expect(n).toBe(0);
+    expect(waitingThen).toBe(true);
     expect(await refreshing).toEqual({ requested: 2, reported: 1, pending: ["C"] });
     expect(Date.now() - started).toBeGreaterThanOrEqual(390);
     const asked = (ws: { sent: any[] }) => ws.sent.filter(e => e.kind === "usage_refresh");

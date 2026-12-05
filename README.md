@@ -522,7 +522,20 @@ Tests need a PostgreSQL role that may create databases. Each test file creates a
 ```bash
 TEST_DATABASE_URL=postgres://user:password@127.0.0.1/postgres bun test
 TEST_DATABASE_URL=... uv run --with-requirements requirements.txt python smoke_test.py
-``` If you switch back to the Rust broker, start the watcher with direct tools. Run one broker at a time against each database.
+```
+
+### Running the tests
+
+`bun run test:full` runs the 53 test files under `ts/`, split into shards that run at the same time (4 by default, `--shards N` to change it). Like the integration runs, it removes every `TICKET_*` variable and sets `TICKET_FABLE_PROBE_SECONDS=0`. Each shard is its own `bun test` process with its own `TMPDIR` (and `TMP`, `TEMP`), and each test file still creates its own randomly named `tc_test_*` database. The runner prints the pass, skip and fail counts and the wall time for each shard and in total, names each failing test with its shard, and exits non-zero if any shard fails, crashes or hits its timeout (`--shard-timeout MIN`, default 30). On a timeout or Ctrl-C it kills the shard's whole process group. Shard logs stay in the `test-full-*` directory it prints.
+
+```bash
+TEST_DATABASE_URL=... bun run test:full                # 4 shards
+TEST_DATABASE_URL=... bun run test:full --shards 8
+TEST_DATABASE_URL=... bun run test:full worker e2e     # only files whose path contains "worker" or "e2e"
+TEST_DATABASE_URL=... bun run test:full --record       # also refresh scripts/test-durations.json
+```
+
+Shards are balanced by the per-file times in `scripts/test-durations.json` (by file size for a file not listed there). Refresh that file with `--record` after adding or changing slow tests. There is no isolated group: every file runs inside a shard. One affinity group always lands in the same shard: `claude-sandbox.test.ts`, `claude-worker.test.ts` and `launchers.test.ts` run real Claude sandbox self-checks, which share the machine's `/tmp`, `/var/tmp` and `/dev/shm`. That shard still runs in parallel with the others. The runner's own tests run with `bun test scripts/`. `bun test ts/` treats `ts/` as a path filter, so it also picks up `scripts/test-sharded.test.ts`. If you switch back to the Rust broker, start the watcher with direct tools. Run one broker at a time against each database.
 
 To reproduce the latency comparison, install Rust 1.100 or newer, Bun and uv. From the repository root run the following.
 
