@@ -962,7 +962,7 @@ function renderDetail() {
           ticket.created_at ? h("span", {}, "Assigned ", timeElement(ticket.created_at)) : h("span", { text: "Legacy ticket, no times" }))),
       h("button", { class: "button ghost small", type: "button", "aria-label": "Close details", text: "Close", onClick: () => go("#tickets") })),
     ticketTokenBreakdown(ticket.tokens),
-    tiersUI.detailSection(ticket), // g11 tiers: tier, model, effort and source
+    ...tiersUI.detailSection(ticket), // g11 tiers and g15 follow-up
     leasesUI.ticketSection(ticket), // g8 leases
     h("section", {}, h("h4", { text: "Body" }), h("pre", { class: "box", text: ticket.body })),
     questionsUI.detailSection(ticket), // g12 questions: each question, its times, status and answer; an answer box while open

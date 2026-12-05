@@ -1279,20 +1279,23 @@ export class Broker {
   /**
    * set_session {id, session} (Goal 15): the ticket's own worker records its agent's session or
    * thread ID while the ticket runs, so a later follow-up on this worker can resume it; a later call
-   * overwrites. 400 for a bad value, 404 for an unknown ticket, 403 for another worker's ticket, 409
+   * overwrites. 400 for a bad value, 404 for a missing or inaccessible ticket, 409
    * unless running. The row is locked first, so a concurrent finish or stop cannot slip between
    * the checks and the write.
    */
   private async setSession(ctx: Ctx, actor: string, id: string, args: Record<string, unknown>) {
     const { db } = ctx;
-    const { session } = args;
+    const { session, if_unset } = args;
+    if (if_unset !== undefined && typeof if_unset !== "boolean") throw new RequestError(400, "if_unset must be a boolean");
     if (typeof session !== "string" || !agentSession.test(session)) {
       throw new RequestError(400, "session must be 1 to 200 characters: letters, digits, '.', '_', ':' or '-', starting with a letter or digit");
     }
-    const [row] = await db`SELECT worker, status FROM tickets WHERE id=${id} FOR NO KEY UPDATE`;
+    const [row] = await db`SELECT status, agent_session FROM tickets WHERE id=${id} AND worker=${actor} FOR NO KEY UPDATE`;
     if (!row) throw missing();
-    if (row.worker !== actor) throw new RequestError(403, "Assigned worker only");
     if (row.status !== "running") throw new RequestError(409, `ticket ${id} is ${row.status}, not running`);
+    // The initial resume can race with a fresh fallback. Once a session was recorded, the
+    // fallback's unconditional write wins whichever request reaches the broker first.
+    if (if_unset && row.agent_session !== null) return { id, session: row.agent_session };
     await db`UPDATE tickets SET agent_session=${session} WHERE id=${id} AND worker=${actor} AND status='running'`;
     return { id, session };
   }

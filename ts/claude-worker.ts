@@ -131,8 +131,6 @@ class ClaudeSession extends ClaudeProcess {
   private stopping?: Promise<Exit>;
   /** The model its system/init line names (what really runs), once seen. */
   initModel?: string;
-  /** The session ID its system/init line names (Goal 15: what a resumed session is recorded as). */
-  initSession?: string;
 
   constructor(sessionId: string, command: string, args: string[], cwd: string, env: Record<string, string>) {
     const tree = new ProcTree(() => report("Some Claude session processes are still present after SIGKILL."), sessionId);
@@ -452,9 +450,9 @@ export class Worker {
     return response.status;
   }
 
-  private reply(body: string, ticket?: string) {
+  private reply(body: string, ticket?: string, once = false) {
     if (this.ended) return Promise.resolve();
-    return this.operation("reply", ticket ? { body, ticket_id: ticket } : { body }, this.stopping).then(() => {});
+    return this.operation("reply", ticket ? { body, ticket_id: ticket } : { body }, once || this.stopping).then(() => {});
   }
 
   /**
@@ -593,13 +591,13 @@ export class Worker {
    * set_session (Goal 15): record the ticket's session ID with the broker, in the background; a refusal is only logged.
    * The attempt is kept in sessionRecords until it ends, so that finish waits a little for it (awaitSessionRecord).
    */
-  private recordSession(id: string, session: string) {
+  private recordSession(id: string, session: string, resumed = false) {
     if (!resumableSession.test(session)) return;
     // At most three tries (a refusal, such as an older broker's 404 or a finished ticket's 409, ends it at once):
-    // only finish waits on it (at most 2 s), and a ticket records at most one session (a resumed one only once it is confirmed).
-    const attempt = (async () => {
-      for (let attempt = 1; ; attempt++) {
-        try { await this.operation("set_session", { id, session }, true); return; }
+    // Only finish waits on it (at most 2 s). A fallback supersedes any retries for the resumed session.
+    const entry = Promise.resolve().then(async () => {
+      for (let attempt = 1; this.sessionRecords.get(id) === entry && !this.signal.aborted && !this.ended; attempt++) {
+        try { await this.operation("set_session", { id, session, ...(resumed ? { if_unset: true } : {}) }, true); return; }
         catch (error) {
           if (this.signal.aborted || this.ended) return;
           if (error instanceof RequestError || attempt >= 3) {
@@ -609,9 +607,7 @@ export class Worker {
         }
         try { await sleep(1000 * attempt, undefined, { signal: this.signal }); } catch { return; }
       }
-    })().catch(() => {});
-    const previous = this.sessionRecords.get(id);
-    const entry: Promise<unknown> = previous ? Promise.all([previous, attempt]) : attempt;
+    }).catch(() => {});
     this.sessionRecords.set(id, entry);
     void entry.finally(() => { if (this.sessionRecords.get(id) === entry) this.sessionRecords.delete(id); });
   }
@@ -640,24 +636,13 @@ export class Worker {
   }
 
   /**
-   * A ticket session: fresh (its ID recorded right after the spawn) or resuming `resume` (the ID its init line
-   * reports is kept in initSession; runTicket records it once the resume is confirmed). A resumed session keeps
-   * what is sent to it, for a fallback. Throws when the sandbox cannot be set up (startSession).
+   * A fresh session records its ID after spawn. A resumed session records its ID on matching init
+   * and keeps the messages it receives for possible replay. Throws if the sandbox cannot start.
    */
   private startTicketSession(id: string, spec: SessionModel, sessionId: string, ask?: AskBridge, resume?: string): ClaudeSession {
     const process = this.startSession(id, spec, sessionId, ask, resume);
     if (resume === undefined) this.recordSession(id, sessionId);
-    else {
-      process.sent = [];
-      const original = process.onLine;
-      process.onLine = line => {
-        original?.(line);
-        if (process.initSession === undefined && line.type === "system" && line.subtype === "init" && typeof line.session_id === "string") {
-          process.initSession = line.session_id;
-          if (line.session_id !== resume) report(`Ticket ${id}: resuming session ${resume} reported session ${line.session_id.slice(0, 200)}`);
-        }
-      };
-    }
+    else process.sent = [];
     // A turn's result ends the ticket once nothing more is queued: closing stdin lets Claude Code
     // finish what it already read (a chat message just sent included) and exit.
     process.onResult = (original => (result: TurnResult, line: Record<string, unknown>) => {
@@ -724,7 +709,10 @@ export class Worker {
     }
     job.process = process;
     // Watched before the first message, so not even the earliest line is missed.
-    const resumed = resume !== undefined ? watchResume(process, this.options.resumeInit ?? RESUME_INIT_MS) : undefined;
+    const resumed = resume !== undefined ? watchResume(process, this.options.resumeInit ?? RESUME_INIT_MS, {
+      session: resume,
+      onInit: () => { if (!job.stop && !job.timedOut) this.recordSession(id, resume, true); },
+    }) : undefined;
     process.send(cont === undefined ? body : resume !== undefined ? resumedPrompt(id, cont, body) : freshContinuePrompt(cont, body));
     const timer = setTimeout(() => {
       job.timedOut = true;
@@ -735,11 +723,9 @@ export class Worker {
     try {
       const failed = resumed && await resumed;
       if (resumed && failed === null) {
-        // Confirmed: record the session the init line named (the requested one if it named none).
-        this.recordSession(id, process.initSession ?? resume!);
         process.sent = undefined;
       } else if (resumed && continued) {
-        continued.note = `The resume of session ${resume} was not confirmed (${failed}).`;
+        continued = { how: "fresh", note: `The resume of session ${resume} was not confirmed (${failed}).` };
       }
       if (failed && cont && !job.stop && !job.timedOut) {
         // D2: the resume failed. Kill it (the normal stop and cleanup path), then ONCE a fresh session with the
@@ -769,7 +755,8 @@ export class Worker {
           fresh.send(freshContinuePrompt(cont, body));
           for (const text of [...replay, ...waiting]) fresh.send(text);
         } else if (waiting.length) {
-          await this.reply(`Ticket ${id} was stopped; ${waiting.length} message(s) not delivered.`, id).catch(() => {});
+          await this.reply(`Ticket ${id} was stopped; ${waiting.length} message(s) not delivered.`, id, true)
+            .catch(() => report(`Ticket ${id}: could not report that queued messages were discarded`));
         }
       }
       exit = await process.exited;
@@ -810,7 +797,7 @@ export class Worker {
         }
         if (this.ended) break;
         if (this.stopping) {
-          await this.finish(id, "failed", STOPPED);
+          await this.finish(id, "failed", STOPPED, undefined, continueOf(claim.run) && { how: "fresh", note: "Stopped before any session started." });
           break;
         }
         await this.runTicket(id, claim.body, claim.run);

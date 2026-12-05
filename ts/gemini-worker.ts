@@ -144,6 +144,7 @@ const RECORDED_SESSION = /^[A-Za-z0-9._:-]{1,200}$/;
 const AGENT_SESSION = /^[A-Za-z0-9_-]{1,200}$/;
 /** A session/load of a continued ticket waits at most this long (or the rpc timeout when that is shorter). */
 const CONTINUE_LOAD_TIMEOUT_MS = 60_000;
+const CONTINUE_RESTART_WAIT_MS = 5000;
 const PREVIOUS_RESULT_LIMIT = 8000;
 const CONTINUE_NOTE_LIMIT = 300;
 export type Continue = { of: string; session: string | null; status: "done" | "failed" | "missing"; result: string };
@@ -722,7 +723,7 @@ export class GeminiSession {
    * session, nothing is asked of the agent; otherwise session/load (the same mcpServers a new session gets, so
    * ask_master exists in the resumed session, and bounded by the rpc timeout). Without a session, without the
    * loadSession capability, or when the load fails or times out, ONE fresh session/new follows: `resumed` false and
-   * a one-line note. Only a dead agent throws. The ticket never fails for the resume.
+   * a one-line note. If agy exits during load, give its supervisor a bounded chance to restart.
    */
   async continuedSession(session: string | null, mcpServers: McpServer[] = [], cancelled: () => boolean = () => false):
       Promise<{ sessionId: string; conn: AcpConnection; resumed: boolean; note?: string }> {
@@ -741,7 +742,10 @@ export class GeminiSession {
           await this.prepared(session, isObject(response) ? response : {});
           return { sessionId: session, conn, resumed: true };
         } catch (error) {
-          if (error instanceof AcpExited) throw error;
+          if (error instanceof AcpExited) {
+            if (this.options.profile.name !== "agy" || cancelled()) throw error;
+            if (!await this.whenReady(Math.min(this.options.rpcTimeout, CONTINUE_RESTART_WAIT_MS))) throw error;
+          }
           note = `session/load failed: ${error instanceof Error ? error.message : "error"}`;
         }
       }
@@ -1002,13 +1006,14 @@ export class GeminiSession {
   async whenReady(ms: number): Promise<boolean> {
     if (this.ready) return true;
     this.start();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const ready = await Promise.race([
-      new Promise<boolean>(resolve => this.readyWaiters.push(() => resolve(true))),
-      new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), ms); }),
-    ]);
-    clearTimeout(timer);
-    return ready && this.ready;
+    return new Promise<boolean>(resolve => {
+      const ready = () => { clearTimeout(timer); resolve(this.ready); };
+      const timer = setTimeout(() => {
+        this.readyWaiters = this.readyWaiters.filter(waiter => waiter !== ready);
+        resolve(false);
+      }, ms);
+      this.readyWaiters.push(ready);
+    });
   }
 
   /**
@@ -1545,6 +1550,8 @@ export class Worker {
     catch (error) { if (!this.signal.aborted) report(`Ticket ${id}: could not record session ${sessionId}: ${error instanceof Error ? error.message : "error"}`); }
   }
 
+  private readonly sessionRecordStop = new AbortController();
+
   private async finish(id: string, status: "done" | "failed", result: string, job?: Job, shutdownSignal?: AbortSignal) {
     const payload = { id, status, result: Array.from(result.trim()).slice(0, 12000).join("") };
     const extra = this.continueFields(job);
@@ -1668,6 +1675,7 @@ export class Worker {
     while (this.queue.length && !this.signal.aborted && !this.stopping) {
       const id = this.queue.shift()!;
       let current: Job | undefined;
+      let sessionRecord: Promise<void> | undefined;
       let askTimer: ReturnType<typeof setTimeout> | undefined;
       try {
         const claim = await this.operation("claim_task", { id }, this.claimAbort.signal);
@@ -1722,7 +1730,7 @@ export class Worker {
             } else {
               ({ sessionId: ticketSessionId } = await this.session.newSession(mcpServers));
             }
-            void this.recordSession(id, ticketSessionId);
+            sessionRecord = this.recordSession(id, ticketSessionId);
           } catch (error) {
             if (!job.stopping && !this.stopping) {
               const message = error instanceof Error ? error.message : "could not start session";
@@ -1758,7 +1766,15 @@ export class Worker {
         for (const item of undelivered) if (item.kind === "answer") item.sent(false);
         clearTimeout(askTimer);
         await this.closeAsk(job);
-        if (job.ended) {
+        if (sessionRecord && !this.stopping && !this.ended) {
+          const wait = new AbortController();
+          try {
+            await Promise.race([sessionRecord, sleep(2000, undefined, {
+              signal: AbortSignal.any([wait.signal, this.sessionRecordStop.signal]),
+            }).catch(() => {})]);
+          } finally { wait.abort(); }
+        }
+        if (job.ended || this.ended) {
           report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
         } else if (job.stopping) {
           // Shutdown marks only the active job, so a stop during relay cleanup preserves its result.
@@ -2116,6 +2132,7 @@ export class Worker {
   private endSession(kind: SessionEnd, detail?: string) {
     if (this.ended) return;
     this.ended = kind;
+    this.sessionRecordStop.abort();
     this.tokens.stop(true);
     this.exitCode = kind === "reset" ? EXIT_SESSION_RESET : EXIT_PINNED_ELSEWHERE;
     report(kind === "reset"
@@ -2145,6 +2162,7 @@ export class Worker {
         return;
       }
       this.stopping = true;
+      this.sessionRecordStop.abort();
       this.claimAbort.abort();
       this.queue.length = 0;
       this.idleChat = undefined;

@@ -63,7 +63,7 @@ if (resume !== null) {
     await new Promise(() => {});
   }
 } else if (sessions !== undefined) appendFileSync(sessions, sessionKey(session) + "\n");
-out({ type: "system", subtype: "init", cwd: process.cwd(), tools: [], mcp_servers: [], model, permissionMode: "bypassPermissions",
+if (resumeMode !== "noinit") out({ type: "system", subtype: "init", cwd: process.cwd(), tools: [], mcp_servers: [], model, permissionMode: "bypassPermissions",
   apiKeySource: "none", claude_code_version: "2.1.336", agents: ["claude", "Explore", "general-purpose", "Plan"] });
 
 let turns = 0;
@@ -144,7 +144,7 @@ async function turn(text: string) {
     if (process.env.FAKE_CLAUDE_GRANDCHILD) writeFileSync(process.env.FAKE_CLAUDE_GRANDCHILD, String(child.pid));
     child.unref();
   }
-  if (text.includes("slow")) await new Promise(resolve => setTimeout(resolve, Number(process.env.FAKE_CLAUDE_SLOW_MS ?? 60000)));
+  if (text.includes("slow") || (resumeMode === "noinit" && text.includes("askmaster"))) await new Promise(resolve => setTimeout(resolve, Number(process.env.FAKE_CLAUDE_SLOW_MS ?? 60000)));
   pending--;
   const base = { duration_ms: 5, num_turns: turns, session_id: session, queued_turn_count: Math.max(0, pending), result_index: turns - 1 };
   if (text.includes("ratelimit") || text.includes("throttle")) {
@@ -191,5 +191,11 @@ lines.on("line", raw => {
   queue = queue.then(() => turn(line.message.content));
 });
 lines.on("close", () => { void queue.then(() => process.exit(0)); });
-process.on("SIGINT", () => { log({ event: "sigint" }); process.exit(130); });
-process.on("SIGTERM", () => { log({ event: "sigterm" }); process.exit(143); });
+process.on("SIGINT", () => {
+  log({ event: "sigint" });
+  if (resumeMode !== "noinit") process.exit(130);
+});
+process.on("SIGTERM", () => {
+  log({ event: "sigterm" });
+  if (resumeMode !== "noinit") process.exit(143);
+});

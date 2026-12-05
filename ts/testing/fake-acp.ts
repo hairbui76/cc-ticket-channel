@@ -367,6 +367,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", async 
       return reply(id, { sessionId, modes, models: models(state), configOptions: configOptions(state) });
     }
     case "session/load": {
+      if (process.env.FAKE_ACP_EXIT_ON_LOAD === "1") process.exit(1);
       if (process.env.FAKE_ACP_NO_LOAD === "1") return fail(id, -32601, "Method not found: session/load");
       // $FAKE_ACP_LOAD_HANG=1: never answers (a timeout test).
       if (process.env.FAKE_ACP_LOAD_HANG === "1") return;

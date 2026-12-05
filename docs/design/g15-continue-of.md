@@ -39,7 +39,7 @@ separate ticket with its own outcome.
 
 | Adapter | How it resumes | When it starts fresh |
 | --- | --- | --- |
-| Claude | Launches `claude --resume` with the same working directory and `CLAUDE_CONFIG_DIR`. | The resume attempt errors or 60 seconds pass without an init event. |
+| Claude | Launches `claude --resume` with the same working directory and `CLAUDE_CONFIG_DIR`. | The resume attempt errors, init identifies a different session, or there is no matching init before the first turn or the 60-second init deadline. |
 | Codex | Uses `thread/resume` in App Server. Ticket threads are stored on disk. | The resume attempt fails or the thread is at or above 80% of its context window. |
 | agy (ACP) | Uses `session/load` with the same `mcpServers`. | The session cannot be loaded. |
 
@@ -49,11 +49,27 @@ in a preamble and runs the follow-up in a new session. A resume error triggers
 this fallback. The outcome of the follow-up work determines whether the ticket
 is done or failed. The continuation fields record which path ran.
 
+## Codex continuation limits
+
+When resume returns without a token-usage notification, the worker waits up to
+100 ms (or the configured RPC timeout, if shorter) for a snapshot. The worker
+checks the known usage after recovering any previous active turn. A snapshot
+that arrives after the check can miss the 80% fallback. A context-length error
+from the follow-up turn can still trigger a fresh attempt.
+
+The MCP relay identifies the thread but carries no turn ID. During recovery it
+refuses old requests until the follow-up turn is confirmed. If the follow-up
+resumes the same thread, a delayed request from the previous turn that arrives
+after confirmation can be accepted as part of the follow-up. The worker keeps
+the relays for the last 20 fresh fallback threads and closes older sockets.
+
 ## Security and limits
 
 The previous result is worker output. The adapter passes it as data in a fenced
 block, with the follow-up instructions outside the block. Session IDs are
-validated, and only a ticket's own worker can set its ID.
+validated, and only a ticket's own worker can set its ID. Claude and Codex
+mark the initial resume record with `if_unset: true`. This lets the fresh
+fallback replace it even if the initial record arrives late.
 
 Session histories live in each worker's own home. An adapter restart leaves
 Codex and agy sessions on disk. A follow-up assigned to another worker has

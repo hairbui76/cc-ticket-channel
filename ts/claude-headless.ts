@@ -173,9 +173,11 @@ export const RESUME_INIT_MS = 60_000;
  * why it failed: it exited, it reported an error (an API error message or an error result) before its first
  * assistant turn, or it sent no init event within initMs. It chains onto the process's onLine handler.
  */
-export function watchResume(process: ClaudeProcess, initMs = RESUME_INIT_MS): Promise<string | null> {
+export function watchResume(process: ClaudeProcess, initMs = RESUME_INIT_MS,
+                            expected?: { session: string; onInit: () => void }): Promise<string | null> {
   return new Promise(resolve => {
     let settled = false;
+    let initialized = false;
     const done = (outcome: string | null) => {
       if (settled) return;
       settled = true;
@@ -187,11 +189,24 @@ export function watchResume(process: ClaudeProcess, initMs = RESUME_INIT_MS): Pr
     process.onLine = line => {
       previous?.(line);
       if (settled) return;
-      if (line.type === "system" && line.subtype === "init") clearTimeout(timer);
-      else if (line.type === "assistant") {
-        done(line.error || line.is_api_error_message === true
-          ? `it reported an error (${typeof line.error === "string" ? line.error.slice(0, 40) : "API error"}) before its first turn` : null);
-      } else if (line.type === "result") done(line.is_error === true ? "it reported an error result before its first turn" : null);
+      if (line.type === "system" && line.subtype === "init" && !initialized) {
+        if (expected && line.session_id !== expected.session) {
+          done("init reported an unexpected session ID");
+          return;
+        }
+        initialized = true;
+        clearTimeout(timer);
+        expected?.onInit();
+      } else if (line.type === "assistant") {
+        if (line.error || line.is_api_error_message === true) {
+          done(`it reported an error (${typeof line.error === "string" ? line.error.slice(0, 40) : "API error"}) before its first turn`);
+        } else {
+          done(expected && !initialized ? "it reported an assistant event before init" : null);
+        }
+      } else if (line.type === "result") {
+        done(line.is_error === true ? "it reported an error result before its first turn"
+          : expected && !initialized ? "it reported a result before init" : null);
+      }
     };
     void process.exited.then(exit => done(`it exited (${exit.signal ?? `code ${exit.code}`}) before its first turn`));
   });

@@ -108,10 +108,10 @@ exec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-claude.ts")
 `);
     chmodSync(claude, 0o700);
   }
-  function start(extra: { args?: string[]; env?: Record<string, string>; sandbox?: boolean; cwd?: string; claude?: string } = {}) {
+  function start(extra: { args?: string[]; env?: Record<string, string>; sandbox?: boolean; cwd?: string; claude?: string; preload?: string } = {}) {
     const env = workerEnv(extra.env);
     writeClaude(env);
-    const worker = Bun.spawn(["bun", "ts/claude-worker.ts", "--actor", "B", "--broker", broker.url, "--token-file", join(dir, "B.token"),
+    const worker = Bun.spawn(["bun", ...(extra.preload ? ["--preload", extra.preload] : []), "ts/claude-worker.ts", "--actor", "B", "--broker", broker.url, "--token-file", join(dir, "B.token"),
       "--cwd", extra.cwd ?? dir, "--claude", extra.claude ?? claude, "--state-dir", join(dir, "state"), "--stop-grace", "1",
       ...extra.sandbox === false ? ["--no-sandbox"] : [], ...extra.args ?? []],
       { cwd: root, stdout: "inherit", stderr: "pipe", env });
@@ -817,12 +817,14 @@ describe("claude worker: ask_master (Goal 12)", () => {
   }, 40000);
 
   test("check_answer waits for the answer push (live); master unavailable returns at once with the note; a refusal is the tool's error, not retried", async () => {
-    const { broker, logged, start, finished, until } = setup();
+    const { dir, broker, logged, start, finished, until } = setup();
+    const marker = join(dir, "check-waiting");
     askOps(broker, 12);
-    start();
+    start({ preload: join(import.meta.dir, "testing", "observe-check-answer.ts"), env: { TEST_CHECK_ANSWER_MARKER: marker } });
     await broker.connected();
     broker.assign("B", "a3", "askmaster check wait=1 checkwait=20");
     await until(() => logged("asked").length === 1, "the ask_master result");
+    await until(() => existsSync(marker), "check_answer waiting for the push");
     answer(broker, 12, "a3", "checked");
     expect((await finished("a3")).status).toBe("done");
     const relay = logged("relay")[0] as unknown as RelayEntry;
@@ -855,6 +857,24 @@ describe("claude worker: ask_master (Goal 12)", () => {
     const results = logged("relay").slice(2).map(entry => (entry as unknown as RelayEntry).results[0]);
     expect(results.every(result => result.isError === true)).toBe(true);
   }, 60000);
+
+  test("an answer during the fallback switch is attached without writing to the old session", async () => {
+    const { broker, logged, start, finished, sessionOf, until } = setup();
+    start({ env: { TICKET_CLAUDE_RESUME_INIT_SECONDS: "2", FAKE_CLAUDE_RESUME: "noinit", FAKE_CLAUDE_SLOW_MS: "60000" },
+      sandbox: false, args: ["--stop-grace", "4"] });
+    askOps(broker, 22, { note: "Master unavailable" });
+    await broker.connected();
+    broker.assign("B", "p1", "first");
+    await finished("p1");
+    broker.assign("B", "switch-answer", "askmaster short", { continue: { of: "p1", session: sessionOf(logged("start")[0]), previous_status: "done", previous_result: "First result" } });
+    await until(() => logged("asked").length === 1, "the original ask result");
+    await until(() => logged("sigterm").length > 0, "the resume being stopped");
+    answer(broker, 22, "switch-answer", "attached answer");
+    await broker.call("question_delivered", call => call.body.question_id === "22" || call.body.question_id === 22);
+    expect(deliveries(broker)).toEqual([[22, "attached"]]);
+    expect(await finished("switch-answer")).toMatchObject({ status: "done", continued: "fresh" });
+    expect(logged("message").some(message => message.text?.includes("attached answer"))).toBe(false);
+  }, 15000);
 
   for (const end of ["stop", "timeout"] as const) test(`the bridge closes when the ticket ${end === "stop" ? "is stopped" : "times out"}`, async () => {
     const { dir, broker, logged, start, finished, until, sessionOf } = setup();
@@ -1117,7 +1137,7 @@ describe("claude worker: continue_of (Goal 15)", () => {
     expect(messages.at(-1)).toMatchObject({ text: "Follow-up ticket r1 (continues p1):\nnext step", session, resumed: true });
     expect(logged("resume-unknown")).toEqual([]);
     // The resumed session's ID, from its init line.
-    expect((await broker.call("set_session", call => call.body.id === "r1")).body).toEqual({ id: "r1", session });
+    expect((await broker.call("set_session", call => call.body.id === "r1")).body).toEqual({ id: "r1", session, if_unset: true });
     expect(broker.calls.filter(call => call.tool === "set_session" && call.body.id === "r1")).toHaveLength(1);
   }, 40000);
 
@@ -1143,7 +1163,7 @@ describe("claude worker: continue_of (Goal 15)", () => {
     // The resumed session is recorded once its resume is confirmed; that too is answered before the finish.
     broker.assign("B", "w2", "next", continueRun(session, "w1"));
     expect(await finished("w2")).toMatchObject({ status: "done", continued: "resumed" });
-    expect((await broker.call("set_session", call => call.body.id === "w2")).body).toEqual({ id: "w2", session });
+    expect((await broker.call("set_session", call => call.body.id === "w2")).body).toEqual({ id: "w2", session, if_unset: true });
     expect(answered.get("w2")).toBeLessThan(finishAt("w2"));
   }, 40000);
 
@@ -1246,11 +1266,72 @@ describe("claude worker: continue_of (Goal 15)", () => {
       .toEqual([preamble("p1", "done") + "go on", ...mode === "silent" ? ["operator note", "during the switch"] : []]);
     expect(sessionAlive(failed)).toBe(false);
     expect(logged("start")).toHaveLength(3);
-    // Only the fresh session is recorded: the failed resume never is, not even when it sent an init line.
+    // An init with the expected ID is recorded immediately, then the fresh session replaces it.
     await broker.call("set_session", call => call.body.id === "e1");
     expect(broker.calls.filter(call => call.tool === "set_session" && call.body.id === "e1").map(call => call.body.session))
-      .toEqual([sessionOf(fresh)]);
+      .toEqual(mode === "silent" ? [sessionOf(fresh)] : [session, sessionOf(fresh)]);
   }, 60000);
+
+  test("a stalled resumed-session record cannot hold up recording the replacement", async () => {
+    const { broker, logged, start, finished, sessionOf } = setup();
+    const resumedRecord = Promise.withResolvers<undefined>();
+    start({ env: { FAKE_CLAUDE_RESUME: "error" } });
+    await broker.connected();
+    broker.assign("B", "p1", "first");
+    await finished("p1");
+    const session = sessionOf(logged("start")[0]);
+    broker.handler = (tool, body) => tool === "set_session" && body.id === "record-fallback" && body.session === session
+      ? resumedRecord.promise : undefined;
+    broker.assign("B", "record-fallback", "quick", continueRun(session));
+    try {
+      const resumed = await broker.call("set_session", call => call.body.id === "record-fallback" && call.body.session === session);
+      const fresh = await broker.call("set_session", call => call.body.id === "record-fallback" && call.body.session !== session, 1800);
+      expect(resumed.body.if_unset).toBe(true);
+      expect(fresh.body.if_unset).toBeUndefined();
+      expect(await finished("record-fallback")).toMatchObject({ status: "done", continued: "fresh" });
+    } finally { resumedRecord.resolve(undefined); }
+  }, 15000);
+
+  test("a matching init records the session while the first assistant turn is still pending", async () => {
+    const { broker, logged, start, finished, sessionOf } = setup();
+    start({ env: { FAKE_CLAUDE_SLOW_MS: "60000" } });
+    await broker.connected();
+    broker.assign("B", "p1", "first");
+    await finished("p1");
+    const session = sessionOf(logged("start")[0]);
+    broker.assign("B", "early", "slow", continueRun(session));
+    expect((await broker.call("set_session", call => call.body.id === "early", 3000)).body).toEqual({ id: "early", session, if_unset: true });
+    broker.stopTicket("early");
+    expect(await finished("early")).toMatchObject({ status: "failed", continued: "fresh" });
+  }, 12000);
+
+  test("assistant and result events without an init cause a fresh fallback", async () => {
+    const { broker, logged, start, finished, sessionOf } = setup();
+    start({ env: { FAKE_CLAUDE_RESUME: "noinit" } });
+    await broker.connected();
+    broker.assign("B", "p1", "first");
+    await finished("p1");
+    broker.assign("B", "missing", "quick", continueRun(sessionOf(logged("start")[0])));
+    expect(await finished("missing")).toMatchObject({ status: "done", continued: "fresh", continue_note: expect.stringContaining("before init") });
+  }, 15000);
+
+  test("shutdown during claim reports the follow-up as fresh before any session starts", async () => {
+    const { broker, logged, start, finished } = setup();
+    const release = Promise.withResolvers<{ json: unknown }>();
+    broker.handler = tool => tool === "claim_task" ? release.promise : undefined;
+    const { worker } = start();
+    await broker.connected();
+    broker.assign("B", "claim-stop", "quick");
+    try {
+      await broker.call("claim_task");
+      worker.kill("SIGTERM");
+      await Bun.sleep(75);
+      release.resolve({ json: { claimed_now: true, body: "quick", run: continueRun(null) } });
+      expect(await finished("claim-stop")).toMatchObject({ status: "failed", continued: "fresh", continue_note: expect.stringContaining("Stopped before") });
+      expect(logged("start")).toEqual([]);
+      expect(await worker.exited).toBe(0);
+    } finally { release.resolve({ json: {} }); }
+  }, 15000);
 
   test("session null (another worker, or none recorded): a fresh session with the preamble, finished fresh", async () => {
     const { broker, logged, start, finished, sessionOf } = setup();
@@ -1266,7 +1347,7 @@ describe("claude worker: continue_of (Goal 15)", () => {
     expect((await broker.call("set_session", call => call.body.id === "f1")).body).toEqual({ id: "f1", session: sessionOf(entry) });
   }, 40000);
 
-  test("a stop while the resume is not yet confirmed: no fallback, finished resumed with a note, nothing left, nothing recorded", async () => {
+  test("a stop while the resume is not yet confirmed: no fallback, finished fresh with a note, nothing left, nothing recorded", async () => {
     const { broker, logged, start, finished, sessionOf, sessionAlive, until } = setup();
     start({ env: { TICKET_CLAUDE_RESUME_INIT_SECONDS: "30", FAKE_CLAUDE_RESUME: "silent" } });
     await broker.connected();
@@ -1276,12 +1357,31 @@ describe("claude worker: continue_of (Goal 15)", () => {
     await until(() => logged("resume-silent").length === 1, "the resume");
     broker.stopTicket("s1");
     const done = await finished("s1");
-    expect(done).toMatchObject({ status: "failed", result: "Stopped by operator", continued: "resumed",
+    expect(done).toMatchObject({ status: "failed", result: "Stopped by operator", continued: "fresh",
       continue_note: expect.stringContaining("was not confirmed") });
     expect(logged("start")).toHaveLength(2);
     expect(sessionAlive(logged("start")[1])).toBe(false);
     expect(broker.calls.filter(call => call.tool === "set_session" && call.body.id === "s1")).toEqual([]);
   }, 40000);
+
+  test("a timed-out resume with queued chat reports finish even when its discard reply is refused", async () => {
+    const { broker, logged, start, finished, sessionOf, until } = setup();
+    start({ env: { TICKET_CLAUDE_RESUME_INIT_SECONDS: "1", FAKE_CLAUDE_RESUME: "silent" },
+      sandbox: false, args: ["--stop-grace", "4", "--timeout", "3"] });
+    await broker.connected();
+    broker.assign("B", "p1", "first");
+    await finished("p1");
+    broker.assign("B", "timeout-chat", "go on", continueRun(sessionOf(logged("start")[0])));
+    await until(() => logged("sigterm").length > 0, "the fallback switch");
+    broker.message("B", "queued during fallback", { ticket_id: "timeout-chat" });
+    await broker.call("reply", call => String(call.body.body).includes("switching to a fresh session"));
+    const discarded = (body: Record<string, unknown>) => String(body.body).includes("message(s) not delivered");
+    broker.handler = (tool, body) => tool === "reply" && discarded(body) ? { status: 503, json: { error: "test outage" } } : undefined;
+    await broker.call("reply", call => discarded(call.body), 10000);
+    const done = await broker.call("finish_task", call => call.body.id === "timeout-chat", 2500);
+    expect(done.body).toMatchObject({ status: "failed", result: expect.stringContaining("Timed out after 3 s"), continued: "fresh" });
+    expect(broker.calls.filter(call => call.tool === "reply" && discarded(call.body))).toHaveLength(1);
+  }, 20000);
 
   test("the fallback cannot start (the sandbox refuses a vanished cwd): failed, continued fresh with a note, the resume killed", async () => {
     const { dir, broker, logged, start, finished, sessionOf, sessionAlive, until } = setup();
@@ -1303,7 +1403,7 @@ describe("claude worker: continue_of (Goal 15)", () => {
     expect(sessionAlive(logged("start")[1])).toBe(false);
   }, 40000);
 
-  test("a resume whose init line names another session records that one; an older broker's 404 on set_session is tried once", async () => {
+  test("a mismatched init starts fresh and records the replacement; an older broker's 404 on set_session is tried once", async () => {
     const { broker, logged, start, finished, sessionOf } = setup();
     let refuse = false;
     broker.handler = tool => tool === "set_session" && refuse ? { status: 404, json: { error: "not found" } } : undefined;
@@ -1312,9 +1412,9 @@ describe("claude worker: continue_of (Goal 15)", () => {
     broker.assign("B", "p1", "first");
     await finished("p1");
     broker.assign("B", "o1", "next", continueRun(sessionOf(logged("start")[0])));
-    expect(await finished("o1")).toMatchObject({ status: "done", continued: "resumed" });
+    expect(await finished("o1")).toMatchObject({ status: "done", continued: "fresh", continue_note: expect.stringContaining("unexpected session ID") });
     expect((await broker.call("set_session", call => call.body.id === "o1")).body)
-      .toEqual({ id: "o1", session: "0therid0-0000-4000-8000-000000000000" });
+      .toEqual({ id: "o1", session: sessionOf(logged("start")[2]) });
     refuse = true;
     broker.assign("B", "o2", "plain");
     expect(await finished("o2")).toMatchObject({ status: "done" });

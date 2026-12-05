@@ -229,7 +229,8 @@ describe("Goal 15 continue_of: broker contract per adapter shape", () => {
       expect(await ticket(C)).toMatchObject({ status: "done", continue_of: A, agent_session: sessionC, continued: "fresh",
         continue_note: "No session to resume on this worker" });
       // Y may not touch X's ticket's session; a finished ticket's session is fixed.
-      expect((await v1(Y, "set_session", { id: A, session: sessionC }, opts)).status).toBe(403);
+      // g15-hardening-2 item 12: an inaccessible ticket looks the same as a missing one.
+      expect((await v1(Y, "set_session", { id: A, session: sessionC }, opts)).status).toBe(404);
       expect((await v1(X, "set_session", { id: A, session: sessionC }, opts)).status).toBe(409);
       expect((await ticket(A)).agent_session).toBe(sessionA);
 

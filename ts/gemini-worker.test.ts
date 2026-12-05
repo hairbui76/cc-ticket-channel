@@ -1713,7 +1713,7 @@ describe("session containment (Goal 14): the agent in the real bwrap pid namespa
   }, 30000);
 
   test("a worker killed outright (SIGKILL) takes the namespace with it (--die-with-parent)", async () => {
-    const { broker, requests, start, finished } = setup();
+    const { broker, requests, start, finished, until } = setup();
     const { worker } = start();
     await broker.connected();
     broker.assign(ACTOR, "k1", "detach quick");
@@ -1722,8 +1722,7 @@ describe("session containment (Goal 14): the agent in the real bwrap pid namespa
     worker.kill("SIGKILL");
     await worker.exited;
     expect(await gone(sleeper)).toBe(true);
-    for (let i = 0; i < 40 && pidnsMembers(entry.pidns).length; i++) await Bun.sleep(25);
-    expect(pidnsMembers(entry.pidns)).toEqual([]);
+    await until(() => pidnsMembers(entry.pidns).length === 0, "the namespace to empty after SIGKILL", 5000);
   }, 30000);
 
   test("the switch off: a warning the broker rejects is posted on the next connection, and accepted exactly once", async () => {
@@ -1840,6 +1839,33 @@ describe("continue_of (Goal 15): the worker side", () => {
     }
     expect((await finished("t1")).body).toMatchObject({ status: "failed", result: expect.stringContaining("timed out after 2 seconds") });
   }, 10000);
+
+  test("a stalled session record delays finish for at most two seconds", async () => {
+    const { broker, start, finished } = setup();
+    const recording = Promise.withResolvers<undefined>();
+    broker.handler = tool => tool === "set_session" ? recording.promise : undefined;
+    start();
+    await broker.connected();
+    broker.assign(ACTOR, "record", "quick");
+    try {
+      const call = await broker.call("set_session");
+      const done = await finished("record");
+      expect(done.body.status).toBe("done");
+      expect(done.at - call.at).toBeGreaterThanOrEqual(1900);
+      expect(done.at - call.at).toBeLessThan(4000);
+    } finally { recording.resolve(undefined); }
+  }, 12000);
+
+  test("an agy exit during load gets one fresh ticket session after the supervised restart", async () => {
+    const { broker, requests, session, finished } = await afterFirst({ env: { FAKE_ACP_EXIT_ON_LOAD: "1" } });
+    broker.assign(ACTOR, "c2", "quick", prior("c1", session));
+    const done = await finished("c2");
+    expect(done.body).toMatchObject({ status: "done", continued: "fresh", continue_note: expect.stringContaining("exited") });
+    expect(requests("session/load")).toHaveLength(1);
+    expect(requests("initialize")).toHaveLength(2);
+    const fresh = requests("session/new").filter(r => r.instance === requests("initialize")[1].instance);
+    expect(fresh).toHaveLength(2); // supervisor probe and one ticket session
+  }, 20000);
 
   test("SIGTERM preserves a completed result while set_session hangs", async () => {
     const { broker, requests, start, until } = setup();
