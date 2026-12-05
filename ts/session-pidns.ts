@@ -1,10 +1,15 @@
 // Goal 14 session containment (docs/design/g13-session-containment.md, option A): the Codex App Server and
 // the agy/Gemini ACP agent run in a bubblewrap pid namespace,
-//   /usr/bin/bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc -- <agent argv>
+//   /usr/bin/setpriv --pdeathsig KILL -- /usr/bin/bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc -- <agent argv>
 // with no filesystem masking and the caller's environment unchanged. A process the agent detaches (setsid,
 // nohup, a double fork) is reparented to the namespace init (an inner bwrap) instead of the worker, so
 // ProcTree's walk finds it, and it dies with the namespace: when the agent exits, the init exits and the
-// kernel kills the rest; when the worker dies, --die-with-parent does the same. ProcTree's per-ticket
+// kernel kills the rest; when the worker dies, the outer bwrap gets SIGKILL from the parent-death signal
+// setpriv set before it exec'd bwrap (bwrap's own --die-with-parent is installed only during its setup, so a
+// worker crash before that would leave it running), and --die-with-parent takes the namespace down after it.
+// Under systemd, KillMode=mixed (deploy/systemd/ticket-*@.service) also covers a crash: when the main process
+// dies the unit is stopped, the SIGTERM stage targets only that (dead) main process, and every process left
+// in the unit's cgroup, the wrapper included, gets SIGKILL before a restart. ProcTree's per-ticket
 // cleanup (cleanDescendants) spares the spine (outer bwrap, namespace init, agent; ts/proc-tree.ts).
 // Side effects the owner accepted (op 301): a user namespace with no-new-privileges, so no sudo or setuid
 // inside, root-owned files appear as nobody, and /proc shows only the namespace.
@@ -12,22 +17,29 @@
 // connects; on failure the worker exits EXIT_SANDBOX_UNAVAILABLE (5, not retried by the units). Only
 // --no-containment or TICKET_SESSION_CONTAINMENT=off run the agent uncontained, with containmentWarning()
 // in the log and the dashboard chat (as TICKET_CLAUDE_SANDBOX=off does for Claude).
-import { accessSync, constants } from "node:fs";
+import { accessSync, constants, readlinkSync } from "node:fs";
 import { DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE } from "./claude-sandbox";
 
 export { DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE };
+
+/** The setpriv that sets the wrapper's parent-death signal before bwrap runs (util-linux). */
+export const DEFAULT_SETPRIV = "/usr/bin/setpriv";
+/** The setpriv options in front of bwrap: SIGKILL when the worker (the parent) dies, set before the exec. */
+export const PDEATHSIG_OPTIONS = ["--pdeathsig", "KILL"] as const;
 
 /** The bwrap options of the wrapper: a pid namespace (bwrap adds the user namespace), the whole host filesystem. */
 export const PIDNS_OPTIONS = ["--die-with-parent", "--unshare-pid", "--dev-bind", "/", "/", "--proc", "/proc"] as const;
 
 /**
- * The argv that runs agent (its command first, resolved by bwrap through PATH) in a new pid namespace.
- * Spawn it with the environment the agent would get without the wrapper: bwrap passes it, and the inherited
- * file descriptors 0-2, through unchanged.
+ * The argv that runs agent (its command first, resolved by bwrap through PATH) in a new pid namespace:
+ * setpriv --pdeathsig KILL -- bwrap <PIDNS_OPTIONS> -- agent. setpriv stays outside bwrap, so the
+ * parent-death signal is in place before bwrap starts (it survives the exec; bwrap is not setuid here).
+ * Spawn it with the environment the agent would get without the wrapper: setpriv and bwrap pass it, and the
+ * inherited file descriptors 0-2, through unchanged.
  */
-export function pidnsArgv(agent: readonly string[], bwrap: string = DEFAULT_BWRAP): string[] {
+export function pidnsArgv(agent: readonly string[], bwrap: string = DEFAULT_BWRAP, setpriv: string = DEFAULT_SETPRIV): string[] {
   if (!agent.length) throw new Error("pidnsArgv needs an agent command");
-  return [bwrap, ...PIDNS_OPTIONS, "--", ...agent];
+  return [setpriv, ...PDEATHSIG_OPTIONS, "--", bwrap, ...PIDNS_OPTIONS, "--", ...agent];
 }
 
 /** Whether agent sessions run contained and, when not, which switch turned containment off. */
@@ -55,8 +67,9 @@ export const containmentSwitchName = (state: ContainmentSwitch) =>
   state.enabled ? "" : state.by === "flag" ? "--no-containment" : "TICKET_SESSION_CONTAINMENT=off";
 
 /** The agent argv to spawn: through the wrapper when containment is on, the agent itself when it is off. */
-export function containedArgv(agent: readonly string[], state: ContainmentSwitch, bwrap: string = DEFAULT_BWRAP): string[] {
-  return state.enabled ? pidnsArgv(agent, bwrap) : [...agent];
+export function containedArgv(agent: readonly string[], state: ContainmentSwitch, bwrap: string = DEFAULT_BWRAP,
+  setpriv: string = DEFAULT_SETPRIV): string[] {
+  return state.enabled ? pidnsArgv(agent, bwrap, setpriv) : [...agent];
 }
 
 /** One line for the start log. */
@@ -78,25 +91,31 @@ export function containmentWarning(state: ContainmentSwitch, actor: string, agen
 
 export type ContainmentCheck = { ok: true } | { ok: false; reason: string };
 
-/** The line the canary prints once its detached process holds the wrapper's stdout. */
+/** The line the detached canary prints once setsid succeeded and it holds the wrapper's stdout. */
 export const CANARY_READY = "SESSION-PIDNS-CANARY-READY";
 
-// Inside the wrapper. The detached process (setsid, then `sleep 30`) holds the wrapper's stdout, a pipe to
-// the worker: the pipe reaches EOF soon after the main shell exits only if the namespace took it down. No
-// /proc reads. Both shells print their own pid: when the canary survived and the main shell's pid is the
-// one the worker spawned (the "wrapper" ran the command itself, with no pid namespace), the canary's pid is
-// a host pid too and the worker kills it, so a failed check leaves nothing behind. In any other failure the
-// canary's pid may be a namespace pid that means nothing outside; it is left to end by itself within 30 s.
-const CANARY = `echo "main:$$"
-setsid sh -c 'echo "canary:$$"; exec sleep 30' </dev/null &
+// Inside the wrapper (/bin/sh, the agent's place: pid 2 of the new namespace). The main shell reports its pid
+// and its pid namespace (a readlink of /proc/self/ns/pid, no secret read), then starts the canary with
+// setsid. The canary itself (so only after setsid succeeded) reports its pid and namespace and CANARY_READY;
+// it holds the wrapper's stdout, a pipe to the worker, and writes a dot every 0.1 s, so it ends by itself
+// (SIGPIPE) as soon as the worker closes the pipe, and after 30 s at the latest. A setsid that fails or is
+// missing is reported at once. The main shell then waits for the worker's word (EOF on its stdin) and exits;
+// the pipe reaches EOF soon after only if the namespace took the canary down. The worker never signals
+// anything but the process it spawned.
+const CANARY = `echo "main:$$ $(readlink /proc/self/ns/pid)"
+{ setsid sh -c 'echo "canary:$$ $(readlink /proc/self/ns/pid)"
 echo ${CANARY_READY}
+i=0; while [ "$i" -lt 300 ]; do sleep 0.1; echo . || exit 0; i=$((i+1)); done' </dev/null 2>/dev/null || echo "setsid-failed:$?"; } &
+read -r _ || :
+exit 0
 `;
 
 export type PreflightOptions = {
   bwrap?: string;
+  setpriv?: string;
   /** How long the pipe may stay open after the wrapper exits (the design's "about 2 s"). */
   eofMs?: number;
-  /** How long the wrapper itself may run before the check fails. */
+  /** How long the wrapper may take to start the canary, and then to exit, before the check fails. */
   timeoutMs?: number;
   env?: Record<string, string | undefined>;
 };
@@ -107,60 +126,118 @@ function firstLine(text: string): string {
 }
 
 /** Resolves to "timeout" after ms; the timer does not keep the process alive once the check returned. */
-const timeout = (ms: number) => new Promise<"timeout">(resolve => { setTimeout(resolve, ms, "timeout").unref?.(); });
+const timeout = (ms: number) => new Promise<"timeout">(resolve => { setTimeout(resolve, Math.max(0, ms), "timeout").unref?.(); });
+
+/** The pid namespace of this process ("pid:[inode]"), undefined when it cannot be read. */
+function ownPidNamespace(): string | undefined {
+  try { return readlinkSync("/proc/self/ns/pid"); } catch { return undefined; }
+}
 
 /**
- * Run the real wrapper with the canary: ok when bwrap starts, its command runs, and a process the command
- * detached with setsid is gone within eofMs of the wrapper's exit. Otherwise the reason names the cause
- * (missing bwrap, bwrap error with its first stderr line, timeout, surviving canary); the worker then exits
- * EXIT_SANDBOX_UNAVAILABLE.
+ * Run the real wrapper with the canary: ok when setpriv and bwrap start, the command runs in a new pid
+ * namespace (its pid is a small namespace pid, not the spawned process's, and its /proc/self/ns/pid differs
+ * from the worker's), a canary detached with setsid inside it reports readiness, and the canary is gone
+ * within eofMs of the wrapper's exit. Otherwise the reason names the cause (missing setpriv or bwrap, bwrap
+ * error with its first stderr line, timeout, setsid failure, no new pid namespace, surviving canary); the
+ * worker then exits EXIT_SANDBOX_UNAVAILABLE. On failure only the spawned process is killed; a canary left
+ * outside a namespace ends by itself when the pipe closes.
  */
 export async function preflightContainment(options: PreflightOptions = {}): Promise<ContainmentCheck> {
   const bwrap = options.bwrap ?? DEFAULT_BWRAP;
+  const setpriv = options.setpriv ?? DEFAULT_SETPRIV;
   const fix = "fix bwrap or its AppArmor profile (deploy/systemd/README.md), or run with TICKET_SESSION_CONTAINMENT=off";
+  try { accessSync(setpriv, constants.X_OK); } catch {
+    return { ok: false, reason: `setpriv not found or not executable at ${setpriv} (install util-linux, or run with TICKET_SESSION_CONTAINMENT=off)` };
+  }
   try { accessSync(bwrap, constants.X_OK); } catch {
     return { ok: false, reason: `bwrap not found or not executable at ${bwrap} (install bubblewrap, or run with TICKET_SESSION_CONTAINMENT=off)` };
   }
-  let proc: ReturnType<typeof Bun.spawn<"ignore", "pipe", "pipe">>;
+  const ownNs = ownPidNamespace();
+  if (!ownNs) return { ok: false, reason: `cannot read this process's pid namespace (/proc/self/ns/pid), so the check cannot prove a new one (${fix})` };
+  let proc: ReturnType<typeof Bun.spawn<"pipe", "pipe", "pipe">>;
   try {
-    proc = Bun.spawn(pidnsArgv(["/bin/sh", "-c", CANARY], bwrap), {
-      cwd: "/", env: options.env ?? process.env, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    proc = Bun.spawn(pidnsArgv(["/bin/sh", "-c", CANARY], bwrap, setpriv), {
+      cwd: "/", env: options.env ?? process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
     });
   } catch (error) {
-    return { ok: false, reason: `cannot run ${bwrap}: ${error instanceof Error ? error.message : String(error)}` };
+    return { ok: false, reason: `cannot run ${setpriv} ${bwrap}: ${error instanceof Error ? error.message : String(error)}` };
   }
+  const reader = proc.stdout.getReader();
   let out = "";
+  let eof = false;
+  let wake: (() => void) | undefined;
+  const changed = () => new Promise<void>(resolve => { wake = resolve; });
   const stdout = (async () => {
     const decoder = new TextDecoder();
-    for await (const chunk of proc.stdout) out += decoder.decode(chunk, { stream: true });
-  })().catch(() => {});
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        out += decoder.decode(value, { stream: true });
+        wake?.();
+      }
+    } catch { /* cancelled */ }
+    eof = true;
+    wake?.();
+  })();
   const stderr = new Response(proc.stderr).text().catch(() => "");
-  /** Kill a surviving canary whose pid is provably a host pid (see CANARY). */
-  const killCanary = async () => {
-    const main = /^main:(\d+)$/m.exec(out)?.[1];
-    const canary = /^canary:(\d+)$/m.exec(out)?.[1];
-    if (main === undefined || canary === undefined || Number(main) !== proc.pid || Number(canary) <= 1) return;
-    try { process.kill(-Number(canary), "SIGKILL"); } catch { /* gone, or not ours */ }
-    await Promise.race([stdout, timeout(1000)]);
-  };
-  const exited = await Promise.race([proc.exited, timeout(options.timeoutMs ?? 10_000)]);
-  if (exited === "timeout") {
-    proc.kill("SIGKILL"); // --die-with-parent: the namespace follows its outer bwrap
+  const lines = () => out.split("\n");
+  const kill = async () => {
+    try { proc.kill("SIGKILL"); } catch { /* gone */ } // ours; the namespace follows its outer bwrap
     await proc.exited;
-    await killCanary();
-    return { ok: false, reason: `the containment check timed out: ${bwrap} did not finish (${fix})` };
+  };
+  try {
+    const deadline = performance.now() + (options.timeoutMs ?? 10_000);
+    // 1. Wait for the canary's readiness, a setsid failure, or the wrapper's end.
+    for (;;) {
+      if (lines().includes(CANARY_READY) || lines().some(l => l.startsWith("setsid-failed:"))) break;
+      if (eof || proc.exitCode !== null) break;
+      const left = deadline - performance.now();
+      if (left <= 0) {
+        await kill();
+        return { ok: false, reason: `the containment check timed out: the canary did not start inside ${bwrap} (${fix})` };
+      }
+      await Promise.race([changed(), proc.exited, timeout(left)]);
+    }
+    if (!lines().includes(CANARY_READY)) {
+      if (lines().some(l => l.startsWith("setsid-failed:"))) {
+        await kill();
+        return { ok: false, reason: `setsid failed or is missing inside ${bwrap}: the detached canary did not start (${fix})` };
+      }
+      const exited = await Promise.race([proc.exited, timeout(1000)]);
+      if (exited !== 0) {
+        if (exited === "timeout") await kill();
+        const detail = firstLine(await Promise.race([stderr, timeout(1000).then(() => "")]));
+        return { ok: false, reason: `${bwrap} failed (exit ${exited === "timeout" ? "unknown" : exited})${detail ? `: ${detail}` : ""} (${fix})` };
+      }
+      return { ok: false, reason: `the containment canary did not run inside ${bwrap} (${fix})` };
+    }
+    // 2. A new pid namespace: the main shell and the canary share one that is not the worker's, and the main
+    // shell's pid is a namespace pid (bwrap runs its command as pid 2), not the pid the worker spawned.
+    const main = /^main:(\d+) (pid:\[\d+\])$/m.exec(out);
+    const canary = /^canary:(\d+) (pid:\[\d+\])$/m.exec(out);
+    const mainPid = Number(main?.[1]);
+    if (!main || !canary || main[2] !== canary[2] || main[2] === ownNs || mainPid === proc.pid || mainPid > 10) {
+      await kill();
+      return { ok: false, reason: `the command inside ${bwrap} is not in a new pid namespace (${fix})` };
+    }
+    // 3. Let the main shell exit: the namespace must take the canary down with it.
+    try { proc.stdin.end(); } catch { /* exited */ }
+    const exited = await Promise.race([proc.exited, timeout(deadline - performance.now())]);
+    if (exited === "timeout") {
+      await kill();
+      return { ok: false, reason: `the containment check timed out: ${bwrap} did not finish (${fix})` };
+    }
+    if (exited !== 0) {
+      const detail = firstLine(await Promise.race([stderr, timeout(1000).then(() => "")]));
+      return { ok: false, reason: `${bwrap} failed (exit ${exited})${detail ? `: ${detail}` : ""} (${fix})` };
+    }
+    if (await Promise.race([stdout, timeout(options.eofMs ?? 2000)]) === "timeout") {
+      return { ok: false, reason: `a process detached inside ${bwrap} outlived it: no working pid namespace (${fix})` };
+    }
+    return { ok: true };
+  } finally {
+    // Close the pipe: a canary that outlived the check gets SIGPIPE at its next dot and ends by itself.
+    await reader.cancel().catch(() => {});
   }
-  if (exited !== 0) {
-    await killCanary();
-    const detail = firstLine(await Promise.race([stderr, timeout(1000).then(() => "")]));
-    return { ok: false, reason: `${bwrap} failed (exit ${exited})${detail ? `: ${detail}` : ""} (${fix})` };
-  }
-  if (await Promise.race([stdout, timeout(options.eofMs ?? 2000)]) === "timeout") {
-    await killCanary();
-    return { ok: false, reason: `a process detached inside ${bwrap} outlived it: no working pid namespace (${fix})` };
-  }
-  if (!out.split("\n").includes(CANARY_READY)) {
-    return { ok: false, reason: `the containment canary did not run inside ${bwrap} (${fix})` };
-  }
-  return { ok: true };
 }

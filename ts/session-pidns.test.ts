@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { containedArgv, containmentEnabled, containmentOptions, containmentSwitchName, containmentWarning, DEFAULT_BWRAP,
-  describeContainment, EXIT_SANDBOX_UNAVAILABLE, PIDNS_OPTIONS, pidnsArgv, preflightContainment } from "./session-pidns";
+import { CANARY_READY, containedArgv, containmentEnabled, containmentOptions, containmentSwitchName, containmentWarning, DEFAULT_BWRAP,
+  DEFAULT_SETPRIV, describeContainment, EXIT_SANDBOX_UNAVAILABLE, PDEATHSIG_OPTIONS, PIDNS_OPTIONS, pidnsArgv, preflightContainment } from "./session-pidns";
 
 const hasBwrap = process.platform === "linux" && existsSync(DEFAULT_BWRAP);
 
@@ -25,8 +25,8 @@ function inDir(dir: string): Stat[] {
     catch { return []; }
   });
 }
-/** The preflight canary's sleep ("sleep 30"), anywhere this test can see. */
-const canaries = () => allPids().filter(pid => cmdline(pid) === "sleep\u000030\u0000");
+/** The preflight's processes (the main shell and the canary carry its script), anywhere this test can see. */
+const canaries = () => allPids().filter(pid => pid !== process.pid && cmdline(pid).includes(CANARY_READY));
 const bwraps = () => allPids().filter(pid => statOf(pid)?.comm === "bwrap");
 
 async function until(check: () => boolean, ms: number, what: string) {
@@ -55,6 +55,9 @@ beforeAll(() => {
   writeFileSync(join(fixtures, "bwrap-fails"), "#!/bin/sh\necho 'bwrap: setting up uid map: Permission denied' >&2\nexit 1\n");
   writeFileSync(join(fixtures, "bwrap-noop"), "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n");
   writeFileSync(join(fixtures, "bwrap-not-exec"), "#!/bin/sh\nexit 0\n");
+  // A PATH without setsid: only what the canary needs besides it.
+  mkdirSync(join(fixtures, "no-setsid"));
+  for (const tool of ["readlink", "sleep"]) symlinkSync(Bun.which(tool)!, join(fixtures, "no-setsid", tool));
   chmodSync(join(fixtures, "bwrap-fails"), 0o755);
   chmodSync(join(fixtures, "bwrap-noop"), 0o755);
 });
@@ -70,16 +73,19 @@ afterAll(async () => {
 
 // ---------------------------------------------------------------- the wrapper
 
-test("the wrapper argv: bwrap, a pid namespace over the whole host filesystem, then the agent", () => {
+test("the wrapper argv: setpriv's parent-death signal outside bwrap, a pid namespace over the whole host filesystem, then the agent", () => {
   expect(EXIT_SANDBOX_UNAVAILABLE).toBe(5);
   expect(DEFAULT_BWRAP).toBe("/usr/bin/bwrap");
-  expect(pidnsArgv(["codex", "app-server"])).toEqual(
-    ["/usr/bin/bwrap", "--die-with-parent", "--unshare-pid", "--dev-bind", "/", "/", "--proc", "/proc", "--", "codex", "app-server"]);
-  expect(pidnsArgv(["agy", "acp"], "/opt/bwrap")).toEqual(["/opt/bwrap", ...PIDNS_OPTIONS, "--", "agy", "acp"]);
+  expect(DEFAULT_SETPRIV).toBe("/usr/bin/setpriv");
+  // setpriv first: the death signal is set before bwrap runs, not during bwrap's setup.
+  expect(pidnsArgv(["codex", "app-server"])).toEqual(["/usr/bin/setpriv", "--pdeathsig", "KILL", "--",
+    "/usr/bin/bwrap", "--die-with-parent", "--unshare-pid", "--dev-bind", "/", "/", "--proc", "/proc", "--", "codex", "app-server"]);
+  expect(pidnsArgv(["agy", "acp"], "/opt/bwrap", "/opt/setpriv")).toEqual(["/opt/setpriv", ...PDEATHSIG_OPTIONS, "--", "/opt/bwrap", ...PIDNS_OPTIONS, "--", "agy", "acp"]);
   // No filesystem masking, no other namespace, no environment option: the caller's env passes through.
   expect(PIDNS_OPTIONS.join(" ")).not.toMatch(/tmpfs|ro-bind|unshare-(user|net|ipc|all)|setenv|unsetenv|clearenv/);
   expect(() => pidnsArgv([])).toThrow();
   expect(containedArgv(["codex", "app-server"], { enabled: true })).toEqual(pidnsArgv(["codex", "app-server"]));
+  expect(containedArgv(["codex"], { enabled: true }, "/b", "/s")).toEqual(["/s", ...PDEATHSIG_OPTIONS, "--", "/b", ...PIDNS_OPTIONS, "--", "codex"]);
   expect(containedArgv(["codex", "app-server"], { enabled: false, by: "env" })).toEqual(["codex", "app-server"]);
 });
 
@@ -100,11 +106,13 @@ test.skipIf(!hasBwrap)("the preflight passes with the real bwrap and leaves no c
   expect(canaries()).toEqual([]);
 });
 
-test("the preflight fails (exit 5) without a bwrap: the reason names the path", async () => {
+test("the preflight fails (exit 5) without a bwrap or a setpriv: the reason names the path", async () => {
   const missing = await preflightContainment({ bwrap: "/nonexistent/bwrap" });
   expect(missing).toEqual({ ok: false, reason: expect.stringContaining("bwrap not found or not executable at /nonexistent/bwrap") });
   const notExecutable = await preflightContainment({ bwrap: join(fixtures, "bwrap-not-exec") });
   expect(notExecutable).toEqual({ ok: false, reason: expect.stringContaining("not found or not executable") });
+  const noSetpriv = await preflightContainment({ setpriv: "/nonexistent/setpriv" });
+  expect(noSetpriv).toEqual({ ok: false, reason: expect.stringContaining("setpriv not found or not executable at /nonexistent/setpriv") });
 });
 
 test("the preflight fails (exit 5) when bwrap errors: the reason has the exit status and bwrap's message", async () => {
@@ -115,13 +123,45 @@ test("the preflight fails (exit 5) when bwrap errors: the reason has the exit st
   expect(check.reason).toContain("TICKET_SESSION_CONTAINMENT=off");
 });
 
-test("the preflight fails (exit 5) when the detached canary outlives the wrapper, and removes the canary", async () => {
+test("the preflight fails (exit 5) with a passthrough wrapper (no pid namespace), and the canary ends by itself", async () => {
   const started = performance.now();
   const check = await preflightContainment({ bwrap: join(fixtures, "bwrap-noop"), eofMs: 500 });
-  expect(check).toEqual({ ok: false, reason: expect.stringContaining("outlived it: no working pid namespace") });
+  expect(check).toEqual({ ok: false, reason: expect.stringContaining("not in a new pid namespace") });
   expect(performance.now() - started).toBeLessThan(5000);
-  // No pid namespace at all (the canary's pid is a host pid): the preflight killed it, not 30 s later.
+  // The preflight signalled nothing but its own child; the canary saw the pipe close and ended within moments.
   await until(() => canaries().length === 0, 2000, "the surviving canary to stop");
+});
+
+test.skipIf(!hasBwrap)("the preflight fails (exit 5) when setsid is missing inside the real wrapper: readiness comes only from the detached canary", async () => {
+  const env = { ...process.env, PATH: join(fixtures, "no-setsid") };
+  const check = await preflightContainment({ env, eofMs: 500, timeoutMs: 3000 });
+  expect(check).toEqual({ ok: false, reason: expect.stringContaining("setsid failed or is missing") });
+  await until(() => canaries().length === 0, 2000, "the probe to stop");
+});
+
+test("the preflight fails (exit 5) with a passthrough wrapper and no setsid (exit 0, EOF at once, no namespace)", async () => {
+  const env = { ...process.env, PATH: join(fixtures, "no-setsid") };
+  const check = await preflightContainment({ bwrap: join(fixtures, "bwrap-noop"), env, eofMs: 500, timeoutMs: 3000 });
+  expect(check.ok).toBe(false);
+  await until(() => canaries().length === 0, 2000, "the probe to stop");
+});
+
+test("the preflight never signals a pid or group named on the wrapper's stdout", async () => {
+  // A victim in its own process group, and a "wrapper" that names it as its canary and fails.
+  const victim = Bun.spawn(["sleep", "120"], { detached: true } as Parameters<typeof Bun.spawn>[1]);
+  const liar = join(fixtures, "bwrap-liar");
+  writeFileSync(liar, `#!/bin/sh\necho "main:$$"\necho "canary:${victim.pid}"\necho "main:$$ pid:[1]"\necho "canary:${victim.pid} pid:[1]"\nexit 1\n`);
+  chmodSync(liar, 0o755);
+  try {
+    const check = await preflightContainment({ bwrap: liar, eofMs: 300, timeoutMs: 2000 });
+    expect(check.ok).toBe(false);
+    await Bun.sleep(100);
+    expect(victim.exitCode).toBeNull();
+    expect(() => process.kill(victim.pid, 0)).not.toThrow();
+  } finally {
+    victim.kill("SIGKILL");
+    await victim.exited;
+  }
 });
 
 test("the preflight times out a wrapper that never finishes", async () => {

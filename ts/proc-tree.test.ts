@@ -1,9 +1,10 @@
 import { expect, spyOn, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync,
+  writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCommand } from "./agy-usage";
-import { isSubreaper, ProcTree, registeredKind } from "./proc-tree";
+import { configureProcTree, isSubreaper, ProcTree, registeredKind } from "./proc-tree";
 import { pidnsArgv } from "./session-pidns";
 
 test.skipIf(process.platform !== "linux")("stop finds a setsid grandchild and a reparented loop, leaving an unrelated process alive", async () => {
@@ -346,6 +347,14 @@ const AGENT = `while read -r cmd; do
       sh -c 'nohup sleep 121 </dev/null >/dev/null 2>&1 &'
       sh -c 'sh -c "setsid sh -c \\"exec sleep 121\\" </dev/null >/dev/null 2>&1 &" &'
       echo spawned ;;
+    racer)
+      # A tool that, once released through racer.fifo, double-forks (a TERM-ignoring sleep 122) and exits.
+      sh -c 'trap "" TERM; read -r _ < racer.fifo; sleep 122 </dev/null >/dev/null 2>&1 & exit 0' </dev/null >/dev/null 2>&1 &
+      echo raced ;;
+    racer-setsid)
+      # A tool with a detached (setsid) TERM-ignoring child, sleep 123; once released it exits, orphaning it.
+      sh -c 'trap "" TERM; setsid sh -c "trap \\"\\" TERM; exec sleep 123" </dev/null >/dev/null 2>&1 & read -r _ < racer.fifo; exit 0' </dev/null >/dev/null 2>&1 &
+      echo raced ;;
     ping) echo pong ;;
   esac
 done
@@ -423,6 +432,189 @@ test.skipIf(!hasBwrap)("a bwrap pid-namespace agent: per-ticket cleanup (stop, t
     for (const { pid } of fixturesIn(dir)) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
     proc.kill("SIGKILL");
     await proc.exited;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** Whether pid waits in open() for a fifo's writer. */
+const blockedOnFifo = (pid: number) => { try { return readFileSync(`/proc/${pid}/wchan`, "utf8") === "wait_for_partner"; } catch { return false; } };
+
+/**
+ * Stage the race of the final sweep: once armed, the first time the walk has read the children of newParent
+ * (the namespace init, or the worker), release the racer, which exits, and wait (inside the walk) until its
+ * orphan (cmdline orphanCmd, in dir) has been reparented to newParent. The walk then reaches the racer only
+ * after the orphan has left it.
+ */
+function armReparentRace(dir: string, newParent: number, orphanCmd: string) {
+  const state = { fired: false, orphan: 0 };
+  configureProcTree({ afterChildren: pid => {
+    if (state.fired || pid !== newParent) return;
+    state.fired = true;
+    // Non-blocking: with no racer reading (already gone) the open fails instead of hanging the walk.
+    const fifo = openSync(join(dir, "racer.fifo"), fsConstants.O_WRONLY | fsConstants.O_NONBLOCK);
+    try { writeSync(fifo, "go\n"); } finally { closeSync(fifo); }
+    const deadline = performance.now() + 3000;
+    while (performance.now() < deadline) {
+      const orphan = fixturesIn(dir).find(p => p.cmdline === orphanCmd && p.parent === newParent);
+      if (orphan) { state.orphan = orphan.pid; return; }
+      Bun.sleepSync(5);
+    }
+  } });
+  return state;
+}
+
+test.skipIf(!hasBwrap)("the final sweep finds a process reparented to the namespace init while it ran (a double fork between reading the init's children and scanning its old parent)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ticket-proc-tree-race-"));
+  expect(Bun.spawnSync(["mkfifo", join(dir, "racer.fifo")]).exitCode).toBe(0);
+  configureProcTree({ scanMs: 60_000 }); // no periodic sweep may take the staged one's place
+  const tree = new ProcTree();
+  const { proc, ask } = startAgent(dir, tree, true);
+  try {
+    expect(await ask("ping")).toBe("pong");
+    const init = fixturesIn(dir).find(p => p.parent === proc.pid)!;
+    const agent = fixturesIn(dir).find(p => p.parent === init.pid)!;
+    expect(await ask("racer")).toBe("raced");
+    // Blocked opening the fifo (so its TERM trap is set): a child of the agent.
+    await waitFor(() => fixturesIn(dir).some(p => p.parent === agent.pid && blockedOnFifo(p.pid)), "the racer");
+    // The TERM phase runs at once (the racer ignores TERM); the race is staged in the KILL sweep after the grace.
+    const cleaning = tree.cleanDescendants(100);
+    const race = armReparentRace(dir, init.pid, "sleep 122");
+    await cleaning;
+    configureProcTree({ afterChildren: null });
+    expect(race.fired).toBe(true);
+    expect(race.orphan).toBeGreaterThan(0);
+    await waitFor(() => !running(race.orphan), "the reparented orphan to be killed", 1000);
+    expect(await ask("ping")).toBe("pong");
+  } finally {
+    configureProcTree({ afterChildren: null, scanMs: 1000 });
+    for (const { pid } of fixturesIn(dir)) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    proc.kill("SIGKILL");
+    await proc.exited;
+    await waitFor(() => fixturesIn(dir).length === 0, "the race fixture's processes to be gone", 2000);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform !== "linux")("a known process reparented to the worker while the final sweep ran stays the tree's and is killed", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ticket-proc-tree-race-reaper-"));
+  expect(Bun.spawnSync(["mkfifo", join(dir, "racer.fifo")]).exitCode).toBe(0);
+  configureProcTree({ scanMs: 60_000 });
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  const tree = new ProcTree();
+  const { proc, ask } = startAgent(dir, tree, false);
+  try {
+    expect(await ask("racer-setsid")).toBe("raced");
+    // The setsid sleep runs below the racer, a child of the agent: a sweep sees it in the tree.
+    await waitFor(() => {
+      const racer = fixturesIn(dir).find(p => p.parent === proc.pid);
+      return !!racer && blockedOnFifo(racer.pid) && fixturesIn(dir).some(p => p.cmdline === "sleep 123" && p.parent === racer.pid);
+    }, "the racer and its setsid child");
+    tree.observe();
+    const cleaning = tree.cleanDescendants(100);
+    const race = armReparentRace(dir, process.pid, "sleep 123");
+    await cleaning;
+    configureProcTree({ afterChildren: null });
+    expect(race.fired).toBe(true);
+    expect(race.orphan).toBeGreaterThan(0);
+    await waitFor(() => !running(race.orphan), "the reparented setsid child to be killed", 1000);
+    expect(running(proc.pid)).toBe(true);
+  } finally {
+    configureProcTree({ afterChildren: null, scanMs: 1000 });
+    errors.mockRestore();
+    for (const { pid } of fixturesIn(dir)) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    proc.kill("SIGKILL");
+    await proc.exited;
+    await waitFor(() => fixturesIn(dir).length === 0, "the race fixture's processes to be gone", 2000);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform !== "linux")("the spine is recorded once at first sight and never re-derived by sorting: an orphan that sorts first (pid wrap, same start tick) never displaces the agent", async () => {
+  const startedOf = (pid: number) => { const stat = readFileSync(`/proc/${pid}/stat`, "utf8"); return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]); };
+  const stat = (parent: number, comm: string, started: number) => ({ parent, group: 0, session: 0, started, state: "S", comm });
+  const snapshot = (entries: [number, ReturnType<typeof stat>][]) => {
+    const stats = new Map(entries);
+    const children = new Map<number, number[]>();
+    for (const [pid, info] of entries) children.set(info.parent, [...(children.get(info.parent) ?? []), pid]);
+    // The kernel lists children in no particular order: the orphan first.
+    for (const list of children.values()) list.sort((a, b) => a - b);
+    return { stats, children };
+  };
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  const roots: ReturnType<typeof Bun.spawn>[] = [];
+  const fakeTree = () => {
+    const root = Bun.spawn(["sleep", "120"], { detached: true } as Parameters<typeof Bun.spawn>[1]);
+    roots.push(root);
+    const tree = new ProcTree();
+    tree.attach(root.pid);
+    return { tree, root: root.pid, t: startedOf(root.pid) };
+  };
+  try {
+    // Fake pids (above any pid_max, so nothing in /proc answers for them): the namespace init 5_000_000, the
+    // agent 5_000_001, an orphan 4_200_000 (pids wrapped), born in the agent's start-time tick, so it sorts
+    // ahead of the agent by (start time, pid).
+    {
+      // Seen first with the agent alone (the watch's first sight right after the spawn), then with the orphan.
+      const { tree, root, t } = fakeTree();
+      const base: [number, ReturnType<typeof stat>][] = [[root, stat(1, "bwrap", t)], [5_000_000, stat(root, "bwrap", t)], [5_000_001, stat(5_000_000, "codex", t + 1)]];
+      tree.update(snapshot(base));
+      expect(tree.spineIdentities()).toEqual([[5_000_000, t], [5_000_001, t + 1]]);
+      tree.update(snapshot([...base, [4_200_000, stat(5_000_000, "sleep", t + 1)]]));
+      expect(tree.spineIdentities()).toEqual([[5_000_000, t], [5_000_001, t + 1]]);
+    }
+    {
+      // First seen only once the orphan was already there: the agent is never left out (both are spared).
+      const { tree, root, t } = fakeTree();
+      tree.update(snapshot([[root, stat(1, "bwrap", t)], [5_000_000, stat(root, "bwrap", t)], [5_000_001, stat(5_000_000, "codex", t + 1)],
+        [4_200_000, stat(5_000_000, "sleep", t + 1)]]));
+      expect(tree.spineIdentities()).toContainEqual([5_000_001, t + 1]);
+    }
+  } finally {
+    errors.mockRestore();
+    for (const root of roots) { root.kill("SIGKILL"); await root.exited; }
+  }
+});
+
+test.skipIf(!hasBwrap)("an agent that detached before the first look is still told apart from its orphan: it is pid 2 in the namespace", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ticket-proc-tree-first-"));
+  const proc = Bun.spawn(pidnsArgv(["sh", "-c", "sh -c 'setsid sleep 121 </dev/null >/dev/null 2>&1 &'; exec sleep 120"]), { cwd: dir });
+  const tree = new ProcTree();
+  try {
+    // Attach only once the orphan sits next to the agent below the init: the first sight sees both.
+    await waitFor(() => detachedIn(dir).length === 1 && fixturesIn(dir).filter(p => p.parent === detachedIn(dir)[0].parent).length === 2, "the orphan next to the agent");
+    tree.attach(proc.pid);
+    const init = fixturesIn(dir).find(p => p.parent === proc.pid)!;
+    const agent = fixturesIn(dir).find(p => p.parent === init.pid && p.cmdline === "sleep 120")!;
+    await waitFor(() => tree.spineIdentities().length === 2, "the spine", 2000);
+    expect(tree.spineIdentities().map(([pid]) => pid)).toEqual([init.pid, agent.pid]);
+    await tree.cleanDescendants(50);
+    expect(detachedIn(dir)).toEqual([]);
+    expect(running(agent.pid)).toBe(true);
+  } finally {
+    proc.kill("SIGKILL");
+    await proc.exited;
+    await waitFor(() => fixturesIn(dir).length === 0, "the fixture's processes to be gone", 2000);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(!hasBwrap)("a contained agent's spine is recorded right after the spawn (the watch), before the first sweep", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ticket-proc-tree-watch-"));
+  configureProcTree({ scanMs: 60_000 });
+  const tree = new ProcTree();
+  const { proc, ask } = startAgent(dir, tree, true);
+  try {
+    // No sweep has run (no periodic one, no observe, no cleanup): only the watch can have recorded it.
+    await waitFor(() => tree.spineIdentities().length === 2, "the spine", 2000);
+    const init = fixturesIn(dir).find(p => p.parent === proc.pid)!;
+    const agent = fixturesIn(dir).find(p => p.parent === init.pid)!;
+    expect(tree.spineIdentities().map(([pid]) => pid)).toEqual([init.pid, agent.pid]);
+    expect(await ask("ping")).toBe("pong");
+  } finally {
+    configureProcTree({ scanMs: 1000 });
+    proc.kill("SIGKILL");
+    await proc.exited;
+    await waitFor(() => fixturesIn(dir).length === 0, "the watch fixture's processes to be gone", 2000);
     rmSync(dir, { recursive: true, force: true });
   }
 });
