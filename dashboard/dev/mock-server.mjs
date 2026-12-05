@@ -313,7 +313,10 @@ const ticketView = t => ({ seq: t.seq, id: t.id, worker: t.worker, body: t.body,
   acknowledged: t.acknowledged, created_at: iso(t.created_at), claimed_at: iso(t.claimed_at),
   finished_at: iso(t.finished_at), acked_at: iso(t.acked_at), tokens: ticketTokens(t.id), paths: t.lease?.paths ?? null,
   // g11 tiers: the tier, and the effective model, effort and their source (set at claim; null before).
-  tier: t.tier ?? null, model: t.model ?? null, effort: t.effort ?? null, model_source: t.model_source ?? null });
+  tier: t.tier ?? null, model: t.model ?? null, effort: t.effort ?? null, model_source: t.model_source ?? null,
+  // g15 continue_of: the ticket it continues, the agent session, and how the follow-up continued (null otherwise).
+  continue_of: t.continue_of ?? null, agent_session: t.agent_session ?? null, continued: t.continued ?? null,
+  continue_note: t.continue_note ?? null });
 
 // ---------------------------------------------------------------- file leases (as the broker, docs/leases.md)
 

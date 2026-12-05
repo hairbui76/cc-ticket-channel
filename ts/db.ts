@@ -340,6 +340,22 @@ CREATE INDEX ticket_questions_worker_asked ON ticket_questions(worker, asked_at)
 CREATE INDEX ticket_questions_undelivered ON ticket_questions(worker, id) WHERE status = 'answered' AND delivered_at IS NULL;
 `,
   },
+  {
+    // Goal 15: continue_of. continue_of names the earlier ticket a follow-up continues (assign_task),
+    // with no foreign key: the earlier ticket may be deleted, and a claim then reports it "missing".
+    // agent_session is the agent's session or thread ID (set_session, by the ticket's own worker while
+    // it runs), so a later follow-up on the same worker can resume it. continued and continue_note
+    // are what finish_task reported for a follow-up: whether its session was resumed or started fresh,
+    // and why. Additive only: an older broker never reads or writes these columns.
+    version: 14,
+    sql: `
+ALTER TABLE tickets
+  ADD COLUMN continue_of text,
+  ADD COLUMN agent_session text CHECK (agent_session ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$'),
+  ADD COLUMN continued text CHECK (continued IN ('resumed','fresh')),
+  ADD COLUMN continue_note text CHECK (char_length(continue_note) <= 300);
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */
@@ -408,6 +424,14 @@ export type Ticket = {
   effort: string | null;
   /** Where the effective values came from; null until claimed. */
   model_source: "explicit" | "tier" | "default" | null;
+  /** Goal 15 (migration 14): the ticket this one continues, or null. */
+  continue_of: string | null;
+  /** The agent's session or thread ID the worker recorded with set_session, or null. */
+  agent_session: string | null;
+  /** What finish_task reported for a follow-up: its session was resumed or started fresh; null otherwise. */
+  continued: "resumed" | "fresh" | null;
+  /** finish_task's note on the follow-up (for example why the resume failed), or null. */
+  continue_note: string | null;
 };
 export type Event = { id: number; at: string; kind: string; actor: string; ticket_id: string | null; data: unknown };
 export type Message = {
@@ -417,7 +441,7 @@ export type Message = {
 
 /** Ticket columns for SELECT and RETURNING; paths comes from the ticket's lease (migration 10). */
 export const TICKET_COLUMNS = "seq,id,worker,body,status,result,acknowledged,created_at,claimed_at,finished_at,acked_at,"
-  + "tier,model,effort,model_source,(SELECT l.paths FROM ticket_leases l WHERE l.ticket_id = tickets.id) AS paths";
+  + "tier,model,effort,model_source,continue_of,agent_session,continued,continue_note,(SELECT l.paths FROM ticket_leases l WHERE l.ticket_id = tickets.id) AS paths";
 
 export function ticketRow(row: any): Ticket {
   return {
@@ -426,6 +450,8 @@ export function ticketRow(row: any): Ticket {
     created_at: iso(row.created_at), claimed_at: iso(row.claimed_at),
     finished_at: iso(row.finished_at), acked_at: iso(row.acked_at), paths: row.paths ?? null,
     tier: row.tier ?? null, model: row.model ?? null, effort: row.effort ?? null, model_source: row.model_source ?? null,
+    continue_of: row.continue_of ?? null, agent_session: row.agent_session ?? null,
+    continued: row.continued ?? null, continue_note: row.continue_note ?? null,
   };
 }
 

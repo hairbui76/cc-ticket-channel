@@ -14,7 +14,7 @@ const read = (file: string) => readFileSync(join(root, "dashboard", file), "utf8
 const tiers: any = await import(join(root, "dashboard", "tiers.js"));
 const logic: any = await import(join(root, "dashboard", "logic.js"));
 const {
-  ALIASES, DEFAULT_TIERS, EFFORTS, KINDS, TIERS, TIER_CHOICES, allowedEfforts, assignPreview, createTiersUI, detailFacts, effective,
+  ALIASES, DEFAULT_TIERS, EFFORTS, KINDS, TIERS, TIER_CHOICES, allowedEfforts, assignPreview, continueFact, createTiersUI, detailFacts, effective,
   effortChoices, errorField, mappingValues, modelChoices, modelEffortText, normalizeMapping, previewText, resolveAlias, setByNote,
   settingsModelChoices, showsModelSection, sourceText, tierChip, tierGroupLabel, tierHint, tierMappingFromForm, tierRequestBody,
   tiersEventText, workerKind,
@@ -224,6 +224,33 @@ describe("list chip and detail text", () => {
     const facts = section.children[1].children.map((c: any) => c.text);
     expect(facts).toEqual(["Tier", "S · small", "Model", "claude-sonnet-5-5", "Effort", "medium", "Source", "from tier S"]);
     expect(ui.detailSection({ status: "done" })).toBeNull();
+  });
+
+  test("g15 continue_of: one Continues line in the detail, plain text", () => {
+    expect(continueFact({ continue_of: null })).toBeNull();
+    expect(continueFact({})).toBeNull();
+    expect(continueFact({ continue_of: "g1-x", continued: null })).toEqual(["Continues", "g1-x"]);
+    expect(continueFact({ continue_of: "g1-x", continued: "resumed" })).toEqual(["Continues", "g1-x: resumed"]);
+    expect(continueFact({ continue_of: "g1-x", continued: "fresh", continue_note: "session expired" }))
+      .toEqual(["Continues", "g1-x: fresh (session expired)"]);
+    expect(continueFact({ continue_of: "g1-x", continued: "bogus", continue_note: "  " })).toEqual(["Continues", "g1-x"]);
+    const h = (tag: string, props: any = {}, ...children: any[]) => ({ tag, ...props, children: children.flat() });
+    const element = () => ({ addEventListener() {}, dataset: {} });
+    const ui = createTiersUI({ h, $: element, api: async () => ({}), toast() {}, fail() {}, name: (id: string) => id, state: {},
+      kindOf: () => "claude", modelReport: () => null, modelRows: () => [] });
+    const note = "<img src=x onerror=alert(1)>";
+    const section = ui.detailSection({ status: "done", tier: "M", model: "opus", effort: "high", model_source: "tier",
+      continue_of: "g1-x", continued: "fresh", continue_note: note });
+    const facts = section.children[1].children;
+    expect(facts.map((c: any) => c.text)).toEqual(["Tier", "M · medium", "Model", "opus", "Effort", "high", "Source", "from tier M",
+      "Continues", `g1-x: fresh (${note})`]);
+    // The worker's note is only ever a text prop (textContent), never markup.
+    expect(facts.every((c: any) => c.children.length === 0 && !("innerHTML" in c))).toBe(true);
+    // A ticket with no model facts still shows the line.
+    const bare = ui.detailSection({ status: "done", continue_of: "g1-y", continued: "resumed" });
+    expect(bare.children[0].text).toBe("Follow-up");
+    expect(bare.children[1].children.map((c: any) => c.text)).toEqual(["Continues", "g1-y: resumed"]);
+    expect(section.children[0].text).toBe("Model");
   });
 });
 

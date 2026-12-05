@@ -160,8 +160,14 @@ describe("migration 13", () => {
         [table, (await db.unsafe(`SELECT * FROM ${table} ORDER BY 1`)).map((r: any) => ({ ...r }))] as const)));
       const before = await snapshot();
       await migrate(db);
-      expect((await db`SELECT max(version) AS v FROM schema_migrations`)[0].v).toBe(13);
-      expect(await snapshot()).toEqual(before);
+      expect((await db`SELECT max(version) AS v FROM schema_migrations`)[0].v).toBe(14);
+      // Migration 14 (Goal 15) adds four empty ticket columns; everything else is unchanged.
+      const after = await snapshot();
+      for (const row of after.tickets) {
+        expect([row.continue_of, row.agent_session, row.continued, row.continue_note]).toEqual([null, null, null, null]);
+        delete row.continue_of; delete row.agent_session; delete row.continued; delete row.continue_note;
+      }
+      expect(after).toEqual(before);
       expect((await db`SELECT count(*)::int AS n FROM ticket_questions`)[0].n).toBe(0);
       // The checks: one open question per ticket, a known ticket, the statuses, answer and delivery consistency.
       await db`INSERT INTO ticket_questions(ticket_id,worker,body,wait_until) VALUES ('r','C','Which branch?',now() + interval '10 minutes')`;

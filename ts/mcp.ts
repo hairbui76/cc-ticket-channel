@@ -65,6 +65,14 @@ export const ASK_MASTER_POLICY = "A question event is a worker asking mid-ticket
   + "host/VM changes, money, anything outside the repo, or an operator decision: reply to the operator with its ticket_id, "
   + "answer the worker 'escalated; proceed conservatively', and relay the operator's answer later if the ticket still runs. "
   + "Never put secrets in an answer.";
+/** Goal 15: assign_task's continue_of, set_session's session and finish_task's continued and continue_note. */
+const CONTINUE_OF = { ...ID, description: "The ID of an earlier done or failed ticket this one continues. On the same "
+  + "worker its agent session is resumed when possible; on another worker the new session gets that ticket's result." };
+const AGENT_SESSION = { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$" };
+const CONTINUED = { enum: ["resumed", "fresh"], description: "For a ticket whose claim carried run.continue: whether its "
+  + "agent session resumed the earlier one or started fresh." };
+const CONTINUE_NOTE = { ...TEXT, maxLength: 300, description: "For a ticket whose claim carried run.continue: a short note, "
+  + "for example why the resume failed." };
 const PATHS = { type: "array", minItems: 1, maxItems: 50, items: { type: "string", minLength: 1, maxLength: 200 } };
 /** Tool roles are "coordinator" or "worker", never actor IDs. */
 const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker" }> = {
@@ -94,7 +102,7 @@ const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker"
       + "concurrency, migrations and review-fix rounds). model and effort override the tier for this ticket only, on a Claude "
       + `or Codex worker: checked against the worker's reported models, and the effort against its kind (${EFFORT_VALUES}).`,
     inputSchema: object({ id: ID, worker: WORKER, body: { ...TEXT, maxLength: 8000 }, force: { type: "boolean" }, paths: PATHS,
-      tier: TIER, model: TICKET_MODEL, effort: TICKET_EFFORT },
+      tier: TIER, model: TICKET_MODEL, effort: TICKET_EFFORT, continue_of: CONTINUE_OF },
       ["id", "worker", "body"]) },
   ack_result: { roles: "coordinator", name: "ack_result",
     description: "Acknowledge a done or failed ticket after reporting its result. This also releases its file lease.",
@@ -127,7 +135,11 @@ const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker"
   finish_task: { roles: "worker", name: "finish_task",
     description: "Report success or failure for a claimed ticket, with a result or reason. Optional model and effort: what really ran.",
     inputSchema: object({ id: ID, status: { enum: ["done", "failed"] }, result: { ...TEXT, maxLength: 12000 },
-      model: MODEL, effort: MODEL }, ["id", "status", "result"]) },
+      model: MODEL, effort: MODEL, continued: CONTINUED, continue_note: CONTINUE_NOTE }, ["id", "status", "result"]) },
+  set_session: { roles: "worker", name: "set_session",
+    description: "Record the agent session or thread ID of your running ticket as soon as it is known, so a follow-up "
+      + "ticket (continue_of) can resume it. A later call overwrites it. Only while the ticket runs.",
+    inputSchema: object({ id: ID, session: AGENT_SESSION }, ["id", "session"]) },
   reply: { roles: "all", name: "reply",
     description: "Answer the human operator in your conversation on the dashboard, optionally about one ticket.",
     inputSchema: object({ body: { ...TEXT, maxLength: 12000 }, ticket_id: ID }, ["body"]) },
