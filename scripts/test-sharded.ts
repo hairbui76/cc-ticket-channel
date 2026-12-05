@@ -1,0 +1,370 @@
+#!/usr/bin/env bun
+// Sharded full test suite: `bun run test:full [--shards N] [--record] [--shard-timeout MIN] [FILTER...]`.
+//
+// It finds the same test files as the serial `bun test ts/`, splits them into N shards balanced by
+// scripts/test-durations.json (file size for files with no recorded duration), and runs every shard
+// at once as its own `bun test <files>` process. Each shard has its own TMPDIR (and TMP, TEMP), so
+// scratch files never meet; every test database is already a fresh tc_test_<label>_<random> one
+// (ts/testing.ts), so shards never share a database either. Files in ISOLATED run alone after the
+// shards. The environment follows the integrations: TICKET_* stripped, TICKET_FABLE_PROBE_SECONDS=0.
+//
+// Each shard runs in its own process group with a timeout; on a timeout, Ctrl-C or SIGTERM the
+// runner kills the whole group (and any descendant that left it). Shard logs stay in the run
+// directory it prints. Exit status: 0 when every shard passed, 1 otherwise, 2 for a usage error.
+import { spawn, type ChildProcess } from "node:child_process";
+import { createWriteStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import { parseArgs } from "node:util";
+
+const root = join(import.meta.dir, "..");
+const durationsFile = join(root, "scripts", "test-durations.json");
+/** The directory the serial full suite runs (`bun test ts/`). */
+const testRoot = "ts";
+
+/**
+ * Files that need the machine to themselves; they run alone, after the shards. Every entry needs a
+ * reason. Keep this empty unless a test truly cannot share the machine.
+ */
+export const ISOLATED: { file: string; reason: string }[] = [];
+
+/**
+ * Files in one affinity group always go to the same shard (still in parallel with every other
+ * shard; nothing is serialised or skipped).
+ */
+export const AFFINITY: { files: string[]; reason: string }[] = [
+  {
+    files: ["ts/claude-sandbox.test.ts", "ts/claude-worker.test.ts", "ts/launchers.test.ts"],
+    // These run REAL Claude sandbox self-checks (launchers.test.ts through the staging check's real
+    // claude-worker). A self-check puts canaries in the machine's /tmp, /var/tmp, /dev/shm and
+    // /run/user/<uid>, which no TMPDIR redirects (ts/claude-sandbox.ts systemTmpDirs), and first
+    // deletes every same-uid canary it finds there (removeStaleCanaries), so two concurrent self-checks
+    // can delete each other's live canary and one fails closed. That production race is on master's
+    // hardening list (mtime guard, next Claude adapter change); until then they share a shard.
+    reason: "real Claude sandbox self-checks share the system temp dirs (removeStaleCanaries race)",
+  },
+];
+
+// Bun's own test file patterns (bun test discovers *.test.*, *_test.*, *.spec.*, *_spec.*).
+const TEST_FILE = /(\.|_)(test|spec)\.[cm]?[jt]sx?$/;
+
+/** Every test file under ts/, as `bun test ts/` finds them (node_modules and dot dirs skipped). */
+export function discover(dir = join(root, testRoot)): string[] {
+  const found: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) found.push(...discover(path));
+    else if (entry.isFile() && TEST_FILE.test(entry.name)) found.push(relative(root, path));
+  }
+  return found.sort();
+}
+
+/** Recorded durations (ms per file), or {} when the file is missing or unreadable. */
+export function readDurations(path = durationsFile): Record<string, number> {
+  try {
+    const data = JSON.parse(readFileSync(path, "utf8"));
+    return Object.fromEntries(Object.entries(data.files ?? {}).filter(([, ms]) => typeof ms === "number" && ms >= 0)) as Record<string, number>;
+  } catch { return {}; }
+}
+
+/**
+ * Greedy longest-first split: each file, heaviest first, goes to the lightest shard. A file with
+ * no recorded duration weighs its size times the recorded ms per byte (1 ms per KB with no record).
+ */
+export function split(files: string[], shards: number, durations: Record<string, number>, sizeOf: (file: string) => number,
+                      affinity: string[][] = AFFINITY.map(group => group.files)) {
+  const known = files.filter(file => durations[file] !== undefined);
+  const knownBytes = known.reduce((sum, file) => sum + sizeOf(file), 0);
+  const knownMs = known.reduce((sum, file) => sum + durations[file], 0);
+  const msPerByte = knownBytes > 0 && knownMs > 0 ? knownMs / knownBytes : 1 / 1024;
+  const weight = (file: string) => durations[file] ?? sizeOf(file) * msPerByte;
+  // Units: each affinity group (its files present here) is one unit; every other file is its own.
+  const grouped = new Set<string>();
+  const units: string[][] = [];
+  for (const group of affinity) {
+    const present = group.filter(file => files.includes(file) && !grouped.has(file));
+    for (const file of present) grouped.add(file);
+    if (present.length) units.push(present);
+  }
+  for (const file of files) if (!grouped.has(file)) units.push([file]);
+  const unitWeight = (unit: string[]) => unit.reduce((sum, file) => sum + weight(file), 0);
+  const bins = Array.from({ length: Math.max(1, Math.min(shards, units.length)) }, () => ({ files: [] as string[], weight: 0 }));
+  for (const unit of units.sort((a, b) => unitWeight(b) - unitWeight(a) || a[0].localeCompare(b[0]))) {
+    const bin = bins.reduce((best, bin) => bin.weight < best.weight ? bin : best);
+    bin.files.push(...unit);
+    bin.weight += unitWeight(unit);
+  }
+  return bins.filter(bin => bin.files.length > 0);
+}
+
+/** Fail unless every file is in exactly one group and the groups hold nothing else. */
+export function checkAssignment(files: string[], groups: string[][]) {
+  const seen = new Map<string, number>();
+  for (const group of groups) for (const file of group) seen.set(file, (seen.get(file) ?? 0) + 1);
+  const problems = [
+    ...files.filter(file => seen.get(file) !== 1).map(file => `${file} is in ${seen.get(file) ?? 0} groups`),
+    ...[...seen.keys()].filter(file => !files.includes(file)).map(file => `${file} was not discovered`),
+  ];
+  if (problems.length) throw new Error("Bad shard assignment: " + problems.join("; "));
+}
+
+/** The environment every shard gets: the caller's, minus TICKET_*, plus its own scratch dirs. */
+export function shardEnv(base: NodeJS.ProcessEnv, tmp: string, shard: string): Record<string, string> {
+  const env = Object.fromEntries(Object.entries(base).filter(([name, value]) => !name.startsWith("TICKET_") && value !== undefined)) as Record<string, string>;
+  return { ...env, TICKET_FABLE_PROBE_SECONDS: "0", TMPDIR: tmp, TMP: tmp, TEMP: tmp, TEST_SHARD: shard };
+}
+
+export type Counts = { pass: number; skip: number; fail: number; todo: number; tests: number };
+
+/** Counts and failing test names from bun test's console output. */
+export function parseOutput(text: string) {
+  const counts: Counts = { pass: 0, skip: 0, fail: 0, todo: 0, tests: 0 };
+  let summary = false;
+  for (const line of text.split("\n")) {
+    const count = /^\s*(\d+) (pass|skip|fail|todo)$/.exec(line);
+    if (count) counts[count[2] as keyof Counts] = Number(count[1]);
+    const ran = /^Ran (\d+) tests? across \d+ files?/.exec(line);
+    if (ran) { counts.tests = Number(ran[1]); summary = true; }
+  }
+  const failed = [...new Set(text.split("\n").filter(line => line.startsWith("(fail) ")).map(line => line.slice(7).replace(/ \[[\d.]+m?s\]$/, "")))];
+  return { counts, failed, summary };
+}
+
+/** Per-file times (ms) from a bun junit report: the top-level <testsuite> of each file. */
+export function parseJunit(xml: string): Record<string, number> {
+  const times: Record<string, number> = {};
+  let depth = 0;
+  for (const tag of xml.matchAll(/<(\/?)testsuite\b([^>]*?)(\/?)>/g)) {
+    if (tag[1]) { depth--; continue; }
+    if (depth === 0) {
+      const file = /\bfile="([^"]*)"/.exec(tag[2])?.[1];
+      const time = /\btime="([^"]*)"/.exec(tag[2])?.[1];
+      if (file && time !== undefined) times[file] = Math.round(Number(time) * 1000);
+    }
+    if (!tag[3]) depth++;
+  }
+  return times;
+}
+
+type Shard = {
+  name: string; files: string[]; dir: string; log: string; junit: string;
+  child?: ChildProcess; started: number; wall: number; exit: number | null; signal: string | null; timedOut: boolean;
+  output: string;
+};
+
+/** Every live descendant of pid (from /proc), so a child that left the process group dies too. */
+function descendants(pid: number): number[] {
+  const children = new Map<number, number[]>();
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+      const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+      children.set(ppid, [...(children.get(ppid) ?? []), Number(entry)]);
+    } catch { /* gone */ }
+  }
+  const out: number[] = [];
+  const walk = (p: number) => { for (const c of children.get(p) ?? []) { out.push(c); walk(c); } };
+  walk(pid);
+  return out;
+}
+
+/** Signal a shard's process group and every descendant still alive. */
+function killShard(shard: Shard, signal: NodeJS.Signals) {
+  const pid = shard.child?.pid;
+  if (!pid || shard.exit !== null || shard.signal !== null) return;
+  const tree = existsSync("/proc") ? descendants(pid) : [];
+  try { process.kill(-pid, signal); } catch { /* group gone */ }
+  for (const p of tree) { try { process.kill(p, signal); } catch { /* gone */ } }
+}
+
+/** Run one group of files as `bun test`; resolves when it ends (or is killed after its timeout). */
+function runShard(shard: Shard, timeoutMs: number, stream: boolean): Promise<void> {
+  mkdirSync(join(shard.dir, "tmp"), { recursive: true });
+  const out = createWriteStream(shard.log);
+  // "./" makes each argument an exact path; a bare name is a substring filter in bun test.
+  const args = ["test", "--reporter=junit", `--reporter-outfile=${shard.junit}`, ...shard.files.map(file => "./" + file)];
+  shard.started = performance.now();
+  return new Promise(resolve => {
+    const child = spawn(process.execPath, args, {
+      cwd: root, env: shardEnv(process.env, join(shard.dir, "tmp"), shard.name),
+      stdio: ["ignore", "pipe", "pipe"], detached: true,
+    });
+    shard.child = child;
+    let pending = "";
+    const onData = (chunk: Buffer) => {
+      const text = chunk.toString();
+      shard.output += text;
+      out.write(text);
+      pending += text;
+      const lines = pending.split("\n");
+      pending = lines.pop()!;
+      for (const line of lines) if (stream || line.startsWith("(fail) ")) console.log(`[${shard.name}] ${line}`);
+    };
+    child.stdout!.on("data", onData);
+    child.stderr!.on("data", onData);
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const timer = setTimeout(() => {
+      shard.timedOut = true;
+      console.log(`[${shard.name}] timed out after ${Math.round(timeoutMs / 60000)} min; killing its process group`);
+      killShard(shard, "SIGTERM");
+      killTimer = setTimeout(() => killShard(shard, "SIGKILL"), 10_000);
+    }, timeoutMs);
+    child.on("error", error => { shard.output += `\nspawn failed: ${error.message}\n`; });
+    // When bun test itself exits, kill what it left in its group; if something outside the group
+    // still holds the output pipes, stop waiting for them after a few seconds.
+    let pipeTimer: ReturnType<typeof setTimeout> | undefined;
+    child.on("exit", () => {
+      try { process.kill(-child.pid!, "SIGKILL"); } catch { /* group empty */ }
+      pipeTimer = setTimeout(() => { child.stdout!.destroy(); child.stderr!.destroy(); child.emit("close", child.exitCode, child.signalCode); }, 5_000);
+    });
+    let closed = false;
+    child.on("close", (code, signal) => {
+      if (closed) return;
+      closed = true;
+      if (pipeTimer) clearTimeout(pipeTimer);
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      shard.exit = code;
+      shard.signal = signal;
+      shard.wall = performance.now() - shard.started;
+      out.end(() => resolve());
+    });
+  });
+}
+
+const seconds = (ms: number) => (ms / 1000).toFixed(1) + "s";
+
+async function main() {
+  const { values, positionals } = parseArgs({
+    args: Bun.argv.slice(2), allowPositionals: true,
+    options: {
+      shards: { type: "string", default: "4" },
+      record: { type: "boolean", default: false },
+      "shard-timeout": { type: "string", default: "30" },
+      stream: { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+  });
+  if (values.help) {
+    console.log("Usage: bun run test:full [--shards N] [--record] [--shard-timeout MIN] [--stream] [FILTER...]\n"
+      + "  FILTER keeps the test files whose path contains it (as bun test does).");
+    return 0;
+  }
+  const shardCount = Number(values.shards);
+  const timeoutMin = Number(values["shard-timeout"]);
+  if (!Number.isInteger(shardCount) || shardCount < 1) { console.error("--shards must be a positive integer"); return 2; }
+  if (!(timeoutMin > 0)) { console.error("--shard-timeout must be a positive number of minutes"); return 2; }
+
+  const all = discover();
+  const files = positionals.length ? all.filter(file => positionals.some(filter => file.includes(filter))) : all;
+  if (files.length === 0) { console.error(`No test files match ${positionals.join(" ")}`); return 2; }
+  const isolatedFiles = ISOLATED.map(entry => entry.file).filter(file => files.includes(file));
+  const unknownIsolated = ISOLATED.filter(entry => !all.includes(entry.file));
+  if (unknownIsolated.length) { console.error("ISOLATED names missing files: " + unknownIsolated.map(e => e.file).join(", ")); return 2; }
+  // A renamed file must not silently leave its group (a tree with none of a group's files is fine).
+  const partial = AFFINITY.filter(group => group.files.some(file => all.includes(file)) && !group.files.every(file => all.includes(file)));
+  if (partial.length) { console.error("AFFINITY names missing files: " + partial.flatMap(g => g.files.filter(f => !all.includes(f))).join(", ")); return 2; }
+  const sharded = files.filter(file => !isolatedFiles.includes(file));
+  const durations = readDurations();
+  const bins = sharded.length ? split(sharded, shardCount, durations, file => statSync(join(root, file)).size) : [];
+  checkAssignment(files, [...bins.map(bin => bin.files), ...isolatedFiles.map(file => [file])]);
+  for (const group of AFFINITY) {
+    const holders = bins.filter(bin => bin.files.some(file => group.files.includes(file)));
+    if (holders.length > 1) throw new Error(`Affinity group split across shards: ${group.files.join(", ")}`);
+  }
+
+  const runDir = mkdtempSync(join(tmpdir(), "test-full-"));
+  const make = (name: string, group: string[]): Shard => ({
+    name, files: group, dir: join(runDir, name), log: join(runDir, name + ".log"), junit: join(runDir, name, "junit.xml"),
+    started: 0, wall: 0, exit: null, signal: null, timedOut: false, output: "",
+  });
+  const shards = bins.map((bin, i) => make(`s${i + 1}`, bin.files));
+  const isolated = isolatedFiles.map((file, i) => make(`iso${i + 1}`, [file]));
+  console.log(`${files.length} test files${positionals.length ? ` (of ${all.length}, filtered)` : ""}: `
+    + `${shards.length} shards${isolated.length ? ` + ${isolated.length} isolated` : ""}; logs in ${runDir}`);
+  for (const [i, shard] of shards.entries()) console.log(`  ${shard.name}: ${shard.files.length} files, ~${seconds(bins[i].weight)} expected`);
+  for (const entry of ISOLATED.filter(e => isolatedFiles.includes(e.file))) console.log(`  isolated: ${entry.file} (${entry.reason})`);
+  for (const group of AFFINITY) {
+    const shard = shards.find(s => group.files.some(file => s.files.includes(file)));
+    if (shard) console.log(`  same shard (${shard.name}): ${group.files.filter(file => files.includes(file)).join(", ")}: ${group.reason}`);
+  }
+
+  let interrupted = false;
+  const everything = () => [...shards, ...isolated];
+  const onSignal = (signal: NodeJS.Signals) => {
+    if (interrupted) return;
+    interrupted = true;
+    console.log(`\n${signal}: stopping every shard`);
+    for (const shard of everything()) killShard(shard, "SIGTERM");
+    setTimeout(() => { for (const shard of everything()) killShard(shard, "SIGKILL"); }, 5_000).unref();
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  process.on("SIGHUP", onSignal);
+  // Last resort (an exception in the runner): never leave a shard group behind.
+  process.on("exit", () => { for (const shard of everything()) killShard(shard, "SIGKILL"); });
+
+  const timeoutMs = timeoutMin * 60_000;
+  const started = performance.now();
+  await Promise.all(shards.map(shard => runShard(shard, timeoutMs, values.stream)));
+  const shardWall = performance.now() - started;
+  for (const shard of isolated) if (!interrupted) await runShard(shard, timeoutMs, values.stream);
+  const totalWall = performance.now() - started;
+
+  // Results.
+  const total: Counts = { pass: 0, skip: 0, fail: 0, todo: 0, tests: 0 };
+  const failures: string[] = [];
+  const measured: Record<string, number> = {};
+  console.log("\nshard   files   pass  skip  fail  todo   wall    status");
+  for (const shard of everything()) {
+    if (!shard.child && !shard.wall) { failures.push(`${shard.name}: not run (interrupted)`); continue; }
+    const { counts, failed, summary } = parseOutput(shard.output);
+    let ran: Record<string, number> = {};
+    try { ran = parseJunit(readFileSync(shard.junit, "utf8")); } catch { /* crashed before the report */ }
+    Object.assign(measured, ran);
+    const missing = shard.files.filter(file => ran[file] === undefined);
+    let status = "ok";
+    if (shard.timedOut) status = "TIMEOUT";
+    else if (shard.signal) status = `KILLED (${shard.signal})`;
+    else if (!summary) status = `CRASHED (exit ${shard.exit})`;
+    else if (shard.exit !== 0 || counts.fail > 0) status = `FAILED (exit ${shard.exit})`;
+    else if (missing.length) status = "INCOMPLETE";
+    for (const key of Object.keys(total) as (keyof Counts)[]) total[key] += counts[key];
+    console.log(`${shard.name.padEnd(7)} ${String(shard.files.length).padStart(5)} ${String(counts.pass).padStart(6)} ${String(counts.skip).padStart(5)} `
+      + `${String(counts.fail).padStart(5)} ${String(counts.todo).padStart(5)} ${seconds(shard.wall).padStart(7)}    ${status}`);
+    for (const name of failed) failures.push(`${shard.name}: (fail) ${name}`);
+    if (status !== "ok") {
+      if (!failed.length) failures.push(`${shard.name}: ${status}; see ${shard.log}`);
+      if (missing.length && status !== "FAILED (exit 1)") failures.push(`${shard.name}: no report for ${missing.join(", ")}`);
+    }
+    // Scratch dirs of a passing shard go; a failing shard's stay for a look.
+    if (status === "ok") rmSync(join(shard.dir, "tmp"), { recursive: true, force: true });
+  }
+  console.log(`${"total".padEnd(7)} ${String(files.length).padStart(5)} ${String(total.pass).padStart(6)} ${String(total.skip).padStart(5)} `
+    + `${String(total.fail).padStart(5)} ${String(total.todo).padStart(5)} ${seconds(totalWall).padStart(7)}`
+    + (isolated.length ? `    (shards ${seconds(shardWall)})` : ""));
+  console.log(`Ran ${total.tests} tests across ${files.length} files in ${seconds(totalWall)} with ${shards.length} shards.`);
+
+  if (values.record && !interrupted) {
+    const next = { ...readDurations(), ...measured };
+    for (const file of Object.keys(next)) if (!all.includes(file)) delete next[file];
+    const sorted = Object.fromEntries(Object.entries(next).sort(([a], [b]) => a.localeCompare(b)));
+    writeFileSync(durationsFile, JSON.stringify({
+      note: "Per-file bun test times in ms, written by `bun run test:full --record`; used to balance shards.",
+      files: sorted,
+    }, null, 2) + "\n");
+    console.log(`Recorded ${Object.keys(measured).length} file durations in ${relative(root, durationsFile)}`);
+  }
+
+  if (interrupted) { console.log("Interrupted."); return 130; }
+  if (failures.length) {
+    console.log(`\n${failures.length} problem${failures.length === 1 ? "" : "s"}:`);
+    for (const line of failures) console.log("  " + line);
+    return 1;
+  }
+  return 0;
+}
+
+if (import.meta.main) process.exitCode = await main();

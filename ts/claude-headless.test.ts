@@ -6,6 +6,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ClaudeProcess, agentsJson, continueOf, freshContinuePrompt, headlessArgs, resumedPrompt, validateClaudeExtraArgs, watchResume } from "./claude-headless";
 
+/** The complete lines of a log a fake may be in the middle of appending to (seen on a busy machine). */
+const completeLines = (text: string) => text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean);
+
 const fake = join(import.meta.dir, "testing", "fake-claude.ts");
 const fixtures = join(import.meta.dir, "..", ".test-sandbox");
 const cleanup: (() => unknown)[] = [];
@@ -93,7 +96,7 @@ describe("watchResume against the fake claude", () => {
       cleanup.push(() => process.kill());
       return process;
     };
-    const logged = () => readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const logged = () => completeLines(readFileSync(log, "utf8")).map(line => JSON.parse(line));
     return { dir, log, run, logged };
   }
   const base = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"];

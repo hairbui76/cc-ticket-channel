@@ -67,7 +67,9 @@ function setup(sessionPrelude = "") {
    * folded into the start entry of the same process: the nearest one after it with the same pid.
    */
   const logged = (event?: string): Logged[] => {
-    const entries: Logged[] = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
+    // Complete lines only: the fake may be in the middle of appending one (seen on a busy machine).
+    const text = existsSync(log) ? readFileSync(log, "utf8") : "";
+    const entries: Logged[] = text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map(line => JSON.parse(line));
     const wrappers: Logged[] = [];
     for (const entry of entries) {
       if (entry.event === "wrapper") wrappers.push(entry);
@@ -1071,7 +1073,19 @@ describe("claude worker sandbox (Goal 11 b)", () => {
     return { comm: stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")")), parent: Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]) };
   };
   /** Canary entries (names with CANARY_PREFIX) left in the given directories. */
-  const canariesIn = (...dirs: string[]) => dirs.flatMap(dir => { try { return readdirSync(dir).filter(name => name.startsWith(CANARY_PREFIX)); } catch { return []; } });
+  const canariesIn = (...dirs: string[]) => dirs.flatMap(dir => { try { return readdirSync(dir).filter(name => name.startsWith(CANARY_PREFIX)).map(name => join(dir, name)); } catch { return []; } });
+  /**
+   * Canaries left behind: present now and still present 2 s later. /tmp, /var/tmp and /dev/shm are
+   * the machine's, and another test process (a parallel run) may be in the middle of its own real
+   * self-check; its canaries carry their own nonce and are gone within milliseconds.
+   */
+  const leftCanaries = async (...dirs: string[]) => {
+    const first = canariesIn(...dirs);
+    if (!first.length) return [];
+    await Bun.sleep(2000);
+    const now = new Set(canariesIn(...dirs));
+    return first.filter(path => now.has(path));
+  };
   const nothingReached = (broker: FakeBroker) => expect([broker.upgrades, broker.meCalls, broker.calls, broker.usage, broker.modelConfigs,
     broker.tokens, broker.releases].map(list => list.length)).toEqual([0, 0, 0, 0, 0, 0, 0]);
 
@@ -1173,7 +1187,7 @@ describe("claude worker sandbox (Goal 11 b)", () => {
       for (const path of [hiddenDir, stateDir, project, config]) rmSync(path, { force: true });
     }
     // The preflight's own canaries are gone too.
-    expect(canariesIn(dir, paths.stateDir, paths.claudeHome, join(dir, ".claude"), "/tmp", "/var/tmp", "/dev/shm")).toEqual([]);
+    expect(await leftCanaries(dir, paths.stateDir, paths.claudeHome, join(dir, ".claude"), "/tmp", "/var/tmp", "/dev/shm")).toEqual([]);
   }, 40000);
 
   test("fail closed: the sandbox cannot protect the layout -> exit 5 before anything reaches the broker", async () => {
@@ -1198,7 +1212,7 @@ describe("claude worker sandbox (Goal 11 b)", () => {
     expect(await worker.exited).toBe(EXIT_SANDBOX_UNAVAILABLE);
     expect(await stderr()).toContain(`the Claude CLI ${hidden} lies inside the hidden path`);
     nothingReached(broker);
-    expect(canariesIn(dir, join(dir, "state"), join(dir, "state", "claude-worker-home"), "/tmp", "/var/tmp", "/dev/shm")).toEqual([]);
+    expect(await leftCanaries(dir, join(dir, "state"), join(dir, "state", "claude-worker-home"), "/tmp", "/var/tmp", "/dev/shm")).toEqual([]);
   }, 20000);
 
   test("an invalid TICKET_CLAUDE_SANDBOX exits 1 without echoing it or calling the broker", async () => {

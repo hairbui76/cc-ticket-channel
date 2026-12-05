@@ -9,6 +9,9 @@ import { TOOLS } from "./ask-relay";
 import { appServerArgv, CodexSession, ticketRunSelection, type ModelCatalog, type SessionTools } from "./codex-app-server";
 import { DEFAULT_BWRAP, DEFAULT_SETPRIV, PDEATHSIG_OPTIONS, PIDNS_OPTIONS } from "./session-pidns";
 
+/** The complete lines of a log a fake may be in the middle of appending to (seen on a busy machine). */
+const completeLines = (text: string) => text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean);
+
 type Logged = { pid: number; method: string; params: Record<string, any> };
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => {
@@ -74,7 +77,7 @@ function fakeCodex(env: Record<string, string> = {}, source?: string) {
   chmodSync(codex, 0o700);
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const requests = (method?: string): Logged[] => existsSync(log)
-    ? readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(item => !method || item.method === method)
+    ? completeLines(readFileSync(log, "utf8")).map(line => JSON.parse(line)).filter(item => !method || item.method === method)
     : [];
   const until = async (test: () => boolean, what: string) => {
     const deadline = performance.now() + 10_000;

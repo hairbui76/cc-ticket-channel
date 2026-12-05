@@ -7,7 +7,8 @@
     "typecheck": "tsc --noEmit",
     "codex-worker": "bun ts/codex-worker.ts",
     "claude-worker": "bun ts/claude-worker.ts",
-    "gemini-worker": "bun ts/gemini-worker.ts"
+    "gemini-worker": "bun ts/gemini-worker.ts",
+    "test:full": "bun scripts/test-sharded.ts"
   },
   "dependencies": {
     "quickjs-emscripten": "0.32.0",

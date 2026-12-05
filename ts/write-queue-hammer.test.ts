@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth, RequestError, SignInLimiter, provision } from "./auth";
-import { CodeEngine } from "./code-mode";
+import { CodeEngine, LIMITS } from "./code-mode";
 import { Broker, MCP_TOUCH_MS, PIN_TOUCH_MS, type Watcher, writeQueueMetricsLine } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, migrate, type Sql } from "./db";
@@ -382,6 +382,12 @@ describe("the write queue under load", () => {
     for (const [i, t] of tickets.entries()) {
       await broker.dispatch(A, "assign_task", { id: t, worker: owner(i), body: t, force: true });
     }
+    // This test is about the pool, not the Code Mode CPU budget. That budget counts every moment
+    // a script is not waiting for its own call, including the other 19 batches' turns on the event
+    // loop, so on a busy machine (a parallel test run) a batch here could exceed 100 ms. The wall
+    // clock budget (2 s) still applies; the CPU budget has its own tests in code-mode.test.ts.
+    const cpuMs = LIMITS.cpuMs;
+    LIMITS.cpuMs = LIMITS.wallMs;
     const call = (op: string, args: Record<string, unknown>) => `ticket.call(${JSON.stringify(op)}, ${JSON.stringify(args)});`;
     const batches: Promise<unknown>[] = [];
     for (const [i, t] of tickets.entries()) {
@@ -391,8 +397,11 @@ describe("the write queue under load", () => {
       batches.push(broker.dispatch({ actor: owner(i) }, "execute", { code: call("list_tasks", { limit: 5 })
         + call("claim_task", { id: t }) + call("get_task", { id: t }) }));
     }
-    const all = Promise.allSettled(batches);
-    const outcome = await Promise.race([all, Bun.sleep(15_000).then(() => "stalled" as const)]);
+    let outcome: PromiseSettledResult<unknown>[] | "stalled";
+    try {
+      const all = Promise.allSettled(batches);
+      outcome = await Promise.race([all, Bun.sleep(15_000).then(() => "stalled" as const)]);
+    } finally { LIMITS.cpuMs = cpuMs; }
     expect(outcome).not.toBe("stalled");
     const settled = outcome as PromiseSettledResult<unknown>[];
     expect(settled.filter(o => o.status === "rejected").map(o => message((o as PromiseRejectedResult).reason))).toEqual([]);

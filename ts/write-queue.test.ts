@@ -58,7 +58,8 @@ async function holdCommits() {
   await held.opened;
   return {
     blocked: () => until(async () => (await sql`SELECT count(*)::int AS n FROM pg_locks
-      WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted`)[0].n > 0, "a COMMIT to block on the gate"),
+      WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted
+        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)[0].n > 0, "a COMMIT to block on the gate"),
     release: async () => { release.open(); await holder; },
   };
 }
@@ -246,6 +247,13 @@ describe("rollback and the 40P01 retry", () => {
         // after it started waiting) fires before ours and makes it the victim.
         await until(async () => (await sql`SELECT count(*)::int AS n FROM pg_stat_activity
           WHERE pid = ${pid} AND wait_event_type = 'Lock'`)[0].n === 1, "the queue job to wait on row 2");
+        // Start our wait about 400 ms after the queue job's, not a few ms: each backend runs its one
+        // deadlock check deadlock_timeout (1 s) after it starts waiting, and with a gap of a few ms
+        // a busy machine (a parallel test run) could run ours first and make us the victim. The
+        // gap stays well under 1 s, so the queue job's check still finds the cycle.
+        const [{ ms }] = await sql`SELECT GREATEST(0, EXTRACT(EPOCH FROM (min(waitstart) + interval '400 milliseconds' - clock_timestamp())) * 1000)::float8 AS ms
+          FROM pg_locks WHERE pid = ${pid} AND NOT granted`;
+        await Bun.sleep(Number(ms ?? 0));
         await tx`UPDATE wq_rows SET v = v + 1 WHERE id = 1`;
       });
     })();
@@ -804,7 +812,8 @@ describe("the job timeout", () => {
     expect(await next).toBe("ran");
     expect(performance.now() - before).toBeLessThan(5_000);
     expect(await logged()).toEqual([2]);
-    expect((await sql`SELECT count(*)::int AS n FROM pg_stat_activity WHERE query LIKE '%pg_sleep(30)%' AND state = 'active' AND pid <> pg_backend_pid()`)[0].n).toBe(0);
+    expect((await sql`SELECT count(*)::int AS n FROM pg_stat_activity WHERE query LIKE '%pg_sleep(30)%' AND state = 'active' AND pid <> pg_backend_pid()
+      AND datname = current_database()`)[0].n).toBe(0);
   });
 
   test("the default job timeout is 30 s", () => {

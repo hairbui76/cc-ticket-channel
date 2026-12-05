@@ -679,7 +679,7 @@ describe("g13 read pin round 1: the HTTP routes on a full queue (a real broker, 
     await lockTaken;
     const fillers = [v1("F", "claim_task", { id: "none" }), Bun.sleep(150).then(() => v1("F", "claim_task", { id: "none" }))];
     try {
-      await until(async () => (await sql`SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted`).length > 0, "the blocked pin job");
+      await until(async () => (await sql`SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`).length > 0, "the blocked pin job");
       await Bun.sleep(300);
       expect((await v1("F", "claim_task", { id: "none" })).status).toBe(503); // the queue is full
       // Finding 3: /mcp writes (a tool, Code Mode) get HTTP 503 at the pin.
@@ -718,7 +718,7 @@ describe("g13 read pin round 1: the HTTP routes on a full queue (a real broker, 
     }
     try {
       // The raw upgrade itself works once the queue is free (the control for the 503 above).
-      await until(async () => (await sql`SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted`).length === 0, "the queue drains");
+      await until(async () => (await sql`SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`).length === 0, "the queue drains");
       expect(await upgradeStatus(port, { authorization: `Bearer ${token("B")}`, "x-ticket-session": sessionB })).toBe(101);
     } finally {
       await server.stop();

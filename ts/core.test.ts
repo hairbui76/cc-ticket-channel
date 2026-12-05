@@ -2,11 +2,12 @@
 // session expiry and slow consumers, Code Mode connection use, replay ordering, presence ordering
 // audit throttling and /mcp presence. Runs against its own throwaway PostgreSQL database.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { SQL } from "bun";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth, SignInLimiter, provision } from "./auth";
-import { CodeEngine } from "./code-mode";
+import { CodeEngine, LIMITS } from "./code-mode";
 import { Broker, RefreshLimited, type Watcher, capabilitiesHeader } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, migrate, type Sql } from "./db";
@@ -121,7 +122,11 @@ describe("SSE stream lifetime", () => {
 
 describe("Code Mode and the connection pool", () => {
   test("scripts waiting for an interpreter hold no transaction", async () => {
-    const pool = connect(dbUrl, 10);
+    // connect()'s settings plus an application_name, so the sampler counts this pool's transactions
+    // only: brokers of earlier tests in this file still write on `sql` (a slow heartbeat on a busy
+    // machine overlapped the scripts and counted as a second script transaction).
+    const app = "core-test-codemode-pool";
+    const pool = new SQL(dbUrl, { max: 10, idleTimeout: 30, connectionTimeout: 10, connection: { jit: "off", application_name: app } });
     const broker = new Broker(pool, auth, new CodeEngine(1));
     const code = 'for (let i = 0; i < 30; i++) ticket.call("list_tasks", {limit: 1})';
     let peak = 0;
@@ -129,18 +134,25 @@ describe("Code Mode and the connection pool", () => {
     const sampler = (async () => {
       while (running) {
         const [row] = await sql`SELECT count(*)::int AS n FROM pg_stat_activity
-          WHERE datname = current_database() AND xact_start IS NOT NULL AND pid <> pg_backend_pid()`;
+          WHERE datname = current_database() AND xact_start IS NOT NULL AND pid <> pg_backend_pid() AND application_name = ${app}`;
         peak = Math.max(peak, row.n);
         await Bun.sleep(2);
       }
     })();
-    const results = await Promise.all(Array.from({ length: 10 }, () => broker.dispatch({ actor: "A" }, "execute", { code })));
-    running = false;
+    // This test is about transactions, not the Code Mode CPU budget, which counts the other nine
+    // scripts' turns on the event loop too and so can run out on a busy machine (a parallel test
+    // run). The wall clock budget still applies; code-mode.test.ts tests the CPU budget.
+    const cpuMs = LIMITS.cpuMs;
+    LIMITS.cpuMs = LIMITS.wallMs;
+    let results: any[];
+    try { results = await Promise.all(Array.from({ length: 10 }, () => broker.dispatch({ actor: "A" }, "execute", { code }))); }
+    finally { LIMITS.cpuMs = cpuMs; running = false; }
     await sampler;
     await pool.close();
     expect(results.every((r: any) => r.results.length === 30)).toBe(true);
     // One interpreter, so at most one script transaction at a time; before the fix all ten were open.
     expect(peak).toBeLessThanOrEqual(1);
+    expect(peak).toBe(1); // the filter matched the pool's script transactions
   });
 
   test("too many waiting scripts are refused with 503", async () => {
@@ -665,7 +677,9 @@ describe("g10/c review fixes", () => {
   /** Wait until `n` lock requests are waiting (an advisory lock or a row lock). */
   async function waiting(n: number, what: string) {
     await until(async () => {
-      const [{ count }] = await sql`SELECT count(*)::int AS count FROM pg_locks WHERE NOT granted`;
+      // This database's waits only: other test processes (a parallel run) share the server.
+      const [{ count }] = await sql`SELECT count(*)::int AS count FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+        WHERE NOT l.granted AND a.datname = current_database()`;
       return count >= n;
     }, what);
   }
@@ -783,7 +797,8 @@ describe("g10/c review fixes", () => {
       // Observed on a separate pool: overlapping beats would take every connection of the broker's.
       const observer = connect(dbUrl, 1);
       const [{ count }] = await observer`SELECT count(*)::int AS count FROM pg_stat_activity
-        WHERE query LIKE '%UPDATE actor_sessions s SET last_seen_at%' AND state = 'active' AND pid <> pg_backend_pid()`;
+        WHERE query LIKE '%UPDATE actor_sessions s SET last_seen_at%' AND state = 'active' AND pid <> pg_backend_pid()
+          AND datname = current_database()`; // other test processes' brokers share the server
       await observer.close();
       expect(count).toBe(1);
       // The statement timeout ends the stalled beat.

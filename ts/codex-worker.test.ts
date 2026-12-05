@@ -12,6 +12,9 @@ import { FakeBroker } from "./testing/fake-broker";
 import { STOP_TEXT, timeoutText } from "./ask-bridge";
 import { DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PIDNS_OPTIONS } from "./session-pidns";
 
+/** The complete lines of a log a fake may be in the middle of appending to (seen on a busy machine). */
+const completeLines = (text: string) => text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean);
+
 const root = join(import.meta.dir, "..");
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 type Logged = { pid: number; run: string; method: string; params: Record<string, any> };
@@ -79,7 +82,7 @@ function setup(finalAnswer?: string) {
   const log = join(dir, "codex.log");
   cleanup.push(() => broker.stop(), () => rmSync(dir, { recursive: true, force: true }));
   const requests = (method?: string): Logged[] => existsSync(log)
-    ? readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(entry => !method || entry.method === method)
+    ? completeLines(readFileSync(log, "utf8")).map(line => JSON.parse(line)).filter(entry => !method || entry.method === method)
     : [];
   function start(timeout = 30, extra: { args?: string[]; env?: Record<string, string> } = {}) {
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));

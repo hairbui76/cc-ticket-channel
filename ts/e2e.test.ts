@@ -340,6 +340,10 @@ describe("operator chat end to end", () => {
     codexWorker("X");
     await online("X");
     expect((await pin("X")).kind).toBe("codex");
+    // The pin goes online before the worker's watcher reports its client: wait for that too (a
+    // single read lost the race on a busy machine, with client still null).
+    await until(async () => (await api("GET", "/api/conversations")).find((c: any) => c.peer === "X")?.client === "codex-worker",
+      "X reports its client");
     expect((await api("GET", "/api/conversations")).find((c: any) => c.peer === "X"))
       .toMatchObject({ online: true, client: "codex-worker" });
     // Two idle messages get model replies in the same chat thread, without steering a ticket.
