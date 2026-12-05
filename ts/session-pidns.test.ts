@@ -1,0 +1,216 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { containedArgv, containmentEnabled, containmentOptions, containmentSwitchName, containmentWarning, DEFAULT_BWRAP,
+  describeContainment, EXIT_SANDBOX_UNAVAILABLE, PIDNS_OPTIONS, pidnsArgv, preflightContainment } from "./session-pidns";
+
+const hasBwrap = process.platform === "linux" && existsSync(DEFAULT_BWRAP);
+
+// ---------------------------------------------------------------- process helpers (the tests may read /proc)
+
+type Stat = { pid: number; parent: number; comm: string };
+function statOf(pid: number): Stat | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return { pid, parent: Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]), comm: stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")")) };
+  } catch { return undefined; }
+}
+const allPids = () => readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(Number);
+const cmdline = (pid: number) => { try { return readFileSync(`/proc/${pid}/cmdline`, "utf8"); } catch { return ""; } };
+/** The live processes whose working directory is dir (zombies have no cwd link). */
+function inDir(dir: string): Stat[] {
+  return allPids().flatMap(pid => {
+    try { return readlinkSync(`/proc/${pid}/cwd`) === dir ? [statOf(pid)].filter((s): s is Stat => !!s) : []; }
+    catch { return []; }
+  });
+}
+/** The preflight canary's sleep ("sleep 30"), anywhere this test can see. */
+const canaries = () => allPids().filter(pid => cmdline(pid) === "sleep\u000030\u0000");
+const bwraps = () => allPids().filter(pid => statOf(pid)?.comm === "bwrap");
+
+async function until(check: () => boolean, ms: number, what: string) {
+  const deadline = performance.now() + ms;
+  while (!check()) {
+    if (performance.now() >= deadline) throw new Error(`Timed out waiting for ${what}`);
+    await Bun.sleep(20);
+  }
+}
+
+let fixtures: string;
+let baselineBwraps: number[] = [];
+const dirs: string[] = [];
+const freshDir = (name: string) => {
+  const dir = mkdtempSync(join(fixtures, `${name}-`));
+  dirs.push(dir);
+  return dir;
+};
+const killIn = (dir: string) => { for (const { pid } of inDir(dir)) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } };
+
+beforeAll(() => {
+  fixtures = mkdtempSync(join(tmpdir(), "ticket-session-pidns-"));
+  baselineBwraps = bwraps();
+  // Fake bwraps: one that fails as a bwrap without its AppArmor profile does, one that runs the command
+  // without any namespace (it drops its options and execs the rest), so the canary survives.
+  writeFileSync(join(fixtures, "bwrap-fails"), "#!/bin/sh\necho 'bwrap: setting up uid map: Permission denied' >&2\nexit 1\n");
+  writeFileSync(join(fixtures, "bwrap-noop"), "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n");
+  writeFileSync(join(fixtures, "bwrap-not-exec"), "#!/bin/sh\nexit 0\n");
+  chmodSync(join(fixtures, "bwrap-fails"), 0o755);
+  chmodSync(join(fixtures, "bwrap-noop"), 0o755);
+});
+
+afterAll(async () => {
+  for (const dir of dirs) killIn(dir);
+  // Every suite ends with no probe left: no fixture process, no canary sleep, no extra bwrap.
+  await until(() => dirs.every(dir => inDir(dir).length === 0) && canaries().length === 0
+    && bwraps().every(pid => baselineBwraps.includes(pid)), 3000, "the suite's processes to be gone").finally(() => {
+    rmSync(fixtures, { recursive: true, force: true });
+  });
+});
+
+// ---------------------------------------------------------------- the wrapper
+
+test("the wrapper argv: bwrap, a pid namespace over the whole host filesystem, then the agent", () => {
+  expect(EXIT_SANDBOX_UNAVAILABLE).toBe(5);
+  expect(DEFAULT_BWRAP).toBe("/usr/bin/bwrap");
+  expect(pidnsArgv(["codex", "app-server"])).toEqual(
+    ["/usr/bin/bwrap", "--die-with-parent", "--unshare-pid", "--dev-bind", "/", "/", "--proc", "/proc", "--", "codex", "app-server"]);
+  expect(pidnsArgv(["agy", "acp"], "/opt/bwrap")).toEqual(["/opt/bwrap", ...PIDNS_OPTIONS, "--", "agy", "acp"]);
+  // No filesystem masking, no other namespace, no environment option: the caller's env passes through.
+  expect(PIDNS_OPTIONS.join(" ")).not.toMatch(/tmpfs|ro-bind|unshare-(user|net|ipc|all)|setenv|unsetenv|clearenv/);
+  expect(() => pidnsArgv([])).toThrow();
+  expect(containedArgv(["codex", "app-server"], { enabled: true })).toEqual(pidnsArgv(["codex", "app-server"]));
+  expect(containedArgv(["codex", "app-server"], { enabled: false, by: "env" })).toEqual(["codex", "app-server"]);
+});
+
+test.skipIf(!hasBwrap)("through the wrapper the agent keeps the caller's environment and a stdio round trip works", async () => {
+  const proc = Bun.spawn(pidnsArgv(["sh", "-c", 'printf "%s\\n" "$G14_PROBE"; while read -r line; do echo "echo:$line"; done']), {
+    env: { ...process.env, G14_PROBE: "kept-value" }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+  });
+  proc.stdin.write("ping\n");
+  proc.stdin.end();
+  expect(await new Response(proc.stdout).text()).toBe("kept-value\necho:ping\n");
+  expect(await proc.exited).toBe(0);
+});
+
+// ---------------------------------------------------------------- the preflight
+
+test.skipIf(!hasBwrap)("the preflight passes with the real bwrap and leaves no canary", async () => {
+  expect(await preflightContainment()).toEqual({ ok: true });
+  expect(canaries()).toEqual([]);
+});
+
+test("the preflight fails (exit 5) without a bwrap: the reason names the path", async () => {
+  const missing = await preflightContainment({ bwrap: "/nonexistent/bwrap" });
+  expect(missing).toEqual({ ok: false, reason: expect.stringContaining("bwrap not found or not executable at /nonexistent/bwrap") });
+  const notExecutable = await preflightContainment({ bwrap: join(fixtures, "bwrap-not-exec") });
+  expect(notExecutable).toEqual({ ok: false, reason: expect.stringContaining("not found or not executable") });
+});
+
+test("the preflight fails (exit 5) when bwrap errors: the reason has the exit status and bwrap's message", async () => {
+  const check = await preflightContainment({ bwrap: join(fixtures, "bwrap-fails") });
+  expect(check.ok).toBe(false);
+  if (check.ok) return;
+  expect(check.reason).toContain("failed (exit 1): bwrap: setting up uid map: Permission denied");
+  expect(check.reason).toContain("TICKET_SESSION_CONTAINMENT=off");
+});
+
+test("the preflight fails (exit 5) when the detached canary outlives the wrapper, and removes the canary", async () => {
+  const started = performance.now();
+  const check = await preflightContainment({ bwrap: join(fixtures, "bwrap-noop"), eofMs: 500 });
+  expect(check).toEqual({ ok: false, reason: expect.stringContaining("outlived it: no working pid namespace") });
+  expect(performance.now() - started).toBeLessThan(5000);
+  // No pid namespace at all (the canary's pid is a host pid): the preflight killed it, not 30 s later.
+  await until(() => canaries().length === 0, 2000, "the surviving canary to stop");
+});
+
+test("the preflight times out a wrapper that never finishes", async () => {
+  const hang = join(fixtures, "bwrap-hangs");
+  writeFileSync(hang, "#!/bin/sh\nexec sleep 20\n");
+  chmodSync(hang, 0o755);
+  const check = await preflightContainment({ bwrap: hang, timeoutMs: 300 });
+  expect(check).toEqual({ ok: false, reason: expect.stringContaining("timed out") });
+});
+
+// ---------------------------------------------------------------- what the namespace contains
+
+// Inside the wrapper (cwd = the fixture dir): a setsid sleep, a nohup sleep and a double fork, each
+// orphaned at once (their intermediate shell exits), then the agent waits for a line on stdin (or sleeps).
+const DETACH = `
+sh -c 'setsid sleep 121 </dev/null >/dev/null 2>&1 &'
+sh -c 'nohup sleep 121 </dev/null >/dev/null 2>&1 &'
+sh -c 'sh -c "setsid sh -c \\"exec sleep 121\\" </dev/null >/dev/null 2>&1 &" &'
+echo ready
+`;
+/** The detached sleeps (121 s; the agent itself, when it sleeps, sleeps 120 s). */
+const sleepsIn = (dir: string) => inDir(dir).filter(s => cmdline(s.pid) === "sleep\u0000121\u0000");
+
+/** Wait until the three detached sleeps run and are orphans of the namespace init (an inner bwrap). */
+async function detachedReady(dir: string) {
+  await until(() => {
+    const sleeps = sleepsIn(dir);
+    return sleeps.length === 3 && sleeps.every(s => statOf(s.parent)?.comm === "bwrap");
+  }, 5000, "three detached sleeps reparented to the namespace init");
+}
+
+test.skipIf(!hasBwrap)("setsid, nohup and double-fork children die when the agent exits", async () => {
+  const dir = freshDir("exits");
+  const proc = Bun.spawn(pidnsArgv(["sh", "-c", `${DETACH}read -r _; exit 0`]), { cwd: dir, stdin: "pipe", stdout: "pipe" });
+  await detachedReady(dir);
+  proc.stdin.end(); // the agent reads EOF and exits
+  expect(await proc.exited).toBe(0);
+  await until(() => inDir(dir).length === 0, 2000, "the namespace to be empty");
+});
+
+test.skipIf(!hasBwrap)("setsid, nohup and double-fork children die when the agent is SIGKILLed", async () => {
+  const dir = freshDir("agent-killed");
+  const proc = Bun.spawn(pidnsArgv(["sh", "-c", `${DETACH}exec sleep 120`]), { cwd: dir, stdout: "pipe" });
+  await detachedReady(dir);
+  const init = inDir(dir).find(s => s.comm === "bwrap" && s.parent === proc.pid)!;
+  const agent = inDir(dir).find(s => s.parent === init.pid && cmdline(s.pid) === "sleep\u0000120\u0000")!;
+  expect(agent).toBeDefined();
+  process.kill(agent.pid, "SIGKILL");
+  await proc.exited;
+  await until(() => inDir(dir).length === 0, 2000, "the namespace to be empty");
+});
+
+test.skipIf(!hasBwrap)("setsid, nohup and double-fork children, and bwrap, die when the worker is SIGKILLed", async () => {
+  const dir = freshDir("worker-killed");
+  // A stand-in worker: a shell that spawns the wrapper and waits; SIGKILL it, as a crash would.
+  const worker = Bun.spawn(["sh", "-c", '"$@" & wait', "worker", ...pidnsArgv(["sh", "-c", `${DETACH}exec sleep 120`])], { cwd: dir, stdout: "pipe" });
+  await detachedReady(dir);
+  expect(inDir(dir).filter(s => s.comm === "bwrap")).toHaveLength(2);
+  worker.kill("SIGKILL");
+  await worker.exited;
+  await until(() => inDir(dir).length === 0, 2000, "the wrapper and everything in it to be gone");
+});
+
+// ---------------------------------------------------------------- the switch
+
+test("the switch: on by default and with =on; off by --no-containment (first) or TICKET_SESSION_CONTAINMENT=off", () => {
+  expect(containmentOptions).toEqual({ "no-containment": { type: "boolean" } });
+  expect(containmentEnabled({}, {})).toEqual({ enabled: true });
+  expect(containmentEnabled({}, { TICKET_SESSION_CONTAINMENT: " on " })).toEqual({ enabled: true });
+  expect(containmentEnabled({}, { TICKET_SESSION_CONTAINMENT: "" })).toEqual({ enabled: true });
+  expect(containmentEnabled({}, { TICKET_SESSION_CONTAINMENT: "off" })).toEqual({ enabled: false, by: "env" });
+  expect(containmentEnabled({ "no-containment": true }, { TICKET_SESSION_CONTAINMENT: "on" })).toEqual({ enabled: false, by: "flag" });
+  expect(containmentEnabled({ "no-containment": true }, { TICKET_SESSION_CONTAINMENT: "bogus" })).toEqual({ enabled: false, by: "flag" });
+  expect(() => containmentEnabled({}, { TICKET_SESSION_CONTAINMENT: "secret-ish" })).toThrow("TICKET_SESSION_CONTAINMENT must be on or off");
+  try { containmentEnabled({}, { TICKET_SESSION_CONTAINMENT: "secret-ish" }); } catch (error) {
+    expect(String(error)).not.toContain("secret-ish");
+  }
+  expect(containmentSwitchName({ enabled: true })).toBe("");
+  expect(containmentSwitchName({ enabled: false, by: "flag" })).toBe("--no-containment");
+  expect(containmentSwitchName({ enabled: false, by: "env" })).toBe("TICKET_SESSION_CONTAINMENT=off");
+});
+
+test("the warning: none when on; when off it names the actor, the switch and what is lost", () => {
+  expect(containmentWarning({ enabled: true }, "worker2-codex", "Codex")).toBeUndefined();
+  const warning = containmentWarning({ enabled: false, by: "env" }, "worker2-codex", "Codex")!;
+  expect(warning).toStartWith("WARNING: session containment is off on worker2-codex (TICKET_SESSION_CONTAINMENT=off): Codex sessions");
+  expect(warning).toContain("pid namespace");
+  expect(warning).toContain("outlive a stop or timeout");
+  expect(containmentWarning({ enabled: false, by: "flag" }, "worker2-agy", "agy")).toContain("(--no-containment): agy sessions");
+  expect(describeContainment({ enabled: true })).toBe("Session containment: on (/usr/bin/bwrap pid namespace)");
+  expect(describeContainment({ enabled: false, by: "flag" })).toBe("Session containment: off (--no-containment)");
+});

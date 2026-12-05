@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCommand } from "./agy-usage";
 import { isSubreaper, ProcTree, registeredKind } from "./proc-tree";
+import { pidnsArgv } from "./session-pidns";
 
 test.skipIf(process.platform !== "linux")("stop finds a setsid grandchild and a reparented loop, leaving an unrelated process alive", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ticket-proc-tree-"));
@@ -329,4 +330,131 @@ test.skipIf(process.platform !== "linux")("a child of the worker it spawned itse
     detachedHelper.kill("SIGKILL");
     root.kill("SIGKILL");
   }
+});
+
+// ---------------------------------------------------------------- Goal 14: an agent in a bwrap pid namespace
+
+const hasBwrap = process.platform === "linux" && existsSync("/usr/bin/bwrap");
+
+// The fake persistent agent: answers "ping" with "pong"; on "spawn" it detaches a TERM-ignoring setsid sleep,
+// a nohup sleep and a double fork, each orphaned at once (the intermediate shell exits), as a ticket's shell
+// commands can. The detached sleeps sleep 121 s, so they are told apart from anything else in the fixture dir.
+const AGENT = `while read -r cmd; do
+  case $cmd in
+    spawn)
+      sh -c 'setsid sh -c "trap \\"\\" TERM; exec sleep 121" </dev/null >/dev/null 2>&1 &'
+      sh -c 'nohup sleep 121 </dev/null >/dev/null 2>&1 &'
+      sh -c 'sh -c "setsid sh -c \\"exec sleep 121\\" </dev/null >/dev/null 2>&1 &" &'
+      echo spawned ;;
+    ping) echo pong ;;
+  esac
+done
+`;
+
+type Fixture = { pid: number; parent: number; comm: string; cmdline: string };
+function fixturesIn(dir: string): Fixture[] {
+  return readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(Number).flatMap(pid => {
+    try {
+      if (readlinkSync(`/proc/${pid}/cwd`) !== dir) return [];
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      return [{ pid, parent: Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]), comm: stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")")),
+        cmdline: readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ").trim() }];
+    } catch { return []; }
+  });
+}
+const detachedIn = (dir: string) => fixturesIn(dir).filter(p => p.cmdline === "sleep 121");
+
+/** Spawn the fake agent as an adapter does (detached, with the tree's tag), optionally through the wrapper. */
+function startAgent(dir: string, tree: ProcTree, wrapped: boolean) {
+  writeFileSync(join(dir, "agent.sh"), AGENT);
+  const argv = ["sh", join(dir, "agent.sh")];
+  const proc = Bun.spawn(wrapped ? pidnsArgv(argv) : argv, {
+    cwd: dir, env: tree.env(process.env), stdin: "pipe", stdout: "pipe", detached: true,
+  } as Parameters<typeof Bun.spawn>[1]) as ReturnType<typeof Bun.spawn<"pipe", "pipe", "inherit">>;
+  tree.attach(proc.pid);
+  const reader = proc.stdout.getReader();
+  let buffered = "";
+  const ask = async (cmd: string) => {
+    proc.stdin.write(`${cmd}\n`);
+    proc.stdin.flush();
+    while (!buffered.includes("\n")) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error("the agent closed its stdout");
+      buffered += new TextDecoder().decode(value);
+    }
+    const line = buffered.slice(0, buffered.indexOf("\n"));
+    buffered = buffered.slice(line.length + 1);
+    return line;
+  };
+  return { proc, ask };
+}
+
+test.skipIf(!hasBwrap)("a bwrap pid-namespace agent: per-ticket cleanup (stop, then timeout) spares the spine and kills what a ticket detached; agent stop kills it all", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ticket-proc-tree-pidns-"));
+  const tree = new ProcTree();
+  const { proc, ask } = startAgent(dir, tree, true);
+  try {
+    expect(await ask("ping")).toBe("pong");
+    // The spine: outer bwrap (the root), the namespace init (an inner bwrap), the agent (the init's child).
+    const init = fixturesIn(dir).find(p => p.parent === proc.pid)!;
+    expect(init.comm).toBe("bwrap");
+    const agent = fixturesIn(dir).find(p => p.parent === init.pid)!;
+    expect(agent.cmdline).toBe(`sh ${join(dir, "agent.sh")}`);
+    const spine = [proc.pid, init.pid, agent.pid];
+
+    for (const cleanup of ["stop", "timeout"]) { // both run cleanDescendants in the adapters
+      expect(await ask("spawn")).toBe("spawned");
+      // The exact gap: orphaned at once, setsid, never in the worker's tree as a child of the agent. Inside the
+      // namespace they are reparented to its init, not to the worker.
+      await waitFor(() => detachedIn(dir).length === 3 && detachedIn(dir).every(p => p.parent === init.pid), `the detached sleeps (${cleanup})`, 3000);
+      await tree.cleanDescendants(100);
+      expect(detachedIn(dir)).toEqual([]);
+      expect(fixturesIn(dir).map(p => p.pid).sort((a, b) => a - b)).toEqual([...spine].sort((a, b) => a - b));
+      expect(await ask("ping")).toBe("pong");
+    }
+
+    // Agent shutdown: the agent gets TERM (bwrap does not), the KILL sweep removes the rest: nothing remains.
+    expect(await ask("spawn")).toBe("spawned");
+    await waitFor(() => detachedIn(dir).length === 3, "the detached sleeps (agent stop)", 3000);
+    await tree.stop(100, proc.exited);
+    await proc.exited;
+    await waitFor(() => fixturesIn(dir).length === 0, "the namespace to be empty", 2000);
+  } finally {
+    for (const { pid } of fixturesIn(dir)) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    proc.kill("SIGKILL");
+    await proc.exited;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform !== "linux")("control: without the wrapper the same setsid escape survives per-ticket cleanup (the test above can fail)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ticket-proc-tree-nopidns-"));
+  const tree = new ProcTree();
+  const { proc, ask } = startAgent(dir, tree, false);
+  try {
+    expect(await ask("spawn")).toBe("spawned");
+    // The worker (a child subreaper) adopts the orphans; the two that called setsid cannot be proven the session's.
+    await waitFor(() => detachedIn(dir).length === 3 && detachedIn(dir).every(p => p.parent === process.pid), "the adopted sleeps", 3000);
+    await tree.cleanDescendants(100);
+    expect(detachedIn(dir).length).toBeGreaterThanOrEqual(1);
+    expect(await ask("ping")).toBe("pong");
+  } finally {
+    for (const { pid } of fixturesIn(dir)) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    proc.kill("SIGKILL");
+    await proc.exited;
+    await waitFor(() => fixturesIn(dir).length === 0, "the control's processes to be gone", 2000);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform !== "linux")("the suite leaves no sleep and no stray bwrap behind", async () => {
+  const stray = () => readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(Number).filter(pid => {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const comm = stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")"));
+      // Our own processes only: descendants of this test process (a sandbox's pid 1 bwrap is not one).
+      return (comm === "sleep" || comm === "bwrap") && pid !== 1 && Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]) === process.pid;
+    } catch { return false; }
+  });
+  await waitFor(() => stray().length === 0, "no sleep or bwrap child of the test process", 2000);
 });

@@ -11,6 +11,11 @@ const SESSION_TAG = "CLAUDE_WORKER_SESSION_TAG";
  * session inside gets the TERM instead; when it exits, bwrap follows. The KILL sweep still kills bwrap.
  */
 const TERM_EXEMPT_COMM = "bwrap";
+/**
+ * A root with this comm is a pid-namespace wrapper (ts/session-pidns.ts, or the Claude sandbox): per-ticket
+ * cleanup (cleanDescendants) spares its spine, see ProcTree.spine.
+ */
+const WRAPPER_COMM = "bwrap";
 type ProcStat = { parent: number; group: number; session: number; started: number; state: string; comm: string };
 
 function procStat(pid: number): ProcStat | undefined {
@@ -253,6 +258,13 @@ export class ProcTree {
   private members = new Map<number, ProcStat>();
   private root?: number;
   private rootStat?: ProcStat;
+  /**
+   * The spine below a bwrap root (pid and start time, each recorded once, the first time a sweep finds it):
+   * the namespace init (the root's earliest child, also named bwrap) and the agent (the init's earliest
+   * child). Orphans in the namespace are reparented to the init later, so they never come first. A recorded
+   * process is never replaced: once the agent is gone the namespace dies, and no orphan inherits its place.
+   */
+  private spine: { init?: [number, number]; agent?: [number, number] } = {};
   private stopping?: Promise<void>;
   private killing?: Promise<void>;
 
@@ -320,7 +332,31 @@ export class ProcTree {
     }
     this.known = new Map(Array.from(members, ([pid, info]) => [pid, info.started]));
     this.members = members;
+    this.recordSpine(members);
     return [...members.keys()];
+  }
+
+  /** Record the spine of a bwrap root from the members' stat (comm, parent and start time only). */
+  private recordSpine(members: Map<number, ProcStat>) {
+    if (this.root === undefined || this.spine.agent) return;
+    if (members.get(this.root)?.comm !== WRAPPER_COMM) return;
+    const earliestChild = (parent: number, comm?: string): [number, number] | undefined => {
+      let found: [number, number] | undefined;
+      for (const [pid, info] of members) {
+        if (info.parent !== parent || (comm !== undefined && info.comm !== comm)) continue;
+        if (!found || info.started < found[1] || (info.started === found[1] && pid < found[0])) found = [pid, info.started];
+      }
+      return found;
+    };
+    this.spine.init ??= earliestChild(this.root, WRAPPER_COMM);
+    if (this.spine.init && members.get(this.spine.init[0])?.started === this.spine.init[1]) {
+      this.spine.agent = earliestChild(this.spine.init[0]);
+    }
+  }
+
+  /** Whether pid (with this stat) is the recorded namespace init or agent of a bwrap root. */
+  private inSpine(pid: number, info: ProcStat): boolean {
+    return [this.spine.init, this.spine.agent].some(entry => entry?.[0] === pid && entry[1] === info.started);
   }
 
   /**
@@ -337,7 +373,11 @@ export class ProcTree {
     const snapshot = sweep();
     if (!live.has(this)) this.update(snapshot); // a tree that has finished is not swept
     const members = new Map([...this.members].filter(([, info]) => info.state !== "Z" && info.state !== "X"));
-    if (!includeRoot && this.root !== undefined) members.delete(this.root);
+    if (!includeRoot && this.root !== undefined) {
+      // Per-ticket cleanup: the agent stays, and with it a bwrap root's namespace init and agent.
+      members.delete(this.root);
+      for (const [pid, info] of members) if (this.inSpine(pid, info)) members.delete(pid);
+    }
     return members;
   }
 
@@ -362,7 +402,11 @@ export class ProcTree {
     return this.stopping ?? (this.killing ??= this.killRemaining(true));
   }
 
-  /** Sweep descendants after a cooperative cancellation, preserving the persistent agent. */
+  /**
+   * Sweep descendants after a cooperative cancellation, preserving the persistent agent: the root, and for
+   * a bwrap root (ts/session-pidns.ts) its spine, the namespace init and the agent. Everything else in the
+   * tree, including a process detached inside the namespace (reparented to its init), gets TERM, then KILL.
+   */
   async cleanDescendants(graceMs: number): Promise<void> {
     if (process.platform !== "linux") return;
     if (this.stopping || this.killing) return this.cleanup();
