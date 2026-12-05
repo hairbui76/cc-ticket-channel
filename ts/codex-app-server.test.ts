@@ -101,6 +101,23 @@ async function session(env: Record<string, string> = {}, tools?: Partial<Session
   return { ...fake, codex, calls, logs };
 }
 
+test("reports the persistent ticket thread before sending the production-shaped turn", async () => {
+  const { codex, dir, requests } = await session();
+  let recorded = "";
+  await codex.startTurn("normal", "quick", dir, undefined, undefined, {
+    onThread: async thread => {
+      expect(requests("thread/start")[0].params.ephemeral).toBe(false);
+      expect(requests("turn/start")).toEqual([]);
+      recorded = thread;
+    },
+  });
+  expect(requests("turn/start")[0].params).toMatchObject({
+    threadId: recorded, cwd: dir, input: [{ type: "text", text: "Ticket normal\n\nquick", text_elements: [] }],
+  });
+  expect((await codex.finishTurn(10)).result).toBe("Done normal");
+  expect(requests("thread/unsubscribe").map(entry => entry.params.threadId)).toEqual([recorded]);
+}, 20000);
+
 describe("ask_master as App Server dynamic tools", () => {
   test("initializes with experimentalApi and registers ask_master and check_answer on thread/start", async () => {
     const { codex, dir, requests } = await session();
@@ -123,7 +140,8 @@ describe("ask_master as App Server dynamic tools", () => {
     const outcome = await codex.finishTurn(10);
     expect(outcome.result).toBe("Tool said: stub answer to ask_master");
     expect(calls).toEqual([{ tool: "ask_master", args: { question: "Which database?", wait_seconds: 30, unknown_argument: "ignored" },
-      context: { threadId: codex.threadId || expect.any(String), turnId: expect.stringMatching(/^turn-1-/), callId: "call-1" } }]);
+      context: { threadId: codex.threadId || expect.any(String), turnId: expect.stringMatching(/^turn-1-/),
+        ticketId: "t1", callId: "call-1" } }]);
     expect(requests("client/response")[0].params.result).toEqual({ success: true,
       contentItems: [{ type: "inputText", text: "stub answer to ask_master" }] });
 
@@ -137,6 +155,15 @@ describe("ask_master as App Server dynamic tools", () => {
     expect(requests("client/response")[2].params.error.code).toBe(-32601);
   }, 20000);
 
+  test("routes a tool request received before turn/start answers to the validated new turn", async () => {
+    const { codex, dir, calls } = await session();
+    const turnId = await codex.startTurn("early", "ask earlytool", dir);
+    expect((await codex.finishTurn(10)).result).toBe("Tool said: stub answer to ask_master");
+    expect(calls.map(call => call.context)).toEqual([
+      { threadId: expect.any(String), turnId, ticketId: "early", callId: "call-1" },
+    ]);
+  }, 20000);
+
   test("an item/tool/call that carries a namespace (codex-cli 0.173.0) is answered as without one; the namespace is ignored", async () => {
     const { codex, dir, requests, calls } = await session();
     await codex.startTurn("t1", "ask:30 namespace", dir);
@@ -146,9 +173,9 @@ describe("ask_master as App Server dynamic tools", () => {
     const turn = expect.stringMatching(/^turn-/);
     expect(calls).toEqual([
       { tool: "ask_master", args: { question: "Which database?", wait_seconds: 30, unknown_argument: "ignored" },
-        context: { threadId: codex.threadId || expect.any(String), turnId: turn, callId: "call-1" } },
+        context: { threadId: codex.threadId || expect.any(String), turnId: turn, ticketId: "t1", callId: "call-1" } },
       { tool: "ask_master", args: { question: "Which database?", unknown_argument: "ignored" },
-        context: { threadId: codex.threadId || expect.any(String), turnId: turn, callId: "call-1" } },
+        context: { threadId: codex.threadId || expect.any(String), turnId: turn, ticketId: "t2", callId: "call-1" } },
     ]);
     expect(requests("client/response").map(item => item.params.result)).toEqual([0, 1].map(() => ({ success: true,
       contentItems: [{ type: "inputText", text: "stub answer to ask_master" }] })));

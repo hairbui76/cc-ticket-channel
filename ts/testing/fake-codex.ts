@@ -5,6 +5,8 @@
 //   big    - answers and reports 90% of the context window used
 //   die    - exits while the turn runs
 //   slowstart   - answers turn/start after $FAKE_CODEX_START_DELAY ms (default 800)
+//   loststart   - starts the turn without answering turn/start
+//   earlytool   - sends the tool call before answering turn/start
 //   failstart   - turn/start returns a JSON-RPC error
 //   racecomplete - turn/interrupt completes the turn normally first, then fails as "no active turn"
 //   hangsteer   - turn/steer is never answered
@@ -36,6 +38,11 @@
 // Compaction turns complete after $FAKE_CODEX_COMPACT_DELAY ms (default 0); "compaction/completed"
 // is logged just before their turn/completed.
 // Threads it starts are remembered in $FAKE_CODEX_LOG.threads, so thread/resume works across runs.
+// $FAKE_CODEX_RESUME_TURN controls how a retained turn appears in the resume snapshot:
+// tracked (omitted), steer (an old ID in history), status-only (active, no ID), unconfirmed (interrupt has no completion),
+// or late (an unanswered start becomes active after the next turn/start arrives).
+// $FAKE_CODEX_REPLAY_MCP makes a retained turn call the relay during resume and interrupt.
+// $FAKE_CODEX_REPLAY_TOOL replays the old turn's ask at resume and again when the follow-up starts.
 // Every log entry has the process's own pid (inside the worker's bwrap pid namespace, a namespace pid: the same
 // for every contained run) and run, "<pid>-<6 hex>", unique per process, which its thread and turn IDs carry.
 import { randomBytes } from "node:crypto";
@@ -53,8 +60,20 @@ const run = `${pid}-${randomBytes(3).toString("hex")}`;
 let turns = 0;
 let threadStarts = 0;
 let thread = "";
-let running: { id: string; ticket: string; body: string } | undefined;
+const subscribed = new Set<string>();
+let resumed = "";
+const resumeError = process.env.FAKE_CODEX_RESUME_ERROR;
+const resumeTurn = process.env.FAKE_CODEX_RESUME_TURN;
+const replayMcp = process.env.FAKE_CODEX_REPLAY_MCP === "1";
+const replayTool = process.env.FAKE_CODEX_REPLAY_TOOL === "1";
+type FakeTurn = { id: string; threadId: string; ticket: string; body: string };
+let running: FakeTurn | undefined;
+let lastTurn: FakeTurn | undefined;
+let lateTurn: FakeTurn | undefined;
+let replay: Pick<FakeTurn, "id" | "threadId"> | undefined;
 let mcpServer: { command: string; args: string[]; env: Record<string, string> } | undefined;
+const threadMcpServers = new Map<string, typeof mcpServer>();
+let oldMcpServer: typeof mcpServer;
 const refuse = process.env.FAKE_CODEX_REFUSE ?? "";
 let serverRequests = 0;
 const responseWaiters = new Map<string, (message: Record<string, any>) => void>();
@@ -63,6 +82,10 @@ function serverRequest(method: string, params: Record<string, unknown>): Promise
   const id = `srv-${++serverRequests}`;
   send({ id, method, params });
   return new Promise(resolve => responseWaiters.set(id, resolve));
+}
+function replayAsk(turn: Pick<FakeTurn, "id" | "threadId">) {
+  void serverRequest("item/tool/call", { threadId: turn.threadId, turnId: turn.id, tool: "ask_master", callId: "replayed-call",
+    arguments: { question: "Old question", wait_seconds: 30 } });
 }
 const startDelay = Number(process.env.FAKE_CODEX_START_DELAY ?? 800);
 const compactDelay = Number(process.env.FAKE_CODEX_COMPACT_DELAY ?? 0);
@@ -110,7 +133,7 @@ function send(message: Record<string, unknown>) {
 
 function complete(status: string, answer?: string) {
   if (!running) return;
-  const { id } = running;
+  const { id, threadId, body } = running;
   if (tokenSamples) {
     const first = { ...special.total };
     for (const field of tokenFields) first[field] -= special.last[field];
@@ -124,7 +147,8 @@ function complete(status: string, answer?: string) {
       item: { type: "agentMessage", phase: "final_answer", text: answer } } });
   }
   running = undefined;
-  send({ method: "turn/completed", params: { threadId: thread, turn: { id, status, items: [], error: null } } });
+  if (body.includes("loststart")) note("turn/completed", { threadId, turnId: id });
+  send({ method: "turn/completed", params: { threadId, turn: { id, status, items: [], error: null } } });
 }
 
 for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
@@ -151,40 +175,107 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     const count = ++threadStarts;
     mcpServer = params.config?.mcp_servers?.ticket ?? mcpServer;
     thread = count === 1 ? `thread-${run}` : `thread-${run}-${count}`;
+    threadMcpServers.set(thread, mcpServer);
     for (const [role, definition] of Object.entries(params.config?.agents ?? {})) {
       const { config_file } = definition as { config_file: string };
       note("agent/config", { role, toml: readFileSync(config_file, "utf8") });
     }
     for (const field of tokenFields) cumulative[field] = 0;
+    subscribed.add(thread);
     if (!params.ephemeral) appendFileSync(threads, thread + "\n");
     reply({ thread: { id: thread }, model: baseSlug, reasoningEffort: configuredEffort ?? "medium", modelProvider: "openai" });
   } else if (method === "thread/resume") {
+    if (resumeError === "timeout") continue;
     const known = existsSync(threads) && readFileSync(threads, "utf8").split("\n").includes(params.threadId);
     if (!known) fail(`no rollout found for thread id ${params.threadId}`);
     else {
-      thread = params.threadId;
-      reply({ thread: { id: thread }, model: baseSlug, reasoningEffort: configuredEffort ?? "medium", modelProvider: "openai" });
+      thread = resumed = params.threadId;
+      mcpServer = threadMcpServers.get(thread) ?? params.config?.mcp_servers?.ticket;
+      subscribed.add(thread);
+      const live = running?.threadId === thread ? running : undefined;
+      const active = resumeTurn === "status-only" || (live && resumeTurn !== "steer" && resumeTurn !== "tracked");
+      const turns = live && !params.excludeTurns && resumeTurn !== "status-only" && resumeTurn !== "tracked"
+        ? [{ id: live.id, status: active ? "inProgress" : "completed", items: [] }] : [];
+      if (replayTool && lastTurn?.threadId === thread) {
+        replay = lastTurn;
+        replayAsk(replay);
+      }
+      if (replayMcp && live) {
+        oldMcpServer = mcpServer;
+        await relayAsk("Old question during resume");
+      }
+      reply({ thread: { id: thread, turns, status: active ? { type: "active", activeFlags: [] } : { type: "idle" } },
+        model: baseSlug, reasoningEffort: configuredEffort ?? "medium", modelProvider: "openai" });
+      if (process.env.FAKE_CODEX_RESUME_CONTEXT && !params.excludeTurns) {
+        const snapshot = { method: "thread/tokenUsage/updated", params: { threadId: thread, turnId: "prior-turn",
+          tokenUsage: { last: { totalTokens: Number(process.env.FAKE_CODEX_RESUME_CONTEXT) }, modelContextWindow: 100_000 } } };
+        setTimeout(() => send(snapshot), 20);
+      }
       if (tokenSamples && !params.excludeTurns) {
         cumulative = { ...special.total };
         tokenUpdate("prior-turn", special.last, false);
       }
     }
   } else if (method === "thread/unsubscribe") {
+    subscribed.delete(params.threadId);
     if (thread === params.threadId) thread = "";
     reply({ status: "unsubscribed" });
   } else if (method === "turn/start") {
-    if (params.threadId !== thread) { fail("unknown thread"); continue; }
+    if (!subscribed.has(params.threadId)) { fail("unknown thread"); continue; }
+    thread = params.threadId;
+    if (lateTurn) {
+      const old = lateTurn;
+      lateTurn = undefined;
+      send({ method: "turn/started", params: { threadId: old.threadId, turn: { id: old.id, status: "inProgress", items: [] } } });
+      if (old.threadId === thread) running = old;
+    }
+    if (thread === resumed && resumeError === "start context") { fail("context length exceeded"); continue; }
+    if (running?.threadId === thread) {
+      if (replay?.id === running.id) replayAsk(replay);
+      reply({ turn: { id: running.id, status: "inProgress", items: [] } });
+      // A steer is delivered to the old turn. Its answer is never the follow-up's result.
+      const old = running;
+      setTimeout(() => { if (running === old) complete("completed", `Done ${old.ticket}`); }, 100);
+      continue;
+    }
     const text: string = params.input[0].text;
-    const assignment = /^Ticket ([^\n]+)\n\n([\s\S]*)$/.exec(text);
-    const ticket = assignment?.[1] ?? "chat";
-    const body = assignment?.[2] ?? (text + " quick");
+    const assignment = /^(?:Ticket ([^\n]+)|Follow-up ticket ([^\n]+) \(continues [^\n]+\):)\n\n([\s\S]*)$/.exec(text);
+    const ticket = assignment?.[1] ?? assignment?.[2] ?? "chat";
+    const body = assignment?.[3] ?? (text + " quick");
     if (body.includes("failstart")) { fail("turn/start refused: another turn is still active"); continue; }
-    const turn = { id: `turn-${++turns}-${run}`, ticket, body };
-    const begin = () => {
-      running = turn;
-      reply({ turn: { id: turn.id, status: "inProgress", items: [] } });
-      send({ method: "turn/started", params: { threadId: thread, turn: { id: turn.id, status: "inProgress", items: [] } } });
-      after(body);
+    const turn = { id: `turn-${++turns}-${run}`, threadId: thread, ticket, body };
+    const begin = async () => {
+      const started = { id: turn.id, status: "inProgress", items: [] };
+      const lostStart = body.includes("loststart");
+      if (lostStart && resumeTurn === "late") {
+        lateTurn = turn;
+        return;
+      }
+      running = lastTurn = turn;
+      const earlyMcp = body.includes("earlymcp");
+      const probeStart = replayMcp && body.includes("mcpask");
+      if (!lostStart && !body.includes("earlytool") && !earlyMcp && !probeStart) reply({ turn: started });
+      send({ method: "turn/started", params: { threadId: turn.threadId, turn: started } });
+      if (replay?.threadId === turn.threadId) replayAsk(replay);
+      if (probeStart) {
+        await relayAsk("Question before start confirmation");
+        reply({ turn: started });
+        if (resumeTurn === "unconfirmed" && thread !== resumed && oldMcpServer) {
+          await relayAsk("Old question after fresh start", oldMcpServer);
+        }
+      }
+      if (earlyMcp) {
+        const text = await relayAsk("Early question");
+        reply({ turn: started });
+        complete("completed", `Relay said: ${text}`);
+        return;
+      }
+      if (thread === resumed && resumeError === "turn context") {
+        failTurn("The model cannot process this request", "contextWindowExceeded");
+      } else {
+        after(body);
+      }
+      if (body.includes("earlytool")) setTimeout(() => reply({ turn: started }), 50);
     };
     if (body.includes("slowstart")) setTimeout(begin, startDelay);
     else begin();
@@ -194,12 +285,14 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     reply({ turnId: running.id });
     if (params.input[0].text.includes("finish")) complete("completed", `Finished after steer: ${params.input[0].text}`);
   } else if (method === "turn/interrupt") {
+    if (!running || params.turnId !== running.id || params.threadId !== running.threadId) { fail("no active turn"); continue; }
+    if (replayMcp && running.body.includes("loststart")) await relayAsk("Old question during interrupt");
+    if (resumeTurn === "unconfirmed" && running.body.includes("loststart")) { reply({}); continue; }
     if (running?.body.includes("racecomplete")) {
       complete("completed", `Done ${running.ticket}`);
       fail("no active turn to interrupt");
       continue;
     }
-    if (!running || params.turnId !== running.id || params.threadId !== thread) { fail("no active turn"); continue; }
     reply({});
     complete("interrupted");
   } else if (method === "thread/compact/start") {
@@ -288,12 +381,12 @@ async function tools(body: string, turn: { id: string; ticket: string }) {
 }
 
 /** The mcpask keyword: one ask_master call through the ask-relay MCP server, run here like Codex runs it. */
-async function relayAsk(turn: { id: string }) {
-  if (!mcpServer) return complete("completed", "Relay said: no MCP server configured");
-  const relay = Bun.spawn([mcpServer.command, ...mcpServer.args], { env: { PATH: process.env.PATH ?? "", ...mcpServer.env },
+async function relayAsk(question: string, server = mcpServer) {
+  if (!server) return "no MCP server configured";
+  const relay = Bun.spawn([server.command, ...server.args], { env: { PATH: process.env.PATH ?? "", ...server.env },
     stdin: "pipe", stdout: "pipe", stderr: "inherit" });
   relay.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
-    params: { name: "ask_master", arguments: { question: "Which database?", wait_seconds: 30 } } }) + "\n");
+    params: { name: "ask_master", arguments: { question, wait_seconds: 30 } } }) + "\n");
   relay.stdin.flush();
   let text = "";
   const decoder = new TextDecoder();
@@ -305,12 +398,18 @@ async function relayAsk(turn: { id: string }) {
   await relay.exited;
   const response = text ? JSON.parse(text.split("\n")[0]) : {};
   note("relay/response", response);
-  if (running?.id === turn.id) complete("completed", `Relay said: ${response.result?.content?.[0]?.text ?? JSON.stringify(response.error ?? null)}`);
+  return response.result?.content?.[0]?.text ?? JSON.stringify(response.error ?? null);
 }
 
 function after(body: string) {
-  if (running && (/\bask\b|\bask:|toolcall:|approval/.test(body))) void tools(body, running);
-  if (running && /\bmcpask\b/.test(body)) void relayAsk(running);
+  const callsTool = /\bask\b|\bask:|toolcall:|approval/.test(body);
+  if (running && callsTool) void tools(body, running);
+  if (running && /\bmcpask\b/.test(body)) {
+    const turn = running;
+    void relayAsk("Which database?").then(text => {
+      if (running === turn) complete("completed", `Relay said: ${text}`);
+    });
+  }
   if (/\bdetach\b/.test(body)) {
     Bun.spawnSync(["/bin/sh", "-c", `setsid sh -c 'echo $$ >> "$0"; exec sleep 120' "${log}.detached" </dev/null >/dev/null 2>&1 &`],
       { stdio: ["ignore", "ignore", "ignore"] });
@@ -346,5 +445,7 @@ function after(body: string) {
     send({ method: "account/rateLimits/updated", params: { rateLimits: {
       primary: { usedPercent: 77, windowDurationMins: 300, resetsAt: RESETS + 60 }, secondary: null, planType: null } } });
   }
-  if (body.includes("quick") || body.includes("big") || body.includes("ratelimit")) complete("completed", `Done ${running.ticket}`);
+  if (!callsTool && (body.includes("quick") || body.includes("big") || body.includes("ratelimit"))) {
+    complete("completed", `Done ${running.ticket}`);
+  }
 }
