@@ -158,7 +158,10 @@ type Ask = {
   closed: boolean;
 };
 type Job = { id: string; process?: ClaudeSession; stop: boolean; timedOut: boolean; ended?: SessionEnd; ask?: Ask;
-  /** Goal 19: the soft-timeout warning was sent (or tried) once. */
+  /** A due warning waits for a pending resume or its fallback. */
+  resuming?: boolean;
+  warningDue?: boolean;
+  /** The soft-timeout warning was sent or attempted once. */
   warned?: boolean;
   /** Goal 15: set while a failed resume is replaced by a fresh session; operator messages wait here for it. */
   switching?: string[] };
@@ -436,7 +439,8 @@ export class Worker {
   /** Sandbox off: the operator is told once per worker start (the first connection), not per reconnect. */
   private sandboxOffNoticeSent = false;
 
-  constructor(private options: Options, private env: Record<string, string | undefined> = process.env) {
+  constructor(private options: Options, private env: Record<string, string | undefined> = process.env,
+              private coordinator?: string) {
     this.billing = claudeBilling(env);
     this.usage = new ClaudeUsage(Date.now, options.quotaTtl, env);
     this.tokens = new TokenQueue({
@@ -704,8 +708,9 @@ export class Worker {
     process.onResult = (original => (result: TurnResult, line: Record<string, unknown>) => {
       original?.(result, line);
       const queued = typeof line.queued_turn_count === "number" ? line.queued_turn_count : 0;
-      // The turn before the queued soft warning: a success here is the ticket's final result, whatever the warning's turn does.
-      if (process.warnTurns !== undefined && process.accepting && process.results.length === process.warnTurns && !result.isError && process.finalCount === undefined) {
+      // Treat a trailing warning as advisory. A real message queued behind it still has a turn to run.
+      if (process.warnTurns !== undefined && process.userMessages === process.warnTurns + 1 && process.accepting
+          && process.results.length === process.warnTurns && !result.isError && process.finalCount === undefined) {
         process.completed = true;
         process.finalCount = process.results.length;
       }
@@ -780,13 +785,17 @@ export class Worker {
       session: resume,
       onInit: () => { if (!job.stop && !job.timedOut) this.recordSession(id, resume, true); },
     }) : undefined;
+    job.resuming = resumed !== undefined;
     process.send(cont === undefined ? body : resume !== undefined ? resumedPrompt(id, cont, body) : freshContinuePrompt(cont, body));
     const timer = setTimeout(() => {
       job.timedOut = true;
       job.ask?.bridge.endJob();
       void job.process?.stop(this.options.grace);
     }, this.options.timeout * 1000);
-    const warning = setTimeout(() => this.softWarn(job), softWarningAfter(this.options.timeout) * 1000);
+    const warning = setTimeout(() => {
+      job.warningDue = true;
+      this.softWarn(job);
+    }, softWarningAfter(this.options.timeout) * 1000);
     let exit;
     try {
       const failed = resumed && await resumed;
@@ -828,6 +837,8 @@ export class Worker {
             .catch(() => report(`Ticket ${id}: could not report that queued messages were discarded`));
         }
       }
+      job.resuming = false;
+      this.softWarn(job);
       exit = await process.exited;
     } finally { clearTimeout(timer); clearTimeout(warning); await process.cleanup(); await this.closeAsk(job); }
     if (!job.ended && (job.stop || job.timedOut)) {
@@ -936,12 +947,7 @@ export class Worker {
    * Never twice, never once the ticket is stopping, timed out, switching sessions or its turn has ended.
    */
   private softWarn(job: Job) {
-    if (job.warned || this.job !== job) return;
-    if (job.switching && !job.stop && !job.timedOut) {
-      // A failed resume is being replaced: warn the fresh session once it runs.
-      setTimeout(() => this.softWarn(job), 250);
-      return;
-    }
+    if (!job.warningDue || job.resuming || job.warned || this.job !== job) return;
     job.warned = true;
     const process = job.process;
     if (job.stop || job.timedOut || !process || process.completed || !process.accepting) {
@@ -970,7 +976,7 @@ export class Worker {
     report(`Chat session dropped: ${why}`);
   }
 
-  private async onMessage(body: string, ticket: string | undefined, messageId: string) {
+  private async onMessage(body: string, ticket: string | undefined, messageId: string, source: "Operator" | "Coordinator") {
     const job = this.job;
     if (job) {
       if (ticket && ticket !== job.id) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to deliver.`, ticket);
@@ -982,6 +988,7 @@ export class Worker {
       return this.reply(job.process?.send(body) ? `Message delivered to ticket ${job.id}'s session.`
         : `Ticket ${job.id} is finishing; message not delivered.`, job.id);
     }
+    if (source === "Coordinator") return this.reply(`Ticket ${ticket} is not running on this worker; nothing to deliver.`, ticket);
     if (this.stopping) return this.reply("This worker is stopping; message not delivered.", ticket);
     let chat = this.chat;
     if (!chat || !chat.process.accepting) {
@@ -1047,11 +1054,14 @@ export class Worker {
       if (!messageId || this.seenMessages.has(messageId)) return;
       this.seenMessages.add(messageId);
       if (this.seenMessages.size > 1024) this.seenMessages.delete(this.seenMessages.values().next().value!);
-      if (event.peer !== this.options.actor || event.sender !== "operator" || event.note === true || typeof event.body !== "string") return;
+      const source = event.sender === "operator" ? "Operator"
+        : this.coordinator && event.sender === this.coordinator ? "Coordinator" : undefined;
+      if (event.peer !== this.options.actor || !source || event.note === true || typeof event.body !== "string") return;
       const ticket = typeof event.ticket_id === "string" && ticketId.test(event.ticket_id) ? event.ticket_id : undefined;
-      const body = event.body;
-      report(`Operator message ${messageId}${ticket ? ` about ticket ${ticket}` : ""}`);
-      this.serialize(() => this.onMessage(body, ticket, messageId));
+      if (!ticket && (source === "Coordinator" || event.ticket_id != null)) return;
+      const body = source === "Coordinator" ? `Message from the coordinator about ticket ${ticket}:\n\n${event.body}` : event.body;
+      report(`${source} message ${messageId}${ticket ? ` about ticket ${ticket}` : ""}`);
+      this.serialize(() => this.onMessage(body, ticket, messageId, source));
       return;
     }
     if (event.worker !== this.options.actor || typeof event.id !== "string" || !ticketId.test(event.id) || this.pending.has(event.id)) return;
@@ -1066,6 +1076,9 @@ export class Worker {
   }
 
   private async connect(): Promise<void> {
+    // A worker can start while the broker is down. Retry discovery before accepting events.
+    this.coordinator ??= await checkWorkerRole(this.options, this.signal);
+    this.signal.throwIfAborted();
     const url = new URL("v1/events", this.options.broker);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     const socketPath = this.options.socket;
@@ -1208,7 +1221,10 @@ export class Worker {
       while (!this.signal.aborted && !this.ended) {
         const started = performance.now();
         try { await this.connect(); }
-        catch (error) { if (!this.signal.aborted) report(error instanceof Error ? error.message : "Broker disconnected"); }
+        catch (error) {
+          if (error instanceof CoordinatorRoleError) throw error;
+          if (!this.signal.aborted) report(error instanceof Error ? error.message : "Broker disconnected");
+        }
         if (performance.now() - started > 20000) delay = 1000;
         if (this.ended || this.signal.aborted) break;
         try { await sleep(delay, undefined, { signal: this.signal }); } catch { break; }
@@ -1227,28 +1243,41 @@ export class Worker {
   get signalled() { return this.signal; }
 }
 
+class CoordinatorRoleError extends Error {}
+
 /** Refuse to run as the coordinator (GET /v1/me); start anyway when the broker cannot be asked. */
-async function checkWorkerRole(options: Options) {
-  let coordinator = DEFAULT_COORDINATOR;
+async function checkWorkerRole(options: Options, signal?: AbortSignal) {
+  let coordinator: string | undefined;
   let role: unknown;
+  const timeout = AbortSignal.timeout(15000);
   try {
     const response = await fetch(new URL("v1/me", options.broker), {
       headers: { Authorization: "Bearer " + options.key, "X-Ticket-Actor": options.actor }, redirect: "error",
-      unix: options.socket, signal: AbortSignal.timeout(15000),
+      unix: options.socket, signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     if (response.ok) {
       const data: unknown = await response.json();
-      if (isObject(data) && typeof data.coordinator === "string") ({ coordinator, role } = data);
+      if (isObject(data)) {
+        role = data.role;
+        if (typeof data.coordinator === "string" && actorId.test(data.coordinator)) coordinator = data.coordinator;
+      }
     } else {
       await response.body?.cancel();
-      if (response.status !== 404) return report(`Could not check this worker's role (HTTP ${response.status}); starting anyway.`);
+      if (response.status !== 404) {
+        report(`Could not check this worker's role (HTTP ${response.status}); starting anyway.`);
+        return;
+      }
+      coordinator = DEFAULT_COORDINATOR;
     }
   } catch {
-    return report("Could not reach the broker to check this worker's role; starting anyway.");
+    signal?.throwIfAborted();
+    report("Could not reach the broker to check this worker's role; starting anyway.");
+    return;
   }
-  if (role === "coordinator" || options.actor === coordinator) {
-    throw new Error(`${options.actor} is the broker's coordinator; a Claude worker must run as a worker`);
+  if (role === "coordinator" || options.actor === (coordinator ?? DEFAULT_COORDINATOR)) {
+    throw new CoordinatorRoleError(`${options.actor} is the broker's coordinator; a Claude worker must run as a worker`);
   }
+  return coordinator;
 }
 
 if (import.meta.main) {
@@ -1269,8 +1298,8 @@ if (import.meta.main) {
         + "fix bwrap or its AppArmor profile (deploy/systemd/README.md), or run with TICKET_CLAUDE_SANDBOX=off.");
       process.exitCode = EXIT_SANDBOX_UNAVAILABLE;
     } else if (options) {
-      await checkWorkerRole(options);
-      const worker = new Worker(options);
+      const coordinator = await checkWorkerRole(options);
+      const worker = new Worker(options, process.env, coordinator);
       const stop = () => { void worker.shutdown(); };
       process.once("SIGINT", stop);
       process.once("SIGTERM", stop);

@@ -4,13 +4,14 @@
 // real bubblewrap sandbox (ts/claude-sandbox.ts) unless a test turns it off: the worker's preflight,
 // the bwrap argv, the allow-listed environment, canaries, and the off switch with its warnings.
 import { afterEach, describe, expect, test } from "bun:test";
-import { FILES_POLICY, SELF_REVIEW_POLICY } from "./worker-policy";
+import { FILES_POLICY } from "./worker-policy";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
 import { statSync } from "node:fs";
-import { ClaudeUsage, GENERATED_SETTINGS, type Totals, addTotals, agentsJson, claudeModels, classifyClaudeError, headlessArgs, validateClaudeExtraArgs,
+import { ClaudeUsage, GENERATED_SETTINGS, SELF_REVIEW_POLICY, TEST_BUDGET_POLICY, TICKET_INPUT_POLICY, type Totals, addTotals, agentsJson,
+  claudeModels, classifyClaudeError, headlessArgs, validateClaudeExtraArgs,
   prepareClaudeHome, rateLimitWindows, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
 import { CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, sandboxArgs, sessionEnvAllow } from "./claude-sandbox";
 import { CAPABILITIES, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askMcpConfig, askSessionName, sandboxReport, sessionCommand, sessionEnv,
@@ -494,7 +495,8 @@ while :; do sleep 1; done
     broker.assign("B", "m1", "model");
     await finished("m1");
     const args = logged("start")[0].args!;
-    expect(args[args.indexOf("--append-system-prompt") + 1]).toBe(`${SELF_REVIEW_POLICY} ${FILES_POLICY}`);
+    expect(args[args.indexOf("--append-system-prompt") + 1])
+      .toBe(`${TICKET_INPUT_POLICY} ${SELF_REVIEW_POLICY} ${FILES_POLICY} ${TEST_BUDGET_POLICY}`);
     expect(args.slice(args.indexOf("--model"), args.indexOf("--model") + 2)).toEqual(["--model", "sonnet"]);
     expect(args.slice(args.indexOf("--effort"), args.indexOf("--effort") + 2)).toEqual(["--effort", "high"]);
     expect(broker.modelConfigs.at(-1)!.body).toMatchObject({ applied_request_id: request_id, current: { model: "sonnet", effort: "high" } });

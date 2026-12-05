@@ -36,10 +36,11 @@ exec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-claude.ts")
       .filter((entry: Logged) => entry.event === event);
   };
   let stderr = "";
-  function start(timeout: string) {
+  function start(timeout: string, resumeInitSeconds?: string) {
     const env = { ...Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] =>
       entry[1] !== undefined && !entry[0].startsWith("TICKET_") && entry[0] !== "ANTHROPIC_API_KEY")),
-      HOME: dir, CLAUDE_CODE_OAUTH_TOKEN: "fake-oauth-token-value", TICKET_ACCOUNT: "claude@example.test" };
+      HOME: dir, CLAUDE_CODE_OAUTH_TOKEN: "fake-oauth-token-value", TICKET_ACCOUNT: "claude@example.test",
+      TICKET_CLAUDE_RESUME_INIT_SECONDS: resumeInitSeconds };
     const worker = Bun.spawn(["bun", "ts/claude-worker.ts", "--actor", "B", "--broker", broker.url, "--token-file", join(dir, "B.token"),
       "--cwd", dir, "--claude", claude, "--state-dir", join(dir, "state"), "--stop-grace", "1", "--no-sandbox", "--timeout", timeout],
       { cwd: root, stdout: "inherit", stderr: "pipe", env });
@@ -144,6 +145,35 @@ describe("soft timeout: the Claude worker", () => {
     broker.assign("B", "warnfail", "slow");
     expect(await finished("warnfail")).toMatchObject({ status: "done", result: "Done: slow" });
     expect(warnings(logged("received"))).toHaveLength(1);
+  }, 20000);
+
+  test("keeps real coordinator work queued after the warning", async () => {
+    const { broker, logged, start, finished } = setup({ FAKE_CLAUDE_SLOW_MS: "2600" });
+    broker.me = { json: { actor: "B", coordinator: "lead", role: "worker" } };
+    start("3");
+    await broker.connected();
+    broker.assign("B", "steered", "slow");
+    const deadline = performance.now() + 5000;
+    while (warnings(logged("received")).length === 0 && performance.now() < deadline) await Bun.sleep(15);
+    expect(warnings(logged("received"))).toHaveLength(1);
+    broker.message("B", "Verify the follow-up", { sender: "lead", ticket_id: "steered" });
+    await broker.call("reply", call => call.body.body === "Message delivered to ticket steered's session.");
+    expect(await finished("steered")).toMatchObject({ status: "done", result: expect.stringContaining(
+      "Done: Message from the coordinator about ticket steered:\n\nVerify the follow-up") });
+  }, 20000);
+
+  test("sends a due warning only to the fresh session when the resume fails", async () => {
+    const { broker, logged, start, finished } = setup({ FAKE_CLAUDE_RESUME: "noinit", FAKE_CLAUDE_SLOW_MS: "4500" });
+    start("5", "4");
+    await broker.connected();
+    broker.assign("B", "original", "quick");
+    const session = (await broker.call("set_session", call => call.body.id === "original")).body.session;
+    await finished("original");
+    broker.assign("B", "fallback", "slow", { continue: { of: "original", session, previous_status: "done", previous_result: "Done: quick" } });
+    expect(await finished("fallback")).toMatchObject({ status: "failed", continued: "fresh" });
+    const sessions = logged("start");
+    expect(sessions).toHaveLength(3);
+    expect(warnings(logged("received")).map(entry => entry.pid)).toEqual([sessions[2].pid]);
   }, 20000);
 
   test("main success, then a late error during cancel: done", async () => {

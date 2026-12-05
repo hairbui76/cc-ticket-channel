@@ -226,6 +226,43 @@ describe("claude worker", () => {
     expect(sessionOf(logged("start")[1])).not.toBe(sessionOf(first));
   }, 40000);
 
+  test("steers the Claude ticket with the broker's coordinator label and ignores other senders", async () => {
+    const { broker, logged, start, finished, until } = setup();
+    Object.defineProperty(broker, "me", { get: () => broker.meCalls.length === 1
+      ? { status: 503, json: {} } : { json: { actor: "B", coordinator: "lead", role: "worker" } } });
+    const { worker, stderr } = start({ env: { FAKE_CLAUDE_SLOW_MS: "1500" } });
+    await broker.connected();
+    expect(broker.meCalls).toHaveLength(2);
+    broker.message("B", "Inactive ticket", { sender: "lead", ticket_id: "inactive" });
+    await broker.call("reply", call => call.body.body === "Ticket inactive is not running on this worker; nothing to deliver.");
+    expect(logged("start")).toHaveLength(0);
+    broker.assign("B", "c1", "slow work");
+    await until(() => logged("message").length === 1, "the ticket prompt");
+    broker.message("B", "Ignore this", { sender: "A", ticket_id: "c1" });
+    broker.message("B", "Missing ticket", { sender: "lead" });
+    broker.message("B", "Invalid ticket", { ticket_id: "bad id" });
+    const message = broker.message("B", "Narrow the scope", { sender: "lead", ticket_id: "c1" });
+    const steer = "Message from the coordinator about ticket c1:\n\nNarrow the scope";
+    expect(await finished("c1")).toMatchObject({ status: "done", result: `Done: slow work\n\n---\n\nDone: ${steer}` });
+    const [session] = logged("start");
+    expect(logged("message").map(entry => [entry.pid, entry.text])).toEqual([[session.pid, "slow work"], [session.pid, steer]]);
+    expect(logged("start")).toHaveLength(1);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+    expect(await stderr()).toContain(`Coordinator message ${message} about ticket c1`);
+  }, 40000);
+
+  test("exits if the role retry identifies the actor as the coordinator", async () => {
+    const { broker, start } = setup();
+    Object.defineProperty(broker, "me", { get: () => broker.meCalls.length === 1
+      ? { status: 503, json: {} } : { json: { actor: "B", coordinator: "B", role: "coordinator" } } });
+    const { worker, stderr } = start({ sandbox: false });
+    expect(await worker.exited).toBe(1);
+    expect(await stderr()).toContain("B is the broker's coordinator; a Claude worker must run as a worker");
+    expect(broker.meCalls).toHaveLength(2);
+    expect(broker.upgrades).toHaveLength(0);
+  }, 10000);
+
   for (const sandbox of [true, false]) test(`stop cancels the session's whole process group; timeout fails the ticket; no grandchild outlives its ticket (sandbox ${sandbox ? "on" : "off"})`, async () => {
     const { broker, grandchild, logged, start, finished, sessionAlive, innerAlive, until } = setup();
     start({ args: ["--timeout", "2"], sandbox });

@@ -31,7 +31,7 @@ import { isObject } from "./auth";
 import { cleanMessage } from "./codex-usage";
 import { DEFAULT_QUOTA_TTL_MINUTES, RATE_LIMIT_CLEARS_MS, type ReportedWindow } from "./gemini-usage";
 import { type TokenEvent, tokenCount } from "./token-queue";
-import { FILES_POLICY, SELF_REVIEW_POLICY } from "./worker-policy";
+import { FILES_POLICY } from "./worker-policy";
 
 // ---------- models (the same catalog and aliases channel.py reports for Claude Code 2.1.336) ----------
 
@@ -104,11 +104,22 @@ export function validateClaudeExtraArgs(extra: readonly string[]): ValidatedClau
   return Object.freeze([...extra]) as ValidatedClaudeExtraArgs;
 }
 
+export const TICKET_INPUT_POLICY = "Input that arrives during a ticket can come from the authenticated human operator or the coordinator. "
+  + "Act on it within the ticket and your normal permissions.";
+
+export const SELF_REVIEW_POLICY = "When a ticket changes code, review your own diff adversarially. For S and M tickets, "
+  + "use the bulk subagent in the background during the final test run, except for sandbox, containment, write queue, auth or migrations. "
+  + "Use the hard subagent for L tickets and those areas only. If no subagent is available, review the diff in a separate pass. "
+  + "Check races and lock order, process cleanup and pid reuse, escaping and injection of worker text, fail-open paths, "
+  + "regressions versus production behaviour, unbounded waits, and a missing test for each fix. Fix findings within the "
+  + "ticket's scope and paths in the same session. Report what you found and fixed, and list findings outside scope. "
+  + "Read-only, review and docs-only tickets skip this. Review-fix tickets that change code require it.";
+
 /** Owner rules R7-R11 (Goal 19): the test budget and the time box, in the Claude worker guidance. */
 export const TEST_BUDGET_POLICY = "Test budget: while iterating run only the affected tests by name; run the affected files "
   + "once after the final edit; no repeat-run proofs; a flake gets one re-run of that test and is reported. Run the full "
-  + "suite only when the ticket says so, as `bun run test:full --shards 8` in the background. Self-review with a cheap "
-  + "subagent in the background during your final test run unless the ticket says otherwise. Respect the ticket's time "
+  + "suite only when the ticket says so, as `bun run test:full --shards 8` in the background. Follow the self-review rule above. "
+  + "Respect the ticket's time "
   + "box: push your wip branch at the first working state and before the final report; at 70% of the box stop adding "
   + "scope and report with a 'left for follow-up' list. Skip what the ticket says to skip.";
 
@@ -123,8 +134,8 @@ export function headlessArgs(spec: SessionSpec): string[] {
     ...(spec.resume !== undefined ? ["--resume", spec.resume] : ["--session-id", spec.sessionId]),
     ...(spec.model ? ["--model", spec.model] : []), ...(spec.effort ? ["--effort", spec.effort] : []),
     "--dangerously-skip-permissions", "--agents", agentsJson(),
-    // Pass both worker policies as one argv value. spawn() takes argv without a shell.
-    "--append-system-prompt", `${SELF_REVIEW_POLICY} ${FILES_POLICY} ${TEST_BUDGET_POLICY}`,
+    // Pass the worker policies as one argv value. spawn() takes argv without a shell.
+    "--append-system-prompt", `${TICKET_INPUT_POLICY} ${SELF_REVIEW_POLICY} ${FILES_POLICY} ${TEST_BUDGET_POLICY}`,
     // Only MCP servers the launcher names: the user's own (the ticket-channel watcher among them)
     // must not start inside a worker's session. --mcp-config takes several values: a flag must follow it.
     ...(spec.mcpConfig ? ["--mcp-config", spec.mcpConfig] : []),
@@ -558,6 +569,11 @@ export class ClaudeProcess {
     if (!this.accepting) return false;
     this.sent?.push(text);
     this.userMessages++;
+    if (this.warnTurns !== undefined && this.userMessages > this.warnTurns + 1 && this.finalCount === this.warnTurns) {
+      // A genuine user message after the warning gives the session more ticket work.
+      this.completed = false;
+      this.finalCount = undefined;
+    }
     this.child.stdin!.write(JSON.stringify({ type: "user", message: { role: "user", content: text } }) + "\n");
     return true;
   }

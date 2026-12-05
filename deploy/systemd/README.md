@@ -782,6 +782,38 @@ This follow-up changes only the Codex worker adapter.
 4. **Rollback.** Restore `~/ctc-runtime` to `ff39db1` on those VMs, run
    `bun install --frozen-lockfile`, and restart the Codex units while idle.
 
+## Goal 19 deploy
+
+1. **Stage the same approved commit everywhere.** Update the production checkout that serves the
+   broker and `~/ctc-runtime` on every worker VM and the master VM, including the runtime for
+   `master-codex`. Run `bun install --frozen-lockfile` in each updated checkout.
+2. **Restart the broker on the new build.** It adds the coordinator-only `message_ticket` operation
+   to direct tools and Code Mode. The release includes plugin 0.14.2. The database schema stays at 14
+   and there is no migration. Check `/api/info` and confirm that the configured coordinator is `master`.
+3. **Restart each adapter while its worker is idle.** Restart the `ticket-claude-worker@<actor>`,
+   `ticket-codex@<actor>` and `ticket-gemini@<actor>` user units on their VMs. Verify that each
+   restarted unit comes online. The adapters bring coordinator messages, timeout reporting and
+   R7–R11 guidance. The unit templates and launchers are unchanged. For an agy unit intentionally
+   stopped for its rest window, pick up the updated runtime on its agreed return date.
+4. **Update the coordinator to plugin 0.14.2.** Run `/plugin marketplace update cc-ticket-channel`,
+   update `ticket-channel@cc-ticket-channel`, confirm the installed version in `/plugin`, then
+   reconnect `plugin:ticket-channel:watcher` once through `/mcp`.
+5. **Post-check on one Claude worker and one Codex worker.** From master, assign a tiny ticket to each
+   worker asking it to wait for a coordinator message and return its exact marker, then finish.
+   Wait for the ticket to reach `running`. Send `message_ticket` with the ticket ID and a distinct
+   marker in `body`. In Code Mode, use `ticket.call("message_ticket", {ticket_id, body})`. Confirm
+   that the ticket finishes with the marker in the session's result and that the dashboard shows
+   the operator note. Acknowledge both tickets. Skip the agy post-check until it returns on 11 Dec.
+6. **Rollback.** Restore the production checkout and every `~/ctc-runtime` to `986a84f`, run
+   `bun install --frozen-lockfile`, restart the broker, and restart the same adapter units while idle.
+   Restore the coordinator plugin to the version at that revision (0.14.1) and reconnect its watcher.
+   The database stays on schema 14.
+
+**Codex timeout.** `ts/codex-worker.ts` defaults to 2700 seconds. The shipped
+`ticket-codex@.service` and `deploy/env.example` set neither `TICKET_TIMEOUT` nor `--timeout`.
+The launcher turns a nonempty `TICKET_TIMEOUT` from the actor's private environment file into
+`--timeout`. Check the installed file or any unit override if a worker should inherit 2700 seconds.
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every
