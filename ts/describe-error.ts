@@ -1,4 +1,4 @@
-// Copy of describeError from core.ts (g13-shutlog); core.ts keeps its own for now. No imports, so any module can use it.
+// One log line for a caught error (describeError). No imports, so any module can use it; ts/core.ts re-exports it.
 
 /**
  * One log line for a caught error: its class (the constructor's name: a RequestError subclass such

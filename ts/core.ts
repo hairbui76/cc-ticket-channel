@@ -4,6 +4,7 @@
 import type { ServerWebSocket } from "bun";
 import { Auth, Identity, RequestError, isObject, storableText } from "./auth";
 import { CodeEngine } from "./code-mode";
+import { describeError } from "./describe-error";
 import { SAMPLE_EVERY_MS, type Usage, type UsageReport } from "./usage";
 import { type Conflict, LEASE_LOCK, LeaseConflict, conflictsWith, leaseOf, leasesHeld, parsePaths, queueDepths, releaseLease, suggestion,
   writeLease } from "./leases";
@@ -57,6 +58,9 @@ export const RESET_RESULT = "Session reset by operator: the session that claimed
   + "Inspect the workspace before retrying.";
 const RELEASE_RESULT = "worker stopped (session released)";
 
+// The shared error line (ts/describe-error.ts); re-exported for ts/broker.ts and the tests.
+export { describeError };
+
 type EventRow = { id: string; worker: string; status: Status };
 export type Delivery = EventRow & { kind: "assigned" | "recover" | "result" };
 /** Worker.client and Conversation.client expose this client identifier. "mcp" marks recent stateless activity. */
@@ -65,27 +69,6 @@ export type ClientKind = "claude-channel" | "claude-worker" | "codex-worker" | "
 export type SessionKind = "channel" | "codex" | "gemini" | "claude" | "mcp";
 
 const autonomousClients = { "codex-worker": "codex", "gemini-worker": "gemini", "claude-worker": "claude" } as const;
-
-/**
- * One log line for a caught error: its class (the constructor's name: a RequestError subclass such
- * as WriteQueueClosed has name "Error"), a Postgres code when it has one, and its message on one
- * line, capped, with what could hold a secret redacted: the user info of a URL (a connection
- * string's password), key=value secrets, Bearer values and long token-like strings.
- */
-export function describeError(error: unknown): string {
-  if (!(error instanceof Error)) return "Unknown error";
-  const ctor = (error as { constructor?: { name?: unknown } }).constructor?.name;
-  const name = typeof ctor === "string" && ctor && ctor !== "Error" ? ctor : error.name || "Error";
-  const code = (error as { code?: unknown }).code;
-  const message = String(error.message ?? "")
-    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]*@/gi, "$1[redacted]@")
-    .replace(/\bBearer\s+[^\s,;)"']+/gi, "Bearer [redacted]")
-    .replace(/\b(password|passwd|pwd|token|secret|api[_-]?key|access[_-]?token|authorization)(\s*[=:]\s*)(?!Bearer \[redacted\])("[^"]*"|'[^']*'|[^\s,;&)]+)/gi, "$1$2[redacted]")
-    .replace(/\b[A-Za-z0-9+/_-]{32,}={0,2}/g, "[redacted]")
-    .replace(/\s+/g, " ").trim();
-  const text = message.length > 300 ? message.slice(0, 300) + "..." : message;
-  return `${name}${typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? ` ${code}` : ""}${text ? `: ${text}` : ""}`;
-}
 
 function autonomousKind(client: ClientKind | null | undefined) {
   return client && Object.hasOwn(autonomousClients, client)
