@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AFFINITY, checkAssignment, discover, ISOLATED, marked, parseJunit, parseOutput, RUNNER_START, shardEnv, split, startTicks, strippedTicketVars, TEST_INPUTS } from "./test-sharded";
+import { checkAssignment, discover, ISOLATED, marked, parseJunit, parseOutput, RUNNER_START, shardEnv, shardPython, split, startTicks, strippedTicketVars, TEST_INPUTS } from "./test-sharded";
 
 describe("discover", () => {
   test("finds every repo test file bun test runs (ts/ and scripts/), sorted", () => {
@@ -47,31 +47,6 @@ describe("discover", () => {
   });
 });
 
-describe("AFFINITY", () => {
-  test("every group names real files, gives a reason, and no file is in two groups or ISOLATED", () => {
-    const files = discover();
-    const seen = new Set<string>();
-    for (const group of AFFINITY) {
-      expect(group.reason.length).toBeGreaterThan(10);
-      for (const file of group.files) {
-        expect(files).toContain(file);
-        expect(seen.has(file)).toBe(false);
-        expect(ISOLATED.map(e => e.file)).not.toContain(file);
-        seen.add(file);
-      }
-    }
-  });
-
-  test("the real-preflight group lands in one shard at every shard count, with the rest balanced around it", () => {
-    const files = discover();
-    for (const shards of [1, 2, 4, 8, 64]) {
-      const bins = split(files, shards, {}, () => 1000);
-      checkAssignment(files, bins.map(bin => bin.files));
-      for (const group of AFFINITY) expect(bins.filter(bin => bin.files.some(file => group.files.includes(file))).length).toBe(1);
-    }
-  });
-});
-
 describe("split", () => {
   const size = (file: string) => ({ a: 1000, b: 2000, c: 3000, d: 4000, e: 5000 } as Record<string, number>)[file] ?? 0;
 
@@ -91,13 +66,6 @@ describe("split", () => {
   test("no record at all still splits, by size", () => {
     const bins = split(["a", "b", "c", "d"], 2, {}, size);
     expect(bins.map(bin => bin.files.sort())).toEqual([["a", "d"], ["b", "c"]]);
-  });
-
-  test("an affinity group is one unit with its summed weight", () => {
-    const bins = split(["a", "b", "c", "d", "e"], 2, { a: 10, b: 20, c: 30, d: 40, e: 50 }, size, [["a", "e"]]);
-    expect(bins.find(bin => bin.files.includes("a"))!.files).toContain("e");
-    expect(bins.map(bin => bin.weight).sort()).toEqual([70, 80]);
-    checkAssignment(["a", "b", "c", "d", "e"], bins.map(bin => bin.files));
   });
 
   test("more shards than files: one file per shard, no empty shard", () => {
@@ -187,15 +155,20 @@ describe("the runner", () => {
   const script = join(import.meta.dir, "test-sharded.ts");
 
   /** Run the runner with ts/ replaced by a fixture directory; resolves with output and exit code. */
-  function run(fixtures: Record<string, string>, args: string[], onStart?: (pid: number) => void) {
+  function run(fixtures: Record<string, string>, args: string[], onStart?: (pid: number) => void,
+               options: { venv?: string; env?: Record<string, string | undefined> } = {}) {
     const top = mkdtempSync(join(tmpdir(), "sharded-runner-"));
     mkdirSync(join(top, "ts"));
     mkdirSync(join(top, "scripts"));
     writeFileSync(join(top, "scripts", "test-sharded.ts"), readFileSync(script));
+    if (options.venv !== undefined) writeFileSync(join(top, "scripts", "test-venv.ts"), options.venv);
     for (const [name, body] of Object.entries(fixtures)) writeFileSync(join(top, "ts", name), body);
+    // No TICKET_PYTHON from the caller unless a test sets one: the venv step is under test.
+    const env = { ...process.env, TICKET_PYTHON: undefined, TICKET_PROBE_ME: "leak-value-7f3a", TICKET_REQUIRE_SANDBOX: "kept-1", TEST_FULL_SWEEP_GRACE_MS: "1000", ...options.env };
+    for (const [name, value] of Object.entries(env)) if (value === undefined) delete env[name];
     return new Promise<{ out: string; code: number | null; top: string }>(resolve => {
       const child = spawn(process.execPath, [join(top, "scripts", "test-sharded.ts"), ...args],
-        { cwd: top, env: { ...process.env, TICKET_PROBE_ME: "leak-value-7f3a", TICKET_REQUIRE_SANDBOX: "kept-1", TEST_FULL_SWEEP_GRACE_MS: "1000" }, stdio: ["ignore", "pipe", "pipe"] });
+        { cwd: top, env, stdio: ["ignore", "pipe", "pipe"] });
       let out = "";
       child.stdout.on("data", chunk => { out += chunk; });
       child.stderr.on("data", chunk => { out += chunk; });
@@ -221,6 +194,56 @@ test.skip("skipped ${n}", () => {});\n`;
     expect(out).toContain("test inputs passed through: TICKET_REQUIRE_SANDBOX");
     expect(out).toMatch(/total\s+3\s+3\s+3\s+0\s+0/);
     rmSync(top, { recursive: true, force: true });
+  }, 30_000);
+
+  /** A stub venv builder: counts its runs in <top>/venv-runs and prints a fake python path. */
+  const stubVenv = `import { appendFileSync } from "node:fs"; import { join } from "node:path";
+appendFileSync(join(import.meta.dir, "..", "venv-runs"), "run\\n"); console.log("building..."); console.log("/stub/venv/bin/python");\n`;
+  const seesPython = (n: number, python: string | undefined) => `import { test, expect } from "bun:test";
+test("python ${n}", () => { expect(process.env.TICKET_PYTHON).toBe(${JSON.stringify(python)}); });\n`;
+
+  test("without TICKET_PYTHON the venv is built once and its python reaches every shard", async () => {
+    const files = Object.fromEntries([1, 2, 3].map(n => [`p${n}.test.ts`, seesPython(n, "/stub/venv/bin/python")]));
+    const { out, code, top } = await run(files, ["--shards", "3"], undefined, { venv: stubVenv });
+    expect(code).toBe(0);
+    expect(out).toContain("3 test files: 3 shards");
+    expect(out).toContain("test venv built once for every shard: TICKET_PYTHON=/stub/venv/bin/python");
+    expect(readFileSync(join(top, "venv-runs"), "utf8")).toBe("run\n");
+    expect(out).toMatch(/total\s+3\s+3\s+0\s+0/);
+    rmSync(top, { recursive: true, force: true });
+  }, 30_000);
+
+  test("a TICKET_PYTHON of the caller wins (no build); with no builder the shards get none", async () => {
+    const given = await run({ "p1.test.ts": seesPython(1, "/given/python"), "p2.test.ts": seesPython(2, "/given/python") }, ["--shards", "2"], undefined,
+      { venv: stubVenv, env: { TICKET_PYTHON: "/given/python" } });
+    expect(given.code).toBe(0);
+    expect(existsSync(join(given.top, "venv-runs"))).toBe(false);
+    rmSync(given.top, { recursive: true, force: true });
+    const none = await run({ "p1.test.ts": seesPython(1, undefined), "p2.test.ts": seesPython(2, undefined) }, ["--shards", "2"]);
+    expect(none.code).toBe(0);
+    expect(none.out).not.toContain("test venv built");
+    rmSync(none.top, { recursive: true, force: true });
+  }, 30_000);
+
+  test("a failed venv build stops the run before any shard starts (exit 1)", async () => {
+    const { out, code, top } = await run({ "p1.test.ts": seesPython(1, undefined) }, [], undefined,
+      { venv: `console.error("uv: no network"); process.exit(3);\n` });
+    expect(code).toBe(1);
+    expect(out).toContain("building the test venv failed (exit 3): uv: no network");
+    expect(out).not.toMatch(/total\s+/);
+    rmSync(top, { recursive: true, force: true });
+  }, 30_000);
+
+  test("shardPython: no build when TICKET_PYTHON is set or the builder is missing; a hung build is killed at its timeout", () => {
+    expect(shardPython({ TICKET_PYTHON: "/p" }, "/nonexistent/test-venv.ts")).toEqual({ python: "/p", built: false });
+    expect(shardPython({}, "/nonexistent/test-venv.ts")).toEqual({ built: false });
+    const dir = mkdtempSync(join(tmpdir(), "sharded-venv-"));
+    try {
+      writeFileSync(join(dir, "hang.ts"), "setInterval(() => {}, 1000);\n");
+      const hung = shardPython({}, join(dir, "hang.ts"), 1000);
+      expect(hung.built).toBe(false);
+      expect(hung.error).toMatch(/^building the test venv failed \(.*(ETIMEDOUT|SIGKILL)/);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   }, 30_000);
 
   test("names a failing test with its shard and exits 1; a filter narrows the files", async () => {

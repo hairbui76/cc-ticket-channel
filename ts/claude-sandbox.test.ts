@@ -2,12 +2,12 @@ import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
-import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ASK_CANARY_PREFIX, CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, SESSION_GIT_CONFIG, STARTUP_DIRS, STARTUP_FILES, describeSandbox,
-  askMountDir, githubSshFiles, preflight, removeStaleAskCanaries, removeStaleCanaries, sandboxArgs, sandboxEnabled, sandboxLayout, selfCheck, sessionEnvAllow, type SandboxPaths,
+  askMountDir, githubSshFiles, preflight, removeStaleAskCanaries, removeStaleCanaries, STALE_CANARY_AGE_MS, sandboxArgs, sandboxEnabled, sandboxLayout, selfCheck, sessionEnvAllow, type SandboxPaths,
 } from "./claude-sandbox";
 import { AskBridge } from "./ask-bridge";
 import { ProcTree } from "./proc-tree";
@@ -670,6 +670,13 @@ const canChown = (() => {
   try { chownSync(probe, 65534, 65534); return true; } catch { return false; } finally { rmSync(probe, { force: true }); }
 })();
 
+/** Set the mtime of path itself (never a symlink's target) to ageMs before now. */
+function age(path: string, ageMs: number) {
+  const when = new Date(Date.now() - ageMs);
+  lutimesSync(path, when, when);
+}
+const OLD = STALE_CANARY_AGE_MS + 60_000;
+
 describe("stale canaries", () => {
   const uid = process.getuid!();
 
@@ -698,6 +705,8 @@ describe("stale canaries", () => {
     symlinkSync(join(fixture, `${name}-target-dir`), kept.dirLink);
     mkdirSync(kept.fullDir);
     writeFileSync(join(kept.fullDir, "inside"), "inside\n");
+    // Everything is old enough to sweep, so only name, type, owner and content decide.
+    for (const path of [...Object.values(stale), ...kept.similar, kept.link, kept.dirLink, kept.fullDir]) age(path, OLD);
     return { dir, target, stale, kept };
   }
 
@@ -712,6 +721,47 @@ describe("stale canaries", () => {
     expect(readFileSync(target, "utf8")).toBe("target\n");
     expect(existsSync(join(fixture, "stale-target-dir"))).toBe(true);
     expect(readFileSync(join(kept.fullDir, "inside"), "utf8")).toBe("inside\n");
+  });
+
+  test("leaves a fresh canary alone: it may be the live canary of a concurrent self-check", () => {
+    const dir = join(fixture, "stale-fresh");
+    mkdirSync(dir, { recursive: true });
+    const fresh = { file: join(dir, `${CANARY_PREFIX}1111111111111111-d`), emptyDir: join(dir, `${CANARY_PREFIX}2222222222222222-w`) };
+    const almost = join(dir, `${CANARY_PREFIX}3333333333333333-d`);
+    const old = join(dir, `${CANARY_PREFIX}4444444444444444-d`);
+    writeFileSync(fresh.file, "live\n", { mode: 0o600 });
+    mkdirSync(fresh.emptyDir);
+    writeFileSync(almost, "live\n", { mode: 0o600 });
+    age(almost, STALE_CANARY_AGE_MS - 60_000);
+    writeFileSync(old, "stale\n", { mode: 0o600 });
+    age(old, OLD);
+    expect(removeStaleCanaries([dir])).toEqual([old]);
+    for (const path of [...Object.values(fresh), almost]) expect(existsSync(path)).toBe(true);
+    expect(readFileSync(fresh.file, "utf8")).toBe("live\n");
+    // An mtime in the future (a clock that went back) is kept.
+    expect(removeStaleCanaries([dir], uid, Date.now() - OLD - 60_000)).toEqual([]);
+    // The age is measured against the given clock: ten minutes on, the fresh ones are stale too.
+    expect(removeStaleCanaries([dir], uid, Date.now() + STALE_CANARY_AGE_MS + 1000).sort()).toEqual([fresh.emptyDir, fresh.file, almost].sort());
+  });
+
+  test("never follows a symlink: its own mtime counts, and neither link nor target is removed", () => {
+    const dir = join(fixture, "stale-links");
+    mkdirSync(dir, { recursive: true });
+    // An old target behind a fresh link, and a fresh target (itself canary-named) behind an old link.
+    const oldTarget = join(fixture, "stale-links-old-target");
+    writeFileSync(oldTarget, "old target\n");
+    age(oldTarget, OLD);
+    const freshTarget = join(dir, `${CANARY_PREFIX}5555555555555555-d`);
+    writeFileSync(freshTarget, "fresh target\n");
+    const freshLink = join(dir, `${CANARY_PREFIX}fresh-link-f`);
+    const oldLink = join(dir, `${CANARY_PREFIX}old-link-f`);
+    symlinkSync(oldTarget, freshLink);
+    symlinkSync(freshTarget, oldLink);
+    age(oldLink, OLD);
+    expect(removeStaleCanaries([dir])).toEqual([]);
+    for (const link of [freshLink, oldLink]) expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(readFileSync(oldTarget, "utf8")).toBe("old target\n");
+    expect(readFileSync(freshTarget, "utf8")).toBe("fresh target\n");
   });
 
   test("removes a stale ask_master canary dir with its socket; leaves other names and dirs with other content", () => {
@@ -730,10 +780,45 @@ describe("stale canaries", () => {
     mkdirSync(session);
     const similar = join(askRoot, `${ASK_CANARY_PREFIX}xyz`);
     mkdirSync(similar);
+    for (const dir of [stale, withFile, session, similar]) age(dir, OLD);
     expect(removeStaleAskCanaries(askRoot)).toEqual([stale]);
     expect(existsSync(stale)).toBe(false);
     for (const dir of [withFile, session, similar]) expect(existsSync(dir)).toBe(true);
     expect(removeStaleAskCanaries(join(fixture, "stale-ask-missing"))).toEqual([]);
+  });
+
+  /** A Unix socket left in dir by a process that exited without unlinking it. */
+  const leftSocket = (dir: string) => expect(spawnSync("python3", ["-I", "-c", "import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])", join(dir, "s")]).status).toBe(0);
+
+  test("an ask_master canary dir is swept only when old: a fresh, 9-minute-old or future one is kept", () => {
+    const askRoot = join(fixture, "stale-ask-age");
+    mkdirSync(askRoot, { recursive: true });
+    const dirs = { fresh: "11111111", almost: "22222222", future: "33333333", old: "44444444" };
+    const path = (key: keyof typeof dirs) => join(askRoot, ASK_CANARY_PREFIX + dirs[key]);
+    for (const key of Object.keys(dirs) as (keyof typeof dirs)[]) { mkdirSync(path(key)); leftSocket(path(key)); }
+    age(path("almost"), STALE_CANARY_AGE_MS - 60_000);
+    age(path("future"), -OLD);
+    age(path("old"), OLD);
+    expect(removeStaleAskCanaries(askRoot)).toEqual([path("old")]);
+    for (const key of ["fresh", "almost", "future"] as const) { expect(existsSync(path(key))).toBe(true); expect(lstatSync(join(path(key), "s")).isSocket()).toBe(true); }
+    // Against a later clock the fresh ones are stale too.
+    expect(removeStaleAskCanaries(askRoot, uid, Date.now() + STALE_CANARY_AGE_MS + 1000).sort()).toEqual([path("almost"), path("fresh")].sort());
+    expect(existsSync(path("future"))).toBe(true);
+  });
+
+  test("an ask_master canary symlink is never followed, old or fresh", () => {
+    const askRoot = join(fixture, "stale-ask-links");
+    mkdirSync(askRoot, { recursive: true });
+    const target = join(fixture, "stale-ask-links-target");
+    mkdirSync(target);
+    leftSocket(target);
+    age(target, OLD);
+    const link = join(askRoot, `${ASK_CANARY_PREFIX}55555555`);
+    symlinkSync(target, link);
+    age(link, OLD);
+    expect(removeStaleAskCanaries(askRoot)).toEqual([]);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(target, "s")).isSocket()).toBe(true);
   });
 
   test("leaves canaries owned by another uid", () => {
@@ -754,13 +839,18 @@ describe("stale canaries", () => {
     const { home, claudeHome, cwd, paths } = fakeHome("stale-check");
     const dirs = [join(home, ".gnupg"), join(home, ".ssh"), home, cwd, claudeHome, join(home, ".local")];
     const stale = dirs.map(dir => join(dir, `${CANARY_PREFIX}0123456789abcdef-x`));
-    for (const path of stale) writeFileSync(path, "stale\n");
+    for (const path of stale) { writeFileSync(path, "stale\n"); age(path, OLD); }
     const similar = join(home, ".gnupg", ".sbx-canary-0123456789abcdef-x");
     writeFileSync(similar, "old prefix\n");
+    // A fresh canary of a concurrent self-check in the same dir: left alone.
+    const live = join(home, ".gnupg", `${CANARY_PREFIX}fedcba9876543210-x`);
+    writeFileSync(live, "live\n");
     const fake = fakeBwrap("stale-check", "exit 1");
     expect(selfCheck({ ...paths, bwrap: fake.path }).ok).toBe(false);
     for (const path of stale) expect(existsSync(path)).toBe(false);
     expect(existsSync(similar)).toBe(true);
+    expect(existsSync(live)).toBe(true);
+    rmSync(live);
     // The run's own canaries are new names, and they are gone too.
     expect(canaryPaths(fake.argv()).some(path => stale.includes(path))).toBe(false);
     expect(canariesUnder(home)).toEqual([]);

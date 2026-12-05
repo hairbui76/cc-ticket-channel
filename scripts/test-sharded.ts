@@ -7,6 +7,8 @@
 // scratch files never meet; every test database is already a fresh tc_test_<label>_<random> one
 // (ts/testing.ts), so shards never share a database either. Files in ISOLATED run alone after the
 // shards. The environment follows the integrations: TICKET_* stripped, TICKET_FABLE_PROBE_SECONDS=0.
+// Without TICKET_PYTHON the runner builds the test venv once (scripts/test-venv.ts, when present)
+// and passes its python to every shard as TICKET_PYTHON.
 //
 // Each shard runs in its own process group under `setpriv --pdeathsig KILL` (it dies with the
 // runner), with a timeout and a per-shard TEST_FULL_RUN marker in its environment, which every
@@ -15,7 +17,7 @@
 // group or the session): SIGTERM, then SIGKILL after a grace, to completion; closing a shard never
 // cancels a sweep. Shard logs stay in the run directory it prints. Exit status: 0 when every shard
 // passed, 1 otherwise, 2 for a usage error, 130 when interrupted.
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -36,22 +38,28 @@ const durationsFile = join(root, "scripts", "test-durations.json");
  */
 export const ISOLATED: { file: string; reason: string }[] = [];
 
+/** The test venv builder (scripts/test-venv.ts); it prints the venv's python. Optional. */
+const testVenvScript = join(root, "scripts", "test-venv.ts");
+/** Upper bound for building the venv (the builder bounds each of its two steps at 5 min). */
+const VENV_BUILD_TIMEOUT_MS = 11 * 60_000;
+
 /**
- * Files in one affinity group always go to the same shard (still in parallel with every other
- * shard; nothing is serialised or skipped).
+ * The TICKET_PYTHON every shard gets: the caller's when set; else the python the venv builder prints
+ * (one build for the whole run instead of one per shard); else none, when there is no builder. A
+ * failed build is an error, not a silent fallback.
  */
-export const AFFINITY: { files: string[]; reason: string }[] = [
-  {
-    files: ["ts/claude-sandbox.test.ts", "ts/claude-worker.test.ts", "ts/launchers.test.ts"],
-    // These run REAL Claude sandbox self-checks (launchers.test.ts through the staging check's real
-    // claude-worker). A self-check puts canaries in the machine's /tmp, /var/tmp, /dev/shm and
-    // /run/user/<uid>, which no TMPDIR redirects (ts/claude-sandbox.ts systemTmpDirs), and first
-    // deletes every same-uid canary it finds there (removeStaleCanaries), so two concurrent self-checks
-    // can delete each other's live canary and one fails closed. That production race is on master's
-    // hardening list (mtime guard, next Claude adapter change); until then they share a shard.
-    reason: "real Claude sandbox self-checks share the system temp dirs (removeStaleCanaries race)",
-  },
-];
+export function shardPython(base: NodeJS.ProcessEnv, script = testVenvScript, timeoutMs = VENV_BUILD_TIMEOUT_MS):
+    { python?: string; built: boolean; error?: string } {
+  if (base.TICKET_PYTHON) return { python: base.TICKET_PYTHON, built: false };
+  if (!existsSync(script)) return { built: false };
+  const run = spawnSync(process.execPath, [script], { cwd: root, encoding: "utf8", timeout: timeoutMs, stdio: ["ignore", "pipe", "pipe"], killSignal: "SIGKILL" });
+  const python = run.stdout?.trim().split("\n").pop()?.trim();
+  if (run.status !== 0 || !python) {
+    const why = run.error ? run.error.message : run.signal ? `killed by ${run.signal}` : `exit ${run.status}`;
+    return { built: false, error: `building the test venv failed (${why}): ${(run.stderr ?? "").trim().slice(-2000)}` };
+  }
+  return { python, built: true };
+}
 
 // Bun's test file patterns: *.test.*, *_test.*, *.spec.*, *_spec.* with bun's extensions.
 const TEST_FILE = /(\.|_)(test|spec)\.(ts|tsx|js|jsx|mts|cts|mjs|cjs)$/;
@@ -85,28 +93,17 @@ export function readDurations(path = durationsFile): Record<string, number> {
  * Greedy longest-first split: each file, heaviest first, goes to the lightest shard. A file with
  * no recorded duration weighs its size times the recorded ms per byte (1 ms per KB with no record).
  */
-export function split(files: string[], shards: number, durations: Record<string, number>, sizeOf: (file: string) => number,
-                      affinity: string[][] = AFFINITY.map(group => group.files)) {
+export function split(files: string[], shards: number, durations: Record<string, number>, sizeOf: (file: string) => number) {
   const known = files.filter(file => durations[file] !== undefined);
   const knownBytes = known.reduce((sum, file) => sum + sizeOf(file), 0);
   const knownMs = known.reduce((sum, file) => sum + durations[file], 0);
   const msPerByte = knownBytes > 0 && knownMs > 0 ? knownMs / knownBytes : 1 / 1024;
   const weight = (file: string) => durations[file] ?? sizeOf(file) * msPerByte;
-  // Units: each affinity group (its files present here) is one unit; every other file is its own.
-  const grouped = new Set<string>();
-  const units: string[][] = [];
-  for (const group of affinity) {
-    const present = group.filter(file => files.includes(file) && !grouped.has(file));
-    for (const file of present) grouped.add(file);
-    if (present.length) units.push(present);
-  }
-  for (const file of files) if (!grouped.has(file)) units.push([file]);
-  const unitWeight = (unit: string[]) => unit.reduce((sum, file) => sum + weight(file), 0);
-  const bins = Array.from({ length: Math.max(1, Math.min(shards, units.length)) }, () => ({ files: [] as string[], weight: 0 }));
-  for (const unit of units.sort((a, b) => unitWeight(b) - unitWeight(a) || a[0].localeCompare(b[0]))) {
+  const bins = Array.from({ length: Math.max(1, Math.min(shards, files.length)) }, () => ({ files: [] as string[], weight: 0 }));
+  for (const file of [...files].sort((a, b) => weight(b) - weight(a) || a.localeCompare(b))) {
     const bin = bins.reduce((best, bin) => bin.weight < best.weight ? bin : best);
-    bin.files.push(...unit);
-    bin.weight += unitWeight(unit);
+    bin.files.push(file);
+    bin.weight += weight(file);
   }
   return bins.filter(bin => bin.files.length > 0);
 }
@@ -249,7 +246,7 @@ function sweep(shard: Shard, graceMs = SWEEP_GRACE_MS): Promise<void> {
 }
 
 /** Run one group of files as `bun test`; resolves when it ends (or is killed after its timeout). */
-function runShard(shard: Shard, timeoutMs: number, stream: boolean): Promise<void> {
+function runShard(shard: Shard, timeoutMs: number, stream: boolean, base: NodeJS.ProcessEnv): Promise<void> {
   mkdirSync(join(shard.dir, "tmp"), { recursive: true });
   const out = createWriteStream(shard.log);
   // "./" makes each argument an exact path; a bare name is a substring filter in bun test.
@@ -259,7 +256,7 @@ function runShard(shard: Shard, timeoutMs: number, stream: boolean): Promise<voi
   const argv = existsSync(SETPRIV) ? [SETPRIV, "--pdeathsig", "KILL", "--", process.execPath, ...args] : [process.execPath, ...args];
   return new Promise(resolve => {
     const child = spawn(argv[0], argv.slice(1), {
-      cwd: root, env: shardEnv(process.env, join(shard.dir, "tmp"), shard.name, shard.mark),
+      cwd: root, env: shardEnv(base, join(shard.dir, "tmp"), shard.name, shard.mark),
       stdio: ["ignore", "pipe", "pipe"], detached: true,
     });
     shard.child = child;
@@ -337,17 +334,10 @@ async function main() {
   const isolatedFiles = ISOLATED.map(entry => entry.file).filter(file => files.includes(file));
   const unknownIsolated = ISOLATED.filter(entry => !all.includes(entry.file));
   if (unknownIsolated.length) { console.error("ISOLATED names missing files: " + unknownIsolated.map(e => e.file).join(", ")); return 2; }
-  // A renamed file must not silently leave its group (a tree with none of a group's files is fine).
-  const partial = AFFINITY.filter(group => group.files.some(file => all.includes(file)) && !group.files.every(file => all.includes(file)));
-  if (partial.length) { console.error("AFFINITY names missing files: " + partial.flatMap(g => g.files.filter(f => !all.includes(f))).join(", ")); return 2; }
   const sharded = files.filter(file => !isolatedFiles.includes(file));
   const durations = readDurations();
   const bins = sharded.length ? split(sharded, shardCount, durations, file => statSync(join(root, file)).size) : [];
   checkAssignment(files, [...bins.map(bin => bin.files), ...isolatedFiles.map(file => [file])]);
-  for (const group of AFFINITY) {
-    const holders = bins.filter(bin => bin.files.some(file => group.files.includes(file)));
-    if (holders.length > 1) throw new Error(`Affinity group split across shards: ${group.files.join(", ")}`);
-  }
 
   const runDir = mkdtempSync(join(tmpdir(), "test-full-"));
   const make = (name: string, group: string[]): Shard => ({
@@ -359,16 +349,16 @@ async function main() {
   const isolated = isolatedFiles.map((file, i) => make(`iso${i + 1}`, [file]));
   console.log(`${files.length} test files${positionals.length ? ` (of ${all.length}, filtered)` : ""}: `
     + `${shards.length} shards${isolated.length ? ` + ${isolated.length} isolated` : ""}; logs in ${runDir}`);
+  const venv = shardPython(process.env);
+  if (venv.error) { console.error(venv.error); return 1; }
+  if (venv.built) console.log(`  test venv built once for every shard: TICKET_PYTHON=${venv.python}`);
+  const base: NodeJS.ProcessEnv = venv.python ? { ...process.env, TICKET_PYTHON: venv.python } : process.env;
   const stripped = strippedTicketVars(process.env);
   if (stripped.length) console.log(`  not passed to the shards: ${stripped.join(", ")}`);
-  const kept = TEST_INPUTS.filter(name => process.env[name] !== undefined);
+  const kept = TEST_INPUTS.filter(name => base[name] !== undefined);
   if (kept.length) console.log(`  test inputs passed through: ${kept.join(", ")}`);
   for (const [i, shard] of shards.entries()) console.log(`  ${shard.name}: ${shard.files.length} files, ~${seconds(bins[i].weight)} expected`);
   for (const entry of ISOLATED.filter(e => isolatedFiles.includes(e.file))) console.log(`  isolated: ${entry.file} (${entry.reason})`);
-  for (const group of AFFINITY) {
-    const shard = shards.find(s => group.files.some(file => s.files.includes(file)));
-    if (shard) console.log(`  same shard (${shard.name}): ${group.files.filter(file => files.includes(file)).join(", ")}: ${group.reason}`);
-  }
 
   let interrupted = false;
   const everything = () => [...shards, ...isolated];
@@ -390,11 +380,11 @@ async function main() {
 
   const timeoutMs = timeoutMin * 60_000;
   const started = performance.now();
-  await Promise.all(shards.map(shard => runShard(shard, timeoutMs, values.stream)));
+  await Promise.all(shards.map(shard => runShard(shard, timeoutMs, values.stream, base)));
   // Sweeps started by a signal for shards that never ran (isolated ones) end here too.
   await Promise.all(everything().map(shard => shard.sweeping));
   const shardWall = performance.now() - started;
-  for (const shard of isolated) if (!interrupted) await runShard(shard, timeoutMs, values.stream);
+  for (const shard of isolated) if (!interrupted) await runShard(shard, timeoutMs, values.stream, base);
   await Promise.all(everything().map(shard => shard.sweeping));
   const totalWall = performance.now() - started;
 
