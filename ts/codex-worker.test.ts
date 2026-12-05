@@ -6,6 +6,8 @@ import { once } from "node:events";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { RequestError } from "./auth";
+import { MESSAGE_MAX, requiredText } from "./core";
 import { FakeBroker } from "./testing/fake-broker";
 import { STOP_TEXT, timeoutText } from "./ask-bridge";
 import { DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PIDNS_OPTIONS } from "./session-pidns";
@@ -56,11 +58,22 @@ function alive(pid: number, started: number): boolean {
   return stat !== undefined && stat.started === started && stat.state !== "Z";
 }
 
-function setup() {
+function setup(finalAnswer?: string) {
   const dir = mkdtempSync(join(tmpdir(), "ticket-codex-"));
   const broker = new FakeBroker();
   const codex = join(dir, "fake-codex");
-  writeFileSync(codex, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-codex.ts")}" "$@"\n`);
+  const fixture = join(import.meta.dir, "testing", "fake-codex.ts");
+  let appServer = fixture;
+  if (finalAnswer !== undefined) {
+    appServer = join(dir, "fake-codex.ts");
+    const source = readFileSync(fixture, "utf8");
+    const finalMessage = 'phase: "final_answer", text: answer';
+    if (!source.includes(finalMessage)) throw new Error("Fake Codex final message fixture changed");
+    writeFileSync(appServer, source
+      .replace('"./fake-token-frames"', JSON.stringify(join(import.meta.dir, "testing", "fake-token-frames.ts")))
+      .replace(finalMessage, () => `phase: "final_answer", text: ${JSON.stringify(finalAnswer)}`));
+  }
+  writeFileSync(codex, `#!/bin/sh\nexec "${process.execPath}" "${appServer}" "$@"\n`);
   chmodSync(codex, 0o700);
   writeFileSync(join(dir, "B.token"), "test-token-B\n");
   const log = join(dir, "codex.log");
@@ -91,6 +104,79 @@ function setup() {
   }
   return { dir, broker, log, requests, start, until };
 }
+
+describe("broker text validation", () => {
+  function validateText(tool: string, body: Record<string, unknown>) {
+    try {
+      if (tool === "finish_task") requiredText(body, "result", 12000);
+      if (tool === "reply") requiredText(body, "body", MESSAGE_MAX);
+    } catch (error) {
+      if (!(error instanceof RequestError)) throw error;
+      return { status: error.status, json: { error: error.message } };
+    }
+  }
+
+  async function finishResult(answer: string, expected: string) {
+    const { broker, start } = setup(answer);
+    broker.handler = validateText;
+    start();
+    await broker.connected();
+    broker.assign("B", "result", "quick");
+    const { body } = await broker.call("finish_task");
+    expect(broker.tickets.get("result")?.status).toBe("done");
+    expect(body.result).toBe(expected);
+  }
+
+  test("finishes a result containing NUL and lone surrogates", async () => {
+    await finishResult(" \0 a\uD800\0\uDC00z \0 ", "a\uFFFD\uFFFDz");
+  }, 30000);
+
+  test("preserves emoji at the code-point cap after removing NUL", async () => {
+    const atCap = "x".repeat(11999) + "😀";
+    await finishResult(atCap + "!", atCap);
+    await finishResult("\0" + atCap + "!", atCap);
+  }, 30000);
+
+  test("preserves the production bytes for clean text and its NUL-padded equivalent", async () => {
+    const clean = " \n Café e\u0301 😀\t\n line \r\n ";
+    const production = Array.from(clean.trim()).slice(0, 12000).join("");
+    await finishResult(clean, production);
+    await finishResult("\0" + clean + "\0", production);
+  }, 30000);
+
+  test("preserves trailing whitespace when NUL is beyond the production cap", async () => {
+    const accepted = "x".repeat(11998) + "\n ";
+    await finishResult(accepted + "\0", accepted);
+  }, 30000);
+
+  test("sanitizes and recaps a result when NUL is within the production cap", async () => {
+    const prefix = "x".repeat(11998);
+    await finishResult(prefix + "\0😀yz", prefix + "😀y");
+  }, 30000);
+
+  test("reports a fallback when removing NUL leaves an empty result", async () => {
+    await finishResult(" \0 ", "Done.");
+  }, 30000);
+
+  const replyAtCap = " " + "x".repeat(MESSAGE_MAX - 3) + "😀 ";
+  for (const [name, answer, expected] of [
+    ["sanitizes an idle reply", " \0 Hello\uD800 😀 ", "  Hello\uFFFD 😀 "],
+    ["reports a fallback for a reply emptied by sanitizing", " \0 ", "(no answer)"],
+    ["preserves a clean reply at the code-point cap", replyAtCap, replyAtCap],
+    ["caps an oversized reply by code points after sanitizing it", "\0" + replyAtCap + "!", replyAtCap],
+    ["reports a fallback for a blank capped reply", " ".repeat(MESSAGE_MAX) + "x", "(no answer)"],
+  ]) {
+    test(name, async () => {
+      const { broker, start } = setup(answer);
+      broker.handler = validateText;
+      start();
+      await broker.connected();
+      broker.message("B", "quick");
+      const { body } = await broker.call("reply");
+      expect(body.body).toBe(expected);
+    }, 30000);
+  }
+});
 
 describe("codex worker", () => {
   test("sends client and session headers on the WebSocket and every tool call", async () => {

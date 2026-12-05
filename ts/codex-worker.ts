@@ -121,6 +121,7 @@ type Options = {
 const SESSION_ID = randomUUID();
 const IDLE_CHAT_MS = 30 * 60_000;
 const CLEANUP_TIMEOUT_MS = 5000;
+const BROKER_TEXT_MAX = 12000;
 const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const modelRequestId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const MODEL_POLL_MS = 60_000;
@@ -134,6 +135,11 @@ type ModelConfigReport = {
   subagents: readonly SubagentModel[];
 };
 type RequestedModel = { selection: ModelSelection; requestId: string };
+
+function sanitizeResultText(text: string): string {
+  // Match lone surrogates before removing NUL, which could otherwise bring two of them together.
+  return text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", "");
+}
 
 /** The X-Ticket-Capabilities on the watcher's upgrade and on tool calls (not on usage or model reports). */
 export const CAPABILITIES = "usage-refresh, model-config, ticket-model, ask-master";
@@ -643,12 +649,20 @@ class Worker {
 
   private async reply(body: string, ticket?: string): Promise<void> {
     if (this.ended) return;
-    await this.operation("reply", ticket ? { body, ticket_id: ticket } : { body });
+    const capped = Array.from(sanitizeResultText(body)).slice(0, BROKER_TEXT_MAX).join("");
+    const text = capped.trim() ? capped : "(no answer)";
+    await this.operation("reply", ticket ? { body: text, ticket_id: ticket } : { body: text });
   }
 
   /** finish_task; ran: the model and effort the turn ran with (Goal 12), each sent when known. */
   private async finish(id: string, status: "done" | "failed", result: string, ran?: ModelSelection, continuation?: ContinuationReport) {
-    const payload = { id, status, result: Array.from(result.trim()).slice(0, 12000).join(""),
+    // Preserve the original payload when the broker would already accept it.
+    let text = Array.from(result.trim()).slice(0, BROKER_TEXT_MAX).join("");
+    if (!text.trim() || sanitizeResultText(text) !== text) {
+      text = Array.from(sanitizeResultText(result).trim()).slice(0, BROKER_TEXT_MAX).join("")
+        || (status === "done" ? "Done." : "Failed.");
+    }
+    const payload = { id, status, result: text,
       ...continuation, ...(ran?.model ? { model: ran.model } : {}), ...(ran?.effort ? { effort: ran.effort } : {}) };
     if (this.stopping) {
       if (!await this.cleanupPost("v1/tools/finish_task", payload)) return;
