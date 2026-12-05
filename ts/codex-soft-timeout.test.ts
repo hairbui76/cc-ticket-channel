@@ -94,6 +94,7 @@ test("logs a rejected warning and still interrupts at the hard timeout", async (
 
 test.each([
   { mode: "racecomplete", status: "done", result: "Done ticket" },
+  { mode: "racecomplete-exit", status: "done", result: "Done ticket" },
   { mode: "raceblocked", status: "failed", result: "BLOCKED: missing input" },
 ])("keeps the normal $mode result when the final answer beats the interrupt", async ({ mode, status, result }) => {
   await withSession(async ({ session, dir }) => {

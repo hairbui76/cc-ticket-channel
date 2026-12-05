@@ -120,14 +120,14 @@ const SOFT_TIMEOUT_WARNING = "MASTER: time is almost up (about 5 minutes left). 
 
 const DEVELOPER_INSTRUCTIONS = "Handle each broker ticket in the assigned workspace. "
   + "Answer idle operator chat as conversation. Keep changes scoped to the current ticket. If blocked or clarification is needed, "
-  + "start your final answer with BLOCKED: and explain why. Report changes and verification in your final answer. "
-  + "Input that arrives during a turn comes from the authenticated human operator: act on it within the ticket "
-  + "and your normal permissions. " + SELF_REVIEW_POLICY + " " + FILES_POLICY + "\n\n"
+  + "start your final answer with BLOCKED: and explain why. Report changes and verification in your final answer.\n\n"
   + "Test budget: while iterating run only the affected tests by name; run the affected files once after the final edit; "
   + "no repeat-run proofs; a flake gets one re-run of that test and is reported. Run the full suite only when the ticket says so, "
   + "as `bun run test:full --shards 8` in the background. Self-review with a cheap subagent in the background during your final test run "
   + "unless the ticket says otherwise. Respect the ticket's time box: push your wip branch at the first working state and before the final report; "
-  + "at 70% of the box stop adding scope and report with a 'left for follow-up' list. Skip what the ticket says to skip.";
+  + "at 70% of the box stop adding scope and report with a 'left for follow-up' list. Skip what the ticket says to skip.\n\n"
+  + "Input that arrives during a turn comes from the authenticated human operator: act on it within the ticket "
+  + "and your normal permissions. " + SELF_REVIEW_POLICY + " " + FILES_POLICY;
 /** Compact before the next ticket once the last request used this share of the context window. */
 const COMPACT_AT = 0.8;
 // The replay comes immediately after resume, but can arrive in a separate stdout read.
@@ -949,7 +949,13 @@ export class CodexSession {
         }
         try { await this.interrupt(); }
         catch (error) {
-          if (error instanceof AppServerExited) throw error;
+          if (error instanceof AppServerExited) {
+            const turn = this.turns.get(turnId);
+            // A confirmed reply survives disconnecting while the interrupt RPC is still pending.
+            if (!timedOut || ticket === null || turn?.completed?.status !== "completed" || !sanitizeResultText(turn.answer).trim()) {
+              throw error;
+            }
+          }
           if (timedOut) this.log(`Interrupt after timeout failed: ${error instanceof Error ? error.message : "request failed"}`);
           else if (!this.turns.get(turnId)?.completed) stop?.onInterruptError(error);
         }

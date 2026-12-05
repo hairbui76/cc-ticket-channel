@@ -13,6 +13,7 @@
 //   failstart   - turn/start returns a JSON-RPC error
 //   racecomplete - turn/interrupt completes the turn normally first, then fails as "no active turn"
 //   raceblocked  - same race with a BLOCKED: answer; raceempty completes without an answer
+//   racecomplete-exit - completes normally, then exits before answering turn/interrupt
 //   race-steer-error - completes the turn before rejecting the warning steer
 //   hangsteer   - turn/steer is never answered
 //   ratelimit   - sends a sparse account/rateLimits/updated (primary 77%, nothing else) and answers
@@ -303,7 +304,9 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     const race = /\brace(complete|blocked|empty)\b/.exec(running.body)?.[1];
     if (race) {
       const answer = race === "blocked" ? "BLOCKED: missing input" : race === "complete" ? `Done ${running.ticket}` : undefined;
+      const exits = running.body.includes("racecomplete-exit");
       complete("completed", answer);
+      if (exits) process.exit(3);
       fail("no active turn to interrupt");
       continue;
     }
