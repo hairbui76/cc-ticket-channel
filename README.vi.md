@@ -241,6 +241,8 @@ Mã thoát 3 (reset) và 4 (bị ghim chỗ khác) giữ nguyên.
 
 Khi giao việc sửa theo kết quả review hoặc sửa lỗi tích hợp, coordinator dùng `assign_task` để giao ticket tiếp theo cho cùng worker và đặt `continue_of` bằng ID ticket gốc. Ticket gốc phải ở trạng thái `done` hoặc `failed`.
 
+API của dashboard cũng nhận `continue_of` trong `POST /api/tickets` và kiểm tra theo cùng quy tắc với `assign_task`. Biểu mẫu trên dashboard không có trường này.
+
 Worker thử tiếp tục phiên đã lưu. Nếu không tiếp tục được, hoặc ticket gốc chạy trên worker khác, worker mở phiên mới và đính kèm kết quả lần trước làm ngữ cảnh. Chi tiết ticket trên dashboard hiển thị `Continues <id>: resumed` hoặc `Continues <id>: fresh (note)`. Xem [thiết kế Goal 15](docs/design/g15-continue-of.md).
 
 ## Khóa file (lease)
