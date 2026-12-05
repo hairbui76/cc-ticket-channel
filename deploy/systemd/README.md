@@ -395,30 +395,46 @@ empty), so there is nothing to copy and no `daemon-reload`. Do the steps in this
    - only if the data itself must go back, restore the `pg_dump -Fc` backup (it loses every ticket and
      event since the backup).
 
-## Goal 13 deploy order (DRAFT)
+## Goal 13 deploy order
 
-**Draft:** written from the Goal 13 branches before the integration; replace "the Goal 13 commit"
-with the integrated commit and re-check the lines marked *(check)* once it exists.
-
-Goal 13 changes the broker (the read pin, a bounded shutdown, notifier timing, Code Mode refusals)
-and one file the adapters spawn (`ts/ask-relay.ts`, the relay fix `fe21838`). It has **no migration**
-(`SELECT max(version) FROM schema_migrations` stays 13), **no plugin change** and **no unit change**
-(no `daemon-reload`). See [docs/design/g13-read-pin.md](../../docs/design/g13-read-pin.md) and
+Goal 13 changes the broker (the read pin, a bounded shutdown, notifier timing and redacted error
+lines, catchable Code Mode refusals), one file the adapters spawn (`ts/ask-relay.ts`: relay results
+are text only) and the plugin (**0.13.0**: only the `execute` description in `channel.py`). It has
+**no migration** (`SELECT max(version) FROM schema_migrations` stays 13) and **no unit change**:
+`git diff 4937c35 <commit> -- deploy/systemd/*.service deploy/bin` is empty, so there is nothing to
+copy and no `daemon-reload`. No dashboard file changed. See
+[docs/design/g13-read-pin.md](../../docs/design/g13-read-pin.md) and
 [docs/design/g13-notifier-edges.md](../../docs/design/g13-notifier-edges.md).
 
+**What restarts:** the broker only. Master reconnects its watcher after the plugin update. No adapter
+unit (`ticket-claude-worker@`, `ticket-codex@`, `ticket-gemini@`) needs a restart.
+
 1. **Broker.** Back up first (`pg_dump -Fc`). Deploy the broker at the Goal 13 commit and restart it,
-   keeping `--trusted-proxy 10.19.46.1`. The restart is the first with the bounded shutdown: begin
-   shutdown, drain (up to 20 s), the remaining connections, Telegram (up to 3 s), quiesce (up to 5 s),
-   then the pool. The worst case is about 30 s, inside systemd's 90 s default for the broker unit. Check:
+   keeping `--trusted-proxy 10.19.46.1`. The stop of the old (Goal 12) process is still Goal 12's
+   shutdown; the bounded shutdown applies from the next stop on: begin shutdown, drain (up to 20 s),
+   the remaining connections, Telegram (up to 3 s), quiesce (up to 5 s), then the pool. The worst case
+   is about 30 s, inside systemd's 90 s default for the broker unit (it sets no `TimeoutStopSec`).
+   Check:
    - `curl -s <broker>/api/info` answers, `write_queue` with `retries` 0;
-   - `SELECT max(version) FROM schema_migrations` returns 13, and the dashboard loads.
-2. **`~/ctc-runtime` on both worker VMs** (worker1 and worker2): update it to the same commit and run
+   - `SELECT max(version) FROM schema_migrations` returns 13, and the dashboard loads;
+   - the remote `/mcp` endpoint is part of the broker: its `initialize` now reports `serverInfo.version`
+     `0.13.0`.
+2. **Plugin 0.13.0 on master.** Master is the only Claude Code watcher. `channel.py` changed only in
+   the Code Mode `execute` description (a refused call throws a catchable error; only that call is
+   undone; an uncaught error rolls back the batch). Update the plugin (`/plugin marketplace update
+   cc-ticket-channel`, then update `ticket-channel@cc-ticket-channel`), then reconnect
+   `plugin:ticket-channel:watcher` with `/mcp`, or restart that session. `/plugin` shows 0.13.0. A
+   0.12.0 watcher also works with the Goal 13 broker (the behaviour is the broker's); it only shows
+   the old description.
+3. **`~/ctc-runtime` on both worker VMs** (worker1 and worker2): update it to the same commit and run
    `bun install --frozen-lockfile`. **No adapter unit needs a restart:**
-   - between 4937c35 and the Goal 13 branches no adapter code changed: the only file the adapters
-     run or spawn that changed is `ts/ask-relay.ts` (relay results are text only; its `TOOLS` list,
-     which `ticket-codex@` imports, is unchanged). Everything else is broker code (`core.ts`,
-     `broker.ts`, `notify.ts`, `code-mode.ts`, `write-queue.ts`, `oauth.ts`, `telegram.ts`,
-     `describe-error.ts`) or tests. *(check against the integrated commit: `git diff --stat 4937c35 <commit> -- ts/*worker*.ts ts/acp-client.ts ts/ask-bridge.ts ts/proc-tree.ts ts/claude-*.ts`)*
+   - between 4937c35 and the Goal 13 commit the only file the adapters run or spawn that changed is
+     `ts/ask-relay.ts` (relay results are text only; its `TOOLS` list, which `ticket-codex@` imports,
+     is unchanged). `git diff --stat 4937c35 <commit> -- 'ts/*worker*.ts' ts/acp-client.ts
+     ts/ask-bridge.ts ts/proc-tree.ts 'ts/claude-*.ts' deploy/bin` shows only
+     `ts/gemini-worker.test.ts`. Everything else is broker code (`core.ts`, `broker.ts`, `mcp.ts`,
+     `notify.ts`, `code-mode.ts`, `write-queue.ts`, `oauth.ts`, `telegram.ts`, `describe-error.ts`),
+     `channel.py` (step 2), tests or docs;
    - each ticket session starts its own relay from `~/ctc-runtime/ts/ask-relay.ts`, so the next
      session of a running `ticket-claude-worker@` (a fresh session per ticket) and of `ticket-gemini@`
      (agy, without `--reuse-session`) already uses the fixed relay;
@@ -428,24 +444,28 @@ and one file the adapters spawn (`ts/ask-relay.ts`, the relay fix `fe21838`). It
      want the fix at once: `systemctl --user restart ticket-gemini@<actor>` (or `ticket-codex@`);
    - the broker and the adapters still ship together as a commit: the runtime update keeps
      the files in step even though no unit restarts.
-3. **Post-checks.**
+4. **Post-checks.**
    - **ask_master shows the answer text:** from a **Claude** worker, a no-op ticket that asks master
      one short question (for example "Reply with the word ok") and quotes the answer it received. The
      result must quote `Answer from master (question N):` and the text, not only a question id.
      Before the fix the agent saw just `{question_id, answered}`;
-   - **A read during a full queue** (if testable; it needs the broker at `TICKET_WRITE_QUEUE_LIMIT`
-     1..999, so only on a throwaway broker, never production): restart a staging broker, fill its
-     queue with blocked writes, and check that `list_tasks` from a session the broker has not cached
-     still answers and a write gets 503. `ts/g13-read-pin.test.ts` covers this; skip it on production;
-   - **Code Mode, a caught 409:** from master, an `execute` that wraps a conflicting `assign_task`
-     (a worker already holding the paths) in `try`/`catch` and then makes another call. The first call's
-     error has `status` 409, only that call is undone, and `execute` returns the other call's result.
-     *(check: this needs the Code Mode core opt-in from `wip/g13-codemode-core` in the integrated commit)*;
+   - **A read during a full queue:** not on production (it needs a broker started with the tests-only
+     `TICKET_WRITE_QUEUE_LIMIT`, 1..999). `ts/g13-read-pin.test.ts` and the hammer test T8 cover it;
+   - **Code Mode, a caught 409:** from master with Code Mode (`TICKET_CODE_MODE=1`, or the remote
+     `/mcp` `execute` tool), one `execute` that wraps a conflicting `assign_task` (paths another worker
+     already holds) in `try`/`catch` and then makes another call (for example `reply`, or a second
+     `assign_task` with free paths). The caught error has `status` 409, the conflicting ticket does
+     not exist (`get_task` gives 404), and the other call's write is committed. Without the `try`, the
+     same batch fails with 409 and commits nothing;
    - **Shutdown log:** stop and start the broker once more (`systemctl --user restart` of the broker
      unit, or the system unit), and read the stop's log: it may contain lines ending
-     `skipped: the broker is shutting down`, and must contain **no** `presence failed Error` line.
-4. **Rollback.** Goal 12 (4937c35) runs as is: Goal 13 has no schema change. Deploy 4937c35 for the
-   broker and `~/ctc-runtime`, restart the broker; the adapter units need no restart either way.
+     `skipped: the broker is shutting down (...)`, and must contain **no** `presence failed` line and
+     no `PostgresError`.
+5. **Rollback.** Goal 12 (4937c35) runs as is: Goal 13 has no schema change (tested: the Goal 12
+   broker starts on a database the Goal 13 broker used). Deploy 4937c35 for the broker and
+   `~/ctc-runtime`, restart the broker; the adapter units need no restart either way. The plugin may
+   go back to 0.12.0; a 0.13.0 watcher also works, but its `execute` description then promises
+   catchable refusals that the Goal 12 broker does not have (any refusal rolls back the batch).
    Nothing to restore.
 
 ## Claude session sandbox (Goal 11 b)
@@ -637,7 +657,7 @@ copy all of them together with `requirements.txt`, then check:
 PLUGIN_DIR=/path/to/installed/ticket-channel   # the directory that holds .claude-plugin/plugin.json
 ls "$PLUGIN_DIR"/channel.py "$PLUGIN_DIR"/statusline.py "$PLUGIN_DIR"/oauth.py \
    "$PLUGIN_DIR"/quota_probe.py "$PLUGIN_DIR"/requirements.txt
-grep '"version"' "$PLUGIN_DIR"/.claude-plugin/plugin.json   # "0.11.0"
+grep '"version"' "$PLUGIN_DIR"/.claude-plugin/plugin.json   # "0.13.0"
 ```
 
 ## Prepare a VM

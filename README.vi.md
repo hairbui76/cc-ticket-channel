@@ -61,7 +61,9 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.12.0 cho bản này).
+**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.13.0 cho bản này).
+
+**Thay đổi trong 0.13.0.** Lỗi từ chối trong Code Mode bắt được: trong `execute`, một lần gọi bị broker từ chối (4xx) ném ra một Error có `status` và `message` mà script có thể bắt, và chỉ lần gọi đó bị hoàn tác; lỗi không được bắt vẫn hoàn tác toàn bộ batch (mô tả của `execute` ghi rõ điều này, xem [Code Mode](#code-mode)). Phát hành cùng read pin của broker (một thao tác đọc thuần từ session broker chưa ghi nhớ vẫn được trả lời khi hàng đợi ghi đầy) và kết quả relay `ask_master` chỉ còn văn bản (agent của worker giờ đọc được nội dung câu trả lời của master, không chỉ mã câu hỏi).
 
 **Thay đổi trong 0.12.0.** Mức model (tier) cho `assign_task` (`tier`, cùng `model` và `effort` tùy chọn); tool `set_worker_model` cho coordinator; câu hỏi của worker (`ask_master`) được đẩy tới coordinator và trả lời bằng `answer_question`; và bản sửa escape của channel: mọi giá trị mà thông báo lấy từ một sự kiện đều được đặt trong chuỗi JSON, với `<`, `>` và `&` viết thành escape JSON, nên không văn bản nào đóng được thẻ `<channel>` của Claude Code.
 

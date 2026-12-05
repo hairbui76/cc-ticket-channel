@@ -874,7 +874,7 @@ The launchers (`deploy/bin/`) need `TICKET_ACTOR`, `TICKET_BROKER`, `TICKET_TOKE
 
 The full reference is [docs/leases.md](../../leases.md). In short:
 - **Paths and leases:** `assign_task {id, worker, body, force?, paths?}` takes `paths`, 1..50 repo-relative globs (`*`, `**`, `?`; normalized; at most 200 characters before and after normalizing; case-sensitive). The ticket's lease is active while it is queued, running, or done/failed and not acknowledged.
-- **Conflicts:** an overlap with another actor's active lease is refused with 409 `{error: "paths leased by <actor> (<ticket>)", conflicts: [{actor, ticket, paths, status}], suggestion}`, from `/v1`, Code Mode (which rolls back the batch), `/mcp` (the tool error text, then the JSON) and the dashboard.
+- **Conflicts:** an overlap with another actor's active lease is refused with 409 `{error: "paths leased by <actor> (<ticket>)", conflicts: [{actor, ticket, paths, status}], suggestion}`, from `/v1`, Code Mode (since Goal 13 the call throws a catchable `TicketError` with `status` 409 and the message; only that call is undone, and the batch rolls back only when the script does not catch it), `/mcp` (the tool error text, then the JSON) and the dashboard.
 - **Allowed anyway:** the holder may take overlapping paths (a follow-up). `force: true` assigns and writes `lease_forced {ticket, worker, conflicts}`.
 - **Retries:** a retry keeps or refreshes the lease. An acknowledged ticket's retry gets no check and no lease.
 - **New coordinator tool `release_lease {id}`** (`/v1`, `/mcp`, Code Mode, channel.py): returns `{id, released, lease}` and writes `lease_released {ticket, worker, reason}`. `ack_result` also ends the lease (reason `acked`).

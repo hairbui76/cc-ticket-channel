@@ -61,7 +61,9 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.12.0 for this release).
+**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.13.0 for this release).
+
+**Changes in 0.13.0.** Code Mode refusals are catchable: in `execute`, a call the broker refuses (4xx) throws an Error with `status` and `message` that the script may catch, and only that call is undone; an uncaught error still rolls back the batch (the `execute` description says so, see [Code Mode](#code-mode)). Released with the broker's read pin (a pure read from a session the broker has not cached answers while the write queue is full) and text-only `ask_master` relay results (a worker's agent now reads master's answer text, not only a question id).
 
 **Changes in 0.12.0.** Model tiers on `assign_task` (`tier`, plus an optional `model` and `effort`); `set_worker_model` for the coordinator; worker questions (`ask_master`) pushed to the coordinator, answered with `answer_question`; and the channel escaping fix: every value a notification takes from an event is quoted with `<`, `>` and `&` written as JSON escapes, so no text can close Claude Code's `<channel>` wrapper.
 
