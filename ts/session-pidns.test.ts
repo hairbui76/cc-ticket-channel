@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -162,6 +162,50 @@ test("the preflight never signals a pid or group named on the wrapper's stdout",
     victim.kill("SIGKILL");
     await victim.exited;
   }
+});
+
+test.skipIf(!hasBwrap)("the preflight fails (exit 5) when reading the wrapper's stdout fails: a read error is not a clean EOF", async () => {
+  // The real wrapper, but its stdout errors right after the canary's readiness: without the error check the
+  // early "EOF" would pass as the namespace having taken the canary down.
+  const real = Bun.spawn;
+  const failing = (source: ReadableStream<Uint8Array>) => {
+    const reader = source.getReader();
+    let seen = "";
+    return new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (seen.includes(CANARY_READY)) {
+          controller.error(new Error("EIO: simulated read error"));
+          await reader.cancel().catch(() => {});
+          return;
+        }
+        const { value, done } = await reader.read();
+        if (done) return controller.close();
+        seen += new TextDecoder().decode(value);
+        controller.enqueue(value);
+      },
+      cancel: reason => reader.cancel(reason),
+    });
+  };
+  const spawn = spyOn(Bun, "spawn").mockImplementation(((...args: Parameters<typeof Bun.spawn>) => {
+    const proc = (real as (...a: Parameters<typeof Bun.spawn>) => ReturnType<typeof Bun.spawn>)(...args);
+    const stdout = failing(proc.stdout as ReadableStream<Uint8Array>);
+    return new Proxy(proc, { get(target, key) {
+      if (key === "stdout") return stdout;
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+  }) as typeof Bun.spawn);
+  try {
+    const check = await preflightContainment({ eofMs: 500, timeoutMs: 5000 });
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(check).toEqual({ ok: false, reason: expect.stringContaining("cannot read the containment check's output: EIO: simulated read error") });
+    if (!check.ok) expect(check.reason).toContain("TICKET_SESSION_CONTAINMENT=off");
+  } finally {
+    spawn.mockRestore();
+  }
+  // Control: the same wrapper passes without the injected error.
+  expect(await preflightContainment()).toEqual({ ok: true });
+  await until(() => canaries().length === 0, 2000, "the probe to stop");
 });
 
 test("the preflight times out a wrapper that never finishes", async () => {

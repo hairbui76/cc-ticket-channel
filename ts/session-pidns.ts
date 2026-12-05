@@ -138,7 +138,8 @@ function ownPidNamespace(): string | undefined {
  * namespace (its pid is a small namespace pid, not the spawned process's, and its /proc/self/ns/pid differs
  * from the worker's), a canary detached with setsid inside it reports readiness, and the canary is gone
  * within eofMs of the wrapper's exit. Otherwise the reason names the cause (missing setpriv or bwrap, bwrap
- * error with its first stderr line, timeout, setsid failure, no new pid namespace, surviving canary); the
+ * error with its first stderr line, timeout, setsid failure, no new pid namespace, surviving canary, an
+ * error reading the wrapper's stdout, which is never taken for the clean EOF that proves the canary gone); the
  * worker then exits EXIT_SANDBOX_UNAVAILABLE. On failure only the spawned process is killed; a canary left
  * outside a namespace ends by itself when the pipe closes.
  */
@@ -165,6 +166,9 @@ export async function preflightContainment(options: PreflightOptions = {}): Prom
   const reader = proc.stdout.getReader();
   let out = "";
   let eof = false;
+  /** Why reading the wrapper's stdout failed (an error, not a clean EOF); the check then fails. */
+  let readError: string | undefined;
+  let closing = false;
   let wake: (() => void) | undefined;
   const changed = () => new Promise<void>(resolve => { wake = resolve; });
   const stdout = (async () => {
@@ -176,10 +180,14 @@ export async function preflightContainment(options: PreflightOptions = {}): Prom
         out += decoder.decode(value, { stream: true });
         wake?.();
       }
-    } catch { /* cancelled */ }
+    } catch (error) {
+      // Our own cancel (the check is over) is not a failure; any other error proves nothing about the canary.
+      if (!closing) readError = error instanceof Error ? error.message : String(error);
+    }
     eof = true;
     wake?.();
   })();
+  const unreadable = () => ({ ok: false as const, reason: `cannot read the containment check's output: ${firstLine(readError ?? "")} (${fix})` });
   const stderr = new Response(proc.stderr).text().catch(() => "");
   const lines = () => out.split("\n");
   const kill = async () => {
@@ -198,6 +206,10 @@ export async function preflightContainment(options: PreflightOptions = {}): Prom
         return { ok: false, reason: `the containment check timed out: the canary did not start inside ${bwrap} (${fix})` };
       }
       await Promise.race([changed(), proc.exited, timeout(left)]);
+    }
+    if (readError !== undefined) {
+      await kill();
+      return unreadable();
     }
     if (!lines().includes(CANARY_READY)) {
       if (lines().some(l => l.startsWith("setsid-failed:"))) {
@@ -235,9 +247,12 @@ export async function preflightContainment(options: PreflightOptions = {}): Prom
     if (await Promise.race([stdout, timeout(options.eofMs ?? 2000)]) === "timeout") {
       return { ok: false, reason: `a process detached inside ${bwrap} outlived it: no working pid namespace (${fix})` };
     }
+    // The pipe ended: only a clean EOF shows that the canary is gone.
+    if (readError !== undefined) return unreadable();
     return { ok: true };
   } finally {
     // Close the pipe: a canary that outlived the check gets SIGPIPE at its next dot and ends by itself.
+    closing = true;
     await reader.cancel().catch(() => {});
   }
 }
