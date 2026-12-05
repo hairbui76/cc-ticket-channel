@@ -680,7 +680,7 @@ function readOnlyDirs(layout: SandboxLayout): string[] {
 export const STALE_CANARY_AGE_MS = 10 * 60 * 1000;
 
 /**
- * Delete the canaries an earlier self-check left behind (a worker killed mid-check). In each dir it
+ * Delete the canaries, at least 10 minutes old, that an earlier self-check left behind (a worker killed mid-check). In each dir it
  * reads the entry NAMES only and keeps those that start with CANARY_PREFIX; of those it lstats each
  * (never following a symlink) and removes only a regular file or an empty directory owned by uid
  * whose mtime is at least STALE_CANARY_AGE_MS before now: a fresh one may be the live canary of a

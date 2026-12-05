@@ -738,6 +738,8 @@ describe("stale canaries", () => {
     expect(removeStaleCanaries([dir])).toEqual([old]);
     for (const path of [...Object.values(fresh), almost]) expect(existsSync(path)).toBe(true);
     expect(readFileSync(fresh.file, "utf8")).toBe("live\n");
+    // An mtime in the future (a clock that went back) is kept.
+    expect(removeStaleCanaries([dir], uid, Date.now() - OLD - 60_000)).toEqual([]);
     // The age is measured against the given clock: ten minutes on, the fresh ones are stale too.
     expect(removeStaleCanaries([dir], uid, Date.now() + STALE_CANARY_AGE_MS + 1000).sort()).toEqual([fresh.emptyDir, fresh.file, almost].sort());
   });
