@@ -274,10 +274,13 @@ def notification_params(event, actor, code_mode):
             return None
         note = event.get("note") is True
         about = f" about ticket {quoted(ticket)}" if ticket else ""
-        # Goal 19: message_ticket's chat comes from the coordinator, not the operator.
-        source = "Operator" if sender == "operator" else f"Coordinator {quoted(sender)}"
+        # Goal 19: message_ticket's chat comes from the coordinator, not the operator; it steers the running
+        # ticket (a reply would go to the operator, not to the coordinator).
+        operator = sender == "operator"
+        source = "Operator" if operator else f"Coordinator {quoted(sender)}"
         content = f"{source} note: {quoted(body)}" if note else \
-            f"{source} message{about}: {quoted(body)} \u2014 answer with the reply tool"
+            f"{source} message{about}: {quoted(body)} \u2014 " + (
+                "answer with the reply tool" if operator else "act on it within the ticket scope")
         # Channel meta values are attributes, so they are sent as strings.
         meta = {"event": "message", "message_id": str(message_id), "sender": sender, "note": "true" if note else "false"}
         if ticket:

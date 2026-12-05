@@ -1007,7 +1007,8 @@ holds no pool connection.
 - **`message_ticket {ticket_id, body}`** (coordinator only, direct tool, `/v1/tools/message_ticket`, Code Mode): steer a
   running ticket, for trims and time warnings. It takes operator chat's path: a `chat` message in the
   ticket's worker's conversation (`peer` the worker, `sender` the coordinator, `ticket_id` the ticket),
-  pushed to the worker's watcher and recorded as delivered like any operator message, with a `message`
+  pushed to the worker's watcher and recorded as delivered like any operator message (an undelivered one
+  replays on the worker's next connect, as operator chat does), with a `message`
   event (actor and `sender` the coordinator). A `note` in the coordinator's own conversation
   (`<coordinator> messaged <worker> on <ticket>: <body>`, sender and peer the coordinator, stored as delivered, a
   `note` event) shows the operator what was sent; the dashboard counts it as unread and the notifier's
@@ -1015,6 +1016,7 @@ holds no pool connection.
   finished or cancelled ticket is refused with 409, an unknown one with 404, a worker caller with 403 (in
   Code Mode it is not a worker operation: 400). The lease lock, then the ticket's row lock, hold the
   ticket running until the message is stored.
-- **Adapters.** The Claude channel (`channel.py`) labels such a message `Coordinator "<id>" message`. The headless
+- **Adapters.** The Claude channel (`channel.py`) labels such a message `Coordinator "<id>" message ... act on it within the ticket scope` (no reply prompt: a
+  reply reaches the operator, not the coordinator). The headless
   adapters (`ts/claude-worker.ts`, `ts/codex-worker.ts`, `ts/gemini-worker.ts`) act only on `sender` `"operator"`
   and so drop it until they accept the coordinator's sender too (Goal 19 integration).

@@ -146,6 +146,30 @@ describe("message_ticket", () => {
     await broker.dispatch({ actor: "C" }, "finish_task", { id, status: "done", result: "ok" }, sessions.C);
   });
 
+  test("a worker that is not connected gets the message on its reconnect replay, once", async () => {
+    const id = await running("C");
+    broker.connected.delete("C");
+    const result = await steer({ ticket_id: id, body: "while you were away" });
+    const [stored] = await sql`SELECT delivered_at FROM messages WHERE id=${result.id}`;
+    expect(stored.delivered_at).toBeNull();
+    const ws = fakeSocket("C", sessions.C, "codex-worker");
+    ws.data.replaying = true;
+    await broker.opened(ws as any);
+    sockets.C = ws;
+    expect(messages(ws).map(m => [m.message_id, m.sender, m.body])).toEqual([[result.id, "A", "while you were away"]]);
+    await broker.settle();
+    const [after] = await sql`SELECT delivered_at FROM messages WHERE id=${result.id}`;
+    expect(after.delivered_at).not.toBeNull();
+    // The coordinator's own note is never replayed to it.
+    broker.connected.delete("A");
+    const coordinator = fakeSocket("A", sessions.A, "claude-channel");
+    coordinator.data.replaying = true;
+    await broker.opened(coordinator as any);
+    sockets.A = coordinator;
+    expect(messages(coordinator).filter(m => m.ticket_id === id)).toEqual([]);
+    await broker.dispatch({ actor: "C" }, "finish_task", { id, status: "done", result: "ok" }, sessions.C);
+  });
+
   test("runs from a Code Mode batch", async () => {
     const id = await running("B");
     const before = messages(sockets.B).length;

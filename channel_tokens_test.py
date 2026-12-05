@@ -363,5 +363,5 @@ def test_goal19_message_ticket_and_owner_rules():
     assert notification_params({**event, "sender": "operator"}, "B", False)["content"].startswith(
         'Operator message about ticket "t1": "trim it"')
     steer = notification_params({**event, "sender": "master"}, "B", False)
-    assert steer["content"].startswith('Coordinator "master" message about ticket "t1": "trim it"')
+    assert steer["content"] == 'Coordinator "master" message about ticket "t1": "trim it" \u2014 act on it within the ticket scope'
     assert steer["meta"]["sender"] == "master"

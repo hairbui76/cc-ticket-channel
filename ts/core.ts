@@ -2443,7 +2443,7 @@ export class Broker {
     let finished = false;
     try {
       await online;
-      // Ticket replays first, then pending operator messages oldest first, then live pushes that
+      // Ticket replays first, then pending operator (and coordinator) messages oldest first, then live pushes that
       // arrived meanwhile (minus any the replay already covered).
       const replayed = new Set<string>();
       const rows: EventRow[] = actor === this.auth.coordinator
@@ -2454,8 +2454,10 @@ export class Broker {
         replayed.add(`${event.id}:${event.kind}`);
         if (!open() || !this.send(ws, event)) return;
       }
-      const pending = await this.sql`SELECT * FROM messages WHERE peer=${actor} AND sender='operator'
-        AND delivered_at IS NULL ORDER BY id`;
+      // Goal 19: the coordinator's message_ticket chat to a worker replays like operator chat.
+      const coordinator = this.auth.coordinator;
+      const pending = await this.sql`SELECT * FROM messages WHERE peer=${actor}
+        AND (sender='operator' OR (sender=${coordinator} AND peer<>${coordinator})) AND delivered_at IS NULL ORDER BY id`;
       for (const row of pending) {
         if (!open()) return;
         const message = messageRow(row);
