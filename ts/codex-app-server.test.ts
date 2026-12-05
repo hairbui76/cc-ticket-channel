@@ -1,7 +1,7 @@
 // CodexSession against the fake App Server: Goal 12 dynamic tools (ask_master) with the MCP fallback, and the
 // per-ticket model selection from a claim's run.
 import { afterEach, describe, expect, test } from "bun:test";
-import { FILES_POLICY, SELF_REVIEW_POLICY } from "./worker-policy";
+import { FILES_POLICY } from "./worker-policy";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -178,7 +178,11 @@ describe("ask_master as App Server dynamic tools", () => {
     // The Codex path has no question limit of its own: the shared AskDesk's 2000 characters (ts/ask-bridge.ts), as the spec says.
     expect(start.params.dynamicTools[0].inputSchema.properties.question.maxLength).toBe(2000);
     expect(start.params.config.mcp_servers).toBeUndefined();
-    expect(start.params.developerInstructions).toEndWith(` ${SELF_REVIEW_POLICY} ${FILES_POLICY}`);
+    const guidance = start.params.developerInstructions;
+    expect(guidance).toContain("For S and M tickets, use Sol medium in the background during the final test run, "
+      + "except for sandbox, containment, write queue, auth or migrations.");
+    expect(guidance).toContain("Use Terra high (the hard subagent) for L tickets and those areas only.");
+    expect(guidance).toEndWith(` ${FILES_POLICY}`);
     expect(start.params.developerInstructions).toStartWith("Handle each broker ticket in the assigned workspace. ");
   }, 20000);
 
