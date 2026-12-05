@@ -7,7 +7,8 @@
 // ts/codex-worker.ts for the broker side: the same /v1 tool calls, session pin, clean release on
 // SIGTERM/SIGINT, stop, reset and pinned-out handling. Differences:
 // - ACP cannot add input to a running prompt, so operator chat during a ticket is queued and sent
-//   as the next prompt in the same session when the current one ends.
+//   as the next prompt in the same session when the current one ends. Skip the soft timeout warning
+//   because delivering one mid-turn would require cancelling the active prompt.
 // - The child runs in its own process group and is restarted with backoff when it exits; a ticket
 //   that was running fails.
 // - Usage is the session's token counts (source "gemini") plus `agy usage` windows and a blocked
@@ -135,7 +136,12 @@ const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const INSTRUCTIONS = "This is a ticket from the broker; you run unattended in this workspace. Keep your changes "
   + "scoped to the ticket. If you are blocked or need clarification, start your final answer with BLOCKED: and "
   + "explain why. Report your changes and how you verified them in your final answer. Messages from the "
-  + "authenticated human operator may follow as later prompts about this ticket. " + SELF_REVIEW_POLICY + " " + FILES_POLICY;
+  + "authenticated human operator may follow as later prompts about this ticket. " + SELF_REVIEW_POLICY + " " + FILES_POLICY + "\n\n"
+  + "Test budget: while iterating run only the affected tests by name; run the affected files once after the final edit; "
+  + "no repeat-run proofs; a flake gets one re-run of that test and is reported. Run the full suite only when the ticket says so, "
+  + "as `bun run test:full --shards 8` in the background. Self-review with a cheap subagent in the background during your final test run "
+  + "unless the ticket says otherwise. Respect the ticket's time box: push your wip branch at the first working state and before the final report; "
+  + "at 70% of the box stop adding scope and report with a 'left for follow-up' list. Skip what the ticket says to skip.";
 
 // ---- Goal 15 continue_of: what claim_task's run.continue says about the ticket this one continues ----
 /** The session id a broker records for a ticket (set_session); an agent's own session ids are a subset of it. */
@@ -422,6 +428,7 @@ export type PromptOutcome = {
   text: string;
   usage?: unknown;
   timedOut?: boolean;
+  lastReport?: string;
 };
 export type ModelReport = {
   current: { model: string | null; effort: string | null };
@@ -469,7 +476,7 @@ const MODEL_EFFORT_LEVELS = ["low", "medium", "high"];
 /** session/update kinds that are the agent's work on the running prompt: the agent took the prompt. */
 const TURN_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
 
-type Collector = { segment: string; transcript: string };
+type Collector = { segment: string; transcript: string; lastReport?: string };
 
 /**
  * One ACP agent child at a time, restarted with backoff when it exits. By default each ticket
@@ -995,6 +1002,12 @@ export class GeminiSession {
       if (isObject(update._meta) && update._meta.reset === true) this.collector.segment = "";
       this.collector.segment += content.text;
       this.collector.transcript += content.text;
+      if (this.options.profile.name === "agy") {
+        const text = content.text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", "").trim();
+        const stub = /^(?:working|waiting(?: on| for)?)[.!…]*$/i.test(text)
+          || /^waiting (?:on|for) [^\r\n.!?…]+(?:\.{3}|…)$/i.test(text);
+        if (text && !stub) this.collector.lastReport = text;
+      }
     } else if (kind === "tool_call") {
       // The final message is what the agent says after its last tool call.
       if (this.collector.segment.trim()) this.collector.transcript += "\n";
@@ -1071,13 +1084,14 @@ export class GeminiSession {
       if (result === "grace") {
         this.log(`The cancelled prompt did not end; killing ${this.label}`);
         await conn.close(PROCESS_TERM_GRACE_MS);
-        return { stopReason: "cancelled", text: collector.transcript.trim(), ...timing };
+        return { stopReason: "cancelled", text: collector.transcript.trim(), lastReport: collector.lastReport, ...timing };
       }
       if (cancelDeadline !== Infinity) await conn.cleanDescendants(PROCESS_TERM_GRACE_MS);
       return {
         stopReason: typeof result?.stopReason === "string" ? result.stopReason : "end_turn",
         text: collector.segment.trim() || collector.transcript.trim(),
         usage: result?.usage,
+        lastReport: collector.lastReport,
         ...timing,
       };
     } finally {
@@ -1238,10 +1252,10 @@ type Queued = { kind: "operator"; text: string } | { kind: "answer"; text: strin
 /** A ticket session's ask_master bridge (Goal 12); its questions and answers are the worker's AskDesk's. */
 type Ask = { bridge: AskBridge; closed: boolean };
 type Job = { id: string; stop: boolean; stopping: boolean; started: boolean; sessionId?: string; chats: Queued[]; ended?: SessionEnd;
-  deadline: number; ask?: Ask; continued?: "resumed" | "fresh"; continueNote?: string };
+  deadline: number; lastReport?: string; ask?: Ask; continued?: "resumed" | "fresh"; continueNote?: string };
 type IdleChat = { sessionId: string; conn: AcpConnection; lastActiveAt: number; generation: number };
 /** A prompt's end as a ticket result. `usable`: the session can take the next prompt (no error, timeout or stop). */
-type Result = { status: "done" | "failed"; result: string; stopped?: boolean; usable?: boolean };
+type Result = { status: "done" | "failed"; result: string; stopped?: boolean; usable?: boolean; timedOut?: boolean };
 type SessionEnd = "reset" | "pinned";
 
 export class Worker {
@@ -1568,10 +1582,10 @@ export class Worker {
   }
 
   /** Best-effort finish_task during clean shutdown (bounded to 5 s so shutdown cannot stall). */
-  private async finishForShutdown(id: string, job?: Job) {
+  private async finishForShutdown(id: string, job?: Job, result = "worker stopped") {
     if (this.ended) return;
     try {
-      await this.finish(id, "failed", "worker stopped", job, AbortSignal.timeout(SHUTDOWN_GRACE_MS));
+      await this.finish(id, "failed", result, job, AbortSignal.timeout(SHUTDOWN_GRACE_MS));
     } catch (error) {
       if (!this.ended) report(`Could not report ticket ${id} failed on shutdown: ${error instanceof Error ? error.message : "error"}`);
     }
@@ -1658,9 +1672,14 @@ export class Worker {
       return { status: "failed", result: `${this.label} hit a usage limit and did not do ticket ${job.id}: ${notice}${this.blockOnNotice(notice)}. `
         + "Assign it again after the reset, or to another worker." };
     }
+    if (outcome.lastReport) job.lastReport = outcome.lastReport;
     if (outcome.timedOut) {
-      return { status: "failed", stopped: true, result: `${this.label} timed out after ${this.options.timeout} seconds; the prompt was cancelled. Inspect the workspace before retrying.`
-        + (outcome.text ? `\n\nPartial answer:\n${outcome.text}` : "") };
+      const result = `${this.label} timed out after ${this.options.timeout} seconds; the prompt was cancelled. Inspect the workspace before retrying.`;
+      if (this.options.profile.name === "agy") {
+        return { status: "failed", timedOut: true, result: result
+          + (job.lastReport ? ` Last report from the session:\n\n${job.lastReport}` : "") };
+      }
+      return { status: "failed", stopped: true, result: result + (outcome.text ? `\n\nPartial answer:\n${outcome.text}` : "") };
     }
     if (outcome.stopReason === "cancelled") return { status: "failed", stopped: true, result: "Stopped by operator" };
     if (outcome.stopReason === "refusal") return { status: "failed", usable: true, result: `${this.label} refused the request.${outcome.text ? `\n\n${outcome.text}` : ""}` };
@@ -1778,7 +1797,10 @@ export class Worker {
           report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
         } else if (job.stopping) {
           // Shutdown marks only the active job, so a stop during relay cleanup preserves its result.
-          await this.finishForShutdown(id, job);
+          await this.finishForShutdown(id, job, result?.timedOut ? result.result : undefined);
+        } else if (result?.timedOut) {
+          await this.finish(id, "failed", result.result, job);
+          if (job.stop) await this.reply(`Ticket ${id} had already timed out when the stop arrived.`, id);
         } else if (job.stop) {
           await this.finish(id, "failed", !job.started || result?.stopped ? "Stopped by operator"
             : `Stopped by operator. The prompt had already finished:\n\n${result?.result ?? ""}`, job);

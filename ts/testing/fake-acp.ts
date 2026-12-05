@@ -10,6 +10,7 @@
 //   hold        - runs until session/cancel, then stopReason "cancelled"
 //                 with canceltrail, exercise late output and relay calls on the next load and prompt
 //   quiethold   - like hold without its "Holding" chunk: no session/update at all before "cancelled"
+//   timeout-report [timeout-stub] - emits progress chunks before waiting for cancel
 //   never       - never answers and ignores session/cancel
 //   quota       - JSON-RPC error 429 "... RESOURCE_EXHAUSTED ... quota ..."
 //   quotaretry  - like quota, with "Please retry in 1.2s" and a RetryInfo retryDelay "1s" in error.data
@@ -238,7 +239,16 @@ async function prompt(id: unknown, params: any) {
   if (has("ratelimit")) return fail(id, 429, "Rate limit exceeded. Try again later.");
   if (has("fail")) return fail(id, 500, "Internal error");
   if (has("never")) return;
-  if (has("hold") || has("quiethold")) {
+  if (has("hold") || has("quiethold") || has("timeout-report")) {
+    if (has("timeout-report")) {
+      chunk(sessionId, "Started work on the ticket.");
+      chunk(sessionId, "Waiting on integration. Pushed the working branch.");
+      chunk(sessionId, "   ");
+    }
+    if (has("timeout-stub")) {
+      chunk(sessionId, "Working");
+      chunk(sessionId, "Waiting for integration...");
+    }
     if (has("hold")) chunk(sessionId, "Holding");
     await new Promise<void>(resolve => running.set(sessionId, { cancel: resolve }));
     running.delete(sessionId);
