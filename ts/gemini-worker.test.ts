@@ -1543,9 +1543,11 @@ describe("session containment (Goal 14): the agent in the real bwrap pid namespa
   /** The worker's children (host pids). */
   const childrenOf = (parent: number) => procPids().filter(pid => { try { return procIds(pid).parent === parent; } catch { return false; } });
   const warnings = (broker: FakeBroker) => broker.calls.filter(call => call.tool === "reply" && String(call.body.body).startsWith("WARNING: session containment is off"));
+  /** Nothing at all reached the broker: no WebSocket upgrade, no GET /v1/me, no tool call or POST. */
   const nothingReached = (broker: FakeBroker) => {
     expect(broker.connections).toEqual([]);
-    expect(broker.calls).toEqual([]);
+    expect([broker.upgrades, broker.meCalls, broker.calls, broker.usage, broker.modelConfigs, broker.tokens, broker.releases]
+      .map(list => list.length)).toEqual([0, 0, 0, 0, 0, 0, 0]);
   };
   /** The detached sleep the fake left (host pid) and the agent that started it, checked to be outside the agent's tree. */
   function detachedOf(requests: (method?: string) => Logged[]) {
@@ -1722,6 +1724,41 @@ describe("session containment (Goal 14): the agent in the real bwrap pid namespa
     for (let i = 0; i < 40 && pidnsMembers(entry.pidns).length; i++) await Bun.sleep(25);
     expect(pidnsMembers(entry.pidns)).toEqual([]);
   }, 30000);
+
+  test("the switch off: a warning the broker rejects is posted on the next connection, and accepted exactly once", async () => {
+    const { broker, start, until } = setup();
+    let accepted = 0;
+    let rejected = 0;
+    broker.handler = tool => {
+      if (tool !== "reply") return undefined;
+      // The first delivery fails with a non-retryable broker error; later ones succeed.
+      if (rejected++ === 0) return { status: 400, json: { error: "rejected for the test" } };
+      accepted++;
+      return undefined;
+    };
+    const { worker, partial } = start(30, { args: ["--no-containment"] });
+    await broker.connected();
+    await until(() => warnings(broker).length === 1, "the first delivery");
+    await Bun.sleep(300);
+    expect(warnings(broker)).toHaveLength(1);
+    expect(accepted).toBe(0);
+    broker.closeAll(1011, "restart");
+    await broker.until(() => broker.connections.length === 0, 5000, "the close");
+    await broker.connected(10000);
+    await until(() => warnings(broker).length === 2, "the second delivery");
+    expect(warnings(broker)[1].body).toEqual(warnings(broker)[0].body);
+    await until(() => accepted === 1, "the broker accepted it");
+    // Accepted once: a further reconnect does not post it again.
+    broker.closeAll(1011, "restart");
+    await broker.until(() => broker.connections.length === 0, 5000, "the second close");
+    await broker.connected(10000);
+    await Bun.sleep(300);
+    expect(warnings(broker)).toHaveLength(2);
+    expect(accepted).toBe(1);
+    expect(partial()).toContain("Could not send the containment-off notice; trying again on the next connection.");
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+  }, 40000);
 
   test("uncontained (the switch off), the same stop leaves the detached sleep running: the gap containment closes", async () => {
     const { broker, requests, start, finished, until } = setup();

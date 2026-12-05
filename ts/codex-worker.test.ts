@@ -1683,8 +1683,9 @@ describe.skipIf(!bwrapWorks)("Goal 14: Codex session containment", () => {
       expect(text).toContain(`Session containment unavailable: ${reason}`);
       expect(text).toContain("Not starting the Codex App Server uncontained; exiting 5.");
     }
-    expect(broker.upgrades).toHaveLength(0);
-    expect(broker.calls).toHaveLength(0);
+    // Nothing at all reached the broker: no WebSocket upgrade, no GET /v1/me, no tool call or POST.
+    expect([broker.upgrades, broker.meCalls, broker.calls, broker.usage, broker.modelConfigs, broker.tokens, broker.releases]
+      .map(list => list.length)).toEqual([0, 0, 0, 0, 0, 0, 0]);
     expect(requests()).toEqual([]);
     expect(leftovers(dir)).toEqual([]);
   }, 30000);
@@ -1722,6 +1723,40 @@ describe.skipIf(!bwrapWorks)("Goal 14: Codex session containment", () => {
       expect(text).toContain(`[ticket-codex] WARNING: session containment is off on B (${name})`);
       expect(leftovers(dir)).toEqual([]);
     }
+  }, 60000);
+
+  test("the switch off: a warning the broker rejects is posted on the next connection, and accepted exactly once", async () => {
+    const { broker, dir, start } = setup();
+    let accepted = 0;
+    let rejected = 0;
+    broker.handler = tool => {
+      if (tool !== "reply") return undefined;
+      // The first delivery fails with a non-retryable broker error; later ones succeed.
+      if (rejected++ === 0) return { status: 400, json: { error: "rejected for the test" } };
+      accepted++;
+      return undefined;
+    };
+    const { worker, stderr } = start(30, { args: ["--no-containment"] });
+    await broker.connected();
+    await broker.until(() => warnings(broker).length === 1, 15000, "the first delivery");
+    await Bun.sleep(300);
+    expect(warnings(broker)).toHaveLength(1);
+    expect(accepted).toBe(0);
+    broker.closeAll(1001, "going away");
+    await broker.until(() => broker.upgrades.length === 2 && broker.connections.length === 1, 15000, "a reconnect");
+    await broker.until(() => warnings(broker).length === 2, 15000, "the second delivery");
+    expect(warnings(broker)[1].body).toEqual(warnings(broker)[0].body);
+    await broker.until(() => accepted === 1, 5000, "the broker accepted it");
+    // Accepted once: a further reconnect does not post it again.
+    broker.closeAll(1001, "going away");
+    await broker.until(() => broker.upgrades.length === 3 && broker.connections.length === 1, 15000, "a second reconnect");
+    await Bun.sleep(300);
+    expect(warnings(broker)).toHaveLength(2);
+    expect(accepted).toBe(1);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+    expect(await stderr()).toContain("Could not send the session containment notice; trying again on the next connection.");
+    expect(leftovers(dir)).toEqual([]);
   }, 60000);
 
   test("a detached grandchild dies on stop while the App Server survives and runs the next ticket", async () => {

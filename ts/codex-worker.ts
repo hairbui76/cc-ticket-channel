@@ -352,8 +352,12 @@ class Worker {
   private modelPostFailed = false;
   /** Called once, when the first WebSocket connection opens. */
   onFirstConnect?: () => void;
-  /** A chat reply sent once, when the first WebSocket connection opens (the containment-off warning). */
+  /**
+   * A chat reply sent once per start when a WebSocket connection opens (the containment-off warning): cleared only once
+   * the broker accepted it, so a failed delivery is tried again on the next connection.
+   */
   startNotice?: string;
+  private startNoticeSending = false;
   /** A live broker request for fresh account usage. */
   onUsageRefresh?: () => void;
   /** Called with every turn's outcome, for the usage reporter's blocked state. */
@@ -561,6 +565,16 @@ class Worker {
       if (!this.modelPostFailed && !this.ended && !this.signal.aborted) report("Could not report Codex model configuration.");
       this.modelPostFailed = true;
     });
+  }
+
+  /** Sends startNotice unless it was accepted already or a delivery is still in flight (no duplicate on a reconnect). */
+  private sendStartNotice() {
+    const notice = this.startNotice;
+    if (notice === undefined || this.startNoticeSending) return;
+    this.startNoticeSending = true;
+    void this.reply(notice).then(() => { this.startNotice = undefined; },
+      () => report("Could not send the session containment notice; trying again on the next connection."))
+      .finally(() => { this.startNoticeSending = false; });
   }
 
   private async reply(body: string, ticket?: string): Promise<void> {
@@ -845,9 +859,7 @@ class Worker {
         const first = this.onFirstConnect;
         this.onFirstConnect = undefined;
         first?.();
-        const notice = this.startNotice;
-        this.startNotice = undefined;
-        if (notice) void this.reply(notice).catch(() => report("Could not send the session containment notice."));
+        this.sendStartNotice();
         this.modelConnection = ws;
         this.refreshModels(true);
         modelPoll = setInterval(() => this.refreshModels(), MODEL_POLL_MS);

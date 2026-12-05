@@ -1144,6 +1144,7 @@ export class Worker {
   private lastModels?: string;
   private heartbeat?: ReturnType<typeof setInterval>;
   private containmentNoticeSent = false;
+  private containmentNoticeSending = false;
 
   constructor(private options: Options, private session: GeminiSession, private usage: GeminiUsage, external: AbortSignal) {
     this.tokens = new TokenQueue({
@@ -1360,12 +1361,18 @@ export class Worker {
     }).then(() => { this.queueModels(requestId, true); void this.postUsage(); });
   }
 
-  /** Containment is off: tell the operator in the dashboard chat once per worker start (as a chat reply). */
+  /**
+   * Containment is off: tell the operator in the dashboard chat once per worker start (as a chat reply). Marked sent
+   * only once the broker accepted it: a failed delivery is tried again on the next connection, and a reconnect while
+   * one is in flight does not send a second.
+   */
   private noticeContainmentOff() {
     const warning = containmentWarning(this.options.containment, this.options.actor, this.label);
-    if (warning === undefined || this.containmentNoticeSent) return;
-    this.containmentNoticeSent = true;
-    void this.reply(warning).catch(() => report("Could not send the containment-off notice."));
+    if (warning === undefined || this.containmentNoticeSent || this.containmentNoticeSending) return;
+    this.containmentNoticeSending = true;
+    void this.reply(warning).then(() => { this.containmentNoticeSent = true; },
+      () => report("Could not send the containment-off notice; trying again on the next connection."))
+      .finally(() => { this.containmentNoticeSending = false; });
   }
 
   private async reply(body: string, ticket?: string): Promise<void> {
