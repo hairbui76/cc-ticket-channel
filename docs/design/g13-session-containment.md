@@ -1,6 +1,20 @@
 # Goal 13 design 1: contain Codex and Gemini/agy sessions (pid namespace or cgroup)
 
-Status: approved by the owner (op 301), being built.
+Status: built (Goal 14).
+
+**As built.**
+- The wrapper is `setpriv --pdeathsig KILL -- bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc -- <agent argv>`
+  (`ts/session-pidns.ts`). bwrap does not replace `setpriv`: setpriv stays outermost, so the worker's death
+  kills bwrap, and `--die-with-parent` with the namespace init then takes the rest.
+- The preflight proves a new pid namespace: the probe's own pid is small (a namespace init's child) and
+  `/proc/self/ns/pid` differs from the worker's. Readiness comes from the detached canary (a `setsid` sleep
+  that holds a pipe open), which must be gone shortly after the wrapper exits. A "bwrap" that runs the command
+  without a namespace fails both checks.
+- The final sweep (`cleanDescendants`) repeats until two consecutive sweeps find nothing.
+- The spine (outer bwrap, the namespace init, the agent) is recorded at first sight, with NSpid 2 (the agent is
+  the init's first child) as the tie-break. Stop and timeout cleanup spare it and never kill an unowned pid.
+- Exit 5 (`EXIT_SANDBOX_UNAVAILABLE`) is not restarted by the units; the switch and its warning are as
+  designed below.
 
 Code references are to `github/wip/g12-codex` (Codex) and `github/wip/g12-agy-ask` (agy,
 Gemini); `ts/proc-tree.ts` and `ts/claude-sandbox.ts` are the same on `wip/g12-docs`. Probes ran on
@@ -51,7 +65,7 @@ Every probe process was removed afterwards. A check of `ps` found no `sleep`, `s
 
 **A. Wrap the agent in a pid namespace with bwrap (no filesystem masking).**
 `/usr/bin/bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc -- <agent argv>`. bwrap
-replaces `setpriv --pdeathsig`.
+runs under `setpriv --pdeathsig KILL`, which stays outermost (see "As built").
 - Inside the namespace, an orphan is reparented to the namespace init (an inner `bwrap`), which is part of
   the tree. The walk is then complete, and the gap in `provable()` no longer matters.
 - When the agent exits, bwrap's init exits too and the kernel kills everything left. When the worker dies,
@@ -142,7 +156,7 @@ matches the Claude sandbox. It needs no unit delegation and can be tested wherev
 | # | Ticket | Paths | Tier | Worker |
 |---|---|---|---|---|
 | 1 | Shared wrapper and preflight, plus a proc-tree spine exemption: per-ticket cleanup spares outer bwrap, then the namespace init, then the agent (the earliest child of the init). Identify them by stat only. | `ts/session-pidns.ts` (new), `ts/session-pidns.test.ts` (new), `ts/proc-tree.ts`, `ts/proc-tree.test.ts` | M | Claude (hard): needs bwrap, which works nested in its sandbox |
-| 2 | Codex: spawn the App Server through the wrapper (drop setpriv), preflight with exit 5, the switch, unit exit 5 | `ts/codex-app-server.ts`, `ts/codex-worker.ts`, `ts/codex-worker.test.ts`, `deploy/systemd/ticket-codex@.service`, `ts/systemd-units.test.ts` | M | Claude, with a fake App Server; after 1 |
+| 2 | Codex: spawn the App Server through the wrapper (setpriv stays outermost), preflight with exit 5, the switch, unit exit 5 | `ts/codex-app-server.ts`, `ts/codex-worker.ts`, `ts/codex-worker.test.ts`, `deploy/systemd/ticket-codex@.service`, `ts/systemd-units.test.ts` | M | Claude, with a fake App Server; after 1 |
 | 3 | agy and Gemini: the same for `AcpConnection` | `ts/acp-client.ts`, `ts/acp-client.test.ts`, `ts/gemini-worker.ts`, `ts/gemini-worker.test.ts`, `deploy/systemd/ticket-gemini@.service`, `ts/systemd-units.test.ts` | M | Claude, with a fake ACP agent; after 1, in parallel with 2 (both touch `systemd-units.test.ts`, so merge in order) |
 | 4 | Docs: containment, the switch, exit 5, the sudo change, residual escapes | `README.md`, `README.vi.md`, `deploy/systemd/README.md`, `deploy/staging/README.md` | S | any; after 2 and 3 |
 | 5 | Staging check with the real CLIs on a throwaway actor, never production | `deploy/staging/README.md` (results only) | S | operator, or a worker allowed to run codex and agy |
