@@ -592,8 +592,8 @@ the launchers do not change in Goal 15, so no unit file is copied and no `daemon
    session's init line before the worker falls back to a fresh session.
 5. **Verify continuation, per kind** (Claude, Codex, agy). On one worker of each kind, run a ticket to
    completion, then assign a follow-up to the **same** worker with `continue_of` set to the first ticket's
-   ID. The follow-up's ticket detail shows `Continues <id>: resumed` (in its Model section, or a
-   Follow-up section when it has no model facts), and `get_task` shows `continued: "resumed"` with the
+   ID. The follow-up's ticket detail shows `Continues <id>: resumed` in its own Follow-up section
+   (after the Model section, when there is one), and `get_task` shows `continued: "resumed"` with the
    same `agent_session` as the first ticket. Then one forced fallback per kind: assign a follow-up with
    `continue_of` pointing to a completed ticket of **another** worker. It runs in a fresh session with
    the previous result as data and shows `Continues <id>: fresh (<note>)`.
@@ -633,6 +633,35 @@ the launchers do not change in Goal 15, so no unit file is copied and no `daemon
 
    If the broker is deployed again at Goal 15, no migration runs (schema 14 is already applied) and
    the continuation columns written before the rollback are kept.
+
+## Goal 15 hardening deploy
+
+On top of the Goal 15 deploy (`009a80c`): the continuation and session-recording hardening, the
+file-access rule for workers (`FILES_POLICY`), `continue_of` on the dashboard's new-ticket form, and
+plugin 0.14.1.
+
+1. **Nothing to migrate, no unit change.** The schema stays at 14, and the unit templates and launchers
+   are unchanged: no `daemon-reload`, nothing to copy.
+2. **Restart the broker** on the new build. It brings `set_session`'s `if_unset`, another worker's
+   ticket answered 404 (hidden) instead of 403, the worker guidance of `/mcp` with `FILES_POLICY`,
+   `continue_of` on `POST /api/tickets`, and the dashboard's separate Follow-up section.
+3. **Update master to plugin 0.14.1** (`/plugin` shows 0.14.1), then reconnect
+   `plugin:ticket-channel:watcher` once through `/mcp`.
+4. **Update `~/ctc-runtime`** on the worker VMs (`bun install --frozen-lockfile`) and **restart every
+   adapter while idle**: `ticket-claude-worker@`, `ticket-codex@` and `ticket-gemini@`. Check that
+   each comes online.
+5. **Channel-mode workers** (Claude Code with the plugin's `channel.py` watcher) update to 0.14.1 and
+   reconnect once through `/mcp` (or restart the session) to get `FILES_POLICY` in their instructions.
+   Until then they keep working with the 0.14.0 text.
+6. **Rollback:** redeploy `009a80c` (broker, then `~/ctc-runtime` and the adapters, restarted while
+   idle) and plugin 0.14.0. There is no schema to undo. Adapters of either build work with either
+   broker: an older broker ignores `if_unset` and writes the session as before.
+7. **Post-check.**
+   - Optional: one Codex ticket whose adapter is stopped right after its turn completes
+     (`systemctl --user restart ticket-codex@<actor>` at that moment) still reports its result
+     (`done`, not discarded).
+   - One `continue_of` follow-up per kind on the same worker still says `Continues <id>: resumed`
+     (agy only once `worker1-gemini` is back, as in the Goal 15 step 5).
 
 ## Claude session sandbox (Goal 11 b)
 
@@ -823,7 +852,7 @@ copy all of them together with `requirements.txt`, then check:
 PLUGIN_DIR=/path/to/installed/ticket-channel   # the directory that holds .claude-plugin/plugin.json
 ls "$PLUGIN_DIR"/channel.py "$PLUGIN_DIR"/statusline.py "$PLUGIN_DIR"/oauth.py \
    "$PLUGIN_DIR"/quota_probe.py "$PLUGIN_DIR"/requirements.txt
-grep '"version"' "$PLUGIN_DIR"/.claude-plugin/plugin.json   # "0.14.0"
+grep '"version"' "$PLUGIN_DIR"/.claude-plugin/plugin.json   # "0.14.1"
 ```
 
 ## Prepare a VM

@@ -267,10 +267,10 @@ describe("/mcp with static bearer tokens", () => {
     const latest = await (await mcp(tokens.A, "initialize", { protocolVersion: "1999-01-01" })).json() as any;
     expect(latest.result.protocolVersion).toBe("2025-11-25");
   });
-  test("plugin 0.14.0: serverInfo, the tiers, ask_master, continue and worker guidance, and the tool schemas", async () => {
+  test("plugin 0.14.1: serverInfo, the tiers, ask_master, continue and worker guidance, and the tool schemas", async () => {
     const { ASK_MASTER_POLICY, CONTINUE_POLICY, FILES_POLICY, SELF_REVIEW_POLICY, TIER_POLICY } = await import("./mcp");
     const plugin = JSON.parse(readFileSync(join(root, ".claude-plugin/plugin.json"), "utf8"));
-    expect(plugin.version).toBe("0.14.0");
+    expect(plugin.version).toBe("0.14.1");
     const r = await (await mcp(tokens.A, "initialize", { protocolVersion: "2025-06-18" })).json() as any;
     expect(r.result.serverInfo).toEqual({ name: "ticket-channel", title: "Ticket Channel", version: plugin.version });
     for (const text of [TIER_POLICY, ASK_MASTER_POLICY, CONTINUE_POLICY, "questions are not pushed to this connection either", "release_lease",
@@ -303,10 +303,28 @@ describe("/mcp with static bearer tokens", () => {
     expect(tools.answer_question.description).toContain("never a secret");
     // The Code Mode execute description lists assign_task's optional fields, continue_of included (g15).
     expect(tools.execute.description).toContain("assign_task with optional paths, tier and continue_of");
+    // set_session takes if_unset over MCP as over /v1 (the schema is closed, so a client sends only what it lists).
+    const workerTools = Object.fromEntries(((await (await mcp(tokens.B, "tools/list")).json() as any).result.tools as any[]).map(t => [t.name, t]));
+    expect(workerTools.set_session.inputSchema).toMatchObject({ required: ["id", "session"], additionalProperties: false,
+      properties: { if_unset: { type: "boolean" } } });
+    expect(Object.keys(workerTools.set_session.inputSchema.properties).sort()).toEqual(["id", "if_unset", "session"]);
     // The schema matches the broker: an allow-listed pair passes it, a disallowed pair is still refused by the broker.
     const refused = await (await mcp(tokens.A, "tools/call", { name: "set_worker_model",
       arguments: { worker: "B", model: "claude-sonnet-5-5", effort: "high" } })).json() as any;
     expect(refused.result.isError).toBe(true);
+  });
+  test("set_session if_unset through MCP tools/call: kept when a session is recorded, written when none is, a non-boolean refused", async () => {
+    expect((await call(tokens.A, "assign_task", { id: "t-ifu", worker: "B", body: "x", force: true })).isError).toBeFalsy();
+    expect((await call(tokens.B, "claim_task", { id: "t-ifu" })).structuredContent.claimed_now).toBe(true);
+    expect((await call(tokens.B, "set_session", { id: "t-ifu", session: "first", if_unset: true })).structuredContent)
+      .toEqual({ id: "t-ifu", session: "first" });
+    expect((await call(tokens.B, "set_session", { id: "t-ifu", session: "resumed", if_unset: true })).structuredContent)
+      .toEqual({ id: "t-ifu", session: "first" });
+    const bad = await call(tokens.B, "set_session", { id: "t-ifu", session: "x", if_unset: "yes" });
+    expect(bad.isError).toBe(true);
+    expect(bad.content[0].text).toBe("if_unset must be a boolean");
+    expect((await call(tokens.B, "set_session", { id: "t-ifu", session: "fresh" })).structuredContent).toEqual({ id: "t-ifu", session: "fresh" });
+    expect((await call(tokens.A, "get_task", { id: "t-ifu" })).structuredContent.agent_session).toBe("fresh");
   });
   test("transport edges", async () => {
     expect((await mcp(tokens.A, "notifications/initialized")).status).toBe(202);

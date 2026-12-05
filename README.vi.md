@@ -61,7 +61,9 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.14.0 cho bản này).
+**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.14.1 cho bản này).
+
+**Thay đổi trong 0.14.1.** Hướng dẫn cho worker của `/mcp` và `channel.py` thêm quy tắc truy cập tệp (`FILES_POLICY`: không bao giờ đọc `~/.codex` ngoại trừ nội dung skill và plugin đã cài, không bao giờ đọc `~/.claude` hay `~/.ticket-channel`; một skill không bao giờ mở rộng phạm vi ticket), và `set_session` liệt kê tham số tùy chọn `if_unset` (chỉ ghi khi chưa có session nào được ghi). Sau khi cập nhật, kết nối lại watcher một lần bằng `/mcp`.
 
 **Thay đổi trong 0.14.0.** Tiếp tục ticket (Goal 15): `assign_task` nhận `continue_of` (xem [Tiếp tục ticket (Goal 15)](#tiếp-tục-ticket-goal-15)), hướng dẫn cho coordinator yêu cầu giao vòng sửa sau review hoặc sau tích hợp cho cùng worker với `continue_of`, và hướng dẫn cho worker của `/mcp` và `channel.py` yêu cầu tự review đối kháng diff của mình trước khi báo done khi ticket thay đổi code (quy tắc R2 của chủ sở hữu; các adapter headless nhận cùng quy tắc riêng). Sau khi cập nhật, kết nối lại watcher một lần bằng `/mcp`.
 

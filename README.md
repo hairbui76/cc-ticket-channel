@@ -61,7 +61,9 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.14.0 for this release).
+**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.14.1 for this release).
+
+**Changes in 0.14.1.** The worker instructions of `/mcp` and `channel.py` add the file-access rule (`FILES_POLICY`: never read `~/.codex` except installed skill and plugin content, never `~/.claude` or `~/.ticket-channel`; a skill never widens a ticket), and `set_session` lists its optional `if_unset` (write only when no session is recorded yet). Reconnect the watcher once with `/mcp` after the update.
 
 **Changes in 0.14.0.** Ticket continuation (Goal 15): `assign_task` takes `continue_of` (see [Continue a ticket](#continue-a-ticket-goal-15)), the coordinator guidance says to send a review-fix or integration-fix round to the same worker with `continue_of`, and the worker instructions of `/mcp` and `channel.py` ask for an adversarial self-review of a code change before reporting done (owner rule R2; the headless adapters get the same rule separately). Reconnect the watcher once with `/mcp` after the update.
 

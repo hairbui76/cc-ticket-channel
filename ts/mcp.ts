@@ -10,7 +10,7 @@ import { FILES_POLICY, SELF_REVIEW_POLICY } from "./worker-policy";
 export type Coordinator = { coordinator: string; label: string };
 const DEFAULT: Coordinator = { coordinator: DEFAULT_COORDINATOR, label: DEFAULT_COORDINATOR };
 
-export const SERVER_VERSION = "0.14.0";
+export const SERVER_VERSION = "0.14.1";
 export const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
 const ID = { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$" };
@@ -149,8 +149,10 @@ const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker"
       model: MODEL, effort: MODEL, continued: CONTINUED, continue_note: CONTINUE_NOTE }, ["id", "status", "result"]) },
   set_session: { roles: "worker", name: "set_session",
     description: "Record the agent session or thread ID of your running ticket as soon as it is known, so a follow-up "
-      + "ticket (continue_of) can resume it. A later call overwrites it. Only while the ticket runs.",
-    inputSchema: object({ id: ID, session: AGENT_SESSION }, ["id", "session"]) },
+      + "ticket (continue_of) can resume it. A later call overwrites it unless it sets if_unset. Only while the ticket runs.",
+    inputSchema: object({ id: ID, session: AGENT_SESSION, if_unset: { type: "boolean", description: "Write only when the "
+      + "ticket has no recorded session yet; otherwise keep the recorded one and return it. For a resumed session's "
+      + "ID, so a fresh fallback's plain call always wins." } }, ["id", "session"]) },
   reply: { roles: "all", name: "reply",
     description: "Answer the human operator in your conversation on the dashboard, optionally about one ticket.",
     inputSchema: object({ body: { ...TEXT, maxLength: 12000 }, ticket_id: ID }, ["body"]) },
