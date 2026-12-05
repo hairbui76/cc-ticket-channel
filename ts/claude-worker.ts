@@ -704,10 +704,15 @@ export class Worker {
     process.onResult = (original => (result: TurnResult, line: Record<string, unknown>) => {
       original?.(result, line);
       const queued = typeof line.queued_turn_count === "number" ? line.queued_turn_count : 0;
+      // The turn before the queued soft warning: a success here is the ticket's final result, whatever the warning's turn does.
+      if (process.warnTurns !== undefined && process.results.length === process.warnTurns && !result.isError && process.finalCount === undefined) {
+        process.completed = true;
+        process.finalCount = process.results.length;
+      }
       if (queued <= 0) {
         // Goal 19: the session's final result; a hard timeout that fires after it does not turn it into a failure.
         // Only while input is still open: a result flushed after a stop or the hard timeout began does not count.
-        if (!result.isError && process.accepting) process.completed = true;
+        if (!result.isError && process.accepting) { process.completed = true; process.finalCount ??= process.results.length; }
         process.endInput();
       }
     })(process.onResult);
@@ -830,7 +835,9 @@ export class Worker {
     }
     this.job = undefined;
     const interruptionResults = () => failedResume ? [...failedResume.results, ...process.results] : process.results;
-    const last = process.results.at(-1);
+    // Goal 19: once the ticket's final success result is in, later results (the warning's turn, cancellation) never count.
+    const ownResults = process.finalCount !== undefined ? process.results.slice(0, process.finalCount) : process.results;
+    const last = ownResults.at(-1);
     // What really ran: the init line's model (else the one it was given) and the effort it was given.
     const ran = { model: process.initModel ?? spec.model, effort: spec.effort };
     if (job.ended) {
@@ -844,11 +851,11 @@ export class Worker {
       await this.finish(id, "failed", timedOutResult(this.options.timeout,
         process.lastReport, interruptionResults()), ran, continued);
     } else if (last && !last.isError) {
-      await this.finish(id, "done", ticketResult(process.results, last.text), ran, continued);
+      await this.finish(id, "done", ticketResult(ownResults, last.text), ran, continued);
     } else if (last) {
       const error = `Claude Code error${last.apiError ? ` (${last.apiError})` : ""}: ${last.text || "no result"}. `
         + "Inspect the workspace before retrying.";
-      await this.finish(id, "failed", ticketResult(process.results, error), ran, continued);
+      await this.finish(id, "failed", ticketResult(ownResults, error), ran, continued);
     } else {
       await this.finish(id, "failed", `Claude Code exited (${exit.signal ?? `code ${exit.code}`}) without a result. `
         + "Inspect the workspace before retrying.", ran, continued);
@@ -942,8 +949,11 @@ export class Worker {
       return;
     }
     try {
-      if (process.send(SOFT_TIMEOUT_WARNING)) report(`Ticket ${job.id}: soft-timeout warning sent`);
-      else report(`Ticket ${job.id}: could not send the soft-timeout warning`);
+      const turns = process.userMessages;
+      if (process.send(SOFT_TIMEOUT_WARNING)) {
+        process.warnTurns = turns;
+        report(`Ticket ${job.id}: soft-timeout warning sent`);
+      } else report(`Ticket ${job.id}: could not send the soft-timeout warning`);
     } catch (error) {
       report(`Ticket ${job.id}: could not send the soft-timeout warning (${error instanceof Error ? error.message : "error"})`);
     }

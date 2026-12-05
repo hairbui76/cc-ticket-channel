@@ -63,12 +63,16 @@ describe("soft timeout: timing and report helpers", () => {
   });
 
   test("a stub is not a report; a subagent's or an API error's text is not the session's report", () => {
-    for (const stub of ["Waiting on tests.", "Still waiting for the build...", "Standing by.", "I'll report back when CI ends.", "  "]) {
+    for (const stub of ["Waiting on tests.", "I'm waiting on tests.", "Still waiting for the build...", "Standing by.", "I'll report back when CI ends.", "  "]) {
       expect(isStubReport(stub)).toBe(true);
     }
     expect(isStubReport("Waiting on tests turned out to be the bug: " + "x".repeat(200))).toBe(false);
     expect(isStubReport("Implemented the fix; tests pass.")).toBe(false);
     expect(isStubReport("Waiting on CI; branch wip/x pushed, fix done")).toBe(false);
+    expect(isStubReport("I'm waiting on tests.")).toBe(true);
+    expect(isStubReport("Waiting caused duplicate charges. Fixed and verified.")).toBe(false);
+    expect(isStubReport("Working on it now: running suite")).toBe(false);
+    expect(isStubReport("Waiting on the build, which takes a while because the whole workspace is rebuilt from scratch today")).toBe(false);
     expect(isStubReport("Standing by for review: pushed")).toBe(false);
     const line = (text: string, extra: Record<string, unknown> = {}) => ({ type: "assistant", parent_tool_use_id: null,
       message: { content: [{ type: "thinking", thinking: "" }, { type: "text", text }] }, ...extra });
@@ -131,5 +135,30 @@ describe("soft timeout: the Claude worker", () => {
     broker.assign("B", "silent", "slow");
     expect(await finished("silent")).toMatchObject({ status: "failed", result: killed(1) });
     expect(warnings(logged("received"))).toHaveLength(1);
+  }, 20000);
+
+  test("main success, then a failing warning turn: still done with the original report", async () => {
+    const { broker, logged, start, finished } = setup({ FAKE_CLAUDE_SLOW_MS: "1700", FAKE_CLAUDE_WARNING_FAIL: "1" });
+    start("2");
+    await broker.connected();
+    broker.assign("B", "warnfail", "slow");
+    expect(await finished("warnfail")).toMatchObject({ status: "done", result: "Done: slow" });
+    expect(warnings(logged("received"))).toHaveLength(1);
+  }, 20000);
+
+  test("main success, then a late error during cancel: done", async () => {
+    const { broker, start, finished } = setup({ FAKE_CLAUDE_EXIT_DELAY_MS: "5000", FAKE_CLAUDE_SIGINT_RESULT: "error" });
+    start("1");
+    await broker.connected();
+    broker.assign("B", "lateerr", "quick");
+    expect(await finished("lateerr")).toMatchObject({ status: "done", result: "Done: quick" });
+  }, 20000);
+
+  test("main success, then a late success during cancel: its report is not appended", async () => {
+    const { broker, start, finished } = setup({ FAKE_CLAUDE_EXIT_DELAY_MS: "5000", FAKE_CLAUDE_SIGINT_RESULT: "success" });
+    start("1");
+    await broker.connected();
+    broker.assign("B", "latesuccess", "quick");
+    expect(await finished("latesuccess")).toMatchObject({ status: "done", result: "Done: quick" });
   }, 20000);
 });

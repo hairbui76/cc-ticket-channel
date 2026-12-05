@@ -457,11 +457,15 @@ export function prepareClaudeHome(dir: string, home = homedir()): string {
 
 // ---------- the process ----------
 
-/** A short holding message, not a report: "Waiting on tests.", "Still waiting for the build...", "Standing by." */
-const STUB = /^(?:(?:still |now |i'?m |i am )?(?:waiting|standing by|will report|i'?ll report|checking back)\b|done\.?$)/i;
+/**
+ * A holding message, not a report (the rule shared by the Claude, Codex and agy adapters): ONE sentence of at most 80
+ * characters, no ":" or ";", opening like "Waiting on tests.", "Still waiting for the build...", "Standing by."
+ */
+const STUB = /^(?:(?:still|now|i'?m|i am)\s+)?(?:waiting|standing by|will report|i'?ll report|checking back)\b/i;
 export function isStubReport(text: string): boolean {
   const trimmed = text.trim();
-  return trimmed.length === 0 || (Array.from(trimmed).length <= 60 && !/[:;]/.test(trimmed) && STUB.test(trimmed));
+  if (trimmed.length === 0) return true;
+  return Array.from(trimmed).length <= 80 && !/[:;]/.test(trimmed) && !/[.!?]\s+\S/.test(trimmed) && STUB.test(trimmed);
 }
 
 /** The text of a finished top-level assistant message worth keeping as the session's last report, else null. */
@@ -497,6 +501,11 @@ export class ClaudeProcess {
   lastReport: string | null = null;
   /** Goal 19: set by the ticket worker when the session's final result (nothing queued, not an error) arrived. */
   completed = false;
+  /** Goal 19: how many of `results` are the ticket's own (set with `completed`); later results never count. */
+  finalCount?: number;
+  /** User messages sent so far, and the count when the soft warning was sent (its turn's result is the next one). */
+  userMessages = 0;
+  warnTurns?: number;
   /**
    * Set (to []) for a session whose messages may have to be sent again: every user message sent, in order (Goal 15:
    * a failed resume's messages are replayed to its fresh session). Undefined (nothing kept) otherwise.
@@ -548,6 +557,7 @@ export class ClaudeProcess {
   send(text: string): boolean {
     if (!this.accepting) return false;
     this.sent?.push(text);
+    this.userMessages++;
     this.child.stdin!.write(JSON.stringify({ type: "user", message: { role: "user", content: text } }) + "\n");
     return true;
   }
