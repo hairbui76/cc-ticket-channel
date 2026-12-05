@@ -87,6 +87,7 @@ export function ticketRunSelection(run: unknown, catalog: ModelCatalog | undefin
 }
 type RpcMessage = Record<string, unknown>;
 type Pending = { method: string; resolve: (value: RpcMessage) => void; reject: (error: Error) => void; timer?: ReturnType<typeof setTimeout> };
+class RpcTimeout extends Error {}
 type Turn = {
   answer: string;
   tokens?: { start: CodexTokenTotals; end: CodexTokenTotals };
@@ -101,6 +102,9 @@ const DEVELOPER_INSTRUCTIONS = "Handle each broker ticket in the assigned worksp
   + "and your normal permissions.";
 /** Compact before the next ticket once the last request used this share of the context window. */
 const COMPACT_AT = 0.8;
+// The replay comes immediately after resume, but can arrive in a separate stdout read.
+const RESUME_USAGE_GRACE = 100;
+const RESUME_INTERRUPT_GRACE = 5000;
 const INTERRUPT_GRACE = 60_000;
 const PROCESS_TERM_GRACE = 500;
 const MODEL_LIST_LIMIT = 100;
@@ -134,6 +138,10 @@ function catalogEntries(data: unknown[]): CatalogEntry[] {
 
 /** The App Server process ended. The worker exits instead of starting another session. */
 export class AppServerExited extends Error {}
+/** A continuation must use a fresh thread because the previous turn may still own this one. */
+export class ContinuationActiveTurn extends Error {
+  constructor(readonly turnId?: string) { super("active turn"); }
+}
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : "request failed";
 
@@ -176,7 +184,9 @@ export type AskPath = "dynamicTools" | "mcp" | "none";
 export type SessionTools = {
   specs: DynamicToolSpec[];
   /** Answers one item/tool/call request; its arguments are an object (empty when the request had none). */
-  call(tool: string, args: Record<string, unknown>, context: { threadId: string; turnId: string | null; callId: string | null }): Promise<ToolCallResult>;
+  call(tool: string, args: Record<string, unknown>, context: {
+    threadId: string; turnId: string; callId: string | null; ticketId: string | null;
+  }): Promise<ToolCallResult>;
   /**
    * When the App Server refuses experimentalApi or dynamicTools: the MCP server to configure instead
    * (config.mcp_servers.ticket). Without it, or when it fails, the thread has no ask_master.
@@ -230,7 +240,7 @@ export function appServerArgv(options: Pick<SessionOptions, "command" | "contain
 }
 
 /**
- * One App Server per worker. Tickets get ephemeral threads by default and idle chat can reuse its
+ * One App Server per worker. Tickets get persisted threads by default and idle chat can reuse its
  * own thread. The process is never respawned: when it exits, `exited` resolves and every
  * pending call fails with AppServerExited.
  */
@@ -239,8 +249,16 @@ export class CodexSession {
   private sequence = 0;
   private calls = new Map<number, Pending>();
   private turns = new Map<string, Turn>();
+  /** App Server turns can outlive a timed-out turn/start and the thread subscription. */
+  private runningTurns = new Map<string, string>();
+  /** A start that timed out before announcing a turn can still reach the runtime after an idle resume snapshot. */
+  private unconfirmedStarts = new Set<string>();
+  private resumedTurns?: Set<string>;
   private dead?: AppServerExited;
   private thread = "";
+  private parkedThread?: { id: string; model: ModelSelection; provider: string | null;
+    tokens: CodexTokenTotals; share: number };
+  private onResumeUsage?: () => void;
   private threadModel: ModelSelection = { model: null, effort: null };
   private configured: ModelSelection = { model: null, effort: null };
   private threadProvider: string | null = null;
@@ -251,7 +269,7 @@ export class CodexSession {
   private roles: SubagentModel[] = [];
   private persistentRoles?: Set<SubagentModel["role"]>;
   private roleConfigDir?: string;
-  private startingTurn = false;
+  private startingTurn?: { accepted: Promise<string>; previousTurns?: Set<string>; announced: boolean };
   private threadTokens = ZERO_CODEX_TOKENS;
   private contextShare = 0;
   private compaction?: { turnId?: string; done: () => void };
@@ -393,7 +411,7 @@ export class CodexSession {
       ? "offering it through the ask-relay MCP server (config.mcp_servers.ticket)" : "threads have no ask_master"}`);
   }
 
-  private threadSettings() {
+  private threadSettings(mcpServer = this.mcpServer) {
     const agents: Record<string, { config_file: string; description: string }> = {};
     for (const selection of this.roles) {
       this.roleConfigDir ??= mkdtempSync(join(tmpdir(), "ticket-codex-roles-"));
@@ -402,15 +420,15 @@ export class CodexSession {
         description: SUBAGENT_ROLES.find(entry => entry.role === selection.role)!.description };
     }
     return { cwd: this.options.cwd, ...threadSandbox(this.sandbox),
-      config: { features: { multi_agent_v2: true }, agents, ...(this.mcpServer ? { mcp_servers: { ticket: this.mcpServer } } : {}) },
+      config: { features: { multi_agent_v2: true }, agents, ...(mcpServer ? { mcp_servers: { ticket: mcpServer } } : {}) },
       developerInstructions: DEVELOPER_INSTRUCTIONS };
   }
 
-  private async openThread() {
+  private async openThread(ticket = false, mcpServer?: McpServerConfig) {
     this.threadTokens = ZERO_CODEX_TOKENS;
     this.contextShare = 0;
     const start = () => this.call("thread/start", {
-      ...this.threadSettings(), ...(this.options.reuseThread ? {} : { ephemeral: true }),
+      ...this.threadSettings(mcpServer), ...(this.options.reuseThread ? {} : { ephemeral: !ticket }),
       ...(this.askPathValue === "dynamicTools" ? { dynamicTools: this.options.tools!.specs } : {}),
     });
     let result: RpcMessage;
@@ -424,13 +442,89 @@ export class CodexSession {
     this.log(`Started Codex thread ${this.thread}`);
   }
 
-  /** Release a finished ephemeral thread without touching a newer thread or any persistent rollout. */
-  async dropThread(thread = this.thread) {
-    if (!thread || thread !== this.thread || this.options.reuseThread || this.active) return;
+  /** Leave the worker-wide reuse thread subscribed while a continuation selects its own thread. */
+  async withContinuation<T>(run: () => Promise<T>): Promise<T> {
+    if (!this.options.reuseThread) return run();
+    const parked = { id: this.thread, model: this.threadModel, provider: this.threadProvider,
+      tokens: this.threadTokens, share: this.contextShare };
+    this.parkedThread = parked;
+    this.clearThread();
+    try { return await run(); }
+    finally {
+      if (!this.closing) await this.dropThread();
+      this.thread = parked.id;
+      this.threadModel = parked.model;
+      this.threadProvider = parked.provider;
+      this.threadTokens = parked.tokens;
+      this.contextShare = parked.share;
+      this.parkedThread = undefined;
+    }
+  }
+
+  /** Subscribe to a ticket rollout and accept its replayed token snapshot. */
+  async resumeTicket(threadId: string, mcpServer?: McpServerConfig): Promise<boolean> {
+    await this.dropThread();
+    this.thread = threadId;
+    this.turns.clear();
+    const tracked = this.runningTurns.get(threadId);
+    const previousTurns = this.resumedTurns = new Set(tracked ? [tracked] : []);
+    let sawUsage = false;
+    let receiveUsage: (() => void) | undefined;
+    this.onResumeUsage = () => {
+      sawUsage = true;
+      receiveUsage?.();
+    };
+    try {
+      const result = await this.call("thread/resume", { threadId, ...this.threadSettings(mcpServer), excludeTurns: false });
+      const thread = object(result.thread);
+      if (thread.id !== threadId) throw new Error("Unexpected resumed thread ID");
+      this.recordThread(result);
+      const turns = Array.isArray(thread.turns) ? thread.turns.filter(isObject) : [];
+      for (const turn of turns) {
+        if (typeof turn.id === "string") previousTurns.add(turn.id);
+      }
+      this.recordContextShare(result.tokenUsage);
+      if (!sawUsage) {
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, Math.min(RESUME_USAGE_GRACE, this.rpcTimeout));
+          receiveUsage = () => { clearTimeout(timer); resolve(); };
+        });
+      }
+      if (this.dead) throw this.dead;
+      const reported = turns.find(turn => turn.status === "inProgress" && typeof turn.id === "string")?.id;
+      const loaded = this.runningTurns.get(threadId);
+      const terminal = turns.some(turn => turn.id === loaded
+        && (turn.status === "completed" || turn.status === "interrupted" || turn.status === "failed"));
+      const active = typeof reported === "string" ? reported : terminal ? undefined : loaded;
+      if (terminal) this.runningTurns.delete(threadId);
+      if (active) {
+        if (!this.turns.get(active)?.completed && !await this.interruptPreviousTurn(active)) throw new ContinuationActiveTurn();
+      } else if ((isObject(thread.status) && thread.status.type === "active") || turns.some(turn => turn.status === "inProgress")) {
+        throw new ContinuationActiveTurn();
+      }
+      if (this.unconfirmedStarts.has(threadId)) throw new ContinuationActiveTurn();
+      return this.contextShare < COMPACT_AT;
+    } catch (error) {
+      await this.dropThread();
+      throw error;
+    } finally {
+      this.onResumeUsage = undefined;
+    }
+  }
+
+  private clearThread() {
     this.thread = "";
+    this.resumedTurns = undefined;
     this.threadModel = { model: null, effort: null };
     this.contextShare = 0;
     this.threadTokens = ZERO_CODEX_TOKENS;
+  }
+
+  /** Unsubscribe from a thread while keeping its rollout on disk. */
+  async dropThread(thread = this.thread) {
+    if (!thread || thread !== this.thread || (this.options.reuseThread && this.parkedThread === undefined) || this.active) return;
+    this.clearThread();
+    if (thread === this.parkedThread?.id) return;
     try { await this.call("thread/unsubscribe", { threadId: thread }, Math.min(this.rpcTimeout, 5000)); }
     catch (error) {
       if (!this.dead && !this.closing) this.log(`Could not unsubscribe Codex thread ${thread}: ${String(error)}`);
@@ -534,7 +628,7 @@ export class CodexSession {
       const call: Pending = { method, resolve, reject };
       call.timer = setTimeout(() => {
         this.calls.delete(requestId);
-        reject(new Error(`${method} got no answer within ${Math.round(timeout / 1000)} s`));
+        reject(new RpcTimeout(`${method} got no answer within ${Math.round(timeout / 1000)} s`));
       }, timeout);
       this.calls.set(requestId, call);
     });
@@ -551,6 +645,16 @@ export class CodexSession {
     let turn = this.turns.get(turnId);
     if (!turn) this.turns.set(turnId, turn = { answer: "" });
     return turn;
+  }
+
+  private recordContextShare(usage: unknown) {
+    if (!isObject(usage)) return;
+    const { last, modelContextWindow } = usage;
+    if (isObject(last) && typeof last.totalTokens === "number" && Number.isFinite(last.totalTokens) && last.totalTokens >= 0
+        && typeof modelContextWindow === "number" && Number.isFinite(modelContextWindow) && modelContextWindow > 0) {
+      this.contextShare = last.totalTokens / modelContextWindow;
+      this.onResumeUsage?.();
+    }
   }
 
   private handle(line: string) {
@@ -589,13 +693,21 @@ export class CodexSession {
       this.onAccountChanged?.();
       return;
     }
-    if (!isObject(params) || params.threadId !== this.thread || !this.thread) return;
+    if (!isObject(params) || typeof params.threadId !== "string") return;
+    if (method === "turn/completed" && isObject(params.turn) && this.runningTurns.get(params.threadId) === params.turn.id) {
+      this.runningTurns.delete(params.threadId);
+    }
+    if (params.threadId !== this.thread || !this.thread) return;
     if (method === "item/completed" && typeof params.turnId === "string") {
       const item = params.item;
       if (isObject(item) && item.type === "agentMessage" && item.phase !== "commentary" && typeof item.text === "string") {
         this.turn(params.turnId).answer = item.text;
       }
     } else if (method === "turn/started" && isObject(params.turn) && typeof params.turn.id === "string") {
+      this.runningTurns.set(this.thread, params.turn.id);
+      this.resumedTurns?.add(params.turn.id);
+      const starting = this.startingTurn;
+      if (starting && !starting.previousTurns?.has(params.turn.id)) starting.announced = true;
       if (this.compaction && !this.compaction.turnId && params.turn.id !== this.active?.turnId) this.compaction.turnId = params.turn.id;
     } else if (method === "turn/completed" && isObject(params.turn) && typeof params.turn.id === "string") {
       const compaction = this.compaction;
@@ -608,12 +720,8 @@ export class CodexSession {
       turn.completed = params.turn;
       turn.done?.();
     } else if (method === "thread/tokenUsage/updated" && isObject(params.tokenUsage)) {
-      const { last, total, modelContextWindow } = params.tokenUsage;
-      if (isObject(last) && typeof last.totalTokens === "number"
-          && typeof modelContextWindow === "number" && modelContextWindow > 0) {
-        this.contextShare = last.totalTokens / modelContextWindow;
-      }
-      const snapshot = codexTokenTotals(total);
+      this.recordContextShare(params.tokenUsage);
+      const snapshot = codexTokenTotals(params.tokenUsage.total);
       if (snapshot) {
         const previous = this.threadTokens;
         this.threadTokens = snapshot;
@@ -631,14 +739,23 @@ export class CodexSession {
     const tools = this.options.tools!;
     const request = isObject(params) ? params : {};
     const tool = typeof request.tool === "string" ? request.tool : "";
+    const { threadId, turnId } = request;
+    // The server can ask before the start reply reaches us. Wait for the validated ID
+    // from that request before letting any tool call reach the ticket's handler.
+    const starting = this.startingTurn;
+    if (starting && threadId === this.thread && typeof turnId === "string" && !starting.previousTurns?.has(turnId)) {
+      await starting.accepted.catch(() => {});
+    }
+    const active = this.active;
     let result: ToolCallResult;
-    if (!tools.specs.some(spec => spec.name === tool)) result = { success: false, text: `Unknown tool: ${tool.slice(0, 100)}` };
+    if (!active || threadId !== this.thread || turnId !== active.turnId || this.turns.get(turnId)?.completed) {
+      result = { success: false, text: "stale turn" };
+    } else if (!tools.specs.some(spec => spec.name === tool)) result = { success: false, text: `Unknown tool: ${tool.slice(0, 100)}` };
     else {
       const args = isObject(request.arguments) ? request.arguments : {};
-      const text = (value: unknown) => typeof value === "string" ? value : null;
       try {
-        result = await tools.call(tool, args, { threadId: text(request.threadId) ?? this.thread,
-          turnId: text(request.turnId), callId: text(request.callId) });
+        result = await tools.call(tool, args, { threadId, turnId, ticketId: active.ticket,
+          callId: typeof request.callId === "string" ? request.callId : null });
       } catch (error) {
         result = { success: false, text: `${tool} failed: ${errorText(error).slice(0, 200)}` };
       }
@@ -661,6 +778,17 @@ export class CodexSession {
       turn.done = done;
       signal?.addEventListener("abort", done, { once: true });
     });
+  }
+
+  private async interruptPreviousTurn(turnId: string): Promise<boolean> {
+    const timeout = Math.min(this.rpcTimeout, RESUME_INTERRUPT_GRACE);
+    const completed = this.waitFor(turnId, timeout);
+    // The request can fail if the turn completes just before the interrupt. Require
+    // the completion notification regardless of whether the request gets an answer.
+    void this.call("turn/interrupt", { threadId: this.thread, turnId }, timeout).catch(() => {});
+    const confirmed = await completed;
+    if (this.dead) throw this.dead;
+    return confirmed;
   }
 
   /**
@@ -690,30 +818,55 @@ export class CodexSession {
   }
 
   /** Start a ticket or an idle chat turn. Null tickets use the separate chat context. */
-  async startTurn(ticket: string | null, body: string, cwd: string, model?: ModelSelection, cancelled = () => false): Promise<string | null> {
+  async startTurn(ticket: string | null, body: string, cwd: string, model?: ModelSelection, cancelled = () => false,
+                  options?: { resumed?: boolean; onThread?: (thread: string) => Promise<void>; input?: string; onStarted?: (thread: string) => void; mcpServer?: McpServerConfig }): Promise<string | null> {
     if (this.active) throw new Error("A Codex turn is still running");
-    if (ticket !== null) await this.dropThread();
+    if (ticket !== null && !options?.resumed) await this.dropThread();
     if (cancelled()) return null;
-    if (!this.thread) await this.openThread();
+    if (!this.thread) await this.openThread(ticket !== null, options?.mcpServer);
+    if (options?.onThread) await options.onThread(this.thread);
     if (cancelled()) {
       if (ticket !== null) await this.dropThread();
       return null;
     }
+    const thread = this.thread;
+    const previousTurns = this.resumedTurns;
+    const live = options?.resumed ? this.runningTurns.get(thread) : undefined;
+    if (live) {
+      if (!await this.interruptPreviousTurn(live)) throw new ContinuationActiveTurn();
+      if (cancelled()) {
+        await this.dropThread();
+        return null;
+      }
+    }
+    this.resumedTurns = undefined;
     this.turns.clear();
-    this.startingTurn = true;
-    let turnId: string;
-    try {
-      turnId = id(object((await this.call("turn/start", {
-        threadId: this.thread, cwd, ...turnSandbox(this.sandbox, cwd), ...model,
-        input: [{ type: "text", text: ticket === null ? body : `Ticket ${ticket}\n\n${body}`, text_elements: [] }],
-      })).turn).id);
+    const started = this.call("turn/start", {
+      threadId: thread, cwd, ...turnSandbox(this.sandbox, cwd), ...model,
+      input: [{ type: "text", text: options?.input ?? (ticket === null ? body : `Ticket ${ticket}\n\n${body}`), text_elements: [] }],
+    }).then(result => {
+      const turnId = id(object(result.turn).id);
+      if (previousTurns?.has(turnId)) throw new ContinuationActiveTurn(turnId);
+      if (!this.turns.get(turnId)?.completed) this.runningTurns.set(thread, turnId);
       this.active = { turnId, ticket, selection: {
         model: model?.model ?? this.threadModel.model, effort: model?.effort ?? this.threadModel.effort,
       } };
+      // Bind the continuation before any tool waiting for this validated start can run.
+      options?.onStarted?.(thread);
+      return turnId;
+    });
+    const starting = this.startingTurn = { accepted: started, previousTurns, announced: false };
+    let turnId: string;
+    try {
+      turnId = await started;
+    } catch (error) {
+      if (error instanceof RpcTimeout && !starting.announced) this.unconfirmedStarts.add(thread);
+      if (error instanceof ContinuationActiveTurn && error.turnId) await this.interruptPreviousTurn(error.turnId);
+      throw error;
     } finally {
-      this.startingTurn = false;
+      this.startingTurn = undefined;
     }
-    if (this.options.reuseThread && !this.saved) {
+    if (this.options.reuseThread && this.parkedThread === undefined && !this.saved) {
       writeThreadId(this.options.threadFile, this.thread);
       this.saved = true;
     }
@@ -780,6 +933,10 @@ export class CodexSession {
       if ((timedOut || stop?.signal.aborted) && !this.closing) await this.tree.cleanDescendants(PROCESS_TERM_GRACE);
       this.active = undefined;
       this.turns.delete(turnId);
+      if (this.parkedThread?.id === this.thread) {
+        this.parkedThread.tokens = this.threadTokens;
+        this.parkedThread.share = this.contextShare;
+      }
       if (active.ticket !== null && !this.closing) await this.dropThread();
     }
   }
