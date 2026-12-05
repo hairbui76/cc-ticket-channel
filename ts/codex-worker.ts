@@ -656,8 +656,13 @@ class Worker {
 
   /** finish_task; ran: the model and effort the turn ran with (Goal 12), each sent when known. */
   private async finish(id: string, status: "done" | "failed", result: string, ran?: ModelSelection, continuation?: ContinuationReport) {
-    const text = sanitizeResultText(result).trim() || (status === "done" ? "Done." : "Failed.");
-    const payload = { id, status, result: Array.from(text).slice(0, BROKER_TEXT_MAX).join(""),
+    // Preserve the original payload when the broker would already accept it.
+    let text = Array.from(result.trim()).slice(0, BROKER_TEXT_MAX).join("");
+    if (!text.trim() || sanitizeResultText(text) !== text) {
+      text = Array.from(sanitizeResultText(result).trim()).slice(0, BROKER_TEXT_MAX).join("")
+        || (status === "done" ? "Done." : "Failed.");
+    }
+    const payload = { id, status, result: text,
       ...continuation, ...(ran?.model ? { model: ran.model } : {}), ...(ran?.effort ? { effort: ran.effort } : {}) };
     if (this.stopping) {
       if (!await this.cleanupPost("v1/tools/finish_task", payload)) return;

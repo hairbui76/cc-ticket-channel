@@ -144,6 +144,16 @@ describe("broker text validation", () => {
     await finishResult("\0" + clean + "\0", production);
   }, 30000);
 
+  test("preserves trailing whitespace when NUL is beyond the production cap", async () => {
+    const accepted = "x".repeat(11998) + "\n ";
+    await finishResult(accepted + "\0", accepted);
+  }, 30000);
+
+  test("sanitizes and recaps a result when NUL is within the production cap", async () => {
+    const prefix = "x".repeat(11998);
+    await finishResult(prefix + "\0😀yz", prefix + "😀y");
+  }, 30000);
+
   test("reports a fallback when removing NUL leaves an empty result", async () => {
     await finishResult(" \0 ", "Done.");
   }, 30000);
