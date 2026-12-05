@@ -2,8 +2,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
 import { STOP_TEXT, timeoutText } from "./ask-bridge";
 import { DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PIDNS_OPTIONS } from "./session-pidns";
@@ -1846,7 +1848,7 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
   }
 
   test("retains the relay sockets of only the last 20 fresh fallback threads", async () => {
-    const { broker, requests, start } = setup();
+    const { broker, requests, start, until } = setup();
     start(1800, { env: { FAKE_CODEX_REFUSE: "dynamicTools" } });
     await broker.connected();
     broker.assign("B", "original", "quick");
@@ -1861,8 +1863,45 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
     const starts = requests("thread/start").filter(entry => entry.params.ephemeral === false && entry.params.config?.mcp_servers?.ticket).slice(1);
     const sockets = starts.map(entry => entry.params.config.mcp_servers.ticket.env.TICKET_ASK_SOCKET);
     expect(new Set(sockets).size).toBe(21);
+    await until(() => !existsSync(dirname(sockets[0])), "the oldest relay to close");
     expect(sockets.map(socket => existsSync(socket))).toEqual([false, ...Array(20).fill(true)]);
   }, 20000);
+
+  test("SIGTERM during a stalled relay eviction preserves the completed fallback result", async () => {
+    const { broker, requests, start } = setup();
+    const { worker } = start(1800, { env: { FAKE_CODEX_REFUSE: "dynamicTools" } });
+    await broker.connected();
+    broker.assign("B", "original", "quick");
+    await broker.call("finish_task");
+    const assignFallback = (id: string) => broker.assign("B", id, "quick", {
+      continue: { of: "original", session: null, previous_status: "done", previous_result: "Earlier result" },
+    });
+    for (let n = 0; n < 20; n++) {
+      const id = `fresh-${n}`;
+      assignFallback(id);
+      await broker.call("finish_task", call => call.body.id === id);
+    }
+    const oldest = requests("thread/start").filter(entry => entry.params.config?.mcp_servers?.ticket)[1];
+    const socketPath = oldest.params.config.mcp_servers.ticket.env.TICKET_ASK_SOCKET;
+    // Leave the client half open after the server sends EOF, so eviction has to wait for its close deadline.
+    const socket = createConnection({ path: socketPath, allowHalfOpen: true });
+    try {
+      await once(socket, "connect");
+      const evictionStarted = once(socket, "end", { signal: AbortSignal.timeout(5000) });
+      socket.resume();
+      assignFallback("fresh-last");
+      await evictionStarted;
+      expect(socket.writable).toBe(true);
+      const stoppedAt = performance.now();
+      worker.kill("SIGTERM");
+      const finished = await broker.call("finish_task", call => call.body.id === "fresh-last", 5000);
+      expect(finished.body).toMatchObject({ status: "done", result: "Done fresh-last", continued: "fresh" });
+      expect(await worker.exited).toBe(0);
+      expect(performance.now() - stoppedAt).toBeLessThan(5000);
+      expect(existsSync(dirname(socketPath))).toBe(false);
+      expect(broker.calls.filter(call => call.tool === "finish_task" && call.body.id === "fresh-last")).toHaveLength(1);
+    } finally { socket.destroy(); }
+  }, 15000);
 
   test("posts a plain ticket's MCP ask before the turn/start reply", async () => {
     const { broker, requests, start } = setup();

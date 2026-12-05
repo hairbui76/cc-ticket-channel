@@ -25,7 +25,8 @@ separate ticket with its own outcome.
   so a fast ticket's session is recorded first; it does not wait while the
   worker is stopping, so a ticket stopped (SIGTERM) within about its first
   second may finish before its session is recorded, and a follow-up then
-  starts fresh.
+  starts fresh. The agy worker also intentionally waits at most 2 s before
+  `finish_task` to keep fast tickets resumable, and skips the wait while stopping.
 - For a continuation, `finish_task` accepts `continued` as `resumed` or
   `fresh`, and `continue_note` for the reason when applicable. The dashboard
   ticket detail shows `Continues <id>: resumed` or `Continues <id>: fresh (note)`,

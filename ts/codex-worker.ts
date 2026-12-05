@@ -151,6 +151,7 @@ class AskHub {
   private core: AskCore;
   private bridge?: AskBridge;
   private readonly threadBridges = new Map<string, AskBridge>();
+  private readonly relayEvictions = new Set<Promise<void>>();
   private job?: { ticketId: string; timeoutSeconds: number; startedAt: number; bridge?: AskBridge };
   readonly desk: AskDesk;
   /** Set by the worker: ask_master (no retry; a refusal is AskRefused), question_delivered and the late answer's steer. */
@@ -214,12 +215,17 @@ class AskHub {
     } finally {
       // An already-loaded thread can keep this relay on a later resume.
       if (!recorded) await bridge.close();
-      if (this.threadBridges.size > 20) {
-        const oldest = this.threadBridges.entries().next().value!;
-        this.threadBridges.delete(oldest[0]);
-        await oldest[1].close();
-      }
     }
+  }
+
+  /** Evict after reporting the ticket. AskBridge.close bounds the time a relay can hold a socket open. */
+  evictOldestRelay() {
+    if (this.threadBridges.size <= 20) return;
+    const [thread, bridge] = this.threadBridges.entries().next().value!;
+    this.threadBridges.delete(thread);
+    const eviction = bridge.close().catch(() => report("Could not close an evicted Codex fallback relay."))
+      .finally(() => this.relayEvictions.delete(eviction));
+    this.relayEvictions.add(eviction);
   }
 
   relayForThread(thread: string): McpServerConfig | undefined {
@@ -247,7 +253,8 @@ class AskHub {
   async close() {
     this.end();
     if (!this.bridge) this.core.shut();
-    await Promise.allSettled([...(this.bridge ? [this.bridge] : []), ...this.threadBridges.values()].map(bridge => bridge.close()));
+    const bridges = [...(this.bridge ? [this.bridge] : []), ...this.threadBridges.values()];
+    await Promise.allSettled([...this.relayEvictions, ...bridges.map(bridge => bridge.close())]);
   }
 
   /** A pushed {kind: "answer"}: live, late (steered) or attached, reported with question_delivered (AskDesk). */
@@ -823,6 +830,7 @@ class Worker {
         this.pending.delete(id);
         if (this.job?.id === id) this.job = undefined;
         if (!this.job) this.ask?.end();
+        this.ask?.evictOldestRelay();
       }
     }
   }
