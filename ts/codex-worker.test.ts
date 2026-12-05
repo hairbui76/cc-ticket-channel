@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
 import { STOP_TEXT, timeoutText } from "./ask-bridge";
+import { callBridge } from "./ask-relay";
 import { DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PIDNS_OPTIONS } from "./session-pidns";
 
 const root = join(import.meta.dir, "..");
@@ -1822,29 +1823,97 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
         continue: { of: "original", session, previous_status: "failed", previous_result: "Start timed out" },
       });
       const finished = await broker.call("finish_task", call => call.body.id === "follow");
-      expect(finished.body).toMatchObject({ status: "done", continued, result: expect.stringContaining("Master unavailable") });
-      expect(broker.calls.filter(call => call.tool === "ask_master").map(call => call.body)).toEqual([
-        { ticket_id: "follow", body: "Which database?", wait_seconds: 30 },
-      ]);
       const responses = requests("relay/response").map(entry => entry.params.result);
       expect(responses).toHaveLength(continued === "fresh" ? 5 : 4);
       for (const response of responses.slice(0, -1)) {
         expect(response).toMatchObject({ isError: true, content: [{ text: "no ticket is running in this session" }] });
       }
+      if (continued === "resumed") {
+        // The old turn was still running at thread/resume, so Codex (0.173, like the fake) keeps the old relay for
+        // the follow-up; that relay's bridge never gets a ticket, so even the follow-up's ask through it is refused.
+        expect(finished.body).toMatchObject({ status: "done", continued, result: expect.stringContaining("no ticket is running in this session") });
+        expect(responses.at(-1).isError).toBe(true);
+        expect(broker.calls.some(call => call.tool === "ask_master")).toBe(false);
+        const [resume] = requests("thread/resume");
+        const [start] = requests("thread/start").filter(entry => entry.params.config?.mcp_servers?.ticket);
+        expect(resume.params.config.mcp_servers.ticket.env.TICKET_ASK_SOCKET)
+          .not.toBe(start.params.config.mcp_servers.ticket.env.TICKET_ASK_SOCKET);
+        return;
+      }
+      expect(finished.body).toMatchObject({ status: "done", continued, result: expect.stringContaining("Master unavailable") });
+      expect(broker.calls.filter(call => call.tool === "ask_master").map(call => call.body)).toEqual([
+        { ticket_id: "follow", body: "Which database?", wait_seconds: 30 },
+      ]);
       expect(responses.at(-1).isError).toBeUndefined();
       if (continued === "fresh") {
         const { body: { session: freshSession } } = await broker.call("set_session", call => call.body.id === "follow");
         broker.assign("B", "next", "mcpask", {
           continue: { of: "follow", session: freshSession, previous_status: "done", previous_result: "Follow-up done" },
         });
+        // The fake keeps a thread's first relay for its whole life (Codex 0.173 cold-resumes an idle thread with the
+        // new relay instead), so next's ask goes through follow's relay: an earlier turn's, which no longer reaches a ticket.
         expect((await broker.call("finish_task", call => call.body.id === "next")).body).toMatchObject({
-          status: "done", continued: "resumed", result: expect.stringContaining("Master unavailable"),
+          status: "done", continued: "resumed", result: expect.stringContaining("Relay said:"),
         });
-        expect(broker.calls.filter(call => call.tool === "ask_master").at(-1)?.body).toEqual({
-          ticket_id: "next", body: "Which database?", wait_seconds: 30,
-        });
+        expect(requests("relay/response").at(-1)?.params.result.isError).toBe(true);
+        expect(broker.calls.filter(call => call.tool === "ask_master").map(call => call.body.ticket_id)).toEqual(["follow"]);
       }
     }, 15000);
+  }
+
+  // Goal 16: every continuation turn on the MCP path has its own relay bridge, also on a same-thread resume.
+  for (const origin of ["plain", "fallback"] as const) {
+    test(`a same-thread resume refuses the old turn's relay after the follow-up starts and posts its own (${origin} origin)`, async () => {
+      const { broker, requests, start, until } = setup();
+      askBroker(broker, 0, { note: "Master unavailable" });
+      start(1800, { env: { FAKE_CODEX_REFUSE: "dynamicTools" } });
+      await broker.connected();
+      if (origin === "plain") broker.assign("B", "original", "quick");
+      else {
+        broker.assign("B", "first", "quick");
+        await broker.call("finish_task", call => call.body.id === "first");
+        broker.assign("B", "original", "quick", {
+          continue: { of: "first", session: null, previous_status: "done", previous_result: "First done" },
+        });
+      }
+      await broker.call("finish_task", call => call.body.id === "original");
+      const { body: { session } } = await broker.call("set_session", call => call.body.id === "original");
+      const env = (entry: Logged) => entry.params.config.mcp_servers.ticket.env as { TICKET_ASK_SOCKET: string; TICKET_ASK_NONCE: string };
+      const started = requests("thread/start").filter(entry => entry.params.config?.mcp_servers?.ticket);
+      const old = env(started.at(-1)!);
+      broker.assign("B", "follow", "hold", {
+        continue: { of: "original", session, previous_status: "done", previous_result: "Original done" },
+      });
+      await until(() => requests("thread/resume").length === 1, "the resume");
+      const fresh = env(requests("thread/resume")[0]);
+      expect(fresh.TICKET_ASK_SOCKET).not.toBe(old.TICKET_ASK_SOCKET);
+      expect(fresh.TICKET_ASK_NONCE).not.toBe(old.TICKET_ASK_NONCE);
+      const ask = (bridge: typeof old, question: string) => callBridge({ socket: bridge.TICKET_ASK_SOCKET, nonce: bridge.TICKET_ASK_NONCE },
+        { op: "ask", question, wait_seconds: 30 }).catch((error: Error) => ({ ok: false, error: error.message }));
+      // The follow-up's own relay: refused until its turn is confirmed, then posted.
+      let own: Record<string, unknown> = await ask(fresh, "New question");
+      for (const deadline = Date.now() + 10000; own.ok !== true && Date.now() < deadline; own = await ask(fresh, "New question")) {
+        expect(own).toMatchObject({ ok: false, error: "no ticket is running in this session" });
+        await Bun.sleep(25);
+      }
+      expect(own).toMatchObject({ ok: true, text: expect.stringContaining("Master unavailable") });
+      // A delayed request from the old turn's relay, after the confirmation: refused, not posted.
+      expect(await ask(old, "Old question")).toMatchObject({ ok: false });
+      broker.message("B", "finish now");
+      expect((await broker.call("finish_task", call => call.body.id === "follow")).body).toMatchObject({ status: "done", continued: "resumed" });
+      expect(broker.calls.filter(call => call.tool === "ask_master").map(call => call.body)).toEqual([
+        { ticket_id: "follow", body: "New question", wait_seconds: 30 },
+      ]);
+      // Plain tickets are unchanged: they keep the session's relay.
+      broker.assign("B", "plain", "mcpask");
+      expect((await broker.call("finish_task", call => call.body.id === "plain")).body)
+        .toMatchObject({ status: "done", result: expect.stringContaining("Master unavailable") });
+      expect(broker.calls.filter(call => call.tool === "ask_master").at(-1)?.body).toEqual({
+        ticket_id: "plain", body: "Which database?", wait_seconds: 30,
+      });
+      const plainStart = requests("thread/start").at(-1)!;
+      expect(env(plainStart).TICKET_ASK_SOCKET).toBe(env(started[0]).TICKET_ASK_SOCKET);
+    }, 30000);
   }
 
   test("retains the relay sockets of only the last 20 fresh fallback threads", async () => {

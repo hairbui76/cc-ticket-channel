@@ -58,11 +58,19 @@ checks the known usage after recovering any previous active turn. A snapshot
 that arrives after the check can miss the 80% fallback. A context-length error
 from the follow-up turn can still trigger a fresh attempt.
 
-The MCP relay identifies the thread but carries no turn ID. During recovery it
-refuses old requests until the follow-up turn is confirmed. If the follow-up
-resumes the same thread, a delayed request from the previous turn that arrives
-after confirmation can be accepted as part of the follow-up. The worker keeps
-the relays for the last 20 fresh fallback threads and closes older sockets.
+The MCP relay (the fallback when dynamic tools are unavailable) carries no
+thread or turn ID. Since Goal 16, each continuation turn on that path gets its
+own ask bridge, with a fresh socket and nonce. The fresh path sends it with
+`thread/start`, and a same-thread resume sends it with `thread/resume`. A
+bridge serves only its own turn, and only once that turn is confirmed. A
+request from an earlier turn's relay is refused and not posted, even when it
+arrives after the follow-up's turn is confirmed. When a resume replaces a
+thread's bridge, the worker closes the old bridge. Codex 0.173 cold-resumes an
+idle thread with the new `mcp_servers`. It keeps the old relay only when the
+old turn is still running at `thread/resume` (the active-turn recovery). In
+that case the follow-up's own asks through the old relay are refused too. The
+follow-up still resumes. Plain tickets keep the session's relay. The worker
+keeps the bridges for the last 20 threads and closes older sockets.
 
 ## Security and limits
 
