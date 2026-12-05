@@ -108,11 +108,14 @@ const STOPPED = "worker stopped";
 const RESULT_MAX = 12000;
 const RESULT_DIVIDER = "\n\n---\n\n";
 
+function sanitizeResultText(text: string): string {
+  // Match lone surrogates before removing NUL, which could otherwise bring two of them together.
+  return text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", "");
+}
+
 /** Keep the newest text if the joined results exceed the available report space. */
 function joinResultTexts(texts: string[], limit = RESULT_MAX): string {
-  // Match lone surrogates before removing NUL, which could otherwise bring two of them together.
-  const sanitized = texts.map(text => text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", ""));
-  return Array.from(sanitized.join(RESULT_DIVIDER).trim()).slice(-limit).join("");
+  return Array.from(texts.map(sanitizeResultText).join(RESULT_DIVIDER).trim()).slice(-limit).join("");
 }
 
 function ticketResult(results: TurnResult[], lastText: string): string {
@@ -494,7 +497,8 @@ export class Worker {
   private async finish(id: string, status: "done" | "failed", result: string,
                        ran: { model: string | null; effort: string | null } = { model: null, effort: null },
                        continued?: Continued) {
-    const text = Array.from(result.trim() || (status === "done" ? "Done." : "Failed.")).slice(0, RESULT_MAX).join("");
+    const trimmed = sanitizeResultText(result).trim();
+    const text = Array.from(trimmed || (status === "done" ? "Done." : "Failed.")).slice(0, RESULT_MAX).join("");
     const note = continued?.note ? Array.from(continued.note).slice(0, 300).join("") : "";
     await this.awaitSessionRecord(id);
     await this.operation("finish_task", { id, status, result: text,

@@ -343,6 +343,20 @@ while :; do sleep 1; done
     });
   });
 
+  test.each([["empty", ""], ["whitespace-only", " \n\t "]])(
+    "trims the interrupted report when the completed turn is %s", async (_kind, result) => {
+      const line = JSON.stringify({ type: "result", subtype: "success", is_error: false, result, queued_turn_count: 1 });
+      const { broker, logged, start, finished, until } = setup(`printf '%s\\n' '${line}'`);
+      start({ sandbox: false });
+      await broker.connected();
+      broker.assign("B", "blank-turn", "slow");
+      await until(() => logged("message").length > 0, "the pending turn");
+      broker.stopTicket("blank-turn");
+      expect(await finished("blank-turn")).toMatchObject({
+        status: "failed", result: "Stopped by operator\n\n---",
+      });
+    });
+
   test.each(["completion", "stop"])("the broker accepts joined results with malformed earlier text on %s", async end => {
     const stopping = end === "stop";
     const earlier = JSON.stringify({ type: "result", result: "Earlier 📝 \uD800\0\uDC00", queued_turn_count: 1 });
@@ -377,6 +391,33 @@ while :; do sleep 1; done
       result: stopping ? "Stopped by operator\n\n---\n\nEarlier 📝 ��\n\n---\n\nClean report"
         : "Earlier 📝 ��\n\n---\n\nDone: Clean report",
     });
+  });
+
+  const exactLimit = "📝".repeat(11999) + "🚀";
+  test.each([
+    ["malformed", "Report 📝 \0\uD800", "Report 📝 \uFFFD"],
+    ["clean", "  Report 📝\n\n  indented\ttext\n", "Report 📝\n\n  indented\ttext"],
+    ["NUL-only", "\0", "Done."],
+    ["exact-limit", exactLimit, exactLimit],
+    ["over-limit", `  ${exactLimit} overflow\n`, exactLimit],
+  ])("the broker finishes a ticket with a single result (%s)", async (_kind, result, expected) => {
+    const line = JSON.stringify({ type: "result", subtype: "success", is_error: false, result });
+    const { broker, start, finished, until } = setup(`printf '%s\\n' '${line}'\nexit 0`);
+    broker.handler = (tool, body) => {
+      if (tool !== "finish_task") return;
+      try {
+        requiredText(body, "result", 12000);
+      } catch (error) {
+        if (!(error instanceof RequestError)) throw error;
+        return { status: error.status, json: { error: error.message } };
+      }
+    };
+    start({ sandbox: false });
+    await broker.connected();
+    broker.assign("B", "single-result", "work");
+    const done = await finished("single-result");
+    await until(() => broker.tickets.get("single-result")?.status === "done", "the broker to finish the ticket", 2000);
+    expect(done).toMatchObject({ status: "done", result: expected });
   });
 
   test.each([1000, 12500])("reports the original report followed by the reminder response (report length %i)", async length => {
