@@ -3,6 +3,7 @@
 //   quick  - answers at once
 //   timeout-report - emits progress text followed by a waiting stub and blank text
 //   rejectsteer - rejects turn/steer; die-on-interrupt exits when interrupted
+//   slow-interrupt - delays completion on interrupt so an operator stop can race it
 //   hold   - keeps the turn running until turn/steer with "finish" or turn/interrupt
 //   big    - answers and reports 90% of the context window used
 //   die    - exits while the turn runs
@@ -283,7 +284,7 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     else begin();
   } else if (method === "turn/steer") {
     if (running?.body.includes("hangsteer")) continue;
-    if (running?.body.includes("rejectsteer")) { fail("steer refused"); continue; }
+    if (running?.body.includes("rejectsteer")) { fail("steer refused\nfor testing"); continue; }
     if (!running || params.expectedTurnId !== running.id || params.threadId !== thread) { fail("no active turn"); continue; }
     reply({ turnId: running.id });
     if (params.input[0].text.includes("finish")) complete("completed", `Finished after steer: ${params.input[0].text}`);
@@ -298,7 +299,8 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       continue;
     }
     reply({});
-    complete("interrupted");
+    if (running.body.includes("slow-interrupt")) setTimeout(() => complete("interrupted"), 600);
+    else complete("interrupted");
   } else if (method === "thread/compact/start") {
     reply({});
     const compact = `compact-${++turns}-${run}`;
@@ -440,7 +442,7 @@ function after(body: string) {
   }
   if (body.includes("die") && !body.includes("die-on-interrupt")) process.exit(3);
   if (body.includes("timeout-report")) {
-    for (const text of ["Earlier progress", "Pushed the working branch.\nFollow-up: integration docs.", "Waiting on tests...", "  "]) {
+    for (const text of ["Earlier progress", "Waiting on integration. Pushed the working branch.", "Waiting on tests...", "Working...", "  "]) {
       send({ method: "item/completed", params: { threadId: thread, turnId: running.id,
         item: { type: "agentMessage", phase: "commentary", text } } });
     }

@@ -19,7 +19,7 @@ type Process = ChildProcessByStdio<Writable, Readable, null>;
  * turn itself failed; `completed` is true when the turn ran to the end (even with a BLOCKED: answer).
  */
 export type Outcome = {
-  status: "done" | "failed"; result: string; interrupted?: boolean; completed?: boolean;
+  status: "done" | "failed"; result: string; interrupted?: boolean; completed?: boolean; timedOut?: boolean;
   failure?: { message: string; codexErrorInfo: unknown };
   /** The model and effort the turn ran with (its selection at turn/start). */
   ran?: ModelSelection;
@@ -107,8 +107,12 @@ type TurnStop = {
   onInterruptError: (error: unknown) => void;
   onTimeout?: () => void;
   /** Shared across attempts if a continuation falls back to a fresh turn. */
-  softWarning?: { attempted: boolean };
+  ticketTimeout?: { warned: boolean; lastReport?: string };
 };
+
+export function softTimeoutDelayMs(seconds: number): number {
+  return (seconds >= 600 ? seconds - 300 : seconds * 0.7) * 1000;
+}
 
 const SOFT_TIMEOUT_WARNING = "MASTER: time is almost up (about 5 minutes left). Commit, push your wip branch, and send your final report now, with a 'left for follow-up' list.";
 
@@ -728,9 +732,9 @@ export class CodexSession {
         const turn = this.turn(params.turnId);
         if (item.phase !== "commentary") turn.answer = item.text;
         const text = sanitizeResultText(item.text).trim();
-        if (!turn.completed && text && !/^waiting(?: (?:on|for)(?: [^\r\n]*)?)?[.…]*$/i.test(text)) {
-          turn.lastReport = text;
-        }
+        const placeholder = /^(?:working|waiting(?: on| for)?)[.!…]*$/i.test(text)
+          || /^waiting (?:on|for) [^\r\n.!?…]+(?:\.{3}|…)$/i.test(text);
+        if (!turn.completed && text && !placeholder) turn.lastReport = text;
       }
     } else if (method === "turn/started" && isObject(params.turn) && typeof params.turn.id === "string") {
       this.runningTurns.set(this.thread, params.turn.id);
@@ -915,19 +919,21 @@ export class CodexSession {
     if (!active) throw new Error("No turn is running");
     const { turnId, ticket } = active;
     const deadline = performance.now() + seconds * 1000;
-    const warning = stop?.softWarning ?? { attempted: false };
+    const ticketTimeout = stop?.ticketTimeout ?? { warned: false };
     const completion = this.waitFor(turnId, seconds * 1000, stop?.signal);
-    const warningTimer = ticket === null || warning.attempted ? undefined : setTimeout(() => {
+    const warningTimer = ticket === null || ticketTimeout.warned ? undefined : setTimeout(() => {
       if (this.active !== active || this.turns.get(turnId)?.completed || this.dead || this.closing
           || stop?.signal.aborted || performance.now() >= deadline) return;
-      warning.attempted = true;
-      void this.steer(SOFT_TIMEOUT_WARNING).then(delivered => {
-        if (delivered) this.log(`Sent soft timeout warning for ticket ${ticket} (turn ${turnId})`);
-      }).catch(error => this.log(`Could not send soft timeout warning for ticket ${ticket} (turn ${turnId}): ${errorText(error)}`));
-    }, (seconds >= 600 ? seconds - 300 : seconds * 0.7) * 1000);
+      ticketTimeout.warned = true;
+      this.log(`Sending soft timeout warning for ticket ${ticket} (turn ${turnId})`);
+      void this.steer(SOFT_TIMEOUT_WARNING).catch(error => {
+        const reason = errorText(error).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").slice(0, 200);
+        this.log(`Could not send soft timeout warning for ticket ${ticket} (turn ${turnId}): ${reason}`);
+      });
+    }, softTimeoutDelayMs(seconds));
     let timedOut = false;
     const timeoutResult = (note: string) => {
-      const report = ticket === null ? undefined : this.turns.get(turnId)?.lastReport;
+      const report = ticket === null ? undefined : this.turns.get(turnId)?.lastReport ?? ticketTimeout.lastReport;
       return `Codex timed out after ${seconds} seconds; ${note}`
         + (report ? ` Last report from the session:\n\n${report}` : "");
     };
@@ -964,7 +970,8 @@ export class CodexSession {
       if (timedOut && (ticket !== null || completed.status === "interrupted")) {
         const wasInterrupted = completed.status === "interrupted";
         const note = wasInterrupted ? `turn ${turnId} was interrupted.` : `turn ${turnId} ended after the deadline (${completed.status}).`;
-        return { status: "failed", interrupted: wasInterrupted, result: timeoutResult(`${note} Inspect the workspace before retrying.`) };
+        return { status: "failed", interrupted: wasInterrupted, timedOut: true, completed: completed.status === "completed",
+          result: timeoutResult(`${note} Inspect the workspace before retrying.`) };
       }
       if (completed.status === "interrupted") {
         return { status: "failed", interrupted: true, result: `Codex turn ${turnId} in thread ${this.thread} was interrupted.` };
@@ -989,6 +996,8 @@ export class CodexSession {
     } finally {
       if ((timedOut || stop?.signal.aborted) && !this.closing) await this.tree.cleanDescendants(PROCESS_TERM_GRACE);
       this.active = undefined;
+      const report = this.turns.get(turnId)?.lastReport;
+      if (report) ticketTimeout.lastReport = report;
       this.turns.delete(turnId);
       if (this.parkedThread?.id === this.thread) {
         this.parkedThread.tokens = this.threadTokens;

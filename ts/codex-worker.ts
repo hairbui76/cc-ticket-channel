@@ -700,7 +700,7 @@ class Worker {
     const onStarted = continuation ? (thread: string) => {
       if (!cancelled()) this.ask?.begin(job.id, timeout, Date.now(), thread);
     } : undefined;
-    const softWarning = { attempted: false };
+    const ticketTimeout = { warned: false };
     const run = async (prompt: string, resumed = false, input?: string, mcpServer?: McpServerConfig, record?: (thread: string) => void) => {
       const turn = await this.session.startTurn(job.id, prompt, cwd, params, cancelled, {
         resumed, input, onStarted, mcpServer, onThread: async thread => {
@@ -714,7 +714,7 @@ class Worker {
       try {
         return await this.session.finishTurn(timeout, {
           signal: job.stopRequest.signal, onInterruptError: error => this.reportInterruptFailure(job, error),
-          onTimeout: () => this.ask?.end(), softWarning,
+          onTimeout: () => this.ask?.end(), ticketTimeout,
         });
       } finally {
         if (continuation) this.ask?.end();
@@ -829,6 +829,9 @@ class Worker {
         if (job.ended || this.ended) {
           // No finish_task: the broker fails the actor's running tickets itself when the pin is reset.
           report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
+        } else if (outcome?.timedOut) {
+          await this.finish(id, "failed", outcome.result, outcome.ran, job.continuation);
+          if (job.stop) await this.reply(`Ticket ${id} had already timed out when the stop arrived.`, id);
         } else if (job.stop) {
           await this.finish(id, "failed", !job.started || outcome?.interrupted ? "Stopped by operator"
             : `Stopped by operator. The turn had already finished:\n\n${outcome?.result.trim() ?? ""}`, outcome?.ran, job.continuation);

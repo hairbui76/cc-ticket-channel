@@ -2,31 +2,37 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CodexSession } from "./codex-app-server";
+import { CodexSession, softTimeoutDelayMs } from "./codex-app-server";
+import { FakeBroker } from "./testing/fake-broker";
 
 const warning = "MASTER: time is almost up (about 5 minutes left). Commit, push your wip branch, and send your final report now, with a 'left for follow-up' list.";
-const report = "Pushed the working branch.\nFollow-up: integration docs.";
+const report = "Waiting on integration. Pushed the working branch.";
 const interrupted = (seconds: number, turn: string) =>
   `Codex timed out after ${seconds} seconds; turn ${turn} was interrupted. Inspect the workspace before retrying.`;
+
+function fakeCommand(dir: string) {
+  const log = join(dir, "rpc.jsonl");
+  const command = join(dir, "codex");
+  const fake = join(import.meta.dir, "testing", "fake-codex.ts");
+  writeFileSync(command, `#!/bin/sh\nexport FAKE_CODEX_LOG="${log}"\nexec "${process.execPath}" "${fake}" "$@"\n`,
+    { mode: 0o700 });
+  return { log, command };
+}
 
 async function withSession(run: (fixture: {
   session: CodexSession; dir: string; logs: string[]; steers: () => unknown[];
   warningAt: () => number;
 }) => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), "codex-soft-timeout-"));
-  const log = join(dir, "rpc.jsonl");
-  const command = join(dir, "codex");
-  const fake = join(import.meta.dir, "testing", "fake-codex.ts");
-  writeFileSync(command, `#!/bin/sh\nexport FAKE_CODEX_LOG="${log}"\nexec "${process.execPath}" "${fake}" "$@"\n`,
-    { mode: 0o700 });
+  const { log, command } = fakeCommand(dir);
   const logs: string[] = [];
   let sentAt = 0;
   let session: CodexSession | undefined;
   try {
     session = await CodexSession.start({ command, cwd: dir, threadFile: join(dir, "thread"),
-      containment: "off", log: message => {
+      containment: { enabled: false, by: "flag" }, log: message => {
         logs.push(message);
-        if (message.includes("Sent soft timeout warning")) sentAt = performance.now();
+        if (message.includes("Sending soft timeout warning")) sentAt = performance.now();
       } });
     const steers = () => (existsSync(log) ? readFileSync(log, "utf8") : "").trim().split("\n")
       .filter(Boolean).map(line => JSON.parse(line)).filter(entry => entry.method === "turn/steer")
@@ -80,7 +86,9 @@ test("logs a rejected warning and still interrupts at the hard timeout", async (
     const turn = (await session.startTurn("ticket", "hold rejectsteer", dir))!;
     expect(await session.finishTurn(0.2)).toMatchObject({ status: "failed", result: interrupted(0.2, turn) });
     expect(steers()).toEqual([warning]);
-    expect(logs.some(line => line.includes("soft timeout warning") && line.includes("steer refused"))).toBe(true);
+    const failure = logs.find(line => line.includes("soft timeout warning") && line.includes("steer refused"));
+    expect(failure).toContain("steer refused");
+    expect(failure).not.toContain("\n");
   });
 });
 
@@ -88,7 +96,7 @@ test("fails a hard timeout even when completion beats the interrupt", async () =
   await withSession(async ({ session, dir }) => {
     await session.startTurn("ticket", "hold racecomplete", dir);
     expect(await session.finishTurn(0.2)).toMatchObject({
-      status: "failed", result: expect.stringContaining("Last report from the session:\n\nDone ticket"),
+      status: "failed", completed: true, result: expect.stringContaining("Last report from the session:\n\nDone ticket"),
     });
   });
 });
@@ -102,3 +110,63 @@ test("keeps the timeout report if the App Server exits during interrupt", async 
     expect(session.alive).toBe(false);
   });
 });
+
+test("does not warn twice across attempts for the same ticket", async () => {
+  await withSession(async ({ session, dir, steers }) => {
+    const ticketTimeout = { warned: false };
+    const stop = { signal: new AbortController().signal, onInterruptError: () => {}, ticketTimeout };
+    await session.startTurn("ticket", "hold timeout-report", dir);
+    await session.finishTurn(0.2, stop);
+    await session.startTurn("ticket", "hold", dir);
+    const fallback = await session.finishTurn(0.2, stop);
+    expect(steers()).toEqual([warning]);
+    expect(fallback.result).toContain(`Last report from the session:\n\n${report}`);
+  });
+});
+
+test("reports the timeout if an operator stop arrives during interrupt cleanup", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "codex-timeout-worker-"));
+  const broker = new FakeBroker();
+  const { log, command } = fakeCommand(dir);
+  const token = join(dir, "token");
+  writeFileSync(token, "test-token-B\n");
+  const worker = Bun.spawn([process.execPath, join(import.meta.dir, "codex-worker.ts"), "--actor", "B",
+    "--broker", broker.url, "--token-file", token, "--cwd", dir, "--codex", command, "--timeout", "0.3",
+    "--no-containment"], { env: { ...process.env, HOME: dir, CODEX_HOME: join(dir, "codex-home") },
+    stdout: "ignore", stderr: "inherit" });
+  try {
+    await broker.connected();
+    broker.assign("B", "ticket", "hold timeout-report slow-interrupt");
+    const deadline = performance.now() + 2000;
+    while (!existsSync(log) || !readFileSync(log, "utf8").includes('"method":"turn/interrupt"')) {
+      if (performance.now() >= deadline) throw new Error("Codex did not interrupt the turn");
+      await Bun.sleep(10);
+    }
+    broker.stopTicket("ticket");
+    const finished = await broker.call("finish_task");
+    expect(finished.body).toMatchObject({
+      status: "failed", result: expect.stringContaining(`Last report from the session:\n\n${report}`),
+    });
+    const ack = await broker.call("reply", call => call.body.ticket_id === "ticket", 1000);
+    expect(ack.body.body).toBe("Ticket ticket had already timed out when the stop arrived.");
+  } finally {
+    worker.kill();
+    await worker.exited;
+    broker.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("schedules warnings five minutes before timeouts of at least ten minutes", () => {
+  expect(softTimeoutDelayMs(599)).toBeCloseTo(419_300);
+  expect(softTimeoutDelayMs(600)).toBe(300_000);
+  expect(softTimeoutDelayMs(2700)).toBe(2_400_000);
+});
+
+test("a pending steer does not delay the hard timeout", async () => {
+  await withSession(async ({ session, dir, steers }) => {
+    const turn = (await session.startTurn("ticket", "hold hangsteer", dir))!;
+    expect(await session.finishTurn(0.2)).toMatchObject({ status: "failed", result: interrupted(0.2, turn) });
+    expect(steers()).toEqual([warning]);
+  });
+}, 2000);
