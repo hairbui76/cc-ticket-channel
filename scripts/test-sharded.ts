@@ -180,15 +180,36 @@ type Shard = {
   sweeping?: Promise<void>;
 };
 
-/** Live (not zombie) processes whose environment holds TEST_FULL_RUN=mark, the runner excluded. */
-export function marked(mark: string): number[] {
+/** Start time (field 22 of /proc/<pid>/stat, clock ticks since boot) of a stat line, or undefined. */
+export function startTicks(stat: string): number | undefined {
+  const ticks = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
+  return Number.isFinite(ticks) ? ticks : undefined;
+}
+
+/** This runner's own start time, read the same way (undefined if it cannot be read: nothing is then scanned). */
+export const RUNNER_START: number | undefined = (() => {
+  try { return startTicks(readFileSync("/proc/self/stat", "utf8")); } catch { return undefined; }
+})();
+
+/**
+ * Live (not zombie) processes whose environment holds TEST_FULL_RUN=mark, the runner excluded.
+ * Only processes born during this run can carry the marker, so a process that started before the
+ * runner (a long-running worker adapter, say) is skipped BEFORE its environment is read: other
+ * processes' secrets are never read. Fail safe: a pid whose stat cannot be read or parsed is skipped.
+ * `since` and `read` are seams for the tests.
+ */
+export function marked(mark: string, since: number | undefined = RUNNER_START, read: (path: string) => string = path => readFileSync(path, "utf8")): number[] {
+  if (since === undefined) return [];
   const entry = `TEST_FULL_RUN=${mark}`;
   const found: number[] = [];
   for (const name of readdirSync("/proc")) {
     if (!/^\d+$/.test(name) || Number(name) === process.pid) continue;
     try {
-      if (/\) Z /.test(readFileSync(`/proc/${name}/stat`, "utf8"))) continue;
-      if (readFileSync(`/proc/${name}/environ`, "utf8").split("\0").includes(entry)) found.push(Number(name));
+      const stat = read(`/proc/${name}/stat`);
+      if (/\) Z /.test(stat)) continue;
+      const born = startTicks(stat);
+      if (born === undefined || born < since) continue;
+      if (read(`/proc/${name}/environ`).split("\0").includes(entry)) found.push(Number(name));
     } catch { /* gone or not ours to read */ }
   }
   return found;

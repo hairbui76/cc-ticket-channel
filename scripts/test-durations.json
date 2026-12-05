@@ -1,6 +1,7 @@
 {
   "note": "Per-file bun test times in ms, written by `bun run test:full --record`; used to balance shards.",
   "files": {
+    "scripts/test-sharded.test.ts": 26375,
     "ts/acp-client.test.ts": 3391,
     "ts/agy-usage.test.ts": 759,
     "ts/ask-bridge.test.ts": 6561,

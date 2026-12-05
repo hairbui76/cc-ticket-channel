@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AFFINITY, checkAssignment, discover, ISOLATED, parseJunit, parseOutput, shardEnv, split, strippedTicketVars, TEST_INPUTS } from "./test-sharded";
+import { AFFINITY, checkAssignment, discover, ISOLATED, marked, parseJunit, parseOutput, RUNNER_START, shardEnv, split, startTicks, strippedTicketVars, TEST_INPUTS } from "./test-sharded";
 
 describe("discover", () => {
   test("finds every repo test file bun test runs (ts/ and scripts/), sorted", () => {
@@ -126,6 +126,42 @@ describe("shardEnv", () => {
     expect(strippedTicketVars(base)).toEqual(["TICKET_BROKER", "TICKET_FABLE_PROBE_SECONDS"]);
     // Unset inputs stay unset.
     expect(shardEnv({ PATH: "/bin" }, "/t", "s1")).toEqual({ PATH: "/bin", TICKET_FABLE_PROBE_SECONDS: "0", TMPDIR: "/t", TMP: "/t", TEMP: "/t", TEST_SHARD: "s1" });
+  });
+});
+
+describe("the marker scan reads only processes born during the run", () => {
+  const stat = (pid: number) => readFileSync(`/proc/${pid}/stat`, "utf8");
+
+  test("startTicks reads field 22, also with spaces and parentheses in the command name", () => {
+    expect(startTicks("1 (a b) c) S 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 98765 1 2")).toBe(98765);
+    expect(startTicks("garbage")).toBeUndefined();
+    expect(RUNNER_START).toBe(startTicks(stat(process.pid)));
+  });
+
+  test("a process started BEFORE the runner, even with a matching marker, is never read or signalled; one started after is found", async () => {
+    const mark = `scan-test-${process.pid}-${Date.now()}`;
+    const env = { ...process.env, TEST_FULL_RUN: mark };
+    const before = Bun.spawn(["sleep", "60"], { env, stdout: "ignore" });
+    await Bun.sleep(100); // more than a clock tick
+    const after = Bun.spawn(["sleep", "60"], { env, stdout: "ignore" });
+    try {
+      const read: string[] = [];
+      const reading = (path: string) => { read.push(path); return readFileSync(path, "utf8"); };
+      // Runner start = after `before` was born, before `after`: use after's own start as the runner start.
+      const since = startTicks(stat(after.pid))!;
+      expect(marked(mark, since, reading)).toEqual([after.pid]);
+      expect(read).not.toContain(`/proc/${before.pid}/environ`);
+      expect(read).toContain(`/proc/${before.pid}/stat`);
+      expect(read).toContain(`/proc/${after.pid}/environ`);
+      // A runner start before both: both are found (the marker is what counts).
+      expect(marked(mark, startTicks(stat(before.pid))!).sort()).toEqual([before.pid, after.pid].sort());
+      // Fail safe: no start time for the runner, or an unreadable stat, means nothing is read or returned.
+      expect(marked(mark, undefined, () => { throw new Error("must not read"); })).toEqual([]);
+      expect(marked(mark, since, path => { if (path.endsWith("/stat")) throw new Error("no stat"); return readFileSync(path, "utf8"); })).toEqual([]);
+    } finally {
+      before.kill("SIGKILL");
+      after.kill("SIGKILL");
+    }
   });
 });
 

@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { Auth, provision } from "./auth";
 import { Broker, PREVIOUS_RESULT_MAX, aTools, capText, workerTools } from "./core";
 import { connect, migrate, migrations, type Sql } from "./db";
+import { LIMITS } from "./code-mode";
 import { handleMcp, toolsFor } from "./mcp";
 import { TICKET_MODEL } from "./ticket-model";
 import { createTestDatabase, dropTestDatabase } from "./testing";
@@ -307,6 +308,15 @@ describe("set_session through MCP and Code Mode", () => {
   });
 
   test("Code Mode: a worker's batch may call set_session; the coordinator's may not", async () => {
+    // This test is about who may call set_session, not the Code Mode CPU budget (100 ms of wall time
+    // minus database waits), which a busy machine (a parallel test run) can exhaust. The wall clock
+    // budget still applies; code-mode.test.ts tests the CPU budget. Restored in finally.
+    const cpuMs = LIMITS.cpuMs;
+    LIMITS.cpuMs = LIMITS.wallMs;
+    try { await codeModeSetSession(); } finally { LIMITS.cpuMs = cpuMs; }
+  });
+
+  async function codeModeSetSession() {
     const id = nextId("code");
     await assign({ id, worker: "B" });
     await claim("B", id);
@@ -317,7 +327,7 @@ describe("set_session through MCP and Code Mode", () => {
     expect(await refused(broker.dispatch(A, "execute", { code: `ticket.call("set_session", {id: "${id}", session: "lead"});` })))
       .toEqual({ status: 400, message: "Unknown ticket operation" });
     expect((await getTask("A", id)).agent_session).toBe("code-1");
-  });
+  }
 });
 
 describe("finish_task continued", () => {
