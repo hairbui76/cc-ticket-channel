@@ -88,7 +88,7 @@ TICKET_ACTOR=B TICKET_TOKEN_FILE="$HOME/.ticket-channel/B.token" \
   --cwd /duong/dan/tuyet/doi/toi/project-worker
 ```
 
-Giữ tiến trình chạy nền và nhắn coordinator `A` giao việc cho B như bình thường. Khi khởi động, adapter mở một tiến trình Codex App Server và giữ nó suốt vòng đời của mình. Mỗi ticket chạy trong một thread tạm mới, không bao giờ dùng lại cho ticket khác, và adapter gửi câu trả lời cuối hoặc lỗi về A. Chat và lệnh dừng nhắm vào turn của ticket đang chạy. Chat của operator lúc rảnh có thread riêng, giữ cho các tin nhắn tiếp theo trong 30 phút hoặc đến khi một ticket bắt đầu. Adapter xóa file ID thread cũ khi khởi động. Dùng `--reuse-thread` để quay lại kiểu một thread lâu dài như trước (`--thread-file ĐƯỜNG_DẪN` để đổi chỗ file); khi đó adapter lưu ID sau turn đầu tiên và thoát nếu không tiếp tục được thread đã lưu. Codex dùng `multi_agent_v2` với subagent là Sol mới nhất (effort medium) và Terra mới nhất (effort high), tìm từ `model/list` khi khởi động. Mỗi worker xử lý một ticket tại một thời điểm. Nên dùng worktree riêng nếu hai worker sửa cùng repo. Mặc định Codex chạy ở chế độ workspace: chỉ ghi được thư mục làm việc (`--cwd`), lệnh không có mạng và không bao giờ hỏi phê duyệt. Thêm `--writable-root ĐƯỜNG_DẪN` (lặp lại được) cho thư mục khác cần ghi, ví dụ `.git` dùng chung của worktree, và `--network on` để có mạng (server test loopback, PostgreSQL). Với `--sandbox full` (hoặc `TICKET_CODEX_SANDBOX=full`) Codex chạy với `danger-full-access`: không sandbox, toàn quyền đĩa và mạng, vẫn không hỏi phê duyệt. Chỉ dùng trên máy dành riêng cho worker. `--writable-root` và `--network` bị từ chối khi dùng `--sandbox full`. Worker ghi log sandbox thực tế khi khởi động, ví dụ `Codex sandbox: full (danger-full-access, network on)`, và thread được tiếp tục sẽ chuyển sang sandbox đó. Timeout mặc định của mỗi ticket là 30 phút; hết thời gian thì turn bị ngắt. Dùng `--timeout SO_GIAY` để thay đổi. Mọi lỗi từ App Server đều được báo là ticket thất bại. Mỗi yêu cầu tới App Server hết hạn sau 60 giây (`--rpc-timeout SO_GIAY`). Nếu tiến trình App Server dừng, adapter báo ticket đang chạy là thất bại, không nhận thêm ticket nào và thoát với mã lỗi khác 0. Adapter không tự khởi động lại App Server. Nếu operator reset phiên được ghim của worker, adapter ngắt turn đang chạy và thoát với mã 3 mà không gọi broker thêm lần nào; broker tự đánh dấu các ticket đang chạy của worker đó là thất bại. Nếu broker từ chối phiên vì actor đã được ghim vào phiên khác, adapter thoát với mã 4. Trong cả hai trường hợp adapter không kết nối lại; hãy khởi động lại để ghim phiên mới. Watcher Claude Code gặp tình huống tương tự sẽ ngừng kết nối lại và các tool của nó báo rằng cần khởi động lại phiên.
+Giữ tiến trình chạy nền và nhắn coordinator `A` giao việc cho B như bình thường. Khi khởi động, adapter mở một tiến trình Codex App Server và giữ nó suốt vòng đời của mình. Theo mặc định, mỗi ticket chạy trong một thread mới được lưu trên đĩa, và adapter gửi câu trả lời cuối hoặc lỗi về A. Chat và lệnh dừng nhắm vào turn của ticket đang chạy. Chat của operator lúc rảnh có thread riêng, giữ cho các tin nhắn tiếp theo trong 30 phút hoặc đến khi một ticket bắt đầu. Adapter xóa file ID thread cũ khi khởi động. Dùng `--reuse-thread` để quay lại kiểu một thread lâu dài như trước (`--thread-file ĐƯỜNG_DẪN` để đổi chỗ file); khi đó adapter lưu ID sau turn đầu tiên và thoát nếu không tiếp tục được thread đã lưu. Codex dùng `multi_agent_v2` với subagent là Sol mới nhất (effort medium) và Terra mới nhất (effort high), tìm từ `model/list` khi khởi động. Mỗi worker xử lý một ticket tại một thời điểm. Nên dùng worktree riêng nếu hai worker sửa cùng repo. Mặc định Codex chạy ở chế độ workspace: chỉ ghi được thư mục làm việc (`--cwd`), lệnh không có mạng và không bao giờ hỏi phê duyệt. Thêm `--writable-root ĐƯỜNG_DẪN` (lặp lại được) cho thư mục khác cần ghi, ví dụ `.git` dùng chung của worktree, và `--network on` để có mạng (server test loopback, PostgreSQL). Với `--sandbox full` (hoặc `TICKET_CODEX_SANDBOX=full`) Codex chạy với `danger-full-access`: không sandbox, toàn quyền đĩa và mạng, vẫn không hỏi phê duyệt. Chỉ dùng trên máy dành riêng cho worker. `--writable-root` và `--network` bị từ chối khi dùng `--sandbox full`. Worker ghi log sandbox thực tế khi khởi động, ví dụ `Codex sandbox: full (danger-full-access, network on)`, và thread được tiếp tục sẽ chuyển sang sandbox đó. Timeout mặc định của mỗi ticket là 30 phút; hết thời gian thì turn bị ngắt. Dùng `--timeout SO_GIAY` để thay đổi. Nếu không tiếp tục được thread cho ticket có `continue_of`, worker mở phiên mới. Lỗi khi chạy ticket được báo là ticket thất bại. Mỗi yêu cầu tới App Server hết hạn sau 60 giây (`--rpc-timeout SO_GIAY`). Nếu tiến trình App Server dừng, adapter báo ticket đang chạy là thất bại, không nhận thêm ticket nào và thoát với mã lỗi khác 0. Adapter không tự khởi động lại App Server. Nếu operator reset phiên được ghim của worker, adapter ngắt turn đang chạy và thoát với mã 3 mà không gọi broker thêm lần nào; broker tự đánh dấu các ticket đang chạy của worker đó là thất bại. Nếu broker từ chối phiên vì actor đã được ghim vào phiên khác, adapter thoát với mã 4. Trong cả hai trường hợp adapter không kết nối lại; hãy khởi động lại để ghim phiên mới. Watcher Claude Code gặp tình huống tương tự sẽ ngừng kết nối lại và các tool của nó báo rằng cần khởi động lại phiên.
 
 Tin nhắn của operator gửi lúc ticket đang chạy được thêm vào turn đang chạy (`turn/steer`). Tin nhắn đến trong lúc adapter đang nhận ticket hoặc đang nén thread sẽ được giữ lại và chuyển vào turn ngay khi turn bắt đầu. Tin nhắn về một ticket khác không được chuyển vào turn. Khi không có ticket nào chạy, adapter trả lời rằng không có gì để điều hướng. Yêu cầu dừng sẽ ngắt turn, hoặc bỏ qua turn nếu nó chưa bắt đầu, rồi báo ticket thất bại với "Stopped by operator".
 
@@ -106,6 +106,8 @@ Trên Linux, App Server của Codex chạy trong một pid namespace của bubbl
 - **Mã thoát 5.** Khi khởi động, worker chạy preflight (pid namespace mới, và một canary tách rời phải chết cùng wrapper). Nếu thiếu bwrap, thiếu profile AppArmor của nó, hoặc kiểm tra thất bại, worker ghi lý do và thoát với mã 5. Unit không khởi động lại khi gặp mã 5. Worker không bao giờ quay về agent không giam giữ.
 - **Công tắc khẩn cấp.** `TICKET_SESSION_CONTAINMENT=off` (trong file env của actor) hoặc `--no-containment` chạy agent không giam giữ. Worker ghi `WARNING: session containment is off ...` khi khởi động và gửi một lần vào chat dashboard. Gỡ công tắc để giam giữ lại.
 - **Đường thoát còn lại.** Vẫn có thể thoát có chủ ý qua user manager (`systemd-run --user` qua D-Bus) hoặc `ssh localhost`. `crontab` và `at` bị no-new-privileges chặn.
+
+Khi kiểm tra sau triển khai Goal 14, người vận hành thấy tiến trình con chạy tách nền từ một lệnh gọi tool thông thường của Codex bị trình chạy tool thu dọn trước khi lệnh gọi kết thúc. Phép thử chủ động tạo tiến trình mồ côi xác nhận cơ chế giam giữ xử lý được tiến trình thoát khỏi bước thu dọn đó.
 
 ## Chạy worker agent ACP (Antigravity hoặc Gemini CLI)
 
@@ -153,7 +155,7 @@ Nếu không đổi ngay được, thay đổi được báo là có hiệu lự
 **ask_master và tier.** Với profile `agy`, worker này cũng cho agent tool `ask_master`, kèm giới hạn: nó là một MCP server truyền trong `session/new` (agent thấy tên `mcp_ticket_ask_master`), `toolSummary` bị bỏ qua, không có ở chế độ `--reuse-session`, và profile Gemini CLI không có tool này ([docs/ask-master.md](docs/ask-master.md#the-worker-adapters), tiếng Anh). Bảng tier không có mục cho loại worker này, nên nó chạy model mặc định của chính nó.
 
 **Mọi thứ khác** là ACP chuẩn và được dò tự động:
-- **Mỗi ticket một phiên mới (mặc định).** Mỗi ticket chạy trong một phiên ACP mới (`session/new`) bên trong cùng tiến trình agent và không bao giờ dùng lại cho ticket khác. File `~/.ticket-channel/<actor>.session` cũ bị bỏ qua và xóa khi khởi động. Dùng `--reuse-session` để quay lại kiểu một phiên lâu dài (`session/load` khi `initialize` báo `loadSession`, lưu trong `--session-file`).
+- **Mỗi ticket một phiên mới (mặc định).** Ticket chạy trong một phiên ACP mới (`session/new`) bên trong cùng tiến trình agent. File `~/.ticket-channel/<actor>.session` cũ bị bỏ qua và xóa khi khởi động. Dùng `--reuse-session` để quay lại kiểu một phiên lâu dài (`session/load` khi `initialize` báo `loadSession`, lưu trong `--session-file`).
 - Thông báo và yêu cầu không biết được ghi log một lần rồi bỏ qua.
 - Khi tiến trình thoát, nó được khởi động lại với backoff, và phiên được tiếp tục khi có thể. Ticket đang chạy lúc tiến trình sập được báo là thất bại.
 - Mỗi ticket là một prompt, và kết quả là tin nhắn cuối của agent. Câu trả lời `BLOCKED:`, lời từ chối hoặc lỗi đều làm ticket thất bại.
@@ -173,15 +175,17 @@ Nếu không đổi ngay được, thay đổi được báo là có hiệu lự
 
 Agent ACP (`agy acp ...` hoặc `gemini --acp ...`) được bọc theo cách tương tự, cùng mã thoát 5, công tắc và giới hạn: xem [Giam giữ phiên](#giam-giữ-phiên-goal-14) ở phần worker Codex. Argv của agent trong wrapper là `agy acp --dangerously-skip-permissions --disable-telemetry`.
 
+Khi kiểm tra agy sau triển khai Goal 14, người vận hành thấy trình chạy tool thu dọn tiến trình con chạy tách nền trước khi lệnh gọi tool thông thường kết thúc. Phép thử chủ động tạo tiến trình mồ côi xác nhận cơ chế giam giữ xử lý được tiến trình thoát khỏi bước thu dọn đó.
+
 ## Chạy worker Claude (headless, mỗi ticket một phiên)
 
-`ts/claude-worker.ts` chạy mỗi ticket trong một phiên Claude Code headless mới (`claude -p`) thay cho một phiên tương tác dài. Watcher `channel.py` vẫn dùng cho coordinator tương tác. Nó kết nối như worker Codex: client `claude-worker` (loại phiên `claude`, nên broker gửi sự kiện dừng cho nó), cùng quy tắc ghim phiên, thoát mã 3 (reset) và 4 (bị ghim chỗ khác).
+`ts/claude-worker.ts` chạy ticket trong phiên Claude Code headless (`claude -p`). Watcher `channel.py` vẫn dùng cho coordinator tương tác. Nó kết nối như worker Codex: client `claude-worker` (loại phiên `claude`, nên broker gửi sự kiện dừng cho nó), cùng quy tắc ghim phiên, thoát mã 3 (reset) và 4 (bị ghim chỗ khác).
 
 **Khởi động** bằng launcher `deploy/bin/ticket-claude-worker` (cài vào `~/.local/bin/ticket-claude-worker`), thường qua `ticket-claude-worker@<actor>.service`. Launcher có cùng hợp đồng biến môi trường với `ticket-codex` và `ticket-gemini` (`TICKET_ACTOR`, `TICKET_BROKER`, `TICKET_TOKEN_FILE`, thư mục dự án là tham số 1 hoặc `TICKET_CWD`, `TICKET_RUNTIME`, `TICKET_TIMEOUT`) và cần thêm `CLAUDE_CODE_OAUTH_TOKEN`, token của lần đăng nhập sẵn có (hoặc `ANTHROPIC_API_KEY`), lấy từ file môi trường riêng của systemd (quyền 0600). Thiếu giá trị nào thì launcher thoát mã 2; nếu đủ, nó `exec` `bun run claude-worker` trong `TICKET_RUNTIME`. Worker chuyển token cho các phiên qua biến môi trường. Nó không đọc `~/.bashrc`, không in token và không bao giờ chạy `claude login`.
 
 **ask_master và tier.** Như mọi adapter, worker Claude cho mỗi phiên ticket tool `ask_master` (một relay stdio truyền bằng `--mcp-config`, timeout cho mỗi server là 960000 ms; xem [docs/ask-master.md](docs/ask-master.md#the-worker-adapters), tiếng Anh), và chạy `tier` của ticket theo bảng tier Claude của người vận hành ([Mức model](#cài-plugin-claude-code)).
 
-- **Mỗi ticket:** một tiến trình `claude -p --input-format stream-json --output-format stream-json --verbose --session-id <uuid mới> --dangerously-skip-permissions --agents <subagent> --strict-mcp-config`, kèm `--model` và `--effort` khi người vận hành đã chọn, và `--mcp-config <relay ask_master>` ngay trước `--strict-mcp-config` khi ask bridge của ticket đã sẵn sàng. Nội dung ticket là tin nhắn đầu; kết quả của turn cuối là kết quả ticket.
+- **Phiên ticket mới:** một tiến trình `claude -p --input-format stream-json --output-format stream-json --verbose --session-id <uuid mới> --dangerously-skip-permissions --agents <subagent> --strict-mcp-config`, kèm `--model` và `--effort` khi người vận hành đã chọn, và `--mcp-config <relay ask_master>` ngay trước `--strict-mcp-config` khi ask bridge của ticket đã sẵn sàng. Nội dung ticket là tin nhắn đầu; kết quả của turn cuối là kết quả ticket.
 - **Chat trong lúc chạy ticket** được ghi vào stdin của phiên đó thành một turn nữa. Chat lúc rảnh mở một phiên chỉ để chat, giữ đến khi rảnh `--chat-idle` giây (mặc định 1800) hoặc một ticket bắt đầu.
 - **Dừng và hết hạn** (`--timeout`, mặc định 1800 giây) hủy phiên: SIGINT, rồi SIGTERM, rồi SIGKILL cả nhóm tiến trình.
 - **Không để lại tiến trình mồ côi:** mỗi phiên là trưởng một nhóm tiến trình riêng, và cả nhóm bị SIGKILL khi ticket hoặc cuộc chat kết thúc.
@@ -193,13 +197,13 @@ Agent ACP (`agy acp ...` hoặc `gemini --acp ...`) được bọc theo cách t�
 
 ## Ngữ cảnh mới cho mỗi ticket
 
-Mọi adapter chạy mỗi ticket trong một ngữ cảnh agent mới và không dùng lại cho ticket khác:
+Theo mặc định, adapter mở ngữ cảnh agent mới cho mỗi ticket. Với các vòng sửa lỗi, xem [Tiếp tục ticket (Goal 15)](#tiếp-tục-ticket-goal-15).
 
 | Adapter | Mỗi ticket | Chat lúc rảnh | Giữ kiểu lâu dài cũ |
 | --- | --- | --- | --- |
-| Codex (`codex-worker`) | thread tạm mới trong App Server duy nhất | thread riêng, giữ 30 phút hoặc đến khi có ticket | `--reuse-thread` |
+| Codex (`codex-worker`) | thread mới được lưu trên đĩa trong App Server duy nhất | thread riêng, giữ 30 phút hoặc đến khi có ticket | `--reuse-thread` |
 | ACP (`gemini-worker`) | `session/new` mới trong tiến trình agent duy nhất | phiên riêng, giữ 30 phút hoặc đến khi có ticket | `--reuse-session` |
-| Claude (`claude-worker`) | tiến trình `claude -p` mới với `--session-id` mới | tiến trình chat riêng, giữ `--chat-idle` giây hoặc đến khi có ticket | không có (luôn mới) |
+| Claude (`claude-worker`) | tiến trình `claude -p` mới với `--session-id` mới | tiến trình chat riêng, giữ `--chat-idle` giây hoặc đến khi có ticket | không có |
 
 **Dừng sạch và giải phóng phiên.** Khi nhận SIGTERM hoặc SIGINT, mọi adapter làm theo thứ tự:
 1. ngừng nhận ticket mới;
@@ -227,6 +231,12 @@ Mã thoát 3 (reset) và 4 (bị ghim chỗ khác) giữ nguyên.
 - **Hướng dẫn:** [deploy/systemd/README.md](deploy/systemd/README.md) là runbook triển khai Goal 7: thứ tự (broker với migration 9, plugin 0.9.0 có `statusline.py`, `~/ctc-runtime`), `loginctl enable-linger`, `setpriv`, các file env (quyền 0600; `CLAUDE_CODE_OAUTH_TOKEN` của worker Claude chỉ nằm ở đó, không bao giờ trong `~/.bashrc`), cách chuyển từ tmux sang systemd cho từng actor kèm lưu ý về ghim, và cách quay lại. Người vận hành tự chuyển và tự reset ghim nếu cần.
 
 **Migration 9.** Cột `actor_sessions.kind` nhận thêm `claude`, và có bảng mới `released_sessions` ghi các phiên đã giải phóng.
+
+## Tiếp tục ticket (Goal 15)
+
+Khi giao việc sửa theo kết quả review hoặc sửa lỗi tích hợp, coordinator dùng `assign_task` để giao ticket tiếp theo cho cùng worker và đặt `continue_of` bằng ID ticket gốc. Ticket gốc phải ở trạng thái `done` hoặc `failed`.
+
+Worker thử tiếp tục phiên đã lưu. Nếu không tiếp tục được, hoặc ticket gốc chạy trên worker khác, worker mở phiên mới và đính kèm kết quả lần trước làm ngữ cảnh. Chi tiết ticket trên dashboard hiển thị `Continues <id>: resumed` hoặc `Continues <id>: fresh (note)`. Xem [thiết kế Goal 15](docs/design/g15-continue-of.md).
 
 ## Khóa file (lease)
 
