@@ -129,6 +129,22 @@ function interruptedResult(reason: string, results: TurnResult[]): string {
   return prefix + joinResultTexts(results.map(result => result.text), RESULT_MAX - Array.from(prefix).length);
 }
 
+/** Goal 19: the one message a ticket session gets shortly before its hard timeout (the same text in every adapter). */
+export const SOFT_TIMEOUT_WARNING = "MASTER: time is almost up (about 5 minutes left). If your ticket edits files, commit and "
+  + "push your wip branch; then send your final report now, with a 'left for follow-up' list.";
+
+/** Seconds into a ticket of timeout seconds when the warning is sent: 300 s before the end, or at 70% of a shorter box. */
+export function softWarningAfter(timeout: number): number {
+  return timeout >= 600 ? timeout - 300 : timeout * 0.7;
+}
+
+/** Goal 19: the failed result of a timed-out ticket; the session's last report when it has one, else today's text. */
+function timedOutResult(timeout: number, lastReport: string | null, results: TurnResult[]): string {
+  const killed = `Timed out after ${timeout} s; the Claude session was killed. Inspect the workspace before retrying.`;
+  if (lastReport === null) return interruptedResult(killed, results);
+  return `${killed} Last report from the session:\n\n${lastReport}`;
+}
+
 /** Goal 15: how long finish_task waits for the ticket's set_session still in flight (Worker.awaitSessionRecord). */
 export const SESSION_RECORD_WAIT_MS = 2000;
 
@@ -140,6 +156,8 @@ type Ask = {
   closed: boolean;
 };
 type Job = { id: string; process?: ClaudeSession; stop: boolean; timedOut: boolean; ended?: SessionEnd; ask?: Ask;
+  /** Goal 19: the soft-timeout warning was sent (or tried) once. */
+  warned?: boolean;
   /** Goal 15: set while a failed resume is replaced by a fresh session; operator messages wait here for it. */
   switching?: string[] };
 /** What a session starts with: model and effort (null: Claude Code's own default) and whether a ticket's run set them. */
@@ -684,7 +702,11 @@ export class Worker {
     process.onResult = (original => (result: TurnResult, line: Record<string, unknown>) => {
       original?.(result, line);
       const queued = typeof line.queued_turn_count === "number" ? line.queued_turn_count : 0;
-      if (queued <= 0) process.endInput();
+      if (queued <= 0) {
+        // Goal 19: the session's final result; a hard timeout that fires after it does not turn it into a failure.
+        if (!result.isError) process.completed = true;
+        process.endInput();
+      }
     })(process.onResult);
     return process;
   }
@@ -756,6 +778,7 @@ export class Worker {
       job.ask?.bridge.endJob();
       void job.process?.stop(this.options.grace);
     }, this.options.timeout * 1000);
+    const warning = setTimeout(() => this.softWarn(job), softWarningAfter(this.options.timeout) * 1000);
     let exit;
     try {
       const failed = resumed && await resumed;
@@ -798,7 +821,7 @@ export class Worker {
         }
       }
       exit = await process.exited;
-    } finally { clearTimeout(timer); await process.cleanup(); await this.closeAsk(job); }
+    } finally { clearTimeout(timer); clearTimeout(warning); await process.cleanup(); await this.closeAsk(job); }
     if (!job.ended && (job.stop || job.timedOut)) {
       await Promise.all([failedResume?.drainResults(), process.drainResults()]);
     }
@@ -814,10 +837,9 @@ export class Worker {
     } else if (job.stop) {
       await this.finish(id, "failed", interruptedResult("Stopped by operator", interruptionResults()), ran, continued);
       await this.reply(`Stopped ticket ${id}: its Claude session was cancelled and the ticket reported as failed.`, id);
-    } else if (job.timedOut) {
-      const reason = `Timed out after ${this.options.timeout} s; the Claude session was killed. `
-        + "Inspect the workspace before retrying.";
-      await this.finish(id, "failed", interruptedResult(reason, interruptionResults()), ran, continued);
+    } else if (job.timedOut && !(process.completed && last && !last.isError)) {
+      await this.finish(id, "failed", timedOutResult(this.options.timeout,
+        process.lastReport ?? failedResume?.lastReport ?? null, interruptionResults()), ran, continued);
     } else if (last && !last.isError) {
       await this.finish(id, "done", ticketResult(process.results, last.text), ran, continued);
     } else if (last) {
@@ -898,6 +920,26 @@ export class Worker {
   }
 
   // ---------- operator chat and stop ----------
+
+  /**
+   * Goal 19: the one soft-timeout warning, delivered like operator chat (a user message into the running session).
+   * Never twice, never once the ticket is stopping, timed out, switching sessions or its turn has ended.
+   */
+  private softWarn(job: Job) {
+    if (job.warned || this.job !== job) return;
+    job.warned = true;
+    const process = job.process;
+    if (job.stop || job.timedOut || job.switching || !process || process.completed || !process.accepting) {
+      report(`Ticket ${job.id}: no soft-timeout warning (the turn has ended or the ticket is stopping)`);
+      return;
+    }
+    try {
+      if (process.send(SOFT_TIMEOUT_WARNING)) report(`Ticket ${job.id}: soft-timeout warning sent`);
+      else report(`Ticket ${job.id}: could not send the soft-timeout warning`);
+    } catch (error) {
+      report(`Ticket ${job.id}: could not send the soft-timeout warning (${error instanceof Error ? error.message : "error"})`);
+    }
+  }
 
   private dropChat(why: string) {
     const chat = this.chat;
