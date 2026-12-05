@@ -1840,6 +1840,33 @@ describe("continue_of (Goal 15): the worker side", () => {
     expect((await finished("t1")).body).toMatchObject({ status: "failed", result: expect.stringContaining("timed out after 2 seconds") });
   }, 10000);
 
+  test("SIGTERM preserves a completed result while set_session hangs", async () => {
+    const { broker, requests, start, until } = setup();
+    const recording = Promise.withResolvers<undefined>();
+    const finishing = Promise.withResolvers<undefined>();
+    broker.handler = tool => tool === "set_session" ? recording.promise : tool === "finish_task" ? finishing.promise : undefined;
+    const { worker } = start();
+    try {
+      await broker.connected();
+      broker.assign(ACTOR, "t1", "quick");
+      await broker.call("set_session", call => call.body.id === "t1");
+      // The worker only posts a ticket's token event after receiving the prompt response.
+      await until(() => broker.tokens.length === 1, "the completed prompt's tokens", 3000);
+      const terminated = performance.now();
+      worker.kill("SIGTERM");
+      expect(await broker.call("finish_task", call => call.body.id === "t1", 7000)).toMatchObject({
+        body: { id: "t1", status: "done", result: "Done t1 with auto" },
+      });
+      finishing.resolve(undefined);
+      expect(await worker.exited).toBe(0);
+      expect(performance.now() - terminated).toBeLessThan(5000);
+      expect(requests("session/cancel")).toHaveLength(0);
+    } finally {
+      recording.resolve(undefined);
+      finishing.resolve(undefined);
+    }
+  }, 15000);
+
   test("a failing set_session (an old broker, a refusal) is logged and never fails the ticket", async () => {
     const { broker, start, finished } = setup();
     broker.handler = tool => tool === "set_session" ? { status: 404, json: { error: "unknown tool" } } : undefined;

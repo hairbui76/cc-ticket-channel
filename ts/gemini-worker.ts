@@ -1693,7 +1693,6 @@ export class Worker {
         current = job;
         if (this.idleChatRun) await this.idleChatRun;
         let result: Result | undefined;
-        let recording: Promise<void> | undefined;
         if (job.stopping || this.stopping) {
           // Shutdown arrived while waiting for an idle chat prompt to finish.
         } else if (!await this.session.whenReady(this.options.rpcTimeout)) {
@@ -1722,7 +1721,7 @@ export class Worker {
             } else {
               ({ sessionId: ticketSessionId } = await this.session.newSession(mcpServers));
             }
-            recording = this.recordSession(id, ticketSessionId);
+            void this.recordSession(id, ticketSessionId);
           } catch (error) {
             if (!job.stopping && !this.stopping) {
               const message = error instanceof Error ? error.message : "could not start session";
@@ -1758,11 +1757,10 @@ export class Worker {
         for (const item of undelivered) if (item.kind === "answer") item.sent(false);
         clearTimeout(askTimer);
         await this.closeAsk(job);
-        // Keep the broker's record ordered before finish without spending any prompt time on it.
-        await recording;
         if (job.ended) {
           report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
-        } else if (job.stopping || this.stopping) {
+        } else if (job.stopping) {
+          // Shutdown marks only the active job, so a stop during relay cleanup preserves its result.
           await this.finishForShutdown(id, job);
         } else if (job.stop) {
           await this.finish(id, "failed", !job.started || result?.stopped ? "Stopped by operator"
