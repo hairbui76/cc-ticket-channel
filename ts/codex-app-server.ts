@@ -114,7 +114,9 @@ export function softTimeoutDelayMs(seconds: number): number {
   return (seconds >= 600 ? seconds - 300 : seconds * 0.7) * 1000;
 }
 
-const SOFT_TIMEOUT_WARNING = "MASTER: time is almost up (about 5 minutes left). Commit, push your wip branch, and send your final report now, with a 'left for follow-up' list.";
+// Match Claude's short holding-message rule. Codex also emits bare "Working" commentary.
+const REPORT_STUB = /^(?:(?:still |now |i'?m |i am )?(?:waiting|standing by|will report|i'?ll report|checking back)\b|done\.?$|working[.!…]*$)/i;
+const SOFT_TIMEOUT_WARNING = "MASTER: time is almost up (about 5 minutes left). If your ticket edits files, commit and push your wip branch; then send your final report now, with a 'left for follow-up' list.";
 
 const DEVELOPER_INSTRUCTIONS = "Handle each broker ticket in the assigned workspace. "
   + "Answer idle operator chat as conversation. Keep changes scoped to the current ticket. If blocked or clarification is needed, "
@@ -732,9 +734,8 @@ export class CodexSession {
         const turn = this.turn(params.turnId);
         if (item.phase !== "commentary") turn.answer = item.text;
         const text = sanitizeResultText(item.text).trim();
-        const placeholder = /^(?:working|waiting(?: on| for)?)[.!…]*$/i.test(text)
-          || /^waiting (?:on|for) [^\r\n.!?…]+(?:\.{3}|…)$/i.test(text);
-        if (!turn.completed && text && !placeholder) turn.lastReport = text;
+        const stub = REPORT_STUB.test(text) && Array.from(text).length <= 200;
+        if (!turn.completed && text && !stub) turn.lastReport = text;
       }
     } else if (method === "turn/started" && isObject(params.turn) && typeof params.turn.id === "string") {
       this.runningTurns.set(this.thread, params.turn.id);
@@ -967,9 +968,17 @@ export class CodexSession {
           this.onTokens?.({ ...counts, key: `${this.thread}:${turnId}`, at: new Date().toISOString(), model, ticket_id: active.ticket });
         } catch { /* reporting must not affect tickets */ }
       }
+      // A valid final response still wins if it arrives before the interrupt takes effect.
+      if (completed.status === "completed") {
+        const answer = sanitizeResultText(turn.answer).trimStart();
+        if (answer) {
+          return { status: answer.startsWith("BLOCKED:") ? "failed" : "done", completed: true, result: turn.answer };
+        }
+      }
       if (timedOut && (ticket !== null || completed.status === "interrupted")) {
         const wasInterrupted = completed.status === "interrupted";
-        const note = wasInterrupted ? `turn ${turnId} was interrupted.` : `turn ${turnId} ended after the deadline (${completed.status}).`;
+        const note = wasInterrupted ? `turn ${turnId} was interrupted.`
+          : `turn ${turnId} ended without a confirmed final response (${completed.status}).`;
         return { status: "failed", interrupted: wasInterrupted, timedOut: true, completed: completed.status === "completed",
           result: timeoutResult(`${note} Inspect the workspace before retrying.`) };
       }
@@ -982,11 +991,7 @@ export class CodexSession {
           ...(error !== undefined && isObject(completed.error)
             ? { failure: { message: error, codexErrorInfo: completed.error.codexErrorInfo ?? null } } : {}) };
       }
-      const answer = sanitizeResultText(turn.answer);
-      if (!answer.trim()) {
-        return { status: "failed", completed: true, result: `Codex completed turn ${turnId} in thread ${this.thread} without a final response.` };
-      }
-      return { status: answer.trimStart().startsWith("BLOCKED:") ? "failed" : "done", completed: true, result: turn.answer };
+      return { status: "failed", completed: true, result: `Codex completed turn ${turnId} in thread ${this.thread} without a final response.` };
     } catch (error) {
       if (timedOut && ticket !== null && error instanceof AppServerExited) {
         throw new AppServerExited(error.message, timeoutResult(

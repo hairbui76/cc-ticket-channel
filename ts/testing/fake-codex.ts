@@ -12,6 +12,8 @@
 //   earlytool   - sends the tool call before answering turn/start
 //   failstart   - turn/start returns a JSON-RPC error
 //   racecomplete - turn/interrupt completes the turn normally first, then fails as "no active turn"
+//   raceblocked  - same race with a BLOCKED: answer; raceempty completes without an answer
+//   race-steer-error - completes the turn before rejecting the warning steer
 //   hangsteer   - turn/steer is never answered
 //   ratelimit   - sends a sparse account/rateLimits/updated (primary 77%, nothing else) and answers
 //   nocredits   - the turn fails: "Your workspace is out of credits. Add credits to continue."
@@ -286,6 +288,11 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     if (running?.body.includes("hangsteer")) continue;
     if (running?.body.includes("rejectsteer")) { fail("steer refused\nfor testing"); continue; }
     if (!running || params.expectedTurnId !== running.id || params.threadId !== thread) { fail("no active turn"); continue; }
+    if (running.body.includes("race-steer-error")) {
+      complete("completed", `Done ${running.ticket}`);
+      fail("steer rejected after completion");
+      continue;
+    }
     reply({ turnId: running.id });
     if (params.input[0].text.includes("finish")) complete("completed", `Finished after steer: ${params.input[0].text}`);
   } else if (method === "turn/interrupt") {
@@ -293,8 +300,10 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     if (replayMcp && running.body.includes("loststart")) await relayAsk("Old question during interrupt");
     if (resumeTurn === "unconfirmed" && running.body.includes("loststart")) { reply({}); continue; }
     if (running.body.includes("die-on-interrupt")) process.exit(3);
-    if (running.body.includes("racecomplete")) {
-      complete("completed", `Done ${running.ticket}`);
+    const race = /\brace(complete|blocked|empty)\b/.exec(running.body)?.[1];
+    if (race) {
+      const answer = race === "blocked" ? "BLOCKED: missing input" : race === "complete" ? `Done ${running.ticket}` : undefined;
+      complete("completed", answer);
       fail("no active turn to interrupt");
       continue;
     }
@@ -442,7 +451,9 @@ function after(body: string) {
   }
   if (body.includes("die") && !body.includes("die-on-interrupt")) process.exit(3);
   if (body.includes("timeout-report")) {
-    for (const text of ["Earlier progress", "Waiting on integration. Pushed the working branch.", "Waiting on tests...", "Working...", "  "]) {
+    const messages = ["Earlier progress", "Pushed the working branch.", "Waiting on tests...", "Working...", "  "];
+    if (body.includes("timeout-report-short-stub")) messages.push("Waiting on tests.");
+    for (const text of messages) {
       send({ method: "item/completed", params: { threadId: thread, turnId: running.id,
         item: { type: "agentMessage", phase: "commentary", text } } });
     }

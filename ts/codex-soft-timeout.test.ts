@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { CodexSession, softTimeoutDelayMs } from "./codex-app-server";
 import { FakeBroker } from "./testing/fake-broker";
 
-const warning = "MASTER: time is almost up (about 5 minutes left). Commit, push your wip branch, and send your final report now, with a 'left for follow-up' list.";
-const report = "Waiting on integration. Pushed the working branch.";
+const warning = "MASTER: time is almost up (about 5 minutes left). If your ticket edits files, commit and push your wip branch; then send your final report now, with a 'left for follow-up' list.";
+const report = "Pushed the working branch.";
 const interrupted = (seconds: number, turn: string) =>
   `Codex timed out after ${seconds} seconds; turn ${turn} was interrupted. Inspect the workspace before retrying.`;
 
@@ -92,12 +92,39 @@ test("logs a rejected warning and still interrupts at the hard timeout", async (
   });
 });
 
-test("fails a hard timeout even when completion beats the interrupt", async () => {
+test.each([
+  { mode: "racecomplete", status: "done", result: "Done ticket" },
+  { mode: "raceblocked", status: "failed", result: "BLOCKED: missing input" },
+])("keeps the normal $mode result when the final answer beats the interrupt", async ({ mode, status, result }) => {
   await withSession(async ({ session, dir }) => {
-    await session.startTurn("ticket", "hold racecomplete", dir);
+    await session.startTurn("ticket", `hold ${mode}`, dir);
+    expect(await session.finishTurn(0.2)).toMatchObject({ status, completed: true, result });
+  });
+});
+
+test("reports a timeout when completion raced the interrupt without a final answer", async () => {
+  await withSession(async ({ session, dir }) => {
+    await session.startTurn("ticket", "hold raceempty", dir);
     expect(await session.finishTurn(0.2)).toMatchObject({
-      status: "failed", completed: true, result: expect.stringContaining("Last report from the session:\n\nDone ticket"),
+      status: "failed", timedOut: true, result: expect.stringContaining("Codex timed out after 0.2 seconds"),
     });
+  });
+});
+
+test("a short waiting stub with a period does not overwrite the timeout report", async () => {
+  await withSession(async ({ session, dir }) => {
+    await session.startTurn("ticket", "hold timeout-report-short-stub", dir);
+    expect(await session.finishTurn(0.2)).toMatchObject({
+      status: "failed", result: expect.stringContaining(`Last report from the session:\n\n${report}`),
+    });
+  });
+});
+
+test("a warning steer rejected after completion only logs the error", async () => {
+  await withSession(async ({ session, dir, logs }) => {
+    await session.startTurn("ticket", "hold race-steer-error", dir);
+    expect(await session.finishTurn(0.2)).toMatchObject({ status: "done", result: "Done ticket" });
+    expect(logs.some(line => line.includes("steer rejected after completion"))).toBe(true);
   });
 });
 
