@@ -122,23 +122,28 @@ describe("SSE stream lifetime", () => {
 
 describe("Code Mode and the connection pool", () => {
   test("scripts waiting for an interpreter hold no transaction", async () => {
-    // connect()'s settings plus an application_name, so the sampler counts this pool's transactions
-    // only: brokers of earlier tests in this file still write on `sql` (a slow heartbeat on a busy
-    // machine overlapped the scripts and counted as a second script transaction).
-    const app = "core-test-codemode-pool";
-    const pool = new SQL(dbUrl, { max: 10, idleTimeout: 30, connectionTimeout: 10, connection: { jit: "off", application_name: app } });
+    // Count open transactions in-process: the broker opens every transaction through pool.begin (one
+    // serial write-queue job each), so wrapping begin gives an exact current/peak count. Sampling
+    // pg_stat_activity is not an atomic snapshot across backends and miscounted under load.
+    const real = new SQL(dbUrl, { max: 10, idleTimeout: 30, connectionTimeout: 10, connection: { jit: "off" } });
+    let open = 0;
+    let peak = 0;
+    let began = 0;
+    const pool = new Proxy(real, {
+      get(target, prop) {
+        if (prop !== "begin") { const value = Reflect.get(target, prop, target); return typeof value === "function" ? value.bind(target) : value; }
+        return (...args: any[]) => {
+          const fn = args.pop();
+          const wrapped = async (tx: any) => {
+            began++; open++; peak = Math.max(peak, open);
+            try { return await fn(tx); } finally { open--; }
+          };
+          return (target as any).begin(...args, wrapped);
+        };
+      },
+    }) as unknown as Sql;
     const broker = new Broker(pool, auth, new CodeEngine(1));
     const code = 'for (let i = 0; i < 30; i++) ticket.call("list_tasks", {limit: 1})';
-    let peak = 0;
-    let running = true;
-    const sampler = (async () => {
-      while (running) {
-        const [row] = await sql`SELECT count(*)::int AS n FROM pg_stat_activity
-          WHERE datname = current_database() AND xact_start IS NOT NULL AND pid <> pg_backend_pid() AND application_name = ${app}`;
-        peak = Math.max(peak, row.n);
-        await Bun.sleep(2);
-      }
-    })();
     // This test is about transactions, not the Code Mode CPU budget, which counts the other nine
     // scripts' turns on the event loop too and so can run out on a busy machine (a parallel test
     // run). The wall clock budget still applies; code-mode.test.ts tests the CPU budget.
@@ -146,13 +151,13 @@ describe("Code Mode and the connection pool", () => {
     LIMITS.cpuMs = LIMITS.wallMs;
     let results: any[];
     try { results = await Promise.all(Array.from({ length: 10 }, () => broker.dispatch({ actor: "A" }, "execute", { code }))); }
-    finally { LIMITS.cpuMs = cpuMs; running = false; }
-    await sampler;
-    await pool.close();
+    finally { LIMITS.cpuMs = cpuMs; }
+    await real.close();
     expect(results.every((r: any) => r.results.length === 30)).toBe(true);
     // One interpreter, so at most one script transaction at a time; before the fix all ten were open.
-    expect(peak).toBeLessThanOrEqual(1);
-    expect(peak).toBe(1); // the filter matched the pool's script transactions
+    expect(peak).toBe(1);
+    expect(began).toBeGreaterThanOrEqual(10); // the pool really ran the ten script transactions
+    expect(open).toBe(0);
   });
 
   test("too many waiting scripts are refused with 503", async () => {
