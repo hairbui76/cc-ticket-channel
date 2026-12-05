@@ -4,7 +4,7 @@ import { DEFAULT_COORDINATOR, Identity, RequestError, isObject } from "./auth";
 import { errorBody } from "./leases";
 import { COORDINATOR_SETTABLE, EFFORTS } from "./model-tiers";
 import { ANSWER_BODY_MAX } from "./questions";
-import { SELF_REVIEW_POLICY } from "./worker-policy";
+import { FILES_POLICY, SELF_REVIEW_POLICY } from "./worker-policy";
 
 /** Who the coordinator is: its actor ID and display label (both "A" by default). */
 export type Coordinator = { coordinator: string; label: string };
@@ -75,7 +75,7 @@ export const CONTINUE_POLICY = "For a review-fix or integration-fix round, assig
   + "reviews apply as to any assign_task.";
 /** Owner rule R2 (self-review): one source, ts/worker-policy.ts (also the headless adapters' prompts); channel.py keeps
  * a word-for-word copy, compared by ts/channel.test.ts. */
-export { SELF_REVIEW_POLICY };
+export { FILES_POLICY, SELF_REVIEW_POLICY };
 /** Goal 15: assign_task's continue_of, set_session's session and finish_task's continued and continue_note. */
 const CONTINUE_OF = { ...ID, description: "The ID of an earlier done or failed ticket this one continues. On the same "
   + "worker its agent session is resumed when possible; on another worker the new session gets that ticket's result." };
@@ -185,7 +185,7 @@ export function instructions(actor: string, { coordinator, label }: Coordinator 
   return `You are worker ${actor} of a ticket broker. Assignments are not pushed to this connection: call `
     + "list_tasks to find queued tickets assigned to you, claim_task to start one and read its body, and only "
     + "start work when claimed_now=true. Stay within the ticket scope and your normal permissions. Report with "
-    + "finish_task (done or failed) including failure reasons or a path/commit for larger artifacts. " + SELF_REVIEW_POLICY
+    + "finish_task (done or failed) including failure reasons or a path/commit for larger artifacts. " + SELF_REVIEW_POLICY + " " + FILES_POLICY
     + " A running "
     + "ticket you did not just claim may already have side effects: inspect previous outputs before resuming, "
     + "and ask the operator if prior execution is ambiguous. The human operator may message you from the "

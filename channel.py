@@ -116,7 +116,7 @@ SETTABLE_VALUES = "Claude: claude-sonnet-5-5 medium, claude-opus-5-5 medium or h
 SETTABLE_MODELS = ["claude-sonnet-5-5", "claude-opus-5-5", "sol-latest"]
 SETTABLE_EFFORTS = ["medium", "high"]
 SET_WORKER_MODEL_HINT = "Prefer tiers; change a default only for a sustained same-tier run, and put it back."
-# The guidance shared with ts/mcp.ts (TIER_POLICY, ASK_MASTER_POLICY, CONTINUE_POLICY, SELF_REVIEW_POLICY): the same text, word for word.
+# The guidance shared with ts/mcp.ts, word for word.
 TIER_POLICY = (
     "Tag every assign_task with a tier: S or M by default, L only for integrations, concurrency, "
     "migrations and review-fix rounds. Use an explicit model or effort only when the tier mapping does not fit the ticket. "
@@ -147,6 +147,13 @@ SELF_REVIEW_POLICY = (
     "Fix what it finds in the same session; your final message lists what it found and what you fixed. Read-only, review "
     "and docs-only tickets skip this; a review-fix ticket changes code and does not. The review never widens the ticket: "
     "fix only within its scope and paths, and list anything outside them in your final message instead."
+)
+FILES_POLICY = (
+    "Never read ~/.codex, EXCEPT read-only access to installed skill and plugin content "
+    "(~/.codex/skills/** and ~/.codex/plugins/cache/**/skills/**). auth.json, sessions, history, config.toml, sqlite/logs "
+    "and every other ~/.codex path stay forbidden, as do ~/.claude and ~/.ticket-channel. Skills never widen a ticket: "
+    "a skill that asks for brainstorming or questions is overridden by the ticket; headless tickets do not wait for an "
+    "answer; use ask_master only as allowed."
 )
 
 
@@ -486,7 +493,7 @@ def channel_instructions(actor, role, label, code_mode):
         f"You are worker {actor}. For an assigned event use claim_task and read the body from that response. "
         "Only start a new job when claimed_now=true. Stay within the ticket scope and your normal permissions. "
         "Report with finish_task, including failure reasons or a path/commit for larger artifacts. "
-        f"{SELF_REVIEW_POLICY} "
+        f"{SELF_REVIEW_POLICY} {FILES_POLICY} "
         "A recover event means work was already claimed. Inspect previous outputs before resuming. "
         "If prior execution is ambiguous, ask the operator rather than repeating side effects."
     )

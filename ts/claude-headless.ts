@@ -31,7 +31,7 @@ import { isObject } from "./auth";
 import { cleanMessage } from "./codex-usage";
 import { DEFAULT_QUOTA_TTL_MINUTES, RATE_LIMIT_CLEARS_MS, type ReportedWindow } from "./gemini-usage";
 import { type TokenEvent, tokenCount } from "./token-queue";
-import { SELF_REVIEW_POLICY } from "./worker-policy";
+import { FILES_POLICY, SELF_REVIEW_POLICY } from "./worker-policy";
 
 // ---------- models (the same catalog and aliases channel.py reports for Claude Code 2.1.336) ----------
 
@@ -108,8 +108,8 @@ export function headlessArgs(spec: SessionSpec): string[] {
     ...(spec.resume !== undefined ? ["--resume", spec.resume] : ["--session-id", spec.sessionId]),
     ...(spec.model ? ["--model", spec.model] : []), ...(spec.effort ? ["--effort", spec.effort] : []),
     "--dangerously-skip-permissions", "--agents", agentsJson(),
-    // Owner rule R2: no system prompt otherwise. spawn() takes argv without a shell, so the text needs no escaping.
-    "--append-system-prompt", SELF_REVIEW_POLICY,
+    // Pass both worker policies as one argv value. spawn() takes argv without a shell.
+    "--append-system-prompt", `${SELF_REVIEW_POLICY} ${FILES_POLICY}`,
     // Only MCP servers the launcher names: the user's own (the ticket-channel watcher among them)
     // must not start inside a worker's session. --mcp-config takes several values: a flag must follow it.
     ...(spec.mcpConfig ? ["--mcp-config", spec.mcpConfig] : []),
