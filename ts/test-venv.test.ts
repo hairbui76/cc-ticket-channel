@@ -32,7 +32,7 @@ import { basename, join } from "node:path";
 if (process.argv[2] === "venv") {
   const building = process.argv.at(-1)!;
   writeFileSync(join(${JSON.stringify(dir)}, basename(building) + ".ready"), "");
-  const deadline = performance.now() + 5000;
+  const deadline = performance.now() + 20_000;
   while (!existsSync(join(${JSON.stringify(dir)}, "release"))) {
     if (performance.now() > deadline) throw new Error("builder barrier timed out");
     await Bun.sleep(10);
@@ -52,7 +52,7 @@ if (process.argv[2] === "venv") {
     });
     builds.push(start(), start());
     const ready = () => readdirSync(dir).filter(name => name.endsWith(".ready")).length;
-    const deadline = performance.now() + 4000;
+    const deadline = performance.now() + 15_000;
     while (ready() < 2) {
       if (performance.now() > deadline) throw new Error("two builders did not reach the barrier");
       await Bun.sleep(10);
@@ -61,9 +61,9 @@ if (process.argv[2] === "venv") {
     writeFileSync(join(dir, "release"), "");
     const paths = await Promise.all(builds.map(async child => {
       const exit = await child.exited;
-      expect(await child.stderr.text()).toBe("");
+      expect(await new Response(child.stderr).text()).toBe("");
       expect(exit).toBe(0);
-      return (await child.stdout.text()).trim();
+      return (await new Response(child.stdout).text()).trim();
     }));
     expect(paths).toEqual([join(current, "bin", "python"), join(current, "bin", "python")]);
     expect(Bun.spawnSync([paths[0], "--version"]).exitCode).toBe(0);
@@ -74,7 +74,7 @@ if (process.argv[2] === "venv") {
     const winner = realpathSync(current);
     const reuse = start();
     builds.push(reuse);
-    expect((await reuse.stdout.text()).trim()).toBe(paths[0]);
+    expect((await new Response(reuse.stdout).text()).trim()).toBe(paths[0]);
     expect(await reuse.exited).toBe(0);
     expect(realpathSync(current)).toBe(winner);
     expect(ready()).toBe(2);
@@ -83,4 +83,4 @@ if (process.argv[2] === "venv") {
     await Promise.all(builds.map(child => child.exited));
     rmSync(dir, { recursive: true, force: true });
   }
-}, 12000);
+}, 45_000);

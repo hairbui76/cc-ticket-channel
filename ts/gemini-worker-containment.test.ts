@@ -41,21 +41,21 @@ function pidnsMembers(pidns: string, strict = false): number[] {
   });
 }
 /**
- * The processes of a pid namespace still running once it has had `ms` to end ([] as soon as none
+ * The processes of a pid namespace still there once it has had `ms` to end ([] as soon as none
  * is left). The namespace's members die asynchronously after its init, which takes a while on a
- * loaded machine (a parallel test run). Another test can make Bun a subreaper: an adopted
- * namespace init can then remain visible in /proc as a zombie although the namespace has stopped
- * running, so zombies do not count.
+ * loaded machine (a parallel test run). ignoreZombies (the SIGKILL case only): another test can
+ * make Bun a subreaper, and an init it adopted can remain visible in /proc as a zombie although the
+ * namespace has stopped running; there /proc is read strictly. Otherwise a zombie counts.
  */
-async function namespaceSurvivors(pidns: string, ms = 10_000) {
+async function namespaceSurvivors(pidns: string, { ignoreZombies = false, ms = 10_000 } = {}) {
   const deadline = performance.now() + ms;
   for (;;) {
-    const survivors = pidnsMembers(pidns, true).flatMap(pid => {
+    const survivors = pidnsMembers(pidns, ignoreZombies).flatMap(pid => {
       try {
         const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
         const end = stat.lastIndexOf(")");
         const [state, parent] = stat.slice(end + 2).split(" ");
-        return state === "Z" ? [] : [{ pid, comm: stat.slice(stat.indexOf("(") + 1, end), state, parent: Number(parent) }];
+        return ignoreZombies && state === "Z" ? [] : [{ pid, comm: stat.slice(stat.indexOf("(") + 1, end), state, parent: Number(parent) }];
       } catch (error) {
         if (isMissingProcess(error)) return [];
         throw error;
@@ -346,7 +346,7 @@ describe("session containment (Goal 14): the agent in the real bwrap pid namespa
     const { entry } = detachedOf(requests);
     worker.kill("SIGKILL");
     expect(await worker.exited).toBe(137);
-    expect(await namespaceSurvivors(entry.pidns)).toEqual([]);
+    expect(await namespaceSurvivors(entry.pidns, { ignoreZombies: true })).toEqual([]);
   }, 30000);
 
   test("the switch off: a warning the broker rejects is posted on the next connection, and accepted exactly once", async () => {

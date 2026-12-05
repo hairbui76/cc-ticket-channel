@@ -298,7 +298,7 @@ test("token usage end to end: real client reports, separate money, attribution, 
 
   try {
     const baseline = await stats("actor");
-    // The preceding coordinator test pins A to a temporary direct-tools session.
+    // In e2e.test.ts the preceding coordinator test pinned A to a temporary direct-tools session; harmless here.
     await api("POST", "/api/actors/A/reset-session");
     const coordinator = claudeSource("A", true);
     const claude = claudeSource("TC");
