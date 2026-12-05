@@ -179,7 +179,8 @@ test.skip("skipped ${n}", () => {});\n`;
     expect(code).toBe(0);
     expect(out).toContain("3 test files: 2 shards");
     // Names of the stripped TICKET_* variables, never their values.
-    expect(out).toContain("not passed to the shards: TICKET_PROBE_ME");
+    // (Inside test:full the outer shard has set TICKET_FABLE_PROBE_SECONDS too, so match by name.)
+    expect(out).toMatch(/not passed to the shards: [A-Z_, ]*\bTICKET_PROBE_ME\b/);
     expect(out).not.toContain("leak-value-7f3a");
     expect(out).toContain("test inputs passed through: TICKET_REQUIRE_SANDBOX");
     expect(out).toMatch(/total\s+3\s+3\s+3\s+0\s+0/);
