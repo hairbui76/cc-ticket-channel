@@ -1,0 +1,437 @@
+// Split from claude-worker.test.ts so test:full shards balance; the setup below is a copy of its.
+// Claude worker against a fake broker and a fake `claude -p` (ts/testing/fake-claude.ts): a fresh
+// session per ticket, chat to the right session, stop, timeout, no orphans, the clean stop with
+// its release call, token events, blocked on a rate limit, and the model flags. Sessions run in the
+// real bubblewrap sandbox (ts/claude-sandbox.ts) unless a test turns it off: the worker's preflight,
+// the bwrap argv, the allow-listed environment, canaries, and the off switch with its warnings.
+import { afterEach, describe, expect, test } from "bun:test";
+import { FILES_POLICY, SELF_REVIEW_POLICY } from "./worker-policy";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FakeBroker } from "./testing/fake-broker";
+import { statSync } from "node:fs";
+import { ClaudeUsage, GENERATED_SETTINGS, type Totals, addTotals, agentsJson, claudeModels, classifyClaudeError, headlessArgs, validateClaudeExtraArgs,
+  prepareClaudeHome, rateLimitWindows, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
+import { CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, sandboxArgs, sessionEnvAllow } from "./claude-sandbox";
+import { CAPABILITIES, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askMcpConfig, askSessionName, sandboxReport, sessionCommand, sessionEnv,
+  ticketSessionModel, SESSION_RECORD_WAIT_MS } from "./claude-worker";
+import { timeoutText } from "./ask-bridge";
+import { RequestError } from "./auth";
+import { requiredText } from "./core";
+import { lstatSync } from "node:fs";
+
+const root = join(import.meta.dir, "..");
+// Fixtures live in the worktree, not /tmp: /tmp is an empty tmpfs inside the sandbox (.gitignore'd).
+const fixtures = join(root, ".test-sandbox");
+const cleanup: (() => unknown)[] = [];
+afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
+
+type Probe = { path: string; exists: boolean; empty: boolean };
+type Logged = { pid: number; event: string; args?: string[]; text?: string; env?: string[]; configDir?: string | null; oauth?: boolean;
+  /** From the session's wrapper line (start entries only): its pid namespace, environment names and canary probe. */
+  pidns?: string; envNames?: string[]; probe?: Probe[] };
+
+const schedulingBlock = ["--disallowedTools", "ScheduleWakeup", "CronCreate", "CronDelete", "CronList"];
+const ownPidns = readlinkSync("/proc/self/ns/pid");
+const procStatus = (pid: number | string, field: string) => {
+  try { return readFileSync(`/proc/${pid}/status`, "utf8").split("\n").find(line => line.startsWith(field + ":"))?.split(/\s+/).slice(1) ?? []; }
+  catch { return []; }
+};
+/** The host PIDs of the processes in a pid namespace (bwrap's), or [] once the sandbox is gone. */
+function pidnsMembers(pidns: string): number[] {
+  return readdirSync("/proc").filter(name => /^\d+$/.test(name)).filter(name => {
+    try { return readlinkSync(`/proc/${name}/ns/pid`) === pidns; } catch { return false; }
+  }).map(Number);
+}
+/** The host PID of the process with pid `inner` in pid namespace pidns (the host's own: itself), if it still runs. */
+function hostPid(pidns: string | undefined, inner: number): number | undefined {
+  if (!pidns || pidns === ownPidns) {
+    try { process.kill(inner, 0); return inner; } catch { return undefined; }
+  }
+  return pidnsMembers(pidns).find(pid => Number(procStatus(pid, "NSpid").at(-1)) === inner);
+}
+
+function setup(sessionPrelude = "") {
+  mkdirSync(fixtures, { recursive: true });
+  const dir = mkdtempSync(join(fixtures, "claude-worker-"));
+  const broker = new FakeBroker();
+  const releases = broker.releases;
+  const claude = join(dir, "fake-claude");
+  writeFileSync(join(dir, "B.token"), "test-token-B\n");
+  const log = join(dir, "claude.log");
+  const grandchild = join(dir, "grandchild.pid");
+  const probeList = join(dir, "probe.list");
+  cleanup.push(() => broker.stop(), () => rmSync(dir, { recursive: true, force: true }));
+  /**
+   * The log's entries. The wrapper's own line (pid namespace, environment names, canary probe) is
+   * folded into the start entry of the same process: the nearest one after it with the same pid.
+   */
+  const logged = (event?: string): Logged[] => {
+    // Complete lines only: the fake may be in the middle of appending one (seen on a busy machine).
+    const text = existsSync(log) ? readFileSync(log, "utf8") : "";
+    const entries: Logged[] = text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map(line => JSON.parse(line));
+    const wrappers: Logged[] = [];
+    for (const entry of entries) {
+      if (entry.event === "wrapper") wrappers.push(entry);
+      else if (entry.event === "start") {
+        let index = wrappers.length - 1;
+        while (index >= 0 && wrappers[index].pid !== entry.pid) index--;
+        if (index >= 0) Object.assign(entry, { pidns: wrappers[index].pidns, envNames: wrappers[index].envNames, probe: wrappers[index].probe });
+        if (index >= 0) wrappers.splice(index, 1);
+      }
+    }
+    return entries.filter(entry => entry.event !== "wrapper" && (!event || entry.event === event));
+  };
+  /** The workers' environment (TICKET_* and an API key from the test's own environment dropped). */
+  const workerEnv = (extra: Record<string, string> = {}): Record<string, string> => ({
+    ...Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] =>
+      entry[1] !== undefined && !entry[0].startsWith("TICKET_") && entry[0] !== "ANTHROPIC_API_KEY")),
+    HOME: dir, FAKE_CLAUDE_LOG: log, FAKE_CLAUDE_GRANDCHILD: grandchild, FAKE_CLAUDE_SLOW_MS: "60000",
+    CLAUDE_CODE_OAUTH_TOKEN: "fake-oauth-token-value", TICKET_ACCOUNT: "claude@example.test", ...extra });
+  /**
+   * The fake `claude`: a wrapper that logs what the session sees (its pid namespace, its environment's
+   * names, and for each canary in probe.list whether it exists and is empty), then execs the fake.
+   * The sandbox drops FAKE_CLAUDE_* from the session's environment, so the wrapper sets them again.
+   */
+  function writeClaude(env: Record<string, string>) {
+    const fake = Object.entries(env).filter(([name]) => name.startsWith("FAKE_CLAUDE_")).map(([name, value]) => `${name}='${value}'`).join(" ");
+    writeFileSync(claude, `#!/bin/sh
+ns=$(readlink /proc/self/ns/pid)
+names=$(awk 'BEGIN { for (k in ENVIRON) if (k != "AWKPATH" && k != "AWKLIBPATH") printf "%s\\"%s\\"", (n++ ? "," : ""), k }')
+probe=
+if [ -f '${probeList}' ]; then
+  while IFS= read -r p; do
+    if [ -e "$p" ]; then e=true; else e=false; fi
+    if [ -s "$p" ]; then m=false; else m=true; fi
+    probe="$probe\${probe:+,}{\\"path\\":\\"$p\\",\\"exists\\":$e,\\"empty\\":$m}"
+  done < '${probeList}'
+fi
+printf '{"event":"wrapper","pid":%s,"pidns":"%s","envNames":[%s],"probe":[%s]}\\n' "$$" "$ns" "$names" "$probe" >> '${log}'
+${sessionPrelude}
+export ${fake || "FAKE_CLAUDE_NONE=1"}
+exec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-claude.ts")}" "$@"
+`);
+    chmodSync(claude, 0o700);
+  }
+  function start(extra: { args?: string[]; env?: Record<string, string>; sandbox?: boolean; cwd?: string; claude?: string; preload?: string } = {}) {
+    const env = workerEnv(extra.env);
+    writeClaude(env);
+    const worker = Bun.spawn(["bun", ...(extra.preload ? ["--preload", extra.preload] : []), "ts/claude-worker.ts", "--actor", "B", "--broker", broker.url, "--token-file", join(dir, "B.token"),
+      "--cwd", extra.cwd ?? dir, "--claude", extra.claude ?? claude, "--state-dir", join(dir, "state"), "--stop-grace", "1",
+      ...extra.sandbox === false ? ["--no-sandbox"] : [], ...extra.args ?? []],
+      { cwd: root, stdout: "inherit", stderr: "pipe", env });
+    let stderr = "";
+    const collected = (async () => {
+      for await (const chunk of worker.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk);
+    })();
+    cleanup.push(async () => { worker.kill("SIGKILL"); await worker.exited; });
+    return { worker, stderr: async () => { await collected; return stderr; } };
+  }
+  const finished = (id: string) => broker.call("finish_task", call => call.body.id === id, 20000).then(call => call.body);
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  /** A logged session (or a pid it wrote, in its namespace) still runs; inside bwrap, any process of its sandbox counts. */
+  const sessionAlive = (entry: Logged) => entry.pidns && entry.pidns !== ownPidns ? pidnsMembers(entry.pidns).length > 0 : alive(entry.pid);
+  const innerAlive = (entry: Logged, inner: number) => hostPid(entry.pidns, inner) !== undefined;
+  async function until(test: () => boolean, what: string, ms = 15000) {
+    const end = performance.now() + ms;
+    while (!test()) {
+      if (performance.now() > end) throw new Error(`Timed out waiting for ${what}`);
+      await Bun.sleep(25);
+    }
+  }
+  const sessionOf = (entry: Logged) => entry.args![entry.args!.indexOf("--session-id") + 1];
+  return { dir, broker, releases, log, grandchild, probeList, claude, logged, workerEnv, writeClaude, start, finished, alive, sessionAlive, innerAlive, until, sessionOf };
+}
+
+const escapingChildren = (scrubEnvironment: boolean) => `
+setsid ${scrubEnvironment ? 'env -i PATH="$PATH" ' : ""}sh -c '
+  trap "" TERM
+  echo "$$" > detached.pid
+  exec sleep 300
+' </dev/null >/dev/null 2>&1 &
+(
+  timeout 300 sh -c '
+    echo "$$" > loop.pid
+    while :; do sleep 1; done
+  ' </dev/null >/dev/null 2>&1 &
+  echo "$!" > timeout.pid
+)
+while [ ! -s detached.pid ] || [ ! -s loop.pid ]; do sleep .01; done
+`;
+
+function procFields(pid: number): string[] {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  } catch { return []; }
+}
+
+// Every process in this fixture starts in its unique workspace. Use that to detect (and, if an
+// assertion fails, kill) even an unrecorded child of the loop, without relying on the session tag.
+function fixtureProcesses(dir: string): number[] {
+  return readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(Number).filter(pid => {
+    try { return readlinkSync(`/proc/${pid}/cwd`) === dir; }
+    catch { return false; } // Exited, a zombie, or inaccessible.
+  });
+}
+
+
+describe("claude worker", () => {
+  test("chat during a ticket goes to that ticket's session; idle chat gets its own session, dropped when a ticket starts", async () => {
+    const { broker, logged, start, finished, alive, until } = setup();
+    // Unsandboxed: this test tells sessions apart by the fake's pid, which repeats across bwrap's pid namespaces.
+    const extra = ["--add-dir", "/x"];
+    start({ args: extra.map(arg => `--claude-arg=${arg}`), env: { FAKE_CLAUDE_SLOW_MS: "1500" }, sandbox: false });
+    await broker.connected();
+    broker.assign("B", "c1", "slow work");
+    await until(() => logged("start").length === 1, "the ticket session");
+    broker.message("B", "also check the tests", { ticket_id: "c1" });
+    await broker.call("reply", call => String(call.body.body).includes("delivered"));
+    expect(await finished("c1")).toMatchObject({ status: "done", result: "Done: slow work\n\n---\n\nDone: also check the tests" });
+    const ticketPid = logged("start")[0].pid;
+    expect(logged("message").map(entry => [entry.pid, entry.text])).toEqual([[ticketPid, "slow work"], [ticketPid, "also check the tests"]]);
+    // Idle: a new chat-only session answers, and keeps the follow-up.
+    broker.message("B", "hello");
+    await broker.call("reply", call => call.body.body === "Done: hello");
+    broker.message("B", "and again");
+    await broker.call("reply", call => call.body.body === "Done: and again");
+    const chatStart = logged("start")[1];
+    expect(chatStart.args!.slice(-(extra.length + schedulingBlock.length))).toEqual([...extra, ...schedulingBlock]);
+    const chat = chatStart.pid;
+    expect(chat).not.toBe(ticketPid);
+    expect(logged("message").slice(2).map(entry => entry.pid)).toEqual([chat, chat]);
+    // A ticket starts: the chat session goes, the ticket gets a third one.
+    broker.assign("B", "c2", "quick");
+    await finished("c2");
+    expect(logged("start")).toHaveLength(3);
+    await until(() => !alive(chat), "the chat session to end");
+    // Chat tokens are chat/idle; ticket tokens carry the ticket.
+    await broker.until(() => broker.tokens.flatMap(r => r.body.events as any[]).length >= 4, 15000, "token events");
+    const events = broker.tokens.flatMap(r => r.body.events as any[]);
+    expect(new Set(events.map(e => e.ticket_id))).toEqual(new Set(["c1", null, "c2"]));
+  }, 40000);
+
+  test("an idle chat session is dropped after --chat-idle; the next message starts a fresh one", async () => {
+    const { broker, logged, start, sessionAlive, until, sessionOf } = setup();
+    start({ args: ["--chat-idle", "1"] });
+    await broker.connected();
+    broker.message("B", "first");
+    await broker.call("reply", call => call.body.body === "Done: first");
+    const first = logged("start")[0];
+    await until(() => !sessionAlive(first), "the idle chat session to be dropped", 5000);
+    broker.message("B", "second");
+    await broker.call("reply", call => call.body.body === "Done: second");
+    expect(logged("start")).toHaveLength(2);
+    expect(sessionOf(logged("start")[1])).not.toBe(sessionOf(first));
+  }, 40000);
+
+  for (const sandbox of [true, false]) test(`stop cancels the session's whole process group; timeout fails the ticket; no grandchild outlives its ticket (sandbox ${sandbox ? "on" : "off"})`, async () => {
+    const { broker, grandchild, logged, start, finished, sessionAlive, innerAlive, until } = setup();
+    start({ args: ["--timeout", "2"], sandbox });
+    await broker.connected();
+    broker.assign("B", "s1", "grandchild slow");
+    await until(() => existsSync(grandchild), "the grandchild");
+    const orphan = Number(readFileSync(grandchild, "utf8"));
+    expect(innerAlive(logged("start")[0], orphan)).toBe(true);
+    if (sandbox) expect(logged("start")[0].pidns).not.toBe(ownPidns);
+    broker.stopTicket("s1");
+    expect(await finished("s1")).toMatchObject({ status: "failed", result: "Stopped by operator" });
+    expect(sessionAlive(logged("start")[0])).toBe(false);
+    expect(innerAlive(logged("start")[0], orphan)).toBe(false);
+    // The broker's stop event only: an operator message with the same words is chat for the session.
+    broker.assign("B", "s2", "slow");
+    await until(() => logged("start").length === 2, "the second session");
+    broker.message("B", "Operator asks you to stop work on s2", { ticket_id: "s2" });
+    await broker.call("reply", call => call.body.body === "Message delivered to ticket s2's session.");
+    broker.stopTicket("s2");
+    expect(await finished("s2")).toMatchObject({ status: "failed", result: "Stopped by operator" });
+    // Timeout (2 s), and a grandchild left by a ticket that ended normally is killed too.
+    rmSync(grandchild);
+    broker.assign("B", "s3", "grandchild slow");
+    expect(await finished("s3")).toMatchObject({ status: "failed", result: expect.stringContaining("Timed out after 2 s") });
+    expect(innerAlive(logged("start").at(-1)!, Number(readFileSync(grandchild, "utf8")))).toBe(false);
+    expect(sessionAlive(logged("start").at(-1)!)).toBe(false);
+    rmSync(grandchild);
+    broker.assign("B", "s4", "grandchild quick");
+    expect(await finished("s4")).toMatchObject({ status: "done" });
+    await until(() => existsSync(grandchild), "the grandchild pid");
+    await until(() => !innerAlive(logged("start").at(-1)!, Number(readFileSync(grandchild, "utf8"))), "the quick ticket's grandchild to be killed", 5000);
+    await until(() => !sessionAlive(logged("start").at(-1)!), "the quick ticket's sandbox to end", 5000);
+  }, 60000);
+
+  for (const sandbox of [true, false]) for (const end of ["stop", "timeout", "clean exit"]) {
+    test.skipIf(process.platform !== "linux")(`escaped descendants are cleaned up on ${end} (sandbox ${sandbox ? "on" : "off"})`, async () => {
+      // The detached child clears its environment: nothing is read back from /proc/<pid>/environ anyway.
+      // Unsandboxed, the worker is a child subreaper (ts/proc-tree.ts), so the escaped processes are
+      // reparented to it and its ancestry walk finds them; sandboxed, bwrap's pid namespace holds them.
+      const { dir, broker, start, finished, logged, until } = setup(escapingChildren(true));
+      cleanup.push(async () => {
+        let remaining = fixtureProcesses(dir);
+        for (let attempt = 0; remaining.length && attempt < 20; attempt++) {
+          for (const pid of remaining) {
+            try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+          }
+          await Bun.sleep(25);
+          remaining = fixtureProcesses(dir);
+        }
+        expect(remaining).toEqual([]);
+      });
+      const { worker } = start({ args: ["--timeout", "2"], sandbox });
+      await broker.connected();
+      const assigned = performance.now();
+      broker.assign("B", "escape", end === "clean exit" ? "quick" : "slow");
+      const result = finished("escape");
+      let deadline = assigned + 2000 + 1000 + 2000; // timeout + stop grace + 2 s
+      if (end !== "clean exit") {
+        await until(() => logged("start").length > 0, "the fixture to start", 2000);
+        // The pids the fixture wrote are its pid namespace's: inside bwrap, map them to the host's.
+        const entry = logged("start")[0];
+        const host = (inner: number) => hostPid(entry.pidns, inner) ?? -1;
+        if (sandbox) expect(entry.pidns).not.toBe(ownPidns);
+        const sessionPid = host(entry.pid);
+        const detached = host(Number(readFileSync(join(dir, "detached.pid"), "utf8")));
+        const timeout = host(Number(readFileSync(join(dir, "timeout.pid"), "utf8")));
+        const loop = host(Number(readFileSync(join(dir, "loop.pid"), "utf8")));
+        expect(Math.min(sessionPid, detached, timeout, loop)).toBeGreaterThan(0);
+        expect(procFields(detached)[3]).toBe(String(detached)); // A separate session (setsid).
+        expect(Number(procFields(timeout)[1])).toBeGreaterThan(0);
+        expect(Number(procFields(timeout)[1])).not.toBe(sessionPid); // Reparented before cancellation.
+        if (!sandbox) expect(Number(procFields(timeout)[1])).toBe(worker.pid); // To the worker, the child subreaper.
+        expect(procFields(loop)[2]).toBe(String(timeout)); // timeout leads a separate process group.
+        if (end === "stop") {
+          deadline = performance.now() + 1000 + 2000;
+          broker.stopTicket("escape");
+        }
+      }
+      expect(await result).toMatchObject(end === "clean exit" ? { status: "done", result: "Done: quick" }
+        : { status: "failed", result: end === "stop" ? "Stopped by operator" : expect.stringContaining("Timed out after 2 s") });
+      await until(() => fixtureProcesses(dir).length === 0, "all fixture descendants to exit", deadline - performance.now());
+      expect(performance.now()).toBeLessThan(deadline);
+      expect(worker.exitCode).toBeNull();
+    }, 25000);
+  }
+
+  test("SIGTERM: the running ticket fails as \"worker stopped\", the session is released, nothing is left, exit 0", async () => {
+    const { broker, releases, grandchild, logged, start, finished, sessionAlive, innerAlive, until } = setup();
+    const { worker, stderr } = start();
+    await broker.connected();
+    broker.assign("B", "q1", "grandchild slow");
+    await until(() => existsSync(grandchild), "the grandchild");
+    worker.kill("SIGTERM");
+    expect(await finished("q1")).toMatchObject({ status: "failed", result: "worker stopped" });
+    expect(await worker.exited).toBe(0);
+    expect(releases).toHaveLength(1);
+    // A deliberate stop: the broker records the worker as stopped (no worker_offline).
+    expect(releases[0].body).toEqual({ reason: "stop" });
+    expect(releases[0].headers).toMatchObject({ "x-ticket-client": "claude-worker",
+      "x-ticket-session": broker.calls[0].headers["x-ticket-session"], authorization: "Bearer test-token-B" });
+    expect(sessionAlive(logged("start")[0])).toBe(false);
+    expect(innerAlive(logged("start")[0], Number(readFileSync(grandchild, "utf8")))).toBe(false);
+    // The OAuth token is passed to the session and never printed.
+    expect(await stderr()).not.toContain("fake-oauth-token-value");
+  }, 40000);
+
+  test("a reset during the SIGTERM shutdown, before the release, still exits 3 and sends no release", async () => {
+    const { broker, releases, logged, start, finished, sessionAlive, until } = setup();
+    const { worker } = start();
+    await broker.connected();
+    // An operator reset that lands during the shutdown, before the release: the broker closes the socket
+    // with 4000 and refuses the session's calls. That is still a reset (exit 3), not this worker's release.
+    // (This fake answers every release with 200, so the answer waits until the close has arrived.)
+    broker.handler = async (tool, body) => {
+      if (tool !== "finish_task" || body.result !== "worker stopped") return undefined;
+      broker.closeAll(4000, "Session reset by operator");
+      await Bun.sleep(300);
+      return { status: 409, json: { error: "session ended" } };
+    };
+    broker.assign("B", "rs1", "slow");
+    await until(() => logged("start").length === 1, "the session");
+    worker.kill("SIGTERM");
+    expect(await finished("rs1")).toMatchObject({ status: "failed", result: "worker stopped" });
+    expect(await worker.exited).toBe(3);
+    expect(releases).toHaveLength(0);
+    expect(sessionAlive(logged("start")[0])).toBe(false);
+  }, 40000);
+
+  test("a reset exits 3 and a pinned-out 409 exits 4, killing the running session without reporting it", async () => {
+    const { broker, logged, start, sessionAlive, until } = setup();
+    const first = start();
+    await broker.connected();
+    broker.assign("B", "r1", "slow");
+    await until(() => logged("start").length === 1, "the session");
+    broker.closeAll(4000, "Session reset by operator");
+    expect(await first.worker.exited).toBe(3);
+    expect(sessionAlive(logged("start")[0])).toBe(false);
+    expect(broker.calls.filter(call => call.tool === "finish_task")).toEqual([]);
+    broker.rejectUpgrade = { status: 409, json: { error: "B is pinned to another session; reset it from the dashboard" } };
+    expect(await start().worker.exited).toBe(4);
+  }, 40000);
+
+  test("tokens: one event per finished assistant message, keyed <session>:<message id>, through the token queue", async () => {
+    const { broker, logged, start, finished, sessionOf } = setup();
+    start();
+    await broker.connected();
+    broker.assign("B", "k1", "count me");
+    await finished("k1");
+    await broker.until(() => broker.tokens.length > 0, 15000, "a tokens post");
+    const [post] = broker.tokens;
+    expect(post.body).toMatchObject({ billing: "subscription", cost_source: null });
+    const session = sessionOf(logged("start")[0]);
+    expect(post.body.events).toEqual([{ key: `${session}:msg_fake_1_${logged("start")[0].pid}`, at: expect.any(String), model: "claude-opus-5-5",
+      input: 100, cached_input: 300, cache_creation: 40, cache_creation_1h: 10, output: 20, reasoning: null, ticket_id: "k1" }]);
+    expect(post.headers["x-ticket-client"]).toBe("claude-worker");
+  }, 40000);
+
+  test("subagent tokens: per-message events for the main session, the rest per model at its end, nothing twice", async () => {
+    const { broker, logged, start, finished, sessionOf } = setup();
+    start();
+    await broker.connected();
+    broker.assign("B", "a1", "subagent work");
+    await finished("a1");
+    const session = sessionOf(logged("start")[0]);
+    await broker.until(() => broker.tokens.flatMap(r => r.body.events as any[]).some(e => e.key.includes(":rest:")), 15000, "the remainder");
+    const events = broker.tokens.flatMap(r => r.body.events as any[]);
+    expect(events.map(e => e.key).sort()).toEqual([`${session}:msg_fake_1_${logged("start")[0].pid}`, `${session}:rest:claude-sonnet-5-5`].sort());
+    expect(events.find(e => e.key.endsWith(":rest:claude-sonnet-5-5"))).toMatchObject({ model: "claude-sonnet-5-5", input: 500,
+      cached_input: 1000, cache_creation: 0, output: 50, ticket_id: "a1" });
+    // The session's total is exactly modelUsage: the main message once, the subagent once.
+    const sum = (field: string) => events.reduce((n, e) => n + (e[field] ?? 0), 0);
+    expect([sum("input"), sum("output"), sum("cached_input")]).toEqual([600, 70, 1300]);
+  }, 40000);
+
+  test("API-key billing: cost deltas from total_cost_usd with cost_source client", async () => {
+    const { broker, logged, start, finished, sessionOf } = setup();
+    start({ env: { ANTHROPIC_API_KEY: "sk-fake" } });
+    await broker.connected();
+    broker.assign("B", "p1", "cost");
+    await finished("p1");
+    await broker.until(() => broker.tokens.flatMap(r => r.body.events as any[]).some(e => e.cost_usd !== undefined), 15000, "a cost event");
+    const body = broker.tokens.at(-1)!.body;
+    expect(body).toMatchObject({ billing: "api_key", cost_source: "client" });
+    const session = sessionOf(logged("start")[0]);
+    expect(broker.tokens.flatMap(r => r.body.events as any[]).find(e => e.cost_usd !== undefined))
+      .toMatchObject({ key: `${session}:cost:250000`, cost_usd: 0.25, ticket_id: "p1", input: null });
+  }, 40000);
+
+  test("a 429 from Claude Code reports blocked (quota with a rejected window) and the windows; a working turn clears it", async () => {
+    const { broker, start, finished } = setup();
+    start();
+    await broker.connected();
+    broker.assign("B", "l1", "ratelimit");
+    expect(await finished("l1")).toMatchObject({ status: "failed", result: expect.stringContaining("(rate_limit)") });
+    await broker.until(() => broker.usage.some(r => r.body.blocked !== null), 15000, "a blocked report");
+    const blocked = broker.usage.find(r => r.body.blocked !== null)!.body;
+    expect(blocked).toMatchObject({ source: "claude-statusline", blocked: { reason: "quota" },
+      windows: [{ id: "five_hour", used_percent: 100 }, { id: "seven_day", used_percent: 40 }] });
+    broker.assign("B", "l2", "fine");
+    await finished("l2");
+    await broker.until(() => broker.usage.at(-1)!.body.blocked === null, 15000, "the block to clear");
+    expect(broker.usage.at(-1)!.body.windows).toMatchObject([{ id: "five_hour", used_percent: 12 }, { id: "seven_day", used_percent: 34 }]);
+    // The assistant's rate_limit error alone (no rejected window): a rate limit.
+    broker.assign("B", "l3", "throttle");
+    await finished("l3");
+    await broker.until(() => broker.usage.at(-1)!.body.blocked !== null, 15000, "a rate-limit block");
+    expect(broker.usage.at(-1)!.body.blocked).toMatchObject({ reason: "rate_limit", message: "You've hit your limit · resets 3pm" });
+  }, 40000);
+});
