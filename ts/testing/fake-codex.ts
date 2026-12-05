@@ -41,6 +41,7 @@
 // $FAKE_CODEX_RESUME_TURN controls how a retained turn appears in the resume snapshot:
 // tracked (omitted), steer (an old ID in history), status-only (active, no ID), unconfirmed (interrupt has no completion),
 // or late (an unanswered start becomes active after the next turn/start arrives).
+// $FAKE_CODEX_REPLAY_MCP makes a retained turn call the relay during resume and interrupt.
 // $FAKE_CODEX_REPLAY_TOOL replays the old turn's ask at resume and again when the follow-up starts.
 // Every log entry has the process's own pid (inside the worker's bwrap pid namespace, a namespace pid: the same
 // for every contained run) and run, "<pid>-<6 hex>", unique per process, which its thread and turn IDs carry.
@@ -63,6 +64,7 @@ const subscribed = new Set<string>();
 let resumed = "";
 const resumeError = process.env.FAKE_CODEX_RESUME_ERROR;
 const resumeTurn = process.env.FAKE_CODEX_RESUME_TURN;
+const replayMcp = process.env.FAKE_CODEX_REPLAY_MCP === "1";
 const replayTool = process.env.FAKE_CODEX_REPLAY_TOOL === "1";
 type FakeTurn = { id: string; threadId: string; ticket: string; body: string };
 let running: FakeTurn | undefined;
@@ -70,6 +72,8 @@ let lastTurn: FakeTurn | undefined;
 let lateTurn: FakeTurn | undefined;
 let replay: Pick<FakeTurn, "id" | "threadId"> | undefined;
 let mcpServer: { command: string; args: string[]; env: Record<string, string> } | undefined;
+const threadMcpServers = new Map<string, typeof mcpServer>();
+let oldMcpServer: typeof mcpServer;
 const refuse = process.env.FAKE_CODEX_REFUSE ?? "";
 let serverRequests = 0;
 const responseWaiters = new Map<string, (message: Record<string, any>) => void>();
@@ -171,6 +175,7 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     const count = ++threadStarts;
     mcpServer = params.config?.mcp_servers?.ticket ?? mcpServer;
     thread = count === 1 ? `thread-${run}` : `thread-${run}-${count}`;
+    threadMcpServers.set(thread, mcpServer);
     for (const [role, definition] of Object.entries(params.config?.agents ?? {})) {
       const { config_file } = definition as { config_file: string };
       note("agent/config", { role, toml: readFileSync(config_file, "utf8") });
@@ -185,6 +190,7 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     if (!known) fail(`no rollout found for thread id ${params.threadId}`);
     else {
       thread = resumed = params.threadId;
+      mcpServer = threadMcpServers.get(thread) ?? params.config?.mcp_servers?.ticket;
       subscribed.add(thread);
       const live = running?.threadId === thread ? running : undefined;
       const active = resumeTurn === "status-only" || (live && resumeTurn !== "steer" && resumeTurn !== "tracked");
@@ -193,6 +199,10 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       if (replayTool && lastTurn?.threadId === thread) {
         replay = lastTurn;
         replayAsk(replay);
+      }
+      if (replayMcp && live) {
+        oldMcpServer = mcpServer;
+        await relayAsk("Old question during resume");
       }
       reply({ thread: { id: thread, turns, status: active ? { type: "active", activeFlags: [] } : { type: "idle" } },
         model: baseSlug, reasoningEffort: configuredEffort ?? "medium", modelProvider: "openai" });
@@ -234,7 +244,7 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     const body = assignment?.[3] ?? (text + " quick");
     if (body.includes("failstart")) { fail("turn/start refused: another turn is still active"); continue; }
     const turn = { id: `turn-${++turns}-${run}`, threadId: thread, ticket, body };
-    const begin = () => {
+    const begin = async () => {
       const started = { id: turn.id, status: "inProgress", items: [] };
       const lostStart = body.includes("loststart");
       if (lostStart && resumeTurn === "late") {
@@ -242,16 +252,30 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
         return;
       }
       running = lastTurn = turn;
-      const earlyTool = body.includes("earlytool");
-      if (!lostStart && !earlyTool) reply({ turn: started });
+      const earlyMcp = body.includes("earlymcp");
+      const probeStart = replayMcp && body.includes("mcpask");
+      if (!lostStart && !body.includes("earlytool") && !earlyMcp && !probeStart) reply({ turn: started });
       send({ method: "turn/started", params: { threadId: turn.threadId, turn: started } });
       if (replay?.threadId === turn.threadId) replayAsk(replay);
+      if (probeStart) {
+        await relayAsk("Question before start confirmation");
+        reply({ turn: started });
+        if (resumeTurn === "unconfirmed" && thread !== resumed && oldMcpServer) {
+          await relayAsk("Old question after fresh start", oldMcpServer);
+        }
+      }
+      if (earlyMcp) {
+        const text = await relayAsk("Early question");
+        reply({ turn: started });
+        complete("completed", `Relay said: ${text}`);
+        return;
+      }
       if (thread === resumed && resumeError === "turn context") {
         failTurn("The model cannot process this request", "contextWindowExceeded");
       } else {
         after(body);
       }
-      if (earlyTool) setTimeout(() => reply({ turn: started }), 50);
+      if (body.includes("earlytool")) setTimeout(() => reply({ turn: started }), 50);
     };
     if (body.includes("slowstart")) setTimeout(begin, startDelay);
     else begin();
@@ -262,6 +286,7 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     if (params.input[0].text.includes("finish")) complete("completed", `Finished after steer: ${params.input[0].text}`);
   } else if (method === "turn/interrupt") {
     if (!running || params.turnId !== running.id || params.threadId !== running.threadId) { fail("no active turn"); continue; }
+    if (replayMcp && running.body.includes("loststart")) await relayAsk("Old question during interrupt");
     if (resumeTurn === "unconfirmed" && running.body.includes("loststart")) { reply({}); continue; }
     if (running?.body.includes("racecomplete")) {
       complete("completed", `Done ${running.ticket}`);
@@ -356,12 +381,12 @@ async function tools(body: string, turn: { id: string; ticket: string }) {
 }
 
 /** The mcpask keyword: one ask_master call through the ask-relay MCP server, run here like Codex runs it. */
-async function relayAsk(turn: { id: string }) {
-  if (!mcpServer) return complete("completed", "Relay said: no MCP server configured");
-  const relay = Bun.spawn([mcpServer.command, ...mcpServer.args], { env: { PATH: process.env.PATH ?? "", ...mcpServer.env },
+async function relayAsk(question: string, server = mcpServer) {
+  if (!server) return "no MCP server configured";
+  const relay = Bun.spawn([server.command, ...server.args], { env: { PATH: process.env.PATH ?? "", ...server.env },
     stdin: "pipe", stdout: "pipe", stderr: "inherit" });
   relay.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
-    params: { name: "ask_master", arguments: { question: "Which database?", wait_seconds: 30 } } }) + "\n");
+    params: { name: "ask_master", arguments: { question, wait_seconds: 30 } } }) + "\n");
   relay.stdin.flush();
   let text = "";
   const decoder = new TextDecoder();
@@ -373,13 +398,18 @@ async function relayAsk(turn: { id: string }) {
   await relay.exited;
   const response = text ? JSON.parse(text.split("\n")[0]) : {};
   note("relay/response", response);
-  if (running?.id === turn.id) complete("completed", `Relay said: ${response.result?.content?.[0]?.text ?? JSON.stringify(response.error ?? null)}`);
+  return response.result?.content?.[0]?.text ?? JSON.stringify(response.error ?? null);
 }
 
 function after(body: string) {
   const callsTool = /\bask\b|\bask:|toolcall:|approval/.test(body);
   if (running && callsTool) void tools(body, running);
-  if (running && /\bmcpask\b/.test(body)) void relayAsk(running);
+  if (running && /\bmcpask\b/.test(body)) {
+    const turn = running;
+    void relayAsk("Which database?").then(text => {
+      if (running === turn) complete("completed", `Relay said: ${text}`);
+    });
+  }
   if (/\bdetach\b/.test(body)) {
     Bun.spawnSync(["/bin/sh", "-c", `setsid sh -c 'echo $$ >> "$0"; exec sleep 120' "${log}.detached" </dev/null >/dev/null 2>&1 &`],
       { stdio: ["ignore", "ignore", "ignore"] });

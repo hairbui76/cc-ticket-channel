@@ -411,7 +411,7 @@ export class CodexSession {
       ? "offering it through the ask-relay MCP server (config.mcp_servers.ticket)" : "threads have no ask_master"}`);
   }
 
-  private threadSettings() {
+  private threadSettings(mcpServer = this.mcpServer) {
     const agents: Record<string, { config_file: string; description: string }> = {};
     for (const selection of this.roles) {
       this.roleConfigDir ??= mkdtempSync(join(tmpdir(), "ticket-codex-roles-"));
@@ -420,15 +420,15 @@ export class CodexSession {
         description: SUBAGENT_ROLES.find(entry => entry.role === selection.role)!.description };
     }
     return { cwd: this.options.cwd, ...threadSandbox(this.sandbox),
-      config: { features: { multi_agent_v2: true }, agents, ...(this.mcpServer ? { mcp_servers: { ticket: this.mcpServer } } : {}) },
+      config: { features: { multi_agent_v2: true }, agents, ...(mcpServer ? { mcp_servers: { ticket: mcpServer } } : {}) },
       developerInstructions: DEVELOPER_INSTRUCTIONS };
   }
 
-  private async openThread(ticket = false) {
+  private async openThread(ticket = false, mcpServer?: McpServerConfig) {
     this.threadTokens = ZERO_CODEX_TOKENS;
     this.contextShare = 0;
     const start = () => this.call("thread/start", {
-      ...this.threadSettings(), ...(this.options.reuseThread ? {} : { ephemeral: !ticket }),
+      ...this.threadSettings(mcpServer), ...(this.options.reuseThread ? {} : { ephemeral: !ticket }),
       ...(this.askPathValue === "dynamicTools" ? { dynamicTools: this.options.tools!.specs } : {}),
     });
     let result: RpcMessage;
@@ -462,7 +462,7 @@ export class CodexSession {
   }
 
   /** Subscribe to a ticket rollout and accept its replayed token snapshot. */
-  async resumeTicket(threadId: string): Promise<boolean> {
+  async resumeTicket(threadId: string, mcpServer?: McpServerConfig): Promise<boolean> {
     await this.dropThread();
     this.thread = threadId;
     this.turns.clear();
@@ -475,7 +475,7 @@ export class CodexSession {
       receiveUsage?.();
     };
     try {
-      const result = await this.call("thread/resume", { threadId, ...this.threadSettings(), excludeTurns: false });
+      const result = await this.call("thread/resume", { threadId, ...this.threadSettings(mcpServer), excludeTurns: false });
       const thread = object(result.thread);
       if (thread.id !== threadId) throw new Error("Unexpected resumed thread ID");
       this.recordThread(result);
@@ -819,11 +819,11 @@ export class CodexSession {
 
   /** Start a ticket or an idle chat turn. Null tickets use the separate chat context. */
   async startTurn(ticket: string | null, body: string, cwd: string, model?: ModelSelection, cancelled = () => false,
-                  options?: { resumed?: boolean; onThread?: (thread: string) => Promise<void>; input?: string }): Promise<string | null> {
+                  options?: { resumed?: boolean; onThread?: (thread: string) => Promise<void>; input?: string; onStarted?: (thread: string) => void; mcpServer?: McpServerConfig }): Promise<string | null> {
     if (this.active) throw new Error("A Codex turn is still running");
     if (ticket !== null && !options?.resumed) await this.dropThread();
     if (cancelled()) return null;
-    if (!this.thread) await this.openThread(ticket !== null);
+    if (!this.thread) await this.openThread(ticket !== null, options?.mcpServer);
     if (options?.onThread) await options.onThread(this.thread);
     if (cancelled()) {
       if (ticket !== null) await this.dropThread();
@@ -851,6 +851,8 @@ export class CodexSession {
       this.active = { turnId, ticket, selection: {
         model: model?.model ?? this.threadModel.model, effort: model?.effort ?? this.threadModel.effort,
       } };
+      // Bind the continuation before any tool waiting for this validated start can run.
+      options?.onStarted?.(thread);
       return turnId;
     });
     const starting = this.startingTurn = { accepted: started, previousTurns, announced: false };

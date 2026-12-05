@@ -1747,6 +1747,57 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
     expect(broker.calls.some(call => call.tool === "ask_master")).toBe(false);
   }, 30000);
 
+  for (const [mode, continued] of [["active", "resumed"], ["unconfirmed", "fresh"]] as const) {
+    test(`refuses retained MCP asks during continuation recovery (${continued}) and posts the new turn's ask`, async () => {
+      const { broker, requests, start } = setup();
+      askBroker(broker, 0, { note: "Master unavailable" });
+      start(1800, { args: ["--rpc-timeout", "1"], env: {
+        FAKE_CODEX_REFUSE: "dynamicTools", FAKE_CODEX_RESUME_TURN: mode, FAKE_CODEX_REPLAY_MCP: "1",
+      } });
+      await broker.connected();
+      broker.assign("B", "original", "loststart hold");
+      const { body: { session } } = await broker.call("set_session");
+      expect((await broker.call("finish_task")).body.result).toContain("turn/start got no answer");
+      broker.assign("B", "follow", "mcpask", {
+        continue: { of: "original", session, previous_status: "failed", previous_result: "Start timed out" },
+      });
+      const finished = await broker.call("finish_task", call => call.body.id === "follow");
+      expect(finished.body).toMatchObject({ status: "done", continued, result: expect.stringContaining("Master unavailable") });
+      expect(broker.calls.filter(call => call.tool === "ask_master").map(call => call.body)).toEqual([
+        { ticket_id: "follow", body: "Which database?", wait_seconds: 30 },
+      ]);
+      const responses = requests("relay/response").map(entry => entry.params.result);
+      expect(responses).toHaveLength(continued === "fresh" ? 5 : 4);
+      for (const response of responses.slice(0, -1)) {
+        expect(response).toMatchObject({ isError: true, content: [{ text: "no ticket is running in this session" }] });
+      }
+      expect(responses.at(-1).isError).toBeUndefined();
+      if (continued === "fresh") {
+        const { body: { session: freshSession } } = await broker.call("set_session", call => call.body.id === "follow");
+        broker.assign("B", "next", "mcpask", {
+          continue: { of: "follow", session: freshSession, previous_status: "done", previous_result: "Follow-up done" },
+        });
+        expect((await broker.call("finish_task", call => call.body.id === "next")).body).toMatchObject({
+          status: "done", continued: "resumed", result: expect.stringContaining("Master unavailable"),
+        });
+        expect(broker.calls.filter(call => call.tool === "ask_master").at(-1)?.body).toEqual({
+          ticket_id: "next", body: "Which database?", wait_seconds: 30,
+        });
+      }
+    }, 15000);
+  }
+
+  test("posts a plain ticket's MCP ask before the turn/start reply", async () => {
+    const { broker, requests, start } = setup();
+    askBroker(broker, 0, { note: "Master unavailable" });
+    start(1800, { env: { FAKE_CODEX_REFUSE: "dynamicTools" } });
+    await broker.connected();
+    broker.assign("B", "plain", "earlymcp");
+    expect((await broker.call("ask_master")).body).toEqual({ ticket_id: "plain", body: "Early question", wait_seconds: 30 });
+    expect((await broker.call("finish_task")).body.result).toContain("Master unavailable");
+    expect(requests("relay/response")[0].params.result.isError).toBeUndefined();
+  }, 15000);
+
   test("falls back to the ask-relay MCP server when dynamicTools is refused", async () => {
     const { broker, log, requests, start, until } = setup();
     askBroker(broker);
