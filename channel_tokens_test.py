@@ -333,11 +333,12 @@ def test_cost_event_keeps_null_model_when_neither_handoff_nor_transcript_has_one
 
 def test_goal15_guidance_goes_to_the_right_role():
     # The word-for-word parity with ts/mcp.ts is asserted in ts/channel.test.ts; here only the placement.
-    from channel import CONTINUE_POLICY, SELF_REVIEW_POLICY, channel_instructions
+    from channel import CONTINUE_POLICY, FILES_POLICY, SELF_REVIEW_POLICY, channel_instructions
     for code_mode in (False, True):
         coordinator = channel_instructions("A", "coordinator", "A", code_mode)
         worker = channel_instructions("B", "worker", "A", code_mode)
         assert CONTINUE_POLICY in coordinator and SELF_REVIEW_POLICY not in coordinator
         assert SELF_REVIEW_POLICY in worker and CONTINUE_POLICY not in worker
+        assert FILES_POLICY in worker and FILES_POLICY not in coordinator
     assert "continue_of: <the original ticket id>" in CONTINUE_POLICY
     assert "a review-fix ticket changes code and does not" in SELF_REVIEW_POLICY

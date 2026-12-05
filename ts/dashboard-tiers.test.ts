@@ -220,10 +220,10 @@ describe("list chip and detail text", () => {
     expect(chip).toMatchObject({ tag: "span", class: "tier-chip", dataset: { tier: "M" }, text: "M", title: "Tier M (medium)" });
     expect(line).toMatchObject({ class: "ticket-model", text: "claude-opus-5-5 · medium" });
     expect(ui.listBits({ tier: null, model: null })).toEqual([null, null]);
-    const section = ui.detailSection({ status: "running", tier: "S", model: "claude-sonnet-5-5", effort: "medium", model_source: "tier" });
+    const [section] = ui.detailSection({ status: "running", tier: "S", model: "claude-sonnet-5-5", effort: "medium", model_source: "tier" });
     const facts = section.children[1].children.map((c: any) => c.text);
     expect(facts).toEqual(["Tier", "S · small", "Model", "claude-sonnet-5-5", "Effort", "medium", "Source", "from tier S"]);
-    expect(ui.detailSection({ status: "done" })).toBeNull();
+    expect(ui.detailSection({ status: "done" })).toEqual([]);
   });
 
   test("g15 continue_of: one Continues line in the detail, plain text", () => {
@@ -241,16 +241,18 @@ describe("list chip and detail text", () => {
     const note = "<img src=x onerror=alert(1)>";
     const section = ui.detailSection({ status: "done", tier: "M", model: "opus", effort: "high", model_source: "tier",
       continue_of: "g1-x", continued: "fresh", continue_note: note });
-    const facts = section.children[1].children;
-    expect(facts.map((c: any) => c.text)).toEqual(["Tier", "M · medium", "Model", "opus", "Effort", "high", "Source", "from tier M",
-      "Continues", `g1-x: fresh (${note})`]);
+    const [model, follow] = section;
+    expect(follow.children[0].text).toBe("Follow-up");
+    expect(model.children[1].children.map((c: any) => c.text)).toEqual(["Tier", "M · medium", "Model", "opus", "Effort", "high", "Source", "from tier M"]);
+    const facts = follow.children[1].children;
+    expect(facts.map((c: any) => c.text)).toEqual(["Continues", `g1-x: fresh (${note})`]);
     // The worker's note is only ever a text prop (textContent), never markup.
     expect(facts.every((c: any) => c.children.length === 0 && !("innerHTML" in c))).toBe(true);
     // A ticket with no model facts still shows the line.
-    const bare = ui.detailSection({ status: "done", continue_of: "g1-y", continued: "resumed" });
+    const [bare] = ui.detailSection({ status: "done", continue_of: "g1-y", continued: "resumed" });
     expect(bare.children[0].text).toBe("Follow-up");
     expect(bare.children[1].children.map((c: any) => c.text)).toEqual(["Continues", "g1-y: resumed"]);
-    expect(section.children[0].text).toBe("Model");
+    expect(model.children[0].text).toBe("Model");
   });
 });
 
@@ -388,7 +390,7 @@ describe("hooks", () => {
       "assignExtras: worker => tiersUI.assignBody(worker) }); // g11 tiers",
       "tiersUI.onEvent(event); // g11 tiers",
       "tiersUI.listBits(ticket), // g11 tiers",
-      "tiersUI.detailSection(ticket), // g11 tiers",
+      "...tiersUI.detailSection(ticket), // g11 tiers",
       "tiersUI.resetAssign({ tier }); // g11 tiers",
       "tiersUI.refreshAssign(); // g11 tiers",
       "...tiersUI.assignBody(worker) } }); // g8 leases: paths; g11 tiers",

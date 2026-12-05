@@ -258,13 +258,14 @@ describe("set_session", () => {
     expect(await refused(setSession("A", { id, session: "s" }))).toMatchObject({ status: 403 });
   });
 
-  test("only the ticket's own worker (403), only while running (409), only a valid value (400); a later call overwrites", async () => {
+  test("hides other workers' tickets (404), only while running (409), only a valid value (400); a later call overwrites", async () => {
     const id = nextId("set");
     await assign({ id, worker: "B" });
     expect((await refused(setSession("B", { id, session: "early" }))).status).toBe(409);
     await claim("B", id);
-    expect((await refused(setSession("C", { id, session: "theirs" }))).status).toBe(403);
-    expect((await refused(setSession("B", { id: "nope-x", session: "s" }))).status).toBe(404);
+    const unknown = await refused(setSession("C", { id: "nope-x", session: "s" }));
+    expect(unknown).toMatchObject({ status: 404, message: "Ticket not found" });
+    expect(await refused(setSession("C", { id, session: "s" }))).toEqual(unknown);
     // A leading '-', '.', '_' or ':' is refused too: an adapter never passes "-x" or ".." on as an option or path.
     for (const session of ["", "has space", "a/b", "x".repeat(201), 7, null, undefined, "ä", "-x", "--resume", "..", ".a", "_a", ":a"]) {
       expect((await refused(setSession("B", { id, session }))).status).toBe(400);
@@ -276,6 +277,16 @@ describe("set_session", () => {
     expect((await refused(setSession("B", { id, session: "late" }))).status).toBe(409);
     expect((await getTask("A", id)).agent_session).toBe("thread_01:A.b-c");
   });
+  test("a late conditional resume record leaves the fresh session ID intact", async () => {
+    const id = nextId("record-order");
+    await assign({ id, worker: "B" });
+    await claim("B", id);
+    expect(await setSession("B", { id, session: "initial", if_unset: true })).toEqual({ id, session: "initial" });
+    expect(await setSession("B", { id, session: "fresh" })).toEqual({ id, session: "fresh" });
+    expect(await setSession("B", { id, session: "initial", if_unset: true })).toEqual({ id, session: "fresh" });
+    expect((await getTask("B", id)).agent_session).toBe("fresh");
+  });
+
 });
 
 describe("set_session through MCP and Code Mode", () => {

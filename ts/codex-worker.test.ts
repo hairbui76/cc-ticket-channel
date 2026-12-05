@@ -163,7 +163,7 @@ describe("codex worker", () => {
         threadId: session, input: [{ type: "text", text: "Follow-up ticket follow (continues original):\n\nquick", text_elements: [] }],
       });
       expect(broker.calls.filter(call => call.tool === "set_session").map(call => call.body)).toEqual([
-        { id: "original", session }, { id: "follow", session },
+        { id: "original", session }, { id: "follow", session, if_unset: true },
       ]);
       if (mode === "restart") expect(new Set(requests("turn/start").map(entry => entry.run)).size).toBe(2);
     }, 30000);
@@ -252,6 +252,64 @@ describe("codex worker", () => {
     expect(requests("thread/start")).toEqual([]);
     expect(requests("turn/start")).toEqual([]);
   }, 30000);
+
+  test("a stalled resumed-thread record cannot hold up recording the replacement", async () => {
+    const { broker, start } = setup();
+    const resumedRecord = Promise.withResolvers<undefined>();
+    start(30, { env: { FAKE_CODEX_RESUME_ERROR: "turn context" } });
+    await broker.connected();
+    broker.assign("B", "original", "quick");
+    const { body: { session } } = await broker.call("set_session");
+    await broker.call("finish_task");
+    broker.handler = (tool, body) => tool === "set_session" && body.id === "follow" && body.session === session
+      ? resumedRecord.promise : undefined;
+    broker.assign("B", "follow", "quick", continuation(String(session)));
+    try {
+      const resumed = await broker.call("set_session", call => call.body.id === "follow" && call.body.session === session);
+      const fresh = await broker.call("set_session", call => call.body.id === "follow" && call.body.session !== session, 1800);
+      expect(resumed.body.if_unset).toBe(true);
+      expect(fresh.body.if_unset).toBeUndefined();
+      expect((await broker.call("finish_task", call => call.body.id === "follow")).body).toMatchObject({ status: "done", continued: "fresh" });
+    } finally { resumedRecord.resolve(undefined); }
+  }, 15000);
+
+  test("a stalled session record leaves turn startup unblocked and delays finish for at most two seconds", async () => {
+    const { broker, requests, start, until } = setup();
+    const recording = Promise.withResolvers<undefined>();
+    broker.handler = tool => tool === "set_session" ? recording.promise : undefined;
+    start();
+    await broker.connected();
+    broker.assign("B", "record", "quick");
+    try {
+      const call = await broker.call("set_session");
+      await until(() => requests("turn/start").length === 1, "turn while set_session is pending", 1400);
+      const finished = await broker.call("finish_task", () => true, 3300);
+      expect(finished.body.status).toBe("done");
+      expect(finished.at - call.at).toBeGreaterThanOrEqual(1900);
+      expect(finished.at - call.at).toBeLessThan(4000);
+    } finally { recording.resolve(undefined); }
+  }, 12000);
+
+  test("SIGTERM cuts short a pending session record wait and preserves the completed result", async () => {
+    const { broker, requests, start, until } = setup();
+    const recording = Promise.withResolvers<undefined>();
+    broker.handler = tool => tool === "set_session" ? recording.promise : undefined;
+    const { worker } = start();
+    await broker.connected();
+    broker.assign("B", "complete", "quick");
+    try {
+      const { body: { session } } = await broker.call("set_session");
+      await until(() => requests("thread/unsubscribe").some(entry => entry.params.threadId === session), "the completed ticket thread to close");
+      broker.message("B", "check that the turn is over", { ticket_id: "complete" });
+      await broker.call("reply", call => String(call.body.body).startsWith("No running turn"));
+      const stoppingAt = performance.now();
+      worker.kill("SIGTERM");
+      const finished = await broker.call("finish_task", call => call.body.id === "complete", 1700);
+      expect(finished.body).toMatchObject({ status: "done", result: "Done complete" });
+      expect(await worker.exited).toBe(0);
+      expect(finished.at - stoppingAt).toBeLessThan(1700);
+    } finally { recording.resolve(undefined); }
+  }, 12000);
 
   test("an older broker's set_session refusal leaves a normal ticket running", async () => {
     const { broker, start } = setup();
@@ -1786,6 +1844,25 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
       }
     }, 15000);
   }
+
+  test("retains the relay sockets of only the last 20 fresh fallback threads", async () => {
+    const { broker, requests, start } = setup();
+    start(1800, { env: { FAKE_CODEX_REFUSE: "dynamicTools" } });
+    await broker.connected();
+    broker.assign("B", "original", "quick");
+    await broker.call("finish_task");
+    for (let n = 0; n < 21; n++) {
+      const id = `fresh-${n}`;
+      broker.assign("B", id, "quick", {
+        continue: { of: "original", session: null, previous_status: "done", previous_result: "Earlier result" },
+      });
+      expect((await broker.call("finish_task", call => call.body.id === id)).body).toMatchObject({ status: "done", continued: "fresh" });
+    }
+    const starts = requests("thread/start").filter(entry => entry.params.ephemeral === false && entry.params.config?.mcp_servers?.ticket).slice(1);
+    const sockets = starts.map(entry => entry.params.config.mcp_servers.ticket.env.TICKET_ASK_SOCKET);
+    expect(new Set(sockets).size).toBe(21);
+    expect(sockets.map(socket => existsSync(socket))).toEqual([false, ...Array(20).fill(true)]);
+  }, 20000);
 
   test("posts a plain ticket's MCP ask before the turn/start reply", async () => {
     const { broker, requests, start } = setup();

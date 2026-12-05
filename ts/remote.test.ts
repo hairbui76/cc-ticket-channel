@@ -267,8 +267,8 @@ describe("/mcp with static bearer tokens", () => {
     const latest = await (await mcp(tokens.A, "initialize", { protocolVersion: "1999-01-01" })).json() as any;
     expect(latest.result.protocolVersion).toBe("2025-11-25");
   });
-  test("plugin 0.14.0: serverInfo, the tiers, ask_master, continue and self-review guidance, and the tool schemas", async () => {
-    const { ASK_MASTER_POLICY, CONTINUE_POLICY, SELF_REVIEW_POLICY, TIER_POLICY } = await import("./mcp");
+  test("plugin 0.14.0: serverInfo, the tiers, ask_master, continue and worker guidance, and the tool schemas", async () => {
+    const { ASK_MASTER_POLICY, CONTINUE_POLICY, FILES_POLICY, SELF_REVIEW_POLICY, TIER_POLICY } = await import("./mcp");
     const plugin = JSON.parse(readFileSync(join(root, ".claude-plugin/plugin.json"), "utf8"));
     expect(plugin.version).toBe("0.14.0");
     const r = await (await mcp(tokens.A, "initialize", { protocolVersion: "2025-06-18" })).json() as any;
@@ -280,12 +280,14 @@ describe("/mcp with static bearer tokens", () => {
     const worker = await (await mcp(tokens.B, "initialize", {})).json() as any;
     expect(worker.result.instructions).not.toContain(TIER_POLICY);
     expect(r.result.instructions).not.toContain(SELF_REVIEW_POLICY);
+    expect(r.result.instructions).not.toContain(FILES_POLICY);
     // Goal 15: the coordinator sends a fix round to the same worker with continue_of; workers self-review (owner rule R2).
     expect(CONTINUE_POLICY).toContain("assign the fix to the SAME worker with continue_of: <the original ticket id>");
     expect(CONTINUE_POLICY).toContain("never for unrelated work");
     expect(CONTINUE_POLICY).toContain("continue_of changes no other rule: availability, leases, force");
     expect(SELF_REVIEW_POLICY).toContain("fix only within its scope and paths");
     expect(worker.result.instructions).toContain(SELF_REVIEW_POLICY);
+    expect(worker.result.instructions).toContain(FILES_POLICY);
     expect(worker.result.instructions).not.toContain(CONTINUE_POLICY);
     for (const text of ["races and lock order", "process cleanup and pid reuse", "escaping and injection of worker text",
       "fail-open paths", "regressions versus production behaviour", "unbounded waits", "a missing test for each fix",

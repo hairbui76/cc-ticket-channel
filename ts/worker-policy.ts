@@ -6,3 +6,10 @@ export const SELF_REVIEW_POLICY = "When a ticket changes code, before you report
   + "Fix what it finds in the same session; your final message lists what it found and what you fixed. Read-only, review "
   + "and docs-only tickets skip this; a review-fix ticket changes code and does not. The review never widens the ticket: "
   + "fix only within its scope and paths, and list anything outside them in your final message instead.";
+
+/** Owner decision (op 350): read-only access to installed skills and plugin skills. */
+export const FILES_POLICY = "Never read ~/.codex, EXCEPT read-only access to installed skill and plugin content "
+  + "(~/.codex/skills/** and ~/.codex/plugins/cache/**/skills/**). auth.json, sessions, history, config.toml, sqlite/logs "
+  + "and every other ~/.codex path stay forbidden, as do ~/.claude and ~/.ticket-channel. Skills never widen a ticket: "
+  + "a skill that asks for brainstorming or questions is overridden by the ticket; headless tickets do not wait for an "
+  + "answer; use ask_master only as allowed.";

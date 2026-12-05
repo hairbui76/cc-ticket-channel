@@ -214,6 +214,11 @@ class AskHub {
     } finally {
       // An already-loaded thread can keep this relay on a later resume.
       if (!recorded) await bridge.close();
+      if (this.threadBridges.size > 20) {
+        const oldest = this.threadBridges.entries().next().value!;
+        this.threadBridges.delete(oldest[0]);
+        await oldest[1].close();
+      }
     }
   }
 
@@ -269,7 +274,7 @@ function contextLengthError(message: string, info?: unknown) {
 }
 
 /** A claimed ticket. Operator steers wait in `steers` until its turn starts; `stop` skips or interrupts it. */
-type Job = { continuation?: ContinuationReport; id: string; stop: boolean; started: boolean; steers: string[]; stopRequest: AbortController; ended?: SessionEnd };
+type Job = { sessionRecord?: Promise<void>; continuation?: ContinuationReport; id: string; stop: boolean; started: boolean; steers: string[]; stopRequest: AbortController; ended?: SessionEnd };
 type SessionEnd = "reset" | "pinned";
 
 /** The broker closes the WebSocket with this code when the operator resets the worker's session pin. */
@@ -369,6 +374,8 @@ class Worker {
   private idleExpiry?: ReturnType<typeof setTimeout>;
   private shutdownTask?: Promise<void>;
   private stopping = false;
+  private readonly sessionRecordStop = new AbortController();
+  private waitingForSessionRecord = false;
   /** Set by fail() (the App Server died): the shutdown's release is a crash, not a clean stop. */
   private crashed = false;
   /**
@@ -634,18 +641,38 @@ class Worker {
 
   /** finish_task; ran: the model and effort the turn ran with (Goal 12), each sent when known. */
   private async finish(id: string, status: "done" | "failed", result: string, ran?: ModelSelection, continuation?: ContinuationReport) {
-    await this.operation("finish_task", { id, status, result: Array.from(result.trim()).slice(0, 12000).join(""),
-      ...continuation, ...(ran?.model ? { model: ran.model } : {}), ...(ran?.effort ? { effort: ran.effort } : {}) });
+    const payload = { id, status, result: Array.from(result.trim()).slice(0, 12000).join(""),
+      ...continuation, ...(ran?.model ? { model: ran.model } : {}), ...(ran?.effort ? { effort: ran.effort } : {}) };
+    if (this.stopping) {
+      if (!await this.cleanupPost("v1/tools/finish_task", payload)) return;
+    } else {
+      await this.operation("finish_task", payload);
+    }
     report(`Reported ticket ${id} as ${status}`);
+  }
+
+  private async awaitSessionRecord(job: Job) {
+    if (!job.sessionRecord || this.stopping || this.ended) return;
+    const wait = new AbortController();
+    this.waitingForSessionRecord = true;
+    try {
+      await Promise.race([job.sessionRecord, sleep(2000, undefined, {
+        signal: AbortSignal.any([wait.signal, this.sessionRecordStop.signal]),
+      }).catch(() => {})]);
+    } finally {
+      wait.abort();
+      this.waitingForSessionRecord = false;
+    }
   }
 
   private async runTicket(job: Job, body: string, params: ModelSelection, continuation?: Continuation): Promise<Outcome | undefined> {
     const { cwd, timeout } = this.options;
     const cancelled = () => job.stop || this.stopping || !!this.ended;
-    const onThread = async (session: string) => {
+    const onThread = async (session: string, resumed: boolean) => {
       if (this.stopping || this.ended) return;
-      try { await this.operation("set_session", { id: job.id, session }, true); }
-      catch {
+      try {
+        await this.operation("set_session", { id: job.id, session, ...(resumed ? { if_unset: true } : {}) }, true);
+      } catch {
         if (!this.stopping && !this.ended) report(`Could not record the Codex session for ticket ${job.id}`);
       }
     };
@@ -654,9 +681,9 @@ class Worker {
     } : undefined;
     const run = async (prompt: string, resumed = false, input?: string, mcpServer?: McpServerConfig, record?: (thread: string) => void) => {
       const turn = await this.session.startTurn(job.id, prompt, cwd, params, cancelled, {
-        resumed, input, onStarted, mcpServer, onThread: thread => {
+        resumed, input, onStarted, mcpServer, onThread: async thread => {
           record?.(thread);
-          return onThread(thread);
+          job.sessionRecord = onThread(thread, resumed);
         },
       });
       if (!turn) return;
@@ -757,6 +784,8 @@ class Worker {
           if (this.stopping || this.ended) break;
           if (error instanceof AppServerExited) {
             this.job = undefined;
+            await this.awaitSessionRecord(job);
+            if (this.ended) break;
             await this.finish(id, "failed", `${error.message}. The worker stopped and does not respawn it; inspect the workspace before retrying.`, undefined, job.continuation);
             break;
           }
@@ -773,7 +802,8 @@ class Worker {
           try { this.onOutcome?.(outcome); } catch { /* usage must not affect tickets */ }
         }
         const undelivered = job.steers.splice(0);
-        if (job.ended) {
+        await this.awaitSessionRecord(job);
+        if (job.ended || this.ended) {
           // No finish_task: the broker fails the actor's running tickets itself when the pin is reset.
           report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
         } else if (job.stop) {
@@ -1034,6 +1064,7 @@ class Worker {
   private endSession(kind: SessionEnd, detail?: string) {
     if (this.ended) return;
     this.ended = kind;
+    this.sessionRecordStop.abort();
     this.tokens.stop(true);
     this.exitCode = kind === "reset" ? EXIT_SESSION_RESET : EXIT_PINNED_ELSEWHERE;
     report(kind === "reset"
@@ -1092,6 +1123,8 @@ class Worker {
 
   private async shutdown() {
     this.stopping = true;
+    const completing = this.waitingForSessionRecord ? this.processing : undefined;
+    this.sessionRecordStop.abort();
     this.queue.length = 0;
     clearTimeout(this.idleExpiry);
     this.tokens.stop();
@@ -1101,6 +1134,12 @@ class Worker {
     try {
       try { await this.session.stop(); } catch { report("Could not close the Codex App Server cleanly."); }
       if (job) await this.cleanupPost("v1/tools/finish_task", { id: job.id, status: "failed", result: "worker stopped", ...job.continuation });
+      if (completing) {
+        const limit = new AbortController();
+        try {
+          await Promise.race([completing, sleep(CLEANUP_TIMEOUT_MS, undefined, { signal: limit.signal }).catch(() => {})]);
+        } finally { limit.abort(); }
+      }
       // Only a deliberate stop is "stop" (the broker marks the worker stopped); after an App Server
       // crash the pin is still freed, as a "crash", so the worker stays offline and alerts fire.
       await this.trackRelease(() => this.cleanupPost("v1/session/release", { reason: this.crashed ? "crash" : "stop" }));

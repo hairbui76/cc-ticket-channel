@@ -593,16 +593,16 @@ export function createTiersUI(ctx) {
         text ? h("span", { class: "ticket-model", title: text, text }) : null,
       ];
     },
-    /** The ticket detail's Model section (tier, model, effort, source), or null. */
+    /** The ticket detail's Model and Follow-up sections, when present. */
     detailSection(ticket) {
-      // g15 continue_of: one more fact, "Continues <id>: resumed / fresh (note)".
-      const cont = continueFact(ticket);
-      if (!showsModelSection(ticket) && !cont) return null;
-      const model = showsModelSection(ticket);
-      const facts = [...(model ? detailFacts(ticket) : []), ...(cont ? [cont] : [])];
-      return h("section", { class: "tier-detail" }, h("h4", { text: model ? "Model" : "Follow-up" }),
+      const section = (title, facts) => h("section", { class: "tier-detail" }, h("h4", { text: title }),
         h("dl", { class: "facts tier-facts" }, facts.flatMap(([term, value]) =>
           [h("dt", { text: term }), h("dd", { text: value, title: value })])));
+      const sections = [];
+      if (showsModelSection(ticket)) sections.push(section("Model", detailFacts(ticket)));
+      const cont = continueFact(ticket);
+      if (cont) sections.push(section("Follow-up", [cont]));
+      return sections;
     },
     setByNote: worker => setByNote(worker),
     groupLabel: row => tierGroupLabel(row),

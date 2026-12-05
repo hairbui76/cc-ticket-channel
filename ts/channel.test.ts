@@ -164,6 +164,7 @@ describe("channel.py", () => {
       expect(mcp.instructions("A")).toContain(mcp.ASK_MASTER_POLICY);
       expect(mcp.instructions("A")).toContain(mcp.CONTINUE_POLICY);
       expect(init.instructions).not.toContain(mcp.SELF_REVIEW_POLICY);
+      expect(init.instructions).not.toContain(mcp.FILES_POLICY);
       expect(init.instructions).not.toContain("read-only for you");
       if (codeMode) {
         expect(init.instructions).toContain("Code Mode is enabled");
@@ -188,13 +189,17 @@ describe("channel.py", () => {
     expect(worker.init.instructions).not.toContain("question event");
     // Goal 15: the worker self-review rule (owner rule R2), word for word as /mcp's worker instructions; no continue policy.
     // One source: ts/worker-policy.ts (mcp.ts re-exports it; the headless adapters use it too); channel.py's copy matches it.
-    const { SELF_REVIEW_POLICY } = await import("./worker-policy");
+    const { FILES_POLICY, SELF_REVIEW_POLICY } = await import("./worker-policy");
     expect(mcp.SELF_REVIEW_POLICY).toBe(SELF_REVIEW_POLICY);
+    expect(mcp.FILES_POLICY).toBe(FILES_POLICY);
     expect(worker.init.instructions).toContain(SELF_REVIEW_POLICY);
     expect(mcp.instructions("B")).toContain(SELF_REVIEW_POLICY);
+    expect(worker.init.instructions).toContain(FILES_POLICY);
+    expect(mcp.instructions("B")).toContain(FILES_POLICY);
     expect(worker.init.instructions).not.toContain(mcp.CONTINUE_POLICY);
     const codeWorker = await launch("B", { codeMode: true, identity: { actor: "B", coordinator: "A", label: "A", role: "worker" } });
-    expect(codeWorker.init.instructions).toContain(mcp.SELF_REVIEW_POLICY);
+    expect(codeWorker.init.instructions).toContain(SELF_REVIEW_POLICY);
+    expect(codeWorker.init.instructions).toContain(FILES_POLICY);
     expect(codeWorker.init.instructions).not.toContain(mcp.CONTINUE_POLICY);
   }, 60000);
 
