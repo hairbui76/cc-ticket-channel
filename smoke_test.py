@@ -199,7 +199,9 @@ for line in sys.stdin:
         result = {}
     elif method == "thread/start":
         assert params["approvalPolicy"] == "never"
-        assert params["ephemeral"] is True
+        # Goal 15: a ticket thread is non-ephemeral (continue_of resumes it), any other thread stays ephemeral
+        # (codex-app-server.ts ephemeral: !ticket); its first turn shows which it is, so it is checked there.
+        thread_ephemeral = params["ephemeral"]
         assert thread_id is None
         thread_count += 1
         thread_id = f"test-thread-{thread_count}"
@@ -211,6 +213,7 @@ for line in sys.stdin:
         assert params["sandboxPolicy"]["writableRoots"] == [os.getcwd()]
         assert thread_id is not None and params["threadId"] == thread_id
         ticket = params["input"][0]["text"].splitlines()[0].removeprefix("Ticket ")
+        assert thread_ephemeral is (not params["input"][0]["text"].startswith("Ticket "))
         with Path("runs").open("a") as runs:
             runs.write(f"{thread_id} {ticket}\n")
         ids = {"threadId": thread_id, "turnId": "test-turn"}
