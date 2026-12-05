@@ -355,6 +355,10 @@ const AGENT = `while read -r cmd; do
       # A tool with a detached (setsid) TERM-ignoring child, sleep 123; once released it exits, orphaning it.
       sh -c 'trap "" TERM; setsid sh -c "trap \\"\\" TERM; exec sleep 123" </dev/null >/dev/null 2>&1 & read -r _ < racer.fifo; exit 0' </dev/null >/dev/null 2>&1 &
       echo raced ;;
+    lone)
+      # One detached TERM-ignoring sleep 125 (setsid, orphaned at once).
+      sh -c 'setsid sh -c "trap \\"\\" TERM; exec sleep 125" </dev/null >/dev/null 2>&1 &'
+      echo detached ;;
     ping) echo pong ;;
   esac
 done
@@ -525,6 +529,43 @@ test.skipIf(process.platform !== "linux")("a known process reparented to the wor
     proc.kill("SIGKILL");
     await proc.exited;
     await waitFor(() => fixturesIn(dir).length === 0, "the race fixture's processes to be gone", 2000);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(!hasBwrap)("a known live process that the walk omits from two scans in a row is still killed: every known pid alive with the same start time is signalled", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ticket-proc-tree-missed-"));
+  configureProcTree({ scanMs: 60_000 }); // only the cleanup's own sweeps walk the tree
+  const tree = new ProcTree();
+  const { proc, ask } = startAgent(dir, tree, true);
+  try {
+    expect(await ask("ping")).toBe("pong");
+    const init = fixturesIn(dir).find(p => p.parent === proc.pid)!;
+    expect(await ask("lone")).toBe("detached");
+    await waitFor(() => fixturesIn(dir).some(p => p.cmdline === "sleep 125" && p.parent === init.pid), "the detached sleep");
+    const lone = fixturesIn(dir).find(p => p.cmdline === "sleep 125")!.pid;
+    // The TERM phase runs synchronously: its walk sees the sleep (which ignores TERM), so the tree knows it.
+    const cleaning = tree.cleanDescendants(100);
+    // From then on the walk's read of the namespace init's children omits it twice: the KILL sweep and the sweep
+    // that would confirm it. Without the known-pid signalling those two quiet sweeps end the cleanup.
+    let misses = 0;
+    configureProcTree({ afterChildren: (_pid, children) => {
+      const at = children.indexOf(lone);
+      if (at < 0 || misses >= 2) return;
+      children.splice(at, 1);
+      misses++;
+    } });
+    await cleaning;
+    configureProcTree({ afterChildren: null });
+    expect(misses).toBeGreaterThan(0);
+    await waitFor(() => !running(lone), "the omitted sleep to be killed", 1000);
+    expect(await ask("ping")).toBe("pong");
+  } finally {
+    configureProcTree({ afterChildren: null, scanMs: 1000 });
+    for (const { pid } of fixturesIn(dir)) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    proc.kill("SIGKILL");
+    await proc.exited;
+    await waitFor(() => fixturesIn(dir).length === 0, "the fixture's processes to be gone", 2000);
     rmSync(dir, { recursive: true, force: true });
   }
 });

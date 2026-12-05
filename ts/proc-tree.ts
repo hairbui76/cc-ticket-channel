@@ -411,9 +411,15 @@ export class ProcTree {
     }
     this.known = new Map(Array.from(members, ([pid, info]) => [pid, info.started]));
     // A process this walk missed (reparented while it ran, see descendants) stays known while it lives with
-    // the same start time, so the next walk still takes it, wherever it was reparented to.
+    // the same start time, so the next walk still takes it, wherever it was reparented to. It stays a member
+    // too (signalled and counted by this sweep): a live process that several walks in a row omit must not let
+    // two quiet sweeps end the cleanup (killRemaining).
     for (const [pid, started] of previous) {
-      if (!this.known.has(pid) && procStat(pid)?.started === started) this.known.set(pid, started);
+      if (this.known.has(pid)) continue;
+      const info = procStat(pid);
+      if (info?.started !== started) continue;
+      this.known.set(pid, started);
+      members.set(pid, info);
     }
     this.members = members;
     this.recordSpine(stats, children);
@@ -527,9 +533,10 @@ export class ProcTree {
   /**
    * KILL every live member and re-scan for forks that happened during the grace period or while sending
    * signals, until a sweep that finds nothing is confirmed by another full sweep that finds nothing: a
-   * process reparented while a sweep ran (to the namespace init or the worker) is missed by that sweep only
-   * (see descendants), so it is always seen by the next one. Members still found after 500 ms are reported
-   * stuck.
+   * process reparented while a sweep ran (to the namespace init or the worker) is missed by that sweep's walk
+   * only (see descendants), so it is always seen by the next one; and a process the tree saw before stays a
+   * member (signalled) while it lives with the same start time, even when walks omit it (ProcTree.update).
+   * Members still found after 500 ms are reported stuck.
    */
   private async killRemaining(includeRoot: boolean) {
     const deadline = performance.now() + 500;
