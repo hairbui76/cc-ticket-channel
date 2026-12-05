@@ -16,6 +16,8 @@ import { CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKE
 import { CAPABILITIES, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askMcpConfig, askSessionName, sandboxReport, sessionCommand, sessionEnv,
   ticketSessionModel, SESSION_RECORD_WAIT_MS } from "./claude-worker";
 import { timeoutText } from "./ask-bridge";
+import { RequestError } from "./auth";
+import { requiredText } from "./core";
 import { lstatSync } from "node:fs";
 
 const root = join(import.meta.dir, "..");
@@ -338,6 +340,42 @@ while :; do sleep 1; done
     broker.stopTicket("exit-report");
     expect(await finished("exit-report")).toMatchObject({
       status: "failed", result: "Stopped by operator\n\n---\n\nReport at exit",
+    });
+  });
+
+  test.each(["completion", "stop"])("the broker accepts joined results with malformed earlier text on %s", async end => {
+    const stopping = end === "stop";
+    const earlier = JSON.stringify({ type: "result", result: "Earlier 📝 \uD800\0\uDC00", queued_turn_count: 1 });
+    const report = JSON.stringify({ type: "result", result: "Clean report", queued_turn_count: 1 });
+    const prelude = stopping
+      ? `printf '%s\\n' '${earlier}' '${report}'`
+      : `printf '%s\\n' '${earlier}'`;
+    const { broker, logged, start, finished, until } = setup(prelude);
+    let finishStatus: number | undefined;
+    broker.handler = (tool, body) => {
+      if (tool !== "finish_task") return;
+      try {
+        requiredText(body, "result", 12000);
+        finishStatus = 200;
+      } catch (error) {
+        if (!(error instanceof RequestError)) throw error;
+        finishStatus = error.status;
+        return { status: error.status, json: { error: error.message } };
+      }
+    };
+    start({ sandbox: false });
+    await broker.connected();
+    broker.assign("B", "joined-result", stopping ? "slow" : "Clean report");
+    if (stopping) {
+      await until(() => logged("message").length > 0, "the pending turn");
+      broker.stopTicket("joined-result");
+    }
+    const done = await finished("joined-result");
+    expect(finishStatus).toBe(200);
+    expect(done).toMatchObject({
+      status: stopping ? "failed" : "done",
+      result: stopping ? "Stopped by operator\n\n---\n\nEarlier 📝 ��\n\n---\n\nClean report"
+        : "Earlier 📝 ��\n\n---\n\nDone: Clean report",
     });
   });
 

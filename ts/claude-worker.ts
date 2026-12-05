@@ -110,7 +110,9 @@ const RESULT_DIVIDER = "\n\n---\n\n";
 
 /** Keep the newest text if the joined results exceed the available report space. */
 function joinResultTexts(texts: string[], limit = RESULT_MAX): string {
-  return Array.from(texts.join(RESULT_DIVIDER).trim()).slice(-limit).join("");
+  // Match lone surrogates before removing NUL, which could otherwise bring two of them together.
+  const sanitized = texts.map(text => text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", ""));
+  return Array.from(sanitized.join(RESULT_DIVIDER).trim()).slice(-limit).join("");
 }
 
 function ticketResult(results: TurnResult[], lastText: string): string {
