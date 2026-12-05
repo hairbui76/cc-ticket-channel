@@ -476,7 +476,7 @@ const STUB = /^(?:(?:still|now|i'?m|i am)\s+)?(?:waiting|standing by|will report
 export function isStubReport(text: string): boolean {
   const trimmed = text.trim();
   if (trimmed.length === 0) return true;
-  return Array.from(trimmed).length <= 80 && !/[:;]/.test(trimmed) && !/[.!?]\s+\S/.test(trimmed) && STUB.test(trimmed);
+  return Array.from(trimmed).length <= 80 && !/[:;]|[.!?][\s.!?…]*[^\s.!?…]/u.test(trimmed) && STUB.test(trimmed);
 }
 
 /** The text of a finished top-level assistant message worth keeping as the session's last report, else null. */
@@ -484,7 +484,7 @@ export function assistantReport(line: Record<string, unknown>): string | null {
   if (line.type !== "assistant" || line.is_api_error_message === true || line.error) return null;
   if (line.parent_tool_use_id !== null && line.parent_tool_use_id !== undefined) return null;
   const message = line.message;
-  if (!isObject(message) || !Array.isArray(message.content)) return null;
+  if (!isObject(message) || typeof message.stop_reason !== "string" || !message.stop_reason || !Array.isArray(message.content)) return null;
   const text = message.content.filter((part): part is { type: "text"; text: string } =>
     isObject(part) && part.type === "text" && typeof part.text === "string").map(part => part.text).join("\n").trim();
   return text && !isStubReport(text) ? text : null;

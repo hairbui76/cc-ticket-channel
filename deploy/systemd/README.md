@@ -799,8 +799,9 @@ This follow-up changes only the Codex worker adapter.
    update `ticket-channel@cc-ticket-channel`, confirm the installed version in `/plugin`, then
    reconnect `plugin:ticket-channel:watcher` once through `/mcp`.
 5. **Post-check on one Claude worker and one Codex worker.** From master, assign a tiny ticket to each
-   worker asking it to wait for a coordinator message and return its exact marker, then finish.
-   Wait for the ticket to reach `running`. Send `message_ticket` with the ticket ID and a distinct
+   worker asking it to wait up to a minute for a coordinator message and return its exact marker,
+   then finish. Check that `get_task` shows `running` and a recorded `agent_session` before sending
+   `message_ticket` with the ticket ID and a distinct
    marker in `body`. In Code Mode, use `ticket.call("message_ticket", {ticket_id, body})`. Confirm
    that the ticket finishes with the marker in the session's result and that the dashboard shows
    the operator note. Acknowledge both tickets. Skip the agy post-check until it returns on 11 Dec.

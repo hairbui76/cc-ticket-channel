@@ -72,12 +72,15 @@ describe("soft timeout: timing and report helpers", () => {
     expect(isStubReport("Waiting on CI; branch wip/x pushed, fix done")).toBe(false);
     expect(isStubReport("I'm waiting on tests.")).toBe(true);
     expect(isStubReport("Waiting caused duplicate charges. Fixed and verified.")).toBe(false);
+    expect(isStubReport("Waiting.Finished.")).toBe(false);
     expect(isStubReport("Working on it now: running suite")).toBe(false);
     expect(isStubReport("Waiting on the build, which takes a while because the whole workspace is rebuilt from scratch today")).toBe(false);
     expect(isStubReport("Standing by for review: pushed")).toBe(false);
-    const line = (text: string, extra: Record<string, unknown> = {}) => ({ type: "assistant", parent_tool_use_id: null,
-      message: { content: [{ type: "thinking", thinking: "" }, { type: "text", text }] }, ...extra });
+    const line = (text: string, extra: Record<string, unknown> = {}, reason: string | null = "end_turn") =>
+      ({ type: "assistant", parent_tool_use_id: null,
+        message: { stop_reason: reason, content: [{ type: "thinking", thinking: "" }, { type: "text", text }] }, ...extra });
     expect(assistantReport(line("Report"))).toBe("Report");
+    expect(assistantReport(line("Unfinished report", {}, null))).toBeNull();
     expect(assistantReport(line("Waiting on tests."))).toBeNull();
     expect(assistantReport(line("Sub report", { parent_tool_use_id: "toolu_1" }))).toBeNull();
     expect(assistantReport(line("You've hit your limit", { is_api_error_message: true, error: "rate_limit" }))).toBeNull();
