@@ -26,6 +26,16 @@
 // that the agent refused is attached, and one that check_answer returned first (live) is dropped from the queue.
 // The bridge's job ends when the ticket ends, stops or times out; its close drops any relay connection still open
 // after a 1 s grace. Idle chat sessions get no relay.
+// Goal 14 session containment (docs/design/g13-session-containment.md): the ACP agent (both profiles) runs in a
+// bubblewrap pid namespace (ts/session-pidns.ts: bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc
+// -- <agent>, the same environment). A process it detaches stays in the namespace: a ticket stop or timeout kills it
+// (cleanDescendants spares the outer bwrap, the namespace init and the agent), the agent's exit or the worker's
+// death takes the whole namespace down. After a normal ticket end leftovers stay until the agent restarts, as before.
+// At start the worker runs preflightContainment (the real wrapper and a detached canary) before anything reaches the
+// broker and exits EXIT_SANDBOX_UNAVAILABLE (5) when it fails. Only --no-containment or TICKET_SESSION_CONTAINMENT=off
+// run the agent uncontained, with containmentWarning in the log and, once per start, in the dashboard chat. The
+// `agy usage` and `agy models` helpers stay outside the wrapper (short-lived, with a timeout). The relay's socket is a
+// host path, reachable inside the namespace (the whole filesystem is bound).
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -42,6 +52,8 @@ import { DEFAULT_QUOTA_TTL_MINUTES, GeminiUsage, classifyGeminiError, retryHintM
   type GeminiUsageBody } from "./gemini-usage";
 import { acpPromptTokenCounts, type AgentWindow, familyOf, parseModelList, readAgentUsage, redactLine, runCommand, withLimiting } from "./agy-usage";
 import { TokenQueue, tokenModel } from "./token-queue";
+import { CONTAINMENT_USAGE, type ContainmentSwitch, containmentEnabled, containmentOptions, containmentWarning, DEFAULT_BWRAP,
+  describeContainment, EXIT_SANDBOX_UNAVAILABLE, preflightContainment } from "./session-pidns";
 import { basename } from "node:path";
 
 type Json = Record<string, unknown>;
@@ -79,6 +91,10 @@ export type Options = {
   bun: string;
   /** The ask-relay script, <runtime>/ts/ask-relay.ts. */
   relay: string;
+  /** Whether the agent runs in the pid-namespace wrapper (--no-containment, TICKET_SESSION_CONTAINMENT). */
+  containment: ContainmentSwitch;
+  /** The wrapper's bwrap (--bwrap, default /usr/bin/bwrap); the start preflight checks this one. */
+  bwrap: string;
 };
 
 /** One session ID per worker process, sent on the WebSocket and on every tool call. */
@@ -126,6 +142,9 @@ export const EXIT_SESSION_RESET = 3;
 export const EXIT_PINNED_ELSEWHERE = 4;
 
 const report = (message: string) => console.error(`[ticket-gemini] ${message}`);
+
+/** The agent's environment: the worker's without its TICKET_* settings (broker URL, token file, ...). */
+const agentEnv = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
 
 function brokerError(text: string) {
   try {
@@ -442,7 +461,8 @@ export class GeminiSession {
   /** Called whenever a new child is ready. */
   onReady?: () => void;
 
-  constructor(private options: Pick<Options, "command" | "profile" | "cwd" | "sessionFile" | "reuseSession" | "rpcTimeout" | "cancelGrace" | "restartMax">,
+  constructor(private options: Pick<Options, "command" | "profile" | "cwd" | "sessionFile" | "reuseSession" | "rpcTimeout" | "cancelGrace" | "restartMax"
+                | "containment" | "bwrap">,
               private log: (message: string) => void = report) {}
 
   private get label() { return this.options.profile.label; }
@@ -540,9 +560,9 @@ export class GeminiSession {
   }
 
   private async launch() {
-    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
     const conn = AcpConnection.spawn(this.options.command[0], this.args(), {
-      cwd: this.options.cwd, env, log: this.log,
+      cwd: this.options.cwd, env: agentEnv(), log: this.log,
+      containment: this.options.containment, bwrap: this.options.bwrap,
       onRequest: (method, params) => this.agentRequest(method, params),
       onNotification: (method, params) => this.notification(method, params),
     });
@@ -1123,6 +1143,7 @@ export class Worker {
   private lastUsageAt = 0;
   private lastModels?: string;
   private heartbeat?: ReturnType<typeof setInterval>;
+  private containmentNoticeSent = false;
 
   constructor(private options: Options, private session: GeminiSession, private usage: GeminiUsage, external: AbortSignal) {
     this.tokens = new TokenQueue({
@@ -1337,6 +1358,14 @@ export class Worker {
         report(`Could not set model ${model ?? "default"}: ${error instanceof Error ? error.message : "error"}`);
       }
     }).then(() => { this.queueModels(requestId, true); void this.postUsage(); });
+  }
+
+  /** Containment is off: tell the operator in the dashboard chat once per worker start (as a chat reply). */
+  private noticeContainmentOff() {
+    const warning = containmentWarning(this.options.containment, this.options.actor, this.label);
+    if (warning === undefined || this.containmentNoticeSent) return;
+    this.containmentNoticeSent = true;
+    void this.reply(warning).catch(() => report("Could not send the containment-off notice."));
   }
 
   private async reply(body: string, ticket?: string): Promise<void> {
@@ -1846,6 +1875,7 @@ export class Worker {
         this.lastModels = undefined;
         void this.refreshAgentUsage();
         this.queueModels(null);
+        this.noticeContainmentOff();
         heartbeat = setInterval(() => {
           if (ws.readyState !== WebSocket.OPEN) return;
           if (waitingForPong) ws.terminate();
@@ -2002,22 +2032,28 @@ function config(): Options | undefined {
     "cancel-grace": { type: "string", default: "30" },
     "restart-max": { type: "string", default: "60" },
     timeout: { type: "string", default: "1800" }, help: { type: "boolean" },
+    bwrap: { type: "string", default: DEFAULT_BWRAP },
+    ...containmentOptions,
   } });
   if (values.help) {
     console.log("Usage: bun run gemini-worker --actor ID --cwd PROJECT [--profile gemini|agy] [--agent-cmd \"PROGRAM ARGS\"] "
       + "[--broker URL] [--token-file PATH] [--socket PATH] [--gemini PROGRAM] [--timeout SECONDS] [--session-file PATH] "
       + "[--reuse-session] [--chat-idle SECONDS] [--rpc-timeout SECONDS] [--usage-heartbeat SECONDS] [--cancel-grace SECONDS] "
-      + "[--restart-max SECONDS] [--state-dir DIR]\n"
+      + `[--restart-max SECONDS] [--state-dir DIR] ${CONTAINMENT_USAGE} [--bwrap PATH]\n`
       + "--profile (TICKET_AGENT_PROFILE, default agy) picks the agent: agy runs `agy acp --dangerously-skip-permissions "
       + "--disable-telemetry` (usage from `agy usage` every TICKET_AGENT_USAGE_SECONDS, default 300), gemini runs `gemini --acp "
       + "--approval-mode yolo --skip-trust`. --agent-cmd (TICKET_AGENT_CMD) replaces that command, split like argv (quotes, no shell).\n"
       + "By default each ticket runs in a fresh ACP session (session/new); --reuse-session keeps the old single session across tickets.\n"
       + "With agy (and without --reuse-session) each ticket session gets ask_master (the ask-relay MCP server \"ticket\"); its socket "
-      + "is in <state-dir>/ask (default ~/.ticket-channel).");
+      + "is in <state-dir>/ask (default ~/.ticket-channel).\n"
+      + "The agent runs in a bubblewrap pid namespace (--bwrap, default /usr/bin/bwrap), checked at start (exit 5 when it does "
+      + "not work); --no-containment or TICKET_SESSION_CONTAINMENT=off runs it without one.");
     return;
   }
   const { actor } = values;
   if (!actor || !actorId.test(actor)) throw new Error("Set a registered worker ID, for example worker1-gemini");
+  const containment = containmentEnabled(values);
+  if (!values.bwrap.startsWith("/")) throw new Error("--bwrap must be an absolute path");
   const broker = new URL(values.socket ? "http://localhost" : values.broker);
   const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(broker.hostname);
   if ((broker.protocol !== "https:" && !(broker.protocol === "http:" && loopback)) ||
@@ -2055,7 +2091,7 @@ function config(): Options | undefined {
     rpcTimeout: rpcTimeout * 1000, key, account: agentAccount(actor, profile, process.env, report),
     usageHeartbeat: usageHeartbeat * 1000, cancelGrace: cancelGrace * 1000, restartMax: restartMax * 1000,
     agentUsageInterval: agentUsageInterval * 1000, stateDir: values["state-dir"] ?? join(homedir(), ".ticket-channel"),
-    bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts") };
+    bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts"), containment, bwrap: values.bwrap };
 }
 
 /** Refuse to run as the coordinator (GET /v1/me; a broker without it answers 404 and its coordinator is A). */
@@ -2089,7 +2125,21 @@ async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "sock
 if (import.meta.main) {
   try {
     const options = config();
+    // Fail closed, before anything reaches the broker: no role check, no connection, no claim.
+    let unavailable: string | undefined;
     if (options) {
+      report(describeContainment(options.containment, options.bwrap));
+      const warning = containmentWarning(options.containment, options.actor, options.profile.label);
+      if (warning) report(warning);
+      else {
+        const check = await preflightContainment({ bwrap: options.bwrap, env: agentEnv() });
+        if (!check.ok) unavailable = check.reason;
+      }
+    }
+    if (unavailable !== undefined) {
+      report(`Session containment unavailable: ${unavailable}. Not connecting (exit ${EXIT_SANDBOX_UNAVAILABLE}).`);
+      process.exitCode = EXIT_SANDBOX_UNAVAILABLE;
+    } else if (options) {
       await checkWorkerRole(options);
       const abort = new AbortController();
       const session = new GeminiSession(options);

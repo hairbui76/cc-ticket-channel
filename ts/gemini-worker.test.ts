@@ -1,7 +1,9 @@
 // The Gemini worker against a fake broker and the fake ACP agent (ts/testing/fake-acp.ts), spawned
-// like `gemini --acp`. No real Gemini CLI runs and nothing touches ~/.gemini.
-import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
+// like `gemini --acp`. No real Gemini CLI runs and nothing touches ~/.gemini. The worker runs with session
+// containment on unless a test turns it off (as the units do): the agent runs in the real bwrap pid namespace,
+// so the pids the fake logs are its namespace's (hostPid maps them).
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GeminiUsage, RATE_LIMIT_CLEARS_MS, classifyGeminiError, retryHintMs } from "./gemini-usage";
@@ -9,17 +11,56 @@ import { LATE_ANSWER_PREFIX, STOP_TEXT, timeoutText } from "./ask-bridge";
 import { PROFILES, agentAccount, agentProfile, agentRetryHintMs, allowOption, askEnabled, askMcpServers, geminiAccount, limitNotice,
   splitCommand, workerCapabilities } from "./gemini-worker";
 import { FakeBroker } from "./testing/fake-broker";
+import { DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, pidnsArgv } from "./session-pidns";
 
 const root = join(import.meta.dir, "..");
 const ACTOR = "worker1-gemini";
 const EMAIL = "owner@example.com";
 const SECRET = "ya29.SECRET-ACCESS-TOKEN-should-never-appear";
-type Logged = { pid: number; method: string; params: any; args: string[] };
+type Logged = { pid: number; pidns: string; instance: string; method: string; params: any; args: string[] };
 
 function isAlive(pid: number): boolean {
+  if (!(pid > 0)) return false;
   try { process.kill(pid, 0); return true; }
   catch { return false; }
 }
+
+const ownPidns = readlinkSync("/proc/self/ns/pid");
+const procPids = () => readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(Number);
+/** The host pids of the processes in a pid namespace ([] once it is gone). */
+function pidnsMembers(pidns: string): number[] {
+  return procPids().filter(pid => { try { return readlinkSync(`/proc/${pid}/ns/pid`) === pidns; } catch { return false; } });
+}
+/** The host pid of a process the fake logged (its pid is its namespace's), or -1 when it no longer runs. */
+function hostPid(pidns: string, inner: number): number {
+  if (pidns === ownPidns) return isAlive(inner) ? inner : -1;
+  return pidnsMembers(pidns).find(pid => {
+    try { return /^NSpid:.*\s(\d+)$/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1] === String(inner); } catch { return false; }
+  }) ?? -1;
+}
+const hostPidOf = (entry: Logged) => hostPid(entry.pidns, entry.pid);
+/** Parent pid and session id from /proc/<pid>/stat. */
+function procIds(pid: number): { parent: number; session: number } {
+  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  return { parent: Number(fields[1]), session: Number(fields[3]) };
+}
+const comm = (pid: number) => { try { return readFileSync(`/proc/${pid}/comm`, "utf8").trim(); } catch { return ""; } };
+/** The FAKE_ACP_LOG of every setup in this test process. */
+const ownLogs = new Set<string>();
+/** The fake's detached `sleep 3171` processes of this test process's setups still running (killed when found). */
+function leftoverSleeps(): number[] {
+  const found = procPids().filter(pid => {
+    try {
+      if (readFileSync(`/proc/${pid}/cmdline`, "utf8") !== "sleep\u00003171\u0000") return false;
+      return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0")
+        .some(entry => entry.startsWith("FAKE_ACP_LOG=") && ownLogs.has(entry.slice("FAKE_ACP_LOG=".length)));
+    } catch { return false; }
+  });
+  for (const pid of found) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+  return found;
+}
+afterAll(() => { expect(leftoverSleeps()).toEqual([]); });
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
@@ -39,6 +80,7 @@ function setup() {
   const work = join(dir, "work");
   mkdirSync(work);
   const log = join(dir, "acp.log");
+  ownLogs.add(log);
   const sessionFile = join(dir, "state", `${ACTOR}.session`);
   cleanup.push(() => broker.stop(), () => rmSync(dir, { recursive: true, force: true }));
   const requests = (method?: string): Logged[] => existsSync(log)
@@ -244,7 +286,7 @@ describe("gemini worker", () => {
     expect((await broker.call("reply", c => c.body.ticket_id === "nothing")).body.body).toBe("Ticket nothing is not running on this worker; nothing to stop.");
   }, 30000);
 
-  test.skipIf(process.platform !== "linux")("stop reaps an orphaned agy child and the next ticket runs", async () => {
+  test.skipIf(process.platform !== "linux")("uncontained: stop reaps an orphaned agy child (the worker as child subreaper) and the next ticket runs", async () => {
     const { dir, work, broker, requests, start, finished, until } = setup();
     const agent = join(dir, "bin", "agy");
     writeFileSync(agent, readFileSync(agent, "utf8").replace("#!/bin/sh\n", `#!/bin/sh
@@ -262,7 +304,7 @@ fi
       const stat = readFileSync(`/proc/${Number(readFileSync(pidFile, "utf8"))}/stat`, "utf8");
       return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
     };
-    const { worker } = start(30, { program: false, args: ["--profile", "agy"] });
+    const { worker } = start(30, { program: false, args: ["--profile", "agy", "--no-containment"] });
     cleanup.push(() => {
       try { if (orphan() === work) process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL"); }
       catch { /* the fixture is gone */ }
@@ -561,12 +603,14 @@ fi
     expect(crashed.body.status).toBe("failed");
     expect(crashed.body.result).toStartWith("ACP agent exited (exit code 3) while ticket k1 ran.");
     await until(() => requests("initialize").length === 2, "the restarted agent");
-    const firstPid = requests("initialize")[0].pid;
-    expect(requests("initialize")[1].pid).not.toBe(firstPid);
+    // A new process (contained, its inner pid repeats, and the kernel may reuse the namespace's number).
+    const identity = (entry: Logged) => entry.instance;
+    expect(identity(requests("initialize")[1])).not.toBe(identity(requests("initialize")[0]));
+    expect(requests("initialize")[1].pidns).not.toBe(ownPidns);
     expect(requests("session/load")).toEqual([]);
     broker.assign(ACTOR, "k2", "quick");
     await finished("k2");
-    expect(requests("session/prompt").at(-1)!.pid).toBe(requests("initialize")[1].pid);
+    expect(identity(requests("session/prompt").at(-1)!)).toBe(identity(requests("initialize")[1]));
   }, 30000);
 
   test("--reuse-session resumes the saved session when the worker starts again; an unknown one gets a new session", async () => {
@@ -602,7 +646,7 @@ fi
     broker.assign(ACTOR, "st1", "hold");
     await until(() => requests("session/prompt").length === 1, "the prompt");
     const promptSession = requests("session/prompt")[0].params.sessionId;
-    const agentPid = requests("initialize")[0].pid;
+    const agentPid = hostPidOf(requests("initialize")[0]);
     const wsSession = broker.connections[0].headers["x-ticket-session"];
     expect(isAlive(agentPid)).toBe(true);
     worker.kill("SIGTERM");
@@ -649,7 +693,8 @@ fi
     const { worker } = start(30, { program: false });
     await broker.connected();
     await until(() => requests("initialize").length === 1, "agent initialized");
-    const agentPid = requests("initialize")[0].pid;
+    const agentPid = hostPidOf(requests("initialize")[0]);
+    expect(agentPid).toBeGreaterThan(0);
     const wsSession = broker.connections[0].headers["x-ticket-session"];
     worker.kill("SIGTERM");
     expect(await worker.exited).toBe(0);
@@ -668,8 +713,8 @@ fi
     });
     await broker.connected();
     await until(() => requests("grandchild").length === 1 && requests("initialize").length === 1, "agent and grandchild started");
-    const agentPid = requests("initialize")[0].pid;
-    const grandchildPid = requests("grandchild")[0].params.childPid as number;
+    const agentPid = hostPidOf(requests("initialize")[0]);
+    const grandchildPid = hostPid(requests("grandchild")[0].pidns, requests("grandchild")[0].params.childPid as number);
     broker.assign(ACTOR, "stuck1", "never");
     await until(() => requests("session/prompt").length === 1, "the stuck prompt");
     expect(isAlive(agentPid)).toBe(true);
@@ -691,7 +736,8 @@ fi
     await broker.connected();
     broker.assign(ACTOR, "z1", "hold");
     await until(() => requests("session/prompt").length === 1, "the prompt");
-    const agentPid = requests("initialize")[0].pid;
+    const agentPid = hostPidOf(requests("initialize")[0]);
+    expect(agentPid).toBeGreaterThan(0);
     const before = broker.calls.length;
     broker.closeAll(4000, "session reset");
     expect(await worker.exited).toBe(3);
@@ -972,6 +1018,8 @@ describe("agy usage, model families and model sources", () => {
     await broker.connected();
     // The warning is logged once the agy usage run has finished.
     await until(() => partial().includes("Usage: agy usage: not signed in"), "the warning");
+    // The warning is logged before the usage report reaches the broker.
+    await until(() => broker.usage.length > 0, "the usage report");
     expect(broker.usage.at(-1)!.body).toMatchObject({ windows: [], blocked: null });
     broker.assign(ACTOR, "so1", "quick");
     expect((await finished("so1")).body.status).toBe("done");
@@ -1276,6 +1324,9 @@ describe("agy worker: ask_master (Goal 12)", () => {
     // The relay ignored agy's toolSummary; its environment has the socket and nonce only (no token, no other TICKET_*).
     const relay = requests("relay")[0].params as RelayEntry;
     expect(relay.server).toEqual(server);
+    // Goal 14: the agent, and the relay it started, ran in the containment wrapper's pid namespace; the relay reached the
+    // bridge's host socket path from there.
+    expect(requests("relay")[0].pidns).not.toBe(ownPidns);
     expect(relay.results).toEqual([{ content: [{ type: "text", text: "Answer from master (question 7):\nuse main" }],
       structuredContent: { question_id: "7", answered: true } }] as any);
     expect(relay.environ.filter(entry => entry.startsWith("TICKET_")).map(entry => entry.split("=")[0]).sort())
@@ -1315,7 +1366,10 @@ describe("agy worker: ask_master (Goal 12)", () => {
     await broker.until(() => deliveries(broker).length === 3, 5000, "three delivery reports");
     await Bun.sleep(300);
     expect(requests("session/prompt")).toHaveLength(2);
-    expect(deliveries(broker)).toEqual([[9, "late"], [10, "attached"], [11, "attached"]]);
+    // The two attached reports run concurrently: they arrive in either order.
+    const reports = deliveries(broker);
+    expect(reports[0]).toEqual([9, "late"]);
+    expect(reports.slice(1).sort((a, b) => Number(a[0]) - Number(b[0]))).toEqual([[10, "attached"], [11, "attached"]]);
     worker.kill("SIGTERM");
     expect(await worker.exited).toBe(0);
     const text = await stderr();
@@ -1477,4 +1531,205 @@ describe("agy worker: ask_master (Goal 12)", () => {
     expect(call.body).toEqual({ ticket_id: "l2", body: "x".repeat(2000), wait_seconds: 0 });
     await until(() => requests("relay").length === 2, "the second relay entry");
   }, 40000);
+});
+
+describe("session containment (Goal 14): the agent in the real bwrap pid namespace", () => {
+  const argvOf = (pid: number) => readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").slice(0, -1);
+  /** The worker's children (host pids). */
+  const childrenOf = (parent: number) => procPids().filter(pid => { try { return procIds(pid).parent === parent; } catch { return false; } });
+  const warnings = (broker: FakeBroker) => broker.calls.filter(call => call.tool === "reply" && String(call.body.body).startsWith("WARNING: session containment is off"));
+  const nothingReached = (broker: FakeBroker) => {
+    expect(broker.connections).toEqual([]);
+    expect(broker.calls).toEqual([]);
+  };
+  /** The detached sleep the fake left (host pid) and the agent that started it, checked to be outside the agent's tree. */
+  function detachedOf(requests: (method?: string) => Logged[]) {
+    const [entry] = requests("detached");
+    const sleeper = hostPid(entry.pidns, entry.params.childPid);
+    expect(sleeper).toBeGreaterThan(0);
+    cleanup.push(() => { if (isAlive(sleeper) && comm(sleeper) === "sleep") process.kill(sleeper, "SIGKILL"); });
+    expect(comm(sleeper)).toBe("sleep");
+    expect(procIds(sleeper).session).toBe(sleeper); // setsid: a session of its own
+    return { entry, sleeper };
+  }
+  async function gone(pid: number, ms = 3000) {
+    for (const end = performance.now() + ms; isAlive(pid) && comm(pid) !== "" && performance.now() < end;) await Bun.sleep(25);
+    return !isAlive(pid) || comm(pid) === "";
+  }
+
+  test("the argv: bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc -- <agent>; `agy usage` and `agy models` run outside it", async () => {
+    const { dir, broker, requests, start, finished, until } = setup();
+    const { worker, partial } = start(30, { program: false, env: { FAKE_ACP_NO_MODELS: "1" } });
+    await broker.connected();
+    broker.assign(ACTOR, "c1", "quick");
+    expect((await finished("c1")).body.status).toBe("done");
+    const [wrapper] = childrenOf(worker.pid).filter(pid => comm(pid) === "bwrap");
+    const agy = join(dir, "bin", "agy");
+    expect(argvOf(wrapper)).toEqual(pidnsArgv([agy, "acp", "--dangerously-skip-permissions", "--disable-telemetry"]));
+    expect(argvOf(wrapper).slice(0, 9)).toEqual([DEFAULT_BWRAP, "--die-with-parent", "--unshare-pid", "--dev-bind", "/", "/", "--proc", "/proc", "--"]);
+    const [init] = requests("initialize");
+    expect(init.pidns).not.toBe(ownPidns);
+    expect(init.pid).toBe(2); // the namespace init's child
+    expect(hostPidOf(init)).toBeGreaterThan(0);
+    expect(procIds(procIds(hostPidOf(init)).parent).parent).toBe(wrapper);
+    await until(() => requests("cli usage").length > 0 && requests("cli models").length > 0, "agy usage and agy models");
+    for (const helper of [...requests("cli usage"), ...requests("cli models")]) expect(helper.pidns).toBe(ownPidns);
+    expect(partial()).toContain("Session containment: on (/usr/bin/bwrap pid namespace)");
+    expect(warnings(broker)).toEqual([]);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+    expect(pidnsMembers(init.pidns)).toEqual([]);
+  }, 30000);
+
+  test("the Gemini CLI profile runs contained too", async () => {
+    const { broker, requests, start, finished, gemini } = setup();
+    const { worker } = start();
+    await broker.connected();
+    broker.assign(ACTOR, "g1", "quick");
+    expect((await finished("g1")).body.status).toBe("done");
+    const [wrapper] = childrenOf(worker.pid).filter(pid => comm(pid) === "bwrap");
+    expect(argvOf(wrapper)).toEqual(pidnsArgv([gemini, "--acp", "--approval-mode", "yolo", "--skip-trust"]));
+    expect(requests("initialize")[0].pidns).not.toBe(ownPidns);
+  }, 30000);
+
+  test("fail closed: a missing bwrap, or one without a pid namespace, exits 5 before anything reaches the broker; the agent never ran", async () => {
+    const { dir, broker, requests, start } = setup();
+    const missing = start(30, { args: ["--bwrap", "/nonexistent/bwrap"] });
+    expect(await missing.worker.exited).toBe(EXIT_SANDBOX_UNAVAILABLE);
+    const text = await missing.stderr();
+    expect(text).toContain("Session containment: on (/nonexistent/bwrap pid namespace)");
+    expect(text).toContain("Session containment unavailable: bwrap not found or not executable at /nonexistent/bwrap");
+    expect(text).toContain("(exit 5)");
+    // A "bwrap" that runs the command without a namespace: the preflight's detached canary outlives it.
+    const noop = join(dir, "bwrap-noop");
+    writeFileSync(noop, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o700 });
+    const fake = start(30, { args: ["--bwrap", noop] });
+    expect(await fake.worker.exited).toBe(EXIT_SANDBOX_UNAVAILABLE);
+    expect(await fake.stderr()).toContain(`a process detached inside ${noop} outlived it: no working pid namespace`);
+    nothingReached(broker);
+    expect(requests()).toEqual([]);
+    // An invalid switch value is an error (exit 1) that does not repeat it.
+    const invalid = start(30, { env: { TICKET_SESSION_CONTAINMENT: "maybe-later" } });
+    expect(await invalid.worker.exited).toBe(1);
+    const invalidText = await invalid.stderr();
+    expect(invalidText).toContain("TICKET_SESSION_CONTAINMENT must be on or off");
+    expect(invalidText).not.toContain("maybe-later");
+    nothingReached(broker);
+  }, 30000);
+
+  test("the switch off (TICKET_SESSION_CONTAINMENT=off, --no-containment): uncontained, no preflight, the warning logged and posted once per start", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    // No preflight runs: the missing bwrap does not matter.
+    const { worker, partial } = start(30, { args: ["--bwrap", "/nonexistent/bwrap"], env: { TICKET_SESSION_CONTAINMENT: "off" } });
+    await broker.connected();
+    broker.assign(ACTOR, "u1", "quick");
+    expect((await finished("u1")).body.status).toBe("done");
+    expect(requests("initialize")[0].pidns).toBe(ownPidns);
+    expect(childrenOf(worker.pid).map(comm)).not.toContain("bwrap");
+    await until(() => warnings(broker).length === 1, "the warning in the chat");
+    const warning = warnings(broker)[0].body;
+    expect(warning).toEqual({ body: expect.stringContaining(`WARNING: session containment is off on ${ACTOR} (TICKET_SESSION_CONTAINMENT=off): Gemini CLI sessions`) });
+    expect(partial()).toContain("Session containment: off (TICKET_SESSION_CONTAINMENT=off)");
+    expect(partial()).toContain(String(warning.body));
+    // A reconnect does not post it again.
+    broker.closeAll(1011, "restart");
+    await broker.until(() => broker.connections.length === 0, 5000, "the close");
+    await broker.connected(10000);
+    broker.assign(ACTOR, "u2", "quick");
+    expect((await finished("u2")).body.status).toBe("done");
+    expect(warnings(broker)).toHaveLength(1);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+
+    const flag = setup();
+    const byFlag = flag.start(30, { args: ["--no-containment"] });
+    await flag.broker.connected();
+    await flag.until(() => warnings(flag.broker).length === 1, "the warning in the chat");
+    expect(String(warnings(flag.broker)[0].body.body)).toContain("(--no-containment)");
+    expect(byFlag.partial()).toContain("Session containment: off (--no-containment)");
+    await flag.until(() => flag.requests("initialize").length === 1, "the agent");
+    expect(flag.requests("initialize")[0].pidns).toBe(ownPidns);
+  }, 40000);
+
+  for (const reuse of [false, true]) for (const end of ["stop", "timeout"] as const) {
+    test(`${reuse ? "--reuse-session" : "fresh sessions"}: a ${end} kills the detached grandchild (setsid sleep); the agent (the spine) survives and runs the next ticket`, async () => {
+      const { broker, requests, start, finished, until } = setup();
+      const { worker } = start(end === "timeout" ? 2 : 30, { args: reuse ? ["--reuse-session"] : [] });
+      await broker.connected();
+      broker.assign(ACTOR, "d1", "detach hold");
+      await until(() => requests("detached").length === 1, "the detached sleep");
+      const { entry, sleeper } = detachedOf(requests);
+      const agent = hostPidOf(requests("initialize")[0]);
+      expect(agent).toBeGreaterThan(0);
+      // Reparented to the namespace init (a bwrap), not to the agent and not to the worker.
+      const init = procIds(sleeper).parent;
+      expect(comm(init)).toBe("bwrap");
+      expect(procIds(agent).parent).toBe(init);
+      if (end === "stop") broker.stopTicket("d1");
+      const result = (await finished("d1")).body;
+      expect(result.status).toBe("failed");
+      if (end === "stop") expect(result.result).toBe("Stopped by operator");
+      else expect(result.result).toStartWith("Gemini CLI timed out after 2 seconds");
+      expect(await gone(sleeper)).toBe(true);
+      expect(isAlive(agent)).toBe(true);
+      expect(isAlive(init)).toBe(true);
+      broker.assign(ACTOR, "d2", "quick");
+      expect((await finished("d2")).body.status).toBe("done");
+      expect(requests("initialize")).toHaveLength(1);
+      expect(requests("session/prompt").at(-1)!.instance).toBe(entry.instance);
+      if (reuse) expect(new Set(requests("session/prompt").map(p => p.params.sessionId)).size).toBe(1);
+      worker.kill("SIGTERM");
+      expect(await worker.exited).toBe(0);
+      expect(pidnsMembers(entry.pidns)).toEqual([]);
+    }, 30000);
+  }
+
+  test("a normal end leaves the detached process alone, as before; the agent's end (worker stop) takes it down", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    const { worker } = start();
+    await broker.connected();
+    broker.assign(ACTOR, "n1", "detach quick");
+    expect((await finished("n1")).body.status).toBe("done");
+    const { entry, sleeper } = detachedOf(requests);
+    // Past a periodic sweep (every second) and the next ticket: still there.
+    broker.assign(ACTOR, "n2", "quick");
+    expect((await finished("n2")).body.status).toBe("done");
+    await Bun.sleep(1200);
+    expect(isAlive(sleeper)).toBe(true);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+    expect(await gone(sleeper)).toBe(true);
+    expect(pidnsMembers(entry.pidns)).toEqual([]);
+  }, 30000);
+
+  test("a worker killed outright (SIGKILL) takes the namespace with it (--die-with-parent)", async () => {
+    const { broker, requests, start, finished } = setup();
+    const { worker } = start();
+    await broker.connected();
+    broker.assign(ACTOR, "k1", "detach quick");
+    expect((await finished("k1")).body.status).toBe("done");
+    const { entry, sleeper } = detachedOf(requests);
+    worker.kill("SIGKILL");
+    await worker.exited;
+    expect(await gone(sleeper)).toBe(true);
+    for (let i = 0; i < 40 && pidnsMembers(entry.pidns).length; i++) await Bun.sleep(25);
+    expect(pidnsMembers(entry.pidns)).toEqual([]);
+  }, 30000);
+
+  test("uncontained (the switch off), the same stop leaves the detached sleep running: the gap containment closes", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    const { worker } = start(30, { env: { TICKET_SESSION_CONTAINMENT: "off" } });
+    await broker.connected();
+    broker.assign(ACTOR, "o1", "detach hold");
+    await until(() => requests("detached").length === 1, "the detached sleep");
+    const { sleeper } = detachedOf(requests);
+    // Its parent exited at once: the worker (child subreaper) adopted it, with no proof it is the agent's.
+    expect(procIds(sleeper).parent).toBe(worker.pid);
+    broker.stopTicket("o1");
+    expect((await finished("o1")).body).toMatchObject({ status: "failed", result: "Stopped by operator" });
+    await Bun.sleep(500);
+    expect(isAlive(sleeper)).toBe(true);
+    // The suite's leftover check finds it (and kills it).
+    expect(leftoverSleeps()).toEqual([sleeper]);
+  }, 30000);
 });

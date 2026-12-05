@@ -1,6 +1,8 @@
 // A fake `gemini --acp` for worker tests: an ACP agent over stdio (NDJSON JSON-RPC, protocol 1),
 // shaped like Gemini CLI 0.72.0. It logs every message it receives, and its own exit, to
-// $FAKE_ACP_LOG as JSON lines {pid, method, params, args}, and keeps its sessions in
+// $FAKE_ACP_LOG as JSON lines {pid, pidns, instance, method, params, args} (pidns: its pid namespace, so a test can
+// map the pid of an agent in the containment wrapper to the host's; instance: random per process, since a restarted
+// agent can get the same inner pid in a namespace with a reused number), and keeps its sessions in
 // $FAKE_ACP_LOG.sessions so session/load works in a later process. A prompt acts on its text:
 //   quick       - "Working", a tool call, then "Done <ticket>"; end_turn with usage 10/5/15
 //   slow        - like quick after $FAKE_ACP_SLOW_MS (default 800 ms)
@@ -25,6 +27,9 @@
 //                 calls check_answer {question_id, wait_seconds: 0} (logged "checked" {text}). With "holdsocket" it
 //                 also opens a connection of its own to the relay's socket, sends half a line and never closes it
 //                 (an MCP child the agent keeps alive with a connection open).
+//   detach      - (Goal 14) first leaves a detached process behind: `setsid sleep 3171` started by an intermediate
+//                 shell that exits at once (logged "detached" {childPid}, a pid of the agent's namespace), then goes
+//                 on with the rest of the text (with "hold" it holds, with "quick" it ends normally)
 //   anything else is echoed: "Echo: <text>"
 // $FAKE_ACP_NO_LOAD=1 turns loadSession off; $FAKE_ACP_NO_SET_MODEL=1 makes session/set_model
 // "method not found"; $FAKE_ACP_NO_MODELS=1 leaves `models` out of session/new and load;
@@ -40,8 +45,9 @@
 // As `agy models` it prints $FAKE_AGY_MODELS (default: a list with a "*" on the current model).
 // Both log {method: "cli usage" | "cli models"}.
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { createConnection } from "node:net";
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { AGY_PROMPT_RESPONSE } from "./fake-token-frames";
 
@@ -54,8 +60,10 @@ const REAL_USAGE = [
   "Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z",
   "Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z",
 ].join("\n") + "\n";
+const pidns = readlinkSync("/proc/self/ns/pid");
+const instance = randomUUID();
 if (args[0] === "usage" || args[0] === "models") {
-  appendFileSync(process.env.FAKE_ACP_LOG!, JSON.stringify({ pid: process.pid, method: `cli ${args[0]}`, params: {}, args }) + "\n");
+  appendFileSync(process.env.FAKE_ACP_LOG!, JSON.stringify({ pid: process.pid, pidns, instance, method: `cli ${args[0]}`, params: {}, args }) + "\n");
   if (Object.keys(process.env).some(name => name.startsWith("TICKET_"))) process.exit(65);
   if (args[0] === "models") {
     process.stdout.write(process.env.FAKE_AGY_MODELS ?? "Available models:\n* gemini-3-pro\tGemini 3 Pro\n  claude-sonnet-4-5\tClaude Sonnet 4.5\n  gpt-5\tGPT-5\n");
@@ -119,7 +127,7 @@ const running = new Map<string, { cancel: () => void }>();
 const mcpServers = new Map<string, any[]>();
 
 function note(method: string, params: unknown) {
-  appendFileSync(log, JSON.stringify({ pid, method, params, args }) + "\n");
+  appendFileSync(log, JSON.stringify({ pid, pidns, instance, method, params, args }) + "\n");
 }
 if (process.env.FAKE_ACP_IGNORE_SIGTERM === "1") {
   process.on("SIGTERM", () => note("sigterm_ignored", {}));
@@ -183,6 +191,16 @@ async function prompt(id: unknown, params: any) {
   if (process.env.FAKE_ACP_UNKNOWN === "1") {
     send({ method: "_fake/telemetry", params: { sessionId, value: 1 } });
     update(sessionId, { sessionUpdate: "brand_new_kind", detail: "ignored" });
+  }
+  if (has("detach")) {
+    // The shell exits once it started the sleep: the sleep (its own session) is an orphan within milliseconds. The
+    // pid is printed from inside the new session, and the pipe closes only when that process has become the sleep.
+    const shell = spawn("/bin/sh", ["-c", "setsid /bin/sh -c 'echo $$; exec sleep 3171 </dev/null >/dev/null 2>&1' </dev/null 2>/dev/null &"],
+      { stdio: ["ignore", "pipe", "ignore"] });
+    let out = "";
+    shell.stdout!.on("data", data => { out += data; });
+    await new Promise(resolve => shell.once("close", resolve));
+    note("detached", { childPid: Number(out.trim()) });
   }
   if (has("askmaster")) return askMaster(id, sessionId, ticket, text, promptUsage);
   if (has("die")) { chunk(sessionId, "About to crash"); setTimeout(() => process.exit(3), 50); return; }
