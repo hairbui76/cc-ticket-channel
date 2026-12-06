@@ -1029,6 +1029,49 @@ stays at 17) and no coordinator text change (`channel.py` and the plugin stay at
    `bun install --frozen-lockfile`, and restart the broker and the same adapter units while idle. The
    plugin stays at 0.17.0 and the schema stays at 17. Nothing to undo for ticket-ci.
 
+## Goal 22 deploy order
+
+Goal 22 is hardening: the broker's dependency handling (`ts/core.ts`: `assign_task` reads a ticket's
+dependencies only after the missing-dependency cleanup, a recreated ticket ID drops only its own stale
+dependency edges, and a failed or cancelled dependency cancels only blocked dependents); the Claude
+sandbox's canary sweep (`ts/claude-sandbox.ts`: a canary file carries its owner `-o<pid>.<start ticks>`
+and is swept only when that owner is gone; an `ask` canary dir is kept while its socket still listens);
+the Claude adapter's completion paths (`ts/claude-worker.ts`, `ts/claude-headless.ts`,
+`ts/ask-bridge.ts`: a subagent's init is not a main turn, a stale result before a resumed session's
+start-up error still falls back to a fresh session, a late `ci_status` reply after the ticket ended is
+dropped, a main-turn error before the soft-timeout warning fails the ticket, the advisory warning
+completes a ticket only when nothing but the warning is queued); and the worker files policy (a Claude
+worker may use its own auto-memory) with plugin 0.17.1. The rest are test-only changes
+(`session-pidns`, `write-queue`). Production runs `7ac88f0` (Goal 21) before it. There is no migration
+(the schema stays at 17). One wave: nothing needs a second restart or an ordering gap.
+
+1. **Stage the same approved commit everywhere** (the head of `wip/g22-final`): the production
+   checkout that serves the broker and `~/ctc-runtime` on every worker VM and the master VM, then
+   `bun install --frozen-lockfile` in each.
+2. **Restart the broker.** It carries the `ts/core.ts` dependency fixes, the new files policy in the
+   coordinator instructions and `/mcp` `serverInfo.version` 0.17.1. It needs no idle window.
+3. **Update the coordinator to plugin 0.17.1** (`channel.py` carries the same files policy text). Run
+   `/plugin marketplace update cc-ticket-channel`, update `ticket-channel@cc-ticket-channel`, confirm
+   0.17.1 in `/plugin`, then reconnect `plugin:ticket-channel:watcher` once through `/mcp`.
+4. **Restart every Claude adapter while its worker is idle** (`ticket-claude-worker@<actor>`): the
+   canary sweep and the completion paths. Old (untagged) canaries older than 10 minutes are still
+   swept as before; during the wave an adapter on the old commit sweeps the same way it did.
+5. **Codex and agy adapters: no restart needed.** `ts/codex-app-server.ts`, `ts/codex-worker.ts` and
+   `ts/gemini-worker.ts` are unchanged; the only change they would pick up is the files policy text,
+   whose new clause concerns Claude workers only. They take it at their next ordinary restart.
+6. **ticket-ci on worker2: no reinstall.** Nothing under `deploy/ci/`, `scripts/` or
+   `requirements.txt` changed.
+7. **Post-check.**
+   - Each restarted Claude adapter logs `Claude sandbox: bwrap` and reports `sandbox: on` (no
+     `WITHOUT the sandbox` line); no new `.ticket-sandbox-canary-*` entry stays behind in `/tmp`.
+   - `/mcp` `initialize` answers `serverInfo.version` 0.17.1.
+   - Assign a Claude worker a tiny ticket; it finishes `done`. Acknowledge it.
+8. **Rollback.** Restore the production checkout and every `~/ctc-runtime` to `7ac88f0`, run
+   `bun install --frozen-lockfile`, and restart the broker and the Claude adapter units while idle. The
+   schema stays at 17. The plugin may stay at 0.17.1 (its only change is the policy text) or go back
+   to 0.17.0 with one more `/mcp` reconnect. Stale dependency edges that a recreated ticket ID dropped
+   stay dropped (they pointed at the earlier ticket of that ID).
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every
