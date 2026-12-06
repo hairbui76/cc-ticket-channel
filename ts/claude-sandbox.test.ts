@@ -13,9 +13,9 @@ import { AskBridge } from "./ask-bridge";
 import { ProcTree } from "./proc-tree";
 
 // Fixtures live in the worktree, not /tmp: /tmp is an empty tmpfs inside the sandbox.
-const root = join(import.meta.dir, "..", ".test-sandbox");
-mkdirSync(root, { recursive: true });
-const fixture = mkdtempSync(join(root, "run-"));
+// A short root right in the checkout (.tsb-XXXXXX, removed after the run): a self-check binds an ask_master
+// socket at <fake home>/.ticket-channel/ask/<canary dir>/s, and sun_path holds 107 bytes.
+const fixture = mkdtempSync(join(import.meta.dir, "..", ".tsb-"));
 afterAll(() => {
   // A test may leave a directory without permissions behind on a failure.
   for (const entry of readdirSync(fixture, { recursive: true }) as string[]) {
@@ -23,6 +23,14 @@ afterAll(() => {
   }
   rmSync(fixture, { recursive: true, force: true });
 });
+/**
+ * In a test whose self-check binds the ask_master canary socket under this home: fails that test only, with the
+ * path, when the socket path would exceed sun_path's 107 bytes (a checkout too deep). Other tests bind no socket.
+ */
+function expectSocketFits(home: string) {
+  const socket = join(home, ".ticket-channel", "ask", `${ASK_CANARY_PREFIX}xxxxxxxx`, "s");
+  if (Buffer.byteLength(socket) > 107) throw new Error(`the checkout is too deep for this test: the socket path ${socket} exceeds 107 bytes`);
+}
 
 const HIDDEN_DIRS = [".claude", ".codex", ".gemini", ".ticket-channel", ".config/ticket-channel", ".config/rclone", ".gnupg",
   ".cache/claude", ".cache/claude-cli-nodejs", ".cache/antigravity", ".cache/rclone", "agy-staging", "staging"];
@@ -593,7 +601,7 @@ describe("preflight", () => {
       const [kind, ...rest] = spec.split(":");
       const path = rest.join(":");
       if (kind === "env") expect(path).toBe("");
-      else if (kind === "proc") expect(path).toBe(String(process.pid));
+      else if (kind === "proc") expect(path).toMatch(new RegExp(`^${process.pid}:\\d+$`));
       else if (kind === "connect") expect(path).toBe(`/run/user/${process.getuid!()}/ticket-ask/s`);
       else if (askCanary.test(path)) expect(kind).toBe("absent");
       else expect(path.split("/").pop()!.startsWith(`${CANARY_PREFIX}${nonce}-`)).toBe(true);
@@ -1169,16 +1177,31 @@ exec ${DEFAULT_BWRAP} "$@"`);
   test("a missing agent config dir passes the check (nothing to hide) and stays an empty dir on the host", () => {
     // A short name: this selfCheck places the ask_master canary socket under the home (107-byte limit in a CI worktree).
     const other = fakeHome("rm", [".gemini", ".codex"]);
+    expectSocketFits(other.home);
     expect(selfCheck(other.paths)).toEqual({ ok: true });
     for (const name of [".gemini", ".codex"]) expect(readdirSync(join(other.home, name))).toEqual([]);
     expect(canariesUnder(other.home)).toEqual([]);
   });
+  test("a worker that is pid 2 in its own namespace passes the check: a sandbox process with the same pid number is not the worker", () => {
+    // The worker's bun runs as pid 2 of an outer pid namespace, as in a container; inside the check's sandbox
+    // pid 2 is the probe's shell. A short name: the ask_master canary socket goes under this home.
+    const other = fakeHome("tp");
+    expectSocketFits(other.home);
+    const script = `import { selfCheck } from ${JSON.stringify(join(import.meta.dir, "claude-sandbox.ts"))};
+      console.log(JSON.stringify({ pid: process.pid, result: selfCheck(JSON.parse(process.argv.at(-1))) }));`;
+    const run = spawnSync(DEFAULT_BWRAP, ["--dev-bind", "/", "/", "--unshare-pid", "--proc", "/proc", "--", process.execPath, "-e", script, JSON.stringify(other.paths)],
+      { env: { PATH: process.env.PATH, HOME: other.home }, encoding: "utf8" });
+    expect(JSON.parse(run.stdout.trim().split("\n").pop()!)).toEqual({ pid: 2, result: { ok: true } });
+    expect(canariesUnder(other.home)).toEqual([]);
+  });
+
   test("the staging sandbox check passes on a fake home, and looks at two known pids instead of listing /proc", () => {
     const source = readFileSync(join(import.meta.dir, "..", "deploy", "staging", "sandbox-check.ts"), "utf8");
     expect(source).not.toMatch(/ls \/proc|readdirSync\("\/proc"\)|\/proc\/\*/);
     // A short name: the ask_master canary socket under this home must stay within 107 bytes, also in a
-    // CI worktree (/home/ticketci/ci/runs/<sha8>/.test-sandbox/run-XXXXXX/sc/.ticket-channel/ask/...).
+    // CI worktree (/home/ticketci/ci/runs/<sha8>/.tsb-XXXXXX/sc/.ticket-channel/ask/...).
     const other = fakeHome("sc");
+    expectSocketFits(other.home);
     const run = spawnSync("bun", [join(import.meta.dir, "..", "deploy", "staging", "sandbox-check.ts"), "--cwd", other.cwd,
       "--token-file", other.paths.tokenFile!], { env: { PATH: process.env.PATH, HOME: other.home }, encoding: "utf8" });
     expect(run.stdout).toContain("RESULT: PASS");

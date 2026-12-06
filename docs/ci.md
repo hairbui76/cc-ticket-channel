@@ -62,6 +62,11 @@ there is no deploy key and no GitHub credential. It posts to the broker through 
 - **Logs.** The journal gets short lines: `journalctl -u ticket-ci`. Each run also writes a full log to
   `~/.local/state/ticket-ci/logs/<sha8>.log`; the last 50 are kept. The broker token,
   `TEST_DATABASE_URL`, its password and the credentials in any URL are redacted from every line.
+  For a failed run the log has, after the shard table, the first error block of each failing test
+  (`--- <shard>: (fail) <name>`, then bun's code frame and `error:` line on): at most 40 lines and
+  4 KB per test, heading and markers included, for the first 20 failing tests. A line too long for
+  what is left is dropped whole (`[line of N bytes dropped]`), never cut, so redaction always sees a
+  secret entire. `test:full` prints them; the `ci_runs` note stays short.
 
 ## The mask (branch code never sees the token)
 

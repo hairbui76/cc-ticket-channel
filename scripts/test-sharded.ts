@@ -149,6 +149,61 @@ export function parseOutput(text: string) {
   return { counts, failed, summary };
 }
 
+/** Bounds for the error blocks printed for CI: lines and bytes per failing test, tests per run. */
+export const BLOCK_LINES = 40, BLOCK_BYTES = 4096, BLOCK_TESTS = 20;
+
+/**
+ * The first error block of each failing test in bun test's console output, as the lines to print:
+ * a `--- <shard>: (fail) <name>` heading (the name cut at 200 characters), then the lines between the
+ * previous result or file header line and the test's first `(fail)` line (bun prints a test's output
+ * and error before its result), from the error on, indented by two spaces. Everything printed for one
+ * test, heading and markers included, stays within `lines` lines and `bytes` bytes (newlines counted).
+ * A line too long for what is left is never cut (a cut could split a secret that the CI runner's
+ * redaction then misses): it is replaced by a `[line of N bytes dropped]` marker.
+ */
+export function firstErrorBlocks(text: string, shard: string, lines = BLOCK_LINES, bytes = BLOCK_BYTES): { name: string; printed: string[] }[] {
+  const blocks: { name: string; printed: string[] }[] = [];
+  const seen = new Set<string>();
+  const size = (line: string) => Buffer.byteLength(line) + 1;
+  // Room kept for the final "[... cut]" marker (one line); a dropped-line marker fits in it too.
+  const RESERVE = 48;
+  let start = 0;
+  const all = text.split("\n");
+  for (let i = 0; i < all.length; i++) {
+    const line = all[i];
+    if (/^\((pass|skip|todo)\) /.test(line) || /^\S.*\.test\.[cm]?[jt]sx?:$/.test(line)) { start = i + 1; continue; }
+    if (!line.startsWith("(fail) ")) continue;
+    const name = line.slice(7).replace(/ \[[\d.]+m?s\]$/, "");
+    if (!seen.has(name)) {
+      seen.add(name);
+      const printed = [`--- ${shard}: (fail) ${name.length > 200 ? name.slice(0, 200) + "..." : name}`];
+      let used = size(printed[0]);
+      // The error is bun's last "error: ..." line before the result, with its code frame ("12 | ...", "  ^") above it;
+      // output before it (this test's, or a passing test's that logged "error: ...") goes.
+      const before = all.slice(start, i);
+      let from = before.findLastIndex(text => /^error: |^\w*Error: /.test(text));
+      while (from > 0 && /^\s*\d+ \| |^\s*\^\s*$/.test(before[from - 1])) from--;
+      const body = before.slice(Math.max(from, 0));
+      while (body.length && !body[0].trim()) body.shift();
+      for (let k = 0; k < body.length; k++) {
+        const last = k === body.length - 1;
+        // Without the room for a final marker, only the very last line may still fit.
+        const roomLines = lines - printed.length - (last ? 0 : 1);
+        const roomBytes = bytes - used - (last ? 0 : RESERVE);
+        if (roomLines < 1 || roomBytes < size("  [line of 0000 bytes dropped]")) { printed.push("  [... cut]"); break; }
+        let out = `  ${body[k]}`;
+        if (size(out) > roomBytes) out = `  [line of ${Buffer.byteLength(body[k])} bytes dropped]`;
+        if (size(out) > roomBytes) { printed.push("  [... cut]"); break; }
+        printed.push(out);
+        used += size(out);
+      }
+      blocks.push({ name, printed });
+    }
+    start = i + 1;
+  }
+  return blocks;
+}
+
 /** Per-file times (ms) from a bun junit report: the top-level <testsuite> of each file. */
 export function parseJunit(xml: string): Record<string, number> {
   const times: Record<string, number> = {};
@@ -440,6 +495,18 @@ async function main() {
     + `${String(total.fail).padStart(5)} ${String(total.todo).padStart(5)} ${seconds(totalWall).padStart(7)}`
     + (isolated.length ? `    (shards ${seconds(shardWall)})` : ""));
   log(`Ran ${total.tests} tests across ${files.length} files in ${seconds(totalWall)} with ${shards.length} shards.`);
+  // The first error block of each failing test (bounded), for logs that keep only this output (CI).
+  if (!quiet) {
+    let shown = 0, more = false;
+    for (const shard of everything()) {
+      for (const { printed } of firstErrorBlocks(shard.output, shard.name)) {
+        if (shown >= BLOCK_TESTS) { more = true; break; }
+        shown++;
+        for (const line of printed) log(line);
+      }
+    }
+    if (more) log(`--- error blocks shown for the first ${BLOCK_TESTS} failing tests only`);
+  }
   // One machine-readable line for CI (not in --quiet mode, whose stdout is the counts JSON alone).
   log("TEST_FULL_SUMMARY " + JSON.stringify({ pass: total.pass, fail: total.fail, skip: total.skip, todo: total.todo, failing, problems }));
 
