@@ -1,0 +1,44 @@
+# System unit: the CI runner as its own user ticketci (Goal 20). Installed by deploy/ci/install.sh
+# (as root) to /etc/systemd/system/ticket-ci.service; enabling it is a separate operator step.
+[Unit]
+Description=Ticket Channel CI runner (full test suite on new wip/* heads)
+Documentation=https://github.com/hairbui76/cc-ticket-channel/blob/main/docs/ci.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=ticketci
+Group=ticketci
+# Low priority: the agents on this VM keep their CPU and disk. The runner also starts every step
+# under nice -n 19 ionice -c3.
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=10
+IOWeight=10
+# Only ticketci's own home exists for it: the other users' homes (the agents, their tokens) are an
+# empty tmpfs. Inside, the runner masks ~/.config/ticket-ci (token, env, database URL file) and
+# ~/.ssh from bun install and the tests (scripts/ci-runner.ts maskArgv).
+ProtectHome=tmpfs
+BindPaths=/home/ticketci
+PrivateTmp=yes
+# bwrap is not setuid here: it creates its user namespace through the AppArmor profile
+# /etc/apparmor.d/bwrap, which works with NoNewPrivileges.
+NoNewPrivileges=yes
+Environment=PATH=/home/ticketci/.local/bin:/home/ticketci/.bun/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/home/ticketci/.config/ticket-ci/env
+WorkingDirectory=/home/ticketci
+ExecStart=/home/ticketci/.bun/bin/bun /opt/ticket-ci/ci-runner.ts
+Restart=on-failure
+RestartSec=30
+# Exit 2: configuration error (no CI_REMOTE_URL); restarting cannot fix it.
+RestartPreventExitStatus=2
+# SIGTERM cancels the running run (its tree gets 10 s after SIGTERM) and posts 'cancelled';
+# whatever is left in the cgroup is killed when the main process exits (KillMode=control-group).
+KillSignal=SIGTERM
+TimeoutStopSec=60
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

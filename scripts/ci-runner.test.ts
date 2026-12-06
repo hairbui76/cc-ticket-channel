@@ -2,10 +2,11 @@
 // leaves none of its processes alive.
 import { expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { addSecret, childTicks, killTree, LineRedactor } from "./ci-runner";
+import { addSecret, childTicks, killTree, LineRedactor, maskArgv, maskEnv, parseSummary } from "./ci-runner";
 
 test("the token, the database URL and its password, and URL credentials never reach a log line, even split across chunks", () => {
   const secrets = new Set<string>();
@@ -60,4 +61,40 @@ wait`;
     for (const pid of read()) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("a masked step cannot read the hidden directories or the token, cannot write outside its worktree, and gets no token in its environment", () => {
+  // Not under /tmp: the mask covers /tmp too.
+  const root = join(import.meta.dir, "..", ".test-sandbox");
+  mkdirSync(root, { recursive: true });
+  const home = mkdtempSync(join(root, "ci-mask-"));
+  try {
+    for (const dir of [".hidden", "work"]) mkdirSync(join(home, dir));
+    writeFileSync(join(home, ".hidden", "canary"), "CANARY-HIDDEN", { mode: 0o600 });
+    writeFileSync(join(home, "ci.token"), "CANARY-TOKEN", { mode: 0o600 });
+    writeFileSync(join(home, "visible"), "VISIBLE");
+    const probe = 'cat "$HOME/.hidden/canary" "$HOME/ci.token" "$HOME/visible"; ls -A "$HOME/.hidden";'
+      + ' echo x > "$HOME/startup" || echo HOME-RO; echo y > "$HOME/work/out" && echo WORK-RW; env';
+    const argv = [...maskArgv(home, join(home, "ci.token"), [join(home, "work")], [".hidden"]), "/bin/sh", "-c", probe];
+    const base = { PATH: "/usr/bin:/bin", HOME: home, TICKET_CI_TOKEN_FILE: join(home, "ci.token"), GH_TOKEN: "CANARY-ENV", TEST_DATABASE_URL: "postgres://t" };
+    const result = spawnSync(argv[0], argv.slice(1), { env: maskEnv(base, "m1"), encoding: "utf8" });
+    const out = result.stdout + result.stderr;
+    expect(result.stdout).toContain("VISIBLE");
+    expect(out).not.toContain("CANARY");
+    expect(out).not.toContain("TICKET_");
+    expect(result.stdout).toContain("TEST_DATABASE_URL=postgres://t");
+    expect(result.stdout).toContain("HOME-RO\nWORK-RW");
+    expect(existsSync(join(home, "startup"))).toBe(false);
+    expect(readFileSync(join(home, "work", "out"), "utf8")).toBe("y\n");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("the TEST_FULL_SUMMARY line wins over the table; the table is the fallback", () => {
+  const table = ["total     10    100     2     1     1   9.0s", "1 problem:", "  s3: (fail) table name"];
+  const line = 'TEST_FULL_SUMMARY {"pass":7,"fail":2,"skip":1,"todo":3,"failing":["s1: a > b","iso1: c"],"problems":["s2: TIMEOUT; see x"]}';
+  expect(parseSummary([...table, line])).toEqual({ found: true, passed: 7, failed: 2, skipped: 4, failing: ["a > b", "c"], problems: ["s2: TIMEOUT; see x"] });
+  expect(parseSummary(table)).toEqual({ found: true, passed: 100, failed: 1, skipped: 3, failing: ["table name"], problems: [] });
+  expect(parseSummary([...table, "TEST_FULL_SUMMARY {broken"]).passed).toBe(100);
 });

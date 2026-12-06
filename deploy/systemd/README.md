@@ -840,6 +840,13 @@ The launcher turns a nonempty `TICKET_TIMEOUT` from the actor's private environm
    `bun install --frozen-lockfile`, restart the broker and the same adapter units while idle,
    restore the coordinator plugin to 0.14.2 and reconnect its watcher. The schema stays at 14.
 
+## CI runner (Goal 20 wave B)
+
+The CI runner is not a user unit here: it runs as its own system user `ticketci` under the system
+unit `deploy/ci/ticket-ci.service`, installed (not enabled) by `sudo deploy/ci/install.sh`. Its bun
+install and test steps run in a bwrap mask that needs the bwrap AppArmor profile below
+([prerequisite](#claude-session-sandbox-goal-11-b)). The install and enable steps are in `docs/ci.md`.
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every

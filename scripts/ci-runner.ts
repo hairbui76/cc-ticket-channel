@@ -1,20 +1,26 @@
 #!/usr/bin/env bun
 // CI runner (Goal 20): watches the wip/* branches of the GitHub remote and runs the full test suite
 // on every new head, one run at a time, at the lowest CPU and IO priority, and posts each run to the
-// broker (POST /v1/ci/runs). Runs as the systemd user unit deploy/systemd/ticket-ci.service; see
-// docs/ci.md for the install steps and the broker contract.
+// broker (POST /v1/ci/runs). Runs as its own Unix user (ticketci) under the system unit
+// deploy/ci/ticket-ci.service, installed by deploy/ci/install.sh; see docs/ci.md for the broker
+// contract. Every path derives from $HOME or the environment.
 //
 // Every CI_POLL_SECONDS (30) it runs `git ls-remote origin 'refs/heads/wip/*'` in a dedicated bare
-// clone (CI_REPO, default ~/ci/repo.git, created from CI_REMOTE_URL on first start). The last tested
-// sha per branch is kept in CI_STATE_DIR/state.json (default ~/.local/state/ticket-ci). The first
-// start without a state file records the current heads without running them; a deleted branch is
-// dropped (and its pending or running run cancelled).
+// clone (CI_CLONE_DIR or CI_REPO, default ~/ci/repo.git, created from CI_REMOTE_URL on first start).
+// The last tested sha per branch is kept in CI_STATE_DIR/state.json (default ~/.local/state/ticket-ci).
+// The first start without a state file records the current heads without running them; a deleted
+// branch is dropped (and its pending or running run cancelled).
 //
 // A new head is queued FIFO by first sight; a newer head of a queued branch replaces the queued one,
 // and a newer head of the running branch cancels that run and runs next. A run fetches the head,
 // makes a fresh worktree CI_RUNS_DIR/<sha8> (default ~/ci/runs), runs `bun install --frozen-lockfile`
-// and then CI_TEST_CMD (default `bun run test:full --shards 8`) under nice -n 19 ionice -c3, with
-// every TICKET_* and CI_* variable stripped (TEST_DATABASE_URL kept), and removes the worktree. A
+// and then CI_TEST_CMD (default `bun run test:full --shards 8`) under nice -n 19 ionice -c3, and
+// removes the worktree. Both run branch code, so both run MASKED (maskArgv, maskEnv): a bwrap
+// sandbox with the filesystem read-only but the worktree, ~/.config/ticket-ci (the token
+// TICKET_CI_TOKEN_FILE, the env file, the database URL file TEST_DATABASE_URL_FILE), ~/.ssh,
+// ~/.ticket-channel, ~/.claude and ~/.codex hidden, the runner's processes invisible, a private /tmp
+// as TMPDIR, and an allow-listed environment (TEST_DATABASE_URL passed, no TICKET_* or token). It
+// needs /usr/bin/bwrap and its AppArmor profile (deploy/systemd/README.md, Claude session sandbox). A
 // run is capped at CI_RUN_TIMEOUT_MIN (30) minutes: status 'error'. Cancelling a run kills its whole
 // process tree: its process group, every descendant (/proc parent links) and every process carrying
 // the run's CI_RUN_MARK environment marker (also ones that left the group or were reparented):
@@ -24,10 +30,10 @@
 // redacted from every line written to the journal and to the per-run logs
 // (CI_STATE_DIR/logs/<sha8>.log, the last 50 kept).
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 export type Status = "running" | "passed" | "failed" | "cancelled" | "error";
 
@@ -40,7 +46,7 @@ const num = (value: string | undefined, fallback: number) => {
 
 const config = {
   remoteUrl: env.CI_REMOTE_URL ?? "",
-  repo: env.CI_REPO || join(home, "ci", "repo.git"),
+  repo: env.CI_CLONE_DIR || env.CI_REPO || join(home, "ci", "repo.git"),
   runsDir: env.CI_RUNS_DIR || join(home, "ci", "runs"),
   stateDir: env.CI_STATE_DIR || join(home, ".local", "state", "ticket-ci"),
   pollMs: num(env.CI_POLL_SECONDS, 30) * 1000,
@@ -49,7 +55,8 @@ const config = {
   killGraceMs: num(env.CI_KILL_GRACE_MS, 10_000),
   postRetryMs: num(env.CI_POST_RETRY_SECONDS, 300) * 1000,
   brokerUrl: (env.TICKET_BROKER_URL ?? "").replace(/\/+$/, ""),
-  tokenFile: env.TICKET_CI_TOKEN_FILE ?? "",
+  tokenFile: env.TICKET_CI_TOKEN_FILE || join(home, ".config", "ticket-ci", "ci.token"),
+  testDbUrlFile: env.TEST_DATABASE_URL_FILE || join(home, ".config", "ticket-ci", "test-database-url"),
   keepLogs: 50,
 };
 
@@ -244,12 +251,35 @@ export function parseLsRemote(text: string): Map<string, string> {
 
 export type Summary = { found: boolean; passed: number; failed: number; skipped: number; failing: string[]; problems: string[] };
 
+const count = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value >= 0;
+const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every(item => typeof item === "string");
+
 /**
- * Counts and failing names from `bun run test:full` output (scripts/test-sharded.ts): the `total`
- * row of its table (files pass skip fail todo; todo counts as skipped) and the `  sN: (fail) name`
- * lines of its problem list. Other problem lines (a crashed or timed-out shard) go to `problems`.
+ * Counts and failing names from `bun run test:full` output (scripts/test-sharded.ts). First choice:
+ * its last `TEST_FULL_SUMMARY {json}` line ({pass, fail, skip, todo, failing: ["sN: name"],
+ * problems}; todo counts as skipped, the shard prefix is dropped). Fallback when that line is
+ * missing or malformed: the `total` row of its table (files pass skip fail todo) and the
+ * `  sN: (fail) name` lines of its problem list; other problem lines (a crashed or timed-out shard)
+ * go to `problems`.
  */
 export function parseSummary(lines: string[]): Summary {
+  const json = lines.findLast(line => line.startsWith("TEST_FULL_SUMMARY {"));
+  if (json) {
+    try {
+      const data = JSON.parse(json.slice("TEST_FULL_SUMMARY ".length));
+      if (count(data.pass) && count(data.fail) && count(data.skip) && count(data.todo) && strings(data.failing) && strings(data.problems)) {
+        const failing = [...new Set(data.failing.map(name => name.replace(/^[a-z]+\d+: /, "")))];
+        return {
+          found: true, passed: data.pass, failed: data.fail, skipped: data.skip + data.todo,
+          failing: failing.slice(0, 50).map(name => name.slice(0, 200)), problems: data.problems.slice(0, 50),
+        };
+      }
+    } catch { /* malformed: the table below */ }
+  }
+  return parseTable(lines);
+}
+
+function parseTable(lines: string[]): Summary {
   const summary: Summary = { found: false, passed: 0, failed: 0, skipped: 0, failing: [], problems: [] };
   let inProblems = false;
   for (const line of lines) {
@@ -288,8 +318,8 @@ let stopRequested = false;
  * (404: the broker has no /v1/ci/runs yet) is logged once per run and skipped.
  */
 async function post(body: Body, run: { warned4xx: boolean }, retryMs: number) {
-  if (!config.brokerUrl || !config.tokenFile) {
-    if (!postingWarned) log("posting disabled: TICKET_BROKER_URL or TICKET_CI_TOKEN_FILE is not set");
+  if (!config.brokerUrl) {
+    if (!postingWarned) log("posting disabled: TICKET_BROKER_URL is not set");
     postingWarned = true;
     return;
   }
@@ -344,13 +374,13 @@ function runLog(run: Run, line: string) {
  * One step of a run in its own process group, output into the run log (redacted, line by line);
  * `keep` collects the lines too. Resolves with the exit code (null when killed).
  */
-function step(run: Run, argv: string[], shown: string, cwd: string, keep?: string[]): Promise<number | null> {
+function step(run: Run, argv: string[], shown: string, cwd: string, keep?: string[], stepEnv = childEnv(env, run.mark)): Promise<number | null> {
   // A cancel or timeout between two steps: the next one never starts (spawning below is synchronous,
   // so a cancel either sees this flag or kills the new child).
   if (run.cancelled || run.timedOut) return Promise.resolve(null);
   runLog(run, `$ ${shown}`);
   return new Promise(resolve => {
-    const child = spawn(argv[0], argv.slice(1), { cwd, env: childEnv(env, run.mark), stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const child = spawn(argv[0], argv.slice(1), { cwd, env: stepEnv, stdio: ["ignore", "pipe", "pipe"], detached: true });
     let exited = false;
     run.child = child;
     // Every process of the run is born after its first step started: older ones are never inspected.
@@ -378,6 +408,66 @@ const PRIORITY = [
   ...(existsSync("/usr/bin/nice") ? ["/usr/bin/nice", "-n", "19"] : []),
   ...(existsSync("/usr/bin/ionice") ? ["/usr/bin/ionice", "-c3"] : []),
 ];
+
+/** Hidden from the masked steps (owner op 467): the CI token, env and database URL file, SSH keys, agent homes. */
+export const MASKED = [".config/ticket-ci", ".ssh", ".ticket-channel", ".claude", ".codex"];
+
+/**
+ * The bwrap prefix of the steps that run branch code (`bun install` runs package scripts, then the
+ * test command), modelled on the Claude sandbox (ts/claude-sandbox.ts sandboxArgs): own pid, IPC and
+ * UTS namespaces (the runner and its environment are invisible), the whole filesystem READ-ONLY (no
+ * write reaches the runner, its bun, its state or the user's startup files), empty tmpfs on /tmp
+ * (the run's private TMPDIR and caches), /var/tmp, /dev/shm and /run/user (no user-manager bus:
+ * `systemd-run --user` cannot escape), an empty tmpfs on every existing MASKED directory under
+ * `home` and on the token file's directory, and `writable` (the run's worktree) bound read-write.
+ * Nested bwrap (the suite's containment tests) works inside it.
+ */
+export function maskArgv(home: string, tokenFile: string, writable: string[], masked = MASKED, bwrap = "/usr/bin/bwrap"): string[] {
+  const args = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
+    "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/dev/shm"];
+  const real = (path: string) => { try { return statSync(path).isDirectory() ? realpathSync(path) : undefined; } catch { return undefined; } };
+  const tokenDir = tokenFile ? dirname(tokenFile) : "";
+  const hidden = [...masked.map(path => join(home, path)), ...(tokenDir && tokenDir !== home && tokenDir !== "/" ? [tokenDir] : [])];
+  for (const dir of new Set(["/var/tmp", "/run/user", ...hidden])) { const path = real(dir); if (path) args.push("--tmpfs", path); }
+  // A token file outside a hidden directory (directly in HOME, say): an unreadable file over it.
+  if (tokenFile && !hidden.some(dir => tokenFile.startsWith(dir + "/")) && existsSync(tokenFile)) args.push("--ro-bind", "/dev/null", realpathSync(tokenFile));
+  for (const dir of writable) args.push("--bind", dir, dir);
+  return [...args, "--"];
+}
+
+const MASK_KEEP = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TZ", "TERM", "TEST_DATABASE_URL",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "NODE_EXTRA_CA_CERTS"];
+
+/**
+ * The environment of a masked step, an allow-list (no TICKET_*, CI_* but the run marker, token,
+ * key, bus or agent variable gets in): the user and locale, PATH, proxies, TEST_DATABASE_URL, the
+ * run marker, and TMPDIR plus the bun, uv and test-venv caches in the private /tmp (nothing a run
+ * writes reaches the next run). `venvCache`: a prebuilt test venv cache to reuse read-only.
+ */
+export function maskEnv(base: NodeJS.ProcessEnv, mark: string, venvCache = "/tmp/test-venv"): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const name of MASK_KEEP) if (base[name] !== undefined) out[name] = base[name]!;
+  return { ...out, CI_RUN_MARK: mark, TMPDIR: "/tmp", TMP: "/tmp", TEMP: "/tmp", XDG_CACHE_HOME: "/tmp/cache",
+    BUN_INSTALL_CACHE_DIR: "/tmp/bun-cache", UV_CACHE_DIR: "/tmp/uv-cache", TEST_VENV_CACHE: venvCache };
+}
+
+/**
+ * ~/.cache/ticket-test-venv (built by deploy/ci/install.sh) when it holds a complete venv for the
+ * worktree's requirements.txt (as scripts/test-venv.ts keys it); otherwise a per-run one in /tmp.
+ * Call it before any branch code ran; branch content is read only as a small regular file (a
+ * committed symlink to /dev/zero, say, must not hang the runner).
+ */
+function venvCacheFor(dir: string): string {
+  const cache = join(home, ".cache", "ticket-test-venv");
+  try {
+    const file = join(dir, "requirements.txt");
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.size > 1_000_000) return "/tmp/test-venv";
+    const hash = createHash("sha256").update(readFileSync(file)).digest("hex").slice(0, 16);
+    if ([`${hash}.current`, hash].some(name => existsSync(join(cache, name, ".complete")))) return cache;
+  } catch { /* no requirements.txt */ }
+  return "/tmp/test-venv";
+}
 
 async function cancel(run: Run, reason: string) {
   if (run.cancelled || run.timedOut) return;
@@ -436,10 +526,15 @@ async function execute(run: Run): Promise<{ status: Status; retry: boolean }> {
     const added = await step(run, ["git", "-C", config.repo, "worktree", "add", "--detach", dir, run.sha], `git worktree add ${dir}`, config.repo);
     if (halted()) throw new Error("halted");
     if (added !== 0) { retry = true; note = `git worktree add failed (exit ${added})`; throw new Error("worktree"); }
-    const installed = await step(run, [...PRIORITY, process.execPath, "install", "--frozen-lockfile"], "bun install --frozen-lockfile", dir);
+    const venvCache = venvCacheFor(dir);
+    // Branch code runs from here on (package scripts, then the tests): masked (maskArgv, maskEnv).
+    const masked = (argv: string[]) => [...PRIORITY, ...maskArgv(home, config.tokenFile, [dir]), ...argv];
+    const installed = await step(run, masked([process.execPath, "install", "--frozen-lockfile"]), "(masked) bun install --frozen-lockfile", dir, undefined,
+      maskEnv(env, run.mark));
     if (halted()) throw new Error("halted");
     if (installed !== 0) { note = `bun install --frozen-lockfile failed (exit ${installed})`; throw new Error("install"); }
-    const code = await step(run, [...PRIORITY, "/bin/sh", "-c", config.testCmd], config.testCmd, dir, lines);
+    // TMPDIR is the mask's private /tmp (tests expect tmpdir() under /tmp); TEST_DATABASE_URL via env.
+    const code = await step(run, masked(["/bin/sh", "-c", config.testCmd]), `(masked) ${config.testCmd}`, dir, lines, maskEnv(env, run.mark, venvCache));
     if (halted()) throw new Error("halted");
     summary = parseSummary(lines);
     if (code === 0) status = "passed";
@@ -493,6 +588,10 @@ function saveState(file: string, state: State) {
 }
 
 async function main() {
+  // TEST_DATABASE_URL from the environment, else from its file; masked steps get it via env only.
+  if (!env.TEST_DATABASE_URL) {
+    try { const url = readFileSync(config.testDbUrlFile, "utf8").trim(); if (url) env.TEST_DATABASE_URL = url; } catch { /* unset */ }
+  }
   addSecret(env.TEST_DATABASE_URL);
   addSecret(env.CI_REMOTE_URL);
   if (config.tokenFile) { try { addSecret(readFileSync(config.tokenFile, "utf8")); } catch { /* read again per post */ } }
