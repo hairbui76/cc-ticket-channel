@@ -225,6 +225,18 @@ describe("g20 depends_on", () => {
     await sql`DELETE FROM tickets WHERE id=${orphan}`;
     await assign({ id: orphan, worker: "C", depends_on: [dep] });
     expect(((await broker.dispatch(A, "get_task", { id: orphan })) as any).depends_on).toEqual([{ id: dep, status: "done" }]);
+    // A dependency done, its dependent released, then the dependency deleted out of band and assigned
+    // again: the released dependent keeps its recorded dependency and an identical retry still matches.
+    const [first, next] = [nextId("first"), nextId("next")];
+    await assign({ id: first, worker: "B" });
+    await assign({ id: next, worker: "C", depends_on: [first] });
+    await claim("B", first);
+    await finish("B", first);
+    expect(await status(next)).toBe("queued");
+    await sql`DELETE FROM tickets WHERE id=${first}`;
+    await assign({ id: first, worker: "B" });
+    expect(((await broker.dispatch(A, "get_task", { id: next })) as any).depends_on).toEqual([{ id: first, status: "queued" }]);
+    expect((await assign({ id: next, worker: "C", depends_on: [first] })).status).toBe("queued");
   });
 
   test("race: assign_task(b depends_on a) against cancel_task(a) on another broker never leaves b blocked on a cancelled a", async () => {

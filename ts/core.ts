@@ -1142,10 +1142,11 @@ export class Broker {
       // blocked on the deleted ticket), and the new ticket's edges do not exist yet for its cascade.
       if (!existing) {
         await this.settleMissing(ctx, by);
-        // No foreign keys: a ticket deleted out of band may have left edges under its ID, both ways (its
-        // blocked dependents were just cancelled as "missing"). A recreated ID inherits none of them,
-        // not even in the lease check's walk of its dependencies below.
-        await db`DELETE FROM ticket_dependencies WHERE ticket_id=${id} OR depends_on=${id}`;
+        // No foreign keys: a ticket deleted out of band may have left its own dependency edges under its
+        // ID. A recreated ID inherits none of them, not even in the lease check's walk of its
+        // dependencies below. Edges of other tickets onto this ID stay: its blocked dependents were just
+        // cancelled as "missing", and a released one keeps its recorded dependency (a retry still matches).
+        await db`DELETE FROM ticket_dependencies WHERE ticket_id=${id}`;
       }
       // Each dependency must exist (tickets created earlier in the same batch count). Its status is
       // read under the lease lock, which every transaction that ends a ticket takes first and holds
