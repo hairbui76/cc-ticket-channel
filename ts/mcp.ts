@@ -73,8 +73,6 @@ export const CONTINUE_POLICY = "For a review-fix or integration-fix round, assig
   + "ticket, never for unrelated work. The result shows whether the session was resumed or started fresh. "
   + "continue_of changes no other rule: availability, leases, force (only on the operator's explicit instruction) and "
   + "reviews apply as to any assign_task.";
-/** Owner rule R2 (self-review): one source, ts/worker-policy.ts (also the headless adapters' prompts); channel.py keeps
- * a word-for-word copy, compared by ts/channel.test.ts. */
 // Keep the owner rules in sync with channel.py.
 export const OWNER_POLICY = "Owner rules: tickets prove changes by running them; new tests only for security boundaries, persistence, "
   + "concurrency invariants and wire formats. One gate per ticket (`bun run check:changed` once after the final edit). "
@@ -86,6 +84,8 @@ export const OWNER_POLICY = "Owner rules: tickets prove changes by running them;
   + "background. Time boxes: S 10, M 25, L 45 minutes; push early; report at 70% with a 'left for follow-up' list. "
   + "Tickets say what to skip. Use message_ticket for trims and time warnings.";
 
+/** Owner rule R2 (self-review): one source, ts/worker-policy.ts (also the headless adapters' prompts); channel.py keeps
+ * a word-for-word copy, compared by ts/channel.test.ts. */
 export { FILES_POLICY, SELF_REVIEW_POLICY };
 /** Goal 15: assign_task's continue_of, set_session's session and finish_task's continued and continue_note. */
 const CONTINUE_OF = { ...ID, description: "The ID of an earlier done or failed ticket this one continues. On the same "
