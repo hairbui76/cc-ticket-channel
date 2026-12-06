@@ -472,13 +472,13 @@ describe("engine: the script's CPU budget starts after the engine's own setup", 
     const module = await newQuickJSAsyncWASMModule();
     const slow = Object.create(module, { newContext: { value: (...args: any[]) => {
       offset += setupMs;
-      return (module.newContext as any)(...args);
+      return module.newContext.call(module, ...args);
     } } });
     (engine as any).acquire = async () => slow;
     const now = performance.now;
     let offset = 0;
     performance.now = () => now.call(performance) + offset;
-    try { return await engine.run(source, new Set(["list_tasks"]), async () => ({ tasks: [] })); }
+    try { return await engine.run<{ results: CallResult[] }>(source, new Set(["list_tasks"]), async () => ({ tasks: [] })); }
     finally { performance.now = now; }
   }
 
