@@ -19,6 +19,12 @@
 //                 the tool texts into its answer. The ask comes before "slow".
 //   "progress"    (Goal 19) a finished assistant text "Progress report: <message>" before the turn goes on;
 //   "stubafter"   (Goal 19) after that report, a stub assistant text "Waiting on tests." ("slow" then waits).
+//   "background"  (Goal 20 14b) the sequence the operator saw on Claude Code 2.1.334: a Bash run_in_background tool_use,
+//                 background_tasks_changed [task], task_started, the tool_result, "Started the background job.",
+//                 post_turn_summary review_ready and a result; FAKE_CLAUDE_BACKGROUND_MS (default 300) later task_updated,
+//                 task_notification, background_tasks_changed [], then a turn by itself (init, the full report, post_turn_summary
+//                 completed, a result). Only if stdin is still open then; else the process has exited.
+//   "stubonce"    (Goal 20 14b) the result is "Still waiting for the tests."; the next turn answers "Full report: tests pass.".
 // FAKE_CLAUDE_WARNING_FAIL=1: the turn of a "MASTER: time is almost up" message answers an error result.
 // FAKE_CLAUDE_SIGINT_RESULT=error|success: SIGINT or SIGTERM first writes one more result (as a session flushing at cancel), then exits.
 // FAKE_CLAUDE_LOG_RECEIVED=1 also logs every user message when it arrives ("received"), before its turn runs.
@@ -74,6 +80,8 @@ if (resumeMode !== "noinit") out({ type: "system", subtype: "init", cwd: process
   apiKeySource: "none", claude_code_version: "2.1.336", agents: ["claude", "Explore", "general-purpose", "Plan"] });
 
 let turns = 0;
+let stubbed = false;
+let closed = false;
 /** modelUsage: cumulative per model, like Claude Code's result.modelUsage. */
 const modelUsage: Record<string, { inputTokens: number; outputTokens: number; cacheReadInputTokens: number;
   cacheCreationInputTokens: number; cacheCreationEphemeral1hInputTokens: number; costUSD: number; canonicalModel: string }> = {};
@@ -193,14 +201,52 @@ async function turn(text: string) {
     used("claude-sonnet-5-5", 500, 50, 1000, 0, 0);
   }
   used(model, 100, 20 * turns, 300, 40, 10);
-  const answer = text.includes("fail") ? "Something went wrong" : [`Done: ${text}`, ...told].join("\n");
+  const background = text.includes("background") && !text.startsWith("Wait for your background");
+  const wasStubbed = stubbed;
+  stubbed = text.includes("stubonce");
+  if (background) {
+    const tool = `toolu_bg_${turns}`, task = `bg${turns}`;
+    out({ type: "assistant", message: { id: `${id}_tool`, model, role: "assistant", stop_reason: "tool_use", type: "message", usage: usage(10, 1),
+      content: [{ type: "tool_use", id: tool, name: "Bash", input: { command: "sleep 8", run_in_background: true } }] },
+      parent_tool_use_id: null, timestamp: new Date().toISOString() });
+    out({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: task, run_id: "run1", task_type: "local_bash", description: "sleep 8" }] });
+    out({ type: "system", subtype: "task_started", task_id: task, tool_use_id: tool, is_backgrounded: true });
+    out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: tool,
+      content: `Command running in background with ID: ${task}. Output is being written to: /tmp/${task}.output` }] }, parent_tool_use_id: null });
+  }
+  const answer = text.includes("fail") ? "Something went wrong" : background ? "Started the background job."
+    : stubbed ? "Still waiting for the tests." : wasStubbed ? "Full report: tests pass." : [`Done: ${text}`, ...told].join("\n");
   out({ type: "assistant", message: { id, model, role: "assistant", stop_reason: "end_turn", type: "message", usage: usage(100, 20 * turns),
     content: [{ type: "text", text: answer }] }, parent_tool_use_id: null, timestamp: new Date().toISOString() });
+  // post_turn_summary comes BEFORE the turn's result, as observed ("summarycompleted": a turn that calls itself done).
+  if (background || text.includes("summarycompleted")) out({ type: "system", subtype: "post_turn_summary",
+    status_category: text.includes("summarycompleted") ? "completed" : "review_ready" });
   const reminderMode = process.env.FAKE_CLAUDE_REMINDER_RESULT;
   const reminder = reminderMode === "1" || reminderMode === "error";
   out({ type: "result", subtype: "success", is_error: text.includes("fail"), result: answer, api_error: null,
     total_cost_usd: text.includes("cost") ? 0.25 * turns : 0, usage: usage(100, 20), modelUsage, stop_reason: "end_turn",
     terminal_reason: "completed", ...base, queued_turn_count: base.queued_turn_count + Number(reminder) });
+  if (background) {
+    queue = queue.then(() => new Promise<void>(resolve => setTimeout(resolve, Number(process.env.FAKE_CLAUDE_BACKGROUND_MS ?? 300)))).then(() => {
+      if (closed) return;
+      const task = `bg${turns}`;
+      out({ type: "system", subtype: "task_updated", task_id: task, patch: { status: "completed" } });
+      out({ type: "system", subtype: "task_notification", task_id: task, tool_use_id: `toolu_bg_${turns}`, status: "completed",
+        output_file: `/tmp/${task}.output` });
+      out({ type: "system", subtype: "background_tasks_changed", tasks: [] });
+      out({ type: "system", subtype: "init", cwd: process.cwd(), tools: [], mcp_servers: [], model, permissionMode: "bypassPermissions",
+        apiKeySource: "none", claude_code_version: "2.1.336", agents: [] });
+      turns++;
+      const full = "Full report: the background job finished; all checks pass.";
+      log({ event: "notification-turn", session });
+      out({ type: "assistant", message: { id: `msg_fake_${turns}_${process.pid}`, model, role: "assistant", stop_reason: "end_turn", type: "message",
+        usage: usage(100, 5), content: [{ type: "text", text: full }] }, parent_tool_use_id: null, timestamp: new Date().toISOString() });
+      out({ type: "system", subtype: "post_turn_summary", status_category: "completed" });
+      out({ type: "result", subtype: "success", is_error: false, result: full, api_error: null, total_cost_usd: 0, usage: usage(100, 5), modelUsage,
+        stop_reason: "end_turn", terminal_reason: "completed", duration_ms: 5, num_turns: 1, session_id: session,
+        queued_turn_count: Math.max(0, pending), result_index: turns - 1 });
+    });
+  }
   if (reminder) {
     const isError = reminderMode === "error";
     out({ type: "result", subtype: "success", is_error: isError,
@@ -218,7 +264,7 @@ lines.on("line", raw => {
   if (process.env.FAKE_CLAUDE_LOG_RECEIVED === "1") log({ event: "received", text: line.message.content });
   queue = queue.then(() => turn(line.message.content));
 });
-lines.on("close", () => { void queue.then(async () => {
+lines.on("close", () => { closed = true; void queue.then(async () => {
   await new Promise(resolve => setTimeout(resolve, Number(process.env.FAKE_CLAUDE_EXIT_DELAY_MS ?? 0)));
   process.exit(0);
 }); });

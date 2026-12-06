@@ -53,7 +53,7 @@ import WebSocket from "ws";
 import { accountLabel, fileAccount } from "./account";
 import { AskBridge, AskDesk, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askRefusal } from "./ask-bridge";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
-import { ClaudeProcess, ClaudeUsage, type Exit, type ModelOption, RESUME_INIT_MS, type Totals, type TurnResult, addTotals,
+import { ClaudeProcess, ClaudeUsage, isStubReport, isWaitingResult, type Exit, type ModelOption, RESUME_INIT_MS, type Totals, type TurnResult, addTotals,
   claudeModels, continueOf, freshContinuePrompt, headlessArgs, prepareClaudeHome, remainderEvents, resumableSession, resumedPrompt,
   subagentReport, tokenEventOf, validateClaudeExtraArgs, watchResume } from "./claude-headless";
 import { EXIT_SANDBOX_UNAVAILABLE, SANDBOX_USAGE, type SandboxPaths, type SandboxSwitch, askSocketInside, describeSandbox, preflight, sandboxArgs,
@@ -133,6 +133,19 @@ function interruptedResult(reason: string, results: TurnResult[]): string {
 export const SOFT_TIMEOUT_WARNING = "MASTER: time is almost up (about 5 minutes left). If your ticket edits files, commit and "
   + "push your wip branch; then send your final report now, with a 'left for follow-up' list.";
 
+/** Goal 20 14b: the one automatic follow-up turn after a result that only says the session is waiting. */
+/** Goal 20 14b: how long a held result waits for a turn after its background work ended. */
+const BACKGROUND_IDLE_MS = 30_000;
+/** Goal 20 14b-b: how long the one follow-up turn may stay unanswered before the ticket completes on the held result. */
+const BACKGROUND_FOLLOWUP_MS = 120_000;
+export const BACKGROUND_FOLLOW_UP = "Wait for your background tasks to finish, then send the full report as your final message.";
+
+/**
+ * Goal 20 14b: a ticket's wait for background work, shared by its sessions. over: the soft-timeout warning's time (the
+ * deadline minus its margin) has come, no more holds; followedUp: the follow-up turn was sent (once per ticket).
+ */
+type BackgroundWait = { over: boolean; followedUp: boolean };
+
 /** Seconds into a ticket of timeout seconds when the warning is sent: 300 s before the end, or at 70% of a shorter box. */
 export function softWarningAfter(timeout: number): number {
   return timeout >= 600 ? timeout - 300 : timeout * 0.7;
@@ -178,6 +191,17 @@ class ClaudeSession extends ClaudeProcess {
   private stopping?: Promise<Exit>;
   /** The model its system/init line names (what really runs), once seen. */
   initModel?: string;
+  /** Goal 20 14b: the index of a success result held back (background work pending or a follow-up sent), if any. */
+  held?: number;
+  /** Goal 20 14b: a hold was cut off (deadline or idle): a later success after input closed joins the report. */
+  cutHeld = false;
+  /** Goal 20 14b: a turn started (init or assistant output) after the held result and has not answered yet. */
+  turnRunning = false;
+  /** Goal 20 14b: the grace timer once the held result's background work ended without a new turn. */
+  idleTimer?: ReturnType<typeof setTimeout>;
+
+  /** stop() was called: results from now on are cancel flushes, never a report that replaces a stub. */
+  get stopRequested() { return this.stopping !== undefined; }
 
   constructor(sessionId: string, command: string, args: string[], cwd: string, env: Record<string, string>) {
     const tree = new ProcTree(() => report("Some Claude session processes are still present after SIGKILL."), sessionId);
@@ -699,20 +723,93 @@ export class Worker {
    * A fresh session records its ID after spawn. A resumed session records its ID on matching init
    * and keeps the messages it receives for possible replay. Throws if the sandbox cannot start.
    */
-  private startTicketSession(id: string, spec: SessionModel, sessionId: string, ask?: AskBridge, resume?: string): ClaudeSession {
+  private startTicketSession(id: string, spec: SessionModel, sessionId: string, wait: BackgroundWait, ask?: AskBridge,
+                             resume?: string): ClaudeSession {
     const process = this.startSession(id, spec, sessionId, ask, resume);
     if (resume === undefined) this.recordSession(id, sessionId);
     else process.sent = [];
     // A turn's result ends the ticket once nothing more is queued: closing stdin lets Claude Code
     // finish what it already read (a chat message just sent included) and exit.
+    // Goal 20 14b: completion is a state machine.
+    //  - HOLD: a success result with nothing queued is held (stdin stays open, held = its index) while background work is
+    //    pending (process.background) and the turn did not call itself "completed" (post_turn_summary), or after a
+    //    waiting-style result (isWaitingResult), which gets ONE follow-up turn (BACKGROUND_FOLLOW_UP) per ticket.
+    //  - RELEASE: the next success is joined after the held result (never replaces it: held text is the floor);
+    //    an error after a hold finishes on the held result; the wait ends at the soft-warning time (wait.over,
+    //    endBackgroundWait) or 30 s after the work ended with no new turn (completeHeld).
+    //  - LATE: a success Claude Code writes after its input closed replaces a final stub, or joins a cut-off hold.
+    // Goal 19's rules are untouched: nothing of this runs once the warning is sent or a stop began.
+    process.onLine = (original => (line: Record<string, unknown>) => {
+      original?.(line);
+      if (process.held === undefined || process.completed) return;
+      if ((line.type === "system" && line.subtype === "init") || line.type === "assistant") {
+        process.turnRunning = true;
+        clearTimeout(process.idleTimer);
+        process.idleTimer = undefined;
+      } else if (process.background.size === 0 && !process.turnRunning && process.idleTimer === undefined) {
+        // The work ended; Claude Code normally starts its notification turn at once. If none comes, do not wait for the deadline.
+        process.idleTimer = setTimeout(() => {
+          process.idleTimer = undefined;
+          if (process.held !== undefined && !process.turnRunning && process.background.size === 0) {
+            this.completeHeld(id, process, "its background work ended and no turn followed");
+          }
+        }, BACKGROUND_IDLE_MS);
+      }
+    })(process.onLine);
     process.onResult = (original => (result: TurnResult, line: Record<string, unknown>) => {
       original?.(result, line);
       const queued = typeof line.queued_turn_count === "number" ? line.queued_turn_count : 0;
+      const index = process.results.length - 1;
+      const turnStatus = process.background.lastTurnStatus;
+      process.background.lastTurnStatus = null;
+      process.turnRunning = false;
+      clearTimeout(process.idleTimer);
+      process.idleTimer = undefined;
+      if (!process.stopRequested && process.warnTurns === undefined) {
+        if (process.held !== undefined && index > process.held && !result.isError) {
+          process.held = undefined;
+        } else if (process.held !== undefined && index > process.held && queued <= 0 && process.accepting) {
+          // An error after a hold (the notification's or the follow-up's turn): the ticket ends on the held result.
+          process.finalCount = process.held + 1;
+          process.held = undefined;
+          process.completed = true;
+          report(`Ticket ${id}: the turn after a held result failed; completing with the held result`);
+          process.endInput();
+          return;
+        } else if (!result.isError && process.completed && process.finalCount === index && index > 0
+            && (process.cutHeld || isStubReport(process.results[index - 1]!.text))) {
+          // A turn Claude Code ran after its input closed (a task notification): it is joined to a final stub or a cut hold.
+          process.finalCount = index + 1;
+          report(`Ticket ${id}: a result after the session's input closed is part of its report`);
+        }
+      }
       // Treat a trailing warning as advisory. A real message queued behind it still has a turn to run.
       if (process.warnTurns !== undefined && process.userMessages === process.warnTurns + 1 && process.accepting
           && process.results.length === process.warnTurns && !result.isError && process.finalCount === undefined) {
         process.completed = true;
         process.finalCount = process.results.length;
+      }
+      if (queued <= 0 && !result.isError && process.accepting && process.finalCount === undefined && process.warnTurns === undefined
+          && !wait.over) {
+        if (process.background.size > 0 && turnStatus !== "completed") {
+          process.held = index;
+          report(`Ticket ${id}: a result while ${process.background.size} background task(s) are pending`
+            + ` (turn status ${turnStatus ?? "unknown"}); waiting for them`);
+          return;
+        }
+        if (!wait.followedUp && turnStatus !== "completed" && isWaitingResult(result.text)) {
+          wait.followedUp = true;
+          if (process.send(BACKGROUND_FOLLOW_UP)) {
+            process.held = index;
+            // A silent follow-up (no turn starts, nothing pending): complete on the held text after BACKGROUND_FOLLOWUP_MS.
+            process.idleTimer = setTimeout(() => {
+              process.idleTimer = undefined;
+              if (process.held !== undefined && !process.turnRunning) this.completeHeld(id, process, "the follow-up got no answer");
+            }, BACKGROUND_FOLLOWUP_MS);
+            report(`Ticket ${id}: the result only says the session is waiting; sent one follow-up turn`);
+            return;
+          }
+        }
       }
       if (queued <= 0) {
         // Goal 19: the session's final result; a hard timeout that fires after it does not turn it into a failure.
@@ -771,9 +868,10 @@ export class Worker {
       }
     };
     const resume = cont?.session ?? undefined;
+    const wait: BackgroundWait = { over: false, followedUp: false };
     let process: ClaudeSession;
     try {
-      process = this.startTicketSession(id, spec, sessionId, job.ask?.bridge, resume);
+      process = this.startTicketSession(id, spec, sessionId, wait, job.ask?.bridge, resume);
     } catch (error) {
       await sandboxFailed(error);
       return;
@@ -793,6 +891,8 @@ export class Worker {
       void job.process?.stop(this.options.grace);
     }, this.options.timeout * 1000);
     const warning = setTimeout(() => {
+      wait.over = true;
+      if (this.endBackgroundWait(job)) job.warned = true;
       job.warningDue = true;
       this.softWarn(job);
     }, softWarningAfter(this.options.timeout) * 1000);
@@ -812,7 +912,7 @@ export class Worker {
         continued = { how: "fresh", note: `Resuming session ${resume} failed: ${failed}.` };
         job.switching = [];
         process.endInput();
-        const replay = (process.sent ?? []).slice(1);
+        const replay = (process.sent ?? []).slice(1).filter(text => text !== BACKGROUND_FOLLOW_UP);
         await process.stop(this.options.grace);
         await process.cleanup();
         const waiting = job.switching;
@@ -820,7 +920,7 @@ export class Worker {
         if (!job.stop && !job.timedOut) {
           let fresh: ClaudeSession;
           try {
-            fresh = this.startTicketSession(id, spec, randomUUID(), job.ask?.bridge);
+            fresh = this.startTicketSession(id, spec, randomUUID(), wait, job.ask?.bridge);
           } catch (error) {
             clearTimeout(timer);
             await sandboxFailed(error, continued);
@@ -843,7 +943,11 @@ export class Worker {
     } finally { clearTimeout(timer); clearTimeout(warning); await process.cleanup(); await this.closeAsk(job); }
     if (!job.ended && (job.stop || job.timedOut)) {
       await Promise.all([failedResume?.drainResults(), process.drainResults()]);
+    } else {
+      // Goal 20 14b: a result written just before exit (a notification turn after stdin closed) still counts.
+      await process.drainResults();
     }
+    clearTimeout(process.idleTimer);
     this.job = undefined;
     const interruptionResults = () => failedResume ? [...failedResume.results, ...process.results] : process.results;
     // Goal 19: once the ticket's final success result is in, later results (the warning's turn, cancellation) never count.
@@ -963,6 +1067,36 @@ export class Worker {
     } catch (error) {
       report(`Ticket ${job.id}: could not send the soft-timeout warning (${error instanceof Error ? error.message : "error"})`);
     }
+  }
+
+  /**
+   * Goal 20 14b: the wait for background work (or the follow-up's answer) ends at the soft-timeout warning's time. A held
+   * ticket with no turn running completes with what it has (logged) and the warning is not sent; with a turn running (the
+   * notification's or the follow-up's), that turn's result completes it (wait.over: no new hold), so no warning either.
+   * Returns true when the warning must not be sent.
+   */
+  private endBackgroundWait(job: Job): boolean {
+    const process = job.process;
+    if (this.job !== job || !process || process.held === undefined || process.completed || job.stop || job.timedOut) return false;
+    // The held (first success) result is the floor: at the deadline the ticket is done on it. A turn still running keeps
+    // stdin open, so its result can still be joined (the late-result path); a stall ends at the hard timeout as done.
+    this.completeHeld(job.id, process, "the deadline margin is reached", process.turnRunning);
+    return true;
+  }
+
+  /** Goal 20 14b: complete a held ticket on its held result and close the session's input. */
+  private completeHeld(id: string, process: ClaudeSession, why: string, keepOpen = false) {
+    if (process.held === undefined || process.completed || !process.accepting || process.stopRequested) return;
+    const held = process.held;
+    process.held = undefined;
+    clearTimeout(process.idleTimer);
+    process.idleTimer = undefined;
+    process.completed = true;
+    process.cutHeld = true;
+    process.finalCount = held + 1;
+    report(`Ticket ${id}: stopped waiting (${why}); completing with result ${held + 1}`
+      + ` (${process.background.size} background task(s) still pending)`);
+    if (!keepOpen) process.endInput();
   }
 
   private dropChat(why: string) {
