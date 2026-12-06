@@ -948,6 +948,43 @@ the CI runner as its own user `ticketci` (`docs/ci.md`). Production runs `a1776c
       broker never reads them. `deploy/staging/g20-rollback-check.sh --old-ref a1776c3 --expect-old a1776c3`
       checks this against the production `a1776c3` (its default is the older `65c3044`).
 
+## Goal 18 deploy order
+
+Goal 18 adds tiers for agy (Antigravity) workers: a `model_tiers` kind `agy` (migration 17), the agy
+allow-list (`AGY_MODELS` in `ts/model-tiers.ts`), `set_worker_model` and the dashboard's tier row for
+gemini-pinned workers, and the agy adapter's `ticket-model` capability (it selects a claim's run model
+and effort per ticket). Production runs `b24e6d2` (Goal 20 wave B) before it.
+
+1. **Stage the same approved commit everywhere** (the head of `wip/g18-final`): the production
+   checkout that serves the broker and `~/ctc-runtime` on every worker VM and the master VM, then
+   `bun install --frozen-lockfile` in each.
+2. **Restart the broker (migration 17).** Additive: it widens the `model_tiers` kind CHECK to
+   `agy`, adds the agy effort CHECK (xhigh only for `gemini-4-*`) and seeds agy S/M/L
+   (`gemini-4-neon` medium/high/xhigh). It touches only `model_tiers`, so it needs no idle window.
+   After start: `SELECT max(version) FROM schema_migrations` shows 17, `GET /api/model-tiers` has an
+   `agy` key, and `/mcp` `initialize` answers `serverInfo.version` 0.17.0.
+3. **Update the coordinator to plugin 0.17.0** (its `channel.py` carries the agy allow-list for
+   `set_worker_model`: `gemini-4-neon` medium or high, `claude-sonnet-5-5` high). Run
+   `/plugin marketplace update cc-ticket-channel`, update `ticket-channel@cc-ticket-channel`, confirm
+   0.17.0 in `/plugin`, then reconnect `plugin:ticket-channel:watcher` once through `/mcp`.
+4. **Restart the gemini adapter (`ticket-gemini@worker1-gemini`) only while it is idle.** Its agy
+   profile now declares `ticket-model`, so its tickets run on their tier or explicit model
+   (`<model>-<effort>`, selected with the model and thinking-level config options on agy 1.5.24). A
+   Gemini CLI profile declares nothing new and still claims without a model. If the unit is stopped
+   for its rest window, it picks up the runtime when it returns.
+5. **Claude and Codex adapters: no restart needed.** `ts/claude-worker.ts`, `ts/codex-worker.ts`
+   and the unit templates and launchers are unchanged since `b24e6d2`; they pick up the runtime at
+   their next ordinary restart.
+6. **Post-check.** On the dashboard, the Tiers card shows an agy row. Assign worker1-gemini a tiny
+   tier-S ticket: its result names `gemini-4-neon` medium and the ticket shows model `gemini-4-neon`,
+   effort `medium`, source `tier`. Acknowledge it.
+7. **Rollback.** Restore the production checkout and every `~/ctc-runtime` to `b24e6d2`, run
+   `bun install --frozen-lockfile`, restart the broker and the gemini adapter while idle, restore the
+   coordinator plugin to 0.16.0 and reconnect its watcher. The database stays on schema 17: the old
+   broker skips `model_tiers` rows of a kind it does not know, writes only claude and codex rows
+   (an upsert, so the agy rows survive for a later roll forward) and runs a gemini pin's claims
+   without a model, as before.
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every
