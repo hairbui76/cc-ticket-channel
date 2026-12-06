@@ -840,12 +840,111 @@ The launcher turns a nonempty `TICKET_TIMEOUT` from the actor's private environm
    `bun install --frozen-lockfile`, restart the broker and the same adapter units while idle,
    restore the coordinator plugin to 0.14.2 and reconnect its watcher. The schema stays at 14.
 
-## CI runner (Goal 20 wave B)
+## Goal 20 wave B deploy
 
-The CI runner is not a user unit here: it runs as its own system user `ticketci` under the system
-unit `deploy/ci/ticket-ci.service`, installed (not enabled) by `sudo deploy/ci/install.sh`. Its bun
-install and test steps run in a bwrap mask that needs the bwrap AppArmor profile below
-([prerequisite](#claude-session-sandbox-goal-11-b)). The install and enable steps are in `docs/ci.md`.
+Wave B adds ticket dependencies (`assign_task` `depends_on`, migration 15), CI runs (`POST /v1/ci/runs`,
+`ci_status`, the dashboard's CI card, migration 16), the Claude adapter's background-task hold, and
+the CI runner as its own user `ticketci` (`docs/ci.md`). Production runs `a1776c3` before it.
+
+1. **Stage the same approved commit everywhere** (the head of `wip/g20-final`). Put it on the
+   production checkout that serves the broker and on `~/ctc-runtime` on every worker VM and the
+   master VM. Run `bun install --frozen-lockfile` in each.
+2. **Deploy while idle.** Wait until no ticket is running (the dashboard's Overview, or
+   `SELECT count(*) FROM tickets WHERE status='running'`). Migration 15 drops and re-adds the
+   `tickets` status CHECK (it adds `'blocked'`). That takes a brief ACCESS EXCLUSIVE lock on
+   `tickets`, and the new CHECK scans the table while holding it.
+3. **Create the CI actor, then restart the broker.** On the broker host, from the staged checkout:
+   `bun ts/broker.ts add-ci --keys KEYS --coordinator master`. It writes `KEYS/ci.token` (mode 600,
+   prefix `ci_`) and refuses if the file exists. Then restart the broker.
+   - **On start** it applies migrations 15 and 16:
+     `SELECT max(version) FROM schema_migrations` shows 16.
+   - **It serves** `depends_on`, `ci_status`, `POST /v1/ci/runs`, `GET /api/ci` and the Overview's CI
+     card, and loads the `ci` actor, which is not a worker and not in `list_workers`.
+   - **`/mcp` `initialize`** answers `serverInfo.version` 0.16.0.
+4. **Restart every adapter while its worker is idle** (`ticket-claude-worker@<actor>`,
+   `ticket-codex@<actor>`, `ticket-gemini@<actor>`). The Claude adapter gets the background-task hold:
+   a result while a background task is still pending is held, and the ticket's result is the later
+   report. Every worker gets the new rule to wait for background tasks before the final report. The
+   unit templates and launchers are unchanged.
+5. **Update the coordinator to plugin 0.16.0.** Its `channel.py` carries `depends_on`, `ci_status` and
+   the depends guidance.
+   - Run `/plugin marketplace update cc-ticket-channel` and update `ticket-channel@cc-ticket-channel`.
+   - Confirm 0.16.0 in `/plugin`.
+   - Reconnect `plugin:ticket-channel:watcher` once through `/mcp`.
+6. **CI runner on worker2** (the details are in `docs/ci.md`). It needs `/usr/bin/bwrap` and its AppArmor
+   profile ([prerequisite](#claude-session-sandbox-goal-11-b)), which the Claude workers already need.
+   1. **Install, as root**, from the staged checkout: `sudo ~/ctc-runtime/deploy/ci/install.sh`.
+      - It creates the user `ticketci` (home `/home/ticketci`, mode 700, no login shell, no sudo).
+      - It copies bun, uv and the runner to `/opt/ticket-ci`, writes
+        `/home/ticketci/.config/ticket-ci/env` from `deploy/ci/env.example`, and builds ticketci's test
+        venv.
+      - It installs `/etc/systemd/system/ticket-ci.service`, which it does NOT enable.
+      - It never touches a token.
+   2. **Token and test database URL**, written as `ticketci` with mode 600, never printed:
+      ```sh
+      ssh BROKER-HOST cat KEYS/ci.token \
+        | sudo runuser -u ticketci -- sh -c 'umask 077; cat > /home/ticketci/.config/ticket-ci/ci.token'
+      sudo runuser -u ticketci -- sh -c 'umask 077; cat > /home/ticketci/.config/ticket-ci/test-database-url' \
+        < ~/.config/ticket-test/database-url
+      ```
+      The env file already points at the broker tunnel `http://127.0.0.1:8765` and the public
+      `https://github.com/hairbui76/cc-ticket-channel.git` (anonymous HTTPS, no deploy key).
+   3. **Smoke the sandbox as root before enabling.** This runs the mask (with a nested bwrap inside it)
+      as `ticketci` under the unit's sandbox settings:
+      ```sh
+      sudo systemd-run --wait --pipe --collect --uid=ticketci --gid=ticketci \
+        -p ProtectHome=tmpfs -p BindPaths=/home/ticketci -p PrivateTmp=yes -p NoNewPrivileges=yes \
+        -p MemoryMax=8G -p TasksMax=4096 \
+        /usr/bin/bwrap --die-with-parent --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try \
+          --ro-bind / / --dev /dev --proc /proc --size 2147483648 --tmpfs /tmp \
+          --tmpfs /home/ticketci/.config/ticket-ci -- \
+        /usr/bin/bwrap --ro-bind / / --unshare-pid --dev /dev --proc /proc -- \
+        /bin/sh -c 'test -r /home/ticketci/.config/ticket-ci/ci.token && echo TOKEN-VISIBLE || echo token-hidden;
+          ls /home/ubuntu >/dev/null 2>&1 && echo OTHER-HOME-VISIBLE || echo other-home-hidden;
+          touch /home/ticketci/x 2>/dev/null && echo HOME-WRITABLE || echo home-read-only;
+          /opt/ticket-ci/bin/bun --version'
+      ```
+      Expect `token-hidden`, `other-home-hidden`, `home-read-only` and a bun version, with exit 0.
+      `setting up uid map: Permission denied` means the AppArmor profile is missing. Do not enable
+      the unit until this passes.
+   4. **Enable and check the first start:** `sudo systemctl enable --now ticket-ci`, then
+      `journalctl -u ticket-ci -n 20`. It shows `created the CI clone ...` and
+      `first start: recorded N heads without running them`. Nothing runs on the first start.
+   5. **One real run:** push a scratch branch, for example `wip/ci-check-g20` with an empty commit on
+      the deployed head. Within a poll the journal shows `queued`, `start`, then
+      `done wip/ci-check-g20 <sha8> passed ...` after the suite (about 4 min).
+      - The run shows on the dashboard's CI card.
+      - The coordinator (master) gets one note: `CI passed wip/ci-check-g20 <sha8>: ...`.
+      - Delete the branch afterwards; the runner drops it.
+7. **Post-check.**
+   1. **Background hold (Claude Code 2.1.336).** Assign a Claude worker a ticket that starts a
+      background task (for example a `sleep 60` in the background), ends its turn, then reports when
+      the task finishes. The ticket's result must be the LATER report, not the first turn's text.
+   2. **Dependencies.** In ONE `execute`, assign ticket A and ticket B with `depends_on: [A]`.
+      - B shows `blocked` (dashboard pill "waiting on A"; `list_workers` counts it in `blocked_depth`)
+        until A is done.
+      - Then B's worker gets it like a new assignment.
+   3. **CI.** `ci_status {branch: "wip/ci-check-g20"}` returns the run from step 6.5, with status
+      `passed` on its sha.
+8. **Rollback** to runtime `a1776c3` and plugin 0.15.0:
+   1. **Stop the CI first.** `sudo systemctl disable --now ticket-ci` on worker2, then remove
+      `KEYS/ci.token` on the broker host. The older broker has no ci role and would load that file
+      as a WORKER token.
+   2. **Cancel blocked tickets first.** The older broker lists a `blocked` ticket but never delivers or
+      releases it, and refuses `cancel_task` on it (409), so it stays stuck.
+      - Cancel them with the new broker (`cancel_task`) while it still runs.
+      - Or afterwards, run the SQL in `docs/design/g20-depends.md` ("Migration 15 and rollback"):
+        ```sql
+        UPDATE tickets SET status='cancelled', acknowledged=true, finished_at=now(), acked_at=now() WHERE status='blocked';
+        UPDATE ticket_leases SET released_at=now(), released_by='operator', release_reason='cancelled'
+          WHERE released_at IS NULL AND ticket_id IN (SELECT id FROM tickets WHERE status='cancelled');
+        ```
+   3. **Restore the runtime.** Put the production checkout and every `~/ctc-runtime` back to `a1776c3`,
+      run `bun install --frozen-lockfile`, and restart the broker and the same adapter units while
+      idle.
+   4. **Restore the coordinator plugin** to 0.15.0 and reconnect its watcher.
+   5. **The schema stays at 16.** `ticket_dependencies` and `ci_runs` are additive, and the older
+      broker never reads them. `deploy/staging/g20-rollback-check.sh` checks this against `a1776c3`.
 
 ## Claude session sandbox (Goal 11 b)
 
