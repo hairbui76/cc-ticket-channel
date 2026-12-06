@@ -77,20 +77,22 @@ afterAll(async () => {
 
 /** Run first, then second, each waiting on the held lease lock in that order (FIFO), then let both go. */
 async function inOrder<T, U>(first: () => Promise<T>, second: () => Promise<U>) {
-  const waiting = async () => (await sql`SELECT count(*)::int AS n FROM pg_locks WHERE locktype='advisory' AND NOT granted
-      AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`)[0].n as number;
+  // The lease lock only (a bigint advisory key: classid the high half, objid the low half).
+  const lease = (granted: boolean) => sql`SELECT count(*)::int AS n FROM pg_locks WHERE locktype='advisory' AND granted=${granted}
+      AND objsubid=1 AND classid::bigint * 4294967296 + objid::bigint = ${LEASE_LOCK}
+      AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`.then((rows: any) => rows[0].n as number);
   let free!: () => void;
   const gate = new Promise<void>(resolve => { free = resolve; });
   const holder = sql.begin(async tx => { await tx`SELECT pg_advisory_xact_lock(${LEASE_LOCK})`; await gate; });
   let both: Promise<[PromiseSettledResult<T>, PromiseSettledResult<U>]> | undefined;
   try {
-    await until(async () => (await sql`SELECT count(*)::int AS n FROM pg_locks WHERE locktype='advisory' AND granted
-        AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`)[0].n >= 1, "the held lease lock");
+    await until(async () => await lease(true) === 1, "the held lease lock");
     const one = first();
-    await until(async () => await waiting() === 1, "the first call to wait on the lease lock");
+    one.catch(() => {}); // settled below; never an unhandled rejection if a wait times out
+    await until(async () => await lease(false) === 1, "the first call to wait on the lease lock");
     const two = second();
     both = Promise.allSettled([one, two]) as Promise<[PromiseSettledResult<T>, PromiseSettledResult<U>]>;
-    await until(async () => await waiting() === 2, "the second call to wait on the lease lock");
+    await until(async () => await lease(false) === 2, "the second call to wait on the lease lock");
   } finally {
     free();
     await holder;
@@ -219,6 +221,10 @@ describe("g20 depends_on", () => {
     await assign({ id: nextId("any"), worker: "B" });
     expect(await status(orphan)).toBe("cancelled");
     expect((await events("ticket_cancelled", orphan))[0].data.reason).toBe(`dependency ${lost} missing`);
+    // Its ID deleted out of band too and assigned again: the new ticket inherits none of the old edges.
+    await sql`DELETE FROM tickets WHERE id=${orphan}`;
+    await assign({ id: orphan, worker: "C", depends_on: [dep] });
+    expect(((await broker.dispatch(A, "get_task", { id: orphan })) as any).depends_on).toEqual([{ id: dep, status: "done" }]);
   });
 
   test("race: assign_task(b depends_on a) against cancel_task(a) on another broker never leaves b blocked on a cancelled a", async () => {
