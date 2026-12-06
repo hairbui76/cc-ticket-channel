@@ -864,10 +864,50 @@ describe("stale canaries", () => {
     const table = join(fixture, "stale-ask-owner-table");
     writeFileSync(table, "Num       RefCount Protocol Flags    Type St Inode Path\n"
       + "0000000000000000: 00000002 00000000 00010000 0001 01 4 /x  y /s \n0000000000000000: 00000003 00000000 00000000 0001 03 5 /z\n");
-    expect(listeningUnixSockets(table)).toEqual(new Set(["/x  y /s "]));
+    expect(listeningUnixSockets(table)).toEqual(new Set(["/x  y /s ", "/x  y /s \n0000000000000000: 00000003 00000000 00000000 0001 03 5 /z"]));
     writeFileSync(table, "Num       RefCount Protocol Flags    Type St Inode Path\n");
     expect(listeningUnixSockets(table)).toBeUndefined();
     expect(removeStaleAskCanaries(askRoot, uid, now + OLD, () => undefined)).toEqual([]);
+  });
+
+  test("a live ask_master listener whose path has CR/LF, or a row cut short, keeps its dir; a dead one is still removed", () => {
+    // The kernel prints the path raw: this live listener's row spans two lines of the real /proc/net/unix.
+    const askRoot = join(fixture, "ask-nl\r\n x");
+    mkdirSync(askRoot, { recursive: true });
+    const askDir = (hex: string) => { const path = join(askRoot, ASK_CANARY_PREFIX + hex); mkdirSync(path); return path; };
+    const [liveDir, deadDir] = [askDir("dddddddd"), askDir("eeeeeeee")];
+    const listener = Bun.listen({ unix: join(liveDir, "s"), socket: { data() {} } });
+    try {
+      leftSocket(deadDir);
+      for (const path of [liveDir, deadDir]) age(path, OLD);
+      expect(removeStaleAskCanaries(askRoot, uid)).toEqual([deadDir]);
+      expect(lstatSync(join(liveDir, "s")).isSocket()).toBe(true);
+    } finally {
+      listener.stop(true);
+    }
+    // A row cut short (fewer than seven fields) or a table cut mid-line tells nothing sure: every dir is kept. The rest
+    // of a path with a newline that is not a row does not keep a dir it cannot name.
+    const table = join(fixture, "ask-cut-table");
+    const header = "Num       RefCount Protocol Flags    Type St Inode Path\n";
+    const other = "0000000000000000: 00000002 00000000 00010000 0001 01 4 /other\n";
+    const sweep = (text: string) => {
+      writeFileSync(table, text);
+      const root = join(fixture, `ask-cut-${randomBytes(4).toString("hex")}`);
+      mkdirSync(root);
+      const dir = join(root, `${ASK_CANARY_PREFIX}ffffffff`);
+      mkdirSync(dir);
+      leftSocket(dir);
+      age(dir, OLD);
+      return { dir, removed: removeStaleAskCanaries(root, uid, Date.now(), () => listeningUnixSockets(table)) };
+    };
+    let run = sweep(header + other);
+    expect(run.removed).toEqual([run.dir]);
+    run = sweep(header + other + "0000000000000000: 00000002 00000000 00010000\n");
+    expect(run.removed).toEqual([]);
+    run = sweep(header + other.replace("/other", "/elsewhere/ask\nx/s"));
+    expect(run.removed).toEqual([run.dir]);
+    run = sweep(header + other + "0000000000000000: 00000002 00000000 00010000 0001 01 6 /ot");
+    expect(run.removed).toEqual([]);
   });
 
   test("leaves canaries owned by another uid", () => {
