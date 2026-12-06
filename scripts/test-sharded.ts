@@ -246,11 +246,11 @@ function sweep(shard: Shard, graceMs = SWEEP_GRACE_MS): Promise<void> {
 }
 
 /** Run one group of files as `bun test`; resolves when it ends (or is killed after its timeout). */
-function runShard(shard: Shard, timeoutMs: number, stream: boolean, base: NodeJS.ProcessEnv): Promise<void> {
+function runShard(shard: Shard, timeoutMs: number, stream: boolean, base: NodeJS.ProcessEnv, quiet: boolean): Promise<void> {
   mkdirSync(join(shard.dir, "tmp"), { recursive: true });
   const out = createWriteStream(shard.log);
   // "./" makes each argument an exact path; a bare name is a substring filter in bun test.
-  const args = ["test", "--reporter=junit", `--reporter-outfile=${shard.junit}`, ...shard.files.map(file => "./" + file)];
+  const args = ["test", "--reporter=junit", `--reporter-outfile=${shard.junit}`, ...(quiet ? ["--only-failures"] : []), ...shard.files.map(file => "./" + file)];
   shard.started = performance.now();
   // setpriv --pdeathsig KILL: the shard's bun dies if the runner itself is killed (SIGKILL included).
   const argv = existsSync(SETPRIV) ? [SETPRIV, "--pdeathsig", "KILL", "--", process.execPath, ...args] : [process.execPath, ...args];
@@ -268,13 +268,13 @@ function runShard(shard: Shard, timeoutMs: number, stream: boolean, base: NodeJS
       pending += text;
       const lines = pending.split("\n");
       pending = lines.pop()!;
-      for (const line of lines) if (stream || line.startsWith("(fail) ")) console.log(`[${shard.name}] ${line}`);
+      for (const line of lines) if (!quiet && (stream || line.startsWith("(fail) "))) console.log(`[${shard.name}] ${line}`);
     };
     child.stdout!.on("data", onData);
     child.stderr!.on("data", onData);
     const timer = setTimeout(() => {
       shard.timedOut = true;
-      console.log(`[${shard.name}] timed out after ${duration(timeoutMs)}; stopping its processes`);
+      if (!quiet) console.log(`[${shard.name}] timed out after ${duration(timeoutMs)}; stopping its processes`);
       void sweep(shard);
     }, timeoutMs);
     child.on("error", error => { shard.output += `\nspawn failed: ${error.message}\n`; });
@@ -315,12 +315,16 @@ async function main() {
       record: { type: "boolean", default: false },
       "shard-timeout": { type: "string", default: "30" },
       stream: { type: "boolean", default: false },
+      files: { type: "boolean", default: false },
+      quiet: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
   });
   if (values.help) {
     console.log("Usage: bun run test:full [--shards N] [--record] [--shard-timeout MIN] [--stream] [FILTER...]\n"
-      + "  FILTER keeps the test files whose path contains it (as bun test does).");
+      + "  FILTER keeps the test files whose path contains it (as bun test does).\n"
+      + "  --files interprets each positional argument as an exact repository-relative test path.\n"
+      + "  --quiet prints failing shard diagnostics to stderr and counts as JSON to stdout.");
     return 0;
   }
   const shardCount = Number(values.shards);
@@ -328,8 +332,15 @@ async function main() {
   if (!Number.isInteger(shardCount) || shardCount < 1) { console.error("--shards must be a positive integer"); return 2; }
   if (!Number.isFinite(timeoutMin) || timeoutMin <= 0) { console.error("--shard-timeout must be a finite positive number of minutes"); return 2; }
 
+  const quiet = values.quiet ?? false;
+  const log = (...args: unknown[]) => { if (!quiet) console.log(...args); };
   const all = discover();
-  const files = positionals.length ? all.filter(file => positionals.some(filter => file.includes(filter))) : all;
+  if (values.files) {
+    const unknown = positionals.filter(file => !all.includes(file));
+    if (unknown.length) { console.error("Unknown test files: " + JSON.stringify(unknown)); return 2; }
+  }
+  const files = values.files ? [...new Set(positionals)]
+    : positionals.length ? all.filter(file => positionals.some(filter => file.includes(filter))) : all;
   if (files.length === 0) { console.error(`No test files match ${positionals.join(" ")}`); return 2; }
   const isolatedFiles = ISOLATED.map(entry => entry.file).filter(file => files.includes(file));
   const unknownIsolated = ISOLATED.filter(entry => !all.includes(entry.file));
@@ -347,30 +358,30 @@ async function main() {
   });
   const shards = bins.map((bin, i) => make(`s${i + 1}`, bin.files));
   const isolated = isolatedFiles.map((file, i) => make(`iso${i + 1}`, [file]));
-  console.log(`${files.length} test files${positionals.length ? ` (of ${all.length}, filtered)` : ""}: `
+  log(`${files.length} test files${positionals.length ? ` (of ${all.length}, filtered)` : ""}: `
     + `${shards.length} shards${isolated.length ? ` + ${isolated.length} isolated` : ""}; logs in ${runDir}`);
   const venv = shardPython(process.env);
   if (venv.error) { console.error(venv.error); return 1; }
-  if (venv.built) console.log(`  test venv built once for every shard: TICKET_PYTHON=${venv.python}`);
+  if (venv.built) log(`  test venv built once for every shard: TICKET_PYTHON=${venv.python}`);
   const base: NodeJS.ProcessEnv = venv.python ? { ...process.env, TICKET_PYTHON: venv.python } : process.env;
   const stripped = strippedTicketVars(process.env);
-  if (stripped.length) console.log(`  not passed to the shards: ${stripped.join(", ")}`);
+  if (stripped.length) log(`  not passed to the shards: ${stripped.join(", ")}`);
   const kept = TEST_INPUTS.filter(name => base[name] !== undefined);
-  if (kept.length) console.log(`  test inputs passed through: ${kept.join(", ")}`);
-  for (const [i, shard] of shards.entries()) console.log(`  ${shard.name}: ${shard.files.length} files, ~${seconds(bins[i].weight)} expected`);
-  for (const entry of ISOLATED.filter(e => isolatedFiles.includes(e.file))) console.log(`  isolated: ${entry.file} (${entry.reason})`);
+  if (kept.length) log(`  test inputs passed through: ${kept.join(", ")}`);
+  for (const [i, shard] of shards.entries()) log(`  ${shard.name}: ${shard.files.length} files, ~${seconds(bins[i].weight)} expected`);
+  for (const entry of ISOLATED.filter(e => isolatedFiles.includes(e.file))) log(`  isolated: ${entry.file} (${entry.reason})`);
 
   let interrupted = false;
   const everything = () => [...shards, ...isolated];
   const onSignal = (signal: NodeJS.Signals) => {
     if (interrupted) {
       // A second signal: SIGKILL every marked process now (the sweeps still run to completion).
-      console.log(`\n${signal} again: killing every shard now`);
+      log(`\n${signal} again: killing every shard now`);
       for (const shard of everything()) signalMarked(shard.mark, "SIGKILL");
       return;
     }
     interrupted = true;
-    console.log(`\n${signal}: stopping every shard`);
+    log(`\n${signal}: stopping every shard`);
     for (const shard of everything()) void sweep(shard);
   };
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const) process.on(signal, onSignal);
@@ -380,11 +391,11 @@ async function main() {
 
   const timeoutMs = timeoutMin * 60_000;
   const started = performance.now();
-  await Promise.all(shards.map(shard => runShard(shard, timeoutMs, values.stream, base)));
+  await Promise.all(shards.map(shard => runShard(shard, timeoutMs, values.stream, base, quiet)));
   // Sweeps started by a signal for shards that never ran (isolated ones) end here too.
   await Promise.all(everything().map(shard => shard.sweeping));
   const shardWall = performance.now() - started;
-  for (const shard of isolated) if (!interrupted) await runShard(shard, timeoutMs, values.stream, base);
+  for (const shard of isolated) if (!interrupted) await runShard(shard, timeoutMs, values.stream, base, quiet);
   await Promise.all(everything().map(shard => shard.sweeping));
   const totalWall = performance.now() - started;
 
@@ -392,7 +403,7 @@ async function main() {
   const total: Counts = { pass: 0, skip: 0, fail: 0, todo: 0, tests: 0 };
   const failures: string[] = [];
   const measured: Record<string, number> = {};
-  console.log("\nshard   files   pass  skip  fail  todo   wall    status");
+  log("\nshard   files   pass  skip  fail  todo   wall    status");
   for (const shard of everything()) {
     if (!shard.child && !shard.wall) { failures.push(`${shard.name}: not run (interrupted)`); continue; }
     const { counts, failed, summary } = parseOutput(shard.output);
@@ -407,20 +418,24 @@ async function main() {
     else if (shard.exit !== 0 || counts.fail > 0) status = `FAILED (exit ${shard.exit})`;
     else if (missing.length) status = "INCOMPLETE";
     for (const key of Object.keys(total) as (keyof Counts)[]) total[key] += counts[key];
-    console.log(`${shard.name.padEnd(7)} ${String(shard.files.length).padStart(5)} ${String(counts.pass).padStart(6)} ${String(counts.skip).padStart(5)} `
+    log(`${shard.name.padEnd(7)} ${String(shard.files.length).padStart(5)} ${String(counts.pass).padStart(6)} ${String(counts.skip).padStart(5)} `
       + `${String(counts.fail).padStart(5)} ${String(counts.todo).padStart(5)} ${seconds(shard.wall).padStart(7)}    ${status}`);
     for (const name of failed) failures.push(`${shard.name}: (fail) ${name}`);
     if (status !== "ok") {
+      if (quiet) {
+        console.error(`${shard.name}: ${status} (${shard.files.map(file => JSON.stringify(file)).join(", ")})`);
+        console.error(shard.output.trimEnd());
+      }
       if (!failed.length) failures.push(`${shard.name}: ${status}; see ${shard.log}`);
       if (missing.length && status !== "FAILED (exit 1)") failures.push(`${shard.name}: no report for ${missing.join(", ")}`);
     }
     // Scratch dirs of a passing shard go; a failing shard's stay for a look.
     if (status === "ok") rmSync(join(shard.dir, "tmp"), { recursive: true, force: true });
   }
-  console.log(`${"total".padEnd(7)} ${String(files.length).padStart(5)} ${String(total.pass).padStart(6)} ${String(total.skip).padStart(5)} `
+  log(`${"total".padEnd(7)} ${String(files.length).padStart(5)} ${String(total.pass).padStart(6)} ${String(total.skip).padStart(5)} `
     + `${String(total.fail).padStart(5)} ${String(total.todo).padStart(5)} ${seconds(totalWall).padStart(7)}`
     + (isolated.length ? `    (shards ${seconds(shardWall)})` : ""));
-  console.log(`Ran ${total.tests} tests across ${files.length} files in ${seconds(totalWall)} with ${shards.length} shards.`);
+  log(`Ran ${total.tests} tests across ${files.length} files in ${seconds(totalWall)} with ${shards.length} shards.`);
 
   if (values.record && !interrupted) {
     const next = { ...readDurations(), ...measured };
@@ -430,13 +445,21 @@ async function main() {
       note: "Per-file bun test times in ms, written by `bun run test:full --record`; used to balance shards.",
       files: sorted,
     }, null, 2) + "\n");
-    console.log(`Recorded ${Object.keys(measured).length} file durations in ${relative(root, durationsFile)}`);
+    log(`Recorded ${Object.keys(measured).length} file durations in ${relative(root, durationsFile)}`);
   }
 
-  if (interrupted) { console.log("Interrupted."); return 130; }
+  if (quiet) console.log(JSON.stringify(total));
+  if (interrupted) {
+    if (quiet) console.error("Interrupted.");
+    else log("Interrupted.");
+    return 130;
+  }
   if (failures.length) {
-    console.log(`\n${failures.length} problem${failures.length === 1 ? "" : "s"}:`);
-    for (const line of failures) console.log("  " + line);
+    log(`\n${failures.length} problem${failures.length === 1 ? "" : "s"}:`);
+    for (const line of failures) {
+      if (!quiet) log("  " + line);
+      else if (!line.includes(": (fail) ")) console.error(line);
+    }
     return 1;
   }
   return 0;
