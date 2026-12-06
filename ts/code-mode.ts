@@ -115,7 +115,11 @@ export class CodeEngine {
 
 async function execute(module: QuickJSAsyncWASMModule, source: string, operations: ReadonlySet<string>,
                        call: (name: string, args: unknown) => Promise<unknown>, isolated: boolean) {
-  const started = performance.now();
+  // The engine's own setup (a new context and the bootstrap, slow on a cold or busy broker) is
+  // bounded by the wall clock alone; the script's budget starts once the script itself starts
+  // (so a batch is bounded by at most two wallMs, well inside the write queue's job timeout).
+  const setup = performance.now();
+  let started = setup;
   let waited = 0;
   // CPU budget excludes time spent waiting for the database; the wall clock bounds everything.
   const overBudget = () => {
@@ -127,7 +131,7 @@ async function execute(module: QuickJSAsyncWASMModule, source: string, operation
   const runtime = context.runtime;
   runtime.setMemoryLimit(8 * 1024 * 1024);
   runtime.setMaxStackSize(256 * 1024);
-  runtime.setInterruptHandler(overBudget);
+  runtime.setInterruptHandler(() => performance.now() - setup >= LIMITS.wallMs);
   const results: CallResult[] = [];
   let bytes = 0;
   let failure: unknown;
@@ -184,7 +188,16 @@ async function execute(module: QuickJSAsyncWASMModule, source: string, operation
     });
     context.setProp(context.global, "__ticketCall", callback);
     callback.dispose();
-    refusal = context.unwrapResult(await context.evalCodeAsync(bootstrap));
+    const booted = await context.evalCodeAsync(bootstrap);
+    if (booted.error) {
+      // Interrupted by the setup deadline on a starved broker (or the bootstrap failed): retryable, nothing written.
+      console.error(`Code Mode bootstrap failed: ${JSON.stringify(context.dump(booted.error))}`);
+      booted.error.dispose();
+      throw new RequestError(503, "Code Mode is busy; retry shortly");
+    }
+    refusal = booted.value;
+    started = performance.now();
+    runtime.setInterruptHandler(overBudget);
     const outcome = await context.evalCodeAsync(source, "ticket-code.js");
     // No pending promise jobs are run. Calls must complete synchronously.
     const rejected = Boolean(outcome.error);
