@@ -139,6 +139,19 @@ describe("gemini worker", () => {
     expect(requests("session/set_model").some(r => r.params.sessionId === x2Session && r.params.modelId === "gemini-2.5-flash")).toBe(true);
   }, 30000);
 
+  test("agy: a ticket's run model does not outlive an agent crash; the next ticket runs on the operator default", async () => {
+    // agy keeps a session's model across session/load: the reloaded shared session comes back on the ticket's model.
+    const { broker, requests, start, finished, until } = setup();
+    start(30, { program: false, args: ["--reuse-session"], env: { FAKE_ACP_AGY_MODELS: "1" } });
+    await broker.connected();
+    broker.assign(ACTOR, "t1", "die", { model: "claude-opus-5-5", effort: "high", tier: "M", source: "tier" });
+    expect((await finished("t1")).body.result).toContain("exited");
+    expect(requests("session/set_model").map(r => r.params.modelId)).toEqual(["claude-opus-5-5-high"]);
+    await until(() => requests("initialize").length === 2, "the restarted agent");
+    broker.assign(ACTOR, "t2", "quick");
+    expect((await finished("t2")).body.result).toBe("Done t2 with gemini-4-neon-medium");
+  }, 30000);
+
   test("without session/set_model the model applies by restarting the agent with -m", async () => {
     const { broker, requests, start, finished, until } = setup();
     start(30, { env: { FAKE_ACP_NO_SET_MODEL: "1" } });
