@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
 import { fakeClaudeSettings } from "./testing/fake-claude-settings";
 import { testPython } from "../scripts/test-venv";
+import { waitFor } from "./testing";
 
 /** A JSON string in which no '<', '>' or '&' survives literally (channel.py's quoting of untrusted values). */
 const escaped = (value: string) => JSON.stringify(value)
@@ -81,7 +82,6 @@ async function launch(actor: string, options: Options = {}) {
   })();
   const responses = new Map<number, (message: Json) => void>();
   const notifications: Json[] = [];
-  let wake = () => {};
   (async () => {
     let buffer = "";
     for await (const chunk of child.stdout as ReadableStream<Uint8Array>) {
@@ -91,7 +91,7 @@ async function launch(actor: string, options: Options = {}) {
         const message = JSON.parse(buffer.slice(0, newline));
         buffer = buffer.slice(newline + 1);
         if (typeof message.id === "number" && !message.method) responses.get(message.id)?.(message);
-        else if (message.method === "notifications/claude/channel") { notifications.push(message.params); wake(); }
+        else if (message.method === "notifications/claude/channel") notifications.push(message.params);
       }
     }
   })();
@@ -113,13 +113,8 @@ async function launch(actor: string, options: Options = {}) {
     if (result.isError) throw new Error(result.content[0].text);
     return JSON.parse(result.content[0].text);
   }
-  async function notification(): Promise<Json> {
-    const deadline = performance.now() + 15000;
-    while (!notifications.length) {
-      if (performance.now() > deadline) throw new Error("No channel notification");
-      await new Promise<void>(resolve => { wake = resolve; setTimeout(resolve, 100); });
-    }
-    return notifications.shift()!;
+  function notification() {
+    return waitFor(() => notifications.shift(), "a channel notification", { timeoutMs: 15_000 });
   }
   const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {},
     clientInfo: { name: "test", version: "1" } });
@@ -227,10 +222,11 @@ describe("channel.py", () => {
       api.mode = "rejected-5h";
       const file = usageFile(sample(42));
       const { broker } = await launch("B", { env: { ...file.env, ...probeEnv(api), TICKET_FABLE_PROBE_SECONDS: "600" } });
-      await broker.until(() => broker.usage.some(entry => entry.body.blocked), 15000, "a blocked report");
+      const blocked = await waitFor(() => broker.usage.find(entry => entry.body.blocked)?.body.blocked,
+        "a blocked report", { timeoutMs: 15000 }) as { since: string };
       // The next probe is far away; a newer status line with both general windows below 100% clears the block.
-      await Bun.sleep(1100);
-      writeFileSync(file.path, JSON.stringify({ ...sample(43), observed_at: new Date().toISOString().replace(/\.\d{3}Z$/, "Z") }));
+      const newer = new Date(Math.floor(Date.parse(blocked.since) / 1000) * 1000 + 1000).toISOString().replace(".000Z", "Z");
+      writeFileSync(file.path, JSON.stringify({ ...sample(43), observed_at: newer }));
       await broker.until(() => broker.usage.at(-1)!.body.blocked === null, 15000, "the cleared report");
       expect(api.requests).toHaveLength(1);
     }, 60000);

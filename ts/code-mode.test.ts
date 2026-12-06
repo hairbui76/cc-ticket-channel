@@ -12,7 +12,7 @@ import { CodeEngine, LIMITS, type CallResult, type RunOptions } from "./code-mod
 import { Broker } from "./core";
 import { connect, migrate, type Db, type Sql } from "./db";
 import { errorBody, LeaseConflict } from "./leases";
-import { createTestDatabase, dropTestDatabase } from "./testing";
+import { createTestDatabase, dropTestDatabase, waitFor } from "./testing";
 import { WriteQueue, WriteQueueTimeout } from "./write-queue";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-codemode-"));
@@ -369,7 +369,7 @@ describe("broker: execute", () => {
     broker.operate = async (...args: Parameters<Broker["operate"]>) => {
       const value = await operate(...args);
       if (args[2] === "reply" && (args[3] as any).body === `${tag} slow`) {
-        await Bun.sleep(900);
+        await waitFor(() => !broker.queue.inJob, "the batch job to time out");
         throw new RequestError(409, "refused late");
       }
       return value;
@@ -404,27 +404,46 @@ describe("broker: execute", () => {
       return value;
     };
     const markDelivered = b.markDelivered.bind(broker);
-    b.markDelivered = async (message: unknown) => { await Bun.sleep(150); return markDelivered(message); };
+    const pendingDelivery: (() => void)[] = [];
+    b.markDelivered = async (message: unknown) => {
+      const delivery = Promise.withResolvers<void>();
+      pendingDelivery.push(delivery.resolve);
+      await delivery.promise;
+      return markDelivered(message);
+    };
+    async function finishDeliveries(dispatch: Promise<unknown>, count: number) {
+      let returned = false;
+      void dispatch.then(() => { returned = true; }, () => { returned = true; });
+      for (let i = 0; i < count; i++) {
+        const release = await waitFor(() => pendingDelivery.shift(), "a delivery write to start");
+        await new Promise<void>(resolve => setImmediate(resolve));
+        release();
+        expect(returned).toBe(false);
+      }
+      await dispatch;
+    }
     const streamed: string[] = [];
     const stop = broker.subscribe((kind, data: any) => { if (kind === "message" && data.peer === "E") streamed.push(data.body); });
     const tag = fresh("live");
     const delivered = async (body: string) =>
       (await sql`SELECT delivered_at FROM messages WHERE body=${body} AND peer='E'`)[0]?.delivered_at ?? null;
     try {
-      await broker.dispatch({ actor: "A" }, "reply", { body: `${tag} plain` });
+      await finishDeliveries(broker.dispatch({ actor: "A" }, "reply", { body: `${tag} plain` }), 1);
       expect(await delivered(`${tag} plain`)).not.toBeNull();
       expect(streamed).toEqual([`${tag} plain`]);
       // The kept calls' deliveries are all awaited; the refused call's hooks never run.
-      await broker.dispatch({ actor: "A" }, "execute", { code: `
+      await finishDeliveries(broker.dispatch({ actor: "A" }, "execute", { code: `
         ticket.call("reply", {body: "${tag} one"});
         try { ticket.call("reply", {body: "${tag} refused", refuse: true}); } catch {}
-        ticket.call("reply", {body: "${tag} two"});` });
+        ticket.call("reply", {body: "${tag} two"});` }), 2);
       expect(await delivered(`${tag} one`)).not.toBeNull();
       expect(await delivered(`${tag} two`)).not.toBeNull();
       expect(streamed).toEqual([`${tag} plain`, `${tag} one`, `${tag} two`]);
       expect(ws.sent.map(m => m.body).filter(Boolean)).toEqual([`${tag} plain`, `${tag} one`, `${tag} two`]);
     } finally {
       stop();
+      b.markDelivered = markDelivered;
+      for (const release of pendingDelivery.splice(0)) release();
       broker.operate = operate;
       broker.connected.delete("E");
     }

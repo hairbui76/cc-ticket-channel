@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { waitFor } from "./testing";
 
 test("concurrent builders atomically repair a broken cache and reuse the winner", async () => {
   const dir = mkdtempSync(join(tmpdir(), "test-venv-race-"));
@@ -29,14 +30,11 @@ test("concurrent builders atomically repair a broken cache and reuse the winner"
     writeFileSync(fakeUv, `
 import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { waitFor } from ${JSON.stringify(join(import.meta.dir, "testing.ts"))};
 if (process.argv[2] === "venv") {
   const building = process.argv.at(-1)!;
   writeFileSync(join(${JSON.stringify(dir)}, basename(building) + ".ready"), "");
-  const deadline = performance.now() + 20_000;
-  while (!existsSync(join(${JSON.stringify(dir)}, "release"))) {
-    if (performance.now() > deadline) throw new Error("builder barrier timed out");
-    await Bun.sleep(10);
-  }
+  await waitFor(() => existsSync(join(${JSON.stringify(dir)}, "release")), "the builder barrier to release", { timeoutMs: 20_000 });
   mkdirSync(join(building, "bin"));
   symlinkSync(process.env.VENV_REAL_PYTHON!, join(building, "bin", "python"));
 }
@@ -52,11 +50,7 @@ if (process.argv[2] === "venv") {
     });
     builds.push(start(), start());
     const ready = () => readdirSync(dir).filter(name => name.endsWith(".ready")).length;
-    const deadline = performance.now() + 15_000;
-    while (ready() < 2) {
-      if (performance.now() > deadline) throw new Error("two builders did not reach the barrier");
-      await Bun.sleep(10);
-    }
+    await waitFor(() => ready() >= 2, "both builders to reach the barrier", { timeoutMs: 15_000 });
     expect(realpathSync(current)).toBe(broken);
     writeFileSync(join(dir, "release"), "");
     const paths = await Promise.all(builds.map(async child => {

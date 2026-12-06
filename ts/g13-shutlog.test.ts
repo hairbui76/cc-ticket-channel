@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { Auth, provision } from "./auth";
 import { Broker, type Watcher, describeError } from "./core";
 import { connect, migrate, type Sql } from "./db";
-import { createTestDatabase, dropTestDatabase, freePort, root } from "./testing";
+import { createTestDatabase, dropTestDatabase, freePort, root, waitFor } from "./testing";
 import { WriteQueue, WriteQueueClosed } from "./write-queue";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-g13-shutlog-"));
@@ -32,10 +32,15 @@ async function spawnBroker(databaseUrl: string) {
       env: Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_"))) });
   const stderr = new Response(child.stderr as ReadableStream<Uint8Array>).text();
   const stdout = new Response(child.stdout as ReadableStream<Uint8Array>).text();
-  for (let end = Date.now() + 10_000; ;) {
-    if (await fetch(`http://127.0.0.1:${port}/api/info`).then(r => r.ok, () => false)) break;
-    if (child.exitCode !== null || Date.now() > end) throw new Error("Broker did not start: " + await stderr);
-    await Bun.sleep(50);
+  try {
+    await waitFor(() => {
+      if (child.exitCode !== null) throw new Error(`broker exited with status ${child.exitCode}`);
+      return fetch(`http://127.0.0.1:${port}/api/info`).then(r => r.ok, () => false);
+    }, "the broker to serve /api/info", { timeoutMs: 10_000, intervalMs: 50 });
+  } catch (error) {
+    child.kill("SIGKILL");
+    await child.exited;
+    throw new Error("Broker did not start: " + await stderr, { cause: error });
   }
   return { base: `http://127.0.0.1:${port}`, child, stderr, stdout };
 }
@@ -59,10 +64,7 @@ describe("SIGTERM with connected sessions", () => {
       try {
         // Every connect has committed (its audit row) before the stop.
         const online = async () => (await check`SELECT count(*)::int AS n FROM events WHERE kind='presence' AND (data->>'online')::boolean`)[0].n;
-        for (let end = Date.now() + 5000; await online() < WORKERS.length;) {
-          if (Date.now() > end) throw new Error("connects not recorded");
-          await Bun.sleep(20);
-        }
+        await waitFor(async () => await online() >= WORKERS.length, "connects to be recorded", { intervalMs: 20 });
         const before = new Map((await check`SELECT actor, last_seen_at FROM actor_sessions`).map((r: any) => [r.actor, (r.last_seen_at as Date).getTime()]));
         broker.child.kill("SIGTERM");
         expect(await broker.child.exited).toBe(0);
@@ -184,22 +186,21 @@ describe("the disconnect write and the closing queue (in process)", () => {
     await broker.opened(c as any);
     const log = spyOn(console, "log");
     const error = spyOn(console, "error");
+    const unblock = Promise.withResolvers<void>();
+    const jobs: Promise<unknown>[] = [];
     try {
       const seenB = await lastSeen("B");
       // Hold the queue so B's disconnect is accepted (queued) before the drain starts.
-      let release!: () => void;
-      const held = queue.run("blocker", "test", () => new Promise<void>(resolve => { release = resolve; }));
+      jobs.push(queue.run("blocker", "test", () => unblock.promise));
       b.readyState = 3;
-      const bClosed = broker.closed(b as any);
-      await Bun.sleep(20);
-      const drained = queue.drain();
+      jobs.push(broker.closed(b as any));
+      await waitFor(() => queue.depth === 1, "B's disconnect to enter the queue");
+      jobs.push(queue.drain());
       expect(queue.closed).toBe(true);
       c.readyState = 3;
       await broker.closed(c as any);
-      release();
-      await held;
-      await bClosed;
-      await drained;
+      unblock.resolve();
+      await Promise.all(jobs);
       await broker.settle();
       const lines = log.mock.calls.map(args => args.join(" "));
       expect(lines).toContain("Ticket broker presence: disconnect of C not recorded: the broker is shutting down");
@@ -211,6 +212,8 @@ describe("the disconnect write and the closing queue (in process)", () => {
       expect(await offlineRows("B")).toBe(0);
       expect(await offlineRows("C")).toBe(0);
     } finally {
+      unblock.resolve();
+      await Promise.allSettled(jobs);
       log.mockRestore();
       error.mockRestore();
     }

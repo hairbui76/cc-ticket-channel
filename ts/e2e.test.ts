@@ -8,7 +8,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { provision } from "./auth";
 import { connect } from "./db";
-import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
+import { createTestDatabase, dropTestDatabase, root, startBroker, waitFor } from "./testing";
 
 type Json = Record<string, any>;
 const python = process.env.TICKET_PYTHON
@@ -80,18 +80,21 @@ async function api(method: string, path: string, body?: unknown, expected = 200)
  *  "not yet"; at the deadline it fails naming what it waited for and the last error, never a bare TypeError. */
 async function until<T>(fn: () => Promise<T | undefined | null | false> | T | undefined | null | false,
                         what: string, ms = 20000): Promise<T> {
-  const end = Date.now() + ms;
   let last: unknown;
-  while (true) {
-    try {
-      const value = await fn();
-      if (value) return value;
-      last = undefined;
-    } catch (error) { last = error; }
-    if (Date.now() > end) {
-      throw new Error(`Timed out after ${ms} ms waiting for ${what}` + (last ? `; last error: ${last instanceof Error ? last.message : last}` : ""));
-    }
-    await Bun.sleep(50);
+  try {
+    return await waitFor(async () => {
+      try {
+        const value = await fn();
+        last = undefined;
+        return value;
+      } catch (error) {
+        last = error;
+        return undefined;
+      }
+    }, what, { timeoutMs: ms, intervalMs: 50 }) as T;
+  } catch (error) {
+    if (last) throw new Error(`${(error as Error).message}; last error: ${last instanceof Error ? last.message : last}`, { cause: error });
+    throw error;
   }
 }
 

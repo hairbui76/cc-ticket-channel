@@ -4,6 +4,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { waitFor } from "./testing";
 
 const root = join(import.meta.dir, "..");
 const dashboard = join(root, "dashboard");
@@ -1609,12 +1610,10 @@ describe("API", () => {
     expect(row(waiting, "B")).toMatchObject({ status: "pending", desired: { model: "gpt-5.3-codex", effort: "minimal" },
       reported: { current: { model: "gpt-5.4" }, applied_request_id: null } });
     expect(row(waiting, "docs-3")).toMatchObject({ status: "offline", desired: { model: "opus" } });
-    const deadline = Date.now() + 4500;
-    let applied = waiting;
-    while (applied.some((item: Json) => item.status === "pending") && Date.now() < deadline) {
-      await Bun.sleep(100);
-      applied = await getRows();
-    }
+    const applied = await waitFor(async () => {
+      const rows = await getRows();
+      return !rows.some((item: Json) => item.status === "pending") && rows;
+    }, "model changes to apply", { timeoutMs: 4500, intervalMs: 100 });
     expect(row(applied, "B")).toMatchObject({ status: "in_sync", reported: { current: { model: "gpt-5.3-codex", effort: "minimal" },
       applied_request_id: expect.any(String) } });
     expect(row(applied, "C")).toMatchObject({ status: "restart" });
@@ -1783,12 +1782,10 @@ describe("API", () => {
     expect((await call(base + "/settings", { method: "PUT", body: { settings: { max_per_minute: 61 } } })).status).toBe(400);
     const normalized = await call(base + "/settings", { method: "PUT", body: { settings: { cooldown_minutes: 12 } } });
     expect(normalized.data).toMatchObject({ cooldown_minutes: 12, max_per_minute: 20, events: { long_running: { minutes: 60 } } });
-    const deadline = Date.now() + 7000;
-    let view = (await call(base)).data;
-    while (view.pairing && Date.now() < deadline) {
-      await Bun.sleep(100);
-      view = (await call(base)).data;
-    }
+    const view = await waitFor(async () => {
+      const { data } = await call(base);
+      return !data.pairing && data;
+    }, "Telegram pairing to complete", { timeoutMs: 7000, intervalMs: 100 });
     expect(view.pairing).toBeNull();
     expect(view.recipients).toHaveLength(1);
     expect(view.recipients[0]).toMatchObject({ title: expect.any(String), source: "dashboard", added_at: expect.any(String) });

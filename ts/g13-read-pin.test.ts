@@ -13,7 +13,7 @@ import { Auth, type Identity, RequestError, provision } from "./auth";
 import { Broker, pinAccessMcp, pinAccessV1 } from "./core";
 import { connect, migrate, type Sql } from "./db";
 import { handleMcp } from "./mcp";
-import { createTestDatabase, dropTestDatabase, startBroker } from "./testing";
+import { createTestDatabase, dropTestDatabase, startBroker, waitFor } from "./testing";
 import { WriteQueue, WriteQueueBlocked, WriteQueueFull } from "./write-queue";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-g13-pin-"));
@@ -57,13 +57,8 @@ const cached = (broker: Broker, actor: string) => (broker as any).pinnedSessions
 const lastSeen = async (actor: string) => ((await sql`SELECT last_seen_at FROM actor_sessions WHERE actor=${actor}`)[0].last_seen_at as Date).getTime();
 const rejections = async (actor: string) => (await sql`SELECT count(*)::int AS n FROM events WHERE kind='session_rejected' AND actor=${actor}`)[0].n as number;
 
-async function until(fn: () => unknown, what: string, ms = 5000) {
-  const end = Date.now() + ms;
-  while (!(await fn())) {
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
-    await Bun.sleep(10);
-  }
-}
+const until = (fn: () => unknown, what: string, ms = 5000) =>
+  waitFor(fn, what, { timeoutMs: ms });
 
 async function settlePinFixture(jobs: Promise<unknown>[]) {
   let settled = false;
@@ -185,7 +180,7 @@ describe("g13 read pin: a cold pin check on the pool", () => {
     expect(pins(queue)).toBe(1);
     const first = await lastSeen("A");
     const window = (broker as any).mcpSeen.get("A");
-    await Bun.sleep(150);
+    await until(() => Date.now() - (broker as any).mcpSeen.get("A").at >= 100, "the pin touch window to expire");
     const identity: Identity = { actor: "A", session: "mcp:static" };
     const dispatch = (who: Identity, op: string, args: unknown) => broker.dispatch(who, op, args);
     const blocked = fillQueue(queue);
@@ -499,7 +494,7 @@ describe("g13 read pin round 1: the cold check admits one read only", () => {
     const queue = new WriteQueue(sql, { limit: 1 });
     const broker = new Broker(sql, auth, undefined, { queue, mcpTouchMs: 100 });
     await broker.pin("A", "mcp:static", "mcp");
-    await Bun.sleep(150);
+    await until(() => Date.now() - (broker as any).mcpSeen.get("A").at >= 100, "the pin touch window to expire");
     const blocked = fillQueue(queue);
     try {
       const write = await outcome(broker.pin("A", "mcp:static", "mcp"));
@@ -617,7 +612,7 @@ describe("g13 read pin round 2: queue order and classification as in production"
       await until(() => lookedUp || settled, "the cold lookup to see no row");
       expect(lookedUp).toBe(true);
       // Drain the microtasks from returning out of the lookup hook with the gate still held.
-      await Bun.sleep(0);
+      await new Promise<void>(resolve => setImmediate(resolve));
       expect(settled).toBe(false);
       release();
       await gate;

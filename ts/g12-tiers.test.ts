@@ -656,7 +656,6 @@ describe("sandbox", () => {
     // A new session (a unit restart): the old report does not count; its own does, once.
     await broker.releaseSession("B", first, "stop");
     broker.connected.delete("B");
-    await Bun.sleep(5);
     const second = await connectWorker("B", "claude", "claude-worker");
     await notifier.tick();
     expect(notices).toHaveLength(1);
@@ -686,7 +685,6 @@ describe("sandbox", () => {
     // A fresh session of B (notices are once per session start).
     await broker.releaseSession("B", sessions.B, "stop");
     broker.connected.delete("B");
-    await Bun.sleep(5);
     const session = await connectWorker("B", "claude", "claude-worker");
     // A Codex or Gemini report saying "off" is no Claude session sandbox: ignored.
     await broker.reportModelConfig("C", off(CODEX_MODELS), sessions.C);

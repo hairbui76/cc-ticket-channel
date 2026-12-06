@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
 import { fakeClaudeSettings } from "./testing/fake-claude-settings";
 import { testPython } from "../scripts/test-venv";
+import { waitFor } from "./testing";
 
 /** A JSON string in which no '<', '>' or '&' survives literally (channel.py's quoting of untrusted values). */
 const escaped = (value: string) => JSON.stringify(value)
@@ -81,7 +82,6 @@ async function launch(actor: string, options: Options = {}) {
   })();
   const responses = new Map<number, (message: Json) => void>();
   const notifications: Json[] = [];
-  let wake = () => {};
   (async () => {
     let buffer = "";
     for await (const chunk of child.stdout as ReadableStream<Uint8Array>) {
@@ -91,7 +91,7 @@ async function launch(actor: string, options: Options = {}) {
         const message = JSON.parse(buffer.slice(0, newline));
         buffer = buffer.slice(newline + 1);
         if (typeof message.id === "number" && !message.method) responses.get(message.id)?.(message);
-        else if (message.method === "notifications/claude/channel") { notifications.push(message.params); wake(); }
+        else if (message.method === "notifications/claude/channel") notifications.push(message.params);
       }
     }
   })();
@@ -113,13 +113,8 @@ async function launch(actor: string, options: Options = {}) {
     if (result.isError) throw new Error(result.content[0].text);
     return JSON.parse(result.content[0].text);
   }
-  async function notification(): Promise<Json> {
-    const deadline = performance.now() + 15000;
-    while (!notifications.length) {
-      if (performance.now() > deadline) throw new Error("No channel notification");
-      await new Promise<void>(resolve => { wake = resolve; setTimeout(resolve, 100); });
-    }
-    return notifications.shift()!;
+  function notification() {
+    return waitFor(() => notifications.shift(), "a channel notification", { timeoutMs: 15_000 });
   }
   const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {},
     clientInfo: { name: "test", version: "1" } });
@@ -232,11 +227,15 @@ describe("channel.py", () => {
     test("an invalid or missing usage file is never posted", async () => {
       const file = usageFile("{not json");
       const { broker, stderr } = await launch("B", { env: file.env });
+      await waitFor(() => stderr().includes("is not a JSON object"), "the invalid usage file to be read");
+      // Repeated checks must neither post the invalid file nor log the same error again.
       await Bun.sleep(1500);
       expect(broker.usage).toHaveLength(0);
       expect(stderr().match(/usage report: .* is not a JSON object/g)).toHaveLength(1);
       rmSync(file.path);
+      // The missing-file path does not publish an acknowledgement. Observe a full check interval.
       await Bun.sleep(700);
+      expect(broker.usage).toHaveLength(0);
       writeFileSync(file.path, JSON.stringify(sample(5)));
       await broker.until(() => broker.usage.length === 1, 10000, "a report once the file is valid");
     }, 60000);

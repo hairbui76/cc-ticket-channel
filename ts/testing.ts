@@ -32,16 +32,18 @@ export async function dropTestDatabase(url: string) {
     // WITH (FORCE) ends our own connections, but the test role may not end another role's: an
     // autovacuum worker visiting the fresh database makes the drop fail with 42501 (or 55006, being
     // accessed by other users). Such a visit is short, so try again for a few seconds.
-    for (let attempt = 1; ; attempt++) {
+    let attempts = 0;
+    await waitFor(async () => {
+      attempts++;
       try {
         await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
-        return;
+        return true;
       } catch (error) {
         const code = (error as { errno?: string }).errno;
-        if (attempt >= 25 || (code !== "42501" && code !== "55006")) throw error;
-        await Bun.sleep(200);
+        if (attempts >= 25 || (code !== "42501" && code !== "55006")) throw error;
+        return false;
       }
-    }
+    }, "autovacuum to release the test database", { timeoutMs: 10_000, intervalMs: 200 });
   }
   finally { await admin.close(); }
 }
