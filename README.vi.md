@@ -61,7 +61,9 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.15.0 cho bản này).
+**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.16.0 cho bản này).
+
+**Thay đổi trong 0.16.0.** Coordinator có thể lên kế hoạch cho cả một goal trong một `execute`: `assign_task` nhận `depends_on` (ticket bị chặn cho đến khi các ticket phụ thuộc hoàn tất; một ticket phụ thuộc thất bại hoặc bị hủy sẽ hủy các ticket phụ thuộc vào nó). Công cụ mới `ci_status` đọc kết quả CI của một nhánh wip. Worker chờ các tác vụ nền xong rồi mới gửi báo cáo cuối.
 
 **Thay đổi trong 0.15.0.** Hướng dẫn cho worker và coordinator hiện tuân theo các quy tắc R12–R14 của chủ sở hữu.
 

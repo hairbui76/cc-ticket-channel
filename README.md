@@ -61,7 +61,9 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.15.0 for this release).
+**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.16.0 for this release).
+
+**Changes in 0.16.0.** The coordinator can plan a whole goal in one `execute`: `assign_task` takes `depends_on` (a ticket stays blocked until its dependencies are done; a failed or cancelled one cancels its dependents). The new `ci_status` tool reads the CI result of a wip branch. Workers wait for their background tasks before the final report.
 
 **Changes in 0.15.0.** Worker and coordinator guidance now follows owner rules R12–R14.
 
