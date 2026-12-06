@@ -24,7 +24,7 @@
 //                 post_turn_summary review_ready and a result; FAKE_CLAUDE_BACKGROUND_MS (default 300) later task_updated,
 //                 task_notification, background_tasks_changed [], then a turn by itself (init, the full report, post_turn_summary
 //                 completed, a result). Only if stdin is still open then; else the process has exited.
-//   "stubonce"    (Goal 20 14b) the result is "Still running the tests."; the next turn answers "Full report: tests pass.".
+//   "stubonce"    (Goal 20 14b) the result is "Still waiting for the tests."; the next turn answers "Full report: tests pass.".
 // FAKE_CLAUDE_WARNING_FAIL=1: the turn of a "MASTER: time is almost up" message answers an error result.
 // FAKE_CLAUDE_SIGINT_RESULT=error|success: SIGINT or SIGTERM first writes one more result (as a session flushing at cancel), then exits.
 // FAKE_CLAUDE_LOG_RECEIVED=1 also logs every user message when it arrives ("received"), before its turn runs.
@@ -215,7 +215,7 @@ async function turn(text: string) {
       content: `Command running in background with ID: ${task}. Output is being written to: /tmp/${task}.output` }] }, parent_tool_use_id: null });
   }
   const answer = text.includes("fail") ? "Something went wrong" : background ? "Started the background job."
-    : stubbed ? "Still running the tests." : wasStubbed ? "Full report: tests pass." : [`Done: ${text}`, ...told].join("\n");
+    : stubbed ? "Still waiting for the tests." : wasStubbed ? "Full report: tests pass." : [`Done: ${text}`, ...told].join("\n");
   out({ type: "assistant", message: { id, model, role: "assistant", stop_reason: "end_turn", type: "message", usage: usage(100, 20 * turns),
     content: [{ type: "text", text: answer }] }, parent_tool_use_id: null, timestamp: new Date().toISOString() });
   const reminderMode = process.env.FAKE_CLAUDE_REMINDER_RESULT;

@@ -488,12 +488,13 @@ export function assistantReport(line: Record<string, unknown>): string | null {
 /**
  * Goal 20 14b: a result that only says the session is waiting (a short message with "still", "waiting", "running",
  * "I'll report", "when they report", "will handle ... when"), wider than isStubReport. Such a result gets one follow-up
- * turn, and a later success result replaces it in the ticket's report.
+ * turn (unless it names finished work: done, passed, fixed, committed, pushed, ...). Only a stub (isStubReport) is replaced
+ * by a later success result in the ticket's report; anything else is joined.
  */
 export function isWaitingResult(text: string): boolean {
   const trimmed = text.trim();
   if (isStubReport(trimmed)) return true;
-  return Array.from(trimmed).length <= 300
+  return Array.from(trimmed).length <= 300 && !/\b(?:done|pass(?:es|ed)?|fixed|committed|pushed|implemented|merged)\b/i.test(trimmed)
     && /\b(?:still|waiting|running|i'?ll report|i will report|when (?:they|it|those|these) (?:report|finish|complete|end)s?|will handle\b.*\bwhen)\b/i.test(trimmed);
 }
 
@@ -512,12 +513,13 @@ export function isWaitingResult(text: string): boolean {
  * Pending: the LATEST background_tasks_changed list (authoritative once seen), plus run_in_background tool uses (any
  * tool, Bash or Agent/Task) not yet linked to a task by task_started or ended (an error tool_result, a task_notification
  * or task_updated with a final status), for a version that sends no task list. Subagent lines (parent_tool_use_id set)
- * are ignored.
+ * are ignored. A turn's post_turn_summary status_category "completed" (vs "review_ready") means the turn calls itself
+ * done: its result is not held even with work still listed (a dev server or watcher that never ends).
  */
 export class BackgroundWork {
   private readonly tools = new Set<string>();
   private tasks?: Set<string>;
-  /** Goal 20 14b: the last post_turn_summary status_category (a secondary signal, only logged). */
+  /** Goal 20 14b: the current turn's post_turn_summary status_category ("completed": the turn says it is done; cleared per result). */
   lastTurnStatus: string | null = null;
 
   get size() { return this.tools.size + (this.tasks?.size ?? 0); }
@@ -528,31 +530,33 @@ export class BackgroundWork {
 
   observe(line: Record<string, unknown>) {
     const topLevel = line.parent_tool_use_id === null || line.parent_tool_use_id === undefined;
+    if (!topLevel) return;
     const parts = isObject(line.message) && Array.isArray(line.message.content) ? line.message.content.filter(isObject) : [];
-    if (line.type === "assistant" && topLevel) {
+    if (line.type === "assistant") {
       for (const part of parts) {
         if (part.type === "tool_use" && typeof part.id === "string" && isObject(part.input) && part.input.run_in_background === true) {
           this.tools.add(part.id);
         }
       }
-    } else if (line.type === "user" && topLevel) {
+    } else if (line.type === "user") {
       for (const part of parts) {
         if (part.type === "tool_result" && typeof part.tool_use_id === "string" && part.is_error === true) this.tools.delete(part.tool_use_id);
       }
     } else if (line.type === "system") {
       if (line.subtype === "background_tasks_changed" && Array.isArray(line.tasks)) {
         this.tasks = new Set(line.tasks.map(task => isObject(task) && typeof task.task_id === "string" ? task.task_id : JSON.stringify(task)));
-      } else if (line.subtype === "task_started" && typeof line.tool_use_id === "string" && typeof line.task_id === "string") {
+      } else if (line.subtype === "task_started" && line.is_backgrounded === true && typeof line.tool_use_id === "string"
+          && typeof line.task_id === "string") {
         // The task list owns it from now on; without a list yet, it is tracked by its task id.
         if (this.tools.delete(line.tool_use_id) && this.tasks === undefined) this.tasks = new Set([line.task_id]);
         else this.tasks?.add(line.task_id);
-      } else if (line.subtype === "task_notification" && BackgroundWork.ended(line.status)) {
+      } else if (line.subtype === "task_notification" && (line.status === undefined || BackgroundWork.ended(line.status))) {
         if (typeof line.tool_use_id === "string") this.tools.delete(line.tool_use_id);
         if (typeof line.task_id === "string") this.tasks?.delete(line.task_id);
       } else if (line.subtype === "task_updated" && isObject(line.patch) && BackgroundWork.ended(line.patch.status)) {
         if (typeof line.task_id === "string") this.tasks?.delete(line.task_id);
       } else if (line.subtype === "post_turn_summary" && typeof line.status_category === "string") {
-        this.lastTurnStatus = line.status_category.slice(0, 40);
+        this.lastTurnStatus = /^[\w-]{1,40}$/.test(line.status_category) ? line.status_category : "other";
       }
     }
   }
