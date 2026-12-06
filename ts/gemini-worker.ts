@@ -919,6 +919,7 @@ export class GeminiSession {
       }
     };
     let changed = false;
+    const level = selected === run.model ? null : selected.slice(run.model.length + 1);
     try {
       if (configId && this.configModelIds.has(selected)) {
         await conn.request("session/set_config_option", { sessionId, configId, value: selected }, budget);
@@ -927,21 +928,29 @@ export class GeminiSession {
         // IDs are not accepted by session/set_model. Same two options as restoreOperatorModel.
         await conn.request("session/set_config_option", { sessionId, configId, value: run.model }, budget);
         changed = true;
-        const level = selected === run.model ? null : selected.slice(run.model.length + 1);
         if (level && this.effortConfigId) {
           await conn.request("session/set_config_option", { sessionId, configId: this.effortConfigId, value: level }, budget);
+        } else if (level) {
+          const note = `${this.label} has no thinking-level option; the ticket ran on ${run.model} at its default level`;
+          log(note);
+          return { model: run.model, note, release };
         }
       } else {
         await conn.request("session/set_model", { sessionId, modelId: selected }, budget);
       }
       return { model: selected, release };
     } catch (error) {
-      const note = `${this.label} could not select ${selected} (${error instanceof Error ? error.message : "error"}); `
-        + "the ticket ran on the session's model";
+      const reason = error instanceof Error ? error.message : "error";
+      if (changed) {
+        // The model option is set; only its level was refused (or timed out).
+        const note = `${this.label} selected ${run.model} but not its ${level} level (${reason}); the ticket ran on ${run.model}`;
+        log(note);
+        return { model: run.model, note, release };
+      }
+      const note = `${this.label} could not select ${selected} (${reason}); the ticket ran on the session's model`;
       log(note);
-      // The agent refused it, so the session's model is unchanged (unless the model option was set before a refused
-      // level); after a timeout it may still apply: restore.
-      if (error instanceof AcpError && !changed) {
+      // The agent refused it, so the session's model is unchanged; after a timeout it may still apply: restore.
+      if (error instanceof AcpError) {
         if (this.ticketModelSession === sessionId) this.ticketModelSession = undefined;
         if (shared) this.clearTicketModelMarker();
         return { note };
@@ -956,10 +965,15 @@ export class GeminiSession {
     const timeout = Math.min(this.options.rpcTimeout, SHUTDOWN_GRACE_MS);
     const target = this.targetModelId(this.desired, this.desiredEffort);
     if (!target) throw new Error("no operator model is known");
-    if (this.modelConfigId && this.configModelIds.has(target)) {
-      await conn.request("session/set_config_option", { sessionId, configId: this.modelConfigId, value: target }, timeout);
-      const effort = this.desiredEffort ?? (this.desired ? null : this.cliDefaultEffort);
-      if (this.effortConfigId && effort && this.effortsOf(target).includes(effort)) {
+    // Config options (agy 1.5.24) take the model and its level separately, as applyConfig sets them: a "<model>-<level>"
+    // target that is not a config value goes back as its base model plus the level. The level is always sent (the
+    // operator's, else the first session's), since a ticket may have changed it on this session.
+    const base = this.desired ?? this.cliDefault;
+    const model = this.configModelIds.has(target) ? target : base && this.configModelIds.has(base) ? base : null;
+    if (this.modelConfigId && model) {
+      await conn.request("session/set_config_option", { sessionId, configId: this.modelConfigId, value: model }, timeout);
+      const effort = this.desiredEffort ?? this.cliDefaultEffort;
+      if (this.effortConfigId && effort && this.effortsOf(model).includes(effort)) {
         await conn.request("session/set_config_option", { sessionId, configId: this.effortConfigId, value: effort }, timeout);
       }
     } else {

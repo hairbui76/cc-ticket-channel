@@ -976,8 +976,11 @@ and effort per ticket). Production runs `b24e6d2` (Goal 20 wave B) before it.
    and the unit templates and launchers are unchanged since `b24e6d2`; they pick up the runtime at
    their next ordinary restart.
 6. **Post-check.** On the dashboard, the Tiers card shows an agy row. Assign worker1-gemini a tiny
-   tier-S ticket: its result names `gemini-4-neon` medium and the ticket shows model `gemini-4-neon`,
-   effort `medium`, source `tier`. Acknowledge it.
+   tier-S ticket that asks it to name the model and thinking level it runs on. The ticket's model
+   `gemini-4-neon`, effort `medium` and source `tier` are set by the broker at claim time, so they do
+   not prove the selection: check that the result has no `Model note:` line and that the adapter's
+   journal (`journalctl --user -u ticket-gemini@worker1-gemini`) has no "could not select" or "could
+   not restore" line for it. Acknowledge it.
 7. **Rollback.** Restore the production checkout and every `~/ctc-runtime` to `b24e6d2`, run
    `bun install --frozen-lockfile`, restart the broker and the gemini adapter while idle, restore the
    coordinator plugin to 0.16.0 and reconnect its watcher. The database stays on schema 17: the old

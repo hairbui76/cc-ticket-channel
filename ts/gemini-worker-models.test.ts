@@ -166,6 +166,22 @@ describe("gemini worker", () => {
     expect(requests("session/set_model")).toEqual([]);
   }, 30000);
 
+  test("agy with config options, --reuse-session: after a ticket's run the shared session gets the operator's model and level back as options, without a restart", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    start(30, { program: false, args: ["--reuse-session"], env: { FAKE_ACP_CONFIG_OPTIONS: "1", FAKE_ACP_CONFIG_MODEL: "gemini-4-neon" } });
+    await broker.connected();
+    await until(() => broker.modelConfigs.length >= 1, "the model report");
+    // No effort: the restore still sends the level (the first session's), since the ticket changed it.
+    broker.push({ kind: "model_config", model: "claude-opus", effort: null, request_id: "op" });
+    await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "op"), "the operator's model");
+    broker.assign(ACTOR, "rs1", "quick", { model: "gemini-4-neon", effort: "high", tier: "M", source: "tier" });
+    expect((await finished("rs1")).body.result).toBe("Done rs1 with gemini-4-neon/high");
+    broker.assign(ACTOR, "rs2", "quick");
+    expect((await finished("rs2")).body.result).toBe("Done rs2 with claude-opus/medium");
+    expect(requests("initialize").length).toBe(1);
+    expect(requests("session/set_model")).toEqual([]);
+  }, 30000);
+
   test("without session/set_model the model applies by restarting the agent with -m", async () => {
     const { broker, requests, start, finished, until } = setup();
     start(30, { env: { FAKE_ACP_NO_SET_MODEL: "1" } });
