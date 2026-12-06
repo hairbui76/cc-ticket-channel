@@ -325,8 +325,8 @@ function ciTime(value: unknown, name: string): string {
     throw ciBad(`${name} must be an ISO date-time like 2026-12-06T04:00:00.000Z`);
   }
   // A future time would pin its (branch, sha) row against every genuine later post.
-  if (Date.parse(value) > Date.now() + CI_CLOCK_SKEW_MS) throw ciBad(`${name} must not be in the future`);
-  return value as string;
+  if (Date.parse(parts[0]) > Date.now() + CI_CLOCK_SKEW_MS) throw ciBad(`${name} must not be in the future`);
+  return parts[0];
 }
 function ciCount(value: unknown, name: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw ciBad(`${name} must be an integer >= 0`);
