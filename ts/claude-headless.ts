@@ -31,7 +31,7 @@ import { isObject } from "./auth";
 import { cleanMessage } from "./codex-usage";
 import { DEFAULT_QUOTA_TTL_MINUTES, RATE_LIMIT_CLEARS_MS, type ReportedWindow } from "./gemini-usage";
 import { type TokenEvent, tokenCount } from "./token-queue";
-import { FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
+import { CI_STATUS_POLICY, FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
 
 // ---------- models (the same catalog and aliases channel.py reports for Claude Code 2.1.336) ----------
 
@@ -130,7 +130,9 @@ export function headlessArgs(spec: SessionSpec): string[] {
     ...(spec.model ? ["--model", spec.model] : []), ...(spec.effort ? ["--effort", spec.effort] : []),
     "--dangerously-skip-permissions", "--agents", agentsJson(),
     // Pass the worker policies as one argv value. spawn() takes argv without a shell.
-    "--append-system-prompt", `${TICKET_INPUT_POLICY} ${TEST_BUDGET_POLICY} ${SELF_REVIEW_POLICY} ${FILES_POLICY}`,
+    "--append-system-prompt", `${TICKET_INPUT_POLICY} ${TEST_BUDGET_POLICY} ${SELF_REVIEW_POLICY} ${FILES_POLICY}`
+      // ci_status comes with the ask relay (Goal 21 #20): only a session that has it is told about it.
+      + (spec.mcpConfig ? ` ${CI_STATUS_POLICY}` : ""),
     // Only MCP servers the launcher names: the user's own (the ticket-channel watcher among them)
     // must not start inside a worker's session. --mcp-config takes several values: a flag must follow it.
     ...(spec.mcpConfig ? ["--mcp-config", spec.mcpConfig] : []),

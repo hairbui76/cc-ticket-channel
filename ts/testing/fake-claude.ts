@@ -17,6 +17,8 @@
 //                 with "check" then check_answer for the returned question_id ("checkwait=N", default 20).
 //                 It logs a "relay" entry (the config, the relay's /proc environ, the tool results) and puts
 //                 the tool texts into its answer. The ask comes before "slow".
+//   "cistatus"    (Goal 21 #20) like "askmaster", but lists the relay's tools and calls ci_status {branch: "wip/x", sha: "a" x 40};
+//                 the answer holds the tool names and the tool's text.
 //   "progress"    (Goal 19) a finished assistant text "Progress report: <message>" before the turn goes on;
 //   "stubafter"   (Goal 19) after that report, a stub assistant text "Waiting on tests." ("slow" then waits).
 //   "background"  (Goal 20 14b) the sequence the operator saw on Claude Code 2.1.334: a Bash run_in_background tool_use,
@@ -120,6 +122,13 @@ async function askThroughRelay(text: string): Promise<string[]> {
   });
   await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-claude", version: "0" } });
   relay.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+  if (text.includes("cistatus")) {
+    const listed = await rpc("tools/list", {});
+    const called = await rpc("tools/call", { name: "ci_status", arguments: { branch: "wip/x", sha: "a".repeat(40), toolSummary: "CI" } });
+    relay.stdin!.end();
+    return [`tools: ${(listed.result?.tools ?? []).map((tool: { name: string }) => tool.name).join(",")}`,
+      `${called.result?.isError ? "error: " : ""}${String(called.result?.content?.[0]?.text ?? JSON.stringify(called.error ?? null))}`];
+  }
   let environ: string[] = [];
   try { environ = readFileSync(`/proc/${relay.pid}/environ`, "utf8").split("\0").filter(Boolean); } catch { /* gone */ }
   const wait = Number(/\bwait=(\d+)/.exec(text)?.[1] ?? 1);
@@ -164,7 +173,7 @@ async function turn(text: string) {
     parent_tool_use_id: null, timestamp: new Date().toISOString() });
   if (text.includes("progress")) say(`Progress report: ${text}`);
   if (text.includes("stubafter")) say("Waiting on tests.");
-  const told = text.includes("askmaster") ? await askThroughRelay(text) : [];
+  const told = text.includes("askmaster") || text.includes("cistatus") ? await askThroughRelay(text) : [];
   if (text.includes("grandchild")) {
     const child = spawn("sleep", ["300"], { stdio: "ignore" });
     if (process.env.FAKE_CLAUDE_GRANDCHILD) writeFileSync(process.env.FAKE_CLAUDE_GRANDCHILD, String(child.pid));

@@ -305,9 +305,9 @@ describe("claude worker: ask_master (Goal 12)", () => {
     const server = (config: string) => JSON.parse(config).mcpServers.ticket;
     expect(Object.keys(JSON.parse(askMcpConfig({ ...relay, sandbox: { enabled: true } }, bridge)).mcpServers)).toEqual(["ticket"]);
     expect(server(askMcpConfig({ ...relay, sandbox: { enabled: true } }, bridge))).toEqual({ type: "stdio", command: relay.bun,
-      args: [relay.relay], env: { TICKET_ASK_SOCKET: inside, TICKET_ASK_NONCE: bridge.nonce }, timeout: 960_000 });
+      args: [relay.relay], env: { TICKET_ASK_SOCKET: inside, TICKET_ASK_NONCE: bridge.nonce, TICKET_ASK_CI: "1" }, timeout: 960_000 });
     expect(server(askMcpConfig({ ...relay, sandbox: { enabled: false, by: "flag" } }, bridge)).env)
-      .toEqual({ TICKET_ASK_SOCKET: bridge.socketPath, TICKET_ASK_NONCE: bridge.nonce });
+      .toEqual({ TICKET_ASK_SOCKET: bridge.socketPath, TICKET_ASK_NONCE: bridge.nonce, TICKET_ASK_CI: "1" });
     // --mcp-config takes several values: the next argument is a flag, and --strict-mcp-config stays.
     const config = askMcpConfig({ ...relay, sandbox: { enabled: true } }, bridge);
     const args = headlessArgs({ sessionId: "s-1", model: null, effort: null, mcpConfig: config, extra: validateClaudeExtraArgs(["--x"]) });

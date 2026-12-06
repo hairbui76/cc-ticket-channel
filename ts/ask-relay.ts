@@ -25,7 +25,19 @@ export const TOOLS = [
       properties: { question_id: { type: ["string", "integer"] }, wait_seconds: WAIT } } },
 ];
 
+/**
+ * Goal 21 #20: CI results for the worker's own branch, read-only. Listed only when the relay runs with TICKET_ASK_CI=1
+ * (the Claude worker's mcp-config); TOOLS (also the Codex App Server's dynamic tools) stays as it is. The bridge's worker
+ * asks the broker with its own token: the session never holds one.
+ */
+export const CI_STATUS_TOOL = { name: "ci_status",
+  description: "Read-only: the newest CI run of a wip/ branch, or the run of one commit on it (status, pass/fail counts, failing tests).",
+  inputSchema: { type: "object", additionalProperties: false, required: ["branch"],
+    properties: { branch: { type: "string", minLength: 1, maxLength: 200, pattern: "^wip/[A-Za-z0-9._/-]+$" },
+      sha: { type: "string", pattern: "^[0-9a-fA-F]{40}$", description: "The full 40-character commit; omit for the branch's newest run." } } } };
+
 type Bridge = { socket: string; nonce: string };
+type RelayOptions = { ci?: boolean };
 // No structuredContent (and no outputSchema): Claude Code shows the model a result's structuredContent instead of its
 // text when both are present, so the agent would see only {question_id, answered} and not master's answer.
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
@@ -65,6 +77,17 @@ async function callTool(bridge: Bridge | null, name: string, args: Record<string
   const error = (text: string): ToolResult => ({ content: [{ type: "text", text }], isError: true });
   if (!bridge) return error("ask_master is not available in this session (no ask bridge is configured).");
   // Only the known arguments are forwarded; any other is ignored, not refused (agy adds toolSummary to every call).
+  if (name === "ci_status") {
+    const request: Record<string, unknown> = { op: "ci", branch: args.branch };
+    if (args.sha !== undefined) request.sha = args.sha;
+    try {
+      const response = await callBridge(bridge, request);
+      if (response.ok !== true) return error(typeof response.error === "string" ? response.error : "the ask bridge refused the call");
+      return { content: [{ type: "text", text: String(response.text) }] };
+    } catch (e) {
+      return error((e as Error).message);
+    }
+  }
   const request: Record<string, unknown> = name === "ask_master"
     ? { op: "ask", question: args.question }
     : { op: "check", question_id: args.question_id };
@@ -82,7 +105,7 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** Handle one JSON-RPC message; returns the response, or null for a notification or a client response. */
-export async function handleMessage(bridge: Bridge | null, message: unknown): Promise<unknown | null> {
+export async function handleMessage(bridge: Bridge | null, message: unknown, options: RelayOptions = {}): Promise<unknown | null> {
   const error = (id: unknown, code: number, text: string) => ({ jsonrpc: "2.0", id, error: { code, message: text } });
   if (!isObject(message) || message.jsonrpc !== "2.0") return error(null, -32600, "Invalid request");
   if (typeof message.method !== "string" || message.id === undefined) return null;
@@ -102,10 +125,10 @@ export async function handleMessage(bridge: Bridge | null, message: unknown): Pr
     case "ping":
       return result({});
     case "tools/list":
-      return result({ tools: TOOLS });
+      return result({ tools: options.ci ? [...TOOLS, CI_STATUS_TOOL] : TOOLS });
     case "tools/call": {
       const name = params.name;
-      if (name !== "ask_master" && name !== "check_answer") return error(id, -32602, "Unknown tool");
+      if (name !== "ask_master" && name !== "check_answer" && !(options.ci && name === "ci_status")) return error(id, -32602, "Unknown tool");
       const args = params.arguments === undefined ? {} : params.arguments;
       if (!isObject(args)) return error(id, -32602, "arguments must be an object");
       return result(await callTool(bridge, name, args));
@@ -119,6 +142,7 @@ export async function handleMessage(bridge: Bridge | null, message: unknown): Pr
 export async function main(env: Record<string, string | undefined> = process.env): Promise<void> {
   const bridge = env.TICKET_ASK_SOCKET && env.TICKET_ASK_NONCE
     ? { socket: env.TICKET_ASK_SOCKET, nonce: env.TICKET_ASK_NONCE } : null;
+  const options: RelayOptions = { ci: env.TICKET_ASK_CI === "1" };
   const write = (value: unknown) => process.stdout.write(JSON.stringify(value) + "\n");
   const pending = new Set<Promise<void>>();
   let buffer = "";
@@ -134,7 +158,7 @@ export async function main(env: Record<string, string | undefined> = process.env
       try { message = JSON.parse(line); }
       catch { write({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); continue; }
       // Calls run concurrently, so a ping is answered while ask_master waits.
-      const task = handleMessage(bridge, message)
+      const task = handleMessage(bridge, message, options)
         .then(response => { if (response !== null) write(response); },
           () => { if (isObject(message)) write({ jsonrpc: "2.0", id: message.id ?? null, error: { code: -32603, message: "Internal error" } }); })
         .finally(() => pending.delete(task));
