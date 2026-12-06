@@ -402,10 +402,14 @@ async function main() {
   // Results.
   const total: Counts = { pass: 0, skip: 0, fail: 0, todo: 0, tests: 0 };
   const failures: string[] = [];
+  // For the TEST_FULL_SUMMARY line: failing tests as "shard: name", and every other problem line.
+  const failing: string[] = [];
+  const problems: string[] = [];
+  const problem = (line: string) => { failures.push(line); problems.push(line); };
   const measured: Record<string, number> = {};
   log("\nshard   files   pass  skip  fail  todo   wall    status");
   for (const shard of everything()) {
-    if (!shard.child && !shard.wall) { failures.push(`${shard.name}: not run (interrupted)`); continue; }
+    if (!shard.child && !shard.wall) { problem(`${shard.name}: not run (interrupted)`); continue; }
     const { counts, failed, summary } = parseOutput(shard.output);
     let ran: Record<string, number> = {};
     try { ran = parseJunit(readFileSync(shard.junit, "utf8")); } catch { /* crashed before the report */ }
@@ -420,14 +424,14 @@ async function main() {
     for (const key of Object.keys(total) as (keyof Counts)[]) total[key] += counts[key];
     log(`${shard.name.padEnd(7)} ${String(shard.files.length).padStart(5)} ${String(counts.pass).padStart(6)} ${String(counts.skip).padStart(5)} `
       + `${String(counts.fail).padStart(5)} ${String(counts.todo).padStart(5)} ${seconds(shard.wall).padStart(7)}    ${status}`);
-    for (const name of failed) failures.push(`${shard.name}: (fail) ${name}`);
+    for (const name of failed) { failures.push(`${shard.name}: (fail) ${name}`); failing.push(`${shard.name}: ${name}`); }
     if (status !== "ok") {
       if (quiet) {
         console.error(`${shard.name}: ${status} (${shard.files.map(file => JSON.stringify(file)).join(", ")})`);
         console.error(shard.output.trimEnd());
       }
-      if (!failed.length) failures.push(`${shard.name}: ${status}; see ${shard.log}`);
-      if (missing.length && status !== "FAILED (exit 1)") failures.push(`${shard.name}: no report for ${missing.join(", ")}`);
+      if (!failed.length) problem(`${shard.name}: ${status}; see ${shard.log}`);
+      if (missing.length && status !== "FAILED (exit 1)") problem(`${shard.name}: no report for ${missing.join(", ")}`);
     }
     // Scratch dirs of a passing shard go; a failing shard's stay for a look.
     if (status === "ok") rmSync(join(shard.dir, "tmp"), { recursive: true, force: true });
@@ -436,6 +440,8 @@ async function main() {
     + `${String(total.fail).padStart(5)} ${String(total.todo).padStart(5)} ${seconds(totalWall).padStart(7)}`
     + (isolated.length ? `    (shards ${seconds(shardWall)})` : ""));
   log(`Ran ${total.tests} tests across ${files.length} files in ${seconds(totalWall)} with ${shards.length} shards.`);
+  // One machine-readable line for CI (not in --quiet mode, whose stdout is the counts JSON alone).
+  log("TEST_FULL_SUMMARY " + JSON.stringify({ pass: total.pass, fail: total.fail, skip: total.skip, todo: total.todo, failing, problems }));
 
   if (values.record && !interrupted) {
     const next = { ...readDurations(), ...measured };
