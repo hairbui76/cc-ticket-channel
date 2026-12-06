@@ -61,9 +61,11 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.17.0 for this release).
+**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.17.1 for this release).
 
 **Changes in 0.17.0.** Tiers and per-ticket models now cover agy (Antigravity) workers: the tier mapping has an agy row (S gemini-4-neon medium, M high, L xhigh), `assign_task` takes an explicit agy model and effort from the allow-list (gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, claude-opus-5-5, claude-sonnet-5-5; xhigh only for gemini-4-*), and `set_worker_model` allows gemini-4-neon medium or high and claude-sonnet-5-5 high on an agy worker.
+
+**Changes in 0.17.1.** The worker files policy now allows read and write of the worker's own Claude auto-memory under its CLAUDE_CONFIG_DIR; the ticket and master's guidance always win over memory, memory never holds secrets, and token files, other actors' directories, ~/.claude and the rest of ~/.ticket-channel stay forbidden.
 
 **Changes in 0.16.0.** The coordinator can plan a whole goal in one `execute`: `assign_task` takes `depends_on` (a ticket stays blocked until its dependencies are done; a failed or cancelled one cancels its dependents). The new `ci_status` tool reads the CI result of a wip branch. Workers wait for their background tasks before the final report.
 
