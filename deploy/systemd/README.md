@@ -1136,8 +1136,9 @@ migration** (the schema stays at 17), **no plugin change** (it stays at 0.17.1) 
 6. **No plugin update, no ticket-ci reinstall.** CI takes the tests from the commit under test.
 7. **Post-check.**
    - Each restarted Claude adapter logs `Claude sandbox: bwrap` and reports `sandbox: on` (no
-     `WITHOUT the sandbox` line, no exit 5). While a ticket runs, `ps -o pid,args --ppid <adapter pid>`
-     shows the session root as `bwrap ...` (setpriv exec'd it in place).
+     `WITHOUT the sandbox` line, no exit 5). While a ticket runs,
+     `systemd-cgls --user-unit ticket-claude-worker@<actor>` shows the session root as `bwrap ...`
+     below `bun ts/claude-worker.ts` (setpriv exec'd it in place, so no `setpriv` process remains).
    - Assign a Claude worker a tiny ticket; it finishes `done`. Optionally stop a second one early from
      the dashboard: it is reported failed (stopped by operator) and no process of its sandbox stays
      behind (`pgrep -f -- '--unshare-pid'` lists only other running sessions).
@@ -1216,14 +1217,17 @@ runs **outside** the sandbox (at a login, in a unit, in another agent's git):
   (`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`) is in its environment, because claude needs it.
 - **Namespaces:** own PID (a fresh `/proc`: the worker and its environment are out of sight), IPC,
   UTS and cgroup; fresh `/dev`, empty `/tmp`, `/var/tmp`, `/dev/shm` and `/run/user` (no D-Bus or
-  systemd user socket). The session dies with the worker (`--die-with-parent`).
-- **Spawn:** each session is `bwrap <args> -- claude -p ...` (`sandboxArgs()` then the usual
+  systemd user socket). The session dies with the worker (`--die-with-parent`, and from Goal 24
+  setpriv's `--pdeathsig KILL`, which already holds during bwrap's setup).
+- **Spawn:** each session is `setpriv --pdeathsig KILL -- bwrap <args> -- claude -p ...` (`sandboxArgs()`,
+  setpriv execs bwrap in place, then the usual
   `headlessArgs()`), with the allow-listed environment below plus the session tag
   `CLAUDE_WORKER_SESSION_TAG` (never read back from `/proc`). On a stop or timeout the worker sends
-  SIGTERM to the session's processes but **not** to the two `bwrap` processes (`ts/proc-tree.ts`): a
-  TERM to bwrap would kill the whole sandbox at once and skip the session's grace. When the session
-  exits, bwrap and every leftover in its pid namespace go with it; after the grace, the SIGKILL sweep
-  also kills bwrap.
+  SIGTERM to the session's processes but **not** to the two `bwrap` processes (`ts/proc-tree.ts`; the
+  wrapper root is exempt by its launch, also while it is still named `setpriv`): a TERM to bwrap would
+  kill the whole sandbox at once and skip the session's grace. When the session exits, bwrap and every
+  leftover in its pid namespace go with it; after the grace, the final sweep stops the root (SIGSTOP),
+  so it clones nothing more, and the SIGKILL sweep kills it with everything below it.
 - **Environment:** an allow-list: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TZ`,
   `TERM`, `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, the proxy variables,
   `NODE_EXTRA_CA_CERTS`, plus `CLAUDE_CONFIG_DIR`, `TMPDIR=/tmp`, `DISABLE_AUTOUPDATER=1` and the git
