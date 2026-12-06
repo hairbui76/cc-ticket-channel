@@ -79,8 +79,18 @@ export function checkTicketRequest(worker: string, pinKind: string | null, reque
     target = resolveAlias(model, report.models);
     if (target === null || !report.models.some(entry => entry.id === target)) throw new RequestError(400, `unknown model: ${model}`);
   } else if (kind && tier) {
-    const tierModel = resolveAlias(mapping[kind][tier].model, report.models);
-    if (tierModel !== null && report.models.some(entry => entry.id === tierModel)) target = tierModel;
+    // The effort applies to the model the claim would run: the tier's. When the report does not
+    // list it, the claim still runs it (resolveRun), so only the kind's rules apply, not the
+    // current model's efforts.
+    const tierModel = mapping[kind][tier].model;
+    const resolved = resolveAlias(tierModel, report.models);
+    if (resolved !== null && report.models.some(entry => entry.id === resolved)) target = resolved;
+    else {
+      if (effort !== null && !effortFits(kind, effort, tierModel)) {
+        throw new RequestError(400, `${worker}: tier ${tier}'s model ${tierModel} has no ${effort} effort`);
+      }
+      return;
+    }
   }
   checkDesired({ model: target, effort }, report);
 }
@@ -130,6 +140,14 @@ export function resolveRun(pinKind: string | null, stored: { tier: string | null
     if (dropped) reqModel = null;
   }
   const result = effective({ tier, reqModel, reqEffort: stored.req_effort }, kind, mapping, report);
+  // The database takes any model id for an agy tier: one outside AGY_MODELS is dropped (logged) and
+  // the worker runs its current model.
+  if (kind === "agy" && result.sources.model === "tier" && !isAgyModel(result.model)) {
+    const reason = `tier ${tier}'s model ${result.model} is not an agy model`;
+    dropped = dropped ? { model: dropped.model, reason: `${dropped.reason}; ${reason}` } : { model: result.model ?? "", reason };
+    result.model = null;
+    result.sources.model = "default";
+  }
   // The model the effort applies to: the chosen one, else the one the worker runs now.
   const target = result.model ?? report?.current.model ?? null;
   const offered = target === null ? undefined : report?.models.find(entry => entry.id === target);
@@ -188,9 +206,9 @@ export function parseTierBody(body: unknown): TierMapping {
   }
 }
 
-/** Replace every model_tiers row (inside the caller's transaction). */
-export async function writeTierMapping(db: Db, mapping: TierMapping): Promise<void> {
-  const rows = (Object.keys(mapping) as Kind[]).flatMap(kind => TIERS.map(tier => ({ kind, tier, ...mapping[kind][tier] })));
+/** Replace the model_tiers rows of `kinds` (default: all; inside the caller's transaction). */
+export async function writeTierMapping(db: Db, mapping: TierMapping, kinds = Object.keys(mapping) as Kind[]): Promise<void> {
+  const rows = kinds.flatMap(kind => TIERS.map(tier => ({ kind, tier, ...mapping[kind][tier] })));
   await db.unsafe(`INSERT INTO model_tiers(kind,tier,model,effort,updated_at)
     SELECT kind, tier, model, effort, now() FROM jsonb_to_recordset($1::text::jsonb) AS x(kind text, tier text, model text, effort text)
     ON CONFLICT (kind, tier) DO UPDATE SET model=EXCLUDED.model, effort=EXCLUDED.effort, updated_at=EXCLUDED.updated_at`,
