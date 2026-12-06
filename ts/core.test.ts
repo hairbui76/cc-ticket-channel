@@ -971,45 +971,68 @@ describe("g11 hardening", () => {
   // the other's first operation has run or queued, then take the second row.
   for (const [label, coordinatorFirst] of [["Y then X against X then Y", "y"], ["X then Y against Y then X", "x"]] as const) {
     test(`item 1: a coordinator retry batch (${label}) and a worker claim batch in the opposite order do not deadlock`, async () => {
-      const broker = new Broker(sql, auth);
-      const x = fresh("g11x"), y = fresh("g11y");
-      for (const id of [x, y]) await broker.dispatch({ actor: "A" }, "assign_task", { id, worker: "E", body: id, force: true });
-      const [first, second] = coordinatorFirst === "y" ? [y, x] : [x, y];
-      const operate = broker.operate.bind(broker);
-      const started = new Set<unknown>();
-      const proceed = Promise.withResolvers<void>();
-      broker.operate = async (...args: Parameters<Broker["operate"]>) => {
-        const result = await operate(...args);
-        if (!started.has(args[0])) {
-          started.add(args[0]);
-          await proceed.promise;
-        }
-        return result;
-      };
-      const retry = (id: string) => `ticket.call("assign_task", {id: "${id}", worker: "E", body: "${id}"})`;
-      const coordinator = broker.dispatch({ actor: "A" }, "execute", { code: `${retry(first)}; ${retry(second)}` })
-        .then(() => "ok", error => error);
-      let worker;
+      // The Code Mode budgets are wall-clock (cpuMs is wall minus database waits) and the
+      // coordinator's script sits at the barrier: lift them so load cannot fail the batch. A real
+      // deadlock still fails the test through Postgres' detector (40P01, a queue retry).
+      const { cpuMs, wallMs } = LIMITS;
+      LIMITS.cpuMs = LIMITS.wallMs = 600_000;
       try {
-        await until(() => started.size === 1, "the coordinator's first retry ran");
-        worker = broker.dispatch({ actor: "E" }, "execute", { code:
-          `ticket.call("claim_task", {id: "${second}"}); ticket.call("claim_task", {id: "${first}"})` })
+        const broker = new Broker(sql, auth);
+        const x = fresh("g11x"), y = fresh("g11y");
+        for (const id of [x, y]) await broker.dispatch({ actor: "A" }, "assign_task", { id, worker: "E", body: id, force: true });
+        const [first, second] = coordinatorFirst === "y" ? [y, x] : [x, y];
+        const operate = broker.operate.bind(broker);
+        const started = new Set<unknown>();
+        const proceed = Promise.withResolvers<void>();
+        // Readiness signals, not wall-clock polls: a loaded machine may take any time to get here.
+        const coordinatorRan = Promise.withResolvers<void>();
+        const workerStartedOrQueued = Promise.withResolvers<void>();
+        broker.operate = async (...args: Parameters<Broker["operate"]>) => {
+          const result = await operate(...args);
+          if (!started.has(args[0])) {
+            started.add(args[0]);
+            if (started.size === 1) coordinatorRan.resolve();
+            if (started.size === 2) workerStartedOrQueued.resolve();
+            await proceed.promise;
+          }
+          return result;
+        };
+        const run = broker.queue.run.bind(broker.queue);
+        broker.queue.run = ((...args: Parameters<typeof run>) => {
+          const job = run(...args);
+          if (started.size > 0 && broker.queue.depth > 0) workerStartedOrQueued.resolve();
+          return job;
+        }) as typeof run;
+        const retry = (id: string) => `ticket.call("assign_task", {id: "${id}", worker: "E", body: "${id}"})`;
+        const coordinator = broker.dispatch({ actor: "A" }, "execute", { code: `${retry(first)}; ${retry(second)}` })
           .then(() => "ok", error => error);
-        await until(() => started.size === 2 || broker.queue.depth > 0, "the worker batch to start or queue");
+        let worker;
+        try {
+          // A batch that ends before its signal fails here at once (and restores LIMITS), not at the test timeout.
+          const early = (what: string) => (outcome: unknown) => { throw new Error(`${what} ended before the barrier: ${String((outcome as any)?.message ?? outcome)}`); };
+          await Promise.race([coordinatorRan.promise, coordinator.then(early("the coordinator batch"))]);
+          worker = broker.dispatch({ actor: "E" }, "execute", { code:
+            `ticket.call("claim_task", {id: "${second}"}); ticket.call("claim_task", {id: "${first}"})` })
+            .then(() => "ok", error => error);
+          await Promise.race([workerStartedOrQueued.promise, worker.then(early("the worker batch"))]);
+        } finally {
+          proceed.resolve();
+        }
+        const outcomes = await Promise.all([coordinator, worker]);
+        for (const outcome of outcomes) expect(String(outcome?.message ?? outcome)).not.toContain("deadlock");
+        expect(outcomes).toEqual(["ok", "ok"]);
+        // One writer: the batches ran one after the other, so no 40P01 and no retry.
+        expect(broker.queue.stats().retries).toBe(0);
+        expect(broker.queue.stats().labels.codemode_batch.count).toBe(2);
+        expect((await sql`SELECT status FROM tickets WHERE id IN (${x}, ${y})`).map((r: any) => r.status)).toEqual(["running", "running"]);
+        broker.operate = operate;
+        broker.queue.run = run;
+        for (const id of [x, y]) await broker.dispatch({ actor: "E" }, "finish_task", { id, status: "done", result: "ok" });
+        for (const id of [x, y]) await broker.dispatch({ actor: "A" }, "ack_result", { id });
       } finally {
-        proceed.resolve();
+        Object.assign(LIMITS, { cpuMs, wallMs });
       }
-      const outcomes = await Promise.all([coordinator, worker]);
-      for (const outcome of outcomes) expect(String(outcome?.message ?? outcome)).not.toContain("deadlock");
-      expect(outcomes).toEqual(["ok", "ok"]);
-      // One writer: the batches ran one after the other, so no 40P01 and no retry.
-      expect(broker.queue.stats().retries).toBe(0);
-      expect(broker.queue.stats().labels.codemode_batch.count).toBe(2);
-      expect((await sql`SELECT status FROM tickets WHERE id IN (${x}, ${y})`).map((r: any) => r.status)).toEqual(["running", "running"]);
-      broker.operate = operate;
-      for (const id of [x, y]) await broker.dispatch({ actor: "E" }, "finish_task", { id, status: "done", result: "ok" });
-      for (const id of [x, y]) await broker.dispatch({ actor: "A" }, "ack_result", { id });
-    }, 15000);
+    }, 60_000);
   }
 
   test("item 1: a session release (it fails the worker's running tickets) waits for a coordinator batch instead of deadlocking", async () => {
