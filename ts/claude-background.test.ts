@@ -54,10 +54,16 @@ describe("Claude worker: background work and waiting-style results", () => {
     expect(logged.filter(entry => entry.event === "received").map(entry => entry.text)).toEqual(["background"]);
   }, 30000);
 
-  test("(b) a waiting-style result without background work gets exactly one follow-up turn; its answer replaces the stub", async () => {
+  test("(b) a waiting-style result without background work gets exactly one follow-up turn; its answer is joined to it", async () => {
     const { finished, logged } = await run("stub", "stubonce");
-    expect(finished).toMatchObject({ status: "done", result: "Full report: tests pass." });
+    expect(finished).toMatchObject({ status: "done", result: "Still waiting for the tests.\n\n---\n\nFull report: tests pass." });
     expect(logged.filter(entry => entry.event === "received").map(entry => entry.text)).toEqual(["stubonce", BACKGROUND_FOLLOW_UP]);
+  }, 30000);
+
+  test("(d) a waiting-style text on a turn whose status is completed gets no follow-up and completes at once", async () => {
+    const { finished, logged } = await run("done-turn", "stubonce summarycompleted");
+    expect(finished).toMatchObject({ status: "done", result: "Still waiting for the tests." });
+    expect(logged.filter(entry => entry.event === "received").map(entry => entry.text)).toEqual(["stubonce summarycompleted"]);
   }, 30000);
 
   test("(c) a plain single-result ticket is unchanged: no follow-up, stdin closed after the result", async () => {

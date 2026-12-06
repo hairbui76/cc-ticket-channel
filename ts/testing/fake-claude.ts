@@ -218,13 +218,15 @@ async function turn(text: string) {
     : stubbed ? "Still waiting for the tests." : wasStubbed ? "Full report: tests pass." : [`Done: ${text}`, ...told].join("\n");
   out({ type: "assistant", message: { id, model, role: "assistant", stop_reason: "end_turn", type: "message", usage: usage(100, 20 * turns),
     content: [{ type: "text", text: answer }] }, parent_tool_use_id: null, timestamp: new Date().toISOString() });
+  // post_turn_summary comes BEFORE the turn's result, as observed ("summarycompleted": a turn that calls itself done).
+  if (background || text.includes("summarycompleted")) out({ type: "system", subtype: "post_turn_summary",
+    status_category: text.includes("summarycompleted") ? "completed" : "review_ready" });
   const reminderMode = process.env.FAKE_CLAUDE_REMINDER_RESULT;
   const reminder = reminderMode === "1" || reminderMode === "error";
   out({ type: "result", subtype: "success", is_error: text.includes("fail"), result: answer, api_error: null,
     total_cost_usd: text.includes("cost") ? 0.25 * turns : 0, usage: usage(100, 20), modelUsage, stop_reason: "end_turn",
     terminal_reason: "completed", ...base, queued_turn_count: base.queued_turn_count + Number(reminder) });
   if (background) {
-    out({ type: "system", subtype: "post_turn_summary", status_category: "review_ready" });
     queue = queue.then(() => new Promise<void>(resolve => setTimeout(resolve, Number(process.env.FAKE_CLAUDE_BACKGROUND_MS ?? 300)))).then(() => {
       if (closed) return;
       const task = `bg${turns}`;

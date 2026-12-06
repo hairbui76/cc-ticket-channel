@@ -136,6 +136,8 @@ export const SOFT_TIMEOUT_WARNING = "MASTER: time is almost up (about 5 minutes 
 /** Goal 20 14b: the one automatic follow-up turn after a result that only says the session is waiting. */
 /** Goal 20 14b: how long a held result waits for a turn after its background work ended. */
 const BACKGROUND_IDLE_MS = 30_000;
+/** Goal 20 14b-b: how long the one follow-up turn may stay unanswered before the ticket completes on the held result. */
+const BACKGROUND_FOLLOWUP_MS = 120_000;
 export const BACKGROUND_FOLLOW_UP = "Wait for your background tasks to finish, then send the full report as your final message.";
 
 /**
@@ -732,7 +734,7 @@ export class Worker {
     //  - HOLD: a success result with nothing queued is held (stdin stays open, held = its index) while background work is
     //    pending (process.background) and the turn did not call itself "completed" (post_turn_summary), or after a
     //    waiting-style result (isWaitingResult), which gets ONE follow-up turn (BACKGROUND_FOLLOW_UP) per ticket.
-    //  - RELEASE: the next success replaces a held stub (isStubReport; process.replaced) or is joined after a held report;
+    //  - RELEASE: the next success is joined after the held result (never replaces it: held text is the floor);
     //    an error after a hold finishes on the held result; the wait ends at the soft-warning time (wait.over,
     //    endBackgroundWait) or 30 s after the work ended with no new turn (completeHeld).
     //  - LATE: a success Claude Code writes after its input closed replaces a final stub, or joins a cut-off hold.
@@ -765,7 +767,6 @@ export class Worker {
       process.idleTimer = undefined;
       if (!process.stopRequested && process.warnTurns === undefined) {
         if (process.held !== undefined && index > process.held && !result.isError) {
-          if (isStubReport(process.results[process.held]!.text)) process.replaced.add(process.held);
           process.held = undefined;
         } else if (process.held !== undefined && index > process.held && queued <= 0 && process.accepting) {
           // An error after a hold (the notification's or the follow-up's turn): the ticket ends on the held result.
@@ -777,8 +778,7 @@ export class Worker {
           return;
         } else if (!result.isError && process.completed && process.finalCount === index && index > 0
             && (process.cutHeld || isStubReport(process.results[index - 1]!.text))) {
-          // A turn Claude Code ran after its input closed (a task notification): it replaces a final stub or joins a cut hold.
-          if (isStubReport(process.results[index - 1]!.text)) process.replaced.add(index - 1);
+          // A turn Claude Code ran after its input closed (a task notification): it is joined to a final stub or a cut hold.
           process.finalCount = index + 1;
           report(`Ticket ${id}: a result after the session's input closed is part of its report`);
         }
@@ -797,10 +797,15 @@ export class Worker {
             + ` (turn status ${turnStatus ?? "unknown"}); waiting for them`);
           return;
         }
-        if (!wait.followedUp && isWaitingResult(result.text)) {
+        if (!wait.followedUp && turnStatus !== "completed" && isWaitingResult(result.text)) {
           wait.followedUp = true;
           if (process.send(BACKGROUND_FOLLOW_UP)) {
             process.held = index;
+            // A silent follow-up (no turn starts, nothing pending): complete on the held text after BACKGROUND_FOLLOWUP_MS.
+            process.idleTimer = setTimeout(() => {
+              process.idleTimer = undefined;
+              if (process.held !== undefined && !process.turnRunning) this.completeHeld(id, process, "the follow-up got no answer");
+            }, BACKGROUND_FOLLOWUP_MS);
             report(`Ticket ${id}: the result only says the session is waiting; sent one follow-up turn`);
             return;
           }
@@ -946,9 +951,7 @@ export class Worker {
     this.job = undefined;
     const interruptionResults = () => failedResume ? [...failedResume.results, ...process.results] : process.results;
     // Goal 19: once the ticket's final success result is in, later results (the warning's turn, cancellation) never count.
-    // Goal 20 14b: a stub that a later success result replaced is left out.
-    const ownResults = (process.finalCount !== undefined ? process.results.slice(0, process.finalCount) : process.results)
-      .filter((_, index) => !process.replaced.has(index));
+    const ownResults = process.finalCount !== undefined ? process.results.slice(0, process.finalCount) : process.results;
     const last = ownResults.at(-1);
     // What really ran: the init line's model (else the one it was given) and the effort it was given.
     const ran = { model: process.initModel ?? spec.model, effort: spec.effort };
@@ -1075,16 +1078,14 @@ export class Worker {
   private endBackgroundWait(job: Job): boolean {
     const process = job.process;
     if (this.job !== job || !process || process.held === undefined || process.completed || job.stop || job.timedOut) return false;
-    if (process.turnRunning) {
-      report(`Ticket ${job.id}: the deadline margin is reached while a turn after the held result runs; its result completes the ticket`);
-      return true;
-    }
-    this.completeHeld(job.id, process, "the deadline margin is reached");
+    // The held (first success) result is the floor: at the deadline the ticket is done on it. A turn still running keeps
+    // stdin open, so its result can still be joined (the late-result path); a stall ends at the hard timeout as done.
+    this.completeHeld(job.id, process, "the deadline margin is reached", process.turnRunning);
     return true;
   }
 
   /** Goal 20 14b: complete a held ticket on its held result and close the session's input. */
-  private completeHeld(id: string, process: ClaudeSession, why: string) {
+  private completeHeld(id: string, process: ClaudeSession, why: string, keepOpen = false) {
     if (process.held === undefined || process.completed || !process.accepting || process.stopRequested) return;
     const held = process.held;
     process.held = undefined;
@@ -1095,7 +1096,7 @@ export class Worker {
     process.finalCount = held + 1;
     report(`Ticket ${id}: stopped waiting (${why}); completing with result ${held + 1}`
       + ` (${process.background.size} background task(s) still pending)`);
-    process.endInput();
+    if (!keepOpen) process.endInput();
   }
 
   private dropChat(why: string) {

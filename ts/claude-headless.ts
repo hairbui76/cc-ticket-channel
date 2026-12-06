@@ -488,8 +488,8 @@ export function assistantReport(line: Record<string, unknown>): string | null {
 /**
  * Goal 20 14b: a result that only says the session is waiting (a short message with "still", "waiting", "running",
  * "I'll report", "when they report", "will handle ... when"), wider than isStubReport. Such a result gets one follow-up
- * turn (unless it names finished work: done, passed, fixed, committed, pushed, ...). Only a stub (isStubReport) is replaced
- * by a later success result in the ticket's report; anything else is joined.
+ * turn (unless it names finished work: done, passed, fixed, committed, pushed, ...). A later success result is
+ * always joined to the held one in the ticket's report.
  */
 export function isWaitingResult(text: string): boolean {
   const trimmed = text.trim();
@@ -588,8 +588,6 @@ export class ClaudeProcess {
   finalCount?: number;
   /** Goal 20 14b: background work started and not yet seen to end. */
   readonly background = new BackgroundWork();
-  /** Goal 20 14b: indexes of stub results a later success result replaced (left out of the ticket's report). */
-  readonly replaced = new Set<number>();
   /** User messages sent so far, and the count when the soft warning was sent (its turn's result is the next one). */
   userMessages = 0;
   warnTurns?: number;
