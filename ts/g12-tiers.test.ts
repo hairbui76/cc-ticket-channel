@@ -190,6 +190,7 @@ describe("agy workers (gemini pin, Goal 18)", () => {
       [{ model: "gpt-5.5-sol", effort: "high" }, "model gpt-5.5-sol is not allowed"],
       [{ model: "claude-opus-5-5", effort: "xhigh" }, "claude-opus-5-5 has no xhigh effort"],
       [{ tier: "L", model: "gemini-4-neon", effort: "max" }, "unknown effort for agy: max"],
+      [{ effort: "xhigh", model: "claude-sonnet-5-5" }, "claude-sonnet-5-5 has no xhigh effort"],
       // Listed for agy, but H's report does not list it.
       [{ model: "gemini-4-hydrogen" }, "unknown model: gemini-4-hydrogen"],
     ] as [Record<string, unknown>, string][]) {

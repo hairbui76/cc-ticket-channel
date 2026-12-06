@@ -416,7 +416,7 @@ export function createTiersUI(ctx) {
 
   // ---------------------------------------------------------------- New ticket / Assign
 
-  const kindOf = id => workerKind(ctx.kindOf(id), ctx.sessionOf(id));
+  const kindOf = id => workerKind(ctx.kindOf(id), ctx.sessionOf?.(id) ?? null);
 
   function fillAdvanced(keep = {}) {
     const worker = $("ticket-assignee").value;
@@ -480,7 +480,7 @@ export function createTiersUI(ctx) {
 
   function renderGrid(current) {
     const rows = ctx.modelRows();
-    const rowKind = row => workerKind(ctx.kindOf(row?.actor), ctx.sessionOf(row?.actor));
+    const rowKind = row => workerKind(ctx.kindOf(row?.actor), ctx.sessionOf?.(row?.actor) ?? null);
     const head = [h("span", { class: "tier-grid-corner", "aria-hidden": "true" }),
       ...TIERS.map(tier => h("span", { class: "tier-grid-head", id: `tier-head-${tier}`, text: `${tier} · ${TIER_NAMES[tier]}` }))];
     const body = KINDS.flatMap(kind => [

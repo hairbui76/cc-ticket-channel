@@ -68,7 +68,9 @@ export function checkTicketRequest(worker: string, pinKind: string | null, reque
     if (model !== null && !isAgyModel(model)) {
       throw new RequestError(400, `${worker} is an agy worker: model ${model} is not allowed (allowed: ${AGY_LIST})`);
     }
-    const effortModel = model ?? (tier ? mapping.agy[tier].model : report?.current.model ?? null);
+    // An agy tier model outside AGY_MODELS is dropped at claim (resolveRun): the current model then.
+    const tierModel = tier && isAgyModel(mapping.agy[tier].model) ? mapping.agy[tier].model : null;
+    const effortModel = model ?? tierModel ?? report?.current.model ?? null;
     if (effort !== null && !effortFits("agy", effort, effortModel)) {
       throw new RequestError(400, `${worker} is an agy worker: ${effortModel ?? "an unknown model"} has no ${effort} effort (allowed: ${AGY_LIST})`);
     }
@@ -78,7 +80,7 @@ export function checkTicketRequest(worker: string, pinKind: string | null, reque
   if (model !== null) {
     target = resolveAlias(model, report.models);
     if (target === null || !report.models.some(entry => entry.id === target)) throw new RequestError(400, `unknown model: ${model}`);
-  } else if (kind && tier) {
+  } else if (kind && tier && (kind !== "agy" || isAgyModel(mapping.agy[tier].model))) {
     // The effort applies to the model the claim would run: the tier's. When the report does not
     // list it, the claim still runs it (resolveRun), so only the kind's rules apply, not the
     // current model's efforts.
