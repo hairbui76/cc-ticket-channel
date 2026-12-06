@@ -1,8 +1,23 @@
-/** Owner rule R2 (self-review): the worker guidance of /mcp and channel.py, and the prompt of the headless adapters. */
+/** Owner rules R12–R14 for worker guidance. Keep in sync with channel.py. */
+export const TEST_BUDGET_POLICY = "Tests are the exception: prove a change by running it (CLI, script, smoke). Commit a new test only where a silent "
+  + "regression is costly (security boundaries such as sandbox, containment, escaping and auth/tokens; persistence such "
+  + "as migrations and data loss; concurrency invariants such as the write queue, leases and pins; wire formats such as "
+  + "MCP, channel, ACP and App Server), calling real code with minimal mocks and hardcoded expectations, so it fails if "
+  + "the fix is reverted; one invariant beats many examples. Never test UI copy, constants, wiring or mock calls, and "
+  + "never wait on real time (poll a condition or use a fake clock). A low-value test you touch may be deleted instead "
+  + "of updated; say so in the report. One gate per ticket: after the final edit run `bun run check:changed` once "
+  + "(where the repo has no such script: typecheck plus the test files that import the changed modules); a cached pass "
+  + "is not re-run. Never run the full suite; CI does. While iterating run only single tests by name; a flake gets one "
+  + "re-run and is reported. Self-review with a cheap subagent in the background during the gate run. Respect the "
+  + "ticket's time box: push your wip branch at the first working state and before the final report; at 70% of the box "
+  + "stop adding scope and report with a 'left for follow-up' list. Skip what the ticket says to skip.";
+
+/** Owner rule R2 (self-review): the worker guidance of /mcp and channel.py, which share the checklist with the headless adapters. */
 export const SELF_REVIEW_POLICY = "When a ticket changes code, before you report done run an adversarial review of your "
-  + "own diff (a subagent if you have one: Claude your hard subagent, Codex your Terra high subagent; otherwise a separate "
-  + "review pass) with this checklist: races and lock order; process cleanup and pid reuse; escaping and injection of "
-  + "worker text; fail-open paths; regressions versus production behaviour; unbounded waits; a missing test for each fix. "
+  + "own diff. For S and M tickets, use a cheap subagent during the gate run, except for sandbox, containment, write queue, "
+  + "auth or migrations. Use a hard subagent for L tickets and those areas only. If no subagent is available, run a separate "
+  + "review pass. Check races and lock order; process cleanup and pid reuse; escaping and injection of "
+  + "worker text; fail-open paths; regressions versus production behaviour; unbounded waits; tests only where the rule above allows. "
   + "Fix what it finds in the same session; your final message lists what it found and what you fixed. Read-only, review "
   + "and docs-only tickets skip this; a review-fix ticket changes code and does not. The review never widens the ticket: "
   + "fix only within its scope and paths, and list anything outside them in your final message instead.";

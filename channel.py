@@ -124,9 +124,13 @@ TIER_POLICY = (
     f"and put it back afterwards. Only the allow-listed values work ({SETTABLE_VALUES})."
 )
 OWNER_POLICY = (
-    "Owner rules: tickets run only the affected tests by name while iterating and the affected files once after the "
-    "final edit; the full suite only at integrations that need it, as `bun run test:full --shards 8`. Small changes take "
-    "the fast lane: one ticket plus a parallel review, no separate integration. Self-review uses the bulk subagent in the "
+    "Owner rules: tickets prove changes by running them; new tests only for security boundaries, persistence, "
+    "concurrency invariants and wire formats. One gate per ticket (`bun run check:changed` once after the final edit). "
+    "Workers never run the full suite: CI runs it, and integration tickets wait for the CI result of their branch head "
+    "(until CI is live, the integration runs it once). Review (master-codex) only when a branch touches the sandbox or "
+    "containment, the write queue or transactions, auth, OAuth or tokens, migrations, or the MCP or channel protocol; "
+    "everything else ships on self-review, the gate and CI. A regression blocks only if it is realistic and harmful. "
+    "Small changes take the fast lane: one ticket, no separate integration. Self-review uses the bulk subagent in the "
     "background. Time boxes: S 10, M 25, L 45 minutes; push early; report at 70% with a 'left for follow-up' list. "
     "Tickets say what to skip. Use message_ticket for trims and time warnings."
 )
@@ -146,11 +150,26 @@ CONTINUE_POLICY = (
     "continue_of changes no other rule: availability, leases, force (only on the operator's explicit instruction) and "
     "reviews apply as to any assign_task."
 )
+TEST_BUDGET_POLICY = (
+    "Tests are the exception: prove a change by running it (CLI, script, smoke). Commit a new test only where a silent "
+    "regression is costly (security boundaries such as sandbox, containment, escaping and auth/tokens; persistence such "
+    "as migrations and data loss; concurrency invariants such as the write queue, leases and pins; wire formats such as "
+    "MCP, channel, ACP and App Server), calling real code with minimal mocks and hardcoded expectations, so it fails if "
+    "the fix is reverted; one invariant beats many examples. Never test UI copy, constants, wiring or mock calls, and "
+    "never wait on real time (poll a condition or use a fake clock). A low-value test you touch may be deleted instead "
+    "of updated; say so in the report. One gate per ticket: after the final edit run `bun run check:changed` once "
+    "(where the repo has no such script: typecheck plus the test files that import the changed modules); a cached pass "
+    "is not re-run. Never run the full suite; CI does. While iterating run only single tests by name; a flake gets one "
+    "re-run and is reported. Self-review with a cheap subagent in the background during the gate run. Respect the "
+    "ticket's time box: push your wip branch at the first working state and before the final report; at 70% of the box "
+    "stop adding scope and report with a 'left for follow-up' list. Skip what the ticket says to skip."
+)
 SELF_REVIEW_POLICY = (
     "When a ticket changes code, before you report done run an adversarial review of your "
-    "own diff (a subagent if you have one: Claude your hard subagent, Codex your Terra high subagent; otherwise a separate "
-    "review pass) with this checklist: races and lock order; process cleanup and pid reuse; escaping and injection of "
-    "worker text; fail-open paths; regressions versus production behaviour; unbounded waits; a missing test for each fix. "
+    "own diff. For S and M tickets, use a cheap subagent during the gate run, except for sandbox, containment, write queue, "
+    "auth or migrations. Use a hard subagent for L tickets and those areas only. If no subagent is available, run a separate "
+    "review pass. Check races and lock order; process cleanup and pid reuse; escaping and injection of "
+    "worker text; fail-open paths; regressions versus production behaviour; unbounded waits; tests only where the rule above allows. "
     "Fix what it finds in the same session; your final message lists what it found and what you fixed. Read-only, review "
     "and docs-only tickets skip this; a review-fix ticket changes code and does not. The review never widens the ticket: "
     "fix only within its scope and paths, and list anything outside them in your final message instead."
@@ -509,7 +528,7 @@ def channel_instructions(actor, role, label, code_mode):
         f"You are worker {actor}. For an assigned event use claim_task and read the body from that response. "
         "Only start a new job when claimed_now=true. Stay within the ticket scope and your normal permissions. "
         "Report with finish_task, including failure reasons or a path/commit for larger artifacts. "
-        f"{SELF_REVIEW_POLICY} {FILES_POLICY} "
+        f"{TEST_BUDGET_POLICY} {SELF_REVIEW_POLICY} {FILES_POLICY} "
         "A recover event means work was already claimed. Inspect previous outputs before resuming. "
         "If prior execution is ambiguous, ask the operator rather than repeating side effects."
     )
