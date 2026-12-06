@@ -57,6 +57,7 @@ import { TokenQueue, tokenModel } from "./token-queue";
 import { CONTAINMENT_USAGE, type ContainmentSwitch, containmentEnabled, containmentOptions, containmentWarning, DEFAULT_BWRAP,
   describeContainment, EXIT_SANDBOX_UNAVAILABLE, preflightContainment } from "./session-pidns";
 import { basename } from "node:path";
+import { sanitizeResultText } from "./result-text";
 
 type Json = Record<string, unknown>;
 
@@ -211,11 +212,6 @@ const CLOSE_SESSION_RESET = 4000;
 const PINNED = "pinned to another session";
 export const EXIT_SESSION_RESET = 3;
 export const EXIT_PINNED_ELSEWHERE = 4;
-
-/** Same as ts/codex-worker.ts sanitizeResultText (copied): storable text is unchanged; lone surrogates become U+FFFD, then NULs go. */
-function sanitizeResultText(text: string): string {
-  return text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", "");
-}
 
 const report = (message: string) => console.error(`[ticket-gemini] ${message}`);
 

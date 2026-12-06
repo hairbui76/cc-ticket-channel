@@ -12,6 +12,7 @@ import { ProcTree } from "./proc-tree";
 import { containedArgv, DEFAULT_BWRAP, type ContainmentSwitch } from "./session-pidns";
 import { tokenModel, type TokenEvent } from "./token-queue";
 import { FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
+import { sanitizeResultText } from "./result-text";
 
 type Process = ChildProcessByStdio<Writable, Readable, null>;
 /**
@@ -24,11 +25,6 @@ export type Outcome = {
   /** The model and effort the turn ran with (its selection at turn/start). */
   ran?: ModelSelection;
 };
-function sanitizeResultText(text: string): string {
-  // Match codex-worker's finish sanitizer, including replacement before NUL removal.
-  return text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", "");
-}
-
 export type ModelSelection = { model: string | null; effort: string | null };
 export type ModelOption = { id: string; label: string; efforts: string[]; default_effort: string | null };
 type CatalogEntry = { option: ModelOption; slug: string; isDefault: boolean; defaultEffort: string | null };

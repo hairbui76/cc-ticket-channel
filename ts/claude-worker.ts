@@ -61,6 +61,7 @@ import { EXIT_SANDBOX_UNAVAILABLE, SANDBOX_USAGE, type SandboxPaths, type Sandbo
 import { DEFAULT_QUOTA_TTL_MINUTES } from "./gemini-usage";
 import { ProcTree } from "./proc-tree";
 import { type Billing, TokenQueue } from "./token-queue";
+import { sanitizeResultText } from "./result-text";
 
 export type Options = {
   actor: string;
@@ -107,11 +108,6 @@ export { EXIT_SANDBOX_UNAVAILABLE };
 const STOPPED = "worker stopped";
 const RESULT_MAX = 12000;
 const RESULT_DIVIDER = "\n\n---\n\n";
-
-function sanitizeResultText(text: string): string {
-  // Match lone surrogates before removing NUL, which could otherwise bring two of them together.
-  return text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", "");
-}
 
 /** Keep the newest text if the joined results exceed the available report space. */
 function joinResultTexts(texts: string[], limit = RESULT_MAX): string {

@@ -38,6 +38,7 @@ import { codexTokenBilling, UsageReporter, type UsageBody } from "./codex-usage"
 import { CONTAINMENT_USAGE, containmentEnabled, containmentOptions, containmentWarning, DEFAULT_BWRAP, describeContainment,
   EXIT_SANDBOX_UNAVAILABLE, preflightContainment, type ContainmentSwitch } from "./session-pidns";
 import { TokenQueue } from "./token-queue";
+import { sanitizeResultText } from "./result-text";
 
 type Credential = {
   renewable: boolean;
@@ -135,11 +136,6 @@ type ModelConfigReport = {
   subagents: readonly SubagentModel[];
 };
 type RequestedModel = { selection: ModelSelection; requestId: string };
-
-function sanitizeResultText(text: string): string {
-  // Match lone surrogates before removing NUL, which could otherwise bring two of them together.
-  return text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", "");
-}
 
 /** The X-Ticket-Capabilities on the watcher's upgrade and on tool calls (not on usage or model reports). */
 export const CAPABILITIES = "usage-refresh, model-config, ticket-model, ask-master";
