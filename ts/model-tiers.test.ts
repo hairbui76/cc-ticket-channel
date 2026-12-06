@@ -8,23 +8,6 @@ const message = (fn: () => unknown): string => {
   try { fn(); return ""; } catch (error) { return (error as Error).message; }
 };
 
-describe("DEFAULT_TIERS", () => {
-  test("Claude and Codex per tier", () => {
-    expect(DEFAULT_TIERS).toEqual({
-      claude: {
-        S: { model: "claude-sonnet-5-5", effort: "medium" },
-        M: { model: "claude-opus-5-5", effort: "medium" },
-        L: { model: "claude-opus-5-5", effort: "high" },
-      },
-      codex: {
-        S: { model: "sol-latest", effort: "medium" },
-        M: { model: "sol-latest", effort: "medium" },
-        L: { model: "sol-latest", effort: "high" },
-      },
-    });
-  });
-});
-
 describe("parseTierMapping", () => {
   test("a full mapping round-trips; JSON text is accepted", () => {
     expect(parseTierMapping(DEFAULT_TIERS)).toEqual(DEFAULT_TIERS);
@@ -51,7 +34,12 @@ describe("parseTierMapping", () => {
     expect(message(() => parseTierMapping({ codex: { S: { model: "sol-latest", effort: "max" } } }))).toContain("codex.S.effort");
     expect(message(() => parseTierMapping({ claude: { S: { model: "x", effort: "turbo" } } }))).toContain("claude.S.effort");
     expect(message(() => parseTierMapping({ claude: { XL: { model: "x", effort: "high" } } }))).toContain("unknown tier");
-    expect(message(() => parseTierMapping({ agy: { S: { model: "x", effort: "high" } } }))).toContain("unknown kind");
+    expect(message(() => parseTierMapping({ gemini: { S: { model: "x", effort: "high" } } }))).toContain("unknown kind");
+    // agy: AGY_MODELS only, xhigh only for gemini-4-*, no max.
+    expect(message(() => parseTierMapping({ agy: { S: { model: "x", effort: "high" } } }))).toContain("agy.S.model");
+    expect(message(() => parseTierMapping({ agy: { L: { model: "claude-opus-5-5", effort: "xhigh" } } }))).toContain("agy.L.effort");
+    expect(message(() => parseTierMapping({ agy: { L: { model: "gemini-4-neon", effort: "max" } } }))).toContain("agy.L.effort");
+    expect(parseTierMapping({ agy: { L: { model: "gemini-4-carbon", effort: "xhigh" } } }).agy.L).toEqual({ model: "gemini-4-carbon", effort: "xhigh" });
     expect(message(() => parseTierMapping({ claude: { S: { model: "x".repeat(101), effort: "high" } } }))).toContain("claude.S.model");
     expect(message(() => parseTierMapping({ claude: { S: { model: "", effort: "high" } } }))).toContain("claude.S.model");
     expect(message(() => parseTierMapping({ claude: { S: { model: "a\nb", effort: "high" } } }))).toContain("claude.S.model");
@@ -161,8 +149,8 @@ describe("effective", () => {
     expect(effective({ tier: "M" }, "claude", mapping)).toMatchObject({ model: "claude-haiku-5-5", effort: "low" });
   });
 
-  test("agy and unknown kinds give the client's defaults", () => {
-    for (const kind of ["agy", "gemini", "", "toString"]) {
+  test("unknown kinds give the client's defaults", () => {
+    for (const kind of ["gemini", "", "toString"]) {
       expect(effective({ reqModel: "m", reqEffort: "high", tier: "L" }, kind, DEFAULT_TIERS, report)).toEqual({
         model: null, effort: null, tier: "L", source: "default", sources: { model: "default", effort: "default" },
       });
@@ -192,6 +180,10 @@ describe("isCoordinatorSettable", () => {
     ["codex", "terra-latest", "medium", false],
     ["codex", "claude-opus-5-5", "high", false],
     ["agy", "claude-opus-5-5", "high", false],
+    ["agy", "gemini-4-neon", "medium", true],
+    ["agy", "gemini-4-neon", "xhigh", false],
+    ["agy", "claude-sonnet-5-5", "high", true],
+    ["agy", "claude-sonnet-5-5", "medium", false],
     ["claude", "toString", "medium", false],
   ] as const)("%s %s %s → %p", (kind, model, effort, allowed) => {
     expect(isCoordinatorSettable(kind, model, effort)).toBe(allowed);

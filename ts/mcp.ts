@@ -2,7 +2,7 @@
 // Tools map 1:1 onto the broker operations; nothing is pushed to remote clients.
 import { DEFAULT_COORDINATOR, Identity, RequestError, isObject } from "./auth";
 import { errorBody } from "./leases";
-import { COORDINATOR_SETTABLE, EFFORTS } from "./model-tiers";
+import { AGY_MODELS, COORDINATOR_SETTABLE, EFFORTS, KINDS } from "./model-tiers";
 import { ANSWER_BODY_MAX } from "./questions";
 import { FILES_POLICY, SELF_REVIEW_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
 
@@ -10,7 +10,7 @@ import { FILES_POLICY, SELF_REVIEW_POLICY, TEST_BUDGET_POLICY } from "./worker-p
 export type Coordinator = { coordinator: string; label: string };
 const DEFAULT: Coordinator = { coordinator: DEFAULT_COORDINATOR, label: DEFAULT_COORDINATOR };
 
-export const SERVER_VERSION = "0.16.0";
+export const SERVER_VERSION = "0.17.0";
 export const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
 const ID = { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$" };
@@ -39,18 +39,22 @@ const TIER = { enum: ["S", "M", "L"], description: "The ticket's size: S (docs, 
   + "L (integration, concurrency, migrations, review fixes). It picks the worker's model and effort from the operator's tier mapping." };
 const MODEL = { type: "string", minLength: 1, maxLength: 100 };
 /** The efforts per worker kind (EFFORTS), as assign_task's effort description lists them. */
-export const EFFORT_VALUES = `Claude ${EFFORTS.claude.join(", ")}; Codex ${EFFORTS.codex.join(", ")}`;
+export const EFFORT_VALUES = `Claude ${EFFORTS.claude.join(", ")}; Codex ${EFFORTS.codex.join(", ")}; `
+  + `agy ${EFFORTS.agy.join(", ")} (xhigh only for gemini-4-*)`;
+/** The models an agy worker takes for a ticket (AGY_MODELS). */
+export const AGY_MODEL_VALUES = Object.keys(AGY_MODELS).join(", ");
 /** assign_task's explicit model and effort, as checked by the broker (checkTicketRequest). */
 const TICKET_MODEL = { ...MODEL, description: "Override the tier's model for this ticket only: one the worker reports "
-  + "(an alias such as sol-latest resolves against its report). Claude and Codex workers only." };
+  + `(an alias such as sol-latest resolves against its report). Claude, Codex and agy workers only (agy: ${AGY_MODEL_VALUES}).` };
 const TICKET_EFFORT = { ...MODEL, description: `Override the tier's effort for this ticket only (${EFFORT_VALUES}), `
-  + "one the chosen model offers. Claude and Codex workers only." };
+  + "one the chosen model offers. Claude, Codex and agy workers only." };
 /** The model and effort pairs set_worker_model allows (COORDINATOR_SETTABLE, the owner's allow-list). */
-export const SETTABLE_VALUES = (["claude", "codex"] as const).map(kind => `${kind === "claude" ? "Claude" : "Codex"}: `
+const KIND_LABELS = { claude: "Claude", codex: "Codex", agy: "agy" } as const;
+export const SETTABLE_VALUES = KINDS.map(kind => `${KIND_LABELS[kind]}: `
   + Object.entries(COORDINATOR_SETTABLE[kind]).map(([model, efforts]) => `${model} ${efforts.join(" or ")}`).join(", ")).join("; ");
-const SETTABLE = [COORDINATOR_SETTABLE.claude, COORDINATOR_SETTABLE.codex].flatMap(Object.entries);
+const SETTABLE = KINDS.flatMap(kind => Object.entries(COORDINATOR_SETTABLE[kind]));
 /** set_worker_model's model and effort enums (the broker then checks the pair and the worker's kind). */
-export const SETTABLE_MODELS = SETTABLE.map(([model]) => model);
+export const SETTABLE_MODELS = [...new Set(SETTABLE.map(([model]) => model))];
 export const SETTABLE_EFFORTS = [...new Set(SETTABLE.flatMap(([, efforts]) => efforts))];
 /** The one-line guidance on set_worker_model, in its description. */
 export const SET_WORKER_MODEL_HINT = "Prefer tiers; change a default only for a sustained same-tier run, and put it back.";
@@ -130,8 +134,8 @@ const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker"
       + "An overlap with another worker's active lease is refused with 409 \"paths leased by <actor> (<ticket>)\", "
       + "its conflicts and a suggestion; the holder itself may take it as a follow-up. " + LEASE_POLICY
       + " tier (S, M or L) sizes the ticket: give one on every assignment (S or M by default, L only for integrations, "
-      + "concurrency, migrations and review-fix rounds). model and effort override the tier for this ticket only, on a Claude "
-      + `or Codex worker: checked against the worker's reported models, and the effort against its kind (${EFFORT_VALUES}).`,
+      + "concurrency, migrations and review-fix rounds). model and effort override the tier for this ticket only, on a Claude, "
+      + `Codex or agy worker (agy: ${AGY_MODEL_VALUES}): checked against the worker's reported models, and the effort against its kind (${EFFORT_VALUES}).`,
     inputSchema: object({ id: ID, worker: WORKER, body: { ...TEXT, maxLength: 8000 }, force: { type: "boolean" }, paths: PATHS,
       tier: TIER, model: TICKET_MODEL, effort: TICKET_EFFORT, continue_of: CONTINUE_OF, depends_on: DEPENDS_ON },
       ["id", "worker", "body"]) },
@@ -149,7 +153,7 @@ const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker"
     description: "Cancel a queued ticket: " + CANCEL_POLICY + " Returns the ticket.",
     inputSchema: object({ id: ID, reason: { ...TEXT, maxLength: 500 } }, ["id", "reason"]) },
   set_worker_model: { roles: "coordinator", name: "set_worker_model",
-    description: `Set a Claude or Codex worker's default model and effort, as the operator would. Only these pairs (${SETTABLE_VALUES}); `
+    description: `Set a Claude, Codex or agy worker's default model and effort, as the operator would. Only these pairs (${SETTABLE_VALUES}); `
       + "anything else, the coordinator itself or another kind of worker is refused with 400, and a worker with no session with 409. "
       + SET_WORKER_MODEL_HINT,
     inputSchema: object({ worker: WORKER, model: { type: "string", enum: SETTABLE_MODELS },

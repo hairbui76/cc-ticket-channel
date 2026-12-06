@@ -7,19 +7,26 @@ import { RequestError, isObject } from "./auth";
 import type { Db } from "./db";
 import { type ModelConfigReport, checkDesired, modelText } from "./model-config";
 import {
-  DEFAULT_TIERS, EFFORTS, type Effective, type Kind, type Source, type Tier, type TierMapping,
-  TIERS, effective, isKind, isModelId, isTier, parseTierMapping, resolveAlias,
+  AGY_MODELS, DEFAULT_TIERS, EFFORTS, type Effective, type Kind, type Source, type Tier, type TierMapping,
+  TIERS, effective, effortFits, isAgyModel, isKind, isModelId, isTier, parseTierMapping, resolveAlias,
 } from "./model-tiers";
 
 /** The X-Ticket-Capabilities token for clients that apply a claimed ticket's model and effort (the claim's run). */
 export const TICKET_MODEL = "ticket-model";
 
-/** The tier mapping's kind of a worker from its pin kind: Claude Code (channel or headless) or Codex; else null. */
+/**
+ * The tier mapping's kind of a worker from its pin kind: Claude Code (channel or headless), Codex,
+ * or agy for a gemini pin (both gemini-worker profiles pin 'gemini'; only the agy profile declares
+ * "ticket-model", so a Gemini CLI session still claims without a run); else null.
+ */
 export function tierKind(pinKind: string | null | undefined): Kind | null {
   if (pinKind === "channel" || pinKind === "claude") return "claude";
   if (pinKind === "codex") return "codex";
+  if (pinKind === "gemini") return "agy";
   return null;
 }
+
+const AGY_LIST = Object.entries(AGY_MODELS).map(([model, efforts]) => `${model} ${efforts.join("|")}`).join(", ");
 
 /** assign_task's optional tier, model and effort, as stored (req_model, req_effort). */
 export type TicketRequest = { tier: Tier | null; model: string | null; effort: string | null };
@@ -38,8 +45,10 @@ export function parseTicketRequest(args: Record<string, unknown>): TicketRequest
 /**
  * Checks an explicit model or effort against the worker: pinKind is its pin's kind (null when it
  * has no pin, so the kind is unknown and only the report is checked). A worker that is neither
- * Claude nor Codex (Gemini, an /mcp client) takes a tier but no model or effort; Codex has no
- * xhigh or max; an effort the kind does not have is refused. With a report, the model (an alias
+ * Claude, Codex nor agy (an /mcp client) takes a tier but no model or effort; Codex has no xhigh
+ * or max; an effort the kind does not have is refused. An agy worker takes only AGY_MODELS and
+ * their efforts (xhigh only for gemini-4-*: checked against the explicit model, else the tier's,
+ * else the one it reports running). With a report, the model (an alias
  * resolved against it) must be one it lists, and the effort one that the model offers (the
  * tier's model when no model is sent, else the current one: checkDesired's rules).
  */
@@ -54,6 +63,15 @@ export function checkTicketRequest(worker: string, pinKind: string | null, reque
   if (kind === "codex" && (effort === "xhigh" || effort === "max")) throw new RequestError(400, `codex has no ${effort} effort`);
   if (kind && effort !== null && !EFFORTS[kind].includes(effort)) {
     throw new RequestError(400, `unknown effort for ${kind}: ${effort} (one of ${EFFORTS[kind].join(", ")})`);
+  }
+  if (kind === "agy") {
+    if (model !== null && !isAgyModel(model)) {
+      throw new RequestError(400, `${worker} is an agy worker: model ${model} is not allowed (allowed: ${AGY_LIST})`);
+    }
+    const effortModel = model ?? (tier ? mapping.agy[tier].model : report?.current.model ?? null);
+    if (effort !== null && !effortFits("agy", effort, effortModel)) {
+      throw new RequestError(400, `${worker} is an agy worker: ${effortModel} has no ${effort} effort (allowed: ${AGY_LIST})`);
+    }
   }
   if (!report) return;
   let target: string | null = null;
@@ -78,10 +96,12 @@ export type Resolved = Effective & { dropped: { model: string; reason: string } 
  * for a worker that never reported, and reassign_task keeps it):
  * - an explicit model is dropped unless the claiming worker's report lists it (an alias resolved
  *   against it); without a report it is always dropped. The tier or the default then decides, and
- *   the sources say so. `dropped` names the model and why. A kind without a tier mapping (agy, no
- *   pin) drops it too (reason "kind without mapping") and runs its own defaults.
- * - the effort must be one the kind has (Codex: no xhigh or max) and, with a report, one the
- *   chosen model offers (with no model chosen, the model the worker runs now). Otherwise it falls
+ *   the sources say so. `dropped` names the model and why. A kind without a tier mapping (no pin,
+ *   /mcp) drops it too (reason "kind without mapping") and runs its own defaults. For agy the model
+ *   must also be one of AGY_MODELS (a reassigned ticket may carry another kind's model).
+ * - the effort must be one the kind has (Codex: no xhigh or max; agy: the model's AGY_MODELS
+ *   efforts) and, with a report, one the chosen model offers (with no model chosen, the model the
+ *   worker runs now; the agy check uses the same model). Otherwise it falls
  *   back to the tier's effort, then to that model's default_effort (the chosen one's; with none
  *   chosen and an effort asked for, the current one's), each under the same checks, then to null
  *   (the client's own default).
@@ -90,13 +110,17 @@ export function resolveRun(pinKind: string | null, stored: { tier: string | null
                            mapping: TierMapping, report: ModelConfigReport | null, worker = "the worker"): Resolved {
   const kind = tierKind(pinKind) ?? "none";
   const tier = isTier(stored.tier) ? stored.tier : null;
-  // A kind without a tier mapping (agy, none) runs its own defaults: an explicit model is dropped too.
+  // A kind without a tier mapping (none) runs its own defaults: an explicit model is dropped too.
   if (!isKind(kind)) {
     const dropped = stored.req_model === null ? null : { model: stored.req_model, reason: "kind without mapping" };
     return { ...effective({ tier }, kind, mapping, report), dropped };
   }
   let reqModel = stored.req_model;
   let dropped: Resolved["dropped"] = null;
+  if (reqModel !== null && kind === "agy" && !isAgyModel(reqModel)) {
+    dropped = { model: reqModel, reason: "not an agy model" };
+    reqModel = null;
+  }
   if (reqModel !== null) {
     const resolved = report ? resolveAlias(reqModel, report.models) : null;
     if (!report) dropped = { model: reqModel, reason: `${worker} has not reported its models` };
@@ -110,7 +134,7 @@ export function resolveRun(pinKind: string | null, stored: { tier: string | null
   const target = result.model ?? report?.current.model ?? null;
   const offered = target === null ? undefined : report?.models.find(entry => entry.id === target);
   const fits = (effort: string | null | undefined): effort is string =>
-    effort != null && EFFORTS[kind].includes(effort) && (!offered || offered.efforts.includes(effort));
+    effort != null && effortFits(kind, effort, target) && (!offered || offered.efforts.includes(effort));
   // default_effort: the chosen model's; with none chosen, the current model's only when an effort
   // was asked for (a ticket that asks for nothing keeps the worker's own effort: null).
   const fallback = result.model !== null || stored.req_effort !== null ? offered?.default_effort : null;

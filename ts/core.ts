@@ -1581,9 +1581,10 @@ export class Broker {
   /**
    * set_worker_model {worker, model, effort}: the coordinator sets a worker's default model and
    * effort, only from the owner's allow-list (COORDINATOR_SETTABLE), never its own and only on a
-   * Claude or Codex worker. It works exactly like the operator's dashboard change (writeDesired:
-   * checked against the worker's last report, audited as model_config_set, pushed after commit)
-   * with by = the coordinator. A Codex alias (sol-latest) is stored as the newest model it names
+   * Claude, Codex or agy (gemini pin) worker. It works exactly like the operator's dashboard
+   * change (writeDesired: checked against the worker's last report, so a Gemini CLI worker that
+   * does not list the model is refused; audited as model_config_set, pushed after commit) with
+   * by = the coordinator. A Codex alias (sol-latest) is stored as the newest model it names
    * in the worker's report.
    */
   private async setWorkerModel(ctx: Ctx, args: Record<string, unknown>, by: string) {
@@ -1595,10 +1596,10 @@ export class Broker {
     const [pin] = await db`SELECT kind FROM actor_sessions WHERE actor=${worker}`;
     if (!pin) throw new RequestError(409, `${worker} has no session, so its kind is unknown; try again once it is connected`);
     const kind = tierKind(pin.kind);
-    if (!kind) throw new RequestError(400, `${worker} is a ${pin.kind} worker: set_worker_model covers Claude and Codex workers only`);
+    if (!kind) throw new RequestError(400, `${worker} is a ${pin.kind} worker: set_worker_model covers Claude, Codex and agy workers only`);
     if (!isCoordinatorSettable(kind, model, effort)) {
       const allowed = Object.entries(COORDINATOR_SETTABLE[kind]).map(([id, efforts]) => `${id} ${efforts.join("|")}`).join(", ");
-      throw new RequestError(400, `${model} ${effort} is not allowed for a ${kind} worker (allowed: ${allowed})`);
+      throw new RequestError(400, `${model} ${effort} is not allowed for ${kind === "agy" ? "an" : "a"} ${kind} worker (allowed: ${allowed})`);
     }
     const [row] = await db`SELECT data FROM model_config_reports WHERE actor=${worker} FOR SHARE`;
     const report = row ? row.data as ModelConfigReport : null;

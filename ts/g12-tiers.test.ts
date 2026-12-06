@@ -28,8 +28,9 @@ let cookie = "";
 const databases: string[] = [];
 const fakeServer = { timeout() {} } as any;
 
-// B: a Claude worker; C: a Codex worker; G: a Gemini (agy) worker; D: never connected; E: a Claude
-// worker that never reports its models; F: a Codex worker whose report offers xhigh (connected by their tests).
+// B: a Claude worker; C: a Codex worker; G: a gemini-pinned worker that reports Gemini CLI models (tier kind agy);
+// H: an agy worker reporting agy models; D: never connected; E: a Claude worker that never reports its models;
+// F: a Codex worker whose report offers xhigh (connected by their tests).
 const CLAUDE_MODELS = ["claude-sonnet-5-5", "claude-opus-5-5"].map(id =>
   ({ id, label: id, efforts: ["low", "medium", "high", "xhigh", "max"], default_effort: "medium" }))
   .concat([{ id: "claude-haiku-5-5", label: "Haiku", efforts: ["low", "medium"], default_effort: "low" }]);
@@ -39,6 +40,10 @@ const CODEX_MODELS = [
   { id: "gpt-5.3-codex", label: "GPT-5.3-Codex", efforts: ["low", "medium"], default_effort: "low" },
 ];
 const GEMINI_MODELS = [{ id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", efforts: [], default_effort: null }];
+const AGY_REPORT_MODELS = ["gemini-4-neon", "gemini-4-carbon"].map(id =>
+  ({ id, label: id, efforts: ["low", "medium", "high", "xhigh"], default_effort: null }))
+  .concat([{ id: "claude-opus-5-5", label: "Claude Opus", efforts: ["low", "medium", "high"], default_effort: null },
+    { id: "gemini-pro-orchestrator", label: "Orchestrator", efforts: [], default_effort: null }]);
 const sessions: Record<string, string> = {};
 const sockets: Record<string, ReturnType<typeof fakeSocket>> = {};
 
@@ -85,7 +90,7 @@ async function api(method: string, path: string, body?: unknown) {
 }
 
 beforeAll(async () => {
-  provision(keys, ["B", "C", "G", "D", "E", "F"], false);
+  provision(keys, ["B", "C", "G", "H", "D", "E", "F"], false);
   auth = new Auth(keys);
   dbUrl = await createTestDatabase("g12tiers");
   sql = connect(dbUrl, 10);
@@ -100,9 +105,11 @@ beforeAll(async () => {
   await connectWorker("B", "claude", "claude-worker");
   await connectWorker("C", "codex", "codex-worker");
   await connectWorker("G", "gemini", "gemini-worker");
+  await connectWorker("H", "gemini", "gemini-worker");
   await broker.reportModelConfig("B", report(CLAUDE_MODELS, { model: "claude-opus-5-5", effort: "high" }), sessions.B);
   await broker.reportModelConfig("C", report(CODEX_MODELS, { model: "gpt-5.4-sol", effort: "medium" }), sessions.C);
   await broker.reportModelConfig("G", report(GEMINI_MODELS, { model: "gemini-2.5-pro", effort: null }), sessions.G);
+  await broker.reportModelConfig("H", report(AGY_REPORT_MODELS, { model: "gemini-4-neon", effort: "high" }), sessions.H);
 });
 afterAll(async () => {
   await broker?.settle();
@@ -145,7 +152,8 @@ describe("migration 12", () => {
         expect([row.tier, row.req_model, row.req_effort, row.model, row.effort, row.model_source]).toEqual([null, null, null, null, null, null]);
       }
       const tiers = await db`SELECT kind, tier, model, effort FROM model_tiers ORDER BY kind, tier`;
-      const expected = (["claude", "codex"] as const).flatMap(kind => (["L", "M", "S"] as const)
+      // Migration 17 seeds the agy rows (Goal 18).
+      const expected = (["agy", "claude", "codex"] as const).flatMap(kind => (["L", "M", "S"] as const)
         .map(tier => ({ kind, tier, ...DEFAULT_TIERS[kind][tier] })));
       expect(tiers.map((r: any) => ({ ...r }))).toEqual(expected);
       // The checks: tier, model_source, kind, and Codex without xhigh or max.
@@ -154,15 +162,63 @@ describe("migration 12", () => {
       await expect(db`UPDATE model_tiers SET effort='xhigh' WHERE kind='codex' AND tier='L'`).rejects.toThrow();
       await expect(db`UPDATE model_tiers SET effort='max' WHERE kind='codex' AND tier='S'`).rejects.toThrow();
       await expect(db`INSERT INTO model_tiers(kind,tier,model,effort) VALUES ('gemini','S','pro','low')`).rejects.toThrow();
+      // agy (migration 17): low|medium|high|xhigh, xhigh only for gemini-4-* (a claude-* model via agy: low|medium|high).
+      await expect(db`UPDATE model_tiers SET effort='max' WHERE kind='agy' AND tier='L'`).rejects.toThrow("model_tiers_agy_effort_check");
+      await expect(db`UPDATE model_tiers SET model='claude-opus-5-5' WHERE kind='agy' AND tier='L'`).rejects.toThrow("model_tiers_agy_effort_check");
+      await expect(db`UPDATE model_tiers SET effort='none' WHERE kind='agy' AND tier='S'`).rejects.toThrow("model_tiers_agy_effort_check");
+      await db`UPDATE model_tiers SET model='claude-opus-5-5', effort='high' WHERE kind='agy' AND tier='M'`;
+      await db`UPDATE model_tiers SET model='gemini-4-carbon' WHERE kind='agy' AND tier='L'`;
+      await db`UPDATE model_tiers SET model='claude-opus-5-5', effort='high' WHERE kind='agy' AND tier='M'`;
       await db`UPDATE model_tiers SET effort='xhigh' WHERE kind='claude' AND tier='L'`;
       // A second start: nothing runs again, and the operator's edit stays.
       const versions = await db`SELECT version, applied_at FROM schema_migrations ORDER BY version`;
       await migrate(db);
       expect(await db`SELECT version, applied_at FROM schema_migrations ORDER BY version`).toEqual(versions);
       expect((await db`SELECT effort FROM model_tiers WHERE kind='claude' AND tier='L'`)[0].effort).toBe("xhigh");
-      expect((await db`SELECT count(*)::int AS n FROM model_tiers`)[0].n).toBe(6);
+      expect((await db`SELECT count(*)::int AS n FROM model_tiers`)[0].n).toBe(9);
     } finally {
       await db.close();
+    }
+  });
+});
+
+describe("agy workers (gemini pin, Goal 18)", () => {
+  test("assign takes only the agy allow-list; the claim's run carries it for a ticket-model session, nothing without one", async () => {
+    // Refused at assign, nothing stored.
+    for (const [args, message] of [
+      [{ model: "gemini-pro-orchestrator" }, "H is an agy worker: model gemini-pro-orchestrator is not allowed"],
+      [{ model: "gpt-5.5-sol", effort: "high" }, "model gpt-5.5-sol is not allowed"],
+      [{ model: "claude-opus-5-5", effort: "xhigh" }, "claude-opus-5-5 has no xhigh effort"],
+      [{ tier: "L", model: "gemini-4-neon", effort: "max" }, "unknown effort for agy: max"],
+      // Listed for agy, but H's report does not list it.
+      [{ model: "gemini-4-hydrogen" }, "unknown model: gemini-4-hydrogen"],
+    ] as [Record<string, unknown>, string][]) {
+      const id = nextId("agybad");
+      const error = await assign({ id, worker: "H", body: "x", ...args }).catch(e => e);
+      expect({ args, status: error.status, message: error.message }).toMatchObject({ status: 400, message: expect.stringContaining(message) });
+      expect((await sql`SELECT count(*)::int AS n FROM tickets WHERE id=${id}`)[0].n).toBe(0);
+    }
+    // Explicit beats the tier; the tier alone picks the agy row (L: gemini-4-neon xhigh).
+    const table: [Record<string, unknown>, string[], unknown, Record<string, unknown>][] = [
+      [{ tier: "S", model: "gemini-4-carbon", effort: "xhigh" }, ["ticket-model"],
+        { model: "gemini-4-carbon", effort: "xhigh", tier: "S", source: "explicit" },
+        { req_model: "gemini-4-carbon", req_effort: "xhigh", model: "gemini-4-carbon", effort: "xhigh", model_source: "explicit" }],
+      [{ tier: "L", model: "claude-opus-5-5" }, ["ticket-model"],
+        // The tier's xhigh does not suit claude-opus-5-5 via agy: no effort (the client's default).
+        { model: "claude-opus-5-5", effort: null, tier: "L", source: "explicit" },
+        { model: "claude-opus-5-5", effort: null, model_source: "explicit" }],
+      [{ tier: "L" }, ["ticket-model"], { model: "gemini-4-neon", effort: "xhigh", tier: "L", source: "tier" },
+        { model: "gemini-4-neon", effort: "xhigh", model_source: "tier" }],
+      // A session without ticket-model (the Gemini CLI profile) gets no run: it keeps its own model.
+      [{ tier: "S", model: "gemini-4-carbon", effort: "low" }, [], null,
+        { model: "gemini-4-neon", effort: "high", model_source: "default" }],
+    ];
+    for (const [fields, capabilities, run, columns] of table) {
+      const id = nextId("agy");
+      await assign({ id, worker: "H", body: "x", ...fields });
+      expect({ fields, answer: await claim("H", id, capabilities) })
+        .toEqual({ fields, answer: { claimed_now: true, status: "running", body: "x", run } });
+      expect({ fields, stored: await stored(id) }).toMatchObject({ fields, stored: columns });
     }
   });
 });
@@ -193,8 +249,8 @@ describe("assign_task: tier, model and effort", () => {
       [{ worker: "C", effort: "xhigh" }, "codex has no xhigh effort"],
       [{ worker: "C", effort: "max", tier: "L" }, "codex has no max effort"],
       [{ worker: "C", model: "claude-opus-5-5" }, "unknown model: claude-opus-5-5"],
-      [{ worker: "G", model: "gemini-2.5-pro" }, "G is a gemini worker: it takes a tier but no model or effort"],
-      [{ worker: "G", effort: "low", tier: "S" }, "G is a gemini worker"],
+      [{ worker: "G", model: "gemini-2.5-pro" }, "G is an agy worker: model gemini-2.5-pro is not allowed"],
+      [{ worker: "G", model: "claude-opus-5-5", effort: "xhigh" }, "claude-opus-5-5 has no xhigh effort"],
       [{ worker: "A", tier: "S" }, "Unknown worker ID"],
     ];
     for (const [args, message] of cases) {
@@ -268,9 +324,9 @@ describe("claim: the run and the effective columns", () => {
         { model: "gpt-5.3-codex", effort: "medium", model_source: "explicit" }],
       ["C", { tier: "L", model: "gpt-5.3-codex" }, capable, { model: "gpt-5.3-codex", effort: "low", tier: "L", source: "explicit" },
         { model: "gpt-5.3-codex", effort: "low", model_source: "explicit" }],
-      // Gemini takes a tier but runs its own default.
-      ["G", { tier: "S" }, capable, { model: null, effort: null, tier: "S", source: "default" },
-        { model: "gemini-2.5-pro", effort: null, model_source: "default" }],
+      // A gemini pin is tier kind agy: the run carries the agy tier's model (the adapter checks it can run it).
+      ["G", { tier: "S" }, capable, { model: "gemini-4-neon", effort: "medium", tier: "S", source: "tier" },
+        { model: "gemini-4-neon", effort: "medium", model_source: "tier" }],
     ];
     for (const [worker, fields, capabilities, run, columns] of table) {
       const id = nextId("prec");
@@ -314,11 +370,11 @@ describe("claim: the run and the effective columns", () => {
     expect(moved).toMatchObject({ worker: "C", tier: "L" });
     expect(await stored(id)).toMatchObject({ tier: "L", req_model: "claude-sonnet-5-5", req_effort: "max" });
     expect((await claim("C", id)).run).toEqual({ model: "gpt-5.5-sol", effort: "high", tier: "L", source: "tier" });
-    // And to Gemini: a tier only.
+    // And to a gemini pin (agy): the agy tier's model with the requested effort.
     const other = nextId("move");
     await assign({ id: other, worker: "C", body: "x", tier: "M", effort: "high" });
     await broker.dispatch(A, "reassign_task", { id: other, worker: "G" });
-    expect((await claim("G", other)).run).toEqual({ model: null, effort: null, tier: "M", source: "default" });
+    expect((await claim("G", other)).run).toEqual({ model: "gemini-4-neon", effort: "high", tier: "M", source: "explicit" });
     // From Codex to Claude: the tier's Claude model.
     const back = nextId("move");
     await assign({ id: back, worker: "C", body: "x", tier: "S" });
@@ -340,14 +396,14 @@ describe("claim: the run and the effective columns", () => {
     expect(await stored(bare)).toMatchObject({ model: "claude-opus-5-5", effort: "high", model_source: "default" });
   });
 
-  test("a requested model dropped because the claiming worker's kind has no tier mapping is recorded on the claimed event", async () => {
+  test("a requested model an agy worker cannot run is dropped at claim and recorded on the claimed event", async () => {
     const claimed = async (id: string) =>
       (await sql`SELECT data FROM events WHERE kind='claimed' AND ticket_id=${id} ORDER BY id DESC LIMIT 1`)[0].data;
     const id = nextId("nomap");
     await assign({ id, worker: "B", body: "x", tier: "M", model: "claude-haiku-5-5" });
     await broker.dispatch(A, "reassign_task", { id, worker: "G" });
-    expect((await claim("G", id)).run).toEqual({ model: null, effort: null, tier: "M", source: "default" });
-    expect(await claimed(id)).toEqual({ model_dropped: "claude-haiku-5-5", reason: "kind without mapping" });
+    expect((await claim("G", id)).run).toEqual({ model: "gemini-4-neon", effort: "high", tier: "M", source: "tier" });
+    expect(await claimed(id)).toEqual({ model_dropped: "claude-haiku-5-5", reason: "not an agy model" });
     // Without a requested model, nothing is recorded.
     const plain = nextId("nomap");
     await assign({ id: plain, worker: "G", body: "x", tier: "S" });
@@ -546,7 +602,7 @@ describe("set_worker_model", () => {
       [{ worker: "C", model: "gpt-5.5-sol", effort: "high" }, "not allowed", 400],
       [{ worker: "C", model: "claude-opus-5-5", effort: "medium" }, "not allowed", 400],
       [{ worker: "A", model: "claude-opus-5-5", effort: "medium" }, "cannot change the coordinator's own model", 400],
-      [{ worker: "G", model: "claude-opus-5-5", effort: "medium" }, "G is a gemini worker", 400],
+      [{ worker: "G", model: "claude-opus-5-5", effort: "medium" }, "not allowed for an agy worker", 400],
       [{ worker: "D", model: "claude-opus-5-5", effort: "medium" }, "D has no session", 409],
       [{ worker: "Z", model: "claude-opus-5-5", effort: "medium" }, "Unknown worker ID", 400],
       [{ worker: "B", model: "claude-opus-5-5" }, "Expected model and effort", 400],

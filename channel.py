@@ -111,9 +111,12 @@ CLAUDE_LEGACY_EFFORT = {
 
 # The efforts per worker kind (ts/model-tiers.ts EFFORTS) and the owner's allow-list for set_worker_model
 # (COORDINATOR_SETTABLE). ts/channel.test.ts checks that these texts match ts/mcp.ts.
-EFFORT_VALUES = "Claude low, medium, high, xhigh, max; Codex none, minimal, low, medium, high"
-SETTABLE_VALUES = "Claude: claude-sonnet-5-5 medium, claude-opus-5-5 medium or high; Codex: sol-latest medium or high"
-SETTABLE_MODELS = ["claude-sonnet-5-5", "claude-opus-5-5", "sol-latest"]
+EFFORT_VALUES = ("Claude low, medium, high, xhigh, max; Codex none, minimal, low, medium, high; "
+                 "agy low, medium, high, xhigh (xhigh only for gemini-4-*)")
+AGY_MODEL_VALUES = "gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, claude-opus-5-5, claude-sonnet-5-5"
+SETTABLE_VALUES = ("Claude: claude-sonnet-5-5 medium, claude-opus-5-5 medium or high; Codex: sol-latest medium or high; "
+                   "agy: gemini-4-neon medium or high, claude-sonnet-5-5 high")
+SETTABLE_MODELS = ["claude-sonnet-5-5", "claude-opus-5-5", "sol-latest", "gemini-4-neon"]
 SETTABLE_EFFORTS = ["medium", "high"]
 SET_WORKER_MODEL_HINT = "Prefer tiers; change a default only for a sustained same-tier run, and put it back."
 # The guidance shared with ts/mcp.ts, word for word.
@@ -227,10 +230,10 @@ tool("assign_task", "coordinator", "Assign one ticket. Reuse its ID when retryin
                "L (integration, concurrency, migrations, review fixes). It picks the worker's model and effort from the operator's tier mapping."},
       "model": {"type": "string", "minLength": 1, "maxLength": 100,
                 "description": "Override the tier's model for this ticket only: one the worker reports "
-                "(an alias such as sol-latest resolves against its report). Claude and Codex workers only."},
+                f"(an alias such as sol-latest resolves against its report). Claude, Codex and agy workers only (agy: {AGY_MODEL_VALUES})."},
       "effort": {"type": "string", "minLength": 1, "maxLength": 100,
                  "description": f"Override the tier's effort for this ticket only ({EFFORT_VALUES}), "
-                 "one the chosen model offers. Claude and Codex workers only."},
+                 "one the chosen model offers. Claude, Codex and agy workers only."},
       "continue_of": {**ID, "description": "The ID of an earlier done or failed ticket this one continues. On the same "
                       "worker its agent session is resumed when possible; on another worker the new session gets that ticket's result."},
       "depends_on": {"type": "array", "minItems": 1, "maxItems": 20, "uniqueItems": True, "items": ID,
@@ -250,7 +253,7 @@ tool("reassign_task", "coordinator", "Move a queued ticket to another worker (a 
 tool("cancel_task", "coordinator", "Cancel a queued ticket (409 otherwise) with a reason. It becomes \"cancelled\": final, "
      "acknowledged, without a result, and its file lease is released. Returns the ticket.",
      {"id": ID, "reason": {**TEXT, "maxLength": 500}}, ["id", "reason"])
-tool("set_worker_model", "coordinator", "Set a Claude or Codex worker's default model and effort, as the operator would. "
+tool("set_worker_model", "coordinator", "Set a Claude, Codex or agy worker's default model and effort, as the operator would. "
      f"Only these pairs ({SETTABLE_VALUES}); anything else, the coordinator itself or another kind of worker is refused "
      "with 400, and a worker with no session with 409. " + SET_WORKER_MODEL_HINT,
      {"worker": {"type": "string", "pattern": ACTOR_ID.pattern + "$"},

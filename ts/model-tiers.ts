@@ -7,17 +7,42 @@
 
 export const TIERS = ["S", "M", "L"] as const;
 export type Tier = typeof TIERS[number];
-export const KINDS = ["claude", "codex"] as const;
+export const KINDS = ["claude", "codex", "agy"] as const;
 export type Kind = typeof KINDS[number];
 export type TierEntry = { model: string; effort: string };
 export type TierMapping = Record<Kind, Record<Tier, TierEntry>>;
 export type Source = "explicit" | "tier" | "default";
 
-/** The efforts a mapping may name per kind. Codex has no xhigh or max. */
+/** The efforts a mapping may name per kind. Codex has no xhigh or max; agy has no max (xhigh: AGY_MODELS). */
 export const EFFORTS: Record<Kind, readonly string[]> = {
   claude: ["low", "medium", "high", "xhigh", "max"],
   codex: ["none", "minimal", "low", "medium", "high"],
+  agy: ["low", "medium", "high", "xhigh"],
 };
+
+/**
+ * The models an agy (Antigravity) worker runs for a ticket, by base id, and their efforts: the agy
+ * adapter selects '<model>-<effort>' (the ids `agy models` lists). xhigh only for gemini-4-*.
+ * Tiers, assign_task's explicit model and effort and the claim's run for agy take nothing else.
+ */
+export const AGY_MODELS: Readonly<Record<string, readonly string[]>> = {
+  "gemini-4-neon": ["low", "medium", "high", "xhigh"],
+  "gemini-4-carbon": ["low", "medium", "high", "xhigh"],
+  "gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
+  "claude-opus-5-5": ["low", "medium", "high"],
+  "claude-sonnet-5-5": ["low", "medium", "high"],
+};
+
+export const isAgyModel = (model: unknown): model is string => typeof model === "string" && Object.hasOwn(AGY_MODELS, model);
+
+/**
+ * Whether `effort` suits `kind` (EFFORTS) and, for agy, the model it applies to when that is one of
+ * AGY_MODELS (claude-* via agy: no xhigh). Another or no model: only the kind's list is checked.
+ */
+export function effortFits(kind: Kind, effort: string, model: string | null): boolean {
+  if (!EFFORTS[kind].includes(effort)) return false;
+  return kind !== "agy" || !isAgyModel(model) || AGY_MODELS[model].includes(effort);
+}
 
 export const DEFAULT_TIERS: TierMapping = {
   claude: {
@@ -29,6 +54,11 @@ export const DEFAULT_TIERS: TierMapping = {
     S: { model: "sol-latest", effort: "medium" },
     M: { model: "sol-latest", effort: "medium" },
     L: { model: "sol-latest", effort: "high" },
+  },
+  agy: {
+    S: { model: "gemini-4-neon", effort: "medium" },
+    M: { model: "gemini-4-neon", effort: "high" },
+    L: { model: "gemini-4-neon", effort: "xhigh" },
   },
 };
 
@@ -50,7 +80,8 @@ export function isModelId(value: unknown): value is string {
 /**
  * Validates a tier mapping (an object, or its JSON text). Kinds and tiers that it leaves out keep
  * DEFAULT_TIERS; an unknown kind, tier or field, a bad model id or an effort the kind does not
- * have (codex xhigh or max) throws an Error naming the field.
+ * have (codex xhigh or max) throws an Error naming the field. An agy entry takes only AGY_MODELS
+ * and their efforts.
  */
 export function parseTierMapping(input: unknown): TierMapping {
   let value = input;
@@ -69,8 +100,12 @@ export function parseTierMapping(input: unknown): TierMapping {
       const extra = Object.keys(entry).find(key => key !== "model" && key !== "effort");
       if (extra !== undefined) throw new Error(`Invalid tier mapping: unknown field ${at}.${extra}`);
       if (!isModelId(entry.model)) throw new Error(`Invalid tier mapping: ${at}.model must be 1 to 100 printable characters`);
-      if (typeof entry.effort !== "string" || !EFFORTS[kind].includes(entry.effort)) {
-        throw new Error(`Invalid tier mapping: ${at}.effort must be one of ${EFFORTS[kind].join(", ")}`);
+      if (kind === "agy" && !isAgyModel(entry.model)) {
+        throw new Error(`Invalid tier mapping: ${at}.model must be one of ${Object.keys(AGY_MODELS).join(", ")}`);
+      }
+      if (typeof entry.effort !== "string" || !effortFits(kind, entry.effort, entry.model)) {
+        const efforts = kind === "agy" ? AGY_MODELS[entry.model] : EFFORTS[kind];
+        throw new Error(`Invalid tier mapping: ${at}.effort must be one of ${efforts.join(", ")}`);
       }
       result[kind][tier] = { model: entry.model, effort: entry.effort };
     }
@@ -124,7 +159,7 @@ export type Effective = {
  *   resolves to the newest matching model it lists (left as is when it lists none).
  * - effort = reqEffort ?? the tier's effort when the chosen model offers it (checked only when the
  *   report lists that model) ?? the chosen model's default_effort in the report ?? null.
- * Kinds without a mapping (agy, unknown) run their own defaults: nulls and source 'default'.
+ * Kinds without a mapping (unknown) run their own defaults: nulls and source 'default'.
  */
 export function effective(request: Request, kind: string, mapping: TierMapping = DEFAULT_TIERS,
   report?: ModelsReport | null): Effective {
@@ -157,6 +192,7 @@ export function effective(request: Request, kind: string, mapping: TierMapping =
 export const COORDINATOR_SETTABLE: Readonly<Record<Kind, Readonly<Record<string, readonly string[]>>>> = {
   claude: { "claude-sonnet-5-5": ["medium"], "claude-opus-5-5": ["medium", "high"] },
   codex: { "sol-latest": ["medium", "high"] },
+  agy: { "gemini-4-neon": ["medium", "high"], "claude-sonnet-5-5": ["high"] },
 };
 
 export function isCoordinatorSettable(kind: string, model: string, effort: string): boolean {

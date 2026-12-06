@@ -3,7 +3,7 @@
 // - POST /api/tickets takes optional tier ('S'|'M'|'L'), model and effort; a 400 carries {error}.
 // - Ticket rows carry tier, model, effort (the effective values, set at claim; null before) and
 //   model_source ('explicit'|'tier'|'default'|null).
-// - GET /api/model-tiers answers {mapping: {claude: {S: {model, effort}, M, L}, codex: {...}}};
+// - GET /api/model-tiers answers {mapping: {claude: {S: {model, effort}, M, L}, codex: {...}, agy: {...}}};
 //   PUT /api/model-tiers takes the same body (400 {error, field}) and writes model_tiers_set.
 // - GET /api/tokens?group=tier groups by 'S', 'M', 'L', 'untiered', and 'chat/idle' (no ticket).
 // - /api/overview workers carry model_config.set_by ('master'|'operator'|null).
@@ -15,13 +15,31 @@
 // ------------------------------------------------------------------ copied from ts/model-tiers.ts
 
 export const TIERS = ["S", "M", "L"];
-export const KINDS = ["claude", "codex"];
+export const KINDS = ["claude", "codex", "agy"];
 
-/** The efforts a mapping may name per kind. Codex has no xhigh or max. */
+/** The efforts a mapping may name per kind. Codex has no xhigh or max; agy has no max (xhigh: AGY_MODELS). */
 export const EFFORTS = {
   claude: ["low", "medium", "high", "xhigh", "max"],
   codex: ["none", "minimal", "low", "medium", "high"],
+  agy: ["low", "medium", "high", "xhigh"],
 };
+
+/** The models an agy worker runs for a ticket, by base id, and their efforts (xhigh only for gemini-4-*). */
+export const AGY_MODELS = {
+  "gemini-4-neon": ["low", "medium", "high", "xhigh"],
+  "gemini-4-carbon": ["low", "medium", "high", "xhigh"],
+  "gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
+  "claude-opus-5-5": ["low", "medium", "high"],
+  "claude-sonnet-5-5": ["low", "medium", "high"],
+};
+
+export const isAgyModel = model => typeof model === "string" && Object.hasOwn(AGY_MODELS, model);
+
+/** Whether effort suits kind and, for agy, the model when it is one of AGY_MODELS. */
+export function effortFits(kind, effort, model) {
+  if (!EFFORTS[kind]?.includes(effort)) return false;
+  return kind !== "agy" || !isAgyModel(model) || AGY_MODELS[model].includes(effort);
+}
 
 export const DEFAULT_TIERS = {
   claude: {
@@ -33,6 +51,11 @@ export const DEFAULT_TIERS = {
     S: { model: "sol-latest", effort: "medium" },
     M: { model: "sol-latest", effort: "medium" },
     L: { model: "sol-latest", effort: "high" },
+  },
+  agy: {
+    S: { model: "gemini-4-neon", effort: "medium" },
+    M: { model: "gemini-4-neon", effort: "high" },
+    L: { model: "gemini-4-neon", effort: "xhigh" },
   },
 };
 
@@ -78,7 +101,7 @@ export function resolveAlias(spec, models) {
 /**
  * What a worker of `kind` runs for a ticket, field by field (explicit > tier > the client default):
  * request {reqModel, reqEffort, tier}, report {models: [{id, efforts, default_effort}]} or null.
- * {model, effort, tier, source, sources: {model, effort}}; kinds other than claude and codex get nulls.
+ * {model, effort, tier, source, sources: {model, effort}}; kinds other than claude, codex and agy get nulls.
  */
 export function effective(request, kind, mapping = DEFAULT_TIERS, report = null) {
   const tier = isTier(request?.tier) ? request.tier : null;
@@ -109,7 +132,7 @@ export function effective(request, kind, mapping = DEFAULT_TIERS, report = null)
 // ------------------------------------------------------------------ pure helpers (tested)
 
 export const TIER_NAMES = { S: "small", M: "medium", L: "large" };
-export const KIND_LABELS = { claude: "Claude", codex: "Codex" };
+export const KIND_LABELS = { claude: "Claude", codex: "Codex", agy: "agy" };
 
 /** The Tier select: worker default (none), then S, M and L, each with a one-line hint. */
 export const TIER_CHOICES = [
@@ -265,6 +288,7 @@ export function tiersEventText(event, name = id => id) {
 export const MODEL_SUGGESTIONS = {
   claude: ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"],
   codex: ["sol-latest", "terra-latest"],
+  agy: Object.keys(AGY_MODELS),
 };
 const ALIAS_LABELS = { "sol-latest": "sol-latest (newest gpt-N-sol)", "terra-latest": "terra-latest (newest gpt-N-terra)" };
 
@@ -274,7 +298,8 @@ const ALIAS_LABELS = { "sol-latest": "sol-latest (newest gpt-N-sol)", "terra-lat
  */
 export function settingsModelChoices(kind, current, rows = [], kindOf = row => row?.kind) {
   const ids = [...(MODEL_SUGGESTIONS[kind] ?? [])];
-  for (const row of Array.isArray(rows) ? rows : []) {
+  // agy takes AGY_MODELS only (its workers report '<model>-<effort>' ids as well).
+  for (const row of kind === "agy" ? [] : Array.isArray(rows) ? rows : []) {
     if (kindOf(row) !== kind) continue;
     for (const model of row?.reported?.models ?? []) if (isModelId(model?.id)) ids.push(model.id);
   }
@@ -297,9 +322,13 @@ export function tierMappingFromForm(values) {
       const model = String(values?.[tierField(kind, tier, "model")] ?? "").trim();
       const effort = String(values?.[tierField(kind, tier, "effort")] ?? "");
       if (!isModelId(model)) errors.push({ field: tierField(kind, tier, "model"), message: "Choose a model (1 to 100 printable characters)." });
-      if (!EFFORTS[kind].includes(effort)) {
+      else if (kind === "agy" && !isAgyModel(model)) {
+        errors.push({ field: tierField(kind, tier, "model"), message: `Choose one of ${Object.keys(AGY_MODELS).join(", ")}.` });
+      }
+      if (!effortFits(kind, effort, model)) {
+        const efforts = kind === "agy" && isAgyModel(model) ? AGY_MODELS[model] : EFFORTS[kind];
         errors.push({ field: tierField(kind, tier, "effort"),
-          message: kind === "codex" && ["xhigh", "max"].includes(effort) ? `Codex has no ${effort} effort.` : `Choose one of ${EFFORTS[kind].join(", ")}.` });
+          message: kind === "codex" && ["xhigh", "max"].includes(effort) ? `Codex has no ${effort} effort.` : `Choose one of ${efforts.join(", ")}.` });
       }
       mapping[kind][tier] = { model, effort };
     }
@@ -324,7 +353,7 @@ export function normalizeMapping(input) {
 
 /** The field a 400 {error, field} names, as a grid field ("codex.S.effort"), or null. */
 export function errorField(field) {
-  const match = /^(?:mapping\.)?(claude|codex)\.(S|M|L)(?:\.(model|effort))?$/.exec(String(field ?? ""));
+  const match = /^(?:mapping\.)?(claude|codex|agy)\.(S|M|L)(?:\.(model|effort))?$/.exec(String(field ?? ""));
   return match ? tierField(match[1], match[2], match[3] ?? "model") : null;
 }
 

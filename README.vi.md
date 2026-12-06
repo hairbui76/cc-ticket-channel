@@ -61,7 +61,9 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.16.0 cho bản này).
+**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.17.0 cho bản này).
+
+**Thay đổi trong 0.17.0.** Tier và model theo từng ticket giờ áp dụng cho worker agy (Antigravity): bảng tier có hàng agy (S gemini-4-neon medium, M high, L xhigh), `assign_task` nhận model và effort agy tường minh từ danh sách cho phép (gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, claude-opus-5-5, claude-sonnet-5-5; xhigh chỉ cho gemini-4-*), và `set_worker_model` cho phép gemini-4-neon medium hoặc high và claude-sonnet-5-5 high trên worker agy.
 
 **Thay đổi trong 0.16.0.** Coordinator có thể lên kế hoạch cho cả một goal trong một `execute`: `assign_task` nhận `depends_on` (ticket bị chặn cho đến khi các ticket phụ thuộc hoàn tất; một ticket phụ thuộc thất bại hoặc bị hủy sẽ hủy các ticket phụ thuộc vào nó). Công cụ mới `ci_status` đọc kết quả CI của một nhánh wip. Worker chờ các tác vụ nền xong rồi mới gửi báo cáo cuối.
 
