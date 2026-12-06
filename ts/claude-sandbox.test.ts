@@ -864,7 +864,9 @@ describe("stale canaries", () => {
     const table = join(fixture, "stale-ask-owner-table");
     writeFileSync(table, "Num       RefCount Protocol Flags    Type St Inode Path\n"
       + "0000000000000000: 00000002 00000000 00010000 0001 01 4 /x  y /s \n0000000000000000: 00000003 00000000 00000000 0001 03 5 /z\n");
-    expect(listeningUnixSockets(table)).toEqual(new Set(["/x  y /s ", "/x  y /s \n0000000000000000: 00000003 00000000 00000000 0001 03 5 /z"]));
+    const read = listeningUnixSockets(table)!;
+    for (const path of ["/x  y /s ", "/x  y /s \n0000000000000000: 00000003 00000000 00000000 0001 03 5 /z"]) expect(read.has(path)).toBe(true);
+    for (const path of ["/x  y /s", "/z", "/x  y /s \n", "/x  y /s \n0000000000000000: 00000003 00000000 00000000 0001 03 5 /z\n"]) expect(read.has(path)).toBe(false);
     writeFileSync(table, "Num       RefCount Protocol Flags    Type St Inode Path\n");
     expect(listeningUnixSockets(table)).toBeUndefined();
     expect(removeStaleAskCanaries(askRoot, uid, now + OLD, () => undefined)).toEqual([]);

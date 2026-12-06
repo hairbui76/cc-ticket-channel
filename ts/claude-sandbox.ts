@@ -729,24 +729,24 @@ export function ownerAlive(pid: number, startTicks: string): boolean {
   }
 }
 
-/** The longest path a Unix socket can have (sizeof sun_path), in bytes. */
-const SUN_PATH_MAX = 108;
+/** The listening Unix sockets of /proc/net/unix (listeningUnixSockets): has(path) is true when one is bound at path. */
+export interface ListeningSockets { has(path: string): boolean }
 
 /**
- * The paths of the Unix sockets that are listening in this network namespace (/proc/net/unix), or undefined when
- * the table cannot be read or tells nothing sure: it lists no socket at all (a stub), does not end with a newline
- * (cut mid-line) or has a line that starts like a row but is not a whole one (a row cut short). A socket whose
- * process died (a killed self-check) is no longer listed. The path is the rest of the line after the seventh field,
- * kept byte for byte (spaces and CR included). The kernel prints a path raw, so a path with a newline spans lines:
- * for every listening row the set also holds its path joined with each run of the lines after it (up to
- * SUN_PATH_MAX bytes), so the whole path is in it whatever those lines look like.
+ * The Unix sockets that are listening in this network namespace (/proc/net/unix), or undefined when the table cannot
+ * be read or tells nothing sure: it lists no socket at all (a stub), does not end with a newline (cut mid-line) or has
+ * a line that starts like a row but is not a whole one (a row cut short). A socket whose process died (a killed
+ * self-check) is no longer listed. The path is the rest of the line after the seventh field, kept byte for byte
+ * (spaces and CR included). The kernel prints a path raw, so a path with a newline spans lines: has() matches a path
+ * with k newlines against a listening row and the k lines after it, whatever those lines look like. Memory stays
+ * linear in the table (no joined paths are built).
  */
-export function listeningUnixSockets(table = "/proc/net/unix"): Set<string> | undefined {
+export function listeningUnixSockets(table = "/proc/net/unix"): ListeningSockets | undefined {
   let text: string;
   try { text = readFileSync(table, "utf8"); } catch { return undefined; }
   if (!text.endsWith("\n")) return undefined;
   const lines = text.slice(0, -1).split("\n").slice(1);
-  const paths = new Set<string>();
+  const starts = new Map<string, number[]>(); // first line of a listening path -> the indexes of its rows
   let rows = 0;
   for (let i = 0; i < lines.length; i++) {
     // Num RefCount Protocol Flags Type St Inode [Path]: flag 0x10000 (__SO_ACCEPTCON) is a listening socket.
@@ -758,15 +758,16 @@ export function listeningUnixSockets(table = "/proc/net/unix"): Set<string> | un
     }
     rows++;
     if (row[2] === undefined || (Number.parseInt(row[1], 16) & 0x10000) === 0) continue;
-    let path = row[2];
-    paths.add(path);
-    for (let next = i + 1; next < lines.length; next++) {
-      path += "\n" + lines[next];
-      if (Buffer.byteLength(path) > SUN_PATH_MAX) break;
-      paths.add(path);
-    }
+    const at = starts.get(row[2]);
+    if (at) at.push(i); else starts.set(row[2], [i]);
   }
-  return rows ? paths : undefined;
+  if (!rows) return undefined;
+  return {
+    has(path: string): boolean {
+      const [first, ...rest] = path.split("\n");
+      return (starts.get(first) ?? []).some(i => rest.every((part, k) => lines[i + 1 + k] === part));
+    },
+  };
 }
 
 /**
@@ -900,15 +901,16 @@ function present(path: string): boolean {
  * ASK_CANARY_PREFIX + 8 hex of this uid (lstat, never a link), after its socket ASK_SOCKET_NAME (a socket of this
  * uid), only when the directory is at least STALE_CANARY_AGE_MS old by mtime and nothing listens on that socket any
  * more (listeningUnixSockets: a live self-check's listener is listed, a killed one's is not, a path with a newline
- * is matched across lines; an unreadable or cut table keeps every directory). Anything else in it keeps the directory. Best effort; returns the removed directories.
+ * is matched across lines; an unreadable or cut table keeps every directory). Anything else in it keeps the
+ * directory. Best effort; returns the removed directories.
  */
 export function removeStaleAskCanaries(askRoot: string, uid: number | undefined = process.getuid?.(), now: number = Date.now(),
-                                       listening: () => Set<string> | undefined = listeningUnixSockets): string[] {
+                                       listening: () => ListeningSockets | undefined = listeningUnixSockets): string[] {
   const removed: string[] = [];
   if (uid === undefined) return removed;
   let entries: string[];
   try { entries = readdirSync(askRoot); } catch { return removed; }
-  let live: Set<string> | undefined | null = null; // read once, and only when an old canary dir is found
+  let live: ListeningSockets | undefined | null = null; // read once, and only when an old canary dir is found
   for (const name of entries.filter(entry => new RegExp(`^${ASK_CANARY_PREFIX}[0-9a-f]{8}$`).test(entry))) {
     const dir = join(askRoot, name);
     try {
