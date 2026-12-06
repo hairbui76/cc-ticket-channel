@@ -43,7 +43,7 @@ exec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-claude.ts")
   const finished = (await broker.call("finish_task", call => call.body.id === id, 20000)).body;
   const text = existsSync(log) ? readFileSync(log, "utf8") : "";
   const logged = text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map(line => JSON.parse(line) as Logged);
-  return { finished, logged, broker, stderr: () => stderr };
+  return { finished, logged, broker, log, stderr: () => stderr };
 }
 
 describe("Claude worker: background work and waiting-style results", () => {
@@ -80,10 +80,15 @@ describe("Claude worker: background work and waiting-style results", () => {
 
   // Goal 21 #22 (g18-t2b): an empty result with no assistant output (a resumed session's stale tail) was held as a
   // waiting-style result and drew the follow-up turn.
-  test("(g) an empty result with no assistant output is not a turn: no hold, no follow-up", async () => {
-    const { finished, logged } = await run("stale", "quick", "FAKE_CLAUDE_STALE_RESULT=1");
-    expect(finished).toMatchObject({ status: "done", result: "Done: quick" });
-    expect(logged.filter(entry => entry.event === "received").map(entry => entry.text)).toEqual(["quick"]);
+  test("(g) a resumed session's empty first result with no assistant output is not a turn: no hold, no follow-up", async () => {
+    const { broker, log } = await run("first", "quick", "FAKE_CLAUDE_STALE_RESULT=1");
+    const session = (await broker.call("set_session", call => call.body.id === "first")).body.session;
+    broker.assign("B", "stale", "again", { continue: { of: "first", session, previous_status: "done", previous_result: "Done: quick" } });
+    const finished = (await broker.call("finish_task", call => call.body.id === "stale", 20000)).body;
+    expect(finished).toMatchObject({ status: "done", result: "Done: Follow-up ticket stale (continues first):\nagain", continued: "resumed" });
+    const received = readFileSync(log, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as Logged)
+      .filter(entry => entry.event === "received").map(entry => entry.text);
+    expect(received).toEqual(["quick", "Follow-up ticket stale (continues first):\nagain"]);
   }, 30000);
 
   // Goal 21 #20, wire: the session's ci_status goes through the real relay (TICKET_ASK_CI=1) and the ask bridge to the

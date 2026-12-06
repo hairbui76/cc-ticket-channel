@@ -602,6 +602,14 @@ export class ClaudeProcess {
   private done = false;
   /** Goal 21 #22: a top-level assistant line (not "<synthetic>") arrived since the last counted result. */
   private turnOutput = false;
+  /**
+   * Goal 21 #22: set for a resumed session (--resume): an empty success result with no assistant output before its first
+   * counted result is the resumed session's stale tail, not an answer, and is ignored. Never set for a fresh session,
+   * where dropping a result could leave the ticket waiting for the hard timeout.
+   */
+  ignoreStaleFirstResult = false;
+  /** Goal 21 #22: endInput() was called (by the worker: a final or error result), not a crash or a broken pipe. */
+  inputEnded = false;
   onLine?: (line: Record<string, unknown>) => void;
   onResult?: (result: TurnResult, line: Record<string, unknown>) => void;
 
@@ -632,13 +640,14 @@ export class ClaudeProcess {
       }
       if (line.type === "result") {
         // Goal 21 #22: only the main session's results are turns. A subagent's result line (parent_tool_use_id set) is
-        // never the ticket's result, and a success result with no text and no assistant output since the previous result
-        // (a resumed session's stale tail, not an answer to anything sent) is not a turn either. Both are logged.
+        // never the ticket's result, and in a resumed session an empty success result with no assistant output before
+        // its first counted result (the stale tail, not an answer to anything sent) is not a turn either. Both are logged.
         if (line.parent_tool_use_id !== null && line.parent_tool_use_id !== undefined) {
           this.log("Ignored a result line from a subagent (parent_tool_use_id set).");
           return;
         }
-        if (line.is_error !== true && !this.turnOutput && (typeof line.result !== "string" || line.result.trim() === "")) {
+        if (this.ignoreStaleFirstResult && this.results.length === 0 && line.is_error !== true && !this.turnOutput
+            && (typeof line.result !== "string" || line.result.trim() === "")) {
           this.log("Ignored an empty result with no assistant output since the previous result (a stale turn).");
           return;
         }
@@ -673,6 +682,7 @@ export class ClaudeProcess {
 
   /** No more input: the session finishes its queued turns and exits. */
   endInput() {
+    this.inputEnded = true;
     if (!this.inputOpen) return;
     this.inputOpen = false;
     this.child.stdin!.end();

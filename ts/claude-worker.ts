@@ -626,6 +626,7 @@ export class Worker {
       report(`WARNING: Claude session ${sessionId} runs WITHOUT the sandbox (${switchName(this.options.sandbox)}): it sees the whole home directory.`);
     }
     const process = new ClaudeSession(sessionId, spawn.command, spawn.args, this.options.cwd, spawn.env);
+    process.ignoreStaleFirstResult = resume !== undefined;
     // Per-message events by model, so that the session's remainder never counts them again.
     const reported = new Map<string, Totals>();
     void process.exited.then(() => {
@@ -744,7 +745,9 @@ export class Worker {
     process.onLine = (original => (line: Record<string, unknown>) => {
       original?.(line);
       if (process.held === undefined || process.completed) return;
-      if ((line.type === "system" && line.subtype === "init") || line.type === "assistant") {
+      // Only the main session's lines start a turn: a subagent's (parent_tool_use_id set) never ends with a counted result.
+      if ((line.type === "system" && line.subtype === "init")
+          || (line.type === "assistant" && (line.parent_tool_use_id === null || line.parent_tool_use_id === undefined))) {
         process.turnRunning = true;
         clearTimeout(process.idleTimer);
         process.idleTimer = undefined;
@@ -969,7 +972,9 @@ export class Worker {
     // Goal 21 #22: the session ended before its final result (held, or a turn that never answered): the report is what
     // it gave, plus one line that says so. Never silently.
     const unfinished = !job.ended && !job.stop && last !== undefined && !last.isError
-      && (!process.completed || (process.cutHeld && process.turnRunning))
+      // Not completed while the worker never closed its input (held, or a crash before the final result); or a cut hold
+      // whose turn never answered. A success after the worker closed input on an error result is a normal late turn.
+      && ((!process.completed && !process.inputEnded) || process.held !== undefined || (process.cutHeld && process.turnRunning))
       ? `The session ended ${process.turnRunning ? "mid-turn" : "before its final result"}`
         + ` (${job.timedOut ? "hard timeout" : `exit ${exitText}`}).` : undefined;
     if (unfinished) report(`Ticket ${id}: ${unfinished}${process.held !== undefined ? ` Reporting the held result ${process.held + 1}.` : ""}`);

@@ -349,14 +349,14 @@ describe("claude worker: ask_master (Goal 12)", () => {
     expect(entry.args!.indexOf("--strict-mcp-config")).toBe(entry.args!.indexOf("--mcp-config") + 2);
     const server = config.mcpServers.ticket;
     expect(server).toMatchObject({ type: "stdio", command: process.execPath, args: [relayScript], timeout: RELAY_TIMEOUT_MS });
-    expect(Object.keys(server.env)).toEqual(["TICKET_ASK_SOCKET", "TICKET_ASK_NONCE"]);
+    expect(Object.keys(server.env)).toEqual(["TICKET_ASK_SOCKET", "TICKET_ASK_NONCE", "TICKET_ASK_CI"]);
     expect(server.env.TICKET_ASK_SOCKET).toBe(sandbox ? inside : join(askDir, "s"));
     expect(server.env.TICKET_ASK_NONCE).toMatch(/^[0-9a-f]{32}$/);
     // No broker token or TICKET_* setting in the session's environment, nor in the relay's (its /proc environ).
     const relay = logged("relay")[0] as unknown as RelayEntry;
     expect(relay.server).toEqual(server);
     expect(relay.environ.filter(entry => entry.startsWith("TICKET_")).map(entry => entry.split("=")[0]).sort())
-      .toEqual(["TICKET_ASK_NONCE", "TICKET_ASK_SOCKET"]);
+      .toEqual(["TICKET_ASK_CI", "TICKET_ASK_NONCE", "TICKET_ASK_SOCKET"]);
     expect(relay.environ.some(entry => entry.includes("test-token-B"))).toBe(false);
     expect(entry.env).toEqual([]);
     if (sandbox) expect(entry.envNames!.filter(name => name.startsWith("TICKET_"))).toEqual([]);
