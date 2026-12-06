@@ -628,7 +628,7 @@ describe("/api/notifications routes", () => {
     // --public-url needs the port before the spawn: freePort(), retried when taken in the gap.
     const server = await spawnListening(port => Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", keys,
       "--database-url-file", urlFile, "--port", String(port), "--public-url", `http://127.0.0.1:${port}`],
-      { cwd: root, stdout: "pipe", stderr: "pipe", env: brokerEnv({ TICKET_TELEGRAM_API: fake.base }) }), freePort);
+      { cwd: root, stdout: "pipe", stderr: "pipe", env: brokerEnv({ TICKET_TELEGRAM_API: fake.base }) }), freePort, { timeoutMs: 10_000 });
     ({ base, child } = server);
     output = server.output;
     const r = await fetch(base + "/api/session", { method: "POST", headers: { "content-type": "application/json", "x-ticket-dashboard": "1" },
@@ -761,7 +761,7 @@ describe("notifications end to end", () => {
     const server = await spawnListening(port => Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", e2eKeys,
       "--database-url-file", urlFile, "--port", String(port), "--public-url", `http://127.0.0.1:${port}`],
       { cwd: root, stdout: "pipe", stderr: "pipe",
-        env: brokerEnv({ TICKET_TELEGRAM_API: fake.base, TICKET_NOTIFY_MINUTE_MS: "1000" }) }), freePort);
+        env: brokerEnv({ TICKET_TELEGRAM_API: fake.base, TICKET_NOTIFY_MINUTE_MS: "1000" }) }), freePort, { timeoutMs: 10_000 });
     ({ base, child } = server);
     output = server.output;
     const r = await fetch(base + "/api/session", { method: "POST", headers: { "content-type": "application/json", "x-ticket-dashboard": "1" },

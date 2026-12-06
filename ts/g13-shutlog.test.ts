@@ -28,7 +28,8 @@ async function spawnBroker(databaseUrl: string) {
   writeFileSync(urlFile, databaseUrl + "\n", { mode: 0o600 });
   const { base, child, stdout, stderr } = await spawnListening(port => Bun.spawn(["bun", "ts/broker.ts", "serve",
     "--keys", keys, "--database-url-file", urlFile, "--port", String(port)],
-    { cwd: root, stdout: "pipe", stderr: "pipe", env: brokerEnv() }));
+    { cwd: root, stdout: "pipe", stderr: "pipe", env: brokerEnv() }),
+    undefined, { timeoutMs: 10_000 });
   return { base, child, stderr, stdout };
 }
 

@@ -121,11 +121,13 @@ export async function spawnListening(spawn: (port: number) => Subprocess, ports?
       return (async () => {
         let text = "";
         const decoder = new TextDecoder();
-        for await (const chunk of stream as ReadableStream<Uint8Array>) {
-          const part = decoder.decode(chunk, { stream: true });
-          text += part;
-          output += part;
-        }
+        try {
+          for await (const chunk of stream as ReadableStream<Uint8Array>) {
+            const part = decoder.decode(chunk, { stream: true });
+            text += part;
+            output += part;
+          }
+        } catch { /* a stream error ends the capture; what arrived so far is the result */ }
         const tail = decoder.decode();
         output += tail;
         return text + tail;
