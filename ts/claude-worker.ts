@@ -804,7 +804,9 @@ export class Worker {
           process.warnError ??= result;
           report(`Ticket ${id}: result ${index + 1} (before the soft-timeout warning's turn) is an error; the ticket keeps it`);
         } else if (process.userMessages === process.warnTurns + 1 && process.accepting && process.finalCount === undefined
-            && process.warnError === undefined && (marked || process.results.length === process.warnTurns)) {
+            && process.warnError === undefined
+            // Only the warning is queued behind this result (a reminder may be too, once every message before it answered).
+            && (marked ? queued <= 1 || process.results.length >= process.warnTurns : process.results.length === process.warnTurns)) {
           process.completed = true;
           process.warnFinal = true;
           process.finalCount = process.results.length;
