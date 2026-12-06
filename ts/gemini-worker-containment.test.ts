@@ -363,7 +363,7 @@ describe("session containment (Goal 14): the agent in the real bwrap pid namespa
     const { worker, partial } = start(30, { args: ["--no-containment"] });
     await broker.connected();
     await until(() => warnings(broker).length === 1, "the first delivery");
-    await Bun.sleep(300);
+    await until(() => partial().includes("Could not send the containment-off notice"), "the worker to handle the first refusal");
     expect(warnings(broker)).toHaveLength(1);
     expect(accepted).toBe(0);
     broker.closeAll(1011, "restart");
@@ -379,7 +379,6 @@ describe("session containment (Goal 14): the agent in the real bwrap pid namespa
     await Bun.sleep(300);
     expect(warnings(broker)).toHaveLength(2);
     expect(accepted).toBe(1);
-    expect(partial()).toContain("Could not send the containment-off notice; trying again on the next connection.");
     worker.kill("SIGTERM");
     expect(await worker.exited).toBe(0);
   }, 40000);

@@ -7,7 +7,7 @@
 // lock wait), never on a fixed sleep.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { connect, type Db, type Sql } from "./db";
-import { createTestDatabase, dropTestDatabase } from "./testing";
+import { createTestDatabase, dropTestDatabase, waitFor } from "./testing";
 import { WriteQueue, WriteQueueBlocked, WriteQueueClosed, WriteQueueDrainTimeout, WriteQueueFull, WriteQueueTimeout, sqlState } from "./write-queue";
 
 let url = "";
@@ -43,14 +43,8 @@ function gate() {
   const opened = new Promise<void>(resolve => { open = resolve; });
   return { open, opened };
 }
-/** Poll a condition (a barrier on database state, not a fixed sleep). */
-async function until(check: () => Promise<boolean> | boolean, what: string, ms = 10_000) {
-  const end = performance.now() + ms;
-  while (!(await check())) {
-    if (performance.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await Bun.sleep(2);
-  }
-}
+const until = (check: () => boolean | Promise<boolean>, what: string, timeoutMs = 10_000) =>
+  waitFor(check, what, { timeoutMs, intervalMs: 2 });
 /** Hold every COMMIT of a transaction that wrote to wq_gate until release(). */
 async function holdCommits() {
   const held = gate(), release = gate();
@@ -579,7 +573,6 @@ describe("finalization races", () => {
     const kept: { query?: { execute(): unknown } } = {};
     await queue.run("job", "m", async tx => { kept.query = tx`INSERT INTO wq_log(n) VALUES (3)`; });
     expect(() => kept.query!.execute()).toThrow(/used after its job had finished/);
-    await Bun.sleep(20);
     expect(await logged()).toEqual([2]);
   });
 });
@@ -692,15 +685,28 @@ describe("the job timeout", () => {
   });
 
   test("run() of a timed-out job settles only after its function has settled, and only then does the next job start", async () => {
-    const queue = new WriteQueue(sql, { jobTimeoutMs: 100, log: () => {} });
+    let timedOut = false, pid = 0;
+    const finish = gate();
+    const queue = new WriteQueue(sql, { jobTimeoutMs: 100, log: line => {
+      if (line.includes("timed out")) timedOut = true;
+    } });
     let finishedAt = 0, nextAt = 0;
     const stuck = queue.run("ignores_timeout", "m", async tx => {
+      [{ pid }] = await tx`SELECT pg_backend_pid() AS pid`;
       await tx`INSERT INTO wq_log(n) VALUES (1)`;
-      await Bun.sleep(300); // finishes 200 ms after its timeout
+      await finish.opened;
       finishedAt = performance.now();
-    });
+    }).catch(error => error);
     const next = queue.run("next", "m", async () => { nextAt = performance.now(); });
-    const error = await stuck.catch(e => e);
+    try {
+      await until(async () => timedOut && pid > 0 && (await sql`SELECT count(*)::int AS n FROM pg_locks
+        WHERE pid = ${pid} AND granted AND locktype = 'transactionid'`)[0].n === 0,
+      "the timed-out transaction to roll back");
+      expect(queue.stats()).toMatchObject({ running: { label: "ignores_timeout" }, depth: 1 });
+    } finally {
+      finish.open();
+    }
+    const error = await stuck;
     const rejectedAt = performance.now();
     expect(error).toBeInstanceOf(WriteQueueTimeout);
     expect(finishedAt).toBeGreaterThan(0);
@@ -744,7 +750,7 @@ describe("the job timeout", () => {
     const stuck = queue.run("stuck", "bob", async tx => {
       [{ pid: stuckPid }] = await tx`SELECT pg_backend_pid() AS pid`;
       await tx`UPDATE wq_rows SET v = v + 100 WHERE id = 1`; // a row lock and a transaction id
-      await Bun.sleep(150); // past its timeout, idle in transaction (nothing to cancel, so nothing aborts it)
+      await until(() => logs.length > 0, "the idle job to time out");
     });
     const next = queue.run("next", "carol", async tx => {
       const [{ n }] = await tx`SELECT count(*)::int AS n FROM pg_stat_activity WHERE pid = ${stuckPid}`;
@@ -781,7 +787,7 @@ describe("the job timeout", () => {
     const stuck = queue.run("stuck", "bob", async tx => {
       [{ pid: stuckPid }] = await tx`SELECT pg_backend_pid() AS pid`;
       await tx`UPDATE wq_rows SET v = v + 100 WHERE id = 1`;
-      await Bun.sleep(150);
+      await until(() => logs.length > 0, "the idle job to time out");
     });
     let ran = false;
     const waiting = queue.run("waiting", "carol", async tx => { ran = true; await tx`UPDATE wq_rows SET v = v + 1 WHERE id = 1`; return "ran"; });
@@ -833,7 +839,6 @@ describe("drain", () => {
     const refused = await queue.run("c", "x", async () => {}).catch(e => e);
     expect(refused).toBeInstanceOf(WriteQueueClosed);
     expect(refused.status).toBe(503);
-    await Bun.sleep(20);
     expect(drained).toBe(false);
     hold.open();
     await Promise.all([running, accepted, draining]);
@@ -872,12 +877,14 @@ describe("drain", () => {
   test("drain() waits for the promise a hook returns and for the job that hook queues; after that, new work is refused", async () => {
     const queue = new WriteQueue(sql);
     const hold = gate(), started = gate(), hookGo = gate();
+    let hookStarted = false;
     let followUp: Promise<string> | undefined;
     const job = queue.run("w", "m", async (tx, ctx) => {
       started.open();
       await hold.opened;
       await tx`INSERT INTO wq_log(n) VALUES (1)`;
       ctx.afterCommit(async () => {
+        hookStarted = true;
         await hookGo.opened;
         followUp = queue.run("from_hook", "m", async t => { await t`INSERT INTO wq_log(n) VALUES (2)`; return "follow-up"; });
       });
@@ -886,10 +893,14 @@ describe("drain", () => {
     let drained = false;
     const draining = queue.drain().then(async () => { drained = true; return logged(); });
     hold.open();
-    await job;
-    await Bun.sleep(20);
-    expect(drained).toBe(false); // the hook's promise is still outstanding
-    hookGo.open();
+    try {
+      await job;
+      await until(() => hookStarted, "the post-commit hook to start");
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(drained).toBe(false); // the hook's promise is still outstanding
+    } finally {
+      hookGo.open();
+    }
     expect(await draining).toEqual([1, 2]); // the hook's follow-up job had committed when drain() resolved
     expect(await followUp!).toBe("follow-up");
     expect(await queue.run("late", "m", async () => {}).catch(e => e)).toBeInstanceOf(WriteQueueClosed);

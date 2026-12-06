@@ -12,7 +12,7 @@ import { Dashboard } from "./dashboard";
 import { connect, migrate, type Sql } from "./db";
 import { OAuthServer, PublicWriteGate } from "./oauth";
 import { TelegramService } from "./telegram";
-import { createTestDatabase, dropTestDatabase, startBroker } from "./testing";
+import { createTestDatabase, dropTestDatabase, startBroker, waitFor } from "./testing";
 import { WriteQueue, WriteQueueFull, type WriteQueueStats } from "./write-queue";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-wq-wire-"));
@@ -54,13 +54,9 @@ function fakeSocket(actor: string, session: string = crypto.randomUUID()) {
   };
 }
 
-async function until(fn: () => unknown, what: string, ms = 5000) {
-  const end = Date.now() + ms;
-  while (!(await fn())) {
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
-    await Bun.sleep(10);
-  }
-}
+const until = (check: () => unknown, what: string, timeoutMs = 5000) =>
+  waitFor(check, what, { timeoutMs });
+
 
 const message = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
 
@@ -127,6 +123,12 @@ describe("the write queue under load", () => {
           }
           return { failures: results.filter(r => r.status === "rejected").map(r => String(r.reason)),
             stats };
+        }
+        if (op === "test_queue_age_touches") {
+          // Advance the cache entries to the end of each window without changing either clock.
+          for (const [actor, touched] of this.pinTouched) this.pinTouched.set(actor, touched - ${PIN_TOUCH_MS});
+          for (const seen of this.mcpSeen.values()) seen.at -= ${MCP_TOUCH_MS};
+          return {};
         }
         if (op === "test_queue_stats") {
           const pinCallers = this.queue.pending.slice(this.queue.head)
@@ -242,7 +244,7 @@ describe("the write queue under load", () => {
       expect(cold.filter(c => !advanced(afterPins, c)).map(c => c.actor)).toEqual([]);
 
       // The next read after the normal touch window refreshes the other live sessions.
-      await Bun.sleep(Math.max(PIN_TOUCH_MS, MCP_TOUCH_MS));
+      await queueStats("test_queue_age_touches");
       await Promise.all(active.map(c => read(c, "list_tasks", { limit: 1 })));
       await until(async () => {
         const after = await sightings();

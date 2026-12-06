@@ -53,12 +53,26 @@ export async function waitFor<T>(
   { timeoutMs = 5000, intervalMs = 10 }: { timeoutMs?: number; intervalMs?: number } = {},
 ): Promise<NonNullable<T>> {
   const deadline = performance.now() + timeoutMs;
-  for (;;) {
-    const value = await check();
-    if (value) return value;
-    const remaining = deadline - performance.now();
-    if (remaining <= 0) throw new Error(`Timed out waiting for ${what} after ${timeoutMs} ms`);
-    await Bun.sleep(Math.min(intervalMs, remaining));
+  const timeoutError = new Error(`Timed out waiting for ${what} after ${timeoutMs} ms`);
+  let stopped = false;
+  const poll = async () => {
+    while (!stopped) {
+      const value = await check();
+      if (value) return value;
+      const remaining = deadline - performance.now();
+      if (stopped || remaining <= 0) break;
+      await Bun.sleep(Math.min(intervalMs, remaining));
+    }
+    throw timeoutError;
+  };
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(timeoutError), timeoutMs); });
+  try {
+    return await Promise.race([poll(), timeout]);
+  } finally {
+    stopped = true;
+    clearTimeout(timer);
   }
 }
 

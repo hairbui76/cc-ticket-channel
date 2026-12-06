@@ -132,8 +132,13 @@ describe("gemini worker", () => {
     broker.assign(ACTOR, "v2", "billing");
     await finished("v2");
     await until(() => (broker.usage.at(-1)!.body.blocked as any)?.reason === "billing", "blocked billing");
+    // Let a quota-length interval elapse, then sample the worker again without enabling a heartbeat
+    // that could also clear the quota block in the first half of this test.
     await Bun.sleep(1500);
-    expect((broker.usage.at(-1)!.body.blocked as any)?.reason).toBe("billing");
+    const reports = broker.usage.length;
+    broker.refreshUsage();
+    await broker.until(() => broker.usage.length > reports, 5000, "a fresh report after the billing block");
+    expect((broker.usage.at(-1)!.body.blocked as { reason: string } | null)?.reason).toBe("billing");
   }, 30000);
 
   test("without a hint a quota block lasts TICKET_GEMINI_QUOTA_TTL_MINUTES", async () => {

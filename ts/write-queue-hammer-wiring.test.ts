@@ -13,7 +13,7 @@ import { Dashboard } from "./dashboard";
 import { connect, migrate, type Sql } from "./db";
 import { OAuthServer, PublicWriteGate } from "./oauth";
 import { TelegramService } from "./telegram";
-import { createTestDatabase, dropTestDatabase, startBroker } from "./testing";
+import { createTestDatabase, dropTestDatabase, startBroker, waitFor } from "./testing";
 import { WriteQueue, WriteQueueFull, type WriteQueueStats } from "./write-queue";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-wq-wire-"));
@@ -55,13 +55,8 @@ function fakeSocket(actor: string, session: string = crypto.randomUUID()) {
   };
 }
 
-async function until(fn: () => unknown, what: string, ms = 5000) {
-  const end = Date.now() + ms;
-  while (!(await fn())) {
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
-    await Bun.sleep(10);
-  }
-}
+const until = (check: () => unknown, what: string, timeoutMs = 5000) =>
+  waitFor(check, what, { timeoutMs });
 
 const message = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
 
@@ -92,7 +87,7 @@ describe("afterCommit delivery", () => {
       .then(() => new RequestError(200, "committed"), (error: RequestError) => error);
     expect(outcome).toBeInstanceOf(RequestError);
     expect(outcome.status).toBe(404);
-    await Bun.sleep(50);
+    await broker.settle();
     expect(ws.sent).toEqual([]);
     expect(streamed).toEqual([]);
     expect(await sql`SELECT id FROM tickets WHERE id=${t}`).toHaveLength(0);
@@ -346,19 +341,37 @@ describe("wiring review round 1", () => {
     await broker.pin("B", session, "channel");
     const pins = () => queue.stats().labels.pin?.count ?? 0;
     const before = pins();
-    // A 2 s batch holds the queue.
-    const batch = queue.run("codemode_batch", "A", async () => { await Bun.sleep(2000); });
-    const started = performance.now();
-    await broker.pin("B", session, "channel");
-    const read = await broker.dispatch({ actor: "B" }, "list_tasks", { limit: 1 }, session) as any;
-    expect(performance.now() - started).toBeLessThan(500);
-    expect(Array.isArray(read.tasks)).toBe(true);
-    // The queue is full: the pinned session still reads.
-    const filler = queue.run("filler", "test", async () => {});
-    expect(await full(queue)).toBe(true);
-    await broker.pin("B", session, "channel");
-    await broker.dispatch({ actor: "B" }, "list_tasks", { limit: 1 }, session);
-    await Promise.all([batch, filler]);
+    const batchGate = Promise.withResolvers<void>();
+    const batch = queue.run("codemode_batch", "A", () => batchGate.promise);
+    const readPinned = async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Pinned read waited for the held write queue")), 500);
+      });
+      const read = async () => {
+        await broker.pin("B", session, "channel");
+        return broker.dispatch({ actor: "B" }, "list_tasks", { limit: 1 }, session);
+      };
+      try { return await Promise.race([read(), timeout]); }
+      finally { clearTimeout(timer); }
+    };
+    try {
+      await until(() => queue.stats().running?.label === "codemode_batch", "the batch to hold the queue");
+      const read = await readPinned() as { tasks?: unknown };
+      expect(Array.isArray(read.tasks)).toBe(true);
+      // The queue is full: the pinned session still reads.
+      const filler = queue.run("filler", "test", async () => {});
+      try {
+        expect(await full(queue)).toBe(true);
+        await readPinned();
+      } finally {
+        batchGate.resolve();
+        await filler;
+      }
+    } finally {
+      batchGate.resolve();
+      await batch;
+    }
     expect(pins()).toBe(before);
     // Another session still meets the queued pin (and its 409).
     const other: RequestError = await broker.pin("B", crypto.randomUUID(), "channel")
@@ -376,14 +389,21 @@ describe("wiring review round 1", () => {
     const seen = async () => ((await sql`SELECT last_seen_at FROM actor_sessions WHERE actor='C'`)[0].last_seen_at as Date).getTime();
     const first = await seen();
     const seq = broker.presenceSeq("C");
-    await Bun.sleep(250);
+    const touchClock = (broker as unknown as { pinTouched: Map<string, number> }).pinTouched;
+    const elapseTouchWindow = () => touchClock.set("C", performance.now() - 200);
+    elapseTouchWindow();
     // A full queue: the touch is refused (503), the request is not.
     const blocked = fillQueue(queue);
-    await broker.pin("C", session, "channel");
-    blocked.release();
-    await blocked.done;
+    const rejected = queue.stats().rejected;
+    try {
+      await broker.pin("C", session, "channel");
+      expect(queue.stats().rejected).toBe(rejected + 1);
+    } finally {
+      blocked.release();
+      await blocked.done;
+    }
     expect(await seen()).toBe(first);
-    await Bun.sleep(250);
+    elapseTouchWindow();
     for (let i = 0; i < 5; i++) await broker.pin("C", session, "channel");
     expect(broker.presenceSeq("C")).toBe(seq + 6);
     await until(async () => (await seen()) > first, "the touch lands");
@@ -445,25 +465,30 @@ describe("wiring review round 1", () => {
     const session = crypto.randomUUID();
     await sql`DELETE FROM actor_sessions WHERE actor='F'`;
     await broker.pin("F", session, "channel");
-    let blocked = fillQueue(queue);
-    const releasing = broker.releaseSession("F", session, "stop");
-    await Bun.sleep(300);
-    blocked.release();
-    expect(await releasing).toEqual({ released: true });
-    await blocked.done;
+    const retryWhileFull = async <T>(operation: () => Promise<T>) => {
+      const rejected = queue.stats().rejected;
+      const blocked = fillQueue(queue);
+      const pending = Promise.all([operation(), blocked.done]);
+      // Keep the rejection handled while waiting for the queue to observe the first attempt.
+      void pending.catch(() => {});
+      try {
+        await until(() => queue.stats().rejected > rejected, "the full queue to refuse the first attempt", 1000);
+      } finally {
+        blocked.release();
+        await pending;
+      }
+      return (await pending)[0];
+    };
+    expect(await retryWhileFull(() => broker.releaseSession("F", session, "stop"))).toEqual({ released: true });
     expect(await sql`SELECT 1 FROM actor_sessions WHERE actor='F'`).toHaveLength(0);
     await broker.pin("F", crypto.randomUUID(), "channel");
-    blocked = fillQueue(queue);
-    const resetting = broker.resetSession("F");
-    await Bun.sleep(300);
-    blocked.release();
-    expect((await resetting).ok).toBe(true);
-    await blocked.done;
+    expect((await retryWhileFull(() => broker.resetSession("F"))).ok).toBe(true);
     expect(await sql`SELECT 1 FROM actor_sessions WHERE actor='F'`).toHaveLength(0);
   });
 
   test("item 6: the post-commit pushes of two quick commits reach SSE in commit order", async () => {
-    const broker = new Broker(sql, auth);
+    const queue = new WriteQueue(sql);
+    const broker = new Broker(sql, auth, undefined, { queue });
     const order: string[] = [];
     broker.subscribe((kind, data: any) => {
       if (kind === "presence" && data.id === "B") order.push("first");
@@ -471,10 +496,18 @@ describe("wiring review round 1", () => {
     });
     const worker = broker.worker.bind(broker);
     // The first commit's fan-out is slow (its presence push reads the Worker).
-    broker.worker = async (id: string) => { await Bun.sleep(100); return worker(id); };
+    const holdPresence = Promise.withResolvers<void>();
+    broker.worker = async (id: string) => { await holdPresence.promise; return worker(id); };
     const one = broker.transaction(async ctx => { ctx.out.push({ type: "presence", actor: "B" }); }, "sse_order_1");
     const two = broker.transaction(async ctx => { await broker.event(ctx, "sse_order_second", "A", null); }, "sse_order_2");
-    await Promise.all([one, two]);
+    const commits = Promise.all([one, two]);
+    void commits.catch(() => {});
+    try {
+      await until(() => queue.stats().labels.sse_order_2?.count === 1, "the second transaction to commit");
+    } finally {
+      holdPresence.resolve();
+      await commits;
+    }
     expect(order).toEqual(["first", "second"]);
   });
 });

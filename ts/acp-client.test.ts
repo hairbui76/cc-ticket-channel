@@ -5,6 +5,7 @@ import { accessSync, chmodSync, constants, existsSync, mkdtempSync, readdirSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AcpConnection, AcpError, AcpExited, AcpTimeout, METHOD_NOT_FOUND } from "./acp-client";
+import { waitFor } from "./testing";
 import { type ContainmentSwitch, DEFAULT_BWRAP, DEFAULT_SETPRIV, PDEATHSIG_OPTIONS, pidnsArgv } from "./session-pidns";
 
 const cleanup: (() => unknown)[] = [];
@@ -139,7 +140,7 @@ for (const contained of [false, true]) describe.skipIf(contained && !hasBwrap)(`
     await conn.request("initialize", { protocolVersion: 1 }, 5000);
     const { sessionId }: any = await conn.request("session/new", { cwd: dir, mcpServers: [] }, 5000);
     const held = conn.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "hold" }] });
-    await Bun.sleep(200);
+    await waitFor(() => requests("promptHeld").some(entry => entry.params.sessionId === sessionId), "the prompt to be held");
     conn.notify("session/cancel", { sessionId });
     expect(await held).toEqual({ stopReason: "cancelled" });
     expect(requests("session/cancel")).toEqual([expect.objectContaining({ params: { sessionId } })]);
@@ -161,7 +162,7 @@ for (const contained of [false, true]) describe.skipIf(contained && !hasBwrap)(`
     await conn.close(300);
     expect(conn.alive).toBe(false);
     // Give the kernel a moment to finish reaping the grandchild after SIGKILL.
-    for (let i = 0; i < 40 && (alive(agentPid) || alive(grandchildPid)); i++) await Bun.sleep(25);
+    await waitFor(() => !alive(agentPid) && !alive(grandchildPid), "the agent and grandchild to exit", { timeoutMs: 1000, intervalMs: 25 });
     expect(alive(agentPid)).toBe(false);
     expect(alive(grandchildPid)).toBe(false);
   }, 20000);
@@ -227,7 +228,7 @@ describe.skipIf(!hasBwrap)("ACP client: session containment (Goal 14)", () => {
     expect(readFileSync(`/proc/${stat[1]}/comm`, "utf8").trim()).toBe("bwrap");
     const agent = hostPid(detached.pidns, detached.pid);
     await conn.cleanDescendants(300);
-    for (let i = 0; i < 40 && alive(sleeper); i++) await Bun.sleep(25);
+    await waitFor(() => !alive(sleeper), "the session child to exit", { timeoutMs: 1000, intervalMs: 25 });
     expect(alive(sleeper)).toBe(false);
     expect(alive(agent)).toBe(true);
     expect(alive(conn.pid!)).toBe(true);
@@ -249,7 +250,7 @@ describe.skipIf(!hasBwrap)("ACP client: session containment (Goal 14)", () => {
     const sleeper = hostPid(detached.pidns, detached.params.childPid);
     expect(alive(sleeper)).toBe(true);
     await conn.close(1000);
-    for (let i = 0; i < 40 && alive(sleeper); i++) await Bun.sleep(25);
+    await waitFor(() => !alive(sleeper), "the session child to exit", { timeoutMs: 1000, intervalMs: 25 });
     expect(alive(sleeper)).toBe(false);
     expect(pidnsMembers(detached.pidns)).toEqual([]);
   }, 20000);

@@ -9,6 +9,7 @@ import { FILES_POLICY, SELF_REVIEW_POLICY } from "./worker-policy";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { waitFor } from "./testing";
 import { FakeBroker } from "./testing/fake-broker";
 import { statSync } from "node:fs";
 import { ClaudeUsage, GENERATED_SETTINGS, type Totals, addTotals, agentsJson, claudeModels, classifyClaudeError, headlessArgs, validateClaudeExtraArgs,
@@ -126,20 +127,15 @@ exec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-claude.ts")
       for await (const chunk of worker.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk);
     })();
     cleanup.push(async () => { worker.kill("SIGKILL"); await worker.exited; });
-    return { worker, stderr: async () => { await collected; return stderr; } };
+    return { worker, stderr: async () => { await collected; return stderr; }, partial: () => stderr };
   }
   const finished = (id: string) => broker.call("finish_task", call => call.body.id === id, 20000).then(call => call.body);
   const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   /** A logged session (or a pid it wrote, in its namespace) still runs; inside bwrap, any process of its sandbox counts. */
   const sessionAlive = (entry: Logged) => entry.pidns && entry.pidns !== ownPidns ? pidnsMembers(entry.pidns).length > 0 : alive(entry.pid);
   const innerAlive = (entry: Logged, inner: number) => hostPid(entry.pidns, inner) !== undefined;
-  async function until(test: () => boolean, what: string, ms = 15000) {
-    const end = performance.now() + ms;
-    while (!test()) {
-      if (performance.now() > end) throw new Error(`Timed out waiting for ${what}`);
-      await Bun.sleep(25);
-    }
-  }
+  const until = (check: () => boolean, what: string, timeoutMs = 15000) =>
+    waitFor(check, what, { timeoutMs, intervalMs: 25 });
   const sessionOf = (entry: Logged) => entry.args![entry.args!.indexOf("--session-id") + 1];
   return { dir, broker, releases, log, grandchild, probeList, claude, logged, workerEnv, writeClaude, start, finished, alive, sessionAlive, innerAlive, until, sessionOf };
 }
@@ -229,7 +225,6 @@ describe("claude worker: per-ticket model (Goal 12)", () => {
     expect(first.args!.indexOf("--model")).toBeGreaterThan(first.args!.indexOf("--session-id"));
     expect(first.args!.indexOf("--model")).toBeLessThan(first.args!.indexOf("--dangerously-skip-permissions"));
     // The default is unchanged: no report names the ticket's model, the last still says null/null.
-    await Bun.sleep(300);
     for (const report of broker.modelConfigs) expect(report.body.current).toEqual({ model: null, effort: null });
     // The next ticket, without a run (as from an older broker), uses the default: no flags; its init
     // line is the default's model, which the report learns as before.
@@ -240,6 +235,9 @@ describe("claude worker: per-ticket model (Goal 12)", () => {
     expect([flagOf(second.args!, "--model"), flagOf(second.args!, "--effort")]).toEqual([null, null]);
     await broker.until(() => (broker.modelConfigs.at(-1)!.body.current as any).model === "claude-opus-5-5");
     expect(broker.modelConfigs.at(-1)!.body.current).toEqual({ model: "claude-opus-5-5", effort: null });
+    for (const report of broker.modelConfigs) {
+      expect(report.body.current).not.toMatchObject({ model: "claude-sonnet-5-5" });
+    }
   }, 40000);
 
   test("with a pushed default: run fields override per ticket, null fields keep the default, the default never changes", async () => {
@@ -388,12 +386,11 @@ describe("claude worker: ask_master (Goal 12)", () => {
     answer(broker, 10, "a2", "after the end");
     answer(broker, 11, "other", "not ours");
     await broker.until(() => deliveries(broker).length === 3, 5000, "three delivery reports");
-    await Bun.sleep(300);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
     expect(logged("message")).toHaveLength(2);
     expect(logged("start")).toHaveLength(1);
     expect(deliveries(broker)).toEqual([[9, "late"], [10, "attached"], [11, "attached"]]);
-    worker.kill("SIGTERM");
-    expect(await worker.exited).toBe(0);
     const text = await stderr();
     expect(text).toContain("Ticket a2: late answer to question 9 sent to its session");
     expect(text).toContain("Answer to question 10: ticket a2's session is not running here; attached, not injected.");
@@ -463,7 +460,7 @@ describe("claude worker: ask_master (Goal 12)", () => {
   for (const end of ["stop", "timeout"] as const) test(`the bridge closes when the ticket ${end === "stop" ? "is stopped" : "times out"}`, async () => {
     const { dir, broker, logged, start, finished, until, sessionOf } = setup();
     askOps(broker, 20);
-    start({ args: end === "timeout" ? ["--timeout", "3"] : [] });
+    const { partial } = start({ args: end === "timeout" ? ["--timeout", "3"] : [] });
     await broker.connected();
     broker.assign("B", "c1", "askmaster wait=60 slow");
     const call = await broker.call("ask_master");
@@ -472,7 +469,7 @@ describe("claude worker: ask_master (Goal 12)", () => {
     const askDir = askDirOf(dir, sessionOf(logged("start")[0]));
     expect(existsSync(join(askDir, "s"))).toBe(true);
     if (end === "stop") {
-      await Bun.sleep(300);
+      await until(() => partial().includes("Ticket c1: asked master (question 20)"), "the question to reach the ask desk", 5000);
       broker.stopTicket("c1");
       expect(await finished("c1")).toMatchObject({ status: "failed", result: "Stopped by operator" });
     } else {

@@ -10,7 +10,7 @@ import { connect, migrate, type Sql } from "./db";
 import {
   DEFAULT_NOTIFY_SETTINGS, EVENT_SEVERITIES, NOTICE_MAX, NOTIFY_EVENTS, Notifier, type Notice, type NotifySettings, compose, firstLine, joinNotifySettings, normalizeNotifySettings, redact, splitNotifySettings, utcTime,
 } from "./notify";
-import { createTestDatabase, dropTestDatabase } from "./testing";
+import { createTestDatabase, dropTestDatabase, waitFor } from "./testing";
 import { parseUsage } from "./usage";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-notify-"));
@@ -339,17 +339,17 @@ describe("Notifier triggers", () => {
     ]);
     expect(t.sent[1]).toEqual({ key: `online:B:${first}`, event: "worker_offline", severity: "info", text: `🔵 🔌 B back online\n${URL_}/dashboard/#workers` });
     // A short disconnect that never reached the threshold: no offline and no back-online notice.
-    await Bun.sleep(5);
     await pin("B");
+    await seenAt("B", Date.parse(first) + 1000);
     disconnect("B");
-    t.clock.at = Date.now() + MIN;
+    t.clock.at = Date.parse(first) + MIN;
     await t.notifier.tick();
     await pin("B");
     await t.notifier.tick();
     expect(t.sent.length).toBe(2);
     // A new period: a new key and a new notice.
-    await Bun.sleep(5);
     await pin("B");
+    await seenAt("B", Date.parse(first) + 2000);
     const second = (await broker.worker("B")).last_seen!;
     expect(second).not.toBe(first);
     disconnect("B");
@@ -776,8 +776,7 @@ describe("Notifier rules", () => {
       deliver: async n => { sent.push(n); }, intervalMs: 60_000, wakeMs: 20, log: () => {} });
     await notifier.start();
     await fail("w-1", "B", "woken");
-    const end = Date.now() + 5000;
-    while (!sent.length && Date.now() < end) await Bun.sleep(10);
+    await waitFor(() => sent.length > 0, "the event-driven failure notice");
     expect(sent.map(n => n.text)).toEqual(["🔴 ❌ Ticket w-1 failed on B: woken"]);
     notifier.stop();
     await fail("w-2", "B", "after stop");
@@ -1240,8 +1239,10 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
       clock: false, minuteMs: 100 });
     await t.notifier.tick();
     expect(t.sent).toEqual([]);
-    await Bun.sleep(700);
-    await t.notifier.tick();
+    await waitFor(async () => {
+      await t.notifier.tick();
+      return t.sent.length > 0;
+    }, "the offline notice using database time", { intervalMs: 25 });
     const seen = (await broker.worker("B")).last_seen!;
     expect(t.sent.map(n => n.key)).toEqual([`offline:B:${seen}`]);
   });
@@ -1325,15 +1326,14 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     t.clock.at = t0 + 6 * MIN;
     await t.notifier.tick();
     expect(t.sent).toEqual([]);
-    await Bun.sleep(250);
+    await waitFor(() => (broker.presencePendingMs("B") ?? 0) >= 200, "the pending presence write to reach its bound");
     expect(broker.presencePending("B")).toBe(true);
     await t.notifier.tick();
     expect(t.sent.map(n => n.key)).toEqual([`offline:B:${new Date(t0).toISOString()}`]);
     // The write lands late with the disconnect's (later) time: still the same outage.
     await seenAt("B", t0 + 30_000);
     land();
-    await Bun.sleep(10);
-    expect(broker.presencePending("B")).toBe(false);
+    await waitFor(() => !broker.presencePending("B"), "the presence chain to clear");
     for (let i = 0; i < 3; i++) { t.clock.at += MIN; await t.notifier.tick(); }
     expect(t.sent.map(n => n.key.split(":")[0])).toEqual(["offline"]);
     // A real reconnect ends the period with its back-online notice.
@@ -1441,7 +1441,7 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     disconnect("B"); await seenAt("B", t0);
     t.clock.at = t0 + 6 * MIN;
     await t.notifier.tick();
-    await Bun.sleep(250);
+    await waitFor(() => (broker.presencePendingMs("B") ?? 0) >= 200, "the pending presence write to reach its bound");
     await t.notifier.tick();
     const down = `offline:B:${new Date(t0).toISOString()}`;
     expect(t.sent.map(n => n.key)).toEqual([down]);
@@ -1453,8 +1453,7 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     expect(t.sent.map(n => n.key)).toEqual([down]);
     // The chain clears: the settled value is still the late write's.
     finish.open();
-    await Bun.sleep(10);
-    expect(broker.presencePending("B")).toBe(false);
+    await waitFor(() => !broker.presencePending("B"), "the presence chain to clear");
     for (let i = 0; i < 3; i++) { t.clock.at += MIN; await t.notifier.tick(); }
     expect(t.sent.map(n => n.key)).toEqual([down]);
     // A real reconnect ends the period.
@@ -1479,7 +1478,7 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     disconnect("B"); await seenAt("B", t0);
     t.clock.at = t0 + 6 * MIN;
     await t.notifier.tick();
-    await Bun.sleep(250);
+    await waitFor(() => (broker.presencePendingMs("B") ?? 0) >= 200, "the pending presence write to reach its bound");
     await t.notifier.tick();
     const since = new Date(t0).toISOString();
     expect(t.sent.map(n => n.key)).toEqual([`offline:B:${since}`]);
@@ -1493,8 +1492,8 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     expect(broker.presenceSeq("B")).toBe(seq + 1);
     // The stuck write lands; the other is still pending.
     stuck.open();
-    await Bun.sleep(10);
-    expect((await broker.worker("B")).last_seen).toBe(new Date(t0 + 100).toISOString());
+    await waitFor(async () => (await broker.worker("B")).last_seen === new Date(t0 + 100).toISOString(),
+      "the late sighting to become visible");
     expect(broker.presencePending("B")).toBe(true);
     t.clock.at = t0 + 8 * MIN;
     await t.notifier.tick();
@@ -1504,7 +1503,7 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     expect(t.sent.map(n => n.key)).toEqual([`offline:B:${since}`, `online:B:${since}`, `offline:B:${real}`]);
     // The watcher returns at t0 + 10 min (before a deadline counted from the scan at t0 + 7 min).
     rest.open();
-    await Bun.sleep(10);
+    await waitFor(() => !broker.presencePending("B"), "the presence chain to clear");
     await pin("B");
     t.clock.at = t0 + 10 * MIN;
     await t.notifier.tick();
@@ -1523,15 +1522,14 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     disconnect("B"); await seenAt("B", t0);
     t.clock.at = t0 + 6 * MIN;
     await t.notifier.tick();
-    await Bun.sleep(250);
+    await waitFor(() => (broker.presencePendingMs("B") ?? 0) >= 200, "the pending presence write to reach its bound");
     await t.notifier.tick();
     const since = new Date(t0).toISOString();
     expect(t.sent.map(n => n.key)).toEqual([`offline:B:${since}`]);
     // The late write lands with the disconnect's time and the chain clears.
     await seenAt("B", t0 + 100);
     late.open();
-    await Bun.sleep(10);
-    expect(broker.presencePending("B")).toBe(false);
+    await waitFor(() => !broker.presencePending("B"), "the presence chain to clear");
     // Before the next scan B really reconnects and goes away again (the broker's own connect and
     // disconnect); its new last sighting is put on the test clock.
     const ws = fakeSocket("B", sessions.get("B")!);
@@ -1576,7 +1574,7 @@ describe("worker_offline across broker restarts (heartbeat, startup grace, clean
     expect((t.notifier as any).retries.size).toBe(0);
     // Once the raised threshold has passed, the outage is reported.
     write.open();
-    await Bun.sleep(10);
+    await waitFor(() => !broker.presencePending("B"), "the presence chain to clear");
     t.clock.at = since + 31 * MIN;
     await t.notifier.tick();
     expect(delivered.map(n => n.key)).toEqual([`offline:B:${new Date(since).toISOString()}`]);

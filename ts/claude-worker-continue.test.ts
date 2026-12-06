@@ -8,6 +8,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { waitFor } from "./testing";
 import { FakeBroker } from "./testing/fake-broker";
 import { statSync } from "node:fs";
 import { ClaudeUsage, GENERATED_SETTINGS, type Totals, addTotals, agentsJson,
@@ -133,13 +134,8 @@ exec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-claude.ts")
   /** A logged session (or a pid it wrote, in its namespace) still runs; inside bwrap, any process of its sandbox counts. */
   const sessionAlive = (entry: Logged) => entry.pidns && entry.pidns !== ownPidns ? pidnsMembers(entry.pidns).length > 0 : alive(entry.pid);
   const innerAlive = (entry: Logged, inner: number) => hostPid(entry.pidns, inner) !== undefined;
-  async function until(test: () => boolean, what: string, ms = 15000) {
-    const end = performance.now() + ms;
-    while (!test()) {
-      if (performance.now() > end) throw new Error(`Timed out waiting for ${what}`);
-      await Bun.sleep(25);
-    }
-  }
+  const until = (check: () => boolean, what: string, timeoutMs = 15000) =>
+    waitFor(check, what, { timeoutMs, intervalMs: 25 });
   const sessionOf = (entry: Logged) => entry.args![entry.args!.indexOf("--session-id") + 1];
   return { dir, broker, releases, log, grandchild, probeList, claude, logged, workerEnv, writeClaude, start, finished, alive, sessionAlive, innerAlive, until, sessionOf };
 }
@@ -236,14 +232,28 @@ describe("claude worker: continue_of (Goal 15)", () => {
     expect(broker.calls.filter(call => call.tool === "set_session" && call.body.id === "r1")).toHaveLength(1);
   }, 40000);
 
+  // After the bridge directory is removed, a WebSocket round trip lets the worker advance from
+  // the cleanup to finish_task's session-record wait before the test releases the response or stops it.
+  async function waitForTicketCleanup(fixture: ReturnType<typeof setup>, turn: number) {
+    const { dir, broker, logged, sessionOf, until } = fixture;
+    await until(() => {
+      const entry = logged("start")[turn];
+      return Boolean(entry?.args?.includes("--mcp-config")
+        && !existsSync(join(dir, "state", "ask", askSessionName(sessionOf(entry)))));
+    }, "the completed ticket's ask bridge to close", 1500);
+    await broker.roundTrip();
+  }
+
   // Integration fix b: set_session runs in the background, so a fast ticket's finish_task could reach the broker first
   // (a finished ticket refuses set_session) and a follow-up could not resume. finish_task now waits for it, at most 2 s.
   test("a fast ticket's session is recorded before its finish (fresh and resumed): finish_task waits for set_session in flight", async () => {
-    const { broker, logged, start, finished, sessionOf } = setup();
+    const fixture = setup();
+    const { broker, logged, start, finished, sessionOf } = fixture;
     const answered = new Map<string, number>();
     broker.handler = async (tool, body) => {
       if (tool !== "set_session") return undefined;
-      await Bun.sleep(800); // slower than the fast fake's whole turn
+      await waitForTicketCleanup(fixture, body.id === "w1" ? 0 : 1);
+      expect(broker.calls.some(call => call.tool === "finish_task" && call.body.id === body.id)).toBe(false);
       answered.set(String(body.id), performance.now());
       return undefined;
     };
@@ -264,10 +274,9 @@ describe("claude worker: continue_of (Goal 15)", () => {
 
   test("the wait for set_session is bounded (2 s) and changes nothing; a stopping worker does not wait at all", async () => {
     const { broker, logged, start, finished, until } = setup();
-    broker.handler = async tool => {
-      if (tool === "set_session") await Bun.sleep(8000); // hangs past the wait (the worker gives up after its 5 s timeout)
-      return undefined;
-    };
+    const held = Promise.withResolvers<undefined>();
+    broker.handler = tool => tool === "set_session" ? held.promise : undefined;
+    cleanup.push(() => held.resolve(undefined));
     const { worker } = start({ sandbox: false });
     await broker.connected();
     broker.assign("B", "h1", "first");
@@ -287,16 +296,16 @@ describe("claude worker: continue_of (Goal 15)", () => {
   }, 40000);
 
   test("a SIGTERM during the wait for set_session ends the wait; the ticket keeps its outcome", async () => {
-    const { broker, start, finished, until } = setup();
-    broker.handler = async tool => {
-      if (tool === "set_session") await Bun.sleep(8000);
-      return undefined;
-    };
+    const fixture = setup();
+    const { broker, start, finished, until } = fixture;
+    const held = Promise.withResolvers<undefined>();
+    broker.handler = tool => tool === "set_session" ? held.promise : undefined;
+    cleanup.push(() => held.resolve(undefined));
     const { worker } = start({ sandbox: false });
     await broker.connected();
     broker.assign("B", "k1", "first");
     await until(() => broker.calls.some(call => call.tool === "set_session" && call.body.id === "k1"), "set_session");
-    await Bun.sleep(500); // the fast turn is over (~50 ms): the worker now waits for set_session before finish_task
+    await waitForTicketCleanup(fixture, 0);
     expect(broker.calls.some(call => call.tool === "finish_task")).toBe(false);
     const killedAt = performance.now();
     worker.kill("SIGTERM");

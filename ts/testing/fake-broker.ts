@@ -46,6 +46,7 @@ export class FakeBroker {
   readonly tickets = new Map<string, { body: string; status: string; run?: unknown }>();
   private waiters: { test: () => boolean; resolve: () => void }[] = [];
   private nextMessage = 1;
+  private readonly pongs = new Map<string, { socket: Connection["socket"]; received: () => void }>();
   handler?: Handler;
   server = Bun.serve<{ headers: Record<string, string> }>({
     port: 0, hostname: "127.0.0.1",
@@ -119,6 +120,10 @@ export class FakeBroker {
         setTimeout(() => this.notify(), 0);
       },
       message() {},
+      pong: (socket, data) => {
+        const waiter = this.pongs.get(data.toString());
+        if (waiter?.socket === socket) waiter.received();
+      },
       close: socket => {
         const index = this.connections.findIndex(connection => connection.socket === socket);
         if (index >= 0) this.connections.splice(index, 1);
@@ -176,6 +181,23 @@ export class FakeBroker {
   /** Sends an event to every connected client. */
   push(event: Record<string, unknown>) {
     for (const { socket } of this.connections) socket.send(JSON.stringify(event));
+  }
+
+  /** Wait until the client has read all WebSocket frames sent before this ping. */
+  async roundTrip() {
+    const connection = this.connections[0];
+    if (!connection || this.connections.length !== 1) throw new Error("Expected one connected WebSocket");
+    const id = crypto.randomUUID();
+    const pong = Promise.withResolvers<void>();
+    const timer = setTimeout(() => pong.reject(new Error("Timed out waiting for the fake broker's WebSocket pong")), 3000);
+    this.pongs.set(id, { socket: connection.socket, received: pong.resolve });
+    try {
+      connection.socket.ping(id);
+      await pong.promise;
+    } finally {
+      clearTimeout(timer);
+      this.pongs.delete(id);
+    }
   }
 
   refreshUsage(request_id: string = crypto.randomUUID()) {
