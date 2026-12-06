@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ASK_CANARY_PREFIX, CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, SESSION_GIT_CONFIG, STARTUP_DIRS, STARTUP_FILES, describeSandbox,
-  askMountDir, githubSshFiles, preflight, procStartTicks, removeStaleAskCanaries, removeStaleCanaries, STALE_CANARY_AGE_MS, sandboxArgs, sandboxEnabled, sandboxLayout, selfCheck, sessionEnvAllow, type SandboxPaths,
+  askMountDir, githubSshFiles, listeningUnixSockets, preflight, procStartTicks, removeStaleAskCanaries, removeStaleCanaries, STALE_CANARY_AGE_MS, sandboxArgs, sandboxEnabled, sandboxLayout, selfCheck, sessionEnvAllow, type SandboxPaths,
 } from "./claude-sandbox";
 import { AskBridge } from "./ask-bridge";
 import { ProcTree } from "./proc-tree";
@@ -860,7 +860,13 @@ describe("stale canaries", () => {
     } finally {
       for (const listener of listeners) listener.stop(true);
     }
-    // A socket table that cannot be read keeps every dir, however old.
+    // The path is read byte for byte (a state dir with runs of spaces), and an empty or unreadable table keeps every dir.
+    const table = join(fixture, "stale-ask-owner-table");
+    writeFileSync(table, "Num       RefCount Protocol Flags    Type St Inode Path\n"
+      + "0000000000000000: 00000002 00000000 00010000 0001 01 4 /x  y /s \n0000000000000000: 00000003 00000000 00000000 0001 03 5 /z\n");
+    expect(listeningUnixSockets(table)).toEqual(new Set(["/x  y /s "]));
+    writeFileSync(table, "Num       RefCount Protocol Flags    Type St Inode Path\n");
+    expect(listeningUnixSockets(table)).toBeUndefined();
     expect(removeStaleAskCanaries(askRoot, uid, now + OLD, () => undefined)).toEqual([]);
   });
 

@@ -709,24 +709,29 @@ export function ownerAlive(pid: number, startTicks: string): boolean {
   try {
     return procStartTicks(pid) === startTicks;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+    // ENOENT is a dead owner only where /proc shows this process (a /proc that is missing tells nothing).
+    return (error as NodeJS.ErrnoException).code !== "ENOENT" || !present("/proc/self/stat");
   }
 }
 
 /**
  * The paths of the Unix sockets that are listening in this network namespace (/proc/net/unix), or undefined when
- * the table cannot be read. A socket whose process died (a killed self-check) is no longer listed.
+ * the table cannot be read or lists no socket at all (a stub). A socket whose process died (a killed self-check) is no
+ * longer listed. The path is the rest of the line after the seventh field, kept byte for byte (spaces included).
  */
 export function listeningUnixSockets(table = "/proc/net/unix"): Set<string> | undefined {
   let text: string;
   try { text = readFileSync(table, "utf8"); } catch { return undefined; }
   const paths = new Set<string>();
+  let rows = 0;
   for (const line of text.split("\n").slice(1)) {
-    const fields = line.trim().split(/\s+/);
-    // Num RefCount Protocol Flags Type St Inode Path: flag 0x10000 (__SO_ACCEPTCON) is a listening socket.
-    if (fields.length >= 8 && (Number.parseInt(fields[3], 16) & 0x10000) !== 0) paths.add(fields.slice(7).join(" "));
+    // Num RefCount Protocol Flags Type St Inode [Path]: flag 0x10000 (__SO_ACCEPTCON) is a listening socket.
+    const row = /^\s*\S+\s+\S+\s+\S+\s+([0-9A-Fa-f]+)\s+\S+\s+\S+\s+\S+(?: (.*))?$/.exec(line);
+    if (!row) continue;
+    rows++;
+    if (row[2] !== undefined && (Number.parseInt(row[1], 16) & 0x10000) !== 0) paths.add(row[2]);
   }
-  return paths;
+  return rows ? paths : undefined;
 }
 
 /**
