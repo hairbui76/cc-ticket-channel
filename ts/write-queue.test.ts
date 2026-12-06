@@ -86,18 +86,23 @@ function watchWriters() {
 }
 /**
  * The queue's job clock, driven by the test: a job of JOB_MS arms a timer of (just under) JOB_MS,
- * which is captured and fires only on fire(), never on its own, so a job is timed out exactly when
- * the test says, never while it is still taking its locks. Every other timer is untouched.
+ * and a timeoutGraceMs of GRACE_MS a timer of GRACE_MS. Both are captured and fire only on fire(),
+ * never on their own, so a job is timed out (and its grace ends) exactly when the test says, never
+ * while it is still taking its locks. Every other timer is untouched.
  */
-const JOB_MS = 3_600_000;
+const JOB_MS = 3_600_000, GRACE_MS = 2 * JOB_MS;
+type Clock = "job" | "grace";
 function jobClock() {
   const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
-  const armed = new Map<unknown, () => void>();
+  const armed = new Map<unknown, { kind: Clock; fn: () => void }>();
+  const kindOf = (ms: unknown): Clock | null => typeof ms !== "number" ? null
+    : ms > JOB_MS - 60_000 && ms <= JOB_MS ? "job" : ms === GRACE_MS ? "grace" : null;
   globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
-    if (typeof ms !== "number" || ms <= JOB_MS - 60_000 || ms > JOB_MS) return realSet(fn, ms, ...args);
+    const kind = kindOf(ms);
+    if (!kind) return realSet(fn, ms, ...args);
     const handle = realSet(() => {}, ms);
     (handle as { unref?: () => void }).unref?.();
-    armed.set(handle, () => fn(...args));
+    armed.set(handle, { kind, fn: () => fn(...args) });
     return handle;
   }) as typeof setTimeout;
   globalThis.clearTimeout = ((handle?: Parameters<typeof clearTimeout>[0]) => {
@@ -105,12 +110,13 @@ function jobClock() {
     realClear(handle);
   }) as typeof clearTimeout;
   return {
-    /** How many job clocks are armed. */
-    armed: () => armed.size,
-    /** Time out the one running job now. */
-    fire() {
-      expect(armed.size).toBe(1);
-      const [[handle, fn]] = armed;
+    /** How many timers of this kind are armed. */
+    armed: (kind: Clock) => [...armed.values()].filter(t => t.kind === kind).length,
+    /** Time out the one running job ("job"), or end its grace ("grace"), now. */
+    fire(kind: Clock = "job") {
+      const mine = [...armed].filter(([, t]) => t.kind === kind);
+      expect(mine.length).toBe(1);
+      const [[handle, { fn }]] = mine;
       armed.delete(handle);
       realClear(handle as Parameters<typeof clearTimeout>[0]);
       fn();
@@ -766,7 +772,7 @@ describe("the job timeout", () => {
 
   test("a COMMIT slowed past jobTimeoutMs (a deferred trigger) commits, resolves and fires its hooks: no queue-side COMMIT timeout", async () => {
     const logs: string[] = [];
-    const queue = new WriteQueue(sql, { jobTimeoutMs: JOB_MS, timeoutGraceMs: 50, log: line => logs.push(line) });
+    const queue = new WriteQueue(sql, { jobTimeoutMs: JOB_MS, timeoutGraceMs: GRACE_MS, log: line => logs.push(line) });
     const commits = await holdCommits();
     const fired: string[] = [];
     const job = queue.run("slow_commit", "m", async (tx, ctx) => {
@@ -776,8 +782,9 @@ describe("the job timeout", () => {
       return "committed";
     });
     await commits.blocked();
-    // Inside COMMIT the job clock is already disarmed: nothing can time the COMMIT out.
-    expect(clock.armed()).toBe(0);
+    // Inside COMMIT neither the job clock nor a grace is armed: nothing can time the COMMIT out.
+    expect(clock.armed("job")).toBe(0);
+    expect(clock.armed("grace")).toBe(0);
     expect(fired).toEqual([]);
     await commits.release();
     expect(await job).toBe("committed");
@@ -792,7 +799,7 @@ describe("the job timeout", () => {
   test("a rollback that stalls past the grace: the backend is terminated before the next job touches the locked row; never two writers", async () => {
     const logs: string[] = [];
     const stalled = stallRollbacks();
-    const queue = new WriteQueue(stalled.sql, { jobTimeoutMs: JOB_MS, timeoutGraceMs: 150, log: line => logs.push(line) });
+    const queue = new WriteQueue(stalled.sql, { jobTimeoutMs: JOB_MS, timeoutGraceMs: GRACE_MS, log: line => logs.push(line) });
     const watch = watchWriters();
     let stuckPid = 0;
     const ready = gate();
@@ -813,6 +820,7 @@ describe("the job timeout", () => {
     // After the timeout, with its ROLLBACK stalled, the job's backend still holds the row lock.
     expect((await sql`SELECT count(*)::int AS n FROM pg_locks WHERE pid = ${stuckPid} AND granted
       AND locktype = 'transactionid'`)[0].n).toBe(1);
+    clock.fire("grace");
     expect(await stuck.catch(e => e)).toBeInstanceOf(WriteQueueTimeout);
     expect(await next).toBe(0); // the stuck backend had left pg_stat_activity before the next job began
     const { peak, lockWaits } = await watch.stop();
@@ -821,7 +829,7 @@ describe("the job timeout", () => {
     expect(Number((await sql`SELECT v FROM wq_rows WHERE id = 1`)[0].v)).toBe(1);
     expect(logs).toEqual([
       `write-queue: job stuck for bob timed out after ${JOB_MS} ms; rolling back`,
-      `write-queue: the rollback of timed-out job stuck for bob did not finish within 150 ms; terminating backend pid ${stuckPid}`,
+      `write-queue: the rollback of timed-out job stuck for bob did not finish within ${GRACE_MS} ms; terminating backend pid ${stuckPid}`,
       `write-queue: backend pid ${stuckPid} of job stuck for bob terminated; its transaction is gone`,
     ]);
     expect(queue.stats()).toMatchObject({ timeouts: 1, completed: 2, running: null });
