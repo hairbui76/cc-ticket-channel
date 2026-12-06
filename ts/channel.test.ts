@@ -137,7 +137,7 @@ describe("channel.py", () => {
     expect(init.instructions).toContain("use force only on the operator's explicit instruction");
     const tools = (await rpc("tools/list")).tools as Json[];
     expect(tools.map(entry => entry.name).sort()).toEqual([
-      "ack_result", "answer_question", "assign_task", "cancel_task", "get_task", "list_tasks", "list_workers",
+      "ack_result", "answer_question", "assign_task", "cancel_task", "ci_status", "get_task", "list_tasks", "list_workers",
       "message_ticket", "reassign_task", "release_lease", "reply", "set_worker_model",
     ]);
     // File leases: assign_task takes paths, release_lease frees a lease, and the instructions state the policy.
