@@ -13,6 +13,8 @@ posts each run to the broker. It runs on worker2 as the systemd user unit `ticke
   - **Deleted branch:** dropped from the state; a queued or running run of it is cancelled.
   - **Restarts:** a run interrupted by a restart is not recorded as tested, so it runs again after
     the restart. The broker can then get the same `(branch, sha)` again with a later `started_at`.
+  - **Transient failures:** a run whose fetch or worktree creation failed (status `error`) is retried
+    at the next poll, up to 3 attempts per head. Every other final status is recorded as tested.
 - **Queue.** One run at a time. New heads queue in the order they were first seen. A newer head of a
   queued branch replaces the queued one. A newer head of the running branch cancels that run (status
   `cancelled`, note `superseded by <sha8>`) and runs next.
@@ -109,7 +111,7 @@ The `ci` actor and its token come from the broker ticket. Create them at deploy,
 - **Integration tickets.** Push the integration branch as `wip/...` and wait for `passed` on its
   final head, instead of running `bun run test:full` themselves.
 - **Re-running a head.** Push a new commit, for example an empty one. The runner never runs the same
-  head twice unless a restart interrupted the run.
+  head twice, except after a restart interrupted the run or a fetch or worktree failure.
 
 ## Concurrent runs against the same test database
 

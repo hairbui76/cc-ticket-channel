@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { addSecret, childTicks, killTree, LineRedactor } from "./ci-runner.ts";
+import { addSecret, childTicks, killTree, LineRedactor } from "./ci-runner";
 
 test("the token, the database URL and its password, and URL credentials never reach a log line, even split across chunks", () => {
   const secrets = new Set<string>();
@@ -33,8 +33,11 @@ test("killTree kills the group, the descendants and a marked orphan in its own s
   const mark = `ci-test-${process.pid}-${Date.now()}`;
   // The leader and a child ignore SIGTERM (inherited by their sleeps); an orphan escapes the group
   // and the session (double fork + setsid): only the CI_RUN_MARK sweep can find it.
+  // A third scrubs its environment (no marker) but stays in the group: only the group kill and the
+  // descendant walk can find it.
   const script = `trap "" TERM
 (setsid sh -c 'trap "" TERM; echo $$ >> "$P"; exec sleep 300' </dev/null >/dev/null 2>&1 &)
+env -i P="$P" /bin/sh -c 'trap "" TERM; echo $$ >> "$P"; exec sleep 300' &
 sh -c 'trap "" TERM; sleep 300 & echo $! >> "$P"; echo $$ >> "$P"; wait' &
 echo $$ >> "$P"
 wait`;
@@ -43,12 +46,18 @@ wait`;
   child.on("exit", () => { exited = true; });
   const since = childTicks(child.pid);
   const read = () => existsSync(pids) ? readFileSync(pids, "utf8").trim().split("\n").filter(Boolean).map(Number) : [];
-  while (read().length < 4) await Bun.sleep(20);
-  const started = read();
-  expect(started.every(pid => !gone(pid))).toBe(true);
+  try {
+    for (let i = 0; i < 500 && read().length < 5; i++) await Bun.sleep(20);
+    const started = read();
+    expect(started.length).toBe(5);
+    expect(started.every(pid => !gone(pid))).toBe(true);
 
-  const left = await killTree({ pid: child.pid, exited: () => exited, mark, since }, 200);
-  expect(left).toEqual([]);
-  expect(started.filter(pid => !gone(pid))).toEqual([]);
-  rmSync(dir, { recursive: true, force: true });
+    const left = await killTree({ pid: child.pid, exited: () => exited, mark, since }, 200);
+    expect(left).toEqual([]);
+    expect(started.filter(pid => !gone(pid))).toEqual([]);
+  } finally {
+    // Never leave the sleeps behind when an assertion failed.
+    for (const pid of read()) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

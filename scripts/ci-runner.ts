@@ -94,6 +94,8 @@ export class LineRedactor {
   write(chunk: string) {
     const lines = (this.pending + chunk).split("\n");
     this.pending = lines.pop()!;
+    // A newline-less flood is cut (and redacted) at 1 MB instead of growing without bound.
+    if (this.pending.length > 1_000_000) { lines.push(this.pending); this.pending = ""; }
     for (const line of lines) this.emit(redact(line, this.from));
   }
   end() {
@@ -114,7 +116,7 @@ function startTicks(stat: string): number | undefined {
   return Number.isFinite(ticks) ? ticks : undefined;
 }
 
-type ProcInfo = { pid: number; ppid: number; zombie: boolean; born: number };
+type ProcInfo = { pid: number; ppid: number; pgrp: number; zombie: boolean; born: number };
 
 function procs(): ProcInfo[] {
   const out: ProcInfo[] = [];
@@ -125,7 +127,7 @@ function procs(): ProcInfo[] {
       const rest = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
       const born = startTicks(stat);
       if (born === undefined) continue;
-      out.push({ pid: Number(name), ppid: Number(rest[1]), zombie: rest[0] === "Z", born });
+      out.push({ pid: Number(name), ppid: Number(rest[1]), pgrp: Number(rest[2]), zombie: rest[0] === "Z", born });
     } catch { /* gone */ }
   }
   return out;
@@ -162,6 +164,9 @@ export function members(tree: Tree): number[] {
       stack.push(...(children.get(pid) ?? []));
     }
   }
+  // The root's group, also after the root exited (a pid is not reused while it names a live group),
+  // catches a process that scrubbed its environment but stayed in the group.
+  if (tree.pid) for (const p of all) if (p.pgrp === tree.pid) found.add(p.pid);
   const entry = `CI_RUN_MARK=${tree.mark}`;
   for (const p of all) {
     if (found.has(p.pid)) continue;
@@ -202,7 +207,8 @@ export function childEnv(base: NodeJS.ProcessEnv, mark: string): Record<string, 
     if (value === undefined || name.startsWith("TICKET_") || name.startsWith("CI_")) continue;
     out[name] = value;
   }
-  return { ...out, CI_RUN_MARK: mark, GIT_TERMINAL_PROMPT: "0" };
+  // git: never prompt; abort a transfer stalled below 1 KB/s for 60 s.
+  return { ...out, CI_RUN_MARK: mark, GIT_TERMINAL_PROMPT: "0", GIT_HTTP_LOW_SPEED_LIMIT: "1000", GIT_HTTP_LOW_SPEED_TIME: "60" };
 }
 
 /** A short command (git plumbing) with a timeout; output captured, never logged unredacted. */
@@ -211,8 +217,12 @@ async function exec(argv: string[], opts: { cwd?: string; timeoutMs?: number } =
     cwd: opts.cwd, env: childEnv(env, ""),
     stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: opts.timeoutMs ?? 120_000, killSignal: "SIGKILL",
   });
-  const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-  return { code, stdout, stderr };
+  const reads = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  const code = await proc.exited;
+  // A helper (git-remote-https) holding the pipes after git exited must not hang the caller.
+  const done = await Promise.race([reads, Bun.sleep(2_000).then(() => undefined)]);
+  if (!done) { void proc.stdout.cancel().catch(() => undefined); void proc.stderr.cancel().catch(() => undefined); }
+  return { code, stdout: done?.[0] ?? "", stderr: done?.[1] ?? "" };
 }
 
 const BRANCH = /^wip\/[A-Za-z0-9._\/-]+$/;
@@ -270,6 +280,8 @@ type Body = {
 };
 
 let postingWarned = false;
+/** Set when the runner stops: posts make their current attempt and do not retry. */
+let stopRequested = false;
 
 /**
  * POST one run record. Network errors and 5xx retry with backoff until `retryMs` has passed; 4xx
@@ -288,7 +300,7 @@ async function post(body: Body, run: { warned4xx: boolean }, retryMs: number) {
       const token = readFileSync(config.tokenFile, "utf8").trim();
       addSecret(token);
       const response = await fetch(`${config.brokerUrl}/v1/ci/runs`, {
-        method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(15_000),
+        method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(stopRequested ? 5_000 : 15_000), redirect: "error",
         headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
       });
       await response.arrayBuffer().catch(() => undefined);
@@ -303,7 +315,7 @@ async function post(body: Body, run: { warned4xx: boolean }, retryMs: number) {
       why = (error as Error).message ?? String(error);
     }
     const delay = Math.min(30_000, 1_000 * 2 ** attempt);
-    if (performance.now() - started + delay > retryMs) {
+    if (stopRequested || performance.now() - started + delay > retryMs) {
       log(`post ${body.status} ${body.branch} ${body.sha.slice(0, 8)} given up: ${why}`);
       return;
     }
@@ -333,6 +345,9 @@ function runLog(run: Run, line: string) {
  * `keep` collects the lines too. Resolves with the exit code (null when killed).
  */
 function step(run: Run, argv: string[], shown: string, cwd: string, keep?: string[]): Promise<number | null> {
+  // A cancel or timeout between two steps: the next one never starts (spawning below is synchronous,
+  // so a cancel either sees this flag or kills the new child).
+  if (run.cancelled || run.timedOut) return Promise.resolve(null);
   runLog(run, `$ ${shown}`);
   return new Promise(resolve => {
     const child = spawn(argv[0], argv.slice(1), { cwd, env: childEnv(env, run.mark), stdio: ["ignore", "pipe", "pipe"], detached: true });
@@ -340,14 +355,16 @@ function step(run: Run, argv: string[], shown: string, cwd: string, keep?: strin
     run.child = child;
     // Every process of the run is born after its first step started: older ones are never inspected.
     run.tree = { pid: child.pid, exited: () => exited, mark: run.mark, since: run.tree?.since ?? childTicks(child.pid) };
-    const out = new LineRedactor(line => {
+    const emit = (line: string) => {
       try { appendFileSync(run.logFile, line + "\n"); } catch { /* ignore */ }
       if (keep) { keep.push(line); if (keep.length > 20_000) keep.splice(0, keep.length - 20_000); }
-    });
-    child.stdout!.on("data", (chunk: Buffer) => out.write(chunk.toString()));
-    child.stderr!.on("data", (chunk: Buffer) => out.write(chunk.toString()));
+    };
+    // One redactor per pipe: interleaved stdout and stderr chunks never split a secret's line.
+    const outs = [new LineRedactor(emit), new LineRedactor(emit)];
+    child.stdout!.on("data", (chunk: Buffer) => outs[0].write(chunk.toString()));
+    child.stderr!.on("data", (chunk: Buffer) => outs[1].write(chunk.toString()));
     let settled = false;
-    const finish = (code: number | null) => { if (settled) return; settled = true; out.end(); resolve(code); };
+    const finish = (code: number | null) => { if (settled) return; settled = true; for (const out of outs) out.end(); resolve(code); };
     child.on("error", error => { runLog(run, `spawn failed: ${error.message}`); exited = true; finish(null); });
     child.on("exit", () => { exited = true; });
     // A grandchild holding the pipes must not hold the run: give up on them shortly after the exit.
@@ -388,7 +405,7 @@ function pruneLogs(dir: string) {
 }
 
 /** Run one head end to end; returns the final status (state is updated by the caller). */
-async function execute(run: Run, stopping: () => boolean): Promise<Status> {
+async function execute(run: Run): Promise<{ status: Status; retry: boolean }> {
   const logs = join(config.stateDir, "logs");
   mkdirSync(logs, { recursive: true });
   runLog(run, `=== ${run.branch} ${run.sha} started ${run.startedAt.toISOString()}`);
@@ -407,17 +424,18 @@ async function execute(run: Run, stopping: () => boolean): Promise<Status> {
   const lines: string[] = [];
   let status: Status = "error";
   let note = "";
+  let retry = false;
   let summary: Summary | undefined;
   const halted = () => !!run.cancelled || run.timedOut;
   try {
     const fetched = await step(run, ["git", "-C", config.repo, "fetch", "--no-tags", "--quiet", "origin", `+refs/heads/${run.branch}:refs/ci/${run.branch}`], `git fetch origin ${run.branch}`, config.repo);
     if (halted()) throw new Error("halted");
     const has = await exec(["git", "-C", config.repo, "cat-file", "-e", `${run.sha}^{commit}`]);
-    if (has.code !== 0) { note = fetched === 0 ? "head not in the fetched branch (moved?)" : `git fetch failed (exit ${fetched})`; throw new Error("fetch"); }
+    if (has.code !== 0) { retry = true; note = fetched === 0 ? "head not in the fetched branch (moved?)" : `git fetch failed (exit ${fetched})`; throw new Error("fetch"); }
     await removeWorktree(dir);
     const added = await step(run, ["git", "-C", config.repo, "worktree", "add", "--detach", dir, run.sha], `git worktree add ${dir}`, config.repo);
     if (halted()) throw new Error("halted");
-    if (added !== 0) { note = `git worktree add failed (exit ${added})`; throw new Error("worktree"); }
+    if (added !== 0) { retry = true; note = `git worktree add failed (exit ${added})`; throw new Error("worktree"); }
     const installed = await step(run, [...PRIORITY, process.execPath, "install", "--frozen-lockfile"], "bun install --frozen-lockfile", dir);
     if (halted()) throw new Error("halted");
     if (installed !== 0) { note = `bun install --frozen-lockfile failed (exit ${installed})`; throw new Error("install"); }
@@ -433,8 +451,8 @@ async function execute(run: Run, stopping: () => boolean): Promise<Status> {
     if ((error as Error).message !== "halted" && !note) note = `runner error: ${(error as Error).message}`;
   } finally {
     clearTimeout(timer);
-    if (run.cancelled) { status = "cancelled"; note = run.cancelled; }
-    else if (run.timedOut) { status = "error"; note = `timed out after ${config.runTimeoutMs / 60_000} min`; }
+    if (run.cancelled) { status = "cancelled"; note = run.cancelled; retry = false; }
+    else if (run.timedOut) { retry = false; status = "error"; note = `timed out after ${config.runTimeoutMs / 60_000} min`; }
     // A step that ended on its own can leave processes behind: none outlives the run.
     if (run.tree) await killTree(run.tree, 2_000);
     await removeWorktree(dir).catch(() => undefined);
@@ -447,9 +465,9 @@ async function execute(run: Run, stopping: () => boolean): Promise<Status> {
   runLog(run, `=== ${status} pass ${final.passed} fail ${final.failed} skip ${final.skipped} in ${wall}s${note ? `: ${note}` : ""}`);
   log(`done ${run.branch} ${sha8(run.sha)} ${status} ${final.passed}/${final.failed}/${final.skipped} ${wall}s${note ? ` (${note.slice(0, 120)})` : ""}`);
   // Runs never wait for the broker; the two posts of a run stay in order. Stopping: one short try.
-  run.posting = run.posting.then(() => post(final, run, stopping() ? 0 : config.postRetryMs));
+  run.posting = run.posting.then(() => post(final, run, config.postRetryMs));
   pruneLogs(logs);
-  return status;
+  return { status, retry };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -460,7 +478,8 @@ type State = { branches: Record<string, string> };
 function loadState(file: string): State | undefined {
   try {
     const data = JSON.parse(readFileSync(file, "utf8"));
-    if (data && typeof data.branches === "object") return { branches: data.branches };
+    if (data && data.branches && typeof data.branches === "object" && !Array.isArray(data.branches)) return { branches: data.branches };
+    log("state file malformed; starting as a first start");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") log(`state file unreadable (${(error as Error).message}); starting as a first start`);
   }
@@ -490,7 +509,7 @@ async function main() {
     await exec(["git", "-C", config.repo, "remote", "set-url", "origin", config.remoteUrl]);
   }
   // Worktrees of a run that died with an earlier runner.
-  for (const name of readdirSync(config.runsDir)) await removeWorktree(join(config.runsDir, name));
+  for (const name of readdirSync(config.runsDir)) if (/^[0-9a-f]{8}$/.test(name)) await removeWorktree(join(config.runsDir, name));
 
   const stateFile = join(config.stateDir, "state.json");
   let state = loadState(stateFile);
@@ -500,6 +519,8 @@ async function main() {
   let stopping = false;
   let working = false;
   let wake = () => {};
+  /** Fetch or worktree failures (likely transient) per sha: the head is retried, at most 3 times. */
+  const attempts = new Map<string, number>();
 
   const work = async () => {
     if (working) return;
@@ -512,10 +533,17 @@ async function main() {
           logFile: join(config.stateDir, "logs", `${sha8(next.sha)}.log`), timedOut: false, warned4xx: false, posting: Promise.resolve(),
         };
         current = run;
-        const status = await execute(run, () => stopping);
+        let result: { status: Status; retry: boolean } = { status: "error", retry: false };
+        try { result = await execute(run); }
+        catch (error) { log(`run ${run.branch} ${sha8(run.sha)} failed in the runner: ${(error as Error).message}`); }
         current = undefined;
+        const tries = (attempts.get(run.sha) ?? 0) + (result.retry ? 1 : 0);
+        if (result.retry) attempts.set(run.sha, tries);
+        const retry = result.retry && tries < 3;
+        if (retry) log(`${run.branch} ${sha8(run.sha)} will be retried at the next poll (attempt ${tries} of 3)`);
         // Tested (passed, failed, error): never run again. Cancelled: superseded, deleted or stopping.
-        if (status !== "cancelled" && heads.get(run.branch) !== undefined && state) {
+        if (result.status !== "cancelled" && !retry && heads.get(run.branch) !== undefined && state) {
+          attempts.delete(run.sha);
           state.branches[run.branch] = run.sha;
           saveState(stateFile, state);
         }
@@ -541,7 +569,12 @@ async function main() {
     for (let i = queue.length - 1; i >= 0; i--) if (!heads.has(queue[i].branch)) queue.splice(i, 1);
     if (current && !heads.has(current.branch)) void cancel(current, "branch deleted");
     for (const [branch, sha] of heads) {
-      if (state.branches[branch] === sha || (current?.branch === branch && current.sha === sha)) continue;
+      if (state.branches[branch] === sha || (current?.branch === branch && current.sha === sha)) {
+        // Reverted to the tested (or running) head: a queued newer head of it is gone.
+        const stale = queue.findIndex(entry => entry.branch === branch);
+        if (stale >= 0) queue.splice(stale, 1);
+        continue;
+      }
       const pending = queue.find(entry => entry.branch === branch);
       if (pending) {
         if (pending.sha !== sha) { log(`queued ${branch} ${sha8(sha)} (replaces ${sha8(pending.sha)})`); pending.sha = sha; }
@@ -563,6 +596,7 @@ async function main() {
   const stop = async (signal: string) => {
     if (stopping) return;
     stopping = true;
+    stopRequested = true;
     log(`${signal}: stopping`);
     wake();
     if (current) await cancel(current, "runner stopped");
@@ -576,7 +610,10 @@ async function main() {
     if (stopping) break;
     await new Promise<void>(resolve => { const timer = setTimeout(resolve, config.pollMs); wake = () => { clearTimeout(timer); resolve(); }; });
   }
-  while (working) await Bun.sleep(100);
+  // Bounded: systemd's TimeoutStopSec (60 s) must not be reached by a stuck step or post.
+  const end = performance.now() + 40_000;
+  while (working && performance.now() < end) await Bun.sleep(100);
+  if (working) log("stop: a run did not end in time; exiting anyway");
   log("stopped");
   return 0;
 }

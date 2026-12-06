@@ -1,7 +1,6 @@
 [Unit]
 Description=Ticket Channel CI runner (full test suite on new wip/* heads)
 Documentation=file:%h/ctc-runtime/docs/ci.md
-After=network-online.target
 
 [Service]
 Type=exec
