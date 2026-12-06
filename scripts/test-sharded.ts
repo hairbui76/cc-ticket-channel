@@ -172,16 +172,20 @@ export function firstErrorBlocks(text: string, lines = BLOCK_LINES, bytes = BLOC
       seen.add(name);
       const block: string[] = [];
       let size = 0;
-      // The error starts at bun's code frame ("12 | ...") or its "error: ..." line; the test's own output before it goes.
+      // The error is bun's last "error: ..." line before the result, with its code frame ("12 | ...", "  ^") above it;
+      // output before it (this test's, or a passing test's that logged "error: ...") goes.
       const before = all.slice(start, i);
-      const from = before.findIndex(text => /^\s*\d+ \| |^error: |^\w*Error: /.test(text));
+      let from = before.findLastIndex(text => /^error: |^\w*Error: /.test(text));
+      while (from > 0 && /^\s*\d+ \| |^\s*\^\s*$/.test(before[from - 1])) from--;
       for (const kept of before.slice(Math.max(from, 0))) {
         const room = bytes - size - 1;
         if (block.length >= lines || room <= 0) { block.push("[... cut]"); break; }
         if (Buffer.byteLength(kept) > room) {
           // A long line (an error message with a big value) is cut to what is left, not dropped.
+          // At a word boundary: a secret cut in two would not be found by the CI runner's redaction.
           let cut = kept.slice(0, room);
           while (Buffer.byteLength(cut) > room) cut = cut.slice(0, -1);
+          cut = /\s/.test(kept[cut.length] ?? " ") ? cut : cut.replace(/\S*$/, "");
           block.push(cut, "[... cut]");
           break;
         }

@@ -115,6 +115,7 @@ test("a failed run's log keeps each failing test's first error block from the sh
     // Real bun test output: a passing test, one failing after 100 lines of noise with a 100-line diff, one with a 10 KB line.
     writeFileSync(join(dir, "f.test.ts"), `import { expect, test } from "bun:test";
 test("fine", () => {});
+test("logs", () => { console.log("error: a passing test's log line"); });
 test("noisy", () => { for (let i = 0; i < 100; i++) console.log("noise " + i); expect(["tok_9f8e7d6c5b4a", ...Array.from({ length: 100 }, (_, i) => i)]).toEqual([]); });
 test("wide", () => { throw new Error("tok_9f8e7d6c5b4a " + "w".repeat(10000)); });
 `);
@@ -135,9 +136,11 @@ test("wide", () => { throw new Error("tok_9f8e7d6c5b4a " + "w".repeat(10000)); }
     // The block starts at the error (bun's code frame), not at the test's own output; the cut is marked.
     expect(blocks[0].block[0]).toMatch(/^\d+ \| /);
     expect(blocks[0].block).not.toContain("noise 0");
+    expect(blocks[0].block).not.toContain("error: a passing test's log line");
     expect(blocks[0].block.join("\n")).toContain("error: expect(received).toEqual(expected)");
     expect(blocks[0].block.at(-1)).toBe("[... cut]");
-    expect(blocks[1].block.join("\n")).toContain("error: tok_9f8e7d6c5b4a www");
+    // A long line is cut at a word boundary: no prefix of a secret it might hold is left.
+    expect(blocks[1].block.join("\n")).toMatch(/error: tok_9f8e7d6c5b4a \n\[\.\.\. cut\]$/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

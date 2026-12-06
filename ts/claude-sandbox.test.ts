@@ -68,6 +68,8 @@ const SSH_HIDDEN = ["id_rsa", "id_rsa.pub", "ticket_tunnel", "ticket_tunnel.pub"
 /** A fake HOME with every listed path holding a marker value, plus a project and the worker's config dir. */
 function fakeHome(name: string, skip: string[] = []) {
   const home = join(fixture, name);
+  // Every fake home, also a long-named one whose self-check binds the ask_master canary socket, keeps some bytes spare.
+  if (askSocketBytes(home) + 8 > SOCKET_LIMIT) throw new Error(`the fake home ${home} is too deep for the ${SOCKET_LIMIT}-byte socket path limit`);
   for (const dir of HIDDEN_DIRS) if (!skip.includes(dir)) {
     mkdirSync(join(home, dir), { recursive: true });
     writeFileSync(join(home, dir, "secret"), SECRET);
