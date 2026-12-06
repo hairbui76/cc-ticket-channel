@@ -75,6 +75,31 @@ afterAll(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+/** Run first, then second, each waiting on the held lease lock in that order (FIFO), then let both go. */
+async function inOrder<T, U>(first: () => Promise<T>, second: () => Promise<U>) {
+  // The lease lock only (a bigint advisory key: classid the high half, objid the low half).
+  const lease = (granted: boolean) => sql`SELECT count(*)::int AS n FROM pg_locks WHERE locktype='advisory' AND granted=${granted}
+      AND objsubid=1 AND classid::bigint * 4294967296 + objid::bigint = ${LEASE_LOCK}
+      AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`.then((rows: any) => rows[0].n as number);
+  let free!: () => void;
+  const gate = new Promise<void>(resolve => { free = resolve; });
+  const holder = sql.begin(async tx => { await tx`SELECT pg_advisory_xact_lock(${LEASE_LOCK})`; await gate; });
+  let both: Promise<[PromiseSettledResult<T>, PromiseSettledResult<U>]> | undefined;
+  try {
+    await until(async () => await lease(true) === 1, "the held lease lock");
+    const one = first();
+    one.catch(() => {}); // settled below; never an unhandled rejection if a wait times out
+    await until(async () => await lease(false) === 1, "the first call to wait on the lease lock");
+    const two = second();
+    both = Promise.allSettled([one, two]) as Promise<[PromiseSettledResult<T>, PromiseSettledResult<U>]>;
+    await until(async () => await lease(false) === 2, "the second call to wait on the lease lock");
+  } finally {
+    free();
+    await holder;
+  }
+  return await both!;
+}
+
 describe("g20 depends_on", () => {
   test("release: exactly once when the last dependency is done, with two dependencies finishing at once on two brokers", async () => {
     const [x, y, z] = [nextId("x"), nextId("y"), nextId("z")];
@@ -196,5 +221,62 @@ describe("g20 depends_on", () => {
     await assign({ id: nextId("any"), worker: "B" });
     expect(await status(orphan)).toBe("cancelled");
     expect((await events("ticket_cancelled", orphan))[0].data.reason).toBe(`dependency ${lost} missing`);
+    // Its ID deleted out of band too and assigned again: the new ticket inherits none of the old edges.
+    await sql`DELETE FROM tickets WHERE id=${orphan}`;
+    await assign({ id: orphan, worker: "C", depends_on: [dep] });
+    expect(((await broker.dispatch(A, "get_task", { id: orphan })) as any).depends_on).toEqual([{ id: dep, status: "done" }]);
+    // A dependency done, its dependent released, then the dependency deleted out of band and assigned
+    // again: the released dependent keeps its recorded dependency and an identical retry still matches.
+    const [first, next] = [nextId("first"), nextId("next")];
+    await assign({ id: first, worker: "B" });
+    await assign({ id: next, worker: "C", depends_on: [first] });
+    await claim("B", first);
+    await finish("B", first);
+    expect(await status(next)).toBe("queued");
+    await sql`DELETE FROM tickets WHERE id=${first}`;
+    await assign({ id: first, worker: "B" });
+    expect(((await broker.dispatch(A, "get_task", { id: next })) as any).depends_on).toEqual([{ id: first, status: "queued" }]);
+    expect((await assign({ id: next, worker: "C", depends_on: [first] })).status).toBe("queued");
+    // The recreated ticket cancelled: its cascade does not step through the released dependent to
+    // a ticket blocked on that dependent.
+    const after = nextId("after");
+    await assign({ id: after, worker: "D", depends_on: [next] });
+    await broker.dispatch(A, "cancel_task", { id: first, reason: "x" });
+    expect([await status(next), await status(after)]).toEqual(["queued", "blocked"]);
+  });
+
+  test("race: assign_task(b depends_on a) against cancel_task(a) on another broker never leaves b blocked on a cancelled a", async () => {
+    const outcome = (r: PromiseSettledResult<any>) => r.status === "fulfilled"
+      ? r.value.status : { status: r.reason.status, message: r.reason.message };
+    const stuck = () => sql`SELECT t.id FROM tickets t JOIN ticket_dependencies d ON d.ticket_id = t.id
+      LEFT JOIN tickets p ON p.id = d.depends_on WHERE t.status = 'blocked' AND (p.id IS NULL OR p.status IN ('failed','cancelled'))`;
+    const cancelA = (a: string) => () => broker2.dispatch(A, "cancel_task", { id: a, reason: "race" }) as Promise<any>;
+    // 1. a is blocked on x, deleted out of band: the assignment's own missing-dependency cleanup
+    // cancels a before b's dependencies are read, so b is refused (409, its whole transaction rolled
+    // back with that cleanup); the cancel that follows ends the still blocked a.
+    const [x1, a1, b1] = [nextId("x"), nextId("a"), nextId("b")];
+    await assign({ id: x1, worker: "B" });
+    await assign({ id: a1, worker: "D", depends_on: [x1] });
+    await sql`DELETE FROM tickets WHERE id=${x1}`;
+    const [assigned1, cancelled1] = await inOrder(() => assign({ id: b1, worker: "C", depends_on: [a1] }), cancelA(a1));
+    expect(outcome(assigned1)).toEqual({ status: 409, message: `depends_on ticket ${a1} is cancelled` });
+    expect(outcome(cancelled1)).toBe("cancelled");
+    expect([await status(a1), await status(b1)]).toEqual(["cancelled", undefined]);
+    // 2. The assignment first: b is blocked, then the cancel cascades to it with the note.
+    const [a2, b2] = [nextId("a"), nextId("b")];
+    await assign({ id: a2, worker: "D" });
+    const [assigned2, cancelled2] = await inOrder(() => assign({ id: b2, worker: "C", depends_on: [a2] }), cancelA(a2));
+    expect([outcome(assigned2), outcome(cancelled2)]).toEqual(["blocked", "cancelled"]);
+    expect(await status(b2)).toBe("cancelled");
+    expect((await events("ticket_cancelled", b2))[0].data.reason).toBe(`dependency ${a2} cancelled`);
+    expect((await sql`SELECT data FROM events WHERE kind='note' AND ticket_id=${a2}`)[0].data.cancelled).toEqual([b2]);
+    // 3. The cancel first: b is refused.
+    const [a3, b3] = [nextId("a"), nextId("b")];
+    await assign({ id: a3, worker: "D" });
+    const [cancelled3, assigned3] = await inOrder(cancelA(a3), () => assign({ id: b3, worker: "C", depends_on: [a3] }));
+    expect([outcome(cancelled3), outcome(assigned3)])
+      .toEqual(["cancelled", { status: 409, message: `depends_on ticket ${a3} is cancelled` }]);
+    expect(await status(b3)).toBeUndefined();
+    expect(await stuck()).toEqual([]);
   });
 });

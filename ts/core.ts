@@ -1137,8 +1137,21 @@ export class Broker {
           || !await this.sameRequest(db, id, request) || !await this.sameDependencies(db, id, dependsOn))) {
         throw new RequestError(409, "ID already belongs to a different assignment");
       }
+      // Blocked tickets whose dependency was deleted out of band end here too (settleMissing), before
+      // the dependencies are read: that cleanup may cancel one of them (a dependency that was itself
+      // blocked on the deleted ticket), and the new ticket's edges do not exist yet for its cascade.
+      if (!existing) {
+        await this.settleMissing(ctx, by);
+        // No foreign keys: a ticket deleted out of band may have left its own dependency edges under its
+        // ID. A recreated ID inherits none of them, not even in the lease check's walk of its
+        // dependencies below. Edges of other tickets onto this ID stay: its blocked dependents were just
+        // cancelled as "missing", and a released one keeps its recorded dependency (a retry still matches).
+        await db`DELETE FROM ticket_dependencies WHERE ticket_id=${id}`;
+      }
       // Each dependency must exist (tickets created earlier in the same batch count). Its status is
-      // read under the lease lock, which every transaction that ends a ticket takes first.
+      // read under the lease lock, which every transaction that ends a ticket takes first and holds
+      // until it commits: from here to the insert of the edges nothing else can end a dependency, and
+      // one that ends later finds the edges and cascades to this ticket as to any other dependent.
       let waiting = false;
       if (!existing && dependsOn !== null) {
         const found = new Map((await db`SELECT id, status FROM tickets WHERE id = ANY(${dependsOn})`)
@@ -1182,8 +1195,6 @@ export class Broker {
         if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
         return (await this.lookup(db, id))!;
       }
-      // Blocked tickets whose dependency was deleted out of band end here too (settleMissing).
-      await this.settleMissing(ctx, by);
       const status = waiting ? "blocked" : "queued";
       const [created] = await db.unsafe(
         `INSERT INTO tickets(id,worker,body,tier,req_model,req_effort,continue_of,status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
@@ -1511,9 +1522,13 @@ export class Broker {
       return;
     }
     const reason = `dependency ${id} ${status}`;
+    // The walk steps only through blocked tickets: a dependent that is not blocked was released by an
+    // earlier ticket under a deleted and recreated ID (its edge kept), and its own dependents wait for it.
     const cancelled = await db.unsafe(`WITH RECURSIVE down(id) AS (
-        SELECT ticket_id FROM ticket_dependencies WHERE depends_on=$1
-        UNION SELECT d.ticket_id FROM ticket_dependencies d JOIN down ON d.depends_on = down.id)
+        SELECT d.ticket_id FROM ticket_dependencies d JOIN tickets t ON t.id = d.ticket_id
+          WHERE d.depends_on=$1 AND t.status='blocked'
+        UNION SELECT d.ticket_id FROM ticket_dependencies d JOIN down ON d.depends_on = down.id
+          JOIN tickets t ON t.id = d.ticket_id WHERE t.status='blocked')
       UPDATE tickets SET status='cancelled', acknowledged=true, finished_at=now(), acked_at=now()
       WHERE id IN (SELECT id FROM down) AND status='blocked' RETURNING id, worker, seq`, [id]);
     if (!cancelled.length) return;
