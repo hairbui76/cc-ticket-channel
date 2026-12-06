@@ -319,7 +319,9 @@ async function askMaster(id: unknown, sessionId: string, ticket: string, text: s
       const env = { ...process.env, ...Object.fromEntries((server.env ?? []).map((pair: any) => [pair.name, pair.value])) };
       relay = spawn(server.command, server.args ?? [], { env, stdio: ["pipe", "pipe", "ignore"] });
       if (/\bholdsocket\b/.test(scriptOf(text))) {
-        const held = createConnection({ path: env.TICKET_ASK_SOCKET!, allowHalfOpen: true }, () => held.write('{"nonce":'));
+        const held = createConnection({ path: env.TICKET_ASK_SOCKET!, allowHalfOpen: true }, () => {
+          held.write('{"nonce":', error => { if (!error) note("heldSocket", { ticket }); });
+        });
         held.on("error", () => {});
         heldSockets.push(held);
       }

@@ -46,6 +46,22 @@ export async function dropTestDatabase(url: string) {
   finally { await admin.close(); }
 }
 
+/** Wait for an observable fixture or application state, with a diagnostic on timeout. */
+export async function waitFor<T>(
+  check: () => T | Promise<T>,
+  what: string,
+  { timeoutMs = 5000, intervalMs = 10 }: { timeoutMs?: number; intervalMs?: number } = {},
+): Promise<NonNullable<T>> {
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw new Error(`Timed out waiting for ${what} after ${timeoutMs} ms`);
+    await Bun.sleep(Math.min(intervalMs, remaining));
+  }
+}
+
 export function freePort() {
   const probe = Bun.serve({ port: 0, fetch: () => new Response() });
   const port = probe.port!;

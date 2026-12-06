@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LATE_ANSWER_PREFIX, STOP_TEXT, timeoutText } from "./ask-bridge";
 import { PROFILES, askEnabled, askMcpServers, workerCapabilities } from "./gemini-worker";
+import { waitFor } from "./testing";
 import { FakeBroker } from "./testing/fake-broker";
 
 const root = join(import.meta.dir, "..");
@@ -127,13 +128,8 @@ function setup(cleanup: (() => unknown)[], disposed: () => boolean) {
     });
     return { worker, stderr: async () => { await collected; return stderr; }, partial: () => stderr };
   }
-  async function until(test: () => boolean, what: string, milliseconds = 15000) {
-    const deadline = performance.now() + milliseconds;
-    while (!test()) {
-      if (performance.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
-      await Bun.sleep(25);
-    }
-  }
+  const until = (check: () => boolean, what: string, timeoutMs = 15000) =>
+    waitFor(check, what, { timeoutMs, intervalMs: 25 });
   const finished = (id: string) => broker.call("finish_task", call => call.body.id === id, 20000);
   return { dir, work, home, broker, log, requests, start, until, sessionFile, finished, gemini };
 }
@@ -253,14 +249,13 @@ describe("agy worker: ask_master (Goal 12)", () => {
     answer(broker, 10, "a2", "after the end");
     answer(broker, 11, "other", "not ours");
     await broker.until(() => deliveries(broker).length === 3, 5000, "three delivery reports");
-    await Bun.sleep(300);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
     expect(requests("session/prompt")).toHaveLength(2);
     // The two attached reports run concurrently: they arrive in either order.
     const reports = deliveries(broker);
     expect(reports[0]).toEqual([9, "late"]);
     expect(reports.slice(1).sort((a, b) => Number(a[0]) - Number(b[0]))).toEqual([[10, "attached"], [11, "attached"]]);
-    worker.kill("SIGTERM");
-    expect(await worker.exited).toBe(0);
     const text = await stderr();
     expect(text).toContain("Sending master's late answer as the next prompt of ticket a2");
     expect(text).toContain("Ticket a2: late answer to question 9 sent to its session");
@@ -331,14 +326,15 @@ describe("agy worker: ask_master (Goal 12)", () => {
   }), 40000);
 
   test("a relay connection that is never closed does not hold the ticket's end, the next ticket or the shutdown", withSetup(async setup => {
-    const { broker, requests, start, finished } = setup();
+    const { broker, requests, start, finished, until } = setup();
     askOps(broker, 50);
-    const { worker } = start(1200, { ...agy, env: { FAKE_ACP_SLOW_MS: "20000" } });
+    const { worker, partial } = start(1200, { ...agy, env: { FAKE_ACP_SLOW_MS: "20000" } });
     await broker.connected();
     broker.assign(ACTOR, "h1", "askmaster wait=60 slow holdsocket");
     await broker.call("ask_master");
     const socket = socketOf(ticketServer(requests));
-    await Bun.sleep(300);
+    await until(() => requests("heldSocket").some(entry => entry.params.ticket === "h1"), "the first held relay socket");
+    await until(() => partial().includes("Ticket h1: asked master (question 50)"), "the first question to reach the ask desk");
     broker.stopTicket("h1");
     const stopped = performance.now();
     expect((await finished("h1")).body).toMatchObject({ status: "failed", result: "Stopped by operator" });
@@ -349,7 +345,8 @@ describe("agy worker: ask_master (Goal 12)", () => {
     expect((await finished("h2")).body.status).toBe("done");
     broker.assign(ACTOR, "h3", "askmaster wait=60 slow holdsocket");
     await broker.until(() => broker.calls.filter(call => call.tool === "ask_master").length === 2, 10000, "the second ask_master");
-    await Bun.sleep(300);
+    await until(() => requests("heldSocket").some(entry => entry.params.ticket === "h3"), "the second held relay socket");
+    await until(() => partial().includes("Ticket h3: asked master (question 51)"), "the second question to reach the ask desk");
     const terminated = performance.now();
     worker.kill("SIGTERM");
     expect(await worker.exited).toBe(0);
