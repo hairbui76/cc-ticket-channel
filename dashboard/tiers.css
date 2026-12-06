@@ -33,7 +33,7 @@
 /* Ticket detail: tier, model, effort and source. */
 .tier-facts dd { white-space: normal; overflow-wrap: anywhere; }
 
-/* Settings → Model tiers: Claude and Codex × S, M and L, each cell a model and an effort select. */
+/* Settings → Model tiers: Claude, Codex and agy × S, M and L, each cell a model and an effort select. */
 #tier-fields { margin: 0; min-width: 0; padding: 0; border: 0; }
 .tier-grid { display: grid; grid-template-columns: auto repeat(3, minmax(0, 1fr)); gap: 10px 14px; align-items: start; margin-bottom: 12px; }
 .tier-grid-head { font-weight: 650; color: var(--ink-2); font-size: 0.9rem; }

@@ -157,7 +157,7 @@ describe("migration 13", () => {
       await db`INSERT INTO notify_settings(settings,extra_events) VALUES (${{ cooldown_minutes: 5 }},${{ sandbox_off: { enabled: false } }})`;
       const tables = ["tickets", "events", "messages", "ticket_leases", "notify_settings", "model_tiers"];
       const snapshot = async () => Object.fromEntries(await Promise.all(tables.map(async table =>
-        [table, (await db.unsafe(`SELECT * FROM ${table} ORDER BY 1`)).map((r: any) => ({ ...r }))] as const)));
+        [table, (await db.unsafe(`SELECT * FROM ${table} ORDER BY ${table === "model_tiers" ? "1, 2" : "1"}`)).map((r: any) => ({ ...r }))] as const)));
       const before = await snapshot();
       await migrate(db);
       expect((await db`SELECT max(version) AS v FROM schema_migrations`)[0].v).toBe(Math.max(...migrations.map(m => m.version)));
@@ -167,6 +167,10 @@ describe("migration 13", () => {
         expect([row.continue_of, row.agent_session, row.continued, row.continue_note]).toEqual([null, null, null, null]);
         delete row.continue_of; delete row.agent_session; delete row.continued; delete row.continue_note;
       }
+      // Migration 17 (Goal 18) seeds the agy tier rows; the claude and codex rows are unchanged.
+      expect(after.model_tiers.filter((r: any) => r.kind === "agy").map((r: any) => `${r.tier} ${r.model} ${r.effort}`).sort())
+        .toEqual(["L gemini-4-neon xhigh", "M gemini-4-neon high", "S gemini-4-neon medium"]);
+      after.model_tiers = after.model_tiers.filter((r: any) => r.kind !== "agy");
       expect(after).toEqual(before);
       expect((await db`SELECT count(*)::int AS n FROM ticket_questions`)[0].n).toBe(0);
       // The checks: one open question per ticket, a known ticket, the statuses, answer and delivery consistency.

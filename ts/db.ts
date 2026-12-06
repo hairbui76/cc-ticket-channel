@@ -407,6 +407,24 @@ CREATE INDEX ci_runs_updated ON ci_runs(updated_at);
 CREATE INDEX ci_runs_branch_started ON ci_runs(branch, started_at DESC);
 `,
   },
+  {
+    // Goal 18: tiers for agy (Antigravity) workers (ts/model-tiers.ts AGY_MODELS). model_tiers also
+    // takes kind 'agy': efforts low, medium, high and xhigh, xhigh only for gemini-4-* models (an
+    // agy claude-* model runs low, medium or high). Seeded with DEFAULT_TIERS.agy. Additive: a
+    // rolled-back broker skips rows of a kind it does not know (readTierMapping) and writes only
+    // claude and codex rows.
+    version: 17,
+    sql: `
+ALTER TABLE model_tiers DROP CONSTRAINT model_tiers_kind_check;
+ALTER TABLE model_tiers ADD CONSTRAINT model_tiers_kind_check CHECK (kind IN ('claude','codex','agy'));
+ALTER TABLE model_tiers ADD CONSTRAINT model_tiers_agy_effort_check CHECK (kind <> 'agy'
+  OR (effort IN ('low','medium','high','xhigh') AND (effort <> 'xhigh' OR model LIKE 'gemini-4-%')));
+INSERT INTO model_tiers(kind,tier,model,effort) VALUES
+  ('agy','S','gemini-4-neon','medium'),
+  ('agy','M','gemini-4-neon','high'),
+  ('agy','L','gemini-4-neon','xhigh');
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */

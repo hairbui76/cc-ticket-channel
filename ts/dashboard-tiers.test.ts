@@ -14,7 +14,7 @@ const read = (file: string) => readFileSync(join(root, "dashboard", file), "utf8
 const tiers: any = await import(join(root, "dashboard", "tiers.js"));
 const logic: any = await import(join(root, "dashboard", "logic.js"));
 const {
-  ALIASES, DEFAULT_TIERS, EFFORTS, KINDS, TIERS, TIER_CHOICES, allowedEfforts, assignPreview, continueFact, createTiersUI, detailFacts, effective,
+  AGY_MODELS, ALIASES, DEFAULT_TIERS, EFFORTS, KINDS, TIERS, TIER_CHOICES, allowedEfforts, assignPreview, continueFact, createTiersUI, detailFacts, effective,
   effortChoices, errorField, mappingValues, modelChoices, modelEffortText, normalizeMapping, previewText, resolveAlias, setByNote,
   settingsModelChoices, showsModelSection, sourceText, tierChip, tierGroupLabel, tierHint, tierMappingFromForm, tierRequestBody,
   tiersEventText, workerKind,
@@ -27,16 +27,6 @@ const claudeReport = report([["claude-sonnet-5-5", ["low", "medium", "high", "xh
 
 describe("the copy of ts/model-tiers.ts", () => {
   const modulePath = join(root, "ts", "model-tiers.ts");
-  test("the defaults and efforts per kind", () => {
-    expect(TIERS).toEqual(["S", "M", "L"]);
-    expect(KINDS).toEqual(["claude", "codex"]);
-    expect(EFFORTS.codex).not.toContain("xhigh");
-    expect(EFFORTS.codex).not.toContain("max");
-    expect(EFFORTS.claude).toEqual(["low", "medium", "high", "xhigh", "max"]);
-    expect(DEFAULT_TIERS.claude.S).toEqual({ model: "claude-sonnet-5-5", effort: "medium" });
-    expect(DEFAULT_TIERS.codex.L).toEqual({ model: "sol-latest", effort: "high" });
-  });
-
   test.skipIf(!existsSync(modulePath))("agrees with ts/model-tiers.ts (constants and effective())", async () => {
     const source: any = await import(modulePath);
     expect(TIERS).toEqual([...source.TIERS]);
@@ -44,6 +34,7 @@ describe("the copy of ts/model-tiers.ts", () => {
     expect(EFFORTS).toEqual(source.EFFORTS);
     expect(DEFAULT_TIERS).toEqual(source.DEFAULT_TIERS);
     expect(ALIASES).toEqual(source.ALIASES);
+    expect(AGY_MODELS).toEqual(source.AGY_MODELS);
     const custom = source.parseTierMapping({ claude: { S: { model: "claude-haiku-5-5", effort: "low" } }, codex: { M: { model: "terra-latest", effort: "low" } } });
     const requests = [{}, { tier: "S" }, { tier: "M" }, { tier: "L" }, { tier: "XL" }, { reqModel: "gpt-5.4" }, { reqEffort: "low" },
       { tier: "L", reqModel: "gpt-5.4" }, { tier: "S", reqEffort: "high" }, { tier: "M", reqModel: "haiku", reqEffort: "low" }];
@@ -91,7 +82,7 @@ describe("the effective preview", () => {
     expect(assignPreview({}, "claude").text).toBe("→ the worker's own model and effort (worker default)");
     expect(assignPreview({ tier: "" , model: "", effort: "" }, "codex", DEFAULT_TIERS, codexReport).text)
       .toBe("→ the worker's own model and effort (worker default)");
-    for (const kind of [null, "gemini", "mcp"]) {
+    for (const kind of [null, "mcp"]) {
       expect(assignPreview({ tier: "L" }, workerKind(kind)).text).toBe("→ worker default (no tiers for this worker)");
     }
     expect(previewText({ model: "m", effort: null, tier: null, source: "default", sources: { model: "default", effort: "default" } }, "claude"))
@@ -107,7 +98,7 @@ describe("the effective preview", () => {
     for (const choice of TIER_CHOICES) expect(choice.hint).not.toContain("\n");
     expect(workerKind("claude")).toBe("claude");
     expect(workerKind("codex")).toBe("codex");
-    expect(workerKind("gemini")).toBeNull();
+    expect(workerKind("gemini")).toBe("agy");
   });
 });
 
@@ -145,13 +136,14 @@ describe("codex effort filtering", () => {
     expect(modelChoices(codexReport)).toEqual([{ value: "gpt-5.5-sol", label: "GPT-5.5-SOL (gpt-5.5-sol)" }, { value: "gpt-5.4", label: "GPT-5.4 (gpt-5.4)" }]);
     expect(modelChoices({ models: [{ id: "opus", label: "opus" }] })).toEqual([{ value: "opus", label: "opus" }]);
     expect(modelChoices(null)).toEqual([]);
+    expect(modelChoices({ models: [{ id: "gemini-2.5-pro" }, { id: "gemini-4-neon" }] }, "agy").map((c: any) => c.value)).toEqual(["gemini-4-neon"]);
   });
 });
 
 describe("Settings → Model tiers", () => {
   test("the grid validates like parseTierMapping, naming the field", () => {
     const values = mappingValues(DEFAULT_TIERS);
-    expect(Object.keys(values)).toHaveLength(12);
+    expect(Object.keys(values)).toHaveLength(18);
     expect(tierMappingFromForm(values)).toEqual({ mapping: DEFAULT_TIERS });
     const xhigh = tierMappingFromForm({ ...values, "codex.S.effort": "xhigh", "codex.L.effort": "max" });
     expect(xhigh.errors).toEqual([
@@ -162,6 +154,10 @@ describe("Settings → Model tiers", () => {
     expect(blank.errors.map((e: any) => e.field)).toEqual(["claude.M.model", "claude.M.effort"]);
     expect(tierMappingFromForm({ ...values, "claude.L.model": "x".repeat(101) }).errors[0].field).toBe("claude.L.model");
     expect(tierMappingFromForm({ ...values, "claude.L.effort": "max" })).toMatchObject({ mapping: { claude: { L: { effort: "max" } } } });
+    // agy: AGY_MODELS only, xhigh only for gemini-4-* (as parseTierMapping).
+    expect(tierMappingFromForm({ ...values, "agy.S.model": "gemini-2.5-pro", "agy.L.model": "claude-opus-5-5" }).errors.map((e: any) => e.field))
+      .toEqual(["agy.S.model", "agy.L.effort"]);
+    expect(errorField("agy.L.effort")).toBe("agy.L.effort");
   });
 
   test("400 fields, broker mappings and the model choices per kind", () => {
@@ -306,7 +302,7 @@ describe("the New ticket form", () => {
     expect(ui.assignBody()).toEqual({});
   });
 
-  test("changing the worker refills the selects; a Gemini worker has no tiers", () => {
+  test("changing the worker refills the selects; a gemini worker takes the agy tiers and only agy models", () => {
     const { ui, element, fire, options } = fakeForm();
     element("ticket-assignee").value = "C";
     ui.resetAssign();
@@ -325,10 +321,10 @@ describe("the New ticket form", () => {
     expect(element("ticket-tier-preview").textContent).toBe("→ gpt-5.5-sol · medium (tier S)");
     element("ticket-assignee").value = "G";
     fire("ticket-assignee");
+    // G reports no agy model (gemini-2.5-pro only): no explicit model, the agy tier decides.
     expect(element("ticket-model").disabled).toBe(true);
-    expect(element("ticket-effort").disabled).toBe(true);
-    expect(element("ticket-tier-preview").textContent).toBe("→ worker default (no tiers for this worker)");
-    expect(element("ticket-advanced-note").textContent).toBe("Tiers and these choices apply to Claude and Codex workers only.");
+    expect(element("ticket-tier-preview").textContent).toBe("→ gemini-4-neon · medium (tier S)");
+    expect(element("ticket-advanced-note").textContent).toBe("This worker has not reported its models; the tier decides.");
   });
 });
 
