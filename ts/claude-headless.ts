@@ -222,13 +222,15 @@ export function watchResume(process: ClaudeProcess, initMs = RESUME_INIT_MS,
         initialized = true;
         clearTimeout(timer);
         expected?.onInit();
-      } else if (line.type === "assistant") {
+      } else if (line.type === "assistant" && (line.parent_tool_use_id === null || line.parent_tool_use_id === undefined)) {
         if (line.error || line.is_api_error_message === true) {
           done(`it reported an error (${typeof line.error === "string" ? line.error.slice(0, 40) : "API error"}) before its first turn`);
         } else {
           done(expected && !initialized ? "it reported an assistant event before init" : null);
         }
       } else if (line.type === "result") {
+        // Goal 22 #34: the same filter as the turn count: a subagent's result or a stale tail confirms nothing.
+        if (process.ignoredResult(line) !== null) return;
         done(line.is_error === true ? "it reported an error result before its first turn"
           : expected && !initialized ? "it reported a result before init" : null);
       }
@@ -594,6 +596,14 @@ export class ClaudeProcess {
   userMessages = 0;
   warnTurns?: number;
   /**
+   * Goal 22 #10: the warning's turn has answered (its result, the one with nothing queued behind it, arrived); warnFinal:
+   * the turn before the warning completed the ticket (advisory warning); warnError: an error result that came after the
+   * warning was sent and before its turn answered (the main turn failed), kept so a later success cannot hide it.
+   */
+  warnAnswered = false;
+  warnFinal = false;
+  warnError?: TurnResult;
+  /**
    * Set (to []) for a session whose messages may have to be sent again: every user message sent, in order (Goal 15:
    * a failed resume's messages are replayed to its fresh session). Undefined (nothing kept) otherwise.
    */
@@ -642,13 +652,9 @@ export class ClaudeProcess {
         // Goal 21 #22: only the main session's results are turns. A subagent's result line (parent_tool_use_id set) is
         // never the ticket's result, and in a resumed session an empty success result with no assistant output before
         // its first counted result (the stale tail, not an answer to anything sent) is not a turn either. Both are logged.
-        if (line.parent_tool_use_id !== null && line.parent_tool_use_id !== undefined) {
-          this.log("Ignored a result line from a subagent (parent_tool_use_id set).");
-          return;
-        }
-        if (this.ignoreStaleFirstResult && this.results.length === 0 && line.is_error !== true && !this.turnOutput
-            && (typeof line.result !== "string" || line.result.trim() === "")) {
-          this.log("Ignored an empty result with no assistant output since the previous result (a stale turn).");
+        const ignored = this.ignoredResult(line);
+        if (ignored) {
+          this.log(ignored);
           return;
         }
         this.turnOutput = false;
@@ -662,6 +668,21 @@ export class ClaudeProcess {
     });
   }
 
+  /**
+   * Why a result line is not one of the session's turns (a subagent's, or a resumed session's stale tail), else null.
+   * Goal 22 #34: also used by watchResume, which sees each line before it is counted.
+   */
+  ignoredResult(line: Record<string, unknown>): string | null {
+    if (line.parent_tool_use_id !== null && line.parent_tool_use_id !== undefined) {
+      return "Ignored a result line from a subagent (parent_tool_use_id set).";
+    }
+    if (this.ignoreStaleFirstResult && this.results.length === 0 && line.is_error !== true && !this.turnOutput
+        && (typeof line.result !== "string" || line.result.trim() === "")) {
+      return "Ignored an empty result with no assistant output since the previous result (a stale turn).";
+    }
+    return null;
+  }
+
   get pid() { return this.child.pid; }
   get alive() { return !this.done; }
   get accepting() { return this.inputOpen && !this.done; }
@@ -671,10 +692,11 @@ export class ClaudeProcess {
     if (!this.accepting) return false;
     this.sent?.push(text);
     this.userMessages++;
-    if (this.warnTurns !== undefined && this.userMessages > this.warnTurns + 1 && this.finalCount === this.warnTurns) {
+    if (this.warnTurns !== undefined && this.userMessages > this.warnTurns + 1 && this.warnFinal) {
       // A genuine user message after the warning gives the session more ticket work.
       this.completed = false;
       this.finalCount = undefined;
+      this.warnFinal = false;
     }
     this.child.stdin!.write(JSON.stringify({ type: "user", message: { role: "user", content: text } }) + "\n");
     return true;

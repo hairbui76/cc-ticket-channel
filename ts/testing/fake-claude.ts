@@ -29,6 +29,8 @@
 //   "stubonce"    (Goal 20 14b) the result is "Still waiting for the tests."; the next turn answers "Full report: tests pass.".
 //   "diemidturn"  (Goal 21 #22, with "background") the notification turn starts (init, a Bash tool_use) and the process
 //                 SIGKILLs itself before that turn's result.
+//   "subinit"     (Goal 22 #34, with "background") after the task notification only a subagent's init and message
+//                 (parent_tool_use_id set) come; no main turn follows.
 //   "subresult"   (Goal 21 #22) a subagent's result line (parent_tool_use_id set, "Subagent report.") before the turn's result.
 // FAKE_CLAUDE_STALE_RESULT=1 (Goal 21 #22): a resumed session sends, right after init, an empty success result with no assistant output (a stale tail).
 // FAKE_CLAUDE_WARNING_FAIL=1: the turn of a "MASTER: time is almost up" message answers an error result.
@@ -251,6 +253,15 @@ async function turn(text: string) {
       out({ type: "system", subtype: "task_notification", task_id: task, tool_use_id: `toolu_bg_${turns}`, status: "completed",
         output_file: `/tmp/${task}.output` });
       out({ type: "system", subtype: "background_tasks_changed", tasks: [] });
+      if (text.includes("subinit")) {
+        out({ type: "system", subtype: "init", parent_tool_use_id: "toolu_sub_1", cwd: process.cwd(), tools: [], mcp_servers: [], model,
+          permissionMode: "bypassPermissions", apiKeySource: "none", claude_code_version: "2.1.336", agents: [] });
+        out({ type: "assistant", message: { id: `msg_sub_${turns}_${process.pid}`, model, role: "assistant", stop_reason: "end_turn",
+          type: "message", usage: usage(10, 1), content: [{ type: "text", text: "Subagent note." }] },
+          parent_tool_use_id: "toolu_sub_1", timestamp: new Date().toISOString() });
+        log({ event: "subinit", session });
+        return;
+      }
       out({ type: "system", subtype: "init", cwd: process.cwd(), tools: [], mcp_servers: [], model, permissionMode: "bypassPermissions",
         apiKeySource: "none", claude_code_version: "2.1.336", agents: [] });
       turns++;

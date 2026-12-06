@@ -232,7 +232,8 @@ export class AskCore {
    */
   private async ci(message: Record<string, unknown>): Promise<AskResponse> {
     if (!this.ciStatus) return { ok: false, error: "ci_status is not available in this session" };
-    if (!this.job) return { ok: false, error: "no ticket is running in this session" };
+    const job = this.job;
+    if (!job) return { ok: false, error: "no ticket is running in this session" };
     const { branch, sha } = message;
     if (typeof branch !== "string" || branch === "" || branch.length > 200) return { ok: false, error: "branch must be a non-empty string" };
     if (sha !== undefined && (typeof sha !== "string" || sha.length > 64)) return { ok: false, error: "sha must be a commit hash" };
@@ -240,6 +241,8 @@ export class AskCore {
     try {
       const reply = await Promise.race([this.ciStatus({ branch, ...(sha !== undefined ? { sha } : {}) }),
         new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("timed out")), CI_STATUS_TIMEOUT_MS); })]);
+      // Goal 22 #34: a reply that comes after the ticket ended (endJob, shut, or another ticket) is dropped.
+      if (this.job !== job || this.closed) return { ok: false, error: "the ticket ended before ci_status answered" };
       const run = reply.run;
       const text = run === null || run === undefined
         ? `No CI run is recorded for ${branch}${sha !== undefined ? ` at ${sha}` : ""}.`

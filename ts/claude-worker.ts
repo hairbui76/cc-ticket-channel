@@ -93,6 +93,8 @@ export type Options = {
   relay: string;
   /** Milliseconds a resumed session has to send its init line (Goal 15; TICKET_CLAUDE_RESUME_INIT_SECONDS, default 60). */
   resumeInit?: number;
+  /** How long a held result waits for a turn after its background work ended (ms; default BACKGROUND_IDLE_MS). */
+  backgroundIdle?: number;
 };
 
 const SESSION_ID = randomUUID();
@@ -407,6 +409,10 @@ function config(): Options | undefined {
   // Goal 15: how long a resumed session has to send its init line (a test setting; empty or unset: 60 s).
   const resumeInit = Number(env.TICKET_CLAUDE_RESUME_INIT_SECONDS || RESUME_INIT_MS / 1000) * 1000;
   if (!Number.isFinite(resumeInit) || resumeInit < 1000 || resumeInit > 600_000) throw new Error("TICKET_CLAUDE_RESUME_INIT_SECONDS must be 1..600 seconds");
+  const backgroundIdle = Number(env.TICKET_CLAUDE_BACKGROUND_IDLE_SECONDS || BACKGROUND_IDLE_MS / 1000) * 1000;
+  if (!Number.isFinite(backgroundIdle) || backgroundIdle < 1000 || backgroundIdle > 600_000) {
+    throw new Error("TICKET_CLAUDE_BACKGROUND_IDLE_SECONDS must be 1..600 seconds");
+  }
   const ttl = Number(env.TICKET_CLAUDE_QUOTA_TTL_MINUTES ?? DEFAULT_QUOTA_TTL_MINUTES);
   if (!Number.isFinite(ttl) || ttl <= 0 || ttl > 7 * 1440) throw new Error("TICKET_CLAUDE_QUOTA_TTL_MINUTES must be 1..10080 minutes");
   const stateDir = values["state-dir"] ?? join(homedir(), ".ticket-channel");
@@ -417,7 +423,7 @@ function config(): Options | undefined {
     account: env.TICKET_ACCOUNT ? accountLabel(env.TICKET_ACCOUNT) : fileAccount(env, actor, report),
     chatIdle: seconds("chat-idle", values["chat-idle"], 86400), grace: seconds("stop-grace", values["stop-grace"], 60),
     usageHeartbeat: seconds("usage-heartbeat", values["usage-heartbeat"], 86400), quotaTtl: ttl * 60_000,
-    extra, bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts"), resumeInit };
+    extra, bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts"), resumeInit, backgroundIdle };
 }
 
 export class Worker {
@@ -744,8 +750,9 @@ export class Worker {
       original?.(line);
       if (process.held === undefined || process.completed) return;
       // Only the main session's lines start a turn: a subagent's (parent_tool_use_id set) never ends with a counted result.
-      if ((line.type === "system" && line.subtype === "init")
-          || (line.type === "assistant" && (line.parent_tool_use_id === null || line.parent_tool_use_id === undefined))) {
+      // Goal 22 #34: a parent-tagged init is a subagent's too, not turn activity.
+      if ((line.type === "system" && line.subtype === "init" || line.type === "assistant")
+          && (line.parent_tool_use_id === null || line.parent_tool_use_id === undefined)) {
         process.turnRunning = true;
         clearTimeout(process.idleTimer);
         process.idleTimer = undefined;
@@ -756,7 +763,7 @@ export class Worker {
           if (process.held !== undefined && !process.turnRunning && process.background.size === 0) {
             this.completeHeld(id, process, "its background work ended and no turn followed");
           }
-        }, BACKGROUND_IDLE_MS);
+        }, this.options.backgroundIdle ?? BACKGROUND_IDLE_MS);
       }
     })(process.onLine);
     process.onResult = (original => (result: TurnResult, line: Record<string, unknown>) => {
@@ -788,11 +795,23 @@ export class Worker {
         }
       }
       // Treat a trailing warning as advisory. A real message queued behind it still has a turn to run.
-      if (process.warnTurns !== undefined && process.userMessages === process.warnTurns + 1 && process.accepting
-          && process.results.length === process.warnTurns && !result.isError && process.finalCount === undefined) {
-        process.completed = true;
-        process.finalCount = process.results.length;
-        report(`Ticket ${id}: completing with result ${process.finalCount} (the turn before the soft-timeout warning)`);
+      // Goal 22 #10: the warning's turn is told apart by its marker (nothing queued behind it), not by the result's index:
+      // a reminder result has no user message of its own. Without queued_turn_count, one result per message is assumed.
+      if (process.warnTurns !== undefined && !process.warnAnswered) {
+        const marked = typeof line.queued_turn_count === "number";
+        if (marked ? queued <= 0 : process.results.length > process.warnTurns) process.warnAnswered = true;
+        else if (result.isError) {
+          process.warnError ??= result;
+          report(`Ticket ${id}: result ${index + 1} (before the soft-timeout warning's turn) is an error; the ticket keeps it`);
+        } else if (process.userMessages === process.warnTurns + 1 && process.accepting && process.finalCount === undefined
+            && process.warnError === undefined
+            // Only the warning is queued behind this result (a reminder may be too, once every message before it answered).
+            && (marked ? queued <= 1 || process.results.length >= process.warnTurns : process.results.length === process.warnTurns)) {
+          process.completed = true;
+          process.warnFinal = true;
+          process.finalCount = process.results.length;
+          report(`Ticket ${id}: completing with result ${process.finalCount} (the turn before the soft-timeout warning)`);
+        }
       }
       if (queued <= 0 && !result.isError && process.accepting && process.finalCount === undefined && process.warnTurns === undefined
           && !wait.over) {
@@ -942,7 +961,11 @@ export class Worker {
           job.process = fresh;
           continued.note += ` Started a fresh session with the result of ticket ${cont.of}.`;
           fresh.send(freshContinuePrompt(cont, body));
-          for (const text of [...replay, ...waiting]) fresh.send(text);
+          for (const text of [...replay, ...waiting]) {
+            // Goal 22 #10: a replayed soft-timeout warning keeps its protection (advisory, its turn told apart).
+            if (text === SOFT_TIMEOUT_WARNING) this.sendWarning(fresh);
+            else fresh.send(text);
+          }
         } else if (waiting.length) {
           await this.reply(`Ticket ${id} was stopped; ${waiting.length} message(s) not delivered.`, id, true)
             .catch(() => report(`Ticket ${id}: could not report that queued messages were discarded`));
@@ -986,6 +1009,14 @@ export class Worker {
     } else if (job.timedOut && !(process.completed && last && !last.isError)) {
       await this.finish(id, "failed", timedOutResult(this.options.timeout,
         process.lastReport, interruptionResults()), ran, continued, "hard timeout before a final result");
+    } else if (last && !last.isError && process.warnError && ownResults.includes(process.warnError)) {
+      // Goal 22 #10: the main turn failed before the soft-timeout warning's turn answered: the ticket failed, whatever the
+      // warning's turn wrote (kept in the result, followed by the error).
+      const error = process.warnError;
+      const line = `\n\nThe turn before the soft-timeout warning ended in an error${error.apiError ? ` (${error.apiError})` : ""}: `
+        + `${error.text || "no result"}. Inspect the workspace before retrying.`;
+      await this.finish(id, "failed", joinResultTexts([ticketResult(ownResults, last.text)], RESULT_MAX - Array.from(line).length) + line,
+        ran, continued, "an error before the soft-timeout warning's turn");
     } else if (last && !last.isError && unfinished) {
       const line = `\n\n${unfinished}`;
       await this.finish(id, "done", joinResultTexts([ticketResult(ownResults, last.text)], RESULT_MAX - Array.from(line).length) + line,
@@ -1086,14 +1117,20 @@ export class Worker {
       return;
     }
     try {
-      const turns = process.userMessages;
-      if (process.send(SOFT_TIMEOUT_WARNING)) {
-        process.warnTurns = turns;
+      if (this.sendWarning(process)) {
         report(`Ticket ${job.id}: soft-timeout warning sent`);
       } else report(`Ticket ${job.id}: could not send the soft-timeout warning`);
     } catch (error) {
       report(`Ticket ${job.id}: could not send the soft-timeout warning (${error instanceof Error ? error.message : "error"})`);
     }
+  }
+
+  /** Sends the soft-timeout warning and marks it (warnTurns: the user messages before it). */
+  private sendWarning(process: ClaudeSession): boolean {
+    const turns = process.userMessages;
+    if (!process.send(SOFT_TIMEOUT_WARNING)) return false;
+    process.warnTurns = turns;
+    return true;
   }
 
   /**

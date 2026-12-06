@@ -445,6 +445,18 @@ while :; do sleep 1; done
     expect(await finished("report")).toMatchObject({ status: "failed", result: Array.from(combined).slice(-12000).join("") });
   });
 
+  // Goal 22 #10 (G19 T1a): the main turn's error result, then the soft-timeout warning's successful turn, was reported done.
+  test("a main-turn error followed by a successful warning turn fails the ticket and keeps the error", async () => {
+    const { broker, start, finished } = setup();
+    start({ sandbox: false, args: ["--timeout", "6"], env: { FAKE_CLAUDE_SLOW_MS: "5000" } });
+    await broker.connected();
+    broker.assign("B", "error-warn", "slow fail");
+    const done = await finished("error-warn");
+    expect(done.status).toBe("failed");
+    expect(done.result).toStartWith("Something went wrong\n\n---\n\nDone: MASTER: time is almost up");
+    expect(done.result).toEndWith("The turn before the soft-timeout warning ended in an error: Something went wrong. Inspect the workspace before retrying.");
+  }, 20000);
+
   test("a fresh session per ticket, with the verified flags, headers and environment", async () => {
     const { dir, broker, logged, start, finished, sessionOf } = setup();
     start();

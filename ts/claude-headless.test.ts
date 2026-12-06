@@ -102,6 +102,7 @@ describe("watchResume against the fake claude", () => {
     process.send("warning");
     // The worker's onResult marks the turn before the warning as the ticket's final result.
     process.completed = true;
+    process.warnFinal = true;
     process.finalCount = 1;
     process.send("more work");
     expect(process.completed).toBe(false);
