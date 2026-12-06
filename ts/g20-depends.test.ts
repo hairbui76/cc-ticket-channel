@@ -41,7 +41,7 @@ async function refused(call: Promise<unknown>): Promise<{ status: number; messag
 }
 
 /** Poll a condition (never a fixed sleep) until it holds, or fail after the deadline. */
-async function until(check: () => Promise<boolean>, what: string, deadlineMs = 10_000) {
+async function until(check: () => Promise<boolean>, what: string, deadlineMs = 4_000) {
   const end = Date.now() + deadlineMs;
   while (!await check()) {
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
