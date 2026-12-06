@@ -6,8 +6,8 @@
 // session null and finishes "fresh", its new session given the preamble with A's result.
 //
 // 1. "broker contract": raw /v1 calls in the shape of each adapter (its X-Ticket-Client, its capabilities and a
-//    session ID in the shape its real agent uses). The gemini-worker (agy) declares no "ticket-model", so its
-//    follow-up claims get a run with only `continue` in it. These run now.
+//    session ID in the shape its real agent uses). Every adapter declares "ticket-model" (agy since Goal 18), so
+//    follow-up claims get the ticket's run plus `continue`. These run now.
 // 2. "adapter": the real adapter (claude-worker, codex-worker, gemini-worker --profile agy) on its fake agent
 //    (fake-claude, fake-codex, fake-acp). All three adapter branches (wip/g15-claude, wip/g15-codex, wip/g15-agy) are
 //    merged (Goal 15 integration, part 3), so every kind's case runs; none is a todo any more.
@@ -183,13 +183,12 @@ const jsonLines = (file: string): Json[] => existsSync(file)
 describe("Goal 15 continue_of: broker contract per adapter shape", () => {
   for (const kind of KINDS) {
     const [X, Y] = RAW[kind];
-    // What the adapter itself declares: "ticket-model" for the claude and codex workers, not for the gemini-worker (agy).
+    // What the adapter itself declares: "ticket-model" for every kind (the gemini-worker's agy profile since Goal 18).
     const capabilities = declared(kind).join(", ");
     const opts = { kind, capabilities };
 
     test(`${kind}: A on ${X} records its session; B continue_of A on ${X} resumes it; C on ${Y} gets null`, async () => {
-      if (kind === "agy") expect(declared(kind)).not.toContain("ticket-model");
-      else expect(declared(kind)).toContain("ticket-model");
+      expect(declared(kind)).toContain("ticket-model");
       const [A, B, C] = ["a", "b", "c"].map(s => `g15-raw-${kind}-${s}`);
       const sessionA = SAMPLE_SESSION[kind]();
       const sessionC = SAMPLE_SESSION[kind]();
@@ -199,12 +198,9 @@ describe("Goal 15 continue_of: broker contract per adapter shape", () => {
       await assign(A, X, "first");
       const claimA = await ok(X, "claim_task", { id: A }, opts);
       expect(claimA.claimed_now).toBe(true);
-      if (kind === "agy") expect(claimA.run).toBeNull();
-      else {
-        // A ticket-model run (model, effort, source) and no continue in it.
-        expect(claimA.run).toEqual(expect.objectContaining({ source: expect.any(String) }));
-        expect(claimA.run).not.toHaveProperty("continue");
-      }
+      // A ticket-model run (model, effort, source) and no continue in it (agy on this broker: model null, source "default").
+      expect(claimA.run).toEqual(expect.objectContaining({ source: expect.any(String) }));
+      expect(claimA.run).not.toHaveProperty("continue");
       expect(await ok(X, "set_session", { id: A, session: sessionA }, opts)).toEqual({ id: A, session: sessionA });
       await ok(X, "finish_task", { id: A, status: "done", result: `Result of ${A}` }, opts);
       expect(await ticket(A)).toMatchObject({ status: "done", agent_session: sessionA, continue_of: null, continued: null });
@@ -214,9 +210,7 @@ describe("Goal 15 continue_of: broker contract per adapter shape", () => {
       const claimB = await ok(X, "claim_task", { id: B }, opts);
       const contB = { of: A, session: sessionA, previous_status: "done", previous_result: `Result of ${A}` };
       expect(claimB).toMatchObject({ claimed_now: true, body: "second" });
-      // Without "ticket-model" the run is the continue alone.
-      if (kind === "agy") expect(claimB.run).toEqual({ continue: contB });
-      else expect(claimB.run).toEqual({ ...claimA.run, continue: contB });
+      expect(claimB.run).toEqual({ ...claimA.run, continue: contB });
       await ok(X, "finish_task", { id: B, status: "done", result: "resumed work", continued: "resumed" }, opts);
       expect(await ticket(B)).toMatchObject({ status: "done", continue_of: A, continued: "resumed", continue_note: null });
 
@@ -224,8 +218,7 @@ describe("Goal 15 continue_of: broker contract per adapter shape", () => {
       await assign(C, Y, "third", A);
       const claimC = await ok(Y, "claim_task", { id: C }, opts);
       const contC = { ...contB, session: null };
-      if (kind === "agy") expect(claimC.run).toEqual({ continue: contC });
-      else expect(claimC.run).toEqual({ ...claimA.run, continue: contC });
+      expect(claimC.run).toEqual({ ...claimA.run, continue: contC });
       await ok(Y, "set_session", { id: C, session: sessionC }, opts);
       await ok(Y, "finish_task", { id: C, status: "done", result: "fresh work", continued: "fresh",
         continue_note: "No session to resume on this worker" }, opts);
@@ -347,19 +340,16 @@ describe("Goal 15 continue_of: each adapter on its fake agent", () => {
   for (const kind of KINDS) {
     const [X, Y] = ADAPTER[kind];
     const adapter = ADAPTERS[kind];
-    const name = `${kind}: A on ${X}, B continue_of A on ${X} resumes A's session, C continue_of A on ${Y} starts fresh with the preamble`
-      + (kind === "agy" ? " ({continue}-only run: no ticket-model)" : "");
+    const name = `${kind}: A on ${X}, B continue_of A on ${X} resumes A's session, C continue_of A on ${Y} starts fresh with the preamble`;
     const body = async () => {
       const workers = [adapter.start(X), adapter.start(Y)];
       let passed = false;
       try {
         await until(async () => (await pin(X))?.online && (await pin(Y))?.online, `${X} and ${Y} online`, 60_000);
-        // The worker's live session declares what its source does: no "ticket-model" for agy, so its claims of a
-        // follow-up get the {continue}-only run.
+        // The worker's live session declares what its source does: "ticket-model" (agy too since Goal 18).
         for (const actor of [X, Y]) {
           const caps: string[] = (await pin(actor)).capabilities ?? [];
-          if (kind === "agy") expect(caps).not.toContain("ticket-model");
-          else expect(caps).toContain("ticket-model");
+          expect(caps).toContain("ticket-model");
         }
         const [A0, A, B, B2, C] = ["a0", "a", "b", "b2", "c"].map(s => `g15-${kind}-${s}`);
         // "quick": the fake Codex and ACP agents end such a turn at once (fake-claude answers anything).

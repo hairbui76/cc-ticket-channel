@@ -93,7 +93,13 @@ if (Object.keys(process.env).some(name => name.startsWith("TICKET_"))) process.e
 
 const pid = process.pid;
 const modelArg = args.indexOf("-m") >= 0 ? args[args.indexOf("-m") + 1] : args.indexOf("--model") >= 0 ? args[args.indexOf("--model") + 1] : undefined;
-const MODELS = [
+// $FAKE_ACP_AGY_MODELS=1: agy's "<model>-<effort>" `models` IDs (the ticket-model contract's base IDs), starting on
+// gemini-4-neon-medium, and like agy a session keeps its model across session/load in a later process.
+const agyModels = process.env.FAKE_ACP_AGY_MODELS === "1";
+const MODELS = agyModels ? [
+  ...["low", "medium", "high", "xhigh"].map(level => ({ modelId: `gemini-4-neon-${level}`, name: `Gemini 4 Neon (${level})` })),
+  ...["low", "medium", "high"].map(level => ({ modelId: `claude-opus-5-5-${level}`, name: `Claude Opus 5.5 (${level})` })),
+] : [
   { modelId: "auto", name: "Auto", description: "Let Gemini CLI choose" },
   { modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
   { modelId: "gemini-2.5-flash", name: "Gemini 2.5 Flash" },
@@ -109,7 +115,7 @@ const CONFIG_MODELS = [
   { value: "orchestrator", name: "Orchestrator", levels: [] as string[] },
 ];
 type SessionState = { model: string; configModel: string; configEffort: string };
-const defaultState = (): SessionState => ({ model: modelArg ?? "auto", configModel: primaryModel, configEffort: "medium" });
+const defaultState = (): SessionState => ({ model: modelArg ?? (agyModels ? "gemini-4-neon-medium" : "auto"), configModel: primaryModel, configEffort: "medium" });
 const sessionStates = new Map<string, SessionState>();
 const stateOf = (sessionId: string): SessionState => {
   let state = sessionStates.get(sessionId);
@@ -162,7 +168,7 @@ const reply = (id: unknown, result: unknown) => send({ id, result });
 const fail = (id: unknown, code: number, message: string) => send({ id, error: { code, message } });
 const update = (sessionId: string, value: Record<string, unknown>) => send({ method: "session/update", params: { sessionId, update: value } });
 const chunk = (sessionId: string, text: string) => update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
-function sessions(): Record<string, { messages: string[] }> {
+function sessions(): Record<string, { messages: string[]; model?: string }> {
   return existsSync(store) ? JSON.parse(readFileSync(store, "utf8")) : {};
 }
 function save(id: string, text?: string) {
@@ -308,6 +314,8 @@ async function prompt(id: unknown, params: any) {
       await Bun.sleep(Number(process.env.FAKE_ACP_SLOW_MS ?? 800));
     }
   }
+  // FAKE_ACP_RAW_ANSWER: JSON string answered verbatim for "quick"/"blocked" (NULs, lone surrogates).
+  if (process.env.FAKE_ACP_RAW_ANSWER && (has("quick") || has("blocked"))) return done(JSON.parse(process.env.FAKE_ACP_RAW_ANSWER));
   if (has("quick") || has("slow")) return done(`Done ${ticket} with ${process.env.FAKE_ACP_CONFIG_OPTIONS === "1" ? `${state.configModel}/${state.configEffort}` : state.model}`);
   if (has("blocked")) return done("BLOCKED: missing credentials");
   done(`Echo: ${text}`);
@@ -428,6 +436,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", async 
       // Like session/new: the loaded session runs the MCP servers of this request (the log has them as params too).
       mcpServers.set(String(params.sessionId), Array.isArray(params?.mcpServers) ? params.mcpServers : []);
       const state = stateOf(String(params.sessionId));
+      if (agyModels && saved.model) state.model = saved.model;
       if (cancelledRelays.has(params.sessionId)) {
         chunk(params.sessionId, "Late output during session load");
         const relay = relayOf(params.sessionId);
@@ -465,6 +474,11 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", async 
       if (!sessions()[sid]) return fail(id, -32602, `Session not found: ${sid}`);
       if (!MODELS.some(m => m.modelId === params.modelId)) return fail(id, -32602, `Unknown model ${params.modelId}`);
       stateOf(sid).model = params.modelId;
+      if (agyModels) {
+        const all = sessions();
+        all[sid].model = params.modelId;
+        writeFileSync(store, JSON.stringify(all));
+      }
       return reply(id, {});
     }
     default:

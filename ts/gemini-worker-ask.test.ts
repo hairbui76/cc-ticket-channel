@@ -163,9 +163,9 @@ describe("agy worker: ask_master (Goal 12)", () => {
   const socketOf = (server: RelayEntry["server"]) => server.env.find(pair => pair.name === "TICKET_ASK_SOCKET")!.value;
 
   test("the capability: agy declares ask-master; the Gemini CLI profile and --reuse-session do not; the mcpServers entry", withSetup(async setup => {
-    expect(workerCapabilities({ profile: PROFILES.agy, reuseSession: false })).toBe("usage-refresh,model-config,ask-master");
+    expect(workerCapabilities({ profile: PROFILES.agy, reuseSession: false })).toBe("usage-refresh,model-config,ask-master,ticket-model");
     expect(workerCapabilities({ profile: PROFILES.gemini, reuseSession: false })).toBe("usage-refresh,model-config");
-    expect(workerCapabilities({ profile: PROFILES.agy, reuseSession: true })).toBe("usage-refresh,model-config");
+    expect(workerCapabilities({ profile: PROFILES.agy, reuseSession: true })).toBe("usage-refresh,model-config,ticket-model");
     expect(askEnabled({ profile: PROFILES.agy, reuseSession: false })).toBe(true);
     expect(askMcpServers({ bun: "/home/u/.bun/bin/bun", relay: "/rt/ts/ask-relay.ts" }, { socketPath: "/s/ask/0123456789abcdef/s", nonce: "ab".repeat(16) }))
       .toEqual([{ name: "ticket", command: "/home/u/.bun/bin/bun", args: ["/rt/ts/ask-relay.ts"],
@@ -174,7 +174,7 @@ describe("agy worker: ask_master (Goal 12)", () => {
     const { broker, requests, start, finished } = setup();
     start(30, agy);
     await broker.connected();
-    expect(broker.connections[0].headers["x-ticket-capabilities"]).toBe("usage-refresh,model-config,ask-master");
+    expect(broker.connections[0].headers["x-ticket-capabilities"]).toBe("usage-refresh,model-config,ask-master,ticket-model");
     const gemini = setup();
     gemini.start();
     await gemini.broker.connected();
@@ -196,7 +196,7 @@ describe("agy worker: ask_master (Goal 12)", () => {
     broker.assign(ACTOR, "a1", "askmaster wait=900 which branch?");
     const call = await broker.call("ask_master");
     expect(call.body).toEqual({ ticket_id: "a1", body: "askmaster wait=900 which branch?", wait_seconds: 400 });
-    expect(broker.connections[0].headers["x-ticket-capabilities"]).toBe("usage-refresh,model-config,ask-master");
+    expect(broker.connections[0].headers["x-ticket-capabilities"]).toBe("usage-refresh,model-config,ask-master,ticket-model");
     const server = ticketServer(requests);
     expect(server).toEqual({ name: "ticket", command: process.execPath, args: [relayScript], env: [
       { name: "TICKET_ASK_SOCKET", value: expect.stringMatching(new RegExp(`^${join(dir, "state", "ask")}/[0-9a-f]{16}/s$`)) },

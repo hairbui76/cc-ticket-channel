@@ -107,7 +107,9 @@ const CLIENT = "gemini-worker";
  * (askEnabled).
  */
 export function workerCapabilities(options: Pick<Options, "profile" | "reuseSession">): string {
-  return askEnabled(options) ? "usage-refresh,model-config,ask-master" : "usage-refresh,model-config";
+  // "ticket-model" (Goal 18): agy selects a claim's run model/effort per ticket; the gemini CLI profile does not.
+  return ["usage-refresh", "model-config", ...askEnabled(options) ? ["ask-master"] : [],
+    ...options.profile.name === "agy" ? ["ticket-model"] : []].join(",");
 }
 
 /**
@@ -131,6 +133,8 @@ export function askMcpServers(options: Pick<Options, "bun" | "relay">, bridge: {
     env: [{ name: "TICKET_ASK_SOCKET", value: bridge.socketPath }, { name: "TICKET_ASK_NONCE", value: bridge.nonce }] }];
 }
 const SHUTDOWN_GRACE_MS = 5000;
+/** The least time a ticket's model selection request gets; with less left it is skipped. */
+const TICKET_MODEL_MIN_MS = 500;
 const PROCESS_TERM_GRACE_MS = 500;
 const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const SELF_REVIEW_POLICY = "When a ticket changes code, review your own diff adversarially. For S and M tickets, "
@@ -206,6 +210,11 @@ const PINNED = "pinned to another session";
 export const EXIT_SESSION_RESET = 3;
 export const EXIT_PINNED_ELSEWHERE = 4;
 
+/** Same as ts/codex-worker.ts sanitizeResultText (copied): storable text is unchanged; lone surrogates become U+FFFD, then NULs go. */
+function sanitizeResultText(text: string): string {
+  return text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", "");
+}
+
 const report = (message: string) => console.error(`[ticket-gemini] ${message}`);
 
 /** The agent's environment: the worker's without its TICKET_* settings (broker URL, token file, ...). */
@@ -246,6 +255,16 @@ function label(value: unknown): string | undefined {
   if (typeof value !== "string") return;
   const text = Array.from(value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").trim()).slice(0, 100).join("");
   return text || undefined;
+}
+
+/** The efforts a claim's run may carry (xhigh only exists for gemini-4-* in agy). */
+const TICKET_EFFORTS = ["low", "medium", "high", "xhigh"];
+
+/** A claim's run model (a base ID) and effort for the ticket-model capability; effort null: the model's default. */
+export function ticketRunModel(run: unknown): { model: string; effort: string | null } | undefined {
+  if (!isObject(run) || typeof run.model !== "string" || label(run.model) !== run.model || run.model.length > 100) return;
+  const effort = typeof run.effort === "string" && TICKET_EFFORTS.includes(run.effort) ? run.effort : null;
+  return { model: run.model, effort };
 }
 
 // ---------------------------------------------------------------- identity
@@ -538,6 +557,12 @@ export class GeminiSession {
   private modelConfigId?: string;
   private effortConfigId?: string;
   private configModelIds = new Set<string>();
+  private ticketModelSession?: string;
+  /**
+   * A ticket selected its own model since this process started: every later new, loaded or restarted session gets
+   * the operator's model put back explicitly (agy keeps a session's model across session/load and restarts).
+   */
+  private ticketModelUsed = false;
   /**
    * The IDs of the agent's `models` list. Antigravity lists one
    * entry per model and effort ("gemini-4-neon-xhigh") or the bare model ("gemini-pro-orchestrator")
@@ -656,6 +681,8 @@ export class GeminiSession {
   }
 
   private async launch() {
+    // A ticket's model override belonged to the previous child's session: the new child's updates are the session's.
+    this.ticketModelSession = undefined;
     const conn = AcpConnection.spawn(this.options.command[0], this.args(), {
       cwd: this.options.cwd, env: agentEnv(), log: this.log,
       containment: this.options.containment, bwrap: this.options.bwrap,
@@ -699,7 +726,7 @@ export class GeminiSession {
     this.takeModels(response, false);
     // A restarted child starts on the agent's default: put the operator's choice back.
     if (this.modelSource === "config") {
-      await this.applyConfig(this.desired, this.desiredEffort, this.sessionId, false, false).catch(error =>
+      await this.applyConfig(this.desired, this.desiredEffort, this.sessionId, this.ticketModelUsed, false).catch(error =>
         this.log(`Could not restore the model settings: ${error instanceof Error ? error.message : "error"}`));
     } else {
       await this.restoreModel(this.sessionId);
@@ -728,7 +755,7 @@ export class GeminiSession {
     const before = this.snapshot();
     this.takeModels(response, false);
     if (this.modelSource === "config") {
-      await this.applyConfig(this.desired, this.desiredEffort, sessionId, false, false).catch(error =>
+      await this.applyConfig(this.desired, this.desiredEffort, sessionId, this.ticketModelUsed, false).catch(error =>
         this.log(`Could not apply model settings to session ${sessionId}: ${error instanceof Error ? error.message : "error"}`));
     } else {
       await this.restoreModel(sessionId);
@@ -799,6 +826,100 @@ export class GeminiSession {
     }
   }
 
+  /** The advertised model ID a ticket's run selects: "<model>-<effort>", or for no effort the model's default. */
+  private ticketModelId(model: string, effort: string | null): string | null {
+    const listed = (id: string) => (this.modelSource === "models" || this.modelSource === "config") && this.hasModelId(id);
+    if (effort) return listed(`${model}-${effort}`) ? `${model}-${effort}` : null;
+    if (listed(model)) return model;
+    const levels = TICKET_EFFORTS.filter(level => listed(`${model}-${level}`));
+    const fallback = model === this.cliDefault && this.cliDefaultEffort ? this.cliDefaultEffort : "medium";
+    const level = levels.includes(fallback) ? fallback : levels[0];
+    return level ? `${model}-${level}` : null;
+  }
+
+  /**
+   * Select a claim's run model for its ACP session without changing the worker's desired settings (Goal 18
+   * ticket-model). An ID agy does not list keeps the operator's model and returns a note. `release` puts the
+   * operator's model back on the shared --reuse-session session; a private session is discarded with its ticket, and
+   * every later new, loaded or restarted session gets the operator's model explicitly (ticketModelUsed).
+   */
+  async applyTicketModel(sessionId: string, run: { model: string; effort: string | null }, log: (message: string) => void,
+    timeout: number): Promise<{ model?: string; note?: string; release?: () => Promise<void> }> {
+    const conn = this.conn;
+    const wanted = run.effort ? `${run.model}-${run.effort}` : run.model;
+    const operator = this.targetModelId(this.desired, this.desiredEffort);
+    const selected = this.ticketModelId(run.model, run.effort);
+    if (!selected) {
+      const note = `${this.label} does not list ${wanted}; the ticket ran on the default model${operator ? ` ${operator}` : ""}`;
+      log(note);
+      return { note };
+    }
+    if (!conn?.alive) return {};
+    const shared = sessionId === this.sessionId;
+    if (selected === operator && (!shared || this.isCurrentModelId(selected))) {
+      // A private session was just prepared with the operator's model.
+      return { model: selected };
+    }
+    // Optional selection gets only part of the remaining ticket time so a hung RPC leaves time for the prompt; below the
+    // minimum it is not attempted (a request that cannot finish may still apply after its timeout).
+    const budget = Math.min(Math.floor(timeout / 4), this.options.rpcTimeout);
+    if (budget < TICKET_MODEL_MIN_MS) {
+      const note = `no time left to select ${selected}; the ticket ran on the default model${operator ? ` ${operator}` : ""}`;
+      log(note);
+      return { note };
+    }
+    const configId = this.modelConfigId;
+    const generation = this.modelGeneration;
+    this.ticketModelUsed = true;
+    this.ticketModelSession = sessionId;
+    const release = async () => {
+      try {
+        // An operator change applied meanwhile (generation) already set the session; a crash left this child.
+        if (shared && conn.alive && this.conn === conn && this.modelGeneration === generation) {
+          await this.restoreOperatorModel(sessionId);
+        }
+      } catch {
+        log(`${this.label} could not restore the shared session's model; starting a fresh session for subsequent prompts`);
+        if (!this.noRestart && this.conn === conn) {
+          this.freshSession = true;
+          await this.restart();
+        }
+      } finally {
+        if (this.ticketModelSession === sessionId) this.ticketModelSession = undefined;
+      }
+    };
+    try {
+      if (configId && this.configModelIds.has(selected)) {
+        await conn.request("session/set_config_option", { sessionId, configId, value: selected }, budget);
+      } else {
+        await conn.request("session/set_model", { sessionId, modelId: selected }, budget);
+      }
+      return { model: selected, release };
+    } catch (error) {
+      const note = `${this.label} could not select ${selected} (${error instanceof Error ? error.message : "error"}); `
+        + "the ticket ran on the session's model";
+      log(note);
+      return { note, release };
+    }
+  }
+
+  /** Put the operator's model (or the agent's first default) back on a session, bounded by the shutdown grace. */
+  private async restoreOperatorModel(sessionId: string) {
+    const conn = this.conn!;
+    const timeout = Math.min(this.options.rpcTimeout, SHUTDOWN_GRACE_MS);
+    const target = this.targetModelId(this.desired, this.desiredEffort);
+    if (!target) throw new Error("no operator model is known");
+    if (this.modelConfigId && this.configModelIds.has(target)) {
+      await conn.request("session/set_config_option", { sessionId, configId: this.modelConfigId, value: target }, timeout);
+      const effort = this.desiredEffort ?? (this.desired ? null : this.cliDefaultEffort);
+      if (this.effortConfigId && effort && this.effortsOf(target).includes(effort)) {
+        await conn.request("session/set_config_option", { sessionId, configId: this.effortConfigId, value: effort }, timeout);
+      }
+    } else {
+      await conn.request("session/set_model", { sessionId, modelId: target }, timeout);
+    }
+  }
+
   private modelsChanged(before: string) {
     if (JSON.stringify([this.models, this.currentModel, this.efforts, this.currentEffort]) === before) return;
     try { this.onModels?.(); } catch { /* reporting must not affect the session */ }
@@ -823,7 +944,7 @@ export class GeminiSession {
     });
     const previousComboIds = this.comboIds;
     this.comboIds = new Set(models.map(m => m.modelId));
-    this.configModelIds.clear();
+    this.configModelIds = new Set();
     const currentId = label(state?.currentModelId) ?? null;
     if (Array.isArray(response?.configOptions) && this.takeConfigOptions(response.configOptions)) {
       const current = this.modelChoice(currentId);
@@ -1001,6 +1122,7 @@ export class GeminiSession {
     }
     const targetSession = this.activeSessionId ?? this.sessionId;
     if (kind === "config_option_update" && params.sessionId === targetSession && Array.isArray(update?.configOptions)) {
+      if (params.sessionId === this.ticketModelSession) return;
       const before = this.snapshot();
       if (this.takeConfigOptions(update.configOptions)) this.modelsChanged(before);
       return;
@@ -1227,7 +1349,7 @@ export class GeminiSession {
   }
 
   private async restoreModel(sessionId: string) {
-    if (!this.setModelSupported || (!this.desired && !this.desiredEffort)) return;
+    if (!this.setModelSupported || (!this.desired && !this.desiredEffort && !this.ticketModelUsed)) return;
     const target = this.targetModelId(this.desired, this.desiredEffort);
     if (target && (this.modelSource === "command" || !this.isCurrentModelId(target))) {
       await this.applyModel(target, sessionId).catch(error =>
@@ -1265,7 +1387,9 @@ type Queued = { kind: ChatSource; text: string } | { kind: "answer"; text: strin
 /** A ticket session's ask_master bridge (Goal 12); its questions and answers are the worker's AskDesk's. */
 type Ask = { bridge: AskBridge; closed: boolean };
 type Job = { id: string; stop: boolean; stopping: boolean; started: boolean; sessionId?: string; chats: Queued[]; ended?: SessionEnd;
-  deadline: number; lastReport?: string; ask?: Ask; continued?: "resumed" | "fresh"; continueNote?: string };
+  deadline: number; lastReport?: string; ask?: Ask; continued?: "resumed" | "fresh"; continueNote?: string;
+  /** The model ID the ticket's run selected (Goal 18), for its token records; modelNote: why it did not. */
+  ticketModel?: string; modelNote?: string };
 type IdleChat = { sessionId: string; conn: AcpConnection; lastActiveAt: number; generation: number };
 /** A prompt's end as a ticket result. `usable`: the session can take the next prompt (no error, timeout or stop). */
 type Result = { status: "done" | "failed"; result: string; stopped?: boolean; usable?: boolean; timedOut?: boolean };
@@ -1277,6 +1401,8 @@ export class Worker {
   private processing?: Promise<void>;
   private chat: Promise<void> = Promise.resolve();
   private models: Promise<void> = Promise.resolve();
+  private modelSetting = false;
+  private sharedTicketModel?: Promise<void>;
   private seenMessages = new Set<string>();
   private job?: Job;
   private idleChat?: IdleChat;
@@ -1530,16 +1656,21 @@ export class Worker {
         report(`Model ${model ?? "default"} not applied: ${this.label} is not ready (${this.session.lastError})`);
         return;
       }
+      while (this.sharedTicketModel) await this.sharedTicketModel;
+      if (this.stopping || this.ended) return;
       let effort = typeof event.effort === "string" ? event.effort : null;
       if (effort !== null && !this.session.effortsOf(model ?? this.session.currentModel).length) {
         report(`Ignoring effort ${effort.slice(0, 40)}: the agent has no effort setting`);
         effort = null;
       }
       try {
+        this.modelSetting = true;
         const applies = await this.session.setModel(model, effort);
         report(`Model set to ${model ?? "the agent default"}${effort ? `, effort ${effort}` : ""} (${applies})`);
       } catch (error) {
         report(`Could not set model ${model ?? "default"}: ${error instanceof Error ? error.message : "error"}`);
+      } finally {
+        this.modelSetting = false;
       }
     }).then(() => { this.queueModels(requestId, true); void this.postUsage(); });
   }
@@ -1560,6 +1691,7 @@ export class Worker {
 
   private async reply(body: string, ticket?: string): Promise<void> {
     if (this.ended) return;
+    body = Array.from(sanitizeResultText(body)).slice(0, 12000).join("");
     await this.operation("reply", ticket ? { body, ticket_id: ticket } : { body });
   }
 
@@ -1581,7 +1713,9 @@ export class Worker {
   private readonly sessionRecordStop = new AbortController();
 
   private async finish(id: string, status: "done" | "failed", result: string, job?: Job, shutdownSignal?: AbortSignal) {
-    const payload = { id, status, result: Array.from(result.trim()).slice(0, 12000).join("") };
+    // The ticket-model note (Goal 18) goes with the result: one line, after the agent's text.
+    const note = job?.modelNote ? `\n\nModel note: ${continueNote(job.modelNote)}` : "";
+    const payload = { id, status, result: Array.from(sanitizeResultText(result).trim()).slice(0, 12000 - Array.from(note).length).join("") + note };
     const extra = this.continueFields(job);
     const send = (body: Record<string, unknown>) => this.operation("finish_task", body, shutdownSignal,
       shutdownSignal ? { once: true, finish: "shutdown" } : { finish: "normal" });
@@ -1653,7 +1787,7 @@ export class Worker {
   private async runPrompt(job: Job, sessionId: string, text: string, ticketId: string | null, onAccepted?: () => void): Promise<Result> {
     const remaining = Math.max(1, job.deadline - Date.now());
     const key = `${sessionId}:${randomUUID()}`;
-    const model = tokenModel(this.session.currentModel, this.session.currentEffort);
+    const model = job.ticketModel ?? tokenModel(this.session.currentModel, this.session.currentEffort);
     let outcome: PromptOutcome;
     try {
       outcome = await this.session.prompt(text, remaining, sessionId, onAccepted);
@@ -1701,8 +1835,9 @@ export class Worker {
     if (outcome.stopReason !== "end_turn") {
       return { status: "failed", usable: true, result: `${this.label} stopped early (${outcome.stopReason}).${outcome.text ? `\n\n${outcome.text}` : ""}` };
     }
-    if (!outcome.text) return { status: "failed", usable: true, result: `${this.label} ended ticket ${job.id} without a final response.` };
-    return { status: outcome.text.trimStart().startsWith("BLOCKED:") ? "failed" : "done", usable: true, result: outcome.text };
+    const answer = sanitizeResultText(outcome.text);
+    if (!answer.trim()) return { status: "failed", usable: true, result: `${this.label} ended ticket ${job.id} without a final response.` };
+    return { status: answer.trimStart().startsWith("BLOCKED:") ? "failed" : "done", usable: true, result: answer };
   }
 
   private async processQueue() {
@@ -1711,6 +1846,8 @@ export class Worker {
       let current: Job | undefined;
       let sessionRecord: Promise<void> | undefined;
       let askTimer: ReturnType<typeof setTimeout> | undefined;
+      let restoreTicketModel: (() => Promise<void>) | undefined;
+      let releaseTicketModel: (() => void) | undefined;
       try {
         const claim = await this.operation("claim_task", { id }, this.claimAbort.signal);
         if (claim.claimed_now !== true || typeof claim.body !== "string") {
@@ -1771,6 +1908,21 @@ export class Worker {
               result = { status: "failed", result: `${this.label} could not start a session for ticket ${id}: ${message}` };
             }
           }
+          const run = this.options.profile.name === "agy" ? ticketRunModel(claim.run) : undefined;
+          if (ticketSessionId && run && !job.stop && !job.stopping && !job.ended) {
+            const shared = ticketSessionId === this.session.id;
+            if (shared && this.modelSetting) {
+              job.modelNote = "an operator model change was in progress; the ticket ran on the operator's model";
+              report(redactLine(`Ticket ${id}: ${job.modelNote}`));
+            } else {
+              if (shared) this.sharedTicketModel = new Promise<void>(resolve => { releaseTicketModel = resolve; });
+              const selection = await this.session.applyTicketModel(ticketSessionId, run, message => report(redactLine(`Ticket ${id}: ${message}`)),
+                job.deadline - Date.now());
+              job.ticketModel = selection.model;
+              job.modelNote = selection.note;
+              restoreTicketModel = selection.release;
+            }
+          }
           if (ticketSessionId && !job.stop && !job.stopping && !job.ended) {
             job.sessionId = ticketSessionId;
             job.started = true;
@@ -1793,6 +1945,15 @@ export class Worker {
               }
             }
           }
+        }
+        if (restoreTicketModel) {
+          await restoreTicketModel();
+          restoreTicketModel = undefined;
+        }
+        if (releaseTicketModel) {
+          this.sharedTicketModel = undefined;
+          releaseTicketModel();
+          releaseTicketModel = undefined;
         }
         this.job = undefined;
         const undelivered = job.chats.splice(0);
@@ -1835,6 +1996,11 @@ export class Worker {
         report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);
       } finally {
         clearTimeout(askTimer);
+        if (restoreTicketModel) await restoreTicketModel();
+        if (releaseTicketModel) {
+          this.sharedTicketModel = undefined;
+          releaseTicketModel();
+        }
         if (current) {
           for (const item of current.chats.splice(0)) if (item.kind === "answer") item.sent(false);
           await this.closeAsk(current);
@@ -2014,7 +2180,7 @@ export class Worker {
     } else if (outcome.stopReason !== "end_turn") {
       await this.reply(`${this.label} stopped early (${outcome.stopReason}).${outcome.text ? `\n\n${outcome.text}` : ""}`);
     } else {
-      const text = Array.from((outcome.text || `${this.label} ended without a response.`).trim()).slice(0, 12000).join("");
+      const text = Array.from((sanitizeResultText(outcome.text).trim() ? outcome.text : `${this.label} ended without a response.`).trim()).slice(0, 12000).join("");
       await this.reply(text);
     }
   }
