@@ -402,7 +402,8 @@ if (values.help || !command || command === "help" || command === "--help") {
   // TICKET_PUBLIC_URL lets Compose set the public URL optionally; an empty value means none.
   const publicUrlValue = values["public-url"] ?? (process.env.TICKET_PUBLIC_URL?.trim() || undefined);
   const publicUrl = publicUrlValue ? validPublicUrl(publicUrlValue) : undefined;
-  const label = coordinatorLabel(values["coordinator-label"] ?? process.env.TICKET_COORDINATOR_LABEL, auth.actors, auth.coordinator);
+  const label = coordinatorLabel(values["coordinator-label"] ?? process.env.TICKET_COORDINATOR_LABEL,
+    [...auth.actors, ...auth.ciActors], auth.coordinator);
   const telegramPath = values["telegram-config"] ?? (process.env.TICKET_TELEGRAM_CONFIG?.trim() || undefined);
   const telegramFile = telegramPath ? readTelegramConfig(telegramPath) : null;
   await serve(auth, url, values.socket ? { unix: values.socket } : { hostname: values.host, port },

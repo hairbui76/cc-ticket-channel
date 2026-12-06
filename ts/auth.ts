@@ -158,6 +158,10 @@ export class Auth {
         if (!actorId.test(actor) || !/^[!-~]{32,}$/.test(token) || this.keys.has(key) || this.ciKeys.has(key)) {
           throw new Error("Invalid or duplicate static credential");
         }
+        // A ci.token made by hand (no ci_ prefix) would load as a full worker: refuse it loudly.
+        if (actor.toLowerCase() === "ci" && !token.startsWith(CI_TOKEN_PREFIX)) {
+          throw new Error("ci.token has no ci_ prefix: remove it and create it with add-ci");
+        }
         if (token.startsWith(CI_TOKEN_PREFIX)) {
           this.ciKeys.set(key, actor);
           this.ciActors.add(actor);
