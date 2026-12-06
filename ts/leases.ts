@@ -106,7 +106,7 @@ export function overlappingPaths(wanted: readonly string[], held: readonly strin
   return held.filter(h => wanted.some(w => globsOverlap(w, h)));
 }
 
-export type LeaseStatus = "queued" | "running" | "done" | "failed";
+export type LeaseStatus = "blocked" | "queued" | "running" | "done" | "failed";
 export type Conflict = { actor: string; ticket: string; paths: string[]; status: LeaseStatus };
 export type LeaseView = { active: boolean; paths: string[]; created_at: string; released_at: string | null;
   released_by: string | null; reason: ReleaseReason | null };
@@ -130,10 +130,16 @@ export function errorBody(error: RequestError): Record<string, unknown> {
 const iso = (value: unknown) => value instanceof Date ? value.toISOString() : value == null ? null : new Date(String(value)).toISOString();
 const ACTIVE = "l.released_at IS NULL AND NOT t.acknowledged";
 
-/** Active leases of other actors' tickets (never `ticket` itself) whose paths overlap `paths`. */
-export async function conflictsWith(db: Db, ticket: string, worker: string, paths: readonly string[]): Promise<Conflict[]> {
+/**
+ * Active leases of other actors' tickets (never `ticket` itself) whose paths overlap `paths`.
+ * Goal 20: never the ticket's transitive dependencies or dependents either (`related`, see
+ * relatedTickets): a dependent runs only after its dependencies, so their overlap is no conflict.
+ */
+export async function conflictsWith(db: Db, ticket: string, worker: string, paths: readonly string[],
+                                    related: readonly string[] = []): Promise<Conflict[]> {
   const rows = await db.unsafe(`SELECT l.ticket_id, l.actor, l.paths, t.status FROM ticket_leases l JOIN tickets t ON t.id = l.ticket_id
-    WHERE ${ACTIVE} AND l.actor <> $1 AND l.ticket_id <> $2 ORDER BY t.seq`, [worker, ticket]);
+    WHERE ${ACTIVE} AND l.actor <> $1 AND l.ticket_id <> $2 AND NOT (l.ticket_id = ANY($3::text[])) ORDER BY t.seq`,
+    [worker, ticket, related as string[]]);
   const conflicts: Conflict[] = [];
   for (const row of rows as any[]) {
     const overlap = overlappingPaths(paths, row.paths);
@@ -184,10 +190,25 @@ export async function leasesHeld(db: Db): Promise<Map<string, { ticket: string; 
   return held;
 }
 
-/** Queued tickets per worker (list_workers' queue_depth). */
-export async function queueDepths(db: Db): Promise<Map<string, number>> {
-  const rows = await db`SELECT worker, count(*)::int AS n FROM tickets WHERE status = 'queued' GROUP BY worker`;
+/** Queued (or, Goal 20, blocked) tickets per worker (list_workers' queue_depth and blocked_depth). */
+export async function queueDepths(db: Db, status: "queued" | "blocked" = "queued"): Promise<Map<string, number>> {
+  const rows = await db`SELECT worker, count(*)::int AS n FROM tickets WHERE status = ${status} GROUP BY worker`;
   return new Map((rows as any[]).map(row => [row.worker as string, row.n as number]));
+}
+
+/**
+ * Goal 20: the ticket's transitive dependencies and transitive dependents (never the ticket
+ * itself), the tickets whose leases it may overlap. Dependencies always exist before their
+ * dependents, so the graph has no cycles; UNION still ends on any input.
+ */
+export async function relatedTickets(db: Db, ticket: string, dependsOn: readonly string[] = []): Promise<string[]> {
+  const rows = await db.unsafe(`WITH RECURSIVE up(id) AS (
+      SELECT unnest($2::text[]) UNION SELECT depends_on FROM ticket_dependencies WHERE ticket_id = $1
+      UNION SELECT d.depends_on FROM ticket_dependencies d JOIN up ON d.ticket_id = up.id),
+    down(id) AS (SELECT ticket_id FROM ticket_dependencies WHERE depends_on = $1
+      UNION SELECT d.ticket_id FROM ticket_dependencies d JOIN down ON d.depends_on = down.id)
+    SELECT id FROM up UNION SELECT id FROM down`, [ticket, dependsOn as string[]]);
+  return (rows as any[]).map(row => row.id as string).filter(id => id !== ticket);
 }
 
 /** The suggestion of a 409: a follow-up to the single holder when it can take it soon, else split. */

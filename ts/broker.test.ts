@@ -1088,7 +1088,7 @@ describe("availability", () => {
     expect((await report("D", { windows: [{ id: "five_hour", label: "5 hours", used_percent: 100, resets_at: ahead(3_600_000), window_minutes: 300 },
       { id: "seven_day_fable", label: "7 days · Fable", used_percent: 100, resets_at: ahead(86_400_000), window_minutes: 10080 }] })).status).toBe(200);
     const listed = await workers();
-    expect(Object.keys(listed.D).sort()).toEqual(["account", "available", "id", "kind", "leases", "model_config", "online", "queue_depth",
+    expect(Object.keys(listed.D).sort()).toEqual(["account", "available", "blocked_depth", "id", "kind", "leases", "model_config", "online", "queue_depth",
       "reason", "since", "state", "stopped_at", "until", "usage", "warnings"]);
     expect(Object.keys(listed.D.usage).sort()).toEqual(["age_seconds", "blocked", "observed_at", "spend", "windows"]);
     expect(listed.D.usage.windows[0]).toEqual({ id: "five_hour", label: "5 hours", used_percent: 100, resets_at: expect.any(String) });

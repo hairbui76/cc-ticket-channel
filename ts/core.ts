@@ -7,7 +7,7 @@ import { Auth, Identity, RequestError, isObject, storableText } from "./auth";
 import { CodeEngine } from "./code-mode";
 import { describeError } from "./describe-error";
 import { SAMPLE_EVERY_MS, type Usage, type UsageReport } from "./usage";
-import { type Conflict, LEASE_LOCK, LeaseConflict, conflictsWith, leaseOf, leasesHeld, parsePaths, queueDepths, releaseLease, suggestion,
+import { type Conflict, LEASE_LOCK, LeaseConflict, conflictsWith, leaseOf, leasesHeld, parsePaths, queueDepths, relatedTickets, releaseLease, suggestion,
   writeLease } from "./leases";
 import { type PriceRow, type TokenBatch, type TokensResult, insertTokens, parsePrices, readPrices, withTokens, writePrices } from "./tokens";
 import { type Availability, availability } from "./availability";
@@ -334,6 +334,39 @@ export function parseContinueOf(value: unknown, id: string): string | null {
   if (value === id) throw new RequestError(400, "continue_of must name another ticket");
   return value;
 }
+
+/** Goal 20: assign_task's at most this many dependencies. */
+export const DEPENDS_ON_MAX = 20;
+
+/** assign_task's optional depends_on: null when absent; 1..20 unique other ticket IDs, sorted, else 400. */
+export function parseDependsOn(value: unknown, id: string): string[] | null {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value) || value.length < 1 || value.length > DEPENDS_ON_MAX
+      || value.some(v => typeof v !== "string" || !ticketId.test(v))) {
+    throw new RequestError(400, `depends_on must be a list of 1..${DEPENDS_ON_MAX} ticket IDs`);
+  }
+  if (new Set(value).size !== value.length) throw new RequestError(400, "depends_on must not repeat a ticket ID");
+  if (value.includes(id)) throw new RequestError(400, "depends_on must name other tickets");
+  return [...value as string[]].sort();
+}
+
+/** A ticket's dependencies, sorted by ID (empty when it has none). */
+async function dependenciesOf(db: Db, id: string): Promise<string[]> {
+  // COLLATE "C": the code-point order of parseDependsOn's sort (IDs are ASCII), whatever the database's collation.
+  const rows = await db`SELECT depends_on FROM ticket_dependencies WHERE ticket_id=${id} ORDER BY depends_on COLLATE "C"`;
+  return rows.map((row: { depends_on: string }) => row.depends_on);
+}
+
+/**
+ * list_tasks' and get_task's depends_on: each dependency's ID and current status, sorted by ID; a
+ * SQL expression on the outer tickets row, NULL for a ticket without dependencies (the field is left out).
+ * A dependency whose ticket was deleted (no foreign key) shows as "missing".
+ */
+export const DEPENDS_ON_COLUMN = `(SELECT json_agg(json_build_object('id', d.depends_on, 'status', coalesce(p.status, 'missing')) ORDER BY d.depends_on COLLATE "C")
+  FROM ticket_dependencies d LEFT JOIN tickets p ON p.id = d.depends_on WHERE d.ticket_id = tickets.id) AS depends_on`;
+export type Dependency = { id: string; status: string };
+export const withDependsOn = <T extends object>(ticket: T, value: unknown): T | (T & { depends_on: Dependency[] }) =>
+  Array.isArray(value) && value.length ? { ...ticket, depends_on: value as Dependency[] } : ticket;
 
 /** A new follow-up's earlier ticket must exist (400) and be done or failed (409). */
 async function checkContinuable(db: Db, of: string): Promise<void> {
@@ -931,10 +964,11 @@ export class Broker {
       // Every read uses ctx.db: inside a Code Mode batch that is the job's own transaction, never the pool.
       const leases = await leasesHeld(db);
       const depths = await queueDepths(db);
+      const blocked = await queueDepths(db, "blocked");
       return { workers: (await this.workerList(this.workers, now, db)).map(w => ({ id: w.id, online: w.online, state: w.state, stopped_at: w.stopped_at, account: w.account,
         usage: usageSummary(w.usage, now), available: w.available, reason: w.reason, kind: w.kind, until: w.until,
         since: w.since, warnings: w.warnings, model_config: w.model_config,
-        leases: leases.get(w.id) ?? [], queue_depth: depths.get(w.id) ?? 0 })) };
+        leases: leases.get(w.id) ?? [], queue_depth: depths.get(w.id) ?? 0, blocked_depth: blocked.get(w.id) ?? 0 })) };
     }
     if (op === "list_tasks") {
       const limit = args.limit === undefined ? 30 : args.limit;
@@ -944,13 +978,14 @@ export class Broker {
         throw new RequestError(400, "Expected limit 1..100 and a nonnegative safe integer offset");
       }
       const columns = "seq,id,worker,status,acknowledged,created_at,claimed_at,finished_at,acked_at,tier,model,effort,model_source,"
-        + "continue_of,agent_session,continued,continue_note,(SELECT l.paths FROM ticket_leases l WHERE l.ticket_id = tickets.id) AS paths";
+        + "continue_of,agent_session,continued,continue_note,(SELECT l.paths FROM ticket_leases l WHERE l.ticket_id = tickets.id) AS paths,"
+        + DEPENDS_ON_COLUMN;
       const rows = lead
         ? await db.unsafe(`SELECT ${columns} FROM tickets ORDER BY seq DESC LIMIT $1 OFFSET $2`, [limit, offset])
         : await db.unsafe(`SELECT ${columns} FROM tickets WHERE worker=$1 ORDER BY seq DESC LIMIT $2 OFFSET $3`, [actor, limit, offset]);
       return { tasks: rows.map((row: any) => {
         const { body: _b, result: _r, ...rest } = ticketRow({ ...row, body: "", result: null });
-        return rest;
+        return withDependsOn(rest, row.depends_on);
       }) };
     }
     if (op === "reply") return this.reply(ctx, actor, args);
@@ -988,6 +1023,8 @@ export class Broker {
       const request = parseTicketRequest(args);
       // Goal 15: the earlier ticket this one continues (checked against the database for a new ticket only).
       const continueOf = parseContinueOf(args.continue_of, id);
+      // Goal 20: the tickets this one waits for (docs/design/g20-depends.md).
+      const dependsOn = parseDependsOn(args.depends_on, id);
       // New work only goes to an available worker; force overrides on the operator's instruction.
       // A retry of an existing ticket ID is answered as before, whatever the worker's state.
       let forced: string | null = null;
@@ -996,8 +1033,22 @@ export class Broker {
       await leaseLock(db);
       const existing = await this.lookup(db, id, true);
       if (existing && (existing.worker !== worker || existing.body !== body || existing.continue_of !== continueOf
-          || !await this.sameRequest(db, id, request))) {
+          || !await this.sameRequest(db, id, request) || !await this.sameDependencies(db, id, dependsOn))) {
         throw new RequestError(409, "ID already belongs to a different assignment");
+      }
+      // Each dependency must exist (tickets created earlier in the same batch count). Its status is
+      // read under the lease lock, which every transaction that ends a ticket takes first.
+      let waiting = false;
+      if (!existing && dependsOn !== null) {
+        const found = new Map((await db`SELECT id, status FROM tickets WHERE id = ANY(${dependsOn})`)
+          .map((row: { id: string; status: string }) => [row.id, row.status]));
+        const unknown = dependsOn.find(dep => !found.has(dep));
+        if (unknown !== undefined) throw new RequestError(404, `depends_on ticket ${unknown} not found`);
+        // A dependency that already failed or was cancelled could never release the ticket (its
+        // dependents were settled when it ended): refused, so the coordinator replans.
+        const ended = dependsOn.find(dep => found.get(dep) === "failed" || found.get(dep) === "cancelled");
+        if (ended !== undefined) throw new RequestError(409, `depends_on ticket ${ended} is ${found.get(ended)}`);
+        waiting = dependsOn.some(dep => found.get(dep) !== "done");
       }
       if (!existing) {
         // An explicit model or effort must suit the worker (its kind and its last model report).
@@ -1015,7 +1066,7 @@ export class Broker {
       // A retry of an acknowledged ticket is answered as before: no check, no lease.
       const leases = paths !== null && !existing?.acknowledged;
       let leaseForced: Conflict[] | null = null;
-      if (leases) leaseForced = await this.checkLease(db, id, worker, paths, args.force === true);
+      if (leases) leaseForced = await this.checkLease(db, id, worker, paths, args.force === true, dependsOn ?? [], existing !== undefined);
       if (existing) {
         // A retry keeps the lease, or refreshes its paths when they are sent again (audited when forced).
         if (!leases) return existing;
@@ -1023,14 +1074,18 @@ export class Broker {
         if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
         return (await this.lookup(db, id))!;
       }
+      // Blocked tickets whose dependency was deleted out of band end here too (settleMissing).
+      await this.settleMissing(ctx, by);
+      const status = waiting ? "blocked" : "queued";
       const [created] = await db.unsafe(
-        `INSERT INTO tickets(id,worker,body,tier,req_model,req_effort,continue_of) VALUES ($1,$2,$3,$4,$5,$6,$7)
+        `INSERT INTO tickets(id,worker,body,tier,req_model,req_effort,continue_of,status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
           ON CONFLICT (id) DO NOTHING RETURNING ${TICKET_COLUMNS}`,
-        [id, worker, body, request.tier, request.model, request.effort, continueOf]);
+        [id, worker, body, request.tier, request.model, request.effort, continueOf, status]);
       if (!created) {
         // A concurrent assignment of the same ID won: answered like a retry.
         const row = (await this.lookup(db, id))!;
-        if (row.worker !== worker || row.body !== body || row.continue_of !== continueOf || !await this.sameRequest(db, id, request)) {
+        if (row.worker !== worker || row.body !== body || row.continue_of !== continueOf || !await this.sameRequest(db, id, request)
+            || !await this.sameDependencies(db, id, dependsOn)) {
           throw new RequestError(409, "ID already belongs to a different assignment");
         }
         if (!leases) return row;
@@ -1038,14 +1093,21 @@ export class Broker {
         if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
         return (await this.lookup(db, id))!;
       }
+      if (dependsOn !== null) {
+        await db`INSERT INTO ticket_dependencies(ticket_id, depends_on) SELECT ${id}, unnest(${dependsOn}::text[])`;
+      }
       if (leases) await writeLease(db, id, worker, paths!);
       await this.event(ctx, "assigned", by, id, { worker, body, ...(paths ? { paths } : {}),
+        ...(dependsOn !== null ? { depends_on: dependsOn, status } : {}),
         ...(request.tier ? { tier: request.tier } : {}), ...(request.model !== null ? { model: request.model } : {}),
         ...(request.effort !== null ? { effort: request.effort } : {}), ...(continueOf !== null ? { continue_of: continueOf } : {}) });
       if (forced !== null) await this.event(ctx, "assign_forced", by, id, { worker, reason: forced, by });
       if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
-      ctx.out.push({ type: "ticket", delivery: delivery({ id, worker, status: "queued" }) });
-      return { ...ticketRow(created), paths };
+      // A blocked ticket reaches its worker when it is released (releaseDependents).
+      if (!waiting) ctx.out.push({ type: "ticket", delivery: delivery({ id, worker, status: "queued" }) });
+      if (dependsOn === null) return { ...ticketRow(created), paths };
+      const deps = await db`SELECT id, status FROM tickets WHERE id = ANY(${dependsOn}) ORDER BY id COLLATE "C"`;
+      return { ...ticketRow(created), paths, depends_on: deps.map((d: Dependency) => ({ id: d.id, status: d.status })) };
     }
     if (op === "reassign_task" || op === "cancel_task") {
       if (!lead) throw new RequestError(403, "Coordinator only");
@@ -1116,6 +1178,10 @@ export class Broker {
     if (note !== null && (typeof note !== "string" || !note.trim() || [...note].length > CONTINUE_NOTE_MAX || !storableText(note))) {
       throw new RequestError(400, `continue_note must be 1 to ${CONTINUE_NOTE_MAX} characters`);
     }
+    // Goal 20: ending a ticket may release or cancel its dependents (several ticket rows), so the
+    // lease lock comes first, as for every such transaction; it also orders this status change
+    // with assign_task's read of a dependency's status.
+    await leaseLock(db);
     // The worker is part of the condition, as for claim_task: a reassignment (and the new worker's
     // claim) may commit between the lookup and this update.
     const [finished] = await db.unsafe(`UPDATE tickets SET status=$2, result=$3, finished_at=now(),
@@ -1127,6 +1193,7 @@ export class Broker {
         ...(note !== null ? { continue_note: note } : {}) });
       await this.closeQuestions(ctx, id, by, "finished");
       ctx.out.push({ type: "ticket", delivery: delivery({ id, worker: row.worker, status }) });
+      await this.settleDependents(ctx, id, status, by);
       return ticketRow(finished);
     }
     const current = (await this.lookup(db, id)) ?? row;
@@ -1151,10 +1218,11 @@ export class Broker {
    */
   private async getTask(db: Db, id: string, viewer: string | null) {
     const [found] = await db.unsafe(`SELECT ${TICKET_COLUMNS}, (SELECT coalesce(json_agg(q ORDER BY q.id), '[]'::json)
-        FROM ticket_questions q WHERE q.ticket_id = tickets.id AND ($2::text IS NULL OR q.worker = $2)) AS questions
+        FROM ticket_questions q WHERE q.ticket_id = tickets.id AND ($2::text IS NULL OR q.worker = $2)) AS questions,
+        ${DEPENDS_ON_COLUMN}
       FROM tickets WHERE id=$1`, [id, viewer]);
     if (!found || (viewer !== null && found.worker !== viewer)) throw missing();
-    const row = ticketRow(found);
+    const row = withDependsOn(ticketRow(found), found.depends_on);
     const questions = (found.questions as unknown[]).map(questionRow);
     return { ...(viewer === null ? (await withTokens(db, [row]))[0] : row), questions };
   }
@@ -1306,6 +1374,67 @@ export class Broker {
     return { id, session };
   }
 
+  /** Whether the existing ticket has exactly these dependencies (a retry of the same assignment), in code-point order. */
+  private async sameDependencies(db: Db, id: string, dependsOn: string[] | null): Promise<boolean> {
+    return JSON.stringify(await dependenciesOf(db, id)) === JSON.stringify(dependsOn ?? []);
+  }
+
+  /**
+   * Goal 20 (docs/design/g20-depends.md): after ticket `id` ended with `status` (the caller holds
+   * the lease lock, in the transaction that ended it). Done: every blocked dependent whose
+   * dependencies are now all done becomes queued, oldest first, and its worker is told like a new
+   * assignment. Failed or cancelled: its blocked dependents are cancelled, transitively, with their
+   * leases, and the coordinator gets one note naming the ticket and the cancelled IDs.
+   */
+  private async settleDependents(ctx: Ctx, id: string, status: "done" | "failed" | "cancelled" | "missing", by: string) {
+    const { db } = ctx;
+    if (status !== "missing") await this.settleMissing(ctx, by);
+    if (status === "done") {
+      const released = await db.unsafe(`UPDATE tickets t SET status='queued'
+        WHERE t.status='blocked' AND t.id IN (SELECT ticket_id FROM ticket_dependencies WHERE depends_on=$1)
+          AND NOT EXISTS (SELECT 1 FROM ticket_dependencies d LEFT JOIN tickets p ON p.id = d.depends_on
+            WHERE d.ticket_id = t.id AND p.status IS DISTINCT FROM 'done')
+        RETURNING t.id, t.worker, t.seq, t.created_at`, [id]);
+      const order = (a: any, b: any) => (new Date(a.created_at).getTime() - new Date(b.created_at).getTime()) || Number(a.seq) - Number(b.seq);
+      for (const row of [...released].sort(order)) {
+        await this.event(ctx, "ticket_released", by, row.id, { ticket: row.id, worker: row.worker, after: id });
+        ctx.out.push({ type: "ticket", delivery: delivery({ id: row.id, worker: row.worker, status: "queued" }) });
+      }
+      return;
+    }
+    const reason = `dependency ${id} ${status}`;
+    const cancelled = await db.unsafe(`WITH RECURSIVE down(id) AS (
+        SELECT ticket_id FROM ticket_dependencies WHERE depends_on=$1
+        UNION SELECT d.ticket_id FROM ticket_dependencies d JOIN down ON d.depends_on = down.id)
+      UPDATE tickets SET status='cancelled', acknowledged=true, finished_at=now(), acked_at=now()
+      WHERE id IN (SELECT id FROM down) AND status='blocked' RETURNING id, worker, seq`, [id]);
+    if (!cancelled.length) return;
+    const rows = [...cancelled].sort((a: any, b: any) => Number(a.seq) - Number(b.seq));
+    for (const row of rows) {
+      await this.event(ctx, "ticket_cancelled", by, row.id, { ticket: row.id, worker: row.worker, reason, by });
+      if (await releaseLease(db, row.id, by, "cancelled")) {
+        await this.event(ctx, "lease_released", by, row.id, { ticket: row.id, worker: row.worker, reason: "cancelled" });
+      }
+    }
+    const ids = rows.map((row: any) => row.id as string);
+    await this.note(ctx, `Dependency ${id} ${status}: cancelled ${ids.join(", ")}`, id,
+      { dependency: id, status, cancelled: ids });
+  }
+
+  /**
+   * ticket_dependencies has no foreign keys (as continue_of): a dependency deleted out of band
+   * would leave its blocked dependents waiting forever, so every transaction that ends or assigns a
+   * ticket (under the lease lock) cancels them as a failed dependency would, reason
+   * "dependency <id> missing", with one note per missing ticket.
+   */
+  private async settleMissing(ctx: Ctx, by: string) {
+    const rows = await ctx.db`SELECT d.depends_on FROM ticket_dependencies d
+      JOIN tickets t ON t.id = d.ticket_id AND t.status = 'blocked'
+      WHERE NOT EXISTS (SELECT 1 FROM tickets p WHERE p.id = d.depends_on)
+      GROUP BY d.depends_on ORDER BY d.depends_on COLLATE "C"`;
+    for (const row of rows) await this.settleDependents(ctx, row.depends_on as string, "missing", by);
+  }
+
   /** Whether a stored ticket has exactly this tier, explicit model and explicit effort (assign_task's retry check). */
   private async sameRequest(db: Db, id: string, request: TicketRequest): Promise<boolean> {
     const [row] = await db`SELECT tier, req_model, req_effort FROM tickets WHERE id=${id}`;
@@ -1394,8 +1523,12 @@ export class Broker {
    * overlap another actor's active lease are a LeaseConflict (409 with conflicts and a suggestion)
    * unless forced; the conflicts that force overrode are returned for lease_forced, else null.
    */
-  private async checkLease(db: Db, ticket: string, worker: string, paths: readonly string[], force: boolean): Promise<Conflict[] | null> {
-    const conflicts = await conflictsWith(db, ticket, worker, paths);
+  private async checkLease(db: Db, ticket: string, worker: string, paths: readonly string[], force: boolean,
+                           dependsOn: readonly string[] = [], known = true): Promise<Conflict[] | null> {
+    // Goal 20: the ticket's own transitive dependencies and dependents are no conflict. A new
+    // ticket without depends_on (known false) has neither, so nothing is looked up.
+    const related = known || dependsOn.length ? await relatedTickets(db, ticket, dependsOn) : [];
+    const conflicts = await conflictsWith(db, ticket, worker, paths, related);
     if (!conflicts.length) return null;
     if (force) return conflicts;
     const holders = new Set(conflicts.map(c => c.actor));
@@ -1427,20 +1560,21 @@ export class Broker {
     await leaseLock(db);
     const [locked] = await db`SELECT worker, status FROM tickets WHERE id=${id} FOR NO KEY UPDATE`;
     if (!locked) throw missing();
-    if (locked.status !== "queued") throw notQueued(id, locked.status);
+    if (locked.status !== "queued" && locked.status !== "blocked") throw notQueued(id, locked.status);
     const from = locked.worker as string;
     if (from === worker) throw new RequestError(409, `ticket ${id} is already assigned to ${worker}`);
     const unavailable = await this.checkAvailable(db, worker, force);
     const [lease] = await db`SELECT paths FROM ticket_leases WHERE ticket_id=${id} AND released_at IS NULL`;
     const leaseForced = lease ? await this.checkLease(db, id, worker, lease.paths, force) : null;
-    const [moved] = await db.unsafe(`UPDATE tickets SET worker=$2 WHERE id=$1 AND status='queued' RETURNING ${TICKET_COLUMNS}`,
+    const [moved] = await db.unsafe(`UPDATE tickets SET worker=$2 WHERE id=$1 AND status IN ('queued','blocked') RETURNING ${TICKET_COLUMNS}`,
       [id, worker]);
     if (!moved) throw notQueued(id, (await this.lookup(db, id))?.status ?? "missing");
     if (lease) await db`UPDATE ticket_leases SET actor=${worker} WHERE ticket_id=${id} AND released_at IS NULL`;
     await this.event(ctx, "ticket_reassigned", by, id, { ticket: id, from, to: worker, forced: unavailable !== null || leaseForced !== null });
     if (unavailable !== null) await this.event(ctx, "assign_forced", by, id, { worker, reason: unavailable, by });
     if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
-    ctx.out.push({ type: "ticket", delivery: delivery({ id, worker, status: "queued" }) });
+    // A blocked ticket stays blocked on its new worker, which is told when it is released.
+    if (moved.status === "queued") ctx.out.push({ type: "ticket", delivery: delivery({ id, worker, status: "queued" }) });
     return ticketRow(moved);
   }
 
@@ -1456,7 +1590,7 @@ export class Broker {
     // reassigns cannot deadlock with a concurrent reassignment.
     await leaseLock(db);
     const [cancelled] = await db.unsafe(`UPDATE tickets SET status='cancelled', acknowledged=true, finished_at=now(), acked_at=now()
-      WHERE id=$1 AND status='queued' RETURNING ${TICKET_COLUMNS}`, [id]);
+      WHERE id=$1 AND status IN ('queued','blocked') RETURNING ${TICKET_COLUMNS}`, [id]);
     if (!cancelled) {
       const current = await this.lookup(db, id);
       if (!current) throw missing();
@@ -1467,6 +1601,7 @@ export class Broker {
     if (await releaseLease(db, id, by, "cancelled")) {
       await this.event(ctx, "lease_released", by, id, { ticket: id, worker: ticket.worker, reason: "cancelled" });
     }
+    await this.settleDependents(ctx, id, "cancelled", by);
     return ticket;
   }
 
@@ -1497,9 +1632,9 @@ export class Broker {
   }
 
   /** A system note in A's thread, also pushed to A's watcher. */
-  private async note(ctx: Ctx, body: string, ticket: string | null) {
+  private async note(ctx: Ctx, body: string, ticket: string | null, data: Record<string, unknown> = {}) {
     const note = await this.insertMessage(ctx, this.auth.coordinator, "operator", "note", body, ticket);
-    await this.event(ctx, "note", "operator", ticket, { message_id: note.id });
+    await this.event(ctx, "note", "operator", ticket, { message_id: note.id, ...data });
     return note;
   }
 
@@ -1793,6 +1928,7 @@ export class Broker {
       await this.event(ctx, "finished", by, ticket.id, { status: "failed", result });
       await this.closeQuestions(ctx, ticket.id, by, reason);
       ctx.out.push({ type: "ticket", delivery: delivery({ id: ticket.id, worker: actor, status: "failed" }) });
+      await this.settleDependents(ctx, ticket.id, "failed", by);
     }
     return tickets.map(ticket => ticket.id);
   }

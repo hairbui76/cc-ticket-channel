@@ -60,6 +60,13 @@ export function cardMeta(ticket, relative, now = Date.now()) {
 /** Only finished tickets have a result or an ack state to show. */
 export const hasResult = ticket => ticket.status === "done" || ticket.status === "failed";
 
+/** Goal 20: a blocked ticket's "waiting on X, Y" (its dependencies not yet done), else "". */
+export function waitingOn(ticket) {
+  if (ticket?.status !== "blocked" || !Array.isArray(ticket.depends_on)) return "";
+  const open = ticket.depends_on.filter(dep => dep.status !== "done").map(dep => dep.id);
+  return open.length ? `waiting on ${open.join(", ")}` : "";
+}
+
 export const CLIENTS = { "codex-worker": "Codex worker", "gemini-worker": "Gemini worker", "claude-worker": "Claude worker",
   "claude-channel": "Claude Code", mcp: "MCP", unknown: "Unknown client" };
 /**

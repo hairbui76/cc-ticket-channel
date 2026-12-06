@@ -3,7 +3,7 @@
 
 import {
   ACCOUNTS_REFRESH_INTERVALS, NOTIFICATION_EVENTS, NOTIFICATION_LIMITS, NOTIFICATION_MINUTES, SEVERITY_WORDS, TAGS, actorTag, arrangeWorkers, availabilityBadge, canAssign, sandboxBadge, cardMeta, clientLabel, defaultPeer, displayName, duration as span,
-  firstLine, hasResult, isStale, limitName, mergeMessage, meterLabel, newerMessage, presenceText, quotaOf, resetText, resolveTheme, severity,
+  firstLine, hasResult, waitingOn, isStale, limitName, mergeMessage, meterLabel, newerMessage, presenceText, quotaOf, resetText, resolveTheme, severity,
   accountTags, accountsRefreshChoice, accountsRefreshLabel, accountsViewChoice, createAccountsRefreshScheduler, radioMenuTarget,
   sortAccounts, tagCounts, themeChoice, usageMeters, usageStat, WORKER_FILTERS, workerFilter, workerSort,
   modelConfigChange, modelConfigOptions, modelConfigSelection, modelConfigStatus, subagentsText,
@@ -863,6 +863,7 @@ function renderTickets() {
         questionsUI.listChip(ticket), // g12 questions: an open question
         tiersUI.listBits(ticket), // g11 tiers: the tier chip and "model · effort"
         h("span", { class: "summary", title: firstLine(ticket.body), text: firstLine(ticket.body) }),
+        waitingOn(ticket) ? h("span", { class: "waiting-on", text: waitingOn(ticket) }) : null, // g20 depends_on
         // Shown only as a card on phones, where the worker, assigned and duration columns are hidden.
         h("span", { class: "ticket-meta narrow-only", text: cardMeta({ ...ticket, worker: name(ticket.worker) }, relative) })),
       h("td", { class: "cell-worker", text: name(ticket.worker) }),
@@ -919,6 +920,7 @@ function timelineItems(detail) {
       assigned: `Assigned to ${name(d.worker ?? detail.ticket.worker)} by ${name(event.actor)}`,
       claimed: `Claimed by ${name(event.actor)}${event.data?.model_dropped ? `; ${questionsUI.droppedText(event)}` : ""}`, // g12 questions: model_dropped
       finished: `Finished as ${d.status ?? "?"}`,
+      ticket_released: `Released to ${name(d.worker ?? detail.ticket.worker)}: ${d.after ?? "?"} is done`, // g20 depends_on
       acked: `Acknowledged by ${name(event.actor)}`,
       stop: `Operator asked ${name(d.worker ?? detail.ticket.worker)} to stop`,
       assign_forced: `Forced onto ${name(d.worker ?? detail.ticket.worker)} by ${name(d.by ?? event.actor)}: ${d.reason ?? "?"}`, // g10 admin: a forced reassign
@@ -958,7 +960,9 @@ function renderDetail() {
         h("button", { class: "button ghost small stacked-only", type: "button", text: "\u2190 Back to list",
           onClick: () => { t.returnTo = ticket.id; go("#tickets"); } }),
         h("h3", { id: "detail-title", tabindex: "-1", text: ticket.id }),
-        h("div", { class: "detail-meta" }, statusPill(ticket.status), h("span", {}, "Worker ", h("strong", { text: name(ticket.worker) })),
+        h("div", { class: "detail-meta" }, statusPill(ticket.status),
+          waitingOn(ticket) ? h("span", { class: "waiting-on", text: waitingOn(ticket) }) : null, // g20 depends_on
+          h("span", {}, "Worker ", h("strong", { text: name(ticket.worker) })),
           ticket.created_at ? h("span", {}, "Assigned ", timeElement(ticket.created_at)) : h("span", { text: "Legacy ticket, no times" }))),
       h("button", { class: "button ghost small", type: "button", "aria-label": "Close details", text: "Close", onClick: () => go("#tickets") })),
     ticketTokenBreakdown(ticket.tokens),
@@ -1989,6 +1993,7 @@ function eventDetails(event) {
     case "model_tiers_set": return tiersUI.eventText(event); // g11 tiers
     case "question_asked": case "question_answered": case "question_closed": case "question_delivered": return questionsUI.eventText(event); // g12 questions
     case "claimed": return questionsUI.eventText(event) ?? ""; // g12 questions: model_dropped
+    case "ticket_released": return `Released to ${name(d.worker)}: ${d.after} is done`; // g20 depends_on
     case "acked": return "";
     default: return Object.keys(d).length ? JSON.stringify(d) : "";
   }

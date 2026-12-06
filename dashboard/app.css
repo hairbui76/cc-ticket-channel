@@ -278,6 +278,7 @@ label { font-weight: 550; font-size: 0.9rem; }
 }
 .pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .pill[data-status="running"] { background: var(--info-soft); color: var(--info); }
+.pill[data-status="blocked"] { background: var(--warn-soft); color: var(--warn); } /* g20 depends_on */
 .pill[data-status="done"] { background: var(--ok-soft); color: var(--ok); }
 .pill[data-status="failed"], .pill[data-status="critical"] { background: var(--danger-soft); color: var(--danger); }
 .pill[data-status="awaiting_ack"], .pill[data-status="long_running"], .pill[data-status="worker_offline"] { background: var(--warn-soft); color: var(--warn); }
@@ -355,6 +356,7 @@ button.tag:hover { color: var(--ink); border-color: var(--ink-2); }
 .table .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ticket-link { overflow-wrap: anywhere; font-weight: 650; color: var(--ink); text-decoration: none; background: none; border: 0; padding: 0; font: inherit; cursor: pointer; text-align: left; }
 .ticket-link:hover { text-decoration: underline; }
+.waiting-on { color: var(--warn); font-size: 0.8rem; display: block; overflow-wrap: anywhere; } /* g20 depends_on */
 .summary { color: var(--ink-2); font-size: 0.86rem; display: block; max-width: 42ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .result-cell { max-width: 30ch; }
 .result-cell .summary { max-width: 30ch; }
