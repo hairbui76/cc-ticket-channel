@@ -77,6 +77,9 @@ usage was wrong. Timeouts: `STAGING_ONLINE_SECONDS` (120), `STAGING_TICKET_SECON
   `~/.ticket-channel`. It lies in `$TMPDIR` (or `/tmp`), except for `claude`: its worker runs the
   sessions in the bubblewrap sandbox, where `/tmp` is empty and `~/staging` is hidden, so its temp dir
   lies in `~/.cache/ticket-staging/` (the run is sandboxed like production; `worker.log` names it).
+  `STAGING_TMP_PARENT` overrides that parent for `claude` only (default `~/.cache/ticket-staging`; it is
+  created with mode 700); for the other adapters it is ignored. Tests set it to a short path so the
+  `ask_master` socket path stays under 107 bytes.
 - The staging database URL and the throwaway tokens lie in `<temp dir>/state/secrets`, inside the
   worker's `--state-dir`, which the Claude sandbox hides from its sessions. For claude, every session
   starts through a small wrapper (`<temp dir>/bin/claude-session`) that tests, inside the sandbox,
