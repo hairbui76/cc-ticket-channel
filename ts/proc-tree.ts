@@ -525,7 +525,7 @@ export class ProcTree {
   private signalTree(signal: "SIGTERM" | "SIGKILL", includeRoot: boolean): number {
     const members = this.scan(includeRoot);
     for (const [pid, info] of members) {
-      if (signal === "SIGTERM" && (info.comm === TERM_EXEMPT_COMM || (this.wrapperRoot && pid === this.root))) continue;
+      if (signal === "SIGTERM" && (info.comm === TERM_EXEMPT_COMM || (this.wrapperRoot && pid === this.root && info.started === this.rootStat?.started))) continue;
       // A PID from the scan may have been recycled before we get to it.
       if (procStat(pid)?.started !== info.started) continue;
       try { process.kill(pid, signal); } catch { /* exited or not signalable */ }
