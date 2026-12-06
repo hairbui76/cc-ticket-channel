@@ -621,9 +621,24 @@ export class GeminiSession {
   get connection() { return this.conn; }
   get generation() { return this.modelGeneration; }
 
+  /**
+   * Beside the --reuse-session file while a ticket's model may be on the shared session: a worker that stopped then
+   * (crash, kill, shutdown before the restore) leaves it, and the next worker starts a new session instead of loading
+   * one that would keep the ticket's model (and report it as the agent's default).
+   */
+  private get ticketModelMarker() { return `${this.options.sessionFile}.ticket-model`; }
+
+  private clearTicketModelMarker() {
+    if (this.options.reuseSession) removeSessionFile(this.ticketModelMarker, this.log);
+  }
+
   /** Start the supervisor: delete any stale .session file (unless --reuse-session), then start the child. */
   start() {
     if (!this.options.reuseSession) removeSessionFile(this.options.sessionFile, this.log);
+    else if (readSessionId(this.ticketModelMarker)) {
+      this.log("The saved session may still have a ticket's model (the worker stopped during that ticket); starting a new session");
+      this.freshSession = true;
+    }
     this.supervisor ??= this.supervise();
   }
 
@@ -719,7 +734,10 @@ export class GeminiSession {
         throw new Error("session/new returned no valid sessionId");
       }
       this.sessionId = response.sessionId;
-      if (this.options.reuseSession) writeSessionId(this.options.sessionFile, this.sessionId);
+      if (this.options.reuseSession) {
+        writeSessionId(this.options.sessionFile, this.sessionId);
+        this.clearTicketModelMarker();
+      }
       this.log(`Started ${this.label} session ${this.sessionId} (pid ${conn.pid})`);
     }
     const before = this.modelsKnown ? this.snapshot() : "";
@@ -868,17 +886,29 @@ export class GeminiSession {
       log(note);
       return { note };
     }
+    // Without the marker a worker that dies mid-ticket could reload the session on this model: skip the selection.
+    if (shared && this.options.reuseSession) {
+      try { writeSessionId(this.ticketModelMarker, sessionId); } catch (error) {
+        const note = `could not save the ticket-model marker (${error instanceof Error ? error.message : "error"}); `
+          + `the ticket ran on the default model${operator ? ` ${operator}` : ""}`;
+        log(note);
+        return { note };
+      }
+    }
     const configId = this.modelConfigId;
     const generation = this.modelGeneration;
     this.ticketModelUsed = true;
     this.ticketModelSession = sessionId;
     const release = async () => {
       try {
-        // An operator change applied meanwhile (generation) already set the session; a crash left this child.
-        if (shared && conn.alive && this.conn === conn && this.modelGeneration === generation) {
-          await this.restoreOperatorModel(sessionId);
+        // An operator change applied meanwhile (generation) already set the session; a crash left this child (its
+        // next launch puts the operator's model back, ticketModelUsed).
+        if (shared && conn.alive && this.conn === conn) {
+          if (this.modelGeneration === generation) await this.restoreOperatorModel(sessionId);
+          this.clearTicketModelMarker();
         }
-      } catch {
+      } catch (error) {
+        if (error instanceof AcpExited) return;
         log(`${this.label} could not restore the shared session's model; starting a fresh session for subsequent prompts`);
         if (!this.noRestart && this.conn === conn) {
           this.freshSession = true;
@@ -899,6 +929,12 @@ export class GeminiSession {
       const note = `${this.label} could not select ${selected} (${error instanceof Error ? error.message : "error"}); `
         + "the ticket ran on the session's model";
       log(note);
+      // The agent refused it, so the session's model is unchanged; after a timeout it may still apply: restore.
+      if (error instanceof AcpError) {
+        if (this.ticketModelSession === sessionId) this.ticketModelSession = undefined;
+        if (shared) this.clearTicketModelMarker();
+        return { note };
+      }
       return { note, release };
     }
   }
@@ -1351,7 +1387,7 @@ export class GeminiSession {
   private async restoreModel(sessionId: string) {
     if (!this.setModelSupported || (!this.desired && !this.desiredEffort && !this.ticketModelUsed)) return;
     const target = this.targetModelId(this.desired, this.desiredEffort);
-    if (target && (this.modelSource === "command" || !this.isCurrentModelId(target))) {
+    if (target && (this.modelSource === "command" || this.ticketModelUsed || !this.isCurrentModelId(target))) {
       await this.applyModel(target, sessionId).catch(error =>
         this.log(`Could not apply model ${target} to session ${sessionId}: ${error instanceof Error ? error.message : "error"}`));
     }
@@ -1651,13 +1687,15 @@ export class Worker {
     const model = typeof event.model === "string" ? event.model : event.model === null ? null : undefined;
     if (model === undefined || !requestId) return;
     this.models = this.models.then(async () => {
+      // A ticket's model on the shared session is restored first; its restore may restart the agent, so readiness
+      // is checked after the wait.
+      while (this.sharedTicketModel) await this.sharedTicketModel;
+      if (this.stopping || this.ended) return;
       // A config pushed while the CLI starts is applied once a session is ready.
       if (!await this.session.whenReady(this.options.rpcTimeout)) {
         report(`Model ${model ?? "default"} not applied: ${this.label} is not ready (${this.session.lastError})`);
         return;
       }
-      while (this.sharedTicketModel) await this.sharedTicketModel;
-      if (this.stopping || this.ended) return;
       let effort = typeof event.effort === "string" ? event.effort : null;
       if (effort !== null && !this.session.effortsOf(model ?? this.session.currentModel).length) {
         report(`Ignoring effort ${effort.slice(0, 40)}: the agent has no effort setting`);
@@ -1919,8 +1957,14 @@ export class Worker {
               const selection = await this.session.applyTicketModel(ticketSessionId, run, message => report(redactLine(`Ticket ${id}: ${message}`)),
                 job.deadline - Date.now());
               job.ticketModel = selection.model;
-              job.modelNote = selection.note;
+              job.modelNote = selection.note && redactLine(selection.note);
               restoreTicketModel = selection.release;
+              // Nothing to restore: a waiting operator model change need not wait for the ticket's end.
+              if (!restoreTicketModel && releaseTicketModel) {
+                this.sharedTicketModel = undefined;
+                releaseTicketModel();
+                releaseTicketModel = undefined;
+              }
             }
           }
           if (ticketSessionId && !job.stop && !job.stopping && !job.ended) {
