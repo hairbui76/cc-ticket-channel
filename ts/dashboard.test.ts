@@ -1275,7 +1275,7 @@ describe("static UI", () => {
 
   test("the UI only calls endpoints covered by these tests", () => {
     const paths = new Set([...app.matchAll(/[`"](\/api\/[a-z/-]*)/g)].map(match => match[1].replace(/\/$/, "")));
-    expect([...paths].sort()).toEqual(["/api/accounts", "/api/actors", "/api/conversations", "/api/events", "/api/info", "/api/me", "/api/messages", "/api/model-config",
+    expect([...paths].sort()).toEqual(["/api/accounts", "/api/actors", "/api/ci", "/api/conversations", "/api/events", "/api/info", "/api/me", "/api/messages", "/api/model-config",
       "/api/notifications", "/api/notifications/log", "/api/notifications/pairing", "/api/notifications/recipients",
       "/api/notifications/settings", "/api/notifications/test", "/api/notifications/token", "/api/overview", "/api/session", "/api/sessions", "/api/stream", "/api/tickets", "/api/token-prices", "/api/tokens", "/api/usage/refresh", "/api/workers"]);
   });

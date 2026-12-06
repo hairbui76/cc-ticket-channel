@@ -330,6 +330,7 @@ export class Dashboard {
     }
     if (path === "/api/events" && get) return this.events(params);
     // File leases (ts/leases.ts): the active ones, oldest ticket first.
+    if (path === "/api/ci" && get) return this.broker.ciRuns();
     if (path === "/api/leases" && get) return { leases: await activeLeases(this.sql) };
     if (path === "/api/conversations" && get) return this.conversations();
     if (path === "/api/messages" && get) return this.messages(params);

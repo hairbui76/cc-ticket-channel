@@ -67,16 +67,19 @@ and this JSON body:
 
 ## Install (operator, on worker2)
 
-The `ci` actor and its token come from the broker ticket. Create them at deploy, then:
+First create the `ci` actor on the broker host (see "Broker side" below), then on worker2:
 
 1. **Runtime.** `~/ctc-runtime` at a commit that has `scripts/ci-runner.ts`, with
    `bun install --frozen-lockfile` done.
-2. **Token.** Put the `ci` actor's token in `~/.config/ticket-ci/ci.token`:
-   `install -d -m 700 ~/.config/ticket-ci`, write the file, `chmod 600 ~/.config/ticket-ci/ci.token`.
+2. **Token.** Put the `ci` actor's token in `~/.ticket-channel/ci.token` (mode 600). Agents never read
+   `~/.ticket-channel`, and the Claude worker sandbox masks it. The tested code itself (the branch's tests and
+   install scripts) runs as `ubuntu` outside that sandbox and could read the file; the ci role limits what a
+   stolen token can do to posting runs. Copy the file without printing it, for example
+   `install -m 600 /dev/stdin ~/.ticket-channel/ci.token < <(ssh BROKER-HOST cat KEYS/ci.token)`.
 3. **Env file.** `cp ~/ctc-runtime/deploy/ci/env.example ~/.config/ticket-ci/env`,
    `chmod 600 ~/.config/ticket-ci/env`, and fill in:
    - `TICKET_BROKER_URL`;
-   - `TICKET_CI_TOKEN_FILE` (absolute path);
+   - `TICKET_CI_TOKEN_FILE`: the absolute path `/home/ubuntu/.ticket-channel/ci.token`;
    - `CI_REMOTE_URL`: the URL of the `github` remote that already works on the VM,
      `git -C ~/cc-ticket-channel remote get-url github`;
    - `TEST_DATABASE_URL`: the test server, never production. It is the same value as
@@ -97,10 +100,44 @@ The `ci` actor and its token come from the broker ticket. Create them at deploy,
 **Rollback:** `systemctl --user disable --now ticket-ci`. Nothing else depends on the runner.
 `~/ci` and `~/.local/state/ticket-ci` can be removed.
 
+## Broker side
+
+- **The `ci` actor.** On the broker host, in the broker's keys directory:
+  `ticket-broker-ts add-ci --keys KEYS [--id ci]` (from a checkout: `bun ts/broker.ts add-ci --keys KEYS`).
+  It writes `KEYS/ci.token` (mode 600; it refuses an ID that already has a token). Restart the broker to load it.
+  The token starts with `ci_`; that prefix is the role, so the token never loads as a worker. To rotate it,
+  delete `KEYS/ci.token` and run add-ci again: a `ci.token` without the prefix (made by hand) stops the broker
+  at start rather than loading as a worker.
+- **What the ci role can do.** Only `POST /v1/ci/runs` (and `GET /v1/me`, which answers `role: "ci"`).
+  Every other route answers 403: the /v1 tools, the watcher socket, `/mcp`, Code Mode. It is no
+  worker: not in `list_workers`, no assign target, not in the dashboard's worker grid, no chat, and the
+  dashboard and OAuth sign-ins refuse its token. A worker's or the coordinator's token posting a run is 403.
+- **Validation.** Every field of the contract above, and no other field; 400 otherwise. `branch` matches
+  `^wip/[A-Za-z0-9._/-]+$` (at most 200 characters), `sha` is 40 hex (stored lowercase), counts are
+  integers >= 0, `started_at` and `finished_at` are ISO date-times with seconds and a zone (`Z` or `+hh:mm`, as
+  `toISOString()` writes them), real calendar times at most 10 minutes ahead of the broker's clock. The answer is `{"ok": true, "applied": BOOL}`.
+- **Storage.** Table `ci_runs` (migration 16), one row per `(branch, sha)`. The newest post wins: a later
+  `started_at` (a re-run after a runner restart), or the same `started_at` (the same run's next status),
+  except that the same run's status never goes down (`running` < `cancelled` < a verdict). A post that loses
+  answers 200 with `"applied": false` (for example after the runner's clock stepped back). Rows not updated for 30 days are pruned.
+- **Coordinator note.** A final status (`passed`, `failed`, `error`; not `running` or `cancelled`) sends the
+  coordinator ONE note, for example `CI failed wip/g20-x 1a2b3c4d: 1510 pass, 2 fail (s3: name, ...) in 72 s`
+  (at most 5 names of at most 80 characters, or the runner's note when there are none, then a fixed marker
+  that they are untrusted CI output). It sends at most one note per `(branch, sha)` and status: a retried
+  request, or a re-run of the same head with the same verdict, sends none. A head whose `error` is retried
+  and then fails or passes gets one note per distinct status.
+- **`ci_status {branch, sha?}`.** A read for the coordinator and every worker (/mcp, channel.py, Code Mode):
+  `{"run": ...}` with the newest run of the branch (latest `started_at`), or of that sha, or `null`.
+- **Dashboard.** The Overview's CI card lists the newest run of each branch updated in the last 7 days
+  (`GET /api/ci`).
+- **Rollback.** `ci_runs` is additive; an older broker never reads it. But an older broker has no ci role
+  and would load `KEYS/ci.token` as a WORKER token: remove `KEYS/ci.token` (and stop the runner) before
+  starting a rolled-back broker. `deploy/staging/g20-rollback-check.sh` covers the migrated schema.
+
 ## How master and integration tickets use the result
 
 - **Master.** Before merging or integrating a `wip/*` branch, look up the CI run for its head sha
-  (the broker side lists runs by branch and sha):
+  with `ci_status {branch, sha}`:
   - `passed` on the exact head: the full suite has already passed. The ticket's own gate can stay at
     typecheck plus the affected tests.
   - `failed`: the `failing` names are the starting point for a fix ticket. The per-run log on worker2
@@ -108,8 +145,8 @@ The `ci` actor and its token come from the broker ticket. Create them at deploy,
   - `error`: CI could not judge the head (install failure, crash, timeout). Read the `note`; this
     is not a test verdict.
   - `cancelled`, or no run yet: wait for the newer head's run.
-- **Integration tickets.** Push the integration branch as `wip/...` and wait for `passed` on its
-  final head, instead of running `bun run test:full` themselves.
+- **Integration tickets.** Push the integration branch as `wip/...` and poll `ci_status` for `passed` on
+  its final head, instead of running `bun run test:full` themselves.
 - **Re-running a head.** Push a new commit, for example an empty one. The runner never runs the same
   head twice, except after a restart interrupted the run or a fetch or worktree failure.
 

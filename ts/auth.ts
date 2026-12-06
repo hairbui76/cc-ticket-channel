@@ -44,6 +44,13 @@ export function coordinatorLabel(value: string | undefined, actors: Iterable<str
   return label;
 }
 
+/**
+ * Goal 20: a CI actor's token starts with this prefix (add-ci). The role travels with the token, so
+ * a ci key can never load as a worker: Auth keeps it out of actors and every route but POST
+ * /v1/ci/runs and GET /v1/me answers it 403.
+ */
+export const CI_TOKEN_PREFIX = "ci_";
+
 export class RequestError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
@@ -70,6 +77,19 @@ export function provision(keys: string, workers: string[], existing: boolean, co
     writeFileSync(join(keys, name + ".token"), randomBytes(32).toString("hex") + "\n",
       { mode: 0o600, flag: "wx" });
   }
+}
+
+/**
+ * add-ci: write <keys>/<id>.token (mode 600) for a new CI actor. Like add-worker, the keys
+ * directory must already hold the coordinator's token, and the ID must be new (case-folded).
+ */
+export function provisionCi(keys: string, id: string, coordinator = DEFAULT_COORDINATOR) {
+  readFileSync(join(keys, coordinator + ".token"));
+  const seen = new Set(readdirSync(keys).filter(name => name.endsWith(".token")).map(name => name.slice(0, -6).toLowerCase()));
+  if (!actorId.test(id) || seen.has(id.toLowerCase()) || id.toLowerCase() === coordinator.toLowerCase()) {
+    throw new Error("Invalid or duplicate CI actor ID");
+  }
+  writeFileSync(join(keys, id + ".token"), CI_TOKEN_PREFIX + randomBytes(32).toString("hex") + "\n", { mode: 0o600, flag: "wx" });
 }
 
 /**
@@ -117,9 +137,12 @@ function oauthConfig(path: string): OAuthConfig {
 
 export class Auth {
   readonly actors = new Set<string>();
+  /** Goal 20: CI actors (add-ci). Never in actors: no worker, no assign target, no chat, no tools. */
+  readonly ciActors = new Set<string>();
   /** The coordinator's actor ID (default A); every other actor is a worker. */
   readonly coordinator: string;
   private keys = new Map<string, Identity>();
+  private ciKeys = new Map<string, string>();
   private clientActors = new Map<string, string>();
   private oauth?: OAuthConfig;
   private cache = new Map<string, { validUntil: number; identity: Identity }>();
@@ -132,8 +155,17 @@ export class Auth {
         const actor = name.slice(0, -6);
         const token = readFileSync(join(keys, name), "utf-8").trim();
         const key = digest(token);
-        if (!actorId.test(actor) || !/^[!-~]{32,}$/.test(token) || this.keys.has(key)) {
+        if (!actorId.test(actor) || !/^[!-~]{32,}$/.test(token) || this.keys.has(key) || this.ciKeys.has(key)) {
           throw new Error("Invalid or duplicate static credential");
+        }
+        // A ci.token made by hand (no ci_ prefix) would load as a full worker: refuse it loudly.
+        if (actor.toLowerCase() === "ci" && !token.startsWith(CI_TOKEN_PREFIX)) {
+          throw new Error("ci.token has no ci_ prefix: remove it and create it with add-ci");
+        }
+        if (token.startsWith(CI_TOKEN_PREFIX)) {
+          this.ciKeys.set(key, actor);
+          this.ciActors.add(actor);
+          continue;
         }
         this.keys.set(key, { actor });
         this.actors.add(actor);
@@ -149,8 +181,8 @@ export class Auth {
         this.actors.add(actor);
       }
     }
-    const folded = new Set([...this.actors].map(actor => actor.toLowerCase()));
-    if (!this.actors.has(this.coordinator) || this.actors.size < 2 || folded.size !== this.actors.size) {
+    const folded = new Set([...this.actors, ...this.ciActors].map(actor => actor.toLowerCase()));
+    if (!this.actors.has(this.coordinator) || this.actors.size < 2 || folded.size !== this.actors.size + this.ciActors.size) {
       throw new Error(`Configure coordinator ${this.coordinator} and at least one worker with distinct IDs`);
     }
   }
@@ -192,9 +224,20 @@ export class Auth {
       }
       return identity;
     };
+    if (this.ciKeys.has(key)) throw new RequestError(403, "The ci role may only post CI runs");
     const found = this.keys.get(key);
     if (found || !this.oauth) return check(found);
     return this.introspect(this.oauth, token, key).then(check);
+  }
+
+  /**
+   * Goal 20: the CI actor behind a bearer token, for POST /v1/ci/runs and GET /v1/me only. A
+   * worker's or the coordinator's valid token is 403 here; an unknown one is 401.
+   */
+  ciActor(headers: Headers): string | undefined {
+    const value = headers.get("authorization");
+    if (!value?.startsWith("Bearer ") || value.length === 7) return undefined;
+    return this.ciKeys.get(digest(value.slice(7)));
   }
 
   private async introspect(config: OAuthConfig, token: string, key: string): Promise<Identity | undefined> {

@@ -383,6 +383,30 @@ CREATE TABLE ticket_dependencies (
 CREATE INDEX ticket_dependencies_depends_on ON ticket_dependencies(depends_on);
 `,
   },
+  {
+    // Goal 20: CI runs (POST /v1/ci/runs from the CI runner, docs/ci.md). One row per (branch, sha);
+    // the newest post wins (a later started_at, or the same run's later status). Rows not updated for
+    // 30 days are pruned on each post. Additive: a rolled-back broker never reads the table.
+    version: 16,
+    sql: `
+CREATE TABLE ci_runs (
+  branch text NOT NULL CHECK (branch ~ '^wip/[A-Za-z0-9._/-]+$' AND char_length(branch) <= 200),
+  sha text NOT NULL CHECK (sha ~ '^[0-9a-f]{40}$'),
+  status text NOT NULL CHECK (status IN ('running','passed','failed','cancelled','error')),
+  passed bigint NOT NULL CHECK (passed >= 0),
+  failed bigint NOT NULL CHECK (failed >= 0),
+  skipped bigint NOT NULL CHECK (skipped >= 0),
+  failing jsonb NOT NULL,
+  wall_seconds double precision NOT NULL CHECK (wall_seconds >= 0),
+  started_at timestamptz NOT NULL,
+  finished_at timestamptz,
+  note text NOT NULL CHECK (char_length(note) <= 500),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (branch, sha));
+CREATE INDEX ci_runs_updated ON ci_runs(updated_at);
+CREATE INDEX ci_runs_branch_started ON ci_runs(branch, started_at DESC);
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */

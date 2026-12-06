@@ -39,6 +39,8 @@ const state = {
   me: { actor: null, label: null },
   view: "overview",
   overview: null,
+  /** g20 ci: GET /api/ci, the newest run per branch. */
+  ci: [],
   sessions: [],
   conversations: [],
   /** GET /api/accounts: one row per account with its freshest usage. */
@@ -538,12 +540,24 @@ function markUpdated() {
 
 async function loadOverview() {
   state.overview = await api("/api/overview");
+  await loadCi(); // g20 ci
   markUpdated();
   if (state.view === "overview") renderOverview();
   if (state.view === "tickets") renderChips();
   if (state.view === "workers") renderWorkers();
   if (state.view === "chat") renderChat();
   fillWorkerSelects();
+}
+
+/** g20 ci: the CI card. An older broker (404) shows none; another failure keeps the last rows. */
+async function loadCi() {
+  try {
+    const ci = await api("/api/ci");
+    state.ci = Array.isArray(ci?.runs) ? ci.runs : [];
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status === 401) throw error;
+    if (error.status === 404) state.ci = [];
+  }
 }
 
 async function loadSessions() {
@@ -696,6 +710,7 @@ function renderOverview() {
         h("span", { class: "row-sub", text: item.detail || "" }))))) : questionsRow ? [] : [h("li", { class: "empty", text: "Nothing needs attention." })])); // g12 questions
 
   renderChart($("chart"), data.throughput);
+  renderCi(); // g20 ci
   renderAccounts();
   homeUI.show(); // g9 home
   $("overview-workers").replaceChildren(...data.workers.map(worker => h("li", { dataset: adminUI.stoppedText(worker) ? { state: "stopped" } : undefined }, // g10 admin
@@ -707,6 +722,23 @@ function renderOverview() {
         h("span", { class: "row-sub" }, worker.current_ticket ? `Running ${worker.current_ticket}`
           : worker.online && worker.client !== "mcp" ? "Idle" : adminUI.stoppedText(worker) ?? presenceText(worker, relative))), // g10 admin
       worker.current_ticket ? statusPill("running", "Running") : null))));
+}
+
+/** g20 ci: one text-only row per branch (branch, sha8, status pill, counts, wall time, age). */
+function renderCi() {
+  const runs = state.ci;
+  $("overview-ci").replaceChildren(...(runs.length ? runs.map(run => {
+    const status = String(run.status);
+    const counts = `${Number(run.passed)} pass · ${Number(run.failed)} fail · ${Number(run.skipped)} skip · ${Math.round(Number(run.wall_seconds))} s`;
+    const failing = Array.isArray(run.failing) && run.failing.length ? ` · ${run.failing.slice(0, 3).map(String).join(", ")}${run.failing.length > 3 ? ", …" : ""}` : "";
+    return h("li", {},
+      h("div", { class: "row-button" },
+        statusPill(`ci_${status}`, status),
+        h("span", { class: "row-main" },
+          h("span", { class: "row-title" }, String(run.branch), h("span", { class: "muted small mono", text: String(run.sha).slice(0, 8) })),
+          h("span", { class: "row-sub", title: run.note ? String(run.note) : undefined, text: counts + failing })),
+        timeElement(run.updated_at)));
+  }) : [h("li", { class: "empty", text: "No CI runs in the last 7 days." })]));
 }
 
 /** Stacked columns: done (bottom) and failed per hour, with tooltip, legend and a table view. */

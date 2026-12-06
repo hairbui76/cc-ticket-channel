@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Goal 20 rollback check (ticket dependencies, migration 15), in the style of g15-rollback-check.sh.
+# Goal 20 rollback check (ticket dependencies, migration 15; CI runs, migration 16), in the style of g15-rollback-check.sh.
 #
 # On a fresh scratch database of the TEST database server (~/.config/ticket-test/database-url, never production):
-#   1. migrate with the integration tree (this checkout: schema 15) and insert Goal 20 rows: a finished dependency
+#   1. migrate with the integration tree (this checkout: schema 16) and insert Goal 20 rows: a finished dependency
 #      pair (g20-dep done, g20-after done, depending on it) and a queued ticket whose one dependency is done;
-#      no ticket is blocked;
+#      no ticket is blocked; and one ci_runs row (the old broker never reads the table);
 #   2. run the current production broker (a detached worktree of --old-ref, default github/wip/g19-final = 65c3044)
 #      on that database and smoke list, get_task, assign, claim, finish and ack through /v1, including a claim of
 #      the queued Goal 20 ticket (a plain ticket to the old broker); its answers must be the old code's;
@@ -15,8 +15,11 @@
 #        UPDATE tickets SET status='cancelled', acknowledged=true, finished_at=now(), acked_at=now() WHERE status='blocked';
 #        UPDATE ticket_leases SET released_at=now(), released_by='operator', release_reason='cancelled'
 #          WHERE released_at IS NULL AND ticket_id IN (SELECT id FROM tickets WHERE status='cancelled');
-#   4. check that ticket_dependencies kept its rows, then roll forward: the integration broker serves the same
-#      database, shows depends_on and releases the blocked ticket when its dependency is done.
+#   4. check that ticket_dependencies and ci_runs kept their rows, then roll forward: the integration broker serves
+#      the same database, shows depends_on and releases the blocked ticket when its dependency is done; a ci actor
+#      (add-ci) posts a run that ci_status returns, and a worker token posting a run is 403.
+# ROLLBACK WITH A CI TOKEN: the old broker has no ci role and would load <keys>/ci.token as a WORKER token. Remove
+# <keys>/ci.token (and stop the CI runner) before starting a rolled-back broker; ci_runs itself may stay.
 # Everything it creates (the scratch database, the brokers, the worktree, the temp directory) is removed on exit,
 # also on failure or Ctrl-C; a cleanup that fails makes the run fail. It never pushes, deploys or touches a service.
 #
@@ -32,7 +35,7 @@ while (($#)); do
     --old-ref) OLD_REF=${2:?}; shift 2 ;;
     --expect-old) EXPECT_OLD=${2:?}; shift 2 ;;
     --keep) KEEP=1; shift ;;
-    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -53,7 +56,7 @@ INT=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 command -v bun >/dev/null || die "bun not found"
 command -v curl >/dev/null || die "curl not found"
 command -v jq >/dev/null || die "jq not found"
-grep -q 'version: 15,' "$INT/ts/db.ts" || die "$INT/ts/db.ts has no migration 15: not a Goal 20 tree"
+grep -q 'version: 16,' "$INT/ts/db.ts" || die "$INT/ts/db.ts has no migration 16: not a Goal 20 CI tree"
 OLD_SHA=$(git -C "$INT" rev-parse --verify --quiet "$OLD_REF^{commit}") || die "unknown ref $OLD_REF (git fetch github first)"
 [[ "$OLD_SHA" == "$EXPECT_OLD"* ]] || die "$OLD_REF is $OLD_SHA, not $EXPECT_OLD (pass --expect-old to accept it)"
 OLD_DB_TS=$(git -C "$INT" show "$OLD_SHA:ts/db.ts") || die "cannot read ts/db.ts of $OLD_REF"
@@ -126,14 +129,16 @@ const sql = connect((await Bun.file(urlFile).text()).trim(), 1);
 try {
   await migrate(sql);
   const [{ version }] = await sql`SELECT max(version)::int AS version FROM schema_migrations`;
-  if (version !== 15) throw new Error(`schema version ${version}, expected 15`);
+  if (version !== 16) throw new Error(`schema version ${version}, expected 16`);
   await sql`INSERT INTO tickets(id, worker, body, status, result, claimed_at, finished_at)
     VALUES ('g20-dep', 'W', 'dependency', 'done', 'dep result', now(), now())`;
   await sql`INSERT INTO tickets(id, worker, body, status, result, claimed_at, finished_at)
     VALUES ('g20-after', 'W', 'dependent', 'done', 'after result', now(), now())`;
   await sql`INSERT INTO tickets(id, worker, body) VALUES ('g20-queued', 'W', 'released dependent')`;
   await sql`INSERT INTO ticket_dependencies(ticket_id, depends_on) VALUES ('g20-after', 'g20-dep'), ('g20-queued', 'g20-dep')`;
-  console.log("schema 15; 3 Goal 20 rows, 2 dependencies, none blocked");
+  await sql`INSERT INTO ci_runs(branch, sha, status, passed, failed, skipped, failing, wall_seconds, started_at, finished_at, note)
+    VALUES ('wip/g20-rb', ${"a".repeat(40)}, 'passed', 10, 0, 1, '[]'::jsonb, 12.5, now(), now(), '')`;
+  console.log("schema 16; 3 Goal 20 rows, 2 dependencies, none blocked; 1 ci_runs row");
 } finally { await sql.close(); }
 EOF
 SEED=$(cd "$INT" && timeout 60 bun "$TMP/seed.ts" "$INT/ts/db.ts" "$TMP/database-url") || die "migrate and seed failed"
@@ -252,13 +257,19 @@ try {
     throw new Error("ticket_dependencies changed: " + JSON.stringify(deps));
   }
   const [{ version }] = await sql`SELECT max(version)::int AS version FROM schema_migrations`;
-  if (version !== 15) throw new Error(`schema version ${version}`);
-  console.log("ticket_dependencies intact after the old broker; schema 15");
+  if (version !== 16) throw new Error(`schema version ${version}`);
+  const runs = await sql`SELECT branch, status FROM ci_runs`;
+  if (JSON.stringify(runs.map((r: any) => [r.branch, r.status])) !== JSON.stringify([["wip/g20-rb", "passed"]])) {
+    throw new Error("ci_runs changed: " + JSON.stringify(runs));
+  }
+  console.log("ticket_dependencies and ci_runs intact after the old broker; schema 16");
 } finally { await sql.close(); }
 EOF
 VERIFY=$(cd "$INT" && timeout 60 bun "$TMP/verify.ts" "$INT/ts/db.ts" "$TMP/database-url") || die "dependency check failed"
 say "$VERIFY"
 
+(cd "$INT" && timeout 60 bun ts/broker.ts add-ci --keys "$TMP/keys" >/dev/null) || die "add-ci failed"
+[[ "$(stat -c %a "$TMP/keys/ci.token")" == 600 ]] || die "ci.token is not mode 600"
 start_broker "$INT" integration
 check "roll forward: get_task shows depends_on" '.depends_on == [{"id":"g20-dep","status":"done"}]' A get_task '{"id":"g20-after"}'
 # The stuck ticket (its dependency finished under the old broker) is cancelled as the procedure above says.
@@ -270,4 +281,20 @@ check "roll forward: assign with depends_on on it is blocked" '.status == "block
 check "roll forward: claim the dependency" '.claimed_now == true' W claim_task '{"id":"rb-first"}'
 check "roll forward: finish it" '.status == "done"' W finish_task '{"id":"rb-first","status":"done","result":"first done"}'
 check "roll forward: the dependent is released (queued)" '.status == "queued"' A get_task '{"id":"rb-after"}'
+# post_run TOKEN-ACTOR WANT: POST /v1/ci/runs with that actor's token (never printed) must answer HTTP WANT.
+post_run() {
+  local actor=$1 want=$2 status
+  status=$(curl -sS --max-time 20 -o "$TMP/answer.json" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/ci/runs" \
+    -H "authorization: Bearer $(<"$TMP/keys/$actor.token")" -H 'content-type: application/json' \
+    --data "{\"branch\":\"wip/g20-rb\",\"sha\":\"$(printf 'b%.0s' {1..40})\",\"status\":\"failed\",\"passed\":9,\"failed\":1,\"skipped\":0,\"failing\":[\"rb test\"],\"wall_seconds\":3,\"started_at\":\"$(date -u +%FT%TZ)\",\"finished_at\":null,\"note\":\"\"}") \
+    || die "$actor POST /v1/ci/runs: curl failed"
+  [[ "$status" == "$want" ]] || die "$actor POST /v1/ci/runs: HTTP $status, expected $want: $(head -c 500 "$TMP/answer.json")"
+  say "ok: $actor POST /v1/ci/runs answered $want"
+}
+post_run W 403
+post_run ci 200
+check "roll forward: ci_status returns the posted run" '.run.status == "failed" and .run.failing == ["rb test"]' \
+  A ci_status '{"branch":"wip/g20-rb"}'
+check "roll forward: ci_status by sha returns the row the old broker kept" ".run.status == \"passed\"" \
+  W ci_status "{\"branch\":\"wip/g20-rb\",\"sha\":\"$(printf 'a%.0s' {1..40})\"}"
 stop_broker
