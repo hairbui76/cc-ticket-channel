@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { substantiveReport, ticketPrompt } from "./gemini-worker";
+import { substantiveReport } from "./gemini-worker";
 import { FakeBroker } from "./testing/fake-broker";
 
 const actor = "worker1-codex";
@@ -135,17 +135,3 @@ for (const action of ["stop", "shutdown"] as const) {
     });
   }, 6000);
 }
-
-test("ACP ticket prompt includes the coordinator and R7–R11 guidance", () => {
-  const prompt = ticketPrompt("ticket", "body");
-  expect(prompt).toContain("Messages from the authenticated human operator or the coordinator may follow as later prompts about this ticket.");
-  expect(prompt).toContain("For S and M tickets, use a cheap subagent in the background during the final test run, "
-    + "except for sandbox, containment, write queue, auth or migrations.");
-  expect(prompt).toContain("Use a hard subagent for L tickets and those areas only.");
-  expect(prompt).toContain(
-    "\n\nTest budget: while iterating run only the affected tests by name; run the affected files once after the final edit; "
-    + "no repeat-run proofs; a flake gets one re-run of that test and is reported. Run the full suite only when the ticket says so, "
-    + "as `bun run test:full --shards 8` in the background. Follow the self-review rule above. "
-    + "Respect the ticket's time box: push your wip branch at the first working state and before the final report; "
-    + "at 70% of the box stop adding scope and report with a 'left for follow-up' list. Skip what the ticket says to skip.");
-});

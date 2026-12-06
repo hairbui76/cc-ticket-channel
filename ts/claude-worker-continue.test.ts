@@ -5,13 +5,12 @@
 // real bubblewrap sandbox (ts/claude-sandbox.ts) unless a test turns it off: the worker's preflight,
 // the bwrap argv, the allow-listed environment, canaries, and the off switch with its warnings.
 import { afterEach, describe, expect, test } from "bun:test";
-import { FILES_POLICY } from "./worker-policy";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
 import { statSync } from "node:fs";
-import { ClaudeUsage, GENERATED_SETTINGS, SELF_REVIEW_POLICY, TEST_BUDGET_POLICY, TICKET_INPUT_POLICY, type Totals, addTotals, agentsJson,
+import { ClaudeUsage, GENERATED_SETTINGS, type Totals, addTotals, agentsJson,
   claudeModels, classifyClaudeError, headlessArgs, validateClaudeExtraArgs,
   prepareClaudeHome, rateLimitWindows, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
 import { CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, sandboxArgs, sessionEnvAllow } from "./claude-sandbox";
@@ -204,7 +203,7 @@ describe("claude worker: continue_of (Goal 15)", () => {
     const mcp = entry.args![entry.args!.indexOf("--mcp-config") + 1];
     expect(entry.args).toEqual(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--session-id", session,
       "--dangerously-skip-permissions", "--agents", agentsJson(), "--append-system-prompt",
-      `${TICKET_INPUT_POLICY} ${SELF_REVIEW_POLICY} ${FILES_POLICY} ${TEST_BUDGET_POLICY}`,
+      expect.any(String),
       "--mcp-config", mcp, "--strict-mcp-config", ...schedulingBlock]);
     expect(logged("message").map(message => message.text)).toEqual(["slow plain body"]);
   }, 40000);

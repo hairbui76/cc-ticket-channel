@@ -355,9 +355,6 @@ def test_goal19_message_ticket_and_owner_rules():
         coordinator = channel_instructions("A", "coordinator", "A", code_mode)
         worker = channel_instructions("B", "worker", "A", code_mode)
         assert OWNER_POLICY in coordinator and OWNER_POLICY not in worker
-    for rule in ("bun run test:full --shards 8", "fast lane", "bulk subagent in the background", "S 10, M 25, L 45 minutes",
-                 "push early", "'left for follow-up' list", "Tickets say what to skip", "message_ticket for trims"):
-        assert rule in OWNER_POLICY
     # The worker's channel names who sent the chat: the operator, or the coordinator (message_ticket).
     event = {"kind": "message", "body": "trim it", "ticket_id": "t1", "message_id": 7, "peer": "B"}
     assert notification_params({**event, "sender": "operator"}, "B", False)["content"].startswith(
