@@ -28,6 +28,29 @@ function procStat(pid: number): ProcStat | undefined {
   } catch { return undefined; } // The process exited or its proc entry is inaccessible.
 }
 
+/** States in which a task runs no further instruction before a SIGKILL: stopped, traced, zombie, dead. */
+const STILL_STATES = new Set(["T", "t", "Z", "X"]);
+
+/**
+ * Whether the process pid (with this start time) can no longer fork: it is gone, or every one of its threads is
+ * stopped, traced, a zombie or dead. A thread whose stat cannot be read has exited.
+ */
+function frozen(pid: number, started: number): boolean {
+  const info = procStat(pid);
+  if (!info || info.started !== started) return true;
+  let tasks: string[];
+  try { tasks = readdirSync(`/proc/${pid}/task`); } catch { return true; }
+  for (const task of tasks) {
+    let state: string;
+    try {
+      const stat = readFileSync(`/proc/${pid}/task/${task}/stat`, "utf8");
+      state = stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3);
+    } catch { continue; }
+    if (!STILL_STATES.has(state)) return false;
+  }
+  return true;
+}
+
 /** The pid of a process in its own (innermost) pid namespace, from the NSpid line of its status. */
 function namespacePid(pid: number): number | undefined {
   try {
@@ -275,6 +298,9 @@ export function configureProcTree(options: {
   if (options.log) log = options.log;
   if (options.afterChildren !== undefined) afterChildren = options.afterChildren ?? undefined;
 }
+
+/** How long the final sweep waits (synchronously) for a SIGSTOPped root to stop (ProcTree.freezeRoot). */
+const FREEZE_MS = 200;
 
 /** How long, and how often, a just-attached root is watched so a wrapper's spine is recorded at first sight. */
 const SPINE_WATCH_MS = 3000;
@@ -531,6 +557,38 @@ export class ProcTree {
   }
 
   /**
+   * Goal 24 #41: before the final KILL sweep of a stop or cleanup, SIGSTOP the root and wait (FREEZE_MS at most) until
+   * it is stopped (polled synchronously, so an exit handler's cleanup still kills), so it can no longer fork or clone. A bwrap root clones its namespace init during its setup, and
+   * that init arms its own parent-death signal only after bwrap's setup gate (bubblewrap #633): an init cloned after
+   * the last snapshot and before the KILL of the outer bwrap would be reparented to the worker once the outer is
+   * reaped, where no tree can prove it its own, and would block forever (outer killed before the gate) or run the
+   * command on (after it). A stopped root clones nothing more, so the sweep's walk sees every child it has (the init
+   * included, still its child) and kills them with it. The root is the worker's own child, checked by start time and
+   * signalled synchronously: Bun reaps it only on the event loop, so its pid cannot be reused in between. Never
+   * called for per-ticket cleanup (the root stays). A root that does not stop in time (uninterruptible sleep) is
+   * logged and swept as before.
+   */
+  private freezeRoot() {
+    const root = this.root;
+    const started = this.rootStat?.started;
+    if (root === undefined || started === undefined || process.platform !== "linux") return;
+    const info = procStat(root);
+    if (!info || info.started !== started || info.state === "Z" || info.state === "X") return;
+    try { process.kill(root, "SIGSTOP"); } catch { return; } // exited meanwhile
+    // Synchronous on purpose: the first KILL sweep must still run when cleanup() is called from an exit handler
+    // (ts/acp-client.ts), where no await ever resumes. A root normally stops within a millisecond.
+    const tick = new Int32Array(new SharedArrayBuffer(4));
+    const deadline = performance.now() + FREEZE_MS;
+    while (!frozen(root, started)) {
+      if (performance.now() >= deadline) {
+        log(`The session root (pid ${root}) did not stop within ${FREEZE_MS} ms of SIGSTOP; the final sweep goes on without it.`);
+        return;
+      }
+      Atomics.wait(tick, 0, 0, 1);
+    }
+  }
+
+  /**
    * KILL every live member and re-scan for forks that happened during the grace period or while sending
    * signals, until a sweep that finds nothing is confirmed by another full sweep that finds nothing: a
    * process reparented while a sweep ran (to the namespace init or the worker) is missed by that sweep's walk
@@ -539,6 +597,7 @@ export class ProcTree {
    * Members still found after 500 ms are reported stuck.
    */
   private async killRemaining(includeRoot: boolean) {
+    if (includeRoot) try { this.freezeRoot(); } catch { /* swept as before */ }
     const deadline = performance.now() + 500;
     try {
       for (let quiet = 0; quiet < 2;) {

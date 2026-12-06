@@ -18,14 +18,10 @@
 // --no-containment or TICKET_SESSION_CONTAINMENT=off run the agent uncontained, with containmentWarning()
 // in the log and the dashboard chat (as TICKET_CLAUDE_SANDBOX=off does for Claude).
 import { accessSync, constants, readlinkSync } from "node:fs";
-import { DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE } from "./claude-sandbox";
+import { DEFAULT_BWRAP, DEFAULT_SETPRIV, EXIT_SANDBOX_UNAVAILABLE, PDEATHSIG_OPTIONS } from "./claude-sandbox";
 
-export { DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE };
-
-/** The setpriv that sets the wrapper's parent-death signal before bwrap runs (util-linux). */
-export const DEFAULT_SETPRIV = "/usr/bin/setpriv";
-/** The setpriv options in front of bwrap: SIGKILL when the worker (the parent) dies, set before the exec. */
-export const PDEATHSIG_OPTIONS = ["--pdeathsig", "KILL"] as const;
+// The setpriv and its options are shared with the Claude sandbox (ts/claude-sandbox.ts sandboxArgs).
+export { DEFAULT_BWRAP, DEFAULT_SETPRIV, EXIT_SANDBOX_UNAVAILABLE, PDEATHSIG_OPTIONS };
 
 /** The bwrap options of the wrapper: a pid namespace (bwrap adds the user namespace), the whole host filesystem. */
 export const PIDNS_OPTIONS = ["--die-with-parent", "--unshare-pid", "--dev-bind", "/", "/", "--proc", "/proc"] as const;

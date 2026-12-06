@@ -14,7 +14,7 @@ import { FakeBroker } from "./testing/fake-broker";
 import { statSync } from "node:fs";
 import { ClaudeUsage, GENERATED_SETTINGS, type Totals, addTotals, agentsJson, claudeModels, classifyClaudeError, headlessArgs, validateClaudeExtraArgs,
   prepareClaudeHome, rateLimitWindows, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
-import { CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, sandboxArgs, sessionEnvAllow } from "./claude-sandbox";
+import { CANARY_PREFIX, DEFAULT_SETPRIV, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, sandboxArgs, sessionEnvAllow } from "./claude-sandbox";
 import { CAPABILITIES, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askMcpConfig, askSessionName, sandboxReport, sessionCommand, sessionEnv,
   ticketSessionModel, SESSION_RECORD_WAIT_MS } from "./claude-worker";
 import { timeoutText } from "./ask-bridge";
@@ -210,14 +210,16 @@ describe("claude worker sandbox (Goal 11 b)", () => {
   const nothingReached = (broker: FakeBroker) => expect([broker.upgrades, broker.meCalls, broker.calls, broker.usage, broker.modelConfigs,
     broker.tokens, broker.releases].map(list => list.length)).toEqual([0, 0, 0, 0, 0, 0, 0]);
 
-  test("sessionCommand: bwrap <sandboxArgs> -- claude <args> with the allow-listed environment; off: claude with sessionEnv", () => {
+  test("sessionCommand: setpriv --pdeathsig KILL -- bwrap <sandboxArgs> -- claude <args> with the allow-listed environment; off: claude with sessionEnv", () => {
     const { dir } = setup();
     prepareClaudeHome(join(dir, "state", "claude-worker-home"), dir);
     const paths = pathsOf(dir);
     const env = { PATH: "/usr/bin", HOME: dir, TICKET_ACTOR: "B", SSH_AUTH_SOCK: "/x", CLAUDE_CODE_OAUTH_TOKEN: "t", OTHER_TOKEN: "o" };
     const on = sessionCommand({ claude: "/opt/claude", claudeHome: paths.claudeHome, sandbox: { enabled: true }, sandboxPaths: paths }, ["-p", "x"], env);
     const wrapper = sandboxArgs(paths);
-    expect(on.command).toBe(DEFAULT_BWRAP);
+    // Goal 24 #41: setpriv sets the parent-death signal, then execs bwrap.
+    expect(on.command).toBe(DEFAULT_SETPRIV);
+    expect(wrapper.slice(0, 4)).toEqual([DEFAULT_SETPRIV, "--pdeathsig", "KILL", "--"]);
     expect(on.args).toEqual([...wrapper.slice(1), "/opt/claude", "-p", "x"]);
     // Goal 12: a ticket's --model and --effort pass through bwrap unchanged, after the claude path.
     const tiered = headlessArgs({ sessionId: "s-12", model: "claude-opus-5-5", effort: "xhigh" });
@@ -235,7 +237,7 @@ describe("claude worker sandbox (Goal 11 b)", () => {
       .toEqual([{ sandbox: "on" }, { sandbox: "off", sandbox_by: "flag" }, { sandbox: "off", sandbox_by: "env" }]);
   });
 
-  test("on: the session runs as bwrap <sandboxArgs> -- claude ..., sees the allow-listed environment, and the canaries show the masks", async () => {
+  test("on: the session runs as setpriv --pdeathsig KILL -- bwrap <sandboxArgs> -- claude ..., sees the allow-listed environment, and the canaries show the masks", async () => {
     const { dir, broker, claude, logged, workerEnv, probeList, start, finished, sessionAlive, until, sessionOf } = setup();
     mkdirSync(join(dir, ".claude"));
     const freshOrphan = join("/tmp", `${CANARY_PREFIX}${randomUUID().replaceAll("-", "").slice(0, 16)}-d`);
@@ -278,7 +280,8 @@ describe("claude worker sandbox (Goal 11 b)", () => {
       // Goal 12: the session's own ask directory is bound read-only at /run/user/<uid>/ticket-ask, last before --chdir.
       const askDir = join(realpathSync(paths.stateDir), "ask", askSessionName(sessionOf(entry)));
       const chdir = sessionArgs.indexOf("--chdir");
-      expect(argv).toEqual([...sessionArgs.slice(0, chdir), "--ro-bind", askDir, `/run/user/${process.getuid!()}/ticket-ask`,
+      // setpriv exec'd bwrap in place: the outer's argv is bwrap's, after setpriv's "--".
+      expect(argv).toEqual([...sessionArgs.slice(sessionArgs.indexOf("--") + 1, chdir), "--ro-bind", askDir, `/run/user/${process.getuid!()}/ticket-ask`,
         ...sessionArgs.slice(chdir), claude, ...entry.args!]);
       expect(argv).toContain("--die-with-parent");
       expect(argv).toEqual(expect.arrayContaining(["--tmpfs", realpathSync(paths.stateDir)]));

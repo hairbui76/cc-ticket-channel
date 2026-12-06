@@ -684,6 +684,79 @@ test.skipIf(process.platform !== "linux")("control: without the wrapper the same
   }
 });
 
+// Goal 24 #41: bubblewrap 0.9.0 clones its namespace init before that init arms its parent-death signal (#633). A fake
+// outer bwrap (comm "bwrap", a session leader like every root) clones its "init" only when the test opens a barrier,
+// and the test opens it from inside the stop's final walk, right after that walk read the root's children: the clone
+// lands after the last snapshot and before the KILL of the outer. Window "gate": the outer is killed before it releases
+// the setup gate, so the init blocks forever. Window "armed": the gate is released but the init has no death signal
+// yet, so the command runs on. Either way, after stop() the init and its command must be gone.
+for (const window of ["gate", "armed"] as const) {
+  test.skipIf(process.platform !== "linux")(`stop kills a namespace init cloned after the last snapshot (window ${window}): the root is frozen before the final sweep`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), `ticket-proc-tree-clone-${window}-`));
+    for (const fifo of ["clone.fifo", "gate.fifo", "hold.fifo"]) expect(Bun.spawnSync(["mkfifo", join(dir, fifo)]).exitCode).toBe(0);
+    const bwrap = join(dir, "bwrap");
+    writeFileSync(bwrap, `#!/bin/bash
+read -r _ < clone.fifo
+(
+  echo "$BASHPID" > init.tmp && mv init.tmp init.pid
+  if [ "$1" = gate ]; then read -r _ < gate.fifo; fi
+  sleep infinity &
+  echo "$!" > command.tmp && mv command.tmp command.pid
+  wait
+) &
+read -r _ < hold.fifo
+`, { mode: 0o700 });
+    configureProcTree({ scanMs: 60_000 });
+    const tree = new ProcTree();
+    const root = Bun.spawn([bwrap, window], { cwd: dir, env: tree.env(process.env), detached: true, stdout: "ignore", stderr: "ignore" } as Parameters<typeof Bun.spawn>[1]);
+    tree.attach(root.pid);
+    const pidIn = (name: string) => existsSync(join(dir, name)) ? Number(readFileSync(join(dir, name), "utf8")) : 0;
+    const state = (pid: number) => { try { const stat = readFileSync(`/proc/${pid}/stat`, "utf8"); return stat[stat.lastIndexOf(")") + 2]; } catch { return ""; } };
+    const alive = (pid: number) => pid > 0 && !["", "Z", "X"].includes(state(pid));
+    // The window is open once the init exists (gate) or its command runs (armed); a stopped outer never clones.
+    const cloned = () => window === "gate" ? alive(pidIn("init.pid")) : runningSleep(pidIn("command.pid"));
+    let barrier: number | undefined;
+    let armed = false;
+    let fired = false;
+    let rootStopped = false;
+    try {
+      await waitFor(() => readFileSync(`/proc/${root.pid}/comm`, "utf8").trim() === "bwrap" && readFileSync(`/proc/${root.pid}/wchan`, "utf8") === "wait_for_partner",
+        "the fake outer bwrap at its clone barrier");
+      configureProcTree({ afterChildren: pid => {
+        if (!armed || pid !== root.pid) return;
+        armed = false;
+        fired = true;
+        // O_RDWR never blocks on a fifo; the descriptor stays open so the outer's open and read succeed.
+        barrier = openSync(join(dir, "clone.fifo"), fsConstants.O_RDWR | fsConstants.O_NONBLOCK);
+        writeSync(barrier, "go\n");
+        const tick = new Int32Array(new SharedArrayBuffer(4));
+        for (let i = 0; i < 10_000 && !cloned(); i++) {
+          if (state(root.pid) === "T") { rootStopped = true; return; }
+          Atomics.wait(tick, 0, 0, 1);
+        }
+      } });
+      const stopping = tree.stop(0, root.exited);
+      armed = true; // after the TERM phase's walk, which ran synchronously: the next walk is the final sweep's
+      await stopping;
+      configureProcTree({ afterChildren: null });
+      expect(fired).toBe(true);
+      expect(alive(root.pid)).toBe(false);
+      const init = pidIn("init.pid");
+      const command = pidIn("command.pid");
+      // A cloned init (the old code's case) and its command must be dead; with the root frozen, none was cloned.
+      expect({ init: alive(init), command: alive(command) }).toEqual({ init: false, command: false });
+      expect(rootStopped || init > 0).toBe(true);
+    } finally {
+      configureProcTree({ afterChildren: null, scanMs: 1000 });
+      for (const pid of [pidIn("command.pid"), pidIn("init.pid")]) if (pid > 0) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+      root.kill("SIGKILL");
+      await root.exited;
+      if (barrier !== undefined) closeSync(barrier);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test.skipIf(process.platform !== "linux")("the suite leaves no sleep and no stray bwrap behind", async () => {
   const stray = () => readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(Number).filter(pid => {
     try {

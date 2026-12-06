@@ -46,6 +46,14 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 /** The worker exits with this status when the sandbox is required but does not work (not retried by systemd). */
 export const EXIT_SANDBOX_UNAVAILABLE = 5;
 export const DEFAULT_BWRAP = "/usr/bin/bwrap";
+/** The setpriv that sets bwrap's parent-death signal before bwrap runs (util-linux). */
+export const DEFAULT_SETPRIV = "/usr/bin/setpriv";
+/**
+ * The setpriv options in front of bwrap: SIGKILL when the worker (the parent) dies, set before the exec. bwrap's own
+ * --die-with-parent is armed only during its setup (and its namespace init arms it only after the setup gate,
+ * bubblewrap #633), so a worker crash before that would leave the outer bwrap, and with it the sandbox, running.
+ */
+export const PDEATHSIG_OPTIONS = ["--pdeathsig", "KILL"] as const;
 /** ProcTree's session tag variable (ts/proc-tree.ts); it is passed to the session as before. */
 export const PROC_TREE_MARKER = "CLAUDE_WORKER_SESSION_TAG";
 
@@ -126,6 +134,8 @@ export type SandboxPaths = {
   hide?: string[];
   /** The bwrap binary, /usr/bin/bwrap by default. */
   bwrap?: string;
+  /** The setpriv binary that runs bwrap with a parent-death signal, /usr/bin/setpriv by default. */
+  setpriv?: string;
   /**
    * The session's ask-bridge directory (Goal 12), a directory inside the state dir: bound read-only to
    * askMountDir() inside the sandbox. Absent: no ask_master socket in the session.
@@ -505,7 +515,9 @@ function askDirectory(stateDir: string, askDir: string, claudeHome: string): str
 }
 
 /**
- * The bwrap argv up to and including `--`; append the command and its arguments. The order matters:
+ * The sandbox argv up to and including `--`; append the command and its arguments. It starts with
+ * `setpriv --pdeathsig KILL -- bwrap` (as ts/session-pidns.ts does): setpriv execs bwrap in place (same pid), so a
+ * worker crash kills the outer bwrap at any point of its setup. The order of bwrap's options matters:
  * bwrap binds from the host's view, so the pins come first, then the masks on top of them, the config
  * dir, ~/.ssh's kept files, the read-only paths (re-applying a mask below one) and the placeholders.
  * A missing pinned directory is an empty tmpfs; placeholders and masks of missing paths leave an empty
@@ -514,7 +526,7 @@ function askDirectory(stateDir: string, askDir: string, claudeHome: string): str
 export function sandboxArgs(paths: SandboxPaths): string[] {
   const layout = sandboxLayout(paths);
   const args = [
-    paths.bwrap ?? DEFAULT_BWRAP,
+    paths.setpriv ?? DEFAULT_SETPRIV, ...PDEATHSIG_OPTIONS, "--", paths.bwrap ?? DEFAULT_BWRAP,
     "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
     "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
   ];
@@ -662,7 +674,10 @@ export function procStartTicks(pid: number): string {
   return fields[19];
 }
 
-function bwrapMissing(bwrap: string): string | undefined {
+function bwrapMissing(bwrap: string, setpriv: string): string | undefined {
+  try { accessSync(setpriv, constants.X_OK); } catch {
+    return `setpriv not found or not executable at ${setpriv} (install util-linux, or run with --no-sandbox)`;
+  }
   try { accessSync(bwrap, constants.X_OK); return undefined; } catch {
     return `bwrap not found or not executable at ${bwrap} (install bubblewrap, or run with --no-sandbox)`;
   }
@@ -714,24 +729,45 @@ export function ownerAlive(pid: number, startTicks: string): boolean {
   }
 }
 
+/** The listening Unix sockets of /proc/net/unix (listeningUnixSockets): has(path) is true when one is bound at path. */
+export interface ListeningSockets { has(path: string): boolean }
+
 /**
- * The paths of the Unix sockets that are listening in this network namespace (/proc/net/unix), or undefined when
- * the table cannot be read or lists no socket at all (a stub). A socket whose process died (a killed self-check) is no
- * longer listed. The path is the rest of the line after the seventh field, kept byte for byte (spaces included).
+ * The Unix sockets that are listening in this network namespace (/proc/net/unix), or undefined when the table cannot
+ * be read or tells nothing sure: it lists no socket at all (a stub), does not end with a newline (cut mid-line) or has
+ * a line that starts like a row but is not a whole one (a row cut short). A socket whose process died (a killed
+ * self-check) is no longer listed. The path is the rest of the line after the seventh field, kept byte for byte
+ * (spaces and CR included). The kernel prints a path raw, so a path with a newline spans lines: has() matches a path
+ * with k newlines against a listening row and the k lines after it, whatever those lines look like. Memory stays
+ * linear in the table (no joined paths are built).
  */
-export function listeningUnixSockets(table = "/proc/net/unix"): Set<string> | undefined {
+export function listeningUnixSockets(table = "/proc/net/unix"): ListeningSockets | undefined {
   let text: string;
   try { text = readFileSync(table, "utf8"); } catch { return undefined; }
-  const paths = new Set<string>();
+  if (!text.endsWith("\n")) return undefined;
+  const lines = text.slice(0, -1).split("\n").slice(1);
+  const starts = new Map<string, number[]>(); // first line of a listening path -> the indexes of its rows
   let rows = 0;
-  for (const line of text.split("\n").slice(1)) {
+  for (let i = 0; i < lines.length; i++) {
     // Num RefCount Protocol Flags Type St Inode [Path]: flag 0x10000 (__SO_ACCEPTCON) is a listening socket.
-    const row = /^\s*\S+\s+\S+\s+\S+\s+([0-9A-Fa-f]+)\s+\S+\s+\S+\s+\S+(?: (.*))?$/.exec(line);
-    if (!row) continue;
+    const row = /^\s*[0-9A-Fa-f]+:\s+\S+\s+\S+\s+([0-9A-Fa-f]+)\s+\S+\s+\S+\s+\S+(?: ([^\n]*))?$/.exec(lines[i]);
+    if (!row) {
+      // The rest of a path with a newline, or a row cut short (which may be a live listener's): then nothing is sure.
+      if (/^\s*[0-9A-Fa-f]+:/.test(lines[i])) return undefined;
+      continue;
+    }
     rows++;
-    if (row[2] !== undefined && (Number.parseInt(row[1], 16) & 0x10000) !== 0) paths.add(row[2]);
+    if (row[2] === undefined || (Number.parseInt(row[1], 16) & 0x10000) === 0) continue;
+    const at = starts.get(row[2]);
+    if (at) at.push(i); else starts.set(row[2], [i]);
   }
-  return rows ? paths : undefined;
+  if (!rows) return undefined;
+  return {
+    has(path: string): boolean {
+      const [first, ...rest] = path.split("\n");
+      return (starts.get(first) ?? []).some(i => rest.every((part, k) => lines[i + 1 + k] === part));
+    },
+  };
 }
 
 /**
@@ -864,16 +900,17 @@ function present(path: string): boolean {
  * Delete the ask_master canaries an earlier self-check left behind in <state dir>/ask: a directory named
  * ASK_CANARY_PREFIX + 8 hex of this uid (lstat, never a link), after its socket ASK_SOCKET_NAME (a socket of this
  * uid), only when the directory is at least STALE_CANARY_AGE_MS old by mtime and nothing listens on that socket any
- * more (listeningUnixSockets: a live self-check's listener is listed, a killed one's is not; an unreadable table
- * keeps every directory). Anything else in it keeps the directory. Best effort; returns the removed directories.
+ * more (listeningUnixSockets: a live self-check's listener is listed, a killed one's is not, a path with a newline
+ * is matched across lines; an unreadable or cut table keeps every directory). Anything else in it keeps the
+ * directory. Best effort; returns the removed directories.
  */
 export function removeStaleAskCanaries(askRoot: string, uid: number | undefined = process.getuid?.(), now: number = Date.now(),
-                                       listening: () => Set<string> | undefined = listeningUnixSockets): string[] {
+                                       listening: () => ListeningSockets | undefined = listeningUnixSockets): string[] {
   const removed: string[] = [];
   if (uid === undefined) return removed;
   let entries: string[];
   try { entries = readdirSync(askRoot); } catch { return removed; }
-  let live: Set<string> | undefined | null = null; // read once, and only when an old canary dir is found
+  let live: ListeningSockets | undefined | null = null; // read once, and only when an old canary dir is found
   for (const name of entries.filter(entry => new RegExp(`^${ASK_CANARY_PREFIX}[0-9a-f]{8}$`).test(entry))) {
     const dir = join(askRoot, name);
     try {
@@ -998,11 +1035,11 @@ export function selfCheck(paths: SandboxPaths, env: Record<string, string | unde
 }
 
 /**
- * Before taking tickets: bwrap exists, then the real sandbox passes selfCheck(). bun: what runs the sessions'
+ * Before taking tickets: setpriv and bwrap exist, then the real sandbox passes selfCheck(). bun: what runs the sessions'
  * ask-relay (the worker's own bun); the check connects to its ask_master canary socket with it.
  */
 export function preflight(paths: SandboxPaths, env: Record<string, string | undefined> = process.env, bun = process.execPath): SandboxCheck {
-  const missing = bwrapMissing(paths.bwrap ?? DEFAULT_BWRAP);
+  const missing = bwrapMissing(paths.bwrap ?? DEFAULT_BWRAP, paths.setpriv ?? DEFAULT_SETPRIV);
   if (missing) return { ok: false, reason: missing };
   return selfCheck(paths, env, bun);
 }
