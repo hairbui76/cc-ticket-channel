@@ -1008,11 +1008,13 @@ describe("g11 hardening", () => {
           .then(() => "ok", error => error);
         let worker;
         try {
-          await coordinatorRan.promise;
+          // A batch that ends before its signal fails here at once (and restores LIMITS), not at the test timeout.
+          const early = (what: string) => (outcome: unknown) => { throw new Error(`${what} ended before the barrier: ${String((outcome as any)?.message ?? outcome)}`); };
+          await Promise.race([coordinatorRan.promise, coordinator.then(early("the coordinator batch"))]);
           worker = broker.dispatch({ actor: "E" }, "execute", { code:
             `ticket.call("claim_task", {id: "${second}"}); ticket.call("claim_task", {id: "${first}"})` })
             .then(() => "ok", error => error);
-          await workerStartedOrQueued.promise;
+          await Promise.race([workerStartedOrQueued.promise, worker.then(early("the worker batch"))]);
         } finally {
           proceed.resolve();
         }
