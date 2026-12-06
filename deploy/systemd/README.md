@@ -988,6 +988,47 @@ and effort per ticket). Production runs `b24e6d2` (Goal 20 wave B) before it.
    (an upsert, so the agy rows survive for a later roll forward) and runs a gemini pin's claims
    without a model, as before.
 
+## Goal 21 deploy order
+
+Goal 21 hardens the three adapters and CI: one shared result sanitizer (`ts/result-text.ts`: lone
+surrogates become U+FFFD, NULs are dropped) in the Claude, Codex and agy adapters; the Claude adapter's
+completion logging, mid-turn session end and `ci_status` relay tool (read-only, the worker's own token);
+the agy adapter's 2700 s default ticket timeout and grouping of agy's flat `<model>-<level>` list into
+base models; the broker's per-model effort check for agy tiers and `assign`; the dashboard's agy
+tier/effort grid; the Claude sandbox's pid self-check by start time; and the CI log's first error block
+per failing test. Production runs `e036f71` (Goal 18) before it. There is no migration (the schema
+stays at 17) and no coordinator text change (`channel.py` and the plugin stay at 0.17.0, `/mcp`
+`serverInfo.version` stays 0.17.0). One wave: nothing here needs a second restart or an ordering gap.
+
+1. **Stage the same approved commit everywhere** (the head of `wip/g21-final`): the production
+   checkout that serves the broker and `~/ctc-runtime` on every worker VM and the master VM, then
+   `bun install --frozen-lockfile` in each.
+2. **Restart the broker.** `assign` checks the effort against the tier's model and refuses a model or
+   effort for an online Gemini CLI session; a claim drops an agy tier model outside the allow-list;
+   the dashboard's agy grid follows the model. It needs no idle window.
+3. **Restart every adapter while its worker is idle** (`ticket-claude-worker@<actor>`,
+   `ticket-codex@<actor>`, `ticket-gemini@<actor>`); all three carry the shared sanitizer.
+   - Claude: completion logging, the held-text report when a session ends mid-turn, `ci_status`,
+     and the sandbox's start-time pid check.
+   - agy: a ticket now times out after 45 minutes by default. A `TICKET_TIMEOUT` in the actor's private
+     environment file, or a unit override, still wins: check it if worker1-gemini should get 2700 s.
+     An agy unit stopped for its rest window picks up the runtime when it returns.
+   - The unit templates and launchers are unchanged.
+4. **No plugin update.** `channel.py` and `.claude-plugin/` are unchanged since `e036f71`.
+5. **ticket-ci on worker2: no reinstall.** `deploy/ci/install.sh` copies only `scripts/ci-runner.ts`
+   (unchanged) to `/opt/ticket-ci`. The new error blocks come from `scripts/test-sharded.ts`, which each
+   run takes from the commit under test.
+6. **Post-check.**
+   - Assign a Claude worker a tiny ticket that calls `ci_status` for `wip/g21-final` and returns its
+     status. The result shows the run, not "ci_status is not available" or a 403.
+   - On the dashboard, worker1-gemini's model choices show `gemini-4-neon` with low to xhigh (not
+     `gemini-4-neon-high` as a model). `set_worker_model` worker1-gemini `gemini-4-neon` `high` answers
+     200, and the next model report shows that model and effort.
+   - Acknowledge both tickets.
+7. **Rollback.** Restore the production checkout and every `~/ctc-runtime` to `e036f71`, run
+   `bun install --frozen-lockfile`, and restart the broker and the same adapter units while idle. The
+   plugin stays at 0.17.0 and the schema stays at 17. Nothing to undo for ticket-ci.
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every
