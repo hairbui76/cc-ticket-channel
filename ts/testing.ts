@@ -126,15 +126,17 @@ export async function spawnListening(spawn: (port: number) => Subprocess, ports?
           text += part;
           output += part;
         }
-        return text;
+        const tail = decoder.decode();
+        output += tail;
+        return text + tail;
       })();
     };
     const stdout = drain(child.stdout), stderr = drain(child.stderr);
+    const listening = () => Number(/Listening on \S*:(\d+)\r?\n/.exec(output)?.[1] ?? 0);
     let port = 0;
     try {
       port = await waitFor(() => {
-        const match = /Listening on \S*:(\d+)\r?\n/.exec(output);
-        if (match) return Number(match[1]);
+        if (listening()) return listening();
         if (child.exitCode !== null || child.signalCode !== null) return -1;
         return 0;
       }, "the server's Listening line", { timeoutMs, intervalMs: 20 });
@@ -144,11 +146,21 @@ export async function spawnListening(spawn: (port: number) => Subprocess, ports?
       throw new Error(`${what} did not start: ` + output, { cause: error });
     }
     if (port > 0) {
-      if (preset && port !== preset) throw new Error(`${what} listens on ${port}, not the ${preset} it was given`);
+      if (preset && port !== preset) {
+        child.kill("SIGKILL");
+        await child.exited;
+        throw new Error(`${what} listens on ${port}, not the ${preset} it was given`);
+      }
       return { child, port, base: `http://127.0.0.1:${port}`, output: () => output, stdout, stderr };
     }
+    // Exited: read what it wrote (bounded: a grandchild could hold the pipe open). A Listening
+    // line found only now means it listened and then died, not that its port was taken.
     await child.exited;
-    await Promise.all([stdout, stderr]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.all([stdout, stderr]).catch(() => {}),
+      new Promise(resolve => { timer = setTimeout(resolve, 5000); })]);
+    clearTimeout(timer);
+    if (listening()) throw new Error(`${what} exited right after listening: ` + output);
     last = output;
   }
   throw new Error(`${what} did not start after ${ports ? tries : 1} ${ports && tries > 1 ? "tries" : "try"}: ` + last);
