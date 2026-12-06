@@ -32,7 +32,7 @@ export function changedPaths(root: string, base: string): string[] {
 }
 
 function resolveImport(root: string, test: string, specifier: string, changed: Set<string>): string | undefined {
-  if (!specifier.startsWith("./") && !specifier.startsWith("../")) return;
+  if (specifier !== "." && specifier !== ".." && !specifier.startsWith("./") && !specifier.startsWith("../")) return;
   const path = posix.join(posix.dirname(test), specifier);
   const candidates = [path];
   if (/\.[cm]?js$/.test(path)) candidates.push(path.replace(/\.[cm]?js$/, ".ts"));
@@ -46,6 +46,29 @@ function references(file: string, source: string) {
   const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
   const imports = new Set<string>();
   const strings = new Set<string>();
+  const dir = posix.dirname("/" + file);
+  const constants = new Map<string, string>();
+  // Resolve the repository's join(import.meta.dir, ...) idiom without running test code.
+  function staticPath(node: ts.Node): string | undefined {
+    if (ts.isPropertyAccessExpression(node) && node.name.text === "dir" &&
+        ts.isMetaProperty(node.expression) && node.expression.keywordToken === ts.SyntaxKind.ImportKeyword) return dir;
+    if (ts.isIdentifier(node)) return constants.get(node.text);
+    if (!ts.isCallExpression(node) || !ts.isIdentifier(node.expression)) return;
+    const method = node.expression.text;
+    if (method !== "join" && method !== "resolve") return;
+    const [anchor, ...parts] = node.arguments;
+    if (!anchor || !parts.every(ts.isStringLiteralLike)) return;
+    const base = staticPath(anchor);
+    if (base !== undefined) return posix[method](base, ...parts.map(part => part.text));
+  }
+  for (const statement of tree.statements) {
+    if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
+    for (const { name, initializer } of statement.declarationList.declarations) {
+      if (!ts.isIdentifier(name) || !initializer) continue;
+      const path = staticPath(initializer);
+      if (path !== undefined) constants.set(name.text, path);
+    }
+  }
   function visit(node: ts.Node) {
     if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) strings.add(node.text);
     let specifier: ts.Node | undefined;
@@ -61,7 +84,13 @@ function references(file: string, source: string) {
     } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
       specifier = node.argument.literal;
     }
-    if (specifier && ts.isStringLiteralLike(specifier)) imports.add(specifier.text);
+    if (specifier) {
+      if (ts.isStringLiteralLike(specifier)) imports.add(specifier.text);
+      else {
+        const path = staticPath(specifier);
+        if (path !== undefined) imports.add("./" + posix.relative(dir, path));
+      }
+    }
     ts.forEachChild(node, visit);
   }
   visit(tree);
@@ -127,20 +156,33 @@ export function cacheKey(root: string, changed: string[]): string {
   return hash.digest("hex");
 }
 
-function run(root: string, args: string[], timeout: number, env = process.env) {
-  const result = Bun.spawnSync(args, { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout });
-  const stdout = result.stdout.toString();
-  const stderr = result.stderr.toString();
-  const code = result.exitedDueToTimeout ? 124 : result.exitCode;
-  if (code !== 0) {
-    if (result.exitedDueToTimeout) console.error(`${args[0]} timed out`);
-    if (stdout.trim()) console.error(stdout.trimEnd());
-    if (stderr.trim()) console.error(stderr.trimEnd());
+async function run(root: string, args: string[], timeout?: number, env = process.env, reportStdout = true) {
+  const child = Bun.spawn(args, { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout, killSignal: "SIGKILL" });
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const;
+  let interrupted = false;
+  const forward = (signal: NodeJS.Signals) => {
+    interrupted = true;
+    if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+  };
+  for (const signal of signals) process.on(signal, forward);
+  try {
+    const [status, stdout, stderr] = await Promise.all([
+      child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+    ]);
+    const code = interrupted ? 130 : status;
+    if (code !== 0) {
+      if (interrupted) console.error("check:changed: interrupted");
+      else if (child.signalCode) console.error(`${args[0]} stopped (${child.signalCode})`);
+      if (reportStdout && stdout.trim()) console.error(stdout.trimEnd());
+      if (stderr.trim()) console.error(stderr.trimEnd());
+    }
+    return { stdout, code };
+  } finally {
+    for (const signal of signals) process.off(signal, forward);
   }
-  return { stdout, code };
 }
 
-function pytest(root: string, files: string[]) {
+async function pytest(root: string, files: string[]) {
   const venv = shardPython(process.env);
   if (!venv.python || venv.error) {
     console.error(venv.error ?? "No test venv Python is available");
@@ -151,9 +193,9 @@ function pytest(root: string, files: string[]) {
     // Keep the shared venv immutable. Its Python finds pytest in a per-run overlay.
     const packages = join(scratch, "packages");
     const env = shardEnv(process.env, scratch, "pytest");
-    const install = run(root, ["uv", "pip", "install", "--quiet", "--python", venv.python, "--target", packages, "pytest"], 300_000, env);
+    const install = await run(root, ["uv", "pip", "install", "--quiet", "--python", venv.python, "--target", packages, "pytest"], 300_000, env);
     if (install.code !== 0) return install;
-    return run(root, [venv.python, "-m", "pytest", "-q", "--tb=short", "--", ...files.map(file => "./" + file)], 30 * 60_000, {
+    return await run(root, [venv.python, "-m", "pytest", "-q", "--tb=short", "--", ...files.map(file => "./" + file)], 30 * 60_000, {
       ...env, PYTHONPATH: [packages, env.PYTHONPATH].filter(Boolean).join(":"),
     });
   } finally {
@@ -161,7 +203,7 @@ function pytest(root: string, files: string[]) {
   }
 }
 
-function main() {
+async function main() {
   const started = performance.now();
   const { values } = parseArgs({
     options: { base: { type: "string" }, force: { type: "boolean" } },
@@ -172,7 +214,7 @@ function main() {
   if (!ref) throw new Error("No remote goal-final ref found. Use --base or CHECK_CHANGED_BASE.");
   const commit = git(root, ["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"]).trim();
   const base = git(root, ["merge-base", "HEAD", commit]).trim();
-  console.log(`check:changed: base ${base} (${ref})`);
+  console.log(`check:changed: base ${base} (${JSON.stringify(ref)})`);
   const changed = changedPaths(root, base);
   const key = changed.length ? cacheKey(root, changed) : undefined;
   const cache = key && join(root, ".cache", "check-changed", key);
@@ -182,26 +224,25 @@ function main() {
   }
 
   const tests = selectTests(root, changed);
-  for (const { file, reason } of tests) console.log(`  ${JSON.stringify(file)} (${reason})`);
+  for (const { file, reason } of tests) console.log(`  ${JSON.stringify(file)} (${JSON.stringify(reason).slice(1, -1)})`);
   if (!changed.length) console.log("check:changed: nothing changed, running tsc only");
   else if (!tests.length) console.log("check:changed: no tests selected, running tsc only");
-  const tsc = run(root, [process.execPath, "run", "typecheck"], 300_000);
+  const tsc = await run(root, [process.execPath, "run", "typecheck"], 300_000);
   const bunFiles = tests.map(test => test.file).filter(file => BUN_TEST.test(file));
   const pyFiles = tests.map(test => test.file).filter(isPytest);
   let bunCode = 0;
-  let bunSummary = "0 Bun files";
-  if (bunFiles.length) {
+  let bunSummary = `${bunFiles.length} Bun files`;
+  if (tsc.code !== 130 && bunFiles.length) {
     // The runner owns the shard process groups, timeouts and TEST_FULL_RUN sweep.
-    const result = Bun.spawnSync([process.execPath, "scripts/test-sharded.ts", "--quiet", "--files", "--", ...bunFiles],
-      { cwd: root, stdout: "pipe", stderr: "inherit" });
-    bunCode = result.exitCode;
-    bunSummary = `${bunFiles.length} Bun files`;
+    const result = await run(root, [process.execPath, "scripts/test-sharded.ts", "--quiet", "--files", "--", ...bunFiles],
+      undefined, process.env, false);
+    bunCode = result.code;
     if (result.stdout.length) {
-      const counts: Counts = JSON.parse(result.stdout.toString());
+      const counts: Counts = JSON.parse(result.stdout);
       bunSummary += ` (${counts.pass} pass, ${counts.fail} fail, ${counts.skip} skip, ${counts.todo} todo)`;
     }
   }
-  const py = pyFiles.length ? pytest(root, pyFiles) : { code: 0, stdout: "" };
+  const py = pyFiles.length && tsc.code !== 130 && bunCode !== 130 ? await pytest(root, pyFiles) : { code: 0, stdout: "" };
   const pyCounts = py.stdout.match(/\d+ (?:passed|failed|skipped|errors?|xfailed|xpassed)\b/g);
   let failed = tsc.code !== 0 || bunCode !== 0 || py.code !== 0;
   if (!failed && cache) {
@@ -219,7 +260,7 @@ function main() {
 }
 
 if (import.meta.main) {
-  try { process.exitCode = main(); }
+  try { process.exitCode = await main(); }
   catch (error) {
     console.error(`check:changed: ${error instanceof Error ? error.message : error}`);
     process.exitCode = 1;

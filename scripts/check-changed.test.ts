@@ -18,6 +18,11 @@ test("selects direct importers and neighboring pytest files, and hashes edits", 
     write("ts/b.ts", 'export { a } from "./a"');
     write("ts/testing/a.ts", "export const other = 1");
     write("ts/direct.test.ts", 'import { a } from "./a.ts"');
+    write("ts/dynamic.test.ts", `
+      import { join } from "node:path";
+      const root = join(import.meta.dir, "..");
+      await import(join(root, "ts", "a"));
+    `);
     write("ts/indirect.test.ts", 'import { a } from "./b"');
     write("ts/other.test.ts", 'import { other } from "./testing/a"');
     write("quota_probe.py", "flag = False");
@@ -31,6 +36,7 @@ test("selects direct importers and neighboring pytest files, and hashes edits", 
     expect(selectTests(root, changed)).toEqual([
       { file: "quota_probe_test.py", reason: "names quota_probe.py" },
       { file: "ts/direct.test.ts", reason: "imports ts/a.ts" },
+      { file: "ts/dynamic.test.ts", reason: "imports ts/a.ts" },
     ]);
     const key = cacheKey(root, changed);
     write("ts/a.ts", "export const a = 3");
