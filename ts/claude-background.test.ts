@@ -15,7 +15,7 @@ afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await st
 
 type Logged = { pid: number; event: string; text?: string };
 
-async function run(id: string, body: string, fakeEnv = "", onBroker?: (broker: FakeBroker) => void) {
+async function run(id: string, body: string, fakeEnv = "", onBroker?: (broker: FakeBroker) => void, workerEnv: Record<string, string> = {}) {
   mkdirSync(fixtures, { recursive: true });
   const dir = mkdtempSync(join(fixtures, "claude-bg-"));
   const broker = new FakeBroker();
@@ -30,7 +30,7 @@ exec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-claude.ts")
   chmodSync(claude, 0o700);
   const env = { ...Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] =>
     entry[1] !== undefined && !entry[0].startsWith("TICKET_") && entry[0] !== "ANTHROPIC_API_KEY")),
-    HOME: dir, CLAUDE_CODE_OAUTH_TOKEN: "fake-oauth-token-value", TICKET_ACCOUNT: "claude@example.test" };
+    HOME: dir, CLAUDE_CODE_OAUTH_TOKEN: "fake-oauth-token-value", TICKET_ACCOUNT: "claude@example.test", ...workerEnv };
   const worker = Bun.spawn(["bun", "ts/claude-worker.ts", "--actor", "B", "--broker", broker.url, "--token-file", join(dir, "B.token"),
     "--cwd", dir, "--claude", claude, "--state-dir", join(dir, "state"), "--stop-grace", "1", "--no-sandbox", "--timeout", "60"],
     { cwd: root, stdout: "inherit", stderr: "pipe", env });
@@ -89,6 +89,25 @@ describe("Claude worker: background work and waiting-style results", () => {
     const received = readFileSync(log, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as Logged)
       .filter(entry => entry.event === "received").map(entry => entry.text);
     expect(received).toEqual(["quick", "Follow-up ticket stale (continues first):\nagain"]);
+  }, 30000);
+
+  // Goal 22 #34: a subagent's init (parent_tool_use_id set) after the background work ended counted as a main turn: the idle
+  // timer was cancelled and the held ticket stayed open until the hard timeout.
+  test("(i) a parent-tagged init during a hold is not a turn: the hold completes after the idle wait", async () => {
+    const { finished, logged } = await run("subinit", "background subinit", "", undefined, { TICKET_CLAUDE_BACKGROUND_IDLE_SECONDS: "1" });
+    expect(finished).toMatchObject({ status: "done", result: "Started the background job." });
+    expect(logged.filter(entry => entry.event === "subinit")).toHaveLength(1);
+  }, 30000);
+
+  // Goal 22 #34: watchResume saw the stale empty result before the turn filter, confirmed the resume, and the startup
+  // error that followed failed the ticket instead of starting the fresh session.
+  test("(j) a stale result before a resumed session's startup error still falls back to a fresh session", async () => {
+    const { broker } = await run("first", "quick", "FAKE_CLAUDE_STALE_RESULT=1 FAKE_CLAUDE_RESUME=error");
+    const session = (await broker.call("set_session", call => call.body.id === "first")).body.session;
+    broker.assign("B", "stale-error", "again", { continue: { of: "first", session, previous_status: "done", previous_result: "Done: quick" } });
+    const finished = (await broker.call("finish_task", call => call.body.id === "stale-error", 20000)).body;
+    expect(finished).toMatchObject({ status: "done", continued: "fresh" });
+    expect(finished.result).toContain("Done: This ticket continues ticket first");
   }, 30000);
 
   // Goal 21 #20, wire: the session's ci_status goes through the real relay (TICKET_ASK_CI=1) and the ask bridge to the
