@@ -1175,7 +1175,9 @@ exec ${DEFAULT_BWRAP} "$@"`);
   test("the staging sandbox check passes on a fake home, and looks at two known pids instead of listing /proc", () => {
     const source = readFileSync(join(import.meta.dir, "..", "deploy", "staging", "sandbox-check.ts"), "utf8");
     expect(source).not.toMatch(/ls \/proc|readdirSync\("\/proc"\)|\/proc\/\*/);
-    const other = fakeHome("sandbox-check");
+    // A short name: the ask_master canary socket under this home must stay within 107 bytes, also in a
+    // CI worktree (/home/ticketci/ci/runs/<sha8>/.test-sandbox/run-XXXXXX/sc/.ticket-channel/ask/...).
+    const other = fakeHome("sc");
     const run = spawnSync("bun", [join(import.meta.dir, "..", "deploy", "staging", "sandbox-check.ts"), "--cwd", other.cwd,
       "--token-file", other.paths.tokenFile!], { env: { PATH: process.env.PATH, HOME: other.home }, encoding: "utf8" });
     expect(run.stdout).toContain("RESULT: PASS");

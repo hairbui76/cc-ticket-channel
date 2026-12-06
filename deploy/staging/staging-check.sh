@@ -146,8 +146,9 @@ fi
 # The Claude worker runs its sessions in the bubblewrap sandbox (ts/claude-sandbox.ts), where /tmp is an
 # empty tmpfs and ~/staging is hidden: its temp dir (workspace, fake CLI) goes to ~/.cache instead.
 TMP_PARENT=${TMPDIR:-/tmp}
+# STAGING_TMP_PARENT overrides it (tests: a short parent keeps the ask_master socket path under 107 bytes).
 if [ "$ADAPTER" = claude ]; then
-    TMP_PARENT=$HOME/.cache/ticket-staging
+    TMP_PARENT=${STAGING_TMP_PARENT:-$HOME/.cache/ticket-staging}
     mkdir -p "$TMP_PARENT" && chmod 700 "$TMP_PARENT" || refuse "cannot create $TMP_PARENT"
 fi
 T=$(mktemp -d "$TMP_PARENT/staging-check.XXXXXX") || refuse "cannot create a temp dir"

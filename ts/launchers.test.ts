@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const fixture = mkdtempSync(join(tmpdir(), "ticket-launchers-"));
@@ -172,17 +172,18 @@ describe.skipIf(!stagingReady)("the Claude staging check", () => {
   /**
    * One fake run under a throwaway HOME (its temp dir must not lie in /tmp, which is empty inside the
    * sandbox), with no production URL file to compare and a PATH without /tmp entries. The HOME is a short
-   * directory right under the real home: the worker's ask_master canary socket
-   * (<HOME>/.cache/ticket-staging/staging-check.XXXXXX/state/ask/canary-XXXXXXXX/s) must stay within 107
-   * bytes, which a HOME inside the worktree's .test-sandbox exceeds.
+   * directory right under the checkout (never the caller's HOME, which may be read-only, as in the CI
+   * mask), and the staging temp dir goes straight into it (STAGING_TMP_PARENT): the worker's ask_master
+   * canary socket (<HOME>/staging-check.XXXXXX/state/ask/canary-XXXXXXXX/s) must stay within 107 bytes,
+   * also in a CI worktree such as /home/ticketci/ci/runs/<sha8>.
    */
   function stagingRun(script: string) {
-    const home = mkdtempSync(join(homedir(), ".tsb-"));
+    const home = mkdtempSync(join(stagingRoot, ".tsb-"));
     try {
       const path = (process.env.PATH ?? "").split(":").filter(dir => dir && !dir.startsWith("/tmp/")).join(":");
       const run = Bun.spawnSync(["bash", script, "claude", "--fake"], {
         cwd: stagingRoot,
-        env: { PATH: path, HOME: home, TEST_DATABASE_URL: process.env.TEST_DATABASE_URL, STAGING_PROD_URL_FILES: "",
+        env: { PATH: path, HOME: home, STAGING_TMP_PARENT: home, TEST_DATABASE_URL: process.env.TEST_DATABASE_URL, STAGING_PROD_URL_FILES: "",
           STAGING_ONLINE_SECONDS: "60", STAGING_TICKET_SECONDS: "60" },
       });
       return { code: run.exitCode, out: run.stdout.toString() + run.stderr.toString() };
