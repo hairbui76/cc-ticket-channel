@@ -237,7 +237,7 @@ describe("claude worker sandbox (Goal 11 b)", () => {
       .toEqual([{ sandbox: "on" }, { sandbox: "off", sandbox_by: "flag" }, { sandbox: "off", sandbox_by: "env" }]);
   });
 
-  test("on: the session runs as bwrap <sandboxArgs> -- claude ..., sees the allow-listed environment, and the canaries show the masks", async () => {
+  test("on: the session runs as setpriv --pdeathsig KILL -- bwrap <sandboxArgs> -- claude ..., sees the allow-listed environment, and the canaries show the masks", async () => {
     const { dir, broker, claude, logged, workerEnv, probeList, start, finished, sessionAlive, until, sessionOf } = setup();
     mkdirSync(join(dir, ".claude"));
     const freshOrphan = join("/tmp", `${CANARY_PREFIX}${randomUUID().replaceAll("-", "").slice(0, 16)}-d`);

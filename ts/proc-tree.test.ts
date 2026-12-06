@@ -684,18 +684,6 @@ test.skipIf(process.platform !== "linux")("control: without the wrapper the same
   }
 });
 
-test.skipIf(process.platform !== "linux")("the suite leaves no sleep and no stray bwrap behind", async () => {
-  const stray = () => readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(Number).filter(pid => {
-    try {
-      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-      const comm = stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")"));
-      // Our own processes only: descendants of this test process (a sandbox's pid 1 bwrap is not one).
-      return (comm === "sleep" || comm === "bwrap") && pid !== 1 && Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]) === process.pid;
-    } catch { return false; }
-  });
-  await waitFor(() => stray().length === 0, "no sleep or bwrap child of the test process", 2000);
-});
-
 // Goal 24 #41: bubblewrap 0.9.0 clones its namespace init before that init arms its parent-death signal (#633). A fake
 // outer bwrap (comm "bwrap", a session leader like every root) clones its "init" only when the test opens a barrier,
 // and the test opens it from inside the stop's final walk, right after that walk read the root's children: the clone
@@ -768,3 +756,15 @@ read -r _ < hold.fifo
     }
   });
 }
+
+test.skipIf(process.platform !== "linux")("the suite leaves no sleep and no stray bwrap behind", async () => {
+  const stray = () => readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(Number).filter(pid => {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const comm = stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")"));
+      // Our own processes only: descendants of this test process (a sandbox's pid 1 bwrap is not one).
+      return (comm === "sleep" || comm === "bwrap") && pid !== 1 && Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]) === process.pid;
+    } catch { return false; }
+  });
+  await waitFor(() => stray().length === 0, "no sleep or bwrap child of the test process", 2000);
+});

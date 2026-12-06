@@ -299,8 +299,8 @@ export function configureProcTree(options: {
   if (options.afterChildren !== undefined) afterChildren = options.afterChildren ?? undefined;
 }
 
-/** How long the final sweep waits for a SIGSTOPped root to stop (ProcTree.freezeRoot). */
-const FREEZE_MS = 500;
+/** How long the final sweep waits (synchronously) for a SIGSTOPped root to stop (ProcTree.freezeRoot). */
+const FREEZE_MS = 200;
 
 /** How long, and how often, a just-attached root is watched so a wrapper's spine is recorded at first sight. */
 const SPINE_WATCH_MS = 3000;
@@ -558,7 +558,7 @@ export class ProcTree {
 
   /**
    * Goal 24 #41: before the final KILL sweep of a stop or cleanup, SIGSTOP the root and wait (FREEZE_MS at most) until
-   * it is stopped, so it can no longer fork or clone. A bwrap root clones its namespace init during its setup, and
+   * it is stopped (polled synchronously, so an exit handler's cleanup still kills), so it can no longer fork or clone. A bwrap root clones its namespace init during its setup, and
    * that init arms its own parent-death signal only after bwrap's setup gate (bubblewrap #633): an init cloned after
    * the last snapshot and before the KILL of the outer bwrap would be reparented to the worker once the outer is
    * reaped, where no tree can prove it its own, and would block forever (outer killed before the gate) or run the
@@ -568,20 +568,23 @@ export class ProcTree {
    * called for per-ticket cleanup (the root stays). A root that does not stop in time (uninterruptible sleep) is
    * logged and swept as before.
    */
-  private async freezeRoot() {
+  private freezeRoot() {
     const root = this.root;
     const started = this.rootStat?.started;
     if (root === undefined || started === undefined || process.platform !== "linux") return;
     const info = procStat(root);
     if (!info || info.started !== started || info.state === "Z" || info.state === "X") return;
     try { process.kill(root, "SIGSTOP"); } catch { return; } // exited meanwhile
+    // Synchronous on purpose: the first KILL sweep must still run when cleanup() is called from an exit handler
+    // (ts/acp-client.ts), where no await ever resumes. A root normally stops within a millisecond.
+    const tick = new Int32Array(new SharedArrayBuffer(4));
     const deadline = performance.now() + FREEZE_MS;
     while (!frozen(root, started)) {
       if (performance.now() >= deadline) {
         log(`The session root (pid ${root}) did not stop within ${FREEZE_MS} ms of SIGSTOP; the final sweep goes on without it.`);
         return;
       }
-      await sleep(1);
+      Atomics.wait(tick, 0, 0, 1);
     }
   }
 
@@ -594,7 +597,7 @@ export class ProcTree {
    * Members still found after 500 ms are reported stuck.
    */
   private async killRemaining(includeRoot: boolean) {
-    if (includeRoot) await this.freezeRoot().catch(() => {});
+    if (includeRoot) try { this.freezeRoot(); } catch { /* swept as before */ }
     const deadline = performance.now() + 500;
     try {
       for (let quiet = 0; quiet < 2;) {
