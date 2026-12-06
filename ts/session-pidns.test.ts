@@ -9,8 +9,12 @@ import { CANARY_READY, containedArgv, containmentEnabled, containmentOptions, co
 import { waitFor } from "./testing";
 
 const hasBwrap = process.platform === "linux" && existsSync(DEFAULT_BWRAP);
-const PROCESS_TIMEOUT_MS = 15_000;
-const TEST_TIMEOUT_MS = 60_000;
+// Every wait below polls a condition (or is the preflight's own deadline), so these are upper bounds that
+// cost nothing when a run passes. They are generous because bwrap's start-up and /proc scans slow down
+// many-fold on a loaded worker (nested pid namespaces, check:changed running many files at once): a bound
+// near the normal start-up time fails there, and the test then proves nothing about containment.
+const PROCESS_TIMEOUT_MS = 30_000;
+const TEST_TIMEOUT_MS = 150_000;
 const preflightDeadlines = { timeoutMs: PROCESS_TIMEOUT_MS, eofMs: PROCESS_TIMEOUT_MS };
 
 // ---------------------------------------------------------------- process helpers (the tests may read /proc)
@@ -45,7 +49,7 @@ const canaries = () => allPids().filter(pid => pid !== process.pid && cmdline(pi
 const bwraps = () => allPids().filter(pid => statOf(pid)?.comm === "bwrap" && ours(pid));
 
 const until = <T>(check: () => T, what: string) =>
-  waitFor(check, what, { timeoutMs: PROCESS_TIMEOUT_MS, intervalMs: 20 });
+  waitFor(check, what, { timeoutMs: PROCESS_TIMEOUT_MS, intervalMs: 50 });
 
 let fixtures: string;
 let baselineBwraps: number[] = [];
