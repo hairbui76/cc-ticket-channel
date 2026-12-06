@@ -382,7 +382,7 @@ for line in sys.stdin:
                 url = await serve(stack)
                 a, b = await asyncio.gather(*(Peer.launch(actor, url, files[actor], stack) for actor in (coordinator, "B")))
                 self.assertEqual({x["name"] for x in (await b.rpc("tools/list", {}))["tools"]},
-                                 {"list_tasks","get_task","claim_task","finish_task","reply"})
+                                 {"list_tasks","get_task","claim_task","finish_task","reply","ci_status"})
                 await a.tool("assign_task", id="one", worker="B", body="Review document")
                 self.assertEqual((await b.event())["ticket_id"], "one")
                 # C has not started yet (offline): the first assignment needs force; the retry answers as before.

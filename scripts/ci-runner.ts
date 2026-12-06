@@ -105,7 +105,8 @@ export function redact(text: string, from: Set<string> = secrets): string {
   let out = text;
   // Longest first, so a URL is replaced whole before its password is.
   for (const secret of [...from].sort((a, b) => b.length - a.length)) out = out.split(secret).join(REDACTED);
-  return out.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, `$1${REDACTED}@`);
+  // The lookbehind anchors a match at the start of a scheme (linear time on long lines of "a-a-a-...").
+  return out.replace(/(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, `$1${REDACTED}@`);
 }
 
 /**
@@ -446,9 +447,11 @@ function step(run: Run, argv: string[], shown: string, cwd: string, keep?: Tail,
     run.tree = { pid: child.pid, exited: () => exited, mark: run.mark, since: run.tree?.since ?? childTicks(child.pid) };
     const emit = (line: string) => {
       // Branch output is bounded on disk (LOG_CAP per run log, then one marker line) and in memory (keep).
-      if (run.logBytes < LOG_CAP) {
-        run.logBytes += Buffer.byteLength(line) + 1;
-        try { appendFileSync(run.logFile, run.logBytes <= LOG_CAP ? line + "\n" : `[output truncated at ${LOG_CAP / 1_000_000} MB]\n`); } catch { /* ignore */ }
+      if (run.logBytes <= LOG_CAP) {
+        const bytes = Buffer.byteLength(line) + 1;
+        const fits = run.logBytes + bytes <= LOG_CAP;
+        run.logBytes = fits ? run.logBytes + bytes : LOG_CAP + 1;
+        try { appendFileSync(run.logFile, fits ? line + "\n" : `[output truncated at ${LOG_CAP / 1_000_000} MB]\n`); } catch { /* ignore */ }
       }
       keep?.push(line);
     };
@@ -465,6 +468,9 @@ function step(run: Run, argv: string[], shown: string, cwd: string, keep?: Tail,
     child.on("close", code => finish(code));
   });
 }
+
+/** Masked steps are the OOM killer's first choice (the unit gives the runner OOMScoreAdjust=-900). */
+const OOM_FIRST = existsSync("/usr/bin/choom") ? ["/usr/bin/choom", "-n", "1000", "--"] : [];
 
 const PRIORITY = [
   ...(existsSync("/usr/bin/setpriv") ? ["/usr/bin/setpriv", "--pdeathsig", "KILL", "--"] : []),
@@ -583,6 +589,8 @@ function pruneLogs(dir: string) {
 async function execute(run: Run): Promise<{ status: Status; retry: boolean }> {
   const logs = join(config.stateDir, "logs");
   mkdirSync(logs, { recursive: true });
+  // A re-run of the same head (after a restart) starts its log afresh: the cap holds per file.
+  try { writeFileSync(run.logFile, ""); } catch { /* the journal still has the gist */ }
   runLog(run, `=== ${run.branch} ${run.sha} started ${run.startedAt.toISOString()}`);
   log(`start ${run.branch} ${sha8(run.sha)}`);
   const base = { branch: run.branch, sha: run.sha, passed: 0, failed: 0, skipped: 0, failing: [] as string[], started_at: run.startedAt.toISOString() };
@@ -618,7 +626,7 @@ async function execute(run: Run): Promise<{ status: Status; retry: boolean }> {
       while (inFlight.size) await Promise.allSettled([...inFlight]);
       maskedSteps++;
       try {
-        return await step(run, [...PRIORITY, ...maskArgv(home, [config.tokenFile, config.testDbUrlFile], [dir]), ...argv], `(masked) ${shown}`, dir, keep, stepEnv);
+        return await step(run, [...PRIORITY, ...OOM_FIRST, ...maskArgv(home, [config.tokenFile, config.testDbUrlFile], [dir]), ...argv], `(masked) ${shown}`, dir, keep, stepEnv);
       } finally {
         if (run.tree) await killTree(run.tree, 2_000);
         maskedSteps--;
@@ -652,8 +660,10 @@ async function execute(run: Run): Promise<{ status: Status; retry: boolean }> {
     ...base, status, passed: summary?.passed ?? 0, failed: summary?.failed ?? 0, skipped: summary?.skipped ?? 0,
     failing: summary?.failing ?? [], wall_seconds: wall, finished_at: new Date().toISOString(), note: redact(note).slice(0, 500),
   };
-  runLog(run, `=== ${status} pass ${final.passed} fail ${final.failed} skip ${final.skipped} in ${wall}s${note ? `: ${note}` : ""}`);
-  log(`done ${run.branch} ${sha8(run.sha)} ${status} ${final.passed}/${final.failed}/${final.skipped} ${wall}s${note ? ` (${note.slice(0, 120)})` : ""}`);
+  // The note can carry branch text (summary problems): one line, bounded, in the logs.
+  const shownNote = final.note.replace(/[\x00-\x1f\x7f]/g, " ");
+  runLog(run, `=== ${status} pass ${final.passed} fail ${final.failed} skip ${final.skipped} in ${wall}s${shownNote ? `: ${shownNote}` : ""}`);
+  log(`done ${run.branch} ${sha8(run.sha)} ${status} ${final.passed}/${final.failed}/${final.skipped} ${wall}s${shownNote ? ` (${shownNote.slice(0, 120)})` : ""}`);
   // Runs never wait for the broker; the two posts of a run stay in order. Stopping: one short try.
   run.posting = run.posting.then(() => post(final, run, config.postRetryMs));
   pruneLogs(logs);

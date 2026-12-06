@@ -864,8 +864,9 @@ the CI runner as its own user `ticketci` (`docs/ci.md`). Production runs `a1776c
 4. **Restart every adapter while its worker is idle** (`ticket-claude-worker@<actor>`,
    `ticket-codex@<actor>`, `ticket-gemini@<actor>`). The Claude adapter gets the background-task hold:
    a result while a background task is still pending is held, and the ticket's result is the later
-   report. Every worker gets the new rule to wait for background tasks before the final report. The
-   unit templates and launchers are unchanged.
+   report (a result that only says it is waiting gets one follow-up turn). The Codex and Gemini
+   adapter code is unchanged since `a1776c3`; restart them anyway while idle, so every process runs the
+   staged commit. The unit templates and launchers are unchanged.
 5. **Update the coordinator to plugin 0.16.0.** Its `channel.py` carries `depends_on`, `ci_status` and
    the depends guidance.
    - Run `/plugin marketplace update cc-ticket-channel` and update `ticket-channel@cc-ticket-channel`.
@@ -900,7 +901,7 @@ the CI runner as its own user `ticketci` (`docs/ci.md`). Production runs `a1776c
           --tmpfs /home/ticketci/.config/ticket-ci -- \
         /usr/bin/bwrap --ro-bind / / --unshare-pid --dev /dev --proc /proc -- \
         /bin/sh -c 'test -r /home/ticketci/.config/ticket-ci/ci.token && echo TOKEN-VISIBLE || echo token-hidden;
-          ls /home/ubuntu >/dev/null 2>&1 && echo OTHER-HOME-VISIBLE || echo other-home-hidden;
+          test -e /home/ubuntu && echo OTHER-HOME-VISIBLE || echo other-home-hidden;
           touch /home/ticketci/x 2>/dev/null && echo HOME-WRITABLE || echo home-read-only;
           /opt/ticket-ci/bin/bun --version'
       ```
@@ -944,7 +945,8 @@ the CI runner as its own user `ticketci` (`docs/ci.md`). Production runs `a1776c
       idle.
    4. **Restore the coordinator plugin** to 0.15.0 and reconnect its watcher.
    5. **The schema stays at 16.** `ticket_dependencies` and `ci_runs` are additive, and the older
-      broker never reads them. `deploy/staging/g20-rollback-check.sh` checks this against `a1776c3`.
+      broker never reads them. `deploy/staging/g20-rollback-check.sh --old-ref a1776c3 --expect-old a1776c3`
+      checks this against the production `a1776c3` (its default is the older `65c3044`).
 
 ## Claude session sandbox (Goal 11 b)
 

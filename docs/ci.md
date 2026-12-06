@@ -50,9 +50,15 @@ there is no deploy key and no GitHub credential. It posts to the broker through 
   - **Run log:** at most 20 MB per run, then one `[output truncated at 20 MB]` line; the rest is dropped.
   - **Memory:** the runner keeps only the last 2 MB of output, plus the `TEST_FULL_SUMMARY` line wherever
     it appeared.
-  - **Unit limits:** `MemoryMax=8G` (the mask's tmpfs pages count here too) and `TasksMax=4096`.
-    `OOMPolicy=continue` means a test killed by the OOM killer fails its run, not the runner.
+  - **Unit limits:** `MemoryMax=8G` (the mask's tmpfs pages count here too), `MemorySwapMax=0` and
+    `TasksMax=4096`.
+  - **OOM victims:** the runner has `OOMScoreAdjust=-900` and the masked steps run under
+    `choom -n 1000`, so the OOM killer picks a test first. `OOMPolicy=continue` keeps the unit up when it
+    does. This is not a guarantee: memory that no process maps (a memfd, a nested tmpfs without a size)
+    is charged to the unit but counts toward no process's score.
   - **Mask tmpfs:** its `/tmp` is capped at 2 GiB, the other tmpfs mounts at 64 MiB.
+  - **Not bounded: the worktree.** It lives on the real disk, so a test can write files there until the
+    run's 30-minute cap.
 - **Logs.** The journal gets short lines: `journalctl -u ticket-ci`. Each run also writes a full log to
   `~/.local/state/ticket-ci/logs/<sha8>.log`; the last 50 are kept. The broker token,
   `TEST_DATABASE_URL`, its password and the credentials in any URL are redacted from every line.
@@ -90,7 +96,8 @@ token and post a forged `passed`. Two layers keep it out.
   - The `running` post is best-effort: if it has not been delivered when the masked steps start, it is
     dropped (one journal line).
   - The final post goes out after the steps. If it is retrying when the next run's masked step starts,
-    it waits for that step to end.
+    it waits for that step to end. A `running` post still retrying when its own steps have already
+    ended goes out first; order is kept.
 - **What the runner refuses.** A `CI_REMOTE_URL` with credentials makes it exit (status 2): the clone's
   config is readable inside the mask. The runner reads its env file itself, as `ticketci`, rather than
   through systemd's `EnvironmentFile=`, which would read it as root and follow a symlink.

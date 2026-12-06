@@ -20,8 +20,11 @@ IOWeight=10
 # tasks, and the run log (capped at 20 MB per run by the runner, the last 50 kept). A test the
 # OOM killer picks fails its run; OOMPolicy=continue keeps the runner (and its state) alive.
 MemoryMax=8G
+MemorySwapMax=0
 TasksMax=4096
 OOMPolicy=continue
+# The runner is the OOM killer's last choice; its masked steps run under choom -n 1000 (first choice).
+OOMScoreAdjust=-900
 # Only ticketci's own home exists for it: the other users' homes (the agents, their tokens) are an
 # empty tmpfs. Inside, the runner masks ~/.config/ticket-ci (token, env, database URL file) and
 # ~/.ssh from bun install and the tests (scripts/ci-runner.ts maskArgv).
