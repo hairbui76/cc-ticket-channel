@@ -167,8 +167,8 @@ async function ok(actor: string, op: string, args: Json, opts: { kind?: Kind; ca
   return body;
 }
 /** The coordinator's assign_task (the dashboard's form has no continue_of). */
-const assign = (id: string, worker: string, body: string, continueOf?: string) =>
-  ok("A", "assign_task", { id, worker, body, force: true, ...(continueOf ? { continue_of: continueOf } : {}) });
+const assign = (id: string, worker: string, body: string, continueOf?: string, tier?: "S" | "M" | "L") =>
+  ok("A", "assign_task", { id, worker, body, force: true, ...(continueOf ? { continue_of: continueOf } : {}), ...(tier ? { tier } : {}) });
 const ticket = async (id: string) => (await api("GET", `/api/tickets/${id}`)).ticket as Json;
 const finished = (id: string, ms = 45_000) =>
   until(async () => { const t = await ticket(id); return t.status !== "running" && t.status !== "queued" && t; }, `${id} finished`, ms);
@@ -194,19 +194,20 @@ describe("Goal 15 continue_of: broker contract per adapter shape", () => {
       const sessionC = SAMPLE_SESSION[kind]();
       expect(agentSession.test(sessionA)).toBe(true);
 
-      // A: an ordinary ticket. Its claim carries no continue (no run at all without "ticket-model").
-      await assign(A, X, "first");
+      // A: an ordinary tier-S ticket. Its claim carries no continue (no run at all without "ticket-model").
+      await assign(A, X, "first", undefined, "S");
       const claimA = await ok(X, "claim_task", { id: A }, opts);
       expect(claimA.claimed_now).toBe(true);
-      // A ticket-model run (model, effort, source) and no continue in it (agy on this broker: model null, source "default").
-      expect(claimA.run).toEqual(expect.objectContaining({ source: expect.any(String) }));
-      expect(claimA.run).not.toHaveProperty("continue");
+      // A ticket-model run with the kind's tier-S entry (agy has its own tier mapping since Goal 18: a gemini pin
+      // claims gemini-4-neon medium) and no continue in it.
+      const tierS = { claude: ["claude-sonnet-5-5", "medium"], codex: ["sol-latest", "medium"], agy: ["gemini-4-neon", "medium"] }[kind];
+      expect(claimA.run).toEqual({ model: tierS[0], effort: tierS[1], tier: "S", source: "tier" });
       expect(await ok(X, "set_session", { id: A, session: sessionA }, opts)).toEqual({ id: A, session: sessionA });
       await ok(X, "finish_task", { id: A, status: "done", result: `Result of ${A}` }, opts);
       expect(await ticket(A)).toMatchObject({ status: "done", agent_session: sessionA, continue_of: null, continued: null });
 
       // B on the same worker: run.continue with A's session.
-      await assign(B, X, "second", A);
+      await assign(B, X, "second", A, "S");
       const claimB = await ok(X, "claim_task", { id: B }, opts);
       const contB = { of: A, session: sessionA, previous_status: "done", previous_result: `Result of ${A}` };
       expect(claimB).toMatchObject({ claimed_now: true, body: "second" });
@@ -215,7 +216,7 @@ describe("Goal 15 continue_of: broker contract per adapter shape", () => {
       expect(await ticket(B)).toMatchObject({ status: "done", continue_of: A, continued: "resumed", continue_note: null });
 
       // C on another worker of the same kind: session null, finished fresh with a note; its own session is recorded.
-      await assign(C, Y, "third", A);
+      await assign(C, Y, "third", A, "S");
       const claimC = await ok(Y, "claim_task", { id: C }, opts);
       const contC = { ...contB, session: null };
       expect(claimC.run).toEqual({ ...claimA.run, continue: contC });
