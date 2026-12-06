@@ -165,6 +165,14 @@ describe("g20 depends_on", () => {
     expect(await status(wait)).toBe("blocked");
     expect((await refused(broker.dispatch(A, "message_ticket", { ticket_id: wait, body: "hi" }))).status).toBe(409);
     expect((await refused(assign({ id: nextId("bad"), worker: "C", depends_on: ["nope-404"] }))).status).toBe(404);
+    // A dependency that already failed or was cancelled could never release it: 409, nothing created.
+    const gone = nextId("gone");
+    await assign({ id: gone, worker: "B" });
+    await broker.dispatch(A, "cancel_task", { id: gone, reason: "x" });
+    const late = nextId("late");
+    expect(await refused(assign({ id: late, worker: "C", depends_on: [gone] })))
+      .toEqual({ status: 409, message: `depends_on ticket ${gone} is cancelled` });
+    expect(await status(late)).toBeUndefined();
     // Two dependencies: the first one done is not enough.
     const [dep2, both] = [nextId("dep2"), nextId("both")];
     await assign({ id: dep2, worker: "D" });

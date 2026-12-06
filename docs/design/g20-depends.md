@@ -11,7 +11,9 @@ waits for, and the broker releases it when they are done. Built in `ts/core.ts` 
   same execute count, as the batch is one transaction. Since dependencies must exist first, there
   are no cycles. `continue_of` may be combined with it. A retry of the same ID must send the same
   dependencies (else 409 "ID already belongs to a different assignment").
-- **blocked**: if any dependency is not `done`, the new ticket has status `blocked`. It is not
+- **blocked**: if any dependency is not `done`, the new ticket has status `blocked`. A dependency
+  that already ended `failed` or `cancelled` is refused (409 `depends_on ticket <id> is <status>`):
+  nothing could ever release or cancel the new ticket, so the coordinator replans. It is not
   claimable (claim_task answers `claimed_now: false, status: "blocked"`), is not pushed to its worker
   and is not replayed on connect. queue_depth leaves it out, and list_workers counts it in
   `blocked_depth`. If every dependency is already done, the ticket is `queued` at once. Availability,

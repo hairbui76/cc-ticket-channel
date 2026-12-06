@@ -352,7 +352,8 @@ export function parseDependsOn(value: unknown, id: string): string[] | null {
 
 /** A ticket's dependencies, sorted by ID (empty when it has none). */
 async function dependenciesOf(db: Db, id: string): Promise<string[]> {
-  const rows = await db`SELECT depends_on FROM ticket_dependencies WHERE ticket_id=${id} ORDER BY depends_on`;
+  // COLLATE "C": the code-point order of parseDependsOn's sort (IDs are ASCII), whatever the database's collation.
+  const rows = await db`SELECT depends_on FROM ticket_dependencies WHERE ticket_id=${id} ORDER BY depends_on COLLATE "C"`;
   return rows.map((row: { depends_on: string }) => row.depends_on);
 }
 
@@ -360,7 +361,7 @@ async function dependenciesOf(db: Db, id: string): Promise<string[]> {
  * list_tasks' and get_task's depends_on: each dependency's ID and current status, sorted by ID; a
  * SQL expression on the outer tickets row, NULL for a ticket without dependencies (the field is left out).
  */
-export const DEPENDS_ON_COLUMN = `(SELECT json_agg(json_build_object('id', d.depends_on, 'status', p.status) ORDER BY d.depends_on)
+export const DEPENDS_ON_COLUMN = `(SELECT json_agg(json_build_object('id', d.depends_on, 'status', p.status) ORDER BY d.depends_on COLLATE "C")
   FROM ticket_dependencies d JOIN tickets p ON p.id = d.depends_on WHERE d.ticket_id = tickets.id) AS depends_on`;
 export type Dependency = { id: string; status: string };
 export const withDependsOn = <T extends object>(ticket: T, value: unknown): T | (T & { depends_on: Dependency[] }) =>
@@ -1042,6 +1043,10 @@ export class Broker {
           .map((row: { id: string; status: string }) => [row.id, row.status]));
         const unknown = dependsOn.find(dep => !found.has(dep));
         if (unknown !== undefined) throw new RequestError(404, `depends_on ticket ${unknown} not found`);
+        // A dependency that already failed or was cancelled could never release the ticket (its
+        // dependents were settled when it ended): refused, so the coordinator replans.
+        const ended = dependsOn.find(dep => found.get(dep) === "failed" || found.get(dep) === "cancelled");
+        if (ended !== undefined) throw new RequestError(409, `depends_on ticket ${ended} is ${found.get(ended)}`);
         waiting = dependsOn.some(dep => found.get(dep) !== "done");
       }
       if (!existing) {
@@ -1060,7 +1065,7 @@ export class Broker {
       // A retry of an acknowledged ticket is answered as before: no check, no lease.
       const leases = paths !== null && !existing?.acknowledged;
       let leaseForced: Conflict[] | null = null;
-      if (leases) leaseForced = await this.checkLease(db, id, worker, paths, args.force === true, dependsOn ?? []);
+      if (leases) leaseForced = await this.checkLease(db, id, worker, paths, args.force === true, dependsOn ?? [], existing !== undefined);
       if (existing) {
         // A retry keeps the lease, or refreshes its paths when they are sent again (audited when forced).
         if (!leases) return existing;
@@ -1098,7 +1103,7 @@ export class Broker {
       // A blocked ticket reaches its worker when it is released (releaseDependents).
       if (!waiting) ctx.out.push({ type: "ticket", delivery: delivery({ id, worker, status: "queued" }) });
       if (dependsOn === null) return { ...ticketRow(created), paths };
-      const deps = await db`SELECT id, status FROM tickets WHERE id = ANY(${dependsOn}) ORDER BY id`;
+      const deps = await db`SELECT id, status FROM tickets WHERE id = ANY(${dependsOn}) ORDER BY id COLLATE "C"`;
       return { ...ticketRow(created), paths, depends_on: deps.map((d: Dependency) => ({ id: d.id, status: d.status })) };
     }
     if (op === "reassign_task" || op === "cancel_task") {
@@ -1366,8 +1371,7 @@ export class Broker {
     return { id, session };
   }
 
-  /** Whether a stored ticket has exactly this tier, explicit model and explicit effort (assign_task's retry check). */
-  /** Whether the existing ticket has exactly these dependencies (a retry of the same assignment). */
+  /** Whether the existing ticket has exactly these dependencies (a retry of the same assignment), in code-point order. */
   private async sameDependencies(db: Db, id: string, dependsOn: string[] | null): Promise<boolean> {
     return JSON.stringify(await dependenciesOf(db, id)) === JSON.stringify(dependsOn ?? []);
   }
@@ -1413,6 +1417,7 @@ export class Broker {
       { dependency: id, status, cancelled: ids });
   }
 
+  /** Whether a stored ticket has exactly this tier, explicit model and explicit effort (assign_task's retry check). */
   private async sameRequest(db: Db, id: string, request: TicketRequest): Promise<boolean> {
     const [row] = await db`SELECT tier, req_model, req_effort FROM tickets WHERE id=${id}`;
     return !!row && (row.tier ?? null) === request.tier && (row.req_model ?? null) === request.model
@@ -1501,9 +1506,11 @@ export class Broker {
    * unless forced; the conflicts that force overrode are returned for lease_forced, else null.
    */
   private async checkLease(db: Db, ticket: string, worker: string, paths: readonly string[], force: boolean,
-                           dependsOn: readonly string[] = []): Promise<Conflict[] | null> {
-    // Goal 20: the ticket's own transitive dependencies and dependents are no conflict.
-    const conflicts = await conflictsWith(db, ticket, worker, paths, await relatedTickets(db, ticket, dependsOn));
+                           dependsOn: readonly string[] = [], known = true): Promise<Conflict[] | null> {
+    // Goal 20: the ticket's own transitive dependencies and dependents are no conflict. A new
+    // ticket without depends_on (known false) has neither, so nothing is looked up.
+    const related = known || dependsOn.length ? await relatedTickets(db, ticket, dependsOn) : [];
+    const conflicts = await conflictsWith(db, ticket, worker, paths, related);
     if (!conflicts.length) return null;
     if (force) return conflicts;
     const holders = new Set(conflicts.map(c => c.actor));
