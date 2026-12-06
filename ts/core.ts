@@ -1522,9 +1522,13 @@ export class Broker {
       return;
     }
     const reason = `dependency ${id} ${status}`;
+    // The walk steps only through blocked tickets: a dependent that is not blocked was released by an
+    // earlier ticket under a deleted and recreated ID (its edge kept), and its own dependents wait for it.
     const cancelled = await db.unsafe(`WITH RECURSIVE down(id) AS (
-        SELECT ticket_id FROM ticket_dependencies WHERE depends_on=$1
-        UNION SELECT d.ticket_id FROM ticket_dependencies d JOIN down ON d.depends_on = down.id)
+        SELECT d.ticket_id FROM ticket_dependencies d JOIN tickets t ON t.id = d.ticket_id
+          WHERE d.depends_on=$1 AND t.status='blocked'
+        UNION SELECT d.ticket_id FROM ticket_dependencies d JOIN down ON d.depends_on = down.id
+          JOIN tickets t ON t.id = d.ticket_id WHERE t.status='blocked')
       UPDATE tickets SET status='cancelled', acknowledged=true, finished_at=now(), acked_at=now()
       WHERE id IN (SELECT id FROM down) AND status='blocked' RETURNING id, worker, seq`, [id]);
     if (!cancelled.length) return;

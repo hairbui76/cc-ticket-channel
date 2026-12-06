@@ -237,6 +237,12 @@ describe("g20 depends_on", () => {
     await assign({ id: first, worker: "B" });
     expect(((await broker.dispatch(A, "get_task", { id: next })) as any).depends_on).toEqual([{ id: first, status: "queued" }]);
     expect((await assign({ id: next, worker: "C", depends_on: [first] })).status).toBe("queued");
+    // The recreated ticket cancelled: its cascade does not step through the released dependent to
+    // a ticket blocked on that dependent.
+    const after = nextId("after");
+    await assign({ id: after, worker: "D", depends_on: [next] });
+    await broker.dispatch(A, "cancel_task", { id: first, reason: "x" });
+    expect([await status(next), await status(after)]).toEqual(["queued", "blocked"]);
   });
 
   test("race: assign_task(b depends_on a) against cancel_task(a) on another broker never leaves b blocked on a cancelled a", async () => {
