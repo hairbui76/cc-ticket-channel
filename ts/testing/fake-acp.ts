@@ -314,6 +314,8 @@ async function prompt(id: unknown, params: any) {
       await Bun.sleep(Number(process.env.FAKE_ACP_SLOW_MS ?? 800));
     }
   }
+  // FAKE_ACP_RAW_ANSWER: JSON string answered verbatim for "quick"/"blocked" (NULs, lone surrogates).
+  if (process.env.FAKE_ACP_RAW_ANSWER && (has("quick") || has("blocked"))) return done(JSON.parse(process.env.FAKE_ACP_RAW_ANSWER));
   if (has("quick") || has("slow")) return done(`Done ${ticket} with ${process.env.FAKE_ACP_CONFIG_OPTIONS === "1" ? `${state.configModel}/${state.configEffort}` : state.model}`);
   if (has("blocked")) return done("BLOCKED: missing credentials");
   done(`Echo: ${text}`);

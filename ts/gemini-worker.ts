@@ -210,6 +210,11 @@ const PINNED = "pinned to another session";
 export const EXIT_SESSION_RESET = 3;
 export const EXIT_PINNED_ELSEWHERE = 4;
 
+/** Same as ts/codex-worker.ts sanitizeResultText (copied): storable text is unchanged; lone surrogates become U+FFFD, then NULs go. */
+function sanitizeResultText(text: string): string {
+  return text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", "");
+}
+
 const report = (message: string) => console.error(`[ticket-gemini] ${message}`);
 
 /** The agent's environment: the worker's without its TICKET_* settings (broker URL, token file, ...). */
@@ -1686,6 +1691,7 @@ export class Worker {
 
   private async reply(body: string, ticket?: string): Promise<void> {
     if (this.ended) return;
+    body = Array.from(sanitizeResultText(body)).slice(0, 12000).join("");
     await this.operation("reply", ticket ? { body, ticket_id: ticket } : { body });
   }
 
@@ -1709,7 +1715,7 @@ export class Worker {
   private async finish(id: string, status: "done" | "failed", result: string, job?: Job, shutdownSignal?: AbortSignal) {
     // The ticket-model note (Goal 18) goes with the result: one line, after the agent's text.
     const note = job?.modelNote ? `\n\nModel note: ${continueNote(job.modelNote)}` : "";
-    const payload = { id, status, result: Array.from(result.trim()).slice(0, 12000 - Array.from(note).length).join("") + note };
+    const payload = { id, status, result: Array.from(sanitizeResultText(result).trim()).slice(0, 12000 - Array.from(note).length).join("") + note };
     const extra = this.continueFields(job);
     const send = (body: Record<string, unknown>) => this.operation("finish_task", body, shutdownSignal,
       shutdownSignal ? { once: true, finish: "shutdown" } : { finish: "normal" });
@@ -1829,8 +1835,9 @@ export class Worker {
     if (outcome.stopReason !== "end_turn") {
       return { status: "failed", usable: true, result: `${this.label} stopped early (${outcome.stopReason}).${outcome.text ? `\n\n${outcome.text}` : ""}` };
     }
-    if (!outcome.text) return { status: "failed", usable: true, result: `${this.label} ended ticket ${job.id} without a final response.` };
-    return { status: outcome.text.trimStart().startsWith("BLOCKED:") ? "failed" : "done", usable: true, result: outcome.text };
+    const answer = sanitizeResultText(outcome.text);
+    if (!answer.trim()) return { status: "failed", usable: true, result: `${this.label} ended ticket ${job.id} without a final response.` };
+    return { status: answer.trimStart().startsWith("BLOCKED:") ? "failed" : "done", usable: true, result: answer };
   }
 
   private async processQueue() {
@@ -2173,7 +2180,7 @@ export class Worker {
     } else if (outcome.stopReason !== "end_turn") {
       await this.reply(`${this.label} stopped early (${outcome.stopReason}).${outcome.text ? `\n\n${outcome.text}` : ""}`);
     } else {
-      const text = Array.from((outcome.text || `${this.label} ended without a response.`).trim()).slice(0, 12000).join("");
+      const text = Array.from((sanitizeResultText(outcome.text).trim() ? outcome.text : `${this.label} ended without a response.`).trim()).slice(0, 12000).join("");
       await this.reply(text);
     }
   }

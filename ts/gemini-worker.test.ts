@@ -373,6 +373,23 @@ fi
     expect(broker.tokens[1].body).toEqual(broker.tokens[0].body);
   }, 20000);
 
+  test("agy result with NUL and lone surrogate is sanitized; BLOCKED after a leading NUL is failed", async () => {
+    const { broker, start, finished } = setup();
+    // Env values cannot hold NUL, so the fake receives JSON and decodes it.
+    start(30, { program: false, env: { FAKE_ACP_RAW_ANSWER: JSON.stringify("ok\u0000 a\ud800b") } });
+    await broker.connected();
+    broker.assign(ACTOR, "san-done", "quick");
+    expect((await finished("san-done")).body).toMatchObject({ status: "done", result: "ok a\uFFFDb" });
+  }, 20000);
+
+  test("agy BLOCKED after a leading NUL is failed", async () => {
+    const { broker, start, finished } = setup();
+    start(30, { program: false, env: { FAKE_ACP_RAW_ANSWER: JSON.stringify("\u0000BLOCKED: no creds") } });
+    await broker.connected();
+    broker.assign(ACTOR, "san-blocked", "blocked");
+    expect((await finished("san-blocked")).body).toMatchObject({ status: "failed", result: "BLOCKED: no creds" });
+  }, 20000);
+
   test("a prompt without usage logs once and sends no token events", async () => {
     const { broker, start, finished } = setup();
     const { partial } = start(30, { program: false, env: { FAKE_ACP_NO_TOKEN_USAGE: "1" } });
