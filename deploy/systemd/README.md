@@ -1049,10 +1049,13 @@ worker may use its own auto-memory) with plugin 0.17.1. The rest are test-only c
    checkout that serves the broker and `~/ctc-runtime` on every worker VM and the master VM, then
    `bun install --frozen-lockfile` in each.
 2. **Restart the broker.** It carries the `ts/core.ts` dependency fixes, the new files policy in the
-   coordinator instructions and `/mcp` `serverInfo.version` 0.17.1. It needs no idle window.
-3. **Update the coordinator to plugin 0.17.1** (`channel.py` carries the same files policy text). Run
-   `/plugin marketplace update cc-ticket-channel`, update `ticket-channel@cc-ticket-channel`, confirm
-   0.17.1 in `/plugin`, then reconnect `plugin:ticket-channel:watcher` once through `/mcp`.
+   worker instructions of `/mcp` and `serverInfo.version` 0.17.1. It needs no idle window.
+3. **Update the coordinator to plugin 0.17.1.** Its `channel.py` changes only the worker-role files
+   policy text; master's coordinator text is unchanged, so this keeps the plugin in step with the broker
+   rather than changing what master sees. Run `/plugin marketplace update cc-ticket-channel`, update
+   `ticket-channel@cc-ticket-channel`, confirm 0.17.1 in `/plugin`, then reconnect
+   `plugin:ticket-channel:watcher` once through `/mcp`. Channel-mode workers, if any (today master is
+   the only watcher), get the new policy text after the same update and reconnect.
 4. **Restart every Claude adapter while its worker is idle** (`ticket-claude-worker@<actor>`): the
    canary sweep and the completion paths. Old (untagged) canaries older than 10 minutes are still
    swept as before; during the wave an adapter on the old commit sweeps the same way it did.
