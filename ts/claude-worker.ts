@@ -14,7 +14,7 @@
 // CLAUDE_CONFIG_DIR = a worker-owned directory (--claude-home, default <state-dir>/claude-worker-home)
 // whose settings.json the worker writes, so no session loads the user's plugins, hooks or status line.
 // Goal 11 b: every session runs inside the bubblewrap sandbox of ts/claude-sandbox.ts
-// (`bwrap <sandboxArgs> -- claude -p ...` with the allow-listed sessionEnvAllow() environment).
+// (`setpriv --pdeathsig KILL -- bwrap <options> -- claude -p ...`, all from sandboxArgs, with the allow-listed sessionEnvAllow() environment).
 // Before it connects, the worker proves the sandbox with preflight() and exits 5
 // (EXIT_SANDBOX_UNAVAILABLE) when it does not work. Only --no-sandbox or TICKET_CLAUDE_SANDBOX=off run
 // sessions unsandboxed: then every session logs a WARNING, the model-config report carries
@@ -201,11 +201,12 @@ class ClaudeSession extends ClaudeProcess {
   /** stop() was called: results from now on are cancel flushes, never a report that replaces a stub. */
   get stopRequested() { return this.stopping !== undefined; }
 
-  constructor(sessionId: string, command: string, args: string[], cwd: string, env: Record<string, string>) {
+  /** wrapper: the session runs in the sandbox (setpriv, then bwrap), whose root is never TERMed (ProcTree.wrapperRoot). */
+  constructor(sessionId: string, command: string, args: string[], cwd: string, env: Record<string, string>, wrapper: boolean) {
     const tree = new ProcTree(() => report("Some Claude session processes are still present after SIGKILL."), sessionId);
     super(sessionId, command, args, cwd, tree.env(env), report);
     this.tree = tree;
-    tree.attach(this.pid);
+    tree.attach(this.pid, { wrapper });
   }
 
   override stop(graceMs: number): Promise<Exit> {
@@ -263,7 +264,7 @@ export function sessionEnv(env: Record<string, string | undefined>, claudeHome: 
 export type SessionCommand = { command: string; args: string[]; env: Record<string, string> };
 
 /**
- * Sandbox on: `bwrap <sandboxArgs(paths)> -- <claude> <args>` with the allow-listed environment
+ * Sandbox on: `setpriv --pdeathsig KILL -- bwrap <options> -- <claude> <args>` (sandboxArgs(paths) up to `--`) with the allow-listed environment
  * (sessionEnvAllow). Off: claude itself with sessionEnv. sandboxArgs reads the layout again for every
  * session (a new ~/.claude.json backup is masked too) and throws when it cannot protect it.
  */
@@ -629,7 +630,7 @@ export class Worker {
     if (!this.options.sandbox.enabled) {
       report(`WARNING: Claude session ${sessionId} runs WITHOUT the sandbox (${switchName(this.options.sandbox)}): it sees the whole home directory.`);
     }
-    const process = new ClaudeSession(sessionId, spawn.command, spawn.args, this.options.cwd, spawn.env);
+    const process = new ClaudeSession(sessionId, spawn.command, spawn.args, this.options.cwd, spawn.env, this.options.sandbox.enabled);
     process.ignoreStaleFirstResult = resume !== undefined;
     // Per-message events by model, so that the session's remainder never counts them again.
     const reported = new Map<string, Totals>();
