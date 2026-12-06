@@ -7,7 +7,7 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { isIP } from "node:net";
 import { join, sep } from "node:path";
 import { RequestError, SignInLimiter, actorId, digest, isObject, storableText } from "./auth";
-import { Broker, MESSAGE_MAX, RefreshLimited, requiredText, ticketId } from "./core";
+import { Broker, DEPENDS_ON_COLUMN, MESSAGE_MAX, RefreshLimited, requiredText, ticketId, withDependsOn } from "./core";
 import { TICKET_COLUMNS, type Ticket, eventRow, iso, messageRow, ticketRow } from "./db";
 import { usageRow } from "./core";
 import { availability } from "./availability";
@@ -475,7 +475,7 @@ export class Dashboard {
     const status = params.get("status");
     if (status) {
       if (status === "awaiting_ack") q.where.push("status IN ('done','failed') AND NOT acknowledged");
-      else if (["queued", "running", "done", "failed", "cancelled"].includes(status)) q.where.push(`status=${q.p(status)}`);
+      else if (["queued", "blocked", "running", "done", "failed", "cancelled"].includes(status)) q.where.push(`status=${q.p(status)}`);
       else throw new RequestError(400, "Invalid status");
     }
     const worker = params.get("worker");
@@ -489,18 +489,19 @@ export class Dashboard {
     const before = intParam(params, "before_seq", null);
     if (before !== null) q.where.push(`seq < ${q.p(before)}`);
     const rows = await this.sql.unsafe(
-      `SELECT ${TICKET_COLUMNS} FROM tickets ${whereSql(q)} ORDER BY seq DESC LIMIT ${q.p(limit + 1)}`, q.params);
-    const tickets = await withTokens<Ticket>(this.sql, rows.slice(0, limit).map(ticketRow));
+      `SELECT ${TICKET_COLUMNS},${DEPENDS_ON_COLUMN} FROM tickets ${whereSql(q)} ORDER BY seq DESC LIMIT ${q.p(limit + 1)}`, q.params);
+    // Goal 20: a ticket with dependencies carries depends_on (each one's ID and status).
+    const tickets = await withTokens<Ticket>(this.sql, rows.slice(0, limit).map((row: any) => withDependsOn(ticketRow(row), row.depends_on)));
     return { tickets, next_before_seq: rows.length > limit ? tickets[tickets.length - 1].seq : null };
   }
 
   private async ticket(id: string) {
     if (!ticketId.test(id)) throw new RequestError(400, "Expected a short ASCII ticket ID");
-    const [row] = await this.sql.unsafe(`SELECT ${TICKET_COLUMNS} FROM tickets WHERE id=$1`, [id]);
+    const [row] = await this.sql.unsafe(`SELECT ${TICKET_COLUMNS},${DEPENDS_ON_COLUMN} FROM tickets WHERE id=$1`, [id]);
     if (!row) throw new RequestError(404, "Ticket not found");
     const events = await this.sql`SELECT * FROM events WHERE ticket_id=${id} ORDER BY id LIMIT 2000`;
     const messages = await this.sql`SELECT * FROM messages WHERE ticket_id=${id} ORDER BY id LIMIT 2000`;
-    const [ticket] = await withTokens(this.sql, [ticketRow(row)]);
+    const [ticket] = await withTokens(this.sql, [withDependsOn(ticketRow(row), row.depends_on)]);
     return { ticket: { ...ticket, lease: await leaseOf(this.sql, id) }, events: events.map(eventRow), messages: messages.map(messageRow) };
   }
 

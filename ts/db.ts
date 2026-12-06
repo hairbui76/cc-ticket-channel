@@ -356,6 +356,31 @@ ALTER TABLE tickets
   ADD COLUMN continue_note text CHECK (char_length(continue_note) <= 300);
 `,
   },
+  {
+    // Goal 20: ticket dependencies (assign_task depends_on). A ticket with a dependency that is not
+    // done is 'blocked': not claimable, not queued, holding its lease like a queued ticket. Marking
+    // its last dependency done makes it 'queued'; a dependency ending failed or cancelled cancels it.
+    // ticket_dependencies lists each ticket's dependencies (each existed before the ticket, so there
+    // are no cycles). Additive: a rolled-back broker never reads the table and, while no ticket is
+    // blocked, never meets the new status (docs/design/g20-depends.md, rollback).
+    version: 15,
+    sql: `
+DO $$ DECLARE c record; BEGIN
+  FOR c IN SELECT conname FROM pg_constraint
+    WHERE contype = 'c' AND conrelid = 'tickets'::regclass AND pg_get_constraintdef(oid) LIKE '%''queued''%' LOOP
+    EXECUTE format('ALTER TABLE tickets DROP CONSTRAINT %I', c.conname);
+  END LOOP;
+END $$;
+ALTER TABLE tickets ADD CONSTRAINT tickets_status_check
+  CHECK (status IN ('queued','running','done','failed','cancelled','blocked'));
+CREATE TABLE ticket_dependencies (
+  ticket_id text NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+  depends_on text NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+  PRIMARY KEY (ticket_id, depends_on),
+  CHECK (ticket_id <> depends_on));
+CREATE INDEX ticket_dependencies_depends_on ON ticket_dependencies(depends_on);
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */
@@ -409,8 +434,11 @@ export async function migrate(sql: Sql) {
 export const iso = (value: unknown): string | null =>
   value instanceof Date ? value.toISOString() : value == null ? null : new Date(String(value)).toISOString();
 
-/** "cancelled" (migration 11) is terminal and counts as acknowledged; it never has a result. */
-export type Status = "queued" | "running" | "done" | "failed" | "cancelled";
+/**
+ * "cancelled" (migration 11) is terminal and counts as acknowledged; it never has a result.
+ * "blocked" (migration 15) waits for its dependencies (ticket_dependencies) before it is queued.
+ */
+export type Status = "queued" | "running" | "done" | "failed" | "cancelled" | "blocked";
 export type Ticket = {
   seq: number; id: string; worker: string; body: string; status: Status; result: string | null;
   acknowledged: number; created_at: string | null; claimed_at: string | null;

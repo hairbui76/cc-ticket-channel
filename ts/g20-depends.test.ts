@@ -1,0 +1,167 @@
+// Goal 20, ticket dependencies (assign_task depends_on) on the real broker core and a throwaway
+// PostgreSQL database: the release of a blocked ticket happens exactly once when its last
+// dependency is done, even when two dependencies finish at once on two brokers (two write queues,
+// as out-of-process writers); a failed dependency cancels the blocked chain transitively with one
+// note to the coordinator; a lease may overlap its own dependencies' leases but no other one; a
+// blocked ticket cannot be claimed. See docs/design/g20-depends.md.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Auth, provision } from "./auth";
+import { Broker } from "./core";
+import { connect, migrate, type Sql } from "./db";
+import { LEASE_LOCK } from "./leases";
+import { createTestDatabase, dropTestDatabase } from "./testing";
+
+const dir = mkdtempSync(join(tmpdir(), "ticket-g20-"));
+const keys = join(dir, "keys");
+let dbUrl = "";
+let sql: Sql, sql2: Sql;
+let broker: Broker, broker2: Broker;
+const sessions: Record<string, string> = {};
+const A = { actor: "A" };
+let seq = 0;
+const nextId = (label: string) => `${label}-${++seq}`;
+
+const assign = (args: Record<string, unknown>, on = broker) =>
+  on.dispatch(A, "assign_task", { body: "work", force: true, ...args }) as Promise<any>;
+const brokerOf = (worker: string) => (worker === "E" ? broker2 : broker);
+const claim = (worker: string, id: string) =>
+  brokerOf(worker).dispatch({ actor: worker }, "claim_task", { id }, sessions[worker]) as Promise<any>;
+const finish = (worker: string, id: string, status = "done") =>
+  brokerOf(worker).dispatch({ actor: worker }, "finish_task", { id, status, result: "r" }, sessions[worker]) as Promise<any>;
+const status = async (id: string) => (await sql`SELECT status FROM tickets WHERE id=${id}`)[0]?.status;
+const events = (kind: string, ticket: string) =>
+  sql`SELECT data FROM events WHERE kind=${kind} AND ticket_id=${ticket} ORDER BY id`;
+
+async function refused(call: Promise<unknown>): Promise<{ status: number; message: string }> {
+  try { await call; } catch (error: any) { return { status: error.status, message: error.message }; }
+  throw new Error("expected a refusal");
+}
+
+/** Poll a condition (never a fixed sleep) until it holds, or fail after the deadline. */
+async function until(check: () => Promise<boolean>, what: string, deadlineMs = 10_000) {
+  const end = Date.now() + deadlineMs;
+  while (!await check()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await Bun.sleep(10);
+  }
+}
+
+beforeAll(async () => {
+  provision(keys, ["B", "C", "D", "E"], false);
+  dbUrl = await createTestDatabase("g20depends");
+  sql = connect(dbUrl, 10);
+  sql2 = connect(dbUrl, 4);
+  await migrate(sql);
+  const auth = new Auth(keys);
+  broker = new Broker(sql, auth);
+  broker2 = new Broker(sql2, auth);
+  for (const actor of ["B", "C", "D"]) {
+    sessions[actor] = crypto.randomUUID();
+    await broker.pin(actor, sessions[actor], "claude");
+  }
+  // E lives on the second broker: its finish runs in that broker's own write queue.
+  sessions.E = crypto.randomUUID();
+  await broker2.pin("E", sessions.E, "claude");
+});
+afterAll(async () => {
+  await broker?.settle();
+  await broker2?.settle();
+  await sql?.close();
+  await sql2?.close();
+  if (dbUrl) await dropTestDatabase(dbUrl);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("g20 depends_on", () => {
+  test("release: exactly once when the last dependency is done, with two dependencies finishing at once on two brokers", async () => {
+    const [x, y, z] = [nextId("x"), nextId("y"), nextId("z")];
+    await assign({ id: x, worker: "B" });
+    await assign({ id: y, worker: "E" });
+    const blocked = await assign({ id: z, worker: "C", depends_on: [y, x] });
+    expect(blocked.status).toBe("blocked");
+    expect(blocked.depends_on).toEqual([{ id: x, status: "queued" }, { id: y, status: "queued" }]);
+    expect((await claim("B", x)).claimed_now).toBe(true);
+    expect((await claim("E", y)).claimed_now).toBe(true);
+    // Hold the lease lock so both finishes start and wait on it, then let them race.
+    let free!: () => void;
+    const gate = new Promise<void>(resolve => { free = resolve; });
+    const holder = sql.begin(async tx => { await tx`SELECT pg_advisory_xact_lock(${LEASE_LOCK})`; await gate; });
+    await until(async () => (await sql`SELECT count(*)::int AS n FROM tickets WHERE status='running' AND id IN (${x}, ${y})`)[0].n === 2,
+      "both claims");
+    const both = Promise.all([finish("B", x), finish("E", y)]);
+    await until(async () => (await sql`SELECT count(*)::int AS n FROM pg_locks
+        WHERE locktype='advisory' AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`)[0].n === 2,
+      "both finishes to wait on the lease lock");
+    free();
+    await holder;
+    await both;
+    expect(await status(z)).toBe("queued");
+    expect((await events("ticket_released", z)).map((e: any) => e.data.ticket)).toEqual([z]);
+    // A later finish of the same tickets (a retry) releases nothing again.
+    await finish("B", x);
+    expect((await events("ticket_released", z)).length).toBe(1);
+    const listed = (await broker.dispatch(A, "get_task", { id: z })) as any;
+    expect(listed.depends_on).toEqual([{ id: x, status: "done" }, { id: y, status: "done" }]);
+  });
+
+  test("failure: a failed dependency cancels the blocked chain transitively, with one note to the coordinator", async () => {
+    const [a, b, c, d, other] = [nextId("a"), nextId("b"), nextId("c"), nextId("d"), nextId("other")];
+    await assign({ id: a, worker: "B" });
+    await assign({ id: other, worker: "D" });
+    await assign({ id: b, worker: "C", depends_on: [a], paths: ["chain/b.ts"] });
+    await assign({ id: c, worker: "D", depends_on: [b] });
+    await assign({ id: d, worker: "C", depends_on: [other, c] });
+    expect([await status(b), await status(c), await status(d)]).toEqual(["blocked", "blocked", "blocked"]);
+    await claim("B", a);
+    await finish("B", a, "failed");
+    expect([await status(b), await status(c), await status(d), await status(other)]).toEqual(["cancelled", "cancelled", "cancelled", "queued"]);
+    expect((await events("ticket_cancelled", c))[0].data.reason).toBe(`dependency ${a} failed`);
+    expect((await sql`SELECT released_at IS NOT NULL AS r, release_reason FROM ticket_leases WHERE ticket_id=${b}`)[0])
+      .toEqual({ r: true, release_reason: "cancelled" });
+    const notes = await sql`SELECT data FROM events WHERE kind='note' AND ticket_id=${a}`;
+    expect(notes.map((n: any) => ({ ...n.data, message_id: undefined })))
+      .toEqual([{ dependency: a, status: "failed", cancelled: [b, c, d], message_id: undefined }]);
+    const [message] = await sql`SELECT peer, body FROM messages WHERE id=${notes[0].data.message_id}`;
+    expect(message).toEqual({ peer: "A", body: `Dependency ${a} failed: cancelled ${b}, ${c}, ${d}` });
+    // cancel_task on a queued dependency cancels its blocked dependents the same way.
+    const [q, r] = [nextId("q"), nextId("r")];
+    await assign({ id: q, worker: "B" });
+    await assign({ id: r, worker: "C", depends_on: [q] });
+    await broker.dispatch(A, "cancel_task", { id: q, reason: "not needed" });
+    expect(await status(r)).toBe("cancelled");
+    expect((await events("ticket_cancelled", r))[0].data.reason).toBe(`dependency ${q} cancelled`);
+  });
+
+  test("leases: overlapping a transitive dependency's lease is allowed; any other overlap is still 409", async () => {
+    const [base, mid, top, stranger] = [nextId("base"), nextId("mid"), nextId("top"), nextId("stranger")];
+    await assign({ id: base, worker: "B", paths: ["lease/**"] });
+    expect((await assign({ id: mid, worker: "C", depends_on: [base], paths: ["lease/mid.ts"], force: false })).status).toBe("blocked");
+    // A dependency of a dependency counts too, and so does the dependent's own overlap with mid.
+    expect((await assign({ id: top, worker: "D", depends_on: [mid], paths: ["lease/**"], force: false })).status).toBe("blocked");
+    const conflict = await refused(broker.dispatch(A, "assign_task",
+      { id: stranger, worker: "D", body: "work", paths: ["lease/other.ts"] }));
+    expect(conflict.status).toBe(409);
+    expect(await status(stranger)).toBeUndefined();
+    // Reassigning the blocked ticket keeps the exemption (dependencies read from the table) and its status.
+    const moved = (await broker.dispatch(A, "reassign_task", { id: mid, worker: "D", force: false })) as any;
+    expect([moved.worker, moved.status]).toEqual(["D", "blocked"]);
+  });
+
+  test("a blocked ticket cannot be claimed until its dependency is done; unknown dependencies are 404", async () => {
+    const [dep, wait] = [nextId("dep"), nextId("wait")];
+    await assign({ id: dep, worker: "B" });
+    await assign({ id: wait, worker: "C", depends_on: [dep] });
+    expect(await claim("C", wait)).toEqual({ claimed_now: false, status: "blocked", run: null });
+    expect(await status(wait)).toBe("blocked");
+    expect((await refused(broker.dispatch(A, "message_ticket", { ticket_id: wait, body: "hi" }))).status).toBe(409);
+    expect((await refused(assign({ id: nextId("bad"), worker: "C", depends_on: ["nope-404"] }))).status).toBe(404);
+    await claim("B", dep);
+    await finish("B", dep);
+    expect((await claim("C", wait)).claimed_now).toBe(true);
+    // All dependencies already done: queued at once.
+    expect((await assign({ id: nextId("ready"), worker: "C", depends_on: [dep] })).status).toBe("queued");
+  });
+});
