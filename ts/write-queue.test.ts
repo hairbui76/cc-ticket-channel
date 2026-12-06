@@ -69,14 +69,36 @@ function stallRollbacks() {
   });
   return { sql: wrapped as Sql, release: stall.open };
 }
-/** Sample pg_stat_activity until stop(): the most backends of this database holding a transaction id at once, and lock waits seen. */
+/**
+ * Sample until stop(): the most client backends of this database holding a transaction id at once,
+ * and lock waits seen. pg_stat_activity is not an atomic snapshot (it reads backend after backend,
+ * so under load one scan can show a transaction that has already ended next to one that began after
+ * it). So after each scan a snapshot is taken (pg_current_snapshot(), one atomic read of the proc
+ * array), and a scanned transaction id counts only if it is still in progress in that later snapshot
+ * (in xip, or at or above xmax: nothing that high has ended yet): the ones counted were all open at
+ * that one instant. Autovacuum workers (ANALYZE takes a transaction id) and other databases (other
+ * test shards) are not the queue's writers and do not count.
+ */
 function watchWriters() {
   let stop = false, peak = 0, lockWaits = 0;
   const done = (async () => {
     while (!stop) {
-      const [row] = await sql`SELECT count(*) FILTER (WHERE backend_xid IS NOT NULL)::int AS writers,
-        count(*) FILTER (WHERE wait_event_type = 'Lock')::int AS waits
-        FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`;
+      const backends: { xid: string | null; waiting: boolean }[] = await sql`SELECT backend_xid::text AS xid,
+          wait_event_type IS NOT DISTINCT FROM 'Lock' AS waiting
+        FROM pg_stat_activity WHERE datname = current_database() AND backend_type = 'client backend'
+          AND pid <> pg_backend_pid()`;
+      const [{ snap }] = await sql`SELECT pg_current_snapshot()::text AS snap`;
+      const [, xmaxText, xipText] = (snap as string).split(":");
+      const xmax = BigInt(xmaxText!), xip = new Set((xipText ?? "").split(",").filter(Boolean).map(BigInt));
+      // backend_xid is 32 bits; place it in xmax's epoch (it was assigned before xmax, or just after).
+      const full = (xid: string) => {
+        const x = (xmax & ~0xffffffffn) | BigInt(xid);
+        return x > xmax + 0x80000000n ? x - 0x100000000n : x;
+      };
+      const row = {
+        writers: backends.filter(b => b.xid !== null && (xip.has(full(b.xid)) || full(b.xid) >= xmax)).length,
+        waits: backends.filter(b => b.waiting).length,
+      };
       peak = Math.max(peak, row.writers);
       lockWaits += row.waits;
       await Bun.sleep(1);
@@ -852,7 +874,13 @@ describe("the job timeout", () => {
       await until(() => logs.length > 0, "the idle job to time out");
     });
     let ran = false;
-    const waiting = queue.run("waiting", "carol", async tx => { ran = true; await tx`UPDATE wq_rows SET v = v + 1 WHERE id = 1`; return "ran"; });
+    const waiting = queue.run("waiting", "carol", async tx => {
+      ran = true;
+      // When the next job starts, the stuck transaction is already over (an ended one never comes back).
+      const [{ n }] = await tx`SELECT count(*)::int AS n FROM pg_stat_activity WHERE pid = ${stuckPid} AND backend_xid IS NOT NULL`;
+      await tx`UPDATE wq_rows SET v = v + 1 WHERE id = 1`;
+      return n === 0 ? "ran" : `ran while the stuck transaction was open (${n})`;
+    });
     await ready.opened;
     clock.fire();
     await until(() => logs.some(line => line.startsWith("error: write-queue: ERROR")), "the queue to block");
