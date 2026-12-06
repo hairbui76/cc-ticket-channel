@@ -1075,6 +1075,28 @@ worker may use its own auto-memory) with plugin 0.17.1. The rest are test-only c
    to 0.17.0 with one more `/mcp` reconnect. Stale dependency edges that a recreated ticket ID dropped
    stay dropped (they pointed at the earlier ticket of that ID).
 
+## Goal 23 deploy order
+
+Goal 23 is hardening batch 3 and changes **only test code**: `ts/core.test.ts` (the barrier test waits
+on readiness signals instead of 5 s polls, and a batch that ends before its barrier signal fails at
+once), `ts/testing.ts` (the test helper: a test broker binds port 0 and reads its port back, a preset
+port retries when it is taken in the gap, `spawnListening` kills a child that listens on the wrong
+port and bounds the exit drain), `ts/g13-shutlog.test.ts`, `ts/telegram.test.ts` and
+`ts/claude-worker-continue.test.ts` (waits for the sessions' teardown before asserting that none
+leaked). No production module, unit, launcher, plugin file, `deploy/ci/` file, `scripts/` file or
+migration changes. Production runs `fbc9b89` (Goal 22) before it; the schema stays at 17 and the plugin
+at 0.17.1.
+
+1. **Move the base only.** Stage the head of `wip/g23-final` in the production checkout and in each
+   `~/ctc-runtime` if you want them at the newest commit, then `bun install --frozen-lockfile` (the
+   lockfile is unchanged). This is optional: the running code is the same.
+2. **No restart.** The broker, `ticket-claude-worker@<actor>`, `ticket-codex@<actor>` and
+   `ticket-gemini@<actor>` run no changed file, so none needs a restart or an idle window.
+3. **No plugin update** and **no ticket-ci reinstall.** CI takes `ts/testing.ts` and the tests from the
+   commit under test.
+4. **Post-check.** None beyond the CI run of `wip/g23-final`.
+5. **Rollback.** Point the checkouts back at `fbc9b89`. Nothing was restarted, so nothing else to undo.
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every
