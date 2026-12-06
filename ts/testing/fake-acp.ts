@@ -99,6 +99,7 @@ const agyModels = process.env.FAKE_ACP_AGY_MODELS === "1";
 const MODELS = agyModels ? [
   ...["low", "medium", "high", "xhigh"].map(level => ({ modelId: `gemini-4-neon-${level}`, name: `Gemini 4 Neon (${level})` })),
   ...["low", "medium", "high"].map(level => ({ modelId: `claude-opus-5-5-${level}`, name: `Claude Opus 5.5 (${level})` })),
+  ...["low", "medium", "high"].map(level => ({ modelId: `claude-sonnet-5-5-${level}`, name: `Claude Sonnet 5.5 (${level})` })),
 ] : [
   { modelId: "auto", name: "Auto", description: "Let Gemini CLI choose" },
   { modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },

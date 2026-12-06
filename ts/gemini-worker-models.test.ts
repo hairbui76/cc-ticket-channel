@@ -152,6 +152,20 @@ describe("gemini worker", () => {
     expect((await finished("t2")).body.result).toBe("Done t2 with gemini-4-neon-medium");
   }, 30000);
 
+  test("agy with config options (1.5.24): a ticket's run model and effort are selected as the model and thought_level options", async () => {
+    // Its "<model>-<level>" `models` IDs are not session/set_model IDs there: that call would fail and the ticket would
+    // silently run on the operator's model.
+    const { broker, requests, start, finished } = setup();
+    start(30, { program: false, env: { FAKE_ACP_CONFIG_OPTIONS: "1", FAKE_ACP_CONFIG_MODEL: "gemini-4-neon" } });
+    await broker.connected();
+    broker.assign(ACTOR, "cfg-run", "quick", { model: "claude-opus", effort: "high", tier: null, source: "explicit" });
+    expect((await finished("cfg-run")).body.result).toBe("Done cfg-run with claude-opus/high");
+    const session = requests("session/prompt").at(-1)!.params.sessionId;
+    expect(requests("session/set_config_option").filter(r => r.params.sessionId === session)
+      .map(r => [r.params.configId, r.params.value])).toEqual([["model", "claude-opus"], ["thought_level", "high"]]);
+    expect(requests("session/set_model")).toEqual([]);
+  }, 30000);
+
   test("without session/set_model the model applies by restarting the agent with -m", async () => {
     const { broker, requests, start, finished, until } = setup();
     start(30, { env: { FAKE_ACP_NO_SET_MODEL: "1" } });

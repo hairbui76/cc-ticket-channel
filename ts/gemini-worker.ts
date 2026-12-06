@@ -918,9 +918,19 @@ export class GeminiSession {
         if (this.ticketModelSession === sessionId) this.ticketModelSession = undefined;
       }
     };
+    let changed = false;
     try {
       if (configId && this.configModelIds.has(selected)) {
         await conn.request("session/set_config_option", { sessionId, configId, value: selected }, budget);
+      } else if (configId && this.configModelIds.has(run.model)) {
+        // agy 1.5.24: the model and its thinking level are separate config options; its "<model>-<level>" `models`
+        // IDs are not accepted by session/set_model. Same two options as restoreOperatorModel.
+        await conn.request("session/set_config_option", { sessionId, configId, value: run.model }, budget);
+        changed = true;
+        const level = selected === run.model ? null : selected.slice(run.model.length + 1);
+        if (level && this.effortConfigId) {
+          await conn.request("session/set_config_option", { sessionId, configId: this.effortConfigId, value: level }, budget);
+        }
       } else {
         await conn.request("session/set_model", { sessionId, modelId: selected }, budget);
       }
@@ -929,8 +939,9 @@ export class GeminiSession {
       const note = `${this.label} could not select ${selected} (${error instanceof Error ? error.message : "error"}); `
         + "the ticket ran on the session's model";
       log(note);
-      // The agent refused it, so the session's model is unchanged; after a timeout it may still apply: restore.
-      if (error instanceof AcpError) {
+      // The agent refused it, so the session's model is unchanged (unless the model option was set before a refused
+      // level); after a timeout it may still apply: restore.
+      if (error instanceof AcpError && !changed) {
         if (this.ticketModelSession === sessionId) this.ticketModelSession = undefined;
         if (shared) this.clearTicketModelMarker();
         return { note };
