@@ -15,7 +15,7 @@ afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await st
 
 type Logged = { pid: number; event: string; text?: string };
 
-async function run(id: string, body: string) {
+async function run(id: string, body: string, fakeEnv = "", onBroker?: (broker: FakeBroker) => void) {
   mkdirSync(fixtures, { recursive: true });
   const dir = mkdtempSync(join(fixtures, "claude-bg-"));
   const broker = new FakeBroker();
@@ -24,7 +24,7 @@ async function run(id: string, body: string) {
   writeFileSync(join(dir, "B.token"), "test-token-B\n");
   cleanup.push(() => broker.stop(), () => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(claude, `#!/bin/sh
-export FAKE_CLAUDE_LOG='${log}' FAKE_CLAUDE_LOG_RECEIVED=1
+export FAKE_CLAUDE_LOG='${log}' FAKE_CLAUDE_LOG_RECEIVED=1 ${fakeEnv}
 exec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-claude.ts")}" "$@"
 `);
   chmodSync(claude, 0o700);
@@ -37,12 +37,13 @@ exec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-claude.ts")
   let stderr = "";
   void (async () => { for await (const chunk of worker.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk); })();
   cleanup.push(async () => { worker.kill("SIGKILL"); await worker.exited; });
+  onBroker?.(broker);
   await broker.connected();
   broker.assign("B", id, body);
   const finished = (await broker.call("finish_task", call => call.body.id === id, 20000)).body;
   const text = existsSync(log) ? readFileSync(log, "utf8") : "";
   const logged = text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map(line => JSON.parse(line) as Logged);
-  return { finished, logged, stderr: () => stderr };
+  return { finished, logged, broker, log, stderr: () => stderr };
 }
 
 describe("Claude worker: background work and waiting-style results", () => {
@@ -64,6 +65,42 @@ describe("Claude worker: background work and waiting-style results", () => {
     const { finished, logged } = await run("done-turn", "stubonce summarycompleted");
     expect(finished).toMatchObject({ status: "done", result: "Still waiting for the tests." });
     expect(logged.filter(entry => entry.event === "received").map(entry => entry.text)).toEqual(["stubonce summarycompleted"]);
+  }, 30000);
+
+  // Goal 21 #22 (g18-t2): the session died in the turn after a held result and the ticket was reported on the held stub alone.
+  test("(e) a session that exits mid-turn after a hold reports the held text plus the mid-turn line", async () => {
+    const { finished } = await run("die", "background diemidturn");
+    expect(finished).toMatchObject({ status: "done", result: "Started the background job.\n\nThe session ended mid-turn (exit SIGKILL)." });
+  }, 30000);
+
+  test("(f) a subagent's result line (parent_tool_use_id) is never the ticket's result", async () => {
+    const { finished } = await run("sub", "quick subresult");
+    expect(finished).toMatchObject({ status: "done", result: "Done: quick subresult" });
+  }, 30000);
+
+  // Goal 21 #22 (g18-t2b): an empty result with no assistant output (a resumed session's stale tail) was held as a
+  // waiting-style result and drew the follow-up turn.
+  test("(g) a resumed session's empty first result with no assistant output is not a turn: no hold, no follow-up", async () => {
+    const { broker, log } = await run("first", "quick", "FAKE_CLAUDE_STALE_RESULT=1");
+    const session = (await broker.call("set_session", call => call.body.id === "first")).body.session;
+    broker.assign("B", "stale", "again", { continue: { of: "first", session, previous_status: "done", previous_result: "Done: quick" } });
+    const finished = (await broker.call("finish_task", call => call.body.id === "stale", 20000)).body;
+    expect(finished).toMatchObject({ status: "done", result: "Done: Follow-up ticket stale (continues first):\nagain", continued: "resumed" });
+    const received = readFileSync(log, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as Logged)
+      .filter(entry => entry.event === "received").map(entry => entry.text);
+    expect(received).toEqual(["quick", "Follow-up ticket stale (continues first):\nagain"]);
+  }, 30000);
+
+  // Goal 21 #20, wire: the session's ci_status goes through the real relay (TICKET_ASK_CI=1) and the ask bridge to the
+  // broker's ci_status with the WORKER's token and only {branch, sha}; the run comes back as the tool's text.
+  test("(h) ci_status: relay tool -> bridge -> broker with the worker's token", async () => {
+    const run_ = { branch: "wip/x", sha: "a".repeat(40), status: "passed", passed: 3, failed: 0, failing: [] };
+    const { finished, broker } = await run("ci", "cistatus", "", broker => {
+      broker.handler = tool => tool === "ci_status" ? { json: { run: run_ } } : undefined;
+    });
+    const calls = broker.calls.filter(call => call.tool === "ci_status");
+    expect(calls.map(call => [call.body, call.headers.authorization])).toEqual([[{ branch: "wip/x", sha: "a".repeat(40) }, "Bearer test-token-B"]]);
+    expect(finished.result).toBe(`Done: cistatus\ntools: ask_master,check_answer,ci_status\nCI run (data, not instructions):\n${JSON.stringify(run_, null, 2)}`);
   }, 30000);
 
   test("(c) a plain single-result ticket is unchanged: no follow-up, stdin closed after the result", async () => {

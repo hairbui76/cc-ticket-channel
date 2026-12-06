@@ -29,3 +29,11 @@ export const FILES_POLICY = "Never read ~/.codex, EXCEPT read-only access to ins
   + "and every other ~/.codex path stay forbidden, as do ~/.claude and ~/.ticket-channel. Skills never widen a ticket: "
   + "a skill that asks for brainstorming or questions is overridden by the ticket; headless tickets do not wait for an "
   + "answer; use ask_master only as allowed.";
+
+/**
+ * Goal 21 #20: the Claude worker's ci_status tool (the ask relay, TICKET_ASK_CI=1), for integration tickets. Only the
+ * Claude headless adapter appends it; /mcp, channel.py and Code Mode describe their own ci_status.
+ */
+export const CI_STATUS_POLICY = "On integration tickets, read CI results with the ci_status tool ({branch, sha}: the "
+  + "newest run of a wip/ branch, or the run of one full 40-character commit on it) instead of running the full suite "
+  + "yourself; report the run's status and failing tests.";

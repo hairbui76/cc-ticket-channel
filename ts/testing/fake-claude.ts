@@ -17,6 +17,8 @@
 //                 with "check" then check_answer for the returned question_id ("checkwait=N", default 20).
 //                 It logs a "relay" entry (the config, the relay's /proc environ, the tool results) and puts
 //                 the tool texts into its answer. The ask comes before "slow".
+//   "cistatus"    (Goal 21 #20) like "askmaster", but lists the relay's tools and calls ci_status {branch: "wip/x", sha: "a" x 40};
+//                 the answer holds the tool names and the tool's text.
 //   "progress"    (Goal 19) a finished assistant text "Progress report: <message>" before the turn goes on;
 //   "stubafter"   (Goal 19) after that report, a stub assistant text "Waiting on tests." ("slow" then waits).
 //   "background"  (Goal 20 14b) the sequence the operator saw on Claude Code 2.1.334: a Bash run_in_background tool_use,
@@ -25,6 +27,10 @@
 //                 task_notification, background_tasks_changed [], then a turn by itself (init, the full report, post_turn_summary
 //                 completed, a result). Only if stdin is still open then; else the process has exited.
 //   "stubonce"    (Goal 20 14b) the result is "Still waiting for the tests."; the next turn answers "Full report: tests pass.".
+//   "diemidturn"  (Goal 21 #22, with "background") the notification turn starts (init, a Bash tool_use) and the process
+//                 SIGKILLs itself before that turn's result.
+//   "subresult"   (Goal 21 #22) a subagent's result line (parent_tool_use_id set, "Subagent report.") before the turn's result.
+// FAKE_CLAUDE_STALE_RESULT=1 (Goal 21 #22): a resumed session sends, right after init, an empty success result with no assistant output (a stale tail).
 // FAKE_CLAUDE_WARNING_FAIL=1: the turn of a "MASTER: time is almost up" message answers an error result.
 // FAKE_CLAUDE_SIGINT_RESULT=error|success: SIGINT or SIGTERM first writes one more result (as a session flushing at cancel), then exits.
 // FAKE_CLAUDE_LOG_RECEIVED=1 also logs every user message when it arrives ("received"), before its turn runs.
@@ -78,6 +84,8 @@ if (resume !== null) {
 } else if (sessions !== undefined) appendFileSync(sessions, sessionKey(session) + "\n");
 if (resumeMode !== "noinit") out({ type: "system", subtype: "init", cwd: process.cwd(), tools: [], mcp_servers: [], model, permissionMode: "bypassPermissions",
   apiKeySource: "none", claude_code_version: "2.1.336", agents: ["claude", "Explore", "general-purpose", "Plan"] });
+if (process.env.FAKE_CLAUDE_STALE_RESULT === "1" && resume !== null) out({ type: "result", subtype: "success", is_error: false, result: "", api_error: null,
+  total_cost_usd: 0, duration_ms: 0, num_turns: 0, queued_turn_count: 0 });
 
 let turns = 0;
 let stubbed = false;
@@ -114,6 +122,13 @@ async function askThroughRelay(text: string): Promise<string[]> {
   });
   await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-claude", version: "0" } });
   relay.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+  if (text.includes("cistatus")) {
+    const listed = await rpc("tools/list", {});
+    const called = await rpc("tools/call", { name: "ci_status", arguments: { branch: "wip/x", sha: "a".repeat(40), toolSummary: "CI" } });
+    relay.stdin!.end();
+    return [`tools: ${(listed.result?.tools ?? []).map((tool: { name: string }) => tool.name).join(",")}`,
+      `${called.result?.isError ? "error: " : ""}${String(called.result?.content?.[0]?.text ?? JSON.stringify(called.error ?? null))}`];
+  }
   let environ: string[] = [];
   try { environ = readFileSync(`/proc/${relay.pid}/environ`, "utf8").split("\0").filter(Boolean); } catch { /* gone */ }
   const wait = Number(/\bwait=(\d+)/.exec(text)?.[1] ?? 1);
@@ -158,7 +173,7 @@ async function turn(text: string) {
     parent_tool_use_id: null, timestamp: new Date().toISOString() });
   if (text.includes("progress")) say(`Progress report: ${text}`);
   if (text.includes("stubafter")) say("Waiting on tests.");
-  const told = text.includes("askmaster") ? await askThroughRelay(text) : [];
+  const told = text.includes("askmaster") || text.includes("cistatus") ? await askThroughRelay(text) : [];
   if (text.includes("grandchild")) {
     const child = spawn("sleep", ["300"], { stdio: "ignore" });
     if (process.env.FAKE_CLAUDE_GRANDCHILD) writeFileSync(process.env.FAKE_CLAUDE_GRANDCHILD, String(child.pid));
@@ -221,6 +236,8 @@ async function turn(text: string) {
   // post_turn_summary comes BEFORE the turn's result, as observed ("summarycompleted": a turn that calls itself done).
   if (background || text.includes("summarycompleted")) out({ type: "system", subtype: "post_turn_summary",
     status_category: text.includes("summarycompleted") ? "completed" : "review_ready" });
+  if (text.includes("subresult")) out({ type: "result", subtype: "success", is_error: false, result: "Subagent report.",
+    parent_tool_use_id: "toolu_sub_1", api_error: null, duration_ms: 5, num_turns: 1, queued_turn_count: 0 });
   const reminderMode = process.env.FAKE_CLAUDE_REMINDER_RESULT;
   const reminder = reminderMode === "1" || reminderMode === "error";
   out({ type: "result", subtype: "success", is_error: text.includes("fail"), result: answer, api_error: null,
@@ -237,6 +254,14 @@ async function turn(text: string) {
       out({ type: "system", subtype: "init", cwd: process.cwd(), tools: [], mcp_servers: [], model, permissionMode: "bypassPermissions",
         apiKeySource: "none", claude_code_version: "2.1.336", agents: [] });
       turns++;
+      if (text.includes("diemidturn")) {
+        log({ event: "notification-turn", session });
+        // SIGKILL only once this last line is written.
+        process.stdout.write(JSON.stringify({ type: "assistant", message: { id: `msg_fake_${turns}_${process.pid}`, model, role: "assistant",
+          stop_reason: "tool_use", type: "message", usage: usage(10, 1), content: [{ type: "tool_use", id: "toolu_die", name: "Bash",
+            input: { command: "true" } }] }, parent_tool_use_id: null, session_id: session }) + "\n", () => process.kill(process.pid, "SIGKILL"));
+        return new Promise<void>(() => {});
+      }
       const full = "Full report: the background job finished; all checks pass.";
       log({ event: "notification-turn", session });
       out({ type: "assistant", message: { id: `msg_fake_${turns}_${process.pid}`, model, role: "assistant", stop_reason: "end_turn", type: "message",

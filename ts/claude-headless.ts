@@ -31,7 +31,7 @@ import { isObject } from "./auth";
 import { cleanMessage } from "./codex-usage";
 import { DEFAULT_QUOTA_TTL_MINUTES, RATE_LIMIT_CLEARS_MS, type ReportedWindow } from "./gemini-usage";
 import { type TokenEvent, tokenCount } from "./token-queue";
-import { FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
+import { CI_STATUS_POLICY, FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
 
 // ---------- models (the same catalog and aliases channel.py reports for Claude Code 2.1.336) ----------
 
@@ -130,7 +130,9 @@ export function headlessArgs(spec: SessionSpec): string[] {
     ...(spec.model ? ["--model", spec.model] : []), ...(spec.effort ? ["--effort", spec.effort] : []),
     "--dangerously-skip-permissions", "--agents", agentsJson(),
     // Pass the worker policies as one argv value. spawn() takes argv without a shell.
-    "--append-system-prompt", `${TICKET_INPUT_POLICY} ${TEST_BUDGET_POLICY} ${SELF_REVIEW_POLICY} ${FILES_POLICY}`,
+    "--append-system-prompt", `${TICKET_INPUT_POLICY} ${TEST_BUDGET_POLICY} ${SELF_REVIEW_POLICY} ${FILES_POLICY}`
+      // ci_status comes with the ask relay (Goal 21 #20): only a session that has it is told about it.
+      + (spec.mcpConfig ? ` ${CI_STATUS_POLICY}` : ""),
     // Only MCP servers the launcher names: the user's own (the ticket-channel watcher among them)
     // must not start inside a worker's session. --mcp-config takes several values: a flag must follow it.
     ...(spec.mcpConfig ? ["--mcp-config", spec.mcpConfig] : []),
@@ -598,6 +600,16 @@ export class ClaudeProcess {
   sent?: string[];
   private inputOpen = true;
   private done = false;
+  /** Goal 21 #22: a top-level assistant line (not "<synthetic>") arrived since the last counted result. */
+  private turnOutput = false;
+  /**
+   * Goal 21 #22: set for a resumed session (--resume): an empty success result with no assistant output before its first
+   * counted result is the resumed session's stale tail, not an answer, and is ignored. Never set for a fresh session,
+   * where dropping a result could leave the ticket waiting for the hard timeout.
+   */
+  ignoreStaleFirstResult = false;
+  /** Goal 21 #22: endInput() was called (by the worker: a final or error result), not a crash or a broken pipe. */
+  inputEnded = false;
   onLine?: (line: Record<string, unknown>) => void;
   onResult?: (result: TurnResult, line: Record<string, unknown>) => void;
 
@@ -623,8 +635,23 @@ export class ClaudeProcess {
       if (line.type === "assistant") {
         const text = assistantReport(line);
         if (text !== null) this.lastReport = text;
+        if ((line.parent_tool_use_id === null || line.parent_tool_use_id === undefined)
+            && !(isObject(line.message) && line.message.model === "<synthetic>")) this.turnOutput = true;
       }
       if (line.type === "result") {
+        // Goal 21 #22: only the main session's results are turns. A subagent's result line (parent_tool_use_id set) is
+        // never the ticket's result, and in a resumed session an empty success result with no assistant output before
+        // its first counted result (the stale tail, not an answer to anything sent) is not a turn either. Both are logged.
+        if (line.parent_tool_use_id !== null && line.parent_tool_use_id !== undefined) {
+          this.log("Ignored a result line from a subagent (parent_tool_use_id set).");
+          return;
+        }
+        if (this.ignoreStaleFirstResult && this.results.length === 0 && line.is_error !== true && !this.turnOutput
+            && (typeof line.result !== "string" || line.result.trim() === "")) {
+          this.log("Ignored an empty result with no assistant output since the previous result (a stale turn).");
+          return;
+        }
+        this.turnOutput = false;
         const result: TurnResult = { text: typeof line.result === "string" ? line.result : "",
           isError: line.is_error === true, apiError: typeof line.api_error === "string" ? line.api_error : null,
           costUsd: typeof line.total_cost_usd === "number" && Number.isFinite(line.total_cost_usd) ? line.total_cost_usd : null,
@@ -655,6 +682,7 @@ export class ClaudeProcess {
 
   /** No more input: the session finishes its queued turns and exits. */
   endInput() {
+    this.inputEnded = true;
     if (!this.inputOpen) return;
     this.inputOpen = false;
     this.child.stdin!.end();

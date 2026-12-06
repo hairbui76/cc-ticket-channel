@@ -57,6 +57,7 @@ import { TokenQueue, tokenModel } from "./token-queue";
 import { CONTAINMENT_USAGE, type ContainmentSwitch, containmentEnabled, containmentOptions, containmentWarning, DEFAULT_BWRAP,
   describeContainment, EXIT_SANDBOX_UNAVAILABLE, preflightContainment } from "./session-pidns";
 import { basename } from "node:path";
+import { sanitizeResultText } from "./result-text";
 
 type Json = Record<string, unknown>;
 
@@ -149,6 +150,8 @@ const INSTRUCTIONS = "This is a ticket from the broker; you run unattended in th
   + "scoped to the ticket. If you are blocked or need clarification, start your final answer with BLOCKED: and "
   + "explain why. Report your changes and how you verified them in your final answer. Messages from the "
   + "authenticated human operator or the coordinator may follow as later prompts about this ticket. "
+  + "You cannot wait for background tool calls here: do not start a background command or task and wait for it; run long "
+  + "commands (clones, builds, tests) in the foreground. "
   + TEST_BUDGET_POLICY + "\n\n" + SELF_REVIEW_POLICY + " " + FILES_POLICY;
 
 // ---- Goal 15 continue_of: what claim_task's run.continue says about the ticket this one continues ----
@@ -209,11 +212,6 @@ const CLOSE_SESSION_RESET = 4000;
 const PINNED = "pinned to another session";
 export const EXIT_SESSION_RESET = 3;
 export const EXIT_PINNED_ELSEWHERE = 4;
-
-/** Same as ts/codex-worker.ts sanitizeResultText (copied): storable text is unchanged; lone surrogates become U+FFFD, then NULs go. */
-function sanitizeResultText(text: string): string {
-  return text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD").replaceAll("\0", "");
-}
 
 const report = (message: string) => console.error(`[ticket-gemini] ${message}`);
 
@@ -492,10 +490,20 @@ export function allowOption(options: unknown): string | undefined {
   return (valid.find(o => o.kind === "allow_always") ?? valid.find(o => o.kind === "allow_once"))?.optionId as string | undefined;
 }
 
+/**
+ * The thought_level option's id in a session/set_config_option reply (absent from a reply with config options: the
+ * model has none); without config options in the reply, the id known before.
+ */
+function levelOptionId(reply: unknown, known: string | undefined): string | undefined {
+  if (!isObject(reply) || !Array.isArray(reply.configOptions)) return known;
+  const option = reply.configOptions.find(o => isObject(o) && o.type === "select" && o.category === "thought_level" && typeof o.id === "string");
+  return isObject(option) ? option.id as string : undefined;
+}
+
 /** session/update kinds of ACP protocol 1; others are logged once and ignored. */
 const KNOWN_UPDATES = new Set(["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update",
   "plan", "available_commands_update", "current_mode_update", "config_option_update", "session_info_update", "usage_update"]);
-const MODEL_EFFORT_LEVELS = ["low", "medium", "high"];
+const MODEL_EFFORT_LEVELS = ["low", "medium", "high", "xhigh"];
 /** session/update kinds that are the agent's work on the running prompt: the agent took the prompt. */
 const TURN_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
 
@@ -715,7 +723,6 @@ export class GeminiSession {
     this.loadSupported = capabilities.loadSession === true;
     const saved = !this.options.reuseSession || this.freshSession ? undefined : readSessionId(this.options.sessionFile);
     if (this.freshSession) this.log(`Starting a new ${this.label} session for the chosen model`);
-    this.freshSession = false;
     let response: Json | undefined;
     if (saved && !this.loadSupported) this.log(`${this.label} has no session/load: starting a new session instead of ${saved}`);
     if (saved && this.loadSupported) {
@@ -734,6 +741,8 @@ export class GeminiSession {
         throw new Error("session/new returned no valid sessionId");
       }
       this.sessionId = response.sessionId;
+      // Only now: a launch that fails before its session exists must not load the saved (wrong-model) session next.
+      this.freshSession = false;
       if (this.options.reuseSession) {
         writeSessionId(this.options.sessionFile, this.sessionId);
         this.clearTicketModelMarker();
@@ -743,12 +752,17 @@ export class GeminiSession {
     const before = this.modelsKnown ? this.snapshot() : "";
     this.takeModels(response, false);
     // A restarted child starts on the agent's default: put the operator's choice back.
+    let restored: boolean;
     if (this.modelSource === "config") {
-      await this.applyConfig(this.desired, this.desiredEffort, this.sessionId, this.ticketModelUsed, false).catch(error =>
-        this.log(`Could not restore the model settings: ${error instanceof Error ? error.message : "error"}`));
+      restored = await this.applyConfig(this.desired, this.desiredEffort, this.sessionId, this.ticketModelUsed, false).then(() => true, error => {
+        this.log(`Could not restore the model settings: ${error instanceof Error ? error.message : "error"}`);
+        return false;
+      });
     } else {
-      await this.restoreModel(this.sessionId);
+      restored = await this.restoreModel(this.sessionId);
     }
+    // A child that crashed during a ticket left the marker; the loaded session now has the operator's model again.
+    if (restored && this.ticketModelUsed) this.clearTicketModelMarker();
     this.modelsChanged(before);
   }
 
@@ -926,10 +940,12 @@ export class GeminiSession {
       } else if (configId && this.configModelIds.has(run.model)) {
         // agy 1.5.24: the model and its thinking level are separate config options; its "<model>-<level>" `models`
         // IDs are not accepted by session/set_model. Same two options as restoreOperatorModel.
-        await conn.request("session/set_config_option", { sessionId, configId, value: run.model }, budget);
+        const reply = await conn.request<Json>("session/set_config_option", { sessionId, configId, value: run.model }, budget);
         changed = true;
-        if (level && this.effortConfigId) {
-          await conn.request("session/set_config_option", { sessionId, configId: this.effortConfigId, value: level }, budget);
+        // The new model's level option, from the reply (the old model's may differ or not exist).
+        const levelId = levelOptionId(reply, this.effortConfigId);
+        if (level && levelId) {
+          await conn.request("session/set_config_option", { sessionId, configId: levelId, value: level }, budget);
         } else if (level) {
           const note = `${this.label} has no thinking-level option; the ticket ran on ${run.model} at its default level`;
           log(note);
@@ -971,10 +987,11 @@ export class GeminiSession {
     const base = this.desired ?? this.cliDefault;
     const model = this.configModelIds.has(target) ? target : base && this.configModelIds.has(base) ? base : null;
     if (this.modelConfigId && model) {
-      await conn.request("session/set_config_option", { sessionId, configId: this.modelConfigId, value: model }, timeout);
+      const reply = await conn.request<Json>("session/set_config_option", { sessionId, configId: this.modelConfigId, value: model }, timeout);
       const effort = this.desiredEffort ?? this.cliDefaultEffort;
-      if (this.effortConfigId && effort && this.effortsOf(model).includes(effort)) {
-        await conn.request("session/set_config_option", { sessionId, configId: this.effortConfigId, value: effort }, timeout);
+      const levelId = levelOptionId(reply, this.effortConfigId);
+      if (levelId && effort && this.effortsOf(model).includes(effort)) {
+        await conn.request("session/set_config_option", { sessionId, configId: levelId, value: effort }, timeout);
       }
     } else {
       await conn.request("session/set_model", { sessionId, modelId: target }, timeout);
@@ -1077,7 +1094,9 @@ export class GeminiSession {
   }
 
   private variantLevels(model: string | null): string[] {
-    if (!model || familyOf(model) === "gemini") return [];
+    // Gemini models group only on agy's older flat `models` list ("gemini-4-neon-xhigh"); with config options their
+    // level is the thought_level option and the model option takes the base ID.
+    if (!model || (familyOf(model) === "gemini" && this.configModelIds.size)) return [];
     const levels = MODEL_EFFORT_LEVELS.filter(level => this.hasModelId(`${model}-${level}`));
     return levels.length > 1 ? levels : [];
   }
@@ -1087,7 +1106,7 @@ export class GeminiSession {
   }
 
   private modelChoice(id: string | null): ModelReport["current"] {
-    const match = id?.match(/^(.+)-(low|medium|high)$/);
+    const match = id?.match(/^(.+)-(low|medium|high|xhigh)$/);
     if (match && this.variantLevels(match[1]).includes(match[2])) return { model: match[1], effort: match[2] };
     return { model: id, effort: null };
   }
@@ -1104,7 +1123,7 @@ export class GeminiSession {
       const { model, effort } = this.modelChoice(entry.modelId);
       if (!model || !effort) grouped.set(entry.modelId, entry);
       else if (!grouped.has(model)) {
-        const name = entry.name === entry.modelId ? model : entry.name.replace(/\s*\((low|medium|high)\)$/i, "");
+        const name = entry.name === entry.modelId ? model : entry.name.replace(/\s*\((low|medium|high|xhigh)\)$/i, "");
         grouped.set(model, { modelId: model, name: name || model });
       }
     }
@@ -1409,13 +1428,19 @@ export class GeminiSession {
     this.takeCurrentModel(model);
   }
 
-  private async restoreModel(sessionId: string) {
-    if (!this.setModelSupported || (!this.desired && !this.desiredEffort && !this.ticketModelUsed)) return;
+  /** False when the model could not be applied (or there is nothing known to apply after a ticket's model). */
+  private async restoreModel(sessionId: string): Promise<boolean> {
+    if (!this.setModelSupported) return !this.ticketModelUsed;
+    if (!this.desired && !this.desiredEffort && !this.ticketModelUsed) return true;
     const target = this.targetModelId(this.desired, this.desiredEffort);
-    if (target && (this.modelSource === "command" || this.ticketModelUsed || !this.isCurrentModelId(target))) {
-      await this.applyModel(target, sessionId).catch(error =>
-        this.log(`Could not apply model ${target} to session ${sessionId}: ${error instanceof Error ? error.message : "error"}`));
+    if (!target) return !this.ticketModelUsed;
+    if (this.modelSource === "command" || this.ticketModelUsed || !this.isCurrentModelId(target)) {
+      return await this.applyModel(target, sessionId).then(() => true, error => {
+        this.log(`Could not apply model ${target} to session ${sessionId}: ${error instanceof Error ? error.message : "error"}`);
+        return false;
+      });
     }
+    return true;
   }
 
   /** End the current child; the supervisor starts a new one at once. */
@@ -1981,7 +2006,8 @@ export class Worker {
               if (shared) this.sharedTicketModel = new Promise<void>(resolve => { releaseTicketModel = resolve; });
               const selection = await this.session.applyTicketModel(ticketSessionId, run, message => report(redactLine(`Ticket ${id}: ${message}`)),
                 job.deadline - Date.now());
-              job.ticketModel = selection.model;
+              // An agent-given ID, checked like any token-record model label.
+              job.ticketModel = selection.model === undefined ? undefined : tokenModel(selection.model, null) ?? undefined;
               job.modelNote = selection.note && redactLine(selection.note);
               restoreTicketModel = selection.release;
               // Nothing to restore: a waiting operator model change need not wait for the ticket's end.
@@ -2517,7 +2543,7 @@ function config(): Options | undefined {
     "usage-heartbeat": { type: "string", default: "900" },
     "cancel-grace": { type: "string", default: "30" },
     "restart-max": { type: "string", default: "60" },
-    timeout: { type: "string", default: "1800" }, help: { type: "boolean" },
+    timeout: { type: "string", default: "2700" }, help: { type: "boolean" },
     bwrap: { type: "string", default: DEFAULT_BWRAP },
     ...containmentOptions,
   } });

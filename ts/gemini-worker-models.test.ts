@@ -152,6 +152,25 @@ describe("gemini worker", () => {
     expect((await finished("t2")).body.result).toBe("Done t2 with gemini-4-neon-medium");
   }, 30000);
 
+  test("agy's flat model list: one base model per family with its efforts (xhigh too); a choice selects the combined ID", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    start(30, { program: false, env: { FAKE_ACP_AGY_MODELS: "1" } });
+    await broker.connected();
+    await until(() => broker.modelConfigs.length >= 1, "the model report");
+    expect(broker.modelConfigs[0].body).toMatchObject({
+      current: { model: "gemini-4-neon", effort: "medium" },
+      models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon", efforts: ["low", "medium", "high", "xhigh"] },
+        { id: "claude-opus-5-5", label: "Claude Opus 5.5", efforts: ["low", "medium", "high"] },
+        { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", efforts: ["low", "medium", "high"] }],
+    });
+    broker.push({ kind: "model_config", model: "gemini-4-neon", effort: "xhigh", request_id: "neon-xh" });
+    await until(() => broker.modelConfigs.some(m => m.body.applied_request_id === "neon-xh"), "applied");
+    expect(broker.modelConfigs.find(m => m.body.applied_request_id === "neon-xh")!.body.current).toEqual({ model: "gemini-4-neon", effort: "xhigh" });
+    expect(requests("session/set_model").map(r => r.params.modelId)).toContain("gemini-4-neon-xhigh");
+    broker.assign(ACTOR, "nx1", "quick");
+    expect((await finished("nx1")).body.result).toBe("Done nx1 with gemini-4-neon-xhigh");
+  }, 30000);
+
   test("agy with config options (1.5.24): a ticket's run model and effort are selected as the model and thought_level options", async () => {
     // Its "<model>-<level>" `models` IDs are not session/set_model IDs there: that call would fail and the ticket would
     // silently run on the operator's model.
