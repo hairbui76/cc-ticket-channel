@@ -179,9 +179,10 @@ describe.skipIf(!stagingReady)("the Claude staging check", () => {
    */
   function stagingRun(script: string) {
     const home = mkdtempSync(join(stagingRoot, ".tsb-"));
-    // The longest ask_master socket (a session's: 16 hex digits) must leave 12 bytes spare: a deeper checkout still fits.
+    // The longest ask_master socket of the run (a session's: 16 hex digits) must fit sun_path's 107 bytes; a deeper
+    // checkout fails this test here, with the path, instead of somewhere in the staging run.
     const socket = join(home, "staging-check.XXXXXX", "state", "ask", "x".repeat(16), "s");
-    if (Buffer.byteLength(socket) + 12 > 107) { rmSync(home, { recursive: true, force: true }); throw new Error(`the checkout path is too deep for the staging fixture: ${socket} is near the 107-byte socket path limit`); }
+    if (Buffer.byteLength(socket) > 107) { rmSync(home, { recursive: true, force: true }); throw new Error(`the checkout is too deep for the staging fixture: the socket path ${socket} exceeds 107 bytes`); }
     try {
       const path = (process.env.PATH ?? "").split(":").filter(dir => dir && !dir.startsWith("/tmp/")).join(":");
       const run = Bun.spawnSync(["bash", script, "claude", "--fake"], {

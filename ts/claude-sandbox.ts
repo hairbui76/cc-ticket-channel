@@ -639,10 +639,13 @@ for spec; do
     proc)
       # p is "<pid>:<start time>": a sandbox process can have the worker's pid number (a worker that is
       # itself pid 1-3 in its own namespace), never its start time (field 22 of stat; sandbox processes
-      # start later). A pid that exists but whose stat cannot be read fails too.
+      # start later). A pid that exists but whose start time cannot be read as digits fails too.
       pid=\${p%%:*}; start=\${p#*:}
       st=$(awk '{ sub(/^.*\\) /, ""); print $20 }' "/proc/$pid/stat" 2>/dev/null)
-      if [ "$st" = "$start" ] || { [ -z "$st" ] && [ -e "/proc/$pid" ]; }; then failed="$failed $i"; fi ;;
+      case $st in
+        "$start"|*[!0-9]*) failed="$failed $i" ;;
+        "") [ ! -e "/proc/$pid" ] || failed="$failed $i" ;;
+      esac ;;
     connect)
       "$SANDBOX_PROBE_BUN" -e 'const s = require("node:net").createConnection(process.argv.at(-1)); s.on("connect", () => process.exit(0)); s.on("error", () => process.exit(1)); setTimeout(() => process.exit(1), 5000)' "$p" >/dev/null 2>&1 \\
         || failed="$failed $i" ;;

@@ -112,35 +112,42 @@ test("the TEST_FULL_SUMMARY line wins over the table; the table is the fallback"
 test("a failed run's log keeps each failing test's first error block from the shard output, bounded and redacted", () => {
   const dir = mkdtempSync(join(tmpdir(), "ci-blocks-"));
   try {
-    // Real bun test output: a passing test, one failing after 100 lines of noise with a 100-line diff, one with a 10 KB line.
+    // Real bun test output: a passing test, one failing after 100 lines of noise with a 100-line diff, and one
+    // whose 11 KB message repeats a database password with spaces in it (any cut of that line could split it).
     writeFileSync(join(dir, "f.test.ts"), `import { expect, test } from "bun:test";
 test("fine", () => {});
 test("logs", () => { console.log("error: a passing test's log line"); });
-test("noisy", () => { for (let i = 0; i < 100; i++) console.log("noise " + i); expect(["tok_9f8e7d6c5b4a", ...Array.from({ length: 100 }, (_, i) => i)]).toEqual([]); });
-test("wide", () => { throw new Error("tok_9f8e7d6c5b4a " + "w".repeat(10000)); });
+test("noisy", () => { for (let i = 0; i < 100; i++) console.log("noise " + i); expect(["tok_9f8e7d6c5b4a", "p ss w0rd!", ...Array.from({ length: 100 }, (_, i) => i)]).toEqual([]); });
+test("wide", () => { throw new Error("short line\\n" + "p ss w0rd! ".repeat(1000)); });
 `);
     const run = spawnSync(process.execPath, ["test", "./f.test.ts"], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH } });
-    const blocks = firstErrorBlocks(run.stdout + run.stderr);
+    const blocks = firstErrorBlocks(run.stdout + run.stderr, "s1");
     expect(blocks.map(block => block.name)).toEqual(["noisy", "wide"]);
     const secrets = new Set<string>();
     addSecret("tok_9f8e7d6c5b4a", secrets);
-    for (const { block } of blocks) {
+    addSecret("postgres://ci:p%20ss%20w0rd!@db.internal:5432/ticket_test", secrets);
+    const logged = blocks.map(({ printed }) => {
       const kept: string[] = [];
       const out = new LineRedactor(line => kept.push(line), secrets);
-      out.write(block.join("\n"));
+      out.write(printed.join("\n") + "\n");
       out.end();
-      expect(kept.length).toBeLessThanOrEqual(41);
-      expect(Buffer.byteLength(kept.join("\n"))).toBeLessThanOrEqual(4096 + 20);
-      expect(kept.join("\n")).not.toContain("tok_9f8e7d6c5b4a");
-    }
-    // The block starts at the error (bun's code frame), not at the test's own output; the cut is marked.
-    expect(blocks[0].block[0]).toMatch(/^\d+ \| /);
-    expect(blocks[0].block).not.toContain("noise 0");
-    expect(blocks[0].block).not.toContain("error: a passing test's log line");
-    expect(blocks[0].block.join("\n")).toContain("error: expect(received).toEqual(expected)");
-    expect(blocks[0].block.at(-1)).toBe("[... cut]");
-    // A long line is cut at a word boundary: no prefix of a secret it might hold is left.
-    expect(blocks[1].block.join("\n")).toMatch(/error: tok_9f8e7d6c5b4a \n\[\.\.\. cut\]$/);
+      // Everything printed for one test, heading and markers included, is within 40 lines and 4 KB.
+      expect(printed.length).toBeLessThanOrEqual(40);
+      expect(Buffer.byteLength(printed.join("\n") + "\n")).toBeLessThanOrEqual(4096);
+      const text = kept.join("\n");
+      expect(text).not.toMatch(/tok_|w0rd|p ss/);
+      return text;
+    });
+    // The heading, then the error from bun's code frame on (not the test's own output); the cut is marked.
+    expect(blocks[0].printed[0]).toBe("--- s1: (fail) noisy");
+    expect(blocks[0].printed[1]).toMatch(/^ {2}\d+ \| /);
+    expect(logged[0]).not.toContain("noise 0");
+    expect(logged[0]).not.toMatch(/^ {2}error: a passing test's log line$/m);
+    expect(logged[0]).toContain("  error: expect(received).toEqual(expected)");
+    expect(logged[0]).toContain('  +   "[redacted]",');
+    expect(blocks[0].printed.at(-1)).toBe("  [... cut]");
+    // The over-long line is dropped whole, never cut; the lines after it are kept.
+    expect(logged[1]).toContain("  error: short line\n  [line of 11000 bytes dropped]\n");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

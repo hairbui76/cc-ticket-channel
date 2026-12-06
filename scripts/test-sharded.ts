@@ -153,14 +153,20 @@ export function parseOutput(text: string) {
 export const BLOCK_LINES = 40, BLOCK_BYTES = 4096, BLOCK_TESTS = 20;
 
 /**
- * The first error block of each failing test in bun test's console output: the lines between the
- * previous result or file header line and the test's first `(fail)` line (bun prints a test's
- * output and error before its result), from the error's first line on when there is one. Each block
- * is cut at `lines` lines and `bytes` bytes.
+ * The first error block of each failing test in bun test's console output, as the lines to print:
+ * a `--- <shard>: (fail) <name>` heading (the name cut at 200 characters), then the lines between the
+ * previous result or file header line and the test's first `(fail)` line (bun prints a test's output
+ * and error before its result), from the error on, indented by two spaces. Everything printed for one
+ * test, heading and markers included, stays within `lines` lines and `bytes` bytes (newlines counted).
+ * A line too long for what is left is never cut (a cut could split a secret that the CI runner's
+ * redaction then misses): it is replaced by a `[line of N bytes dropped]` marker.
  */
-export function firstErrorBlocks(text: string, lines = BLOCK_LINES, bytes = BLOCK_BYTES): { name: string; block: string[] }[] {
-  const blocks: { name: string; block: string[] }[] = [];
+export function firstErrorBlocks(text: string, shard: string, lines = BLOCK_LINES, bytes = BLOCK_BYTES): { name: string; printed: string[] }[] {
+  const blocks: { name: string; printed: string[] }[] = [];
   const seen = new Set<string>();
+  const size = (line: string) => Buffer.byteLength(line) + 1;
+  // Room kept for the final "[... cut]" marker (one line); a dropped-line marker fits in it too.
+  const RESERVE = 48;
   let start = 0;
   const all = text.split("\n");
   for (let i = 0; i < all.length; i++) {
@@ -170,30 +176,28 @@ export function firstErrorBlocks(text: string, lines = BLOCK_LINES, bytes = BLOC
     const name = line.slice(7).replace(/ \[[\d.]+m?s\]$/, "");
     if (!seen.has(name)) {
       seen.add(name);
-      const block: string[] = [];
-      let size = 0;
+      const printed = [`--- ${shard}: (fail) ${name.length > 200 ? name.slice(0, 200) + "..." : name}`];
+      let used = size(printed[0]);
       // The error is bun's last "error: ..." line before the result, with its code frame ("12 | ...", "  ^") above it;
       // output before it (this test's, or a passing test's that logged "error: ...") goes.
       const before = all.slice(start, i);
       let from = before.findLastIndex(text => /^error: |^\w*Error: /.test(text));
       while (from > 0 && /^\s*\d+ \| |^\s*\^\s*$/.test(before[from - 1])) from--;
-      for (const kept of before.slice(Math.max(from, 0))) {
-        const room = bytes - size - 1;
-        if (block.length >= lines || room <= 0) { block.push("[... cut]"); break; }
-        if (Buffer.byteLength(kept) > room) {
-          // A long line (an error message with a big value) is cut to what is left, not dropped.
-          // At a word boundary: a secret cut in two would not be found by the CI runner's redaction.
-          let cut = kept.slice(0, room);
-          while (Buffer.byteLength(cut) > room) cut = cut.slice(0, -1);
-          cut = /\s/.test(kept[cut.length] ?? " ") ? cut : cut.replace(/\S*$/, "");
-          block.push(cut, "[... cut]");
-          break;
-        }
-        block.push(kept);
-        size += Buffer.byteLength(kept) + 1;
+      const body = before.slice(Math.max(from, 0));
+      while (body.length && !body[0].trim()) body.shift();
+      for (let k = 0; k < body.length; k++) {
+        const last = k === body.length - 1;
+        // Without the room for a final marker, only the very last line may still fit.
+        const roomLines = lines - printed.length - (last ? 0 : 1);
+        const roomBytes = bytes - used - (last ? 0 : RESERVE);
+        if (roomLines < 1 || roomBytes < size("  [line of 0000 bytes dropped]")) { printed.push("  [... cut]"); break; }
+        let out = `  ${body[k]}`;
+        if (size(out) > roomBytes) out = `  [line of ${Buffer.byteLength(body[k])} bytes dropped]`;
+        if (size(out) > roomBytes) { printed.push("  [... cut]"); break; }
+        printed.push(out);
+        used += size(out);
       }
-      while (block.length && !block[0].trim()) block.shift();
-      blocks.push({ name, block });
+      blocks.push({ name, printed });
     }
     start = i + 1;
   }
@@ -491,19 +495,19 @@ async function main() {
     + `${String(total.fail).padStart(5)} ${String(total.todo).padStart(5)} ${seconds(totalWall).padStart(7)}`
     + (isolated.length ? `    (shards ${seconds(shardWall)})` : ""));
   log(`Ran ${total.tests} tests across ${files.length} files in ${seconds(totalWall)} with ${shards.length} shards.`);
-  // One machine-readable line for CI (not in --quiet mode, whose stdout is the counts JSON alone).
   // The first error block of each failing test (bounded), for logs that keep only this output (CI).
   if (!quiet) {
-    let shown = 0;
+    let shown = 0, more = false;
     for (const shard of everything()) {
-      for (const { name, block } of firstErrorBlocks(shard.output)) {
-        if (shown++ >= BLOCK_TESTS) break;
-        log(`\n--- ${shard.name}: (fail) ${name}`);
-        for (const line of block) log(`  ${line}`);
+      for (const { printed } of firstErrorBlocks(shard.output, shard.name)) {
+        if (shown >= BLOCK_TESTS) { more = true; break; }
+        shown++;
+        for (const line of printed) log(line);
       }
     }
-    if (shown > BLOCK_TESTS) log(`\n--- error blocks shown for the first ${BLOCK_TESTS} failing tests only`);
+    if (more) log(`--- error blocks shown for the first ${BLOCK_TESTS} failing tests only`);
   }
+  // One machine-readable line for CI (not in --quiet mode, whose stdout is the counts JSON alone).
   log("TEST_FULL_SUMMARY " + JSON.stringify({ pass: total.pass, fail: total.fail, skip: total.skip, todo: total.todo, failing, problems }));
 
   if (values.record && !interrupted) {

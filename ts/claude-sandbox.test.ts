@@ -14,14 +14,8 @@ import { ProcTree } from "./proc-tree";
 
 // Fixtures live in the worktree, not /tmp: /tmp is an empty tmpfs inside the sandbox.
 // A short root right in the checkout (.tsb-XXXXXX, removed after the run): a self-check binds an ask_master
-// socket at <fake home>/.ticket-channel/ask/<16 chars>/s, and sun_path holds 107 bytes.
+// socket at <fake home>/.ticket-channel/ask/<canary dir>/s, and sun_path holds 107 bytes.
 const fixture = mkdtempSync(join(import.meta.dir, "..", ".tsb-"));
-/** sun_path's limit, and the bytes left spare for a home named with 2 characters (a deeper checkout must still fit). */
-const SOCKET_LIMIT = 107, SOCKET_MARGIN = 20;
-const askSocketBytes = (home: string) => Buffer.byteLength(join(home, ".ticket-channel", "ask", "x".repeat(16), "s"));
-if (askSocketBytes(join(fixture, "xx")) + SOCKET_MARGIN > SOCKET_LIMIT) {
-  throw new Error(`the checkout path is too deep for the sandbox fixtures: ${join(fixture, "xx")} leaves less than ${SOCKET_MARGIN} spare bytes under the ${SOCKET_LIMIT}-byte socket path limit`);
-}
 afterAll(() => {
   // A test may leave a directory without permissions behind on a failure.
   for (const entry of readdirSync(fixture, { recursive: true }) as string[]) {
@@ -29,6 +23,14 @@ afterAll(() => {
   }
   rmSync(fixture, { recursive: true, force: true });
 });
+/**
+ * In a test whose self-check binds the ask_master canary socket under this home: fails that test only, with the
+ * path, when the socket path would exceed sun_path's 107 bytes (a checkout too deep). Other tests bind no socket.
+ */
+function expectSocketFits(home: string) {
+  const socket = join(home, ".ticket-channel", "ask", `${ASK_CANARY_PREFIX}xxxxxxxx`, "s");
+  if (Buffer.byteLength(socket) > 107) throw new Error(`the checkout is too deep for this test: the socket path ${socket} exceeds 107 bytes`);
+}
 
 const HIDDEN_DIRS = [".claude", ".codex", ".gemini", ".ticket-channel", ".config/ticket-channel", ".config/rclone", ".gnupg",
   ".cache/claude", ".cache/claude-cli-nodejs", ".cache/antigravity", ".cache/rclone", "agy-staging", "staging"];
@@ -68,8 +70,6 @@ const SSH_HIDDEN = ["id_rsa", "id_rsa.pub", "ticket_tunnel", "ticket_tunnel.pub"
 /** A fake HOME with every listed path holding a marker value, plus a project and the worker's config dir. */
 function fakeHome(name: string, skip: string[] = []) {
   const home = join(fixture, name);
-  // Every fake home, also a long-named one whose self-check binds the ask_master canary socket, keeps some bytes spare.
-  if (askSocketBytes(home) + 8 > SOCKET_LIMIT) throw new Error(`the fake home ${home} is too deep for the ${SOCKET_LIMIT}-byte socket path limit`);
   for (const dir of HIDDEN_DIRS) if (!skip.includes(dir)) {
     mkdirSync(join(home, dir), { recursive: true });
     writeFileSync(join(home, dir, "secret"), SECRET);
@@ -1177,6 +1177,7 @@ exec ${DEFAULT_BWRAP} "$@"`);
   test("a missing agent config dir passes the check (nothing to hide) and stays an empty dir on the host", () => {
     // A short name: this selfCheck places the ask_master canary socket under the home (107-byte limit in a CI worktree).
     const other = fakeHome("rm", [".gemini", ".codex"]);
+    expectSocketFits(other.home);
     expect(selfCheck(other.paths)).toEqual({ ok: true });
     for (const name of [".gemini", ".codex"]) expect(readdirSync(join(other.home, name))).toEqual([]);
     expect(canariesUnder(other.home)).toEqual([]);
@@ -1185,6 +1186,7 @@ exec ${DEFAULT_BWRAP} "$@"`);
     // The worker's bun runs as pid 2 of an outer pid namespace, as in a container; inside the check's sandbox
     // pid 2 is the probe's shell. A short name: the ask_master canary socket goes under this home.
     const other = fakeHome("tp");
+    expectSocketFits(other.home);
     const script = `import { selfCheck } from ${JSON.stringify(join(import.meta.dir, "claude-sandbox.ts"))};
       console.log(JSON.stringify({ pid: process.pid, result: selfCheck(JSON.parse(process.argv.at(-1))) }));`;
     const run = spawnSync(DEFAULT_BWRAP, ["--dev-bind", "/", "/", "--unshare-pid", "--proc", "/proc", "--", process.execPath, "-e", script, JSON.stringify(other.paths)],
@@ -1199,6 +1201,7 @@ exec ${DEFAULT_BWRAP} "$@"`);
     // A short name: the ask_master canary socket under this home must stay within 107 bytes, also in a
     // CI worktree (/home/ticketci/ci/runs/<sha8>/.tsb-XXXXXX/sc/.ticket-channel/ask/...).
     const other = fakeHome("sc");
+    expectSocketFits(other.home);
     const run = spawnSync("bun", [join(import.meta.dir, "..", "deploy", "staging", "sandbox-check.ts"), "--cwd", other.cwd,
       "--token-file", other.paths.tokenFile!], { env: { PATH: process.env.PATH, HOME: other.home }, encoding: "utf8" });
     expect(run.stdout).toContain("RESULT: PASS");
