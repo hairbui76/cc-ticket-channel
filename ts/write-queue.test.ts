@@ -90,7 +90,8 @@ function watchWriters() {
       const [{ snap }] = await sql`SELECT pg_current_snapshot()::text AS snap`;
       const [, xmaxText, xipText] = (snap as string).split(":");
       const xmax = BigInt(xmaxText!), xip = new Set((xipText ?? "").split(",").filter(Boolean).map(BigInt));
-      // backend_xid is 32 bits; place it in xmax's epoch (it was assigned before xmax, or just after).
+      // backend_xid is 32 bits; place it in xmax's epoch (or the one before). An xid just past an epoch
+      // wrap lands too low and is not counted: a miss at worst, never a false count.
       const full = (xid: string) => {
         const x = (xmax & ~0xffffffffn) | BigInt(xid);
         return x > xmax + 0x80000000n ? x - 0x100000000n : x;
@@ -877,6 +878,7 @@ describe("the job timeout", () => {
     const waiting = queue.run("waiting", "carol", async tx => {
       ran = true;
       // When the next job starts, the stuck transaction is already over (an ended one never comes back).
+      // Keep this before the UPDATE: the pool may hand this job the stuck job's connection (same pid).
       const [{ n }] = await tx`SELECT count(*)::int AS n FROM pg_stat_activity WHERE pid = ${stuckPid} AND backend_xid IS NOT NULL`;
       await tx`UPDATE wq_rows SET v = v + 1 WHERE id = 1`;
       return n === 0 ? "ran" : `ran while the stuck transaction was open (${n})`;
