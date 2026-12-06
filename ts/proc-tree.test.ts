@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { runCommand } from "./agy-usage";
 import { configureProcTree, isSubreaper, ProcTree, registeredKind } from "./proc-tree";
 import { pidnsArgv } from "./session-pidns";
+import { waitFor as waitForCondition } from "./testing";
 
 test.skipIf(process.platform !== "linux")("stop finds a setsid grandchild and a reparented loop, leaving an unrelated process alive", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ticket-proc-tree-"));
@@ -47,11 +48,7 @@ test.skipIf(process.platform !== "linux")("stop finds a setsid grandchild and a 
           parentOf(parentOf(loop)) !== root.pid;
       } catch { return false; }
     };
-    const deadline = performance.now() + 3000;
-    while (!ready()) {
-      if (performance.now() >= deadline) throw new Error("Timed out waiting for the detached and orphaned fixtures");
-      await Bun.sleep(10);
-    }
+    await waitFor(ready, "the detached and orphaned fixtures");
     expect(fixturePids()).toEqual(expect.arrayContaining([pidFrom("detached.pid"), pidFrom("loop.pid")]));
 
     await tree.stop(100, root.exited);
@@ -97,11 +94,7 @@ while :; do sleep 0.05; done
     const root = Bun.spawn([bwrap, "sh", "-c", session(ignoreTerm)], { cwd: dir, env: tree.env(process.env) });
     tree.attach(root.pid);
     try {
-      const deadline = performance.now() + 3000;
-      while (!pids("bwrap.pid") || !pids("session.pid")) {
-        if (performance.now() > deadline) throw new Error("Timed out waiting for the fake sandbox");
-        await Bun.sleep(10);
-      }
+      await waitFor(() => Boolean(pids("bwrap.pid") && pids("session.pid")), "the fake sandbox");
       expect(readFileSync(`/proc/${root.pid}/comm`, "utf8").trim()).toBe("bwrap");
       const started = performance.now();
       await tree.stop(ignoreTerm ? 400 : 2000, root.exited);
@@ -135,12 +128,12 @@ function stateOf(pid: number): string | undefined {
   } catch { return undefined; }
 }
 const running = (pid: number) => { const state = stateOf(pid); return state !== undefined && state !== "Z"; };
-async function waitFor(test: () => boolean, what: string, ms = 3000) {
-  const deadline = performance.now() + ms;
-  while (!test()) {
-    if (performance.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
-    await Bun.sleep(10);
-  }
+const waitFor = (check: () => boolean, what: string, timeoutMs = 3000) =>
+  waitForCondition(check, what, { timeoutMs });
+
+function runningSleep(pid: number) {
+  try { return readlinkSync(`/proc/${pid}/exe`).endsWith("/sleep"); }
+  catch { return false; }
 }
 
 test("never reads /proc/<pid>/environ", () => {
@@ -157,17 +150,19 @@ test.skipIf(process.platform !== "linux")("a process outside the tree that carri
   await outsider.exited;
   await waitFor(() => existsSync(join(dir, "outsider.pid")) && readFileSync(join(dir, "outsider.pid"), "utf8").trim() !== "", "the outsider");
   const pid = Number(readFileSync(join(dir, "outsider.pid"), "utf8"));
-  await Bun.sleep(20);
-  const root = Bun.spawn(["sleep", "120"], { env: tree.env(process.env), detached: true } as Parameters<typeof Bun.spawn>[1]);
-  tree.attach(root.pid);
+  let root: ReturnType<typeof Bun.spawn> | undefined;
   try {
+    await waitFor(() => runningSleep(pid), "the outsider to exec sleep");
+    root = Bun.spawn(["sleep", "120"], { env: tree.env(process.env), detached: true } as Parameters<typeof Bun.spawn>[1]);
+    tree.attach(root.pid);
     expect(running(pid)).toBe(true);
     await tree.stop(100, root.exited);
     await root.exited;
     expect(running(pid)).toBe(true);
   } finally {
     try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
-    root.kill("SIGKILL");
+    root?.kill("SIGKILL");
+    await root?.exited;
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -236,7 +231,14 @@ test.skipIf(process.platform !== "linux")("a helper like agy usage (and its chil
     exec sleep 120
   `], { cwd: dir, env: tree.env(process.env), detached: true } as Parameters<typeof Bun.spawn>[1]);
   tree.attach(root.pid);
-  await Bun.sleep(20);
+  try {
+    await waitFor(() => runningSleep(root.pid), "the session fixture to exec sleep");
+  } catch (error) {
+    errors.mockRestore();
+    await tree.stop(100, root.exited);
+    rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
   // The helper starts after the session, as the periodic agy usage check does, with a child and an
   // adopted (setsid -f) descendant of its own.
   const helper = runCommand(["sh", "-c", `
@@ -314,10 +316,11 @@ test.skipIf(process.platform !== "linux")("a child of the worker it spawned itse
   const tree = new ProcTree();
   const helper = Bun.spawn(["sleep", "120"]);
   const detachedHelper = Bun.spawn(["sleep", "120"], { detached: true } as Parameters<typeof Bun.spawn>[1]);
-  await Bun.sleep(20);
-  const root = Bun.spawn(["sleep", "120"], { env: tree.env(process.env), detached: true } as Parameters<typeof Bun.spawn>[1]);
-  tree.attach(root.pid);
+  let root: ReturnType<typeof Bun.spawn> | undefined;
   try {
+    await waitFor(() => runningSleep(helper.pid) && runningSleep(detachedHelper.pid), "both helper processes to exec sleep");
+    root = Bun.spawn(["sleep", "120"], { env: tree.env(process.env), detached: true } as Parameters<typeof Bun.spawn>[1]);
+    tree.attach(root.pid);
     await tree.stop(100, root.exited);
     expect(running(helper.pid)).toBe(true);
     expect(running(detachedHelper.pid)).toBe(true);
@@ -329,7 +332,8 @@ test.skipIf(process.platform !== "linux")("a child of the worker it spawned itse
   } finally {
     helper.kill("SIGKILL");
     detachedHelper.kill("SIGKILL");
-    root.kill("SIGKILL");
+    root?.kill("SIGKILL");
+    await Promise.all([helper.exited, detachedHelper.exited, root?.exited]);
   }
 });
 

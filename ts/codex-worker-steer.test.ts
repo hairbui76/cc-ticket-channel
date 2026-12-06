@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { waitFor } from "./testing";
 import { FakeBroker } from "./testing/fake-broker";
 
 /** The complete lines of a log a fake may be in the middle of appending to (seen on a busy machine). */
@@ -80,13 +81,8 @@ function setup() {
     cleanup.push(async () => { worker.kill(); await worker.exited; });
     return { worker, stderr: async () => { await collected; return stderr; }, partial: () => stderr };
   }
-  async function until(test: () => boolean, what: string, milliseconds = 15000) {
-    const deadline = performance.now() + milliseconds;
-    while (!test()) {
-      if (performance.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
-      await Bun.sleep(25);
-    }
-  }
+  const until = (check: () => boolean, what: string, timeoutMs = 15000) =>
+    waitFor(check, what, { timeoutMs, intervalMs: 25 });
   return { dir, broker, log, requests, start, until };
 }
 
@@ -114,7 +110,7 @@ describe("codex worker", () => {
 
   test("ignores messages for another peer, its own replies and notes", async () => {
     const { broker, start } = setup();
-    start();
+    const { worker } = start();
     await broker.connected();
     broker.message("C", "Not for B");
     broker.message("B", "My own earlier reply", { sender: "B" });
@@ -122,7 +118,8 @@ describe("codex worker", () => {
     broker.message("B", "For B", { ticket_id: "t9" });
     const reply = await broker.call("reply");
     expect(reply.body).toEqual({ body: "No running turn to steer; assign a ticket instead.", ticket_id: "t9" });
-    await Bun.sleep(300);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
     expect(broker.calls.filter(call => call.tool === "reply")).toHaveLength(1);
   }, 30000);
 
@@ -326,7 +323,7 @@ sh -c 'setsid env -i sleep 120 </dev/null >/dev/null 2>&1 & echo "$!"; exec slee
 
   test("a stop that arrives while turn/start is pending interrupts the turn once it starts", async () => {
     const { broker, requests, start, until } = setup();
-    start();
+    const { worker } = start();
     await broker.connected();
     broker.assign("B", "t1", "hold slowstart");
     await until(() => requests("turn/start").length === 1, "turn/start");
@@ -336,7 +333,8 @@ sh -c 'setsid env -i sleep 120 </dev/null >/dev/null 2>&1 & echo "$!"; exec slee
     const reply = await broker.call("reply");
     expect(reply.body).toEqual({ body: "Stopped ticket t1: the turn was interrupted and the ticket reported as failed.", ticket_id: "t1" });
     expect(requests("turn/interrupt")).toHaveLength(1);
-    await Bun.sleep(300);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
     expect(broker.calls.filter(call => call.tool === "reply")).toHaveLength(1);
   }, 30000);
 
@@ -387,19 +385,22 @@ sh -c 'setsid env -i sleep 120 </dev/null >/dev/null 2>&1 & echo "$!"; exec slee
 
   test("a stop that races the turn completing replies once, by outcome", async () => {
     const { broker, requests, start, until } = setup();
-    start();
+    const { worker } = start();
     await broker.connected();
     broker.assign("B", "t1", "hold racecomplete");
     await until(() => requests("turn/start").length === 1, "turn/start");
-    await Bun.sleep(200);
+    broker.message("B", "Continue the current work", { ticket_id: "t1" });
+    const steerReply = await broker.call("reply");
+    expect(steerReply.body).toMatchObject({ body: "Steer delivered to the running turn.", ticket_id: "t1" });
     broker.stopTicket("t1");
     const finished = await broker.call("finish_task");
     expect(finished.body.status).toBe("failed");
     expect(String(finished.body.result)).toBe("Stopped by operator. The turn had already finished:\n\nDone t1");
-    const reply = await broker.call("reply");
+    const reply = await broker.call("reply", call => call !== steerReply);
     expect(reply.body).toEqual({ body: "Ticket t1 finished before the stop took effect; it was reported as failed with its result attached.", ticket_id: "t1" });
-    await Bun.sleep(300);
-    expect(broker.calls.filter(call => call.tool === "reply")).toHaveLength(1);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+    expect(broker.calls.filter(call => call.tool === "reply")).toEqual([steerReply, reply]);
   }, 30000);
 
   test("claims nothing after the App Server died", async () => {
@@ -421,7 +422,7 @@ sh -c 'setsid env -i sleep 120 </dev/null >/dev/null 2>&1 & echo "$!"; exec slee
       process.kill(appPid!, "SIGKILL");
       await until(() => partial().includes("Not respawning"), "the worker to observe the App Server exit", 3000);
       broker.assign("B", "t2", "quick");
-      await Bun.sleep(500);
+      await broker.roundTrip();
     } finally {
       reply.resolve();
     }
@@ -484,7 +485,7 @@ sh -c 'setsid env -i sleep 120 </dev/null >/dev/null 2>&1 & echo "$!"; exec slee
     broker.closeAll(4000, "session reset");
     expect(await worker.exited).toBe(3);
     expect(requests("turn/interrupt")).toHaveLength(1);
-    await Bun.sleep(1500);
+    await broker.until(() => broker.connections.length === 0, 5000, "the reset connection to close");
     // Any call with the old session ID would re-pin it, so nothing at all is sent after the reset.
     expect(broker.calls.slice(before)).toEqual([]);
     expect(broker.calls.some(call => call.tool === "finish_task")).toBe(false);
@@ -551,7 +552,7 @@ describe("Codex context lifecycle", () => {
 
   test("a reset during the SIGTERM shutdown, before the release, still exits 3 and sends no release", async () => {
     const { broker, requests, start, until } = setup();
-    const { worker } = start(30);
+    const { worker, partial } = start(30);
     await broker.connected();
     // An operator reset that lands during the shutdown, before the release: the broker closes the socket
     // with 4000 and refuses the session's calls. That is still a reset (exit 3), not this worker's release.
@@ -559,7 +560,7 @@ describe("Codex context lifecycle", () => {
     broker.handler = async (tool, body) => {
       if (tool !== "finish_task" || body.result !== "worker stopped") return undefined;
       broker.closeAll(4000, "Session reset by operator");
-      await Bun.sleep(300);
+      await until(() => partial().includes("Session was reset by the operator"), "the worker to observe the reset", 3000);
       return { status: 409, json: { error: "session ended" } };
     };
     broker.assign("B", "reset-stop", "hold");

@@ -54,6 +54,7 @@ import { randomUUID } from "node:crypto";
 import { createConnection } from "node:net";
 import { appendFileSync, existsSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { waitFor } from "../testing";
 import { AGY_PROMPT_RESPONSE } from "./fake-token-frames";
 import { handleMessage } from "../ask-relay";
 
@@ -274,7 +275,10 @@ async function prompt(id: unknown, params: any) {
       });
       return;
     }
-    await new Promise<void>(resolve => running.set(sessionId, { cancel: resolve }));
+    await new Promise<void>(resolve => {
+      running.set(sessionId, { cancel: resolve });
+      note("promptHeld", { sessionId });
+    });
     running.delete(sessionId);
     if (has("timeout-end-turn")) {
       note("timeout-end-turn", { sessionId });
@@ -295,7 +299,15 @@ async function prompt(id: unknown, params: any) {
     return done(`Permission ${answer?.outcome?.outcome === "selected" ? answer.outcome.optionId : "cancelled"}`);
   }
   const state = stateOf(sessionId);
-  if (has("slow")) await Bun.sleep(Number(process.env.FAKE_ACP_SLOW_MS ?? 800));
+  if (has("slow")) {
+    const gate = process.env.FAKE_ACP_SLOW_GATE;
+    if (gate) {
+      note("slowPromptWaiting", { sessionId });
+      await waitFor(() => existsSync(gate), "the test to release the slow prompt");
+    } else {
+      await Bun.sleep(Number(process.env.FAKE_ACP_SLOW_MS ?? 800));
+    }
+  }
   if (has("quick") || has("slow")) return done(`Done ${ticket} with ${process.env.FAKE_ACP_CONFIG_OPTIONS === "1" ? `${state.configModel}/${state.configEffort}` : state.model}`);
   if (has("blocked")) return done("BLOCKED: missing credentials");
   done(`Echo: ${text}`);
@@ -319,7 +331,9 @@ async function askMaster(id: unknown, sessionId: string, ticket: string, text: s
       const env = { ...process.env, ...Object.fromEntries((server.env ?? []).map((pair: any) => [pair.name, pair.value])) };
       relay = spawn(server.command, server.args ?? [], { env, stdio: ["pipe", "pipe", "ignore"] });
       if (/\bholdsocket\b/.test(scriptOf(text))) {
-        const held = createConnection({ path: env.TICKET_ASK_SOCKET!, allowHalfOpen: true }, () => held.write('{"nonce":'));
+        const held = createConnection({ path: env.TICKET_ASK_SOCKET!, allowHalfOpen: true }, () => {
+          held.write('{"nonce":', error => { if (!error) note("heldSocket", { ticket }); });
+        });
         held.on("error", () => {});
         heldSockets.push(held);
       }

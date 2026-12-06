@@ -8,6 +8,7 @@ import {
   QUESTION_LIMIT, STOP_TEXT, askRefusal, lateAnswerText, timeoutText, toolRequest, type AskCallbacks, type AskOutcome, type DeliveredHow,
 } from "./ask-bridge";
 import { ASK_MASTER_DESCRIPTION, handleMessage, QUESTION_MAX, TOOLS } from "./ask-relay";
+import { waitFor } from "./testing";
 import { QUESTION_BODY_MAX } from "./questions";
 
 const dirs: string[] = [];
@@ -127,7 +128,7 @@ describe("ask bridge", () => {
       call.op === "ask" ? new Promise<AskOutcome>(resolve => { release = resolve; }) : { question_id: "7", answer: null });
     bridge.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
     const first = request(bridge, { op: "ask", question: "which branch?" });
-    while (calls.length === 0) await Bun.sleep(5);
+    await waitFor(() => calls.length > 0, "the broker callback to start", { intervalMs: 5 });
     expect(await request(bridge, { op: "check", question_id: 7 })).toEqual({
       ok: false, error: "another ask_master or check_answer call is in flight; wait for it" });
     release({ question_id: 7, answer: "main" });
@@ -219,7 +220,7 @@ describe("ask bridge", () => {
     const { bridge, calls } = await makeBridge(() => new Promise<AskOutcome>(() => {}));
     bridge.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
     const waiting = request(bridge, { op: "ask", question: "q?", wait_seconds: 900 });
-    while (calls.length === 0) await Bun.sleep(5);
+    await waitFor(() => calls.length > 0, "the broker callback to start", { intervalMs: 5 });
     await bridge.close();
     expect(await waiting).toEqual({ ok: false, error: STOP_TEXT });
     expect(calls[0].signal.aborted).toBe(true);
@@ -244,7 +245,7 @@ describe("ask bridge", () => {
       let received = "";
       waiting.on("data", chunk => { received += chunk.toString(); });
       waiting.write(JSON.stringify({ nonce: bridge.nonce, op: "ask", question: "q?", wait_seconds: 900 }) + "\n");
-      while (calls.length === 0) await Bun.sleep(5);
+      await waitFor(() => calls.length > 0, "the broker callback to start", { intervalMs: 5 });
       const started = performance.now();
       const outcome = await Promise.race([bridge.close().then(() => "closed"), Bun.sleep(CLOSE_GRACE_MS + 4000).then(() => "stalled")]);
       expect(outcome).toBe("closed");
@@ -262,7 +263,7 @@ describe("ask bridge", () => {
     const { bridge, calls } = await makeBridge(() => new Promise<AskOutcome>(() => {}));
     bridge.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
     const waiting = request(bridge, { op: "ask", question: "q?" });
-    while (calls.length === 0) await Bun.sleep(5);
+    await waitFor(() => calls.length > 0, "the broker callback to start", { intervalMs: 5 });
     bridge.endJob();
     expect(await waiting).toEqual({ ok: false, error: STOP_TEXT });
   });
@@ -432,12 +433,12 @@ describe("AskCore (socket-less, for App Server dynamic tools)", () => {
   });
 
   test("endJob() answers a waiting call with the stop text", async () => {
-    const { callbacks } = fakeCallbacks(call => new Promise(resolve => call.signal.addEventListener("abort",
+    const { calls, callbacks } = fakeCallbacks(call => new Promise(resolve => call.signal.addEventListener("abort",
       () => resolve({ question_id: 1, answer: null }))));
     const core = new AskCore(callbacks);
     core.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
     const pending = core.handle({ op: "ask", question: "q", wait_seconds: 60 });
-    await Bun.sleep(20);
+    await waitFor(() => calls.length > 0, "the ask callback to start");
     core.endJob();
     expect(await pending).toEqual({ ok: false, error: STOP_TEXT });
   });
@@ -506,24 +507,23 @@ describe("AskDesk: the broker contract (reply, answer pushes, question_delivered
     return { desk, core, start, asked, reported, injected, logs };
   }
   const push = (desk: AskDesk, question_id: number, body: string, ticket_id = "t-1") => desk.answer({ kind: "answer", question_id, ticket_id, body });
-  const settle = () => Bun.sleep(10);
+  // The fake report settles in microtasks. A turn of the event loop lets its finally handler complete.
+  const reportSettled = () => new Promise<void>(resolve => setImmediate(resolve));
 
   test("live: the push resolves the waiting call; reported once, with the numeric question_id; a replay is ignored", async () => {
     const { desk, core, start, asked, reported, injected } = makeDesk();
     start();
     const pending = core.handle({ op: "ask", question: "which branch?", wait_seconds: 30 });
-    await settle();
+    await waitFor(() => asked.length > 0, "the ask to reach the desk");
     expect(asked).toEqual([{ ticket_id: "t-1", body: "which branch?", wait_seconds: 30 }]);
     await push(desk, 42, "main");
     expect(await pending).toEqual({ ok: true, answered: true, question_id: "42", text: "Answer from master (question 42):\nmain" });
     await push(desk, 42, "main");
-    await settle();
     expect(reported).toEqual([{ question_id: 42, how: "live" }]);
     expect(desk.deliveredHow("42")).toBe("live");
     expect(injected).toEqual([]);
     // check_answer on it later reads the known answer and reports nothing more.
     expect((await core.handle({ op: "check", question_id: 42 })).ok).toBe(true);
-    await settle();
     expect(reported).toHaveLength(1);
   });
 
@@ -538,7 +538,6 @@ describe("AskDesk: the broker contract (reply, answer pushes, question_delivered
     expect(performance.now() - started).toBeLessThan(1000);
     await push(desk, 7, "later");
     expect(injected).toEqual([["t-1", lateAnswerText("7", "later")]]);
-    await settle();
     expect(reported).toEqual([{ question_id: 7, how: "late" }]);
     // A replay of the late answer is not injected again.
     await push(desk, 7, "later");
@@ -559,11 +558,10 @@ describe("AskDesk: the broker contract (reply, answer pushes, question_delivered
       wait_until: new Date(Date.now() + 60_000).toISOString(), master: "notified" }; } });
     held.start();
     const pending = held.core.handle({ op: "ask", question: "q", wait_seconds: 60 });
-    await settle();
+    await waitFor(() => held.asked.length > 0, "the held ask to reach the desk");
     await push(held.desk, 9, "early");
     release();
     expect(await pending).toMatchObject({ ok: true, answered: true, text: "Answer from master (question 9):\nearly" });
-    await settle();
     expect(held.reported).toEqual([{ question_id: 9, how: "live" }]);
     // Ended: nothing injected, attached; another ticket's answer: attached too.
     desk.end();
@@ -571,7 +569,6 @@ describe("AskDesk: the broker contract (reply, answer pushes, question_delivered
     take = true;
     await push(desk, 50, "after the end");
     await push(desk, 51, "other ticket", "t-2");
-    await settle();
     expect(injected).toHaveLength(1);
     expect(reported).toEqual([{ question_id: 42, how: "attached" }, { question_id: 50, how: "attached" }, { question_id: 51, how: "attached" }]);
   });
@@ -590,14 +587,13 @@ describe("AskDesk: the broker contract (reply, answer pushes, question_delivered
     start();
     expect((await core.handle({ op: "ask", question: "q", wait_seconds: 0 })).ok).toBe(true);
     const pushed = push(desk, 42, "use main");
-    await settle();
+    await waitFor(() => queue.length > 0, "the first late answer to enter the prompt queue");
     expect(injected).toHaveLength(1);
     expect(queue).toHaveLength(1);
     expect(reported).toEqual([]);
     expect(await core.handle({ op: "check", question_id: 42, wait_seconds: 0 }))
       .toEqual({ ok: true, answered: true, question_id: "42", text: "Answer from master (question 42):\nuse main" });
     await pushed;
-    await settle();
     expect(queue).toEqual([]);
     expect(reported).toEqual([{ question_id: 42, how: "live" }]);
     expect(logs).toContain("Ticket t-1: the queued late answer to question 42 was dropped: check_answer returned it live");
@@ -605,11 +601,10 @@ describe("AskDesk: the broker contract (reply, answer pushes, question_delivered
     await push(desk, 42, "use main");
     expect((await core.handle({ op: "ask", question: "q2", wait_seconds: 0 })).ok).toBe(true);
     const second = push(desk, 43, "use dev");
-    await settle();
+    await waitFor(() => queue.length > 0, "the second late answer to enter the prompt queue");
     queue.shift()!.sent(true);
     await second;
     expect((await core.handle({ op: "check", question_id: 43, wait_seconds: 0 })).ok).toBe(true);
-    await settle();
     expect(reported).toEqual([{ question_id: 42, how: "live" }, { question_id: 43, how: "late" }]);
     expect(injected).toHaveLength(2);
   });
@@ -618,10 +613,8 @@ describe("AskDesk: the broker contract (reply, answer pushes, question_delivered
     const { desk, start, reported } = makeDesk();
     start();
     await push(desk, 77, "unclaimed");
-    await settle();
     expect(reported).toEqual([]);
     desk.end();
-    await settle();
     expect(reported).toEqual([{ question_id: 77, how: "attached" }]);
   });
 
@@ -631,22 +624,22 @@ describe("AskDesk: the broker contract (reply, answer pushes, question_delivered
     start();
     expect((await core.handle({ op: "ask", question: "q", wait_seconds: 0 })).ok).toBe(true);
     await push(desk, 42, "late");
-    await settle();
+    await reportSettled();
     expect(reported).toEqual([{ question_id: 42, how: "late" }]);
     fail = undefined;
     await push(desk, 42, "late");
-    await settle();
+    await reportSettled();
     expect(reported).toEqual([{ question_id: 42, how: "late" }, { question_id: 42, how: "late" }]);
     await push(desk, 42, "late");
-    await settle();
+    await reportSettled();
     expect(reported).toHaveLength(2);
     expect(injected).toHaveLength(1);
     // 404 (not the caller's question): final, not sent again.
     fail = Object.assign(new Error("Question not found"), { status: 404 });
     await push(desk, 60, "x", "t-9");
-    await settle();
+    await reportSettled();
     await push(desk, 60, "x", "t-9");
-    await settle();
+    await reportSettled();
     expect(reported.filter(entry => entry.question_id === 60)).toHaveLength(1);
   });
 

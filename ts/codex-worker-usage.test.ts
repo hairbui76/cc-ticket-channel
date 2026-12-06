@@ -3,6 +3,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { waitFor } from "./testing";
 import { FakeBroker } from "./testing/fake-broker";
 
 /** The complete lines of a log a fake may be in the middle of appending to (seen on a busy machine). */
@@ -81,15 +82,10 @@ function setup(cleanup: (() => unknown)[], disposed: () => boolean) {
         throw error;
       }
     });
-    return { worker, stderr: async () => { await collected; return stderr; } };
+    return { worker, stderr: async () => { await collected; return stderr; }, partial: () => stderr };
   }
-  async function until(test: () => boolean, what: string, milliseconds = 15000) {
-    const deadline = performance.now() + milliseconds;
-    while (!test()) {
-      if (performance.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
-      await Bun.sleep(25);
-    }
-  }
+  const until = (check: () => boolean, what: string, timeoutMs = 15000) =>
+    waitFor(check, what, { timeoutMs, intervalMs: 25 });
   return { dir, broker, log, requests, start, until };
 }
 
@@ -106,7 +102,7 @@ describe("codex worker", () => {
       start(30, { args: fast(600) });
       await broker.until(() => broker.usage.length === 1, 5000, "the initial usage report");
       expect(broker.upgrades[0]["x-ticket-capabilities"].split(",").map(token => token.trim())).toContain("usage-refresh");
-      await Bun.sleep(15);
+      await waitFor(() => Date.now() > Date.parse(String(broker.usage[0].body.observed_at)), "the next usage observation timestamp");
       broker.push({ kind: "new_event", id: "ignore-me", worker: "B", ticket_id: "ignore-me", message_id: 999 });
       broker.refreshUsage("read-now");
       await broker.until(() => broker.usage.length === 2, 4000, "the requested usage report");
@@ -236,7 +232,9 @@ describe("codex worker", () => {
       rejected.broker.usageHandler = undefined;
       const accepted = rejected.broker.usage.length;
       await rejected.broker.until(() => rejected.broker.usage.length === accepted + 1, 15000, "the accepted report");
-      await Bun.sleep(800);
+      const reads = rejected.requests("account/rateLimits/read").length;
+      await rejected.until(() => rejected.requests("account/rateLimits/read").length >= reads + 4, "four polls after the accepted report");
+      await waitFor(() => rejected.broker.server.pendingRequests === 0, "the usage requests to settle");
       expect(rejected.broker.usage).toHaveLength(accepted + 1);
       two.worker.kill();
       await two.worker.exited;
@@ -252,21 +250,21 @@ describe("codex worker", () => {
       const closed = performance.now();
       broker.closeAll(4000, "session reset");
       expect(await worker.exited).toBe(3);
-      await Bun.sleep(600);
+      await broker.until(() => broker.connections.length === 0, 5000, "the reset connection to close");
       // A report already in flight may land just after the close; nothing may start after it.
       expect(broker.usage.filter(entry => entry.at > closed + 100)).toEqual([]);
     }), 30000);
 
     test("a reset that lands while claim_task is in flight starts no turn", withSetup(async setup => {
-      const { broker, requests, start } = setup();
+      const { broker, requests, start, until } = setup();
+      const { worker, stderr, partial } = start(30);
       // The claim is answered only after the broker closed the session (code 4000).
       broker.handler = async tool => {
         if (tool !== "claim_task") return undefined;
         broker.closeAll(4000, "session reset");
-        await Bun.sleep(300);
+        await until(() => partial().includes("Session was reset by the operator"), "the worker to observe the reset", 3000);
         return { json: { claimed_now: true, status: "running", body: "hold" } };
       };
-      const { worker, stderr } = start(30);
       await broker.connected();
       broker.assign("B", "t1", "hold");
       expect(await worker.exited).toBe(3);
@@ -327,9 +325,11 @@ describe("codex worker blocked state", () => {
     await finished(broker, "t2");
     await broker.until(() => last(broker).windows[0]?.used_percent === 60, 15000, "the headroom update");
     expect(last(broker).blocked).toBeNull();
-    // The ordinary failure that followed did not block again.
-    await Bun.sleep(300);
-    expect(last(broker).blocked).toBeNull();
+    // Refresh after the failure to check the worker's current state as well as the clear report.
+    const reports = broker.usage.length;
+    broker.refreshUsage();
+    await broker.until(() => broker.usage.length > reports, 7000, "a fresh report after the ordinary failure");
+    expect(broker.usage.slice(reports).every(entry => entry.body.blocked === null)).toBe(true);
   }), 30000);
 
   test("an ordinary failure does not block", withSetup(async setup => {
@@ -338,7 +338,9 @@ describe("codex worker blocked state", () => {
     expect((await finished(broker, "t1")).body.result).toContain("Internal server error");
     broker.assign("B", "t2", "quick");
     await finished(broker, "t2");
-    await Bun.sleep(300);
+    const reports = broker.usage.length;
+    broker.refreshUsage();
+    await broker.until(() => broker.usage.length > reports, 7000, "a fresh report after the next ticket");
     expect(broker.usage.every(entry => (entry.body as { blocked: Blocked }).blocked === null)).toBe(true);
   }), 30000);
 
