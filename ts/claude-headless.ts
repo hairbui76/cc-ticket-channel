@@ -598,6 +598,8 @@ export class ClaudeProcess {
   sent?: string[];
   private inputOpen = true;
   private done = false;
+  /** Goal 21 #22: a top-level assistant line (not "<synthetic>") arrived since the last counted result. */
+  private turnOutput = false;
   onLine?: (line: Record<string, unknown>) => void;
   onResult?: (result: TurnResult, line: Record<string, unknown>) => void;
 
@@ -623,8 +625,22 @@ export class ClaudeProcess {
       if (line.type === "assistant") {
         const text = assistantReport(line);
         if (text !== null) this.lastReport = text;
+        if ((line.parent_tool_use_id === null || line.parent_tool_use_id === undefined)
+            && !(isObject(line.message) && line.message.model === "<synthetic>")) this.turnOutput = true;
       }
       if (line.type === "result") {
+        // Goal 21 #22: only the main session's results are turns. A subagent's result line (parent_tool_use_id set) is
+        // never the ticket's result, and a success result with no text and no assistant output since the previous result
+        // (a resumed session's stale tail, not an answer to anything sent) is not a turn either. Both are logged.
+        if (line.parent_tool_use_id !== null && line.parent_tool_use_id !== undefined) {
+          this.log("Ignored a result line from a subagent (parent_tool_use_id set).");
+          return;
+        }
+        if (line.is_error !== true && !this.turnOutput && (typeof line.result !== "string" || line.result.trim() === "")) {
+          this.log("Ignored an empty result with no assistant output since the previous result (a stale turn).");
+          return;
+        }
+        this.turnOutput = false;
         const result: TurnResult = { text: typeof line.result === "string" ? line.result : "",
           isError: line.is_error === true, apiError: typeof line.api_error === "string" ? line.api_error : null,
           costUsd: typeof line.total_cost_usd === "number" && Number.isFinite(line.total_cost_usd) ? line.total_cost_usd : null,

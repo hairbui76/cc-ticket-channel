@@ -15,7 +15,7 @@ afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await st
 
 type Logged = { pid: number; event: string; text?: string };
 
-async function run(id: string, body: string) {
+async function run(id: string, body: string, fakeEnv = "") {
   mkdirSync(fixtures, { recursive: true });
   const dir = mkdtempSync(join(fixtures, "claude-bg-"));
   const broker = new FakeBroker();
@@ -24,7 +24,7 @@ async function run(id: string, body: string) {
   writeFileSync(join(dir, "B.token"), "test-token-B\n");
   cleanup.push(() => broker.stop(), () => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(claude, `#!/bin/sh
-export FAKE_CLAUDE_LOG='${log}' FAKE_CLAUDE_LOG_RECEIVED=1
+export FAKE_CLAUDE_LOG='${log}' FAKE_CLAUDE_LOG_RECEIVED=1 ${fakeEnv}
 exec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-claude.ts")}" "$@"
 `);
   chmodSync(claude, 0o700);
@@ -64,6 +64,25 @@ describe("Claude worker: background work and waiting-style results", () => {
     const { finished, logged } = await run("done-turn", "stubonce summarycompleted");
     expect(finished).toMatchObject({ status: "done", result: "Still waiting for the tests." });
     expect(logged.filter(entry => entry.event === "received").map(entry => entry.text)).toEqual(["stubonce summarycompleted"]);
+  }, 30000);
+
+  // Goal 21 #22 (g18-t2): the session died in the turn after a held result and the ticket was reported on the held stub alone.
+  test("(e) a session that exits mid-turn after a hold reports the held text plus the mid-turn line", async () => {
+    const { finished } = await run("die", "background diemidturn");
+    expect(finished).toMatchObject({ status: "done", result: "Started the background job.\n\nThe session ended mid-turn (exit SIGKILL)." });
+  }, 30000);
+
+  test("(f) a subagent's result line (parent_tool_use_id) is never the ticket's result", async () => {
+    const { finished } = await run("sub", "quick subresult");
+    expect(finished).toMatchObject({ status: "done", result: "Done: quick subresult" });
+  }, 30000);
+
+  // Goal 21 #22 (g18-t2b): an empty result with no assistant output (a resumed session's stale tail) was held as a
+  // waiting-style result and drew the follow-up turn.
+  test("(g) an empty result with no assistant output is not a turn: no hold, no follow-up", async () => {
+    const { finished, logged } = await run("stale", "quick", "FAKE_CLAUDE_STALE_RESULT=1");
+    expect(finished).toMatchObject({ status: "done", result: "Done: quick" });
+    expect(logged.filter(entry => entry.event === "received").map(entry => entry.text)).toEqual(["quick"]);
   }, 30000);
 
   test("(c) a plain single-result ticket is unchanged: no follow-up, stdin closed after the result", async () => {

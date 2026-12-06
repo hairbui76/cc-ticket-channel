@@ -544,7 +544,7 @@ export class Worker {
    */
   private async finish(id: string, status: "done" | "failed", result: string,
                        ran: { model: string | null; effort: string | null } = { model: null, effort: null },
-                       continued?: Continued) {
+                       continued?: Continued, why?: string) {
     const trimmed = sanitizeResultText(result).trim();
     const text = Array.from(trimmed || (status === "done" ? "Done." : "Failed.")).slice(0, RESULT_MAX).join("");
     const note = continued?.note ? Array.from(continued.note).slice(0, 300).join("") : "";
@@ -552,7 +552,7 @@ export class Worker {
     await this.operation("finish_task", { id, status, result: text,
       ...(ran.model ? { model: ran.model } : {}), ...(ran.effort ? { effort: ran.effort } : {}),
       ...(continued ? { continued: continued.how, ...(note ? { continue_note: note } : {}) } : {}) }, this.stopping);
-    report(`Reported ticket ${id} as ${status}`);
+    report(`Reported ticket ${id} as ${status}${why ? ` (${why})` : ""}`);
   }
 
   // ---------- usage and model config ----------
@@ -767,6 +767,7 @@ export class Worker {
       process.idleTimer = undefined;
       if (!process.stopRequested && process.warnTurns === undefined) {
         if (process.held !== undefined && index > process.held && !result.isError) {
+          report(`Ticket ${id}: result ${index + 1} follows the held result ${process.held + 1}; it is joined to it`);
           process.held = undefined;
         } else if (process.held !== undefined && index > process.held && queued <= 0 && process.accepting) {
           // An error after a hold (the notification's or the follow-up's turn): the ticket ends on the held result.
@@ -788,6 +789,7 @@ export class Worker {
           && process.results.length === process.warnTurns && !result.isError && process.finalCount === undefined) {
         process.completed = true;
         process.finalCount = process.results.length;
+        report(`Ticket ${id}: completing with result ${process.finalCount} (the turn before the soft-timeout warning)`);
       }
       if (queued <= 0 && !result.isError && process.accepting && process.finalCount === undefined && process.warnTurns === undefined
           && !wait.over) {
@@ -814,7 +816,13 @@ export class Worker {
       if (queued <= 0) {
         // Goal 19: the session's final result; a hard timeout that fires after it does not turn it into a failure.
         // Only while input is still open: a result flushed after a stop or the hard timeout began does not count.
-        if (!result.isError && process.accepting) { process.completed = true; process.finalCount ??= process.results.length; }
+        if (!result.isError && process.accepting) {
+          process.completed = true;
+          process.finalCount ??= process.results.length;
+          report(`Ticket ${id}: completing with result ${process.finalCount} (nothing queued)`);
+        } else if (process.accepting) {
+          report(`Ticket ${id}: result ${index + 1} is an error with nothing queued; closing the session's input`);
+        }
         process.endInput();
       }
     })(process.onResult);
@@ -955,25 +963,38 @@ export class Worker {
     const last = ownResults.at(-1);
     // What really ran: the init line's model (else the one it was given) and the effort it was given.
     const ran = { model: process.initModel ?? spec.model, effort: spec.effort };
+    const exitText = exit.signal ?? `code ${exit.code}`;
+    // Goal 21 #22: the session ended before its final result (held, or a turn that never answered): the report is what
+    // it gave, plus one line that says so. Never silently.
+    const unfinished = !job.ended && !job.stop && last !== undefined && !last.isError
+      && (!process.completed || (process.cutHeld && process.turnRunning))
+      ? `The session ended ${process.turnRunning ? "mid-turn" : "before its final result"}`
+        + ` (${job.timedOut ? "hard timeout" : `exit ${exitText}`}).` : undefined;
+    if (unfinished) report(`Ticket ${id}: ${unfinished}${process.held !== undefined ? ` Reporting the held result ${process.held + 1}.` : ""}`);
     if (job.ended) {
       report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
     } else if (this.stopping && job.stop) {
-      await this.finish(id, "failed", interruptedResult(STOPPED, interruptionResults()), ran, continued);
+      await this.finish(id, "failed", interruptedResult(STOPPED, interruptionResults()), ran, continued, "the worker is stopping");
     } else if (job.stop) {
-      await this.finish(id, "failed", interruptedResult("Stopped by operator", interruptionResults()), ran, continued);
+      await this.finish(id, "failed", interruptedResult("Stopped by operator", interruptionResults()), ran, continued, "stopped by operator");
       await this.reply(`Stopped ticket ${id}: its Claude session was cancelled and the ticket reported as failed.`, id);
     } else if (job.timedOut && !(process.completed && last && !last.isError)) {
       await this.finish(id, "failed", timedOutResult(this.options.timeout,
-        process.lastReport, interruptionResults()), ran, continued);
+        process.lastReport, interruptionResults()), ran, continued, "hard timeout before a final result");
+    } else if (last && !last.isError && unfinished) {
+      const line = `\n\n${unfinished}`;
+      await this.finish(id, "done", joinResultTexts([ticketResult(ownResults, last.text)], RESULT_MAX - Array.from(line).length) + line,
+        ran, continued, unfinished);
     } else if (last && !last.isError) {
-      await this.finish(id, "done", ticketResult(ownResults, last.text), ran, continued);
+      await this.finish(id, "done", ticketResult(ownResults, last.text), ran, continued,
+        `result ${ownResults.length} of ${process.results.length}${job.timedOut ? ", completed before the hard timeout" : ""}`);
     } else if (last) {
       const error = `Claude Code error${last.apiError ? ` (${last.apiError})` : ""}: ${last.text || "no result"}. `
         + "Inspect the workspace before retrying.";
-      await this.finish(id, "failed", ticketResult(ownResults, error), ran, continued);
+      await this.finish(id, "failed", ticketResult(ownResults, error), ran, continued, "an error result");
     } else {
-      await this.finish(id, "failed", `Claude Code exited (${exit.signal ?? `code ${exit.code}`}) without a result. `
-        + "Inspect the workspace before retrying.", ran, continued);
+      await this.finish(id, "failed", `Claude Code exited (${exitText}) without a result. `
+        + "Inspect the workspace before retrying.", ran, continued, `exit ${exitText} without a result`);
     }
   }
 

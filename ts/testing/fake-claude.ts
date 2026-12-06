@@ -25,6 +25,10 @@
 //                 task_notification, background_tasks_changed [], then a turn by itself (init, the full report, post_turn_summary
 //                 completed, a result). Only if stdin is still open then; else the process has exited.
 //   "stubonce"    (Goal 20 14b) the result is "Still waiting for the tests."; the next turn answers "Full report: tests pass.".
+//   "diemidturn"  (Goal 21 #22, with "background") the notification turn starts (init, a Bash tool_use) and the process
+//                 SIGKILLs itself before that turn's result.
+//   "subresult"   (Goal 21 #22) a subagent's result line (parent_tool_use_id set, "Subagent report.") before the turn's result.
+// FAKE_CLAUDE_STALE_RESULT=1 (Goal 21 #22): right after init, an empty success result with no assistant output (a stale tail).
 // FAKE_CLAUDE_WARNING_FAIL=1: the turn of a "MASTER: time is almost up" message answers an error result.
 // FAKE_CLAUDE_SIGINT_RESULT=error|success: SIGINT or SIGTERM first writes one more result (as a session flushing at cancel), then exits.
 // FAKE_CLAUDE_LOG_RECEIVED=1 also logs every user message when it arrives ("received"), before its turn runs.
@@ -78,6 +82,8 @@ if (resume !== null) {
 } else if (sessions !== undefined) appendFileSync(sessions, sessionKey(session) + "\n");
 if (resumeMode !== "noinit") out({ type: "system", subtype: "init", cwd: process.cwd(), tools: [], mcp_servers: [], model, permissionMode: "bypassPermissions",
   apiKeySource: "none", claude_code_version: "2.1.336", agents: ["claude", "Explore", "general-purpose", "Plan"] });
+if (process.env.FAKE_CLAUDE_STALE_RESULT === "1") out({ type: "result", subtype: "success", is_error: false, result: "", api_error: null,
+  total_cost_usd: 0, duration_ms: 0, num_turns: 0, queued_turn_count: 0 });
 
 let turns = 0;
 let stubbed = false;
@@ -221,6 +227,8 @@ async function turn(text: string) {
   // post_turn_summary comes BEFORE the turn's result, as observed ("summarycompleted": a turn that calls itself done).
   if (background || text.includes("summarycompleted")) out({ type: "system", subtype: "post_turn_summary",
     status_category: text.includes("summarycompleted") ? "completed" : "review_ready" });
+  if (text.includes("subresult")) out({ type: "result", subtype: "success", is_error: false, result: "Subagent report.",
+    parent_tool_use_id: "toolu_sub_1", api_error: null, duration_ms: 5, num_turns: 1, queued_turn_count: 0 });
   const reminderMode = process.env.FAKE_CLAUDE_REMINDER_RESULT;
   const reminder = reminderMode === "1" || reminderMode === "error";
   out({ type: "result", subtype: "success", is_error: text.includes("fail"), result: answer, api_error: null,
@@ -237,6 +245,14 @@ async function turn(text: string) {
       out({ type: "system", subtype: "init", cwd: process.cwd(), tools: [], mcp_servers: [], model, permissionMode: "bypassPermissions",
         apiKeySource: "none", claude_code_version: "2.1.336", agents: [] });
       turns++;
+      if (text.includes("diemidturn")) {
+        log({ event: "notification-turn", session });
+        out({ type: "assistant", message: { id: `msg_fake_${turns}_${process.pid}`, model, role: "assistant", stop_reason: "tool_use",
+          type: "message", usage: usage(10, 1), content: [{ type: "tool_use", id: "toolu_die", name: "Bash", input: { command: "true" } }] },
+          parent_tool_use_id: null, timestamp: new Date().toISOString() });
+        process.stdout.write("", () => process.kill(process.pid, "SIGKILL"));
+        return new Promise<void>(() => {});
+      }
       const full = "Full report: the background job finished; all checks pass.";
       log({ event: "notification-turn", session });
       out({ type: "assistant", message: { id: `msg_fake_${turns}_${process.pid}`, model, role: "assistant", stop_reason: "end_turn", type: "message",
