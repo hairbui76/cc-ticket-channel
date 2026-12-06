@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ASK_CANARY_PREFIX, CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, SESSION_GIT_CONFIG, STARTUP_DIRS, STARTUP_FILES, describeSandbox,
-  askMountDir, githubSshFiles, preflight, removeStaleAskCanaries, removeStaleCanaries, STALE_CANARY_AGE_MS, sandboxArgs, sandboxEnabled, sandboxLayout, selfCheck, sessionEnvAllow, type SandboxPaths,
+  askMountDir, githubSshFiles, listeningUnixSockets, preflight, procStartTicks, removeStaleAskCanaries, removeStaleCanaries, STALE_CANARY_AGE_MS, sandboxArgs, sandboxEnabled, sandboxLayout, selfCheck, sessionEnvAllow, type SandboxPaths,
 } from "./claude-sandbox";
 import { AskBridge } from "./ask-bridge";
 import { ProcTree } from "./proc-tree";
@@ -827,6 +827,47 @@ describe("stale canaries", () => {
     expect(removeStaleAskCanaries(askRoot)).toEqual([]);
     expect(lstatSync(link).isSymbolicLink()).toBe(true);
     expect(lstatSync(join(target, "s")).isSocket()).toBe(true);
+  });
+
+  test("two workers at once: a live worker's canaries and ask dir survive, old or fresh; a killed run's are removed", () => {
+    // "Another worker" that still runs: this test process, by pid and start time.
+    const live = `-o${process.pid}.${procStartTicks(process.pid)}`;
+    // A killed run: an exited child's pid, and the same live pid with another start time (pid reuse).
+    const exited = spawnSync("true").pid!;
+    const dead = [`-o${exited}.1`, `-o${process.pid}.1`];
+    const dir = join(fixture, "stale-owner");
+    mkdirSync(dir, { recursive: true });
+    const file = (nonce: string, owner: string) => join(dir, `${CANARY_PREFIX}${nonce.repeat(16)}${owner}-d`);
+    const liveFresh = file("a", live), liveOld = file("b", live), deadOld = dead.map((owner, i) => file(String(i + 1), owner));
+    const deadFresh = file("c", dead[0]);
+    for (const path of [liveFresh, liveOld, ...deadOld, deadFresh]) writeFileSync(path, "canary\n", { mode: 0o600 });
+    for (const path of [liveOld, ...deadOld]) age(path, OLD);
+    const now = Date.now();
+    expect(removeStaleCanaries([dir], uid, now).sort()).toEqual([...deadOld].sort());
+    for (const path of [liveFresh, liveOld, deadFresh]) expect(existsSync(path)).toBe(true);
+
+    // ask_master: a live listener (fresh and old) survives; a dead run's socket in an old dir is removed.
+    const askRoot = join(fixture, "stale-ask-owner");
+    mkdirSync(askRoot, { recursive: true });
+    const askDir = (hex: string) => { const path = join(askRoot, ASK_CANARY_PREFIX + hex); mkdirSync(path); return path; };
+    const [liveAskFresh, liveAskOld, deadAsk] = [askDir("aaaaaaaa"), askDir("bbbbbbbb"), askDir("cccccccc")];
+    const listeners = [liveAskFresh, liveAskOld].map(path => Bun.listen({ unix: join(path, "s"), socket: { data() {} } }));
+    try {
+      leftSocket(deadAsk);
+      for (const path of [liveAskOld, deadAsk]) age(path, OLD);
+      expect(removeStaleAskCanaries(askRoot, uid, now)).toEqual([deadAsk]);
+      for (const path of [liveAskFresh, liveAskOld]) expect(lstatSync(join(path, "s")).isSocket()).toBe(true);
+    } finally {
+      for (const listener of listeners) listener.stop(true);
+    }
+    // The path is read byte for byte (a state dir with runs of spaces), and an empty or unreadable table keeps every dir.
+    const table = join(fixture, "stale-ask-owner-table");
+    writeFileSync(table, "Num       RefCount Protocol Flags    Type St Inode Path\n"
+      + "0000000000000000: 00000002 00000000 00010000 0001 01 4 /x  y /s \n0000000000000000: 00000003 00000000 00000000 0001 03 5 /z\n");
+    expect(listeningUnixSockets(table)).toEqual(new Set(["/x  y /s "]));
+    writeFileSync(table, "Num       RefCount Protocol Flags    Type St Inode Path\n");
+    expect(listeningUnixSockets(table)).toBeUndefined();
+    expect(removeStaleAskCanaries(askRoot, uid, now + OLD, () => undefined)).toEqual([]);
   });
 
   test("leaves canaries owned by another uid", () => {

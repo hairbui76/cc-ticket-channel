@@ -190,7 +190,7 @@ describe("claude worker sandbox (Goal 11 b)", () => {
   const canariesIn = (...dirs: string[]) => dirs.flatMap(dir => { try { return readdirSync(dir).filter(name => name.startsWith(CANARY_PREFIX)).map(name => join(dir, name)); } catch { return []; } });
   /** Record the worker's nonce from the canary created in its private working directory. */
   const trackCanaries = (dir: string) => {
-    const noncePattern = new RegExp(`^(${CANARY_PREFIX}[0-9a-f]{16})-c$`);
+    const noncePattern = new RegExp(`^(${CANARY_PREFIX}[0-9a-f]{16}-o\\d+\\.\\d+)-c$`);
     const nonce = Promise.withResolvers<string>();
     const watcher = watch(dir, (_event, name) => {
       const prefix = name && noncePattern.exec(name)?.[1];

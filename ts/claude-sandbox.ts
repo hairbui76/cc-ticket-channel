@@ -695,14 +695,56 @@ function readOnlyDirs(layout: SandboxLayout): string[] {
 export const STALE_CANARY_AGE_MS = 10 * 60 * 1000;
 
 /**
+ * The owner tag in a canary file's name, after the nonce: "-o<pid>.<start ticks>" of the worker that placed it, so
+ * a sweep can tell a canary of a live self-check (another worker in the same tmp or state dir, stalled past the age
+ * threshold, or a wall clock that jumped) from one a killed run left behind.
+ */
+const OWNED_CANARY = new RegExp(`^${CANARY_PREFIX.replaceAll(".", "\\.")}[0-9a-f]{16}-o(\\d+)\\.(\\d+)-`);
+
+/**
+ * The process pid with this start time still runs (as procStartTicks reads it). Only a pid that is gone (ENOENT) or
+ * now has another start time counts as dead; anything unreadable counts as alive, so it is never swept.
+ */
+export function ownerAlive(pid: number, startTicks: string): boolean {
+  try {
+    return procStartTicks(pid) === startTicks;
+  } catch (error) {
+    // ENOENT is a dead owner only where /proc shows this process (a /proc that is missing tells nothing).
+    return (error as NodeJS.ErrnoException).code !== "ENOENT" || !present("/proc/self/stat");
+  }
+}
+
+/**
+ * The paths of the Unix sockets that are listening in this network namespace (/proc/net/unix), or undefined when
+ * the table cannot be read or lists no socket at all (a stub). A socket whose process died (a killed self-check) is no
+ * longer listed. The path is the rest of the line after the seventh field, kept byte for byte (spaces included).
+ */
+export function listeningUnixSockets(table = "/proc/net/unix"): Set<string> | undefined {
+  let text: string;
+  try { text = readFileSync(table, "utf8"); } catch { return undefined; }
+  const paths = new Set<string>();
+  let rows = 0;
+  for (const line of text.split("\n").slice(1)) {
+    // Num RefCount Protocol Flags Type St Inode [Path]: flag 0x10000 (__SO_ACCEPTCON) is a listening socket.
+    const row = /^\s*\S+\s+\S+\s+\S+\s+([0-9A-Fa-f]+)\s+\S+\s+\S+\s+\S+(?: (.*))?$/.exec(line);
+    if (!row) continue;
+    rows++;
+    if (row[2] !== undefined && (Number.parseInt(row[1], 16) & 0x10000) !== 0) paths.add(row[2]);
+  }
+  return rows ? paths : undefined;
+}
+
+/**
  * Delete the canaries, at least 10 minutes old, that an earlier self-check left behind (a worker killed mid-check). In each dir it
  * reads the entry NAMES only and keeps those that start with CANARY_PREFIX; of those it lstats each
  * (never following a symlink) and removes only a regular file or an empty directory owned by uid
  * whose mtime is at least STALE_CANARY_AGE_MS before now: a fresh one may be the live canary of a
- * concurrent self-check (another worker or test shard). Nothing else is opened or stat'ed. Best
- * effort: an entry it cannot remove stays. Returns the removed paths.
+ * concurrent self-check (another worker or test shard). A name with an owner tag (-o<pid>.<ticks>) is
+ * removed only when that owner is gone as well (ownerAlive). Nothing else is opened or stat'ed but the
+ * owner's /proc/<pid>/stat. Best effort: an entry it cannot remove stays. Returns the removed paths.
  */
-export function removeStaleCanaries(dirs: string[], uid: number | undefined = process.getuid?.(), now: number = Date.now()): string[] {
+export function removeStaleCanaries(dirs: string[], uid: number | undefined = process.getuid?.(), now: number = Date.now(),
+                                    alive: (pid: number, startTicks: string) => boolean = ownerAlive): string[] {
   const removed: string[] = [];
   if (uid === undefined) return removed;
   for (const dir of dirs) {
@@ -714,6 +756,8 @@ export function removeStaleCanaries(dirs: string[], uid: number | undefined = pr
         const stat = lstatSync(path);
         if (stat.uid !== uid) continue;
         if (!(now - stat.mtimeMs >= STALE_CANARY_AGE_MS)) continue; // fresh (or a bad clock): maybe live
+        const owner = OWNED_CANARY.exec(name);
+        if (owner && alive(Number(owner[1]), owner[2])) continue; // its worker still runs: maybe a live check
         if (stat.isFile()) unlinkSync(path);
         else if (stat.isDirectory()) rmdirSync(path); // fails on a non-empty directory: left alone
         else continue;
@@ -730,7 +774,12 @@ export function removeStaleCanaries(dirs: string[], uid: number | undefined = pr
  */
 class Canaries {
   readonly token = randomBytes(16).toString("hex");
-  private readonly name = CANARY_PREFIX + randomBytes(8).toString("hex");
+  private readonly name = CANARY_PREFIX + randomBytes(8).toString("hex") + Canaries.ownerTag();
+
+  /** "-o<pid>.<start ticks>" of this process (see OWNED_CANARY), or nothing when its start time cannot be read. */
+  private static ownerTag(): string {
+    try { return `-o${process.pid}.${procStartTicks(process.pid)}`; } catch { return ""; }
+  }
   /** Created by the check on the host: they must still be there after the probe. */
   readonly placed: string[] = [];
   /** Every path to delete afterwards, including the ones only the probe may have created. */
@@ -814,13 +863,17 @@ function present(path: string): boolean {
 /**
  * Delete the ask_master canaries an earlier self-check left behind in <state dir>/ask: a directory named
  * ASK_CANARY_PREFIX + 8 hex of this uid (lstat, never a link), after its socket ASK_SOCKET_NAME (a socket of this
- * uid), only when the directory is at least STALE_CANARY_AGE_MS old by mtime. Anything else in it keeps the directory. Best effort; returns the removed directories.
+ * uid), only when the directory is at least STALE_CANARY_AGE_MS old by mtime and nothing listens on that socket any
+ * more (listeningUnixSockets: a live self-check's listener is listed, a killed one's is not; an unreadable table
+ * keeps every directory). Anything else in it keeps the directory. Best effort; returns the removed directories.
  */
-export function removeStaleAskCanaries(askRoot: string, uid: number | undefined = process.getuid?.(), now: number = Date.now()): string[] {
+export function removeStaleAskCanaries(askRoot: string, uid: number | undefined = process.getuid?.(), now: number = Date.now(),
+                                       listening: () => Set<string> | undefined = listeningUnixSockets): string[] {
   const removed: string[] = [];
   if (uid === undefined) return removed;
   let entries: string[];
   try { entries = readdirSync(askRoot); } catch { return removed; }
+  let live: Set<string> | undefined | null = null; // read once, and only when an old canary dir is found
   for (const name of entries.filter(entry => new RegExp(`^${ASK_CANARY_PREFIX}[0-9a-f]{8}$`).test(entry))) {
     const dir = join(askRoot, name);
     try {
@@ -829,6 +882,8 @@ export function removeStaleAskCanaries(askRoot: string, uid: number | undefined 
       // Younger than STALE_CANARY_AGE_MS (or a future/unreadable mtime): maybe the live canary of a concurrent check.
       if (!(now - stat.mtimeMs >= STALE_CANARY_AGE_MS)) continue;
       const socket = join(dir, ASK_SOCKET_NAME);
+      if (live === null) live = listening();
+      if (live === undefined || live.has(socket)) continue; // its listener still runs (or cannot be told): maybe live
       const inner = lstatSync(socket, { throwIfNoEntry: false });
       if (inner && inner.isSocket() && inner.uid === uid) unlinkSync(socket);
       rmdirSync(dir);
@@ -907,7 +962,7 @@ function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<st
 
 /**
  * Prove the real sandbox with canaries only: the check first deletes the stale canaries of an earlier
- * run that was killed (removeStaleCanaries: names with CANARY_PREFIX only, older than 10 minutes), then creates a file with a random name in every
+ * run that was killed (removeStaleCanaries: names with CANARY_PREFIX only, older than 10 minutes, whose owner is gone), then creates a file with a random name in every
  * hidden directory, next to every hidden file (masked like it), in the system tmp dirs, the working
  * directory and the config dir, runs the sandbox around a probe that tests those canaries (by exit codes
  * only), the filtered environment and the worker's absence from /proc, and that a Unix socket in a canary
