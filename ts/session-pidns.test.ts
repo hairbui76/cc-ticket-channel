@@ -116,7 +116,10 @@ test.skipIf(!hasBwrap)("through the wrapper the agent keeps the caller's environ
 test.skipIf(!hasBwrap)("the run marker reaches the wrapper's processes, so the leftover checks see them", async () => {
   const proc = Bun.spawn(pidnsArgv(["sh", "-c", `sleep 30; : ${CANARY_READY}`]), { env: marked(), stdout: "ignore", stderr: "ignore" });
   try {
-    await until(() => bwraps().some(pid => !baselineBwraps.includes(pid)) && canaries().length > 0, "the marked bwrap and shell");
+    // Wait for the shell itself (comm sh), not just a canary match: bwrap's own argv carries the script too,
+    // so a match can be the outer bwrap mid-setup, and a SIGKILL then can land before the namespace init has
+    // its parent-death signal, leaving the shell's sleep 30 alive past the leftover check below.
+    await until(() => bwraps().some(pid => !baselineBwraps.includes(pid)) && canaries().some(pid => statOf(pid)?.comm === "sh"), "the marked bwrap and shell");
   } finally {
     // Kill every marked process, not just the outer wrapper: after proc-tree.test.ts in the same bun
     // process this process is a child subreaper, and an adopted inner bwrap outlived its parent.
