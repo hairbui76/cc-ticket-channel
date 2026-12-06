@@ -30,7 +30,7 @@
 // redacted from every line written to the journal and to the per-run logs
 // (CI_STATE_DIR/logs/<sha8>.log, the last 50 kept).
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -39,6 +39,23 @@ export type Status = "running" | "passed" | "failed" | "cancelled" | "error";
 
 const env = process.env;
 const home = homedir();
+
+/**
+ * KEY=VALUE lines (# comments, optional quotes) of the runner's env file, read by the runner itself
+ * as its own user: systemd's EnvironmentFile= would read it as root, following a symlink the CI user
+ * planted. Variables already set win.
+ */
+export function loadEnvFile(file: string, into: NodeJS.ProcessEnv = env) {
+  let text: string;
+  try { text = readFileSync(file, "utf8"); } catch { return; }
+  for (const line of text.split("\n")) {
+    const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line);
+    if (!match || into[match[1]] !== undefined) continue;
+    const value = match[2].trim();
+    into[match[1]] = /^(["']).*\1$/.test(value) ? value.slice(1, -1) : value;
+  }
+}
+if (import.meta.main) loadEnvFile(env.CI_ENV_FILE || join(home, ".config", "ticket-ci", "env"));
 const num = (value: string | undefined, fallback: number) => {
   const n = Number(value);
   return value !== undefined && value !== "" && Number.isFinite(n) && n >= 0 ? n : fallback;
@@ -310,6 +327,17 @@ type Body = {
 };
 
 let postingWarned = false;
+
+/**
+ * The broker connection never overlaps branch code (review finding: a masked step shares the network
+ * namespace and could listen on a free broker port, 127.0.0.1:8765 during a tunnel restart, and catch
+ * the bearer token). A post attempt starts only while no masked step runs; a masked step starts only
+ * once no attempt is in flight, and its processes are gone (pid namespace, killTree) before it ends.
+ */
+let maskedSteps = 0;
+const inFlight = new Set<Promise<unknown>>();
+let maskedDone: Array<() => void> = [];
+const masksIdle = () => maskedSteps === 0 ? Promise.resolve() : new Promise<void>(resolve => maskedDone.push(resolve));
 /** Set when the runner stops: posts make their current attempt and do not retry. */
 let stopRequested = false;
 
@@ -326,14 +354,22 @@ async function post(body: Body, run: { warned4xx: boolean }, retryMs: number) {
   const started = performance.now();
   for (let attempt = 0; ; attempt++) {
     let why: string;
+    while (maskedSteps > 0) await masksIdle();
     try {
       const token = readFileSync(config.tokenFile, "utf8").trim();
       addSecret(token);
-      const response = await fetch(`${config.brokerUrl}/v1/ci/runs`, {
-        method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(stopRequested ? 5_000 : 15_000), redirect: "error",
-        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-      });
-      await response.arrayBuffer().catch(() => undefined);
+      // Synchronous from the check above to here: no masked step can start in between.
+      const attempt = (async () => {
+        const reply = await fetch(`${config.brokerUrl}/v1/ci/runs`, {
+          method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(stopRequested ? 5_000 : 15_000), redirect: "error",
+          headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        });
+        await reply.arrayBuffer().catch(() => undefined);
+        return reply;
+      })();
+      inFlight.add(attempt);
+      let response: Response;
+      try { response = await attempt; } finally { inFlight.delete(attempt); }
       if (response.ok) return;
       if (response.status < 500) {
         if (!run.warned4xx) log(`post ${body.status} ${body.branch} ${body.sha.slice(0, 8)}: HTTP ${response.status}; not retried (logged once per run)`);
@@ -419,18 +455,26 @@ export const MASKED = [".config/ticket-ci", ".ssh", ".ticket-channel", ".claude"
  * write reaches the runner, its bun, its state or the user's startup files), empty tmpfs on /tmp
  * (the run's private TMPDIR and caches), /var/tmp, /dev/shm and /run/user (no user-manager bus:
  * `systemd-run --user` cannot escape), an empty tmpfs on every existing MASKED directory under
- * `home` and on the token file's directory, and `writable` (the run's worktree) bound read-write.
+ * `home` and on each secret file's directory (the token, the database URL file), /dev/null over a
+ * secret file's real path outside those (a symlinked token), and `writable` (the worktree) read-write.
  * Nested bwrap (the suite's containment tests) works inside it.
  */
-export function maskArgv(home: string, tokenFile: string, writable: string[], masked = MASKED, bwrap = "/usr/bin/bwrap"): string[] {
+export function maskArgv(home: string, secretFiles: string[], writable: string[], masked = MASKED, bwrap = "/usr/bin/bwrap"): string[] {
   const args = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
     "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/dev/shm"];
-  const real = (path: string) => { try { return statSync(path).isDirectory() ? realpathSync(path) : undefined; } catch { return undefined; } };
-  const tokenDir = tokenFile ? dirname(tokenFile) : "";
-  const hidden = [...masked.map(path => join(home, path)), ...(tokenDir && tokenDir !== home && tokenDir !== "/" ? [tokenDir] : [])];
-  for (const dir of new Set(["/var/tmp", "/run/user", ...hidden])) { const path = real(dir); if (path) args.push("--tmpfs", path); }
-  // A token file outside a hidden directory (directly in HOME, say): an unreadable file over it.
-  if (tokenFile && !hidden.some(dir => tokenFile.startsWith(dir + "/")) && existsSync(tokenFile)) args.push("--ro-bind", "/dev/null", realpathSync(tokenFile));
+  const real = (path: string) => { try { return realpathSync(path); } catch { return undefined; } };
+  const files = secretFiles.filter(Boolean);
+  const parents = files.map(file => dirname(file)).filter(dir => dir !== home && dir !== "/");
+  const hidden = new Set<string>();
+  for (const dir of ["/var/tmp", "/run/user", ...masked.map(path => join(home, path)), ...parents]) {
+    const path = real(dir);
+    if (path && statSync(path).isDirectory() && !hidden.has(path)) { hidden.add(path); args.push("--tmpfs", path); }
+  }
+  // A secret file (or a symlink's target) outside every hidden directory: an unreadable file over it.
+  for (const file of files) {
+    const path = real(file);
+    if (path && ![...hidden].some(dir => path.startsWith(dir + "/"))) args.push("--ro-bind", "/dev/null", path);
+  }
   for (const dir of writable) args.push("--bind", dir, dir);
   return [...args, "--"];
 }
@@ -480,7 +524,17 @@ async function cancel(run: Run, reason: string) {
   }
 }
 
+/** Make every directory under `dir` writable again (lstat: symlinks are never followed), so branch code cannot leave an undeletable tree. */
+function unlockTree(dir: string) {
+  try {
+    if (!lstatSync(dir).isDirectory()) return;
+    chmodSync(dir, 0o700);
+    for (const name of readdirSync(dir)) unlockTree(join(dir, name));
+  } catch { /* gone or not ours */ }
+}
+
 async function removeWorktree(dir: string) {
+  unlockTree(dir);
   if (existsSync(dir)) await exec(["git", "-C", config.repo, "worktree", "remove", "--force", dir]).catch(() => undefined);
   rmSync(dir, { recursive: true, force: true });
   await exec(["git", "-C", config.repo, "worktree", "prune"]).catch(() => undefined);
@@ -527,14 +581,24 @@ async function execute(run: Run): Promise<{ status: Status; retry: boolean }> {
     if (halted()) throw new Error("halted");
     if (added !== 0) { retry = true; note = `git worktree add failed (exit ${added})`; throw new Error("worktree"); }
     const venvCache = venvCacheFor(dir);
-    // Branch code runs from here on (package scripts, then the tests): masked (maskArgv, maskEnv).
-    const masked = (argv: string[]) => [...PRIORITY, ...maskArgv(home, config.tokenFile, [dir]), ...argv];
-    const installed = await step(run, masked([process.execPath, "install", "--frozen-lockfile"]), "(masked) bun install --frozen-lockfile", dir, undefined,
-      maskEnv(env, run.mark));
+    // Branch code runs from here on (package scripts, then the tests): masked (maskArgv, maskEnv),
+    // never while a broker post is in flight, and none of its processes outlives its step.
+    const masked = async (argv: string[], shown: string, keep: string[] | undefined, stepEnv: Record<string, string>) => {
+      while (inFlight.size) await Promise.allSettled([...inFlight]);
+      maskedSteps++;
+      try {
+        return await step(run, [...PRIORITY, ...maskArgv(home, [config.tokenFile, config.testDbUrlFile], [dir]), ...argv], `(masked) ${shown}`, dir, keep, stepEnv);
+      } finally {
+        if (run.tree) await killTree(run.tree, 2_000);
+        maskedSteps--;
+        if (!maskedSteps) { const waiting = maskedDone; maskedDone = []; for (const resolve of waiting) resolve(); }
+      }
+    };
+    const installed = await masked([process.execPath, "install", "--frozen-lockfile"], "bun install --frozen-lockfile", undefined, maskEnv(env, run.mark));
     if (halted()) throw new Error("halted");
     if (installed !== 0) { note = `bun install --frozen-lockfile failed (exit ${installed})`; throw new Error("install"); }
     // TMPDIR is the mask's private /tmp (tests expect tmpdir() under /tmp); TEST_DATABASE_URL via env.
-    const code = await step(run, masked(["/bin/sh", "-c", config.testCmd]), `(masked) ${config.testCmd}`, dir, lines, maskEnv(env, run.mark, venvCache));
+    const code = await masked(["/bin/sh", "-c", config.testCmd], config.testCmd, lines, maskEnv(env, run.mark, venvCache));
     if (halted()) throw new Error("halted");
     summary = parseSummary(lines);
     if (code === 0) status = "passed";
@@ -595,6 +659,7 @@ async function main() {
   addSecret(env.TEST_DATABASE_URL);
   addSecret(env.CI_REMOTE_URL);
   if (config.tokenFile) { try { addSecret(readFileSync(config.tokenFile, "utf8")); } catch { /* read again per post */ } }
+  if (/^[a-z][a-z0-9+.-]*:\/\/[^/]*@/i.test(config.remoteUrl)) { log("CI_REMOTE_URL must not carry credentials (the clone's config is readable by the tests); exiting"); return 2; }
   if (!config.remoteUrl && !existsSync(config.repo)) { log("CI_REMOTE_URL is not set and there is no CI clone; exiting"); return 2; }
   if (!env.TEST_DATABASE_URL) log("warning: TEST_DATABASE_URL is not set; database tests will skip or fail");
   mkdirSync(config.stateDir, { recursive: true });
@@ -608,7 +673,10 @@ async function main() {
     await exec(["git", "-C", config.repo, "remote", "set-url", "origin", config.remoteUrl]);
   }
   // Worktrees of a run that died with an earlier runner.
-  for (const name of readdirSync(config.runsDir)) if (/^[0-9a-f]{8}$/.test(name)) await removeWorktree(join(config.runsDir, name));
+  for (const name of readdirSync(config.runsDir)) {
+    if (!/^[0-9a-f]{8}$/.test(name)) continue;
+    try { await removeWorktree(join(config.runsDir, name)); } catch (error) { log(`removing the leftover worktree ${name} failed: ${(error as Error).message}`); }
+  }
 
   const stateFile = join(config.stateDir, "state.json");
   let state = loadState(stateFile);

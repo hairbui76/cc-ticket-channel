@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { addSecret, childTicks, killTree, LineRedactor, maskArgv, maskEnv, parseSummary } from "./ci-runner";
@@ -69,13 +69,16 @@ test("a masked step cannot read the hidden directories or the token, cannot writ
   mkdirSync(root, { recursive: true });
   const home = mkdtempSync(join(root, "ci-mask-"));
   try {
-    for (const dir of [".hidden", "work"]) mkdirSync(join(home, dir));
+    for (const dir of [".hidden", "work", "cfg", "stash"]) mkdirSync(join(home, dir));
     writeFileSync(join(home, ".hidden", "canary"), "CANARY-HIDDEN", { mode: 0o600 });
     writeFileSync(join(home, "ci.token"), "CANARY-TOKEN", { mode: 0o600 });
     writeFileSync(join(home, "visible"), "VISIBLE");
-    const probe = 'cat "$HOME/.hidden/canary" "$HOME/ci.token" "$HOME/visible"; ls -A "$HOME/.hidden";'
+    // A symlinked secret file: its directory is hidden, and so is its target elsewhere.
+    writeFileSync(join(home, "stash", "db-url"), "CANARY-LINKED", { mode: 0o600 });
+    symlinkSync(join(home, "stash", "db-url"), join(home, "cfg", "db-url"));
+    const probe = 'cat "$HOME/.hidden/canary" "$HOME/ci.token" "$HOME/cfg/db-url" "$HOME/stash/db-url" "$HOME/visible"; ls -A "$HOME/.hidden";'
       + ' echo x > "$HOME/startup" || echo HOME-RO; echo y > "$HOME/work/out" && echo WORK-RW; env';
-    const argv = [...maskArgv(home, join(home, "ci.token"), [join(home, "work")], [".hidden"]), "/bin/sh", "-c", probe];
+    const argv = [...maskArgv(home, [join(home, "ci.token"), join(home, "cfg", "db-url")], [join(home, "work")], [".hidden"]), "/bin/sh", "-c", probe];
     const base = { PATH: "/usr/bin:/bin", HOME: home, TICKET_CI_TOKEN_FILE: join(home, "ci.token"), GH_TOKEN: "CANARY-ENV", TEST_DATABASE_URL: "postgres://t" };
     const result = spawnSync(argv[0], argv.slice(1), { env: maskEnv(base, "m1"), encoding: "utf8" });
     const out = result.stdout + result.stderr;

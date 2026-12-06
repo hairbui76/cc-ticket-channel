@@ -25,10 +25,12 @@ PrivateTmp=yes
 # bwrap is not setuid here: it creates its user namespace through the AppArmor profile
 # /etc/apparmor.d/bwrap, which works with NoNewPrivileges.
 NoNewPrivileges=yes
-Environment=PATH=/home/ticketci/.local/bin:/home/ticketci/.bun/bin:/usr/local/bin:/usr/bin:/bin
-EnvironmentFile=/home/ticketci/.config/ticket-ci/env
+# bun, uv and the runner: /opt/ticket-ci, owned by root (deploy/ci/install.sh).
+Environment=PATH=/opt/ticket-ci/bin:/usr/local/bin:/usr/bin:/bin
+# No EnvironmentFile=: systemd would read it as root and follow a symlink ticketci planted. The
+# runner reads ~/.config/ticket-ci/env itself (CI_ENV_FILE), as ticketci.
 WorkingDirectory=/home/ticketci
-ExecStart=/home/ticketci/.bun/bin/bun /opt/ticket-ci/ci-runner.ts
+ExecStart=/opt/ticket-ci/bin/bun /opt/ticket-ci/ci-runner.ts
 Restart=on-failure
 RestartSec=30
 # Exit 2: configuration error (no CI_REMOTE_URL); restarting cannot fix it.
