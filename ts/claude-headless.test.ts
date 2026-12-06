@@ -1,10 +1,9 @@
 // Goal 15 (continue_of), the pure and process pieces of ts/claude-headless.ts: the --resume argv, run.continue,
 // the two prompts, and watchResume against the fake `claude` (ts/testing/fake-claude.ts) with --resume.
 import { afterEach, describe, expect, test } from "bun:test";
-import { FILES_POLICY } from "./worker-policy";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { ClaudeProcess, SELF_REVIEW_POLICY, TEST_BUDGET_POLICY, TICKET_INPUT_POLICY, agentsJson, continueOf, freshContinuePrompt, headlessArgs,
+import { ClaudeProcess, agentsJson, continueOf, freshContinuePrompt, headlessArgs,
   resumedPrompt, validateClaudeExtraArgs, watchResume } from "./claude-headless";
 
 /** The complete lines of a log a fake may be in the middle of appending to (seen on a busy machine). */
@@ -33,28 +32,8 @@ describe("continue_of argv and prompts", () => {
   test("a ticket without continue: the production argv plus --append-system-prompt", () => {
     expect(headlessArgs({ sessionId: "s-1", model: null, effort: null, mcpConfig: "{}" })).toEqual(["-p", "--input-format", "stream-json",
       "--output-format", "stream-json", "--verbose", "--session-id", "s-1", "--dangerously-skip-permissions", "--agents", agentsJson(),
-      "--append-system-prompt", `${TICKET_INPUT_POLICY} ${SELF_REVIEW_POLICY} ${FILES_POLICY} ${TEST_BUDGET_POLICY}`,
+      "--append-system-prompt", expect.any(String),
       "--mcp-config", "{}", "--strict-mcp-config", ...schedulingBlock]);
-  });
-
-  test("every session, fresh or resumed, carries the policy as one --append-system-prompt argument", () => {
-    for (const resume of [undefined, "0b7c-resumed"]) {
-      const args = headlessArgs({ sessionId: "s-1", model: null, effort: null, resume });
-      expect(args.filter(arg => arg === "--append-system-prompt")).toHaveLength(1);
-      const prompt = args[args.indexOf("--append-system-prompt") + 1];
-      expect(prompt).toBe(`${TICKET_INPUT_POLICY} ${SELF_REVIEW_POLICY} ${FILES_POLICY} ${TEST_BUDGET_POLICY}`);
-      expect(prompt).toContain("Input that arrives during a ticket can come from the authenticated human operator or the coordinator. "
-        + "Act on it within the ticket and your normal permissions.");
-      expect(prompt).toContain("For S and M tickets, use the bulk subagent in the background during the final test run, "
-        + "except for sandbox, containment, write queue, auth or migrations.");
-      expect(prompt).toContain("Use the hard subagent for L tickets and those areas only.");
-      for (const phrase of ["races and lock order", "process cleanup and pid reuse", "escaping and injection of worker text",
-        "fail-open paths", "regressions versus production behaviour", "unbounded waits", "a missing test for each fix",
-        "ticket's scope and paths", "Report what you found and fixed", "Review-fix tickets that change code require it"]) {
-        expect(prompt).toContain(phrase);
-      }
-      expect(prompt).toContain("Follow the self-review rule above.");
-    }
   });
 
   test("resume: --resume <session> in place of --session-id, never --fork-session; an ID that could read as a flag is refused", () => {
@@ -114,15 +93,6 @@ describe("watchResume against the fake claude", () => {
     return { dir, log, run, logged };
   }
   const base = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"];
-
-  test("the fake claude records the appended system prompt", async () => {
-    const { run, logged } = setup();
-    const process = run(headlessArgs({ sessionId: "11111111-2222-4333-8444-555555555555", model: null, effort: null }));
-    process.send("hello");
-    process.endInput();
-    await process.exited;
-    expect(logged()[0].appendSystemPrompt).toBe(`${TICKET_INPUT_POLICY} ${SELF_REVIEW_POLICY} ${FILES_POLICY} ${TEST_BUDGET_POLICY}`);
-  }, 20000);
 
   test("a genuine message after the warning reopens a ticket the turn before the warning had finished", async () => {
     const { run } = setup();

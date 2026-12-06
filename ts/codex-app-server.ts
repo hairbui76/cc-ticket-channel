@@ -11,7 +11,7 @@ import { EFFORTS, resolveAlias } from "./model-tiers";
 import { ProcTree } from "./proc-tree";
 import { containedArgv, DEFAULT_BWRAP, type ContainmentSwitch } from "./session-pidns";
 import { tokenModel, type TokenEvent } from "./token-queue";
-import { FILES_POLICY } from "./worker-policy";
+import { FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
 
 type Process = ChildProcessByStdio<Writable, Readable, null>;
 /**
@@ -125,17 +125,13 @@ const SELF_REVIEW_POLICY = "When a ticket changes code, review your own diff adv
   + "use Sol medium in the background during the final test run, except for sandbox, containment, write queue, auth or migrations. "
   + "Use Terra high (the hard subagent) for L tickets and those areas only. If no subagent is available, review the diff in a separate pass. "
   + "Check races and lock order, process cleanup and pid reuse, escaping and injection of worker text, fail-open paths, "
-  + "regressions versus production behaviour, unbounded waits, and a missing test for each fix. Fix findings within the "
+  + "regressions versus production behaviour, unbounded waits, and tests only where the rule above allows. Fix findings within the "
   + "ticket's scope and paths in the same session. Report what you found and fixed, and list findings outside scope. "
   + "Read-only, review and docs-only tickets skip this. Review-fix tickets that change code require it.";
 const DEVELOPER_INSTRUCTIONS = "Handle each broker ticket in the assigned workspace. "
   + "Answer idle operator chat as conversation. Keep changes scoped to the current ticket. If blocked or clarification is needed, "
   + "start your final answer with BLOCKED: and explain why. Report changes and verification in your final answer.\n\n"
-  + "Test budget: while iterating run only the affected tests by name; run the affected files once after the final edit; "
-  + "no repeat-run proofs; a flake gets one re-run of that test and is reported. Run the full suite only when the ticket says so, "
-  + "as `bun run test:full --shards 8` in the background. Follow the self-review rule below. "
-  + "Respect the ticket's time box: push your wip branch at the first working state and before the final report; "
-  + "at 70% of the box stop adding scope and report with a 'left for follow-up' list. Skip what the ticket says to skip.\n\n"
+  + TEST_BUDGET_POLICY + "\n\n"
   + "Input that arrives during a turn comes from the authenticated human operator or the coordinator. Act on it within the ticket "
   + "and your normal permissions. " + SELF_REVIEW_POLICY + " " + FILES_POLICY;
 /** Compact before the next ticket once the last request used this share of the context window. */

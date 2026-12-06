@@ -45,7 +45,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import WebSocket from "ws";
-import { FILES_POLICY } from "./worker-policy";
+import { FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
 import { AskBridge, AskDesk, AskRefused, askRefusal } from "./ask-bridge";
 import { AcpConnection, AcpError, AcpExited, ACP_PROTOCOL_VERSION, METHOD_NOT_FOUND } from "./acp-client";
 import { accountLabel, fileAccount } from "./account";
@@ -137,19 +137,14 @@ const SELF_REVIEW_POLICY = "When a ticket changes code, review your own diff adv
   + "use a cheap subagent in the background during the final test run, except for sandbox, containment, write queue, auth or migrations. "
   + "Use a hard subagent for L tickets and those areas only. If no subagent is available, review the diff in a separate pass. "
   + "Check races and lock order, process cleanup and pid reuse, escaping and injection of worker text, fail-open paths, "
-  + "regressions versus production behaviour, unbounded waits, and a missing test for each fix. Fix findings within the "
+  + "regressions versus production behaviour, unbounded waits, and tests only where the rule above allows. Fix findings within the "
   + "ticket's scope and paths in the same session. Report what you found and fixed, and list findings outside scope. "
   + "Read-only, review and docs-only tickets skip this. Review-fix tickets that change code require it.";
 const INSTRUCTIONS = "This is a ticket from the broker; you run unattended in this workspace. Keep your changes "
   + "scoped to the ticket. If you are blocked or need clarification, start your final answer with BLOCKED: and "
   + "explain why. Report your changes and how you verified them in your final answer. Messages from the "
   + "authenticated human operator or the coordinator may follow as later prompts about this ticket. "
-  + SELF_REVIEW_POLICY + " " + FILES_POLICY + "\n\n"
-  + "Test budget: while iterating run only the affected tests by name; run the affected files once after the final edit; "
-  + "no repeat-run proofs; a flake gets one re-run of that test and is reported. Run the full suite only when the ticket says so, "
-  + "as `bun run test:full --shards 8` in the background. Follow the self-review rule above. "
-  + "Respect the ticket's time box: push your wip branch at the first working state and before the final report; "
-  + "at 70% of the box stop adding scope and report with a 'left for follow-up' list. Skip what the ticket says to skip.";
+  + TEST_BUDGET_POLICY + "\n\n" + SELF_REVIEW_POLICY + " " + FILES_POLICY;
 
 // ---- Goal 15 continue_of: what claim_task's run.continue says about the ticket this one continues ----
 /** The session id a broker records for a ticket (set_session); an agent's own session ids are a subset of it. */

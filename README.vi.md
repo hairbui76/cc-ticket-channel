@@ -61,7 +61,9 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.14.2 cho bản này).
+**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.15.0 cho bản này).
+
+**Thay đổi trong 0.15.0.** Hướng dẫn cho worker và coordinator hiện tuân theo các quy tắc R12–R14 của chủ sở hữu.
 
 **Thay đổi trong 0.14.2.** Coordinator có thể dùng `message_ticket` để báo thay đổi phạm vi hoặc nhắc thời hạn cho worker đang xử lý ticket. Người vận hành thấy ghi chú trên dashboard.
 

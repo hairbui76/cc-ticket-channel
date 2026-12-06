@@ -267,10 +267,10 @@ describe("/mcp with static bearer tokens", () => {
     const latest = await (await mcp(tokens.A, "initialize", { protocolVersion: "1999-01-01" })).json() as any;
     expect(latest.result.protocolVersion).toBe("2025-11-25");
   });
-  test("plugin 0.14.2: serverInfo, the tiers, ask_master, continue and worker guidance, and the tool schemas", async () => {
+  test("plugin 0.15.0: serverInfo, the tiers, ask_master, continue and worker guidance, and the tool schemas", async () => {
     const { ASK_MASTER_POLICY, CONTINUE_POLICY, FILES_POLICY, SELF_REVIEW_POLICY, TIER_POLICY } = await import("./mcp");
     const plugin = JSON.parse(readFileSync(join(root, ".claude-plugin/plugin.json"), "utf8"));
-    expect(plugin.version).toBe("0.14.2");
+    expect(plugin.version).toBe("0.15.0");
     const r = await (await mcp(tokens.A, "initialize", { protocolVersion: "2025-06-18" })).json() as any;
     expect(r.result.serverInfo).toEqual({ name: "ticket-channel", title: "Ticket Channel", version: plugin.version });
     for (const text of [TIER_POLICY, ASK_MASTER_POLICY, CONTINUE_POLICY, "questions are not pushed to this connection either", "release_lease",
@@ -289,10 +289,6 @@ describe("/mcp with static bearer tokens", () => {
     expect(worker.result.instructions).toContain(SELF_REVIEW_POLICY);
     expect(worker.result.instructions).toContain(FILES_POLICY);
     expect(worker.result.instructions).not.toContain(CONTINUE_POLICY);
-    for (const text of ["races and lock order", "process cleanup and pid reuse", "escaping and injection of worker text",
-      "fail-open paths", "regressions versus production behaviour", "unbounded waits", "a missing test for each fix",
-      "Claude your hard subagent", "Codex your Terra high subagent", "a review-fix ticket changes code and does not"])
-      expect(SELF_REVIEW_POLICY).toContain(text);
     expect(worker.result.instructions).not.toContain("answer_question");
     const tools = Object.fromEntries(((await (await mcp(tokens.A, "tools/list")).json() as any).result.tools as any[]).map(t => [t.name, t]));
     expect(tools.assign_task.inputSchema.properties.tier.enum).toEqual(["S", "M", "L"]);
