@@ -920,6 +920,7 @@ function timelineItems(detail) {
       assigned: `Assigned to ${name(d.worker ?? detail.ticket.worker)} by ${name(event.actor)}`,
       claimed: `Claimed by ${name(event.actor)}${event.data?.model_dropped ? `; ${questionsUI.droppedText(event)}` : ""}`, // g12 questions: model_dropped
       finished: `Finished as ${d.status ?? "?"}`,
+      ticket_released: `Released to ${name(d.worker ?? detail.ticket.worker)}: ${d.after ?? "?"} is done`, // g20 depends_on
       acked: `Acknowledged by ${name(event.actor)}`,
       stop: `Operator asked ${name(d.worker ?? detail.ticket.worker)} to stop`,
       assign_forced: `Forced onto ${name(d.worker ?? detail.ticket.worker)} by ${name(d.by ?? event.actor)}: ${d.reason ?? "?"}`, // g10 admin: a forced reassign
@@ -1992,6 +1993,7 @@ function eventDetails(event) {
     case "model_tiers_set": return tiersUI.eventText(event); // g11 tiers
     case "question_asked": case "question_answered": case "question_closed": case "question_delivered": return questionsUI.eventText(event); // g12 questions
     case "claimed": return questionsUI.eventText(event) ?? ""; // g12 questions: model_dropped
+    case "ticket_released": return `Released to ${name(d.worker)}: ${d.after} is done`; // g20 depends_on
     case "acked": return "";
     default: return Object.keys(d).length ? JSON.stringify(d) : "";
   }

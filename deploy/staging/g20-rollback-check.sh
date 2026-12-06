@@ -32,7 +32,7 @@ while (($#)); do
     --old-ref) OLD_REF=${2:?}; shift 2 ;;
     --expect-old) EXPECT_OLD=${2:?}; shift 2 ;;
     --keep) KEEP=1; shift ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -229,7 +229,8 @@ try {
   console.log("inserted g20-dep2 (queued) and g20-blocked (blocked on it)");
 } finally { await sql.close(); }
 EOF
-say "$(cd "$INT" && timeout 60 bun "$TMP/blocked.ts" "$INT/ts/db.ts" "$TMP/database-url")" || die "blocked insert failed"
+BLOCKED=$(cd "$INT" && timeout 60 bun "$TMP/blocked.ts" "$INT/ts/db.ts" "$TMP/database-url") || die "blocked insert failed"
+say "$BLOCKED"
 check "old broker lists the blocked ticket as blocked" '[.tasks[] | select(.id == "g20-blocked") | .status] == ["blocked"]' A list_tasks '{}'
 check "old broker never runs it: claimed_now false" '.claimed_now == false and .status == "blocked"' W claim_task '{"id":"g20-blocked"}'
 refused A cancel_task '{"id":"g20-blocked","reason":"rollback"}' 409
