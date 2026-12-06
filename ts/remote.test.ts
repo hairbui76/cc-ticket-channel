@@ -343,10 +343,10 @@ describe("/mcp with static bearer tokens", () => {
       { name: string; description: string }[];
     const names = (entries: Awaited<ReturnType<typeof tools>>) => entries.map(entry => entry.name).sort();
     const coordinatorTools = await tools(tokens.A);
-    expect(names(coordinatorTools)).toEqual(["ack_result", "answer_question", "assign_task", "cancel_task", "execute", "get_task", "list_tasks", "list_workers",
+    expect(names(coordinatorTools)).toEqual(["ack_result", "answer_question", "assign_task", "cancel_task", "ci_status", "execute", "get_task", "list_tasks", "list_workers",
       "message_ticket", "reassign_task", "release_lease", "reply", "set_worker_model"]);
     expect(coordinatorTools.find(tool => tool.name === "execute")?.description).toContain("message_ticket");
-    expect(names(await tools(tokens.B))).toEqual(["claim_task", "execute", "finish_task", "get_task", "list_tasks", "reply", "set_session"]);
+    expect(names(await tools(tokens.B))).toEqual(["ci_status", "claim_task", "execute", "finish_task", "get_task", "list_tasks", "reply", "set_session"]);
     const denied = await (await mcp(tokens.B, "tools/call", { name: "assign_task", arguments: {} })).json() as any;
     expect(denied.error.code).toBe(-32602);
     const messageDenied = await (await mcp(tokens.B, "tools/call", { name: "message_ticket",

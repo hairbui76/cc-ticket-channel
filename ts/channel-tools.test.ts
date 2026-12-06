@@ -308,6 +308,8 @@ describe("channel.py", () => {
     // Workers never get them.
     const worker = await launch("B", { identity: { actor: "B", coordinator: "A", label: "A", role: "worker" } });
     const names = ((await worker.rpc("tools/list")).tools as Json[]).map(entry => entry.name);
+    expect(names).toContain("ci_status");
+    expect(Object.keys(tools)).toContain("ci_status");
     expect(names).not.toContain("reassign_task");
     expect(names).not.toContain("cancel_task");
     expect(worker.init.instructions).not.toContain("cancel_task");

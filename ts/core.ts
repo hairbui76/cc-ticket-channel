@@ -1731,7 +1731,7 @@ export class Broker {
         FROM ci_runs WHERE branch=${run.branch} AND sha=${run.sha} FOR UPDATE`;
       if (old && (old.newer || (old.same && run.status === "running" && old.status !== "running"))) return { ok: true as const, applied: false };
       await db`INSERT INTO ci_runs(branch, sha, status, passed, failed, skipped, failing, wall_seconds, started_at, finished_at, note, updated_at)
-        VALUES (${run.branch}, ${run.sha}, ${run.status}, ${run.passed}, ${run.failed}, ${run.skipped}, ${JSON.stringify(run.failing)}::jsonb,
+        VALUES (${run.branch}, ${run.sha}, ${run.status}, ${run.passed}, ${run.failed}, ${run.skipped}, ${run.failing}::jsonb,
           ${run.wall_seconds}, ${run.started_at}::timestamptz, ${run.finished_at}::timestamptz, ${run.note}, now())
         ON CONFLICT (branch, sha) DO UPDATE SET status=EXCLUDED.status, passed=EXCLUDED.passed, failed=EXCLUDED.failed,
           skipped=EXCLUDED.skipped, failing=EXCLUDED.failing, wall_seconds=EXCLUDED.wall_seconds, started_at=EXCLUDED.started_at,
