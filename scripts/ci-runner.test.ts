@@ -113,16 +113,18 @@ test("a failed run's log keeps each failing test's first error block from the sh
   const dir = mkdtempSync(join(tmpdir(), "ci-blocks-"));
   try {
     // Real bun test output: a passing test, one failing after 100 lines of noise with a 100-line diff, and one
-    // whose 11 KB message repeats a database password with spaces in it (any cut of that line could split it).
+    // whose 11 KB message repeats a database password with spaces in it (any cut of that line could split it), and one
+    // whose name holds the password past character 200 (a cut heading would leave "p ss" unredacted).
     writeFileSync(join(dir, "f.test.ts"), `import { expect, test } from "bun:test";
 test("fine", () => {});
 test("logs", () => { console.log("error: a passing test's log line"); });
 test("noisy", () => { for (let i = 0; i < 100; i++) console.log("noise " + i); expect(["tok_9f8e7d6c5b4a", "p ss w0rd!", ...Array.from({ length: 100 }, (_, i) => i)]).toEqual([]); });
 test("wide", () => { throw new Error("short line\\n" + "p ss w0rd! ".repeat(1000)); });
+test("${"x".repeat(195)} p ss w0rd! tail", () => { throw new Error("named"); });
 `);
     const run = spawnSync(process.execPath, ["test", "./f.test.ts"], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH } });
     const blocks = firstErrorBlocks(run.stdout + run.stderr, "s1");
-    expect(blocks.map(block => block.name)).toEqual(["noisy", "wide"]);
+    expect(blocks.map(block => block.name)).toEqual(["noisy", "wide", `${"x".repeat(195)} p ss w0rd! tail`]);
     const secrets = new Set<string>();
     addSecret("tok_9f8e7d6c5b4a", secrets);
     addSecret("postgres://ci:p%20ss%20w0rd!@db.internal:5432/ticket_test", secrets);

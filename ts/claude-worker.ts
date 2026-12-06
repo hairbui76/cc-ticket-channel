@@ -533,7 +533,9 @@ export class Worker {
 
   private reply(body: string, ticket?: string, once = false) {
     if (this.ended) return Promise.resolve();
-    return this.operation("reply", ticket ? { body, ticket_id: ticket } : { body }, once || this.stopping).then(() => {});
+    // Like the Codex and agy replies: storable text (no NUL, no lone surrogate) within the broker's limit.
+    const text = Array.from(sanitizeResultText(body)).slice(0, RESULT_MAX).join("");
+    return this.operation("reply", ticket ? { body: text, ticket_id: ticket } : { body: text }, once || this.stopping).then(() => {});
   }
 
   /**

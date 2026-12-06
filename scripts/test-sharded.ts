@@ -176,7 +176,9 @@ export function firstErrorBlocks(text: string, shard: string, lines = BLOCK_LINE
     const name = line.slice(7).replace(/ \[[\d.]+m?s\]$/, "");
     if (!seen.has(name)) {
       seen.add(name);
-      const printed = [`--- ${shard}: (fail) ${name.length > 200 ? name.slice(0, 200) + "..." : name}`];
+      // The name is never cut either: a heading too long for a quarter of the block's bytes names only its length.
+      const heading = `--- ${shard}: (fail) ${name}`;
+      const printed = [size(heading) <= bytes / 4 ? heading : `--- ${shard}: (fail) [name of ${Buffer.byteLength(name)} bytes dropped]`];
       let used = size(printed[0]);
       // The error is bun's last "error: ..." line before the result, with its code frame ("12 | ...", "  ^") above it;
       // output before it (this test's, or a passing test's that logged "error: ...") goes.

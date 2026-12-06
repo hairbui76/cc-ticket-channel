@@ -1015,8 +1015,8 @@ stays at 17) and no coordinator text change (`channel.py` and the plugin stay at
      An agy unit stopped for its rest window picks up the runtime when it returns.
    - The unit templates and launchers are unchanged.
 4. **No plugin update.** `channel.py` and `.claude-plugin/` are unchanged since `e036f71`.
-5. **ticket-ci on worker2: no reinstall.** `deploy/ci/install.sh` copies only `scripts/ci-runner.ts`
-   (unchanged) to `/opt/ticket-ci`. The new error blocks come from `scripts/test-sharded.ts`, which each
+5. **ticket-ci on worker2: no reinstall.** What `deploy/ci/install.sh` installs (`scripts/ci-runner.ts`,
+   `scripts/test-venv.ts`, `requirements.txt`, the unit) is unchanged since `e036f71`. The new error blocks come from `scripts/test-sharded.ts`, which each
    run takes from the commit under test.
 6. **Post-check.**
    - Assign a Claude worker a tiny ticket that calls `ci_status` for `wip/g21-final` and returns its
