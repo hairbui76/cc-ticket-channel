@@ -5,7 +5,7 @@
 // hooks, the job timeout (rollback, backend terminate, the blocked state, no COMMIT timeout) and drain.
 // Ordering-sensitive tests wait on barriers (gates, or polling pg_locks / pg_stat_activity for a
 // lock wait), never on a fixed sleep.
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { connect, type Db, type Sql } from "./db";
 import { createTestDatabase, dropTestDatabase, waitFor } from "./testing";
 import { WriteQueue, WriteQueueBlocked, WriteQueueClosed, WriteQueueDrainTimeout, WriteQueueFull, WriteQueueTimeout, sqlState } from "./write-queue";
@@ -83,6 +83,40 @@ function watchWriters() {
     }
   })();
   return { stop: async () => { stop = true; await done; return { peak, lockWaits }; } };
+}
+/**
+ * The queue's job clock, driven by the test: a job of JOB_MS arms a timer of (just under) JOB_MS,
+ * which is captured and fires only on fire(), never on its own, so a job is timed out exactly when
+ * the test says, never while it is still taking its locks. Every other timer is untouched.
+ */
+const JOB_MS = 3_600_000;
+function jobClock() {
+  const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+  const armed = new Map<unknown, () => void>();
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (typeof ms !== "number" || ms <= JOB_MS - 60_000 || ms > JOB_MS) return realSet(fn, ms, ...args);
+    const handle = realSet(() => {}, ms);
+    (handle as { unref?: () => void }).unref?.();
+    armed.set(handle, () => fn(...args));
+    return handle;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((handle?: Parameters<typeof clearTimeout>[0]) => {
+    armed.delete(handle);
+    realClear(handle);
+  }) as typeof clearTimeout;
+  return {
+    /** How many job clocks are armed. */
+    armed: () => armed.size,
+    /** Time out the one running job now. */
+    fire() {
+      expect(armed.size).toBe(1);
+      const [[handle, fn]] = armed;
+      armed.delete(handle);
+      realClear(handle as Parameters<typeof clearTimeout>[0]);
+      fn();
+    },
+    restore() { globalThis.setTimeout = realSet; globalThis.clearTimeout = realClear; },
+  };
 }
 const logged = async () => (await sql`SELECT n FROM wq_log ORDER BY seq`).map((r: { n: number }) => r.n);
 const inject40P01 = `DO $$ BEGIN RAISE EXCEPTION 'injected deadlock' USING ERRCODE = '40P01'; END $$`;
@@ -651,19 +685,28 @@ describe("afterCommit", () => {
 });
 
 describe("the job timeout", () => {
+  // Every job here gets JOB_MS, and the test times it out with clock.fire() once the job holds what
+  // it should: a timer of 100 ms could fire under load before the job took its row lock.
+  let clock: ReturnType<typeof jobClock>;
+  beforeEach(() => { clock = jobClock(); });
+  afterEach(() => clock.restore());
+
   test("a job that never settles fails with a 503 WriteQueueTimeout after the grace, is rolled back, and the next job runs", async () => {
     const logs: string[] = [];
-    const queue = new WriteQueue(sql, { jobTimeoutMs: 150, timeoutGraceMs: 100, log: line => logs.push(line) });
-    const resume = gate();
+    const queue = new WriteQueue(sql, { jobTimeoutMs: JOB_MS, timeoutGraceMs: 100, log: line => logs.push(line) });
+    const resume = gate(), ready = gate();
     let late: Promise<unknown> | undefined, lateRun: Promise<unknown> | undefined;
     const stuck = queue.run("stuck", "bob", async (tx, ctx) => {
       await tx`INSERT INTO wq_log(n) VALUES (1)`;
       ctx.afterCommit(() => logs.push("stuck hook fired"));
+      ready.open();
       await resume.opened; // never opened until after the timeout
       late = (async () => tx`INSERT INTO wq_log(n) VALUES (3)`)().then(() => "ran", e => e);
       lateRun = queue.run("late_run", "bob", async t => { await t`INSERT INTO wq_log(n) VALUES (4)`; return "queued"; });
     });
     const next = queue.run("next", "carol", async tx => { await tx`INSERT INTO wq_log(n) VALUES (2)`; return "ran"; });
+    await ready.opened;
+    clock.fire();
     const error = await stuck.catch(e => e);
     expect(error).toBeInstanceOf(WriteQueueTimeout);
     expect(error.status).toBe(503);
@@ -679,25 +722,29 @@ describe("the job timeout", () => {
     expect(stats).toMatchObject({ timeouts: 1, failed: 1, completed: 3, labels: { stuck: { timeouts: 1, failed: 1 } } });
     expect(queue.publicStats().timeouts).toBe(1);
     expect(logs).toEqual([
-      "write-queue: job stuck for bob timed out after 150 ms; rolling back",
+      `write-queue: job stuck for bob timed out after ${JOB_MS} ms; rolling back`,
       "write-queue: timed-out job stuck for bob is still running 100 ms after its timeout; its transaction is over, the queue moves on",
     ]);
   });
 
   test("run() of a timed-out job settles only after its function has settled, and only then does the next job start", async () => {
     let timedOut = false, pid = 0;
-    const finish = gate();
-    const queue = new WriteQueue(sql, { jobTimeoutMs: 100, log: line => {
+    const finish = gate(), ready = gate();
+    // A grace far longer than the test: the job function, not the grace, ends the wait.
+    const queue = new WriteQueue(sql, { jobTimeoutMs: JOB_MS, timeoutGraceMs: 2 * JOB_MS, log: line => {
       if (line.includes("timed out")) timedOut = true;
     } });
     let finishedAt = 0, nextAt = 0;
     const stuck = queue.run("ignores_timeout", "m", async tx => {
       [{ pid }] = await tx`SELECT pg_backend_pid() AS pid`;
       await tx`INSERT INTO wq_log(n) VALUES (1)`;
+      ready.open();
       await finish.opened;
       finishedAt = performance.now();
     }).catch(error => error);
     const next = queue.run("next", "m", async () => { nextAt = performance.now(); });
+    await ready.opened;
+    clock.fire();
     try {
       await until(async () => timedOut && pid > 0 && (await sql`SELECT count(*)::int AS n FROM pg_locks
         WHERE pid = ${pid} AND granted AND locktype = 'transactionid'`)[0].n === 0,
@@ -719,7 +766,7 @@ describe("the job timeout", () => {
 
   test("a COMMIT slowed past jobTimeoutMs (a deferred trigger) commits, resolves and fires its hooks: no queue-side COMMIT timeout", async () => {
     const logs: string[] = [];
-    const queue = new WriteQueue(sql, { jobTimeoutMs: 100, timeoutGraceMs: 50, log: line => logs.push(line) });
+    const queue = new WriteQueue(sql, { jobTimeoutMs: JOB_MS, timeoutGraceMs: 50, log: line => logs.push(line) });
     const commits = await holdCommits();
     const fired: string[] = [];
     const job = queue.run("slow_commit", "m", async (tx, ctx) => {
@@ -729,7 +776,8 @@ describe("the job timeout", () => {
       return "committed";
     });
     await commits.blocked();
-    await Bun.sleep(300); // elapsed time, not ordering: well past jobTimeoutMs + timeoutGraceMs inside COMMIT
+    // Inside COMMIT the job clock is already disarmed: nothing can time the COMMIT out.
+    expect(clock.armed()).toBe(0);
     expect(fired).toEqual([]);
     await commits.release();
     expect(await job).toBe("committed");
@@ -744,12 +792,14 @@ describe("the job timeout", () => {
   test("a rollback that stalls past the grace: the backend is terminated before the next job touches the locked row; never two writers", async () => {
     const logs: string[] = [];
     const stalled = stallRollbacks();
-    const queue = new WriteQueue(stalled.sql, { jobTimeoutMs: 100, timeoutGraceMs: 150, log: line => logs.push(line) });
+    const queue = new WriteQueue(stalled.sql, { jobTimeoutMs: JOB_MS, timeoutGraceMs: 150, log: line => logs.push(line) });
     const watch = watchWriters();
     let stuckPid = 0;
+    const ready = gate();
     const stuck = queue.run("stuck", "bob", async tx => {
       [{ pid: stuckPid }] = await tx`SELECT pg_backend_pid() AS pid`;
       await tx`UPDATE wq_rows SET v = v + 100 WHERE id = 1`; // a row lock and a transaction id
+      ready.open();
       await until(() => logs.length > 0, "the idle job to time out");
     });
     const next = queue.run("next", "carol", async tx => {
@@ -757,6 +807,8 @@ describe("the job timeout", () => {
       await tx`UPDATE wq_rows SET v = v + 1 WHERE id = 1`;
       return n;
     });
+    await ready.opened;
+    clock.fire();
     await until(() => logs.length === 1, "the timeout");
     // After the timeout, with its ROLLBACK stalled, the job's backend still holds the row lock.
     expect((await sql`SELECT count(*)::int AS n FROM pg_locks WHERE pid = ${stuckPid} AND granted
@@ -768,7 +820,7 @@ describe("the job timeout", () => {
     expect(lockWaits).toBe(0);
     expect(Number((await sql`SELECT v FROM wq_rows WHERE id = 1`)[0].v)).toBe(1);
     expect(logs).toEqual([
-      "write-queue: job stuck for bob timed out after 100 ms; rolling back",
+      `write-queue: job stuck for bob timed out after ${JOB_MS} ms; rolling back`,
       `write-queue: the rollback of timed-out job stuck for bob did not finish within 150 ms; terminating backend pid ${stuckPid}`,
       `write-queue: backend pid ${stuckPid} of job stuck for bob terminated; its transaction is gone`,
     ]);
@@ -779,18 +831,22 @@ describe("the job timeout", () => {
   test("a backend that cannot be terminated blocks the queue (ERROR, 503 for new work, the next job does not run) until its transaction is gone", async () => {
     const logs: string[] = [];
     const stalled = stallRollbacks();
-    const queue = new WriteQueue(stalled.sql, { jobTimeoutMs: 100, timeoutGraceMs: 100,
+    const queue = new WriteQueue(stalled.sql, { jobTimeoutMs: JOB_MS, timeoutGraceMs: 100,
       log: (line, level) => logs.push(level ? `${level}: ${line}` : line),
       connectAdmin: () => { throw new Error("no admin connection"); } });
     const watch = watchWriters();
     let stuckPid = 0;
+    const ready = gate();
     const stuck = queue.run("stuck", "bob", async tx => {
       [{ pid: stuckPid }] = await tx`SELECT pg_backend_pid() AS pid`;
       await tx`UPDATE wq_rows SET v = v + 100 WHERE id = 1`;
+      ready.open();
       await until(() => logs.length > 0, "the idle job to time out");
     });
     let ran = false;
     const waiting = queue.run("waiting", "carol", async tx => { ran = true; await tx`UPDATE wq_rows SET v = v + 1 WHERE id = 1`; return "ran"; });
+    await ready.opened;
+    clock.fire();
     await until(() => logs.some(line => line.startsWith("error: write-queue: ERROR")), "the queue to block");
     const refused = await queue.run("new", "dave", async () => "never").catch(e => e);
     expect(refused).toBeInstanceOf(WriteQueueBlocked);
