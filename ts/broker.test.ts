@@ -10,7 +10,7 @@ import { SignInLimiter } from "./auth";
 import { Dashboard } from "./dashboard";
 import { connect, migrations, type Sql } from "./db";
 import { MODEL_CONFIG_MAX_BYTES } from "./model-config";
-import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
+import { createTestDatabase, dropTestDatabase, root, startBroker, waitFor } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-core-"));
 const keys = join(dir, "keys");
@@ -85,6 +85,7 @@ async function present(...actors: string[]) { for (const actor of actors) await 
 
 type Watch = { next: (ms?: number) => Promise<any>; none: (ms?: number) => Promise<void>; close: () => Promise<void>; closed: Promise<number> };
 async function watch(actor: string, client = "claude-channel", extra: Record<string, string> = {}): Promise<Watch> {
+  const session = sessions[actor];
   const queue: any[] = [];
   const waiters: ((value: any) => void)[] = [];
   const ws = new WebSocket(base.replace("http", "ws") + "/v1/events", { headers: {
@@ -104,20 +105,19 @@ async function watch(actor: string, client = "claude-channel", extra: Record<str
       waiters.push(waiter);
     }),
     none: async (ms = 300) => { await Bun.sleep(ms); expect(queue).toEqual([]); },
-    close: async () => { ws.close(); await closed; await Bun.sleep(50); },
+    close: async () => {
+      ws.close();
+      await closed;
+      await waitFor(async () => !(await api("GET", "/api/sessions")).some(
+        (pin: any) => pin.actor === actor && pin.session_id_short === session.slice(0, 8) && pin.online,
+      ), `the broker to disconnect ${actor}`);
+    },
     closed,
   };
 }
 
-async function until<T>(fn: () => Promise<T | undefined | null | false>, ms = 3000): Promise<T> {
-  const end = Date.now() + ms;
-  while (true) {
-    const value = await fn();
-    if (value) return value;
-    if (Date.now() > end) throw new Error("Timed out waiting for condition");
-    await Bun.sleep(25);
-  }
-}
+const until = <T>(fn: () => Promise<T | undefined | null | false>, ms = 3000) =>
+  waitFor(fn, "the broker condition", { timeoutMs: ms, intervalMs: 25 });
 
 const eventsFor = async (ticket: string) => (await api("GET", `/api/tickets/${ticket}`)).events as any[];
 const escapedJson = (body: unknown) => JSON.stringify(body).replace(/[\uD800-\uDFFF]/g,
@@ -1582,24 +1582,27 @@ describe("token usage", () => {
     await present("B", "C");
     await tool("A", "assign_task", { id: "tok-sse", worker: "C", body: "sse" });
     await tool("C", "claim_task", { id: "tok-sse" });
-    // Past the previous test's event, so the first one here goes out at once.
-    await Bun.sleep(TOKENS_EVENT_MS);
     const stream = await sse();
-    const sent = Date.now();
-    await post("B", { events: [ev("s1")] });
-    const first = await stream.read(e => e.event === "tokens");
-    expect(first.data).toEqual({ actors: ["B"], tickets: [] });
-    // Two batches inside the window: one event for both, once the window has passed.
-    await post("C", { events: [ev("s2")] });
-    await post("B", { events: [ev("s3")] });
-    const second = await stream.read(e => e.event === "tokens");
-    expect(second.data).toEqual({ actors: ["B", "C"], tickets: ["tok-sse"] });
-    expect((second as any).at - sent).toBeGreaterThanOrEqual(TOKENS_EVENT_MS - 50);
-    // Only duplicates: nothing to tell.
-    await Bun.sleep(TOKENS_EVENT_MS);
-    expect((await post("B", { events: [ev("s1"), ev("s3")] })).data.accepted).toBe(0);
-    expect(await stream.drain("tokens", TOKENS_EVENT_MS + 300)).toEqual([]);
-    stream.close();
+    try {
+      // A report tied to this test's ticket marks the end of any earlier batch.
+      expect((await post("C", { events: [ev("s0")] })).data.accepted).toBe(1);
+      await stream.read(e => e.event === "tokens" && e.data.tickets.includes("tok-sse"));
+      stream.seen.length = 0;
+      await post("B", { events: [ev("s1")] });
+      const first = await stream.read(e => e.event === "tokens");
+      expect(first.data).toEqual({ actors: ["B"], tickets: [] });
+      // Two batches inside the window: one event for both, once the window has passed.
+      await post("C", { events: [ev("s2")] });
+      await post("B", { events: [ev("s3")] });
+      const second = await stream.read(e => e.event === "tokens");
+      expect(second.data).toEqual({ actors: ["B", "C"], tickets: ["tok-sse"] });
+      expect(second.at - first.at).toBeGreaterThanOrEqual(TOKENS_EVENT_MS - 50);
+      // Only duplicates: nothing to tell.
+      expect((await post("B", { events: [ev("s1"), ev("s3")] })).data.accepted).toBe(0);
+      expect(await stream.drain("tokens", TOKENS_EVENT_MS + 300)).toEqual([]);
+    } finally {
+      stream.close();
+    }
     await tool("C", "finish_task", { id: "tok-sse", status: "done", result: "ok" });
     await tool("A", "ack_result", { id: "tok-sse" });
   });

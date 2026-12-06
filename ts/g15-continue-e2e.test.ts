@@ -19,7 +19,7 @@ import { provision } from "./auth";
 import { agentSession } from "./core";
 import { connect } from "./db";
 import { workerCapabilities, agentProfile } from "./gemini-worker";
-import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
+import { createTestDatabase, dropTestDatabase, root, startBroker, waitFor } from "./testing";
 
 type Json = Record<string, any>;
 type Kind = "claude" | "codex" | "agy";
@@ -121,18 +121,21 @@ async function stopChild(child: ReturnType<typeof Bun.spawn>, grace = 15_000): P
 /** Poll until fn returns a truthy value; a throw counts as "not yet"; at the deadline it fails naming what it waited for. */
 async function until<T>(fn: () => Promise<T | undefined | null | false> | T | undefined | null | false,
                         what: string, ms = 30_000): Promise<T> {
-  const end = Date.now() + ms;
   let last: unknown;
-  while (true) {
-    try {
-      const value = await fn();
-      if (value) return value;
-      last = undefined;
-    } catch (error) { last = error; }
-    if (Date.now() > end) {
-      throw new Error(`Timed out after ${ms} ms waiting for ${what}` + (last ? `; last error: ${last instanceof Error ? last.message : last}` : ""));
-    }
-    await Bun.sleep(50);
+  try {
+    return await waitFor(async () => {
+      try {
+        const value = await fn();
+        last = undefined;
+        return value;
+      } catch (error) {
+        last = error;
+        return undefined;
+      }
+    }, what, { timeoutMs: ms, intervalMs: 50 }) as T;
+  } catch (error) {
+    if (last) throw new Error(`${(error as Error).message}; last error: ${last instanceof Error ? last.message : last}`, { cause: error });
+    throw error;
   }
 }
 

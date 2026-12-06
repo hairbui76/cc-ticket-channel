@@ -11,7 +11,7 @@ import { CodeEngine, LIMITS } from "./code-mode";
 import { Broker, RefreshLimited, type Watcher, capabilitiesHeader } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, migrate, type Sql } from "./db";
-import { createTestDatabase, dropTestDatabase } from "./testing";
+import { createTestDatabase, dropTestDatabase, waitFor } from "./testing";
 import { parseModelConfigReport } from "./model-config";
 import { Notifier, normalizeNotifySettings } from "./notify";
 
@@ -54,13 +54,7 @@ function fakeSocket(actor: string, session = crypto.randomUUID(), client: Watche
 }
 
 async function until<T>(fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, what: string, ms = 5000) {
-  const end = Date.now() + ms;
-  while (true) {
-    const value = await fn();
-    if (value) return value as T;
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
-    await Bun.sleep(10);
-  }
+  return waitFor(fn, what, { timeoutMs: ms });
 }
 
 async function signIn(dashboard: Dashboard) {
@@ -101,12 +95,19 @@ describe("SSE stream lifetime", () => {
     const dashboard = new Dashboard(broker, new SignInLimiter(), false, undefined, { pingMs: 50 });
     const cookie = await signIn(dashboard);
     const reader = await openStream(dashboard, cookie);
-    await reader.read();
-    await Bun.sleep(120);
-    const { createHash } = await import("node:crypto");
-    const sessionDigest = createHash("sha256").update(cookie.split("=")[1]).digest("hex");
-    await sql`UPDATE dashboard_sessions SET expires_at = now() - interval '1 second' WHERE session_digest=${sessionDigest}`;
-    expect(await drain(reader)).toBe(true);
+    try {
+      await waitFor(async () => {
+        const { done, value } = await reader.read();
+        if (done) throw new Error("stream closed before the first ping");
+        return new TextDecoder().decode(value).includes(": ping");
+      }, "the live session's first SSE ping", { timeoutMs: 3000 });
+      const { createHash } = await import("node:crypto");
+      const sessionDigest = createHash("sha256").update(cookie.split("=")[1]).digest("hex");
+      await sql`UPDATE dashboard_sessions SET expires_at = now() - interval '1 second' WHERE session_digest=${sessionDigest}`;
+      expect(await drain(reader)).toBe(true);
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
   });
 
   test("drops a consumer that leaves too much unread", async () => {
@@ -166,10 +167,12 @@ describe("Code Mode and the connection pool", () => {
     const gate = new Promise<void>(resolve => { release = resolve; });
     const slow = () => engine.run('ticket.call("x", {})', new Set(["x"]), async () => { await gate; return {}; });
     const runs = [slow(), slow(), slow()];
-    await Bun.sleep(20);
-    const refused: any = await slow().catch((error: any) => error);
-    expect(refused.status).toBe(503);
-    release();
+    // run() queues the two waiting scripts synchronously before yielding to the gate.
+    try {
+      await expect(slow()).rejects.toMatchObject({ status: 503 });
+    } finally {
+      release();
+    }
     expect((await Promise.all(runs)).length).toBe(3);
   });
 });
@@ -285,10 +288,10 @@ describe("/mcp presence", () => {
     const broker = new Broker(sql, auth, undefined, { mcpActiveMs: 60_000, mcpTouchMs: 300 });
     await broker.pin("F", "mcp:static", "mcp");
     const first = await lastSeenAt("F");
-    await Bun.sleep(20);
     for (let i = 0; i < 5; i++) await broker.pin("F", "mcp:static", "mcp");
     expect(await lastSeenAt("F")).toBe(first);
-    await Bun.sleep(320);
+    const seen = (broker as any).mcpSeen.get("F");
+    await until(() => Date.now() - seen.at >= 300, "the pin's touch interval to elapse");
     await broker.pin("F", "mcp:static", "mcp");
     expect(await lastSeenAt("F")).toBeGreaterThan(first);
     // Another session is still checked against the database while the throttle holds.
@@ -467,16 +470,13 @@ describe("usage refresh", () => {
     let over = false;
     void refreshing.finally(() => { over = true; });
     await reportB;
-    let n = -1, waitingThen = false;
-    for (const end = Date.now() + 300; n !== 0 && Date.now() < end && !over;) {
-      const before = !over;
-      [{ n }] = await sql`SELECT count(*)::int AS n FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+    await until(async () => {
+      expect(over).toBe(false);
+      const [{ n }] = await sql`SELECT count(*)::int AS n FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
         WHERE a.datname = current_database() AND l.locktype IN ('relation','tuple','transactionid') AND a.pid <> pg_backend_pid()`;
-      waitingThen = before && !over;
-      if (n !== 0) await Bun.sleep(10);
-    }
-    expect(n).toBe(0);
-    expect(waitingThen).toBe(true);
+      expect(over).toBe(false);
+      return n === 0;
+    }, "the refresh to wait without holding database locks", 400);
     expect(await refreshing).toEqual({ requested: 2, reported: 1, pending: ["C"] });
     expect(Date.now() - started).toBeGreaterThanOrEqual(390);
     const asked = (ws: { sent: any[] }) => ws.sent.filter(e => e.kind === "usage_refresh");
@@ -497,11 +497,11 @@ describe("usage refresh", () => {
     expect(pins.find(p => p.actor === "C")!.capabilities).toEqual(["other", "usage-refresh"]);
     expect(pins.find(p => p.actor === "D")!.capabilities).toEqual([]);
     // Once all asked workers answer, it returns without waiting for the cap.
-    await Bun.sleep(1000);
+    await until(() => Date.now() - (broker as any).lastUsageRefresh >= 1000, "the usage refresh cooldown to elapse");
     const sendC = sockets.C.send.bind(sockets.C);
     sockets.C.send = (text: string) => {
       const n = sendC(text);
-      if (JSON.parse(text).kind === "usage_refresh") setTimeout(() => void broker.reportUsage("C", report()), 30);
+      if (JSON.parse(text).kind === "usage_refresh") void broker.reportUsage("C", report());
       return n;
     };
     const quick = Date.now();
@@ -811,8 +811,12 @@ describe("g10/c review fixes", () => {
     const original = console.error;
     console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
     try {
+      let ticks = 0;
+      const heartbeat = broker.heartbeat.bind(broker);
+      broker.heartbeat = () => { ticks++; return heartbeat(); };
       broker.startHeartbeat(50);
-      await Bun.sleep(600);
+      await waiting(1, "the heartbeat to wait on the row lock");
+      await until(() => ticks >= 3, "more heartbeat ticks while the first is stalled");
       // Observed on a separate pool: overlapping beats would take every connection of the broker's.
       const observer = connect(dbUrl, 1);
       const [{ count }] = await observer`SELECT count(*)::int AS count FROM pg_stat_activity
@@ -841,7 +845,6 @@ describe("g10/c review fixes", () => {
     const restarted = new Broker(sql, auth, undefined, { queue: broker.queue });
     const pin = restarted.pin("E", sessions.E, "channel");
     await waiting(1, "the pin waits for the session lock");
-    await Bun.sleep(50);
     const beat = broker.heartbeat();
     await until(() => broker.queue.depth === 1, "the heartbeat waits in the queue");
     await gate.commit();
@@ -865,7 +868,7 @@ describe("g10/c review fixes", () => {
     const ws = broker.connected.get("F")!;
     const [{ now: closedAt }] = await sql`SELECT now() AS now`;
     const closed = broker.closed(ws as any);
-    await Bun.sleep(1500);
+    await until(() => (broker.presencePendingMs("F") ?? 0) >= 1500, "the disconnect to remain queued past the timestamp tolerance");
     await late.commit();
     await beat;
     await closed;
@@ -901,7 +904,6 @@ describe("g10/c review fixes", () => {
     await stall.conn`SELECT 1 FROM actor_sessions WHERE actor='E' FOR UPDATE`;
     const closed = broker.closed(ws as any);
     await waiting(1, "the disconnect write waits");
-    await Bun.sleep(300);
     at += 120_000;
     await notifier.tick();
     await stall.commit();
@@ -966,7 +968,7 @@ describe("g11 hardening", () => {
 
   // Item 1: a coordinator batch that retries two assignments (Y then X) holds Y's row lock while a
   // worker batch claims X then Y. Each side's first operation runs, both wait at a barrier until
-  // the other's first operation has run (or 500 ms), then both take the second row.
+  // the other's first operation has run or queued, then take the second row.
   for (const [label, coordinatorFirst] of [["Y then X against X then Y", "y"], ["X then Y against Y then X", "x"]] as const) {
     test(`item 1: a coordinator retry batch (${label}) and a worker claim batch in the opposite order do not deadlock`, async () => {
       const broker = new Broker(sql, auth);
@@ -975,24 +977,28 @@ describe("g11 hardening", () => {
       const [first, second] = coordinatorFirst === "y" ? [y, x] : [x, y];
       const operate = broker.operate.bind(broker);
       const started = new Set<unknown>();
-      let release!: () => void;
-      const both = new Promise<void>(resolve => { release = resolve; });
+      const proceed = Promise.withResolvers<void>();
       broker.operate = async (...args: Parameters<Broker["operate"]>) => {
         const result = await operate(...args);
         if (!started.has(args[0])) {
           started.add(args[0]);
-          if (started.size === 2) release();
-          await Promise.race([both, Bun.sleep(500)]);
+          await proceed.promise;
         }
         return result;
       };
       const retry = (id: string) => `ticket.call("assign_task", {id: "${id}", worker: "E", body: "${id}"})`;
       const coordinator = broker.dispatch({ actor: "A" }, "execute", { code: `${retry(first)}; ${retry(second)}` })
         .then(() => "ok", error => error);
-      await until(() => started.size === 1, "the coordinator's first retry ran");
-      const worker = broker.dispatch({ actor: "E" }, "execute", { code:
-        `ticket.call("claim_task", {id: "${second}"}); ticket.call("claim_task", {id: "${first}"})` })
-        .then(() => "ok", error => error);
+      let worker;
+      try {
+        await until(() => started.size === 1, "the coordinator's first retry ran");
+        worker = broker.dispatch({ actor: "E" }, "execute", { code:
+          `ticket.call("claim_task", {id: "${second}"}); ticket.call("claim_task", {id: "${first}"})` })
+          .then(() => "ok", error => error);
+        await until(() => started.size === 2 || broker.queue.depth > 0, "the worker batch to start or queue");
+      } finally {
+        proceed.resolve();
+      }
       const outcomes = await Promise.all([coordinator, worker]);
       for (const outcome of outcomes) expect(String(outcome?.message ?? outcome)).not.toContain("deadlock");
       expect(outcomes).toEqual(["ok", "ok"]);
@@ -1018,18 +1024,23 @@ describe("g11 hardening", () => {
     }
     // The batch retries y, then (after the release has started) x; the release locks every running ticket of E.
     const operate = broker.operate.bind(broker);
-    let gate!: () => void;
-    const opened = new Promise<void>(resolve => { gate = resolve; });
+    const proceed = Promise.withResolvers<void>();
     let calls = 0;
     broker.operate = async (...args: Parameters<Broker["operate"]>) => {
       const result = await operate(...args);
-      if (++calls === 1) { gate(); await Bun.sleep(500); }
+      if (++calls === 1) await proceed.promise;
       return result;
     };
     const retry = (id: string) => `ticket.call("assign_task", {id: "${id}", worker: "E", body: "${id}"})`;
     const batch = broker.dispatch({ actor: "A" }, "execute", { code: `${retry(y)}; ${retry(x)}` }).then(() => "ok", error => error);
-    await opened;
-    const release = broker.releaseSession("E", session, "crash").then(() => "ok", error => error);
+    let release;
+    try {
+      await until(() => calls > 0, "the coordinator batch to start");
+      release = broker.releaseSession("E", session, "crash").then(() => "ok", error => error);
+      await until(() => broker.queue.depth > 0, "session release to queue behind the batch");
+    } finally {
+      proceed.resolve();
+    }
     const outcomes = await Promise.all([batch, release]);
     for (const outcome of outcomes) expect(String(outcome?.message ?? outcome)).not.toContain("deadlock");
     expect(outcomes).toEqual(["ok", "ok"]);

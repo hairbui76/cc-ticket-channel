@@ -12,7 +12,7 @@ import { Auth, SignInLimiter, provision } from "./auth";
 import { Broker } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, migrate } from "./db";
-import { createTestDatabase, dropTestDatabase } from "./testing";
+import { createTestDatabase, dropTestDatabase, waitFor } from "./testing";
 
 const root = join(import.meta.dir, "..");
 const read = (file: string) => readFileSync(join(root, "dashboard", file), "utf8");
@@ -249,6 +249,8 @@ function appFunction(from: string, to: string, names: string[], result: string) 
   expect(end).toBeGreaterThan(start);
   return (...values: unknown[]) => new Function(...names, `${app.slice(start, end)}\nreturn ${result};`)(...values);
 }
+// The fake API settles on this event loop. Flush its promise continuations before checking for no redraw.
+const flushQuestions = () => new Promise<void>(resolve => setImmediate(resolve));
 /** The call settles within ms, or "pending". */
 const within = <T>(promise: Promise<T>, ms = 300) => Promise.race([promise.then(() => "settled"), Bun.sleep(ms).then(() => "pending")]);
 
@@ -284,16 +286,16 @@ describe("app.js: a slow or failed questions request never holds or breaks the t
     expect(state.tickets.items).toEqual([ticket]);
     // The open questions arrive: the list is drawn again, with the chip.
     pending.find(p => p.path === "/api/questions?status=open")!.reply.resolve({ questions: [q()] });
-    await Bun.sleep(10);
+    await waitFor(() => renders.length === 2, "the questions redraw");
     expect(renders).toEqual([[null], ["Question"]]);
     // The same open questions again: nothing to redraw. A failed call: the list stays, nothing throws.
     expect(await within(loadTickets(true))).toBe("settled");
     pending.at(-1)!.reply.resolve({ questions: [q()] });
-    await Bun.sleep(10);
+    await flushQuestions();
     expect(renders).toEqual([[null], ["Question"], ["Question"]]);
     expect(await within(loadTickets(true))).toBe("settled");
     pending.at(-1)!.reply.reject(Object.assign(new Error("Service unavailable"), { status: 503 }));
-    await Bun.sleep(10);
+    await flushQuestions();
     expect(renders).toHaveLength(4);
   });
 
@@ -312,19 +314,19 @@ describe("app.js: a slow or failed questions request never holds or breaks the t
     expect(state.tickets.detail.ticket).toEqual(ticket);
     expect(sections).toEqual(["detail: none"]);
     pending.find(p => p.path === "/api/questions?ticket=fix-1")!.reply.resolve({ questions: [q()] });
-    await Bun.sleep(10);
+    await waitFor(() => sections.length === 2, "the questions redraw");
     expect(sections).toEqual(["detail: none", "section fix-1: Questions"]);
     // A refresh whose questions fail keeps the detail (and the last questions); nothing throws.
     expect(await within(loadDetail("fix-1"))).toBe("settled");
     expect(sections).toEqual(["detail: none", "section fix-1: Questions", "detail: Questions"]);
     pending.at(-1)!.reply.reject(new Error("Service unavailable"));
-    await Bun.sleep(10);
+    await flushQuestions();
     expect(sections).toHaveLength(3);
     // Questions that arrive after another ticket was opened do not redraw it.
     expect(await within(loadDetail("fix-1"))).toBe("settled");
     state.tickets.selected = "other";
     pending.at(-1)!.reply.resolve({ questions: [q({ status: "answered", answer: "Yes", answered_by: "A", answered_at: asked })] });
-    await Bun.sleep(10);
+    await flushQuestions();
     expect(sections).toHaveLength(4);
     expect(toasts).toEqual([]);
   });
@@ -340,27 +342,27 @@ describe("app.js: a slow or failed questions request never holds or breaks the t
     const answered = q({ status: "answered", answer: "Yes", answered_by: "operator", answered_at: asked });
     await loadDetail("fix-1");
     pending[0].reply.resolve({ questions: [answered] });
-    await Bun.sleep(10);
+    await waitFor(() => shown.length > 0, "the questions redraw");
     expect(shown.at(-1)).toBe("none");
     // Three refreshes start; the newest (delivered) answers first, then an older one with the stale row.
     await loadDetail("fix-1");
     await loadDetail("fix-1");
     await loadDetail("fix-1");
     pending[3].reply.resolve({ questions: [{ ...answered, delivered_at: asked, delivered_how: "live" }] });
-    await Bun.sleep(10);
+    await waitFor(() => shown.at(-1) === "live", "the questions redraw");
     pending[1].reply.resolve({ questions: [answered] });
     pending[2].reply.resolve({ questions: [answered] });
-    await Bun.sleep(10);
+    await flushQuestions();
     expect(ui.questionsOf("fix-1")[0].delivered_how).toBe("live");
     expect(shown.at(-1)).toBe("live");
     // The newest questions arrive after a later refresh already drew the detail: still drawn.
     await loadDetail("fix-1");
     await loadDetail("fix-1");
     pending[5].reply.resolve({ questions: [{ ...answered, delivered_at: asked, delivered_how: "late" }] });
-    await Bun.sleep(10);
+    await waitFor(() => shown.at(-1) === "late", "the questions redraw");
     expect(shown.at(-1)).toBe("late");
     pending[4].reply.resolve({ questions: [answered] });
-    await Bun.sleep(10);
+    await flushQuestions();
     expect(shown.at(-1)).toBe("late");
     expect(ui.questionsOf("fix-1")[0].delivered_how).toBe("late");
   });
@@ -393,7 +395,7 @@ describe("app.js: a slow or failed questions request never holds or breaks the t
     expect(send.disabled).toBe(true);
     // The questions arrive (one open): only the Questions section is drawn again, in place.
     pending[0].reply.resolve({ questions: [q()] });
-    await Bun.sleep(10);
+    await waitFor(() => refreshed.length > 0, "the questions redraw");
     expect(refreshed).toEqual(["fix-1"]);
     expect(renders).toBe(1);
     expect(composer.textarea).toBe(textarea);
@@ -418,15 +420,15 @@ describe("app.js: a slow or failed questions request never holds or breaks the t
     await loadDetail("fix-1");
     expect(drawn).toEqual(["detail"]);
     pending[0].reply.resolve({ questions: [] });
-    await Bun.sleep(10);
+    await flushQuestions();
     expect(drawn).toEqual(["detail"]);
     // Questions, then the same questions again: one in-place redraw.
     await loadDetail("fix-1");
     pending[1].reply.resolve({ questions: [q()] });
-    await Bun.sleep(10);
+    await waitFor(() => drawn.length === 3, "the questions redraw");
     await loadDetail("fix-1");
     pending[2].reply.resolve({ questions: [q()] });
-    await Bun.sleep(10);
+    await flushQuestions();
     expect(drawn).toEqual(["detail", "detail", "section fix-1", "detail"]);
   });
 });
