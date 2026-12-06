@@ -317,7 +317,7 @@ describe("claude worker: continue_of (Goal 15)", () => {
   }, 40000);
 
   for (const sandbox of [true, false]) test(`an unknown session falls back ONCE to a fresh session with the preamble; finished fresh with a note (sandbox ${sandbox ? "on" : "off"})`, async () => {
-    const { broker, logged, start, finished, sessionOf, sessionAlive } = setup();
+    const { broker, logged, start, finished, sessionOf, sessionAlive, until } = setup();
     start({ sandbox });
     await broker.connected();
     broker.assign("B", "u1", "carry on", continueRun("0b7c0000-dead-4000-8000-000000000000"));
@@ -336,6 +336,8 @@ describe("claude worker: continue_of (Goal 15)", () => {
     // set_session carries the fresh session's ID only (the failed resume never sent an init line).
     await broker.call("set_session", call => call.body.id === "u1");
     expect(broker.calls.filter(call => call.tool === "set_session").map(call => call.body)).toEqual([{ id: "u1", session }]);
+    // No leaked session: the finish can come before bwrap's namespace (or the process) is fully torn down on a busy machine.
+    await until(() => !sessionAlive(failed) && !sessionAlive(fresh), "the failed and the fresh session to be gone");
     expect(sessionAlive(failed)).toBe(false);
     expect(sessionAlive(fresh)).toBe(false);
   }, 40000);
@@ -369,6 +371,7 @@ describe("claude worker: continue_of (Goal 15)", () => {
     expect(fresh.args).not.toContain("--resume");
     expect(logged("message").filter(message => message.pid === fresh.pid).map(message => message.text))
       .toEqual([preamble("p1", "done") + "go on", ...mode === "silent" ? ["operator note", "during the switch"] : []]);
+    await until(() => !sessionAlive(failed), "the failed resume to be gone");
     expect(sessionAlive(failed)).toBe(false);
     expect(logged("start")).toHaveLength(3);
     // An init with the expected ID is recorded immediately, then the fresh session replaces it.
