@@ -327,6 +327,7 @@ const adminUI = createTicketsAdminUI({ h, $, api, toast, confirmDialog, name, st
 // g11 tiers: the tier, model and effort of a ticket (forms, list, detail), Settings → Model tiers and Usage by tier live in tiers.js.
 const tiersUI = createTiersUI({ h, $, api, toast, fail, name, state,
   kindOf: id => actorTag(id, actorStatus(id), state.sessions.find(s => s.actor === id) ?? null).tag,
+  sessionOf: id => state.sessions.find(s => s.actor === id) ?? null,
   modelReport: id => modelConfigs.rows.get(id)?.reported ?? null, modelRows: () => [...modelConfigs.rows.values()] });
 // g12 questions: ask_master questions (detail section and answer form, list chip, Overview row, event text) live in questions.js.
 const questionsUI = createQuestionsUI({ h, api, toast, name, timeElement,
