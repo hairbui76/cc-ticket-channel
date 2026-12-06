@@ -354,6 +354,8 @@ async function post(body: Body, run: { warned4xx: boolean }, retryMs: number) {
   const started = performance.now();
   for (let attempt = 0; ; attempt++) {
     let why: string;
+    // 'running' is best-effort: once branch code runs it is dropped, so the final post never queues behind it.
+    if (body.status === "running" && maskedSteps > 0) { log(`post running ${body.branch} ${body.sha.slice(0, 8)} dropped: not delivered before the masked steps`); return; }
     while (maskedSteps > 0) await masksIdle();
     try {
       const token = readFileSync(config.tokenFile, "utf8").trim();
@@ -395,7 +397,7 @@ async function post(body: Body, run: { warned4xx: boolean }, retryMs: number) {
 
 type Pending = { branch: string; sha: string };
 type Run = Pending & {
-  mark: string; startedAt: Date; started: number; logFile: string;
+  mark: string; startedAt: Date; started: number; logFile: string; logBytes: number;
   cancelled?: string; timedOut: boolean; tree?: Tree; child?: ChildProcess;
   warned4xx: boolean; posting: Promise<void>; done?: Promise<void>;
 };
@@ -410,7 +412,28 @@ function runLog(run: Run, line: string) {
  * One step of a run in its own process group, output into the run log (redacted, line by line);
  * `keep` collects the lines too. Resolves with the exit code (null when killed).
  */
-function step(run: Run, argv: string[], shown: string, cwd: string, keep?: string[], stepEnv = childEnv(env, run.mark)): Promise<number | null> {
+/** Bytes of branch output written to one run log; the rest is dropped after one marker line. */
+const LOG_CAP = 20_000_000;
+
+/**
+ * The output kept in memory for parseSummary: the last TAIL_CAP bytes of lines, plus the last
+ * TEST_FULL_SUMMARY line wherever it appeared (LineRedactor already cuts a line at 1 MB).
+ */
+const TAIL_CAP = 2_000_000;
+export class Tail {
+  private lines: string[] = [];
+  private bytes = 0;
+  private summary?: string;
+  push(line: string) {
+    if (line.startsWith("TEST_FULL_SUMMARY {")) this.summary = line;
+    this.lines.push(line);
+    this.bytes += line.length + 1;
+    while (this.bytes > TAIL_CAP && this.lines.length > 1) this.bytes -= this.lines.shift()!.length + 1;
+  }
+  all(): string[] { return this.summary ? [...this.lines, this.summary] : [...this.lines]; }
+}
+
+function step(run: Run, argv: string[], shown: string, cwd: string, keep?: Tail, stepEnv = childEnv(env, run.mark)): Promise<number | null> {
   // A cancel or timeout between two steps: the next one never starts (spawning below is synchronous,
   // so a cancel either sees this flag or kills the new child).
   if (run.cancelled || run.timedOut) return Promise.resolve(null);
@@ -422,8 +445,12 @@ function step(run: Run, argv: string[], shown: string, cwd: string, keep?: strin
     // Every process of the run is born after its first step started: older ones are never inspected.
     run.tree = { pid: child.pid, exited: () => exited, mark: run.mark, since: run.tree?.since ?? childTicks(child.pid) };
     const emit = (line: string) => {
-      try { appendFileSync(run.logFile, line + "\n"); } catch { /* ignore */ }
-      if (keep) { keep.push(line); if (keep.length > 20_000) keep.splice(0, keep.length - 20_000); }
+      // Branch output is bounded on disk (LOG_CAP per run log, then one marker line) and in memory (keep).
+      if (run.logBytes < LOG_CAP) {
+        run.logBytes += Buffer.byteLength(line) + 1;
+        try { appendFileSync(run.logFile, run.logBytes <= LOG_CAP ? line + "\n" : `[output truncated at ${LOG_CAP / 1_000_000} MB]\n`); } catch { /* ignore */ }
+      }
+      keep?.push(line);
     };
     // One redactor per pipe: interleaved stdout and stderr chunks never split a secret's line.
     const outs = [new LineRedactor(emit), new LineRedactor(emit)];
@@ -459,16 +486,20 @@ export const MASKED = [".config/ticket-ci", ".ssh", ".ticket-channel", ".claude"
  * secret file's real path outside those (a symlinked token), and `writable` (the worktree) read-write.
  * Nested bwrap (the suite's containment tests) works inside it.
  */
+/** tmpfs sizes in the mask: /tmp holds the test run's scratch, logs and caches (venv ~60 MB); the rest stay small. */
+const TMP_SIZE = 2 * 1024 ** 3;
+const SMALL_TMPFS = 64 * 1024 ** 2;
+
 export function maskArgv(home: string, secretFiles: string[], writable: string[], masked = MASKED, bwrap = "/usr/bin/bwrap"): string[] {
   const args = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
-    "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/dev/shm"];
+    "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--size", String(TMP_SIZE), "--tmpfs", "/tmp", "--size", String(SMALL_TMPFS), "--tmpfs", "/dev/shm"];
   const real = (path: string) => { try { return realpathSync(path); } catch { return undefined; } };
   const files = secretFiles.filter(Boolean);
   const parents = files.map(file => dirname(file)).filter(dir => dir !== home && dir !== "/");
   const hidden = new Set<string>();
   for (const dir of ["/var/tmp", "/run/user", ...masked.map(path => join(home, path)), ...parents]) {
     const path = real(dir);
-    if (path && statSync(path).isDirectory() && !hidden.has(path)) { hidden.add(path); args.push("--tmpfs", path); }
+    if (path && statSync(path).isDirectory() && !hidden.has(path)) { hidden.add(path); args.push("--size", String(SMALL_TMPFS), "--tmpfs", path); }
   }
   // A secret file (or a symlink's target) outside every hidden directory: an unreadable file over it.
   for (const file of files) {
@@ -565,7 +596,7 @@ async function execute(run: Run): Promise<{ status: Status; retry: boolean }> {
   }, config.runTimeoutMs);
 
   const dir = join(config.runsDir, sha8(run.sha));
-  const lines: string[] = [];
+  const lines = new Tail();
   let status: Status = "error";
   let note = "";
   let retry = false;
@@ -583,7 +614,7 @@ async function execute(run: Run): Promise<{ status: Status; retry: boolean }> {
     const venvCache = venvCacheFor(dir);
     // Branch code runs from here on (package scripts, then the tests): masked (maskArgv, maskEnv),
     // never while a broker post is in flight, and none of its processes outlives its step.
-    const masked = async (argv: string[], shown: string, keep: string[] | undefined, stepEnv: Record<string, string>) => {
+    const masked = async (argv: string[], shown: string, keep: Tail | undefined, stepEnv: Record<string, string>) => {
       while (inFlight.size) await Promise.allSettled([...inFlight]);
       maskedSteps++;
       try {
@@ -600,7 +631,7 @@ async function execute(run: Run): Promise<{ status: Status; retry: boolean }> {
     // TMPDIR is the mask's private /tmp (tests expect tmpdir() under /tmp); TEST_DATABASE_URL via env.
     const code = await masked(["/bin/sh", "-c", config.testCmd], config.testCmd, lines, maskEnv(env, run.mark, venvCache));
     if (halted()) throw new Error("halted");
-    summary = parseSummary(lines);
+    summary = parseSummary(lines.all());
     if (code === 0) status = "passed";
     else if (summary.found || summary.failing.length) {
       status = "failed";
@@ -697,7 +728,7 @@ async function main() {
         const next = queue.shift()!;
         const run: Run = {
           ...next, mark: `ci-${sha8(next.sha)}-${randomBytes(6).toString("hex")}`, startedAt: new Date(), started: performance.now(),
-          logFile: join(config.stateDir, "logs", `${sha8(next.sha)}.log`), timedOut: false, warned4xx: false, posting: Promise.resolve(),
+          logFile: join(config.stateDir, "logs", `${sha8(next.sha)}.log`), logBytes: 0, timedOut: false, warned4xx: false, posting: Promise.resolve(),
         };
         current = run;
         let result: { status: Status; retry: boolean } = { status: "error", retry: false };

@@ -16,6 +16,12 @@ Nice=19
 IOSchedulingClass=idle
 CPUWeight=10
 IOWeight=10
+# Bounds for branch code: memory (the mask's tmpfs pages count here too; its /tmp is capped at 2 GiB),
+# tasks, and the run log (capped at 20 MB per run by the runner, the last 50 kept). A test the
+# OOM killer picks fails its run; OOMPolicy=continue keeps the runner (and its state) alive.
+MemoryMax=8G
+TasksMax=4096
+OOMPolicy=continue
 # Only ticketci's own home exists for it: the other users' homes (the agents, their tokens) are an
 # empty tmpfs. Inside, the runner masks ~/.config/ticket-ci (token, env, database URL file) and
 # ~/.ssh from bun install and the tests (scripts/ci-runner.ts maskArgv).

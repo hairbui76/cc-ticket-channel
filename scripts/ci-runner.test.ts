@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { addSecret, childTicks, killTree, LineRedactor, maskArgv, maskEnv, parseSummary } from "./ci-runner";
+import { addSecret, childTicks, killTree, LineRedactor, maskArgv, maskEnv, parseSummary, Tail } from "./ci-runner";
 
 test("the token, the database URL and its password, and URL credentials never reach a log line, even split across chunks", () => {
   const secrets = new Set<string>();
@@ -100,4 +100,10 @@ test("the TEST_FULL_SUMMARY line wins over the table; the table is the fallback"
   expect(parseSummary([...table, line])).toEqual({ found: true, passed: 7, failed: 2, skipped: 4, failing: ["a > b", "c"], problems: ["s2: TIMEOUT; see x"] });
   expect(parseSummary(table)).toEqual({ found: true, passed: 100, failed: 1, skipped: 3, failing: ["table name"], problems: [] });
   expect(parseSummary([...table, "TEST_FULL_SUMMARY {broken"]).passed).toBe(100);
+  // The in-memory tail is bounded but keeps the summary line, wherever it came.
+  const tail = new Tail();
+  tail.push(line);
+  for (let i = 0; i < 3000; i++) tail.push("x".repeat(1000));
+  expect(tail.all().join("\n").length).toBeLessThan(2_100_000);
+  expect(parseSummary(tail.all()).passed).toBe(7);
 });
