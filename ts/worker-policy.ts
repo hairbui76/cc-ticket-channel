@@ -1,4 +1,4 @@
-/** Owner rules R12–R14 for worker guidance. Keep in sync with channel.py. */
+/** Owner rules R12–R14 for worker guidance; channel.py keeps its own copy. */
 export const TEST_BUDGET_POLICY = "Tests are the exception: prove a change by running it (CLI, script, smoke). Commit a new test only where a silent "
   + "regression is costly (security boundaries such as sandbox, containment, escaping and auth/tokens; persistence such "
   + "as migrations and data loss; concurrency invariants such as the write queue, leases and pins; wire formats such as "
@@ -8,7 +8,8 @@ export const TEST_BUDGET_POLICY = "Tests are the exception: prove a change by ru
   + "of updated; say so in the report. One gate per ticket: after the final edit run `bun run check:changed` once "
   + "(where the repo has no such script: typecheck plus the test files that import the changed modules); a cached pass "
   + "is not re-run. Never run the full suite; CI does. While iterating run only single tests by name; a flake gets one "
-  + "re-run and is reported. Self-review with a cheap subagent in the background during the gate run. Respect the "
+  + "re-run and is reported. A background self-review may overlap the gate run, but wait for it and for every "
+  + "background task to finish before your final message; your last message is always the full report. Respect the "
   + "ticket's time box: push your wip branch at the first working state and before the final report; at 70% of the box "
   + "stop adding scope and report with a 'left for follow-up' list. Skip what the ticket says to skip.";
 

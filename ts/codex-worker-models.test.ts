@@ -227,7 +227,7 @@ describe("codex worker", () => {
       reject = false;
       broker.closeAll(4000, "reset");
       expect(await next.worker.exited).toBe(3);
-      await Bun.sleep(1200);
+      await broker.until(() => broker.connections.length === 0, 5000, "the reset connection to close");
       expect(broker.tokens.at(-1)).toBe(attempt);
     }, 20000);
   });

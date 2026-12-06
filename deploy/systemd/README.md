@@ -815,6 +815,31 @@ This follow-up changes only the Codex worker adapter.
 The launcher turns a nonempty `TICKET_TIMEOUT` from the actor's private environment file into
 `--timeout`. Check the installed file or any unit override if a worker should inherit 2700 seconds.
 
+## Goal 20 wave A deploy
+
+1. **Stage the same approved commit everywhere.** Update the production checkout that serves the
+   broker and `~/ctc-runtime` on every worker VM and the master VM, then run
+   `bun install --frozen-lockfile` in each one. There is no migration; the schema stays at 14.
+2. **Restart the broker.** It serves the new worker guidance (R12–R14 test budget and self-review
+   wait) and the coordinator's owner rules on `/mcp`, and answers `initialize` with
+   `serverInfo.version` 0.15.0.
+3. **Restart every adapter while its worker is idle** (`ticket-claude-worker@<actor>`,
+   `ticket-codex@<actor>`, `ticket-gemini@<actor>`). The new prompts take effect only in new
+   processes. The unit templates and launchers are unchanged. An agy unit stopped for its rest
+   window picks up the runtime when it returns.
+4. **Update the coordinator to plugin 0.15.0** (its `channel.py` carries the new guidance). Run
+   `/plugin marketplace update cc-ticket-channel`, update `ticket-channel@cc-ticket-channel`,
+   confirm 0.15.0 in `/plugin`, then reconnect `plugin:ticket-channel:watcher` once through `/mcp`.
+5. **Nothing to install for `bun run check:changed`.** It is a developer tool in `package.json`
+   (`scripts/check-changed.ts`); no unit or launcher runs it.
+6. **Post-check.** Assign one tiny ticket each to a Claude worker and a Codex worker. Check that each
+   ticket's result is the worker's full final report, not a stub such as "waiting on the
+   background review". Confirm that `/plugin` shows 0.15.0, and that a client of the broker's `/mcp`
+   (Code Mode or the remote MCP endpoint) receives `serverInfo.version` 0.15.0.
+7. **Rollback.** Restore the production checkout and every `~/ctc-runtime` to `65c3044`, run
+   `bun install --frozen-lockfile`, restart the broker and the same adapter units while idle,
+   restore the coordinator plugin to 0.14.2 and reconnect its watcher. The schema stays at 14.
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every

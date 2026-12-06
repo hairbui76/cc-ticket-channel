@@ -6,6 +6,7 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { waitFor } from "./testing";
 import { FakeBroker } from "./testing/fake-broker";
 
 const root = join(import.meta.dir, "..");
@@ -114,13 +115,8 @@ function setup() {
     cleanup.push(async () => { worker.kill(); await worker.exited; });
     return { worker, stderr: async () => { await collected; return stderr; }, partial: () => stderr };
   }
-  async function until(test: () => boolean, what: string, milliseconds = 15000) {
-    const deadline = performance.now() + milliseconds;
-    while (!test()) {
-      if (performance.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
-      await Bun.sleep(25);
-    }
-  }
+  const until = (check: () => boolean, what: string, timeoutMs = 15000) =>
+    waitFor(check, what, { timeoutMs, intervalMs: 25 });
   const finished = (id: string) => broker.call("finish_task", call => call.body.id === id, 20000);
   return { dir, work, home, broker, log, requests, start, until, sessionFile, finished, gemini };
 }
@@ -195,13 +191,13 @@ describe("gemini worker", () => {
     expect(broker.releases[0].headers.authorization).toBe("Bearer test-token-G");
     // finish_task is reported before session/release.
     expect(finishCall!.at).toBeLessThan(broker.releases[0].at);
-    for (let i = 0; i < 40 && isAlive(agentPid); i++) await Bun.sleep(25);
+    await waitFor(() => !isAlive(agentPid), "the agent to exit", { timeoutMs: 1000, intervalMs: 25 });
     expect(isAlive(agentPid)).toBe(false);
   }, 30000);
 
   test("a reset during the SIGTERM shutdown, before the release, still exits 3 and sends no release", async () => {
     const { broker, requests, start, until } = setup();
-    const { worker } = start(30, { program: false });
+    const { worker, partial } = start(30, { program: false });
     await broker.connected();
     // An operator reset that lands during the shutdown, before the release: the broker closes the socket
     // with 4000 and refuses the session's calls. That is still a reset (exit 3), not this worker's release.
@@ -209,7 +205,7 @@ describe("gemini worker", () => {
     broker.handler = async (tool, body) => {
       if (tool !== "finish_task" || body.result !== "worker stopped") return undefined;
       broker.closeAll(4000, "Session reset by operator");
-      await Bun.sleep(300);
+      await until(() => partial().includes("Session was reset by the operator"), "the worker to observe the reset", 3000);
       return { status: 409, json: { error: "session ended" } };
     };
     broker.assign(ACTOR, "rs1", "hold");
@@ -232,7 +228,7 @@ describe("gemini worker", () => {
     expect(await worker.exited).toBe(0);
     expect(broker.releases).toHaveLength(1);
     expect(broker.releases[0].headers["x-ticket-session"]).toBe(wsSession);
-    for (let i = 0; i < 40 && isAlive(agentPid); i++) await Bun.sleep(25);
+    await waitFor(() => !isAlive(agentPid), "the agent to exit", { timeoutMs: 1000, intervalMs: 25 });
     expect(isAlive(agentPid)).toBe(false);
   }, 30000);
 
@@ -257,7 +253,7 @@ describe("gemini worker", () => {
     expect(broker.calls.find(c => c.tool === "finish_task" && c.body.id === "stuck1")?.body)
       .toEqual({ id: "stuck1", status: "failed", result: "worker stopped" });
     expect(broker.releases).toHaveLength(1);
-    for (let i = 0; i < 40 && (isAlive(agentPid) || isAlive(grandchildPid)); i++) await Bun.sleep(25);
+    await waitFor(() => !isAlive(agentPid) && !isAlive(grandchildPid), "the agent and grandchild to exit", { timeoutMs: 1000, intervalMs: 25 });
     expect(isAlive(agentPid)).toBe(false);
     expect(isAlive(grandchildPid)).toBe(false);
   }, 30000);
@@ -275,22 +271,22 @@ describe("gemini worker", () => {
     expect(await worker.exited).toBe(3);
     expect(requests("session/cancel")).toHaveLength(1);
     expect(broker.releases).toEqual([]);
-    for (let i = 0; i < 40 && isAlive(agentPid); i++) await Bun.sleep(25);
+    await waitFor(() => !isAlive(agentPid), "the agent to exit", { timeoutMs: 1000, intervalMs: 25 });
     expect(isAlive(agentPid)).toBe(false);
-    await Bun.sleep(200);
+    await broker.until(() => broker.connections.length === 0, 5000, "the reset connection to close");
     expect(broker.calls.slice(before)).toEqual([]);
     expect(await stderr()).toContain("Session was reset by the operator. Not reconnecting");
   }, 30000);
 
   test("a reset that lands while claim_task is in flight starts no prompt", async () => {
-    const { broker, requests, start } = setup();
+    const { broker, requests, start, until } = setup();
+    const { worker, stderr, partial } = start();
     broker.handler = async tool => {
       if (tool !== "claim_task") return undefined;
       broker.closeAll(4000, "session reset");
-      await Bun.sleep(300);
+      await until(() => partial().includes("Session was reset by the operator"), "the worker to observe the reset", 3000);
       return { json: { claimed_now: true, status: "running", body: "hold" } };
     };
-    const { worker, stderr } = start();
     await broker.connected();
     broker.assign(ACTOR, "y1", "hold");
     expect(await worker.exited).toBe(3);

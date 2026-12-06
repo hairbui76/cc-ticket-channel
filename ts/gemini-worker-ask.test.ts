@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LATE_ANSWER_PREFIX, STOP_TEXT, timeoutText } from "./ask-bridge";
 import { PROFILES, askEnabled, askMcpServers, workerCapabilities } from "./gemini-worker";
+import { waitFor } from "./testing";
 import { FakeBroker } from "./testing/fake-broker";
 
 const root = join(import.meta.dir, "..");
@@ -127,13 +128,8 @@ function setup(cleanup: (() => unknown)[], disposed: () => boolean) {
     });
     return { worker, stderr: async () => { await collected; return stderr; }, partial: () => stderr };
   }
-  async function until(test: () => boolean, what: string, milliseconds = 15000) {
-    const deadline = performance.now() + milliseconds;
-    while (!test()) {
-      if (performance.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
-      await Bun.sleep(25);
-    }
-  }
+  const until = (check: () => boolean, what: string, timeoutMs = 15000) =>
+    waitFor(check, what, { timeoutMs, intervalMs: 25 });
   const finished = (id: string) => broker.call("finish_task", call => call.body.id === id, 20000);
   return { dir, work, home, broker, log, requests, start, until, sessionFile, finished, gemini };
 }
@@ -253,14 +249,13 @@ describe("agy worker: ask_master (Goal 12)", () => {
     answer(broker, 10, "a2", "after the end");
     answer(broker, 11, "other", "not ours");
     await broker.until(() => deliveries(broker).length === 3, 5000, "three delivery reports");
-    await Bun.sleep(300);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
     expect(requests("session/prompt")).toHaveLength(2);
     // The two attached reports run concurrently: they arrive in either order.
     const reports = deliveries(broker);
     expect(reports[0]).toEqual([9, "late"]);
     expect(reports.slice(1).sort((a, b) => Number(a[0]) - Number(b[0]))).toEqual([[10, "attached"], [11, "attached"]]);
-    worker.kill("SIGTERM");
-    expect(await worker.exited).toBe(0);
     const text = await stderr();
     expect(text).toContain("Sending master's late answer as the next prompt of ticket a2");
     expect(text).toContain("Ticket a2: late answer to question 9 sent to its session");
@@ -268,17 +263,18 @@ describe("agy worker: ask_master (Goal 12)", () => {
   }), 40000);
 
   test.concurrent("a late answer is reported late only once the agent took its prompt; a late prompt that fails is attached", withSetup(async setup => {
-    const { broker, requests, start, finished, until } = setup();
+    const { dir, broker, requests, start, finished, until } = setup();
+    const gate = join(dir, "release-slow-prompt");
     askOps(broker, 9);
-    start(1200, { ...agy, env: { FAKE_ACP_SLOW_MS: "2500" } });
+    start(1200, { ...agy, env: { FAKE_ACP_SLOW_GATE: gate, FAKE_ACP_SLOW_MS: "2500" } });
     await broker.connected();
     broker.assign(ACTOR, "a5", "askmaster wait=1 slow");
     await until(() => requests("asked").length === 1, "the ask_master result");
-    // The late answer's prompt is "slow": the agent says nothing for 2.5 s, then answers.
+    // The late answer's prompt stays quiet until the test releases the fake agent.
     answer(broker, 9, "a5", "slow down");
-    await until(() => requests("session/prompt").length === 2, "the late answer's prompt", 10000);
-    await Bun.sleep(1000);
+    await until(() => requests("slowPromptWaiting").length === 1, "the late answer's prompt to reach its gate", 10000);
     expect(deliveries(broker)).toEqual([]);
+    writeFileSync(gate, "");
     expect((await finished("a5")).body.status).toBe("done");
     await broker.until(() => deliveries(broker).length === 1, 5000, "the delivery report");
     expect(deliveries(broker)).toEqual([[9, "late"]]);
@@ -302,8 +298,7 @@ describe("agy worker: ask_master (Goal 12)", () => {
     await until(() => requests("asked").length === 1, "the ask_master result");
     // The late answer's prompt: the agent sends no update for it and answers "cancelled" when the ticket is stopped.
     answer(broker, 12, "a7", "quiethold");
-    await until(() => requests("session/prompt").length === 2, "the late answer's prompt", 10000);
-    await Bun.sleep(300);
+    await until(() => requests("promptHeld").length === 1, "the late answer's prompt to be held", 10000);
     expect(deliveries(broker)).toEqual([]);
     broker.stopTicket("a7");
     expect((await finished("a7")).body).toMatchObject({ status: "failed", result: "Stopped by operator" });
@@ -315,7 +310,7 @@ describe("agy worker: ask_master (Goal 12)", () => {
   test.concurrent("one delivery per question: check_answer returns a late answer still queued (live) and the queued prompt is dropped", withSetup(async setup => {
     const { broker, requests, start, finished, until } = setup();
     askOps(broker, 12);
-    start(1200, agy);
+    const { worker } = start(1200, agy);
     await broker.connected();
     broker.assign(ACTOR, "a7", "askmaster wait=1 checkafter=1500");
     await until(() => requests("asked").length === 1, "the ask_master result");
@@ -324,21 +319,23 @@ describe("agy worker: ask_master (Goal 12)", () => {
       result: `Done a7: ${timeoutText("12")}\nAnswer from master (question 12):\nuse main` });
     expect(requests("checked")[0].params.text).toBe("Answer from master (question 12):\nuse main");
     await broker.until(() => deliveries(broker).length === 1, 5000, "the delivery report");
-    await Bun.sleep(300);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
     expect(deliveries(broker)).toEqual([[12, "live"]]);
     // Only the ticket's own prompt ran: the queued late answer was dropped.
     expect(requests("session/prompt")).toHaveLength(1);
   }), 40000);
 
   test("a relay connection that is never closed does not hold the ticket's end, the next ticket or the shutdown", withSetup(async setup => {
-    const { broker, requests, start, finished } = setup();
+    const { broker, requests, start, finished, until } = setup();
     askOps(broker, 50);
-    const { worker } = start(1200, { ...agy, env: { FAKE_ACP_SLOW_MS: "20000" } });
+    const { worker, partial } = start(1200, { ...agy, env: { FAKE_ACP_SLOW_MS: "20000" } });
     await broker.connected();
     broker.assign(ACTOR, "h1", "askmaster wait=60 slow holdsocket");
     await broker.call("ask_master");
     const socket = socketOf(ticketServer(requests));
-    await Bun.sleep(300);
+    await until(() => requests("heldSocket").some(entry => entry.params.ticket === "h1"), "the first held relay socket");
+    await until(() => partial().includes("Ticket h1: asked master (question 50)"), "the first question to reach the ask desk");
     broker.stopTicket("h1");
     const stopped = performance.now();
     expect((await finished("h1")).body).toMatchObject({ status: "failed", result: "Stopped by operator" });
@@ -349,7 +346,8 @@ describe("agy worker: ask_master (Goal 12)", () => {
     expect((await finished("h2")).body.status).toBe("done");
     broker.assign(ACTOR, "h3", "askmaster wait=60 slow holdsocket");
     await broker.until(() => broker.calls.filter(call => call.tool === "ask_master").length === 2, 10000, "the second ask_master");
-    await Bun.sleep(300);
+    await until(() => requests("heldSocket").some(entry => entry.params.ticket === "h3"), "the second held relay socket");
+    await until(() => partial().includes("Ticket h3: asked master (question 51)"), "the second question to reach the ask desk");
     const terminated = performance.now();
     worker.kill("SIGTERM");
     expect(await worker.exited).toBe(0);
@@ -359,18 +357,24 @@ describe("agy worker: ask_master (Goal 12)", () => {
   test("a late answer still queued when the ticket is stopped is attached, not sent", withSetup(async setup => {
     const { broker, requests, start, finished, until } = setup();
     askOps(broker, 30);
-    start(1200, { ...agy, env: { FAKE_ACP_SLOW_MS: "20000" } });
+    const { worker, stderr } = start(1200, { ...agy, env: { FAKE_ACP_SLOW_MS: "20000" } });
     await broker.connected();
     broker.assign(ACTOR, "a3", "askmaster wait=1 slow");
     await until(() => requests("asked").length === 1, "the ask_master result");
     answer(broker, 30, "a3", "too late");
-    await Bun.sleep(300);
+    await broker.roundTrip();
     expect(deliveries(broker)).toEqual([]);
     broker.stopTicket("a3");
     expect((await finished("a3")).body).toMatchObject({ status: "failed", result: "Stopped by operator" });
     await broker.until(() => deliveries(broker).length === 1, 5000, "the delivery report");
     expect(deliveries(broker)).toEqual([[30, "attached"]]);
     expect(requests("session/prompt")).toHaveLength(1);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
+    // Use collected stderr to compare the worker's decisions even if the delivery HTTP request lagged.
+    const log = await stderr();
+    expect(log).toMatch(/Operator asked to stop ticket a3[\s\S]*late answer to question 30 not taken/);
+    expect(log).not.toMatch(/Answer to question 30:.*attached/);
   }), 40000);
 
   for (const end of ["stop", "timeout"] as const) test(`the bridge closes when the ticket ${end === "stop" ? "is stopped" : "times out"}`, withSetup(async setup => {

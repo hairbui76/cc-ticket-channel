@@ -80,7 +80,7 @@ function setup() {
       for await (const chunk of worker.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk);
     })();
     cleanup.push(async () => { worker.kill(); await worker.exited; });
-    return { worker, stderr: async () => { await collected; return stderr; } };
+    return { worker, stderr: async () => { await collected; return stderr; }, partial: () => stderr };
   }
   async function until(test: () => boolean, what: string, milliseconds = 15000) {
     const deadline = performance.now() + milliseconds;
@@ -223,7 +223,7 @@ describe.skipIf(!bwrapWorks)("Goal 14: Codex session containment", () => {
   }, 60000);
 
   test("the switch off: a warning the broker rejects is posted on the next connection, and accepted exactly once", async () => {
-    const { broker, dir, start } = setup();
+    const { broker, dir, start, until } = setup();
     let accepted = 0;
     let rejected = 0;
     broker.handler = tool => {
@@ -233,10 +233,10 @@ describe.skipIf(!bwrapWorks)("Goal 14: Codex session containment", () => {
       accepted++;
       return undefined;
     };
-    const { worker, stderr } = start(30, { args: ["--no-containment"] });
+    const { worker, stderr, partial } = start(30, { args: ["--no-containment"] });
     await broker.connected();
     await broker.until(() => warnings(broker).length === 1, 15000, "the first delivery");
-    await Bun.sleep(300);
+    await until(() => partial().includes("Could not send the session containment notice"), "the worker to handle the first refusal");
     expect(warnings(broker)).toHaveLength(1);
     expect(accepted).toBe(0);
     broker.closeAll(1001, "going away");

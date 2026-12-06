@@ -9,6 +9,7 @@ import { FILES_POLICY } from "./worker-policy";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { waitFor } from "./testing";
 import { FakeBroker } from "./testing/fake-broker";
 import { statSync } from "node:fs";
 import { ClaudeUsage, GENERATED_SETTINGS, SELF_REVIEW_POLICY, TEST_BUDGET_POLICY, TICKET_INPUT_POLICY, type Totals, addTotals, agentsJson,
@@ -127,20 +128,15 @@ exec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-claude.ts")
       for await (const chunk of worker.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk);
     })();
     cleanup.push(async () => { worker.kill("SIGKILL"); await worker.exited; });
-    return { worker, stderr: async () => { await collected; return stderr; } };
+    return { worker, stderr: async () => { await collected; return stderr; }, partial: () => stderr };
   }
   const finished = (id: string) => broker.call("finish_task", call => call.body.id === id, 20000).then(call => call.body);
   const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   /** A logged session (or a pid it wrote, in its namespace) still runs; inside bwrap, any process of its sandbox counts. */
   const sessionAlive = (entry: Logged) => entry.pidns && entry.pidns !== ownPidns ? pidnsMembers(entry.pidns).length > 0 : alive(entry.pid);
   const innerAlive = (entry: Logged, inner: number) => hostPid(entry.pidns, inner) !== undefined;
-  async function until(test: () => boolean, what: string, ms = 15000) {
-    const end = performance.now() + ms;
-    while (!test()) {
-      if (performance.now() > end) throw new Error(`Timed out waiting for ${what}`);
-      await Bun.sleep(25);
-    }
-  }
+  const until = (check: () => boolean, what: string, timeoutMs = 15000) =>
+    waitFor(check, what, { timeoutMs, intervalMs: 25 });
   const sessionOf = (entry: Logged) => entry.args![entry.args!.indexOf("--session-id") + 1];
   return { dir, broker, releases, log, grandchild, probeList, claude, logged, workerEnv, writeClaude, start, finished, alive, sessionAlive, innerAlive, until, sessionOf };
 }
@@ -243,16 +239,16 @@ describe("claude worker: continue_of (Goal 15)", () => {
   }, 15000);
 
   test("shutdown during claim reports the follow-up as fresh before any session starts", async () => {
-    const { broker, logged, start, finished } = setup();
+    const { broker, logged, start, finished, until } = setup();
     const release = Promise.withResolvers<{ json: unknown }>();
     broker.handler = tool => tool === "claim_task" ? release.promise : undefined;
-    const { worker } = start();
+    const { worker, partial } = start();
     await broker.connected();
     broker.assign("B", "claim-stop", "quick");
     try {
       await broker.call("claim_task");
       worker.kill("SIGTERM");
-      await Bun.sleep(75);
+      await until(() => partial().includes("Stopping: no new tickets."), "the worker to start shutting down", 3000);
       release.resolve({ json: { claimed_now: true, body: "quick", run: continueRun(null) } });
       expect(await finished("claim-stop")).toMatchObject({ status: "failed", continued: "fresh", continue_note: expect.stringContaining("Stopped before") });
       expect(logged("start")).toEqual([]);
@@ -331,10 +327,10 @@ describe("claude worker: continue_of (Goal 15)", () => {
   }, 40000);
 
   test("a mismatched init starts fresh and records the replacement; an older broker's 404 on set_session is tried once", async () => {
-    const { broker, logged, start, finished, sessionOf } = setup();
+    const { broker, logged, start, finished, sessionOf, until } = setup();
     let refuse = false;
     broker.handler = tool => tool === "set_session" && refuse ? { status: 404, json: { error: "not found" } } : undefined;
-    start({ env: { FAKE_CLAUDE_RESUME: "otherid" } });
+    const { partial } = start({ env: { FAKE_CLAUDE_RESUME: "otherid" } });
     await broker.connected();
     broker.assign("B", "p1", "first");
     await finished("p1");
@@ -345,7 +341,7 @@ describe("claude worker: continue_of (Goal 15)", () => {
     refuse = true;
     broker.assign("B", "o2", "plain");
     expect(await finished("o2")).toMatchObject({ status: "done" });
-    await Bun.sleep(2500);
+    await until(() => partial().includes("Ticket o2: could not record its session"), "the worker to handle the terminal refusal");
     expect(broker.calls.filter(call => call.tool === "set_session" && call.body.id === "o2")).toHaveLength(1);
   }, 40000);
 

@@ -8,13 +8,16 @@ import { CANARY_READY, containedArgv, containmentEnabled, containmentOptions, co
 
 const hasBwrap = process.platform === "linux" && existsSync(DEFAULT_BWRAP);
 
+import { waitFor } from "./testing";
+
 // ---------------------------------------------------------------- process helpers (the tests may read /proc)
 
-type Stat = { pid: number; parent: number; comm: string };
+type Stat = { pid: number; parent: number; comm: string; state: string };
 function statOf(pid: number): Stat | undefined {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    return { pid, parent: Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]), comm: stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")")) };
+    const [state, parent] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return { pid, parent: Number(parent), comm: stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")")), state };
   } catch { return undefined; }
 }
 const allPids = () => readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(Number);
@@ -38,13 +41,8 @@ function inDir(dir: string): Stat[] {
 const canaries = () => allPids().filter(pid => pid !== process.pid && cmdline(pid).includes(CANARY_READY) && ours(pid));
 const bwraps = () => allPids().filter(pid => statOf(pid)?.comm === "bwrap" && ours(pid));
 
-async function until(check: () => boolean, ms: number, what: string) {
-  const deadline = performance.now() + ms;
-  while (!check()) {
-    if (performance.now() >= deadline) throw new Error(`Timed out waiting for ${what}`);
-    await Bun.sleep(20);
-  }
-}
+const until = (check: () => boolean, timeoutMs: number, what: string) =>
+  waitFor(check, what, { timeoutMs, intervalMs: 20 });
 
 let fixtures: string;
 let baselineBwraps: number[] = [];
@@ -178,7 +176,9 @@ test("the preflight never signals a pid or group named on the wrapper's stdout",
   try {
     const check = await preflightContainment({ env: marked(), bwrap: liar, eofMs: 300, timeoutMs: 2000 });
     expect(check.ok).toBe(false);
-    await Bun.sleep(100);
+    const stat = statOf(victim.pid);
+    expect(stat?.comm).toBe("sleep");
+    expect(stat?.state).not.toMatch(/^[XZ]$/);
     expect(victim.exitCode).toBeNull();
     expect(() => process.kill(victim.pid, 0)).not.toThrow();
   } finally {

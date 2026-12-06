@@ -123,6 +123,7 @@ const SOFT_TIMEOUT_WARNING = "MASTER: time is almost up (about 5 minutes left). 
 
 const SELF_REVIEW_POLICY = "When a ticket changes code, review your own diff adversarially. For S and M tickets, "
   + "use Sol medium in the background during the final test run, except for sandbox, containment, write queue, auth or migrations. "
+  + "It may overlap the run, but wait for it and for every background task to finish before your final message; your last message is always the full report. "
   + "Use Terra high (the hard subagent) for L tickets and those areas only. If no subagent is available, review the diff in a separate pass. "
   + "Check races and lock order, process cleanup and pid reuse, escaping and injection of worker text, fail-open paths, "
   + "regressions versus production behaviour, unbounded waits, and tests only where the rule above allows. Fix findings within the "

@@ -9,6 +9,7 @@ import { FILES_POLICY, SELF_REVIEW_POLICY } from "./worker-policy";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { waitFor } from "./testing";
 import { FakeBroker } from "./testing/fake-broker";
 import { statSync } from "node:fs";
 import { ClaudeUsage, GENERATED_SETTINGS, type Totals, addTotals, agentsJson, claudeModels, classifyClaudeError, headlessArgs, validateClaudeExtraArgs,
@@ -126,20 +127,15 @@ exec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-claude.ts")
       for await (const chunk of worker.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk);
     })();
     cleanup.push(async () => { worker.kill("SIGKILL"); await worker.exited; });
-    return { worker, stderr: async () => { await collected; return stderr; } };
+    return { worker, stderr: async () => { await collected; return stderr; }, partial: () => stderr };
   }
   const finished = (id: string) => broker.call("finish_task", call => call.body.id === id, 20000).then(call => call.body);
   const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   /** A logged session (or a pid it wrote, in its namespace) still runs; inside bwrap, any process of its sandbox counts. */
   const sessionAlive = (entry: Logged) => entry.pidns && entry.pidns !== ownPidns ? pidnsMembers(entry.pidns).length > 0 : alive(entry.pid);
   const innerAlive = (entry: Logged, inner: number) => hostPid(entry.pidns, inner) !== undefined;
-  async function until(test: () => boolean, what: string, ms = 15000) {
-    const end = performance.now() + ms;
-    while (!test()) {
-      if (performance.now() > end) throw new Error(`Timed out waiting for ${what}`);
-      await Bun.sleep(25);
-    }
-  }
+  const until = (check: () => boolean, what: string, timeoutMs = 15000) =>
+    waitFor(check, what, { timeoutMs, intervalMs: 25 });
   const sessionOf = (entry: Logged) => entry.args![entry.args!.indexOf("--session-id") + 1];
   return { dir, broker, releases, log, grandchild, probeList, claude, logged, workerEnv, writeClaude, start, finished, alive, sessionAlive, innerAlive, until, sessionOf };
 }
@@ -407,7 +403,7 @@ describe("claude worker", () => {
 
   test("a reset during the SIGTERM shutdown, before the release, still exits 3 and sends no release", async () => {
     const { broker, releases, logged, start, finished, sessionAlive, until } = setup();
-    const { worker } = start();
+    const { worker, partial } = start();
     await broker.connected();
     // An operator reset that lands during the shutdown, before the release: the broker closes the socket
     // with 4000 and refuses the session's calls. That is still a reset (exit 3), not this worker's release.
@@ -415,7 +411,7 @@ describe("claude worker", () => {
     broker.handler = async (tool, body) => {
       if (tool !== "finish_task" || body.result !== "worker stopped") return undefined;
       broker.closeAll(4000, "Session reset by operator");
-      await Bun.sleep(300);
+      await until(() => partial().includes("Session was reset by the operator"), "the worker to observe the reset", 3000);
       return { status: 409, json: { error: "session ended" } };
     };
     broker.assign("B", "rs1", "slow");

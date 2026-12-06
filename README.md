@@ -528,15 +528,19 @@ TEST_DATABASE_URL=postgres://user:password@127.0.0.1/postgres bun test
 TEST_DATABASE_URL=... uv run --with-requirements requirements.txt python smoke_test.py
 ```
 
+### Checks
+
+`bun run check:changed` is the one gate per ticket: run it once after the final edit ([how it picks tests](docs/check-changed.md)). The full suite (`bun run test:full --shards 12`) runs in CI; an integration runs it too, but only until CI is live.
+
 ### Running the tests
 
 The channel tests use `scripts/test-venv.ts` to build and reuse a Python virtual environment with `requirements.txt` installed. Set `TICKET_PYTHON` to use an existing Python with those dependencies, or run `export TICKET_PYTHON="$(bun scripts/test-venv.ts)"` to reuse the cached interpreter across test shards.
 
-`bun run test:full` runs every test file `bun test` would run in this repository (under `ts/` and `scripts/`; it prints the count), split into shards that run at the same time (4 by default, `--shards N` to change it). Like the integration runs, it removes the `TICKET_*` variables and prints their names, and sets `TICKET_FABLE_PROBE_SECONDS=0`. It keeps the test inputs `TICKET_REQUIRE_SANDBOX`, `TICKET_PYTHON` and `TICKET_STATUSLINE_PYTHON` when they are set. Each shard is its own `bun test` process with its own `TMPDIR` (and `TMP`, `TEMP`), and each test file still creates its own randomly named `tc_test_*` database. The runner prints the pass, skip and fail counts and the wall time for each shard and in total, names each failing test with its shard, and exits non-zero if any shard fails, crashes or hits its timeout (`--shard-timeout MIN`, default 30). Every process a shard starts carries a `TEST_FULL_RUN` marker. On a timeout, Ctrl-C, SIGTERM, SIGHUP or SIGQUIT, and when a shard ends, the runner stops every process with that marker, even one that left the shard's session: SIGTERM, then SIGKILL after a few seconds. Shards die with the runner too (`setpriv --pdeathsig KILL`). Shard logs stay in the `test-full-*` directory it prints.
+`bun run test:full` runs every test file `bun test` would run in this repository (under `ts/` and `scripts/`; it prints the count), split into shards that run at the same time (4 by default, `--shards N` to change it). Like the integration runs, it removes the `TICKET_*` variables and prints their names, and sets `TICKET_FABLE_PROBE_SECONDS=0`. It keeps the test inputs `TICKET_REQUIRE_SANDBOX`, `TICKET_PYTHON` and `TICKET_STATUSLINE_PYTHON` when they are set. Each shard is its own `bun test` process with its own `TMPDIR` (and `TMP`, `TEMP`), and each test file still creates its own randomly named `tc_test_*` database. The runner prints the pass, skip and fail counts and the wall time for each shard and in total, names each failing test with its shard, and exits non-zero if any shard fails, crashes or hits its timeout (`--shard-timeout MIN`, default 30). Every process a shard starts carries a `TEST_FULL_RUN` marker. On a timeout, Ctrl-C, SIGTERM, SIGHUP or SIGQUIT, and when a shard ends, the runner stops every process with that marker, even one that left the shard's session: SIGTERM, then SIGKILL after a few seconds. Shards die with the runner too (`setpriv --pdeathsig KILL`). Shard logs stay in the `test-full-*` directory it prints. After the `Ran N tests` line it prints one machine-readable line for CI: `TEST_FULL_SUMMARY {"pass":N,"fail":N,"skip":N,"todo":N,"failing":["s2: test name"],"problems":["s3: CRASHED (exit 1); see …"]}`.
 
 ```bash
 TEST_DATABASE_URL=... bun run test:full                # 4 shards
-TEST_DATABASE_URL=... bun run test:full --shards 8
+TEST_DATABASE_URL=... bun run test:full --shards 12
 TEST_DATABASE_URL=... bun run test:full worker e2e     # only files whose path contains "worker" or "e2e"
 TEST_DATABASE_URL=... bun run test:full --record       # also refresh scripts/test-durations.json
 ```
