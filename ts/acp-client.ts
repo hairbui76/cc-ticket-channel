@@ -109,7 +109,7 @@ export class AcpConnection {
       cwd: options.cwd, stdio: ["pipe", "pipe", options.stderr ?? "inherit"],
       env: tree.env(options.env ?? process.env), detached,
     }) as unknown as Process;
-    tree.attach(child.pid);
+    tree.attach(child.pid, { wrapper: options.containment.enabled }); // the setpriv/bwrap wrapper is never TERMed
     return new AcpConnection(child, options, detached, tree);
   }
 

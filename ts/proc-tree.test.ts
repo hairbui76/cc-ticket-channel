@@ -690,13 +690,17 @@ test.skipIf(process.platform !== "linux")("control: without the wrapper the same
 // lands after the last snapshot and before the KILL of the outer. Window "gate": the outer is killed before it releases
 // the setup gate, so the init blocks forever. Window "armed": the gate is released but the init has no death signal
 // yet, so the command runs on. Either way, after stop() the init and its command must be gone.
-for (const window of ["gate", "armed"] as const) {
-  test.skipIf(process.platform !== "linux")(`stop kills a namespace init cloned after the last snapshot (window ${window}): the root is frozen before the final sweep`, async () => {
-    const dir = mkdtempSync(join(tmpdir(), `ticket-proc-tree-clone-${window}-`));
+// Stage "setpriv" (round 2): the root is still `setpriv` (comm) when the TERM sweep's walk reads it; the barrier, opened
+// from inside that walk, lets it exec bwrap and clone at once, before the TERM lands. A TERM to the outer bwrap would let
+// it die and be reaped (stop's grace waits for that) before any walk saw the init: a wrapper root, known from its launch
+// (attach's wrapper flag), never gets TERM.
+for (const [stage, window] of [["bwrap", "gate"], ["bwrap", "armed"], ["setpriv", "gate"], ["setpriv", "armed"]] as const) {
+  test.skipIf(process.platform !== "linux")(`stop kills a namespace init cloned after the last snapshot (${stage} stage, window ${window}): a wrapper root is never TERMed and is frozen before the final sweep`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), `ticket-proc-tree-clone-${stage}-${window}-`));
     for (const fifo of ["clone.fifo", "gate.fifo", "hold.fifo"]) expect(Bun.spawnSync(["mkfifo", join(dir, fifo)]).exitCode).toBe(0);
     const bwrap = join(dir, "bwrap");
     writeFileSync(bwrap, `#!/bin/bash
-read -r _ < clone.fifo
+[ "$2" = now ] || read -r _ < clone.fifo
 (
   echo "$BASHPID" > init.tmp && mv init.tmp init.pid
   if [ "$1" = gate ]; then read -r _ < gate.fifo; fi
@@ -706,10 +710,16 @@ read -r _ < clone.fifo
 ) &
 read -r _ < hold.fifo
 `, { mode: 0o700 });
+    // The fake setpriv: execs the fake bwrap (which then clones at once) when the barrier opens.
+    const setpriv = join(dir, "setpriv");
+    writeFileSync(setpriv, `#!/bin/bash
+read -r _ < clone.fifo
+exec ./bwrap "$1" now
+`, { mode: 0o700 });
     configureProcTree({ scanMs: 60_000 });
     const tree = new ProcTree();
-    const root = Bun.spawn([bwrap, window], { cwd: dir, env: tree.env(process.env), detached: true, stdout: "ignore", stderr: "ignore" } as Parameters<typeof Bun.spawn>[1]);
-    tree.attach(root.pid);
+    const root = Bun.spawn([stage === "setpriv" ? setpriv : bwrap, window], { cwd: dir, env: tree.env(process.env), detached: true, stdout: "ignore", stderr: "ignore" } as Parameters<typeof Bun.spawn>[1]);
+    tree.attach(root.pid, { wrapper: true }); // what the workers pass for a contained session
     const pidIn = (name: string) => existsSync(join(dir, name)) ? Number(readFileSync(join(dir, name), "utf8")) : 0;
     const state = (pid: number) => { try { const stat = readFileSync(`/proc/${pid}/stat`, "utf8"); return stat[stat.lastIndexOf(")") + 2]; } catch { return ""; } };
     const alive = (pid: number) => pid > 0 && !["", "Z", "X"].includes(state(pid));
@@ -720,8 +730,8 @@ read -r _ < hold.fifo
     let fired = false;
     let rootStopped = false;
     try {
-      await waitFor(() => readFileSync(`/proc/${root.pid}/comm`, "utf8").trim() === "bwrap" && readFileSync(`/proc/${root.pid}/wchan`, "utf8") === "wait_for_partner",
-        "the fake outer bwrap at its clone barrier");
+      await waitFor(() => readFileSync(`/proc/${root.pid}/comm`, "utf8").trim() === stage && readFileSync(`/proc/${root.pid}/wchan`, "utf8") === "wait_for_partner",
+        `the fake ${stage} at its barrier`);
       configureProcTree({ afterChildren: pid => {
         if (!armed || pid !== root.pid) return;
         armed = false;
@@ -735,8 +745,11 @@ read -r _ < hold.fifo
           Atomics.wait(tick, 0, 0, 1);
         }
       } });
-      const stopping = tree.stop(0, root.exited);
-      armed = true; // after the TERM phase's walk, which ran synchronously: the next walk is the final sweep's
+      // Stage bwrap: armed after the TERM phase's walk (it runs synchronously in stop()), so the next walk is the final
+      // sweep's. Stage setpriv: armed for the TERM phase's walk itself. A grace lets a TERMed root be reaped first.
+      if (stage === "setpriv") armed = true;
+      const stopping = tree.stop(stage === "setpriv" ? 500 : 0, root.exited);
+      if (stage === "bwrap") armed = true;
       await stopping;
       configureProcTree({ afterChildren: null });
       expect(fired).toBe(true);

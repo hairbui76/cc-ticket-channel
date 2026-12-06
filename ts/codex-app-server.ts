@@ -356,7 +356,8 @@ export class CodexSession {
       cwd: options.cwd, stdio: ["pipe", "pipe", "inherit"], detached: process.platform !== "win32",
       env: tree.env(Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")))),
     });
-    tree.attach(child.pid);
+    // A contained App Server's root is the setpriv/bwrap wrapper: never TERMed (ProcTree.wrapperRoot).
+    tree.attach(child.pid, { wrapper: (options.containment ?? { enabled: true }).enabled });
     const session = new CodexSession(child, options, tree);
     const stop = () => { void session.close(); };
     options.signal?.addEventListener("abort", stop, { once: true });

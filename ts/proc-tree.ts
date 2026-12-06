@@ -314,6 +314,14 @@ export class ProcTree {
   private root?: number;
   private rootStat?: ProcStat;
   /**
+   * Goal 24 #41: the root is a pid-namespace wrapper (setpriv, then bwrap), from what the caller launched, never from
+   * its comm: right after the spawn it is still `setpriv`, and a TERM that hits it after it exec'd bwrap and cloned
+   * the namespace init (which arms its parent-death signal only later, bubblewrap #633) would let the outer die and be
+   * reaped before any walk saw the init. A wrapper root never gets TERM: the final sweep freezes it, sees the init as
+   * its child, and KILLs them together. The agent inside still gets its TERM.
+   */
+  private wrapperRoot = false;
+  /**
    * The spine below a bwrap root (pid and start time, recorded once, at first sight, and kept for the life
    * of the tree; never re-derived, never by sorting): the namespace init (the root's only child, also named
    * bwrap) and the agent (the init's only child the first time it has one). attach() watches the new root
@@ -338,11 +346,15 @@ export class ProcTree {
     return { ...env, [SESSION_TAG]: this.tag };
   }
 
-  /** Record the root's identity immediately after spawning it (it is registered as a session). */
-  attach(pid: number | undefined) {
+  /**
+   * Record the root's identity immediately after spawning it (it is registered as a session). wrapper: the caller
+   * launched a pid-namespace wrapper (setpriv --pdeathsig KILL -- bwrap ...), whose root is exempt from TERM.
+   */
+  attach(pid: number | undefined, options: { wrapper?: boolean } = {}) {
     if (pid === undefined || pid === process.pid || process.platform !== "linux") return;
     registerSpawn(pid, "session");
     this.root = pid;
+    this.wrapperRoot = options.wrapper === true;
     const root = procStat(pid);
     if (root) {
       this.rootStat = root;
@@ -513,7 +525,7 @@ export class ProcTree {
   private signalTree(signal: "SIGTERM" | "SIGKILL", includeRoot: boolean): number {
     const members = this.scan(includeRoot);
     for (const [pid, info] of members) {
-      if (signal === "SIGTERM" && info.comm === TERM_EXEMPT_COMM) continue;
+      if (signal === "SIGTERM" && (info.comm === TERM_EXEMPT_COMM || (this.wrapperRoot && pid === this.root))) continue;
       // A PID from the scan may have been recycled before we get to it.
       if (procStat(pid)?.started !== info.started) continue;
       try { process.kill(pid, signal); } catch { /* exited or not signalable */ }
@@ -521,7 +533,7 @@ export class ProcTree {
     return members.size;
   }
 
-  /** Send TERM (not to bwrap, see TERM_EXEMPT_COMM), allow the grace period, then KILL and rescan any remaining members. */
+  /** Send TERM (not to bwrap, see TERM_EXEMPT_COMM, nor to a wrapper root), allow the grace period, then KILL and rescan any remaining members. */
   stop(graceMs: number, exited: Promise<unknown>): Promise<void> {
     return this.stopping ??= this.killing ?? this.terminate(graceMs, exited);
   }
