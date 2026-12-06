@@ -1,4 +1,4 @@
-/** Owner rules R12–R14 for worker guidance. Keep in sync with channel.py. */
+/** Owner rules R12–R14 for worker guidance; channel.py keeps its own copy. */
 export const TEST_BUDGET_POLICY = "Tests are the exception: prove a change by running it (CLI, script, smoke). Commit a new test only where a silent "
   + "regression is costly (security boundaries such as sandbox, containment, escaping and auth/tokens; persistence such "
   + "as migrations and data loss; concurrency invariants such as the write queue, leases and pins; wire formats such as "
