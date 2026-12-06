@@ -1097,6 +1097,55 @@ at 0.17.1.
 4. **Post-check.** None beyond the CI run of `wip/g23-final`.
 5. **Rollback.** Point the checkouts back at `fbc9b89`. Nothing was restarted, so nothing else to undo.
 
+## Goal 24 deploy order
+
+Goal 24 is hardening batch 4 on top of Goal 23 (`67ebd1f`, production before it). There is **no
+migration** (the schema stays at 17), **no plugin change** (it stays at 0.17.1) and no unit, launcher,
+`deploy/ci/`, `scripts/` or `requirements.txt` change.
+
+- **#41 (session teardown):** the Claude sandbox now runs `setpriv --pdeathsig KILL -- bwrap ...`
+  (`ts/claude-sandbox.ts`, `ts/claude-worker.ts`), so a worker crash during bwrap's setup no longer
+  leaves the sandbox running; the preflight also checks for `/usr/bin/setpriv`
+  ([prerequisite](#claude-session-sandbox-goal-11-b)). `ts/proc-tree.ts`, shared by all three adapter
+  kinds, never TERMs a wrapper root (known from its launch, checked by start time) and freezes the root
+  with SIGSTOP before the final KILL sweep, so a namespace init cloned after the last snapshot is still
+  seen and killed. The Codex App Server (`ts/codex-app-server.ts`) and the agy ACP agent
+  (`ts/acp-client.ts`) mark their contained root as a wrapper the same way.
+- **#39 (canary sweep):** the Claude sandbox's ask canary sweep reads a socket path with a newline
+  across `/proc/net/unix` lines, and keeps every directory when the table is cut mid-line or a row is
+  cut short (`ts/claude-sandbox.ts`).
+- **#51 (Code Mode):** the broker's Code Mode (`ts/code-mode.ts`) starts a script's CPU budget only
+  after the engine's own setup (the setup is bounded by the wall clock), and a failed or interrupted
+  bootstrap is logged and answered `503 Code Mode is busy; retry shortly` (nothing written).
+- **#50:** test-only (`ts/testing.ts`, `ts/core.test.ts`, `ts/g13-shutlog.test.ts`, `ts/telegram.test.ts`).
+
+1. **Check setpriv on every Claude worker VM** before anything else: `/usr/bin/setpriv --version`
+   (util-linux; the Codex and agy workers already need it since Goal 14). A Claude adapter of this
+   build without it exits 5 at start.
+2. **Stage the same approved commit everywhere** (the head of `wip/g24-final`): the production
+   checkout that serves the broker and `~/ctc-runtime` on every worker VM and the master VM, then
+   `bun install --frozen-lockfile` in each (the lockfile is unchanged).
+3. **Restart the broker** for the Code Mode fix. It needs no idle window; an `execute` call in flight
+   during the restart fails as on any broker restart.
+4. **Restart every Claude adapter while its worker is idle** (`ticket-claude-worker@<actor>`: worker1,
+   worker2): the setpriv wrapper, the teardown freeze and the canary sweep.
+5. **Restart the Codex and agy adapters while idle** (`ticket-codex@<actor>`, `ticket-gemini@<actor>`):
+   they run the changed `ts/proc-tree.ts` (the wrapper root is never TERMed, the freeze before the
+   final sweep) and `ts/codex-app-server.ts` / `ts/acp-client.ts`. Nothing breaks if one runs the old
+   build for a while (no wire or broker change); restart them at the next idle moment.
+6. **No plugin update, no ticket-ci reinstall.** CI takes the tests from the commit under test.
+7. **Post-check.**
+   - Each restarted Claude adapter logs `Claude sandbox: bwrap` and reports `sandbox: on` (no
+     `WITHOUT the sandbox` line, no exit 5). While a ticket runs, `ps -o pid,args --ppid <adapter pid>`
+     shows the session root as `bwrap ...` (setpriv exec'd it in place).
+   - Assign a Claude worker a tiny ticket; it finishes `done`. Optionally stop a second one early from
+     the dashboard: it is reported failed (stopped by operator) and no process of its sandbox stays
+     behind (`pgrep -f -- '--unshare-pid'` lists only other running sessions).
+   - The Codex and agy units come online and log `Session containment: on`.
+8. **Rollback.** Restore the production checkout and every `~/ctc-runtime` to `67ebd1f`, run
+   `bun install --frozen-lockfile`, restart the broker and every restarted adapter unit while idle.
+   The schema stays at 17 and the plugin at 0.17.1; nothing else to undo.
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every
@@ -1208,6 +1257,12 @@ actor's env file (`EnvironmentFile=` overrides `Environment=`) or `--no-sandbox`
 Check what a session sees on each VM with the staging step
 ([deploy/staging/README.md](../staging/README.md#claude-session-sandbox)).
 
+**Prerequisite: setpriv.** From Goal 24 on, a session runs as
+`/usr/bin/setpriv --pdeathsig KILL -- /usr/bin/bwrap ...`: setpriv (util-linux) sets the parent-death signal and
+execs bwrap in place, so a worker crash kills the sandbox at any point of bwrap's setup. Without
+`/usr/bin/setpriv` the preflight fails and the worker exits 5 (`setpriv not found or not executable`). Check
+`/usr/bin/setpriv --version`; install it with `sudo apt-get install util-linux` if it is missing.
+
 **Prerequisite: the AppArmor profile for bwrap.** Ubuntu 24.04 sets
 `kernel.apparmor_restrict_unprivileged_userns=1`, so an unconfined program may not create the user
 namespace bwrap needs. bwrap works only with a local profile `/etc/apparmor.d/bwrap` that allows
@@ -1299,8 +1354,9 @@ grep '"version"' "$PLUGIN_DIR"/.claude-plugin/plugin.json   # "0.14.1"
    systemctl --user status >/dev/null && echo "user manager ok"
    ```
 
-2. **setpriv.** Linux Codex workers need `setpriv` from util-linux on the unit's PATH, so the App
-   Server dies with its adapter (`--pdeathsig KILL`). Without it the Codex worker refuses to start.
+2. **setpriv.** Linux Codex, agy and (from Goal 24) sandboxed Claude workers need `/usr/bin/setpriv`
+   from util-linux, so the App Server, the ACP agent or the Claude sandbox dies with its adapter
+   (`--pdeathsig KILL`). Without it the worker refuses to start (exit 5).
 
    ```sh
    command -v setpriv || sudo apt-get install util-linux
