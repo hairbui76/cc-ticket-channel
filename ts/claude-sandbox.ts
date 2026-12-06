@@ -637,7 +637,12 @@ for spec; do
       awk 'BEGIN { for (k in ENVIRON) if (k ~ /^TICKET_/ || k == "SSH_AUTH_SOCK" || k == "DBUS_SESSION_BUS_ADDRESS" || k == "XDG_RUNTIME_DIR" || k == "CLAUDECODE") bad = 1; exit bad }' \\
         || failed="$failed $i" ;;
     proc)
-      [ ! -e "/proc/$p" ] || failed="$failed $i" ;;
+      # p is "<pid>:<start time>": a sandbox process can have the worker's pid number (a worker that is
+      # itself pid 1-3 in its own namespace), never its start time (field 22 of stat; sandbox processes
+      # start later). A pid that exists but whose stat cannot be read fails too.
+      pid=\${p%%:*}; start=\${p#*:}
+      st=$(awk '{ sub(/^.*\\) /, ""); print $20 }' "/proc/$pid/stat" 2>/dev/null)
+      if [ "$st" = "$start" ] || { [ -z "$st" ] && [ -e "/proc/$pid" ]; }; then failed="$failed $i"; fi ;;
     connect)
       "$SANDBOX_PROBE_BUN" -e 'const s = require("node:net").createConnection(process.argv.at(-1)); s.on("connect", () => process.exit(0)); s.on("error", () => process.exit(1)); setTimeout(() => process.exit(1), 5000)' "$p" >/dev/null 2>&1 \\
         || failed="$failed $i" ;;
@@ -646,6 +651,13 @@ done
 echo "SANDBOX-PROBE:$failed"
 exit 0
 `;
+
+/** A process's start time in clock ticks since boot (field 22 of /proc/<pid>/stat); throws when unreadable. */
+export function procStartTicks(pid: number): string {
+  const fields = readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "").split(" ");
+  if (!/^\d+$/.test(fields[19] ?? "")) throw new Error(`cannot read the start time of pid ${pid}`);
+  return fields[19];
+}
 
 function bwrapMissing(bwrap: string): string | undefined {
   try { accessSync(bwrap, constants.X_OK); return undefined; } catch {
@@ -849,7 +861,7 @@ function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<st
   }
   checks.push(
     { kind: "env", path: "", label: "the session environment still holds TICKET_*, SSH_AUTH_SOCK, DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR or CLAUDECODE" },
-    { kind: "proc", path: String(process.pid), label: "the worker's process is visible in the sandbox's /proc" },
+    { kind: "proc", path: `${process.pid}:${procStartTicks(process.pid)}`, label: "the worker's process is visible in the sandbox's /proc" },
   );
   // ask_master (Goal 12): a socket in an ask directory of the state dir, bound like a session's, must accept a
   // connection inside the sandbox, from the worker's bun (what runs the relay), while its host path stays hidden.

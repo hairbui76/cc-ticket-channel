@@ -13,9 +13,15 @@ import { AskBridge } from "./ask-bridge";
 import { ProcTree } from "./proc-tree";
 
 // Fixtures live in the worktree, not /tmp: /tmp is an empty tmpfs inside the sandbox.
-const root = join(import.meta.dir, "..", ".test-sandbox");
-mkdirSync(root, { recursive: true });
-const fixture = mkdtempSync(join(root, "run-"));
+// A short root right in the checkout (.tsb-XXXXXX, removed after the run): a self-check binds an ask_master
+// socket at <fake home>/.ticket-channel/ask/<16 chars>/s, and sun_path holds 107 bytes.
+const fixture = mkdtempSync(join(import.meta.dir, "..", ".tsb-"));
+/** sun_path's limit, and the bytes left spare for a home named with 2 characters (a deeper checkout must still fit). */
+const SOCKET_LIMIT = 107, SOCKET_MARGIN = 20;
+const askSocketBytes = (home: string) => Buffer.byteLength(join(home, ".ticket-channel", "ask", "x".repeat(16), "s"));
+if (askSocketBytes(join(fixture, "xx")) + SOCKET_MARGIN > SOCKET_LIMIT) {
+  throw new Error(`the checkout path is too deep for the sandbox fixtures: ${join(fixture, "xx")} leaves less than ${SOCKET_MARGIN} spare bytes under the ${SOCKET_LIMIT}-byte socket path limit`);
+}
 afterAll(() => {
   // A test may leave a directory without permissions behind on a failure.
   for (const entry of readdirSync(fixture, { recursive: true }) as string[]) {
@@ -593,7 +599,7 @@ describe("preflight", () => {
       const [kind, ...rest] = spec.split(":");
       const path = rest.join(":");
       if (kind === "env") expect(path).toBe("");
-      else if (kind === "proc") expect(path).toBe(String(process.pid));
+      else if (kind === "proc") expect(path).toMatch(new RegExp(`^${process.pid}:\\d+$`));
       else if (kind === "connect") expect(path).toBe(`/run/user/${process.getuid!()}/ticket-ask/s`);
       else if (askCanary.test(path)) expect(kind).toBe("absent");
       else expect(path.split("/").pop()!.startsWith(`${CANARY_PREFIX}${nonce}-`)).toBe(true);
@@ -1173,11 +1179,23 @@ exec ${DEFAULT_BWRAP} "$@"`);
     for (const name of [".gemini", ".codex"]) expect(readdirSync(join(other.home, name))).toEqual([]);
     expect(canariesUnder(other.home)).toEqual([]);
   });
+  test("a worker that is pid 2 in its own namespace passes the check: a sandbox process with the same pid number is not the worker", () => {
+    // The worker's bun runs as pid 2 of an outer pid namespace, as in a container; inside the check's sandbox
+    // pid 2 is the probe's shell. A short name: the ask_master canary socket goes under this home.
+    const other = fakeHome("tp");
+    const script = `import { selfCheck } from ${JSON.stringify(join(import.meta.dir, "claude-sandbox.ts"))};
+      console.log(JSON.stringify({ pid: process.pid, result: selfCheck(JSON.parse(process.argv.at(-1))) }));`;
+    const run = spawnSync(DEFAULT_BWRAP, ["--dev-bind", "/", "/", "--unshare-pid", "--proc", "/proc", "--", process.execPath, "-e", script, JSON.stringify(other.paths)],
+      { env: { PATH: process.env.PATH, HOME: other.home }, encoding: "utf8" });
+    expect(JSON.parse(run.stdout.trim().split("\n").pop()!)).toEqual({ pid: 2, result: { ok: true } });
+    expect(canariesUnder(other.home)).toEqual([]);
+  });
+
   test("the staging sandbox check passes on a fake home, and looks at two known pids instead of listing /proc", () => {
     const source = readFileSync(join(import.meta.dir, "..", "deploy", "staging", "sandbox-check.ts"), "utf8");
     expect(source).not.toMatch(/ls \/proc|readdirSync\("\/proc"\)|\/proc\/\*/);
     // A short name: the ask_master canary socket under this home must stay within 107 bytes, also in a
-    // CI worktree (/home/ticketci/ci/runs/<sha8>/.test-sandbox/run-XXXXXX/sc/.ticket-channel/ask/...).
+    // CI worktree (/home/ticketci/ci/runs/<sha8>/.tsb-XXXXXX/sc/.ticket-channel/ask/...).
     const other = fakeHome("sc");
     const run = spawnSync("bun", [join(import.meta.dir, "..", "deploy", "staging", "sandbox-check.ts"), "--cwd", other.cwd,
       "--token-file", other.paths.tokenFile!], { env: { PATH: process.env.PATH, HOME: other.home }, encoding: "utf8" });

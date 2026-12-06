@@ -149,6 +149,53 @@ export function parseOutput(text: string) {
   return { counts, failed, summary };
 }
 
+/** Bounds for the error blocks printed for CI: lines and bytes per failing test, tests per run. */
+export const BLOCK_LINES = 40, BLOCK_BYTES = 4096, BLOCK_TESTS = 20;
+
+/**
+ * The first error block of each failing test in bun test's console output: the lines between the
+ * previous result or file header line and the test's first `(fail)` line (bun prints a test's
+ * output and error before its result), from the error's first line on when there is one. Each block
+ * is cut at `lines` lines and `bytes` bytes.
+ */
+export function firstErrorBlocks(text: string, lines = BLOCK_LINES, bytes = BLOCK_BYTES): { name: string; block: string[] }[] {
+  const blocks: { name: string; block: string[] }[] = [];
+  const seen = new Set<string>();
+  let start = 0;
+  const all = text.split("\n");
+  for (let i = 0; i < all.length; i++) {
+    const line = all[i];
+    if (/^\((pass|skip|todo)\) /.test(line) || /^\S.*\.test\.[cm]?[jt]sx?:$/.test(line)) { start = i + 1; continue; }
+    if (!line.startsWith("(fail) ")) continue;
+    const name = line.slice(7).replace(/ \[[\d.]+m?s\]$/, "");
+    if (!seen.has(name)) {
+      seen.add(name);
+      const block: string[] = [];
+      let size = 0;
+      // The error starts at bun's code frame ("12 | ...") or its "error: ..." line; the test's own output before it goes.
+      const before = all.slice(start, i);
+      const from = before.findIndex(text => /^\s*\d+ \| |^error: |^\w*Error: /.test(text));
+      for (const kept of before.slice(Math.max(from, 0))) {
+        const room = bytes - size - 1;
+        if (block.length >= lines || room <= 0) { block.push("[... cut]"); break; }
+        if (Buffer.byteLength(kept) > room) {
+          // A long line (an error message with a big value) is cut to what is left, not dropped.
+          let cut = kept.slice(0, room);
+          while (Buffer.byteLength(cut) > room) cut = cut.slice(0, -1);
+          block.push(cut, "[... cut]");
+          break;
+        }
+        block.push(kept);
+        size += Buffer.byteLength(kept) + 1;
+      }
+      while (block.length && !block[0].trim()) block.shift();
+      blocks.push({ name, block });
+    }
+    start = i + 1;
+  }
+  return blocks;
+}
+
 /** Per-file times (ms) from a bun junit report: the top-level <testsuite> of each file. */
 export function parseJunit(xml: string): Record<string, number> {
   const times: Record<string, number> = {};
@@ -441,6 +488,18 @@ async function main() {
     + (isolated.length ? `    (shards ${seconds(shardWall)})` : ""));
   log(`Ran ${total.tests} tests across ${files.length} files in ${seconds(totalWall)} with ${shards.length} shards.`);
   // One machine-readable line for CI (not in --quiet mode, whose stdout is the counts JSON alone).
+  // The first error block of each failing test (bounded), for logs that keep only this output (CI).
+  if (!quiet) {
+    let shown = 0;
+    for (const shard of everything()) {
+      for (const { name, block } of firstErrorBlocks(shard.output)) {
+        if (shown++ >= BLOCK_TESTS) break;
+        log(`\n--- ${shard.name}: (fail) ${name}`);
+        for (const line of block) log(`  ${line}`);
+      }
+    }
+    if (shown > BLOCK_TESTS) log(`\n--- error blocks shown for the first ${BLOCK_TESTS} failing tests only`);
+  }
   log("TEST_FULL_SUMMARY " + JSON.stringify({ pass: total.pass, fail: total.fail, skip: total.skip, todo: total.todo, failing, problems }));
 
   if (values.record && !interrupted) {

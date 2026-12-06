@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { addSecret, childTicks, killTree, LineRedactor, maskArgv, maskEnv, parseSummary, Tail } from "./ci-runner";
+import { firstErrorBlocks } from "./test-sharded";
 
 test("the token, the database URL and its password, and URL credentials never reach a log line, even split across chunks", () => {
   const secrets = new Set<string>();
@@ -106,4 +107,38 @@ test("the TEST_FULL_SUMMARY line wins over the table; the table is the fallback"
   for (let i = 0; i < 3000; i++) tail.push("x".repeat(1000));
   expect(tail.all().join("\n").length).toBeLessThan(2_100_000);
   expect(parseSummary(tail.all()).passed).toBe(7);
+});
+
+test("a failed run's log keeps each failing test's first error block from the shard output, bounded and redacted", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ci-blocks-"));
+  try {
+    // Real bun test output: a passing test, one failing after 100 lines of noise with a 100-line diff, one with a 10 KB line.
+    writeFileSync(join(dir, "f.test.ts"), `import { expect, test } from "bun:test";
+test("fine", () => {});
+test("noisy", () => { for (let i = 0; i < 100; i++) console.log("noise " + i); expect(["tok_9f8e7d6c5b4a", ...Array.from({ length: 100 }, (_, i) => i)]).toEqual([]); });
+test("wide", () => { throw new Error("tok_9f8e7d6c5b4a " + "w".repeat(10000)); });
+`);
+    const run = spawnSync(process.execPath, ["test", "./f.test.ts"], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH } });
+    const blocks = firstErrorBlocks(run.stdout + run.stderr);
+    expect(blocks.map(block => block.name)).toEqual(["noisy", "wide"]);
+    const secrets = new Set<string>();
+    addSecret("tok_9f8e7d6c5b4a", secrets);
+    for (const { block } of blocks) {
+      const kept: string[] = [];
+      const out = new LineRedactor(line => kept.push(line), secrets);
+      out.write(block.join("\n"));
+      out.end();
+      expect(kept.length).toBeLessThanOrEqual(41);
+      expect(Buffer.byteLength(kept.join("\n"))).toBeLessThanOrEqual(4096 + 20);
+      expect(kept.join("\n")).not.toContain("tok_9f8e7d6c5b4a");
+    }
+    // The block starts at the error (bun's code frame), not at the test's own output; the cut is marked.
+    expect(blocks[0].block[0]).toMatch(/^\d+ \| /);
+    expect(blocks[0].block).not.toContain("noise 0");
+    expect(blocks[0].block.join("\n")).toContain("error: expect(received).toEqual(expected)");
+    expect(blocks[0].block.at(-1)).toBe("[... cut]");
+    expect(blocks[1].block.join("\n")).toContain("error: tok_9f8e7d6c5b4a www");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
