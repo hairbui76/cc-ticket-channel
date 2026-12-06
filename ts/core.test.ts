@@ -1,7 +1,7 @@
 // In-process tests for broker internals that a subprocess cannot reach deterministically: SSE
 // session expiry and slow consumers, Code Mode connection use, replay ordering, presence ordering
 // audit throttling and /mcp presence. Runs against its own throwaway PostgreSQL database.
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { SQL } from "bun";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,6 +14,10 @@ import { connect, migrate, type Sql } from "./db";
 import { createTestDatabase, dropTestDatabase, waitFor } from "./testing";
 import { parseModelConfigReport } from "./model-config";
 import { Notifier, normalizeNotifySettings } from "./notify";
+
+// A test that times out while it holds raised Code Mode budgets never reaches its finally: restore them after every test.
+const DEFAULT_LIMITS = { ...LIMITS };
+afterEach(() => { Object.assign(LIMITS, DEFAULT_LIMITS); });
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-inproc-"));
 const keys = join(dir, "keys");
@@ -1036,6 +1040,8 @@ describe("g11 hardening", () => {
   }
 
   test("item 1: a session release (it fails the worker's running tickets) waits for a coordinator batch instead of deadlocking", async () => {
+    // The batch sits at the barrier below: lift the wall-clock Code Mode budgets (restored by afterEach).
+    LIMITS.cpuMs = LIMITS.wallMs = 600_000;
     await sql`DELETE FROM actor_sessions WHERE actor='E'`;
     const broker = new Broker(sql, auth);
     const session = crypto.randomUUID();
