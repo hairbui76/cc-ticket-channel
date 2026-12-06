@@ -53,7 +53,7 @@ import WebSocket from "ws";
 import { accountLabel, fileAccount } from "./account";
 import { AskBridge, AskDesk, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askRefusal } from "./ask-bridge";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
-import { ClaudeProcess, ClaudeUsage, type Exit, type ModelOption, RESUME_INIT_MS, type Totals, type TurnResult, addTotals,
+import { ClaudeProcess, ClaudeUsage, isWaitingResult, type Exit, type ModelOption, RESUME_INIT_MS, type Totals, type TurnResult, addTotals,
   claudeModels, continueOf, freshContinuePrompt, headlessArgs, prepareClaudeHome, remainderEvents, resumableSession, resumedPrompt,
   subagentReport, tokenEventOf, validateClaudeExtraArgs, watchResume } from "./claude-headless";
 import { EXIT_SANDBOX_UNAVAILABLE, SANDBOX_USAGE, type SandboxPaths, type SandboxSwitch, askSocketInside, describeSandbox, preflight, sandboxArgs,
@@ -133,6 +133,15 @@ function interruptedResult(reason: string, results: TurnResult[]): string {
 export const SOFT_TIMEOUT_WARNING = "MASTER: time is almost up (about 5 minutes left). If your ticket edits files, commit and "
   + "push your wip branch; then send your final report now, with a 'left for follow-up' list.";
 
+/** Goal 20 14b: the one automatic follow-up turn after a result that only says the session is waiting. */
+export const BACKGROUND_FOLLOW_UP = "Wait for your background tasks to finish, then send the full report as your final message.";
+
+/**
+ * Goal 20 14b: a ticket's wait for background work, shared by its sessions. Until (ms epoch) is when it stops waiting:
+ * the soft-timeout warning's time (the deadline minus its margin); followedUp: the follow-up turn was sent (once).
+ */
+type BackgroundWait = { until: number; followedUp: boolean };
+
 /** Seconds into a ticket of timeout seconds when the warning is sent: 300 s before the end, or at 70% of a shorter box. */
 export function softWarningAfter(timeout: number): number {
   return timeout >= 600 ? timeout - 300 : timeout * 0.7;
@@ -178,6 +187,11 @@ class ClaudeSession extends ClaudeProcess {
   private stopping?: Promise<Exit>;
   /** The model its system/init line names (what really runs), once seen. */
   initModel?: string;
+  /** Goal 20 14b: the index of a success result held back (background work pending or a follow-up sent), if any. */
+  held?: number;
+
+  /** stop() was called: results from now on are cancel flushes, never a report that replaces a stub. */
+  get stopRequested() { return this.stopping !== undefined; }
 
   constructor(sessionId: string, command: string, args: string[], cwd: string, env: Record<string, string>) {
     const tree = new ProcTree(() => report("Some Claude session processes are still present after SIGKILL."), sessionId);
@@ -699,20 +713,55 @@ export class Worker {
    * A fresh session records its ID after spawn. A resumed session records its ID on matching init
    * and keeps the messages it receives for possible replay. Throws if the sandbox cannot start.
    */
-  private startTicketSession(id: string, spec: SessionModel, sessionId: string, ask?: AskBridge, resume?: string): ClaudeSession {
+  private startTicketSession(id: string, spec: SessionModel, sessionId: string, wait: BackgroundWait, ask?: AskBridge,
+                             resume?: string): ClaudeSession {
     const process = this.startSession(id, spec, sessionId, ask, resume);
     if (resume === undefined) this.recordSession(id, sessionId);
     else process.sent = [];
     // A turn's result ends the ticket once nothing more is queued: closing stdin lets Claude Code
     // finish what it already read (a chat message just sent included) and exit.
+    // Goal 20 14b: completion is a state machine. A success result with nothing queued is held (stdin stays open) while
+    // background work is pending (process.background), or after a waiting-style result, which gets ONE follow-up turn
+    // (BACKGROUND_FOLLOW_UP) per ticket; both only before wait.until (endBackgroundWait completes a held ticket then).
+    // The next success result replaces a held stub (process.replaced) or is joined after a held real report.
     process.onResult = (original => (result: TurnResult, line: Record<string, unknown>) => {
       original?.(result, line);
       const queued = typeof line.queued_turn_count === "number" ? line.queued_turn_count : 0;
+      const index = process.results.length - 1;
+      if (!result.isError && !process.stopRequested && process.warnTurns === undefined) {
+        if (process.held !== undefined && index > process.held) {
+          if (isWaitingResult(process.results[process.held]!.text)) process.replaced.add(process.held);
+          process.held = undefined;
+        } else if (process.completed && process.finalCount === index && index > 0
+            && isWaitingResult(process.results[index - 1]!.text)) {
+          // A turn Claude Code ran after its input closed (a task notification): its report replaces the final stub.
+          process.replaced.add(index - 1);
+          process.finalCount = index + 1;
+          report(`Ticket ${id}: a later result replaced the session's waiting-style final result`);
+        }
+      }
       // Treat a trailing warning as advisory. A real message queued behind it still has a turn to run.
       if (process.warnTurns !== undefined && process.userMessages === process.warnTurns + 1 && process.accepting
           && process.results.length === process.warnTurns && !result.isError && process.finalCount === undefined) {
         process.completed = true;
         process.finalCount = process.results.length;
+      }
+      if (queued <= 0 && !result.isError && process.accepting && process.finalCount === undefined && process.warnTurns === undefined
+          && Date.now() < wait.until) {
+        if (process.background.size > 0) {
+          process.held = index;
+          report(`Ticket ${id}: a result while ${process.background.size} background task(s) are pending`
+            + ` (turn status ${process.background.lastTurnStatus ?? "unknown"}); waiting for them`);
+          return;
+        }
+        if (!wait.followedUp && isWaitingResult(result.text)) {
+          wait.followedUp = true;
+          if (process.send(BACKGROUND_FOLLOW_UP)) {
+            process.held = index;
+            report(`Ticket ${id}: the result only says the session is waiting; sent one follow-up turn`);
+            return;
+          }
+        }
       }
       if (queued <= 0) {
         // Goal 19: the session's final result; a hard timeout that fires after it does not turn it into a failure.
@@ -771,9 +820,10 @@ export class Worker {
       }
     };
     const resume = cont?.session ?? undefined;
+    const wait: BackgroundWait = { until: startedAt + softWarningAfter(this.options.timeout) * 1000, followedUp: false };
     let process: ClaudeSession;
     try {
-      process = this.startTicketSession(id, spec, sessionId, job.ask?.bridge, resume);
+      process = this.startTicketSession(id, spec, sessionId, wait, job.ask?.bridge, resume);
     } catch (error) {
       await sandboxFailed(error);
       return;
@@ -793,6 +843,7 @@ export class Worker {
       void job.process?.stop(this.options.grace);
     }, this.options.timeout * 1000);
     const warning = setTimeout(() => {
+      this.endBackgroundWait(job);
       job.warningDue = true;
       this.softWarn(job);
     }, softWarningAfter(this.options.timeout) * 1000);
@@ -820,7 +871,7 @@ export class Worker {
         if (!job.stop && !job.timedOut) {
           let fresh: ClaudeSession;
           try {
-            fresh = this.startTicketSession(id, spec, randomUUID(), job.ask?.bridge);
+            fresh = this.startTicketSession(id, spec, randomUUID(), wait, job.ask?.bridge);
           } catch (error) {
             clearTimeout(timer);
             await sandboxFailed(error, continued);
@@ -847,7 +898,9 @@ export class Worker {
     this.job = undefined;
     const interruptionResults = () => failedResume ? [...failedResume.results, ...process.results] : process.results;
     // Goal 19: once the ticket's final success result is in, later results (the warning's turn, cancellation) never count.
-    const ownResults = process.finalCount !== undefined ? process.results.slice(0, process.finalCount) : process.results;
+    // Goal 20 14b: a stub that a later success result replaced is left out.
+    const ownResults = (process.finalCount !== undefined ? process.results.slice(0, process.finalCount) : process.results)
+      .filter((_, index) => !process.replaced.has(index));
     const last = ownResults.at(-1);
     // What really ran: the init line's model (else the one it was given) and the effort it was given.
     const ran = { model: process.initModel ?? spec.model, effort: spec.effort };
@@ -963,6 +1016,22 @@ export class Worker {
     } catch (error) {
       report(`Ticket ${job.id}: could not send the soft-timeout warning (${error instanceof Error ? error.message : "error"})`);
     }
+  }
+
+  /**
+   * Goal 20 14b: the wait for background work (or the follow-up's answer) ends at the soft-timeout warning's time: a held
+   * ticket completes with what it has (logged), so the warning is not sent; a later success can still replace a stub.
+   */
+  private endBackgroundWait(job: Job) {
+    const process = job.process;
+    if (this.job !== job || !process || process.held === undefined || process.completed || job.stop || job.timedOut) return;
+    const held = process.held;
+    process.held = undefined;
+    process.completed = true;
+    process.finalCount = process.results.length;
+    report(`Ticket ${job.id}: stopped waiting for background work at the deadline margin; completing with result ${held + 1}`
+      + ` (${process.background.size} background task(s) still pending)`);
+    process.endInput();
   }
 
   private dropChat(why: string) {

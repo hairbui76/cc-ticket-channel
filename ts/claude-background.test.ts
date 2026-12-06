@@ -1,0 +1,68 @@
+// Goal 20 14b: the Claude worker does not finish a ticket on a stub while background work is pending. Real worker, fake
+// broker, fake `claude -p` (no sandbox). (a) the stream the operator saw on Claude Code 2.1.334: a result while a
+// background task is pending, then a turn Claude Code starts by itself after the task notification; (b) a waiting-style
+// result without background work gets exactly one follow-up turn; (c) a plain single-result ticket is unchanged.
+import { afterEach, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { FakeBroker } from "./testing/fake-broker";
+import { BACKGROUND_FOLLOW_UP } from "./claude-worker";
+
+const root = join(import.meta.dir, "..");
+const fixtures = join(root, ".test-sandbox");
+const cleanup: (() => unknown)[] = [];
+afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
+
+type Logged = { pid: number; event: string; text?: string };
+
+async function run(id: string, body: string) {
+  mkdirSync(fixtures, { recursive: true });
+  const dir = mkdtempSync(join(fixtures, "claude-bg-"));
+  const broker = new FakeBroker();
+  const log = join(dir, "claude.log");
+  const claude = join(dir, "fake-claude");
+  writeFileSync(join(dir, "B.token"), "test-token-B\n");
+  cleanup.push(() => broker.stop(), () => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(claude, `#!/bin/sh
+export FAKE_CLAUDE_LOG='${log}' FAKE_CLAUDE_LOG_RECEIVED=1
+exec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-claude.ts")}" "$@"
+`);
+  chmodSync(claude, 0o700);
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] =>
+    entry[1] !== undefined && !entry[0].startsWith("TICKET_") && entry[0] !== "ANTHROPIC_API_KEY")),
+    HOME: dir, CLAUDE_CODE_OAUTH_TOKEN: "fake-oauth-token-value", TICKET_ACCOUNT: "claude@example.test" };
+  const worker = Bun.spawn(["bun", "ts/claude-worker.ts", "--actor", "B", "--broker", broker.url, "--token-file", join(dir, "B.token"),
+    "--cwd", dir, "--claude", claude, "--state-dir", join(dir, "state"), "--stop-grace", "1", "--no-sandbox", "--timeout", "60"],
+    { cwd: root, stdout: "inherit", stderr: "pipe", env });
+  let stderr = "";
+  void (async () => { for await (const chunk of worker.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk); })();
+  cleanup.push(async () => { worker.kill("SIGKILL"); await worker.exited; });
+  await broker.connected();
+  broker.assign("B", id, body);
+  const finished = (await broker.call("finish_task", call => call.body.id === id, 20000)).body;
+  const text = existsSync(log) ? readFileSync(log, "utf8") : "";
+  const logged = text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map(line => JSON.parse(line) as Logged);
+  return { finished, logged, stderr: () => stderr };
+}
+
+describe("Claude worker: background work and waiting-style results", () => {
+  test("(a) a result while a background task is pending is held; the turn after the task notification is the report", async () => {
+    const { finished, logged } = await run("bg", "background");
+    expect(finished).toMatchObject({ status: "done",
+      result: "Started the background job.\n\n---\n\nFull report: the background job finished; all checks pass." });
+    expect(logged.filter(entry => entry.event === "notification-turn")).toHaveLength(1);
+    expect(logged.filter(entry => entry.event === "received").map(entry => entry.text)).toEqual(["background"]);
+  }, 30000);
+
+  test("(b) a waiting-style result without background work gets exactly one follow-up turn; its answer replaces the stub", async () => {
+    const { finished, logged } = await run("stub", "stubonce");
+    expect(finished).toMatchObject({ status: "done", result: "Full report: tests pass." });
+    expect(logged.filter(entry => entry.event === "received").map(entry => entry.text)).toEqual(["stubonce", BACKGROUND_FOLLOW_UP]);
+  }, 30000);
+
+  test("(c) a plain single-result ticket is unchanged: no follow-up, stdin closed after the result", async () => {
+    const { finished, logged } = await run("plain", "quick");
+    expect(finished).toMatchObject({ status: "done", result: "Done: quick" });
+    expect(logged.filter(entry => entry.event === "received").map(entry => entry.text)).toEqual(["quick"]);
+  }, 30000);
+});
