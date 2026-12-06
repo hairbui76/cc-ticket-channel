@@ -46,6 +46,14 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 /** The worker exits with this status when the sandbox is required but does not work (not retried by systemd). */
 export const EXIT_SANDBOX_UNAVAILABLE = 5;
 export const DEFAULT_BWRAP = "/usr/bin/bwrap";
+/** The setpriv that sets bwrap's parent-death signal before bwrap runs (util-linux). */
+export const DEFAULT_SETPRIV = "/usr/bin/setpriv";
+/**
+ * The setpriv options in front of bwrap: SIGKILL when the worker (the parent) dies, set before the exec. bwrap's own
+ * --die-with-parent is armed only during its setup (and its namespace init arms it only after the setup gate,
+ * bubblewrap #633), so a worker crash before that would leave the outer bwrap, and with it the sandbox, running.
+ */
+export const PDEATHSIG_OPTIONS = ["--pdeathsig", "KILL"] as const;
 /** ProcTree's session tag variable (ts/proc-tree.ts); it is passed to the session as before. */
 export const PROC_TREE_MARKER = "CLAUDE_WORKER_SESSION_TAG";
 
@@ -126,6 +134,8 @@ export type SandboxPaths = {
   hide?: string[];
   /** The bwrap binary, /usr/bin/bwrap by default. */
   bwrap?: string;
+  /** The setpriv binary that runs bwrap with a parent-death signal, /usr/bin/setpriv by default. */
+  setpriv?: string;
   /**
    * The session's ask-bridge directory (Goal 12), a directory inside the state dir: bound read-only to
    * askMountDir() inside the sandbox. Absent: no ask_master socket in the session.
@@ -505,7 +515,9 @@ function askDirectory(stateDir: string, askDir: string, claudeHome: string): str
 }
 
 /**
- * The bwrap argv up to and including `--`; append the command and its arguments. The order matters:
+ * The sandbox argv up to and including `--`; append the command and its arguments. It starts with
+ * `setpriv --pdeathsig KILL -- bwrap` (as ts/session-pidns.ts does): setpriv execs bwrap in place (same pid), so a
+ * worker crash kills the outer bwrap at any point of its setup. The order of bwrap's options matters:
  * bwrap binds from the host's view, so the pins come first, then the masks on top of them, the config
  * dir, ~/.ssh's kept files, the read-only paths (re-applying a mask below one) and the placeholders.
  * A missing pinned directory is an empty tmpfs; placeholders and masks of missing paths leave an empty
@@ -514,7 +526,7 @@ function askDirectory(stateDir: string, askDir: string, claudeHome: string): str
 export function sandboxArgs(paths: SandboxPaths): string[] {
   const layout = sandboxLayout(paths);
   const args = [
-    paths.bwrap ?? DEFAULT_BWRAP,
+    paths.setpriv ?? DEFAULT_SETPRIV, ...PDEATHSIG_OPTIONS, "--", paths.bwrap ?? DEFAULT_BWRAP,
     "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
     "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
   ];
@@ -662,7 +674,10 @@ export function procStartTicks(pid: number): string {
   return fields[19];
 }
 
-function bwrapMissing(bwrap: string): string | undefined {
+function bwrapMissing(bwrap: string, setpriv: string): string | undefined {
+  try { accessSync(setpriv, constants.X_OK); } catch {
+    return `setpriv not found or not executable at ${setpriv} (install util-linux, or run with --no-sandbox)`;
+  }
   try { accessSync(bwrap, constants.X_OK); return undefined; } catch {
     return `bwrap not found or not executable at ${bwrap} (install bubblewrap, or run with --no-sandbox)`;
   }
@@ -998,11 +1013,11 @@ export function selfCheck(paths: SandboxPaths, env: Record<string, string | unde
 }
 
 /**
- * Before taking tickets: bwrap exists, then the real sandbox passes selfCheck(). bun: what runs the sessions'
+ * Before taking tickets: setpriv and bwrap exist, then the real sandbox passes selfCheck(). bun: what runs the sessions'
  * ask-relay (the worker's own bun); the check connects to its ask_master canary socket with it.
  */
 export function preflight(paths: SandboxPaths, env: Record<string, string | undefined> = process.env, bun = process.execPath): SandboxCheck {
-  const missing = bwrapMissing(paths.bwrap ?? DEFAULT_BWRAP);
+  const missing = bwrapMissing(paths.bwrap ?? DEFAULT_BWRAP, paths.setpriv ?? DEFAULT_SETPRIV);
   if (missing) return { ok: false, reason: missing };
   return selfCheck(paths, env, bun);
 }

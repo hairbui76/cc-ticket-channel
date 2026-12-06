@@ -6,7 +6,7 @@ import { chmodSync, chownSync, existsSync, lstatSync, lutimesSync, mkdirSync, mk
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  ASK_CANARY_PREFIX, CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, SESSION_GIT_CONFIG, STARTUP_DIRS, STARTUP_FILES, describeSandbox,
+  ASK_CANARY_PREFIX, CANARY_PREFIX, DEFAULT_BWRAP, DEFAULT_SETPRIV, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, SESSION_GIT_CONFIG, STARTUP_DIRS, STARTUP_FILES, describeSandbox,
   askMountDir, githubSshFiles, listeningUnixSockets, preflight, procStartTicks, removeStaleAskCanaries, removeStaleCanaries, STALE_CANARY_AGE_MS, sandboxArgs, sandboxEnabled, sandboxLayout, selfCheck, sessionEnvAllow, type SandboxPaths,
 } from "./claude-sandbox";
 import { AskBridge } from "./ask-bridge";
@@ -103,7 +103,7 @@ function fakeHome(name: string, skip: string[] = []) {
 }
 
 function systemPrefix(bwrap: string, home: string) {
-  const prefix = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
+  const prefix = [DEFAULT_SETPRIV, "--pdeathsig", "KILL", "--", bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
     "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"];
   if (existsSync("/var/tmp")) prefix.push("--tmpfs", "/var/tmp");
   prefix.push("--tmpfs", "/dev/shm");
