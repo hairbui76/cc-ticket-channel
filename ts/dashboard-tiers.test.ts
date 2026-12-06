@@ -82,7 +82,7 @@ describe("the effective preview", () => {
     expect(assignPreview({}, "claude").text).toBe("→ the worker's own model and effort (worker default)");
     expect(assignPreview({ tier: "" , model: "", effort: "" }, "codex", DEFAULT_TIERS, codexReport).text)
       .toBe("→ the worker's own model and effort (worker default)");
-    for (const kind of [null, "gemini", "mcp"]) {
+    for (const kind of [null, "mcp"]) {
       expect(assignPreview({ tier: "L" }, workerKind(kind)).text).toBe("→ worker default (no tiers for this worker)");
     }
     expect(previewText({ model: "m", effort: null, tier: null, source: "default", sources: { model: "default", effort: "default" } }, "claude"))
@@ -98,7 +98,7 @@ describe("the effective preview", () => {
     for (const choice of TIER_CHOICES) expect(choice.hint).not.toContain("\n");
     expect(workerKind("claude")).toBe("claude");
     expect(workerKind("codex")).toBe("codex");
-    expect(workerKind("gemini")).toBeNull();
+    expect(workerKind("gemini")).toBe("agy");
   });
 });
 
@@ -136,6 +136,7 @@ describe("codex effort filtering", () => {
     expect(modelChoices(codexReport)).toEqual([{ value: "gpt-5.5-sol", label: "GPT-5.5-SOL (gpt-5.5-sol)" }, { value: "gpt-5.4", label: "GPT-5.4 (gpt-5.4)" }]);
     expect(modelChoices({ models: [{ id: "opus", label: "opus" }] })).toEqual([{ value: "opus", label: "opus" }]);
     expect(modelChoices(null)).toEqual([]);
+    expect(modelChoices({ models: [{ id: "gemini-2.5-pro" }, { id: "gemini-4-neon" }] }, "agy").map((c: any) => c.value)).toEqual(["gemini-4-neon"]);
   });
 });
 
@@ -301,7 +302,7 @@ describe("the New ticket form", () => {
     expect(ui.assignBody()).toEqual({});
   });
 
-  test("changing the worker refills the selects; a Gemini worker has no tiers", () => {
+  test("changing the worker refills the selects; a gemini worker takes the agy tiers and only agy models", () => {
     const { ui, element, fire, options } = fakeForm();
     element("ticket-assignee").value = "C";
     ui.resetAssign();
@@ -320,10 +321,10 @@ describe("the New ticket form", () => {
     expect(element("ticket-tier-preview").textContent).toBe("→ gpt-5.5-sol · medium (tier S)");
     element("ticket-assignee").value = "G";
     fire("ticket-assignee");
+    // G reports no agy model (gemini-2.5-pro only): no explicit model, the agy tier decides.
     expect(element("ticket-model").disabled).toBe(true);
-    expect(element("ticket-effort").disabled).toBe(true);
-    expect(element("ticket-tier-preview").textContent).toBe("→ worker default (no tiers for this worker)");
-    expect(element("ticket-advanced-note").textContent).toBe("Tiers and these choices apply to Claude and Codex workers only.");
+    expect(element("ticket-tier-preview").textContent).toBe("→ gemini-4-neon · medium (tier S)");
+    expect(element("ticket-advanced-note").textContent).toBe("This worker has not reported its models; the tier decides.");
   });
 });
 

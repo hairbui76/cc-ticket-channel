@@ -1516,7 +1516,7 @@ describe("API", () => {
     expect((await call("/api/model-tiers", { method: "PUT", csrf: false, body: {} })).status).toBe(403);
     const initial = (await call("/api/model-tiers")).data;
     expect(Object.keys(initial)).toEqual(["mapping"]);
-    expect(Object.keys(initial.mapping).sort()).toEqual(["claude", "codex"]);
+    expect(Object.keys(initial.mapping).sort()).toEqual(["agy", "claude", "codex"]);
     for (const kind of ["claude", "codex"]) {
       expect(Object.keys(initial.mapping[kind]).sort()).toEqual(["L", "M", "S"]);
       for (const entry of Object.values(initial.mapping[kind]) as Json[]) expect(Object.keys(entry).sort()).toEqual(["effort", "model"]);
@@ -1529,6 +1529,7 @@ describe("API", () => {
       [{ claude: { L: { model: "", effort: "high" } } }, "claude.L.model"],
       [{ claude: { XL: { model: "x", effort: "high" } } }, "claude.XL"],
       [{ gemini: {} }, "gemini"],
+      [{ agy: { L: { model: "claude-opus-5-5", effort: "xhigh" } } }, "agy.L.effort"],
     ] as const) {
       const response = await put(mapping);
       expect(response.status).toBe(400);
@@ -1544,6 +1545,10 @@ describe("API", () => {
     expect((await call("/api/model-tiers")).data).toEqual({ mapping });
     const event = (await call("/api/events?kind=model_tiers_set&limit=1")).data.events[0];
     expect(event).toMatchObject({ kind: "model_tiers_set", actor: "operator", ticket_id: null, data: { mapping, by: "operator" } });
+    // A body without agy (a dashboard loaded before Goal 18) keeps the stored agy rows, not the defaults.
+    const agy = { ...initial.mapping.agy, M: { model: "claude-sonnet-5-5", effort: "high" } };
+    expect((await put({ ...initial.mapping, agy })).status).toBe(200);
+    expect((await put({ claude: initial.mapping.claude, codex: initial.mapping.codex })).data.mapping.agy).toEqual(agy);
     expect((await put(initial.mapping)).status).toBe(200);
   });
 

@@ -17,7 +17,7 @@ import { dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { acceptsNotificationSeverity, EVENT_SEVERITIES, normalizeNotificationSettings, NOTIFICATION_MINIMUMS } from "../logic.js";
-import { DEFAULT_TIERS, EFFORTS, KINDS, TIERS, effective, isKind, isModelId, isTier, resolveAlias } from "../tiers.js"; // g11 tiers
+import { AGY_MODELS, DEFAULT_TIERS, EFFORTS, KINDS, TIERS, effective, effortFits, isAgyModel, isKind, isModelId, isTier, resolveAlias } from "../tiers.js"; // g11 tiers
 
 const { values: options } = parseArgs({ options: {
   port: { type: "string", default: "8780" },
@@ -1107,10 +1107,10 @@ const desiredModels = new Map();
 
 let tierMapping = structuredClone(DEFAULT_TIERS);
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
-/** The mapping's kind of a worker: claude or codex, else null (Gemini, MCP: no tiers). */
+/** The mapping's kind of a worker: claude, codex or agy (a gemini pin), else null (MCP: no tiers). */
 function tierKind(actor) {
   const kind = pins.get(actor)?.kind ?? CLIENT_SESSION_KINDS[actors[actor]?.client] ?? null;
-  return { channel: "claude", claude: "claude", codex: "codex" }[kind] ?? null;
+  return { channel: "claude", claude: "claude", codex: "codex", gemini: "agy" }[kind] ?? null;
 }
 
 /** As the broker: validates a ticket's tier, model and effort (400 {error}); the stored request fields. */
@@ -1120,6 +1120,10 @@ function tierRequest(worker, { tier, model, effort }) {
   if (effort != null && typeof effort !== "string") throw new HttpError(400, "effort must be a string");
   const kind = tierKind(worker);
   const report = modelReports.get(worker)?.reported ?? null;
+  if (kind === "agy" && model != null && !isAgyModel(model)) throw new HttpError(400, `${worker} is an agy worker: model ${model} is not allowed`);
+  if (kind === "agy" && effort != null && !effortFits("agy", effort, model ?? (tier ? tierMapping.agy[tier].model : null))) {
+    throw new HttpError(400, `${worker} is an agy worker: no ${effort} effort for that model`);
+  }
   // As the broker (checkTicketRequest): an alias (sol-latest) resolves against the report; a 400
   // when it lists no model the alias stands for.
   const resolved = kind && model != null && report ? resolveAlias(model, report.models) : model;
@@ -1150,6 +1154,8 @@ function saveTierMapping(body) {
   const bad = (field, message) => new HttpError(400, `Invalid tier mapping: ${message}`, { field });
   if (!isObject(body) || Object.keys(body).some(key => key !== "mapping") || !isObject(body.mapping)) throw bad("mapping", "expected {mapping: {...}}");
   const result = structuredClone(DEFAULT_TIERS);
+  // As the broker: a body without agy (a dashboard from before Goal 18) keeps the stored agy rows.
+  if (!Object.hasOwn(body.mapping, "agy")) result.agy = structuredClone(tierMapping.agy);
   for (const [kind, tiers] of Object.entries(body.mapping)) {
     if (!isKind(kind)) throw bad(kind, `unknown kind ${JSON.stringify(kind)}`);
     if (!isObject(tiers)) throw bad(kind, `${kind} must be an object`);
@@ -1160,8 +1166,9 @@ function saveTierMapping(body) {
       const extra = Object.keys(entry).find(key => key !== "model" && key !== "effort");
       if (extra !== undefined) throw bad(`${at}.${extra}`, `unknown field ${at}.${extra}`);
       if (!isModelId(entry.model)) throw bad(`${at}.model`, `${at}.model must be 1 to 100 printable characters`);
-      if (typeof entry.effort !== "string" || !EFFORTS[kind].includes(entry.effort)) {
-        throw bad(`${at}.effort`, `${at}.effort must be one of ${EFFORTS[kind].join(", ")}`);
+      if (kind === "agy" && !isAgyModel(entry.model)) throw bad(`${at}.model`, `${at}.model must be one of ${Object.keys(AGY_MODELS).join(", ")}`);
+      if (typeof entry.effort !== "string" || !effortFits(kind, entry.effort, entry.model)) {
+        throw bad(`${at}.effort`, `${at}.effort must be one of ${(kind === "agy" ? AGY_MODELS[entry.model] : EFFORTS[kind]).join(", ")}`);
       }
       result[kind][tier] = { model: entry.model, effort: entry.effort };
     }

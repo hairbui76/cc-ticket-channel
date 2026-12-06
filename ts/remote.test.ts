@@ -276,7 +276,7 @@ describe("/mcp with static bearer tokens", () => {
     for (const text of [TIER_POLICY, ASK_MASTER_POLICY, CONTINUE_POLICY, "questions are not pushed to this connection either", "release_lease",
       "reassign_task", "cancel_task", "Answer the operator with reply"]) expect(r.result.instructions).toContain(text);
     expect(TIER_POLICY).toContain("Only the allow-listed values work (Claude: claude-sonnet-5-5 medium, claude-opus-5-5 medium or high; "
-      + "Codex: sol-latest medium or high).");
+      + "Codex: sol-latest medium or high; agy: gemini-4-neon medium or high, claude-sonnet-5-5 high).");
     const worker = await (await mcp(tokens.B, "initialize", {})).json() as any;
     expect(worker.result.instructions).not.toContain(TIER_POLICY);
     expect(r.result.instructions).not.toContain(SELF_REVIEW_POLICY);

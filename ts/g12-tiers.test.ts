@@ -251,6 +251,8 @@ describe("assign_task: tier, model and effort", () => {
       [{ worker: "C", model: "claude-opus-5-5" }, "unknown model: claude-opus-5-5"],
       [{ worker: "G", model: "gemini-2.5-pro" }, "G is an agy worker: model gemini-2.5-pro is not allowed"],
       [{ worker: "G", model: "claude-opus-5-5", effort: "xhigh" }, "claude-opus-5-5 has no xhigh effort"],
+      // xhigh needs a known gemini-4-* model: G runs gemini-2.5-pro.
+      [{ worker: "G", effort: "xhigh" }, "G is an agy worker: gemini-2.5-pro has no xhigh effort"],
       [{ worker: "A", tier: "S" }, "Unknown worker ID"],
     ];
     for (const [args, message] of cases) {
@@ -513,6 +515,8 @@ describe("/api/model-tiers", () => {
       [{ mapping: { claude: { M: { model: "x", effort: "low", note: 1 } } } }, "claude.M.note"],
       [{ mapping: { claude: { XL: { model: "x", effort: "low" } } } }, "claude.XL"],
       [{ mapping: { gemini: {} } }, "gemini"],
+      [{ mapping: { agy: { L: { model: "claude-opus-5-5", effort: "xhigh" } } } }, "agy.L.effort"],
+      [{ mapping: { agy: { S: { model: "gemini-2.5-pro", effort: "low" } } } }, "agy.S.model"],
       [{ mapping: { claude: [] } }, "claude"],
       [{ mapping: { claude: { S: "x" } } }, "claude.S"],
       [{ mapping: [] }, "mapping"],
@@ -542,8 +546,12 @@ describe("/api/model-tiers", () => {
     const l = nextId("mapped");
     await assign({ id: l, worker: "C", body: "x", tier: "L" });
     expect((await claim("C", l)).run).toEqual({ model: "gpt-5.3-codex", effort: "medium", tier: "L", source: "tier" });
+    // A body without agy (a dashboard loaded before Goal 18) keeps the stored agy rows; with agy it replaces them.
+    const agy = { ...DEFAULT_TIERS.agy, M: { model: "claude-sonnet-5-5", effort: "high" } };
+    expect((await api("PUT", "/api/model-tiers", { mapping: { agy } })).status).toBe(200);
+    expect((await api("PUT", "/api/model-tiers", { mapping: {} })).body.mapping).toEqual({ ...DEFAULT_TIERS, agy });
     // Reset to the defaults.
-    expect((await api("PUT", "/api/model-tiers", { mapping: {} })).body.mapping).toEqual(DEFAULT_TIERS);
+    expect((await api("PUT", "/api/model-tiers", { mapping: { agy: {} } })).body.mapping).toEqual(DEFAULT_TIERS);
   });
 
   test("needs sign-in and the dashboard header", async () => {

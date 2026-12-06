@@ -36,12 +36,14 @@ export const AGY_MODELS: Readonly<Record<string, readonly string[]>> = {
 export const isAgyModel = (model: unknown): model is string => typeof model === "string" && Object.hasOwn(AGY_MODELS, model);
 
 /**
- * Whether `effort` suits `kind` (EFFORTS) and, for agy, the model it applies to when that is one of
- * AGY_MODELS (claude-* via agy: no xhigh). Another or no model: only the kind's list is checked.
+ * Whether `effort` suits `kind` (EFFORTS) and, for agy, the model it applies to: one of AGY_MODELS
+ * must offer it (claude-* via agy: no xhigh). With another or no model, agy takes low, medium or
+ * high only (xhigh needs a known gemini-4-* model).
  */
 export function effortFits(kind: Kind, effort: string, model: string | null): boolean {
   if (!EFFORTS[kind].includes(effort)) return false;
-  return kind !== "agy" || !isAgyModel(model) || AGY_MODELS[model].includes(effort);
+  if (kind !== "agy") return true;
+  return isAgyModel(model) ? AGY_MODELS[model].includes(effort) : effort !== "xhigh";
 }
 
 export const DEFAULT_TIERS: TierMapping = {

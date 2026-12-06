@@ -2541,11 +2541,14 @@ export class Broker {
   /**
    * PUT /api/model-tiers {mapping}: checked by parseTierMapping (400 {error, field}, field like
    * "codex.S.effort"; kinds and tiers left out get the defaults), stored whole and audited as
-   * model_tiers_set {mapping, by}. Tickets claimed from then on use it.
+   * model_tiers_set {mapping, by}. Tickets claimed from then on use it. A body without an agy key
+   * (a dashboard loaded before Goal 18) keeps the stored agy rows instead of the defaults.
    */
   async setModelTiers(body: unknown, by = "operator"): Promise<{ mapping: TierMapping; updated_at: string | null }> {
     const mapping = parseTierBody(body);
+    const keepAgy = !Object.hasOwn((body as { mapping: object }).mapping, "agy");
     return this.transaction(async ctx => {
+      if (keepAgy) mapping.agy = (await readTierMapping(ctx.db)).mapping.agy;
       await writeTierMapping(ctx.db, mapping);
       await this.event(ctx, "model_tiers_set", by, null, { mapping, by });
       return readTierMapping(ctx.db);

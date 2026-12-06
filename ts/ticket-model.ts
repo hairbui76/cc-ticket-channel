@@ -70,7 +70,7 @@ export function checkTicketRequest(worker: string, pinKind: string | null, reque
     }
     const effortModel = model ?? (tier ? mapping.agy[tier].model : report?.current.model ?? null);
     if (effort !== null && !effortFits("agy", effort, effortModel)) {
-      throw new RequestError(400, `${worker} is an agy worker: ${effortModel} has no ${effort} effort (allowed: ${AGY_LIST})`);
+      throw new RequestError(400, `${worker} is an agy worker: ${effortModel ?? "an unknown model"} has no ${effort} effort (allowed: ${AGY_LIST})`);
     }
   }
   if (!report) return;

@@ -35,10 +35,11 @@ export const AGY_MODELS = {
 
 export const isAgyModel = model => typeof model === "string" && Object.hasOwn(AGY_MODELS, model);
 
-/** Whether effort suits kind and, for agy, the model when it is one of AGY_MODELS. */
+/** Whether effort suits kind and, for agy, the model: AGY_MODELS' efforts, else no xhigh. */
 export function effortFits(kind, effort, model) {
   if (!EFFORTS[kind]?.includes(effort)) return false;
-  return kind !== "agy" || !isAgyModel(model) || AGY_MODELS[model].includes(effort);
+  if (kind !== "agy") return true;
+  return isAgyModel(model) ? AGY_MODELS[model].includes(effort) : effort !== "xhigh";
 }
 
 export const DEFAULT_TIERS = {
@@ -143,19 +144,23 @@ export const TIER_CHOICES = [
 ];
 export const tierHint = tier => (TIER_CHOICES.find(choice => choice.value === (isTier(tier) ? tier : "")) ?? TIER_CHOICES[0]).hint;
 
-/** The mapping's kind for a worker tag (actorTag in logic.js): claude or codex, else null (no tiers). */
-export const workerKind = tag => (isKind(tag) ? tag : null);
+/**
+ * The mapping's kind for a worker tag (actorTag in logic.js): claude, codex, or agy for a gemini
+ * worker (the broker maps a gemini pin to agy; a Gemini CLI profile session ignores the run), else
+ * null (no tiers).
+ */
+export const workerKind = tag => (tag === "gemini" ? "agy" : isKind(tag) ? tag : null);
 
-/** The efforts a kind may run: codex never offers xhigh or max. */
+/** The efforts a kind may run: codex never offers xhigh or max, agy never max. */
 export function allowedEfforts(kind, efforts) {
   const list = Array.isArray(efforts) ? efforts.filter(effort => typeof effort === "string") : [];
-  return kind === "codex" ? list.filter(effort => EFFORTS.codex.includes(effort)) : list;
+  return kind === "codex" || kind === "agy" ? list.filter(effort => EFFORTS[kind].includes(effort)) : list;
 }
 
-/** The Advanced Model select from the worker's model_config report: [{value, label}] (no default entry). */
-export function modelChoices(report) {
+/** The Advanced Model select from the worker's model_config report: [{value, label}] (no default entry; agy: AGY_MODELS only). */
+export function modelChoices(report, kind = null) {
   const models = Array.isArray(report?.models) ? report.models : [];
-  return models.filter(model => typeof model?.id === "string")
+  return models.filter(model => typeof model?.id === "string" && (kind !== "agy" || isAgyModel(model.id)))
     .map(model => ({ value: model.id, label: model.label && model.label !== model.id ? `${model.label} (${model.id})` : model.id }));
 }
 
@@ -194,7 +199,7 @@ export function sourceSuffix(result) {
 
 /**
  * The effective preview: "→ claude-sonnet-5-5 · medium (tier S)". kind null: the worker has no
- * tiers (Gemini, the coordinator): "→ worker default (no tiers for this worker)".
+ * tiers (the coordinator, an /mcp client): "→ worker default (no tiers for this worker)".
  */
 export function previewText(result, kind) {
   if (!isKind(kind)) return "→ worker default (no tiers for this worker)";
@@ -407,7 +412,7 @@ export function createTiersUI(ctx) {
     const worker = $("ticket-assignee").value;
     const kind = kindOf(worker);
     const report = ctx.modelReport(worker);
-    const models = modelChoices(report);
+    const models = modelChoices(report, kind);
     const modelSelect = $("ticket-model");
     const wantedModel = keep.model ?? modelSelect.value;
     modelSelect.replaceChildren(h("option", { value: "", text: kind ? "From the tier or worker default" : "Worker default" }),
@@ -415,7 +420,7 @@ export function createTiersUI(ctx) {
     modelSelect.value = kind && models.some(choice => choice.value === wantedModel) ? wantedModel : "";
     modelSelect.disabled = !kind || !models.length;
     fillEfforts(keep.effort);
-    $("ticket-advanced-note").textContent = !kind ? "Tiers and these choices apply to Claude and Codex workers only."
+    $("ticket-advanced-note").textContent = !kind ? "Tiers and these choices apply to Claude, Codex and agy workers only."
       : !models.length ? "This worker has not reported its models; the tier decides." : "";
     assignWorker = worker;
   }
