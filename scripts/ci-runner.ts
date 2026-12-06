@@ -135,7 +135,7 @@ function procs(): ProcInfo[] {
 export type Tree = { pid?: number; exited: () => boolean; mark: string; since: number };
 
 /** Start ticks of a just-spawned child; this runner's own (an older lower bound) if it cannot be read. */
-function childTicks(pid: number | undefined): number {
+export function childTicks(pid: number | undefined): number {
   for (const path of [`/proc/${pid}/stat`, "/proc/self/stat"]) {
     try { const ticks = startTicks(readFileSync(path, "utf8")); if (ticks !== undefined) return ticks; } catch { /* next */ }
   }
