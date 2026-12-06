@@ -1167,7 +1167,8 @@ exec ${DEFAULT_BWRAP} "$@"`);
   });
 
   test("a missing agent config dir passes the check (nothing to hide) and stays an empty dir on the host", () => {
-    const other = fakeHome("real-missing", [".gemini", ".codex"]);
+    // A short name: this selfCheck places the ask_master canary socket under the home (107-byte limit in a CI worktree).
+    const other = fakeHome("rm", [".gemini", ".codex"]);
     expect(selfCheck(other.paths)).toEqual({ ok: true });
     for (const name of [".gemini", ".codex"]) expect(readdirSync(join(other.home, name))).toEqual([]);
     expect(canariesUnder(other.home)).toEqual([]);
