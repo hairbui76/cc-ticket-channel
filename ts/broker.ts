@@ -1,7 +1,7 @@
 import type { Server } from "bun";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision } from "./auth";
+import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision, provisionCi } from "./auth";
 import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, parseReleaseBody, pinAccessMcp, pinAccessV1,
   sessionId, sessionKind, startWriteQueueMetrics, describeError } from "./core";
 import { Dashboard, clientAddress, forwardedClient, trustedProxies } from "./dashboard";
@@ -220,10 +220,28 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       // its role and the coordinator's ID before it connects. Older brokers answer 404.
       if (url.pathname === "/v1/me") {
         if (request.method !== "GET") throw new RequestError(405, "Use GET");
+        const ci = auth.ciActor(request.headers);
+        if (ci) return Response.json({ actor: ci, coordinator: auth.coordinator, label: remote.coordinatorLabel ?? auth.coordinator,
+          role: "ci" }, { headers: { "cache-control": "no-store" } });
         const found = auth.identify(request.headers);
         const { actor } = found instanceof Promise ? await found : found;
         return Response.json({ actor, coordinator: auth.coordinator, label: remote.coordinatorLabel ?? auth.coordinator,
           role: auth.roleOf(actor) }, { headers: { "cache-control": "no-store" } });
+      }
+      // Goal 20: the CI runner's posts (docs/ci.md). Only a ci token (add-ci) may post: a worker's or
+      // the coordinator's valid token is 403. No session header and no pin: the runner is no agent.
+      if (url.pathname === "/v1/ci/runs") {
+        if (request.method !== "POST") throw new RequestError(405, "Use POST");
+        const ci = auth.ciActor(request.headers);
+        if (!ci) {
+          const found = auth.identify(request.headers);
+          if (found instanceof Promise) await found;
+          throw new RequestError(403, "Only the ci role may post CI runs");
+        }
+        let body: unknown;
+        try { body = await request.json(); }
+        catch { throw new RequestError(400, "Invalid JSON"); }
+        return Response.json(await broker.postCiRun(ci, body));
       }
       const isSocket = request.method === "GET" && url.pathname === "/v1/events";
       const tool = request.method === "POST" && /^\/v1\/tools\/([a-z_]+)$/.exec(url.pathname);
@@ -333,7 +351,7 @@ const [command, ...args] = Bun.argv.slice(2);
 // rename-actor parses its own options and runs alone (ts/rename-actor.ts).
 if (command === "rename-actor") process.exit(await (await import("./rename-actor")).main(args));
 const { values } = parseArgs({ args, options: {
-  keys: { type: "string" }, worker: { type: "string", multiple: true },
+  keys: { type: "string" }, worker: { type: "string", multiple: true }, id: { type: "string" },
   "oauth-config": { type: "string" }, "database-url-file": { type: "string" }, db: { type: "string" },
   host: { type: "string", default: "127.0.0.1" }, port: { type: "string", default: "8765" },
   socket: { type: "string" }, help: { type: "boolean" },
@@ -344,6 +362,7 @@ const { values } = parseArgs({ args, options: {
 if (values.help || !command || command === "help" || command === "--help") {
   console.log("Usage:\n"
     + "  ticket-broker-ts init|add-worker --keys PATH [--worker ID] [--coordinator ID]\n"
+    + "  ticket-broker-ts add-ci --keys PATH [--id ci] [--coordinator ID]   (a CI runner's token: it may only post CI runs)\n"
     + "  ticket-broker-ts serve --keys PATH [--database-url-file PATH] [--host HOST] [--port PORT] [--socket PATH]\n"
     + "                   [--oauth-config PATH] [--public-url URL] [--mcp-allow-origin ORIGIN]\n"
     + "                   [--coordinator ID] [--coordinator-label NAME] [--telegram-config PATH]\n"
@@ -366,6 +385,9 @@ if (values.help || !command || command === "help" || command === "--help") {
   const workers = values.worker ?? (command === "init" ? ["B", "C"] : []);
   if (!values.keys || !workers.length) throw new Error("Specify --keys and at least one worker");
   provision(values.keys, workers, command === "add-worker", coordinatorId(values.coordinator ?? process.env.TICKET_COORDINATOR));
+} else if (command === "add-ci") {
+  if (!values.keys) throw new Error("Specify --keys");
+  provisionCi(values.keys, values.id ?? "ci", coordinatorId(values.coordinator ?? process.env.TICKET_COORDINATOR));
 } else if (command === "serve") {
   if (values.db) throw new Error("--db was removed from serve; use --database-url-file (see migrate-sqlite)");
   const url = databaseUrl(values["database-url-file"]);
@@ -390,5 +412,5 @@ if (values.help || !command || command === "help" || command === "--help") {
   const summary = await migrateSqlite(values.db, databaseUrl(values["database-url-file"]));
   console.log(JSON.stringify(summary));
 } else {
-  throw new Error("Expected init, add-worker, serve or migrate-sqlite");
+  throw new Error("Expected init, add-worker, add-ci, serve or migrate-sqlite");
 }

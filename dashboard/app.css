@@ -279,7 +279,10 @@ label { font-weight: 550; font-size: 0.9rem; }
 .pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .pill[data-status="running"] { background: var(--info-soft); color: var(--info); }
 .pill[data-status="blocked"] { background: var(--warn-soft); color: var(--warn); } /* g20 depends_on */
-.pill[data-status="done"] { background: var(--ok-soft); color: var(--ok); }
+.pill[data-status="done"], .pill[data-status="ci_passed"] { background: var(--ok-soft); color: var(--ok); }
+.pill[data-status="ci_running"] { background: var(--info-soft); color: var(--info); } /* g20 ci */
+.pill[data-status="ci_failed"], .pill[data-status="ci_error"] { background: var(--danger-soft); color: var(--danger); } /* g20 ci */
+.pill[data-status="ci_cancelled"] { background: var(--warn-soft); color: var(--warn); } /* g20 ci */
 .pill[data-status="failed"], .pill[data-status="critical"] { background: var(--danger-soft); color: var(--danger); }
 .pill[data-status="awaiting_ack"], .pill[data-status="long_running"], .pill[data-status="worker_offline"] { background: var(--warn-soft); color: var(--warn); }
 .pill[data-status="quota"] { background: var(--warn-soft); color: var(--warn); }
