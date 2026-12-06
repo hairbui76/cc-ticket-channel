@@ -9,8 +9,12 @@ import { CANARY_READY, containedArgv, containmentEnabled, containmentOptions, co
 import { waitFor } from "./testing";
 
 const hasBwrap = process.platform === "linux" && existsSync(DEFAULT_BWRAP);
-const PROCESS_TIMEOUT_MS = 15_000;
-const TEST_TIMEOUT_MS = 60_000;
+// Every wait below polls a condition (or is the preflight's own deadline), so these are upper bounds that
+// cost nothing when a run passes. They are generous because bwrap's start-up and /proc scans slow down
+// many-fold on a loaded worker (nested pid namespaces, check:changed running many files at once): a bound
+// near the normal start-up time fails there, and the test then proves nothing about containment.
+const PROCESS_TIMEOUT_MS = 30_000;
+const TEST_TIMEOUT_MS = 150_000;
 const preflightDeadlines = { timeoutMs: PROCESS_TIMEOUT_MS, eofMs: PROCESS_TIMEOUT_MS };
 
 // ---------------------------------------------------------------- process helpers (the tests may read /proc)
@@ -45,7 +49,7 @@ const canaries = () => allPids().filter(pid => pid !== process.pid && cmdline(pi
 const bwraps = () => allPids().filter(pid => statOf(pid)?.comm === "bwrap" && ours(pid));
 
 const until = <T>(check: () => T, what: string) =>
-  waitFor(check, what, { timeoutMs: PROCESS_TIMEOUT_MS, intervalMs: 20 });
+  waitFor(check, what, { timeoutMs: PROCESS_TIMEOUT_MS, intervalMs: 50 });
 
 let fixtures: string;
 let baselineBwraps: number[] = [];
@@ -112,7 +116,10 @@ test.skipIf(!hasBwrap)("through the wrapper the agent keeps the caller's environ
 test.skipIf(!hasBwrap)("the run marker reaches the wrapper's processes, so the leftover checks see them", async () => {
   const proc = Bun.spawn(pidnsArgv(["sh", "-c", `sleep 30; : ${CANARY_READY}`]), { env: marked(), stdout: "ignore", stderr: "ignore" });
   try {
-    await until(() => bwraps().some(pid => !baselineBwraps.includes(pid)) && canaries().length > 0, "the marked bwrap and shell");
+    // Wait for the shell itself (comm sh), not just a canary match: bwrap's own argv carries the script too,
+    // so a match can be the outer bwrap mid-setup, and a SIGKILL then can land before the namespace init has
+    // its parent-death signal, leaving the shell's sleep 30 alive past the leftover check below.
+    await until(() => bwraps().some(pid => !baselineBwraps.includes(pid)) && canaries().some(pid => statOf(pid)?.comm === "sh"), "the marked bwrap and shell");
   } finally {
     // Kill every marked process, not just the outer wrapper: after proc-tree.test.ts in the same bun
     // process this process is a child subreaper, and an adopted inner bwrap outlived its parent.
