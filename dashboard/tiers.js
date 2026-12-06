@@ -146,10 +146,18 @@ export const tierHint = tier => (TIER_CHOICES.find(choice => choice.value === (i
 
 /**
  * The mapping's kind for a worker tag (actorTag in logic.js): claude, codex, or agy for a gemini
- * worker (the broker maps a gemini pin to agy; a Gemini CLI profile session ignores the run), else
- * null (no tiers).
+ * worker, else null (no tiers). Both gemini profiles pin 'gemini'; only agy declares the
+ * "ticket-model" capability, so a gemini worker whose online session (the /api/sessions row) lacks
+ * it is the Gemini CLI: null (the broker refuses its explicit model or effort). Offline: agy.
  */
-export const workerKind = tag => (tag === "gemini" ? "agy" : isKind(tag) ? tag : null);
+export const workerKind = (tag, session = null) => {
+  if (tag !== "gemini") return isKind(tag) ? tag : null;
+  const capabilities = Array.isArray(session?.capabilities) ? session.capabilities : [];
+  return session?.online === true && !capabilities.includes("ticket-model") ? null : "agy";
+};
+
+/** The Settings grid's efforts for one cell: agy's follow the model (claude-* via agy: no xhigh). */
+export const gridEfforts = (kind, model) => (kind === "agy" && isAgyModel(model) ? [...AGY_MODELS[model]] : [...(EFFORTS[kind] ?? [])]);
 
 /** The efforts a kind may run: codex never offers xhigh or max, agy never max. */
 export function allowedEfforts(kind, efforts) {
@@ -172,7 +180,9 @@ export function modelChoices(report, kind = null) {
 export function effortChoices(kind, report, model) {
   if (!isKind(kind)) return [];
   const offered = model ? report?.models?.find(entry => entry?.id === model) : undefined;
-  return offered ? allowedEfforts(kind, offered.efforts) : [...EFFORTS[kind]];
+  const efforts = offered ? allowedEfforts(kind, offered.efforts) : [...EFFORTS[kind]];
+  // agy: the model's AGY_MODELS efforts only (claude-* via agy: no xhigh, whatever the report says).
+  return kind === "agy" ? efforts.filter(effort => effortFits(kind, effort, model ?? null)) : efforts;
 }
 
 /** The POST /api/tickets fields: tier, model and effort only when chosen (no tier sends nothing). */
@@ -406,7 +416,7 @@ export function createTiersUI(ctx) {
 
   // ---------------------------------------------------------------- New ticket / Assign
 
-  const kindOf = id => workerKind(ctx.kindOf(id));
+  const kindOf = id => workerKind(ctx.kindOf(id), ctx.sessionOf?.(id) ?? null);
 
   function fillAdvanced(keep = {}) {
     const worker = $("ticket-assignee").value;
@@ -470,7 +480,7 @@ export function createTiersUI(ctx) {
 
   function renderGrid(current) {
     const rows = ctx.modelRows();
-    const rowKind = row => workerKind(ctx.kindOf(row?.actor));
+    const rowKind = row => workerKind(ctx.kindOf(row?.actor), ctx.sessionOf?.(row?.actor) ?? null);
     const head = [h("span", { class: "tier-grid-corner", "aria-hidden": "true" }),
       ...TIERS.map(tier => h("span", { class: "tier-grid-head", id: `tier-head-${tier}`, text: `${tier} · ${TIER_NAMES[tier]}` }))];
     const body = KINDS.flatMap(kind => [
@@ -480,7 +490,7 @@ export function createTiersUI(ctx) {
         const modelField = tierField(kind, tier, "model");
         const effortField = tierField(kind, tier, "effort");
         const models = settingsModelChoices(kind, entry.model, rows, rowKind);
-        const efforts = EFFORTS[kind];
+        const efforts = gridEfforts(kind, entry.model);
         const model = h("select", { name: modelField, id: `tier-${kind}-${tier}-model`, "aria-label": `${KIND_LABELS[kind]} ${tier} model`,
           "aria-describedby": `tier-error-${kind}-${tier}` }, models.map(choice => h("option", { value: choice.value, text: choice.label })));
         const effort = h("select", { name: effortField, id: `tier-${kind}-${tier}-effort`, "aria-label": `${KIND_LABELS[kind]} ${tier} effort`,
@@ -565,7 +575,15 @@ export function createTiersUI(ctx) {
     if (!select) return;
     settings.dirty = true;
     select.removeAttribute("aria-invalid");
-    const [kind, tier] = select.name.split(".");
+    const [kind, tier, part] = select.name.split(".");
+    // An agy model change refills its effort select with that model's efforts (keeping the choice when it fits).
+    const effort = kind === "agy" && part === "model" ? gridSelect(tierField(kind, tier, "effort")) : null;
+    if (effort) {
+      const wanted = effort.value;
+      const efforts = gridEfforts(kind, select.value);
+      effort.replaceChildren(...efforts.map(value => h("option", { value, text: value })));
+      effort.value = efforts.includes(wanted) ? wanted : "";
+    }
     const line = document.getElementById(`tier-error-${kind}-${tier}`);
     if (line) line.textContent = "";
     $("tier-status").textContent = "";

@@ -1154,7 +1154,14 @@ export class Broker {
       if (!existing) {
         // An explicit model or effort must suit the worker (its kind and its last model report).
         if (request.model !== null || request.effort !== null) {
-          const [pin] = await db`SELECT kind FROM actor_sessions WHERE actor=${worker}`;
+          const [pin] = await db`SELECT kind, session_id FROM actor_sessions WHERE actor=${worker}`;
+          // Both gemini profiles pin 'gemini'; only agy declares ticket-model. A Gemini CLI session
+          // online now would ignore the claim's run, so the explicit choice is refused (offline: the
+          // kind is unknown and the claim decides, as before).
+          if (pin?.kind === "gemini" && this.connected.get(worker)?.data.session === pin.session_id
+              && !this.capabilitiesOf(worker, pin.session_id).includes(TICKET_MODEL)) {
+            throw new RequestError(400, `${worker} is a Gemini CLI worker (its session does not apply a ticket's model): it takes a tier but no model or effort`);
+          }
           const [report] = await db`SELECT data FROM model_config_reports WHERE actor=${worker}`;
           checkTicketRequest(worker, pin?.kind ?? null, request, report ? report.data as ModelConfigReport : null,
             (await readTierMapping(db)).mapping);
@@ -2549,7 +2556,8 @@ export class Broker {
     const keepAgy = !Object.hasOwn((body as { mapping: object }).mapping, "agy");
     return this.transaction(async ctx => {
       if (keepAgy) mapping.agy = (await readTierMapping(ctx.db)).mapping.agy;
-      await writeTierMapping(ctx.db, mapping);
+      // Without an agy key the agy rows (and their updated_at) stay untouched.
+      await writeTierMapping(ctx.db, mapping, keepAgy ? ["claude", "codex"] : undefined);
       await this.event(ctx, "model_tiers_set", by, null, { mapping, by });
       return readTierMapping(ctx.db);
     }, "set_model_tiers", by);

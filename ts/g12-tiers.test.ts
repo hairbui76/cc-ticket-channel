@@ -105,7 +105,7 @@ beforeAll(async () => {
   await connectWorker("B", "claude", "claude-worker");
   await connectWorker("C", "codex", "codex-worker");
   await connectWorker("G", "gemini", "gemini-worker");
-  await connectWorker("H", "gemini", "gemini-worker");
+  await connectWorker("H", "gemini", "gemini-worker", ["ticket-model"]);
   await broker.reportModelConfig("B", report(CLAUDE_MODELS, { model: "claude-opus-5-5", effort: "high" }), sessions.B);
   await broker.reportModelConfig("C", report(CODEX_MODELS, { model: "gpt-5.4-sol", effort: "medium" }), sessions.C);
   await broker.reportModelConfig("G", report(GEMINI_MODELS, { model: "gemini-2.5-pro", effort: null }), sessions.G);
@@ -190,6 +190,7 @@ describe("agy workers (gemini pin, Goal 18)", () => {
       [{ model: "gpt-5.5-sol", effort: "high" }, "model gpt-5.5-sol is not allowed"],
       [{ model: "claude-opus-5-5", effort: "xhigh" }, "claude-opus-5-5 has no xhigh effort"],
       [{ tier: "L", model: "gemini-4-neon", effort: "max" }, "unknown effort for agy: max"],
+      [{ effort: "xhigh", model: "claude-sonnet-5-5" }, "claude-sonnet-5-5 has no xhigh effort"],
       // Listed for agy, but H's report does not list it.
       [{ model: "gemini-4-hydrogen" }, "unknown model: gemini-4-hydrogen"],
     ] as [Record<string, unknown>, string][]) {
@@ -216,10 +217,27 @@ describe("agy workers (gemini pin, Goal 18)", () => {
     for (const [fields, capabilities, run, columns] of table) {
       const id = nextId("agy");
       await assign({ id, worker: "H", body: "x", ...fields });
-      expect({ fields, answer: await claim("H", id, capabilities) })
-        .toEqual({ fields, answer: { claimed_now: true, status: "running", body: "x", run } });
+      // The claim's capabilities only (the watcher's count too).
+      sockets.H.data.capabilities = new Set(capabilities);
+      const answer = await claim("H", id, capabilities);
+      sockets.H.data.capabilities = new Set(["ticket-model"]);
+      expect({ fields, answer }).toEqual({ fields, answer: { claimed_now: true, status: "running", body: "x", run } });
       expect({ fields, stored: await stored(id) }).toMatchObject({ fields, stored: columns });
     }
+  });
+});
+
+describe("assign_task: a Gemini CLI session (gemini pin without ticket-model)", () => {
+  test("an explicit model or effort is a 400 while it is online; an agy session (ticket-model) is accepted", async () => {
+    for (const fields of [{ model: "gemini-4-neon" }, { effort: "high" }]) {
+      const id = nextId("gcli");
+      const error = await assign({ id, worker: "G", body: "x", ...fields }).catch(e => e);
+      expect({ fields, status: error.status, message: error.message })
+        .toEqual({ fields, status: 400, message: "G is a Gemini CLI worker (its session does not apply a ticket's model): it takes a tier but no model or effort" });
+      expect((await sql`SELECT count(*)::int AS n FROM tickets WHERE id=${id}`)[0].n).toBe(0);
+    }
+    expect(await assign({ id: nextId("agyok"), worker: "H", body: "x", model: "gemini-4-neon", effort: "high" }))
+      .toMatchObject({ worker: "H" });
   });
 });
 
@@ -249,10 +267,6 @@ describe("assign_task: tier, model and effort", () => {
       [{ worker: "C", effort: "xhigh" }, "codex has no xhigh effort"],
       [{ worker: "C", effort: "max", tier: "L" }, "codex has no max effort"],
       [{ worker: "C", model: "claude-opus-5-5" }, "unknown model: claude-opus-5-5"],
-      [{ worker: "G", model: "gemini-2.5-pro" }, "G is an agy worker: model gemini-2.5-pro is not allowed"],
-      [{ worker: "G", model: "claude-opus-5-5", effort: "xhigh" }, "claude-opus-5-5 has no xhigh effort"],
-      // xhigh needs a known gemini-4-* model: G runs gemini-2.5-pro.
-      [{ worker: "G", effort: "xhigh" }, "G is an agy worker: gemini-2.5-pro has no xhigh effort"],
       [{ worker: "A", tier: "S" }, "Unknown worker ID"],
     ];
     for (const [args, message] of cases) {
@@ -477,6 +491,22 @@ describe("claim: the run and the effective columns", () => {
     for (const fields of [{ tier: "S" }, { tier: "M" }, { tier: "L", effort: "xhigh" }, { effort: "xhigh" }, {}]) {
       const { run } = await moved(fields);
       expect({ fields, effort: run.effort }).not.toEqual({ fields, effort: "xhigh" });
+    }
+  });
+
+  test("with a tier and no model, the effort is checked against the tier's model even when the report lacks it", async () => {
+    // B reports only Haiku (low, medium); tier L is claude-opus-5-5 high.
+    await broker.reportModelConfig("B", report(CLAUDE_MODELS.slice(2), { model: "claude-haiku-5-5", effort: "low" }), sessions.B);
+    try {
+      const id = nextId("tiereffort");
+      await assign({ id, worker: "B", body: "x", tier: "L", effort: "high" });
+      expect((await claim("B", id)).run).toEqual({ model: "claude-opus-5-5", effort: "high", tier: "L", source: "explicit" });
+      await broker.dispatch({ actor: "B" }, "finish_task", { id, status: "done", result: "ok" }, sessions.B);
+      // Without a tier the current model still decides.
+      const error = await assign({ id: nextId("tiereffort"), worker: "B", body: "x", effort: "high" }).catch(e => e);
+      expect({ status: error.status, message: error.message }).toEqual({ status: 400, message: "unknown effort for claude-haiku-5-5: high" });
+    } finally {
+      await broker.reportModelConfig("B", report(CLAUDE_MODELS, { model: "claude-opus-5-5", effort: "high" }), sessions.B);
     }
   });
 
