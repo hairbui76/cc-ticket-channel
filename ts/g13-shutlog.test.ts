@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { Auth, provision } from "./auth";
 import { Broker, type Watcher, describeError } from "./core";
 import { connect, migrate, type Sql } from "./db";
-import { createTestDatabase, dropTestDatabase, freePort, root, waitFor } from "./testing";
+import { brokerEnv, createTestDatabase, dropTestDatabase, root, spawnListening, waitFor } from "./testing";
 import { WriteQueue, WriteQueueClosed } from "./write-queue";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-g13-shutlog-"));
@@ -22,27 +22,14 @@ beforeAll(() => {
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-/** startBroker (testing.ts), with stderr captured. */
+/** startBroker (testing.ts), with stdout and stderr captured; the broker binds port 0. */
 async function spawnBroker(databaseUrl: string) {
   const urlFile = join(dir, "database-url");
   writeFileSync(urlFile, databaseUrl + "\n", { mode: 0o600 });
-  const port = freePort();
-  const child = Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", keys, "--database-url-file", urlFile, "--port", String(port)],
-    { cwd: root, stdout: "pipe", stderr: "pipe",
-      env: Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_"))) });
-  const stderr = new Response(child.stderr as ReadableStream<Uint8Array>).text();
-  const stdout = new Response(child.stdout as ReadableStream<Uint8Array>).text();
-  try {
-    await waitFor(() => {
-      if (child.exitCode !== null) throw new Error(`broker exited with status ${child.exitCode}`);
-      return fetch(`http://127.0.0.1:${port}/api/info`).then(r => r.ok, () => false);
-    }, "the broker to serve /api/info", { timeoutMs: 10_000, intervalMs: 50 });
-  } catch (error) {
-    child.kill("SIGKILL");
-    await child.exited;
-    throw new Error("Broker did not start: " + await stderr, { cause: error });
-  }
-  return { base: `http://127.0.0.1:${port}`, child, stderr, stdout };
+  const { base, child, stdout, stderr } = await spawnListening(port => Bun.spawn(["bun", "ts/broker.ts", "serve",
+    "--keys", keys, "--database-url-file", urlFile, "--port", String(port)],
+    { cwd: root, stdout: "pipe", stderr: "pipe", env: brokerEnv() }));
+  return { base, child, stderr, stdout };
 }
 
 describe("SIGTERM with connected sessions", () => {

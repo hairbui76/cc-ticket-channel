@@ -11,7 +11,7 @@ import {
 } from "./telegram";
 import { DEFAULT_NOTIFY_SETTINGS, EVENT_SEVERITIES, normalizeNotifySettings } from "./notify";
 import { FakeTelegram, reply } from "./testing/fake-telegram";
-import { createTestDatabase, dropTestDatabase, freePort, root } from "./testing";
+import { brokerEnv, createTestDatabase, dropTestDatabase, freePort, root, spawnListening } from "./testing";
 
 const token = () => `${100000 + Math.floor(Math.random() * 1e6)}:AA${randomBytes(24).toString("base64url")}`;
 const TOKEN = token();
@@ -113,8 +113,10 @@ describe("Bot API client", () => {
     const error = await api().sendMessage(5, "x").catch(e => e);
     expect(error.status).toBe(500);
     expect(error.attempts).toBe(4);
-    const closed = new BotApi(TOKEN, { base: `http://127.0.0.1:${freePort()}`, backoffMs: 1 });
-    const network = await closed.getMe().catch(e => e);
+    // A listener that drops each connection: a network error on a port no other process can take.
+    const dropper = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: socket => { socket.end(); }, data() {} } });
+    const closed = new BotApi(TOKEN, { base: `http://127.0.0.1:${dropper.port}`, backoffMs: 1 });
+    const network = await closed.getMe().catch(e => e).finally(() => dropper.stop(true));
     expect(network).toBeInstanceOf(TelegramError);
     expect(network.status).toBe(0);
     expect(network.attempts).toBe(4);
@@ -615,7 +617,7 @@ describe("/api/notifications routes", () => {
   const keys = join(dir, "keys");
   let base = "";
   let child: ReturnType<typeof Bun.spawn> | undefined;
-  let output = "";
+  let output = () => "";
   let cookie = "";
   const bodies: string[] = [];
 
@@ -623,16 +625,12 @@ describe("/api/notifications routes", () => {
     expect(Bun.spawnSync(["bun", "ts/broker.ts", "init", "--keys", keys, "--worker", "B"], { cwd: root }).exitCode).toBe(0);
     const urlFile = join(dir, "database-url");
     writeFileSync(urlFile, dbUrl + "\n", { mode: 0o600 });
-    const port = freePort();
-    base = `http://127.0.0.1:${port}`;
-    child = Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", keys, "--database-url-file", urlFile, "--port", String(port),
-      "--public-url", base], { cwd: root, stdout: "pipe", stderr: "pipe",
-      env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_"))),
-        TICKET_TELEGRAM_API: fake.base } });
-    for (const stream of [child.stdout, child.stderr] as ReadableStream<Uint8Array>[]) {
-      void (async () => { for await (const chunk of stream) output += new TextDecoder().decode(chunk); })();
-    }
-    await waitFor(() => output.includes("Listening"), 15000);
+    // --public-url needs the port before the spawn: freePort(), retried when taken in the gap.
+    const server = await spawnListening(port => Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", keys,
+      "--database-url-file", urlFile, "--port", String(port), "--public-url", `http://127.0.0.1:${port}`],
+      { cwd: root, stdout: "pipe", stderr: "pipe", env: brokerEnv({ TICKET_TELEGRAM_API: fake.base }) }), freePort);
+    ({ base, child } = server);
+    output = server.output;
     const r = await fetch(base + "/api/session", { method: "POST", headers: { "content-type": "application/json", "x-ticket-dashboard": "1" },
       body: JSON.stringify({ token: readFileSync(join(keys, "A.token"), "utf-8").trim() }) });
     cookie = r.headers.get("set-cookie")!.split(";")[0];
@@ -728,7 +726,7 @@ describe("/api/notifications routes", () => {
       (SELECT coalesce(json_agg(e), '[]')::text FROM events e) AS events,
       (SELECT coalesce(json_agg(m), '[]')::text FROM messages m) AS messages,
       (SELECT coalesce(json_agg(s), '[]')::text FROM notify_settings s) AS settings`;
-    const haystack = [bodies.join("\n"), first, output, ...Object.values(tables[0])].join("\n");
+    const haystack = [bodies.join("\n"), first, output(), ...Object.values(tables[0])].join("\n");
     expect(haystack.length).toBeGreaterThan(1000);
     expect(haystack).toContain("<redacted>");
     expect(haystack).not.toContain(secret);
@@ -747,7 +745,7 @@ describe("notifications end to end", () => {
   let e2eDb = "";
   let base = "";
   let child: ReturnType<typeof Bun.spawn> | undefined;
-  let output = "";
+  let output = () => "";
   let cookie = "";
   const tokens: Record<string, string> = {};
   const sessions: Record<string, string> = { A: crypto.randomUUID(), B: crypto.randomUUID(), C: crypto.randomUUID() };
@@ -759,16 +757,13 @@ describe("notifications end to end", () => {
     e2eDb = await createTestDatabase("notify_e2e");
     const urlFile = join(e2eDir, "database-url");
     writeFileSync(urlFile, e2eDb + "\n", { mode: 0o600 });
-    const port = freePort();
-    base = `http://127.0.0.1:${port}`;
-    child = Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", e2eKeys, "--database-url-file", urlFile, "--port", String(port),
-      "--public-url", base], { cwd: root, stdout: "pipe", stderr: "pipe",
-      env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_"))),
-        TICKET_TELEGRAM_API: fake.base, TICKET_NOTIFY_MINUTE_MS: "1000" } });
-    for (const stream of [child.stdout, child.stderr] as ReadableStream<Uint8Array>[]) {
-      void (async () => { for await (const chunk of stream) output += new TextDecoder().decode(chunk); })();
-    }
-    await waitFor(() => output.includes("Listening"), 15000);
+    // --public-url needs the port before the spawn: freePort(), retried when taken in the gap.
+    const server = await spawnListening(port => Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", e2eKeys,
+      "--database-url-file", urlFile, "--port", String(port), "--public-url", `http://127.0.0.1:${port}`],
+      { cwd: root, stdout: "pipe", stderr: "pipe",
+        env: brokerEnv({ TICKET_TELEGRAM_API: fake.base, TICKET_NOTIFY_MINUTE_MS: "1000" }) }), freePort);
+    ({ base, child } = server);
+    output = server.output;
     const r = await fetch(base + "/api/session", { method: "POST", headers: { "content-type": "application/json", "x-ticket-dashboard": "1" },
       body: JSON.stringify({ token: tokens.A }) });
     cookie = r.headers.get("set-cookie")!.split(";")[0];
@@ -893,7 +888,7 @@ describe("notifications end to end", () => {
     const db = connect(e2eDb, 1);
     const rows = await db`SELECT coalesce(json_agg(l), '[]')::text AS log FROM notify_log l`;
     await db.close();
-    const haystack = [bodies.join("\n"), output, rows[0].log].join("\n");
+    const haystack = [bodies.join("\n"), output(), rows[0].log].join("\n");
     expect(haystack).not.toContain(TOKEN.split(":")[1]);
   }, 60_000);
 });

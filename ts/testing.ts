@@ -1,7 +1,7 @@
 // Test support: throwaway PostgreSQL databases and a broker subprocess.
 // TEST_DATABASE_URL names a role that may CREATE DATABASE. Each test file gets its own database
 // named tc_test_*, and only databases with that prefix are ever dropped.
-import { SQL } from "bun";
+import { SQL, type Subprocess } from "bun";
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -87,35 +87,111 @@ export function freePort() {
 
 export const root = join(import.meta.dir, "..");
 
+/** A server process started by spawnListening, with its output so far and in full. */
+export interface Listening {
+  child: Subprocess;
+  port: number;
+  base: string;
+  /** stdout and (when piped) stderr so far, interleaved in arrival order. */
+  output(): string;
+  /** The whole stream, once the process has closed it ("" for one not piped). */
+  stdout: Promise<string>;
+  stderr: Promise<string>;
+}
+
 /**
- * Start `broker.ts serve` on a free port and wait for its Listening line. freePort() releases its
- * probe before the broker binds, so another process (a parallel test run) can take the port in that
- * gap: a broker that does not start is tried again on a new port, up to 3 times in all. `ports`
- * picks each port (tests use it to hand out a taken one).
+ * Spawn a server that prints "Listening on HOST:PORT" and wait for that line (polling the
+ * output, not a clock). Without `ports` the server is given port 0: the kernel picks a free port
+ * at bind time and the bound port is read back from the line, so no other process can take it in
+ * between. A caller that must know the port before the spawn (it is in an argument, such as
+ * --public-url) passes `ports`, typically freePort: that port is probed then released, so another
+ * process can bind it first; a server that exits without listening is spawned again on a new
+ * port, up to `tries` times in all.
+ */
+export async function spawnListening(spawn: (port: number) => Subprocess, ports?: () => number,
+                                     { tries = 3, timeoutMs = 30_000, what = "Server" }: { tries?: number; timeoutMs?: number; what?: string } = {},
+): Promise<Listening> {
+  let last = "";
+  for (let attempt = 1; attempt <= (ports ? tries : 1); attempt++) {
+    const preset = ports?.() ?? 0;
+    const child = spawn(preset);
+    let output = "";
+    const drain = (stream: unknown) => {
+      if (!(stream instanceof ReadableStream)) return Promise.resolve("");
+      return (async () => {
+        let text = "";
+        const decoder = new TextDecoder();
+        for await (const chunk of stream as ReadableStream<Uint8Array>) {
+          const part = decoder.decode(chunk, { stream: true });
+          text += part;
+          output += part;
+        }
+        const tail = decoder.decode();
+        output += tail;
+        return text + tail;
+      })();
+    };
+    const stdout = drain(child.stdout), stderr = drain(child.stderr);
+    const listening = () => Number(/Listening on \S*:(\d+)\r?\n/.exec(output)?.[1] ?? 0);
+    let port = 0;
+    try {
+      port = await waitFor(() => {
+        if (listening()) return listening();
+        if (child.exitCode !== null || child.signalCode !== null) return -1;
+        return 0;
+      }, "the server's Listening line", { timeoutMs, intervalMs: 20 });
+    } catch (error) {
+      child.kill("SIGKILL");
+      await child.exited;
+      throw new Error(`${what} did not start: ` + output, { cause: error });
+    }
+    if (port > 0) {
+      if (preset && port !== preset) {
+        child.kill("SIGKILL");
+        await child.exited;
+        throw new Error(`${what} listens on ${port}, not the ${preset} it was given`);
+      }
+      return { child, port, base: `http://127.0.0.1:${port}`, output: () => output, stdout, stderr };
+    }
+    // Exited: read what it wrote (bounded: a grandchild could hold the pipe open). A Listening
+    // line found only now means it listened and then died, not that its port was taken.
+    await child.exited;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.all([stdout, stderr]).catch(() => {}),
+      new Promise(resolve => { timer = setTimeout(resolve, 5000); })]);
+    clearTimeout(timer);
+    if (listening()) throw new Error(`${what} exited right after listening: ` + output);
+    last = output;
+  }
+  throw new Error(`${what} did not start after ${ports ? tries : 1} ${ports && tries > 1 ? "tries" : "try"}: ` + last);
+}
+
+/** The environment for a test broker: never a real deployment's TICKET_* settings (database, public URL, broker). */
+export function brokerEnv(env: Record<string, string> = {}): Record<string, string> {
+  return { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_"))) as Record<string, string>,
+    ...env };
+}
+
+/**
+ * Start `broker.ts serve` and wait for its Listening line. A broker whose arguments or environment
+ * name "{base}" needs its port before the spawn: it gets a freePort() port, retried on a new one
+ * when taken in the gap (see spawnListening); any other broker binds port 0. `ports` picks each
+ * port (tests use it to hand out a taken one).
  */
 export async function startBroker(keys: string, databaseUrl: string, dir: string, extra: string[] = [],
-                                  env: Record<string, string> = {}, ports: () => number = freePort) {
+                                  env: Record<string, string> = {}, ports?: () => number) {
   const urlFile = join(dir, "database-url");
   writeFileSync(urlFile, databaseUrl + "\n", { mode: 0o600 });
-  let lastLine = "";
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const port = ports();
+  const needsBase = [...extra, ...Object.values(env)].some(value => value.includes("{base}"));
+  const server = await spawnListening(port => {
     const base = `http://127.0.0.1:${port}`;
-    const child = Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", keys, "--database-url-file", urlFile,
+    return Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", keys, "--database-url-file", urlFile,
       "--port", String(port), ...extra.map(arg => arg.replaceAll("{base}", base))],
       { cwd: root, stdout: "pipe", stderr: "inherit",
-        // Never inherit a real deployment's TICKET_* settings (database, public URL, broker).
-        env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_"))),
-          ...Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v.replaceAll("{base}", base)])) } });
-    const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
-    const { value } = await reader.read();
-    reader.releaseLock();
-    lastLine = value ? new TextDecoder().decode(value) : "";
-    if (lastLine.includes("Listening")) return { base, child, stop: async () => { child.kill(); await child.exited; } };
-    child.kill();
-    await child.exited;
-  }
-  throw new Error("Broker did not start after 3 tries: " + lastLine);
+        env: brokerEnv(Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v.replaceAll("{base}", base)]))) });
+  }, ports ?? (needsBase ? freePort : undefined), { what: "Broker" });
+  const { base, child } = server;
+  return { base, child, stop: async () => { child.kill(); await child.exited; } };
 }
 
 // CLI for smoke_test.py: `bun ts/testing.ts create LABEL` prints a URL; `drop URL` removes it.
