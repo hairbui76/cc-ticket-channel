@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth, RequestError, provision } from "./auth";
 import { CodeEngine, LIMITS, type CallResult, type RunOptions } from "./code-mode";
+import { newQuickJSAsyncWASMModule } from "quickjs-emscripten";
 import { Broker } from "./core";
 import { connect, migrate, type Db, type Sql } from "./db";
 import { errorBody, LeaseConflict } from "./leases";
@@ -458,5 +459,38 @@ describe("broker: execute", () => {
       .catch(e => e);
     expect([error.status, error.message]).toEqual([400, "Code Mode budget exceeded"]);
     expect(await status(keep)).toBe("queued");
+  });
+});
+
+describe("engine: the script's CPU budget starts after the engine's own setup", () => {
+  /**
+   * The engine's setup (new context, bootstrap) is slow on a cold or CPU-starved broker. A fake
+   * clock jumps by `setupMs` inside newContext, so setup "takes" that long without waiting on real time.
+   */
+  async function runWithSlowSetup(setupMs: number, source: string) {
+    const engine = new CodeEngine(1);
+    const module = await newQuickJSAsyncWASMModule();
+    const slow = Object.create(module, { newContext: { value: (...args: any[]) => {
+      offset += setupMs;
+      return (module.newContext as any)(...args);
+    } } });
+    (engine as any).acquire = async () => slow;
+    const now = performance.now;
+    let offset = 0;
+    performance.now = () => now.call(performance) + offset;
+    try { return await engine.run(source, new Set(["list_tasks"]), async () => ({ tasks: [] })); }
+    finally { performance.now = now; }
+  }
+
+  test("setup longer than the CPU budget leaves the script its whole budget; the budget still bites; setup stays bounded", async () => {
+    expect(LIMITS.cpuMs * 5).toBeLessThan(LIMITS.wallMs);
+    const out = await runWithSlowSetup(LIMITS.cpuMs * 5, `ticket.call("list_tasks", {})`);
+    expect(out.results).toEqual([{ operation: "list_tasks", result: { tasks: [] } }]);
+    const busy = await runWithSlowSetup(LIMITS.cpuMs * 5, `ticket.call("list_tasks", {}); while (true) {}`).catch(e => e);
+    expect([busy.status, busy.message]).toEqual([400, "Code failed or exceeded its budget"]);
+    // A setup past the wall clock stops the bootstrap: a retryable refusal, not an internal error.
+    const hung = await runWithSlowSetup(LIMITS.wallMs * 2, `ticket.call("list_tasks", {})`).catch(e => e);
+    expect(hung).toBeInstanceOf(RequestError);
+    expect([hung.status, hung.message]).toEqual([503, "Code Mode is busy; retry shortly"]);
   });
 });
