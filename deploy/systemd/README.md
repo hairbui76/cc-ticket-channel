@@ -810,6 +810,11 @@ This follow-up changes only the Codex worker adapter.
    Restore the coordinator plugin to the version at that revision (0.14.1) and reconnect its watcher.
    The database stays on schema 14.
 
+**Codex timeout.** `ts/codex-worker.ts` defaults to 2700 seconds. The shipped
+`ticket-codex@.service` and `deploy/env.example` set neither `TICKET_TIMEOUT` nor `--timeout`.
+The launcher turns a nonempty `TICKET_TIMEOUT` from the actor's private environment file into
+`--timeout`. Check the installed file or any unit override if a worker should inherit 2700 seconds.
+
 ## Goal 20 wave A deploy
 
 1. **Stage the same approved commit everywhere.** Update the production checkout that serves the
@@ -834,11 +839,6 @@ This follow-up changes only the Codex worker adapter.
 7. **Rollback.** Restore the production checkout and every `~/ctc-runtime` to `65c3044`, run
    `bun install --frozen-lockfile`, restart the broker and the same adapter units while idle,
    restore the coordinator plugin to 0.14.2 and reconnect its watcher. The schema stays at 14.
-
-**Codex timeout.** `ts/codex-worker.ts` defaults to 2700 seconds. The shipped
-`ticket-codex@.service` and `deploy/env.example` set neither `TICKET_TIMEOUT` nor `--timeout`.
-The launcher turns a nonempty `TICKET_TIMEOUT` from the actor's private environment file into
-`--timeout`. Check the installed file or any unit override if a worker should inherit 2700 seconds.
 
 ## Claude session sandbox (Goal 11 b)
 
