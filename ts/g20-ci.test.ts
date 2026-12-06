@@ -97,7 +97,8 @@ describe("ci role boundary", () => {
     const bad: Record<string, unknown>[] = [
       { branch: "main" }, { branch: "wip/a b" }, { branch: "wip/" }, { sha: "abc" }, { status: "ok" },
       { failing: Array.from({ length: 51 }, (_, i) => `t${i}`) }, { failing: ["x".repeat(201)] }, { note: "n".repeat(501) },
-      { passed: -1 }, { failed: 1.5 }, { wall_seconds: -1 }, { started_at: "yesterday" }, { started_at: "2999-01-01T00:00:00Z" }, { finished_at: new Date(Date.now() + 3600e3).toISOString() }, { finished_at: "" }, { extra: 1 },
+      { passed: -1 }, { failed: 1.5 }, { wall_seconds: -1 }, { started_at: "yesterday" }, { started_at: "2026-02-31T00:00:00Z" }, { started_at: "2026-12-05T00:00:00+16:00" },
+      { started_at: "0000-01-01T00:00:00Z" }, { started_at: "2026-12-05T24:00:00Z" }, { started_at: "2999-01-01T00:00:00Z" }, { finished_at: new Date(Date.now() + 3600e3).toISOString() }, { finished_at: "" }, { extra: 1 },
     ];
     for (const over of bad) {
       const response = await post(tokens.ci, run(over));
@@ -123,6 +124,8 @@ describe("runs", () => {
     expect(await (await post(tokens.ci, run({ branch, status: "passed", started_at: "2026-12-05T04:59:00Z" }))).json())
       .toEqual({ ok: true, applied: false });
     expect(await (await post(tokens.ci, run({ branch, started_at: "2026-12-05T05:00:00Z" }))).json()).toEqual({ ok: true, applied: false });
+    expect(await (await post(tokens.ci, run({ branch, status: "cancelled", started_at: "2026-12-05T05:00:00Z" }))).json())
+      .toEqual({ ok: true, applied: false });
     expect((await status("B", { branch })).status).toBe("failed");
     // A re-run after a runner restart (later started_at) replaces it.
     await post(tokens.ci, run({ branch, status: "passed", passed: 4, started_at: "2026-12-05T05:30:00Z", finished_at: "2026-12-05T05:31:00Z" }));
@@ -133,6 +136,12 @@ describe("runs", () => {
     expect(await status("A", { branch, sha: sha("1") })).toMatchObject({ status: "passed" });
     expect(await status("A", { branch, sha: sha("3") })).toBeNull();
     expect((await tool("A", "ci_status", { branch: "main" })).status).toBe(400);
+    // The dashboard's CI card: the newest run per branch.
+    const signIn = await fetch(`${broker.base}/api/session`, { method: "POST",
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.A }) });
+    const cookie = signIn.headers.get("set-cookie")!.split(";")[0];
+    const card = await (await fetch(`${broker.base}/api/ci`, { headers: { cookie } })).json() as any;
+    expect(card.runs.filter((r: any) => r.branch === branch)).toEqual([expect.objectContaining({ sha: sha("2"), status: "running" })]);
   });
 
   test("a final status sends the coordinator exactly one note; running and cancelled send none", async () => {

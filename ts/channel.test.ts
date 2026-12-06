@@ -218,7 +218,7 @@ describe("channel.py", () => {
     expect(ws["x-ticket-actor"]).toBe(actor);
 
     const tools = (await rpc("tools/list")).tools as Json[];
-    expect(tools.map(entry => entry.name).sort()).toEqual(["claim_task", "finish_task", "get_task", "list_tasks", "reply"]);
+    expect(tools.map(entry => entry.name).sort()).toEqual(["ci_status", "claim_task", "finish_task", "get_task", "list_tasks", "reply"]);
     const reply = tools.find(entry => entry.name === "reply")!;
     expect(reply.inputSchema.required).toEqual(["body"]);
     // g15: finish_task's continued and continue_note are the same as /mcp's.
@@ -277,7 +277,7 @@ describe("channel.py", () => {
     expect(note.content).toBe('Operator note: "Operator messaged B on t1: Please also run the linter"');
     expect(note.meta).toEqual({ event: "message", message_id: String(id), ticket_id: "t1", sender: "operator", note: "true" });
     const names = ((await rpc("tools/list")).tools as Json[]).map(entry => entry.name).sort();
-    expect(names).toEqual(["ack_result", "answer_question", "assign_task", "cancel_task", "get_task", "list_tasks", "list_workers",
+    expect(names).toEqual(["ack_result", "answer_question", "assign_task", "cancel_task", "ci_status", "get_task", "list_tasks", "list_workers",
       "message_ticket", "reassign_task", "release_lease", "reply", "set_worker_model"]);
   }, 60000);
 

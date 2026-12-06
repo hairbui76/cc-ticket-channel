@@ -539,19 +539,25 @@ function markUpdated() {
 // ------------------------------------------------------------------ data loading
 
 async function loadOverview() {
-  // g20 ci: the CI panel; an older broker (404) or a failed read leaves it empty.
-  const [overview, ci] = await Promise.all([api("/api/overview"), api("/api/ci").catch(error => {
-    if (error instanceof ApiError && error.status === 401) throw error;
-    return { runs: [] };
-  })]);
-  state.overview = overview;
-  state.ci = Array.isArray(ci?.runs) ? ci.runs : [];
+  state.overview = await api("/api/overview");
+  await loadCi(); // g20 ci
   markUpdated();
   if (state.view === "overview") renderOverview();
   if (state.view === "tickets") renderChips();
   if (state.view === "workers") renderWorkers();
   if (state.view === "chat") renderChat();
   fillWorkerSelects();
+}
+
+/** g20 ci: the CI card. An older broker (404) shows none; another failure keeps the last rows. */
+async function loadCi() {
+  try {
+    const ci = await api("/api/ci");
+    state.ci = Array.isArray(ci?.runs) ? ci.runs : [];
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status === 401) throw error;
+    if (error.status === 404) state.ci = [];
+  }
 }
 
 async function loadSessions() {

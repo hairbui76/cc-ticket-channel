@@ -114,15 +114,18 @@ First create the `ci` actor on the broker host (see "Broker side" below), then o
   dashboard and OAuth sign-ins refuse its token. A worker's or the coordinator's token posting a run is 403.
 - **Validation.** Every field of the contract above, and no other field; 400 otherwise. `branch` matches
   `^wip/[A-Za-z0-9._/-]+$` (at most 200 characters), `sha` is 40 hex (stored lowercase), counts are
-  integers >= 0, `started_at` and `finished_at` are ISO date-times at most 10 minutes ahead of the broker's clock. The answer is `{"ok": true, "applied": BOOL}`.
+  integers >= 0, `started_at` and `finished_at` are ISO date-times with seconds and a zone (`Z` or `+hh:mm`, as
+  `toISOString()` writes them), real calendar times at most 10 minutes ahead of the broker's clock. The answer is `{"ok": true, "applied": BOOL}`.
 - **Storage.** Table `ci_runs` (migration 16), one row per `(branch, sha)`. The newest post wins: a later
   `started_at` (a re-run after a runner restart), or the same `started_at` (the same run's next status),
-  except that a final status is never put back to `running`. Rows not updated for 30 days are pruned.
+  except that the same run's status never goes down (`running` < `cancelled` < a verdict). A post that loses
+  answers 200 with `"applied": false` (for example after the runner's clock stepped back). Rows not updated for 30 days are pruned.
 - **Coordinator note.** A final status (`passed`, `failed`, `error`; not `running` or `cancelled`) sends the
   coordinator ONE note, for example `CI failed wip/g20-x 1a2b3c4d: 1510 pass, 2 fail (s3: name, ...) in 72 s`
   (at most 5 names of at most 80 characters, or the runner's note when there are none, then a fixed marker
   that they are untrusted CI output). It sends at most one note per `(branch, sha)` and status: a retried
-  request, or a re-run of the same head with the same verdict, sends none.
+  request, or a re-run of the same head with the same verdict, sends none. A head whose `error` is retried
+  and then fails or passes gets one note per distinct status.
 - **`ci_status {branch, sha?}`.** A read for the coordinator and every worker (/mcp, channel.py, Code Mode):
   `{"run": ...}` with the newest run of the branch (latest `started_at`), or of that sha, or `null`.
 - **Dashboard.** The Overview's CI card lists the newest run of each branch updated in the last 7 days
