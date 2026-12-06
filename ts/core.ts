@@ -360,9 +360,10 @@ async function dependenciesOf(db: Db, id: string): Promise<string[]> {
 /**
  * list_tasks' and get_task's depends_on: each dependency's ID and current status, sorted by ID; a
  * SQL expression on the outer tickets row, NULL for a ticket without dependencies (the field is left out).
+ * A dependency whose ticket was deleted (no foreign key) shows as "missing".
  */
-export const DEPENDS_ON_COLUMN = `(SELECT json_agg(json_build_object('id', d.depends_on, 'status', p.status) ORDER BY d.depends_on COLLATE "C")
-  FROM ticket_dependencies d JOIN tickets p ON p.id = d.depends_on WHERE d.ticket_id = tickets.id) AS depends_on`;
+export const DEPENDS_ON_COLUMN = `(SELECT json_agg(json_build_object('id', d.depends_on, 'status', coalesce(p.status, 'missing')) ORDER BY d.depends_on COLLATE "C")
+  FROM ticket_dependencies d LEFT JOIN tickets p ON p.id = d.depends_on WHERE d.ticket_id = tickets.id) AS depends_on`;
 export type Dependency = { id: string; status: string };
 export const withDependsOn = <T extends object>(ticket: T, value: unknown): T | (T & { depends_on: Dependency[] }) =>
   Array.isArray(value) && value.length ? { ...ticket, depends_on: value as Dependency[] } : ticket;
@@ -1073,6 +1074,8 @@ export class Broker {
         if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
         return (await this.lookup(db, id))!;
       }
+      // Blocked tickets whose dependency was deleted out of band end here too (settleMissing).
+      await this.settleMissing(ctx, by);
       const status = waiting ? "blocked" : "queued";
       const [created] = await db.unsafe(
         `INSERT INTO tickets(id,worker,body,tier,req_model,req_effort,continue_of,status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
@@ -1383,13 +1386,14 @@ export class Broker {
    * assignment. Failed or cancelled: its blocked dependents are cancelled, transitively, with their
    * leases, and the coordinator gets one note naming the ticket and the cancelled IDs.
    */
-  private async settleDependents(ctx: Ctx, id: string, status: "done" | "failed" | "cancelled", by: string) {
+  private async settleDependents(ctx: Ctx, id: string, status: "done" | "failed" | "cancelled" | "missing", by: string) {
     const { db } = ctx;
+    if (status !== "missing") await this.settleMissing(ctx, by);
     if (status === "done") {
       const released = await db.unsafe(`UPDATE tickets t SET status='queued'
         WHERE t.status='blocked' AND t.id IN (SELECT ticket_id FROM ticket_dependencies WHERE depends_on=$1)
-          AND NOT EXISTS (SELECT 1 FROM ticket_dependencies d JOIN tickets p ON p.id = d.depends_on
-            WHERE d.ticket_id = t.id AND p.status <> 'done')
+          AND NOT EXISTS (SELECT 1 FROM ticket_dependencies d LEFT JOIN tickets p ON p.id = d.depends_on
+            WHERE d.ticket_id = t.id AND p.status IS DISTINCT FROM 'done')
         RETURNING t.id, t.worker, t.seq, t.created_at`, [id]);
       const order = (a: any, b: any) => (new Date(a.created_at).getTime() - new Date(b.created_at).getTime()) || Number(a.seq) - Number(b.seq);
       for (const row of [...released].sort(order)) {
@@ -1415,6 +1419,20 @@ export class Broker {
     const ids = rows.map((row: any) => row.id as string);
     await this.note(ctx, `Dependency ${id} ${status}: cancelled ${ids.join(", ")}`, id,
       { dependency: id, status, cancelled: ids });
+  }
+
+  /**
+   * ticket_dependencies has no foreign keys (as continue_of): a dependency deleted out of band
+   * would leave its blocked dependents waiting forever, so every transaction that ends or assigns a
+   * ticket (under the lease lock) cancels them as a failed dependency would, reason
+   * "dependency <id> missing", with one note per missing ticket.
+   */
+  private async settleMissing(ctx: Ctx, by: string) {
+    const rows = await ctx.db`SELECT d.depends_on FROM ticket_dependencies d
+      JOIN tickets t ON t.id = d.ticket_id AND t.status = 'blocked'
+      WHERE NOT EXISTS (SELECT 1 FROM tickets p WHERE p.id = d.depends_on)
+      GROUP BY d.depends_on ORDER BY d.depends_on COLLATE "C"`;
+    for (const row of rows) await this.settleDependents(ctx, row.depends_on as string, "missing", by);
   }
 
   /** Whether a stored ticket has exactly this tier, explicit model and explicit effort (assign_task's retry check). */

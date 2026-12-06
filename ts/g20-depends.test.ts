@@ -186,5 +186,15 @@ describe("g20 depends_on", () => {
     expect(await status(both)).toBe("queued");
     // All dependencies already done: queued at once.
     expect((await assign({ id: nextId("ready"), worker: "C", depends_on: [dep] })).status).toBe("queued");
+    // No foreign keys: a dependency deleted out of band shows as missing and its blocked dependent is
+    // cancelled by the next transaction that assigns or ends a ticket, never left blocked.
+    const [lost, orphan] = [nextId("lost"), nextId("orphan")];
+    await assign({ id: lost, worker: "B" });
+    await assign({ id: orphan, worker: "C", depends_on: [lost] });
+    await sql`DELETE FROM tickets WHERE id=${lost}`;
+    expect(((await broker.dispatch(A, "get_task", { id: orphan })) as any).depends_on).toEqual([{ id: lost, status: "missing" }]);
+    await assign({ id: nextId("any"), worker: "B" });
+    expect(await status(orphan)).toBe("cancelled");
+    expect((await events("ticket_cancelled", orphan))[0].data.reason).toBe(`dependency ${lost} missing`);
   });
 });

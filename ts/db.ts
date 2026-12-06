@@ -361,7 +361,9 @@ ALTER TABLE tickets
     // done is 'blocked': not claimable, not queued, holding its lease like a queued ticket. Marking
     // its last dependency done makes it 'queued'; a dependency ending failed or cancelled cancels it.
     // ticket_dependencies lists each ticket's dependencies (each existed before the ticket, so there
-    // are no cycles). Additive: a rolled-back broker never reads the table and, while no ticket is
+    // are no cycles). No foreign keys, as for continue_of: a ticket may be deleted out of band (and
+    // tests TRUNCATE tickets); a blocked ticket whose dependency is gone is cancelled as "missing"
+    // (settleMissing in ts/core.ts). Additive: a rolled-back broker never reads the table and, while no ticket is
     // blocked, never meets the new status (docs/design/g20-depends.md, rollback).
     version: 15,
     sql: `
@@ -374,8 +376,8 @@ END $$;
 ALTER TABLE tickets ADD CONSTRAINT tickets_status_check
   CHECK (status IN ('queued','running','done','failed','cancelled','blocked'));
 CREATE TABLE ticket_dependencies (
-  ticket_id text NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
-  depends_on text NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+  ticket_id text NOT NULL,
+  depends_on text NOT NULL,
   PRIMARY KEY (ticket_id, depends_on),
   CHECK (ticket_id <> depends_on));
 CREATE INDEX ticket_dependencies_depends_on ON ticket_dependencies(depends_on);

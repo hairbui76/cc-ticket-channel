@@ -90,7 +90,7 @@ describe("migration 14", () => {
         ('d','B','done','done','ok',now(),now(),'S'), ('r','C','running','running',null,now(),null,null)`;
       const before = await db`SELECT * FROM tickets ORDER BY id`;
       await migrate(db);
-      expect((await db`SELECT max(version) AS v FROM schema_migrations`)[0].v).toBe(14);
+      expect((await db`SELECT max(version) AS v FROM schema_migrations`)[0].v).toBe(Math.max(...migrations.map(m => m.version)));
       const after = await db`SELECT * FROM tickets ORDER BY id`;
       for (const [i, row] of after.entries()) {
         const { continue_of, agent_session, continued, continue_note, ...rest } = row;

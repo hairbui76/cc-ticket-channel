@@ -54,8 +54,16 @@ that a worker's finish waits for a coordinator batch that holds the lock.
 ## Migration 15 and rollback
 
 Migration 15 is additive. It adds `'blocked'` to the tickets status CHECK (the old CHECK is found by
-its definition, as in migration 11) and a `ticket_dependencies(ticket_id, depends_on)` table (FKs
-ON DELETE CASCADE, no self-row, an index on depends_on).
+its definition, as in migration 11) and a `ticket_dependencies(ticket_id, depends_on)` table (no
+self-row, an index on depends_on).
+
+The table has **no foreign keys**, as with `continue_of`. Tickets can be deleted out of band, and
+tests run `TRUNCATE tickets`. assign_task checks that every dependency exists. A dependency whose
+ticket was later deleted shows as `{id, status: "missing"}` in list_tasks and get_task. It never
+counts as done, so it never releases anything. Every transaction that assigns or ends a ticket
+(under LEASE_LOCK) cancels the blocked dependents of a missing dependency, as for a failed one:
+reason `dependency <id> missing` and one note. Such a ticket is never left blocked once any ticket
+work happens.
 
 The production broker (65c3044) never reads the table. While no ticket is blocked it serves the
 migrated schema unchanged (`deploy/staging/g20-rollback-check.sh`). **Blocked rows on rollback**: the

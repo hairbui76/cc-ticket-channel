@@ -160,7 +160,7 @@ describe("migration 13", () => {
         [table, (await db.unsafe(`SELECT * FROM ${table} ORDER BY 1`)).map((r: any) => ({ ...r }))] as const)));
       const before = await snapshot();
       await migrate(db);
-      expect((await db`SELECT max(version) AS v FROM schema_migrations`)[0].v).toBe(14);
+      expect((await db`SELECT max(version) AS v FROM schema_migrations`)[0].v).toBe(Math.max(...migrations.map(m => m.version)));
       // Migration 14 (Goal 15) adds four empty ticket columns; everything else is unchanged.
       const after = await snapshot();
       for (const row of after.tickets) {
