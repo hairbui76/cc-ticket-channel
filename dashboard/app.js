@@ -955,8 +955,9 @@ function renderTickets() {
   const t = state.tickets;
   const now = t.clockOffset == null ? Date.now() : performance.now() + t.clockOffset;
   const rows = $("ticket-rows");
-  const focusedClock = document.activeElement?.closest(".ticket-clock");
-  const focusedTicket = focusedClock?.closest("tr").querySelector(".ticket-link").dataset.ticket;
+  const active = document.activeElement;
+  const focusedClock = active?.closest(".ticket-clock");
+  const focusedTicket = rows.contains(active) && active.closest("tr")?.querySelector(".ticket-link").dataset.ticket;
   const expandedClocks = new Set([...rows.querySelectorAll(".ticket-clock[open]")].map(clock => clock.id));
   rows.replaceChildren(...t.items.map(ticket => {
     const open = () => go(`#tickets/${encodeURIComponent(ticket.id)}`);
@@ -980,8 +981,8 @@ function renderTickets() {
       // A queued or running ticket has no result line on the phone card (the table keeps "—").
       h("td", { class: hasResult(ticket) ? "result-cell" : "result-cell no-result" }, resultCell(ticket)));
   }));
-  if (focusedClock) {
-    const replacement = $(focusedClock.id);
+  if (focusedTicket) {
+    const replacement = focusedClock && $(focusedClock.id);
     if (replacement) {
       replacement.querySelector("summary").focus({ preventScroll: true });
       replacement.open = expandedClocks.has(replacement.id);
