@@ -1,0 +1,126 @@
+// Goal 28 (dash-eta): the broker side of ts/eta.ts for the dashboard. The history statistics and
+// the workers' kinds are cached (at most one history query per STATS_TTL_MS, dropped when a ticket
+// finishes); a request reads only its own tickets, or for /api/goals the open tickets and the
+// tickets of the goals shown.
+import type { Sql, Status } from "./db";
+import { iso } from "./db";
+import {
+  type DoneDependencies, type EtaTicket, type Estimate, type GoalRow, type HistoryRow, type Stats,
+  durationStats, goalRows, ticketEstimate,
+} from "./eta";
+import type { Kind, Tier } from "./model-tiers";
+import { tierKind } from "./ticket-model";
+
+/** History statistics are recomputed at most this often (and after a finish). */
+export const STATS_TTL_MS = 60_000;
+/** A finished goal stays on /api/goals this long after its last ticket ended. */
+export const FINISHED_GOAL_MS = 6 * 60 * 60 * 1000;
+/** The SQL twin of ticket-model.ts goalOf: the stored goal, else the 'gNN' prefix of the ID. */
+export const GOAL_SQL = "coalesce(goal, substring(id from '^(g[0-9]{1,63})-'))";
+
+const OPEN = "('queued','blocked','running')";
+const ETA_COLUMNS = "seq,id,worker,status,tier,size,goal,created_at,claimed_at,finished_at,"
+  + "(SELECT array_agg(d.depends_on) FROM ticket_dependencies d WHERE d.ticket_id = tickets.id) AS deps";
+
+type Snapshot = { stats: Stats; kinds: Map<string, Kind>; at: number };
+/** The ticket fields ticketEstimate needs (a dashboard ticket row has them all). */
+export type EstimateInput = Pick<EtaTicket, "id" | "worker" | "status" | "tier" | "size" | "claimed_at">;
+
+function etaTicket(row: any): EtaTicket {
+  return {
+    id: row.id, worker: row.worker, status: row.status as Status, tier: (row.tier ?? null) as Tier | null,
+    size: (row.size ?? null) as Tier | null, goal: row.goal ?? null, seq: Number(row.seq),
+    created_at: iso(row.created_at), claimed_at: iso(row.claimed_at), finished_at: iso(row.finished_at),
+    depends_on: row.deps ?? [],
+  };
+}
+
+export class EtaService {
+  private snapshot: Snapshot | null = null;
+  private loading: Promise<Snapshot> | null = null;
+  /** Bumped by invalidate(), so a load that started before a finish is not kept as fresh. */
+  private generation = 0;
+  /** Each worker's last known kind: a worker that is offline now keeps the kind of its last pin. */
+  private lastKinds = new Map<string, Kind>();
+  /** Test hook: counts history queries. */
+  historyQueries = 0;
+
+  constructor(private sql: Sql, private days = 14, private clock: () => number = Date.now) {}
+
+  /** A ticket finished: the next read recomputes the statistics. */
+  invalidate(): void {
+    this.generation++;
+    this.snapshot = null;
+    this.loading = null;
+  }
+
+  private async current(): Promise<Snapshot> {
+    const now = this.clock();
+    if (this.snapshot && now - this.snapshot.at < STATS_TTL_MS) return this.snapshot;
+    if (!this.loading) {
+      const generation = this.generation;
+      const loading = this.load(now).then(snapshot => {
+        if (generation === this.generation) this.snapshot = snapshot;
+        return snapshot;
+      }).finally(() => { if (this.loading === loading) this.loading = null; });
+      this.loading = loading;
+    }
+    return this.loading;
+  }
+
+  private async load(now: number): Promise<Snapshot> {
+    for (const row of await this.sql`SELECT actor, kind FROM actor_sessions`) {
+      const kind = tierKind(row.kind);
+      if (kind) this.lastKinds.set(row.actor, kind);
+    }
+    const kinds = new Map(this.lastKinds);
+    this.historyQueries++;
+    const cutoff = new Date(now - this.days * 24 * 60 * 60 * 1000);
+    const rows = await this.sql`SELECT worker, status, tier, size, claimed_at, finished_at FROM tickets
+      WHERE status='done' AND claimed_at IS NOT NULL AND finished_at >= ${cutoff}`;
+    const history: HistoryRow[] = rows.map((row: any) => ({
+      status: row.status, tier: row.tier ?? null, size: row.size ?? null,
+      claimed_at: iso(row.claimed_at), finished_at: iso(row.finished_at), kind: kinds.get(row.worker) ?? null,
+    }));
+    return { stats: durationStats(history, now, this.days), kinds, at: now };
+  }
+
+  /** The eta of each ticket (null unless queued, blocked or running) and the server time they are for. */
+  async estimates<T extends EstimateInput>(tickets: readonly T[]): Promise<{ now: number; etas: (Estimate | null)[] }> {
+    const { stats, kinds } = await this.current();
+    const now = this.clock();
+    const kindOf = (worker: string) => kinds.get(worker) ?? null;
+    const etas = tickets.map(ticket => ticketEstimate(
+      { ...ticket, goal: null, seq: 0, created_at: null, finished_at: null, depends_on: [] }, stats, kindOf, now));
+    return { now, etas };
+  }
+
+  /** GET /api/goals: goals with open tickets, and goals whose last ticket ended in the last 6 hours. */
+  async goals(): Promise<{ now: number; goals: GoalRow[] }> {
+    const { stats, kinds } = await this.current();
+    const now = this.clock();
+    const since = new Date(now - FINISHED_GOAL_MS);
+    // Every open ticket (each worker's queue holds tickets of every goal) and every ticket of a
+    // goal that has an open ticket or one finished since `since`.
+    const rows = await this.sql.unsafe(`WITH shown AS (
+        SELECT DISTINCT ${GOAL_SQL} AS g FROM tickets WHERE status IN ${OPEN} OR finished_at >= $1)
+      SELECT ${ETA_COLUMNS} FROM tickets
+      WHERE status IN ${OPEN} OR ${GOAL_SQL} IN (SELECT g FROM shown WHERE g IS NOT NULL)`, [since]);
+    const tickets: EtaTicket[] = rows.map(etaTicket);
+    // Dependencies outside the snapshot: a done one's end bounds its dependent's start.
+    const known = new Set(tickets.map(ticket => ticket.id));
+    const outside = [...new Set(tickets.filter(t => t.status === "queued" || t.status === "blocked")
+      .flatMap(t => t.depends_on).filter(id => !known.has(id)))];
+    const deps = new Map<string, string | null>();
+    if (outside.length) {
+      for (const row of await this.sql`SELECT id, finished_at FROM tickets WHERE id = ANY(${outside}) AND status='done'`) {
+        deps.set(row.id, iso(row.finished_at));
+      }
+    }
+    const kindOf = (worker: string) => kinds.get(worker) ?? null;
+    const goals = goalRows(tickets, deps as DoneDependencies, stats, kindOf, now).filter(row =>
+      row.finished_at === null ? row.running + row.queued + row.blocked > 0 : Date.parse(row.finished_at) >= since.getTime());
+    goals.sort((a, b) => (a.first_created_at ?? "").localeCompare(b.first_created_at ?? "") || a.goal.localeCompare(b.goal));
+    return { now, goals };
+  }
+}
