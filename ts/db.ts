@@ -434,9 +434,12 @@ INSERT INTO model_tiers(kind,tier,model,effort) VALUES
     // rolled-back broker never reads or writes these columns.
     version: 18,
     sql: `
-ALTER TABLE tickets
-  ADD COLUMN goal text CHECK (goal ~ '^[A-Za-z0-9._-]{1,64}$'),
-  ADD COLUMN size text CHECK (size IN ('S','M','L'));
+-- The checks are added NOT VALID, so no scan of tickets runs under the ALTER's ACCESS EXCLUSIVE
+-- lock (held until the migration commits). Both columns are new and NULL on every row, so the
+-- checks already hold for all of them; they are enforced on every INSERT and UPDATE from now on.
+ALTER TABLE tickets ADD COLUMN goal text, ADD COLUMN size text;
+ALTER TABLE tickets ADD CONSTRAINT tickets_goal_check CHECK (goal ~ '^[A-Za-z0-9._-]{1,64}$') NOT VALID;
+ALTER TABLE tickets ADD CONSTRAINT tickets_size_check CHECK (size IN ('S','M','L')) NOT VALID;
 `,
   },
 ];

@@ -112,8 +112,12 @@ describe("goal and size (migration 18)", () => {
     }
     expect([...await sql`SELECT id FROM tickets WHERE id IN ('bad-goal','bad-size')`]).toEqual([]);
     expect((await assign({ id: "edge-goal", goal: "A-z_0.9".padEnd(64, "x"), size: null })).goal).toHaveLength(64);
-    await expect(sql`UPDATE tickets SET size='XL' WHERE id='edge-goal'`).rejects.toThrow();
-    await expect(sql`UPDATE tickets SET goal='a b' WHERE id='edge-goal'`).rejects.toThrow();
+    // The checks are NOT VALID (no scan under the migration's lock) yet enforced on every write.
+    const violated = (query: Promise<unknown>) => query.then(() => null, (error: any) => [error.errno, /"(tickets_\w+_check)"/.exec(error.message)?.[1]]);
+    expect(await violated(sql`UPDATE tickets SET size='XL' WHERE id='edge-goal'`)).toEqual(["23514", "tickets_size_check"]);
+    expect(await violated(sql`UPDATE tickets SET goal='a b' WHERE id='edge-goal'`)).toEqual(["23514", "tickets_goal_check"]);
+    expect(await violated(sql`INSERT INTO tickets(id,worker,body,goal) VALUES ('bad-raw','B','w','x'||repeat('y',64))`))
+      .toEqual(["23514", "tickets_goal_check"]);
   });
 
   test("a retry must repeat goal and size: a different one is a conflict like any other field", async () => {
