@@ -907,17 +907,18 @@ $("goal-filter").addEventListener("click", () => {
 let goalRequest = 0;
 async function loadGoals() {
   const request = ++goalRequest;
-  let goals;
+  let data;
   try {
-    ({ goals } = await api("/api/goals"));
+    data = await api("/api/goals");
   } catch (error) {
     if (error.status === 404) return; // The Tickets list also works with pre-ETA brokers.
     throw error;
   }
   if (request !== goalRequest) return;
+  const { goals, now } = data;
   const list = $("goal-list");
   const focused = list.contains(document.activeElement) ? document.activeElement.dataset.goal : null;
-  list.replaceChildren(...goals.map(goal => goalRow(h, goal, state.tickets.goal, setGoalFilter)));
+  list.replaceChildren(...goals.map(goal => goalRow(h, goal, now, state.tickets.goal, setGoalFilter)));
   goalStrip.hidden = !goals.length;
   if (focused) {
     const replacement = [...list.querySelectorAll(".goal-button")].find(button => button.dataset.goal === focused);
@@ -953,7 +954,10 @@ function resultCell(ticket) {
 function renderTickets() {
   const t = state.tickets;
   const now = t.clockOffset == null ? Date.now() : performance.now() + t.clockOffset;
-  $("ticket-rows").replaceChildren(...t.items.map(ticket => {
+  const rows = $("ticket-rows");
+  const focusedClock = document.activeElement?.closest(".ticket-clock");
+  const expandedClocks = new Set([...rows.querySelectorAll(".ticket-clock[open]")].map(clock => clock.id));
+  rows.replaceChildren(...t.items.map(ticket => {
     const open = () => go(`#tickets/${encodeURIComponent(ticket.id)}`);
     return h("tr", { class: "selectable", "aria-selected": String(ticket.id === t.selected), onClick: open },
       h("td", { class: "cell-ticket" }, h("button", { class: "ticket-link", type: "button", text: ticket.id,
@@ -962,7 +966,7 @@ function renderTickets() {
         tiersUI.listBits(ticket), // g11 tiers: the tier chip and "model · effort"
         h("span", { class: "summary", title: firstLine(ticket.body), text: firstLine(ticket.body) }),
         waitingOn(ticket) ? h("span", { class: "waiting-on", text: waitingOn(ticket) }) : null, // g20 depends_on
-        ticketEta(h, ticket, now),
+        ticketEta(h, ticket, now, expandedClocks.has(`ticket-clock-${ticket.id}`)),
         // Shown only as a card on phones, where the worker, assigned and duration columns are hidden.
         h("span", { class: "ticket-meta narrow-only", text: cardMeta({ ...ticket, worker: name(ticket.worker) }, relative) })),
       h("td", { class: "cell-worker", text: name(ticket.worker) }),
@@ -975,6 +979,11 @@ function renderTickets() {
       // A queued or running ticket has no result line on the phone card (the table keeps "—").
       h("td", { class: hasResult(ticket) ? "result-cell" : "result-cell no-result" }, resultCell(ticket)));
   }));
+  if (focusedClock) {
+    const replacement = $(focusedClock.id);
+    replacement?.querySelector("summary").focus({ preventScroll: true });
+    if (replacement) replacement.open = expandedClocks.has(replacement.id);
+  }
   $("tickets-empty").hidden = t.items.length > 0;
   $("tickets-more").hidden = !t.next;
   if (t.returnTo) {

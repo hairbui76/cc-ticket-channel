@@ -89,3 +89,19 @@
 @media (forced-colors: active) {
   .eta-progress { appearance: auto; }
 }
+
+.ticket-clock { min-width: 0; }
+.ticket-clock summary {
+  width: fit-content;
+  max-width: 100%;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.ticket-clock-text {
+  margin: 3px 0 0;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
