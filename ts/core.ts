@@ -16,13 +16,13 @@ import {
   checkDesired, modelConfigStatus, modelText, parseDesired,
 } from "./model-config";
 import {
-  TICKET_MODEL, type Run, type TicketRequest, checkTicketRequest, parseTicketRequest, parseTierBody, readTierMapping, resolveRun,
+  TICKET_MODEL, type GoalSize, type Run, type TicketRequest, checkTicketRequest, parseGoalSize, parseTicketRequest, parseTierBody, readTierMapping, resolveRun,
   tierKind, writeTierMapping,
 } from "./ticket-model";
 import { COORDINATOR_SETTABLE, type TierMapping, isCoordinatorSettable, resolveAlias } from "./model-tiers";
 import {
   type Db, type Event, type Message, type Sql, type Status, type Ticket,
-  TICKET_COLUMNS, eventRow, iso, messageRow, ticketRow,
+  TICKET_COLUMNS, eventRow, iso, messageRow, storedGoal, ticketRow,
 } from "./db";
 import { WriteQueue, WriteQueueFull, WriteQueueTimeout, type WriteQueueStats } from "./write-queue";
 import {
@@ -434,6 +434,10 @@ export function parseContinueOf(value: unknown, id: string): string | null {
   if (value === id) throw new RequestError(400, "continue_of must name another ticket");
   return value;
 }
+
+/** Goal 28: whether a stored ticket has exactly this goal and size (assign_task's retry check; a derived goal is none). */
+const sameGoalSize = (ticket: Ticket, request: GoalSize): boolean =>
+  storedGoal(ticket) === request.goal && ticket.size === request.size;
 
 /** Goal 20: assign_task's at most this many dependencies. */
 export const DEPENDS_ON_MAX = 20;
@@ -1079,7 +1083,7 @@ export class Broker {
         throw new RequestError(400, "Expected limit 1..100 and a nonnegative safe integer offset");
       }
       const columns = "seq,id,worker,status,acknowledged,created_at,claimed_at,finished_at,acked_at,tier,model,effort,model_source,"
-        + "continue_of,agent_session,continued,continue_note,(SELECT l.paths FROM ticket_leases l WHERE l.ticket_id = tickets.id) AS paths,"
+        + "continue_of,agent_session,continued,continue_note,goal,size,(SELECT l.paths FROM ticket_leases l WHERE l.ticket_id = tickets.id) AS paths,"
         + DEPENDS_ON_COLUMN;
       const rows = lead
         ? await db.unsafe(`SELECT ${columns} FROM tickets ORDER BY seq DESC LIMIT $1 OFFSET $2`, [limit, offset])
@@ -1122,6 +1126,8 @@ export class Broker {
       const paths = parsePaths(args.paths);
       // Model tiers (ts/ticket-model.ts): the tier and an explicit model and effort, part of the assignment.
       const request = parseTicketRequest(args);
+      // Goal 28: the ticket's goal and expected size (progress and ETA), part of the assignment.
+      const goalSize = parseGoalSize(args);
       // Goal 15: the earlier ticket this one continues (checked against the database for a new ticket only).
       const continueOf = parseContinueOf(args.continue_of, id);
       // Goal 20: the tickets this one waits for (docs/design/g20-depends.md).
@@ -1134,7 +1140,7 @@ export class Broker {
       await leaseLock(db);
       const existing = await this.lookup(db, id, true);
       if (existing && (existing.worker !== worker || existing.body !== body || existing.continue_of !== continueOf
-          || !await this.sameRequest(db, id, request) || !await this.sameDependencies(db, id, dependsOn))) {
+          || !sameGoalSize(existing, goalSize) || !await this.sameRequest(db, id, request) || !await this.sameDependencies(db, id, dependsOn))) {
         throw new RequestError(409, "ID already belongs to a different assignment");
       }
       // Blocked tickets whose dependency was deleted out of band end here too (settleMissing), before
@@ -1197,13 +1203,14 @@ export class Broker {
       }
       const status = waiting ? "blocked" : "queued";
       const [created] = await db.unsafe(
-        `INSERT INTO tickets(id,worker,body,tier,req_model,req_effort,continue_of,status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+        `INSERT INTO tickets(id,worker,body,tier,req_model,req_effort,continue_of,status,goal,size) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
           ON CONFLICT (id) DO NOTHING RETURNING ${TICKET_COLUMNS}`,
-        [id, worker, body, request.tier, request.model, request.effort, continueOf, status]);
+        [id, worker, body, request.tier, request.model, request.effort, continueOf, status, goalSize.goal, goalSize.size]);
       if (!created) {
         // A concurrent assignment of the same ID won: answered like a retry.
         const row = (await this.lookup(db, id))!;
-        if (row.worker !== worker || row.body !== body || row.continue_of !== continueOf || !await this.sameRequest(db, id, request)
+        if (row.worker !== worker || row.body !== body || row.continue_of !== continueOf || !sameGoalSize(row, goalSize)
+            || !await this.sameRequest(db, id, request)
             || !await this.sameDependencies(db, id, dependsOn)) {
           throw new RequestError(409, "ID already belongs to a different assignment");
         }
@@ -1219,7 +1226,8 @@ export class Broker {
       await this.event(ctx, "assigned", by, id, { worker, body, ...(paths ? { paths } : {}),
         ...(dependsOn !== null ? { depends_on: dependsOn, status } : {}),
         ...(request.tier ? { tier: request.tier } : {}), ...(request.model !== null ? { model: request.model } : {}),
-        ...(request.effort !== null ? { effort: request.effort } : {}), ...(continueOf !== null ? { continue_of: continueOf } : {}) });
+        ...(request.effort !== null ? { effort: request.effort } : {}), ...(continueOf !== null ? { continue_of: continueOf } : {}),
+        ...(goalSize.goal !== null ? { goal: goalSize.goal } : {}), ...(goalSize.size !== null ? { size: goalSize.size } : {}) });
       if (forced !== null) await this.event(ctx, "assign_forced", by, id, { worker, reason: forced, by });
       if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
       // A blocked ticket reaches its worker when it is released (releaseDependents).

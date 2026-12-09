@@ -28,6 +28,33 @@ export function tierKind(pinKind: string | null | undefined): Kind | null {
 
 const AGY_LIST = Object.entries(AGY_MODELS).map(([model, efforts]) => `${model} ${efforts.join("|")}`).join(", ");
 
+/** Goal 28: a goal ID (migration 18's CHECK): 1 to 64 of [A-Za-z0-9._-]. */
+export const GOAL_ID = /^[A-Za-z0-9._-]{1,64}$/;
+/** Goal 28: the goal prefix of a ticket ID such as 'g28-1' (goalOf's fallback, display only). */
+const DERIVED_GOAL = /^(g\d+)-/;
+
+/**
+ * Goal 28: a ticket's goal for display and grouping: its stored goal, else the 'gNN' prefix of its
+ * ID ('g28-1' -> 'g28'), else null. Idempotent on a ticket whose goal is already goalOf's.
+ */
+export function goalOf(ticket: { id: string; goal?: string | null }): string | null {
+  return ticket.goal ?? DERIVED_GOAL.exec(ticket.id)?.[1] ?? null;
+}
+
+/** Goal 28: assign_task's optional goal and size, as stored. */
+export type GoalSize = { goal: string | null; size: Tier | null };
+
+/** Shape checks of assign_task's goal and size (absent or null means none), else 400. */
+export function parseGoalSize(args: Record<string, unknown>): GoalSize {
+  const goal = args.goal ?? null;
+  if (goal !== null && (typeof goal !== "string" || !GOAL_ID.test(goal))) {
+    throw new RequestError(400, "goal must be 1 to 64 characters of A-Z, a-z, 0-9, '.', '_' or '-'");
+  }
+  const size = args.size ?? null;
+  if (size !== null && !isTier(size)) throw new RequestError(400, "size must be S, M or L");
+  return { goal: goal as string | null, size: size as Tier | null };
+}
+
 /** assign_task's optional tier, model and effort, as stored (req_model, req_effort). */
 export type TicketRequest = { tier: Tier | null; model: string | null; effort: string | null };
 

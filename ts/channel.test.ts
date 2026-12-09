@@ -167,7 +167,7 @@ describe("channel.py", () => {
       }
       const tools = Object.fromEntries(((await rpc("tools/list")).tools as Json[]).map(entry => [entry.name, entry]));
       // tier, model and effort, set_worker_model's enums and answer_question's schema are the same as /mcp's.
-      for (const field of ["tier", "model", "effort", "continue_of"]) { // g15: continue_of
+      for (const field of ["tier", "model", "effort", "continue_of", "depends_on", "goal", "size"]) { // g15: continue_of; g28: goal, size
         expect(tools.assign_task.inputSchema.properties[field]).toEqual(remote.assign_task.inputSchema.properties[field]);
       }
       for (const field of ["model", "effort"]) {
