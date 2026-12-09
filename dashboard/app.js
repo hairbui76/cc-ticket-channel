@@ -18,6 +18,8 @@ import { createTicketsAdminUI, isFinished, needsAck } from "./tickets-admin.js";
 import { createTiersUI } from "./tiers.js"; // g11 tiers
 import { createQuestionsUI } from "./questions.js"; // g12 questions
 
+import { goalRow, ticketEta } from "./eta.js";
+
 const $ = id => document.getElementById(id);
 /** Duration for the table: "—" when the ticket never started. */
 const duration = (from, to) => span(from, to) ?? "—";
@@ -46,7 +48,7 @@ const state = {
   /** GET /api/accounts: one row per account with its freshest usage. */
   accounts: [],
   recent: [],
-  tickets: { status: "", worker: "", q: "", items: [], next: null, selected: null, detail: null, drafts: {},
+  tickets: { status: "", goal: "", clockOffset: null, worker: "", q: "", items: [], next: null, selected: null, detail: null, drafts: {},
     reveal: false, returnTo: null },
   chat: { peer: null, threads: new Map(), unread: {}, peerTickets: [] },
   history: { kind: "", actor: "", ticket: "", items: [], next: null },
@@ -450,7 +452,9 @@ function openStream() {
 }
 
 const refreshOverviewSoon = debounce(() => loadOverview().catch(fail), 400);
-const refreshTicketsSoon = debounce(() => loadTickets(true).catch(fail), 400);
+const refreshTicketsSoon = debounce(() => {
+  if (state.view === "tickets" && !$("app").hidden) refreshTicketView().catch(fail);
+}, 400);
 const refreshSessionsSoon = debounce(() => loadSessions().then(renderCurrent).catch(fail), 400);
 const refreshModelConfigsSoon = debounce(loadModelConfigs, 300);
 
@@ -588,7 +592,7 @@ async function refreshAll() {
   homeUI.invalidate(); // g9 home
   await Promise.all([loadOverview(), loadSessions(), loadConversations(), loadRecent(), loadAccounts(), loadModelConfigs()]);
   const tasks = [];
-  if (state.view === "tickets") tasks.push(loadTickets(true));
+  if (state.view === "tickets") tasks.push(refreshTicketView());
   if (state.tickets.selected) tasks.push(loadDetail(state.tickets.selected));
   if (state.view === "history") tasks.push(loadHistory(true));
   if (state.view === "usage") tasks.push(loadTokens());
@@ -639,7 +643,7 @@ function route() {
     if (selected && selected !== state.tickets.selected) state.tickets.reveal = true;
     state.tickets.selected = selected;
     renderTicketFilters();
-    loadTickets(true).catch(fail);
+    refreshTicketView().catch(fail);
     if (state.tickets.selected) loadDetail(state.tickets.selected).catch(fail);
     else renderDetail();
   } else if (state.view === "chat") {
@@ -696,12 +700,12 @@ function renderOverview() {
   $("kpis").replaceChildren(...tiles.map(tile => h("button", {
     class: "kpi", type: "button", dataset: { tone: tile.status },
     "aria-label": `${tile.label}: ${tile.value}. View tickets.`,
-    onClick: () => { state.tickets.status = tile.status; state.tickets.worker = ""; state.tickets.q = ""; go("#tickets"); },
+    onClick: () => { state.tickets.status = tile.status; state.tickets.worker = ""; state.tickets.q = ""; state.tickets.goal = ""; go("#tickets"); },
   }, h("span", { class: "kpi-label", text: tile.label }), h("span", { class: "kpi-value", text: tile.value }),
   h("span", { class: "kpi-hint", text: "View tickets" }))));
 
   const questionsRow = questionsUI.attentionRow(data.open_questions, () => { // g12 questions: open questions sit on running tickets
-    state.tickets.status = "running"; state.tickets.worker = ""; state.tickets.q = ""; go("#tickets");
+    state.tickets.status = "running"; state.tickets.worker = ""; state.tickets.q = ""; state.tickets.goal = ""; go("#tickets");
   });
   $("attention").replaceChildren(...(questionsRow ? [questionsRow] : []), ...(data.attention.length ? data.attention.map(item => h("li", {},
     h("button", { class: "row-button", type: "button", onClick: () => go(`#tickets/${encodeURIComponent(item.ticket_id)}`) },
@@ -838,6 +842,7 @@ function fillWorkerSelects() {
 
 function renderTicketFilters() {
   renderChips();
+  renderGoalFilter();
   $("ticket-worker").value = state.tickets.worker;
   $("ticket-search").value = state.tickets.q;
 }
@@ -866,14 +871,74 @@ $("ticket-worker").addEventListener("change", event => { state.tickets.worker = 
 $("ticket-search").addEventListener("input", debounce(event => { state.tickets.q = event.target.value.trim(); loadTickets(true).catch(fail); }, 250));
 $("tickets-more").addEventListener("click", () => loadTickets(false).catch(fail));
 
+const goalStrip = $("goal-strip");
+const goalStorageKey = "tc-goals-collapsed";
+goalStrip.open = readSetting(goalStorageKey) !== "1";
+goalStrip.addEventListener("toggle", () => writeSetting(goalStorageKey, goalStrip.open ? "0" : "1"));
+
+function renderGoalFilter() {
+  const goal = state.tickets.goal;
+  const chip = $("goal-filter");
+  chip.hidden = !goal;
+  chip.textContent = goal ? `Goal: ${goal} ×` : "";
+  chip.setAttribute("aria-label", `Clear goal filter: ${goal}`);
+  for (const button of $("goal-list").querySelectorAll(".goal-button")) {
+    button.setAttribute("aria-pressed", String(button.dataset.goal === goal));
+  }
+}
+
+function setGoalFilter(goal) {
+  const t = state.tickets;
+  if (goal === t.goal) return;
+  t.goal = goal;
+  t.items = [];
+  t.next = null;
+  renderGoalFilter();
+  renderTickets();
+  loadTickets(true).catch(fail);
+}
+
+$("goal-filter").addEventListener("click", () => {
+  setGoalFilter("");
+  if (!goalStrip.hidden) $("goal-summary").focus();
+  else $("ticket-search").focus();
+});
+
+let goalRequest = 0;
+async function loadGoals() {
+  const request = ++goalRequest;
+  let goals;
+  try {
+    ({ goals } = await api("/api/goals"));
+  } catch (error) {
+    if (error.status === 404) return; // The Tickets list also works with pre-ETA brokers.
+    throw error;
+  }
+  if (request !== goalRequest) return;
+  const list = $("goal-list");
+  const focused = list.contains(document.activeElement) ? document.activeElement.dataset.goal : null;
+  list.replaceChildren(...goals.map(goal => goalRow(h, goal, state.tickets.goal, setGoalFilter)));
+  goalStrip.hidden = !goals.length;
+  if (focused) {
+    const replacement = [...list.querySelectorAll(".goal-button")].find(button => button.dataset.goal === focused);
+    (replacement ?? (goals.length ? $("goal-summary") : $("ticket-search"))).focus({ preventScroll: true });
+  }
+}
+
+function refreshTicketView() {
+  loadGoals().catch(fail);
+  return loadTickets(true);
+}
+
 let ticketRequest = 0;
 async function loadTickets(reset) {
   const t = state.tickets;
   const request = ++ticketRequest;
   // g12 questions: the open-question chips. The list never waits for them: drawn again when they arrive changed.
   questionsUI.loadOpen().then(changed => { if (changed) renderTickets(); }, () => {});
-  const data = await api(`/api/tickets${query({ status: t.status, worker: t.worker, q: t.q, limit: 50, before_seq: reset ? "" : t.next })}`);
+  const data = await api(`/api/tickets${query({ status: t.status, worker: t.worker, q: t.q, goal: t.goal, limit: 50, before_seq: reset ? "" : t.next })}`);
   if (request !== ticketRequest) return;
+  if (Number.isFinite(data.now)) t.clockOffset = data.now - performance.now();
   t.items = reset ? data.tickets : [...t.items, ...data.tickets];
   t.next = data.next_before_seq;
   renderTickets();
@@ -888,6 +953,7 @@ function resultCell(ticket) {
 
 function renderTickets() {
   const t = state.tickets;
+  const now = t.clockOffset == null ? Date.now() : performance.now() + t.clockOffset;
   $("ticket-rows").replaceChildren(...t.items.map(ticket => {
     const open = () => go(`#tickets/${encodeURIComponent(ticket.id)}`);
     return h("tr", { class: "selectable", "aria-selected": String(ticket.id === t.selected), onClick: open },
@@ -897,6 +963,7 @@ function renderTickets() {
         tiersUI.listBits(ticket), // g11 tiers: the tier chip and "model · effort"
         h("span", { class: "summary", title: firstLine(ticket.body), text: firstLine(ticket.body) }),
         waitingOn(ticket) ? h("span", { class: "waiting-on", text: waitingOn(ticket) }) : null, // g20 depends_on
+        ticketEta(h, ticket, now),
         // Shown only as a card on phones, where the worker, assigned and duration columns are hidden.
         h("span", { class: "ticket-meta narrow-only", text: cardMeta({ ...ticket, worker: name(ticket.worker) }, relative) })),
       h("td", { class: "cell-worker", text: name(ticket.worker) }),
@@ -2995,7 +3062,11 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 // Relative times ("seen 2 min ago") and the /mcp activity window age on every view.
-setInterval(() => { if (!$("app").hidden) renderCurrent(); }, 60000);
+setInterval(() => {
+  if ($("app").hidden) return;
+  renderCurrent();
+  if (state.view === "tickets") loadGoals().catch(fail);
+}, 60000);
 
 (async () => {
   await api("/api/info").then(info => setCoordinator(info?.coordinator)).catch(() => { /* Generic sign-in text is available without public info. */ });
