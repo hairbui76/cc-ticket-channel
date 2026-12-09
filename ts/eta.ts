@@ -1,5 +1,6 @@
 import type { Status } from "./db";
 import type { Kind, Tier } from "./model-tiers";
+import { goalOf } from "./ticket-model";
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
@@ -76,10 +77,6 @@ function time(at: string | null | undefined): number | null {
 
 function sizeOf(ticket: Pick<EtaTicket, "size" | "tier">): Tier {
   return ticket.size ?? ticket.tier ?? "M";
-}
-
-function goalOf(ticket: EtaTicket): string | null {
-  return ticket.goal ?? /^(g\d+)-/.exec(ticket.id)?.[1] ?? null;
 }
 
 function addSample<Key>(groups: Map<Key, number[]>, key: Key, ms: number): void {

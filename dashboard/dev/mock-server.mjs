@@ -321,7 +321,8 @@ addMessage(coordinatorId, "operator", "note", "Operator messaged docs-3 on docs-
 
 // ---------------------------------------------------------------- shapes
 
-const derivedGoal = t => /^(g\d+)-/.exec(t.id)?.[1] ?? null;
+// As ts/ticket-model.ts goalOf: the stored goal, else an ID's 'gNN' prefix (1 to 63 digits).
+const derivedGoal = t => /^(g\d{1,63})-/.exec(t.id)?.[1] ?? null;
 const goalOf = t => t.goal ?? derivedGoal(t);
 const OPEN_TICKET = new Set(["running", "queued", "blocked"]);
 const MOCK_ESTIMATES = { S: [1.4, 3], M: [7.3, 15.1], L: [14.1, 23.3] };
@@ -404,7 +405,9 @@ function listGoals(now) {
       first_created_at: iso(Math.min(...group.map(t => t.created_at ?? now))), finished_at: iso(finished_at),
     });
   }
-  return { now, goals: goals.sort((a, b) => Number(Boolean(a.finished_at)) - Number(Boolean(b.finished_at))) };
+  // As ts/eta-service.ts: oldest goal first, then by name.
+  goals.sort((a, b) => (a.first_created_at ?? "").localeCompare(b.first_created_at ?? "") || a.goal.localeCompare(b.goal));
+  return { now, goals };
 }
 
 const ticketView = (t, now = Date.now()) => ({ seq: t.seq, id: t.id, worker: t.worker, body: t.body, status: t.status, result: t.result,
@@ -417,7 +420,8 @@ const ticketView = (t, now = Date.now()) => ({ seq: t.seq, id: t.id, worker: t.w
   continue_note: t.continue_note ?? null,
   goal: goalOf(t), goal_derived: t.goal == null && derivedGoal(t) !== null, size: t.size ?? null,
   eta: ticketEstimate(t, now),
-  depends_on: (t.dependencies ?? []).map(id => ({ id, status: tickets.get(id)?.status ?? null })),
+  // As the broker (ts/core.ts withDependsOn): depends_on only on a ticket with dependencies.
+  ...(t.dependencies?.length ? { depends_on: t.dependencies.map(id => ({ id, status: tickets.get(id)?.status ?? "missing" })) } : {}),
 });
 
 // ---------------------------------------------------------------- file leases (as the broker, docs/leases.md)

@@ -61,7 +61,9 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.17.1 cho bản này).
+**Cập nhật.** Chạy `/plugin marketplace update cc-ticket-channel`, rồi cập nhật (hoặc gỡ và cài lại) `ticket-channel@cc-ticket-channel`, sau đó kết nối lại watcher bằng `/mcp` hoặc khởi động lại phiên. `/plugin` hiển thị phiên bản đã cài (0.18.0 cho bản này).
+
+**Thay đổi trong 0.18.0.** `assign_task` nhận thêm `goal` (1 đến 64 ký tự A-Z, a-z, 0-9, '.', '_', '-', ví dụ `g28`) và `size` (S, M hoặc L, kích thước dự kiến dùng cho ước lượng, độc lập với tier), đều tùy chọn; `get_task` và `list_tasks` hiển thị chúng. Tab Tickets của dashboard có dải theo từng goal (done/total, thời gian còn lại và 'done around HH:MM', số ticket thêm sau khi goal bắt đầu), thanh tiến độ và thời gian còn lại trên mỗi ticket đang chạy (overtime khi vượt p80), ước lượng cho ticket queued và blocked, và bộ lọc theo goal. Ước lượng lấy từ các ticket done trong 14 ngày gần nhất theo size và loại worker. Ticket không có goal vẫn được nhóm theo ID dạng `g28-1`; client cũ không gửi hai trường này vẫn hoạt động.
 
 **Thay đổi trong 0.17.0.** Tier và model theo từng ticket giờ áp dụng cho worker agy (Antigravity): bảng tier có hàng agy (S gemini-4-neon medium, M high, L xhigh), `assign_task` nhận model và effort agy tường minh từ danh sách cho phép (gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, claude-opus-5-5, claude-sonnet-5-5; xhigh chỉ cho gemini-4-*), và `set_worker_model` cho phép gemini-4-neon medium hoặc high và claude-sonnet-5-5 high trên worker agy.
 

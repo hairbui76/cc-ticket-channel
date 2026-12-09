@@ -61,7 +61,9 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.17.1 for this release).
+**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.18.0 for this release).
+
+**Changes in 0.18.0.** `assign_task` takes an optional `goal` (1 to 64 of A-Z, a-z, 0-9, '.', '_', '-', for example `g28`) and `size` (S, M or L, the expected size for estimates, independent of tier); `get_task` and `list_tasks` show them. The dashboard's Tickets tab shows a strip per goal (done/total, time left and 'done around HH:MM', tickets added after the goal started), a progress bar and time left on each running ticket (overtime past its p80), an estimate on queued and blocked tickets, and a goal filter. Estimates come from the last 14 days of done tickets per size and worker kind. Tickets without a goal still group by an ID like `g28-1`; old clients that send neither field keep working.
 
 **Changes in 0.17.0.** Tiers and per-ticket models now cover agy (Antigravity) workers: the tier mapping has an agy row (S gemini-4-neon medium, M high, L xhigh), `assign_task` takes an explicit agy model and effort from the allow-list (gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, claude-opus-5-5, claude-sonnet-5-5; xhigh only for gemini-4-*), and `set_worker_model` allows gemini-4-neon medium or high and claude-sonnet-5-5 high on an agy worker.
 

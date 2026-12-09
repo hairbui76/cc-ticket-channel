@@ -68,9 +68,11 @@ function expectTicket(ticket: Json) {
   // g11 tiers: tier, and the effective model, effort and model_source (set at claim; null before).
   // g15: continue_of, agent_session, continued and continue_note (null unless the ticket continues another).
   const keys = ["acked_at", "acknowledged", "agent_session", "body", "claimed_at", "continue_note", "continue_of", "continued", "created_at",
-    "depends_on", "effort", "eta", "finished_at", "goal", "goal_derived", "id", "model", "model_source", "paths",
+    "effort", "eta", "finished_at", "goal", "goal_derived", "id", "model", "model_source", "paths",
     "result", "seq", "size", "status", "tier", "tokens", "worker"];
-  expect(Object.keys(ticket).sort()).toEqual(("lease" in ticket ? [...keys, "lease"] : keys).sort());
+  // lease only in the detail; depends_on only on a ticket with dependencies (as the broker, ts/core.ts withDependsOn).
+  const optional = ["lease", "depends_on"].filter(key => key in ticket);
+  expect(Object.keys(ticket).sort()).toEqual([...keys, ...optional].sort());
   expect(ticket.paths === null || (Array.isArray(ticket.paths) && ticket.paths.every((p: unknown) => typeof p === "string"))).toBe(true);
   expect([0, 1]).toContain(ticket.acknowledged);
   for (const key of ["created_at", "claimed_at", "finished_at", "acked_at"]) expect(iso(ticket[key])).toBe(true);
