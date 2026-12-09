@@ -166,6 +166,9 @@ describe("migration 13", () => {
       for (const row of after.tickets) {
         expect([row.continue_of, row.agent_session, row.continued, row.continue_note]).toEqual([null, null, null, null]);
         delete row.continue_of; delete row.agent_session; delete row.continued; delete row.continue_note;
+        // Migration 18 (Goal 28) adds goal and size, NULL on old rows.
+        expect([row.goal, row.size]).toEqual([null, null]);
+        delete row.goal; delete row.size;
       }
       // Migration 17 (Goal 18) seeds the agy tier rows; the claude and codex rows are unchanged.
       expect(after.model_tiers.filter((r: any) => r.kind === "agy").map((r: any) => `${r.tier} ${r.model} ${r.effort}`).sort())

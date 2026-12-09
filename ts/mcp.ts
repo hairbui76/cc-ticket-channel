@@ -10,7 +10,7 @@ import { FILES_POLICY, SELF_REVIEW_POLICY, TEST_BUDGET_POLICY } from "./worker-p
 export type Coordinator = { coordinator: string; label: string };
 const DEFAULT: Coordinator = { coordinator: DEFAULT_COORDINATOR, label: DEFAULT_COORDINATOR };
 
-export const SERVER_VERSION = "0.17.1";
+export const SERVER_VERSION = "0.18.0";
 export const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
 const ID = { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$" };
@@ -38,6 +38,9 @@ const WORKER = { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" };
 const TIER = { enum: ["S", "M", "L"], description: "The ticket's size: S (docs, CSS, review), M (features and fixes) or "
   + "L (integration, concurrency, migrations, review fixes). It picks the worker's model and effort from the operator's tier mapping." };
 const MODEL = { type: "string", minLength: 1, maxLength: 100 };
+/** Goal 28: assign_task's goal and size (ts/ticket-model.ts parseGoalSize). */
+const GOAL = { type: "string", pattern: "^[A-Za-z0-9._-]{1,64}$", description: "The goal this ticket belongs to (1..64 of A-Z, a-z, 0-9, '.', '_', '-'), for example g28 or bds-gop: groups its progress and ETA on the dashboard." };
+const SIZE = { enum: ["S", "M", "L"], description: "The ticket's expected size for progress and ETA estimates: S, M or L (independent of tier, which picks the model)." };
 /** The efforts per worker kind (EFFORTS), as assign_task's effort description lists them. */
 export const EFFORT_VALUES = `Claude ${EFFORTS.claude.join(", ")}; Codex ${EFFORTS.codex.join(", ")}; `
   + `agy ${EFFORTS.agy.join(", ")} (xhigh only for gemini-4-*)`;
@@ -61,6 +64,7 @@ export const SET_WORKER_MODEL_HINT = "Prefer tiers; change a default only for a 
 /** Tiers and set_worker_model (the owner's contract), shared by the coordinator instructions of /mcp and channel.py. */
 export const TIER_POLICY = "Tag every assign_task with a tier: S or M by default, L only for integrations, concurrency, "
   + "migrations and review-fix rounds. Use an explicit model or effort only when the tier mapping does not fit the ticket. "
+  + "Always pass goal (the goal id, for example 'g28' or 'bds-gop') and size (S, M or L) when known: the dashboard's progress and ETA use them. "
   + "For set_worker_model, prefer tiers: change a worker's default model only for a sustained run of same-tier tickets, "
   + `and put it back afterwards. Only the allow-listed values work (${SETTABLE_VALUES}).`;
 /** Worker questions (ask_master; the accepted design text), shared by the coordinator instructions of /mcp and channel.py. */
@@ -137,7 +141,8 @@ const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker"
       + "concurrency, migrations and review-fix rounds). model and effort override the tier for this ticket only, on a Claude, "
       + `Codex or agy worker (agy: ${AGY_MODEL_VALUES}): checked against the worker's reported models, and the effort against its kind (${EFFORT_VALUES}).`,
     inputSchema: object({ id: ID, worker: WORKER, body: { ...TEXT, maxLength: 8000 }, force: { type: "boolean" }, paths: PATHS,
-      tier: TIER, model: TICKET_MODEL, effort: TICKET_EFFORT, continue_of: CONTINUE_OF, depends_on: DEPENDS_ON },
+      tier: TIER, model: TICKET_MODEL, effort: TICKET_EFFORT, continue_of: CONTINUE_OF, depends_on: DEPENDS_ON,
+      goal: GOAL, size: SIZE },
       ["id", "worker", "body"]) },
   ack_result: { roles: "coordinator", name: "ack_result",
     description: "Acknowledge a done or failed ticket after reporting its result. This also releases its file lease.",
@@ -195,7 +200,7 @@ const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker"
     inputSchema: object({ body: { ...TEXT, maxLength: 12000 }, ticket_id: ID }, ["body"]) },
   execute: { roles: "all", name: "execute",
     description: "Run synchronous JavaScript using ticket.call(operation, args) with this role's operations (for the "
-      + "coordinator: list_tasks, get_task, list_workers, assign_task with optional paths, tier and continue_of (and depends_on), ack_result, release_lease, "
+      + "coordinator: list_tasks, get_task, list_workers, assign_task with optional paths, tier and continue_of (and depends_on, goal and size), ack_result, release_lease, "
       + "reassign_task, cancel_task, set_worker_model, answer_question, message_ticket, ci_status and reply; for a worker: list_tasks, get_task, claim_task, finish_task, reply, set_session and ci_status). Up to 32 calls, committed together in one transaction. A refused call (4xx) throws an Error with status and message that the script may catch; only that call is undone. An uncaught error rolls back the batch.",
     inputSchema: object({ code: { type: "string", minLength: 1, maxLength: 8192 } }, ["code"]) },
 };

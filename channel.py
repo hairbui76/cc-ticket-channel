@@ -123,6 +123,7 @@ SET_WORKER_MODEL_HINT = "Prefer tiers; change a default only for a sustained sam
 TIER_POLICY = (
     "Tag every assign_task with a tier: S or M by default, L only for integrations, concurrency, "
     "migrations and review-fix rounds. Use an explicit model or effort only when the tier mapping does not fit the ticket. "
+    "Always pass goal (the goal id, for example 'g28' or 'bds-gop') and size (S, M or L) when known: the dashboard's progress and ETA use them. "
     "For set_worker_model, prefer tiers: change a worker's default model only for a sustained run of same-tier tickets, "
     f"and put it back afterwards. Only the allow-listed values work ({SETTABLE_VALUES})."
 )
@@ -237,7 +238,10 @@ tool("assign_task", "coordinator", "Assign one ticket. Reuse its ID when retryin
       "continue_of": {**ID, "description": "The ID of an earlier done or failed ticket this one continues. On the same "
                       "worker its agent session is resumed when possible; on another worker the new session gets that ticket's result."},
       "depends_on": {"type": "array", "minItems": 1, "maxItems": 20, "uniqueItems": True, "items": ID,
-                     "description": "Tickets created earlier (also earlier in the same execute batch) that must be done first (1..20 IDs). Until they are all done this ticket is blocked; a failed or cancelled one cancels it."}},
+                     "description": "Tickets created earlier (also earlier in the same execute batch) that must be done first (1..20 IDs). Until they are all done this ticket is blocked; a failed or cancelled one cancels it."},
+      "goal": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$",
+               "description": "The goal this ticket belongs to (1..64 of A-Z, a-z, 0-9, '.', '_', '-'), for example g28 or bds-gop: groups its progress and ETA on the dashboard."},
+      "size": {"enum": ["S", "M", "L"], "description": "The ticket's expected size for progress and ETA estimates: S, M or L (independent of tier, which picks the model)."}},
      ["id", "worker", "body"])
 tool("ack_result", "coordinator", "Acknowledge the result after recording it in the coordinator session. This also releases its file lease.",
      {"id": ID}, ["id"])

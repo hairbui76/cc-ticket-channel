@@ -1,6 +1,7 @@
 // PostgreSQL connection, in-code schema migrations and row shapes shared by the broker.
 import { SQL } from "bun";
 import { readFileSync } from "node:fs";
+import { goalOf } from "./ticket-model";
 
 export type Sql = SQL;
 /** A pooled connection or an open transaction (TransactionSQL extends SQL). */
@@ -425,6 +426,22 @@ INSERT INTO model_tiers(kind,tier,model,effort) VALUES
   ('agy','L','gemini-4-neon','xhigh');
 `,
   },
+  {
+    // Goal 28: progress and ETA per goal. goal names the goal a ticket belongs to (assign_task
+    // goal, e.g. 'g28' or 'bds-gop'); when NULL, goalOf (ts/ticket-model.ts) derives one from an ID
+    // like 'g28-1' for display only. size is the ticket's expected size for estimates (S, M or L),
+    // independent of tier (which picks the model). Additive and nullable: old rows keep NULL and a
+    // rolled-back broker never reads or writes these columns.
+    version: 18,
+    sql: `
+-- The checks are added NOT VALID, so no scan of tickets runs under the ALTER's ACCESS EXCLUSIVE
+-- lock (held until the migration commits). Both columns are new and NULL on every row, so the
+-- checks already hold for all of them; they are enforced on every INSERT and UPDATE from now on.
+ALTER TABLE tickets ADD COLUMN goal text, ADD COLUMN size text;
+ALTER TABLE tickets ADD CONSTRAINT tickets_goal_check CHECK (goal ~ '^[A-Za-z0-9._-]{1,64}$') NOT VALID;
+ALTER TABLE tickets ADD CONSTRAINT tickets_size_check CHECK (size IN ('S','M','L')) NOT VALID;
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */
@@ -504,6 +521,14 @@ export type Ticket = {
   continued: "resumed" | "fresh" | null;
   /** finish_task's note on the follow-up (for example why the resume failed), or null. */
   continue_note: string | null;
+  /**
+   * Goal 28 (migration 18): the ticket's goal, goalOf(): the stored one, else derived from an ID like
+   * 'g28-1' (goal_derived true, display only), else null.
+   */
+  goal: string | null;
+  goal_derived: boolean;
+  /** Goal 28: the ticket's expected size for estimates (S, M or L), or null. */
+  size: "S" | "M" | "L" | null;
 };
 export type Event = { id: number; at: string; kind: string; actor: string; ticket_id: string | null; data: unknown };
 export type Message = {
@@ -513,7 +538,7 @@ export type Message = {
 
 /** Ticket columns for SELECT and RETURNING; paths comes from the ticket's lease (migration 10). */
 export const TICKET_COLUMNS = "seq,id,worker,body,status,result,acknowledged,created_at,claimed_at,finished_at,acked_at,"
-  + "tier,model,effort,model_source,continue_of,agent_session,continued,continue_note,(SELECT l.paths FROM ticket_leases l WHERE l.ticket_id = tickets.id) AS paths";
+  + "tier,model,effort,model_source,continue_of,agent_session,continued,continue_note,goal,size,(SELECT l.paths FROM ticket_leases l WHERE l.ticket_id = tickets.id) AS paths";
 
 export function ticketRow(row: any): Ticket {
   return {
@@ -524,8 +549,19 @@ export function ticketRow(row: any): Ticket {
     tier: row.tier ?? null, model: row.model ?? null, effort: row.effort ?? null, model_source: row.model_source ?? null,
     continue_of: row.continue_of ?? null, agent_session: row.agent_session ?? null,
     continued: row.continued ?? null, continue_note: row.continue_note ?? null,
+    ...goalFields(row.id, row.goal ?? null), size: row.size ?? null,
   };
 }
+
+/** A ticket's goal and goal_derived from its stored goal (migration 18): see Ticket.goal. */
+export function goalFields(id: string, stored: string | null): { goal: string | null; goal_derived: boolean } {
+  const goal = goalOf({ id, goal: stored });
+  return { goal, goal_derived: stored === null && goal !== null };
+}
+
+/** The goal stored on a ticket (null when goal is derived or absent): the inverse of goalFields. */
+export const storedGoal = (ticket: Pick<Ticket, "goal" | "goal_derived">): string | null =>
+  ticket.goal_derived ? null : ticket.goal;
 
 export function eventRow(row: any): Event {
   return { id: Number(row.id), at: iso(row.at)!, kind: row.kind, actor: row.actor,

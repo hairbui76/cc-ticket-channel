@@ -16,6 +16,8 @@ import { parseStatsQuery, tokenStats, withTokens } from "./tokens";
 import { activeLeases, errorBody, leaseOf, leasesHeld, queueDepths } from "./leases";
 import { PublicWriteGate, PublicWriteLimited } from "./oauth";
 import { questionRow } from "./questions";
+import { EtaService, GOAL_SQL } from "./eta-service";
+import { GOAL_ID } from "./ticket-model";
 
 const COOKIE = "tc_session";
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
@@ -107,6 +109,8 @@ export type DashboardOptions = {
   telegram?: TelegramService;
   /** The admission gate of the public writes (sign-in), shared with OAuth (ts/oauth.ts). */
   gate?: PublicWriteGate;
+  /** Goal 28: progress and ETA (ts/eta-service.ts); one is made on the broker's database by default. */
+  eta?: EtaService;
 };
 
 export class Dashboard {
@@ -120,6 +124,7 @@ export class Dashboard {
   private readonly configuredLabel: string | undefined;
   private readonly telegram: TelegramService | undefined;
   private readonly gate: PublicWriteGate;
+  private etaService: EtaService | undefined;
 
   constructor(private broker: Broker, private limiter: SignInLimiter, private secure: boolean,
               root = join(import.meta.dir, "..", "dashboard"), options: DashboardOptions = {}) {
@@ -129,9 +134,15 @@ export class Dashboard {
     this.configuredLabel = options.coordinatorLabel;
     this.telegram = options.telegram;
     this.gate = options.gate ?? new PublicWriteGate();
+    this.etaService = options.eta;
+    // A finished ticket changes the history: the next estimate recomputes the statistics (post-commit).
+    // (Some tests construct the dashboard around a stub broker without one.)
+    if (typeof broker?.onFinished === "function") broker.onFinished(() => this.etaService?.invalidate());
   }
 
   private get sql() { return this.broker.sql; }
+  /** Goal 28: progress and ETA, made on first use unless given (DashboardOptions.eta). */
+  private get eta() { return this.etaService ??= new EtaService(this.broker.sql); }
 
   /**
    * Handle /api/* and /dashboard*, or return undefined for other paths. ip is the client's address
@@ -273,6 +284,8 @@ export class Dashboard {
     // The write queue's full stats (labels, the running job's caller): signed in only.
     if (path === "/api/write-queue" && get) return this.broker.queue.stats();
     if (path === "/api/tickets" && get) return this.tickets(params);
+    // Goal 28: active goals and goals finished in the last 6 hours, with progress and ETA.
+    if (path === "/api/goals" && get) return this.eta.goals();
     if (path === "/api/tickets" && post) {
       const body = await this.json(request);
       return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "assign_task",
@@ -280,8 +293,9 @@ export class Dashboard {
           ...(body.paths === undefined ? {} : { paths: body.paths }),
           // Goal 15: the earlier ticket this one continues, checked by assign_task (400 malformed, self or unknown; 409 not finished).
           ...(body.continue_of === undefined ? {} : { continue_of: body.continue_of }),
-          // Model tiers: optional tier ('S'|'M'|'L'), model and effort, as assign_task takes them.
-          ...Object.fromEntries((["tier", "model", "effort"] as const).filter(key => body[key] !== undefined).map(key => [key, body[key]])) },
+          // Model tiers: optional tier ('S'|'M'|'L'), model and effort, as assign_task takes them;
+          // Goal 28: optional goal and size, passed through as well (assign_task checks them, 400).
+          ...Object.fromEntries((["tier", "model", "effort", "goal", "size"] as const).filter(key => body[key] !== undefined).map(key => [key, body[key]])) },
         "operator"),
         "assign_task", "operator");
     }
@@ -487,13 +501,30 @@ export class Dashboard {
       const pattern = "%" + text.replace(/[\\%_]/g, ch => "\\" + ch) + "%";
       q.where.push(`(id ILIKE ${q.p(pattern)} OR body ILIKE ${q.p(pattern)})`);
     }
+    // Goal 28: a goal's tickets, by stored goal or the ID's derived 'gNN' prefix (goalOf).
+    const goal = params.get("goal");
+    if (goal) {
+      if (!GOAL_ID.test(goal)) throw new RequestError(400, "Invalid goal");
+      q.where.push(`${GOAL_SQL}=${q.p(goal)}`);
+    }
     const before = intParam(params, "before_seq", null);
     if (before !== null) q.where.push(`seq < ${q.p(before)}`);
     const rows = await this.sql.unsafe(
       `SELECT ${TICKET_COLUMNS},${DEPENDS_ON_COLUMN} FROM tickets ${whereSql(q)} ORDER BY seq DESC LIMIT ${q.p(limit + 1)}`, q.params);
     // Goal 20: a ticket with dependencies carries depends_on (each one's ID and status).
-    const tickets = await withTokens<Ticket>(this.sql, rows.slice(0, limit).map((row: any) => withDependsOn(ticketRow(row), row.depends_on)));
-    return { tickets, next_before_seq: rows.length > limit ? tickets[tickets.length - 1].seq : null };
+    const listed = await withTokens<Ticket>(this.sql, rows.slice(0, limit).map((row: any) => withDependsOn(ticketRow(row), row.depends_on)));
+    // Goal 28: eta for queued, blocked and running tickets (null otherwise), as of now (server ms).
+    const { now, etas } = await this.estimates(listed);
+    const tickets = listed.map((ticket, i) => ({ ...ticket, eta: etas[i] }));
+    return { tickets, next_before_seq: rows.length > limit ? tickets[tickets.length - 1].seq : null, now };
+  }
+
+  /** Goal 28: the ETA is advisory: when its statistics cannot be read, the tickets go out with eta null. */
+  private estimates(tickets: Ticket[]) {
+    return this.eta.estimates(tickets).catch(error => {
+      console.error(`eta: ${String(error)}`);
+      return { now: Date.now(), etas: tickets.map(() => null) };
+    });
   }
 
   private async ticket(id: string) {
@@ -503,7 +534,8 @@ export class Dashboard {
     const events = await this.sql`SELECT * FROM events WHERE ticket_id=${id} ORDER BY id LIMIT 2000`;
     const messages = await this.sql`SELECT * FROM messages WHERE ticket_id=${id} ORDER BY id LIMIT 2000`;
     const [ticket] = await withTokens(this.sql, [withDependsOn(ticketRow(row), row.depends_on)]);
-    return { ticket: { ...ticket, lease: await leaseOf(this.sql, id) }, events: events.map(eventRow), messages: messages.map(messageRow) };
+    const { now, etas: [eta] } = await this.estimates([ticket]);
+    return { ticket: { ...ticket, eta, lease: await leaseOf(this.sql, id) }, events: events.map(eventRow), messages: messages.map(messageRow), now };
   }
 
   /**
