@@ -513,9 +513,17 @@ export class Dashboard {
     // Goal 20: a ticket with dependencies carries depends_on (each one's ID and status).
     const listed = await withTokens<Ticket>(this.sql, rows.slice(0, limit).map((row: any) => withDependsOn(ticketRow(row), row.depends_on)));
     // Goal 28: eta for queued, blocked and running tickets (null otherwise), as of now (server ms).
-    const { now, etas } = await this.eta.estimates(listed);
+    const { now, etas } = await this.estimates(listed);
     const tickets = listed.map((ticket, i) => ({ ...ticket, eta: etas[i] }));
     return { tickets, next_before_seq: rows.length > limit ? tickets[tickets.length - 1].seq : null, now };
+  }
+
+  /** Goal 28: the ETA is advisory: when its statistics cannot be read, the tickets go out with eta null. */
+  private estimates(tickets: Ticket[]) {
+    return this.eta.estimates(tickets).catch(error => {
+      console.error(`eta: ${String(error)}`);
+      return { now: Date.now(), etas: tickets.map(() => null) };
+    });
   }
 
   private async ticket(id: string) {
@@ -525,7 +533,7 @@ export class Dashboard {
     const events = await this.sql`SELECT * FROM events WHERE ticket_id=${id} ORDER BY id LIMIT 2000`;
     const messages = await this.sql`SELECT * FROM messages WHERE ticket_id=${id} ORDER BY id LIMIT 2000`;
     const [ticket] = await withTokens(this.sql, [withDependsOn(ticketRow(row), row.depends_on)]);
-    const { now, etas: [eta] } = await this.eta.estimates([ticket]);
+    const { now, etas: [eta] } = await this.estimates([ticket]);
     return { ticket: { ...ticket, eta, lease: await leaseOf(this.sql, id) }, events: events.map(eventRow), messages: messages.map(messageRow), now };
   }
 

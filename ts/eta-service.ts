@@ -13,10 +13,17 @@ import { tierKind } from "./ticket-model";
 
 /** History statistics are recomputed at most this often (and after a finish). */
 export const STATS_TTL_MS = 60_000;
+/** GET /api/goals answers from one computation for this long (concurrent requests share it). */
+export const GOALS_TTL_MS = 2_000;
 /** A finished goal stays on /api/goals this long after its last ticket ended. */
 export const FINISHED_GOAL_MS = 6 * 60 * 60 * 1000;
-/** The SQL twin of ticket-model.ts goalOf: the stored goal, else the 'gNN' prefix of the ID. */
-export const GOAL_SQL = "coalesce(goal, substring(id from '^(g[0-9]{1,63})-'))";
+/**
+ * The SQL twin of ticket-model.ts goalOf: the stored goal, else the ID's prefix before its first '-'
+ * when that is 'g' and 1 to 63 ASCII digits (/^(g\d{1,63})-/). No regex: a per-row regex made a
+ * 2000-row scan take ~25 ms.
+ */
+export const GOAL_SQL = "coalesce(goal, CASE WHEN id LIKE 'g%-%' AND length(split_part(id, '-', 1)) BETWEEN 2 AND 64"
+  + " AND ltrim(substr(split_part(id, '-', 1), 2), '0123456789') = '' THEN split_part(id, '-', 1) END)";
 
 const OPEN = "('queued','blocked','running')";
 const ETA_COLUMNS = "seq,id,worker,status,tier,size,goal,created_at,claimed_at,finished_at,"
@@ -42,6 +49,7 @@ export class EtaService {
   private generation = 0;
   /** Each worker's last known kind: a worker that is offline now keeps the kind of its last pin. */
   private lastKinds = new Map<string, Kind>();
+  private goalsCache: { at: number; value: Promise<{ now: number; goals: GoalRow[] }> } | null = null;
   /** Test hook: counts history queries. */
   historyQueries = 0;
 
@@ -52,6 +60,7 @@ export class EtaService {
     this.generation++;
     this.snapshot = null;
     this.loading = null;
+    this.goalsCache = null;
   }
 
   private async current(): Promise<Snapshot> {
@@ -96,7 +105,16 @@ export class EtaService {
   }
 
   /** GET /api/goals: goals with open tickets, and goals whose last ticket ended in the last 6 hours. */
-  async goals(): Promise<{ now: number; goals: GoalRow[] }> {
+  goals(): Promise<{ now: number; goals: GoalRow[] }> {
+    const now = this.clock();
+    if (this.goalsCache && now - this.goalsCache.at < GOALS_TTL_MS) return this.goalsCache.value;
+    const cache = { at: now, value: this.computeGoals() };
+    this.goalsCache = cache;
+    cache.value.catch(() => { if (this.goalsCache === cache) this.goalsCache = null; });
+    return cache.value;
+  }
+
+  private async computeGoals(): Promise<{ now: number; goals: GoalRow[] }> {
     const { stats, kinds } = await this.current();
     const now = this.clock();
     const since = new Date(now - FINISHED_GOAL_MS);
