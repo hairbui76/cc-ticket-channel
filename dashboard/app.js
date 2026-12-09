@@ -926,8 +926,7 @@ async function loadGoals() {
 }
 
 function refreshTicketView() {
-  loadGoals().catch(fail);
-  return loadTickets(true);
+  return Promise.all([loadGoals().catch(fail), loadTickets(true)]);
 }
 
 let ticketRequest = 0;

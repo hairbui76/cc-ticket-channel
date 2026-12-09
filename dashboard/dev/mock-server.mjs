@@ -267,16 +267,17 @@ addEvent("session_released", "worker2-codex", null, { actor: "worker2-codex", se
 actors.B.current = "dashboard-ui";
 actors.C.current = "ssl-renew";
 
-// B runs the dashboard goal first, then takes the staging smoke check after C's renewal.
+// B runs the dashboard goal first, then takes the staging smoke check.
 Object.assign(tickets.get("dashboard-ui"), { goal: "dashboard", size: "L" });
 Object.assign(tickets.get("docs-ops"), { goal: "dashboard", size: "S" });
+Object.assign(tickets.get("docs-api-2"), { goal: "dashboard", size: "M" });
 Object.assign(tickets.get("ssl-renew"), { goal: "staging", size: "L" });
 Object.assign(tickets.get("ingress-notes"), { goal: "staging", size: "M" });
 Object.assign(tickets.get("pg-migrate"), { goal: "postgres" });
-Object.assign(fixture("g28-review", "review-4", "Review the ETA display and filtering", "queued", { created: 15 }),
-  { size: "M" });
-Object.assign(fixture("staging-smoke", "B", "Run the staging smoke check after certificate renewal", "blocked", { created: 2 }),
-  { goal: "staging", size: "M", dependencies: ["ssl-renew"] });
+Object.assign(fixture("g28-review", "review-4", "Review the ETA display and filtering", "blocked", { created: 15 }),
+  { size: "M", dependencies: ["dashboard-ui"] });
+Object.assign(fixture("staging-smoke", "B", "Run the staging smoke check", "queued", { created: 2 }),
+  { goal: "staging", size: "M" });
 
 // g12 questions: ask_master questions (ts/questions.ts), as the broker stores them (ticket_questions).
 // B's open question on dashboard-ui carries markup, which the dashboard must show as text.
@@ -338,21 +339,38 @@ function ticketEstimate(t, now) {
   return { ...estimate, elapsed_ms, left_ms, ...(overtime_ms ? { overtime_ms } : {}) };
 }
 
-// The mock's only dependency is a running fixture. Schedule all workers together so
-// a ticket in one goal can delay a ticket in another goal on the same worker.
+// Share worker availability across all goals in each percentile scenario.
 function mockFinishTimes(all, now, percentile) {
   const workerFree = new Map();
   const end = new Map();
-  for (const status of ["running", "queued", "blocked"]) {
-    for (const t of all.filter(t => t.status === status).sort((a, b) => a.seq - b.seq)) {
-      const depEnd = Math.max(now, ...(t.dependencies ?? []).map(id => end.get(id) ?? now));
-      const startAt = status === "running" ? now : Math.max(workerFree.get(t.worker) ?? now, depEnd);
-      const estimate = ticketEstimate(t, now);
-      const duration = estimate.left_ms?.[percentile] ?? [estimate.p50_ms, estimate.p80_ms][percentile];
-      const finish = startAt + duration;
-      workerFree.set(t.worker, finish);
-      end.set(t.id, finish);
+  const open = all.filter(t => OPEN_TICKET.has(t.status)).sort((a, b) => a.seq - b.seq);
+  const openIds = new Set(open.map(t => t.id));
+  const waiting = new Set();
+  function schedule(ticket, startAt) {
+    const estimate = ticketEstimate(ticket, now);
+    const duration = (estimate.left_ms ?? [estimate.p50_ms, estimate.p80_ms])[percentile];
+    const finish = startAt + duration;
+    workerFree.set(ticket.worker, Math.max(workerFree.get(ticket.worker) ?? now, finish));
+    end.set(ticket.id, finish);
+  }
+  for (const ticket of open) {
+    if (ticket.status === "running") schedule(ticket, now);
+    else waiting.add(ticket);
+  }
+  while (waiting.size) {
+    let next;
+    let startAt = Infinity;
+    for (const ticket of waiting) {
+      const deps = (ticket.dependencies ?? []).filter(id => openIds.has(id));
+      const ready = Math.max(workerFree.get(ticket.worker) ?? now, ...deps.map(id => end.get(id) ?? Infinity));
+      if (ready < startAt) {
+        next = ticket;
+        startAt = ready;
+      }
     }
+    if (!next) break;
+    schedule(next, startAt);
+    waiting.delete(next);
   }
   return end;
 }
@@ -379,9 +397,10 @@ function listGoals(now) {
     const weight = rows => rows.reduce((sum, t) => sum + estimateOf(t)[0], 0);
     const totalWeight = weight(estimated);
     const [p50, p80] = ends.map(end => Math.max(now, ...open.map(t => end.get(t.id))) - now);
+    const eta_ms = Number.isFinite(p50) && Number.isFinite(p80) ? { p50, p80: Math.max(p50, p80) } : { p50: null, p80: null };
     goals.push({ goal, total: group.length, ...counts,
-      added_late: group.filter(t => t.created_at > firstClaim).length,
-      eta_ms: { p50, p80 }, progress: totalWeight ? weight(group.filter(t => t.status === "done")) / totalWeight : 0,
+      added_late: group.filter(t => t.created_at > firstClaim).map(t => t.id),
+      eta_ms, progress: totalWeight ? weight(group.filter(t => t.status === "done")) / totalWeight : 0,
       first_created_at: iso(Math.min(...group.map(t => t.created_at ?? now))), finished_at: iso(finished_at),
     });
   }
