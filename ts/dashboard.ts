@@ -124,7 +124,7 @@ export class Dashboard {
   private readonly configuredLabel: string | undefined;
   private readonly telegram: TelegramService | undefined;
   private readonly gate: PublicWriteGate;
-  private readonly eta: EtaService;
+  private etaService: EtaService | undefined;
 
   constructor(private broker: Broker, private limiter: SignInLimiter, private secure: boolean,
               root = join(import.meta.dir, "..", "dashboard"), options: DashboardOptions = {}) {
@@ -134,14 +134,17 @@ export class Dashboard {
     this.configuredLabel = options.coordinatorLabel;
     this.telegram = options.telegram;
     this.gate = options.gate ?? new PublicWriteGate();
-    this.eta = options.eta ?? new EtaService(broker.sql);
+    this.etaService = options.eta;
     // A finished ticket changes the history: the next estimate recomputes the statistics (post-commit).
-    broker.subscribe((kind, data) => {
-      if (kind === "event" && (data as { kind?: unknown } | null)?.kind === "finished") this.eta.invalidate();
+    // (Some tests construct the dashboard around a stub broker without a stream.)
+    if (typeof broker?.subscribe === "function") broker.subscribe((kind, data) => {
+      if (kind === "event" && (data as { kind?: unknown } | null)?.kind === "finished") this.etaService?.invalidate();
     });
   }
 
   private get sql() { return this.broker.sql; }
+  /** Goal 28: progress and ETA, made on first use unless given (DashboardOptions.eta). */
+  private get eta() { return this.etaService ??= new EtaService(this.broker.sql); }
 
   /**
    * Handle /api/* and /dashboard*, or return undefined for other paths. ip is the client's address

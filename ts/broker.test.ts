@@ -773,7 +773,7 @@ describe("dashboard API", () => {
     await api("GET", "/api/tickets/nope-404", undefined, 404);
     const detail = await api("GET", "/api/tickets/dash-1");
     expect(Object.keys(detail.ticket).sort()).toEqual(["acked_at", "acknowledged", "agent_session", "body", "claimed_at", "continue_note",
-      "continue_of", "continued", "created_at", "effort", "finished_at", "goal", "goal_derived", "id", "lease", "model", "model_source", "paths",
+      "continue_of", "continued", "created_at", "effort", "eta", "finished_at", "goal", "goal_derived", "id", "lease", "model", "model_source", "paths",
       "result", "seq", "size", "status", "tier", "tokens", "worker"]);
     expect(detail.ticket.tokens).toBeNull();
     expect(detail.events.map((e: any) => e.kind)).toEqual(["assigned", "claimed", "finished", "acked"]);
