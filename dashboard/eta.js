@@ -1,6 +1,5 @@
 // Render the broker's estimates using the server clock and native progress bars.
 const MINUTE = 60_000;
-const clockFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 const dateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
 const yearDateFormat = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric" });
 
@@ -8,6 +7,12 @@ function range(low, high) {
   const from = Math.max(0, Math.ceil(low / MINUTE));
   const to = Math.max(from, Math.ceil(high / MINUTE));
   return `${from === to ? to : `${from}–${to}`} min`;
+}
+
+function localClock(date) {
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  return `${hours}:${minutes}`;
 }
 
 function finishClock(now, low, high, overtime = false) {
@@ -20,8 +25,8 @@ function finishClock(now, low, high, overtime = false) {
     return `${format.format(date)}, `;
   };
   const sameDay = from.toDateString() === to.toDateString();
-  const start = overtime ? "now" : clockFormat.format(from);
-  const end = clockFormat.format(to);
+  const start = overtime ? "now" : localClock(from);
+  const end = localClock(to);
   const clocks = sameDay
     ? `${datePrefix(from)}${start}${start === end ? "" : `–${end}`}`
     : `${datePrefix(from)}${start}–${datePrefix(to)}${end}`;

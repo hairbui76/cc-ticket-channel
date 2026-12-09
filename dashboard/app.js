@@ -956,6 +956,7 @@ function renderTickets() {
   const now = t.clockOffset == null ? Date.now() : performance.now() + t.clockOffset;
   const rows = $("ticket-rows");
   const focusedClock = document.activeElement?.closest(".ticket-clock");
+  const focusedTicket = focusedClock?.closest("tr").querySelector(".ticket-link").dataset.ticket;
   const expandedClocks = new Set([...rows.querySelectorAll(".ticket-clock[open]")].map(clock => clock.id));
   rows.replaceChildren(...t.items.map(ticket => {
     const open = () => go(`#tickets/${encodeURIComponent(ticket.id)}`);
@@ -981,8 +982,13 @@ function renderTickets() {
   }));
   if (focusedClock) {
     const replacement = $(focusedClock.id);
-    replacement?.querySelector("summary").focus({ preventScroll: true });
-    if (replacement) replacement.open = expandedClocks.has(replacement.id);
+    if (replacement) {
+      replacement.querySelector("summary").focus({ preventScroll: true });
+      replacement.open = expandedClocks.has(replacement.id);
+    } else {
+      const link = [...rows.querySelectorAll(".ticket-link")].find(button => button.dataset.ticket === focusedTicket);
+      (link ?? $("ticket-search")).focus({ preventScroll: true });
+    }
   }
   $("tickets-empty").hidden = t.items.length > 0;
   $("tickets-more").hidden = !t.next;
