@@ -69,6 +69,8 @@ test("keeps the running bar at one during overtime and extends the end range", (
   expect(runningProgress(estimate!)).toBe(1);
   expect(simulate([running], new Map(), emptyStats(), kindOf, NOW).get(running.id))
     .toEqual({ p50: NOW, p80: NOW + 60_000 });
+  const large = ticket("large", { size: "L", status: "running", claimed_at: at(-24 * MINUTE) });
+  expect(ticketEstimate(large, emptyStats(), kindOf, NOW)?.left_ms).toEqual([0, 211_500]);
 });
 
 test("subtracts elapsed time up to the p80 boundary", () => {
@@ -95,7 +97,7 @@ test("serializes a running ticket and queued tickets in claim order", () => {
 
 test("waits for a cross-worker dependency chain and allows a ready ticket to run first", () => {
   const tickets = [
-    ticket("blocked", { status: "blocked", depends_on: ["root", "done"] }),
+    ticket("blocked", { status: "blocked", depends_on: ["root", "done", "missing"] }),
     ticket("ready", { seq: 2 }),
     ticket("root", { seq: 3, worker: "two", size: "M" }),
     ticket("last", { seq: 4, worker: "two", status: "blocked", depends_on: ["blocked"] }),
@@ -104,6 +106,21 @@ test("waits for a cross-worker dependency chain and allows a ready ticket to run
   expect(ends.get("ready")).toEqual({ p50: NOW + 84_000, p80: NOW + 180_000 });
   expect(ends.get("blocked")).toEqual({ p50: NOW + 522_000, p80: NOW + 1_086_000 });
   expect(ends.get("last")).toEqual({ p50: NOW + 606_000, p80: NOW + 1_266_000 });
+});
+
+test("keeps reported ends ordered when the simulations claim tickets in different orders", () => {
+  const tickets = [
+    ticket("g1-blocked", { seq: 1, status: "blocked", depends_on: ["root"] }),
+    ticket("ready", { seq: 2, size: "L" }),
+    ticket("run", { seq: 3, size: "L", status: "running", claimed_at: at(-780_000) }),
+    ticket("root", { seq: 4, worker: "two" }),
+  ];
+  const ends = simulate(tickets, new Map(), emptyStats(), kindOf, NOW);
+  // The ready ticket runs first in the p50 pass and second in the p80 pass.
+  expect(ends.get("ready")).toEqual({ p50: NOW + 912_000, p80: NOW + 2_196_000 });
+  expect(ends.get("g1-blocked")).toEqual({ p50: NOW + 996_000, p80: NOW + 996_000 });
+  expect(goalRows(tickets, new Map(), emptyStats(), kindOf, NOW)[0].eta_ms)
+    .toEqual({ p50: 996_000, p80: 996_000 });
 });
 
 test("shares one worker queue across goals and includes work without a goal", () => {
