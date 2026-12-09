@@ -773,8 +773,8 @@ describe("dashboard API", () => {
     await api("GET", "/api/tickets/nope-404", undefined, 404);
     const detail = await api("GET", "/api/tickets/dash-1");
     expect(Object.keys(detail.ticket).sort()).toEqual(["acked_at", "acknowledged", "agent_session", "body", "claimed_at", "continue_note",
-      "continue_of", "continued", "created_at", "effort", "finished_at", "id", "lease", "model", "model_source", "paths", "result", "seq",
-      "status", "tier", "tokens", "worker"]);
+      "continue_of", "continued", "created_at", "effort", "finished_at", "goal", "goal_derived", "id", "lease", "model", "model_source", "paths",
+      "result", "seq", "size", "status", "tier", "tokens", "worker"]);
     expect(detail.ticket.tokens).toBeNull();
     expect(detail.events.map((e: any) => e.kind)).toEqual(["assigned", "claimed", "finished", "acked"]);
     expect(Object.keys(detail.events[0]).sort()).toEqual(["actor", "at", "data", "id", "kind", "ticket_id"]);
@@ -2017,7 +2017,8 @@ describe("reassign_task and cancel_task (Goal 10)", () => {
     while (true) { try { got.push(await w.next(400)); } catch { return got; } }
   };
   const TICKET_KEYS = ["acked_at", "acknowledged", "agent_session", "body", "claimed_at", "continue_note", "continue_of", "continued",
-    "created_at", "effort", "finished_at", "id", "model", "model_source", "paths", "result", "seq", "status", "tier", "worker"];
+    "created_at", "effort", "finished_at", "goal", "goal_derived", "id", "model", "model_source", "paths", "result", "seq", "size", "status",
+    "tier", "worker"];
   beforeAll(async () => {
     await sql`UPDATE tickets SET status='failed', result='cleared', finished_at=now(), acknowledged=true, acked_at=now()
       WHERE status IN ('queued','running')`;

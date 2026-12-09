@@ -30,8 +30,8 @@ const AGY_LIST = Object.entries(AGY_MODELS).map(([model, efforts]) => `${model} 
 
 /** Goal 28: a goal ID (migration 18's CHECK): 1 to 64 of [A-Za-z0-9._-]. */
 export const GOAL_ID = /^[A-Za-z0-9._-]{1,64}$/;
-/** Goal 28: the goal prefix of a ticket ID such as 'g28-1' (goalOf's fallback, display only). */
-const DERIVED_GOAL = /^(g\d+)-/;
+/** Goal 28: the goal prefix of a ticket ID such as 'g28-1' (goalOf's fallback, display only; at most 64 characters, a valid goal). */
+const DERIVED_GOAL = /^(g\d{1,63})-/;
 
 /**
  * Goal 28: a ticket's goal for display and grouping: its stored goal, else the 'gNN' prefix of its
