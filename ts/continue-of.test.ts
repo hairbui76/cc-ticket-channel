@@ -93,8 +93,9 @@ describe("migration 14", () => {
       expect((await db`SELECT max(version) AS v FROM schema_migrations`)[0].v).toBe(Math.max(...migrations.map(m => m.version)));
       const after = await db`SELECT * FROM tickets ORDER BY id`;
       for (const [i, row] of after.entries()) {
-        const { continue_of, agent_session, continued, continue_note, ...rest } = row;
-        expect([continue_of, agent_session, continued, continue_note]).toEqual([null, null, null, null]);
+        // Migration 18 (Goal 28) adds goal and size, NULL on old rows as well.
+        const { continue_of, agent_session, continued, continue_note, goal, size, ...rest } = row;
+        expect([continue_of, agent_session, continued, continue_note, goal, size]).toEqual([null, null, null, null, null, null]);
         expect(rest).toEqual({ ...before[i] });
       }
       // Idempotent: a second start applies nothing and changes nothing.
