@@ -1,0 +1,107 @@
+.goal-strip {
+  min-width: 0;
+  padding: 0 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.goal-strip summary {
+  padding-block: 8px;
+  color: var(--ink);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.goal-list { list-style: none; margin: 0 0 6px; padding: 0; }
+.goal-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(60px, 14%);
+  gap: 0 12px;
+  align-items: center;
+  padding: 2px 6px;
+  border-top: 1px solid var(--line);
+}
+.goal-row.finished { color: var(--ink-2); }
+.goal-row.finished .eta-progress { --eta-fill: var(--ink-2); }
+.goal-button {
+  min-width: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  padding: 6px 4px;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.goal-button:hover, .goal-button[aria-pressed="true"] { background: var(--accent-soft); }
+.goal-line {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  overflow-wrap: anywhere;
+  font-size: 0.88rem;
+}
+.goal-line > * { min-width: 0; }
+.goal-estimate { color: var(--ink-2); }
+.goal-new {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-radius: 4px;
+  padding-inline: 5px;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+.goal-filter { max-width: 100%; overflow-wrap: anywhere; text-align: start; }
+
+.ticket-eta {
+  display: grid;
+  gap: 4px;
+  width: min(100%, 10rem);
+  margin-top: 4px;
+  color: var(--ink-2);
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+}
+.ticket-eta.overtime { color: var(--warn); --eta-fill: var(--warn); }
+
+.eta-progress {
+  appearance: none;
+  display: block;
+  border: 0;
+  border-radius: 4px;
+  width: 100%;
+  height: 4px;
+  overflow: hidden;
+  background: var(--line-strong);
+  color: var(--eta-fill, var(--accent));
+}
+.eta-progress::-webkit-progress-bar { background: var(--line-strong); }
+.eta-progress::-webkit-progress-value { background: currentColor; }
+.eta-progress::-moz-progress-bar { background: currentColor; }
+
+@media (max-width: 640px) {
+  .goal-row { grid-template-columns: minmax(0, 1fr); padding-bottom: 7px; }
+  .goal-row .eta-progress { width: min(100%, 10rem); margin-inline-start: 4px; }
+}
+@media (forced-colors: active) {
+  .eta-progress { appearance: auto; }
+}
+
+.ticket-clock { min-width: 0; }
+.ticket-clock summary {
+  width: fit-content;
+  max-width: 100%;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.ticket-clock-text {
+  margin: 3px 0 0;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}

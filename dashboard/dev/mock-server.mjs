@@ -267,6 +267,18 @@ addEvent("session_released", "worker2-codex", null, { actor: "worker2-codex", se
 actors.B.current = "dashboard-ui";
 actors.C.current = "ssl-renew";
 
+// B runs the dashboard goal first, then takes the staging smoke check.
+Object.assign(tickets.get("dashboard-ui"), { goal: "dashboard", size: "L" });
+Object.assign(tickets.get("docs-ops"), { goal: "dashboard", size: "S" });
+Object.assign(tickets.get("docs-api-2"), { goal: "dashboard", size: "M" });
+Object.assign(tickets.get("ssl-renew"), { goal: "staging", size: "L" });
+Object.assign(tickets.get("ingress-notes"), { goal: "staging", size: "M" });
+Object.assign(tickets.get("pg-migrate"), { goal: "postgres" });
+Object.assign(fixture("g28-review", "review-4", "Review the ETA display and filtering", "blocked", { created: 15 }),
+  { size: "M", dependencies: ["dashboard-ui"] });
+Object.assign(fixture("staging-smoke", "B", "Run the staging smoke check", "queued", { created: 2 }),
+  { goal: "staging", size: "M" });
+
 // g12 questions: ask_master questions (ts/questions.ts), as the broker stores them (ticket_questions).
 // B's open question on dashboard-ui carries markup, which the dashboard must show as text.
 const questions = [];
@@ -309,14 +321,104 @@ addMessage(coordinatorId, "operator", "note", "Operator messaged docs-3 on docs-
 
 // ---------------------------------------------------------------- shapes
 
-const ticketView = t => ({ seq: t.seq, id: t.id, worker: t.worker, body: t.body, status: t.status, result: t.result,
+const derivedGoal = t => /^(g\d+)-/.exec(t.id)?.[1] ?? null;
+const goalOf = t => t.goal ?? derivedGoal(t);
+const OPEN_TICKET = new Set(["running", "queued", "blocked"]);
+const MOCK_ESTIMATES = { S: [1.4, 3], M: [7.3, 15.1], L: [14.1, 23.3] };
+const estimateOf = t => MOCK_ESTIMATES[t.size ?? t.tier ?? "M"].map(minutes => Math.round(minutes * MINUTE));
+
+function ticketEstimate(t, now) {
+  if (!OPEN_TICKET.has(t.status)) return null;
+  const [p50_ms, p80_ms] = estimateOf(t);
+  const estimate = { p50_ms, p80_ms, basis: "default", n: 0 };
+  if (t.status !== "running" || t.claimed_at == null) return estimate;
+  const elapsed_ms = Math.max(0, now - t.claimed_at);
+  const overtime_ms = Math.max(0, elapsed_ms - p80_ms);
+  const left_ms = overtime_ms > 0 ? [0, Math.max(MINUTE, 0.25 * p50_ms)]
+    : [Math.max(0, p50_ms - elapsed_ms), Math.max(0, p80_ms - elapsed_ms)];
+  return { ...estimate, elapsed_ms, left_ms, ...(overtime_ms ? { overtime_ms } : {}) };
+}
+
+// Share worker availability across all goals in each percentile scenario.
+function mockFinishTimes(all, now, percentile) {
+  const workerFree = new Map();
+  const end = new Map();
+  const open = all.filter(t => OPEN_TICKET.has(t.status)).sort((a, b) => a.seq - b.seq);
+  const openIds = new Set(open.map(t => t.id));
+  const waiting = new Set();
+  function schedule(ticket, startAt) {
+    const estimate = ticketEstimate(ticket, now);
+    const duration = (estimate.left_ms ?? [estimate.p50_ms, estimate.p80_ms])[percentile];
+    const finish = startAt + duration;
+    workerFree.set(ticket.worker, Math.max(workerFree.get(ticket.worker) ?? now, finish));
+    end.set(ticket.id, finish);
+  }
+  for (const ticket of open) {
+    if (ticket.status === "running") schedule(ticket, now);
+    else waiting.add(ticket);
+  }
+  while (waiting.size) {
+    let next;
+    let startAt = Infinity;
+    for (const ticket of waiting) {
+      const deps = (ticket.dependencies ?? []).filter(id => openIds.has(id));
+      const ready = Math.max(workerFree.get(ticket.worker) ?? now, ...deps.map(id => end.get(id) ?? Infinity));
+      if (ready < startAt) {
+        next = ticket;
+        startAt = ready;
+      }
+    }
+    if (!next) break;
+    schedule(next, startAt);
+    waiting.delete(next);
+  }
+  return end;
+}
+
+function listGoals(now) {
+  const all = [...tickets.values()];
+  const ends = [mockFinishTimes(all, now, 0), mockFinishTimes(all, now, 1)];
+  const groups = new Map();
+  for (const t of all) {
+    const goal = goalOf(t);
+    if (!goal) continue;
+    if (!groups.has(goal)) groups.set(goal, []);
+    groups.get(goal).push(t);
+  }
+  const goals = [];
+  for (const [goal, group] of groups) {
+    const counts = Object.fromEntries(["done", "failed", "cancelled", ...OPEN_TICKET].map(status =>
+      [status, group.filter(t => t.status === status).length]));
+    const open = group.filter(t => OPEN_TICKET.has(t.status));
+    const finished_at = open.length ? null : Math.max(...group.map(t => t.finished_at ?? 0));
+    if (finished_at !== null && finished_at < now - 6 * HOUR) continue;
+    const firstClaim = Math.min(...group.map(t => t.claimed_at ?? Infinity));
+    const estimated = group.filter(t => t.status !== "cancelled");
+    const weight = rows => rows.reduce((sum, t) => sum + estimateOf(t)[0], 0);
+    const totalWeight = weight(estimated);
+    const [p50, p80] = ends.map(end => Math.max(now, ...open.map(t => end.get(t.id))) - now);
+    const eta_ms = Number.isFinite(p50) && Number.isFinite(p80) ? { p50, p80: Math.max(p50, p80) } : { p50: null, p80: null };
+    goals.push({ goal, total: group.length, ...counts,
+      added_late: group.filter(t => t.created_at > firstClaim).map(t => t.id),
+      eta_ms, progress: totalWeight ? weight(group.filter(t => t.status === "done")) / totalWeight : 0,
+      first_created_at: iso(Math.min(...group.map(t => t.created_at ?? now))), finished_at: iso(finished_at),
+    });
+  }
+  return { now, goals: goals.sort((a, b) => Number(Boolean(a.finished_at)) - Number(Boolean(b.finished_at))) };
+}
+
+const ticketView = (t, now = Date.now()) => ({ seq: t.seq, id: t.id, worker: t.worker, body: t.body, status: t.status, result: t.result,
   acknowledged: t.acknowledged, created_at: iso(t.created_at), claimed_at: iso(t.claimed_at),
   finished_at: iso(t.finished_at), acked_at: iso(t.acked_at), tokens: ticketTokens(t.id), paths: t.lease?.paths ?? null,
   // g11 tiers: the tier, and the effective model, effort and their source (set at claim; null before).
   tier: t.tier ?? null, model: t.model ?? null, effort: t.effort ?? null, model_source: t.model_source ?? null,
   // g15 continue_of: the ticket it continues, the agent session, and how the follow-up continued (null otherwise).
   continue_of: t.continue_of ?? null, agent_session: t.agent_session ?? null, continued: t.continued ?? null,
-  continue_note: t.continue_note ?? null });
+  continue_note: t.continue_note ?? null,
+  goal: goalOf(t), goal_derived: t.goal == null && derivedGoal(t) !== null, size: t.size ?? null,
+  eta: ticketEstimate(t, now),
+  depends_on: (t.dependencies ?? []).map(id => ({ id, status: tickets.get(id)?.status ?? null })),
+});
 
 // ---------------------------------------------------------------- file leases (as the broker, docs/leases.md)
 
@@ -523,14 +625,16 @@ function claim(ticket) {
   }, 8000).unref();
 }
 
-function assign({ id, worker, body, force, paths, tier, model, effort }) {
+function assign({ id, worker, body, force, paths, tier, model, effort, goal = null, size = null }) {
   if (typeof id !== "string" || !ID.test(id)) throw new HttpError(400, "Expected a ticket ID of letters, digits, dot, underscore or dash");
   if (typeof worker !== "string" || !workerIds.includes(worker)) throw new HttpError(400, "Unknown worker");
   if (typeof body !== "string" || !body.trim() || body.length > 8000) throw new HttpError(400, "Expected a body of 1 to 8000 characters");
+  if (goal !== null && (typeof goal !== "string" || !/^[A-Za-z0-9._-]{1,64}$/.test(goal))) throw new HttpError(400, "Invalid goal");
+  if (size !== null && !["S", "M", "L"].includes(size)) throw new HttpError(400, "Invalid size");
   const requested = tierRequest(worker, { tier, model, effort }); // g11 tiers
   const existing = tickets.get(id);
   if (existing) {
-    if (existing.worker === worker && existing.body === body) return existing;
+    if (existing.worker === worker && existing.body === body && (existing.goal ?? null) === goal && (existing.size ?? null) === size) return existing;
     throw new HttpError(409, "Ticket ID already used for another assignment");
   }
   const status = availability(worker);
@@ -549,7 +653,7 @@ function assign({ id, worker, body, force, paths, tier, model, effort }) {
       : "split the ticket by files, or use a wip branch and a merge ticket";
     throw new HttpError(409, `paths leased by ${holder} (${conflicts[0].ticket})`, { conflicts, suggestion });
   }
-  const ticket = { seq: ++seq, id, worker, body, status: "queued", result: null, acknowledged: 0,
+  const ticket = { seq: ++seq, id, worker, body, goal, size, status: "queued", result: null, acknowledged: 0,
     created_at: Date.now(), claimed_at: null, finished_at: null, acked_at: null,
     lease: wanted ? { paths: wanted, created_at: Date.now(), released_at: null, released_by: null, reason: null } : null,
     ...requested }; // g11 tiers
@@ -858,18 +962,21 @@ function overview() {
 }
 
 function listTickets(query) {
+  const now = Date.now();
+  const goal = query.get("goal");
   const status = query.get("status") || "";
-  if (status && !["queued", "running", "done", "failed", "cancelled", "awaiting_ack"].includes(status)) throw new HttpError(400, "Unknown status"); // g10 admin: cancelled
+  if (status && !["queued", "blocked", "running", "done", "failed", "cancelled", "awaiting_ack"].includes(status)) throw new HttpError(400, "Unknown status"); // g10 admin: cancelled
   const worker = query.get("worker") || "";
   const q = (query.get("q") || "").toLowerCase();
   const before = cursorOf(query, "before_seq");
   const items = [...tickets.values()].filter(t => t.seq < before
+    && (!goal || goalOf(t) === goal)
     && (!status || (status === "awaiting_ack" ? ["done", "failed"].includes(t.status) && !t.acknowledged : t.status === status))
     && (!worker || t.worker === worker)
     && (!q || t.id.toLowerCase().includes(q) || t.body.toLowerCase().includes(q)))
     .sort((a, b) => b.seq - a.seq);
   const { slice, next } = page(items, limitOf(query), "seq");
-  return { tickets: slice.map(ticketView), next_before_seq: next };
+  return { now, tickets: slice.map(t => ticketView(t, now)), next_before_seq: next };
 }
 
 function listEvents(query) {
@@ -1522,6 +1629,7 @@ async function api(request, response, url) {
   if (path === "/api/token-prices" && method === "GET") return send(response, 200, tokenPriceView());
   if (path === "/api/token-prices" && method === "PUT") return send(response, 200, saveMockTokenPrices(await readJson(request)));
   if (path === "/api/overview" && method === "GET") return send(response, 200, overview());
+  if (path === "/api/goals" && method === "GET") return send(response, 200, listGoals(Date.now()));
   if (path === "/api/tickets" && method === "GET") return send(response, 200, listTickets(query));
   if (path === "/api/tickets" && method === "POST") return send(response, 200, ticketView(assign(await readJson(request))));
   let match = path.match(/^\/api\/tickets\/([^/]+)$/);

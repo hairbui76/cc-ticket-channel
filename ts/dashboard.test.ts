@@ -68,7 +68,8 @@ function expectTicket(ticket: Json) {
   // g11 tiers: tier, and the effective model, effort and model_source (set at claim; null before).
   // g15: continue_of, agent_session, continued and continue_note (null unless the ticket continues another).
   const keys = ["acked_at", "acknowledged", "agent_session", "body", "claimed_at", "continue_note", "continue_of", "continued", "created_at",
-    "effort", "finished_at", "id", "model", "model_source", "paths", "result", "seq", "status", "tier", "tokens", "worker"];
+    "depends_on", "effort", "eta", "finished_at", "goal", "goal_derived", "id", "model", "model_source", "paths",
+    "result", "seq", "size", "status", "tier", "tokens", "worker"];
   expect(Object.keys(ticket).sort()).toEqual(("lease" in ticket ? [...keys, "lease"] : keys).sort());
   expect(ticket.paths === null || (Array.isArray(ticket.paths) && ticket.paths.every((p: unknown) => typeof p === "string"))).toBe(true);
   expect([0, 1]).toContain(ticket.acknowledged);
@@ -120,9 +121,9 @@ describe("static UI", () => {
 
   test("index.html loads its assets from the same origin", async () => {
     const assets = [...index.matchAll(/(?:src|href)="([^"#][^"]*)"/g)].map(match => match[1]).filter(ref => ref !== "https://t.me/BotFather");
-    expect([...new Set(assets)].sort()).toEqual(["app.css", "app.js", "apple-touch-icon.png", "favicon-32.png", "favicon.svg", "home.css", "leases.css",
+    expect([...new Set(assets)].sort()).toEqual(["app.css", "app.js", "apple-touch-icon.png", "eta.css", "favicon-32.png", "favicon.svg", "home.css", "leases.css",
       "manifest.webmanifest", "questions.css", "theme.js", "tickets-admin.css", "tiers.css"]); // g12 questions: questions.css
-    const types: Record<string, string> = { "app.css": "text/css", "app.js": "text/javascript", "favicon.svg": "image/svg+xml",
+    const types: Record<string, string> = { "app.css": "text/css", "app.js": "text/javascript", "eta.css": "text/css", "favicon.svg": "image/svg+xml",
       "leases.css": "text/css", "theme.js": "text/javascript", "home.css": "text/css", "favicon-32.png": "image/png",
       "apple-touch-icon.png": "image/png", "manifest.webmanifest": "application/manifest+json", "tickets-admin.css": "text/css",
       "tiers.css": "text/css", "questions.css": "text/css" }; // g11 tiers, g12 questions
@@ -133,7 +134,7 @@ describe("static UI", () => {
     }
     // Modules app.js imports are served from the same origin too.
     const imports = [...app.matchAll(/^import [^;]* from "\.\/([^"]+)";/gm)].map(match => match[1]);
-    expect(imports).toEqual(["logic.js", "leases.js", "home.js", "tickets-admin.js", "tiers.js", "questions.js"]); // g11 tiers, g12 questions
+    expect(imports).toEqual(["logic.js", "leases.js", "home.js", "tickets-admin.js", "tiers.js", "questions.js", "eta.js"]); // g11 tiers, g12 questions
     for (const module of imports) {
       const response = await call(`/dashboard/${module}`, { auth: false });
       expect(response.status).toBe(200);
@@ -1275,7 +1276,7 @@ describe("static UI", () => {
 
   test("the UI only calls endpoints covered by these tests", () => {
     const paths = new Set([...app.matchAll(/[`"](\/api\/[a-z/-]*)/g)].map(match => match[1].replace(/\/$/, "")));
-    expect([...paths].sort()).toEqual(["/api/accounts", "/api/actors", "/api/ci", "/api/conversations", "/api/events", "/api/info", "/api/me", "/api/messages", "/api/model-config",
+    expect([...paths].sort()).toEqual(["/api/accounts", "/api/actors", "/api/ci", "/api/conversations", "/api/events", "/api/goals", "/api/info", "/api/me", "/api/messages", "/api/model-config",
       "/api/notifications", "/api/notifications/log", "/api/notifications/pairing", "/api/notifications/recipients",
       "/api/notifications/settings", "/api/notifications/test", "/api/notifications/token", "/api/overview", "/api/session", "/api/sessions", "/api/stream", "/api/tickets", "/api/token-prices", "/api/tokens", "/api/usage/refresh", "/api/workers"]);
   });
@@ -1423,6 +1424,7 @@ describe("API", () => {
 
   test("GET /api/tickets filters and pages newest first", async () => {
     const all = await call("/api/tickets?limit=5");
+    expect(typeof all.data.now).toBe("number");
     expect(all.data.tickets).toHaveLength(5);
     all.data.tickets.forEach(expectTicket);
     const seqs = all.data.tickets.map((t: Json) => t.seq);

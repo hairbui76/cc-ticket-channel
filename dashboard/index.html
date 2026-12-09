@@ -17,6 +17,7 @@
   <link rel="stylesheet" href="tickets-admin.css"><!-- g10 admin -->
   <link rel="stylesheet" href="tiers.css"><!-- g11 tiers -->
   <link rel="stylesheet" href="questions.css"><!-- g12 questions -->
+  <link rel="stylesheet" href="eta.css">
   <script src="theme.js"></script>
   <script type="module" src="app.js"></script>
 </head>
@@ -156,8 +157,13 @@
 
       <section id="view-tickets" class="view" aria-labelledby="h-tickets" hidden>
         <h2 id="h-tickets" class="sr-only">Tickets</h2>
+        <details id="goal-strip" class="goal-strip" hidden>
+          <summary id="goal-summary">Goals</summary>
+          <ul id="goal-list" class="goal-list"></ul>
+        </details>
         <div class="filters">
           <div id="status-chips" class="chips" role="group" aria-label="Status"></div>
+          <button id="goal-filter" class="chip goal-filter" type="button" hidden></button>
           <div class="filter-fields">
             <label class="mobile-only mobile-ticket-status"><span class="sr-only">Status</span><select id="ticket-status-mobile"></select></label>
             <label class="field-inline"><span>Worker</span><select id="ticket-worker"><option value="">All workers</option></select></label>
