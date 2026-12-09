@@ -1147,6 +1147,65 @@ migration** (the schema stays at 17), **no plugin change** (it stays at 0.17.1) 
    `bun install --frozen-lockfile`, restart the broker and every restarted adapter unit while idle.
    The schema stays at 17 and the plugin at 0.17.1; nothing else to undo.
 
+## Goal 28 deploy order
+
+Goal 28 (dash-eta) adds progress and ETA per goal. Production runs `a5b6713` (Goal 24) before it, with
+the schema at 17 and the plugin at 0.17.1. It brings **migration 18** (`tickets.goal`, `tickets.size`,
+two `NOT VALID` checks), **plugin 0.18.0** (`channel.py`: `assign_task` takes `goal` and `size`, and the
+coordinator guidance asks for them), the broker's ETA service (`ts/eta.ts`, `ts/eta-service.ts`),
+`GET /api/goals`, `GET /api/tickets?goal=` with `eta` and `now`, and the Tickets tab's goal strip, row
+bars and goal filter (`dashboard/eta.js`, `eta.css`). No unit, launcher, `deploy/ci/`, `scripts/` or
+`requirements.txt` change.
+
+1. **Back up the database:** `pg_dump -Fc` of the broker database, before anything else.
+2. **Stop the broker** (`systemctl --user stop` of the broker unit, or the tmux broker). Adapters and
+   watchers reconnect on their own when it is back.
+3. **Deploy the new code:** check out the head of `wip/g28-final` in the production checkout that
+   serves the broker, then `bun install --frozen-lockfile` (the lockfile is unchanged).
+4. **Start the broker.** Migration 18 runs at start-up in the migration transaction: two
+   `ADD COLUMN` (nullable, no default: no table rewrite) and two `ADD CONSTRAINT ... NOT VALID` (no scan of
+   `tickets`). It holds the `tickets` ACCESS EXCLUSIVE lock only for that short transaction; on a staging
+   copy the whole start took ~0.2 s. Every existing row keeps `goal` and `size` NULL; a ticket with an ID
+   like `g27-3` still shows under goal `g27` (derived for display, `goal_derived: true`).
+5. **Adapters: no restart.** `ticket-claude-worker@<actor>`, `ticket-codex@<actor>` and
+   `ticket-gemini@<actor>` import none of the changed modules (`ts/core.ts`, `ts/db.ts`, `ts/mcp.ts`,
+   `ts/ticket-model.ts`, `ts/dashboard.ts`, `ts/eta*.ts`), and workers never send `goal` or `size`: the
+   running adapters keep working. Staging `~/ctc-runtime` on every VM at the same commit is optional
+   (keep them in step for the next deploy).
+6. **Plugin 0.18.0** on every machine with a Claude Code watcher (`channel.py` changed): run
+   `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again)
+   `ticket-channel@cc-ticket-channel`; `/plugin` shows 0.18.0. Then reconnect
+   `plugin:ticket-channel:watcher` with `/mcp` (or restart the session) in the **master** session and
+   in every other Claude session that uses the channel, so they see `goal` and `size` on `assign_task`.
+   The broker's own `/mcp` endpoint (Code Mode coordinators) is part of the broker: after step 4 its
+   `initialize` reports `0.18.0`; such a client reconnects to refresh its tool list. Until a session
+   reconnects it assigns without goal and size, which still works (see the post-check).
+7. **Post-check.**
+   - Dashboard, Tickets tab: the **Goals** strip lists goals with open tickets (and goals finished in
+     the last 6 hours) with `done/total tickets`, `about N–M min left, done around HH:MM` and
+     `+N new tickets`; running rows show `About N–M min left` and a bar (`Overtime +N min` past the p80);
+     queued and blocked rows show `~N–M min`; tapping a goal filters the list and shows the
+     `Goal: <id> ×` chip. `GET /api/goals` answers in a few ms (staging: ~5 ms, ~15 ms with 3,000 extra
+     done tickets).
+   - `assign_task` with `goal` and `size` via Code Mode (`execute`), for example
+     `{ id: "g28-post-1", worker: ..., body: ..., tier: "S", goal: "g28-post", size: "S" }`: `get_task`
+     shows `goal: "g28-post"`, `goal_derived: false`, `size: "S"`, and the strip lists `g28-post`.
+   - An old client without goal or size (a session not yet reconnected, or `assign_task` without the two
+     fields) still assigns: `get_task` shows `goal: null` (or the derived `gNN`) and `size: null`.
+   - `psql`: `SELECT max(version) FROM schema_migrations` is 18, and
+     `SELECT conname, convalidated FROM pg_constraint WHERE conname LIKE 'tickets_%_check'` lists
+     `tickets_goal_check` and `tickets_size_check` with `convalidated = f`.
+8. **Rollback.**
+   - **Code only (normal case):** restore the production checkout to `a5b6713`, `bun install
+     --frozen-lockfile`, restart the broker. The previous code runs on schema 18: its migration runner
+     skips the unknown version, it never reads or writes `goal`/`size` (the columns stay NULL on its new
+     tickets, which the `NOT VALID` checks accept), and the dashboard simply has no strip. Plugin
+     sessions on 0.18.0 that pass `goal`/`size` against the old broker get them ignored; put the plugin
+     back to 0.17.1 at the next convenient moment. Leave the columns in place; a later roll-forward uses
+     them again.
+   - **Data:** only if the data itself must go back, restore the step 1 `pg_dump -Fc` (it loses every
+     ticket and event since the backup).
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every

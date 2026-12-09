@@ -63,6 +63,11 @@ export class EtaService {
     this.goalsCache = null;
   }
 
+  /** A ticket changed (assigned, claimed, cancelled, ...): the next GET /api/goals recomputes its rows. */
+  dropGoals(): void {
+    this.goalsCache = null;
+  }
+
   private async current(): Promise<Snapshot> {
     const now = this.clock();
     if (this.snapshot && now - this.snapshot.at < STATS_TTL_MS) return this.snapshot;

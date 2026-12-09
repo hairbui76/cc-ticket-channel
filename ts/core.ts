@@ -606,6 +606,7 @@ export class Broker {
   private listeners = new Set<StreamListener>();
   /** Goal 28: called after a commit that finished a ticket (the dashboard's ETA cache), apart from the SSE listeners. */
   private finishHooks = new Set<() => void>();
+  private ticketEventHooks = new Set<() => void>();
   /** Presence writes per actor run one after another, so online and offline rows keep their order. */
   private presenceChains = new Map<string, Promise<void>>();
   /** Per actor with a pending presence chain, since when it has been pending (performance.now()). */
@@ -822,6 +823,12 @@ export class Broker {
     return () => { this.finishHooks.delete(hook); };
   }
 
+  /** Goal 28: run hook after each committed event about a ticket (assigned, claimed, cancelled, ...); returns its removal. */
+  onTicketEvent(hook: () => void) {
+    this.ticketEventHooks.add(hook);
+    return () => { this.ticketEventHooks.delete(hook); };
+  }
+
   subscribe(listener: StreamListener) {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
@@ -849,6 +856,11 @@ export class Broker {
           this.stream("event", push.event);
           if (push.event.kind === "finished") {
             for (const hook of this.finishHooks) {
+              try { hook(); } catch { /* a cache hook never stops the fan-out */ }
+            }
+          }
+          if (push.event.ticket_id !== null) {
+            for (const hook of this.ticketEventHooks) {
               try { hook(); } catch { /* a cache hook never stops the fan-out */ }
             }
           }

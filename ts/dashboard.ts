@@ -138,6 +138,8 @@ export class Dashboard {
     // A finished ticket changes the history: the next estimate recomputes the statistics (post-commit).
     // (Some tests construct the dashboard around a stub broker without one.)
     if (typeof broker?.onFinished === "function") broker.onFinished(() => this.etaService?.invalidate());
+    // Any other ticket change (assign, claim, cancel, release) changes the goal rows: drop GET /api/goals' short cache.
+    if (typeof broker?.onTicketEvent === "function") broker.onTicketEvent(() => this.etaService?.dropGoals());
   }
 
   private get sql() { return this.broker.sql; }
@@ -285,7 +287,13 @@ export class Dashboard {
     if (path === "/api/write-queue" && get) return this.broker.queue.stats();
     if (path === "/api/tickets" && get) return this.tickets(params);
     // Goal 28: active goals and goals finished in the last 6 hours, with progress and ETA.
-    if (path === "/api/goals" && get) return this.eta.goals();
+    // Advisory like the tickets' eta: when it cannot be computed the strip is hidden (no goals), not an error.
+    if (path === "/api/goals" && get) {
+      return this.eta.goals().catch(error => {
+        console.error(`eta goals: ${String(error)}`);
+        return { now: Date.now(), goals: [] };
+      });
+    }
     if (path === "/api/tickets" && post) {
       const body = await this.json(request);
       return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "assign_task",
