@@ -604,6 +604,8 @@ export class Broker {
   readonly connected = new Map<string, ServerWebSocket<Watcher> | null>();
   private presence = new Map<string, Presence>();
   private listeners = new Set<StreamListener>();
+  /** Goal 28: called after a commit that finished a ticket (the dashboard's ETA cache), apart from the SSE listeners. */
+  private finishHooks = new Set<() => void>();
   /** Presence writes per actor run one after another, so online and offline rows keep their order. */
   private presenceChains = new Map<string, Promise<void>>();
   /** Per actor with a pending presence chain, since when it has been pending (performance.now()). */
@@ -814,6 +816,12 @@ export class Broker {
     return event;
   }
 
+  /** Goal 28: run hook after each committed ticket finish; returns its removal. */
+  onFinished(hook: () => void) {
+    this.finishHooks.add(hook);
+    return () => { this.finishHooks.delete(hook); };
+  }
+
   subscribe(listener: StreamListener) {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
@@ -839,6 +847,11 @@ export class Broker {
           if (watcher) this.live(watcher, { type: "event", event, ticketKey: `${event.id}:${event.kind}` });
         } else if (push.type === "event") {
           this.stream("event", push.event);
+          if (push.event.kind === "finished") {
+            for (const hook of this.finishHooks) {
+              try { hook(); } catch { /* a cache hook never stops the fan-out */ }
+            }
+          }
         } else if (push.type === "message") {
           const watcher = this.connected.get(push.message.peer);
           let recording: Promise<void> | undefined;

@@ -136,10 +136,8 @@ export class Dashboard {
     this.gate = options.gate ?? new PublicWriteGate();
     this.etaService = options.eta;
     // A finished ticket changes the history: the next estimate recomputes the statistics (post-commit).
-    // (Some tests construct the dashboard around a stub broker without a stream.)
-    if (typeof broker?.subscribe === "function") broker.subscribe((kind, data) => {
-      if (kind === "event" && (data as { kind?: unknown } | null)?.kind === "finished") this.etaService?.invalidate();
-    });
+    // (Some tests construct the dashboard around a stub broker without one.)
+    if (typeof broker?.onFinished === "function") broker.onFinished(() => this.etaService?.invalidate());
   }
 
   private get sql() { return this.broker.sql; }
