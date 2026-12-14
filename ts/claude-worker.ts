@@ -417,7 +417,8 @@ function config(): Options | undefined {
   const ttl = Number(env.TICKET_CLAUDE_QUOTA_TTL_MINUTES ?? DEFAULT_QUOTA_TTL_MINUTES);
   if (!Number.isFinite(ttl) || ttl <= 0 || ttl > 7 * 1440) throw new Error("TICKET_CLAUDE_QUOTA_TTL_MINUTES must be 1..10080 minutes");
   // token-diet td-1: the context size at which a session compacts (settings.json autoCompactWindow); empty or unset: 150000.
-  const compactWindow = Number(env.TICKET_CLAUDE_AUTOCOMPACT_WINDOW || DEFAULT_AUTOCOMPACT_WINDOW);
+  const compactRaw = env.TICKET_CLAUDE_AUTOCOMPACT_WINDOW || String(DEFAULT_AUTOCOMPACT_WINDOW);
+  const compactWindow = /^\d{1,7}$/.test(compactRaw) ? Number(compactRaw) : Number.NaN;
   if (!Number.isInteger(compactWindow) || compactWindow < MIN_AUTOCOMPACT_WINDOW || compactWindow > MAX_AUTOCOMPACT_WINDOW) {
     throw new Error(`TICKET_CLAUDE_AUTOCOMPACT_WINDOW must be an integer of ${MIN_AUTOCOMPACT_WINDOW}..${MAX_AUTOCOMPACT_WINDOW} tokens`);
   }

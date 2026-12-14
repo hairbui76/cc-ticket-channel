@@ -483,7 +483,7 @@ while :; do sleep 1; done
       expect(entry.oauth).toBe(true);
     }
     const settings = JSON.parse(readFileSync(join(dir, "state", "claude-worker-home", "settings.json"), "utf8"));
-    expect(Object.keys(settings)).toEqual(["attribution"]);
+    expect(settings).toEqual({ attribution: { commit: "", pr: "" }, autoCompactWindow: 150000 });
     expect(JSON.stringify(settings)).not.toMatch(/enabledPlugins|hooks|statusLine|ticket-channel/);
     expect(existsSync(join(dir, "state", "claude-worker-home", ".credentials.json"))).toBe(false);
     const ws = broker.connections[0].headers;
