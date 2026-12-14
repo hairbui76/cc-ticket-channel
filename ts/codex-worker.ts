@@ -39,6 +39,7 @@ import { CONTAINMENT_USAGE, containmentEnabled, containmentOptions, containmentW
   EXIT_SANDBOX_UNAVAILABLE, preflightContainment, type ContainmentSwitch } from "./session-pidns";
 import { TokenQueue } from "./token-queue";
 import { sanitizeResultText } from "./result-text";
+import { TicketFilesSync } from "./ticket-files-sync";
 
 type Credential = {
   renewable: boolean;
@@ -293,7 +294,7 @@ function contextLengthError(message: string, info?: unknown) {
 }
 
 /** A claimed ticket. Steers wait in `steers` until its turn starts; `stop` skips or interrupts it. */
-type Job = { sessionRecord?: Promise<void>; continuation?: ContinuationReport; id: string; stop: boolean; started: boolean; steers: string[]; stopRequest: AbortController; ended?: SessionEnd };
+type Job = { files?: TicketFilesSync; sessionRecord?: Promise<void>; continuation?: ContinuationReport; id: string; stop: boolean; started: boolean; steers: string[]; stopRequest: AbortController; ended?: SessionEnd };
 type SessionEnd = "reset" | "pinned";
 
 /** The broker closes the WebSocket with this code when the operator resets the worker's session pin. */
@@ -470,6 +471,26 @@ class Worker {
     };
   }
 
+  private async brokerRequest(path: string, init: RequestInit & { signal: AbortSignal; headers?: Record<string, string> }) {
+    init.signal.throwIfAborted();
+    const key = await this.options.credential.get();
+    init.signal.throwIfAborted();
+    if (this.stopping || this.ended) throw new Error("Worker session is ending");
+    const response = await fetch(new URL(path, this.options.broker), {
+      ...init, headers: { ...this.headers(key), ...init.headers }, redirect: "error", unix: this.options.socket,
+    });
+    if (response.status === 401) this.options.credential.invalidate(key);
+    return response;
+  }
+
+  private ticketFiles(id: string) {
+    return new TicketFilesSync({ ticketId: id, root: this.options.cwd, client: {
+      request: (path, { body, signal }) => this.brokerRequest(path, {
+        method: body ? "POST" : "GET", body, signal: AbortSignal.any([signal, this.signal]),
+      }),
+    } });
+  }
+
   /**
    * A broker tool call, retried on network and server errors; once: a single try with a 5 s timeout. refuse: the op's
    * own error for a refusal (its status and body), thrown as is and never retried (ask_master: askRefusal).
@@ -485,14 +506,11 @@ class Worker {
       // session ID would re-pin it, and after a pinned-out 409 every call is rejected and audited.
       if (this.ended) throw new RequestError(409, `Session ended (${this.ended}); not calling the broker`);
       try {
-        const key = await this.options.credential.get();
-        if (this.stopping || this.ended) throw new Error("Worker session is ending");
-        const response = await fetch(new URL("v1/tools/" + tool, this.options.broker), {
-          method: "POST", headers: { ...this.headers(key), "X-Ticket-Capabilities": CAPABILITIES, "content-type": "application/json" },
-          body: JSON.stringify(payload), redirect: "error", unix: this.options.socket,
+        const response = await this.brokerRequest("v1/tools/" + tool, {
+          method: "POST", headers: { "X-Ticket-Capabilities": CAPABILITIES, "content-type": "application/json" },
+          body: JSON.stringify(payload),
           signal: AbortSignal.any([this.signal, AbortSignal.timeout(once ? 5000 : 15000)]),
         });
-        if (response.status === 401) this.options.credential.invalidate(key);
         if (!response.ok) {
           if (response.status === 409 || refuse) {
             const text = await response.text();
@@ -724,7 +742,7 @@ class Worker {
       try {
         return await this.session.finishTurn(timeout, {
           signal: job.stopRequest.signal, onInterruptError: error => this.reportInterruptFailure(job, error),
-          onTimeout: () => this.ask?.end(), ticketTimeout,
+          onTimeout: () => { job.files?.stop(); this.ask?.end(); }, ticketTimeout,
         });
       } finally {
         if (continuation) this.ask?.end();
@@ -775,6 +793,7 @@ class Worker {
   private async processQueue() {
     while (this.queue.length && !this.stopping && !this.signal.aborted && this.session.alive) {
       const id = this.queue.shift()!;
+      let files: TicketFilesSync | undefined;
       try {
         const claim = await this.operation("claim_task", { id });
         if (claim.claimed_now !== true || typeof claim.body !== "string") {
@@ -810,11 +829,22 @@ class Worker {
             if (spec.ignored.length) report(`Ticket ${id}: not using the broker's ${spec.ignored.join(" and ")} as given for this ticket`);
             const { params } = this.session.resolveModel(this.modelCatalog, spec.selection);
             if (spec.override) report(`Ticket ${id} runs with model ${params.model ?? "default"}, effort ${params.effort ?? "default"}`);
-            outcome = await this.runTicket(job, claim.body, params, continuation);
+            files = job.files = this.ticketFiles(id);
+            let prompt: string | undefined;
+            try { prompt = await files.prompt(claim.body); }
+            catch (error) {
+              files.stop();
+              if (!job.stop) outcome = { status: "failed", result: `Could not prepare ticket files: ${(error as Error).message}` };
+            }
+            if (prompt !== undefined && !job.stop && !this.stopping && !this.ended) {
+              files.start();
+              outcome = await this.runTicket(job, prompt, params, continuation);
+            }
           }
         } catch (error) {
           if (this.stopping || this.ended) break;
           if (error instanceof AppServerExited) {
+            await files?.finish();
             this.job = undefined;
             await this.awaitSessionRecord(job);
             if (this.ended) break;
@@ -828,6 +858,7 @@ class Worker {
             failure: { message, codexErrorInfo: null } };
         }
         this.ask?.end();
+        await files?.finish();
         if (this.stopping) break;
         // The turn is finished even if the broker's finish response is still in flight.
         this.job = undefined;
@@ -856,6 +887,8 @@ class Worker {
         if (this.stopping || this.signal.aborted) break;
         report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);
       } finally {
+        files?.stop();
+        await files?.finish();
         this.pending.delete(id);
         if (this.job?.id === id) this.job = undefined;
         if (!this.job) this.ask?.end();
@@ -943,6 +976,7 @@ class Worker {
     }
     if (job.stop) return;
     job.stop = true;
+    job.files?.stop();
     this.ask?.end();
     job.stopRequest.abort();
   }
@@ -1117,6 +1151,7 @@ class Worker {
     if (job) {
       job.ended = kind;
       job.stop = true;
+      job.files?.stop();
     }
     this.ask?.end();
     void this.session.stop();
@@ -1171,11 +1206,17 @@ class Worker {
     clearTimeout(this.idleExpiry);
     this.tokens.stop();
     const job = this.job;
-    if (job) job.stop = true;
+    if (job) {
+      job.stop = true;
+      job.files?.stop();
+    }
     this.ask?.end();
     try {
       try { await this.session.stop(); } catch { report("Could not close the Codex App Server cleanly."); }
-      if (job) await this.cleanupPost("v1/tools/finish_task", { id: job.id, status: "failed", result: "worker stopped", ...job.continuation });
+      if (job) {
+        await job.files?.finish();
+        await this.cleanupPost("v1/tools/finish_task", { id: job.id, status: "failed", result: "worker stopped", ...job.continuation });
+      }
       if (completing) {
         const limit = new AbortController();
         try {
