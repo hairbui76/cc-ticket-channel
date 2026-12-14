@@ -145,8 +145,19 @@ test("counts additions after the first claim and excludes cancelled work from pr
   expect(goalRows(tickets, new Map(), emptyStats(), kindOf, NOW)).toEqual([{
     goal: "g1", total: 3, done: 1, failed: 1, cancelled: 1, running: 0, queued: 0, blocked: 0,
     added_late: ["g1-late"], eta_ms: { p50: 0, p80: 0 }, progress: 0.5,
-    first_created_at: at(-100), finished_at: at(-5),
+    first_created_at: at(-100), finished_at: at(-5), creator: null,
   }]);
+});
+
+test("names a goal's creator only when one app created every ticket of it", () => {
+  const tickets = [
+    ticket("app-r1-a", { goal: "app-r1", creator: "app" }),
+    ticket("app-r1-b", { seq: 2, goal: "app-r1", creator: "app" }),
+    ticket("mix-a", { seq: 3, goal: "mix", creator: "app" }),
+    ticket("mix-b", { seq: 4, goal: "mix" }),
+  ];
+  expect(goalRows(tickets, new Map(), emptyStats(), kindOf, NOW).map(({ goal, creator }) => [goal, creator]))
+    .toEqual([["app-r1", "app"], ["mix", null]]);
 });
 
 test("reports zero progress for a fully cancelled goal and no finish time while open", () => {

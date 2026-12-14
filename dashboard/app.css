@@ -1117,3 +1117,25 @@ dialog p { margin: 0; }
   .token-price-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .token-price-grid label:first-child { grid-column: 1 / -1; }
 }
+
+/* cs0-7: ticket files (thumbnails and links) and an app's goals grouped in the Goals strip. */
+.ticket-file-list {
+  list-style: none; margin: 0; padding: 0;
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px;
+}
+.ticket-file { min-width: 0; display: grid; gap: 2px; align-content: start; }
+.ticket-file a { display: grid; gap: 4px; min-width: 0; color: var(--accent); }
+.ticket-file-name { overflow-wrap: anywhere; font-size: 0.88rem; }
+.ticket-file img {
+  display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: contain;
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: 6px;
+}
+.ticket-file a:hover img, .ticket-file a:focus-visible img { border-color: var(--accent); }
+.goal-app { border-top: 1px solid var(--line); }
+.goal-app > .goal-row { border-top: 0; }
+.goal-app.finished > .goal-row { color: var(--ink-2); }
+.goal-app-caret { display: inline-block; width: 1em; color: var(--ink-2); }
+.goal-app-list { margin: 0 0 4px; padding-inline-start: 18px; }
+@media (width < 720px) {
+  .goal-app-list { padding-inline-start: 8px; }
+}

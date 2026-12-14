@@ -71,10 +71,10 @@ describe("dashboard progress and ETA (Goal 28)", () => {
     expect(body.goals.map((g: any) => g.goal)).toEqual(["g92", "alpha", "g91"]);
     expect(body.goals[0]).toMatchObject({ total: 1, done: 1, progress: 1, eta_ms: { p50: 0, p80: 0 }, finished_at: at(clock - 65 * MIN) });
     const alpha = body.goals[1];
-    expect(Object.keys(alpha).sort()).toEqual(["added_late", "blocked", "cancelled", "done", "eta_ms", "failed",
+    expect(Object.keys(alpha).sort()).toEqual(["added_late", "blocked", "cancelled", "creator", "done", "eta_ms", "failed",
       "finished_at", "first_created_at", "goal", "progress", "queued", "running", "total"]);
     expect(alpha).toMatchObject({ goal: "alpha", total: 3, done: 1, failed: 0, cancelled: 0, running: 1, queued: 1, blocked: 0,
-      added_late: ["a-3"], first_created_at: at(clock - 60 * MIN), finished_at: null });
+      added_late: ["a-3"], first_created_at: at(clock - 60 * MIN), finished_at: null, creator: null });
     // Defaults (no history groups of 5): B runs a-2 (M: 7.3/15.1 min, 2 min elapsed), then a-3 (M).
     expect(alpha.eta_ms).toEqual({ p50: 438_000 - 2 * MIN + 438_000, p80: 906_000 - 2 * MIN + 906_000 });
     expect(alpha.progress).toBeCloseTo(84_000 / (84_000 + 2 * 438_000), 6);

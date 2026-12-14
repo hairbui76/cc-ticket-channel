@@ -26,7 +26,7 @@ export const GOAL_SQL = "coalesce(goal, CASE WHEN id LIKE 'g%-%' AND length(spli
   + " AND ltrim(substr(split_part(id, '-', 1), 2), '0123456789') = '' THEN split_part(id, '-', 1) END)";
 
 const OPEN = "('queued','blocked','running')";
-const ETA_COLUMNS = "seq,id,worker,status,tier,size,goal,created_at,claimed_at,finished_at,"
+const ETA_COLUMNS = "seq,id,worker,status,tier,size,goal,creator,created_at,claimed_at,finished_at,"
   + "(SELECT array_agg(d.depends_on) FROM ticket_dependencies d WHERE d.ticket_id = tickets.id) AS deps";
 
 type Snapshot = { stats: Stats; kinds: Map<string, Kind>; at: number };
@@ -47,7 +47,7 @@ function etaTicket(row: EtaTicketRow): EtaTicket {
     id: row.id, worker: row.worker, status: row.status, tier: row.tier ?? null,
     size: row.size ?? null, goal: row.goal ?? null, seq: Number(row.seq),
     created_at: iso(row.created_at), claimed_at: iso(row.claimed_at), finished_at: iso(row.finished_at),
-    depends_on: row.deps ?? [],
+    depends_on: row.deps ?? [], creator: row.creator ?? null,
   };
 }
 
@@ -138,7 +138,7 @@ export class EtaService {
     const scope = creator === undefined ? "" : " AND creator = $2";
     const rows = await this.sql.unsafe<EtaTicketRow[]>(`WITH shown AS (
         SELECT DISTINCT ${GOAL_SQL} AS g FROM tickets WHERE (status IN ${OPEN} OR finished_at >= $1)${scope})
-      SELECT ${ETA_COLUMNS}${creator === undefined ? "" : ",creator"} FROM tickets
+      SELECT ${ETA_COLUMNS} FROM tickets
       WHERE status IN ${OPEN} OR (${GOAL_SQL} IN (SELECT g FROM shown WHERE g IS NOT NULL)${scope})`,
       creator === undefined ? [since] : [since, creator]);
     // Other creators' open tickets still take up worker time. An empty label keeps them out of the

@@ -18,7 +18,7 @@ import { createTicketsAdminUI, isFinished, needsAck } from "./tickets-admin.js";
 import { createTiersUI } from "./tiers.js"; // g11 tiers
 import { createQuestionsUI } from "./questions.js"; // g12 questions
 
-import { goalRow, ticketEta } from "./eta.js";
+import { appGoalRow, goalRow, groupGoals, ticketEta } from "./eta.js";
 
 const $ = id => document.getElementById(id);
 /** Duration for the table: "—" when the ticket never started. */
@@ -445,6 +445,7 @@ function openStream() {
   });
   stream.addEventListener("event", message => onEvent(JSON.parse(message.data)));
   stream.addEventListener("message", message => onMessage(JSON.parse(message.data)));
+  stream.addEventListener("ticket_file", message => onTicketFile(JSON.parse(message.data))); // cs0-7
   stream.addEventListener("presence", message => onPresence(JSON.parse(message.data)));
   stream.addEventListener("usage", message => onUsage(JSON.parse(message.data)));
   stream.addEventListener("tokens", refreshTokensSoon);
@@ -915,13 +916,30 @@ async function loadGoals() {
     throw error;
   }
   if (request !== goalRequest) return;
-  const { goals, now } = data;
+  goalData = data;
+  renderGoals();
+}
+
+// cs0-7: an app's goals (its rounds) share one collapsed row, expanded on click; the open apps are kept per tab.
+let goalData = null;
+const expandedApps = new Set();
+function toggleAppGoals(app) {
+  if (!expandedApps.delete(app)) expandedApps.add(app);
+  renderGoals();
+}
+
+function renderGoals() {
+  const { goals, now } = goalData;
   const list = $("goal-list");
-  const focused = list.contains(document.activeElement) ? document.activeElement.dataset.goal : null;
-  list.replaceChildren(...goals.map(goal => goalRow(h, goal, now, state.tickets.goal, setGoalFilter)));
+  const active = list.contains(document.activeElement) ? document.activeElement.dataset : null;
+  const { apps, single } = groupGoals(goals);
+  list.replaceChildren(
+    ...apps.map(group => appGoalRow(h, group, now, state.tickets.goal, setGoalFilter, expandedApps.has(group.app), toggleAppGoals)),
+    ...single.map(goal => goalRow(h, goal, now, state.tickets.goal, setGoalFilter)));
   goalStrip.hidden = !goals.length;
-  if (focused) {
-    const replacement = [...list.querySelectorAll(".goal-button")].find(button => button.dataset.goal === focused);
+  if (active && (active.goal || active.app)) {
+    const replacement = [...list.querySelectorAll(".goal-button")].find(button =>
+      active.goal ? button.dataset.goal === active.goal && button.offsetParent !== null : button.dataset.app === active.app);
     (replacement ?? (goals.length ? $("goal-summary") : $("ticket-search"))).focus({ preventScroll: true });
   }
 }
@@ -1014,7 +1032,10 @@ async function loadDetail(id) {
     if (changed && state.tickets.selected === id && state.tickets.detail?.ticket?.id === id) questionsUI.refreshSection(id);
   }, () => {});
   try {
+    // cs0-7: the ticket's files come from their own route; a broker without it (or a failed call) shows none.
+    const files = api(`/api/tickets/${encodeURIComponent(id)}/files`).then(data => data?.files ?? [], () => []);
     const detail = await api(`/api/tickets/${encodeURIComponent(id)}`);
+    detail.files = await files;
     if (request !== detailRequest || state.tickets.selected !== id) return;
     state.tickets.detail = detail;
     adminUI.onDetail(detail.ticket); // g10 admin
@@ -1084,6 +1105,7 @@ function renderDetail() {
     ...tiersUI.detailSection(ticket), // g11 tiers and g15 follow-up
     leasesUI.ticketSection(ticket), // g8 leases
     h("section", {}, h("h4", { text: "Body" }), h("pre", { class: "box", text: ticket.body })),
+    filesSection(ticket.id, detail.files), // cs0-7 ticket files
     questionsUI.detailSection(ticket), // g12 questions: each question, its times, status and answer; an answer box while open
     finished && (ticket.status !== "cancelled" || ticket.result) ? h("section", {}, h("h4", { text: "Result" }), h("pre", { class: "box", text: ticket.result ?? "(none)" })) : null, // g10 admin
     h("section", {}, h("h4", { text: "Timeline" }), timeline.length
@@ -1114,6 +1136,36 @@ function renderDetail() {
       $("detail-title").focus({ preventScroll: true });
     }
   }
+}
+
+// cs0-7: a ticket's input and output files. Images show as thumbnails that open the full file; both go through
+// the authenticated file route (same-origin cookie), so nothing is public. Names are worker text: set as text only.
+const FILE_IMAGE = new Set(["image/png", "image/jpeg", "image/webp"]);
+function fileSize(bytes) {
+  if (bytes < 1000) return `${bytes} B`;
+  if (bytes < 1_000_000) return `${(bytes / 1000).toFixed(bytes < 10_000 ? 1 : 0)} kB`;
+  return `${(bytes / 1_000_000).toFixed(1)} MB`;
+}
+
+function filesSection(id, files) {
+  if (!files?.length) return null;
+  const item = file => {
+    const href = `/api/tickets/${encodeURIComponent(id)}/files/${encodeURIComponent(file.id)}`;
+    const meta = `${file.direction === "out" ? "Output" : "Input"} · ${fileSize(file.bytes)}`;
+    const image = FILE_IMAGE.has(file.mime);
+    return h("li", { class: image ? "ticket-file image" : "ticket-file", dataset: { direction: file.direction } },
+      h("a", { href, target: "_blank", rel: "noopener", title: `${file.name} (${meta})` },
+        image ? h("img", { src: href, alt: file.name, loading: "lazy", decoding: "async" }) : null,
+        h("span", { class: "ticket-file-name", text: file.name })),
+      h("span", { class: "ticket-file-meta muted small", text: meta }));
+  };
+  return h("section", { class: "ticket-files" }, h("h4", { text: `Files (${files.length})` }),
+    h("ul", { class: "ticket-file-list" }, files.map(item)));
+}
+
+// A file a worker just uploaded: reload the shown ticket's detail so it appears.
+function onTicketFile(data) {
+  if (state.view === "tickets" && state.tickets.selected === data?.ticket_id) loadDetail(data.ticket_id).catch(fail);
 }
 
 function retryId(id) {
