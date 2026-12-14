@@ -18,6 +18,7 @@ import { PublicWriteGate, PublicWriteLimited } from "./oauth";
 import { questionRow } from "./questions";
 import { EtaService, GOAL_SQL } from "./eta-service";
 import { GOAL_ID } from "./ticket-model";
+import { MAX_FILE_BYTES, validateFileName } from "./ticket-files";
 
 const COOKIE = "tc_session";
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
@@ -239,6 +240,34 @@ export class Dashboard {
     return body;
   }
 
+  private async stageFile(request: Request, params: URLSearchParams) {
+    const name = validateFileName(params.get("name") ?? "");
+    if (Number(request.headers.get("content-length")) > MAX_FILE_BYTES) {
+      throw new RequestError(413, "File exceeds 15 MB");
+    }
+    const reader = request.body?.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    if (reader) {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+          if (size > MAX_FILE_BYTES) {
+            void reader.cancel().catch(() => {});
+            throw new RequestError(413, "File exceeds 15 MB");
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    const file = await this.broker.stageFile("operator", name, Buffer.concat(chunks, size));
+    return Response.json(file, { status: 201, headers: { "cache-control": "no-store" } });
+  }
+
   // ---------- API routing ----------
 
   private async api(request: Request, url: URL, server: Server<unknown>, ip: string | undefined): Promise<Response> {
@@ -274,6 +303,10 @@ export class Dashboard {
     if (!session) throw new RequestError(401, "Sign in first");
     if (path === "/api/stream" && method === "GET") return this.stream(request, server, session.digest);
     const result = await this.route(method, path, url.searchParams, request);
+    if (result instanceof Response) {
+      if (session.setCookie) result.headers.set("set-cookie", session.setCookie);
+      return result;
+    }
     const headers: Record<string, string> = { "cache-control": "no-store" };
     if (session.setCookie) headers["set-cookie"] = session.setCookie;
     return Response.json(result, { headers });
@@ -294,6 +327,7 @@ export class Dashboard {
         return { now: Date.now(), goals: [] };
       });
     }
+    if (path === "/api/files" && post) return this.stageFile(request, params);
     if (path === "/api/tickets" && post) {
       const body = await this.json(request);
       return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "assign_task",
@@ -303,11 +337,21 @@ export class Dashboard {
           ...(body.continue_of === undefined ? {} : { continue_of: body.continue_of }),
           // Model tiers: optional tier ('S'|'M'|'L'), model and effort, as assign_task takes them;
           // Goal 28: optional goal and size, passed through as well (assign_task checks them, 400).
-          ...Object.fromEntries((["tier", "model", "effort", "goal", "size"] as const).filter(key => body[key] !== undefined).map(key => [key, body[key]])) },
+          ...Object.fromEntries((["tier", "model", "effort", "goal", "size", "files"] as const).filter(key => body[key] !== undefined).map(key => [key, body[key]])) },
         "operator"),
         "assign_task", "operator");
     }
-    let m = /^\/api\/tickets\/([^/]+)$/.exec(path);
+    let m = /^\/api\/tickets\/([^/]+)\/files(?:\/([0-9]+))?$/.exec(path);
+    if (m && get) {
+      const ticket = segment(m[1]);
+      if (m[2] === undefined) return { files: await this.broker.listFiles(ticket) };
+      const { blob, mime } = await this.broker.readFile(ticket, Number(m[2]));
+      return new Response(blob, { headers: {
+        "content-type": mime, "x-content-type-options": "nosniff",
+        "cache-control": "private, max-age=31536000, immutable", vary: "Cookie",
+      } });
+    }
+    m = /^\/api\/tickets\/([^/]+)$/.exec(path);
     if (m && get) return this.ticket(segment(m[1]));
     m = /^\/api\/tickets\/([^/]+)\/ack$/.exec(path);
     if (m && post) {

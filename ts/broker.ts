@@ -1,5 +1,6 @@
 import type { Server } from "bun";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
+import { dirname } from "node:path";
 import { parseArgs } from "node:util";
 import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision, provisionCi } from "./auth";
 import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, parseReleaseBody, pinAccessMcp, pinAccessV1,
@@ -15,9 +16,11 @@ import { errorBody } from "./leases";
 import { OAuthServer, PublicWriteGate, SCOPE, validPublicUrl } from "./oauth";
 import { Notifier, normalizeNotifySettings } from "./notify";
 import { TelegramService, type TelegramFileConfig, readTelegramConfig } from "./telegram";
+import { defaultFilesDir, MAX_FILE_BYTES } from "./ticket-files";
 import { WriteQueue } from "./write-queue";
 
 type RemoteOptions = {
+  filesDir?: string;
   publicUrl?: string; allowOrigins: string[]; coordinatorLabel?: string;
   /** --telegram-config, already read and checked. */
   telegramFile?: TelegramFileConfig | null;
@@ -51,7 +54,7 @@ function requestBodyLimit(method: string, path: string): number {
 
 /** The report readers enforce their own limits. Apply the other route limits to chunked bodies too. */
 async function limitedRequest(request: Request, path: string): Promise<Request> {
-  if (request.method === "POST" && ["/v1/usage", "/v1/model-config", "/v1/tokens"].includes(path)) return request;
+  if (request.method === "POST" && ["/api/files", "/v1/usage", "/v1/model-config", "/v1/tokens"].includes(path)) return request;
   const max = requestBodyLimit(request.method, path);
   const declared = request.headers.get("content-length");
   if (declared !== null && Number(declared) > max) throw new RequestError(413, "Request body too large");
@@ -101,7 +104,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   const queue = new WriteQueue(sql, Number.isInteger(queueLimit) && queueLimit >= 1 && queueLimit < 1000 ? { limit: queueLimit } : {});
   const stopMetrics = startWriteQueueMetrics(queue);
   const broker = new Broker(sql, auth, undefined, {
-    queue,
+    queue, filesDir: remote.filesDir,
     ...(Number.isInteger(refreshWait) && refreshWait >= 100 && refreshWait <= 5000 ? { usageRefreshWaitMs: refreshWait } : {}),
     ...(Number.isInteger(tokensEvent) && tokensEvent >= 100 && tokensEvent <= 5000 ? { tokensEventMs: tokensEvent } : {}),
   });
@@ -185,8 +188,8 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   let inFlight = 0;
   const app = Bun.serve<Watcher>({
     ...address,
-    // The model catalog is the largest supported body. Each route enforces its own limit.
-    maxRequestBodySize: MODEL_CONFIG_MAX_BYTES + 1024,
+    // The upload reader enforces the exact raw file limit; leave room to return its 413.
+    maxRequestBodySize: MAX_FILE_BYTES + 1024,
     async fetch(request, server): Promise<Response | undefined> {
       inFlight++;
       try { return await handle(request, server); }
@@ -208,6 +211,10 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       // The client's address, for the public writes' per-address limits. Resolved before the body
       // may be rebuilt (limitedRequest): a rebuilt request has no socket, so no peer address.
       const ip = forwardedClient(clientAddress(server, request), request.headers.get("x-forwarded-for"), trusted);
+      if (!(request.method === "POST" && url.pathname === "/api/files")
+          && Number(request.headers.get("content-length")) > MODEL_CONFIG_MAX_BYTES + 1024) {
+        throw new RequestError(413, "Request body too large");
+      }
       request = await limitedRequest(request, url.pathname);
       if (oauth) {
         const handled = await oauth.handle(request, url, ip);
@@ -352,7 +359,7 @@ const [command, ...args] = Bun.argv.slice(2);
 if (command === "rename-actor") process.exit(await (await import("./rename-actor")).main(args));
 const { values } = parseArgs({ args, options: {
   keys: { type: "string" }, worker: { type: "string", multiple: true }, id: { type: "string" },
-  "oauth-config": { type: "string" }, "database-url-file": { type: "string" }, db: { type: "string" },
+  "files-dir": { type: "string" }, "oauth-config": { type: "string" }, "database-url-file": { type: "string" }, db: { type: "string" },
   host: { type: "string", default: "127.0.0.1" }, port: { type: "string", default: "8765" },
   socket: { type: "string" }, help: { type: "boolean" },
   "public-url": { type: "string" }, "mcp-allow-origin": { type: "string", multiple: true },
@@ -363,7 +370,7 @@ if (values.help || !command || command === "help" || command === "--help") {
   console.log("Usage:\n"
     + "  ticket-broker-ts init|add-worker --keys PATH [--worker ID] [--coordinator ID]\n"
     + "  ticket-broker-ts add-ci --keys PATH [--id ci] [--coordinator ID]   (a CI runner's token: it may only post CI runs)\n"
-    + "  ticket-broker-ts serve --keys PATH [--database-url-file PATH] [--host HOST] [--port PORT] [--socket PATH]\n"
+    + "  ticket-broker-ts serve --keys PATH [--database-url-file PATH] [--files-dir PATH] [--host HOST] [--port PORT] [--socket PATH]\n"
     + "                   [--oauth-config PATH] [--public-url URL] [--mcp-allow-origin ORIGIN]\n"
     + "                   [--coordinator ID] [--coordinator-label NAME] [--telegram-config PATH]\n"
     + "                   [--trusted-proxy IP ...]\n"
@@ -407,7 +414,8 @@ if (values.help || !command || command === "help" || command === "--help") {
   const telegramPath = values["telegram-config"] ?? (process.env.TICKET_TELEGRAM_CONFIG?.trim() || undefined);
   const telegramFile = telegramPath ? readTelegramConfig(telegramPath) : null;
   await serve(auth, url, values.socket ? { unix: values.socket } : { hostname: values.host, port },
-    { publicUrl, allowOrigins, coordinatorLabel: label, telegramFile, trustedProxies: trustedProxies(values["trusted-proxy"] ?? []) });
+    { filesDir: values["files-dir"] ?? defaultFilesDir(dirname(values["database-url-file"] ?? values.keys)),
+      publicUrl, allowOrigins, coordinatorLabel: label, telegramFile, trustedProxies: trustedProxies(values["trusted-proxy"] ?? []) });
 } else if (command === "migrate-sqlite") {
   if (!values.db) throw new Error("Specify --db OLD.sqlite3");
   const summary = await migrateSqlite(values.db, databaseUrl(values["database-url-file"]));
