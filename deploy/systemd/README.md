@@ -1321,32 +1321,53 @@ Goal 34 M0 (cs-m0) adds ticket files and app credentials for the creative studio
 **migration 19** (additive: nullable `tickets.creator`, new table `ticket_files`, no table rewrite),
 **`serve --files-dir`** (default `ticket-files` next to the `--database-url-file`), **`add-app`**,
 **plugin 0.20.0** (`files` on `assign_task` in `channel.py` and `/mcp`) and adapter file sync in all three
-adapters. No unit, launcher, env var, `deploy/ci/`, `requirements.txt` or lockfile change. App routes are
+adapters. No unit file in this repo, launcher, env var, `deploy/ci/`, `requirements.txt` or lockfile change
+(the production broker unit gets one flag, below). App routes are
 served by the broker's main listener (the same host and port as the dashboard and `/v1`); no new port.
 
-1. **Back up** the database (`pg_dump -Fc`) and note the current broker commit (`70e4cc0`).
+Production runs the broker as the system unit **`ticket-broker`** on the master VM
+(`/etc/systemd/system/ticket-broker.service`, `serve --host 0.0.0.0 --port 8765 --public-url ...
+--trusted-proxy ...`; see `docs/2026-12-04-deployment-report.md`), not `compose.yaml`. The host and every
+existing flag stay as they are; this deploy only adds `--files-dir /home/ubuntu/.ticket-channel/ticket-files`
+to its `ExecStart`: an explicit directory outside the git checkout, so a checkout or `git clean` never
+touches stored files, and hidden from Claude worker sessions like the rest of `~/.ticket-channel`.
+
+1. **Back up** the database (`pg_dump -Fc`), copy the unit file
+   (`sudo cp /etc/systemd/system/ticket-broker.service /root/ticket-broker.service.pre-cs-m0`) and note the
+   current broker commit (`70e4cc0`). From this deploy on, back up the files directory with every database
+   backup, taken together while the broker is stopped or idle:
+   `tar -C /home/ubuntu/.ticket-channel -czf ticket-files-<date>.tgz ticket-files` (on the first deploy it
+   does not exist yet; every later deploy and any rollback includes it). The nightly `ticket-pg-backup.timer`
+   dumps only the database. A database restore without the matching files directory leaves `ticket_files`
+   rows whose downloads answer 404.
 2. **Deploy the new code:** check out the merged head of `wip/m0-final` in the broker checkout;
    `bun install --frozen-lockfile` (lockfile unchanged).
-3. **Restart the broker** with `--files-dir PATH` added to its `serve` command (a directory on the
-   broker's persistent disk, created mode 700 if missing; back it up with the database from now on).
-   Startup applies migration 19 (check `SELECT max(version) FROM schema_migrations` = 19). Keep the
-   listener as it is (`--host 0.0.0.0 --port 8765` in the production config): the studio reaches it at
-   `http://ticket-broker-svc.hai.svc.cluster.local:8765`.
-4. **Restart the adapters**, each between tickets (a running ticket is reported failed `worker stopped`):
+3. **Create the files directory** before the restart, owned by the unit's user (`systemctl show -p User
+   ticket-broker`, expected `ubuntu`): as that user, `install -d -m 700 /home/ubuntu/.ticket-channel/ticket-files`
+   (`stat -c '%a %U' /home/ubuntu/.ticket-channel/ticket-files` shows `700 ubuntu`).
+4. **Add the flag and restart the broker:** edit the unit (`sudo systemctl edit --full ticket-broker`)
+   and append `--files-dir /home/ubuntu/.ticket-channel/ticket-files` to the `serve`
+   command in `ExecStart`, keeping `--host 0.0.0.0 --port 8765 --public-url ... --trusted-proxy ...`
+   unchanged; then `sudo systemctl daemon-reload` and `sudo systemctl restart ticket-broker`.
+   Startup applies migration 19 (check `SELECT max(version) FROM schema_migrations` = 19, and
+   `journalctl -u ticket-broker` shows the listener up). App routes use the same listener: the studio
+   reaches it at `http://ticket-broker-svc.hai.svc.cluster.local:8765`.
+5. **Restart the adapters**, each between tickets (a running ticket is reported failed `worker stopped`):
    update `~/ctc-runtime` on each VM to the same commit, then restart `ticket-claude-worker@<actor>`,
    `ticket-codex@<actor>` and `ticket-gemini@<actor>`. Until an adapter restarts, its tickets with files
    run without file sync (no inputs written, no outputs uploaded).
-5. **Plugin 0.20.0** on every machine with a Claude Code watcher: `/plugin marketplace update
+6. **Plugin 0.20.0** on every machine with a Claude Code watcher: `/plugin marketplace update
    cc-ticket-channel`, update `ticket-channel@cc-ticket-channel` (`/plugin` shows 0.20.0), then reconnect
    `plugin:ticket-channel:watcher` with `/mcp` in the master session. Code Mode coordinators on `/mcp`
    reconnect once.
-6. **App credential (operator only):** on the broker host run
+7. **App credential (operator only):** on the broker host run
    `bun ts/broker.ts add-app creative-studio --keys <keys> --workers worker1-gemini,worker1-codex,worker2-codex`
    with stdout redirected straight into a new mode-600 file for the studio (for example
    `(umask 077; bun ts/broker.ts add-app ... > ~/creative-studio.app-token)`); never paste the token into a
-   chat, ticket or log. App credentials load at startup: **restart the broker once more** after `add-app`.
-   Revoke: delete `<keys>/creative-studio.token` and `<keys>/creative-studio.app.json`, restart the broker.
-7. **Post-checks:**
+   chat, ticket or log. App credentials load at startup: **restart the broker once more** after `add-app`
+   (`sudo systemctl restart ticket-broker`). Revoke: delete `<keys>/creative-studio.token` and
+   `<keys>/creative-studio.app.json`, restart the broker the same way.
+8. **Post-checks:**
    - `GET /api/app/workers` with the app token answers 200 on the broker's address, and a coordinator
      ticket ID under `/api/tickets/<id>` answers 404 with it.
    - Local fake-worker proof (as on staging, against a throwaway broker, never port 8765):
@@ -1360,11 +1381,12 @@ served by the broker's main listener (the same host and port as the dashboard an
      `~/.gemini/antigravity-cli/brain` (agy) from that ticket. The coordinator gets no result event or
      Telegram notice for either ticket, and both are acknowledged.
    - Existing flow: a coordinator ticket without `files` runs and reports as before.
-8. **Rollback:** check out `70e4cc0` in the broker checkout and `~/ctc-runtime`, restart the broker without
-   `--files-dir` (the old code rejects the flag) and the adapters from step 4, and reinstall plugin 0.19.1 +
-   `/mcp` reconnect. Schema 19 is additive: `70e4cc0` runs on it unchanged (proved on staging: start,
+9. **Rollback:** check out `70e4cc0` in the broker checkout and `~/ctc-runtime`, remove `--files-dir ...`
+   from the unit's `ExecStart` (the old code rejects the flag; or restore the step 1 copy of the unit file),
+   `sudo systemctl daemon-reload` and `sudo systemctl restart ticket-broker`, restart the adapters from
+   step 5, and reinstall plugin 0.19.1 + `/mcp` reconnect. Schema 19 is additive: `70e4cc0` runs on it unchanged (proved on staging: start,
    `list_tasks`, `assign_task`, `cancel_task`). App tickets then look like ordinary tickets; the files dir
-   and `ticket_files` rows stay unused until a redeploy.
+   (keep it and its backups) and `ticket_files` rows stay unused until a redeploy.
 
 ## Claude session sandbox (Goal 11 b)
 
