@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth, provision } from "./auth";
@@ -35,6 +35,15 @@ async function upload(name: string, bytes = jpeg): Promise<number> {
   expect(staged).toEqual({ id: expect.any(Number), name, mime: "image/jpeg", bytes: bytes.byteLength,
     sha256: createHash("sha256").update(bytes).digest("hex") });
   return staged.id;
+}
+
+const workerPin = crypto.randomUUID();
+function claim(ticket: string, pin = workerPin) {
+  const token = readFileSync(join(keys, "B.token"), "utf8").trim();
+  return fetch(server.base + "/v1/tools/claim_task", {
+    method: "POST", headers: { authorization: "Bearer " + token, "x-ticket-session": pin },
+    body: JSON.stringify({ id: ticket }),
+  });
 }
 
 beforeAll(async () => {
@@ -72,7 +81,11 @@ test("operator stages and binds once, then downloads the exact bytes as the stor
   expect(download.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
   expect(new Uint8Array(await download.arrayBuffer())).toEqual(jpeg);
   expect((await api(`/api/tickets/with-file/files/${id}`, undefined, "")).status).toBe(401);
-  expect((await assign("reuse-file", { files: [id] })).status).toBe(400);
+  // Wire format: the claim tells the adapter how many inputs it must be able to list.
+  const claimed = await claim("with-file");
+  expect(claimed.status).toBe(200);
+  expect(await claimed.json()).toMatchObject({ claimed_now: true, files_in: 1 });
+  expect((await assign("reuse-file", { files: [id] })).status).toBe(404);
   expect((await assign("different-ticket")).status).toBe(200);
   expect((await api(`/api/tickets/different-ticket/files/${id}`)).status).toBe(404);
   expect(await sql<{ id: string }[]>`SELECT id FROM tickets WHERE id='reuse-file'`).toEqual([]);
@@ -83,7 +96,7 @@ test("a different staging actor and duplicate names cannot leave a ticket or a p
   const other = await upload("same.jpg");
   expect((await assign("duplicate-name", { files: [own, other] })).status).toBe(400);
   await sql`UPDATE ticket_files SET staged_by='A' WHERE id=${other}`;
-  expect((await assign("foreign-file", { files: [own, other] })).status).toBe(400);
+  expect((await assign("foreign-file", { files: [own, other] })).status).toBe(404);
   expect(await sql<{ id: string }[]>`SELECT id FROM tickets WHERE id IN ('duplicate-name', 'foreign-file')`).toEqual([]);
   expect(await sql<{ ticket_id: string | null }[]>`SELECT ticket_id FROM ticket_files WHERE id IN (${own}, ${other})`)
     .toEqual([{ ticket_id: null }, { ticket_id: null }]);
@@ -98,16 +111,10 @@ test("creating without files preserves assignment retries and the worker's pinne
   expect(await (await assign("no-files")).json()).toEqual(ticket);
   expect(await (await api("/api/tickets/no-files/files")).json()).toEqual({ files: [] });
 
-  const token = readFileSync(join(keys, "B.token"), "utf8").trim();
-  const session = crypto.randomUUID();
-  const claim = (pin: string) => fetch(server.base + "/v1/tools/claim_task", {
-    method: "POST", headers: { authorization: "Bearer " + token, "x-ticket-session": pin },
-    body: JSON.stringify({ id: "no-files" }),
-  });
-  const claimed = await claim(session);
+  const claimed = await claim("no-files");
   expect(claimed.status).toBe(200);
-  expect(await claimed.json()).toMatchObject({ claimed_now: true });
-  expect((await claim(crypto.randomUUID())).status).toBe(409);
+  expect(await claimed.json()).toMatchObject({ claimed_now: true, files_in: 0 });
+  expect((await claim("no-files", crypto.randomUUID())).status).toBe(409);
 });
 
 test("raw uploads enforce the 15 MB limit while ordinary routes keep their body cap", async () => {
@@ -133,7 +140,16 @@ test("the sweep expires only old unbound rows and preserves blobs with live refe
   expect((await assign("sweep-bound", { files: [bound.id] })).status).toBe(200);
   await sql`UPDATE ticket_files SET created_at=${old} WHERE id IN (${shared.id}, ${orphan.id}, ${bound.id})`;
 
+  // A put that lost its process an hour ago left its temporary file; a current put's stays.
+  const shard = join(filesDir, shared.sha256.slice(0, 2));
+  const staleTemp = join(shard, `.${crypto.randomUUID()}.tmp`);
+  const liveTemp = join(shard, `.${crypto.randomUUID()}.tmp`);
+  writeFileSync(staleTemp, jpeg);
+  writeFileSync(liveTemp, jpeg);
+  utimesSync(staleTemp, old, old);
+
   await broker.sweepStagedFiles(now);
+  expect([existsSync(staleTemp), existsSync(liveTemp)]).toEqual([false, true]);
 
   const rows = await sql<{ id: string }[]>`SELECT id FROM ticket_files
     WHERE id IN (${shared.id}, ${orphan.id}, ${fresh.id}, ${bound.id}) ORDER BY id`;

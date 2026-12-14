@@ -1985,7 +1985,7 @@ export class Worker {
         let body = claim.body;
         if (!job.stop && !job.stopping && !job.ended) {
           const files = job.files = this.ticketFiles(id);
-          try { body = await files.prompt(body, claim.files); }
+          try { body = await files.prompt(body, claim.files_in); }
           catch (error) {
             files.stop();
             if (!job.stop && !job.stopping) result = { status: "failed", result: `Could not prepare ticket files: ${(error as Error).message}` };

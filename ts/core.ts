@@ -2,7 +2,7 @@
 // watcher presence and the one-session-per-actor pin. Every state change runs in one transaction
 // that also writes its events row; WebSocket and SSE pushes happen only after the commit.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { readdir } from "node:fs/promises";
+import { open, readdir, stat, unlink, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { Auth, Identity, RequestError, appActor, isObject, storableText, type AppCredential } from "./auth";
@@ -686,7 +686,32 @@ export function startWriteQueueMetrics(queue: WriteQueue, log: (line: string) =>
 
 const MAX_ASSIGN_FILES = 8;
 const STAGED_FILE_AGE_MS = 24 * 60 * 60 * 1000;
+const TEMP_FILE_AGE_MS = 60 * 60 * 1000;
 const STAGED_FILE_SWEEP_MS = 60 * 60 * 1000;
+
+const FILE_STREAM_CHUNK = 256 * 1024;
+
+/** Stream an open file and close it at the end, on a read error or when the reader cancels. */
+function fileStream(handle: FileHandle): ReadableStream<Uint8Array> {
+  let closed = false;
+  const close = () => { if (!closed) { closed = true; return handle.close().catch(() => {}); } };
+  return new ReadableStream({
+    async pull(controller) {
+      try {
+        const chunk = Buffer.alloc(FILE_STREAM_CHUNK);
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+        if (bytesRead === 0) {
+          await close();
+          controller.close();
+        } else controller.enqueue(chunk.subarray(0, bytesRead));
+      } catch (error) {
+        await close();
+        controller.error(error);
+      }
+    },
+    cancel: async () => { await close(); },
+  }, { highWaterMark: 0 });
+}
 
 function assignmentFileIds(value: unknown): number[] {
   if (value === undefined) return [];
@@ -822,7 +847,8 @@ export class Broker {
     const files = await db<{ name: string; bytes: number }[]>`SELECT name, bytes FROM ticket_files
       WHERE id = ANY(${ids}::bigint[]) AND ticket_id IS NULL AND staged_by = ${actor} AND direction = 'in'
       FOR UPDATE`;
-    if (files.length !== ids.length) throw new RequestError(400, "Invalid staged file ID");
+    // Unknown, foreign and already bound IDs look the same to the caller.
+    if (files.length !== ids.length) throw new RequestError(404, "Staged file not found");
     if (new Set(files.map(file => file.name)).size !== files.length) {
       throw new RequestError(400, "Duplicate input file name");
     }
@@ -895,14 +921,15 @@ export class Broker {
       WHERE t.id = ${ticket} AND f.id = ${fileId} AND (${worker}::text IS NULL OR t.worker = ${worker})
         AND (${creator}::text IS NULL OR t.creator = ${creator})`;
     if (!row) throw new RequestError(404, "File not found");
-    // Read before sending headers so a concurrent replacement can only yield these bytes or a 404.
-    try {
-      const blob = await Bun.file(this.fileStore.path(row.sha256)).arrayBuffer();
-      return { blob, mime: row.mime };
-    } catch (error) {
+    // Open before sending headers: a concurrent reclamation then yields either these bytes (the open
+    // descriptor keeps the immutable blob) or a 404. The body streams from disk in bounded chunks.
+    let handle: FileHandle;
+    try { handle = await open(this.fileStore.path(row.sha256), "r"); }
+    catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new RequestError(404, "File not found");
       throw error;
     }
+    return { blob: fileStream(handle), mime: row.mime };
   }
 
   async sweepStagedFiles(now = Date.now()) {
@@ -920,6 +947,19 @@ export class Broker {
       if (this.stopping) return;
       if (!shard.isDirectory() || !/^[0-9a-f]{2}$/.test(shard.name)) continue;
       const entries = await readdir(join(this.filesDir, shard.name), { withFileTypes: true });
+      // FileStore.put renames its temporary file at once; one left an hour later lost its process.
+      // Best effort: a temporary file that cannot be removed must not stop blob reclamation.
+      for (const entry of entries) {
+        if (this.stopping) return;
+        if (!entry.isFile() || !/^\.[0-9a-f-]{36}\.tmp$/.test(entry.name)) continue;
+        const path = join(this.filesDir, shard.name, entry.name);
+        try {
+          if (now - (await stat(path)).mtimeMs > TEMP_FILE_AGE_MS) await unlink(path);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code !== "ENOENT") console.error(`[ticket-files] Could not remove ${shard.name}/${entry.name}: ${code ?? "error"}`);
+        }
+      }
       const hashes = entries.filter(entry => entry.isFile() && entry.name.startsWith(shard.name)
         && /^[0-9a-f]{64}$/.test(entry.name)).map(entry => entry.name);
       if (!hashes.length) continue;
@@ -1576,7 +1616,9 @@ export class Broker {
       const answer = cont === null ? run : { ...(run ?? {}), continue: cont };
       // An explicit model the claim dropped (resolveRun) is logged on the claimed event.
       await this.event(ctx, "claimed", by, id, dropped ? { model_dropped: dropped.model, reason: dropped.reason } : {});
-      return { claimed_now: true, status: "running", body: claimed.body, run: answer };
+      // cs-m0: the input count lets an adapter fail the ticket when it cannot list those inputs.
+      const [inputs] = await db`SELECT count(*)::int AS n FROM ticket_files WHERE ticket_id=${id} AND direction='in'`;
+      return { claimed_now: true, status: "running", body: claimed.body, run: answer, files_in: inputs.n as number };
     }
     const { status } = args;
     if (status !== "done" && status !== "failed") throw new RequestError(400, "Expected done or failed");

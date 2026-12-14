@@ -230,7 +230,7 @@ test.each([201, 503])("handles the third final upload response (HTTP %i)", async
 
 test("fails an input list outage when the prompt or claim requires files", async () => {
   const root = await scratch();
-  for (const [body, claimFiles] of [["FILES: out", undefined], ["A reference is attached", [{ id: 1 }]]] as const) {
+  for (const [body, filesIn] of [["FILES: out", undefined], ["A reference is attached", 2]] as const) {
     let attempts = 0;
     const sync = new TicketFilesSync({
       ticketId: "needs-files", root, ...transferClock(),
@@ -239,7 +239,7 @@ test("fails an input list outage when the prompt or claim requires files", async
         return new Response(null, { status: 503 });
       } },
     });
-    await expect(sync.prompt(body, claimFiles)).rejects.toThrow("Could not list ticket inputs: HTTP 503");
+    await expect(sync.prompt(body, filesIn)).rejects.toThrow("Could not list ticket inputs: HTTP 503");
     expect(attempts).toBe(3);
     expect(existsSync(join(root, ".ticket-files"))).toBe(false);
   }

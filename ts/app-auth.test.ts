@@ -124,8 +124,8 @@ test("app credentials isolate tickets, goals, staged files and broker routes", a
   expect((await assign("studio-other-worker", app, { worker: "C" })).status).toBe(400);
   expect((await assign("wrong-prefix", app)).status).toBe(400);
   expect((await assign("studio-wrong-goal", app, { goal: "other-round" })).status).toBe(400);
-  expect((await assign("studio-steal-file", app, { files: [await stage(other)] })).status).toBe(400);
-  expect((await assign("operator-steal-file", operatorApp, { goal: "operator-round", files: [await stage(null)] })).status).toBe(400);
+  expect((await assign("studio-steal-file", app, { files: [await stage(other)] })).status).toBe(404);
+  expect((await assign("operator-steal-file", operatorApp, { goal: "operator-round", files: [await stage(null)] })).status).toBe(404);
   expect((await assign("studio-foreign-reference", app, { continue_of: operatorId })).status).toBe(400);
   await missing(await assign(operatorId), "Ticket not found");
   await missing(await assign(foreignId, app, { goal: "studio-alt-round" }), "Ticket not found");
@@ -250,13 +250,15 @@ test("notifier excludes app failures and long runs while keeping coordinator not
   let now = Date.now();
   const notifier = new Notifier({ sql, broker: new Broker(sql, new Auth(keys), undefined, { filesDir: join(dir, "ticket-files") }),
     publicUrl: null, now: () => now, settings: async () => normalizeNotifySettings({ events: {
-      long_running: { minutes: 1 }, worker_offline: { enabled: false },
+      long_running: { minutes: 1 },
     } }), deliver: async notice => { sent.push(notice); return { sent: 1, failed: 0 }; }, log: message => logs.push(message) });
   await notifier.tick();
   const appId = "studio-notify";
   const operatorId = "studio-notify-coordinator";
   expect((await assign(appId)).status).toBe(200);
   expect((await assign(operatorId, null)).status).toBe(200);
+  // Stays queued: app work held by a worker that goes offline below.
+  expect((await assign("studio-notify-offline")).status).toBe(200);
   await claim(appId);
   await claim(operatorId);
   now += 120_000;
@@ -277,7 +279,34 @@ test("notifier excludes app failures and long runs while keeping coordinator not
     .toEqual([{ status: "failed", acknowledged: true, has_acked_at: true }]);
   await notifier.tick();
   expect(sent.map(notice => notice.event)).toEqual(["long_running", "ticket_failed"]);
+
+  // worker_offline stays on: an offline worker holding only app work is silent...
+  await sql`UPDATE tickets SET acknowledged=true, acked_at=now() WHERE id=${operatorId}`;
+  now += 60 * 60_000;
+  await notifier.tick();
+  await notifier.tick();
+  expect(sent.map(notice => notice.event)).toEqual(["long_running", "ticket_failed"]);
+  // ...while the same outage with coordinator work is reported.
+  expect((await assign("studio-notify-offline-coordinator", null, { force: true })).status).toBe(200);
+  now += 60 * 60_000;
+  await notifier.tick();
+  await notifier.tick();
+  expect(sent.map(notice => notice.event)).toEqual(["long_running", "ticket_failed", "assign_forced", "worker_offline"]);
+  expect(sent[3].key.startsWith("offline:B:")).toBe(true);
   expect(logs).toEqual([]);
+});
+
+test("an app's SSE streams have their own pool and cannot exhaust the operator's", async () => {
+  const abort = new AbortController();
+  const open = (credential: string | null) => fetch(`${server.base}/api/stream`, { signal: abort.signal,
+    headers: credential === null ? { cookie, "x-ticket-dashboard": "1" } : { authorization: `Bearer ${credential}` } });
+  try {
+    // The other app: no earlier test left a stream of its own closing.
+    const streams = await Promise.all(Array.from({ length: 16 }, () => open(other)));
+    expect(streams.map(response => response.status)).toEqual(Array(16).fill(200));
+    expect((await open(other)).status).toBe(429);
+    expect((await open(null)).status).toBe(200);
+  } finally { abort.abort(); }
 });
 
 test("creator goal counts and IDs are scoped while ETA includes the entire worker queue", async () => {

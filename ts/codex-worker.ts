@@ -837,7 +837,7 @@ class Worker {
             if (spec.override) report(`Ticket ${id} runs with model ${params.model ?? "default"}, effort ${params.effort ?? "default"}`);
             files = job.files = this.ticketFiles(id);
             let prompt: string | undefined;
-            try { prompt = await files.prompt(claim.body, claim.files); }
+            try { prompt = await files.prompt(claim.body, claim.files_in); }
             catch (error) {
               files.stop();
               if (!job.stop) outcome = { status: "failed", result: `Could not prepare ticket files: ${(error as Error).message}` };

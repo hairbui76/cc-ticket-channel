@@ -84,17 +84,31 @@ async function removeToolImage(path: string, dir: FileHandle, expectedDir: strin
   } finally { await file.close(); }
 }
 
-async function cleanToolDirectory(dir: FileHandle, expectedDir: string, sinceMs: number): Promise<number> {
+// A tool's image cache can grow without bound; each finish walks at most this much of it.
+const TOOL_WALK_ENTRIES = 20_000;
+const TOOL_WALK_DEPTH = 16;
+type Walk = { entries: number; truncated: boolean };
+
+async function cleanToolDirectory(dir: FileHandle, expectedDir: string, sinceMs: number, walk: Walk,
+                                  depth = 0): Promise<number> {
   // Exact path equality checks containment even when a pinned directory is moved mid-walk.
   if (await realpath(fdPath(dir)) !== expectedDir) return 0;
   let count = 0;
   for (const name of await readdir(fdPath(dir))) {
+    if (++walk.entries > TOOL_WALK_ENTRIES) {
+      walk.truncated = true;
+      break;
+    }
     const path = join(fdPath(dir), name);
     try {
       const stat = await lstat(path);
       if (stat.isDirectory()) {
+        if (depth + 1 > TOOL_WALK_DEPTH) {
+          walk.truncated = true;
+          continue;
+        }
         const child = await open(path, directoryFlags);
-        try { count += await cleanToolDirectory(child, join(expectedDir, name), sinceMs); }
+        try { count += await cleanToolDirectory(child, join(expectedDir, name), sinceMs, walk, depth + 1); }
         finally { await child.close(); }
       } else if (stat.isFile() && stat.mtimeMs >= sinceMs && await removeToolImage(path, dir, expectedDir, sinceMs)) {
         count++;
@@ -104,16 +118,19 @@ async function cleanToolDirectory(dir: FileHandle, expectedDir: string, sinceMs:
   return count;
 }
 
-export async function cleanupToolCopies(roots: string[], sinceMs: number): Promise<number> {
+export async function cleanupToolCopies(roots: string[], sinceMs: number,
+                                        log: (message: string) => void = () => {}): Promise<number> {
   if (!Number.isFinite(sinceMs)) return 0;
   let count = 0;
   for (const root of roots) {
     const path = resolve(root);
+    const walk: Walk = { entries: 0, truncated: false };
     try {
       const dir = await openToolRoot(path);
-      try { count += await cleanToolDirectory(dir, path, sinceMs); }
+      try { count += await cleanToolDirectory(dir, path, sinceMs, walk); }
       finally { await dir.close(); }
     } catch (error) { if (!vanished(error)) throw error; }
+    if (walk.truncated) log(`Stopped cleaning tool copies in ${path} at the walk limit`);
   }
   return count;
 }
@@ -249,10 +266,13 @@ export class TicketFilesSync {
     })();
   }
 
-  /** Leave the old ticket prompt and the checkout untouched when files aren't requested. */
-  async prompt(body: string, claimFiles?: unknown): Promise<string> {
+  /**
+   * Leave the old ticket prompt and the checkout untouched when files aren't requested.
+   * filesIn is claim_task's files_in (the ticket's input count); brokers before cs-m0 omit it.
+   */
+  async prompt(body: string, filesIn?: unknown): Promise<string> {
     const expected = /(?:^|\n)FILES: out\r?(?:\n|$)/.test(body)
-      || (Array.isArray(claimFiles) ? claimFiles.length > 0 : Boolean(claimFiles));
+      || (typeof filesIn === "number" && filesIn > 0);
     let files: Input[];
     try { files = await this.inputFiles(); }
     catch (error) {
@@ -362,6 +382,9 @@ export class TicketFilesSync {
       }
     };
     let names = await list(false);
+    // The final decision needs two samples taken after the turn ended. A periodic sample from
+    // just before the end could match a file whose writer is still finishing it.
+    if (final) this.observed = new Map();
     do {
       const sampledAt = this.options.now?.() ?? Date.now();
       const previous = this.observed;
@@ -460,7 +483,7 @@ export class TicketFilesSync {
     clearInterval(this.timer);
     return this.completion ??= this.finishOnce().then(async result => {
       if (result.error || this.preparedAt === undefined || !this.options.toolCopyRoots?.length) return result;
-      await cleanupToolCopies(this.options.toolCopyRoots, this.preparedAt).catch(error =>
+      await cleanupToolCopies(this.options.toolCopyRoots, this.preparedAt, message => this.log(message)).catch(error =>
         this.log(`Could not clean tool copies: ${codeOf(error) ?? "filesystem error"}`));
       return result;
     });
