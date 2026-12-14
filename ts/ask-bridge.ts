@@ -9,6 +9,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, rmSync, rmdirSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
+import { RequestError, storableText } from "./auth";
 
 /**
  * A question is at most this many characters (Unicode code points, as the broker counts its 2000-character body
@@ -275,8 +276,14 @@ export class AskCore {
     const job = this.job;
     if (!job) return { ok: false, error: "no ticket is running in this session" };
     const { query, limit } = message;
-    if (typeof query !== "string" || query.length > 200) return { ok: false, error: "query must be a string of 2..200 characters" };
-    if (limit !== undefined && typeof limit !== "number") return { ok: false, error: "limit must be an integer 1..10" };
+    // The broker's own checks (th-1), in code points as the schema counts them: refused here without a broker call.
+    const length = typeof query === "string" ? Array.from(query).length : 0;
+    if (typeof query !== "string" || length < 2 || length > 200 || !storableText(query)) {
+      return { ok: false, error: "query must be a string of 2..200 characters without NUL" };
+    }
+    if (limit !== undefined && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 10)) {
+      return { ok: false, error: "limit must be an integer 1..10" };
+    }
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const reply = await Promise.race([this.searchTickets({ query, ...(limit !== undefined ? { limit } : {}) }),
@@ -289,7 +296,9 @@ export class AskCore {
         text: chars.length > CI_TEXT_MAX ? chars.slice(0, CI_TEXT_MAX).join("") + "\n[truncated]" : text };
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      return { ok: false, error: `search_tickets failed: ${detail.slice(0, 300)}` };
+      // A broker refusal (4xx) is passed through as the broker wrote it, e.g. "Expected limit 1..10".
+      const refused = error instanceof RequestError && error.status >= 400 && error.status < 500;
+      return { ok: false, error: refused ? `search_tickets refused (${error.status}): ${detail.slice(0, 300)}` : `search_tickets failed: ${detail.slice(0, 300)}` };
     } finally {
       clearTimeout(timer);
     }
