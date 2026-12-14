@@ -36,8 +36,18 @@ export const CI_STATUS_TOOL = { name: "ci_status",
     properties: { branch: { type: "string", minLength: 1, maxLength: 200, pattern: "^wip/[A-Za-z0-9._/-]+$" },
       sha: { type: "string", pattern: "^[0-9a-fA-F]{40}$", description: "The full 40-character commit; omit for the branch's newest run." } } } };
 
+/**
+ * token-diet td-4: search_tickets, read-only, answered by the worker with its own token (op "search"). Listed only when
+ * the relay runs with TICKET_ASK_SEARCH=1: the worker sets it once it passes the bridge a searchTickets callback.
+ */
+export const SEARCH_TICKETS_TOOL = { name: "search_tickets",
+  description: "Read-only: find earlier tickets by a case-insensitive substring of their id, body or result, newest first, "
+    + "with a <= 200-character snippet around the match. Search before re-investigating what an earlier ticket found.",
+  inputSchema: { type: "object", additionalProperties: false, required: ["query"],
+    properties: { query: { type: "string", minLength: 2, maxLength: 200 }, limit: { type: "integer", minimum: 1, maximum: 10 } } } };
+
 type Bridge = { socket: string; nonce: string };
-type RelayOptions = { ci?: boolean };
+type RelayOptions = { ci?: boolean; search?: boolean };
 // No structuredContent (and no outputSchema): Claude Code shows the model a result's structuredContent instead of its
 // text when both are present, so the agent would see only {question_id, answered} and not master's answer.
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
@@ -77,9 +87,10 @@ async function callTool(bridge: Bridge | null, name: string, args: Record<string
   const error = (text: string): ToolResult => ({ content: [{ type: "text", text }], isError: true });
   if (!bridge) return error("ask_master is not available in this session (no ask bridge is configured).");
   // Only the known arguments are forwarded; any other is ignored, not refused (agy adds toolSummary to every call).
-  if (name === "ci_status") {
-    const request: Record<string, unknown> = { op: "ci", branch: args.branch };
-    if (args.sha !== undefined) request.sha = args.sha;
+  if (name === "ci_status" || name === "search_tickets") {
+    const request: Record<string, unknown> = name === "ci_status"
+      ? { op: "ci", branch: args.branch, sha: args.sha } : { op: "search", query: args.query, limit: args.limit };
+    for (const key of Object.keys(request)) if (request[key] === undefined) delete request[key];
     try {
       const response = await callBridge(bridge, request);
       if (response.ok !== true) return error(typeof response.error === "string" ? response.error : "the ask bridge refused the call");
@@ -125,10 +136,11 @@ export async function handleMessage(bridge: Bridge | null, message: unknown, opt
     case "ping":
       return result({});
     case "tools/list":
-      return result({ tools: options.ci ? [...TOOLS, CI_STATUS_TOOL] : TOOLS });
+      return result({ tools: [...TOOLS, ...(options.ci ? [CI_STATUS_TOOL] : []), ...(options.search ? [SEARCH_TICKETS_TOOL] : [])] });
     case "tools/call": {
       const name = params.name;
-      if (name !== "ask_master" && name !== "check_answer" && !(options.ci && name === "ci_status")) return error(id, -32602, "Unknown tool");
+      if (name !== "ask_master" && name !== "check_answer" && !(options.ci && name === "ci_status")
+          && !(options.search && name === "search_tickets")) return error(id, -32602, "Unknown tool");
       const args = params.arguments === undefined ? {} : params.arguments;
       if (!isObject(args)) return error(id, -32602, "arguments must be an object");
       return result(await callTool(bridge, name, args));
@@ -142,7 +154,7 @@ export async function handleMessage(bridge: Bridge | null, message: unknown, opt
 export async function main(env: Record<string, string | undefined> = process.env): Promise<void> {
   const bridge = env.TICKET_ASK_SOCKET && env.TICKET_ASK_NONCE
     ? { socket: env.TICKET_ASK_SOCKET, nonce: env.TICKET_ASK_NONCE } : null;
-  const options: RelayOptions = { ci: env.TICKET_ASK_CI === "1" };
+  const options: RelayOptions = { ci: env.TICKET_ASK_CI === "1", search: env.TICKET_ASK_SEARCH === "1" };
   const write = (value: unknown) => process.stdout.write(JSON.stringify(value) + "\n");
   const pending = new Set<Promise<void>>();
   let buffer = "";
