@@ -242,8 +242,8 @@ export function watchResume(process: ClaudeProcess, initMs = RESUME_INIT_MS,
 // ---------- stream-json: tokens, usage windows, blocked ----------
 
 /**
- * The /v1/tokens event of one finished assistant message (stop_reason set, not an API error
- * message): key <session>:<message id>; input = input_tokens, cached_input =
+ * The /v1/tokens event of one assistant line (not an API error message): key <session>:<message id>;
+ * input = input_tokens, cached_input =
  * cache_read_input_tokens, cache_creation = cache_creation_input_tokens (its 1-hour part from
  * cache_creation.ephemeral_1h_input_tokens), output = output_tokens, reasoning null (not given).
  */
@@ -252,7 +252,7 @@ export function tokenEventOf(line: Record<string, unknown>, session: string, tic
   // A subagent's message (forwarded with parent_tool_use_id) is counted by remainderEvents instead.
   if (typeof line.parent_tool_use_id === "string" && line.parent_tool_use_id) return null;
   const message = line.message;
-  if (!isObject(message) || !message.stop_reason || typeof message.id !== "string" || !message.id) return null;
+  if (!isObject(message) || typeof message.id !== "string" || !message.id) return null;
   const usage = message.usage;
   if (!isObject(usage)) return null;
   const counts = { input: tokenCount(usage.input_tokens), cached_input: tokenCount(usage.cache_read_input_tokens),
@@ -268,6 +268,48 @@ export function tokenEventOf(line: Record<string, unknown>, session: string, tic
   const split = usage.cache_creation;
   const hour = isObject(split) ? tokenCount(split.ephemeral_1h_input_tokens) : null;
   if (hour !== null && counts.cache_creation !== null && hour <= counts.cache_creation) event.cache_creation_1h = hour;
+  return event;
+}
+
+/**
+ * One token event per API call of a session. Claude Code's stream-json prints an assistant line per
+ * content block, before the API's message_delta: stop_reason is null and output_tokens may be partial
+ * (input and cache counts are final from message_start). The lines of one message id are merged
+ * field by field (largest count) and sent once: when a line has a stop_reason, when another message
+ * starts, or by flush() when the session exits (before remainderEvents). What the per-call output
+ * misses stays in the modelUsage remainder, so a session's totals are unchanged.
+ */
+export class CallTokens {
+  private pending: TokenEvent | null = null;
+  private readonly sent = new Set<string>();
+  constructor(private readonly emit: (event: TokenEvent) => void) {}
+
+  line(line: Record<string, unknown>, session: string, ticket: string | null) {
+    const event = tokenEventOf(line, session, ticket);
+    if (!event || this.sent.has(event.key)) return;
+    if (this.pending && this.pending.key !== event.key) this.flush();
+    this.pending = this.pending ? merge(this.pending, event) : event;
+    if (isObject(line.message) && line.message.stop_reason) this.flush();
+  }
+
+  flush() {
+    const event = this.pending;
+    if (!event) return;
+    this.pending = null;
+    this.sent.add(event.key);
+    this.emit(event);
+  }
+}
+
+function merge(before: TokenEvent, after: TokenEvent): TokenEvent {
+  const most = (a: number | null | undefined, b: number | null | undefined) =>
+    a === null || a === undefined ? b ?? null : b === null || b === undefined ? a : Math.max(a, b);
+  const event: TokenEvent = { ...before, model: before.model ?? after.model, input: most(before.input, after.input),
+    cached_input: most(before.cached_input, after.cached_input), cache_creation: most(before.cache_creation, after.cache_creation),
+    output: most(before.output, after.output) };
+  const hour = most(before.cache_creation_1h, after.cache_creation_1h);
+  if (hour !== null && event.cache_creation !== null && hour <= event.cache_creation) event.cache_creation_1h = hour;
+  else delete event.cache_creation_1h;
   return event;
 }
 

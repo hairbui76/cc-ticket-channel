@@ -1679,11 +1679,13 @@ describe("token usage", () => {
       { model: "gpt-5*", input: 1.25, output: 10, cache_read: 0.125, long_context: { threshold_tokens: 4000, input: 2.5, output: 15 } }] });
     await api("GET", "/api/tokens?range=30d");
     const timings: Record<string, number> = {};
-    for (const query of ["group=actor", "group=account", "group=model", "group=ticket", "group=day", "group=day&by=model&tz=Asia/Ho_Chi_Minh"]) {
+    for (const query of ["group=actor", "group=account", "group=model", "group=ticket", "group=day", "group=day&by=model&tz=Asia/Ho_Chi_Minh",
+      "group=context"]) {
       const started = performance.now();
       const stats = await api("GET", `/api/tokens?range=30d&${query}`);
       timings[query] = Math.round(performance.now() - started);
       expect(stats.totals.events).toBeGreaterThan(30000);
+      if (query === "group=context") expect(stats.rows.length).toBe(4);
     }
     const started = performance.now();
     const month = await api("GET", "/api/tokens?range=30d");
