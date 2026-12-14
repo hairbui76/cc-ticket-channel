@@ -5,7 +5,7 @@ import { join } from "node:path";
 import WebSocket from "ws";
 import { Auth, provision } from "./auth";
 import { Broker } from "./core";
-import { connect, type Sql } from "./db";
+import { connect, type Sql, type Status } from "./db";
 import { EtaService } from "./eta-service";
 import { Notifier, normalizeNotifySettings, type Notice } from "./notify";
 import { createTestDatabase, dropTestDatabase, startBroker, waitFor } from "./testing";
@@ -21,6 +21,7 @@ let cookie: string;
 let app: string;
 let other: string;
 let operatorApp: string;
+type AckColumns = { acknowledged: boolean; has_acked_at: boolean };
 
 function token(actor: string) { return readFileSync(join(keys, `${actor}.token`), "utf8").trim(); }
 
@@ -132,7 +133,7 @@ test("app credentials isolate tickets, goals, staged files and broker routes", a
   const get = await api(`/api/tickets/${ownerId}`, app);
   expect(get.status).toBe(200);
   expect(await get.json()).toMatchObject({ ticket: { id: ownerId, goal: "studio-round" } });
-  expect(await sql`SELECT creator FROM tickets WHERE id=${ownerId}`).toEqual([{ creator: "studio" }]);
+  expect(await sql<{ creator: string }[]>`SELECT creator FROM tickets WHERE id=${ownerId}`).toEqual([{ creator: "studio" }]);
   const listed = await api("/api/tickets?goal=studio-round", app);
   expect(listed.status).toBe(200);
   expect((await listed.json()).tickets.map((ticket: { id: string }) => ticket.id)).toEqual([ownerId]);
@@ -169,7 +170,7 @@ test("app credentials isolate tickets, goals, staged files and broker routes", a
   const cancelled = await api(`/api/tickets/${ownerId}/cancel`, app, JSON.stringify({ reason: "stop" }));
   expect(cancelled.status).toBe(200);
   expect(await cancelled.json()).toMatchObject({ id: ownerId, status: "cancelled", acknowledged: 1 });
-  expect(await sql`SELECT id, status FROM tickets WHERE id IN (${operatorId}, ${foreignId}) ORDER BY id`)
+  expect(await sql<{ id: string; status: Status }[]>`SELECT id, status FROM tickets WHERE id IN (${operatorId}, ${foreignId}) ORDER BY id`)
     .toEqual([{ id: foreignId, status: "queued" }, { id: operatorId, status: "queued" }]);
 });
 
@@ -218,16 +219,16 @@ test("app stream, running Stop, and completion stay scoped to the owning app", a
     expect(await stop.json()).toEqual({ ok: true, delivered: "stop" });
     await waitFor(() => worker.events.some(event => event.kind === "stop"), "ticket-specific worker Stop");
     expect(worker.events.filter(event => event.kind === "stop")).toEqual([{ kind: "stop", ticket_id: own, message_id: null }]);
-    expect(await sql`SELECT ticket_id FROM events WHERE kind='stop'`).toEqual([{ ticket_id: own }]);
+    expect(await sql<{ ticket_id: string | null }[]>`SELECT ticket_id FROM events WHERE kind='stop'`).toEqual([{ ticket_id: own }]);
     expect((await finish(own, "failed")).status).toBe(200);
     expect((await finish(foreign, "done")).status).toBe(200);
     expect((await finish(operator, "done")).status).toBe(200);
     await waitFor(() => coordinator.events.some(event => event.kind === "result" && event.id === operator), "coordinator control result");
     expect(coordinator.events).toEqual([{ kind: "result", id: operator, worker: "B", status: "done" }]);
-    expect(await sql`SELECT id, acknowledged, acked_at IS NOT NULL AS has_acked_at FROM tickets ORDER BY seq`)
+    expect(await sql<({ id: string } & AckColumns)[]>`SELECT id, acknowledged, acked_at IS NOT NULL AS has_acked_at FROM tickets ORDER BY seq`)
       .toEqual([{ id: operator, acknowledged: false, has_acked_at: false },
         { id: foreign, acknowledged: true, has_acked_at: true }, { id: own, acknowledged: true, has_acked_at: true }]);
-    expect(await sql`SELECT id FROM messages WHERE peer='A'`).toEqual([]);
+    expect(await sql<{ id: number }[]>`SELECT id FROM messages WHERE peer='A'`).toEqual([]);
 
     expect((await assign(marker)).status).toBe(200);
     await waitFor(() => seen.some(event => event.data.ticket_id === marker), "app SSE marker after the foreign commits");
@@ -272,7 +273,7 @@ test("notifier excludes app failures and long runs while keeping coordinator not
   expect((await assign(resetId)).status).toBe(200);
   await claim(resetId);
   expect((await api("/api/actors/B/reset-session", null, "{}")).status).toBe(200);
-  expect(await sql`SELECT status, acknowledged, acked_at IS NOT NULL AS has_acked_at FROM tickets WHERE id=${resetId}`)
+  expect(await sql<({ status: Status } & AckColumns)[]>`SELECT status, acknowledged, acked_at IS NOT NULL AS has_acked_at FROM tickets WHERE id=${resetId}`)
     .toEqual([{ status: "failed", acknowledged: true, has_acked_at: true }]);
   await notifier.tick();
   expect(sent.map(notice => notice.event)).toEqual(["long_running", "ticket_failed"]);

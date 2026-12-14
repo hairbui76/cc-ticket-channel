@@ -346,7 +346,8 @@ export class Dashboard {
     if (!ids.length) return [];
     const [workers, rows] = await Promise.all([
       this.broker.workerList(ids),
-      this.sql`SELECT id, worker, status, tier, size, claimed_at FROM tickets
+      this.sql<(Omit<EstimateInput, "claimed_at"> & { claimed_at: Date | null })[]>`
+        SELECT id, worker, status, tier, size, claimed_at FROM tickets
         WHERE worker = ANY(${ids}) AND status IN ('queued','running')`,
     ]);
     const queue: EstimateInput[] = rows.map(row => ({ id: row.id, worker: row.worker, status: row.status,
