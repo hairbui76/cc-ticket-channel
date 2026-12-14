@@ -1,5 +1,5 @@
-import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, realpath, rm, unlink, writeFile, type FileHandle } from "node:fs/promises";
+import { constants, lstatSync, realpathSync, unlinkSync } from "node:fs";
+import { lstat, mkdir, open, readdir, realpath, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { runCommand } from "./agy-usage";
 import { isObject, RequestError } from "./auth";
@@ -61,12 +61,13 @@ async function removeToolImage(path: string, dir: FileHandle, expectedDir: strin
     const mime = sniffMime(head.subarray(0, offset));
     if (mime !== "image/png" && mime !== "image/jpeg" && mime !== "image/webp") return false;
 
-    const current = await lstat(path);
+    // Keep the final containment and identity checks next to unlink without yielding.
+    if (realpathSync(fdPath(dir)) !== expectedDir) return false;
+    const current = lstatSync(path);
     if (!current.isFile() || current.dev !== before.dev || current.ino !== before.ino
         || current.ctimeMs !== before.ctimeMs || current.mtimeMs !== before.mtimeMs
         || current.size !== before.size) return false;
-    if (await realpath(fdPath(dir)) !== expectedDir) return false;
-    await unlink(path);
+    unlinkSync(path);
     return true;
   } finally { await file.close(); }
 }
@@ -334,7 +335,11 @@ export class TicketFilesSync {
 
   finish(): Promise<{ uploaded: string[] }> {
     clearInterval(this.timer);
-    return this.completion ??= this.finishOnce();
+    return this.completion ??= this.finishOnce().finally(async () => {
+      if (this.preparedAt === undefined || !this.options.toolCopyRoots?.length) return;
+      await cleanupToolCopies(this.options.toolCopyRoots, this.preparedAt).catch(error =>
+        this.log(`Could not clean tool copies: ${codeOf(error) ?? "filesystem error"}`));
+    });
   }
 
   private async finishOnce(): Promise<{ uploaded: string[] }> {
@@ -353,10 +358,6 @@ export class TicketFilesSync {
       } catch (error) { this.log(`Could not clean ticket files: ${codeOf(error) ?? "filesystem error"}`); }
       finally {
         await this.base?.close().catch(error => this.log(`Could not close ticket files directory: ${codeOf(error) ?? "filesystem error"}`));
-      }
-      if (this.preparedAt !== undefined && this.options.toolCopyRoots?.length) {
-        await cleanupToolCopies(this.options.toolCopyRoots, this.preparedAt).catch(error =>
-          this.log(`Could not clean tool copies: ${codeOf(error) ?? "filesystem error"}`));
       }
     }
   }

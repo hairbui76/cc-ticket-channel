@@ -275,6 +275,16 @@ test.each(engines)("$name sends last files before the result and preserves the p
   const home = join(dir, "home");
   const state = join(dir, "state");
   await Promise.all([mkdir(cwd), mkdir(home), mkdir(state), writeFile(join(dir, "token"), "fake-worker-token\n")]);
+  const codexCopies = join(home, ".codex", "generated_images");
+  const agyCopies = join(home, ".gemini", "antigravity-cli", "brain");
+  const codexCopy = join(codexCopies, "codex.png");
+  const agyCopy = join(agyCopies, "agy.png");
+  for (const [directory, copy] of [[codexCopies, codexCopy], [agyCopies, agyCopy]]) {
+    await mkdir(directory, { recursive: true });
+    await writeFile(copy, Buffer.from("ffd8ff", "hex"));
+    // Newer than either ticket's prepare time, without waiting for the filesystem clock.
+    await utimes(copy, 4_102_444_800, 4_102_444_800);
+  }
   expect(Bun.spawnSync(["git", "init", "-q", cwd]).exitCode).toBe(0);
   const agent = await fileWritingAgent(dir, cwd, engine.fixture, engine.name === "agy" ? "agy" : "agent");
   const connected = Promise.withResolvers<{ send: (text: string) => unknown }>();
@@ -335,6 +345,8 @@ test.each(engines)("$name sends last files before the result and preserves the p
     return Promise.race([ticket.finished.promise, failure]);
   };
   expect(await assign()).toMatchObject({ status: "done", uploads: [], scratchExists: false });
+  expect(existsSync(codexCopy)).toBe(true);
+  expect(existsSync(agyCopy)).toBe(true);
   expect(existsSync(join(cwd, ".ticket-files"))).toBe(false);
   const plainPrompt = await readFile(join(cwd, "plain-prompt.txt"), "utf8");
   if (engine.worker === "gemini") {
@@ -348,6 +360,8 @@ test.each(engines)("$name sends last files before the result and preserves the p
   ticket.body = "quick-files";
   ticket.finished = Promise.withResolvers<Finish>();
   const result = await assign();
+  expect(existsSync(codexCopy)).toBe(engine.name !== "Codex");
+  expect(existsSync(agyCopy)).toBe(engine.name !== "agy");
   expect(result).toMatchObject({
     status: "done", scratchExists: false,
   });
