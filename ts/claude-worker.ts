@@ -253,11 +253,13 @@ function brokerError(text: string) {
 /**
  * The sessions' environment: the worker's own without the broker settings (TICKET_*), and with
  * CLAUDE_CONFIG_DIR set to the worker-owned config directory, so no session reads the user's
- * ~/.claude (its plugins, hooks, status line or stored login).
+ * ~/.claude (its plugins, hooks, status line or stored login). CLAUDE_CODE_AUTO_COMPACT_WINDOW is dropped
+ * too: it would override settings.json autoCompactWindow (TICKET_CLAUDE_AUTOCOMPACT_WINDOW).
  */
 export function sessionEnv(env: Record<string, string | undefined>, claudeHome: string): Record<string, string> {
   return { ...Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] =>
-    entry[1] !== undefined && !entry[0].startsWith("TICKET_") && entry[0] !== "CLAUDECODE")), CLAUDE_CONFIG_DIR: claudeHome };
+    entry[1] !== undefined && !entry[0].startsWith("TICKET_") && entry[0] !== "CLAUDECODE"
+    && entry[0] !== "CLAUDE_CODE_AUTO_COMPACT_WINDOW")), CLAUDE_CONFIG_DIR: claudeHome };
 }
 
 /** How a session is spawned: the command, its argv and its environment (before ProcTree's marker). */

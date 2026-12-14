@@ -21,9 +21,9 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 - `ts/mcp.ts`, `ts/code-mode.ts` — Remote MCP tools (`handleMcp`, `toolsFor`) and QuickJS execution (`CodeEngine`).
 - `ts/dashboard.ts` — Dashboard JSON, SSE, authentication and static files (`Dashboard`).
 - `ts/eta*.ts` — History and goal estimates (`EtaService`, `durationStats`, `ticketEstimate`, `simulate`, `goalRows`).
-- `ts/questions.ts`, `ts/ask-bridge.ts`, `ts/ask-relay.ts` — Broker question row shapes and limits (`questionRow`), adapter handoff (`AskCore`, `AskBridge`, `AskDesk`) and stdio relay (`main`).
-- `ts/claude-worker.ts`, `ts/claude-headless.ts`, `ts/claude-sandbox.ts` — Claude ticket loop (`Worker`), stream-json (`ClaudeProcess`, `ClaudeUsage`) and bubblewrap (`sandboxArgs`, `preflight`).
-- `ts/codex-worker.ts`, `ts/codex-app-server.ts`, `ts/codex-sandbox.ts`, `ts/codex-usage.ts` — Codex ticket loop, App Server transport (`CodexSession`), sandbox policy (`parseSandbox`, `threadSandbox`, `turnSandbox`) and usage (`codexTokenDelta`).
+- `ts/questions.ts`, `ts/ask-bridge.ts`, `ts/ask-relay.ts` — Broker question row shapes and limits (`questionRow`), adapter handoff (`AskCore`, `AskBridge`, `AskDesk`) and stdio relay (`main`, `SEARCH_TICKETS_TOOL`: workers' `search_tickets`).
+- `ts/claude-worker.ts`, `ts/claude-headless.ts`, `ts/claude-sandbox.ts` — Claude ticket loop (`Worker`), stream-json (`ClaudeProcess`, `ClaudeUsage`) and bubblewrap (`sandboxArgs`, `preflight`); `generatedSettings` writes `autoCompactWindow` (`TICKET_CLAUDE_AUTOCOMPACT_WINDOW`).
+- `ts/codex-worker.ts`, `ts/codex-app-server.ts`, `ts/codex-sandbox.ts`, `ts/codex-usage.ts` — Codex ticket loop, App Server transport (`CodexSession`; `parseCodexAutoCompact`: thread config `model_auto_compact_token_limit`, `TICKET_CODEX_AUTOCOMPACT`), sandbox policy (`parseSandbox`, `threadSandbox`, `turnSandbox`) and usage (`codexTokenDelta`).
 - `ts/gemini-worker.ts`, `ts/acp-client.ts` — Gemini/agy ticket loop (`PROFILES`) and ACP JSON lines over stdio (`AcpConnection`).
 - `ts/agy-usage.ts`, `ts/gemini-usage.ts` — agy usage/model parsing (`parseAgyUsage`, `parseModelList`) and ACP prompt usage and quota (`GeminiUsage`).
 - `ts/session-pidns.ts`, `ts/proc-tree.ts` — Codex/ACP PID namespace (`containedArgv`) and descendant cleanup (`ProcTree`, `becomeSubreaper`).
@@ -31,7 +31,7 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 - `ts/model-config.ts`, `ts/model-tiers.ts`, `ts/ticket-model.ts` — Worker defaults and overrides (`modelConfigStatus`), tier mapping (`effective`) and ticket model/effort fields (`parseTicketRequest`).
 - `ts/token-queue.ts`, `ts/tokens.ts` — Durable adapter batches (`TokenQueue`), broker storage, prices and aggregation (`insertTokens`, `tokenStats`).
 - `ts/notify.ts`, `ts/telegram.ts` — Notification policy and formatting (`Notifier`), Telegram pairing, delivery and logs (`TelegramService`).
-- `ts/describe-error.ts`, `ts/result-text.ts`, `ts/worker-policy.ts` — Error log formatting (`describeError`), result text cleanup (`sanitizeResultText`) and worker instructions.
+- `ts/describe-error.ts`, `ts/result-text.ts`, `ts/worker-policy.ts` — Error log formatting (`describeError`), result text cleanup (`sanitizeResultText`) and worker instructions (incl. `EXPLORE_POLICY`).
 
 ## Dashboard
 
@@ -68,7 +68,8 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 - `deploy/staging/staging-check.sh`, `deploy/staging/staging-probe.ts`, `deploy/staging/README.md` — Adapter smoke checks with a scratch broker and database.
 - `deploy/staging/sandbox-check.ts` — Claude session sandbox preflight.
 - `deploy/staging/g*-rollback-check.sh` — Schema rollback checks on scratch databases.
-- `docs/` — Gate (`docs/check-changed.md`), CI (`docs/ci.md`), lease and ask-master references, deployment report and design specs.
+- `tools/tok.py`, `tools/README.md` — Claude session token audit (input by kind, peak context, date windows) and how to run it on a worker VM.
+- `docs/` — Gate (`docs/check-changed.md`), token-diet staging proof (`docs/token-diet-proof.md`), CI (`docs/ci.md`), lease and ask-master references, deployment report and design specs.
 
 ## Tests and gate
 

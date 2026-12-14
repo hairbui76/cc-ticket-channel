@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TOOLS } from "./ask-relay";
-import { appServerArgv, CodexSession, ticketRunSelection, type ModelCatalog, type SessionTools } from "./codex-app-server";
+import { appServerArgv, CodexSession, parseCodexAutoCompact, ticketRunSelection, type ModelCatalog, type SessionTools } from "./codex-app-server";
 import { DEFAULT_BWRAP, DEFAULT_SETPRIV, PDEATHSIG_OPTIONS, PIDNS_OPTIONS } from "./session-pidns";
 
 /** The complete lines of a log a fake may be in the middle of appending to (seen on a busy machine). */
@@ -122,6 +122,15 @@ test("reports the persistent ticket thread before sending the production-shaped 
   expect((await codex.finishTurn(10)).result).toBe("Done normal");
   expect(requests("thread/unsubscribe").map(entry => entry.params.threadId)).toEqual([recorded]);
 }, 20000);
+
+test("thread/start config carries model_auto_compact_token_limit (token-diet, Codex 0.177 key)", async () => {
+  const { codex, dir, requests } = await session();
+  await codex.startTurn("normal", "quick", dir);
+  expect(requests("thread/start")[0].params.config.model_auto_compact_token_limit).toBe(150000);
+  expect(parseCodexAutoCompact(undefined)).toBe(150000);
+  expect(parseCodexAutoCompact("250000")).toBe(250000);
+  for (const bad of ["99999", "1000001", "1.5e5", " 150000", "-150000"]) expect(() => parseCodexAutoCompact(bad)).toThrow(/TICKET_CODEX_AUTOCOMPACT/);
+});
 
 describe("final answer classification", () => {
   test.each([

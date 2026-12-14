@@ -227,6 +227,21 @@ export type SessionTools = {
   fallback?: () => Promise<McpServerConfig>;
 };
 
+/** token-diet (td-2b): Codex compacts a thread at this many tokens (config model_auto_compact_token_limit). */
+export const DEFAULT_CODEX_AUTOCOMPACT = 150_000;
+export const MIN_CODEX_AUTOCOMPACT = 100_000;
+export const MAX_CODEX_AUTOCOMPACT = 1_000_000;
+
+/** TICKET_CODEX_AUTOCOMPACT: empty or unset is the default; anything else must be decimal digits in range. */
+export function parseCodexAutoCompact(raw: string | undefined): number {
+  const text = raw || String(DEFAULT_CODEX_AUTOCOMPACT);
+  const value = /^\d{1,7}$/.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isInteger(value) || value < MIN_CODEX_AUTOCOMPACT || value > MAX_CODEX_AUTOCOMPACT) {
+    throw new Error(`TICKET_CODEX_AUTOCOMPACT must be an integer of ${MIN_CODEX_AUTOCOMPACT}..${MAX_CODEX_AUTOCOMPACT} tokens`);
+  }
+  return value;
+}
+
 export type SessionOptions = {
   command: string;
   cwd: string;
@@ -242,6 +257,8 @@ export type SessionOptions = {
   compactTimeout?: number;
   /** Sandbox for the thread and every turn (default: workspace-write on cwd, network off). */
   sandbox?: SandboxConfig;
+  /** Tokens at which Codex compacts the thread (model_auto_compact_token_limit; default DEFAULT_CODEX_AUTOCOMPACT). */
+  autoCompactLimit?: number;
   /** ask_master (Goal 12): tools every thread offers, as dynamic tools with an MCP fallback. */
   tools?: SessionTools;
   /**
@@ -454,7 +471,8 @@ export class CodexSession {
         description: SUBAGENT_ROLES.find(entry => entry.role === selection.role)!.description };
     }
     return { cwd: this.options.cwd, ...threadSandbox(this.sandbox),
-      config: { features: { multi_agent_v2: true }, agents, ...(mcpServer ? { mcp_servers: { ticket: mcpServer } } : {}) },
+      config: { features: { multi_agent_v2: true }, agents,
+        model_auto_compact_token_limit: this.options.autoCompactLimit ?? DEFAULT_CODEX_AUTOCOMPACT, ...(mcpServer ? { mcp_servers: { ticket: mcpServer } } : {}) },
       developerInstructions: DEVELOPER_INSTRUCTIONS };
   }
 

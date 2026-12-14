@@ -32,7 +32,7 @@ import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { AskBridge, AskCore, AskDesk, type AskDeskOptions, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askRefusal, type SearchTicketsCall, toolRequest } from "./ask-bridge";
 import { SEARCH_TICKETS_TOOL, TOOLS } from "./ask-relay";
 import { AppServerExited, CodexSession, ContinuationActiveTurn, modelConfigText, ticketRunSelection, type McpServerConfig, type ModelCatalog, type ModelOption,
-  type ModelSelection, type Outcome, type SessionTools, type SubagentModel } from "./codex-app-server";
+  type ModelSelection, type Outcome, type SessionTools, type SubagentModel, parseCodexAutoCompact } from "./codex-app-server";
 import { parseSandbox, SANDBOX_USAGE, sandboxOptions, type SandboxConfig } from "./codex-sandbox";
 import { codexTokenBilling, UsageReporter, type UsageBody } from "./codex-usage";
 import { CONTAINMENT_USAGE, containmentEnabled, containmentOptions, containmentWarning, DEFAULT_BWRAP, describeContainment,
@@ -109,6 +109,8 @@ type Options = {
   usageHeartbeat: number;
   /** Codex sandbox for the thread and every turn (--sandbox, TICKET_CODEX_SANDBOX). */
   sandbox: SandboxConfig;
+  /** token-diet: tokens at which Codex compacts a thread (TICKET_CODEX_AUTOCOMPACT, default 150000). */
+  autoCompactLimit: number;
   /** The bun that runs the ask-relay MCP fallback (the worker's own) and the relay script. */
   bun: string;
   relay: string;
@@ -371,6 +373,7 @@ function config(): Options | undefined {
   }
   const threadFile = values["thread-file"] ?? join(homedir(), ".ticket-channel", actor + ".thread");
   const sandbox = parseSandbox(values);
+  const autoCompactLimit = parseCodexAutoCompact(process.env.TICKET_CODEX_AUTOCOMPACT);
   const containment = containmentEnabled(values, process.env);
   if (!values.bwrap?.startsWith("/")) throw new Error("Expected an absolute --bwrap path");
   if (process.env.TICKET_ACCOUNT && !accountLabel(process.env.TICKET_ACCOUNT)) {
@@ -378,7 +381,7 @@ function config(): Options | undefined {
   }
   return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, codex, threadFile,
     reuseThread: values["reuse-thread"], rpcTimeout: rpcTimeout * 1000, credential, account: codexAccount(actor, process.env, report),
-    usagePoll: usagePoll * 1000, usageHeartbeat: usageHeartbeat * 1000, sandbox,
+    usagePoll: usagePoll * 1000, usageHeartbeat: usageHeartbeat * 1000, sandbox, autoCompactLimit,
     bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts"), containment, bwrap: values.bwrap };
 }
 
@@ -1289,7 +1292,7 @@ try {
       const coordinator = await checkWorkerRole(options, abort.signal);
       session = await CodexSession.start({ command: options.codex, cwd: options.cwd, threadFile: options.threadFile, log: report,
         reuseThread: options.reuseThread, rpcTimeout: options.rpcTimeout, sandbox: options.sandbox,
-        signal: abort.signal, tools: ask.tools, containment: options.containment, bwrap: options.bwrap });
+        autoCompactLimit: options.autoCompactLimit, signal: abort.signal, tools: ask.tools, containment: options.containment, bwrap: options.bwrap });
       report(`ask_master path: ${session.askPath}`);
       const running = session;
       const worker = new Worker(options, session, abort.signal, coordinator, ask);

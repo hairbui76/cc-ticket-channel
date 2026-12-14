@@ -61,7 +61,16 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.18.0 for this release).
+**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.19.0 for this release).
+
+**Changes in 0.19.0 (token-diet).** Workers re-read their whole context on every API call, so sessions are kept shorter:
+- **Compact window.** Claude ticket sessions compact at 150000 tokens: the worker writes `autoCompactWindow` into its own `settings.json` (`TICKET_CLAUDE_AUTOCOMPACT_WINDOW`, 100000..1000000) and drops `CLAUDE_CODE_AUTO_COMPACT_WINDOW` from the session environment, since it would override the setting. Codex threads get `model_auto_compact_token_limit` (`TICKET_CODEX_AUTOCOMPACT`, same default and range) in their thread config. agy/Gemini sessions are unchanged. See [Context size](#context-size-token-diet).
+- **EXPLORE preamble.** Claude, Codex and agy workers get the same exploration rule (`EXPLORE_POLICY` in `ts/worker-policy.ts`): read `CODEMAP.md` first when the repo has one, search earlier tickets before exploring, cap command output, and hand broad searches to a cheap subagent that returns conclusions only. `CODEMAP.md` is the repository's code map.
+- **search_tickets** `{query, limit?}` (coordinator: `/mcp`, Code Mode and `channel.py`; workers: through their ask relay or bridge, a Codex dynamic tool) finds earlier tickets by a case-insensitive substring of their id, body or result and returns up to `limit` (1..10, default 10) hits, newest first, each with a snippet of at most 200 characters. Workers search every ticket, not only their own.
+- **Usage context metrics.** The dashboard's Usage tab adds a "Context per call & per ticket" card per actor: API calls, average context per call (input + cache read + cache write) and input tokens per ticket.
+- **tools/tok.py** audits Claude worker session transcripts: input by kind (base prompt, exploration, tests, ...), peak context and the share of input held by sessions above 150000 tokens, over a date window (see [tools/README.md](tools/README.md)).
+
+Reconnect the watcher once with `/mcp` after the update. Workers pick up the new preamble and compact settings only after their units restart.
 
 **Changes in 0.18.0.** `assign_task` takes an optional `goal` (1 to 64 of A-Z, a-z, 0-9, '.', '_', '-', for example `g28`) and `size` (S, M or L, the expected size for estimates, independent of tier); `get_task` and `list_tasks` show them. The dashboard's Tickets tab shows a strip per goal (done/total, time left and 'done around HH:MM', tickets added after the goal started), a progress bar and time left on each running ticket (overtime past its p80), an estimate on queued and blocked tickets, and a goal filter. Estimates come from the last 14 days of done tickets per size and worker kind. Tickets without a goal still group by an ID like `g28-1`; old clients that send neither field keep working.
 
@@ -227,6 +236,15 @@ bun run claude-worker --actor worker2 --cwd ~/work [--timeout 1800] [--chat-idle
 
 **ask_master and tiers.** Like every adapter, the Claude worker gives each ticket session an `ask_master` tool (a stdio relay passed with `--mcp-config`, per-server timeout 960000 ms; see [docs/ask-master.md](docs/ask-master.md#the-worker-adapters)), and it runs a ticket's `tier` with the operator's Claude tier mapping ([Model tiers](#install-the-claude-code-plugin)).
 
+**Context size (token-diet).** <a id="context-size-token-diet"></a>Sessions compact before their context grows past these sizes (tokens). An empty or unset value is the default; anything else must be decimal digits in range, or the worker exits at start with an error.
+
+| Variable | Default | Range | Meaning |
+|---|---|---|---|
+| `TICKET_CLAUDE_AUTOCOMPACT_WINDOW` | `150000` | `100000..1000000` | Claude worker: `autoCompactWindow` in the worker's `settings.json`. `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (which would override it) never reaches a session. |
+| `TICKET_CODEX_AUTOCOMPACT` | `150000` | `100000..1000000` | Codex worker: `model_auto_compact_token_limit` in every thread's config (thread/start and thread/resume). |
+
+agy and Gemini CLI sessions have no such setting.
+
 **Sessions.**
 - **Fresh ticket session:** the worker starts `claude -p --input-format stream-json --output-format stream-json --verbose --session-id <new uuid> --dangerously-skip-permissions --agents <subagents> --strict-mcp-config`, with `--model` and `--effort` when the operator set them, and `--mcp-config <the ask_master relay>` just before `--strict-mcp-config` when the ticket's ask bridge is up, in `--cwd`. The ticket body is the first message. The worker joins turn results in arrival order with a `---` divider. For multiple results it keeps the newest text within 12,000 Unicode code points. The final turn's `is_error` decides whether a completed session reports done or failed.
 - **Chat during a ticket** is written to that session's stdin as another turn. The session exits once a result arrives with nothing queued.
@@ -236,7 +254,7 @@ bun run claude-worker --actor worker2 --cwd ~/work [--timeout 1800] [--chat-idle
 - **No orphans.** Every session leads its own process group, and the whole group is SIGKILLed when its ticket or chat ends, so nothing it started outlives it.
 - **Clean stop:** on SIGTERM or SIGINT the worker claims nothing more, cancels the running session, reports its ticket failed "worker stopped", calls `POST /v1/session/release` (best effort, 5 s) and exits 0. The broker then closes the worker's socket; that close is not taken for a reset.
 - **Isolated from the interactive setup.** Sessions run with `CLAUDE_CONFIG_DIR` set to a worker-owned directory, by default `<state-dir>/claude-worker-home` (mode 0700, never `~/.claude`).
-  - The worker writes its `settings.json` itself: only `"attribution": {"commit": "", "pr": ""}`, so commits carry no attribution lines.
+  - The worker writes its `settings.json` itself: only `"attribution": {"commit": "", "pr": ""}`, so commits carry no attribution lines, and `autoCompactWindow` (see [Context size](#context-size-token-diet)).
   - No key is copied from the user's settings: no `enabledPlugins` (no plugin is installed there either), no `hooks`, no `statusLine`, no `permissions` (the sessions skip them) and no `env` (the worker's environment is passed as is).
   - No credentials file is written or copied: Claude Code takes `CLAUDE_CODE_OAUTH_TOKEN` from the environment before any stored login.
   - `--strict-mcp-config` keeps out every MCP server except those given with `--mcp-config`, and the worker gives exactly one: the ticket's own `ask_master` relay (stdio server `ticket`, `bun ts/ask-relay.ts`). A chat session, or a ticket session whose ask bridge could not be set up, gets no `--mcp-config` and so no MCP server at all. The user's servers and plugin servers, the ticket-channel watcher among them, never start inside a session.
