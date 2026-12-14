@@ -1,6 +1,8 @@
-import { constants, lstatSync, realpathSync, unlinkSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { constants, lstatSync, realpathSync, unlinkSync, type BigIntStats } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { runCommand } from "./agy-usage";
 import { isObject, RequestError } from "./auth";
 import { MAX_FILE_BYTES, MAX_FILES, sniffMime, validateFileName } from "./ticket-files";
@@ -10,20 +12,30 @@ export interface BrokerClient {
   request(path: string, options: { signal: AbortSignal; body?: Uint8Array<ArrayBuffer> }): Promise<Response>;
 }
 
-type Options = { ticketId: string; root: string; client: BrokerClient; pollMs?: number; toolCopyRoots?: string[] };
+type Options = { ticketId: string; root: string; client: BrokerClient; pollMs?: number; toolCopyRoots?: string[];
+  now?: () => number; sleep?: (ms: number, signal: AbortSignal) => Promise<void> };
 type Input = { id: number; name: string };
 type Prepared = { inDir: string; outDir: string; inputs: string[] };
+type Finished = { uploaded: string[]; error?: string };
 const baseName = ".ticket-files";
 const ignoreRule = ".ticket-files/";
 const requestTimeoutMs = 15_000;
 const transferTimeoutMs = 60_000;
+const unsettled = Symbol("unsettled output");
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const fileFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
 // The worker and the agent share a Linux filesystem. Keep directory handles so a rename or a
 // symlink placed by the agent cannot redirect the adapter's reads or pathname-based writes.
 const fdPath = (handle: FileHandle) => `/proc/self/fd/${handle.fd}`;
-const codeOf = (error: unknown) => (error as NodeJS.ErrnoException).code;
+const codeOf = (error: unknown) => (error as NodeJS.ErrnoException | undefined)?.code;
+
+function transferError(error: unknown): string {
+  if (error instanceof RequestError) return `HTTP ${error.status}`;
+  if (error instanceof Error && error.name === "TimeoutError") return "transfer timed out";
+  if (error instanceof Error && error.name === "AbortError") return "transfer cancelled";
+  return codeOf(error) ?? "request failed";
+}
 
 // Open every component without following symlinks, including ancestors of the configured root.
 async function openToolRoot(path: string): Promise<FileHandle> {
@@ -132,17 +144,19 @@ async function mkdirIfMissing(path: string) {
   catch (error) { if (codeOf(error) !== "EEXIST") throw error; }
 }
 
-type Version = { signature: string; size: number };
-async function version(file: FileHandle): Promise<Version | undefined> {
-  const stat = await file.stat({ bigint: true });
-  if (!stat.isFile() || stat.nlink !== 1n || stat.size > BigInt(MAX_FILE_BYTES)) return;
-  return { signature: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`, size: Number(stat.size) };
+type Version = { signature: string; size: number; mtimeMs: number };
+function version(stat: BigIntStats): Version | undefined {
+  if (!stat.isFile() || stat.nlink !== 1n) return;
+  return { signature: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
+    size: Number(stat.size), mtimeMs: Number(stat.mtimeNs) / 1_000_000 };
 }
 
 export class TicketFilesSync {
   private readonly endpoint: string;
   private readonly root: string;
+  private readonly pollMs: number;
   private readonly stopSignal = new AbortController();
+  private terminal = false;
   private inputs?: Promise<Input[]>;
   private preparation?: Promise<Prepared>;
   private preparedAt?: number;
@@ -150,10 +164,10 @@ export class TicketFilesSync {
   private ticketPath?: string;
   private out?: FileHandle;
   private timer?: ReturnType<typeof setInterval>;
-  private scan?: Promise<void>;
-  private completion?: Promise<{ uploaded: string[] }>;
+  private scan?: Promise<string | undefined>;
+  private completion?: Promise<Finished>;
   private observed = new Map<string, string>();
-  private uploaded = new Map<string, string>();
+  private uploaded = new Map<string, { signature: string; hash: string } | undefined>();
   private rejected = new Map<string, string>();
   private skipped = new Set<string>();
 
@@ -161,6 +175,7 @@ export class TicketFilesSync {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(options.ticketId)) throw new Error("Invalid ticket ID for file sync");
     this.root = resolve(options.root);
     this.endpoint = `v1/tickets/${encodeURIComponent(options.ticketId)}/files`;
+    this.pollMs = options.pollMs ?? 1000;
   }
 
   private log(message: string) {
@@ -187,16 +202,37 @@ export class TicketFilesSync {
     });
   }
 
+  private wait(ms: number, signal: AbortSignal): Promise<void> {
+    return this.options.sleep?.(ms, signal) ?? sleep(ms, undefined, { signal });
+  }
+
+  private async retryRequest<T>(path: string, signal: AbortSignal, read: (response: Response) => Promise<T>,
+                                body?: Uint8Array<ArrayBuffer>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const response = await this.request(path, signal, body);
+        if (response.status >= 500 || response.status === 408 || response.status === 429) {
+          await response.body?.cancel().catch(() => {});
+          throw new RequestError(response.status, `HTTP ${response.status}`);
+        }
+        return await read(response);
+      } catch (error) {
+        if (attempt === 3 || signal.aborted) throw error;
+        await this.wait(100 * attempt, signal);
+      }
+    }
+  }
+
   private inputFiles() {
     return this.inputs ??= (async () => {
-      const response = await this.request(this.endpoint + "?direction=in", this.stopSignal.signal);
-      if (!response.ok) {
-        await response.body?.cancel();
-        // Earlier brokers have no files endpoint.
-        if (response.status === 404) return [];
-        throw new RequestError(response.status, `Could not list ticket inputs (HTTP ${response.status})`);
-      }
-      const data: unknown = await response.json();
+      const signal = AbortSignal.any([this.stopSignal.signal, AbortSignal.timeout(transferTimeoutMs)]);
+      const response = await this.retryRequest(this.endpoint + "?direction=in", signal, async response => {
+        if (response.ok) return { status: response.status, text: await response.text() };
+        await response.body?.cancel().catch(() => {});
+        return { status: response.status };
+      });
+      if (response.text === undefined) throw new RequestError(response.status, `HTTP ${response.status}`);
+      const data: unknown = JSON.parse(response.text);
       if (!isObject(data) || !Array.isArray(data.files) || data.files.length > MAX_FILES) {
         throw new Error("Invalid broker input file list");
       }
@@ -214,15 +250,27 @@ export class TicketFilesSync {
   }
 
   /** Leave the old ticket prompt and the checkout untouched when files aren't requested. */
-  async prompt(body: string): Promise<string> {
-    const files = await this.inputFiles();
-    if (!files.length && !/(?:^|\n)FILES: out\r?(?:\n|$)/.test(body)) return body;
+  async prompt(body: string, claimFiles?: unknown): Promise<string> {
+    const expected = /(?:^|\n)FILES: out\r?(?:\n|$)/.test(body)
+      || (Array.isArray(claimFiles) ? claimFiles.length > 0 : Boolean(claimFiles));
+    let files: Input[];
+    try { files = await this.inputFiles(); }
+    catch (error) {
+      this.stopSignal.signal.throwIfAborted();
+      if (expected) throw new Error(`Could not list ticket inputs: ${transferError(error)}`);
+      // Earlier brokers have no files endpoint.
+      if (!(error instanceof RequestError && error.status === 404)) {
+        this.log(`Could not list ticket inputs (${transferError(error)}); running with the original prompt`);
+      }
+      return body;
+    }
+    if (!files.length && !expected) return body;
     const { inDir, outDir } = await this.prepare();
     return `Read inputs from ${JSON.stringify(inDir)} and write outputs to ${JSON.stringify(outDir)}. ${FILES_IO_POLICY}\n\n${body}`;
   }
 
   prepare(): Promise<Prepared> {
-    return this.preparation ??= this.prepareDirectories(Date.now());
+    return this.preparation ??= this.prepareDirectories(this.options.now?.() ?? Date.now());
   }
 
   private async prepareDirectories(startedAt: number): Promise<Prepared> {
@@ -271,90 +319,169 @@ export class TicketFilesSync {
     this.timer = setInterval(() => {
       this.scan ??= this.scanOutput(false).finally(() => { this.scan = undefined; });
       return this.scan;
-    }, this.options.pollMs ?? 1000);
+    }, this.pollMs);
     this.timer.unref();
   }
 
-  /** Stop or timeout: keep broker copies already accepted and discard the remaining local files. */
+  /** Stop sends. A mid-turn stop discards scratch; an interrupted final transfer can retain it. */
   stop(): void {
     clearInterval(this.timer);
     this.stopSignal.abort();
   }
 
-  private async scanOutput(final: boolean) {
-    if (!this.out || this.stopSignal.signal.aborted) return;
-    const signal = AbortSignal.any([this.stopSignal.signal, AbortSignal.timeout(transferTimeoutMs)]);
-    const previous = this.observed;
-    this.observed = new Map();
-    try {
-      const out = fdPath(this.out);
-      for (const entry of await readdir(out, { withFileTypes: true })) {
-        if (signal.aborted) break;
-        const { name } = entry;
-        if (!this.valid(name, "output") || !entry.isFile()) continue;
-        await this.scanFile(out, name, previous.get(name), final, signal).catch(error => {
-          if (!signal.aborted && codeOf(error) !== "ENOENT") this.log(`Could not sync ${name}: ${codeOf(error) ?? "request failed"}`);
-        });
+  private async outputNames(out: string, failures: string[], verify: boolean): Promise<string[]> {
+    const names: string[] = [];
+    for (const entry of await readdir(out, { withFileTypes: true })) {
+      if (!this.valid(entry.name, "output") || !entry.isFile()) continue;
+      if (!verify) {
+        names.push(entry.name);
+        continue;
       }
-    } catch (error) { this.log(`Could not list outputs: ${codeOf(error) ?? "filesystem error"}`); }
-    if (signal.aborted && !this.stopSignal.signal.aborted) this.log("Timed out syncing ticket outputs");
+      try {
+        const current = version(await lstat(join(out, entry.name), { bigint: true }));
+        if (current && current.signature !== this.uploaded.get(entry.name)?.signature) names.push(entry.name);
+      } catch (error) {
+        if (codeOf(error) !== "ENOENT") failures.push(`${entry.name} (${transferError(error)})`);
+      }
+    }
+    return names;
   }
 
-  private async scanFile(out: string, name: string, previous: string | undefined, final: boolean, signal: AbortSignal) {
-    const file = await open(join(out, name), fileFlags);
+  private async scanOutput(final: boolean): Promise<string | undefined> {
+    if (!this.out || this.stopSignal.signal.aborted) return;
+    const signal = AbortSignal.any([this.stopSignal.signal, AbortSignal.timeout(transferTimeoutMs)]);
+    const out = fdPath(this.out);
+    const failures: string[] = [];
+    const list = async (verify: boolean) => {
+      try { return await this.outputNames(out, failures, verify); }
+      catch (error) {
+        const reason = `could not list outputs (${transferError(error)})`;
+        if (final && !this.terminal) failures.push(reason);
+        else if (!this.stopSignal.signal.aborted) this.log(reason);
+        return [];
+      }
+    };
+    let names = await list(false);
+    do {
+      const sampledAt = this.options.now?.() ?? Date.now();
+      const previous = this.observed;
+      this.observed = new Map();
+      const pending: string[] = [];
+      for (const name of names) {
+        if (this.terminal) return;
+        if (!final && signal.aborted) break;
+        let result: string | typeof unsettled | undefined;
+        try {
+          signal.throwIfAborted();
+          result = await this.scanFile(out, name, previous.get(name), sampledAt, final, signal);
+        } catch (error) { result = transferError(signal.reason ?? error); }
+        if (this.terminal) return;
+        if (result === unsettled) pending.push(name);
+        else if (result) {
+          if (final) failures.push(`${name} (${result})`);
+          else if (!this.stopSignal.signal.aborted) this.log(`Could not upload ${name}: ${result}`);
+        }
+      }
+      if (!final) break;
+      if (!pending.length) {
+        // Files can appear or be replaced while other outputs are settling or uploading.
+        names = failures.length ? [] : await list(true);
+        continue;
+      }
+      try { await this.wait(this.pollMs, signal); }
+      catch (error) {
+        const reason = transferError(signal.reason ?? error);
+        for (const name of pending) failures.push(`${name} (${reason})`);
+        break;
+      }
+      names = pending;
+    } while (names.length);
+    if (failures.length) {
+      return `Could not upload ticket outputs: ${failures.join(", ")}. Files retained in ${baseName}/${this.options.ticketId}.`;
+    }
+  }
+
+  private async scanFile(out: string, name: string, previous: string | undefined, sampledAt: number,
+                         final: boolean, signal: AbortSignal): Promise<string | typeof unsettled | undefined> {
+    let file: FileHandle;
+    try { file = await open(join(out, name), fileFlags); }
+    catch (error) {
+      if (codeOf(error) === "ENOENT") return;
+      throw error;
+    }
     let current: Version;
     let bytes: Buffer<ArrayBuffer>;
     try {
-      const stat = await version(file);
+      const stat = version(await file.stat({ bigint: true }));
       if (!stat) return;
       current = stat;
+      if (current.size > MAX_FILE_BYTES) return "file exceeds 15 MB";
+      // Both matching samples must be old enough. A write just before the first poll
+      // can otherwise look stable at the next poll even while its writer is paused.
+      if (sampledAt - current.mtimeMs < this.pollMs) return unsettled;
       this.observed.set(name, current.signature);
-      if (current.signature === this.uploaded.get(name) || current.signature === this.rejected.get(name)) return;
-      if (!final && current.signature !== previous) return;
+      if (current.signature !== previous) return unsettled;
+      if (!final && (current.signature === this.uploaded.get(name)?.signature
+          || current.signature === this.rejected.get(name))) return;
       bytes = Buffer.alloc(current.size);
       let offset = 0;
       while (offset < bytes.length) {
         const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
-        if (bytesRead === 0) return;
+        if (bytesRead === 0) return unsettled;
         offset += bytesRead;
       }
       // Read one bounded snapshot and discard it if the file changed while we read it.
-      if ((await version(file))?.signature !== current.signature) return;
+      if (version(await file.stat({ bigint: true }))?.signature !== current.signature) return unsettled;
     } finally { await file.close(); }
 
-    const response = await this.request(`${this.endpoint}?name=${encodeURIComponent(name)}`, signal, bytes);
-    if (response.status === 409) this.stop();
-    else if (response.ok) this.uploaded.set(name, current.signature);
-    else {
-      this.log(`Could not upload ${name} (HTTP ${response.status})`);
-      if (response.status === 404) this.stop();
-      else if ([400, 415].includes(response.status)) this.rejected.set(name, current.signature);
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    if (this.uploaded.get(name)?.hash === hash) {
+      this.uploaded.set(name, { signature: current.signature, hash });
+      return;
     }
-    await response.body?.cancel();
+    // If a POST loses its response, the broker may already have replaced these bytes.
+    if (this.uploaded.has(name)) this.uploaded.set(name, undefined);
+    return this.retryRequest(`${this.endpoint}?name=${encodeURIComponent(name)}`, signal, async response => {
+      if (response.status === 409) {
+        this.terminal = true;
+        this.stop();
+      }
+      await response.body?.cancel().catch(() => {});
+      if (response.status === 409) return;
+      if (response.ok) this.uploaded.set(name, { signature: current.signature, hash });
+      else {
+        if ([400, 415].includes(response.status)) this.rejected.set(name, current.signature);
+        return `HTTP ${response.status}`;
+      }
+    }, bytes);
   }
 
-  finish(): Promise<{ uploaded: string[] }> {
+  finish(): Promise<Finished> {
     clearInterval(this.timer);
-    return this.completion ??= this.finishOnce().finally(async () => {
-      if (this.preparedAt === undefined || !this.options.toolCopyRoots?.length) return;
+    return this.completion ??= this.finishOnce().then(async result => {
+      if (result.error || this.preparedAt === undefined || !this.options.toolCopyRoots?.length) return result;
       await cleanupToolCopies(this.options.toolCopyRoots, this.preparedAt).catch(error =>
         this.log(`Could not clean tool copies: ${codeOf(error) ?? "filesystem error"}`));
+      return result;
     });
   }
 
-  private async finishOnce(): Promise<{ uploaded: string[] }> {
+  private async finishOnce(): Promise<Finished> {
+    let error: string | undefined;
+    let remove = false;
     try {
       await this.preparation?.catch(() => {});
       await this.scan;
-      // After a completed turn there may be a final file that never reached its second poll.
-      // The final scan still checks that a file has not changed during its read.
-      await this.scanOutput(true);
-      return { uploaded: [...this.uploaded.keys()] };
+      // Give files written just before completion time to settle within the transfer budget.
+      error = await this.scanOutput(true);
+      remove = error === undefined;
+      const uploaded = [...this.uploaded.keys()];
+      return error ? { uploaded, error } : { uploaded };
     } finally {
       this.stop();
       try {
         try { await this.out?.close(); }
-        finally { if (this.ticketPath) await rm(this.ticketPath, { recursive: true, force: true }); }
+        finally { if (remove && this.ticketPath) await rm(this.ticketPath, { recursive: true, force: true }); }
       } catch (error) { this.log(`Could not clean ticket files: ${codeOf(error) ?? "filesystem error"}`); }
       finally {
         await this.base?.close().catch(error => this.log(`Could not close ticket files directory: ${codeOf(error) ?? "filesystem error"}`));

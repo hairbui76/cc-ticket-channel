@@ -837,7 +837,7 @@ class Worker {
             if (spec.override) report(`Ticket ${id} runs with model ${params.model ?? "default"}, effort ${params.effort ?? "default"}`);
             files = job.files = this.ticketFiles(id);
             let prompt: string | undefined;
-            try { prompt = await files.prompt(claim.body); }
+            try { prompt = await files.prompt(claim.body, claim.files); }
             catch (error) {
               files.stop();
               if (!job.stop) outcome = { status: "failed", result: `Could not prepare ticket files: ${(error as Error).message}` };
@@ -850,12 +850,12 @@ class Worker {
         } catch (error) {
           if (this.stopping || this.ended) break;
           if (error instanceof AppServerExited) {
-            await files?.finish();
+            const fileResult = await files?.finish();
             if (this.stopping || this.ended) break;
             this.job = undefined;
             await this.awaitSessionRecord(job);
             if (this.ended) break;
-            await this.finish(id, "failed", error.ticketResult
+            await this.finish(id, "failed", fileResult?.error ?? error.ticketResult
               ?? `${error.message}. The worker stopped and does not respawn it; inspect the workspace before retrying.`, undefined, job.continuation);
             break;
           }
@@ -865,7 +865,7 @@ class Worker {
             failure: { message, codexErrorInfo: null } };
         }
         this.ask?.end();
-        await files?.finish();
+        const fileResult = await files?.finish();
         if (this.stopping) break;
         // The turn is finished even if the broker's finish response is still in flight.
         this.job = undefined;
@@ -877,6 +877,8 @@ class Worker {
         if (job.ended || this.ended) {
           // No finish_task: the broker fails the actor's running tickets itself when the pin is reset.
           report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
+        } else if (fileResult?.error) {
+          await this.finish(id, "failed", fileResult.error, outcome?.ran, job.continuation);
         } else if (outcome?.timedOut) {
           await this.finish(id, "failed", outcome.result, outcome.ran, job.continuation);
           if (job.stop) await this.reply(`Ticket ${id} had already timed out when the stop arrived.`, id);
@@ -1221,8 +1223,8 @@ class Worker {
     try {
       try { await this.session.stop(); } catch { report("Could not close the Codex App Server cleanly."); }
       if (job) {
-        await job.files?.finish();
-        await this.cleanupPost("v1/tools/finish_task", { id: job.id, status: "failed", result: "worker stopped", ...job.continuation });
+        const fileResult = await job.files?.finish();
+        await this.finish(job.id, "failed", fileResult?.error ?? "worker stopped", undefined, job.continuation);
       }
       if (completing) {
         const limit = new AbortController();

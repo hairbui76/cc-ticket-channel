@@ -76,11 +76,15 @@ function fakeBroker(inputs: { id: number; name: string }[] = []) {
   return { client, requests, uploads, stop: () => { running = false; } };
 }
 
+function transferClock(time = Date.now()) {
+  return { now: () => time, sleep: async (ms: number) => { time += ms; } };
+}
+
 /** Drive the real poll callback with virtual elapsed time, awaiting each scan's filesystem I/O. */
 function pollClock() {
   let poll: () => unknown;
   let interval: number;
-  let time = 0;
+  let time = 2_000_000;
   let next = 0;
   const nativeInterval = globalThis.setInterval;
   const timer = spyOn(globalThis, "setInterval").mockImplementation(((callback: () => unknown, ms: number) => {
@@ -90,59 +94,93 @@ function pollClock() {
     return nativeInterval(() => {}, 2_147_483_647);
   }) as typeof setInterval);
   cleanup.push(() => timer.mockRestore());
-  return async (ms: number) => {
-    time += ms;
-    while (next <= time) {
-      next += interval;
-      await poll();
-    }
+  return {
+    now: () => time,
+    sleep: async (ms: number) => { time += ms; },
+    async advance(ms: number) {
+      const target = time + ms;
+      while (next <= target && next > 0) {
+        time = next;
+        next += interval;
+        await poll();
+      }
+      time = target;
+    },
   };
 }
 
-test("polls a two-chunk output and replaces a same-length rewrite", async () => {
+test("never publishes the first image chunk and replaces changed bytes at finish", async () => {
   const root = await scratch();
   const broker = fakeBroker();
-  const sync = new TicketFilesSync({ ticketId: "chunks", root, client: broker.client });
+  const clock = pollClock();
+  const sync = new TicketFilesSync({ ticketId: "chunks", root, client: broker.client, now: clock.now, sleep: clock.sleep });
   const { outDir } = await sync.prepare();
-  const advance = pollClock();
   cleanup.push(() => sync.finish());
   sync.start();
-  const file = join(outDir, "image.png");
-  await writeFile(file, "first-");
-  await advance(1500);
+  const file = join(outDir, "image.webp");
+  await clock.advance(600);
+  await writeFile(file, "RIFF0000WEBPfirst-");
+  await utimes(file, clock.now() / 1000, clock.now() / 1000);
+  await clock.advance(1500);
   expect(broker.uploads).toEqual([]);
   await appendFile(file, "chunk");
-  await advance(500);
+  const mtime = clock.now() / 1000;
+  await utimes(file, mtime, mtime);
+  await clock.advance(1900);
   expect(broker.uploads).toEqual([]);
-  await advance(1000);
-  expect(broker.uploads).toEqual([{ name: "image.png", content: "first-chunk" }]);
-  await writeFile(file, "other-chunk");
-  // Force a distinct timestamp even on filesystems with coarse times.
-  await utimes(file, 1000, 1000);
-  await advance(1000);
-  expect(broker.uploads).toHaveLength(1);
-  await advance(2000);
+  await clock.advance(1000);
+  expect(broker.uploads).toEqual([{ name: "image.webp", content: "RIFF0000WEBPfirst-chunk" }]);
+  await writeFile(file, "RIFF0000WEBPother-chunk");
+  await utimes(file, mtime, mtime);
+  expect(await sync.finish()).toEqual({ uploaded: ["image.webp"] });
   expect(broker.uploads).toEqual([
-    { name: "image.png", content: "first-chunk" }, { name: "image.png", content: "other-chunk" },
+    { name: "image.webp", content: "RIFF0000WEBPfirst-chunk" }, { name: "image.webp", content: "RIFF0000WEBPother-chunk" },
   ]);
-  expect(await sync.finish()).toEqual({ uploaded: ["image.png"] });
-  expect(broker.uploads).toHaveLength(2);
+});
+
+test("finishing between two image chunks waits for the full bytes", async () => {
+  const root = await scratch();
+  const broker = fakeBroker();
+  const clock = transferClock(2_002_000);
+  const sync = new TicketFilesSync({
+    ticketId: "finishing", root, client: broker.client, now: clock.now,
+    sleep: async ms => {
+      if (clock.now() === 2_002_000) {
+        await appendFile(output, "chunk");
+        await utimes(output, 2002.1, 2002.1);
+        await writeFile(late, "{}");
+        await utimes(late, 2002.1, 2002.1);
+      }
+      await clock.sleep(ms);
+    },
+  });
+  const { outDir } = await sync.prepare();
+  const output = join(outDir, "image.webp");
+  const late = join(outDir, "manifest.json");
+  await writeFile(output, "RIFF0000WEBPfirst-");
+  await utimes(output, 2000.6, 2000.6);
+  expect(await sync.finish()).toEqual({ uploaded: ["image.webp", "manifest.json"] });
+  expect(broker.uploads).toEqual([
+    { name: "image.webp", content: "RIFF0000WEBPfirst-chunk" },
+    { name: "manifest.json", content: "{}" },
+  ]);
 });
 
 test("a terminal 409 preserves earlier uploads and prevents further sends, including at finish", async () => {
   const root = await scratch();
   const broker = fakeBroker();
-  const sync = new TicketFilesSync({ ticketId: "stopped", root, client: broker.client });
+  const clock = pollClock();
+  const sync = new TicketFilesSync({ ticketId: "stopped", root, client: broker.client, now: clock.now });
   const { outDir } = await sync.prepare();
-  const advance = pollClock();
   cleanup.push(() => sync.finish());
   sync.start();
   await writeFile(join(outDir, "accepted.json"), "{}");
-  await advance(2000);
+  await utimes(join(outDir, "accepted.json"), 2000, 2000);
+  await clock.advance(2000);
   broker.stop();
   await Promise.all([writeFile(join(outDir, "later.json"), "{}"), writeFile(join(outDir, "manifest.json"), "{}")]);
-  await advance(2000);
-  await advance(2000);
+  await Promise.all([utimes(join(outDir, "later.json"), 2002, 2002), utimes(join(outDir, "manifest.json"), 2002, 2002)]);
+  await clock.advance(4000);
   expect(await sync.finish()).toEqual({ uploaded: ["accepted.json"] });
   expect(broker.requests.filter(path => path.includes("?name="))).toEqual([
     "v1/tickets/stopped/files?name=accepted.json",
@@ -152,13 +190,68 @@ test("a terminal 409 preserves earlier uploads and prevents further sends, inclu
   expect(existsSync(join(root, ".ticket-files", "stopped"))).toBe(false);
 });
 
+test.each([201, 503])("handles the third final upload response (HTTP %i)", async lastStatus => {
+  const root = await scratch();
+  const privateRoot = await scratch();
+  const image = Buffer.from("ffd8ff", "hex");
+  const privateCopy = join(privateRoot, "copy.jpg");
+  await writeFile(privateCopy, image);
+  await utimes(privateCopy, 2001, 2001);
+  const statuses = [503, 503, lastStatus];
+  const attempts: Buffer[] = [];
+  const sync = new TicketFilesSync({
+    ticketId: "retry", root, toolCopyRoots: [privateRoot], ...transferClock(2_000_000),
+    client: { async request(_path, { body }) {
+      if (!body) return Response.json({ files: [] });
+      attempts.push(Buffer.from(body));
+      const status = statuses.shift();
+      if (!status) throw new Error("Unexpected upload");
+      return new Response(null, { status });
+    } },
+  });
+  const { outDir } = await sync.prepare();
+  const output = join(outDir, "final.jpg");
+  await writeFile(output, image);
+  await utimes(output, 2000, 2000);
+  const result = await sync.finish();
+  expect(attempts).toEqual([image, image, image]);
+  if (lastStatus === 201) {
+    expect(result).toEqual({ uploaded: ["final.jpg"] });
+    expect(existsSync(outDir)).toBe(false);
+    expect(existsSync(privateCopy)).toBe(false);
+  } else {
+    expect(result).toEqual({
+      uploaded: [], error: "Could not upload ticket outputs: final.jpg (HTTP 503). Files retained in .ticket-files/retry.",
+    });
+    expect(await readFile(output)).toEqual(image);
+    expect(await readFile(privateCopy)).toEqual(image);
+  }
+});
+
+test("fails an input list outage when the prompt or claim requires files", async () => {
+  const root = await scratch();
+  for (const [body, claimFiles] of [["FILES: out", undefined], ["A reference is attached", [{ id: 1 }]]] as const) {
+    let attempts = 0;
+    const sync = new TicketFilesSync({
+      ticketId: "needs-files", root, ...transferClock(),
+      client: { async request() {
+        attempts++;
+        return new Response(null, { status: 503 });
+      } },
+    });
+    await expect(sync.prompt(body, claimFiles)).rejects.toThrow("Could not list ticket inputs: HTTP 503");
+    expect(attempts).toBe(3);
+    expect(existsSync(join(root, ".ticket-files"))).toBe(false);
+  }
+});
+
 test("skips traversal names and refuses links from the output directory", async () => {
   const root = await scratch();
   const broker = fakeBroker([
     { id: 1, name: "../../escape.json" }, { id: 2, name: ".private.json" },
     { id: 3, name: join(root, "absolute.json") }, { id: 4, name: "reference.json" },
   ]);
-  const sync = new TicketFilesSync({ ticketId: "paths", root, client: broker.client });
+  const sync = new TicketFilesSync({ ticketId: "paths", root, client: broker.client, ...transferClock() });
   cleanup.push(() => sync.finish());
   const { inDir, outDir, inputs } = await sync.prepare();
   expect(inputs).toEqual(["reference.json"]);
@@ -190,7 +283,7 @@ test("refuses a symlink in place of the ticket files parent", async () => {
 test("the output marker creates ignored scratch space in a Git checkout", async () => {
   const root = await scratch();
   expect(Bun.spawnSync(["git", "init", "-q", root]).exitCode).toBe(0);
-  const sync = new TicketFilesSync({ ticketId: "marker", root, client: fakeBroker().client });
+  const sync = new TicketFilesSync({ ticketId: "marker", root, client: fakeBroker().client, ...transferClock() });
   cleanup.push(() => sync.finish());
   const plain = "Example: FILES: out";
   expect(await sync.prompt(plain)).toBe(plain);
@@ -245,16 +338,17 @@ for await (const line of createInterface({ input: process.stdin })) {
     writeFileSync(cwd + "/plain-prompt.txt", text);
   }
   if (typeof text === "string" && text.includes("quick-files")) {
+    const filesRoot = cwd + "/.ticket-files/" + (text.includes("quick-files-failed") ? "assets-failed" : "assets");
     if (message.method === "turn/start") {
       assert.equal(message.params.sandboxPolicy.type, "workspaceWrite");
       assert(message.params.sandboxPolicy.writableRoots.includes(cwd));
     }
-    assert(text.includes(cwd + "/.ticket-files/assets/in"));
-    assert(text.includes(cwd + "/.ticket-files/assets/out"));
-    const input = readFileSync(cwd + "/.ticket-files/assets/in/reference.json", "utf8");
+    assert(text.includes(filesRoot + "/in"));
+    assert(text.includes(filesRoot + "/out"));
+    const input = readFileSync(filesRoot + "/in/reference.json", "utf8");
     assert.equal(input, ${JSON.stringify(staged)});
-    writeFileSync(cwd + "/.ticket-files/assets/out/final.png", Uint8Array.of(255, 216, 255, 217));
-    writeFileSync(cwd + "/.ticket-files/assets/out/manifest.json",
+    writeFileSync(filesRoot + "/out/final.png", Uint8Array.of(255, 216, 255, 217));
+    writeFileSync(filesRoot + "/out/manifest.json",
       JSON.stringify({ ...JSON.parse(input), generated: true }));
   }
   fixture.stdin.write(line + "\\n");
@@ -285,11 +379,26 @@ test.each(engines)("$name sends last files before the result and preserves the p
     // Newer than either ticket's prepare time, without waiting for the filesystem clock.
     await utimes(copy, 4_102_444_800, 4_102_444_800);
   }
+  // Keep the real adapter and HTTP transport, with virtual time and no retry delays.
+  const preload = join(dir, "clock.js");
+  const exerciseOutage = engine.name === "agy";
+  await writeFile(preload, `
+    import { TicketFilesSync } from ${JSON.stringify(join(import.meta.dir, "ticket-files-sync.ts"))};
+    const prompt = TicketFilesSync.prototype.prompt;
+    TicketFilesSync.prototype.prompt = function (...args) {
+      let time = Date.now();
+      this.options.now = () => time;
+      this.options.sleep = async ms => { time += ms; };
+      return prompt.apply(this, args);
+    };
+  `);
   expect(Bun.spawnSync(["git", "init", "-q", cwd]).exitCode).toBe(0);
   const agent = await fileWritingAgent(dir, cwd, engine.fixture, engine.name === "agy" ? "agy" : "agent");
   const connected = Promise.withResolvers<{ send: (text: string) => unknown }>();
   const ticket = { id: "plain", body: "quick-plain", running: false, finished: Promise.withResolvers<Finish>() };
   const uploads: Finish["uploads"] = [];
+  let listAttempts = 0;
+  let imageAttempts = 0;
   const broker = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     websocket: { open: socket => { setImmediate(() => connected.resolve(socket)); }, message() {} },
@@ -308,18 +417,26 @@ test.each(engines)("$name sends last files before the result and preserves the p
         return new Response(null, { status: 403 });
       }
       if (url.pathname === "/v1/tickets/plain/files") {
+        listAttempts++;
+        if (exerciseOutage) return new Response(null, { status: 503 });
         return engine.worker === "codex" ? new Response(null, { status: 404 }) : Response.json({ files: [] });
       }
-      if (url.pathname === "/v1/tickets/assets/files") {
+      if (url.pathname === `/v1/tickets/${ticket.id}/files`) {
         if (request.method === "GET" && url.searchParams.get("direction") === "in") {
           return Response.json({ files: [{ id: 17, name: "reference.json" }] });
         }
         if (request.method !== "POST") return new Response(null, { status: 405 });
         if (!ticket.running) return new Response(null, { status: 409 });
-        uploads.push({ name: url.searchParams.get("name")!, bytes: Buffer.from(await request.arrayBuffer()).toString("hex") });
+        const name = url.searchParams.get("name")!;
+        const bytes = Buffer.from(await request.arrayBuffer()).toString("hex");
+        if (exerciseOutage && name === "final.png") {
+          imageAttempts++;
+          if (ticket.id === "assets-failed" || imageAttempts <= 2) return new Response(null, { status: 503 });
+        }
+        uploads.push({ name, bytes });
         return Response.json({ id: 18 }, { status: 201 });
       }
-      if (request.method === "GET" && url.pathname === "/v1/tickets/assets/files/17") return new Response(staged);
+      if (request.method === "GET" && url.pathname === `/v1/tickets/${ticket.id}/files/17`) return new Response(staged);
       if (url.pathname === "/v1/tools/finish_task") {
         const { id, status, result } = await request.json();
         if (id !== ticket.id) return new Response(null, { status: 409 });
@@ -330,7 +447,8 @@ test.each(engines)("$name sends last files before the result and preserves the p
     },
   });
   cleanup.push(() => broker.stop(true));
-  const worker = Bun.spawn([process.execPath, `ts/${engine.worker}-worker.ts`, "--actor", "B", "--cwd", cwd,
+  const worker = Bun.spawn([process.execPath, "--preload", preload,
+    `ts/${engine.worker}-worker.ts`, "--actor", "B", "--cwd", cwd,
     "--broker", broker.url.href, "--token-file", join(dir, "token"), "--timeout", "15", ...engine.args(agent, state)], {
     cwd: project, stdout: "ignore", stderr: "pipe",
     env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: join(home, "codex-home"), TICKET_FABLE_PROBE_SECONDS: "0" },
@@ -345,6 +463,7 @@ test.each(engines)("$name sends last files before the result and preserves the p
     return Promise.race([ticket.finished.promise, failure]);
   };
   expect(await assign()).toMatchObject({ status: "done", uploads: [], scratchExists: false });
+  if (exerciseOutage) expect(listAttempts).toBe(3);
   expect(existsSync(codexCopy)).toBe(true);
   expect(existsSync(agyCopy)).toBe(true);
   expect(existsSync(join(cwd, ".ticket-files"))).toBe(false);
@@ -369,4 +488,22 @@ test.each(engines)("$name sends last files before the result and preserves the p
     { name: "final.png", bytes: "ffd8ffd9" },
     { name: "manifest.json", bytes: Buffer.from(manifest).toString("hex") },
   ]);
+  if (exerciseOutage) {
+    expect(imageAttempts).toBe(3);
+    imageAttempts = 0;
+    uploads.length = 0;
+    const privateCopy = Buffer.from("ffd8ff", "hex");
+    await writeFile(agyCopy, privateCopy);
+    await utimes(agyCopy, 4_102_444_800, 4_102_444_800);
+    ticket.id = "assets-failed";
+    ticket.body = "quick-files-failed";
+    ticket.finished = Promise.withResolvers<Finish>();
+    expect(await assign()).toMatchObject({
+      status: "failed", result: expect.stringContaining("final.png (HTTP 503)"), scratchExists: true,
+      uploads: [{ name: "manifest.json", bytes: Buffer.from(manifest).toString("hex") }],
+    });
+    expect(imageAttempts).toBe(3);
+    expect((await readFile(join(cwd, ".ticket-files", ticket.id, "out", "final.png"))).toString("hex")).toBe("ffd8ffd9");
+    expect(await readFile(agyCopy)).toEqual(privateCopy);
+  }
 }, 20_000);

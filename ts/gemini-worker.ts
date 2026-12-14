@@ -1985,7 +1985,7 @@ export class Worker {
         let body = claim.body;
         if (!job.stop && !job.stopping && !job.ended) {
           const files = job.files = this.ticketFiles(id);
-          try { body = await files.prompt(body); }
+          try { body = await files.prompt(body, claim.files); }
           catch (error) {
             files.stop();
             if (!job.stop && !job.stopping) result = { status: "failed", result: `Could not prepare ticket files: ${(error as Error).message}` };
@@ -2081,7 +2081,7 @@ export class Worker {
           releaseTicketModel();
           releaseTicketModel = undefined;
         }
-        await job.files?.finish();
+        const fileResult = await job.files?.finish();
         this.job = undefined;
         const undelivered = job.chats.splice(0);
         // Late answers that could not be sent any more are attached (AskDesk reports them).
@@ -2100,7 +2100,9 @@ export class Worker {
           report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
         } else if (job.stopping) {
           // Shutdown marks only the active job, so a stop during relay cleanup preserves its result.
-          await this.finishForShutdown(id, job, result?.timedOut ? result.result : undefined);
+          await this.finishForShutdown(id, job, fileResult?.error ?? (result?.timedOut ? result.result : undefined));
+        } else if (fileResult?.error) {
+          await this.finish(id, "failed", fileResult.error, job);
         } else if (result?.timedOut) {
           await this.finish(id, "failed", result.result, job);
           if (job.stop) await this.reply(`Ticket ${id} had already timed out when the stop arrived.`, id);
