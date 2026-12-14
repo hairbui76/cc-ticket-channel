@@ -61,12 +61,20 @@ TICKET_CODE_MODE=1 TICKET_ACTOR=review TICKET_TOKEN_FILE="$HOME/.ticket-channel/
   claude --dangerously-load-development-channels plugin:ticket-channel@cc-ticket-channel
 ```
 
-**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.19.0 for this release).
+**Update.** Run `/plugin marketplace update cc-ticket-channel`, then update (or uninstall and install again) `ticket-channel@cc-ticket-channel`, and reconnect the watcher with `/mcp` or restart the session. `/plugin` shows the installed version (0.19.1 for this release).
+
+**Changes in 0.19.1 (td-hard).**
+- **search_tickets for workers searches finished tickets only** (done, failed, cancelled), any worker's; the coordinator still searches every ticket. Query and limit are checked before the broker call (2..200 code points, no NUL; limit 1..10), and a broker refusal comes back as `search_tickets refused (<status>): ...`.
+- **Search timeout and batch cap.** The search query runs with a statement timeout of at most 1.5 s (a shorter existing timeout is kept), scoped to that query alone: on the pool in a transaction of its own, inside a Code Mode batch set locally and set back right after, so Code Mode keeps time within its 2 s batch budget. A timed-out search fails with "search_tickets took over 1.5 s; use a longer, more specific query". One Code Mode batch makes at most 3 `search_tickets` calls; a 4th refuses the batch ("At most 3 search_tickets calls per Code Mode batch").
+- **Claude worker per-call token rows.** Claude Code's stream-json prints its assistant lines with `stop_reason: null`, so 0.19.0 sent almost nothing per message and the Usage tab's average context per call stayed empty for Claude workers. The worker now sends one token row per API call (the lines of one message id merged), and the rest still comes from the session's `modelUsage` remainder, so totals are unchanged. "Avg context per call" fills in for Claude sessions that start after the deploy; older sessions keep their remainder-only rows.
+- **Compaction overrides dropped.** Besides `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, the Claude worker now also drops `DISABLE_AUTO_COMPACT`, `DISABLE_COMPACT` and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` from the session environment in `--no-sandbox` mode, since each would turn compaction off or move it (the sandbox's allow-listed environment never passed them).
+
+Reconnect the watcher once with `/mcp` after the update. The search changes take effect when the broker restarts; per-call rows and the dropped variables when the Claude worker units restart.
 
 **Changes in 0.19.0 (token-diet).** Workers re-read their whole context on every API call, so sessions are kept shorter:
 - **Compact window.** Claude ticket sessions compact at 150000 tokens: the worker writes `autoCompactWindow` into its own `settings.json` (`TICKET_CLAUDE_AUTOCOMPACT_WINDOW`, 100000..1000000) and drops `CLAUDE_CODE_AUTO_COMPACT_WINDOW` from the session environment, since it would override the setting. Codex threads get `model_auto_compact_token_limit` (`TICKET_CODEX_AUTOCOMPACT`, same default and range) in their thread config. agy/Gemini sessions are unchanged. See [Context size](#context-size-token-diet).
 - **EXPLORE preamble.** Claude, Codex and agy workers get the same exploration rule (`EXPLORE_POLICY` in `ts/worker-policy.ts`): read `CODEMAP.md` first when the repo has one, search earlier tickets before exploring, cap command output, and hand broad searches to a cheap subagent that returns conclusions only. `CODEMAP.md` is the repository's code map.
-- **search_tickets** `{query, limit?}` (coordinator: `/mcp`, Code Mode and `channel.py`; workers: through their ask relay or bridge, a Codex dynamic tool) finds earlier tickets by a case-insensitive substring of their id, body or result and returns up to `limit` (1..10, default 10) hits, newest first, each with a snippet of at most 200 characters. Workers search every ticket, not only their own.
+- **search_tickets** `{query, limit?}` (coordinator: `/mcp`, Code Mode and `channel.py`; workers: through their ask relay or bridge, a Codex dynamic tool) finds earlier tickets by a case-insensitive substring of their id, body or result and returns up to `limit` (1..10, default 10) hits, newest first, each with a snippet of at most 200 characters. Workers search every ticket, not only their own (0.19.1: finished tickets only).
 - **Usage context metrics.** The dashboard's Usage tab adds a "Context per call & per ticket" card per actor: API calls, average context per call (input + cache read + cache write) and input tokens per ticket.
 - **tools/tok.py** audits Claude worker session transcripts: input by kind (base prompt, exploration, tests, ...), peak context and the share of input held by sessions above 150000 tokens, over a date window (see [tools/README.md](tools/README.md)).
 
@@ -240,10 +248,12 @@ bun run claude-worker --actor worker2 --cwd ~/work [--timeout 1800] [--chat-idle
 
 | Variable | Default | Range | Meaning |
 |---|---|---|---|
-| `TICKET_CLAUDE_AUTOCOMPACT_WINDOW` | `150000` | `100000..1000000` | Claude worker: `autoCompactWindow` in the worker's `settings.json`. `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (which would override it) never reaches a session. |
+| `TICKET_CLAUDE_AUTOCOMPACT_WINDOW` | `150000` | `100000..1000000` | Claude worker: `autoCompactWindow` in the worker's `settings.json`. `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (which would override it), `DISABLE_AUTO_COMPACT`, `DISABLE_COMPACT` and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` never reach a session. |
 | `TICKET_CODEX_AUTOCOMPACT` | `150000` | `100000..1000000` | Codex worker: `model_auto_compact_token_limit` in every thread's config (thread/start and thread/resume). |
 
 agy and Gemini CLI sessions have no such setting.
+
+**Measured compaction trigger (Claude).** Claude Code compacts at about the window minus a reserve of roughly 30K tokens, not at the window itself: with a window of 100000 a session compacted at about 68K context (measured 2026-12-14). At the 150000 default expect compaction around 115K to 120K. Pick the window as the context you accept plus about 30K.
 
 **Sessions.**
 - **Fresh ticket session:** the worker starts `claude -p --input-format stream-json --output-format stream-json --verbose --session-id <new uuid> --dangerously-skip-permissions --agents <subagents> --strict-mcp-config`, with `--model` and `--effort` when the operator set them, and `--mcp-config <the ask_master relay>` just before `--strict-mcp-config` when the ticket's ask bridge is up, in `--cwd`. The ticket body is the first message. The worker joins turn results in arrival order with a `---` divider. For multiple results it keeps the newest text within 12,000 Unicode code points. The final turn's `is_error` decides whether a completed session reports done or failed.
@@ -269,7 +279,7 @@ agy and Gemini CLI sessions have no such setting.
 **Usage and tokens.**
 - **Usage windows** come from the stream's `rate_limit_event` (`unifiedWindows` five_hour and seven_day; utilization 0..1 becomes a percentage). They are sent as source `claude-statusline`.
 - **Blocked:** an assistant `error: "rate_limit"` blocks the worker as a rate limit, or as a quota while a window is rejected. A rejected `rate_limit_event` blocks it as a quota until the window resets. `billing_error` and `account_on_hold` block it as billing until a turn works. A quota without a reset time clears after `TICKET_CLAUDE_QUOTA_TTL_MINUTES` (default 60).
-- **Tokens:** one `/v1/tokens` event per finished assistant message (`stop_reason` set), with key `<session>:<message id>`, through the durable token queue.
+- **Tokens:** one `/v1/tokens` event per API call, with key `<session>:<message id>`, through the durable token queue (`CallTokens`). Claude Code prints an assistant line per content block with `stop_reason: null`; the lines of one message id are merged field by field (largest count) and sent once: at a line with a `stop_reason`, when the next message starts, or when the session exits (after stdout is drained, before the remainder).
   - The mapping: `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens` (its 1-hour part from `cache_creation.ephemeral_1h_input_tokens`) and `output_tokens`; reasoning is not given.
   - On an API key, the session's cumulative `total_cost_usd` is also sent as cost deltas (`cost_source: "client"`).
 - **Subagent tokens:** the stream carries only the main session's messages, so the rest of a session comes from the last result's `modelUsage`.

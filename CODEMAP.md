@@ -12,7 +12,7 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 ## Broker and adapters
 
 - `ts/broker.ts` — CLI (`init`, `add-worker`, `add-ci`, `serve`, `migrate-sqlite`, `rename-actor`), HTTP/WebSocket routing and shutdown.
-- `ts/core.ts` — `Broker` owns ticket lifecycle and dependencies, events, chat, worker presence, session pins and CI runs.
+- `ts/core.ts` — `Broker` owns ticket lifecycle and dependencies, events, chat, worker presence, session pins and CI runs; `searchTickets` (workers: finished tickets only, `SEARCH_FINISHED`; statement timeout `SEARCH_TIMEOUT_MS`; `SEARCH_BATCH_MAX` per Code Mode batch).
 - `ts/db.ts` — PostgreSQL connection, row shapes and locks (`connect`, `holdBrokerLock`, `migrations`, `migrate`).
 - `ts/migrate-sqlite.ts`, `ts/rename-actor.ts` — Data import and actor maintenance (`migrateSqlite`, `renameActor`).
 - `ts/write-queue.ts` — Serial transactional writes and after-commit work (`WriteQueue`).
@@ -22,7 +22,7 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 - `ts/dashboard.ts` — Dashboard JSON, SSE, authentication and static files (`Dashboard`).
 - `ts/eta*.ts` — History and goal estimates (`EtaService`, `durationStats`, `ticketEstimate`, `simulate`, `goalRows`).
 - `ts/questions.ts`, `ts/ask-bridge.ts`, `ts/ask-relay.ts` — Broker question row shapes and limits (`questionRow`), adapter handoff (`AskCore`, `AskBridge`, `AskDesk`) and stdio relay (`main`, `SEARCH_TICKETS_TOOL`: workers' `search_tickets`).
-- `ts/claude-worker.ts`, `ts/claude-headless.ts`, `ts/claude-sandbox.ts` — Claude ticket loop (`Worker`), stream-json (`ClaudeProcess`, `ClaudeUsage`, per-call tokens `CallTokens`) and bubblewrap (`sandboxArgs`, `preflight`); `generatedSettings` writes `autoCompactWindow` (`TICKET_CLAUDE_AUTOCOMPACT_WINDOW`).
+- `ts/claude-worker.ts`, `ts/claude-headless.ts`, `ts/claude-sandbox.ts` — Claude ticket loop (`Worker`), stream-json (`ClaudeProcess`, `ClaudeUsage`, per-call tokens `CallTokens`; `sessionEnv` drops the compaction overrides) and bubblewrap (`sandboxArgs`, `preflight`); `generatedSettings` writes `autoCompactWindow` (`TICKET_CLAUDE_AUTOCOMPACT_WINDOW`).
 - `ts/codex-worker.ts`, `ts/codex-app-server.ts`, `ts/codex-sandbox.ts`, `ts/codex-usage.ts` — Codex ticket loop, App Server transport (`CodexSession`; `parseCodexAutoCompact`: thread config `model_auto_compact_token_limit`, `TICKET_CODEX_AUTOCOMPACT`), sandbox policy (`parseSandbox`, `threadSandbox`, `turnSandbox`) and usage (`codexTokenDelta`).
 - `ts/gemini-worker.ts`, `ts/acp-client.ts` — Gemini/agy ticket loop (`PROFILES`) and ACP JSON lines over stdio (`AcpConnection`).
 - `ts/agy-usage.ts`, `ts/gemini-usage.ts` — agy usage/model parsing (`parseAgyUsage`, `parseModelList`) and ACP prompt usage and quota (`GeminiUsage`).

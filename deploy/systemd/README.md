@@ -1260,6 +1260,59 @@ sandbox allow-list never passed it; `--no-sandbox` sessions now drop it too). ag
    adapters from step 4, and reinstall plugin 0.18.0 + `/mcp` reconnect. No schema change to undo; leftover
    `TICKET_*_AUTOCOMPACT*` lines in env files are ignored by the old code (remove them anyway).
 
+## Goal 33b td-hard deploy order
+
+Goal 33b (td-hard) hardens Goal 33's `search_tickets` and fixes the Claude worker's per-call token rows.
+Production runs `3575a8e` (Goal 33, plugin 0.19.0, schema 18) before it. It brings **no migration**, **no
+new env var**, **plugin 0.19.1** (`channel.py` and `/mcp` tool text: workers see finished tickets only), and:
+- broker (`ts/core.ts`): a worker's `search_tickets` returns only done, failed or cancelled tickets (the
+  coordinator still every ticket); the search query runs with a statement timeout of at most 1.5 s, scoped
+  to that query (a shorter existing timeout is kept), so a slow search leaves Code Mode time within its 2 s
+  batch budget; at most 3 `search_tickets` calls per Code Mode batch (a 4th refuses the batch);
+- adapters (`ts/ask-bridge.ts`, `ts/codex-worker.ts`, `ts/gemini-worker.ts`): `search_tickets` arguments
+  are checked in code points before the broker call, and a broker 4xx comes back as
+  `search_tickets refused (<status>): ...` instead of a generic failure;
+- Claude worker (`ts/claude-worker.ts`, `ts/claude-headless.ts`): one token row per API call
+  (`CallTokens`; Claude Code's stream lines carry `stop_reason: null`, so 0.19.0 sent nearly only the
+  `modelUsage` remainder), and `DISABLE_AUTO_COMPACT`, `DISABLE_COMPACT` and
+  `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` are dropped from `--no-sandbox` session environments like
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW`.
+No unit, launcher, `deploy/ci/`, `requirements.txt` or lockfile change.
+
+**Compaction trigger, measured.** Claude Code compacts at about the window minus a ~30K reserve: window
+100000 compacted at ~68K context on 2026-12-14, so at the 150000 default expect ~115-120K. Set
+`TICKET_CLAUDE_AUTOCOMPACT_WINDOW` to the context you accept plus ~30K.
+
+1. **Back up the database** (`pg_dump -Fc`), as before every deploy, although nothing is migrated.
+2. **Deploy the new code:** check out the head of `wip/th-final` in the production checkout that serves the
+   broker; `bun install --frozen-lockfile` (lockfile unchanged).
+3. **Restart the broker** (`systemctl --user restart` of the broker unit, or the tmux broker). Schema stays
+   at 18. This alone enables the finished-only worker scope, the 1.5 s search timeout and the 3-per-batch cap;
+   adapters and watchers reconnect on their own.
+4. **Restart the adapters**, each between tickets (a running ticket is reported failed `worker stopped`):
+   update `~/ctc-runtime` on each VM to the same commit, then
+   - `ticket-claude-worker@<actor>`: required for the per-call token rows and the dropped compaction
+     variables, and for the adapter-side `search_tickets` checks;
+   - `ticket-codex@<actor>` and `ticket-gemini@<actor>`: only for the adapter-side argument checks and the
+     `search_tickets refused (...)` passthrough. Not restarting them is harmless: the broker enforces scope,
+     timeout and limits anyway, the worker just sees a generic `search_tickets failed: ...` on a refusal.
+5. **Plugin 0.19.1** on every machine with a Claude Code watcher: `/plugin marketplace update
+   cc-ticket-channel`, update `ticket-channel@cc-ticket-channel` (`/plugin` shows 0.19.1), then reconnect
+   `plugin:ticket-channel:watcher` with `/mcp` (or restart the session) in the **master** session. Code Mode
+   coordinators on the broker's `/mcp` see the new tool text after step 3 (reconnect once).
+6. **Post-checks:**
+   - Worker scope: from one worker ticket, `search_tickets` for a word in a running or queued ticket's body
+     returns no running, queued or blocked ticket; master's `search_tickets` with the same query does.
+   - Batch cap: master Code Mode `[1,2,3,4].map(() => ticket.call("search_tickets", {query: "..."}))` fails
+     with "At most 3 search_tickets calls per Code Mode batch"; three calls work.
+   - Per-call rows: after one Claude worker ticket finished on the new code, `GET /api/tokens?range=24h&group=context`
+     (or the Usage tab's "Context per call & per ticket" card) shows that worker with `api_calls` > 0 and an
+     average context per call. Sessions from before the restart keep remainder-only rows.
+   - `journalctl --user -u ticket-claude-worker@<actor>`: started and "Connected as <actor>" after the restart.
+7. **Rollback:** check out `3575a8e` in the broker checkout and `~/ctc-runtime`, restart the broker and the
+   adapters from step 4, and reinstall plugin 0.19.0 + `/mcp` reconnect. No schema change to undo; token rows
+   written per call stay valid under the old code (same keys `<session>:<message id>`, no double count).
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every
