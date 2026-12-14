@@ -1,16 +1,16 @@
 import { constants } from "node:fs";
-import { mkdir, open, readdir, rm, writeFile, type FileHandle } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { lstat, mkdir, open, readdir, realpath, rm, unlink, writeFile, type FileHandle } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { runCommand } from "./agy-usage";
 import { isObject, RequestError } from "./auth";
-import { MAX_FILE_BYTES, MAX_FILES, validateFileName } from "./ticket-files";
+import { MAX_FILE_BYTES, MAX_FILES, sniffMime, validateFileName } from "./ticket-files";
 import { FILES_IO_POLICY } from "./worker-policy";
 
 export interface BrokerClient {
   request(path: string, options: { signal: AbortSignal; body?: Uint8Array<ArrayBuffer> }): Promise<Response>;
 }
 
-type Options = { ticketId: string; root: string; client: BrokerClient; pollMs?: number };
+type Options = { ticketId: string; root: string; client: BrokerClient; pollMs?: number; toolCopyRoots?: string[] };
 type Input = { id: number; name: string };
 type Prepared = { inDir: string; outDir: string; inputs: string[] };
 const baseName = ".ticket-files";
@@ -24,6 +24,86 @@ const fileFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLO
 // symlink placed by the agent cannot redirect the adapter's reads or pathname-based writes.
 const fdPath = (handle: FileHandle) => `/proc/self/fd/${handle.fd}`;
 const codeOf = (error: unknown) => (error as NodeJS.ErrnoException).code;
+
+// Open every component without following symlinks, including ancestors of the configured root.
+async function openToolRoot(path: string): Promise<FileHandle> {
+  let dir = await open(sep, directoryFlags);
+  try {
+    for (const part of path.split(sep).filter(Boolean)) {
+      const next = await open(join(fdPath(dir), part), directoryFlags);
+      const previous = dir;
+      dir = next;
+      await previous.close();
+    }
+    return dir;
+  } catch (error) {
+    await dir.close();
+    throw error;
+  }
+}
+
+function vanished(error: unknown) {
+  return ["ENOENT", "ENOTDIR", "ELOOP"].includes(codeOf(error) ?? "");
+}
+
+async function removeToolImage(path: string, dir: FileHandle, expectedDir: string, sinceMs: number): Promise<boolean> {
+  const file = await open(path, fileFlags);
+  try {
+    const before = await file.stat();
+    if (!before.isFile() || before.mtimeMs < sinceMs) return false;
+    const head = Buffer.alloc(12);
+    let offset = 0;
+    while (offset < head.length) {
+      const { bytesRead } = await file.read(head, offset, head.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    const mime = sniffMime(head.subarray(0, offset));
+    if (mime !== "image/png" && mime !== "image/jpeg" && mime !== "image/webp") return false;
+
+    const current = await lstat(path);
+    if (!current.isFile() || current.dev !== before.dev || current.ino !== before.ino
+        || current.ctimeMs !== before.ctimeMs || current.mtimeMs !== before.mtimeMs
+        || current.size !== before.size) return false;
+    if (await realpath(fdPath(dir)) !== expectedDir) return false;
+    await unlink(path);
+    return true;
+  } finally { await file.close(); }
+}
+
+async function cleanToolDirectory(dir: FileHandle, expectedDir: string, sinceMs: number): Promise<number> {
+  // Exact path equality checks containment even when a pinned directory is moved mid-walk.
+  if (await realpath(fdPath(dir)) !== expectedDir) return 0;
+  let count = 0;
+  for (const name of await readdir(fdPath(dir))) {
+    const path = join(fdPath(dir), name);
+    try {
+      const stat = await lstat(path);
+      if (stat.isDirectory()) {
+        const child = await open(path, directoryFlags);
+        try { count += await cleanToolDirectory(child, join(expectedDir, name), sinceMs); }
+        finally { await child.close(); }
+      } else if (stat.isFile() && stat.mtimeMs >= sinceMs && await removeToolImage(path, dir, expectedDir, sinceMs)) {
+        count++;
+      }
+    } catch (error) { if (!vanished(error)) throw error; }
+  }
+  return count;
+}
+
+export async function cleanupToolCopies(roots: string[], sinceMs: number): Promise<number> {
+  if (!Number.isFinite(sinceMs)) return 0;
+  let count = 0;
+  for (const root of roots) {
+    const path = resolve(root);
+    try {
+      const dir = await openToolRoot(path);
+      try { count += await cleanToolDirectory(dir, path, sinceMs); }
+      finally { await dir.close(); }
+    } catch (error) { if (!vanished(error)) throw error; }
+  }
+  return count;
+}
 
 async function excludeTicketFiles(root: string) {
   const git = await runCommand(["git", "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"],
@@ -64,6 +144,7 @@ export class TicketFilesSync {
   private readonly stopSignal = new AbortController();
   private inputs?: Promise<Input[]>;
   private preparation?: Promise<Prepared>;
+  private preparedAt?: number;
   private base?: FileHandle;
   private ticketPath?: string;
   private out?: FileHandle;
@@ -140,10 +221,10 @@ export class TicketFilesSync {
   }
 
   prepare(): Promise<Prepared> {
-    return this.preparation ??= this.prepareDirectories();
+    return this.preparation ??= this.prepareDirectories(Date.now());
   }
 
-  private async prepareDirectories(): Promise<Prepared> {
+  private async prepareDirectories(startedAt: number): Promise<Prepared> {
     const files = await this.inputFiles();
     const signal = AbortSignal.any([this.stopSignal.signal, AbortSignal.timeout(transferTimeoutMs)]);
     signal.throwIfAborted();
@@ -180,6 +261,7 @@ export class TicketFilesSync {
       } finally { await input.close(); }
     } finally { await dir.close(); }
     const directory = join(this.root, baseName, this.options.ticketId);
+    this.preparedAt = startedAt;
     return { inDir: join(directory, "in"), outDir: join(directory, "out"), inputs: files.map(file => file.name) };
   }
 
@@ -271,6 +353,10 @@ export class TicketFilesSync {
       } catch (error) { this.log(`Could not clean ticket files: ${codeOf(error) ?? "filesystem error"}`); }
       finally {
         await this.base?.close().catch(error => this.log(`Could not close ticket files directory: ${codeOf(error) ?? "filesystem error"}`));
+      }
+      if (this.preparedAt !== undefined && this.options.toolCopyRoots?.length) {
+        await cleanupToolCopies(this.options.toolCopyRoots, this.preparedAt).catch(error =>
+          this.log(`Could not clean tool copies: ${codeOf(error) ?? "filesystem error"}`));
       }
     }
   }

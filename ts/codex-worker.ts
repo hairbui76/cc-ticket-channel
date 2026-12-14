@@ -482,7 +482,8 @@ class Worker {
   }
 
   private ticketFiles(id: string) {
-    return new TicketFilesSync({ ticketId: id, root: this.options.cwd, client: {
+    return new TicketFilesSync({ ticketId: id, root: this.options.cwd,
+      toolCopyRoots: [join(homedir(), ".codex", "generated_images")], client: {
       request: async (path, { body, signal }) => {
         const credential = this.options.credential;
         const init = { method: body ? "POST" : "GET", body, signal: AbortSignal.any([signal, this.signal]) };

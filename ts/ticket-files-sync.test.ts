@@ -1,10 +1,10 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { appendFile, chmod, link, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { appendFile, chmod, link, mkdir, mkdtemp, readFile, readdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { TicketFilesSync, type BrokerClient } from "./ticket-files-sync";
+import { cleanupToolCopies, TicketFilesSync, type BrokerClient } from "./ticket-files-sync";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => {
@@ -16,6 +16,49 @@ async function scratch(parent = tmpdir()) {
   cleanup.push(() => rm(root, { recursive: true, force: true }));
   return root;
 }
+
+test("private-copy cleanup deletes only recent images inside real roots", async () => {
+  const parent = await scratch();
+  const root = join(parent, "images");
+  const outside = join(parent, "images-other");
+  const nested = join(root, "nested");
+  await mkdir(nested, { recursive: true });
+  await mkdir(join(outside, "nested"), { recursive: true });
+  const png = Buffer.from("89504e470d0a1a0a", "hex");
+  const files = {
+    png: join(root, "no-extension"),
+    jpeg: join(nested, "jpeg-with-wrong-extension.png"),
+    webp: join(nested, "webp"),
+    old: join(root, "old"),
+    state: join(root, "session.png"),
+    outside: join(outside, "nested", "outside.png"),
+  };
+  const since = 2000;
+  for (const [path, contents, timestamp] of [
+    [files.png, png, since],
+    [files.jpeg, Buffer.from("ffd8ff", "hex"), since + 1],
+    [files.webp, Buffer.from("RIFF0000WEBP"), since + 1],
+    [files.old, png, since - 1],
+    [files.state, '{"state":1}', since + 1],
+    [files.outside, png, since + 1],
+  ] as const) {
+    await writeFile(path, contents);
+    await utimes(path, timestamp, timestamp);
+  }
+  const dirLink = join(root, "dir-link");
+  const fileLink = join(root, "file-link");
+  const rootLink = join(parent, "root-link");
+  await symlink(outside, dirLink);
+  await symlink(files.outside, fileLink);
+  await symlink(outside, rootLink);
+
+  expect(await cleanupToolCopies([root, rootLink, join(rootLink, "nested")], since * 1000)).toBe(3);
+  expect(await readdir(nested)).toEqual([]);
+  expect((await readdir(root)).sort()).toEqual(["dir-link", "file-link", "nested", "old", "session.png"]);
+  expect(await readFile(files.old)).toEqual(png);
+  expect(await readFile(files.state, "utf8")).toBe('{"state":1}');
+  expect(await readFile(files.outside)).toEqual(png);
+});
 
 function fakeBroker(inputs: { id: number; name: string }[] = []) {
   const requests: string[] = [];

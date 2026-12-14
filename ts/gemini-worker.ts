@@ -1556,7 +1556,8 @@ export class Worker {
   }
 
   private ticketFiles(id: string) {
-    return new TicketFilesSync({ ticketId: id, root: this.options.cwd, client: {
+    return new TicketFilesSync({ ticketId: id, root: this.options.cwd,
+      toolCopyRoots: this.options.profile.name === "agy" ? [join(homedir(), ".gemini", "antigravity-cli", "brain")] : undefined, client: {
       request: (path, { body, signal }) => this.brokerRequest(path, {
         method: body ? "POST" : "GET", body, signal: AbortSignal.any([signal, this.signal]),
       }),
