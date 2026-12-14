@@ -419,7 +419,7 @@ export function searchSnippet(text: string, query: string, id = ""): string {
  * transaction's previous value right after, so it never reaches the batch's other calls (a timed-out query fails
  * the call, and the savepoint's rollback restores the setting).
  */
-async function searchTickets(db: Db, args: Record<string, unknown>, lead: boolean, pooled: boolean) {
+export async function searchTickets(db: Db, args: Record<string, unknown>, lead: boolean, pooled: boolean) {
   const unknown = Object.keys(args).filter(key => key !== "query" && key !== "limit");
   if (unknown.length) throw new RequestError(400, "search_tickets takes query and an optional limit");
   const { query } = args;

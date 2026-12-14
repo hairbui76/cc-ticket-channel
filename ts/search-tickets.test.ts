@@ -6,7 +6,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect } from "./db";
-import { pinAccessMcp, pinAccessV1, searchSnippet } from "./core";
+import { pinAccessMcp, pinAccessV1, SEARCH_TIMEOUT_MS, searchSnippet, searchTickets } from "./core";
+import { RequestError } from "./auth";
 import { toolsFor } from "./mcp";
 import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
 
@@ -30,7 +31,11 @@ beforeAll(async () => {
       ('td4-pct', 'C', ${"rate is 100% done\n\n  here"}, 'done', null, now()),
       ('td4-plain', 'C', 'rate is 1000 done', 'done', ${long + "found the 100x NEEDLE in   ts/core.ts " + long}, now()),
       ('td4-under', 'C', 'snake a_b case', 'queued', null, null),
-      ('td4-ab', 'C', 'snake axb case', 'queued', null, null)`;
+      ('td4-ab', 'C', 'snake axb case', 'queued', null, null),
+      ('th1-run', 'C', 'th1 scope probe', 'running', null, null),
+      ('th1-blk', 'C', 'th1 scope probe', 'blocked', null, null),
+      ('th1-fail', 'C', 'th1 scope probe', 'failed', 'th1 scope probe failed', now()),
+      ('th1-cxl', 'C', 'th1 scope probe', 'cancelled', null, now())`;
   } finally { await sql.close(); }
 });
 afterAll(async () => {
@@ -88,16 +93,75 @@ describe("search_tickets", () => {
     expect(Array.from(searchSnippet("é".repeat(500) + "Q", "q")).length).toBe(200);
   });
 
-  test("a worker searches every ticket (snippets only) but cannot write through it or Code Mode", async () => {
-    expect((await search("B", { query: "needle" })).map(t => t.id)).toEqual(["td4-plain"]);
+  test("th-1 boundary: a worker sees only finished tickets (done, failed, cancelled), the coordinator every ticket", async () => {
+    const all = ["th1-cxl", "th1-fail", "th1-blk", "th1-run"];
+    expect((await search("A", { query: "th1 scope" })).map(t => t.id)).toEqual(all);
+    expect((await search("B", { query: "th1 scope" })).map(t => t.id)).toEqual(["th1-cxl", "th1-fail"]);
+    expect(await search("B", { query: "td4-under" })).toEqual([]); // queued
+    expect((await search("B", { query: "needle" })).map(t => t.id)).toEqual(["td4-plain"]); // another worker's done ticket
+    const run = async (actor: string, code: string) => { const r = await tool(actor, "execute", { code }); return [r.status, await r.json()] as [number, any]; };
+    const ids = (batch: any) => batch.results[0].result.tickets.map((t: any) => t.id);
+    expect(ids((await run("B", `ticket.call("search_tickets", {query: "th1 scope"})`))[1])).toEqual(["th1-cxl", "th1-fail"]);
+    expect(ids((await run("A", `ticket.call("search_tickets", {query: "th1 scope"})`))[1])).toEqual(all);
+  });
+
+  test("a worker cannot write through search or Code Mode", async () => {
     expect((await tool("B", "get_task", { id: "td4-plain" })).status).toBe(404);
-    const run = async (code: string) => { const r = await tool("B", "execute", { code }); return [r.status, await r.json()]; };
-    const [ok, batch] = await run(`ticket.call("search_tickets", {query: "td4-under"})`);
-    expect([ok, batch.results[0].result.tickets.map((t: any) => t.id)]).toEqual([200, ["td4-under"]]);
-    const [status, refused] = await run(`ticket.call("search_tickets", {query: "td4-under"}); ticket.call("cancel_task", {id: "td4-under", reason: "x"})`);
-    expect([status, refused]).toEqual([400, { error: "Unknown ticket operation" }]);
+    const r = await tool("B", "execute", { code: `ticket.call("search_tickets", {query: "td4-under"}); ticket.call("cancel_task", {id: "td4-under", reason: "x"})` });
+    expect([r.status, await r.json()]).toEqual([400, { error: "Unknown ticket operation" }]);
     const sql = connect(dbUrl, 1);
     try { expect((await sql`SELECT status FROM tickets WHERE id='td4-under'`)[0].status).toBe("queued"); }
     finally { await sql.close(); }
+  });
+
+  test("th-1: at most 3 search_tickets calls per Code Mode batch; the 4th is a catchable 400, the rest of the batch runs", async () => {
+    const r = await tool("A", "execute", { code: `for (let i = 0; i < 3; i++) ticket.call("search_tickets", {query: "needle"});
+      let refused; try { ticket.call("search_tickets", {query: "needle"}); } catch (e) { refused = [e.status, e.message]; }
+      ticket.call("get_task", {id: "td4-plain"}); refused` });
+    const body: any = await r.json();
+    expect(r.status).toBe(200);
+    expect(body.results.map((x: any) => x.operation)).toEqual(["search_tickets", "search_tickets", "search_tickets", "search_tickets", "get_task"]);
+    expect(body.results[3].error).toEqual({ status: 400, message: "At most 3 search_tickets calls per Code Mode batch" });
+    expect(body.results[4].result.id).toBe("td4-plain");
+    // A new batch has its own allowance.
+    expect((await tool("A", "execute", { code: `ticket.call("search_tickets", {query: "needle"})` })).status).toBe(200);
+  });
+
+  test("th-1: the 2 s statement timeout holds for the search query only and never leaks into the transaction", async () => {
+    const sql = connect(dbUrl, 1);
+    try {
+      await sql.begin(async tx => {
+        await tx`SET LOCAL statement_timeout = '7s'`;
+        // Observe the setting the search query itself runs under: wrap the transaction's unsafe().
+        const seen: string[] = [];
+        let cancel = false;
+        const spy = new Proxy(tx, { get(target: any, key) {
+          if (key !== "unsafe") return target[key];
+          return async (text: string, params: unknown[]) => {
+            seen.push((await target`SELECT current_setting('statement_timeout') AS t`)[0].t);
+            // A real query cancel (SQLSTATE 57014, what a timeout raises) without waiting: cancel our own statement.
+            if (cancel) await target`SELECT pg_cancel_backend(pg_backend_pid())`;
+            return target.unsafe(text, params);
+          };
+        } }) as any;
+        await tx`SAVEPOINT s1`;
+        expect((await searchTickets(spy, { query: "needle" }, true, false)).tickets.map((t: any) => t.id)).toEqual(["td4-plain"]);
+        await tx`RELEASE SAVEPOINT s1`;
+        expect(seen).toEqual([`${SEARCH_TIMEOUT_MS / 1000}s`]);
+        expect((await tx`SELECT current_setting('statement_timeout') AS t`)[0].t).toBe("7s");
+        // A timed-out search is a 400 and the savepoint's rollback (as a Code Mode call's) restores the setting.
+        cancel = true;
+        await tx`SAVEPOINT s2`;
+        const failed = await searchTickets(spy, { query: "needle" }, true, false).then(() => null, error => error);
+        expect(failed).toBeInstanceOf(RequestError);
+        expect((failed as RequestError).status).toBe(400);
+        await tx`ROLLBACK TO SAVEPOINT s2`;
+        expect((await tx`SELECT current_setting('statement_timeout') AS t`)[0].t).toBe("7s");
+      });
+      // On the pool the search runs in a short transaction of its own: the session setting is untouched.
+      const [{ t: before }] = await sql`SELECT current_setting('statement_timeout') AS t`;
+      expect((await searchTickets(sql, { query: "needle" }, true, true)).tickets).toHaveLength(1);
+      expect((await sql`SELECT current_setting('statement_timeout') AS t`)[0].t).toBe(before);
+    } finally { await sql.close(); }
   });
 });

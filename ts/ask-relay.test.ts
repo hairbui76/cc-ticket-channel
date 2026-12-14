@@ -6,7 +6,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AskCore, toolRequest } from "./ask-bridge";
+import { AskBridge, AskCore, toolRequest } from "./ask-bridge";
+import { RequestError } from "./auth";
 import { handleMessage } from "./ask-relay";
 
 const NONCE = "n".repeat(32);
@@ -100,5 +101,35 @@ describe("search_tickets (token-diet td-4): relay -> bridge wire format", () => 
     expect((reply as any).text).toContain('"snippet": "found it"');
     expect(await new AskCore({ ask: async () => ({ question_id: 1, answer: null }), check: async () => ({ question_id: 1, answer: null }) })
       .handle({ op: "search", query: "abc" })).toEqual({ ok: false, error: "search_tickets is not available in this session" });
+  });
+});
+
+describe("search_tickets (th-1): relay -> real AskBridge over its Unix socket", () => {
+  test("the bridge refuses a bad query or limit without a broker call and passes the broker's 4xx text through", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "relay-th1-"));
+    dirs.push(dir);
+    const calls: unknown[] = [];
+    let reply: () => Promise<{ tickets: unknown[] }> = async () => ({ tickets: [{ id: "old-1", snippet: "found it" }] });
+    const bridge = new AskBridge({ stateDir: dir, session: "th1", ask: async () => ({ question_id: 1, answer: null }),
+      check: async () => ({ question_id: 1, answer: null }), searchTickets: args => { calls.push(args); return reply(); } });
+    await bridge.listen();
+    try {
+      bridge.startJob({ ticketId: "t1", timeoutSeconds: 600 });
+      const link = { socket: bridge.socketPath, nonce: bridge.nonce };
+      const call = async (args: Record<string, unknown>) => ((await handleMessage(link, { jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "search_tickets", arguments: args } }, { search: true })) as any).result;
+      const ok = await call({ query: "needle", limit: 3 });
+      expect(ok.isError).toBeFalsy();
+      expect(ok.content[0].text).toContain('"snippet": "found it"');
+      // Code points, as the schema counts them: one astral character is too short, two are enough.
+      for (const args of [{ query: "😀" }, { query: "a\u0000b" }, { query: "ab", limit: 1.5 }, { query: "ab", limit: 0 }, { query: "ab", limit: "3" }]) {
+        expect((await call(args)).isError).toBe(true);
+      }
+      expect(calls).toEqual([{ query: "needle", limit: 3 }]);
+      expect((await call({ query: "😀😀" })).isError).toBeFalsy();
+      reply = async () => { throw new RequestError(400, "Expected query: 2..200 characters"); };
+      const refused = await call({ query: "abc" });
+      expect([refused.isError, refused.content[0].text]).toEqual([true, "search_tickets refused (400): Expected query: 2..200 characters"]);
+    } finally { await bridge.close(); }
   });
 });
