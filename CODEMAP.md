@@ -1,0 +1,77 @@
+# Code map
+
+The Bun broker persists tickets, worker sessions and events in PostgreSQL and exposes HTTP tools, WebSocket events, remote MCP and the operator dashboard. Claude Code's plugin runs the Python MCP/stdio bridge in `channel.py`. Headless adapters for Claude, Codex and agy handle ticket execution and report results and usage. The browser dashboard uses the broker's API and event stream. Containers package the broker, and systemd units run the worker launchers and CI runner.
+
+## Entry points
+
+- Broker: `bun run broker serve --keys KEYS` (with a configured database URL). `package.json` invokes `ts/broker.ts`. `Dockerfile` and `compose.yaml` provide container startup.
+- Workers: `deploy/systemd/ticket-*.service` invokes `deploy/bin/ticket-*`, which run the `claude-worker`, `codex-worker` and `gemini-worker` Bun scripts. In source, `gemini` is the launcher name for agy.
+- Plugin: `.claude-plugin/marketplace.json` registers the plugin. `.claude-plugin/plugin.json` pins its `version` and declares the stdio server that starts `channel.py`.
+- DB migrations: append to the ordered `migrations` array in `ts/db.ts`. Broker startup runs `migrate` before listening.
+
+## Broker and adapters
+
+- `ts/broker.ts` — CLI (`init`, `add-worker`, `add-ci`, `serve`, `migrate-sqlite`, `rename-actor`), HTTP/WebSocket routing and shutdown.
+- `ts/core.ts` — `Broker` owns ticket lifecycle and dependencies, events, chat, worker presence, session pins and CI runs.
+- `ts/db.ts` — PostgreSQL connection, row shapes and locks (`connect`, `holdBrokerLock`, `migrations`, `migrate`).
+- `ts/migrate-sqlite.ts`, `ts/rename-actor.ts` — Data import and actor maintenance (`migrateSqlite`, `renameActor`).
+- `ts/write-queue.ts` — Serial transactional writes and after-commit work (`WriteQueue`).
+- `ts/leases.ts` — Path validation, overlap and lease writes (`parsePaths`, `globsOverlap`, `writeLease`).
+- `ts/auth.ts`, `ts/oauth.ts` — Actor/CI credentials and remote MCP grants (`Auth`, `OAuthServer`).
+- `ts/mcp.ts`, `ts/code-mode.ts` — Remote MCP tools (`handleMcp`, `toolsFor`) and QuickJS execution (`CodeEngine`).
+- `ts/dashboard.ts` — Dashboard JSON, SSE, authentication and static files (`Dashboard`).
+- `ts/eta*.ts` — History and goal estimates (`EtaService`, `durationStats`, `ticketEstimate`, `simulate`, `goalRows`).
+- `ts/questions.ts`, `ts/ask-bridge.ts`, `ts/ask-relay.ts` — Broker question storage and limits, adapter handoff (`AskCore`, `AskBridge`, `AskDesk`) and stdio relay (`main`).
+- `ts/claude-worker.ts`, `ts/claude-headless.ts`, `ts/claude-sandbox.ts` — Claude ticket loop (`Worker`), stream-json (`ClaudeProcess`, `ClaudeUsage`) and bubblewrap (`sandboxArgs`, `preflight`).
+- `ts/codex-worker.ts`, `ts/codex-app-server.ts`, `ts/codex-sandbox.ts`, `ts/codex-usage.ts` — Codex ticket loop, App Server transport (`CodexSession`), sandbox policy (`parseSandbox`, `threadSandbox`, `turnSandbox`) and usage (`codexTokenDelta`).
+- `ts/gemini-worker.ts`, `ts/acp-client.ts` — agy ticket loop and ACP JSON lines over stdio (`AcpConnection`).
+- `ts/agy-usage.ts`, `ts/gemini-usage.ts` — agy usage/model parsing (`parseAgyUsage`, `parseModelList`) and ACP prompt usage and quota (`GeminiUsage`).
+- `ts/session-pidns.ts`, `ts/proc-tree.ts` — Codex/ACP PID namespace (`containedArgv`) and descendant cleanup (`ProcTree`, `becomeSubreaper`).
+- `ts/account.ts`, `ts/availability.ts`, `ts/usage.ts` — Account labels, assignment availability and plan/spend reports (`accountLabel`, `availability`, `parseUsage`, `readUsage`).
+- `ts/model-config.ts`, `ts/model-tiers.ts`, `ts/ticket-model.ts` — Worker defaults and overrides (`modelConfigStatus`), tier mapping (`effective`) and ticket model/effort fields (`parseTicketRequest`).
+- `ts/token-queue.ts`, `ts/tokens.ts` — Durable adapter batches (`TokenQueue`), broker storage, prices and aggregation (`insertTokens`, `tokenStats`).
+- `ts/notify.ts`, `ts/telegram.ts` — Notification policy and formatting (`Notifier`), Telegram pairing, delivery and logs (`TelegramService`).
+- `ts/describe-error.ts`, `ts/result-text.ts`, `ts/worker-policy.ts` — Error log formatting (`describeError`), result text cleanup (`sanitizeResultText`) and worker instructions.
+
+## Dashboard
+
+- `dashboard/index.html`, `dashboard/app.js`, `dashboard/app.css` — Browser entry, API and SSE lifecycle, routes, views and base styles.
+- `dashboard/logic.js`, `dashboard/theme.js` — Pure UI helpers (e.g. `mergeMessage`, `resolveTheme`) and pre-paint theme.
+- `dashboard/home.js`, `dashboard/home.css` — Overview usage chart and home links (`createHomeUI`).
+- `dashboard/eta.js`, `dashboard/eta.css` — Goal and ticket estimates (`goalRow`, `ticketEta`).
+- `dashboard/leases.js`, `dashboard/leases.css` — Lease list, assignment paths and conflicts (`createLeasesUI`).
+- `dashboard/questions.js`, `dashboard/questions.css` — Question status, answer form and event text (`createQuestionsUI`).
+- `dashboard/tickets-admin.js`, `dashboard/tickets-admin.css` — Reassign/cancel, stopped workers and related events (`createTicketsAdminUI`).
+- `dashboard/tiers.js`, `dashboard/tiers.css` — Tier settings and model/effort display (`createTiersUI`, `effective`).
+- `dashboard/manifest.webmanifest`, `dashboard/*.png`, `dashboard/favicon.svg` — Install metadata and icons.
+- `dashboard/dev/*.mjs` — Standalone mock API server and Chromium icon generator.
+- `dashboard/README.md` — Dashboard behavior and local development.
+
+## Plugin, auxiliary tools and Rust
+
+- `channel.py` — MCP tools and role guidance, broker relay, model settings and transcript accounting (`run`, `channel_instructions`, `ClaudeTokenTail`).
+- `statusline.py` — Claude status-line formatting and usage/transcript snapshots (`main`, `usage`, `token_status`).
+- `oauth.py` — OAuth config and access-token refresh (`load_config`, `TokenSource`).
+- `quota_probe.py` — Claude quota acquisition and usage window parsing (`QuotaProbe`, `windows_from_headers`).
+- `benchmark.py` — Broker round-trip timing and fanout scenarios (`scenario`).
+- `src/main.rs` — Rust SQLite broker CLI and HTTP/WebSocket server.
+- `src/auth.rs` — Rust identity and key operations (`Auth`, `Identity`, `init_keys`, `add_worker`).
+
+## Scripts, deploy and docs
+
+- `scripts/check-changed.ts` — Changed-file gate and test selection (`changedPaths`, `selectTests`).
+- `scripts/test-sharded.ts`, `scripts/test-durations.json` — Test discovery, duration-balanced shards and summaries (`discover`, `split`).
+- `scripts/test-venv.ts`, `requirements.txt` — Shared test Python interpreter and dependencies (`testPython`).
+- `scripts/ci-runner.ts` — Watches WIP refs, tests pushed heads in worktrees, reports status (`parseSummary`).
+- `deploy/bin/`, `deploy/systemd/`, `deploy/env.example` — Worker wrappers, service templates, rollout runbook and example environment.
+- `deploy/ci/` — CI runner installer, service and environment example.
+- `deploy/staging/` — Worker staging smoke and sandbox probes, schema rollback checks.
+- `docs/` — Changed-file gate, CI, leases and ask-master references, deployment report and design specs.
+
+## Tests and gate
+
+Bun tests live in `ts/*.test.ts` and `scripts/*.test.ts`. Run a file with `bun test ts/core.test.ts`, adding `-t NAME` to select a test. Export `TEST_DATABASE_URL` for PostgreSQL tests. `ts/testing.ts` holds test DB/process helpers and `ts/testing/` holds fakes and fixtures.
+
+Python tests live at the root (`channel_tokens_test.py`, `quota_probe_test.py`, `smoke_test.py`). Get the interpreter with `bun scripts/test-venv.ts`. With pytest available to that interpreter, run `-m pytest channel_tokens_test.py`. Set `TICKET_PYTHON` to reuse that interpreter in Bun tests.
+
+Run `bun run check:changed` once after the final edit, using `--base REF` when the ticket specifies a base. It runs `tsc --noEmit` and selects affected Bun and pytest files. CI runs `bun run test:full` on pushed WIP heads.
