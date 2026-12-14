@@ -156,7 +156,7 @@ test("an output replacement publishes its committed new id on SSE and reclaims t
   const sse = await api("/api/stream");
   expect(sse.status).toBe(200);
   const reader = sse.body!.getReader();
-  const seen: Array<{ event: string; data: { kind?: string } }> = [];
+  const seen: Array<{ event: string; data: Record<string, unknown> }> = [];
   const reading = (async () => {
     const decoder = new TextDecoder();
     let buffer = "";
@@ -194,7 +194,7 @@ test("an output replacement publishes its committed new id on SSE and reclaims t
       event: "ticket_file",
       data: { type: "ticket_file", ticket_id: id, file: { id: file.id, name, mime: "image/jpeg", bytes: newBytes.byteLength } },
     })));
-    expect(await sql`SELECT id::int, name FROM ticket_files WHERE ticket_id=${id} AND direction='out'`)
+    expect(await sql<{ id: number; name: string }[]>`SELECT id::int, name FROM ticket_files WHERE ticket_id=${id} AND direction='out'`)
       .toEqual([{ id: second.id, name }]);
     expect((await worker(filesPath(id) + "/" + first.id)).status).toBe(404);
     const downloaded = await api(`/api/tickets/${id}/files/${second.id}`);
@@ -206,7 +206,7 @@ test("an output replacement publishes its committed new id on SSE and reclaims t
     expect((await worker("/v1/tools/finish_task", "B", JSON.stringify({ id, status: "done", result: "ok" }), session)).status).toBe(200);
     await waitFor(() => seen.some(frame => frame.event === "event" && frame.data.kind === "finished"), "regular event after file events");
     expect(seen.filter(frame => frame.event === "ticket_file")).toHaveLength(2);
-    expect(await sql`SELECT id FROM ticket_files WHERE ticket_id=${id} AND name='rollback.jpg'`).toEqual([]);
+    expect(await sql<{ id: string }[]>`SELECT id FROM ticket_files WHERE ticket_id=${id} AND name='rollback.jpg'`).toEqual([]);
   } finally {
     await reader.cancel();
     await reading;
