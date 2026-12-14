@@ -1206,6 +1206,60 @@ bars and goal filter (`dashboard/eta.js`, `eta.css`). No unit, launcher, `deploy
    - **Data:** only if the data itself must go back, restore the step 1 `pg_dump -Fc` (it loses every
      ticket and event since the backup).
 
+## Goal 33 token-diet deploy order
+
+Goal 33 (token-diet) makes worker sessions shorter and cheaper. Production runs `ba1303d` (Goal 28, plugin
+0.18.0, schema 18) before it. It brings **no migration**, **plugin 0.19.0** (`channel.py`: `search_tickets`
+for the coordinator; Claude worker guidance), the broker's `search_tickets` (`ts/core.ts`, `/mcp`, Code
+Mode, `/v1`), the Usage tab's "Context per call & per ticket" card (`ts/tokens.ts`, `dashboard/*`), the
+shared EXPLORE preamble (`EXPLORE_POLICY` in `ts/worker-policy.ts`) for Claude, Codex and agy workers, the
+workers' `search_tickets` relay tool (ask relay/bridge, Codex dynamic tool), the compact windows below,
+`CODEMAP.md` and `tools/tok.py` (operator audit, not run by any unit). No unit, launcher, `deploy/ci/`,
+`requirements.txt` or lockfile change.
+
+**Env vars** (in the actor's env file `~/.config/ticket-channel/<actor>.env`; empty or unset = default;
+anything else must be decimal digits in range, or the adapter exits 1 at start):
+
+| Variable | Unit | Default | Range | Effect |
+|---|---|---|---|---|
+| `TICKET_CLAUDE_AUTOCOMPACT_WINDOW` | `ticket-claude-worker@<actor>` | `150000` | `100000..1000000` | `autoCompactWindow` in `<claude-worker-home>/settings.json`, rewritten at every start |
+| `TICKET_CODEX_AUTOCOMPACT` | `ticket-codex@<actor>` | `150000` | `100000..1000000` | `model_auto_compact_token_limit` in the config of every thread/start and thread/resume |
+
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW` would override the Claude setting: the session environment drops it (the
+sandbox allow-list never passed it; `--no-sandbox` sessions now drop it too). agy/Gemini: no compact setting.
+
+1. **Back up the database** (`pg_dump -Fc`), as before every deploy, although nothing is migrated.
+2. **Deploy the new code:** check out the head of `wip/td-final` in the production checkout that serves the
+   broker; `bun install --frozen-lockfile` (lockfile unchanged).
+3. **Restart the broker** (`systemctl --user restart` of the broker unit, or the tmux broker). Schema stays
+   at 18. Adapters and watchers reconnect on their own.
+4. **Restart the adapters** (they pick up the EXPLORE preamble, the `search_tickets` relay tool and the
+   compact settings only at start; a running ticket is reported failed `worker stopped`, so restart each one
+   between tickets): update `~/ctc-runtime` on each VM to the same commit, then
+   `systemctl --user restart ticket-claude-worker@<actor>` (Claude: settings.json `autoCompactWindow`,
+   EXPLORE, `search_tickets`), `ticket-codex@<actor>` (Codex: thread `model_auto_compact_token_limit`,
+   EXPLORE, dynamic tool `search_tickets`) and `ticket-gemini@<actor>` (agy: EXPLORE, `search_tickets` via
+   the MCP relay; no compact change). An adapter not restarted keeps working with the old preamble and
+   without `search_tickets`.
+5. **Plugin 0.19.0** on every machine with a Claude Code watcher: `/plugin marketplace update
+   cc-ticket-channel`, update `ticket-channel@cc-ticket-channel` (`/plugin` shows 0.19.0), then reconnect
+   `plugin:ticket-channel:watcher` with `/mcp` (or restart the session) in the **master** session, so it
+   sees `search_tickets`. Code Mode coordinators on the broker's `/mcp` see it after step 3 (reconnect once).
+6. **Post-checks** (operator decision op 891, from `docs/token-diet-proof.md`):
+   - Real compaction: the operator sets `TICKET_CLAUDE_AUTOCOMPACT_WINDOW=100000` in the worker1 Claude
+     unit's env file and restarts `ticket-claude-worker@worker1` (`CLAUDE_CODE_AUTO_COMPACT_WINDOW` unset;
+     `settings.json` shows 100000) -> master runs the prepared large ticket -> the **operator** checks that
+     session's transcript (`grep -c compact_boundary <claude-worker-home>/projects/*/<session>.jsonl` >= 1)
+     -> master's final report against CHECK-1..6 -> the operator restores the default 150000 (or unsets it)
+     and restarts the unit.
+   - `search_tickets` from master Code Mode (`ticket.call("search_tickets", {query: "..."})`) and from
+     one worker ticket (the agent calls its `search_tickets` tool; hits come back as snippets).
+   - Usage tab: the "Context per call & per ticket" card shows a row per actor with API calls, average
+     context per call and input per ticket.
+7. **Rollback:** check out `ba1303d` in the broker checkout and `~/ctc-runtime`, restart the broker and the
+   adapters from step 4, and reinstall plugin 0.18.0 + `/mcp` reconnect. No schema change to undo; leftover
+   `TICKET_*_AUTOCOMPACT*` lines in env files are ignored by the old code (remove them anyway).
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every
