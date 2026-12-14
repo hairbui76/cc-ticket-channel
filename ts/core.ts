@@ -948,12 +948,17 @@ export class Broker {
       if (!shard.isDirectory() || !/^[0-9a-f]{2}$/.test(shard.name)) continue;
       const entries = await readdir(join(this.filesDir, shard.name), { withFileTypes: true });
       // FileStore.put renames its temporary file at once; one left an hour later lost its process.
+      // Best effort: a temporary file that cannot be removed must not stop blob reclamation.
       for (const entry of entries) {
+        if (this.stopping) return;
         if (!entry.isFile() || !/^\.[0-9a-f-]{36}\.tmp$/.test(entry.name)) continue;
         const path = join(this.filesDir, shard.name, entry.name);
         try {
           if (now - (await stat(path)).mtimeMs > TEMP_FILE_AGE_MS) await unlink(path);
-        } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code !== "ENOENT") console.error(`[ticket-files] Could not remove ${shard.name}/${entry.name}: ${code ?? "error"}`);
+        }
       }
       const hashes = entries.filter(entry => entry.isFile() && entry.name.startsWith(shard.name)
         && /^[0-9a-f]{64}$/.test(entry.name)).map(entry => entry.name);
