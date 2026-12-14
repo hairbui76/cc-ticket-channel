@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { parseArgs } from "node:util";
 import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision, provisionCi } from "./auth";
 import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, parseReleaseBody, pinAccessMcp, pinAccessV1,
-  sessionId, sessionKind, startWriteQueueMetrics, describeError } from "./core";
+  sessionId, sessionKind, startWriteQueueMetrics, describeError, ticketId } from "./core";
 import { Dashboard, clientAddress, forwardedClient, trustedProxies } from "./dashboard";
 import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
 import { handleMcp } from "./mcp";
@@ -16,7 +16,7 @@ import { errorBody } from "./leases";
 import { OAuthServer, PublicWriteGate, SCOPE, validPublicUrl } from "./oauth";
 import { Notifier, normalizeNotifySettings } from "./notify";
 import { TelegramService, type TelegramFileConfig, readTelegramConfig } from "./telegram";
-import { defaultFilesDir, MAX_FILE_BYTES } from "./ticket-files";
+import { defaultFilesDir, MAX_FILE_BYTES, validateFileName } from "./ticket-files";
 import { WriteQueue } from "./write-queue";
 
 type RemoteOptions = {
@@ -44,9 +44,12 @@ const LONG_TEXT_BODY_MAX = 192 * 1024;
 // 200 price rows, each with a 100-character model and an optional long-context tier.
 const PRICE_BODY_MAX = 384 * 1024;
 
+const workerFilesPath = /^\/v1\/tickets\/([^/]+)\/files(?:\/([0-9]+))?$/;
+
 function requestBodyLimit(method: string, path: string): number | undefined {
   // These route handlers read and limit their bodies after authentication.
-  if (method === "POST" && ["/api/files", "/v1/usage", "/v1/model-config", "/v1/tokens"].includes(path)) return;
+  if (method === "POST" && (workerFilesPath.test(path)
+      || ["/api/files", "/v1/usage", "/v1/model-config", "/v1/tokens"].includes(path))) return;
   if (method === "PUT" && path === "/api/token-prices") return PRICE_BODY_MAX;
   if (method === "POST" && ["/mcp", "/api/messages", "/v1/tools/finish_task", "/v1/tools/reply",
     "/v1/tools/message_ticket"].includes(path)) {
@@ -185,6 +188,27 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     }
   }
 
+  async function workerFiles(request: Request, url: URL, ticket: string, fileId?: string): Promise<Response> {
+    const { actor } = await auth.identify(request.headers);
+    try { ticket = decodeURIComponent(ticket); }
+    catch { throw new RequestError(404, "Ticket not found"); }
+    if (!ticketId.test(ticket) || auth.roleOf(actor) !== "worker") throw new RequestError(404, "Ticket not found");
+    const headers = { "cache-control": "no-store" };
+    if (request.method === "GET") {
+      if (fileId !== undefined) {
+        const { blob, mime } = await broker.readFile(ticket, Number(fileId), actor);
+        return new Response(blob, { headers: { ...headers, "content-type": mime, "x-content-type-options": "nosniff" } });
+      }
+      if (url.searchParams.get("direction") !== "in") throw new RequestError(404, "Unknown endpoint");
+      return Response.json({ files: await broker.listFiles(ticket, actor) }, { headers });
+    }
+    await broker.checkFileUpload(actor, ticket);
+    const name = validateFileName(url.searchParams.get("name") ?? "");
+    const body = await limitedRequest(request, MAX_FILE_BYTES);
+    const file = await broker.uploadFile(actor, ticket, name, new Uint8Array(await body.arrayBuffer()));
+    return Response.json(file, { status: 201, headers });
+  }
+
   // HTTP requests being handled, so shutdown lets them answer before it closes the connections.
   let inFlight = 0;
   const app = Bun.serve<Watcher>({
@@ -247,6 +271,10 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         try { body = await request.json(); }
         catch { throw new RequestError(400, "Invalid JSON"); }
         return Response.json(await broker.postCiRun(ci, body));
+      }
+      const files = workerFilesPath.exec(url.pathname);
+      if (files && (request.method === "GET" || (request.method === "POST" && files[2] === undefined))) {
+        return await workerFiles(request, url, files[1], files[2]);
       }
       const isSocket = request.method === "GET" && url.pathname === "/v1/events";
       const tool = request.method === "POST" && /^\/v1\/tools\/([a-z_]+)$/.exec(url.pathname);
@@ -382,6 +410,7 @@ if (values.help || !command || command === "help" || command === "--help") {
     + "TICKET_COORDINATOR_LABEL, default the coordinator ID) is the name the dashboard and the /mcp\n"
     + "instructions show for it. init creates <keys>/<coordinator>.token; add-worker requires it.\n"
     + "Telegram notifications are set up on the dashboard (Settings > Notifications), or read-only from\n"
+    + "--files-dir defaults to ticket-files under the data directory.\n"
     + "--telegram-config (or TICKET_TELEGRAM_CONFIG): a mode-600 JSON file {\"bot_token\": \"...\",\n"
     + "\"chat_ids\": [123], \"settings\": {...}} whose token, chats and settings the dashboard cannot change.\n"
     + "--trusted-proxy IP (repeatable, default none) names a reverse proxy: only for a request from it does\n"

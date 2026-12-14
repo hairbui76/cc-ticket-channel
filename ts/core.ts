@@ -222,6 +222,7 @@ export function usageSummary(usage: Usage | null, now = Date.now()) {
 type Push =
   | { type: "ticket"; delivery: Delivery }
   | { type: "event"; event: Event }
+  | { type: "ticket_file"; ticket_id: string; file: { id: number; name: string; mime: string; bytes: number } }
   | { type: "message"; message: Message }
   | { type: "stop"; worker: string; ticket_id: string; message_id: number | null }
   | { type: "presence"; actor: string }
@@ -238,7 +239,7 @@ type Push =
  * ask_master and question_delivered need it.
  */
 export type Ctx = { db: Db; pooled: boolean; out: Push[]; capabilities?: ReadonlySet<string>; session?: string };
-export type StreamKind = "event" | "message" | "presence" | "usage" | "tokens";
+export type StreamKind = "ticket_file" | "event" | "message" | "presence" | "usage" | "tokens";
 export type StreamListener = (kind: StreamKind, data: unknown) => void;
 /** The SSE "tokens" event: the actors and tickets with new token events since the last one. */
 export type TokensStreamEvent = { actors: string[]; tickets: string[] };
@@ -826,13 +827,49 @@ export class Broker {
     await db`UPDATE ticket_files SET ticket_id = ${ticket} WHERE id = ANY(${ids}::bigint[])`;
   }
 
-  async listFiles(ticket: string) {
+  async checkFileUpload(actor: string, ticket: string, db?: Db) {
+    const connection = db ?? this.sql;
+    const [row] = await connection`SELECT status FROM tickets WHERE id = ${ticket} AND worker = ${actor}
+      ${db ? connection`FOR NO KEY UPDATE` : connection``}`;
+    if (!row) throw missing();
+    if (row.status !== "running") throw new RequestError(409, `ticket ${ticket} is ${row.status}, not running`);
+  }
+
+  async uploadFile(actor: string, ticket: string, name: string, bytes: Uint8Array) {
+    validateFileName(name);
+    return this.queue.run("upload_ticket_file", actor, async (db, job) => {
+      // Serialize with finish, reassignment and other uploads before checking the current rows.
+      await this.checkFileUpload(actor, ticket, db);
+      const files = await db<{ id: string; name: string; bytes: number; sha256: string }[]>
+        `SELECT id, name, bytes, sha256 FROM ticket_files WHERE ticket_id = ${ticket} AND direction = 'out'`;
+      const previous = files.find(file => file.name === name);
+      const count = files.length + (previous ? 0 : 1);
+      const totalBytes = files.reduce((total, file) => total + file.bytes, bytes.byteLength) - (previous?.bytes ?? 0);
+      if (count > MAX_FILES || totalBytes > MAX_TICKET_BYTES) {
+        throw new RequestError(413, "Ticket output files exceed the limit");
+      }
+
+      const { sha256, mime, bytes: size } = await this.fileStore.put(bytes);
+      if (previous) await db`DELETE FROM ticket_files WHERE id = ${previous.id}`;
+      const [row] = await db`INSERT INTO ticket_files(ticket_id, direction, name, mime, bytes, sha256)
+        VALUES (${ticket}, 'out', ${name}, ${mime}, ${size}, ${sha256}) RETURNING id`;
+      const file = { id: Number(row.id), name, mime, bytes: size };
+      job.afterCommit(() => this.chainFlush([{ type: "ticket_file", ticket_id: ticket, file }]));
+      if (previous && previous.sha256 !== sha256) {
+        job.afterCommit(() => this.queue.run("reclaim_output_blob", actor, tx =>
+          this.fileStore.removeIfUnreferenced(previous.sha256, tx)));
+      }
+      return file;
+    });
+  }
+
+  async listFiles(ticket: string, worker?: string) {
     const rows = await this.sql<{
       id: string | null; direction: "in" | "out"; name: string; mime: string; bytes: number;
       sha256: string; created_at: Date;
     }[]>`SELECT f.id, f.direction, f.name, f.mime, f.bytes, f.sha256, f.created_at
-      FROM tickets t LEFT JOIN ticket_files f ON f.ticket_id = t.id
-      WHERE t.id = ${ticket} ORDER BY f.id`;
+      FROM tickets t LEFT JOIN ticket_files f ON f.ticket_id = t.id AND (${worker === undefined} OR f.direction = 'in')
+      WHERE t.id = ${ticket} AND (${worker ?? null}::text IS NULL OR t.worker = ${worker ?? null}) ORDER BY f.id`;
     if (!rows.length) throw new RequestError(404, "Ticket not found");
     return rows.flatMap(row => row.id === null ? [] : [{
       id: Number(row.id), direction: row.direction, name: row.name, mime: row.mime,
@@ -840,13 +877,20 @@ export class Broker {
     }]);
   }
 
-  async readFile(ticket: string, fileId: number) {
+  async readFile(ticket: string, fileId: number, worker?: string) {
     if (!Number.isSafeInteger(fileId) || fileId < 1) throw new RequestError(404, "File not found");
-    const [row] = await this.sql`SELECT mime, sha256 FROM ticket_files WHERE ticket_id = ${ticket} AND id = ${fileId}`;
+    const [row] = await this.sql<{ mime: string; sha256: string }[]>`SELECT f.mime, f.sha256
+      FROM ticket_files f JOIN tickets t ON t.id = f.ticket_id
+      WHERE t.id = ${ticket} AND f.id = ${fileId} AND (${worker ?? null}::text IS NULL OR t.worker = ${worker ?? null})`;
     if (!row) throw new RequestError(404, "File not found");
-    const blob = Bun.file(this.fileStore.path(row.sha256));
-    if (!await blob.exists()) throw new RequestError(404, "File not found");
-    return { blob, mime: row.mime as string };
+    // Read before sending headers so a concurrent replacement can only yield these bytes or a 404.
+    try {
+      const blob = await Bun.file(this.fileStore.path(row.sha256)).arrayBuffer();
+      return { blob, mime: row.mime };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new RequestError(404, "File not found");
+      throw error;
+    }
   }
 
   async sweepStagedFiles(now = Date.now()) {
@@ -1023,6 +1067,8 @@ export class Broker {
               try { hook(); } catch { /* a cache hook never stops the fan-out */ }
             }
           }
+        } else if (push.type === "ticket_file") {
+          this.stream("ticket_file", push);
         } else if (push.type === "message") {
           const watcher = this.connected.get(push.message.peer);
           let recording: Promise<void> | undefined;
