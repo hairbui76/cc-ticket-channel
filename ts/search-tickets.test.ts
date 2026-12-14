@@ -186,7 +186,7 @@ describe("search_tickets", () => {
         await tx`SAVEPOINT search_call`;
         const failed = await core.operate(ctx, "A", "search_tickets", query).catch(error => error);
         expect(failed).toBeInstanceOf(RequestError);
-        expect(failed.status).toBe(400);
+        expect(failed).toHaveProperty("status", 400);
         await tx`ROLLBACK TO SAVEPOINT search_call`;
         expect((await tx`SELECT current_setting('statement_timeout') AS t`)[0].t).toBe("7s");
       });
