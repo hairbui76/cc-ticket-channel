@@ -1042,8 +1042,15 @@ dialog p { margin: 0; }
 .token-day-hit { cursor: crosshair; }
 .token-day-hit:focus-visible { outline-offset: -2px; }
 .token-chart-card summary { cursor: pointer; display: list-item; margin-top: 6px; color: var(--accent); }
-.token-table :is(th, td), .token-breakdown :is(th, td) { white-space: nowrap; }
+.token-table :is(th, td), .token-breakdown :is(th, td), .token-context :is(th, td) { white-space: nowrap; }
 .token-breakdown tbody th { padding: 10px 12px; text-align: left; font-weight: 550; }
+.token-context tbody th {
+  padding: 9px 12px; text-align: left; font-weight: 550; font-size: 0.92rem; color: var(--ink);
+  border-bottom: 0; border-top: 1px solid var(--line);
+}
+.token-context tbody tr:first-child th { border-top: 0; }
+.token-context th.num, .token-context td.num { text-align: right; }
+.token-na { color: var(--ink-2); cursor: help; text-decoration: underline dotted var(--line-strong); text-underline-offset: 3px; }
 .token-footnote { margin: 8px 0 0; }
 .token-top-tickets { margin: 0; padding-inline-start: 24px; }
 .token-top-tickets li { padding-block: 2px; }
@@ -1083,6 +1090,28 @@ dialog p { margin: 0; }
   .ticket-table td.cell-tokens { grid-column: 2; justify-self: end; }
   .ticket-table td.cell-tokens::after { content: " tokens"; }
   .ticket-table td.cell-tokens.no-tokens { display: none; }
+  .token-context .table-scroll { overflow-x: visible; }
+  .token-context-table thead { display: none; }
+  .token-context-table, .token-context-table tbody { display: block; width: 100%; }
+  .token-context-table tbody tr {
+    display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px;
+    padding: 10px 0; border-top: 1px solid var(--line);
+  }
+  .token-context-table tbody tr:first-child { border-top: 0; padding-top: 2px; }
+  .token-context-table tbody th {
+    display: block; padding: 0 0 2px; border: 0; font-weight: 600;
+    white-space: normal; overflow-wrap: anywhere;
+  }
+  .token-context-table tbody td,
+  .token-context-table tbody td.num {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
+    padding: 2px 0; border: 0; text-align: right; white-space: normal;
+  }
+  .token-context-table tbody td[data-label]::before {
+    content: attr(data-label); color: var(--ink-2); font-size: 0.84rem; font-weight: 500;
+    text-align: left; min-width: 0; white-space: normal; overflow-wrap: anywhere;
+  }
+  .token-context-table tbody td.empty { display: block; text-align: left; }
 }
 @media (max-width: 520px) {
   .token-price-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

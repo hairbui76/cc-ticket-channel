@@ -196,6 +196,8 @@ describe("storage and statistics", () => {
     await sql`DELETE FROM token_events`;
     await sql`DELETE FROM token_prices`;
     await sql`DELETE FROM tickets`;
+    await sql`DELETE FROM actor_sessions`;
+    await sql`DELETE FROM actor_usage`;
   });
 
   // Parsed with a clock far ahead, so fixed event times never count as "in the future".
@@ -496,6 +498,78 @@ describe("storage and statistics", () => {
       api_equivalent_today: null, api_equivalent_d7: near(0.004), api_equivalent_d30: near(0.012) });
     expect(priced.totals).toMatchObject({ spent_usd: near(0.03), api_equivalent_usd: near(0.004) });
     expect(priced.rows.map((r: any) => [r.key, r.spent_usd, r.api_equivalent_usd])).toEqual([["gpt", null, near(0.004)], ["opus", near(0.03), null]]);
+  });
+
+  test("group=context: wire shape, rest/cost row exclusion, per-ticket sums, and Codex/agy granularity", async () => {
+    const fixed = Date.parse("2026-12-04T12:00:00Z");
+    const ago = (hours: number) => new Date(fixed - hours * 3600e3).toISOString();
+    await sql`INSERT INTO actor_sessions(actor, session_id, kind) VALUES
+      ('worker1-claude', 's-claude', 'channel'),
+      ('worker1-codex', 's-codex', 'codex'),
+      ('worker1-gemini', 's-gemini', 'gemini'),
+      ('A', 's-coord', 'channel')`;
+    const rows = [
+      // Claude per-call rows + :rest: + :cost: + chat/idle + out-of-window (10d ago)
+      ["worker1-claude", "s1:msg_1", ago(2), "claude-sonnet-5-5", 1000, 9000, 2000, 500, "t-1"],
+      ["worker1-claude", "s1:msg_2", ago(2), "claude-sonnet-5-5", 500, 11500, 2000, 600, "t-1"],
+      ["worker1-claude", "s1:rest:claude-sonnet-5-5", ago(2), "claude-sonnet-5-5", 100, 3900, 0, 200, "t-1"],
+      ["worker1-claude", "s1:cost:50000", ago(2), null, null, null, null, null, "t-1"],
+      ["worker1-claude", "s2:msg_1", ago(24), "claude-sonnet-5-5", 2000, 18000, 0, 400, "t-2"],
+      ["worker1-claude", "s3:msg_1", ago(48), "claude-sonnet-5-5", 1000, 5000, 0, 100, null],
+      ["worker1-claude", "s0:msg_old", ago(10 * 24), "claude-sonnet-5-5", 90000, 10000, 0, 500, "t-old"],
+      // Codex per-turn rows (already normalized: input + cached_input = 100k, 200k)
+      ["worker1-codex", "th1:turn1", ago(4), "gpt-6.2-sol", 5000, 95000, 0, 2000, "t-3"],
+      ["worker1-codex", "th2:turn1", ago(12), "gpt-6.2-astra", 10000, 190000, 0, 3000, "t-4"],
+      // agy/Gemini per-prompt row (running a Claude model via ACP — session kind still wins)
+      ["worker1-gemini", "g1:p1", ago(6), "claude-opus-5-5", 20000, 160000, 0, 4000, "t-5"],
+      // Coordinator chat/idle only (no tickets)
+      ["A", "c1:msg_1", ago(1), "claude-opus-5-5", 500, 29500, 1000, 300, null],
+      ["A", "c1:msg_2", ago(1), "claude-opus-5-5", 400, 30600, 0, 200, null],
+      // Historical actor with no session/usage row, classified from model
+      ["retired-codex", "th9:turn1", ago(5), "gpt-6.1-sol", 1000, 9000, 0, 500, "t-6"],
+    ] as const;
+    for (const [actor, key, at, model, input, cached, create, output, ticket] of rows) {
+      const total = (input ?? 0) + (cached ?? 0) + (create ?? 0) + (output ?? 0);
+      await sql`INSERT INTO token_events(actor,key,at,model,input,cached_input,cache_creation,output,total,ticket_id)
+        VALUES (${actor},${key},${at},${model},${input},${cached},${create},${output},${total},${ticket})`;
+    }
+    const result = await tokenStats(sql, parseStatsQuery(new URLSearchParams("range=7d&group=context")),
+      { actor: id => id === "A" ? "master" : id }, fixed);
+    expect(result).toMatchObject({ range: "7d", group: "context", by: null, tz: "UTC" });
+    expect(Object.keys(result.rows[0]).sort()).toEqual([
+      "api_calls", "avg_context_per_call", "granularity", "input_per_ticket", "key", "label", "per_call_note", "tickets",
+    ]);
+    expect(result.rows).toEqual([
+      {
+        key: "worker1-codex", label: "worker1-codex", granularity: "turn",
+        per_call_note: "Codex reports one token event per turn, not per API call.",
+        api_calls: null, avg_context_per_call: null, input_per_ticket: 150000, tickets: 2,
+      },
+      {
+        key: "worker1-gemini", label: "worker1-gemini", granularity: "prompt",
+        per_call_note: "agy reports one token event per ACP prompt, not per API call.",
+        api_calls: null, avg_context_per_call: null, input_per_ticket: 180000, tickets: 1,
+      },
+      {
+        key: "A", label: "master", granularity: "call", per_call_note: null,
+        api_calls: 2, avg_context_per_call: 31000, input_per_ticket: null, tickets: 0,
+      },
+      {
+        key: "worker1-claude", label: "worker1-claude", granularity: "call", per_call_note: null,
+        api_calls: 4, avg_context_per_call: 13000, input_per_ticket: 25000, tickets: 2,
+      },
+      {
+        key: "retired-codex", label: "retired-codex", granularity: "turn",
+        per_call_note: "Codex reports one token event per turn, not per API call.",
+        api_calls: null, avg_context_per_call: null, input_per_ticket: 10000, tickets: 1,
+      },
+    ]);
+    // 30d window includes the 10-day-old Claude row (t-old, 100k input): 5 calls avg (52k+100k)/5=30400, 3 tickets avg (50k+100k)/3=50000.
+    const month = await tokenStats(sql, parseStatsQuery(new URLSearchParams("range=30d&group=context")), {}, fixed);
+    expect((month.rows as any[]).find(r => r.key === "worker1-claude")).toEqual({
+      key: "worker1-claude", label: "worker1-claude", granularity: "call", per_call_note: null,
+      api_calls: 5, avg_context_per_call: 30400, input_per_ticket: 50000, tickets: 3,
+    });
   });
 
   test("an empty table: zero totals, no rows", async () => {

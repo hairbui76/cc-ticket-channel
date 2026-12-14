@@ -419,7 +419,7 @@ export async function withTokens<T extends { id: string }>(db: Db, tickets: T[])
 
 export const RANGES = { "24h": 24 * 3600e3, "7d": 7 * 24 * 3600e3, "30d": 30 * 24 * 3600e3, all: null } as const;
 export type Range = keyof typeof RANGES;
-export const GROUPS = ["actor", "account", "model", "ticket", "tier", "day"] as const;
+export const GROUPS = ["actor", "account", "model", "ticket", "tier", "day", "context"] as const;
 export type Group = typeof GROUPS[number];
 export const BYS = ["actor", "model", "tier"] as const;
 export type By = typeof BYS[number];
@@ -427,7 +427,7 @@ export type StatsQuery = { range: Range; group: Group; by: By | null; tz: string
 
 /**
  * GET /api/tokens parameters: range (24h, 7d, 30d or all; default 7d), group (actor, account,
- * model, ticket, tier or day; default actor), by (actor, model or tier; only group=day uses it, default
+ * model, ticket, tier, day or context; default actor), by (actor, model or tier; only group=day uses it, default
  * actor) and tz (an IANA name; default UTC, checked against the database's zones separately).
  */
 export function parseStatsQuery(params: URLSearchParams): StatsQuery {
@@ -455,6 +455,17 @@ export async function knownZone(db: Db, tz: string): Promise<boolean> {
 
 export type StatsRow = TokenTotals & { key: string | null; label: string; share: number };
 export type DayRow = { day: string; key: string | null; total: number } & Money;
+export type ContextGranularity = "call" | "turn" | "prompt" | "cumulative";
+export type ContextRow = {
+  key: string;
+  label: string;
+  granularity: ContextGranularity;
+  per_call_note: string | null;
+  api_calls: number | null;
+  avg_context_per_call: number | null;
+  input_per_ticket: number | null;
+  tickets: number;
+};
 export type Kpi = {
   today: number; d7: number; d30: number;
   spent_today: number | null; spent_d7: number | null; spent_d30: number | null;
@@ -462,7 +473,7 @@ export type Kpi = {
 };
 export type Stats = {
   range: Range; group: Group; by: By | null; tz: string; from: string | null; to: string;
-  totals: TokenTotals; kpi: Kpi; rows: StatsRow[] | DayRow[];
+  totals: TokenTotals; kpi: Kpi; rows: StatsRow[] | DayRow[] | ContextRow[];
 };
 
 /**
@@ -471,11 +482,98 @@ export type Stats = {
  */
 const TIER_KEY = "CASE WHEN ticket_id IS NULL THEN NULL "
   + "ELSE coalesce((SELECT t.tier FROM tickets t WHERE t.id = token_events.ticket_id), 'untiered') END";
-const GROUP_KEY: Record<Exclude<Group, "day">, string> = {
+const GROUP_KEY: Record<Exclude<Group, "day" | "context">, string> = {
   actor: "actor", account: "account", model: "model", ticket: "ticket_id", tier: TIER_KEY,
 };
 const BY_KEY: Record<By, string> = { actor: "actor", model: "model", tier: TIER_KEY };
 const ORDER = "ORDER BY sum(total) DESC, k0 COLLATE \"C\" NULLS LAST";
+
+const CONTEXT_NOTES: Record<Exclude<ContextGranularity, "call">, string> = {
+  turn: "Codex reports one token event per turn, not per API call.",
+  prompt: "agy reports one token event per ACP prompt, not per API call.",
+  cumulative: "Status-line fallback reports cumulative deltas, not per API call.",
+};
+
+function contextGranularity(row: {
+  session_kind: string | null;
+  usage_source: string | null;
+  has_codex_model: boolean;
+  has_gemini_model: boolean;
+  per_call_count: number;
+  sl_count: number;
+}): { granularity: ContextGranularity; note: string | null } {
+  if (row.session_kind === "codex" || (!row.session_kind && row.usage_source === "codex-app-server")
+      || (!row.session_kind && !row.usage_source && row.has_codex_model)) {
+    return { granularity: "turn", note: CONTEXT_NOTES.turn };
+  }
+  if (row.session_kind === "gemini" || (!row.session_kind && row.usage_source === "gemini")
+      || (!row.session_kind && !row.usage_source && row.has_gemini_model)) {
+    return { granularity: "prompt", note: CONTEXT_NOTES.prompt };
+  }
+  if (row.per_call_count === 0 && row.sl_count > 0) {
+    return { granularity: "cumulative", note: CONTEXT_NOTES.cumulative };
+  }
+  return { granularity: "call", note: row.per_call_count === 0 ? "No per-call rows in this range." : null };
+}
+
+/**
+ * Per-actor context and ticket-input metrics for GET /api/tokens?group=context.
+ * Context of a row is input + cached_input + cache_creation (already disjoint across clients).
+ * Claude per-call rows exclude aggregate '<session>:rest:<model>', status-line ':sl:', and
+ * cost-only ':cost:' rows; ':rest:' and ':sl:' rows stay in per-ticket sums.
+ * Codex (per-turn) and agy/gemini (per-ACP-prompt) rows are not per API call and report null
+ * for api_calls and avg_context_per_call with an explanatory per_call_note.
+ */
+async function aggregateContext(db: Db, where: string, params: unknown[], labels: Labels): Promise<ContextRow[]> {
+  const inputExpr = "coalesce(te.input, 0) + coalesce(te.cached_input, 0) + coalesce(te.cache_creation, 0)";
+  const hasCounts = "(te.input IS NOT NULL OR te.cached_input IS NOT NULL OR te.cache_creation IS NOT NULL OR te.output IS NOT NULL)";
+  const isTokenRow = `${hasCounts} AND te.key NOT LIKE '%:cost:%'`;
+  const isPerCall = `${isTokenRow} AND te.key NOT LIKE '%:rest:%' AND te.key NOT LIKE '%:sl:%'`;
+  const found = await db.unsafe(`
+    SELECT
+      te.actor AS actor,
+      s.kind AS session_kind,
+      u.data->>'source' AS usage_source,
+      coalesce(bool_or(te.model ~* '^(gpt-|o[134](-|$))|codex'), false) AS has_codex_model,
+      coalesce(bool_or(te.model ~* '^gemini-'), false) AS has_gemini_model,
+      count(*) FILTER (WHERE ${isPerCall})::float8 AS per_call_count,
+      coalesce(sum(${inputExpr}) FILTER (WHERE ${isPerCall}), 0)::float8 AS per_call_input,
+      count(*) FILTER (WHERE te.key LIKE '%:sl:%')::float8 AS sl_count,
+      count(DISTINCT te.ticket_id) FILTER (WHERE te.ticket_id IS NOT NULL AND ${isTokenRow})::float8 AS tickets,
+      coalesce(sum(${inputExpr}) FILTER (WHERE te.ticket_id IS NOT NULL AND ${isTokenRow}), 0)::float8 AS ticket_input,
+      coalesce(sum(${inputExpr}) FILTER (WHERE ${isTokenRow}), 0)::float8 AS total_input
+    FROM token_events te
+    LEFT JOIN actor_sessions s ON s.actor = te.actor
+    LEFT JOIN actor_usage u ON u.actor = te.actor
+    ${where}
+    GROUP BY te.actor, s.kind, u.data->>'source'
+    ORDER BY total_input DESC, te.actor COLLATE "C"`, params);
+  return [...found].map((row: any): ContextRow => {
+    const perCallCount = Number(row.per_call_count ?? 0);
+    const perCallInput = Number(row.per_call_input ?? 0);
+    const tickets = Number(row.tickets ?? 0);
+    const ticketInput = Number(row.ticket_input ?? 0);
+    const { granularity, note } = contextGranularity({
+      session_kind: row.session_kind ?? null,
+      usage_source: row.usage_source ?? null,
+      has_codex_model: Boolean(row.has_codex_model),
+      has_gemini_model: Boolean(row.has_gemini_model),
+      per_call_count: perCallCount,
+      sl_count: Number(row.sl_count ?? 0),
+    });
+    const key = row.actor as string;
+    return {
+      key,
+      label: labels.actor?.(key) ?? key,
+      granularity,
+      per_call_note: note,
+      api_calls: granularity === "call" ? perCallCount : null,
+      avg_context_per_call: granularity === "call" && perCallCount > 0 ? Math.round(perCallInput / perCallCount) : null,
+      input_per_ticket: tickets > 0 ? Math.round(ticketInput / tickets) : null,
+      tickets,
+    };
+  });
+}
 
 /** Labels for keys; the caller supplies the coordinator's display name. */
 export type Labels = { actor?: (id: string) => string };
@@ -524,13 +622,16 @@ async function stats(db: Db, query: StatsQuery, labels: Labels, now: number): Pr
       kpi[`api_equivalent_${name}`] = add(kpi[`api_equivalent_${name}`], t.api_equivalent_usd);
     }
   }
-  let rows: StatsRow[] | DayRow[];
+  let rows: StatsRow[] | DayRow[] | ContextRow[];
   if (query.group === "day") {
     const tz = `$${params.length + 1}`;
     const found = await aggregate(db, [`to_char(at AT TIME ZONE ${tz}, 'YYYY-MM-DD')`, BY_KEY[query.by!]], where, [...params, query.tz],
       prices, "ORDER BY k0, k1 COLLATE \"C\" NULLS LAST");
     rows = found.map(row => ({ day: row.k0, key: row.k1 ?? null, total: Number(row.total),
       spent_usd: money(row.spent_usd), api_equivalent_usd: money(row.api_equivalent_usd) }));
+  } else if (query.group === "context") {
+    const teWhere = from === null ? "" : "WHERE te.at >= $1";
+    rows = await aggregateContext(db, teWhere, params, labels);
   } else {
     const group = query.group;
     const found = await aggregate(db, [GROUP_KEY[group]], where, params, prices,

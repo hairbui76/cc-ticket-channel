@@ -1508,7 +1508,7 @@ function tokensView(query) {
   const tz = query.get("tz") || "UTC";
   const rangeDays = { "24h": 1, "7d": 7, "30d": 30, all: Infinity };
   const keys = { actor: "actor", account: "account", model: "model", ticket: "ticket_id", tier: "tier" }; // g11 tiers
-  if (!Object.hasOwn(rangeDays, range) || (!Object.hasOwn(keys, group) && group !== "day") || !["actor", "model"].includes(by)) {
+  if (!Object.hasOwn(rangeDays, range) || (!Object.hasOwn(keys, group) && group !== "day" && group !== "context") || !["actor", "model"].includes(by)) {
     throw new HttpError(400, "Invalid token range or grouping");
   }
   let date;
@@ -1536,6 +1536,49 @@ function tokensView(query) {
       const { total, spent_usd, api_equivalent_usd } = tokenTotals(events);
       return { day, key, total, spent_usd, api_equivalent_usd };
     }));
+  } else if (group === "context") {
+    for (const event of events) append(buckets, event.actor, event);
+    rows = [...buckets].map(([actor, bucket]) => {
+      const tokenRows = bucket.filter(e => !(e.cost_usd != null && e.total === 0) && !String(e.key ?? "").includes(":cost:"));
+      const perCallRows = tokenRows.filter(e => !String(e.key ?? "").includes(":rest:") && !String(e.key ?? "").includes(":sl:"));
+      const slRows = tokenRows.filter(e => String(e.key ?? "").includes(":sl:"));
+      const rowInput = e => (e.input ?? 0) + (e.cached_input ?? 0) + (e.cache_creation ?? 0);
+      const kind = pins.get(actor)?.kind ?? null;
+      const source = usage[actor]?.source ?? null;
+      const hasCodex = tokenRows.some(e => /^(gpt-|o[134](-|$))|codex/i.test(e.model ?? ""));
+      const hasGemini = tokenRows.some(e => /^gemini-/i.test(e.model ?? ""));
+      let granularity = "call";
+      let per_call_note = null;
+      if (kind === "codex" || (!kind && source === "codex-app-server") || (!kind && !source && hasCodex)) {
+        granularity = "turn";
+        per_call_note = "Codex reports one token event per turn, not per API call.";
+      } else if (kind === "gemini" || (!kind && source === "gemini") || (!kind && !source && hasGemini)) {
+        granularity = "prompt";
+        per_call_note = "agy reports one token event per ACP prompt, not per API call.";
+      } else if (perCallRows.length === 0 && slRows.length > 0) {
+        granularity = "cumulative";
+        per_call_note = "Status-line fallback reports cumulative deltas, not per API call.";
+      } else if (perCallRows.length === 0) {
+        per_call_note = "No per-call rows in this range.";
+      }
+      const perCallInput = perCallRows.reduce((sum, e) => sum + rowInput(e), 0);
+      const ticketRows = tokenRows.filter(e => e.ticket_id != null);
+      const ticketCount = new Set(ticketRows.map(e => e.ticket_id)).size;
+      const ticketInput = ticketRows.reduce((sum, e) => sum + rowInput(e), 0);
+      const totalInput = tokenRows.reduce((sum, e) => sum + rowInput(e), 0);
+      return {
+        key: actor,
+        label: actor === coordinatorId ? coordinatorLabel : actor,
+        granularity,
+        per_call_note,
+        api_calls: granularity === "call" ? perCallRows.length : null,
+        avg_context_per_call: granularity === "call" && perCallRows.length > 0 ? Math.round(perCallInput / perCallRows.length) : null,
+        input_per_ticket: ticketCount > 0 ? Math.round(ticketInput / ticketCount) : null,
+        tickets: ticketCount,
+        _totalInput: totalInput,
+      };
+    }).sort((a, b) => b._totalInput - a._totalInput || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+      .map(({ _totalInput, ...row }) => row);
   } else {
     // g11 tiers: a ticket's tier, "untiered" for a ticket without one, null (chat/idle) without a ticket.
     const keyOf = event => group === "tier" ? (event.ticket_id ? tickets.get(event.ticket_id)?.tier ?? "untiered" : null) : event[keys[group]];
