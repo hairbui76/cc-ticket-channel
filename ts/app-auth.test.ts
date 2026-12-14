@@ -250,13 +250,15 @@ test("notifier excludes app failures and long runs while keeping coordinator not
   let now = Date.now();
   const notifier = new Notifier({ sql, broker: new Broker(sql, new Auth(keys), undefined, { filesDir: join(dir, "ticket-files") }),
     publicUrl: null, now: () => now, settings: async () => normalizeNotifySettings({ events: {
-      long_running: { minutes: 1 }, worker_offline: { enabled: false },
+      long_running: { minutes: 1 },
     } }), deliver: async notice => { sent.push(notice); return { sent: 1, failed: 0 }; }, log: message => logs.push(message) });
   await notifier.tick();
   const appId = "studio-notify";
   const operatorId = "studio-notify-coordinator";
   expect((await assign(appId)).status).toBe(200);
   expect((await assign(operatorId, null)).status).toBe(200);
+  // Stays queued: app work held by a worker that goes offline below.
+  expect((await assign("studio-notify-offline")).status).toBe(200);
   await claim(appId);
   await claim(operatorId);
   now += 120_000;
@@ -277,6 +279,20 @@ test("notifier excludes app failures and long runs while keeping coordinator not
     .toEqual([{ status: "failed", acknowledged: true, has_acked_at: true }]);
   await notifier.tick();
   expect(sent.map(notice => notice.event)).toEqual(["long_running", "ticket_failed"]);
+
+  // worker_offline stays on: an offline worker holding only app work is silent...
+  await sql`UPDATE tickets SET acknowledged=true, acked_at=now() WHERE id=${operatorId}`;
+  now += 60 * 60_000;
+  await notifier.tick();
+  await notifier.tick();
+  expect(sent.map(notice => notice.event)).toEqual(["long_running", "ticket_failed"]);
+  // ...while the same outage with coordinator work is reported.
+  expect((await assign("studio-notify-offline-coordinator", null, { force: true })).status).toBe(200);
+  now += 60 * 60_000;
+  await notifier.tick();
+  await notifier.tick();
+  expect(sent.map(notice => notice.event)).toEqual(["long_running", "ticket_failed", "assign_forced", "worker_offline"]);
+  expect(sent[3].key.startsWith("offline:B:")).toBe(true);
   expect(logs).toEqual([]);
 });
 
