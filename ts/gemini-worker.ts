@@ -1991,7 +1991,7 @@ export class Worker {
           }
         }
         if (result || job.stopping || this.stopping) {
-          // Shutdown arrived while waiting for an idle chat prompt to finish.
+          // File preparation failed, or shutdown arrived before the prompt.
         } else if (!await this.session.whenReady(this.options.rpcTimeout)) {
           if (!job.stopping && !this.stopping) {
             result = { status: "failed", result: `${this.label} is not ready (${this.session.lastError}). The ticket was not started.` };
@@ -2122,14 +2122,14 @@ export class Worker {
         report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);
       } finally {
         clearTimeout(askTimer);
+        current?.files?.stop();
+        await current?.files?.finish();
         if (restoreTicketModel) await restoreTicketModel();
         if (releaseTicketModel) {
           this.sharedTicketModel = undefined;
           releaseTicketModel();
         }
         if (current) {
-          current.files?.stop();
-          await current.files?.finish();
           for (const item of current.chats.splice(0)) if (item.kind === "answer") item.sent(false);
           await this.closeAsk(current);
         }

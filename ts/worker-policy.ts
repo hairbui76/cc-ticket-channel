@@ -48,4 +48,4 @@ export const EXPLORE_POLICY = EXPLORE_INTRO + "Hand a broad search to the cheape
 export const EXPLORE_POLICY_NO_SUBAGENTS = EXPLORE_INTRO + EXPLORE_OUTPUT_LIMITS;
 
 /** Added to a ticket prompt only when the ticket uses broker files. */
-export const FILES_IO_POLICY = "Read ticket inputs from the input directory. Write finished PNG, JPEG, WebP, or JSON files to the output directory. Use names with 1–120 ASCII letters, digits, dots, underscores, or hyphens, without a leading dot. Never commit .ticket-files/.";
+export const FILES_IO_POLICY = "Output files must be finished PNG, JPEG, WebP, or JSON. Use names with 1–120 ASCII letters, digits, dots, underscores, or hyphens, without a leading dot. Never commit .ticket-files/.";

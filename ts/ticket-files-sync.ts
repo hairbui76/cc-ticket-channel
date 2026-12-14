@@ -15,6 +15,8 @@ type Input = { id: number; name: string };
 type Prepared = { inDir: string; outDir: string; inputs: string[] };
 const baseName = ".ticket-files";
 const ignoreRule = ".ticket-files/";
+const requestTimeoutMs = 15_000;
+const transferTimeoutMs = 60_000;
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const fileFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
@@ -25,7 +27,7 @@ const codeOf = (error: unknown) => (error as NodeJS.ErrnoException).code;
 
 async function excludeTicketFiles(root: string) {
   const git = await runCommand(["git", "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"],
-    { cwd: root, timeoutMs: 2000, maxBytes: 8192 });
+    { cwd: root, env: { ...process.env, LC_ALL: "C" }, timeoutMs: 2000, maxBytes: 8192 });
   if (git.code === 128 && git.stderr.includes("not a git repository")) return;
   const exclude = git.stdout.trimEnd();
   if (git.code !== 0 || !isAbsolute(exclude)) throw new Error("Could not find Git's local exclude file");
@@ -86,9 +88,10 @@ export class TicketFilesSync {
   private valid(name: unknown, direction: "input" | "output"): name is string {
     try { validateFileName(name as string); return true; }
     catch {
-      const key = direction + ":" + JSON.stringify(name);
+      const label = typeof name === "string" ? JSON.stringify(name.slice(0, 200)) : "(missing or non-string)";
+      const key = direction + ":" + label;
       if (!this.skipped.has(key)) {
-        this.log(`Skipped invalid ${direction} file name ${JSON.stringify(name)}`);
+        this.log(`Skipped invalid ${direction} file name ${label}`);
         this.skipped.add(key);
       }
       return false;
@@ -97,13 +100,14 @@ export class TicketFilesSync {
 
   private request(path: string, signal: AbortSignal, body?: Uint8Array<ArrayBuffer>) {
     signal.throwIfAborted();
-    return this.options.client.request(path, { signal, body });
+    return this.options.client.request(path, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]), body,
+    });
   }
 
   private inputFiles() {
     return this.inputs ??= (async () => {
-      const signal = AbortSignal.any([this.stopSignal.signal, AbortSignal.timeout(5000)]);
-      const response = await this.request(this.endpoint + "?direction=in", signal);
+      const response = await this.request(this.endpoint + "?direction=in", this.stopSignal.signal);
       if (!response.ok) {
         await response.body?.cancel();
         // Earlier brokers have no files endpoint.
@@ -116,11 +120,12 @@ export class TicketFilesSync {
       }
       const files: Input[] = [];
       for (const entry of data.files as unknown[]) {
-        if (!isObject(entry) || !this.valid(entry.name, "input")) continue;
-        if (typeof entry.id !== "number" || !Number.isSafeInteger(entry.id) || entry.id < 1) {
+        const { id, name } = isObject(entry) ? entry : {};
+        if (!this.valid(name, "input")) continue;
+        if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) {
           throw new Error("Invalid broker input file ID");
         }
-        files.push({ id: entry.id, name: entry.name });
+        files.push({ id, name });
       }
       return files;
     })();
@@ -131,7 +136,7 @@ export class TicketFilesSync {
     const files = await this.inputFiles();
     if (!files.length && !/(?:^|\n)FILES: out\r?(?:\n|$)/.test(body)) return body;
     const { inDir, outDir } = await this.prepare();
-    return `${FILES_IO_POLICY} Input directory: ${JSON.stringify(inDir)}. Output directory: ${JSON.stringify(outDir)}.\n\n${body}`;
+    return `Read inputs from ${JSON.stringify(inDir)} and write outputs to ${JSON.stringify(outDir)}. ${FILES_IO_POLICY}\n\n${body}`;
   }
 
   prepare(): Promise<Prepared> {
@@ -140,7 +145,7 @@ export class TicketFilesSync {
 
   private async prepareDirectories(): Promise<Prepared> {
     const files = await this.inputFiles();
-    const signal = AbortSignal.any([this.stopSignal.signal, AbortSignal.timeout(5000)]);
+    const signal = AbortSignal.any([this.stopSignal.signal, AbortSignal.timeout(transferTimeoutMs)]);
     signal.throwIfAborted();
     if (this.completion) throw new Error("Ticket file sync already finished");
     await excludeTicketFiles(this.root);
@@ -195,14 +200,16 @@ export class TicketFilesSync {
 
   private async scanOutput(final: boolean) {
     if (!this.out || this.stopSignal.signal.aborted) return;
-    const signal = AbortSignal.any([this.stopSignal.signal, AbortSignal.timeout(5000)]);
+    const signal = AbortSignal.any([this.stopSignal.signal, AbortSignal.timeout(transferTimeoutMs)]);
     const previous = this.observed;
     this.observed = new Map();
     try {
-      for (const name of await readdir(fdPath(this.out))) {
+      const out = fdPath(this.out);
+      for (const entry of await readdir(out, { withFileTypes: true })) {
         if (signal.aborted) break;
-        if (!this.valid(name, "output")) continue;
-        await this.scanFile(fdPath(this.out), name, previous.get(name), final, signal).catch(error => {
+        const { name } = entry;
+        if (!this.valid(name, "output") || !entry.isFile()) continue;
+        await this.scanFile(out, name, previous.get(name), final, signal).catch(error => {
           if (!signal.aborted && codeOf(error) !== "ENOENT") this.log(`Could not sync ${name}: ${codeOf(error) ?? "request failed"}`);
         });
       }
@@ -252,15 +259,19 @@ export class TicketFilesSync {
     try {
       await this.preparation?.catch(() => {});
       await this.scan;
+      // After a completed turn there may be a final file that never reached its second poll.
+      // The final scan still checks that a file has not changed during its read.
       await this.scanOutput(true);
       return { uploaded: [...this.uploaded.keys()] };
     } finally {
       this.stop();
       try {
-        await this.out?.close();
-        if (this.ticketPath) await rm(this.ticketPath, { recursive: true, force: true });
-      } catch (error) { this.log(`Could not remove ticket directory: ${codeOf(error) ?? "filesystem error"}`); }
-      finally { await this.base?.close(); }
+        try { await this.out?.close(); }
+        finally { if (this.ticketPath) await rm(this.ticketPath, { recursive: true, force: true }); }
+      } catch (error) { this.log(`Could not clean ticket files: ${codeOf(error) ?? "filesystem error"}`); }
+      finally {
+        await this.base?.close().catch(error => this.log(`Could not close ticket files directory: ${codeOf(error) ?? "filesystem error"}`));
+      }
     }
   }
 }

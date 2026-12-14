@@ -471,9 +471,7 @@ class Worker {
     };
   }
 
-  private async brokerRequest(path: string, init: RequestInit & { signal: AbortSignal; headers?: Record<string, string> }) {
-    init.signal.throwIfAborted();
-    const key = await this.options.credential.get();
+  private async brokerRequest(path: string, key: string, init: RequestInit & { signal: AbortSignal; headers?: Record<string, string> }) {
     init.signal.throwIfAborted();
     if (this.stopping || this.ended) throw new Error("Worker session is ending");
     const response = await fetch(new URL(path, this.options.broker), {
@@ -485,9 +483,15 @@ class Worker {
 
   private ticketFiles(id: string) {
     return new TicketFilesSync({ ticketId: id, root: this.options.cwd, client: {
-      request: (path, { body, signal }) => this.brokerRequest(path, {
-        method: body ? "POST" : "GET", body, signal: AbortSignal.any([signal, this.signal]),
-      }),
+      request: async (path, { body, signal }) => {
+        const credential = this.options.credential;
+        const init = { method: body ? "POST" : "GET", body, signal: AbortSignal.any([signal, this.signal]) };
+        const response = await this.brokerRequest(path, await credential.get(), init);
+        if (response.status !== 401 || !credential.renewable) return response;
+        await response.body?.cancel();
+        init.signal.throwIfAborted();
+        return this.brokerRequest(path, await credential.get(), init);
+      },
     } });
   }
 
@@ -506,7 +510,8 @@ class Worker {
       // session ID would re-pin it, and after a pinned-out 409 every call is rejected and audited.
       if (this.ended) throw new RequestError(409, `Session ended (${this.ended}); not calling the broker`);
       try {
-        const response = await this.brokerRequest("v1/tools/" + tool, {
+        const key = await this.options.credential.get();
+        const response = await this.brokerRequest("v1/tools/" + tool, key, {
           method: "POST", headers: { "X-Ticket-Capabilities": CAPABILITIES, "content-type": "application/json" },
           body: JSON.stringify(payload),
           signal: AbortSignal.any([this.signal, AbortSignal.timeout(once ? 5000 : 15000)]),
@@ -845,6 +850,7 @@ class Worker {
           if (this.stopping || this.ended) break;
           if (error instanceof AppServerExited) {
             await files?.finish();
+            if (this.stopping || this.ended) break;
             this.job = undefined;
             await this.awaitSessionRecord(job);
             if (this.ended) break;
