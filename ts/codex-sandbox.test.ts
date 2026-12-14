@@ -138,7 +138,7 @@ describe("CodexSession", () => {
     const [start] = fake.requests("thread/start");
     // Goal 15: a ticket thread is not ephemeral, so a continue_of follow-up can resume it (thread/resume).
     expect(start.params).toEqual({ cwd: fake.cwd, approvalPolicy: "never", sandbox: "workspace-write", developerInstructions: expect.any(String),
-      config: { features: { multi_agent_v2: true }, agents: {} }, ephemeral: false });
+      config: { features: { multi_agent_v2: true }, agents: {}, model_auto_compact_token_limit: 150000 }, ephemeral: false });
     const [turn] = fake.requests("turn/start");
     expect(turn.params).toEqual({ threadId: expect.any(String), cwd: fake.cwd, approvalPolicy: "never",
       sandboxPolicy: { type: "workspaceWrite", networkAccess: false, writableRoots: [fake.cwd], excludeSlashTmp: true, excludeTmpdirEnvVar: true },
@@ -175,7 +175,7 @@ describe("CodexSession", () => {
     const [resume] = fake.requests("thread/resume");
     expect(resume.params).toEqual({ threadId: saved, cwd: fake.cwd, sandbox: "danger-full-access", approvalPolicy: "never",
       developerInstructions: expect.any(String), excludeTurns: false,
-      config: { features: { multi_agent_v2: true }, agents: {} } });
+      config: { features: { multi_agent_v2: true }, agents: {}, model_auto_compact_token_limit: 150000 } });
     expect(fake.requests("turn/start").map(entry => entry.params!.sandboxPolicy.type)).toEqual(["workspaceWrite", "dangerFullAccess"]);
     expect(lines).toContain(`Resumed Codex thread ${saved}`);
     // And back: a later start in workspace mode resumes with workspace-write again.
