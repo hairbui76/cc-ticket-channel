@@ -1361,10 +1361,11 @@ touches stored files, and hidden from Claude worker sessions like the rest of `~
    `plugin:ticket-channel:watcher` with `/mcp` in the master session. Code Mode coordinators on `/mcp`
    reconnect once.
 7. **App credential (operator only):** on the broker host run
-   `bun ts/broker.ts add-app creative-studio --keys <keys> --workers worker1-gemini,worker1-codex,worker2-codex`
+   `bun ts/broker.ts add-app creative-studio --keys <keys> --coordinator master --workers worker1-gemini,worker1-codex,worker2-codex`
    with stdout redirected straight into a new mode-600 file for the studio (for example
-   `(umask 077; bun ts/broker.ts add-app ... > ~/creative-studio.app-token)`); never paste the token into a
-   chat, ticket or log. App credentials load at startup: **restart the broker once more** after `add-app`
+   `(umask 077; bun ts/broker.ts add-app creative-studio --coordinator master ... > ~/creative-studio.app-token)`);
+   never paste the token into a chat, ticket or log. App credentials load at startup:
+   **restart the broker once more** after `add-app`
    (`sudo systemctl restart ticket-broker`). Revoke: delete `<keys>/creative-studio.token` and
    `<keys>/creative-studio.app.json`, restart the broker the same way.
 8. **Post-checks:**
