@@ -1314,6 +1314,58 @@ No unit, launcher, `deploy/ci/`, `requirements.txt` or lockfile change.
    adapters from step 4, and reinstall plugin 0.19.0 + `/mcp` reconnect. No schema change to undo; token rows
    written per call stay valid under the old code (same keys `<session>:<message id>`, no double count).
 
+## Goal 34 cs-m0 deploy order
+
+Goal 34 M0 (cs-m0) adds ticket files and app credentials for the creative studio (README "Changes in
+0.20.0"). Production runs `70e4cc0` (Goal 33b, plugin 0.19.1, schema 18) before it. It brings
+**migration 19** (additive: nullable `tickets.creator`, new table `ticket_files`, no table rewrite),
+**`serve --files-dir`** (default `ticket-files` next to the `--database-url-file`), **`add-app`**,
+**plugin 0.20.0** (`files` on `assign_task` in `channel.py` and `/mcp`) and adapter file sync in all three
+adapters. No unit, launcher, env var, `deploy/ci/`, `requirements.txt` or lockfile change. App routes are
+served by the broker's main listener (the same host and port as the dashboard and `/v1`); no new port.
+
+1. **Back up** the database (`pg_dump -Fc`) and note the current broker commit (`70e4cc0`).
+2. **Deploy the new code:** check out the merged head of `wip/m0-final` in the broker checkout;
+   `bun install --frozen-lockfile` (lockfile unchanged).
+3. **Restart the broker** with `--files-dir PATH` added to its `serve` command (a directory on the
+   broker's persistent disk, created mode 700 if missing; back it up with the database from now on).
+   Startup applies migration 19 (check `SELECT max(version) FROM schema_migrations` = 19). Keep the
+   listener as it is (`--host 0.0.0.0 --port 8765` in the production config): the studio reaches it at
+   `http://ticket-broker-svc.hai.svc.cluster.local:8765`.
+4. **Restart the adapters**, each between tickets (a running ticket is reported failed `worker stopped`):
+   update `~/ctc-runtime` on each VM to the same commit, then restart `ticket-claude-worker@<actor>`,
+   `ticket-codex@<actor>` and `ticket-gemini@<actor>`. Until an adapter restarts, its tickets with files
+   run without file sync (no inputs written, no outputs uploaded).
+5. **Plugin 0.20.0** on every machine with a Claude Code watcher: `/plugin marketplace update
+   cc-ticket-channel`, update `ticket-channel@cc-ticket-channel` (`/plugin` shows 0.20.0), then reconnect
+   `plugin:ticket-channel:watcher` with `/mcp` in the master session. Code Mode coordinators on `/mcp`
+   reconnect once.
+6. **App credential (operator only):** on the broker host run
+   `bun ts/broker.ts add-app creative-studio --keys <keys> --workers worker1-gemini,worker1-codex,worker2-codex`
+   with stdout redirected straight into a new mode-600 file for the studio (for example
+   `(umask 077; bun ts/broker.ts add-app ... > ~/creative-studio.app-token)`); never paste the token into a
+   chat, ticket or log. App credentials load at startup: **restart the broker once more** after `add-app`.
+   Revoke: delete `<keys>/creative-studio.token` and `<keys>/creative-studio.app.json`, restart the broker.
+7. **Post-checks:**
+   - `GET /api/app/workers` with the app token answers 200 on the broker's address, and a coordinator
+     ticket ID under `/api/tickets/<id>` answers 404 with it.
+   - Local fake-worker proof (as on staging, against a throwaway broker, never port 8765):
+     `bun tools/cs-staging.ts --broker http://127.0.0.1:<port> --keys <scratch keys> --app <app> --other-app <app2> --worker <W> --database-url-file <scratch url file>`.
+   - **Real-engine proof (after this deploy, not before):** with the production adapters and their existing
+     logins, the app creates one ticket on a Codex worker and one on `worker1-gemini` (agy), each with the
+     spike brief and a body line `FILES: out`. The studio's script (or `curl -N` on `/api/stream` with the
+     app token) sees a `ticket_file` event for each image **before** the ticket's `finished` event, downloads
+     each file with the sniffed `content-type`, and on the worker VMs no copy is left under
+     `<checkout>/.ticket-files/<ticket>`, `~/.codex/generated_images` (Codex) or
+     `~/.gemini/antigravity-cli/brain` (agy) from that ticket. The coordinator gets no result event or
+     Telegram notice for either ticket, and both are acknowledged.
+   - Existing flow: a coordinator ticket without `files` runs and reports as before.
+8. **Rollback:** check out `70e4cc0` in the broker checkout and `~/ctc-runtime`, restart the broker without
+   `--files-dir` (the old code rejects the flag) and the adapters from step 4, and reinstall plugin 0.19.1 +
+   `/mcp` reconnect. Schema 19 is additive: `70e4cc0` runs on it unchanged (proved on staging: start,
+   `list_tasks`, `assign_task`, `cancel_task`). App tickets then look like ordinary tickets; the files dir
+   and `ticket_files` rows stay unused until a redeploy.
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every

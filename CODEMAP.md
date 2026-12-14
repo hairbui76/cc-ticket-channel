@@ -11,15 +11,17 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 
 ## Broker and adapters
 
-- `ts/broker.ts` — CLI (`init`, `add-worker`, `add-ci`, `serve`, `migrate-sqlite`, `rename-actor`), HTTP/WebSocket routing and shutdown.
+- `ts/broker.ts` — CLI (`init`, `add-worker`, `add-ci`, `add-app NAME --workers a,b`, `serve [--files-dir PATH]`, `migrate-sqlite`, `rename-actor`), HTTP/WebSocket routing and shutdown; app Bearer requests go only to `Dashboard.handleApp`; worker file routes `/v1/tickets/<id>/files[/<file>]` (`workerFiles`).
 - `ts/core.ts` — `Broker` owns ticket lifecycle and dependencies, events, chat, worker presence, session pins and CI runs; `searchTickets` (workers: finished tickets only, `SEARCH_FINISHED`; statement timeout `SEARCH_TIMEOUT_MS`; `SEARCH_BATCH_MAX` per Code Mode batch).
 - `ts/db.ts` — PostgreSQL connection, row shapes and locks (`connect`, `holdBrokerLock`, `migrations`, `migrate`).
 - `ts/migrate-sqlite.ts`, `ts/rename-actor.ts` — Data import and actor maintenance (`migrateSqlite`, `renameActor`).
 - `ts/write-queue.ts` — Serial transactional writes and after-commit work (`WriteQueue`).
 - `ts/leases.ts` — Path validation, overlap and lease writes (`parsePaths`, `globsOverlap`, `writeLease`).
-- `ts/auth.ts`, `ts/oauth.ts` — Actor/CI credentials and remote MCP grants (`Auth`, `OAuthServer`).
+- `ts/auth.ts`, `ts/oauth.ts` — Actor/CI/app credentials (`Auth`, `appCredential`, `provisionApp`) and remote MCP grants (`OAuthServer`).
+- `ts/ticket-files.ts` — Content-addressed file store and limits (`FileStore`, `sniffMime`, `validateFileName`, `MAX_FILE_BYTES`, `defaultFilesDir`); the `Broker` file methods (`stageFile`, `uploadFile`, `listFiles`, `readFile`, `ticket_file` events, staged-file expiry) live in `ts/core.ts`.
+- `ts/ticket-files-sync.ts` — Adapter side: per-ticket `.ticket-files/<ticket>/{in,out}`, stable-size upload polls, cleanup and tools' private copies (`TicketFilesSync`, `cleanupToolCopies`).
 - `ts/mcp.ts`, `ts/code-mode.ts` — Remote MCP tools (`handleMcp`, `toolsFor`) and QuickJS execution (`CodeEngine`).
-- `ts/dashboard.ts` — Dashboard JSON, SSE, authentication and static files (`Dashboard`).
+- `ts/dashboard.ts` — Dashboard JSON, SSE, authentication and static files (`Dashboard`); `POST /api/files`, `/api/tickets/<id>/files[/<file>]`, and the app routes with creator scoping (`handleApp`).
 - `ts/eta*.ts` — History and goal estimates (`EtaService`, `durationStats`, `ticketEstimate`, `simulate`, `goalRows`).
 - `ts/questions.ts`, `ts/ask-bridge.ts`, `ts/ask-relay.ts` — Broker question row shapes and limits (`questionRow`), adapter handoff (`AskCore`, `AskBridge`, `AskDesk`) and stdio relay (`main`, `SEARCH_TICKETS_TOOL`: workers' `search_tickets`).
 - `ts/claude-worker.ts`, `ts/claude-headless.ts`, `ts/claude-sandbox.ts` — Claude ticket loop (`Worker`; `sessionEnv` drops the compaction overrides), stream-json (`ClaudeProcess`, `ClaudeUsage`, per-call tokens `CallTokens`) and bubblewrap (`sandboxArgs`, `preflight`); `generatedSettings` writes `autoCompactWindow` (`TICKET_CLAUDE_AUTOCOMPACT_WINDOW`).
@@ -69,6 +71,7 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 - `deploy/staging/sandbox-check.ts` — Claude session sandbox preflight.
 - `deploy/staging/g*-rollback-check.sh` — Schema rollback checks on scratch databases.
 - `tools/tok.py`, `tools/README.md` — Claude session token audit (input by kind, peak context, date windows) and how to run it on a worker VM.
+- `tools/cs-staging.ts` — M0 staging check against a throwaway broker: app token, scripted fake worker uploads two images, `ticket_file` before finish, mime, 404 scoping, auto-ack, no coordinator push.
 - `docs/` — Gate (`docs/check-changed.md`), token-diet staging proof (`docs/token-diet-proof.md`), CI (`docs/ci.md`), lease and ask-master references, deployment report and design specs.
 
 ## Tests and gate
