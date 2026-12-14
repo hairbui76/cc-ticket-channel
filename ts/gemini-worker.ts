@@ -45,7 +45,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import WebSocket from "ws";
-import { FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
+import { EXPLORE_POLICY_NO_SUBAGENTS, FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
 import { AskBridge, AskDesk, AskRefused, askRefusal } from "./ask-bridge";
 import { AcpConnection, AcpError, AcpExited, ACP_PROTOCOL_VERSION, METHOD_NOT_FOUND } from "./acp-client";
 import { accountLabel, fileAccount } from "./account";
@@ -140,7 +140,7 @@ const PROCESS_TERM_GRACE_MS = 500;
 const ticketId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const SELF_REVIEW_POLICY = "When a ticket changes code, review your own diff adversarially. For S and M tickets, "
   + "use a cheap subagent in the background during the final test run, except for sandbox, containment, write queue, auth or migrations. "
-  + "It may overlap the run, but wait for it and for every background task to finish before your final message; your last message is always the full report. "
+  + "It may overlap the run (the wait rule above applies). "
   + "Use a hard subagent for L tickets and those areas only. If no subagent is available, review the diff in a separate pass. "
   + "Check races and lock order, process cleanup and pid reuse, escaping and injection of worker text, fail-open paths, "
   + "regressions versus production behaviour, unbounded waits, and tests only where the rule above allows. Fix findings within the "
@@ -152,7 +152,7 @@ const INSTRUCTIONS = "This is a ticket from the broker; you run unattended in th
   + "authenticated human operator or the coordinator may follow as later prompts about this ticket. "
   + "You cannot wait for background tool calls here: do not start a background command or task and wait for it; run long "
   + "commands (clones, builds, tests) in the foreground. "
-  + TEST_BUDGET_POLICY + "\n\n" + SELF_REVIEW_POLICY + " " + FILES_POLICY;
+  + TEST_BUDGET_POLICY + "\n\n" + SELF_REVIEW_POLICY + " " + FILES_POLICY + "\n\n" + EXPLORE_POLICY_NO_SUBAGENTS;
 
 // ---- Goal 15 continue_of: what claim_task's run.continue says about the ticket this one continues ----
 /** The session id a broker records for a ticket (set_session); an agent's own session ids are a subset of it. */

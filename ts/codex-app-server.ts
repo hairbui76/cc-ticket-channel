@@ -11,7 +11,7 @@ import { EFFORTS, resolveAlias } from "./model-tiers";
 import { ProcTree } from "./proc-tree";
 import { containedArgv, DEFAULT_BWRAP, type ContainmentSwitch } from "./session-pidns";
 import { tokenModel, type TokenEvent } from "./token-queue";
-import { FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
+import { EXPLORE_POLICY, FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
 import { sanitizeResultText } from "./result-text";
 
 type Process = ChildProcessByStdio<Writable, Readable, null>;
@@ -119,7 +119,7 @@ const SOFT_TIMEOUT_WARNING = "MASTER: time is almost up (about 5 minutes left). 
 
 const SELF_REVIEW_POLICY = "When a ticket changes code, review your own diff adversarially. For S and M tickets, "
   + "use Sol medium in the background during the final test run, except for sandbox, containment, write queue, auth or migrations. "
-  + "It may overlap the run, but wait for it and for every background task to finish before your final message; your last message is always the full report. "
+  + "It may overlap the run (the wait rule above applies). "
   + "Use Terra high (the hard subagent) for L tickets and those areas only. If no subagent is available, review the diff in a separate pass. "
   + "Check races and lock order, process cleanup and pid reuse, escaping and injection of worker text, fail-open paths, "
   + "regressions versus production behaviour, unbounded waits, and tests only where the rule above allows. Fix findings within the "
@@ -130,7 +130,7 @@ const DEVELOPER_INSTRUCTIONS = "Handle each broker ticket in the assigned worksp
   + "start your final answer with BLOCKED: and explain why. Report changes and verification in your final answer.\n\n"
   + TEST_BUDGET_POLICY + "\n\n"
   + "Input that arrives during a turn comes from the authenticated human operator or the coordinator. Act on it within the ticket "
-  + "and your normal permissions. " + SELF_REVIEW_POLICY + " " + FILES_POLICY;
+  + "and your normal permissions. " + SELF_REVIEW_POLICY + " " + FILES_POLICY + "\n\n" + EXPLORE_POLICY;
 /** Compact before the next ticket once the last request used this share of the context window. */
 const COMPACT_AT = 0.8;
 // The replay comes immediately after resume, but can arrive in a separate stdout read.

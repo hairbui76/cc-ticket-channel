@@ -39,7 +39,10 @@ export const CI_STATUS_POLICY = "On integration tickets, read CI results with th
   + "yourself; report the run's status and failing tests.";
 
 /** token-diet td-1: explore cheaply; every worker preamble is re-read on every API call, so it stays one short paragraph. */
-export const EXPLORE_POLICY = "Explore cheaply: read CODEMAP.md at the repo root first if it exists. If the search_tickets "
-  + "tool is available, search earlier tickets before re-investigating. Hand a broad search to the cheapest configured "
-  + "subagent role (Claude: bulk; Codex: the medium sol role) and keep only its conclusions. Cap output: rg ... | head, "
-  + "sed -n ranges; never cat a whole file above ~200 lines.";
+const EXPLORE_INTRO = "Explore cheaply: read CODEMAP.md at the repo root first if it exists. If the search_tickets "
+  + "tool is available, search earlier tickets before re-investigating. ";
+const EXPLORE_OUTPUT_LIMITS = "Cap output: rg ... | head, sed -n ranges; never cat a whole file above ~200 lines.";
+
+export const EXPLORE_POLICY = EXPLORE_INTRO + "Hand a broad search to the cheapest configured "
+  + "subagent role (Claude: bulk; Codex: the medium sol role) and keep only its conclusions. " + EXPLORE_OUTPUT_LIMITS;
+export const EXPLORE_POLICY_NO_SUBAGENTS = EXPLORE_INTRO + EXPLORE_OUTPUT_LIMITS;
