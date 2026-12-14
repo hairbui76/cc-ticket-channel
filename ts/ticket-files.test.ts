@@ -93,8 +93,10 @@ test("migration 19 upgrades a populated schema 18 within one second and preserve
     const start = performance.now();
     await migrate(sql);
     expect(performance.now() - start).toBeLessThan(1000);
-    expect(await sql`SELECT max(version) AS version FROM schema_migrations`).toEqual([{ version: 19 }]);
-    expect(await sql`SELECT id, body, creator FROM tickets`).toEqual([
+    const [schema] = await sql<{ version: number }[]>`SELECT max(version) AS version FROM schema_migrations`;
+    expect(schema?.version).toBe(19);
+    const tickets = await sql<{ id: string; body: string; creator: string | null }[]>`SELECT id, body, creator FROM tickets`;
+    expect([...tickets]).toEqual([
       { id: "existing", body: "keep me", creator: null },
     ]);
   } finally {
