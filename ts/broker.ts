@@ -47,8 +47,7 @@ const workerFilesPath = /^\/v1\/tickets\/([^/]+)\/files(?:\/([0-9]+))?$/;
 
 function requestBodyLimit(method: string, path: string): number | undefined {
   // These route handlers read and limit their bodies after authentication.
-  if (method === "POST" && (workerFilesPath.test(path)
-      || ["/api/files", "/v1/usage", "/v1/model-config", "/v1/tokens"].includes(path))) return;
+  if (method === "POST" && ["/api/files", "/v1/usage", "/v1/model-config", "/v1/tokens"].includes(path)) return;
   if (method === "PUT" && path === "/api/token-prices") return PRICE_BODY_MAX;
   if (method === "POST" && ["/mcp", "/api/messages", "/v1/tools/finish_task", "/v1/tools/reply",
     "/v1/tools/message_ticket"].includes(path)) {
@@ -235,7 +234,9 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       // The client's address, for the public writes' per-address limits. Resolved before the body
       // may be rebuilt (limitedRequest): a rebuilt request has no socket, so no peer address.
       const ip = forwardedClient(clientAddress(server, request), request.headers.get("x-forwarded-for"), trusted);
-      const limit = requestBodyLimit(request.method, url.pathname);
+      const files = workerFilesPath.exec(url.pathname);
+      const workerUpload = request.method === "POST" && files !== null && files[2] === undefined;
+      const limit = workerUpload ? undefined : requestBodyLimit(request.method, url.pathname);
       if (limit !== undefined) request = await limitedRequest(request, limit);
       if (oauth) {
         const handled = await oauth.handle(request, url, ip);
@@ -271,8 +272,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         catch { throw new RequestError(400, "Invalid JSON"); }
         return Response.json(await broker.postCiRun(ci, body));
       }
-      const files = workerFilesPath.exec(url.pathname);
-      if (files && (request.method === "GET" || (request.method === "POST" && files[2] === undefined))) {
+      if (files && (request.method === "GET" || workerUpload)) {
         return await workerFiles(request, url, files[1], files[2]);
       }
       const isSocket = request.method === "GET" && url.pathname === "/v1/events";
@@ -411,8 +411,8 @@ if (values.help || !command || command === "help" || command === "--help") {
     + "actor ID; <keys>/<ID>.token must exist and every other actor is a worker. --coordinator-label (or\n"
     + "TICKET_COORDINATOR_LABEL, default the coordinator ID) is the name the dashboard and the /mcp\n"
     + "instructions show for it. init creates <keys>/<coordinator>.token; add-worker requires it.\n"
-    + "Telegram notifications are set up on the dashboard (Settings > Notifications), or read-only from\n"
     + "--files-dir defaults to ticket-files under the data directory.\n"
+    + "Telegram notifications are set up on the dashboard (Settings > Notifications), or read-only from\n"
     + "--telegram-config (or TICKET_TELEGRAM_CONFIG): a mode-600 JSON file {\"bot_token\": \"...\",\n"
     + "\"chat_ids\": [123], \"settings\": {...}} whose token, chats and settings the dashboard cannot change.\n"
     + "--trusted-proxy IP (repeatable, default none) names a reverse proxy: only for a request from it does\n"

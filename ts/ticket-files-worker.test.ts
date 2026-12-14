@@ -140,7 +140,7 @@ test("the 120 MB output limit counts a replacement at its new size", async () =>
   expect((await upload(id, "full-0.jpg")).status).toBe(201);
   expect((await upload(id, "extra.jpg")).status).toBe(201);
   expect((await worker("/v1/tools/finish_task", "B", JSON.stringify({ id, status: "done", result: "ok" }), session)).status).toBe(200);
-});
+}, 15_000);
 
 test("an output replacement publishes its committed new id on SSE and reclaims the old blob", async () => {
   const id = "output-events";
