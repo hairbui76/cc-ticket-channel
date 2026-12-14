@@ -650,7 +650,8 @@ export class Worker {
       addTotals(reported, event);
       this.tokens.enqueue(event);
     });
-    void process.exited.then(() => {
+    // Exit can come before stdout's last lines: drain them (bounded) before the last call and the remainder.
+    void process.exited.then(() => process.drainResults()).then(() => {
       calls.flush();
       for (const event of remainderEvents(process.results.at(-1)?.modelUsage, reported, sessionId, ticket)) this.tokens.enqueue(event);
     });

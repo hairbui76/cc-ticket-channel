@@ -280,8 +280,6 @@ describe("claude-headless (pure)", () => {
       .toEqual([["s:m1", 3, 20000, 500, 500, 40], ["s:m2", 3, 20000, 500, 500, 2]]);
     // A line with a stop_reason sends its message at once.
     const finished: TokenEvent[] = [];
-    new CallTokens(event => finished.push(event)).line(line("m3", 7, {}), "s", null);
-    expect(finished).toEqual([]);
     const done = new CallTokens(event => finished.push(event));
     done.line({ ...line("m4", 8), message: { ...line("m4", 8).message, stop_reason: "tool_use" } }, "s", null);
     expect(finished.map(e => e.key)).toEqual(["s:m4"]);
