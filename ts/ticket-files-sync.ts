@@ -13,7 +13,7 @@ export interface BrokerClient {
 }
 
 type Options = { ticketId: string; root: string; client: BrokerClient; pollMs?: number; toolCopyRoots?: string[];
-  now?: () => number; retrySleep?: (ms: number, signal: AbortSignal) => Promise<void> };
+  now?: () => number; sleep?: (ms: number, signal: AbortSignal) => Promise<void> };
 type Input = { id: number; name: string };
 type Prepared = { inDir: string; outDir: string; inputs: string[] };
 type Finished = { uploaded: string[]; error?: string };
@@ -21,17 +21,19 @@ const baseName = ".ticket-files";
 const ignoreRule = ".ticket-files/";
 const requestTimeoutMs = 15_000;
 const transferTimeoutMs = 60_000;
+const unsettled = Symbol("unsettled output");
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const fileFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
 // The worker and the agent share a Linux filesystem. Keep directory handles so a rename or a
 // symlink placed by the agent cannot redirect the adapter's reads or pathname-based writes.
 const fdPath = (handle: FileHandle) => `/proc/self/fd/${handle.fd}`;
-const codeOf = (error: unknown) => (error as NodeJS.ErrnoException).code;
+const codeOf = (error: unknown) => (error as NodeJS.ErrnoException | undefined)?.code;
 
 function transferError(error: unknown): string {
   if (error instanceof RequestError) return `HTTP ${error.status}`;
   if (error instanceof Error && error.name === "TimeoutError") return "transfer timed out";
+  if (error instanceof Error && error.name === "AbortError") return "transfer cancelled";
   return codeOf(error) ?? "request failed";
 }
 
@@ -155,6 +157,7 @@ export class TicketFilesSync {
   private readonly root: string;
   private readonly pollMs: number;
   private readonly stopSignal = new AbortController();
+  private terminal = false;
   private inputs?: Promise<Input[]>;
   private preparation?: Promise<Prepared>;
   private preparedAt?: number;
@@ -165,7 +168,7 @@ export class TicketFilesSync {
   private scan?: Promise<string | undefined>;
   private completion?: Promise<Finished>;
   private observed = new Map<string, string>();
-  private uploaded = new Map<string, { signature: string; hash: string }>();
+  private uploaded = new Map<string, { signature: string; hash: string } | undefined>();
   private rejected = new Map<string, string>();
   private skipped = new Set<string>();
 
@@ -200,6 +203,10 @@ export class TicketFilesSync {
     });
   }
 
+  private wait(ms: number, signal: AbortSignal): Promise<void> {
+    return this.options.sleep?.(ms, signal) ?? sleep(ms, undefined, { signal });
+  }
+
   private async retryRequest<T>(path: string, signal: AbortSignal, read: (response: Response) => Promise<T>,
                                 body?: Uint8Array<ArrayBuffer>): Promise<T> {
     for (let attempt = 1; ; attempt++) {
@@ -212,9 +219,7 @@ export class TicketFilesSync {
         return await read(response);
       } catch (error) {
         if (attempt === 3 || signal.aborted) throw error;
-        const delay = 100 * attempt;
-        if (this.options.retrySleep) await this.options.retrySleep(delay, signal);
-        else await sleep(delay, undefined, { signal });
+        await this.wait(100 * attempt, signal);
       }
     }
   }
@@ -328,68 +333,82 @@ export class TicketFilesSync {
   private async scanOutput(final: boolean): Promise<string | undefined> {
     if (!this.out || this.stopSignal.signal.aborted) return;
     const signal = AbortSignal.any([this.stopSignal.signal, AbortSignal.timeout(transferTimeoutMs)]);
-    const sampledAt = this.options.now?.() ?? Date.now();
-    const previous = this.observed;
-    this.observed = new Map();
+    const out = fdPath(this.out);
     const failures: string[] = [];
+    let names: string[] = [];
     try {
-      const out = fdPath(this.out);
-      for (const entry of await readdir(out, { withFileTypes: true })) {
-        if (this.stopSignal.signal.aborted) return;
+      names = (await readdir(out, { withFileTypes: true }))
+        .filter(entry => this.valid(entry.name, "output") && entry.isFile()).map(entry => entry.name);
+    } catch (error) {
+      const reason = `could not list outputs (${transferError(error)})`;
+      if (final && !this.terminal) failures.push(reason);
+      else if (!this.stopSignal.signal.aborted) this.log(reason);
+    }
+    do {
+      const sampledAt = this.options.now?.() ?? Date.now();
+      const previous = this.observed;
+      this.observed = new Map();
+      const pending: string[] = [];
+      for (const name of names) {
+        if (this.terminal) return;
         if (!final && signal.aborted) break;
-        const { name } = entry;
-        if (!this.valid(name, "output") || !entry.isFile()) continue;
-        let reason: string | undefined;
+        let result: string | typeof unsettled | undefined;
         try {
           signal.throwIfAborted();
-          reason = await this.scanFile(out, name, previous.get(name), sampledAt, final, signal);
-        } catch (error) {
-          if (codeOf(error) !== "ENOENT") reason = transferError(error);
-        }
-        if (this.stopSignal.signal.aborted) return;
-        if (reason) {
-          if (final) failures.push(`${name} (${reason})`);
-          else this.log(`Could not upload ${name}: ${reason}`);
+          result = await this.scanFile(out, name, previous.get(name), sampledAt, final, signal);
+        } catch (error) { result = transferError(signal.reason ?? error); }
+        if (this.terminal) return;
+        if (result === unsettled) pending.push(name);
+        else if (result) {
+          if (final) failures.push(`${name} (${result})`);
+          else if (!this.stopSignal.signal.aborted) this.log(`Could not upload ${name}: ${result}`);
         }
       }
-    } catch (error) {
-      if (this.stopSignal.signal.aborted) return;
-      const reason = `could not list outputs (${transferError(error)})`;
-      if (final) failures.push(reason);
-      else this.log(reason);
-    }
+      if (!final || !pending.length) break;
+      try { await this.wait(this.pollMs, signal); }
+      catch (error) {
+        const reason = transferError(signal.reason ?? error);
+        for (const name of pending) failures.push(`${name} (${reason})`);
+        break;
+      }
+      names = pending;
+    } while (names.length);
     if (failures.length) {
       return `Could not upload ticket outputs: ${failures.join(", ")}. Files retained in ${baseName}/${this.options.ticketId}.`;
     }
   }
 
   private async scanFile(out: string, name: string, previous: string | undefined, sampledAt: number,
-                         final: boolean, signal: AbortSignal): Promise<string | undefined> {
-    const file = await open(join(out, name), fileFlags);
+                         final: boolean, signal: AbortSignal): Promise<string | typeof unsettled | undefined> {
+    let file: FileHandle;
+    try { file = await open(join(out, name), fileFlags); }
+    catch (error) {
+      if (codeOf(error) === "ENOENT") return;
+      throw error;
+    }
     let current: Version;
     let bytes: Buffer<ArrayBuffer>;
     try {
       const stat = await version(file);
       if (!stat) return;
       current = stat;
-      if (!final) {
-        // Both matching samples must be old enough. A write just before the first poll
-        // can otherwise look stable at the next poll even while its writer is paused.
-        if (sampledAt - current.mtimeMs < this.pollMs) return;
-        this.observed.set(name, current.signature);
-        if (current.signature !== previous || current.signature === this.uploaded.get(name)?.signature
-            || current.signature === this.rejected.get(name)) return;
-      }
       if (current.size > MAX_FILE_BYTES) return "file exceeds 15 MB";
+      // Both matching samples must be old enough. A write just before the first poll
+      // can otherwise look stable at the next poll even while its writer is paused.
+      if (sampledAt - current.mtimeMs < this.pollMs) return unsettled;
+      this.observed.set(name, current.signature);
+      if (current.signature !== previous) return unsettled;
+      if (!final && (current.signature === this.uploaded.get(name)?.signature
+          || current.signature === this.rejected.get(name))) return;
       bytes = Buffer.alloc(current.size);
       let offset = 0;
       while (offset < bytes.length) {
         const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
-        if (bytesRead === 0) return final ? "file changed while being read" : undefined;
+        if (bytesRead === 0) return unsettled;
         offset += bytesRead;
       }
       // Read one bounded snapshot and discard it if the file changed while we read it.
-      if ((await version(file))?.signature !== current.signature) return final ? "file changed while being read" : undefined;
+      if ((await version(file))?.signature !== current.signature) return unsettled;
     } finally { await file.close(); }
 
     const hash = createHash("sha256").update(bytes).digest("hex");
@@ -397,8 +416,13 @@ export class TicketFilesSync {
       this.uploaded.set(name, { signature: current.signature, hash });
       return;
     }
+    // If a POST loses its response, the broker may already have replaced these bytes.
+    if (this.uploaded.has(name)) this.uploaded.set(name, undefined);
     return this.retryRequest(`${this.endpoint}?name=${encodeURIComponent(name)}`, signal, async response => {
-      if (response.status === 409) this.stop();
+      if (response.status === 409) {
+        this.terminal = true;
+        this.stop();
+      }
       await response.body?.cancel().catch(() => {});
       if (response.status === 409) return;
       if (response.ok) this.uploaded.set(name, { signature: current.signature, hash });
@@ -425,8 +449,7 @@ export class TicketFilesSync {
     try {
       await this.preparation?.catch(() => {});
       await this.scan;
-      // After a completed turn there may be a final file that never reached its second poll.
-      // The final scan still checks that a file has not changed during its read.
+      // Give files written just before completion time to settle within the transfer budget.
       error = await this.scanOutput(true);
       remove = error === undefined;
       const uploaded = [...this.uploaded.keys()];

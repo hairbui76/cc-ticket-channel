@@ -937,8 +937,9 @@ export class Worker {
         await this.finish(id, "failed", fileResult.error ?? `Could not start the fresh Claude session in its sandbox after the resume failed: ${reason}. `
           + "Inspect the workspace before retrying.", undefined, { how: "fresh", note: `${after.note ?? ""} The fresh session could not start.` });
       } else {
-        await this.finish(id, "failed", `Could not start the Claude session in its sandbox: ${reason}. The worker took no action.`, undefined,
-          cont && { how: "fresh", note: "No session could start." });
+        await this.finish(id, "failed", fileResult.error
+          ?? `Could not start the Claude session in its sandbox: ${reason}. The worker took no action.`,
+          undefined, cont && { how: "fresh", note: "No session could start." });
       }
     };
     const resume = cont?.session ?? undefined;

@@ -1224,9 +1224,7 @@ class Worker {
       try { await this.session.stop(); } catch { report("Could not close the Codex App Server cleanly."); }
       if (job) {
         const fileResult = await job.files?.finish();
-        await this.cleanupPost("v1/tools/finish_task", {
-          id: job.id, status: "failed", result: fileResult?.error ?? "worker stopped", ...job.continuation,
-        });
+        await this.finish(job.id, "failed", fileResult?.error ?? "worker stopped", undefined, job.continuation);
       }
       if (completing) {
         const limit = new AbortController();
