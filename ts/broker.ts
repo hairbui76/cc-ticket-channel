@@ -2,7 +2,7 @@ import type { Server } from "bun";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { dirname } from "node:path";
 import { parseArgs } from "node:util";
-import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision, provisionCi } from "./auth";
+import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision, provisionApp, provisionCi } from "./auth";
 import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, parseReleaseBody, pinAccessMcp, pinAccessV1,
   sessionId, sessionKind, startWriteQueueMetrics, describeError, ticketId } from "./core";
 import { Dashboard, clientAddress, forwardedClient, trustedProxies } from "./dashboard";
@@ -231,6 +231,9 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   async function handle(request: Request, server: Server<Watcher>): Promise<Response | undefined> {
     try {
       const url = new URL(request.url);
+      // An app bearer is exclusive, even on requests that also carry an operator cookie.
+      const credential = auth.appCredential(request.headers);
+      if (credential) return await dashboard.handleApp(request, url, server, credential, req => limitedRequest(req, BODY_MAX));
       // The client's address, for the public writes' per-address limits. Resolved before the body
       // may be rebuilt (limitedRequest): a rebuilt request has no socket, so no peer address.
       const ip = forwardedClient(clientAddress(server, request), request.headers.get("x-forwarded-for"), trusted);
@@ -386,8 +389,8 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
 const [command, ...args] = Bun.argv.slice(2);
 // rename-actor parses its own options and runs alone (ts/rename-actor.ts).
 if (command === "rename-actor") process.exit(await (await import("./rename-actor")).main(args));
-const { values } = parseArgs({ args, options: {
-  keys: { type: "string" }, worker: { type: "string", multiple: true }, id: { type: "string" },
+const { values, positionals } = parseArgs({ args, allowPositionals: command === "add-app", options: {
+  keys: { type: "string" }, worker: { type: "string", multiple: true }, workers: { type: "string" }, id: { type: "string" },
   "files-dir": { type: "string" }, "oauth-config": { type: "string" }, "database-url-file": { type: "string" }, db: { type: "string" },
   host: { type: "string", default: "127.0.0.1" }, port: { type: "string", default: "8765" },
   socket: { type: "string" }, help: { type: "boolean" },
@@ -399,6 +402,7 @@ if (values.help || !command || command === "help" || command === "--help") {
   console.log("Usage:\n"
     + "  ticket-broker-ts init|add-worker --keys PATH [--worker ID] [--coordinator ID]\n"
     + "  ticket-broker-ts add-ci --keys PATH [--id ci] [--coordinator ID]   (a CI runner's token: it may only post CI runs)\n"
+    + "  ticket-broker-ts add-app NAME --keys PATH --workers a,b [--coordinator ID]\n"
     + "  ticket-broker-ts serve --keys PATH [--database-url-file PATH] [--files-dir PATH] [--host HOST] [--port PORT] [--socket PATH]\n"
     + "                   [--oauth-config PATH] [--public-url URL] [--mcp-allow-origin ORIGIN]\n"
     + "                   [--coordinator ID] [--coordinator-label NAME] [--telegram-config PATH]\n"
@@ -411,6 +415,8 @@ if (values.help || !command || command === "help" || command === "--help") {
     + "actor ID; <keys>/<ID>.token must exist and every other actor is a worker. --coordinator-label (or\n"
     + "TICKET_COORDINATOR_LABEL, default the coordinator ID) is the name the dashboard and the /mcp\n"
     + "instructions show for it. init creates <keys>/<coordinator>.token; add-worker requires it.\n"
+    + "add-app prints its Bearer token once. App credentials load at startup. To revoke one, delete\n"
+    + "<keys>/NAME.token and <keys>/NAME.app.json, then restart the broker.\n"
     + "--files-dir defaults to ticket-files under the data directory.\n"
     + "Telegram notifications are set up on the dashboard (Settings > Notifications), or read-only from\n"
     + "--telegram-config (or TICKET_TELEGRAM_CONFIG): a mode-600 JSON file {\"bot_token\": \"...\",\n"
@@ -425,6 +431,10 @@ if (values.help || !command || command === "help" || command === "--help") {
 } else if (command === "add-ci") {
   if (!values.keys) throw new Error("Specify --keys");
   provisionCi(values.keys, values.id ?? "ci", coordinatorId(values.coordinator ?? process.env.TICKET_COORDINATOR));
+} else if (command === "add-app") {
+  if (!values.keys || !values.workers || positionals.length !== 1) throw new Error("Specify NAME, --keys and --workers");
+  console.log(provisionApp(values.keys, positionals[0], values.workers.split(",").map(worker => worker.trim()),
+    coordinatorId(values.coordinator ?? process.env.TICKET_COORDINATOR)));
 } else if (command === "serve") {
   if (values.db) throw new Error("--db was removed from serve; use --database-url-file (see migrate-sqlite)");
   const url = databaseUrl(values["database-url-file"]);
@@ -452,5 +462,5 @@ if (values.help || !command || command === "help" || command === "--help") {
   const summary = await migrateSqlite(values.db, databaseUrl(values["database-url-file"]));
   console.log(JSON.stringify(summary));
 } else {
-  throw new Error("Expected init, add-worker, add-ci, serve or migrate-sqlite");
+  throw new Error("Expected init, add-worker, add-ci, add-app, serve or migrate-sqlite");
 }

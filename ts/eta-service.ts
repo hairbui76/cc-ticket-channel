@@ -110,7 +110,8 @@ export class EtaService {
   }
 
   /** GET /api/goals: goals with open tickets, and goals whose last ticket ended in the last 6 hours. */
-  goals(): Promise<{ now: number; goals: GoalRow[] }> {
+  goals(creator?: string): Promise<{ now: number; goals: GoalRow[] }> {
+    if (creator !== undefined) return this.computeGoals(creator);
     const now = this.clock();
     if (this.goalsCache && now - this.goalsCache.at < GOALS_TTL_MS) return this.goalsCache.value;
     const cache = { at: now, value: this.computeGoals() };
@@ -119,17 +120,21 @@ export class EtaService {
     return cache.value;
   }
 
-  private async computeGoals(): Promise<{ now: number; goals: GoalRow[] }> {
+  private async computeGoals(creator?: string): Promise<{ now: number; goals: GoalRow[] }> {
     const { stats, kinds } = await this.current();
     const now = this.clock();
     const since = new Date(now - FINISHED_GOAL_MS);
     // Every open ticket (each worker's queue holds tickets of every goal) and every ticket of a
     // goal that has an open ticket or one finished since `since`.
+    const scope = creator === undefined ? "" : " AND creator = $2";
     const rows = await this.sql.unsafe(`WITH shown AS (
-        SELECT DISTINCT ${GOAL_SQL} AS g FROM tickets WHERE status IN ${OPEN} OR finished_at >= $1)
-      SELECT ${ETA_COLUMNS} FROM tickets
-      WHERE status IN ${OPEN} OR ${GOAL_SQL} IN (SELECT g FROM shown WHERE g IS NOT NULL)`, [since]);
-    const tickets: EtaTicket[] = rows.map(etaTicket);
+        SELECT DISTINCT ${GOAL_SQL} AS g FROM tickets WHERE (status IN ${OPEN} OR finished_at >= $1)${scope})
+      SELECT ${ETA_COLUMNS}${creator === undefined ? "" : ",creator"} FROM tickets
+      WHERE status IN ${OPEN} OR (${GOAL_SQL} IN (SELECT g FROM shown WHERE g IS NOT NULL)${scope})`,
+      creator === undefined ? [since] : [since, creator]);
+    // Other creators' open tickets still take up worker time. An empty label keeps them out of the
+    // app's groups and prevents goalOf from deriving a label from their IDs.
+    const tickets = rows.map(row => etaTicket(creator !== undefined && row.creator !== creator ? { ...row, goal: "" } : row));
     // Dependencies outside the snapshot: a done one's end bounds its dependent's start.
     const known = new Set(tickets.map(ticket => ticket.id));
     const outside = [...new Set(tickets.filter(t => t.status === "queued" || t.status === "blocked")
@@ -142,7 +147,8 @@ export class EtaService {
     }
     const kindOf = (worker: string) => kinds.get(worker) ?? null;
     const goals = goalRows(tickets, deps as DoneDependencies, stats, kindOf, now).filter(row =>
-      row.finished_at === null ? row.running + row.queued + row.blocked > 0 : Date.parse(row.finished_at) >= since.getTime());
+      (creator === undefined || row.goal !== "")
+      && (row.finished_at === null ? row.running + row.queued + row.blocked > 0 : Date.parse(row.finished_at) >= since.getTime()));
     goals.sort((a, b) => (a.first_created_at ?? "").localeCompare(b.first_created_at ?? "") || a.goal.localeCompare(b.goal));
     return { now, goals };
   }

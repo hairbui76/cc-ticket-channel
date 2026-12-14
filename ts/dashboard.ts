@@ -6,7 +6,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { isIP } from "node:net";
 import { join, sep } from "node:path";
-import { RequestError, SignInLimiter, actorId, digest, isObject, storableText } from "./auth";
+import { RequestError, SignInLimiter, actorId, appActor, digest, isObject, storableText, type AppCredential } from "./auth";
 import { Broker, DEPENDS_ON_COLUMN, MESSAGE_MAX, RefreshLimited, requiredText, ticketId, withDependsOn } from "./core";
 import { TICKET_COLUMNS, type Ticket, eventRow, iso, messageRow, ticketRow } from "./db";
 import { usageRow } from "./core";
@@ -16,7 +16,7 @@ import { parseStatsQuery, tokenStats, withTokens } from "./tokens";
 import { activeLeases, errorBody, leaseOf, leasesHeld, queueDepths } from "./leases";
 import { PublicWriteGate, PublicWriteLimited } from "./oauth";
 import { questionRow } from "./questions";
-import { EtaService, GOAL_SQL } from "./eta-service";
+import { EtaService, GOAL_SQL, type EstimateInput } from "./eta-service";
 import { GOAL_ID } from "./ticket-model";
 import { MAX_FILE_BYTES, validateFileName } from "./ticket-files";
 
@@ -29,6 +29,10 @@ const MAX_STREAMS = 64;
 const STREAM_BACKLOG = 512;
 const STATIC_CSP = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 const LONG_RUNNING_MS = 30 * 60 * 1000;
+const ticketPath = /^\/api\/tickets\/([^/]+)$/;
+const ticketFilesPath = /^\/api\/tickets\/([^/]+)\/files(?:\/([0-9]+))?$/;
+const ticketCancelPath = /^\/api\/tickets\/([^/]+)\/cancel$/;
+type StreamViewer = { sessionDigest: string } | { creator: string };
 
 type Query = { where: string[]; params: unknown[]; p: (value: unknown) => string };
 function query(): Query {
@@ -94,6 +98,12 @@ function segment(value: string): string {
   try { decoded = decodeURIComponent(value); } catch { throw new RequestError(400, "Invalid path"); }
   if (!storableText(decoded)) throw new RequestError(400, "Invalid path");
   return decoded;
+}
+
+function validateQuery(params: URLSearchParams) {
+  for (const [key, value] of params) {
+    if (!storableText(key) || !storableText(value)) throw new RequestError(400, "Invalid query text");
+  }
 }
 
 function cookieValue(request: Request, name: string): string | null {
@@ -240,7 +250,7 @@ export class Dashboard {
     return body;
   }
 
-  private async stageFile(request: Request, params: URLSearchParams) {
+  private async stageFile(request: Request, params: URLSearchParams, actor = "operator") {
     const name = validateFileName(params.get("name") ?? "");
     if (Number(request.headers.get("content-length")) > MAX_FILE_BYTES) {
       throw new RequestError(413, "File exceeds 15 MB");
@@ -264,11 +274,90 @@ export class Dashboard {
         reader.releaseLock();
       }
     }
-    const file = await this.broker.stageFile("operator", name, Buffer.concat(chunks, size));
+    const file = await this.broker.stageFile(actor, name, Buffer.concat(chunks, size));
     return Response.json(file, { status: 201, headers: { "cache-control": "no-store" } });
   }
 
+  private async ticketFiles(match: RegExpExecArray, creator?: string) {
+    const ticket = creator === undefined ? segment(match[1]) : this.appTicketId(match[1]);
+    if (match[2] === undefined) return { files: await this.broker.listFiles(ticket, undefined, creator) };
+    const { blob, mime } = await this.broker.readFile(ticket, Number(match[2]), undefined, creator);
+    return new Response(blob, { headers: {
+      "content-type": mime, "x-content-type-options": "nosniff",
+      "cache-control": "private, max-age=31536000, immutable", vary: "Cookie, Authorization",
+    } });
+  }
+
   // ---------- API routing ----------
+
+  /** Explicit app routes. Cookie sessions and operator-only handlers are never consulted here. */
+  async handleApp(request: Request, url: URL, server: Server<unknown>, app: AppCredential,
+                  limitJson: (request: Request) => Promise<Request>): Promise<Response> {
+    const { method } = request;
+    const { pathname: path, searchParams: params } = url;
+    const json = (value: unknown) => Response.json(value, { headers: { "cache-control": "no-store" } });
+    const body = async () => this.json(await limitJson(request));
+    if (method === "POST" && path === "/api/files") {
+      validateQuery(params);
+      return this.stageFile(request, params, appActor(app.name));
+    }
+    if (method === "POST" && path === "/api/tickets") return json(await this.broker.assignApp(app, await body()));
+    if (method === "GET") {
+      if (path === "/api/stream") return this.stream(request, server, { creator: app.name });
+      if (path === "/api/app/workers") return json(await this.appWorkers(app));
+      if (path === "/api/goals") return json(await this.goals(app.name));
+      if (path === "/api/tickets") {
+        const goal = params.get("goal");
+        if (!goal || !GOAL_ID.test(goal)
+            || !(await this.sql`SELECT 1 FROM tickets WHERE creator=${app.name} AND goal=${goal} LIMIT 1`).length) {
+          throw new RequestError(404, "Goal not found");
+        }
+        validateQuery(params);
+        return json(await this.tickets(params, app.name));
+      }
+      const files = ticketFilesPath.exec(path);
+      if (files) {
+        const result = await this.ticketFiles(files, app.name);
+        return result instanceof Response ? result : json(result);
+      }
+      const ticket = ticketPath.exec(path);
+      if (ticket) return json(await this.ticket(this.appTicketId(ticket[1]), app.name));
+    }
+    const cancel = method === "POST" && ticketCancelPath.exec(path);
+    if (cancel) {
+      const id = this.appTicketId(cancel[1]);
+      // Ownership is checked in the same transaction as the status decision and write.
+      return json(await this.broker.cancelApp(app.name, id, request.body ? await body() : {}));
+    }
+    throw new RequestError(404, "Unknown endpoint");
+  }
+
+  private appTicketId(value: string) {
+    try { return segment(value); }
+    catch { throw new RequestError(404, "Ticket not found"); }
+  }
+
+  private async appWorkers(app: AppCredential) {
+    const ids = this.broker.workers.filter(worker => app.workers.has(worker));
+    if (!ids.length) return [];
+    const [workers, rows] = await Promise.all([
+      this.broker.workerList(ids),
+      this.sql`SELECT id, worker, status, tier, size, claimed_at FROM tickets
+        WHERE worker = ANY(${ids}) AND status IN ('queued','running')`,
+    ]);
+    const queue: EstimateInput[] = rows.map(row => ({ id: row.id, worker: row.worker, status: row.status,
+      tier: row.tier, size: row.size, claimed_at: iso(row.claimed_at) }));
+    const { etas } = await this.eta.estimates(queue);
+    const totals = new Map(ids.map(id => [id, { queue_length: 0, queue_eta_ms: 0 }]));
+    for (const [index, ticket] of queue.entries()) {
+      const totalsForWorker = totals.get(ticket.worker)!;
+      const eta = etas[index];
+      totalsForWorker.queue_length++;
+      totalsForWorker.queue_eta_ms += eta?.left_ms?.[0] ?? eta?.p50_ms ?? 0;
+    }
+    return workers.map(({ id, online, available, reason, until }) =>
+      ({ id, online, available, reason, available_at: until, ...totals.get(id)! }));
+  }
 
   private async api(request: Request, url: URL, server: Server<unknown>, ip: string | undefined): Promise<Response> {
     const { method } = request;
@@ -276,9 +365,7 @@ export class Dashboard {
     if (method !== "GET" && method !== "HEAD" && request.headers.get("x-ticket-dashboard") !== "1") {
       throw new RequestError(403, "Missing X-Ticket-Dashboard header");
     }
-    for (const [key, value] of url.searchParams) {
-      if (!storableText(key) || !storableText(value)) throw new RequestError(400, "Invalid query text");
-    }
+    validateQuery(url.searchParams);
     // Public: the sign-in page names the coordinator before anyone signs in. write_queue holds the
     // queue's totals only (publicStats: no labels, no callers); the full stats need sign-in.
     if (path === "/api/info" && method === "GET") {
@@ -301,7 +388,7 @@ export class Dashboard {
     }
     const session = await this.session(request);
     if (!session) throw new RequestError(401, "Sign in first");
-    if (path === "/api/stream" && method === "GET") return this.stream(request, server, session.digest);
+    if (path === "/api/stream" && method === "GET") return this.stream(request, server, { sessionDigest: session.digest });
     const result = await this.route(method, path, url.searchParams, request);
     if (result instanceof Response) {
       if (session.setCookie) result.headers.set("set-cookie", session.setCookie);
@@ -321,12 +408,7 @@ export class Dashboard {
     if (path === "/api/tickets" && get) return this.tickets(params);
     // Goal 28: active goals and goals finished in the last 6 hours, with progress and ETA.
     // Advisory like the tickets' eta: when it cannot be computed the strip is hidden (no goals), not an error.
-    if (path === "/api/goals" && get) {
-      return this.eta.goals().catch(error => {
-        console.error(`eta goals: ${String(error)}`);
-        return { now: Date.now(), goals: [] };
-      });
-    }
+    if (path === "/api/goals" && get) return this.goals();
     if (path === "/api/files" && post) return this.stageFile(request, params);
     if (path === "/api/tickets" && post) {
       const body = await this.json(request);
@@ -341,17 +423,9 @@ export class Dashboard {
         "operator"),
         "assign_task", "operator");
     }
-    let m = /^\/api\/tickets\/([^/]+)\/files(?:\/([0-9]+))?$/.exec(path);
-    if (m && get) {
-      const ticket = segment(m[1]);
-      if (m[2] === undefined) return { files: await this.broker.listFiles(ticket) };
-      const { blob, mime } = await this.broker.readFile(ticket, Number(m[2]));
-      return new Response(blob, { headers: {
-        "content-type": mime, "x-content-type-options": "nosniff",
-        "cache-control": "private, max-age=31536000, immutable", vary: "Cookie",
-      } });
-    }
-    m = /^\/api\/tickets\/([^/]+)$/.exec(path);
+    let m = ticketFilesPath.exec(path);
+    if (m && get) return this.ticketFiles(m);
+    m = ticketPath.exec(path);
     if (m && get) return this.ticket(segment(m[1]));
     m = /^\/api\/tickets\/([^/]+)\/ack$/.exec(path);
     if (m && post) {
@@ -375,7 +449,7 @@ export class Dashboard {
         { id, worker: body.worker, ...(body.force === undefined ? {} : { force: body.force }) }, "operator"),
         "reassign_task", "operator");
     }
-    m = /^\/api\/tickets\/([^/]+)\/cancel$/.exec(path);
+    m = ticketCancelPath.exec(path);
     if (m && post) {
       const id = segment(m[1]);
       const body = await this.json(request);
@@ -536,9 +610,10 @@ export class Dashboard {
     };
   }
 
-  private async tickets(params: URLSearchParams) {
+  private async tickets(params: URLSearchParams, creator?: string) {
     const limit = limitOf(params);
     const q = query();
+    if (creator !== undefined) q.where.push(`creator=${q.p(creator)}`);
     const status = params.get("status");
     if (status) {
       if (status === "awaiting_ack") q.where.push("status IN ('done','failed') AND NOT acknowledged");
@@ -557,7 +632,7 @@ export class Dashboard {
     const goal = params.get("goal");
     if (goal) {
       if (!GOAL_ID.test(goal)) throw new RequestError(400, "Invalid goal");
-      q.where.push(`${GOAL_SQL}=${q.p(goal)}`);
+      q.where.push(`${creator === undefined ? GOAL_SQL : "goal"}=${q.p(goal)}`);
     }
     const before = intParam(params, "before_seq", null);
     if (before !== null) q.where.push(`seq < ${q.p(before)}`);
@@ -579,9 +654,22 @@ export class Dashboard {
     });
   }
 
-  private async ticket(id: string) {
-    if (!ticketId.test(id)) throw new RequestError(400, "Expected a short ASCII ticket ID");
-    const [row] = await this.sql.unsafe(`SELECT ${TICKET_COLUMNS},${DEPENDS_ON_COLUMN} FROM tickets WHERE id=$1`, [id]);
+  private goals(creator?: string) {
+    return this.eta.goals(creator).catch(error => {
+      console.error(`eta goals: ${String(error)}`);
+      return { now: Date.now(), goals: [] };
+    });
+  }
+
+  private async ticket(id: string, creator?: string) {
+    if (!ticketId.test(id)) {
+      if (creator !== undefined) throw new RequestError(404, "Ticket not found");
+      throw new RequestError(400, "Expected a short ASCII ticket ID");
+    }
+    const q = query();
+    q.where.push(`id=${q.p(id)}`);
+    if (creator !== undefined) q.where.push(`creator=${q.p(creator)}`);
+    const [row] = await this.sql.unsafe(`SELECT ${TICKET_COLUMNS},${DEPENDS_ON_COLUMN} FROM tickets ${whereSql(q)}`, q.params);
     if (!row) throw new RequestError(404, "Ticket not found");
     const events = await this.sql`SELECT * FROM events WHERE ticket_id=${id} ORDER BY id LIMIT 2000`;
     const messages = await this.sql`SELECT * FROM messages WHERE ticket_id=${id} ORDER BY id LIMIT 2000`;
@@ -713,7 +801,7 @@ export class Dashboard {
    * The stream ends when the session is signed out, expires or loses the coordinator's key (checked on every
    * ping), and is dropped when the consumer leaves too many chunks unread.
    */
-  private stream(request: Request, server: Server<unknown>, sessionDigest: string): Response {
+  private stream(request: Request, server: Server<unknown>, viewer: StreamViewer): Response {
     if (this.streams >= MAX_STREAMS) throw new RequestError(429, "Too many open streams");
     server.timeout(request, 0);
     const encoder = new TextEncoder();
@@ -727,28 +815,37 @@ export class Dashboard {
             if (controller.desiredSize !== null && controller.desiredSize <= 0) cleanup(true);
           } catch { cleanup(); }
         };
-        const unsubscribe = this.broker.subscribe((kind, data) => write(`event: ${kind}\ndata: ${JSON.stringify(data)}\n\n`));
+        const unsubscribe = this.broker.subscribe((kind, data, creator) => {
+          if ("creator" in viewer && creator !== viewer.creator) return;
+          write(`event: ${kind}\ndata: ${JSON.stringify(data)}\n\n`);
+        });
+        const sessionDigest = "sessionDigest" in viewer ? viewer.sessionDigest : undefined;
         const ping = setInterval(() => {
+          if (sessionDigest === undefined) { write(": ping\n\n"); return; }
           this.liveSession(sessionDigest).then(live => { if (live) write(": ping\n\n"); else cleanup(); },
             () => cleanup());
         }, this.pingMs);
         let done = false;
-        const owned = this.streamsBySession.get(sessionDigest) ?? new Set();
-        this.streamsBySession.set(sessionDigest, owned);
+        const owned = sessionDigest === undefined ? undefined : this.streamsBySession.get(sessionDigest) ?? new Set();
+        if (sessionDigest !== undefined) this.streamsBySession.set(sessionDigest, owned!);
+        const abort = () => cleanup();
         cleanup = (slow = false) => {
           if (done) return;
           done = true;
           this.streams--;
           clearInterval(ping);
           unsubscribe();
-          owned.delete(cleanup);
-          if (!owned.size) this.streamsBySession.delete(sessionDigest);
+          if (sessionDigest !== undefined && owned) {
+            owned.delete(cleanup);
+            if (!owned.size) this.streamsBySession.delete(sessionDigest);
+          }
+          request.signal.removeEventListener("abort", abort);
           // A slow consumer loses its unread backlog; a finished session gets what was queued.
           try { if (slow) controller.error(new Error("SSE consumer too slow")); else controller.close(); }
           catch { /* already closed */ }
         };
-        owned.add(cleanup);
-        request.signal.addEventListener("abort", () => cleanup(), { once: true });
+        owned?.add(cleanup);
+        request.signal.addEventListener("abort", abort, { once: true });
         write(": connected\n\n");
       },
       cancel: () => cleanup(),

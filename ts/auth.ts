@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /** The coordinator's actor ID unless `serve --coordinator` (TICKET_COORDINATOR) names another. */
@@ -50,6 +50,20 @@ export function coordinatorLabel(value: string | undefined, actors: Iterable<str
  * /v1/ci/runs and GET /v1/me answers it 403.
  */
 export const CI_TOKEN_PREFIX = "ci_";
+const APP_TOKEN_PREFIX = "app_";
+const appName = /^[a-z][a-z0-9-]{1,30}$/;
+
+export type AppCredential = { name: string; workers: ReadonlySet<string> };
+export const appActor = (name: string) => `app:${name}`;
+
+function appWorkers(value: unknown, coordinator: string): Set<string> {
+  if (!Array.isArray(value) || !value.length || value.some(worker =>
+    typeof worker !== "string" || !actorId.test(worker) || worker.toLowerCase() === coordinator.toLowerCase())
+    || new Set(value.map(worker => worker.toLowerCase())).size !== value.length) {
+    throw new Error("Specify a nonempty list of distinct worker IDs");
+  }
+  return new Set(value);
+}
 
 export class RequestError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -90,6 +104,25 @@ export function provisionCi(keys: string, id: string, coordinator = DEFAULT_COOR
     throw new Error("Invalid or duplicate CI actor ID");
   }
   writeFileSync(join(keys, id + ".token"), CI_TOKEN_PREFIX + randomBytes(32).toString("hex") + "\n", { mode: 0o600, flag: "wx" });
+}
+
+/** App keys are loaded at startup. To revoke one, delete both files and restart the broker. */
+export function provisionApp(keys: string, name: string, workers: string[], coordinator = DEFAULT_COORDINATOR) {
+  readFileSync(join(keys, coordinator + ".token"));
+  if (!appName.test(name) || readdirSync(keys).some(file => file.toLowerCase() === `${name}.token`)) {
+    throw new Error("Invalid or duplicate app name");
+  }
+  const config = join(keys, name + ".app.json");
+  const token = APP_TOKEN_PREFIX + randomBytes(32).toString("hex");
+  const options = { mode: 0o600, flag: "wx" } as const;
+  writeFileSync(config, JSON.stringify({ workers: [...appWorkers(workers, coordinator)] }) + "\n", options);
+  try {
+    writeFileSync(join(keys, name + ".token"), token + "\n", options);
+  } catch (error) {
+    unlinkSync(config);
+    throw error;
+  }
+  return token;
 }
 
 /**
@@ -143,6 +176,7 @@ export class Auth {
   readonly coordinator: string;
   private keys = new Map<string, Identity>();
   private ciKeys = new Map<string, string>();
+  private appKeys = new Map<string, AppCredential>();
   private clientActors = new Map<string, string>();
   private oauth?: OAuthConfig;
   private cache = new Map<string, { validUntil: number; identity: Identity }>();
@@ -150,13 +184,24 @@ export class Auth {
   constructor(keys?: string, config?: string, coordinator = DEFAULT_COORDINATOR) {
     this.coordinator = coordinatorId(coordinator);
     if (keys) {
-      for (const name of readdirSync(keys)) {
+      const names = new Set(readdirSync(keys));
+      for (const name of names) {
         if (!name.endsWith(".token")) continue;
         const actor = name.slice(0, -6);
         const token = readFileSync(join(keys, name), "utf-8").trim();
         const key = digest(token);
-        if (!actorId.test(actor) || !/^[!-~]{32,}$/.test(token) || this.keys.has(key) || this.ciKeys.has(key)) {
+        if (!actorId.test(actor) || !/^[!-~]{32,}$/.test(token)
+            || this.keys.has(key) || this.ciKeys.has(key) || this.appKeys.has(key)) {
           throw new Error("Invalid or duplicate static credential");
+        }
+        const appConfig = actor + ".app.json";
+        if (token.startsWith(APP_TOKEN_PREFIX) || names.has(appConfig)) {
+          if (!appName.test(actor) || !/^app_[a-f0-9]{64}$/.test(token) || !names.has(appConfig)) {
+            throw new Error("Invalid app credential pair");
+          }
+          const value: unknown = JSON.parse(readFileSync(join(keys, appConfig), "utf-8"));
+          this.appKeys.set(key, { name: actor, workers: appWorkers(isObject(value) ? value.workers : undefined, this.coordinator) });
+          continue;
         }
         // A ci.token made by hand (no ci_ prefix) would load as a full worker: refuse it loudly.
         if (actor.toLowerCase() === "ci" && !token.startsWith(CI_TOKEN_PREFIX)) {
@@ -181,8 +226,9 @@ export class Auth {
         this.actors.add(actor);
       }
     }
-    const folded = new Set([...this.actors, ...this.ciActors].map(actor => actor.toLowerCase()));
-    if (!this.actors.has(this.coordinator) || this.actors.size < 2 || folded.size !== this.actors.size + this.ciActors.size) {
+    const ids = [...this.actors, ...this.ciActors, ...[...this.appKeys.values()].map(app => app.name)];
+    const folded = new Set(ids.map(actor => actor.toLowerCase()));
+    if (!this.actors.has(this.coordinator) || this.actors.size < 2 || folded.size !== ids.length) {
       throw new Error(`Configure coordinator ${this.coordinator} and at least one worker with distinct IDs`);
     }
   }
@@ -209,12 +255,21 @@ export class Auth {
     return this.keys.has(keyDigest);
   }
 
+  appCredential(headers: Headers): AppCredential | undefined {
+    const value = headers.get("authorization");
+    if (!value?.startsWith(`Bearer ${APP_TOKEN_PREFIX}`)) return undefined;
+    const app = this.appKeys.get(digest(value.slice(7)));
+    if (!app) throw new RequestError(401, "Invalid bearer token");
+    return app;
+  }
+
   identify(headers: Headers): Identity | Promise<Identity> {
     const value = headers.get("authorization");
     if (!value?.startsWith("Bearer ") || value.length === 7) {
       throw new RequestError(401, "Invalid bearer token");
     }
     const token = value.slice(7);
+    if (token.startsWith(APP_TOKEN_PREFIX)) throw new RequestError(401, "Invalid bearer token");
     const key = digest(token);
     const check = (identity?: Identity) => {
       if (!identity) throw new RequestError(401, "Invalid bearer token");

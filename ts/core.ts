@@ -5,7 +5,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
-import { Auth, Identity, RequestError, isObject, storableText } from "./auth";
+import { Auth, Identity, RequestError, appActor, isObject, storableText, type AppCredential } from "./auth";
 import { CodeEngine } from "./code-mode";
 import { describeError } from "./describe-error";
 import { SAMPLE_EVERY_MS, type Usage, type UsageReport } from "./usage";
@@ -223,8 +223,8 @@ export function usageSummary(usage: Usage | null, now = Date.now()) {
 
 type Push =
   | { type: "ticket"; delivery: Delivery }
-  | { type: "event"; event: Event }
-  | { type: "ticket_file"; ticket_id: string; file: { id: number; name: string; mime: string; bytes: number } }
+  | { type: "event"; event: Event; creator: string | null }
+  | { type: "ticket_file"; ticket_id: string; file: { id: number; name: string; mime: string; bytes: number }; creator: string | null }
   | { type: "message"; message: Message }
   | { type: "stop"; worker: string; ticket_id: string; message_id: number | null }
   | { type: "presence"; actor: string }
@@ -242,7 +242,7 @@ type Push =
  */
 export type Ctx = { db: Db; pooled: boolean; out: Push[]; capabilities?: ReadonlySet<string>; session?: string };
 export type StreamKind = "ticket_file" | "event" | "message" | "presence" | "usage" | "tokens";
-export type StreamListener = (kind: StreamKind, data: unknown) => void;
+export type StreamListener = (kind: StreamKind, data: unknown, creator?: string | null) => void;
 /** The SSE "tokens" event: the actors and tickets with new token events since the last one. */
 export type TokensStreamEvent = { actors: string[]; tickets: string[] };
 /** The SSE "tokens" event is sent at most this often. */
@@ -833,17 +833,18 @@ export class Broker {
 
   async checkFileUpload(actor: string, ticket: string, db?: Db) {
     const connection = db ?? this.sql;
-    const [row] = await connection`SELECT status FROM tickets WHERE id = ${ticket} AND worker = ${actor}
+    const [row] = await connection`SELECT status, creator FROM tickets WHERE id = ${ticket} AND worker = ${actor}
       ${db ? connection`FOR NO KEY UPDATE` : connection``}`;
     if (!row) throw missing();
     if (row.status !== "running") throw new RequestError(409, `ticket ${ticket} is ${row.status}, not running`);
+    return row.creator as string | null;
   }
 
   async uploadFile(actor: string, ticket: string, name: string, bytes: Uint8Array) {
     validateFileName(name);
     return this.queue.run("upload_ticket_file", actor, async (db, job) => {
       // Serialize with finish, reassignment and other uploads before checking the current rows.
-      await this.checkFileUpload(actor, ticket, db);
+      const creator = await this.checkFileUpload(actor, ticket, db);
       const files = await db<{ id: string; name: string; bytes: number; sha256: string }[]>
         `SELECT id, name, bytes, sha256 FROM ticket_files WHERE ticket_id = ${ticket} AND direction = 'out'`;
       const previous = files.find(file => file.name === name);
@@ -858,7 +859,7 @@ export class Broker {
       const [row] = await db`INSERT INTO ticket_files(ticket_id, direction, name, mime, bytes, sha256)
         VALUES (${ticket}, 'out', ${name}, ${mime}, ${size}, ${sha256}) RETURNING id`;
       const file = { id: Number(row.id), name, mime, bytes: size };
-      job.afterCommit(() => this.chainFlush([{ type: "ticket_file", ticket_id: ticket, file }]));
+      job.afterCommit(() => this.chainFlush([{ type: "ticket_file", ticket_id: ticket, file, creator }]));
       if (previous && previous.sha256 !== sha256) {
         job.afterCommit(() => this.queue.run("reclaim_output_blob", actor, tx =>
           this.fileStore.removeIfUnreferenced(previous.sha256, tx)));
@@ -867,13 +868,14 @@ export class Broker {
     });
   }
 
-  async listFiles(ticket: string, worker?: string) {
+  async listFiles(ticket: string, worker?: string, creator?: string) {
     const rows = await this.sql<{
       id: string | null; direction: "in" | "out"; name: string; mime: string; bytes: number;
       sha256: string; created_at: Date;
     }[]>`SELECT f.id, f.direction, f.name, f.mime, f.bytes, f.sha256, f.created_at
       FROM tickets t LEFT JOIN ticket_files f ON f.ticket_id = t.id AND (${worker === undefined} OR f.direction = 'in')
-      WHERE t.id = ${ticket} AND (${worker ?? null}::text IS NULL OR t.worker = ${worker ?? null}) ORDER BY f.id`;
+      WHERE t.id = ${ticket} AND (${worker ?? null}::text IS NULL OR t.worker = ${worker ?? null})
+        AND (${creator ?? null}::text IS NULL OR t.creator = ${creator ?? null}) ORDER BY f.id`;
     if (!rows.length) throw new RequestError(404, "Ticket not found");
     return rows.flatMap(row => row.id === null ? [] : [{
       id: Number(row.id), direction: row.direction, name: row.name, mime: row.mime,
@@ -881,11 +883,12 @@ export class Broker {
     }]);
   }
 
-  async readFile(ticket: string, fileId: number, worker?: string) {
+  async readFile(ticket: string, fileId: number, worker?: string, creator?: string) {
     if (!Number.isSafeInteger(fileId) || fileId < 1) throw new RequestError(404, "File not found");
     const [row] = await this.sql<{ mime: string; sha256: string }[]>`SELECT f.mime, f.sha256
       FROM ticket_files f JOIN tickets t ON t.id = f.ticket_id
-      WHERE t.id = ${ticket} AND f.id = ${fileId} AND (${worker ?? null}::text IS NULL OR t.worker = ${worker ?? null})`;
+      WHERE t.id = ${ticket} AND f.id = ${fileId} AND (${worker ?? null}::text IS NULL OR t.worker = ${worker ?? null})
+        AND (${creator ?? null}::text IS NULL OR t.creator = ${creator ?? null})`;
     if (!row) throw new RequestError(404, "File not found");
     // Read before sending headers so a concurrent replacement can only yield these bytes or a 404.
     try {
@@ -1038,9 +1041,10 @@ export class Broker {
   }
 
   async event(ctx: Ctx, kind: string, actor: string, ticket: string | null, data: Record<string, unknown> = {}) {
-    const [row] = await ctx.db`INSERT INTO events(kind,actor,ticket_id,data) VALUES (${kind},${actor},${ticket},${data}) RETURNING *`;
+    const [row] = await ctx.db`INSERT INTO events(kind,actor,ticket_id,data) VALUES (${kind},${actor},${ticket},${data})
+      RETURNING *, (SELECT creator FROM tickets WHERE tickets.id = events.ticket_id) AS creator`;
     const event = eventRow(row);
-    ctx.out.push({ type: "event", event });
+    ctx.out.push({ type: "event", event, creator: row.creator });
     return event;
   }
 
@@ -1061,9 +1065,9 @@ export class Broker {
     return () => { this.listeners.delete(listener); };
   }
 
-  private stream(kind: StreamKind, data: unknown) {
+  private stream(kind: StreamKind, data: unknown, creator?: string | null) {
     for (const listener of this.listeners) {
-      try { listener(kind, data); } catch { this.listeners.delete(listener); }
+      try { listener(kind, data, creator); } catch { this.listeners.delete(listener); }
     }
   }
 
@@ -1080,7 +1084,7 @@ export class Broker {
           const watcher = this.connected.get(event.kind === "result" ? this.auth.coordinator : event.worker);
           if (watcher) this.live(watcher, { type: "event", event, ticketKey: `${event.id}:${event.kind}` });
         } else if (push.type === "event") {
-          this.stream("event", push.event);
+          this.stream("event", push.event, push.creator);
           if (push.event.kind === "finished") {
             for (const hook of this.finishHooks) {
               try { hook(); } catch { /* a cache hook never stops the fan-out */ }
@@ -1092,7 +1096,8 @@ export class Broker {
             }
           }
         } else if (push.type === "ticket_file") {
-          this.stream("ticket_file", push);
+          const { creator, ...event } = push;
+          this.stream("ticket_file", event, creator);
         } else if (push.type === "message") {
           const watcher = this.connected.get(push.message.peer);
           let recording: Promise<void> | undefined;
@@ -1300,17 +1305,38 @@ export class Broker {
 
   // ---------- ticket operations ----------
 
-  private async lookup(db: Db, id: string, forUpdate = false): Promise<Ticket | undefined> {
+  private async lookup(db: Db, id: string, forUpdate = false, assignmentCreator?: string | null): Promise<Ticket | undefined> {
     // FOR NO KEY UPDATE, the lock an UPDATE of a ticket takes: it does not block foreign-key checks.
-    const [row] = await db.unsafe(`SELECT ${TICKET_COLUMNS} FROM tickets WHERE id=$1${forUpdate ? " FOR NO KEY UPDATE" : ""}`, [id]);
+    const columns = assignmentCreator === undefined ? TICKET_COLUMNS : `${TICKET_COLUMNS},creator`;
+    const [row] = await db.unsafe(`SELECT ${columns} FROM tickets WHERE id=$1${forUpdate ? " FOR NO KEY UPDATE" : ""}`, [id]);
+    if (row && assignmentCreator !== undefined && row.creator !== assignmentCreator) {
+      if (assignmentCreator !== null) throw missing();
+      throw new RequestError(409, "ID already belongs to a different assignment");
+    }
     return row ? ticketRow(row) : undefined;
+  }
+
+  async assignApp(app: AppCredential, args: Record<string, unknown>) {
+    const { id, worker, goal, body, tier, model, effort, size, files } = args;
+    if (typeof worker !== "string" || !app.workers.has(worker)) throw new RequestError(400, "Worker is not allowed for this app");
+    const prefix = app.name + "-";
+    if (typeof id !== "string" || !id.startsWith(prefix) || typeof goal !== "string" || !goal.startsWith(prefix)) {
+      throw new RequestError(400, `Ticket ID and goal must start with ${prefix}`);
+    }
+    if (args.force !== undefined && args.force !== false || args.paths !== undefined || args.continue_of !== undefined
+        || args.depends_on !== undefined) {
+      throw new RequestError(400, "App assignments cannot set force, paths, continue_of or depends_on");
+    }
+    const by = appActor(app.name);
+    return this.transaction(ctx => this.operate(ctx, this.auth.coordinator, "assign_task",
+      { id, worker, goal, body, tier, model, effort, size, files }, by, app.name), "assign_task", by);
   }
 
   /**
    * One broker operation inside an open transaction. actor decides permissions; by is the audit
    * actor written to events (the dashboard acts as A's permissions but records "operator").
    */
-  async operate(ctx: Ctx, actor: string, op: string, args: unknown, by = actor): Promise<unknown> {
+  async operate(ctx: Ctx, actor: string, op: string, args: unknown, by = actor, creator: string | null = null): Promise<unknown> {
     const { db } = ctx;
     const lead = actor === this.auth.coordinator;
     if (!isObject(args)) throw new RequestError(400, "Expected a JSON object");
@@ -1394,7 +1420,7 @@ export class Broker {
       // The lease lock first, then the ticket's row (the order of every coordinator ticket write): a
       // retry reads the current assignee, not one that a concurrent reassignment is moving.
       await leaseLock(db);
-      const existing = await this.lookup(db, id, true);
+      const existing = await this.lookup(db, id, true, creator);
       if (existing && (existing.worker !== worker || existing.body !== body || existing.continue_of !== continueOf
           || !sameGoalSize(existing, goalSize) || !await this.sameRequest(db, id, request) || !await this.sameDependencies(db, id, dependsOn))) {
         throw new RequestError(409, "ID already belongs to a different assignment");
@@ -1403,7 +1429,7 @@ export class Broker {
       // the dependencies are read: that cleanup may cancel one of them (a dependency that was itself
       // blocked on the deleted ticket), and the new ticket's edges do not exist yet for its cascade.
       if (!existing) {
-        await this.settleMissing(ctx, by);
+        if (creator === null) await this.settleMissing(ctx, by);
         // No foreign keys: a ticket deleted out of band may have left its own dependency edges under its
         // ID. A recreated ID inherits none of them, not even in the lease check's walk of its
         // dependencies below. Edges of other tickets onto this ID stay: its blocked dependents were just
@@ -1416,7 +1442,7 @@ export class Broker {
       // one that ends later finds the edges and cascades to this ticket as to any other dependent.
       let waiting = false;
       if (!existing && dependsOn !== null) {
-        const found = new Map((await db`SELECT id, status FROM tickets WHERE id = ANY(${dependsOn})`)
+        const found = new Map((await db`SELECT id, status FROM tickets WHERE id = ANY(${dependsOn}) AND creator IS NULL`)
           .map((row: { id: string; status: string }) => [row.id, row.status]));
         const unknown = dependsOn.find(dep => !found.has(dep));
         if (unknown !== undefined) throw new RequestError(404, `depends_on ticket ${unknown} not found`);
@@ -1460,12 +1486,12 @@ export class Broker {
       }
       const status = waiting ? "blocked" : "queued";
       const [created] = await db.unsafe(
-        `INSERT INTO tickets(id,worker,body,tier,req_model,req_effort,continue_of,status,goal,size) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+        `INSERT INTO tickets(id,worker,body,tier,req_model,req_effort,continue_of,status,goal,size,creator) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
           ON CONFLICT (id) DO NOTHING RETURNING ${TICKET_COLUMNS}`,
-        [id, worker, body, request.tier, request.model, request.effort, continueOf, status, goalSize.goal, goalSize.size]);
+        [id, worker, body, request.tier, request.model, request.effort, continueOf, status, goalSize.goal, goalSize.size, creator]);
       if (!created) {
         // A concurrent assignment of the same ID won: answered like a retry.
-        const row = (await this.lookup(db, id))!;
+        const row = (await this.lookup(db, id, false, creator))!;
         if (row.worker !== worker || row.body !== body || row.continue_of !== continueOf || !sameGoalSize(row, goalSize)
             || !await this.sameRequest(db, id, request)
             || !await this.sameDependencies(db, id, dependsOn)) {
@@ -1571,15 +1597,19 @@ export class Broker {
     // The worker is part of the condition, as for claim_task: a reassignment (and the new worker's
     // claim) may commit between the lookup and this update.
     const [finished] = await db.unsafe(`UPDATE tickets SET status=$2, result=$3, finished_at=now(),
-        model=coalesce($5, model), effort=coalesce($6, effort), continued=$7, continue_note=$8
-      WHERE id=$1 AND worker=$4 AND status='running' RETURNING ${TICKET_COLUMNS}`,
+        model=coalesce($5, model), effort=coalesce($6, effort), continued=$7, continue_note=$8,
+        acknowledged=CASE WHEN creator IS NOT NULL THEN true ELSE acknowledged END,
+        acked_at=CASE WHEN creator IS NOT NULL THEN now() ELSE acked_at END
+      WHERE id=$1 AND worker=$4 AND status='running' RETURNING ${TICKET_COLUMNS},creator`,
       [id, status, result, actor, ranModel, ranEffort, continued, note]);
     if (finished) {
       await this.event(ctx, "finished", by, id, { status, result, ...(continued !== null ? { continued } : {}),
         ...(note !== null ? { continue_note: note } : {}) });
       await this.closeQuestions(ctx, id, by, "finished");
-      ctx.out.push({ type: "ticket", delivery: delivery({ id, worker: row.worker, status }) });
-      await this.settleDependents(ctx, id, status, by);
+      if (finished.creator === null) {
+        ctx.out.push({ type: "ticket", delivery: delivery({ id, worker: row.worker, status }) });
+        await this.settleDependents(ctx, id, status, by);
+      }
       return ticketRow(finished);
     }
     const current = (await this.lookup(db, id)) ?? row;
@@ -1637,9 +1667,10 @@ export class Broker {
     if (!ctx.capabilities?.has(ASK_MASTER)) {
       throw new RequestError(400, `ask_master needs a session that declared the ${ASK_MASTER} capability (it receives the answer)`);
     }
-    const [row] = await db`SELECT worker, status FROM tickets WHERE id=${ticket} FOR NO KEY UPDATE`;
+    const [row] = await db`SELECT worker, status, creator FROM tickets WHERE id=${ticket} FOR NO KEY UPDATE`;
     if (!row || row.worker !== actor) throw missing();
     if (row.status !== "running") throw new RequestError(409, `ticket ${ticket} is ${row.status}; ask_master needs a running ticket`);
+    if (row.creator !== null) throw new RequestError(409, "App tickets cannot ask the coordinator");
     // The operator's Stop (a stop event; it closed any open question) holds until the worker ends the
     // ticket: no new question meanwhile. A ticket runs once, so any stop event on it is this run's.
     // Stop takes the same row lock, so the two are serialized.
@@ -1981,7 +2012,7 @@ export class Broker {
     // reassigns cannot deadlock with a concurrent reassignment.
     await leaseLock(db);
     const [cancelled] = await db.unsafe(`UPDATE tickets SET status='cancelled', acknowledged=true, finished_at=now(), acked_at=now()
-      WHERE id=$1 AND status IN ('queued','blocked') RETURNING ${TICKET_COLUMNS}`, [id]);
+      WHERE id=$1 AND status IN ('queued','blocked') RETURNING ${TICKET_COLUMNS},creator`, [id]);
     if (!cancelled) {
       const current = await this.lookup(db, id);
       if (!current) throw missing();
@@ -1992,7 +2023,7 @@ export class Broker {
     if (await releaseLease(db, id, by, "cancelled")) {
       await this.event(ctx, "lease_released", by, id, { ticket: id, worker: ticket.worker, reason: "cancelled" });
     }
-    await this.settleDependents(ctx, id, "cancelled", by);
+    if (cancelled.creator === null) await this.settleDependents(ctx, id, "cancelled", by);
     return ticket;
   }
 
@@ -2064,6 +2095,7 @@ export class Broker {
 
   /** A system note in A's thread, also pushed to A's watcher. */
   private async note(ctx: Ctx, body: string, ticket: string | null, data: Record<string, unknown> = {}) {
+    if (ticket !== null && (await ctx.db`SELECT 1 FROM tickets WHERE id=${ticket} AND creator IS NOT NULL`).length) return null;
     const note = await this.insertMessage(ctx, this.auth.coordinator, "operator", "note", body, ticket);
     await this.event(ctx, "note", "operator", ticket, { message_id: note.id, ...data });
     return note;
@@ -2084,7 +2116,7 @@ export class Broker {
     // The lease lock before the ticket's row (the coordinator's lock order); the row lock holds the
     // ticket running, on its worker, until the message is stored.
     await leaseLock(db);
-    const [row] = await db`SELECT worker, status FROM tickets WHERE id=${ticket} FOR NO KEY UPDATE`;
+    const [row] = await db`SELECT worker, status, creator FROM tickets WHERE id=${ticket} FOR NO KEY UPDATE`;
     if (!row) throw missing();
     const worker = row.worker as string | null;
     if (row.status !== "running" || !worker || worker === coordinator || !this.auth.actors.has(worker)) {
@@ -2092,6 +2124,7 @@ export class Broker {
     }
     const message = await this.insertMessage(ctx, worker, coordinator, "chat", body, ticket);
     await this.event(ctx, "message", coordinator, ticket, { message_id: message.id, peer: worker, sender: coordinator });
+    if (row.creator !== null) return { id: message.id, at: message.at, ticket_id: ticket, worker, note_id: null };
     const note = await this.insertMessage(ctx, coordinator, coordinator, "note",
       `${coordinator} messaged ${worker} on ${ticket}: ${body}`, ticket, true);
     await this.event(ctx, "note", coordinator, ticket, { message_id: note.id });
@@ -2115,20 +2148,36 @@ export class Broker {
     return this.critical(() => this.transaction(async ctx => {
       const [row] = await ctx.db`SELECT status FROM tickets WHERE id=${ticket} AND worker=${worker} FOR NO KEY UPDATE`;
       if (!row || row.status !== "running") throw new RequestError(409, "That ticket is not running on this worker");
-      const event = autonomous(this.connected.get(worker)?.data.client);
-      let message: Message | null = null;
-      if (event) {
-        ctx.out.push({ type: "stop", worker, ticket_id: ticket, message_id: null });
-      } else {
-        message = await this.insertMessage(ctx, worker, "operator", "chat", `Operator asks you to stop work on ${ticket}`, ticket);
-        await this.event(ctx, "message", "operator", ticket, { message_id: message.id, peer: worker, sender: "operator" });
-      }
-      await this.event(ctx, "stop", "operator", ticket, { worker });
-      // The worker stops; an open question about the ticket no longer waits for an answer.
-      await this.closeQuestions(ctx, ticket, "operator", "stopped");
-      await this.note(ctx, `Operator asked ${worker} to stop work on ${ticket}`, ticket);
-      return { ok: true as const, delivered: event ? "stop" as const : "message" as const };
+      return this.stopTicket(ctx, worker, ticket, "operator");
     }, "stop", "operator"));
+  }
+
+  async cancelApp(creator: string, id: string, args: Record<string, unknown>) {
+    if (!ticketId.test(id)) throw missing();
+    const by = appActor(creator);
+    return this.critical(() => this.transaction(async ctx => {
+      await leaseLock(ctx.db);
+      const [row] = await ctx.db`SELECT worker, status FROM tickets WHERE id=${id} AND creator=${creator} FOR NO KEY UPDATE`;
+      if (!row) throw missing();
+      if (row.status === "running") return this.stopTicket(ctx, row.worker, id, by);
+      return this.cancel(ctx, id, args, by);
+    }, "cancel_task", by));
+  }
+
+  /** The caller holds the running ticket's row lock. The push carries the ticket ID, not just the worker. */
+  private async stopTicket(ctx: Ctx, worker: string, ticket: string, by: string) {
+    const event = autonomous(this.connected.get(worker)?.data.client);
+    if (event) {
+      ctx.out.push({ type: "stop", worker, ticket_id: ticket, message_id: null });
+    } else {
+      const message = await this.insertMessage(ctx, worker, "operator", "chat", `Operator asks you to stop work on ${ticket}`, ticket);
+      await this.event(ctx, "message", by, ticket, { message_id: message.id, peer: worker, sender: "operator" });
+    }
+    await this.event(ctx, "stop", by, ticket, { worker });
+    // The worker stops; an open question about the ticket no longer waits for an answer.
+    await this.closeQuestions(ctx, ticket, by, "stopped");
+    await this.note(ctx, `Operator asked ${worker} to stop work on ${ticket}`, ticket);
+    return { ok: true as const, delivered: event ? "stop" as const : "message" as const };
   }
 
   /**
@@ -2357,14 +2406,18 @@ export class Broker {
    */
   private async failRunningTickets(ctx: Ctx, actor: string, by: string, result: string, reason: CloseReason): Promise<string[]> {
     await leaseLock(ctx.db);
-    const rows = await ctx.db.unsafe(`UPDATE tickets SET status='failed', result=$2, finished_at=now()
-      WHERE worker=$1 AND status='running' RETURNING ${TICKET_COLUMNS}`, [actor, result]);
-    const tickets: Ticket[] = rows.map(ticketRow).sort((a: Ticket, b: Ticket) => a.seq - b.seq);
+    const rows = await ctx.db.unsafe(`UPDATE tickets SET status='failed', result=$2, finished_at=now(),
+        acknowledged=CASE WHEN creator IS NOT NULL THEN true ELSE acknowledged END,
+        acked_at=CASE WHEN creator IS NOT NULL THEN now() ELSE acked_at END
+      WHERE worker=$1 AND status='running' RETURNING id,seq,creator`, [actor, result]);
+    const tickets = [...rows].sort((a, b) => Number(a.seq) - Number(b.seq));
     for (const ticket of tickets) {
       await this.event(ctx, "finished", by, ticket.id, { status: "failed", result });
       await this.closeQuestions(ctx, ticket.id, by, reason);
-      ctx.out.push({ type: "ticket", delivery: delivery({ id: ticket.id, worker: actor, status: "failed" }) });
-      await this.settleDependents(ctx, ticket.id, "failed", by);
+      if (ticket.creator === null) {
+        ctx.out.push({ type: "ticket", delivery: delivery({ id: ticket.id, worker: actor, status: "failed" }) });
+        await this.settleDependents(ctx, ticket.id, "failed", by);
+      }
     }
     return tickets.map(ticket => ticket.id);
   }
@@ -3032,7 +3085,7 @@ export class Broker {
       // arrived meanwhile (minus any the replay already covered).
       const replayed = new Set<string>();
       const rows: EventRow[] = actor === this.auth.coordinator
-        ? await this.sql`SELECT id,worker,status FROM tickets WHERE status IN ('done','failed') AND NOT acknowledged ORDER BY seq`
+        ? await this.sql`SELECT id,worker,status FROM tickets WHERE status IN ('done','failed') AND NOT acknowledged AND creator IS NULL ORDER BY seq`
         : await this.sql`SELECT id,worker,status FROM tickets WHERE worker=${actor} AND status IN ('queued','running') ORDER BY seq`;
       for (const row of rows) {
         const event = delivery(row);
