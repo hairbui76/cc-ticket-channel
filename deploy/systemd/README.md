@@ -1268,7 +1268,7 @@ new env var**, **plugin 0.19.1** (`channel.py` and `/mcp` tool text: workers see
 - broker (`ts/core.ts`): a worker's `search_tickets` returns only done, failed or cancelled tickets (the
   coordinator still every ticket); the search query runs with a statement timeout of at most 1.5 s, scoped
   to that query (a shorter existing timeout is kept), so a slow search leaves Code Mode time within its 2 s
-  batch budget; at most 3 `search_tickets` calls per Code Mode batch (a 4th refuses the batch);
+  batch budget; at most 3 `search_tickets` calls per Code Mode batch (a 4th is a catchable 400; uncaught, it fails the batch);
 - adapters (`ts/ask-bridge.ts`, `ts/codex-worker.ts`, `ts/gemini-worker.ts`): `search_tickets` arguments
   are checked in code points before the broker call, and a broker 4xx comes back as
   `search_tickets refused (<status>): ...` instead of a generic failure;
@@ -1292,10 +1292,11 @@ No unit, launcher, `deploy/ci/`, `requirements.txt` or lockfile change.
 4. **Restart the adapters**, each between tickets (a running ticket is reported failed `worker stopped`):
    update `~/ctc-runtime` on each VM to the same commit, then
    - `ticket-claude-worker@<actor>`: required for the per-call token rows and the dropped compaction
-     variables, and for the adapter-side `search_tickets` checks;
+     variables, and for the adapter-side `search_tickets` checks and the `search_tickets refused (...)` prefix
+     (un-restarted it shows `search_tickets failed: <broker text>`);
    - `ticket-codex@<actor>` and `ticket-gemini@<actor>`: only for the adapter-side argument checks and the
      `search_tickets refused (...)` passthrough. Not restarting them is harmless: the broker enforces scope,
-     timeout and limits anyway, the worker just sees a generic `search_tickets failed: ...` on a refusal.
+     timeout and limits anyway, the worker just sees a generic `search_tickets failed: Broker returned HTTP 400` on a refusal.
 5. **Plugin 0.19.1** on every machine with a Claude Code watcher: `/plugin marketplace update
    cc-ticket-channel`, update `ticket-channel@cc-ticket-channel` (`/plugin` shows 0.19.1), then reconnect
    `plugin:ticket-channel:watcher` with `/mcp` (or restart the session) in the **master** session. Code Mode
@@ -1304,7 +1305,7 @@ No unit, launcher, `deploy/ci/`, `requirements.txt` or lockfile change.
    - Worker scope: from one worker ticket, `search_tickets` for a word in a running or queued ticket's body
      returns no running, queued or blocked ticket; master's `search_tickets` with the same query does.
    - Batch cap: master Code Mode `[1,2,3,4].map(() => ticket.call("search_tickets", {query: "..."}))` fails
-     with "At most 3 search_tickets calls per Code Mode batch"; three calls work.
+     with "At most 3 search_tickets calls per Code Mode batch" (uncaught); three calls work.
    - Per-call rows: after one Claude worker ticket finished on the new code, `GET /api/tokens?range=24h&group=context`
      (or the Usage tab's "Context per call & per ticket" card) shows that worker with `api_calls` > 0 and an
      average context per call. Sessions from before the restart keep remainder-only rows.
