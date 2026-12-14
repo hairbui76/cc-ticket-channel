@@ -1388,6 +1388,12 @@ describe("API", () => {
         if (group === "ticket" || group === "tier") expect(data.rows.some((row: Json) => row.key === null && row.label === "chat/idle")).toBe(true);
         if (group === "tier") for (const row of data.rows) expect([null, "S", "M", "L", "untiered"]).toContain(row.key);
       }
+      const ctx = await read(`range=${range}&group=context`);
+      expect(ctx.status).toBe(200);
+      expect(ctx.data).toMatchObject({ range, group: "context", tz: "UTC" });
+      for (const row of ctx.data.rows) {
+        expect(Object.keys(row).sort()).toEqual(["api_calls", "avg_context_per_call", "granularity", "input_per_ticket", "key", "label", "per_call_note", "tickets"]);
+      }
       for (const by of ["actor", "model"]) {
         const { data } = await read(`range=${range}&group=day&by=${by}&tz=America%2FLos_Angeles`);
         expect(data).toMatchObject({ by, tz: "America/Los_Angeles" });

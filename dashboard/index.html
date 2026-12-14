@@ -300,6 +300,27 @@
           </details>
         </section>
 
+        <section class="card token-context" aria-labelledby="h-token-context">
+          <div class="section-head">
+            <h3 id="h-token-context">Context per call &amp; per ticket</h3>
+            <span id="token-context-range" class="muted small">Last 7 days</span>
+          </div>
+          <div class="table-scroll" tabindex="0" aria-label="Scrollable context metrics by actor">
+            <table class="table token-context-table">
+              <caption class="sr-only">Per-actor context per call and input tokens per ticket</caption>
+              <thead><tr>
+                <th scope="col">Actor</th>
+                <th scope="col" class="num">API calls</th>
+                <th scope="col" class="num">Avg context per call (tokens)</th>
+                <th scope="col" class="num">Input tokens per ticket</th>
+                <th scope="col" class="num">Tickets</th>
+              </tr></thead>
+              <tbody id="token-context-rows"></tbody>
+            </table>
+          </div>
+          <p class="muted small token-footnote">Context per call is input + cached read + cache write across per-API-call rows (Claude session remainder rows excluded). Input per ticket sums all ticket-attributed rows divided by distinct tickets.</p>
+        </section>
+
         <section class="card token-breakdown" aria-labelledby="h-token-breakdown">
           <div class="section-head">
             <h3 id="h-token-breakdown">Token breakdown</h3>

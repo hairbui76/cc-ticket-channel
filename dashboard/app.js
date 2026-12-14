@@ -2778,6 +2778,27 @@ function renderTokenBreakdown() {
     : [h("tr", {}, h("td", { colspan: 10, class: "empty", text: "No tokens in this range." }))]));
 }
 
+function tokenContextCell(value, label, unavailableNote) {
+  if (value != null) return h("td", { class: "num", dataset: { label }, text: formatTokens(value) });
+  return h("td", { class: "num", dataset: { label } },
+    h("span", { class: "token-na", text: "—", title: unavailableNote, role: "img", "aria-label": unavailableNote }));
+}
+
+function renderTokenContext(data) {
+  $("token-context-range").textContent = TOKEN_RANGES[data.range] ?? data.range;
+  const rows = data.rows ?? [];
+  $("token-context-rows").replaceChildren(...(rows.length ? rows.map(row => {
+    const perCallNote = row.per_call_note || "Per-API-call counts are unavailable for this actor.";
+    const avgNote = row.per_call_note || "No per-call rows in this range.";
+    return h("tr", {},
+      h("th", { scope: "row", text: row.label ?? row.key ?? "Unknown" }),
+      tokenContextCell(row.api_calls, "API calls", perCallNote),
+      tokenContextCell(row.avg_context_per_call, "Avg context per call (tokens)", avgNote),
+      tokenContextCell(row.input_per_ticket, "Input tokens per ticket", "No ticket-attributed tokens in this range."),
+      h("td", { class: "num", dataset: { label: "Tickets" }, text: formatTokens(row.tickets) }));
+  }) : [h("tr", {}, h("td", { colspan: 5, class: "empty", text: "No tokens in this range." }))]));
+}
+
 function renderTokenTickets(data) {
   const tickets = data.rows.filter(row => row.key != null).sort((a, b) => b.total - a.total).slice(0, 20);
   $("token-tickets").replaceChildren(...(tickets.length ? tickets.map(row => h("li", {},
@@ -2797,7 +2818,9 @@ async function loadTokens() {
   $("view-usage").setAttribute("aria-busy", "true");
   const read = (group, by) => api(`/api/tokens${query({ range, group, by, tz: tokenZone })}`);
   try {
-    const [chart, breakdown, tickets, slots] = await Promise.all([read("day", by), read(group), read("ticket"), tokenSlots(by)]);
+    const [chart, breakdown, tickets, context, slots] = await Promise.all([
+      read("day", by), read(group), read("ticket"), read("context"), tokenSlots(by),
+    ]);
     if (request !== tokenView.request || state.view !== "usage" || $("app").hidden) return;
     $("token-load-error").hidden = true;
     tokenView.breakdown = breakdown;
@@ -2805,6 +2828,7 @@ async function loadTokens() {
     tokenView.chartSlots = slots;
     renderTokenKpis(breakdown);
     renderTokenChart();
+    renderTokenContext(context);
     renderTokenBreakdown();
     renderTokenTickets(tickets);
   } catch (error) {
