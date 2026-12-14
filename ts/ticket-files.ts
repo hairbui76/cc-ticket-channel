@@ -33,7 +33,7 @@ export function sniffMime(head: Uint8Array): AllowedMime | null {
 }
 
 export function validateFileName(name: string): string {
-  if (!/^[A-Za-z0-9._-]{1,120}$/.test(name) || name.startsWith(".")) {
+  if (typeof name !== "string" || !/^[A-Za-z0-9._-]{1,120}$/.test(name) || name.startsWith(".")) {
     throw new RequestError(400, "Invalid file name");
   }
   return name;
@@ -65,8 +65,9 @@ export class FileStore {
         await handle.close();
       }
       await rename(temporary, destination);
-    } finally {
+    } catch (error) {
       await rm(temporary, { force: true });
+      throw error;
     }
     return { sha256, bytes: content.byteLength, mime };
   }

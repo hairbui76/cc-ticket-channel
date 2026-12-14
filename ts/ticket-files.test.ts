@@ -19,11 +19,12 @@ test("JPEG bytes named .png retain the detected MIME", async () => {
   }
 });
 
-test("file names cannot address other paths, including hidden files", () => {
+test("file names and hashes cannot address other paths", () => {
   for (const name of ["", ".", ".hidden", "../outside.png", "dir/file.png", "dir\\file.png",
     "file.png\n", "a".repeat(121)]) {
     expect(() => validateFileName(name)).toThrow(expect.objectContaining({ status: 400 }));
   }
+  expect(() => new FileStore("unused").path("../outside")).toThrow(expect.objectContaining({ status: 400 }));
 });
 
 test("put rejects text and files over 15 MB", async () => {
