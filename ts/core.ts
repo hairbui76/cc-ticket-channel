@@ -386,7 +386,7 @@ export const SEARCH_SNIPPET_MAX = 200;
  */
 export function searchSnippet(text: string, query: string): string {
   const chars = Array.from(text.replace(/\s+/g, " ").trim());
-  const needle = query.replace(/\s+/g, " ").toLowerCase();
+  const needle = query.replace(/\s+/g, " ").trim().toLowerCase() || " ";
   // Index in code points: lower-case each character alone, so the index stays the one of chars.
   const lower = chars.map(ch => ch.toLowerCase().length === ch.length ? ch.toLowerCase() : ch).join("");
   const at = Array.from(lower.slice(0, Math.max(0, lower.indexOf(needle)))).length;
@@ -406,7 +406,7 @@ async function searchTickets(db: Db, args: Record<string, unknown>) {
   if (unknown.length) throw new RequestError(400, "search_tickets takes query and an optional limit");
   const { query } = args;
   const limit = args.limit === undefined ? 10 : args.limit;
-  if (typeof query !== "string" || query.length < 2 || query.length > 200) throw new RequestError(400, "Expected query: 2..200 characters");
+  if (typeof query !== "string" || query.length < 2 || query.length > 200 || !storableText(query)) throw new RequestError(400, "Expected query: 2..200 characters");
   if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 10) throw new RequestError(400, "Expected limit 1..10");
   const pattern = "%" + query.replace(/[\\%_]/g, ch => "\\" + ch) + "%";
   const rows = await db.unsafe(`SELECT id, status, worker, goal, finished_at, COALESCE(claimed_at, created_at) AS updated_at,

@@ -70,7 +70,7 @@ describe("search_tickets", () => {
   test("limit 1..10 (default 10) and query 2..200 are enforced; unknown arguments are refused", async () => {
     expect(await search("A", { query: "td4-", limit: 2 })).toHaveLength(2);
     for (const args of [{ query: "td4-", limit: 0 }, { query: "td4-", limit: 11 }, { query: "td4-", limit: 1.5 }, { query: "x" },
-      { query: "y".repeat(201) }, { query: 42 }, { query: "td4-", extra: 1 }]) {
+      { query: "y".repeat(201) }, { query: 42 }, { query: "td4-", extra: 1 }, { query: "a\u0000b" }]) {
       expect((await tool("A", "search_tickets", args)).status).toBe(400);
     }
   });

@@ -273,7 +273,7 @@ describe("channel.py", () => {
     expect(note.meta).toEqual({ event: "message", message_id: String(id), ticket_id: "t1", sender: "operator", note: "true" });
     const names = ((await rpc("tools/list")).tools as Json[]).map(entry => entry.name).sort();
     expect(names).toEqual(["ack_result", "answer_question", "assign_task", "cancel_task", "ci_status", "get_task", "list_tasks", "list_workers",
-      "message_ticket", "reassign_task", "release_lease", "reply", "set_worker_model"]);
+      "message_ticket", "reassign_task", "release_lease", "reply", "search_tickets", "set_worker_model"]);
   }, 60000);
 
   test("an unreachable /v1/me is capped: after the wait the role comes from TICKET_COORDINATOR, logged once", async () => {
