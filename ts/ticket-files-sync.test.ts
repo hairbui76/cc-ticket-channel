@@ -80,7 +80,7 @@ function fakeBroker(inputs: { id: number; name: string }[] = []) {
 function pollClock() {
   let poll: () => unknown;
   let interval: number;
-  let time = 0;
+  let time = 2_000_000;
   let next = 0;
   const nativeInterval = globalThis.setInterval;
   const timer = spyOn(globalThis, "setInterval").mockImplementation(((callback: () => unknown, ms: number) => {
@@ -90,59 +90,64 @@ function pollClock() {
     return nativeInterval(() => {}, 2_147_483_647);
   }) as typeof setInterval);
   cleanup.push(() => timer.mockRestore());
-  return async (ms: number) => {
-    time += ms;
-    while (next <= time) {
-      next += interval;
-      await poll();
-    }
+  return {
+    now: () => time,
+    async advance(ms: number) {
+      const target = time + ms;
+      while (next <= target && next > 0) {
+        time = next;
+        next += interval;
+        await poll();
+      }
+      time = target;
+    },
   };
 }
 
-test("polls a two-chunk output and replaces a same-length rewrite", async () => {
+test("never publishes the first image chunk and replaces changed bytes at finish", async () => {
   const root = await scratch();
   const broker = fakeBroker();
-  const sync = new TicketFilesSync({ ticketId: "chunks", root, client: broker.client });
+  const clock = pollClock();
+  const sync = new TicketFilesSync({ ticketId: "chunks", root, client: broker.client, now: clock.now });
   const { outDir } = await sync.prepare();
-  const advance = pollClock();
   cleanup.push(() => sync.finish());
   sync.start();
-  const file = join(outDir, "image.png");
-  await writeFile(file, "first-");
-  await advance(1500);
+  const file = join(outDir, "image.webp");
+  await clock.advance(600);
+  await writeFile(file, "RIFF0000WEBPfirst-");
+  await utimes(file, clock.now() / 1000, clock.now() / 1000);
+  await clock.advance(1500);
   expect(broker.uploads).toEqual([]);
   await appendFile(file, "chunk");
-  await advance(500);
+  const mtime = clock.now() / 1000;
+  await utimes(file, mtime, mtime);
+  await clock.advance(1900);
   expect(broker.uploads).toEqual([]);
-  await advance(1000);
-  expect(broker.uploads).toEqual([{ name: "image.png", content: "first-chunk" }]);
-  await writeFile(file, "other-chunk");
-  // Force a distinct timestamp even on filesystems with coarse times.
-  await utimes(file, 1000, 1000);
-  await advance(1000);
-  expect(broker.uploads).toHaveLength(1);
-  await advance(2000);
+  await clock.advance(1000);
+  expect(broker.uploads).toEqual([{ name: "image.webp", content: "RIFF0000WEBPfirst-chunk" }]);
+  await writeFile(file, "RIFF0000WEBPother-chunk");
+  await utimes(file, mtime, mtime);
+  expect(await sync.finish()).toEqual({ uploaded: ["image.webp"] });
   expect(broker.uploads).toEqual([
-    { name: "image.png", content: "first-chunk" }, { name: "image.png", content: "other-chunk" },
+    { name: "image.webp", content: "RIFF0000WEBPfirst-chunk" }, { name: "image.webp", content: "RIFF0000WEBPother-chunk" },
   ]);
-  expect(await sync.finish()).toEqual({ uploaded: ["image.png"] });
-  expect(broker.uploads).toHaveLength(2);
 });
 
 test("a terminal 409 preserves earlier uploads and prevents further sends, including at finish", async () => {
   const root = await scratch();
   const broker = fakeBroker();
-  const sync = new TicketFilesSync({ ticketId: "stopped", root, client: broker.client });
+  const clock = pollClock();
+  const sync = new TicketFilesSync({ ticketId: "stopped", root, client: broker.client, now: clock.now });
   const { outDir } = await sync.prepare();
-  const advance = pollClock();
   cleanup.push(() => sync.finish());
   sync.start();
   await writeFile(join(outDir, "accepted.json"), "{}");
-  await advance(2000);
+  await utimes(join(outDir, "accepted.json"), 2000, 2000);
+  await clock.advance(2000);
   broker.stop();
   await Promise.all([writeFile(join(outDir, "later.json"), "{}"), writeFile(join(outDir, "manifest.json"), "{}")]);
-  await advance(2000);
-  await advance(2000);
+  await Promise.all([utimes(join(outDir, "later.json"), 2002, 2002), utimes(join(outDir, "manifest.json"), 2002, 2002)]);
+  await clock.advance(4000);
   expect(await sync.finish()).toEqual({ uploaded: ["accepted.json"] });
   expect(broker.requests.filter(path => path.includes("?name="))).toEqual([
     "v1/tickets/stopped/files?name=accepted.json",

@@ -883,7 +883,7 @@ export class Worker {
   }
 
   /** Runs one ticket in its own session and reports it; run is the claim answer's (Goal 12; absent from older brokers). */
-  private async runTicket(id: string, body: string, run?: unknown) {
+  private async runTicket(id: string, body: string, run?: unknown, claimFiles?: unknown) {
     const startedAt = Date.now();
     const job: Job = { id, stop: false, timedOut: false };
     this.job = job;
@@ -902,7 +902,7 @@ export class Worker {
     if (cont) report(`Ticket ${id} continues ticket ${cont.of}: ${cont.session !== null ? `resuming session ${cont.session}` : "fresh session"}`);
     const sessionId = randomUUID();
     const files = job.files = this.ticketFiles(id);
-    try { body = await files.prompt(body); }
+    try { body = await files.prompt(body, claimFiles); }
     catch (error) {
       files.stop();
       if (!job.stop) {
@@ -928,13 +928,13 @@ export class Worker {
     }
     const sandboxFailed = async (error: unknown, after?: Continued) => {
       await this.closeAsk(job);
-      await files.finish();
+      const fileResult = await files.finish();
       this.job = undefined;
       const reason = error instanceof Error ? error.message : "error";
       report(`Ticket ${id}: cannot start the sandboxed session: ${reason}`);
       if (after) {
         // The resume ran (and failed); its fallback could not start.
-        await this.finish(id, "failed", `Could not start the fresh Claude session in its sandbox after the resume failed: ${reason}. `
+        await this.finish(id, "failed", fileResult.error ?? `Could not start the fresh Claude session in its sandbox after the resume failed: ${reason}. `
           + "Inspect the workspace before retrying.", undefined, { how: "fresh", note: `${after.note ?? ""} The fresh session could not start.` });
       } else {
         await this.finish(id, "failed", `Could not start the Claude session in its sandbox: ${reason}. The worker took no action.`, undefined,
@@ -1028,7 +1028,7 @@ export class Worker {
       await process.drainResults();
     }
     clearTimeout(process.idleTimer);
-    await files.finish();
+    const fileResult = await files.finish();
     this.job = undefined;
     const interruptionResults = () => failedResume ? [...failedResume.results, ...process.results] : process.results;
     // Goal 19: once the ticket's final success result is in, later results (the warning's turn, cancellation) never count.
@@ -1048,6 +1048,8 @@ export class Worker {
     if (unfinished) report(`Ticket ${id}: ${unfinished}${process.held !== undefined ? ` Reporting the held result ${process.held + 1}.` : ""}`);
     if (job.ended) {
       report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
+    } else if (fileResult.error) {
+      await this.finish(id, "failed", fileResult.error, ran, continued, "ticket output upload failed");
     } else if (this.stopping && job.stop) {
       await this.finish(id, "failed", interruptedResult(STOPPED, interruptionResults()), ran, continued, "the worker is stopping");
     } else if (job.stop) {
@@ -1095,7 +1097,7 @@ export class Worker {
           await this.finish(id, "failed", STOPPED, undefined, continueOf(claim.run) && { how: "fresh", note: "Stopped before any session started." });
           break;
         }
-        await this.runTicket(id, claim.body, claim.run);
+        await this.runTicket(id, claim.body, claim.run, claim.files);
       } catch (error) {
         if (this.signal.aborted) break;
         report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);
