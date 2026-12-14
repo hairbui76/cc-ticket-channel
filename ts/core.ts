@@ -2,7 +2,7 @@
 // watcher presence and the one-session-per-actor pin. Every state change runs in one transaction
 // that also writes its events row; WebSocket and SSE pushes happen only after the commit.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { readdir } from "node:fs/promises";
+import { open, readdir, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { Auth, Identity, RequestError, appActor, isObject, storableText, type AppCredential } from "./auth";
@@ -688,6 +688,30 @@ const MAX_ASSIGN_FILES = 8;
 const STAGED_FILE_AGE_MS = 24 * 60 * 60 * 1000;
 const STAGED_FILE_SWEEP_MS = 60 * 60 * 1000;
 
+const FILE_STREAM_CHUNK = 256 * 1024;
+
+/** Stream an open file and close it at the end, on a read error or when the reader cancels. */
+function fileStream(handle: FileHandle): ReadableStream<Uint8Array> {
+  let closed = false;
+  const close = () => { if (!closed) { closed = true; return handle.close().catch(() => {}); } };
+  return new ReadableStream({
+    async pull(controller) {
+      try {
+        const chunk = Buffer.alloc(FILE_STREAM_CHUNK);
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+        if (bytesRead === 0) {
+          await close();
+          controller.close();
+        } else controller.enqueue(chunk.subarray(0, bytesRead));
+      } catch (error) {
+        await close();
+        controller.error(error);
+      }
+    },
+    cancel: async () => { await close(); },
+  }, { highWaterMark: 0 });
+}
+
 function assignmentFileIds(value: unknown): number[] {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > MAX_ASSIGN_FILES
@@ -896,14 +920,15 @@ export class Broker {
       WHERE t.id = ${ticket} AND f.id = ${fileId} AND (${worker}::text IS NULL OR t.worker = ${worker})
         AND (${creator}::text IS NULL OR t.creator = ${creator})`;
     if (!row) throw new RequestError(404, "File not found");
-    // Read before sending headers so a concurrent replacement can only yield these bytes or a 404.
-    try {
-      const blob = await Bun.file(this.fileStore.path(row.sha256)).arrayBuffer();
-      return { blob, mime: row.mime };
-    } catch (error) {
+    // Open before sending headers: a concurrent reclamation then yields either these bytes (the open
+    // descriptor keeps the immutable blob) or a 404. The body streams from disk in bounded chunks.
+    let handle: FileHandle;
+    try { handle = await open(this.fileStore.path(row.sha256), "r"); }
+    catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new RequestError(404, "File not found");
       throw error;
     }
+    return { blob: fileStream(handle), mime: row.mime };
   }
 
   async sweepStagedFiles(now = Date.now()) {

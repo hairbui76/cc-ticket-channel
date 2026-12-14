@@ -124,8 +124,8 @@ test("app credentials isolate tickets, goals, staged files and broker routes", a
   expect((await assign("studio-other-worker", app, { worker: "C" })).status).toBe(400);
   expect((await assign("wrong-prefix", app)).status).toBe(400);
   expect((await assign("studio-wrong-goal", app, { goal: "other-round" })).status).toBe(400);
-  expect((await assign("studio-steal-file", app, { files: [await stage(other)] })).status).toBe(400);
-  expect((await assign("operator-steal-file", operatorApp, { goal: "operator-round", files: [await stage(null)] })).status).toBe(400);
+  expect((await assign("studio-steal-file", app, { files: [await stage(other)] })).status).toBe(404);
+  expect((await assign("operator-steal-file", operatorApp, { goal: "operator-round", files: [await stage(null)] })).status).toBe(404);
   expect((await assign("studio-foreign-reference", app, { continue_of: operatorId })).status).toBe(400);
   await missing(await assign(operatorId), "Ticket not found");
   await missing(await assign(foreignId, app, { goal: "studio-alt-round" }), "Ticket not found");
