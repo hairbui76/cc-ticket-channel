@@ -194,11 +194,11 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     const headers = { "cache-control": "no-store" };
     if (request.method === "GET") {
       if (fileId !== undefined) {
-        const { blob, mime } = await broker.readFile(ticket, Number(fileId), actor);
+        const { blob, mime } = await broker.readFile(ticket, Number(fileId), { worker: actor });
         return new Response(blob, { headers: { ...headers, "content-type": mime, "x-content-type-options": "nosniff" } });
       }
       if (url.searchParams.get("direction") !== "in") throw new RequestError(404, "Unknown endpoint");
-      return Response.json({ files: await broker.listFiles(ticket, actor) }, { headers });
+      return Response.json({ files: await broker.listFiles(ticket, { worker: actor }) }, { headers });
     }
     await broker.checkFileUpload(actor, ticket);
     const name = validateFileName(url.searchParams.get("name") ?? "");
@@ -233,7 +233,15 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       const url = new URL(request.url);
       // An app bearer is exclusive, even on requests that also carry an operator cookie.
       const credential = auth.appCredential(request.headers);
-      if (credential) return await dashboard.handleApp(request, url, server, credential, req => limitedRequest(req, BODY_MAX));
+      if (credential) {
+        try { return await dashboard.handleApp(request, url, server, credential, req => limitedRequest(req, BODY_MAX)); }
+        catch (error) {
+          if (error instanceof RequestError) {
+            return Response.json(errorBody(error), { status: error.status, headers: { "cache-control": "no-store" } });
+          }
+          throw error;
+        }
+      }
       // The client's address, for the public writes' per-address limits. Resolved before the body
       // may be rebuilt (limitedRequest): a rebuilt request has no socket, so no peer address.
       const ip = forwardedClient(clientAddress(server, request), request.headers.get("x-forwarded-for"), trusted);

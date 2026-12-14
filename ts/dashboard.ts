@@ -280,8 +280,9 @@ export class Dashboard {
 
   private async ticketFiles(match: RegExpExecArray, creator?: string) {
     const ticket = creator === undefined ? segment(match[1]) : this.appTicketId(match[1]);
-    if (match[2] === undefined) return { files: await this.broker.listFiles(ticket, undefined, creator) };
-    const { blob, mime } = await this.broker.readFile(ticket, Number(match[2]), undefined, creator);
+    const scope = creator === undefined ? undefined : { creator };
+    if (match[2] === undefined) return { files: await this.broker.listFiles(ticket, scope) };
+    const { blob, mime } = await this.broker.readFile(ticket, Number(match[2]), scope);
     return new Response(blob, { headers: {
       "content-type": mime, "x-content-type-options": "nosniff",
       "cache-control": "private, max-age=31536000, immutable", vary: "Cookie, Authorization",
@@ -326,7 +327,10 @@ export class Dashboard {
     const cancel = method === "POST" && ticketCancelPath.exec(path);
     if (cancel) {
       const id = this.appTicketId(cancel[1]);
-      // Ownership is checked in the same transaction as the status decision and write.
+      if (!(await this.sql`SELECT 1 FROM tickets WHERE id=${id} AND creator=${app.name}`).length) {
+        throw new RequestError(404, "Ticket not found");
+      }
+      // Recheck ownership when the queue locks the row to choose cancel or Stop.
       return json(await this.broker.cancelApp(app.name, id, request.body ? await body() : {}));
     }
     throw new RequestError(404, "Unknown endpoint");
@@ -826,8 +830,11 @@ export class Dashboard {
             () => cleanup());
         }, this.pingMs);
         let done = false;
-        const owned = sessionDigest === undefined ? undefined : this.streamsBySession.get(sessionDigest) ?? new Set();
-        if (sessionDigest !== undefined) this.streamsBySession.set(sessionDigest, owned!);
+        let owned: Set<() => void> | undefined;
+        if (sessionDigest !== undefined) {
+          owned = this.streamsBySession.get(sessionDigest) ?? new Set();
+          this.streamsBySession.set(sessionDigest, owned);
+        }
         const abort = () => cleanup();
         cleanup = (slow = false) => {
           if (done) return;
@@ -845,8 +852,11 @@ export class Dashboard {
           catch { /* already closed */ }
         };
         owned?.add(cleanup);
-        request.signal.addEventListener("abort", abort, { once: true });
-        write(": connected\n\n");
+        if (request.signal.aborted) cleanup();
+        else {
+          request.signal.addEventListener("abort", abort, { once: true });
+          write(": connected\n\n");
+        }
       },
       cancel: () => cleanup(),
     }, new CountQueuingStrategy({ highWaterMark: this.backlog }));

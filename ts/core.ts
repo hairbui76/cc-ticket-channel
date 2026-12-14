@@ -234,6 +234,7 @@ type Push =
   | { type: "tokens"; actor: string; tickets: string[] }
   | { type: "question"; event: QuestionEvent }
   | { type: "answer"; worker: string; event: AnswerEvent };
+type FileScope = { worker: string } | { creator: string };
 /**
  * capabilities: what the calling /v1 session declared (X-Ticket-Capabilities on the request or on
  * its watcher's upgrade); claim_task sends the run only to "ticket-model" sessions. session: the
@@ -868,14 +869,16 @@ export class Broker {
     });
   }
 
-  async listFiles(ticket: string, worker?: string, creator?: string) {
+  async listFiles(ticket: string, scope?: FileScope) {
+    const worker = scope && "worker" in scope ? scope.worker : null;
+    const creator = scope && "creator" in scope ? scope.creator : null;
     const rows = await this.sql<{
       id: string | null; direction: "in" | "out"; name: string; mime: string; bytes: number;
       sha256: string; created_at: Date;
     }[]>`SELECT f.id, f.direction, f.name, f.mime, f.bytes, f.sha256, f.created_at
-      FROM tickets t LEFT JOIN ticket_files f ON f.ticket_id = t.id AND (${worker === undefined} OR f.direction = 'in')
-      WHERE t.id = ${ticket} AND (${worker ?? null}::text IS NULL OR t.worker = ${worker ?? null})
-        AND (${creator ?? null}::text IS NULL OR t.creator = ${creator ?? null}) ORDER BY f.id`;
+      FROM tickets t LEFT JOIN ticket_files f ON f.ticket_id = t.id AND (${worker === null} OR f.direction = 'in')
+      WHERE t.id = ${ticket} AND (${worker}::text IS NULL OR t.worker = ${worker})
+        AND (${creator}::text IS NULL OR t.creator = ${creator}) ORDER BY f.id`;
     if (!rows.length) throw new RequestError(404, "Ticket not found");
     return rows.flatMap(row => row.id === null ? [] : [{
       id: Number(row.id), direction: row.direction, name: row.name, mime: row.mime,
@@ -883,12 +886,14 @@ export class Broker {
     }]);
   }
 
-  async readFile(ticket: string, fileId: number, worker?: string, creator?: string) {
+  async readFile(ticket: string, fileId: number, scope?: FileScope) {
     if (!Number.isSafeInteger(fileId) || fileId < 1) throw new RequestError(404, "File not found");
+    const worker = scope && "worker" in scope ? scope.worker : null;
+    const creator = scope && "creator" in scope ? scope.creator : null;
     const [row] = await this.sql<{ mime: string; sha256: string }[]>`SELECT f.mime, f.sha256
       FROM ticket_files f JOIN tickets t ON t.id = f.ticket_id
-      WHERE t.id = ${ticket} AND f.id = ${fileId} AND (${worker ?? null}::text IS NULL OR t.worker = ${worker ?? null})
-        AND (${creator ?? null}::text IS NULL OR t.creator = ${creator ?? null})`;
+      WHERE t.id = ${ticket} AND f.id = ${fileId} AND (${worker}::text IS NULL OR t.worker = ${worker})
+        AND (${creator}::text IS NULL OR t.creator = ${creator})`;
     if (!row) throw new RequestError(404, "File not found");
     // Read before sending headers so a concurrent replacement can only yield these bytes or a 404.
     try {
@@ -1323,7 +1328,7 @@ export class Broker {
     if (typeof id !== "string" || !id.startsWith(prefix) || typeof goal !== "string" || !goal.startsWith(prefix)) {
       throw new RequestError(400, `Ticket ID and goal must start with ${prefix}`);
     }
-    if (args.force !== undefined && args.force !== false || args.paths !== undefined || args.continue_of !== undefined
+    if ((args.force !== undefined && args.force !== false) || args.paths !== undefined || args.continue_of !== undefined
         || args.depends_on !== undefined) {
       throw new RequestError(400, "App assignments cannot set force, paths, continue_of or depends_on");
     }

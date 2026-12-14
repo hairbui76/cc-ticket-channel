@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /** The coordinator's actor ID unless `serve --coordinator` (TICKET_COORDINATOR) names another. */
@@ -113,14 +113,21 @@ export function provisionApp(keys: string, name: string, workers: string[], coor
     throw new Error("Invalid or duplicate app name");
   }
   const config = join(keys, name + ".app.json");
+  const metadata = JSON.stringify({ workers: [...appWorkers(workers, coordinator)] }) + "\n";
   const token = APP_TOKEN_PREFIX + randomBytes(32).toString("hex");
   const options = { mode: 0o600, flag: "wx" } as const;
-  writeFileSync(config, JSON.stringify({ workers: [...appWorkers(workers, coordinator)] }) + "\n", options);
+  const staging = mkdtempSync(join(keys, ".add-app-"));
   try {
-    writeFileSync(join(keys, name + ".token"), token + "\n", options);
-  } catch (error) {
-    unlinkSync(config);
-    throw error;
+    const stagedConfig = join(staging, "config");
+    const stagedToken = join(staging, "token");
+    writeFileSync(stagedConfig, metadata, options);
+    writeFileSync(stagedToken, token + "\n", options);
+    // Publish the allowlist first. Exclusive links keep concurrent provisioning from overwriting either file.
+    linkSync(stagedConfig, config);
+    try { linkSync(stagedToken, join(keys, name + ".token")); }
+    catch (error) { unlinkSync(config); throw error; }
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
   }
   return token;
 }
@@ -256,9 +263,9 @@ export class Auth {
   }
 
   appCredential(headers: Headers): AppCredential | undefined {
-    const value = headers.get("authorization");
-    if (!value?.startsWith(`Bearer ${APP_TOKEN_PREFIX}`)) return undefined;
-    const app = this.appKeys.get(digest(value.slice(7)));
+    const token = /^Bearer +(.+)$/i.exec(headers.get("authorization") ?? "")?.[1];
+    if (!token?.startsWith(APP_TOKEN_PREFIX)) return undefined;
+    const app = this.appKeys.get(digest(token));
     if (!app) throw new RequestError(401, "Invalid bearer token");
     return app;
   }
