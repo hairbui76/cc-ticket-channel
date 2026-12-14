@@ -148,16 +148,22 @@ test("finishing between two image chunks waits for the full bytes", async () => 
       if (clock.now() === 2_002_000) {
         await appendFile(output, "chunk");
         await utimes(output, 2002.1, 2002.1);
+        await writeFile(late, "{}");
+        await utimes(late, 2002.1, 2002.1);
       }
       await clock.sleep(ms);
     },
   });
   const { outDir } = await sync.prepare();
   const output = join(outDir, "image.webp");
+  const late = join(outDir, "manifest.json");
   await writeFile(output, "RIFF0000WEBPfirst-");
   await utimes(output, 2000.6, 2000.6);
-  expect(await sync.finish()).toEqual({ uploaded: ["image.webp"] });
-  expect(broker.uploads).toEqual([{ name: "image.webp", content: "RIFF0000WEBPfirst-chunk" }]);
+  expect(await sync.finish()).toEqual({ uploaded: ["image.webp", "manifest.json"] });
+  expect(broker.uploads).toEqual([
+    { name: "image.webp", content: "RIFF0000WEBPfirst-chunk" },
+    { name: "manifest.json", content: "{}" },
+  ]);
 });
 
 test("a terminal 409 preserves earlier uploads and prevents further sends, including at finish", async () => {

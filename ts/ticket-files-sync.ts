@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { constants, lstatSync, realpathSync, unlinkSync } from "node:fs";
+import { constants, lstatSync, realpathSync, unlinkSync, type BigIntStats } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -145,8 +145,7 @@ async function mkdirIfMissing(path: string) {
 }
 
 type Version = { signature: string; size: number; mtimeMs: number };
-async function version(file: FileHandle): Promise<Version | undefined> {
-  const stat = await file.stat({ bigint: true });
+function version(stat: BigIntStats): Version | undefined {
   if (!stat.isFile() || stat.nlink !== 1n) return;
   return { signature: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
     size: Number(stat.size), mtimeMs: Number(stat.mtimeNs) / 1_000_000 };
@@ -324,10 +323,28 @@ export class TicketFilesSync {
     this.timer.unref();
   }
 
-  /** Stop or timeout: keep broker copies already accepted and discard the remaining local files. */
+  /** Stop sends. A mid-turn stop discards scratch; an interrupted final transfer can retain it. */
   stop(): void {
     clearInterval(this.timer);
     this.stopSignal.abort();
+  }
+
+  private async outputNames(out: string, failures: string[], verify: boolean): Promise<string[]> {
+    const names: string[] = [];
+    for (const entry of await readdir(out, { withFileTypes: true })) {
+      if (!this.valid(entry.name, "output") || !entry.isFile()) continue;
+      if (!verify) {
+        names.push(entry.name);
+        continue;
+      }
+      try {
+        const current = version(await lstat(join(out, entry.name), { bigint: true }));
+        if (current && current.signature !== this.uploaded.get(entry.name)?.signature) names.push(entry.name);
+      } catch (error) {
+        if (codeOf(error) !== "ENOENT") failures.push(`${entry.name} (${transferError(error)})`);
+      }
+    }
+    return names;
   }
 
   private async scanOutput(final: boolean): Promise<string | undefined> {
@@ -335,15 +352,16 @@ export class TicketFilesSync {
     const signal = AbortSignal.any([this.stopSignal.signal, AbortSignal.timeout(transferTimeoutMs)]);
     const out = fdPath(this.out);
     const failures: string[] = [];
-    let names: string[] = [];
-    try {
-      names = (await readdir(out, { withFileTypes: true }))
-        .filter(entry => this.valid(entry.name, "output") && entry.isFile()).map(entry => entry.name);
-    } catch (error) {
-      const reason = `could not list outputs (${transferError(error)})`;
-      if (final && !this.terminal) failures.push(reason);
-      else if (!this.stopSignal.signal.aborted) this.log(reason);
-    }
+    const list = async (verify: boolean) => {
+      try { return await this.outputNames(out, failures, verify); }
+      catch (error) {
+        const reason = `could not list outputs (${transferError(error)})`;
+        if (final && !this.terminal) failures.push(reason);
+        else if (!this.stopSignal.signal.aborted) this.log(reason);
+        return [];
+      }
+    };
+    let names = await list(false);
     do {
       const sampledAt = this.options.now?.() ?? Date.now();
       const previous = this.observed;
@@ -364,7 +382,12 @@ export class TicketFilesSync {
           else if (!this.stopSignal.signal.aborted) this.log(`Could not upload ${name}: ${result}`);
         }
       }
-      if (!final || !pending.length) break;
+      if (!final) break;
+      if (!pending.length) {
+        // Files can appear or be replaced while other outputs are settling or uploading.
+        names = failures.length ? [] : await list(true);
+        continue;
+      }
       try { await this.wait(this.pollMs, signal); }
       catch (error) {
         const reason = transferError(signal.reason ?? error);
@@ -389,7 +412,7 @@ export class TicketFilesSync {
     let current: Version;
     let bytes: Buffer<ArrayBuffer>;
     try {
-      const stat = await version(file);
+      const stat = version(await file.stat({ bigint: true }));
       if (!stat) return;
       current = stat;
       if (current.size > MAX_FILE_BYTES) return "file exceeds 15 MB";
@@ -408,7 +431,7 @@ export class TicketFilesSync {
         offset += bytesRead;
       }
       // Read one bounded snapshot and discard it if the file changed while we read it.
-      if ((await version(file))?.signature !== current.signature) return unsettled;
+      if (version(await file.stat({ bigint: true }))?.signature !== current.signature) return unsettled;
     } finally { await file.close(); }
 
     const hash = createHash("sha256").update(bytes).digest("hex");
