@@ -24,7 +24,7 @@ import {
   type Db, type Event, type Message, type Sql, type Status, type Ticket,
   TICKET_COLUMNS, eventRow, iso, messageRow, storedGoal, ticketRow,
 } from "./db";
-import { WriteQueue, WriteQueueFull, WriteQueueTimeout, type WriteQueueStats } from "./write-queue";
+import { WriteQueue, WriteQueueFull, WriteQueueTimeout, type WriteQueueStats, sqlState } from "./write-queue";
 import {
   ANSWER_BODY_MAX, ASK_MASTER, type AnswerEvent, type CloseReason, MASTER_UNAVAILABLE, type MasterState, QUESTIONS,
   QUESTIONS_PER_HOUR, QUESTIONS_PER_TICKET, QUESTION_BODY_MAX, QUESTION_SPACING_SECONDS, type Question, QuestionError,
@@ -236,7 +236,7 @@ type Push =
  * calling /v1 session (its pin already checked), absent for /mcp, the dashboard and Code Mode;
  * ask_master and question_delivered need it.
  */
-export type Ctx = { db: Db; out: Push[]; capabilities?: ReadonlySet<string>; session?: string };
+export type Ctx = { db: Db; pooled: boolean; out: Push[]; capabilities?: ReadonlySet<string>; session?: string };
 export type StreamKind = "event" | "message" | "presence" | "usage" | "tokens";
 export type StreamListener = (kind: StreamKind, data: unknown) => void;
 /** The SSE "tokens" event: the actors and tickets with new token events since the last one. */
@@ -380,42 +380,78 @@ async function ciStatus(db: Db, args: Record<string, unknown>) {
 // ---------- token-diet td-4: search_tickets (earlier tickets' findings, for the coordinator and workers) ----------
 
 export const SEARCH_SNIPPET_MAX = 200;
+/** th-1: the statement timeout of the search query alone, and the most search_tickets calls one Code Mode batch may make. */
+// Leave time for Code Mode to roll back the search and continue within its 2 s wall budget.
+export const SEARCH_TIMEOUT_MS = 1500;
+export const SEARCH_BATCH_MAX = 3;
+/** th-1: a worker searches only finished tickets; the coordinator every ticket. */
+export const SEARCH_FINISHED = ["done", "failed", "cancelled"] as const;
+const SEARCH_UNLOCATED = "[match not located in this text] ";
 /**
  * At most SEARCH_SNIPPET_MAX characters of text (whitespace collapsed) around the first case-insensitive match of
- * query, or its start when the match is not found in it (an ID match, or a case fold JS and Postgres disagree on).
+ * query. When JS cannot locate the match Postgres found (an ID match, or a case fold the two disagree on) it is the
+ * text's start; unless the ID matches, it then says so with a SEARCH_UNLOCATED prefix (inside the 200 characters).
  */
-export function searchSnippet(text: string, query: string): string {
+export function searchSnippet(text: string, query: string, id = ""): string {
   const chars = Array.from(text.replace(/\s+/g, " ").trim());
   const needle = query.replace(/\s+/g, " ").trim().toLowerCase() || " ";
-  // Index in code points: lower-case each character alone, so the index stays the one of chars.
-  const lower = chars.map(ch => ch.toLowerCase().length === ch.length ? ch.toLowerCase() : ch).join("");
-  const at = Array.from(lower.slice(0, Math.max(0, lower.indexOf(needle)))).length;
-  const start = lower.includes(needle) ? Math.max(0, Math.min(at - 60, chars.length - SEARCH_SNIPPET_MAX)) : 0;
-  return chars.slice(start, start + SEARCH_SNIPPET_MAX).join("");
+  // Lower-case each character alone (İ becomes two code units) and keep, per code unit of the lowered text, the
+  // code-point index of the character it came from, so a match maps back onto chars.
+  let lower = "";
+  const origin: number[] = [];
+  chars.forEach((ch, index) => { const low = ch.toLowerCase(); lower += low; for (let k = 0; k < low.length; k++) origin.push(index); });
+  const found = lower.indexOf(needle);
+  if (found >= 0) {
+    const start = Math.max(0, Math.min(origin[found]! - 60, chars.length - SEARCH_SNIPPET_MAX));
+    return chars.slice(start, start + SEARCH_SNIPPET_MAX).join("");
+  }
+  const prefix = id.toLowerCase().includes(needle) ? "" : SEARCH_UNLOCATED;
+  return prefix + chars.slice(0, SEARCH_SNIPPET_MAX - Array.from(prefix).length).join("");
 }
 
 /**
- * search_tickets {query, limit?}: a case-insensitive substring match over every ticket's id, body and result (ILIKE
+ * search_tickets {query, limit?}: a case-insensitive substring match over the tickets' id, body and result (ILIKE
  * with % _ \\ escaped: the query is never a pattern), newest first. Each hit is {id, status, worker, goal,
  * finished_at | updated_at, snippet}: the snippet (<= 200 characters around the first match, result before body)
- * is all of a body or result it returns. Workers search every ticket, not only their own (the point is to reuse
- * what earlier tickets found); get_task stays limited to their own.
+ * is all of a body or result it returns. th-1: a worker (lead false) sees only finished tickets (SEARCH_FINISHED),
+ * any worker's, not only its own (the point is to reuse what earlier tickets found); the coordinator sees every
+ * ticket. The query runs with a statement timeout of at most SEARCH_TIMEOUT_MS: on the pool (pooled) in a short
+ * transaction of its own; inside a transaction (a Code Mode call, in its savepoint) set locally and set back to the
+ * transaction's previous value right after, so it never reaches the batch's other calls (a timed-out query fails
+ * the call, and the savepoint's rollback restores the setting).
  */
-async function searchTickets(db: Db, args: Record<string, unknown>) {
+export async function searchTickets(db: Db, args: Record<string, unknown>, lead: boolean, pooled: boolean) {
   const unknown = Object.keys(args).filter(key => key !== "query" && key !== "limit");
   if (unknown.length) throw new RequestError(400, "search_tickets takes query and an optional limit");
   const { query } = args;
   const limit = args.limit === undefined ? 10 : args.limit;
-  if (typeof query !== "string" || query.length < 2 || query.length > 200 || !storableText(query)) throw new RequestError(400, "Expected query: 2..200 characters");
+  // Code points, as the schema's minLength / maxLength count them.
+  const length = typeof query === "string" ? Array.from(query).length : 0;
+  if (typeof query !== "string" || length < 2 || length > 200 || !storableText(query)) throw new RequestError(400, "Expected query: 2..200 characters");
   if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 10) throw new RequestError(400, "Expected limit 1..10");
   const pattern = "%" + query.replace(/[\\%_]/g, ch => "\\" + ch) + "%";
-  const rows = await db.unsafe(`SELECT id, status, worker, goal, finished_at, COALESCE(claimed_at, created_at) AS updated_at,
+  const finished = lead ? "" : ` AND status IN (${SEARCH_FINISHED.map(status => `'${status}'`).join(", ")})`;
+  const select = (tx: Db) => tx.unsafe(`SELECT id, status, worker, goal, finished_at, COALESCE(claimed_at, created_at) AS updated_at,
       CASE WHEN result ILIKE $1 THEN result WHEN body ILIKE $1 THEN body ELSE COALESCE(result, body) END AS text
-    FROM tickets WHERE id ILIKE $1 OR body ILIKE $1 OR result ILIKE $1 ORDER BY seq DESC LIMIT $2`, [pattern, limit]);
+    FROM tickets WHERE (id ILIKE $1 OR body ILIKE $1 OR result ILIKE $1)${finished} ORDER BY seq DESC LIMIT $2`, [pattern, limit]);
+  const timed = async (tx: Db) => {
+    const [{ previous }] = await tx`SELECT setting::int AS previous FROM pg_settings WHERE name = 'statement_timeout'`;
+    const timeout = previous === 0 ? SEARCH_TIMEOUT_MS : Math.min(previous, SEARCH_TIMEOUT_MS);
+    if (previous !== timeout) await tx`SELECT set_config('statement_timeout', ${String(timeout)}, true)`;
+    let rows;
+    try { rows = await select(tx); }
+    catch (error) {
+      if (sqlState(error) === "57014") throw new RequestError(400, `search_tickets took over ${timeout / 1000} s; use a longer, more specific query`);
+      throw error;
+    }
+    if (previous !== timeout) await tx`SELECT set_config('statement_timeout', ${String(previous)}, true)`;
+    return rows;
+  };
+  const rows = pooled ? await db.begin(tx => timed(tx as unknown as Db)) : await timed(db);
   return { tickets: rows.map((row: any) => ({ id: row.id as string, status: row.status as string, worker: row.worker as string,
     goal: (row.goal ?? null) as string | null,
     ...(row.finished_at ? { finished_at: iso(row.finished_at)! } : { updated_at: iso(row.updated_at)! }),
-    snippet: searchSnippet(row.text as string, query) })) };
+    snippet: searchSnippet(row.text as string, query, row.id as string) })) };
 }
 
 /**
@@ -769,7 +805,8 @@ export class Broker {
     try {
       const result = await this.queue.run(label, caller, async (tx, job) => {
         const out: Push[] = [];
-        const value = await (parent ? fn({ db: tx, out }) : this.postCommit.run(own, () => fn({ db: tx, out })));
+        const ctx: Ctx = { db: tx, pooled: false, out };
+        const value = await (parent ? fn(ctx) : this.postCommit.run(own, () => fn(ctx)));
         job.afterCommit(() => { own.work.push(this.chainFlush(out)); });
         return value;
       });
@@ -1130,7 +1167,7 @@ export class Broker {
     if (!isObject(args)) throw new RequestError(400, "Expected a JSON object");
     if (!allTools.has(op)) throw new RequestError(404, "Unknown operation");
     if (op === "ci_status") return ciStatus(db, args);
-    if (op === "search_tickets") return searchTickets(db, args);
+    if (op === "search_tickets") return searchTickets(db, args, lead, ctx.pooled);
     if (op === "list_workers") {
       if (!lead) throw new RequestError(403, "Coordinator only");
       const now = Date.now();
@@ -1969,9 +2006,14 @@ export class Broker {
     // fails at once (503, outside the job it would commit as a job of its own), and the
     // interpreter is handed back only once the script itself has ended.
     let ctx: Ctx | undefined;
+    let searches = 0;
     return this.engine.run(source, operations,
       async (name, callArgs) => {
         if (!this.queue.inJob) throw new RequestError(503, "The Code Mode batch has ended");
+        // th-1: each search may run up to SEARCH_TIMEOUT_MS inside the batch's one queue job.
+        if (name === "search_tickets" && ++searches > SEARCH_BATCH_MAX) {
+          throw new RequestError(400, `At most ${SEARCH_BATCH_MAX} search_tickets calls per Code Mode batch`);
+        }
         return this.transaction(call => this.operate({ ...call, capabilities: ctx!.capabilities }, identity.actor, name, callArgs),
           name, identity.actor);
       },
@@ -2010,7 +2052,7 @@ export class Broker {
       const [pin] = await this.sql`SELECT actor FROM actor_sessions WHERE actor=${actor} AND session_id=${session}`;
       if (!pin) throw new RequestError(409, "session ended");
     }
-    return fn({ db: this.sql, out: [] });
+    return fn({ db: this.sql, pooled: true, out: [] });
   }
 
   /**

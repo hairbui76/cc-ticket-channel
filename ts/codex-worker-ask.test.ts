@@ -97,6 +97,20 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
     expect(deliveries(broker)).toEqual([[7, "live"]]);
   }, 30000);
 
+  test("search_tickets passes the broker's 400 text through the App Server dynamic call", async () => {
+    const { broker, requests, start } = setup();
+    broker.handler = tool => tool === "search_tickets"
+      ? { status: 400, json: { error: "Use a longer, more specific query" } } : undefined;
+    start(1800, { env: { FAKE_CODEX_TOOL_ARGS: JSON.stringify({ query: "needle", limit: 3 }) } });
+    await broker.connected();
+    broker.assign("B", "search-1", "toolcall:search_tickets");
+    const searched = await broker.call("search_tickets");
+    expect(searched.body).toEqual({ query: "needle", limit: 3 });
+    await broker.call("finish_task");
+    expect(toolResponses(requests)).toEqual([{ success: false, contentItems: [{ type: "inputText",
+      text: "search_tickets refused (400): Use a longer, more specific query" }] }]);
+  }, 30000);
+
   test("refuses questions replayed from the previous turn before and after the follow-up starts", async () => {
     const { broker, requests, start } = setup();
     askBroker(broker, 0, { note: "Master unavailable" });

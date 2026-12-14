@@ -237,7 +237,12 @@ describe("agy worker: ask_master (Goal 12)", () => {
     const { broker, requests, start, finished } = setup();
     askOps(broker, 7);
     const ask = broker.handler!;
-    broker.handler = (tool, body) => tool === "search_tickets" ? { json: { tickets: [{ id: "old-1", snippet: "needle" }] } } : ask(tool, body);
+    broker.handler = (tool, body) => {
+      if (tool !== "search_tickets") return ask(tool, body);
+      return body.query === "broad"
+        ? { status: 400, json: { error: "Use a longer, more specific query" } }
+        : { json: { tickets: [{ id: "old-1", snippet: "needle" }] } };
+    };
     start(1200, agy);
     await broker.connected();
     broker.assign(ACTOR, "s1", "askmaster wait=60 which branch?");
@@ -246,13 +251,17 @@ describe("agy worker: ask_master (Goal 12)", () => {
     const relay = Bun.spawn([server.command, ...server.args], { env: { PATH: process.env.PATH ?? "",
       ...Object.fromEntries(server.env.map(pair => [pair.name, pair.value])) }, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
     relay.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) + "\n"
-      + JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "search_tickets", arguments: { query: "needle", limit: 3 } } }) + "\n");
+      + JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "search_tickets", arguments: { query: "needle", limit: 3 } } }) + "\n"
+      + JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "search_tickets", arguments: { query: "broad" } } }) + "\n");
     relay.stdin.end();
     const lines = (await new Response(relay.stdout).text()).trim().split("\n").map(line => JSON.parse(line));
-    const searched = await broker.call("search_tickets");
+    const searched = await broker.call("search_tickets", call => call.body.query === "needle");
     expect([searched.body, searched.headers.authorization]).toEqual([{ query: "needle", limit: 3 }, "Bearer test-token-G"]);
     expect(lines.find(line => line.id === 1).result.tools.map((tool: any) => tool.name)).toContain("search_tickets");
     expect(lines.find(line => line.id === 2).result.content[0].text).toContain('"snippet": "needle"');
+    expect(lines.find(line => line.id === 3).result).toEqual({ isError: true,
+      content: [{ type: "text", text: "search_tickets refused (400): Use a longer, more specific query" }] });
+    expect(await relay.exited).toBe(0);
     answer(broker, 7, "s1", "use main");
     expect((await finished("s1")).body.status).toBe("done");
   }), 40000);

@@ -2142,7 +2142,8 @@ export class Worker {
     this.desk.begin(ticket);
     try {
       bridge = new AskBridge({ stateDir: resolve(this.options.stateDir), session: randomBytes(8).toString("hex"), ...this.desk.callbacks,
-        searchTickets: args => this.operation("search_tickets", args, undefined, { once: true }) });
+        searchTickets: args => this.operation("search_tickets", args, undefined, { once: true,
+          refuse: (status, text) => status >= 400 && status < 500 ? new RequestError(status, brokerError(text)) : undefined }) });
       await bridge.listen();
       if (startedAt !== undefined) bridge.startJob({ ticketId: ticket, timeoutSeconds: this.options.timeout, startedAt });
       return { bridge, closed: false };
