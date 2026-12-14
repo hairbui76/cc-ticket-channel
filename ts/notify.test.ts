@@ -35,7 +35,7 @@ afterAll(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 beforeEach(async () => {
-  await sql`TRUNCATE ticket_questions, ticket_leases, tickets, events, messages, actor_sessions, actor_usage, usage_samples RESTART IDENTITY`;
+  await sql`TRUNCATE ticket_questions, ticket_leases, ticket_files, tickets, events, messages, actor_sessions, actor_usage, usage_samples RESTART IDENTITY`;
   broker = new Broker(sql, auth);
   sessions.clear();
 });

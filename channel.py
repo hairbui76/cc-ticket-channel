@@ -249,7 +249,10 @@ tool("assign_task", "coordinator", "Assign one ticket. Reuse its ID when retryin
                      "description": "Tickets created earlier (also earlier in the same execute batch) that must be done first (1..20 IDs). Until they are all done this ticket is blocked; a failed or cancelled one cancels it."},
       "goal": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$",
                "description": "The goal this ticket belongs to (1..64 of A-Z, a-z, 0-9, '.', '_', '-'), for example g28 or bds-gop: groups its progress and ETA on the dashboard."},
-      "size": {"enum": ["S", "M", "L"], "description": "The ticket's expected size for progress and ETA estimates: S, M or L (independent of tier, which picks the model)."}},
+      "size": {"enum": ["S", "M", "L"], "description": "The ticket's expected size for progress and ETA estimates: S, M or L (independent of tier, which picks the model)."},
+      "files": {"type": "array", "maxItems": 8, "uniqueItems": True,
+                "items": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+                "description": "IDs of up to 8 unbound files staged by the caller to attach as inputs to a new ticket."}},
      ["id", "worker", "body"])
 tool("ack_result", "coordinator", "Acknowledge the result after recording it in the coordinator session. This also releases its file lease.",
      {"id": ID}, ["id"])

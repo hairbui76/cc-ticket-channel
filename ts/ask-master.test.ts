@@ -169,6 +169,8 @@ describe("migration 13", () => {
         // Migration 18 (Goal 28) adds goal and size, NULL on old rows.
         expect([row.goal, row.size]).toEqual([null, null]);
         delete row.goal; delete row.size;
+        expect(row.creator).toBeNull();
+        delete row.creator;
       }
       // Migration 17 (Goal 18) seeds the agy tier rows; the claude and codex rows are unchanged.
       expect(after.model_tiers.filter((r: any) => r.kind === "agy").map((r: any) => `${r.tier} ${r.model} ${r.effort}`).sort())

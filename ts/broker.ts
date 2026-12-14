@@ -1,23 +1,26 @@
 import type { Server } from "bun";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
+import { dirname } from "node:path";
 import { parseArgs } from "node:util";
 import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision, provisionCi } from "./auth";
 import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, parseReleaseBody, pinAccessMcp, pinAccessV1,
-  sessionId, sessionKind, startWriteQueueMetrics, describeError } from "./core";
+  sessionId, sessionKind, startWriteQueueMetrics, describeError, ticketId } from "./core";
 import { Dashboard, clientAddress, forwardedClient, trustedProxies } from "./dashboard";
 import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
 import { handleMcp } from "./mcp";
 import { migrateSqlite } from "./migrate-sqlite";
-import { readUsage } from "./usage";
+import { readUsage, USAGE_MAX_BYTES } from "./usage";
 import { MODEL_CONFIG_MAX_BYTES, readModelConfig } from "./model-config";
-import { readTokens } from "./tokens";
+import { readTokens, TOKENS_MAX_BYTES } from "./tokens";
 import { errorBody } from "./leases";
 import { OAuthServer, PublicWriteGate, SCOPE, validPublicUrl } from "./oauth";
 import { Notifier, normalizeNotifySettings } from "./notify";
 import { TelegramService, type TelegramFileConfig, readTelegramConfig } from "./telegram";
+import { defaultFilesDir, MAX_FILE_BYTES, validateFileName } from "./ticket-files";
 import { WriteQueue } from "./write-queue";
 
 type RemoteOptions = {
+  filesDir?: string;
   publicUrl?: string; allowOrigins: string[]; coordinatorLabel?: string;
   /** --telegram-config, already read and checked. */
   telegramFile?: TelegramFileConfig | null;
@@ -40,7 +43,11 @@ const LONG_TEXT_BODY_MAX = 192 * 1024;
 // 200 price rows, each with a 100-character model and an optional long-context tier.
 const PRICE_BODY_MAX = 384 * 1024;
 
-function requestBodyLimit(method: string, path: string): number {
+const workerFilesPath = /^\/v1\/tickets\/([^/]+)\/files(?:\/([0-9]+))?$/;
+
+function requestBodyLimit(method: string, path: string): number | undefined {
+  // These route handlers read and limit their bodies after authentication.
+  if (method === "POST" && ["/api/files", "/v1/usage", "/v1/model-config", "/v1/tokens"].includes(path)) return;
   if (method === "PUT" && path === "/api/token-prices") return PRICE_BODY_MAX;
   if (method === "POST" && ["/mcp", "/api/messages", "/v1/tools/finish_task", "/v1/tools/reply",
     "/v1/tools/message_ticket"].includes(path)) {
@@ -49,12 +56,10 @@ function requestBodyLimit(method: string, path: string): number {
   return BODY_MAX;
 }
 
-/** The report readers enforce their own limits. Apply the other route limits to chunked bodies too. */
-async function limitedRequest(request: Request, path: string): Promise<Request> {
-  if (request.method === "POST" && ["/v1/usage", "/v1/model-config", "/v1/tokens"].includes(path)) return request;
-  const max = requestBodyLimit(request.method, path);
+/** Apply the route limit to chunked bodies too. */
+async function limitedRequest(request: Request, max: number, message = "Request body too large"): Promise<Request> {
   const declared = request.headers.get("content-length");
-  if (declared !== null && Number(declared) > max) throw new RequestError(413, "Request body too large");
+  if (declared !== null && Number(declared) > max) throw new RequestError(413, message);
   if (declared !== null || !request.body) return request;
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -66,7 +71,7 @@ async function limitedRequest(request: Request, path: string): Promise<Request> 
       size += value.byteLength;
       if (size > max) {
         await reader.cancel().catch(() => {});
-        throw new RequestError(413, "Request body too large");
+        throw new RequestError(413, message);
       }
       chunks.push(value);
     }
@@ -101,7 +106,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   const queue = new WriteQueue(sql, Number.isInteger(queueLimit) && queueLimit >= 1 && queueLimit < 1000 ? { limit: queueLimit } : {});
   const stopMetrics = startWriteQueueMetrics(queue);
   const broker = new Broker(sql, auth, undefined, {
-    queue,
+    queue, filesDir: remote.filesDir,
     ...(Number.isInteger(refreshWait) && refreshWait >= 100 && refreshWait <= 5000 ? { usageRefreshWaitMs: refreshWait } : {}),
     ...(Number.isInteger(tokensEvent) && tokensEvent >= 100 && tokensEvent <= 5000 ? { tokensEventMs: tokensEvent } : {}),
   });
@@ -181,12 +186,33 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     }
   }
 
+  async function workerFiles(request: Request, url: URL, ticket: string, fileId?: string): Promise<Response> {
+    const { actor } = await auth.identify(request.headers);
+    try { ticket = decodeURIComponent(ticket); }
+    catch { throw new RequestError(404, "Ticket not found"); }
+    if (!ticketId.test(ticket) || auth.roleOf(actor) !== "worker") throw new RequestError(404, "Ticket not found");
+    const headers = { "cache-control": "no-store" };
+    if (request.method === "GET") {
+      if (fileId !== undefined) {
+        const { blob, mime } = await broker.readFile(ticket, Number(fileId), actor);
+        return new Response(blob, { headers: { ...headers, "content-type": mime, "x-content-type-options": "nosniff" } });
+      }
+      if (url.searchParams.get("direction") !== "in") throw new RequestError(404, "Unknown endpoint");
+      return Response.json({ files: await broker.listFiles(ticket, actor) }, { headers });
+    }
+    await broker.checkFileUpload(actor, ticket);
+    const name = validateFileName(url.searchParams.get("name") ?? "");
+    const body = await limitedRequest(request, MAX_FILE_BYTES, "File exceeds 15 MB");
+    const file = await broker.uploadFile(actor, ticket, name, new Uint8Array(await body.arrayBuffer()));
+    return Response.json(file, { status: 201, headers });
+  }
+
   // HTTP requests being handled, so shutdown lets them answer before it closes the connections.
   let inFlight = 0;
   const app = Bun.serve<Watcher>({
     ...address,
-    // The model catalog is the largest supported body. Each route enforces its own limit.
-    maxRequestBodySize: MODEL_CONFIG_MAX_BYTES + 1024,
+    // The upload reader enforces the exact raw file limit; leave room to return its 413.
+    maxRequestBodySize: MAX_FILE_BYTES + 1024,
     async fetch(request, server): Promise<Response | undefined> {
       inFlight++;
       try { return await handle(request, server); }
@@ -208,7 +234,10 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       // The client's address, for the public writes' per-address limits. Resolved before the body
       // may be rebuilt (limitedRequest): a rebuilt request has no socket, so no peer address.
       const ip = forwardedClient(clientAddress(server, request), request.headers.get("x-forwarded-for"), trusted);
-      request = await limitedRequest(request, url.pathname);
+      const files = workerFilesPath.exec(url.pathname);
+      const workerUpload = request.method === "POST" && files !== null && files[2] === undefined;
+      const limit = workerUpload ? undefined : requestBodyLimit(request.method, url.pathname);
+      if (limit !== undefined) request = await limitedRequest(request, limit);
       if (oauth) {
         const handled = await oauth.handle(request, url, ip);
         if (handled) return handled;
@@ -243,6 +272,9 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         catch { throw new RequestError(400, "Invalid JSON"); }
         return Response.json(await broker.postCiRun(ci, body));
       }
+      if (files && (request.method === "GET" || workerUpload)) {
+        return await workerFiles(request, url, files[1], files[2]);
+      }
       const isSocket = request.method === "GET" && url.pathname === "/v1/events";
       const tool = request.method === "POST" && /^\/v1\/tools\/([a-z_]+)$/.exec(url.pathname);
       // Usage reports share /v1's auth, session header and pin rules, but are no tool.
@@ -256,6 +288,10 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       const credentials = auth.identify(request.headers);
       const identity = credentials instanceof Promise ? await credentials : credentials;
       const session = v1Session(request.headers);
+      // Reject oversized reports before pinning: a rejected report must not claim the actor's session.
+      if (usage) request = await limitedRequest(request, USAGE_MAX_BYTES, "Usage report too large");
+      if (modelConfig) request = await limitedRequest(request, MODEL_CONFIG_MAX_BYTES, "Model config report too large");
+      if (tokens) request = await limitedRequest(request, TOKENS_MAX_BYTES, "Token report too large");
       if (release) return Response.json(await broker.releaseSession(identity.actor, session, parseReleaseBody(await request.text())));
       const client = clientKind(request.headers.get("x-ticket-client"));
       // Only a read tool whose body parses may be admitted by the cold pin check (the body is read
@@ -352,7 +388,7 @@ const [command, ...args] = Bun.argv.slice(2);
 if (command === "rename-actor") process.exit(await (await import("./rename-actor")).main(args));
 const { values } = parseArgs({ args, options: {
   keys: { type: "string" }, worker: { type: "string", multiple: true }, id: { type: "string" },
-  "oauth-config": { type: "string" }, "database-url-file": { type: "string" }, db: { type: "string" },
+  "files-dir": { type: "string" }, "oauth-config": { type: "string" }, "database-url-file": { type: "string" }, db: { type: "string" },
   host: { type: "string", default: "127.0.0.1" }, port: { type: "string", default: "8765" },
   socket: { type: "string" }, help: { type: "boolean" },
   "public-url": { type: "string" }, "mcp-allow-origin": { type: "string", multiple: true },
@@ -363,7 +399,7 @@ if (values.help || !command || command === "help" || command === "--help") {
   console.log("Usage:\n"
     + "  ticket-broker-ts init|add-worker --keys PATH [--worker ID] [--coordinator ID]\n"
     + "  ticket-broker-ts add-ci --keys PATH [--id ci] [--coordinator ID]   (a CI runner's token: it may only post CI runs)\n"
-    + "  ticket-broker-ts serve --keys PATH [--database-url-file PATH] [--host HOST] [--port PORT] [--socket PATH]\n"
+    + "  ticket-broker-ts serve --keys PATH [--database-url-file PATH] [--files-dir PATH] [--host HOST] [--port PORT] [--socket PATH]\n"
     + "                   [--oauth-config PATH] [--public-url URL] [--mcp-allow-origin ORIGIN]\n"
     + "                   [--coordinator ID] [--coordinator-label NAME] [--telegram-config PATH]\n"
     + "                   [--trusted-proxy IP ...]\n"
@@ -375,6 +411,7 @@ if (values.help || !command || command === "help" || command === "--help") {
     + "actor ID; <keys>/<ID>.token must exist and every other actor is a worker. --coordinator-label (or\n"
     + "TICKET_COORDINATOR_LABEL, default the coordinator ID) is the name the dashboard and the /mcp\n"
     + "instructions show for it. init creates <keys>/<coordinator>.token; add-worker requires it.\n"
+    + "--files-dir defaults to ticket-files under the data directory.\n"
     + "Telegram notifications are set up on the dashboard (Settings > Notifications), or read-only from\n"
     + "--telegram-config (or TICKET_TELEGRAM_CONFIG): a mode-600 JSON file {\"bot_token\": \"...\",\n"
     + "\"chat_ids\": [123], \"settings\": {...}} whose token, chats and settings the dashboard cannot change.\n"
@@ -391,6 +428,7 @@ if (values.help || !command || command === "help" || command === "--help") {
 } else if (command === "serve") {
   if (values.db) throw new Error("--db was removed from serve; use --database-url-file (see migrate-sqlite)");
   const url = databaseUrl(values["database-url-file"]);
+  const dataDir = dirname(values["database-url-file"] ?? values.keys ?? "./keys");
   const auth = new Auth(values.keys, values["oauth-config"], coordinatorId(values.coordinator ?? process.env.TICKET_COORDINATOR));
   const port = Number(values.port);
   if (!/^\d+$/.test(values.port) || port < 0 || port > 65535) throw new Error("Invalid port");
@@ -407,7 +445,8 @@ if (values.help || !command || command === "help" || command === "--help") {
   const telegramPath = values["telegram-config"] ?? (process.env.TICKET_TELEGRAM_CONFIG?.trim() || undefined);
   const telegramFile = telegramPath ? readTelegramConfig(telegramPath) : null;
   await serve(auth, url, values.socket ? { unix: values.socket } : { hostname: values.host, port },
-    { publicUrl, allowOrigins, coordinatorLabel: label, telegramFile, trustedProxies: trustedProxies(values["trusted-proxy"] ?? []) });
+    { filesDir: values["files-dir"] ?? defaultFilesDir(dataDir),
+      publicUrl, allowOrigins, coordinatorLabel: label, telegramFile, trustedProxies: trustedProxies(values["trusted-proxy"] ?? []) });
 } else if (command === "migrate-sqlite") {
   if (!values.db) throw new Error("Specify --db OLD.sqlite3");
   const summary = await migrateSqlite(values.db, databaseUrl(values["database-url-file"]));

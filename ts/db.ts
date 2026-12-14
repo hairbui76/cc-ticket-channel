@@ -442,6 +442,27 @@ ALTER TABLE tickets ADD CONSTRAINT tickets_goal_check CHECK (goal ~ '^[A-Za-z0-9
 ALTER TABLE tickets ADD CONSTRAINT tickets_size_check CHECK (size IN ('S','M','L')) NOT VALID;
 `,
   },
+  {
+    version: 19,
+    sql: `
+ALTER TABLE tickets ADD COLUMN creator text;
+CREATE TABLE ticket_files (
+  id         bigserial PRIMARY KEY,
+  ticket_id  text REFERENCES tickets(id) ON DELETE CASCADE,
+  direction  text NOT NULL CHECK (direction IN ('in','out')),
+  name       text NOT NULL,
+  mime       text NOT NULL,
+  bytes      integer NOT NULL,
+  sha256     text NOT NULL,
+  staged_by  text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX ticket_files_ticket_direction_name ON ticket_files(ticket_id, direction, name)
+  WHERE ticket_id IS NOT NULL;
+CREATE INDEX ticket_files_ticket_id ON ticket_files(ticket_id);
+CREATE INDEX ticket_files_sha256 ON ticket_files(sha256);
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */

@@ -2,6 +2,8 @@
 // watcher presence and the one-session-per-actor pin. Every state change runs in one transaction
 // that also writes its events row; WebSocket and SSE pushes happen only after the commit.
 import { AsyncLocalStorage } from "node:async_hooks";
+import { readdir } from "node:fs/promises";
+import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { Auth, Identity, RequestError, isObject, storableText } from "./auth";
 import { CodeEngine } from "./code-mode";
@@ -24,6 +26,7 @@ import {
   type Db, type Event, type Message, type Sql, type Status, type Ticket,
   TICKET_COLUMNS, eventRow, iso, messageRow, storedGoal, ticketRow,
 } from "./db";
+import { defaultFilesDir, FileStore, MAX_FILES, MAX_TICKET_BYTES, validateFileName } from "./ticket-files";
 import { WriteQueue, WriteQueueFull, WriteQueueTimeout, type WriteQueueStats, sqlState } from "./write-queue";
 import {
   ANSWER_BODY_MAX, ASK_MASTER, type AnswerEvent, type CloseReason, MASTER_UNAVAILABLE, type MasterState, QUESTIONS,
@@ -221,6 +224,7 @@ export function usageSummary(usage: Usage | null, now = Date.now()) {
 type Push =
   | { type: "ticket"; delivery: Delivery }
   | { type: "event"; event: Event }
+  | { type: "ticket_file"; ticket_id: string; file: { id: number; name: string; mime: string; bytes: number } }
   | { type: "message"; message: Message }
   | { type: "stop"; worker: string; ticket_id: string; message_id: number | null }
   | { type: "presence"; actor: string }
@@ -237,7 +241,7 @@ type Push =
  * ask_master and question_delivered need it.
  */
 export type Ctx = { db: Db; pooled: boolean; out: Push[]; capabilities?: ReadonlySet<string>; session?: string };
-export type StreamKind = "event" | "message" | "presence" | "usage" | "tokens";
+export type StreamKind = "ticket_file" | "event" | "message" | "presence" | "usage" | "tokens";
 export type StreamListener = (kind: StreamKind, data: unknown) => void;
 /** The SSE "tokens" event: the actors and tickets with new token events since the last one. */
 export type TokensStreamEvent = { actors: string[]; tickets: string[] };
@@ -679,6 +683,20 @@ export function startWriteQueueMetrics(queue: WriteQueue, log: (line: string) =>
   return () => clearInterval(timer);
 }
 
+const MAX_ASSIGN_FILES = 8;
+const STAGED_FILE_AGE_MS = 24 * 60 * 60 * 1000;
+const STAGED_FILE_SWEEP_MS = 60 * 60 * 1000;
+
+function assignmentFileIds(value: unknown): number[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_ASSIGN_FILES
+      || !Array.from(value).every(id => Number.isSafeInteger(id) && id > 0)
+      || new Set(value).size !== value.length) {
+    throw new RequestError(400, "Expected up to 8 distinct positive integer file IDs");
+  }
+  return value;
+}
+
 export class Broker {
   readonly connected = new Map<string, ServerWebSocket<Watcher> | null>();
   private presence = new Map<string, Presence>();
@@ -700,6 +718,10 @@ export class Broker {
   private mcpExpiry = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly mcpActiveMs: number;
   private readonly mcpTouchMs: number;
+  private readonly filesDir: string;
+  private readonly fileStore: FileStore;
+  private stagedFileTimer?: ReturnType<typeof setInterval>;
+  private stagedFileSweep?: Promise<void>;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   /** The heartbeat in flight: a tick while it runs is skipped, so beats never pile up under a DB stall. */
   private heartbeatRunning?: Promise<number>;
@@ -763,7 +785,10 @@ export class Broker {
   constructor(readonly sql: Sql, readonly auth: Auth, private engine = new CodeEngine(),
               options: { auditWindowMs?: number; mcpActiveMs?: number; mcpTouchMs?: number;
                          usageRefreshWaitMs?: number; usageRefreshEveryMs?: number; tokensEventMs?: number;
-                         heartbeatTimeoutMs?: number; queue?: WriteQueue; pinTouchMs?: number; criticalRetryMs?: number } = {}) {
+                         heartbeatTimeoutMs?: number; queue?: WriteQueue; pinTouchMs?: number; criticalRetryMs?: number;
+                         filesDir?: string } = {}) {
+    this.filesDir = options.filesDir ?? defaultFilesDir(".");
+    this.fileStore = new FileStore(this.filesDir);
     this.queue = options.queue ?? new WriteQueue(sql);
     this.pinTouchMs = options.pinTouchMs ?? PIN_TOUCH_MS;
     this.criticalRetryMs = options.criticalRetryMs ?? CRITICAL_RETRY_MS;
@@ -780,6 +805,127 @@ export class Broker {
   }
 
   get workers() { return [...this.auth.actors].filter(id => id !== this.auth.coordinator).sort(); }
+
+  async stageFile(actor: string, name: string, bytes: Uint8Array) {
+    validateFileName(name);
+    return this.queue.run("stage_file", actor, async db => {
+      // Publish the blob and its reference under the same queue as reclamation.
+      const file = await this.fileStore.put(bytes);
+      const [row] = await db`INSERT INTO ticket_files(direction, name, mime, bytes, sha256, staged_by)
+        VALUES ('in', ${name}, ${file.mime}, ${file.bytes}, ${file.sha256}, ${actor}) RETURNING id`;
+      return { id: Number(row.id), name, mime: file.mime, bytes: file.bytes, sha256: file.sha256 };
+    });
+  }
+
+  private async bindFiles(db: Db, actor: string, ticket: string, ids: number[]) {
+    const files = await db<{ name: string; bytes: number }[]>`SELECT name, bytes FROM ticket_files
+      WHERE id = ANY(${ids}::bigint[]) AND ticket_id IS NULL AND staged_by = ${actor} AND direction = 'in'
+      FOR UPDATE`;
+    if (files.length !== ids.length) throw new RequestError(400, "Invalid staged file ID");
+    if (new Set(files.map(file => file.name)).size !== files.length) {
+      throw new RequestError(400, "Duplicate input file name");
+    }
+    if (files.length > MAX_FILES || files.reduce((total, file) => total + Number(file.bytes), 0) > MAX_TICKET_BYTES) {
+      throw new RequestError(413, "Ticket input files exceed the limit");
+    }
+    await db`UPDATE ticket_files SET ticket_id = ${ticket} WHERE id = ANY(${ids}::bigint[])`;
+  }
+
+  async checkFileUpload(actor: string, ticket: string, db?: Db) {
+    const connection = db ?? this.sql;
+    const [row] = await connection`SELECT status FROM tickets WHERE id = ${ticket} AND worker = ${actor}
+      ${db ? connection`FOR NO KEY UPDATE` : connection``}`;
+    if (!row) throw missing();
+    if (row.status !== "running") throw new RequestError(409, `ticket ${ticket} is ${row.status}, not running`);
+  }
+
+  async uploadFile(actor: string, ticket: string, name: string, bytes: Uint8Array) {
+    validateFileName(name);
+    return this.queue.run("upload_ticket_file", actor, async (db, job) => {
+      // Serialize with finish, reassignment and other uploads before checking the current rows.
+      await this.checkFileUpload(actor, ticket, db);
+      const files = await db<{ id: string; name: string; bytes: number; sha256: string }[]>
+        `SELECT id, name, bytes, sha256 FROM ticket_files WHERE ticket_id = ${ticket} AND direction = 'out'`;
+      const previous = files.find(file => file.name === name);
+      const count = files.length + (previous ? 0 : 1);
+      const totalBytes = files.reduce((total, file) => total + file.bytes, bytes.byteLength) - (previous?.bytes ?? 0);
+      if (count > MAX_FILES || totalBytes > MAX_TICKET_BYTES) {
+        throw new RequestError(413, "Ticket output files exceed the limit");
+      }
+
+      const { sha256, mime, bytes: size } = await this.fileStore.put(bytes);
+      if (previous) await db`DELETE FROM ticket_files WHERE id = ${previous.id}`;
+      const [row] = await db`INSERT INTO ticket_files(ticket_id, direction, name, mime, bytes, sha256)
+        VALUES (${ticket}, 'out', ${name}, ${mime}, ${size}, ${sha256}) RETURNING id`;
+      const file = { id: Number(row.id), name, mime, bytes: size };
+      job.afterCommit(() => this.chainFlush([{ type: "ticket_file", ticket_id: ticket, file }]));
+      if (previous && previous.sha256 !== sha256) {
+        job.afterCommit(() => this.queue.run("reclaim_output_blob", actor, tx =>
+          this.fileStore.removeIfUnreferenced(previous.sha256, tx)));
+      }
+      return file;
+    });
+  }
+
+  async listFiles(ticket: string, worker?: string) {
+    const rows = await this.sql<{
+      id: string | null; direction: "in" | "out"; name: string; mime: string; bytes: number;
+      sha256: string; created_at: Date;
+    }[]>`SELECT f.id, f.direction, f.name, f.mime, f.bytes, f.sha256, f.created_at
+      FROM tickets t LEFT JOIN ticket_files f ON f.ticket_id = t.id AND (${worker === undefined} OR f.direction = 'in')
+      WHERE t.id = ${ticket} AND (${worker ?? null}::text IS NULL OR t.worker = ${worker ?? null}) ORDER BY f.id`;
+    if (!rows.length) throw new RequestError(404, "Ticket not found");
+    return rows.flatMap(row => row.id === null ? [] : [{
+      id: Number(row.id), direction: row.direction, name: row.name, mime: row.mime,
+      bytes: row.bytes, sha256: row.sha256, created_at: iso(row.created_at),
+    }]);
+  }
+
+  async readFile(ticket: string, fileId: number, worker?: string) {
+    if (!Number.isSafeInteger(fileId) || fileId < 1) throw new RequestError(404, "File not found");
+    const [row] = await this.sql<{ mime: string; sha256: string }[]>`SELECT f.mime, f.sha256
+      FROM ticket_files f JOIN tickets t ON t.id = f.ticket_id
+      WHERE t.id = ${ticket} AND f.id = ${fileId} AND (${worker ?? null}::text IS NULL OR t.worker = ${worker ?? null})`;
+    if (!row) throw new RequestError(404, "File not found");
+    // Read before sending headers so a concurrent replacement can only yield these bytes or a 404.
+    try {
+      const blob = await Bun.file(this.fileStore.path(row.sha256)).arrayBuffer();
+      return { blob, mime: row.mime };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new RequestError(404, "File not found");
+      throw error;
+    }
+  }
+
+  async sweepStagedFiles(now = Date.now()) {
+    const cutoff = new Date(now - STAGED_FILE_AGE_MS);
+    await this.queue.run("expire_staged_files", "broker", db =>
+      db`DELETE FROM ticket_files WHERE ticket_id IS NULL AND created_at <= ${cutoff}`);
+
+    // A previous process may have stopped after committing a deletion. The disk scan can find
+    // those blobs even when their reference rows are gone.
+    const shards = await readdir(this.filesDir, { withFileTypes: true }).catch(error => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    for (const shard of shards) {
+      if (this.stopping) return;
+      if (!shard.isDirectory() || !/^[0-9a-f]{2}$/.test(shard.name)) continue;
+      const entries = await readdir(join(this.filesDir, shard.name), { withFileTypes: true });
+      const hashes = entries.filter(entry => entry.isFile() && entry.name.startsWith(shard.name)
+        && /^[0-9a-f]{64}$/.test(entry.name)).map(entry => entry.name);
+      if (!hashes.length) continue;
+      const referenced = await this.sql<{ sha256: string }[]>
+        `SELECT DISTINCT sha256 FROM ticket_files WHERE sha256 = ANY(${hashes}::text[])`;
+      const live = new Set(referenced.map(row => row.sha256));
+      for (const hash of hashes) {
+        if (this.stopping) return;
+        if (live.has(hash)) continue;
+        // A queued upload may have published the hash since the scan. Recheck in the write queue.
+        await this.queue.run("reclaim_file_blob", "broker", db => this.fileStore.removeIfUnreferenced(hash, db));
+      }
+    }
+  }
 
   // ---------- transactions and post-commit fan-out ----------
 
@@ -870,7 +1016,8 @@ export class Broker {
   async quiesce(timeoutMs: number): Promise<boolean> {
     this.stopping = true;
     const deadline = performance.now() + timeoutMs;
-    const busy = () => [...this.replays, ...this.flushing, ...this.presenceChains.values()];
+    const busy = () => [...this.replays, ...this.flushing, ...this.presenceChains.values(),
+      ...(this.stagedFileSweep ? [this.stagedFileSweep] : [])];
     for (let running = busy(); running.length; running = busy()) {
       const left = deadline - performance.now();
       if (left <= 0) break;
@@ -944,6 +1091,8 @@ export class Broker {
               try { hook(); } catch { /* a cache hook never stops the fan-out */ }
             }
           }
+        } else if (push.type === "ticket_file") {
+          this.stream("ticket_file", push);
         } else if (push.type === "message") {
           const watcher = this.connected.get(push.message.peer);
           let recording: Promise<void> | undefined;
@@ -1230,6 +1379,7 @@ export class Broker {
       const body = requiredText(args, "body", 8000);
       if (args.force !== undefined && typeof args.force !== "boolean") throw new RequestError(400, "force must be a boolean");
       const paths = parsePaths(args.paths);
+      const files = assignmentFileIds(args.files);
       // Model tiers (ts/ticket-model.ts): the tier and an explicit model and effort, part of the assignment.
       const request = parseTicketRequest(args);
       // Goal 28: the ticket's goal and expected size (progress and ETA), part of the assignment.
@@ -1301,6 +1451,7 @@ export class Broker {
       let leaseForced: Conflict[] | null = null;
       if (leases) leaseForced = await this.checkLease(db, id, worker, paths, args.force === true, dependsOn ?? [], existing !== undefined);
       if (existing) {
+        if (files.length) throw new RequestError(400, "Files require a new ticket");
         // A retry keeps the lease, or refreshes its paths when they are sent again (audited when forced).
         if (!leases) return existing;
         await writeLease(db, id, worker, paths!);
@@ -1320,11 +1471,13 @@ export class Broker {
             || !await this.sameDependencies(db, id, dependsOn)) {
           throw new RequestError(409, "ID already belongs to a different assignment");
         }
+        if (files.length) throw new RequestError(400, "Files require a new ticket");
         if (!leases) return row;
         await writeLease(db, id, worker, paths!);
         if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
         return (await this.lookup(db, id))!;
       }
+      if (files.length) await this.bindFiles(db, by, id, files);
       if (dependsOn !== null) {
         await db`INSERT INTO ticket_dependencies(ticket_id, depends_on) SELECT ${id}, unnest(${dependsOn}::text[])`;
       }
@@ -2505,10 +2658,19 @@ export class Broker {
       this.heartbeat().catch(error => console.error(`Ticket broker heartbeat failed: ${describeError(error)}`));
     }, intervalMs);
     this.heartbeatTimer.unref?.();
+    this.stagedFileTimer = setInterval(() => {
+      if (this.stagedFileSweep) return;
+      this.stagedFileSweep = this.sweepStagedFiles()
+        .catch(error => console.error(`Ticket broker staged file sweep failed: ${describeError(error)}`))
+        .finally(() => { this.stagedFileSweep = undefined; });
+    }, STAGED_FILE_SWEEP_MS);
+    this.stagedFileTimer.unref?.();
   }
 
   stopHeartbeat() {
     clearInterval(this.heartbeatTimer);
+    clearInterval(this.stagedFileTimer);
+    this.stagedFileTimer = undefined;
     this.heartbeatTimer = undefined;
   }
 

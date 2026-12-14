@@ -94,8 +94,9 @@ describe("migration 14", () => {
       const after = await db`SELECT * FROM tickets ORDER BY id`;
       for (const [i, row] of after.entries()) {
         // Migration 18 (Goal 28) adds goal and size, NULL on old rows as well.
-        const { continue_of, agent_session, continued, continue_note, goal, size, ...rest } = row;
+        const { continue_of, agent_session, continued, continue_note, goal, size, creator, ...rest } = row;
         expect([continue_of, agent_session, continued, continue_note, goal, size]).toEqual([null, null, null, null, null, null]);
+        expect(creator).toBeNull();
         expect(rest).toEqual({ ...before[i] });
       }
       // Idempotent: a second start applies nothing and changes nothing.

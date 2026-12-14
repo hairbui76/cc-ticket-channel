@@ -58,6 +58,7 @@ import { CONTAINMENT_USAGE, type ContainmentSwitch, containmentEnabled, containm
   describeContainment, EXIT_SANDBOX_UNAVAILABLE, preflightContainment } from "./session-pidns";
 import { basename } from "node:path";
 import { sanitizeResultText } from "./result-text";
+import { TicketFilesSync } from "./ticket-files-sync";
 
 type Json = Record<string, unknown>;
 
@@ -1246,7 +1247,7 @@ export class GeminiSession {
    * (timedOut after `timeoutMs`: cancelled, or the child killed when the cancel did not end it
    * within cancelGrace). Rejects with AcpError for an error answer and AcpExited when the child died.
    */
-  async prompt(text: string, timeoutMs: number, sessionId?: string, onAccepted?: () => void): Promise<PromptOutcome> {
+  async prompt(text: string, timeoutMs: number, sessionId?: string, onAccepted?: () => void, onTimeout?: () => void): Promise<PromptOutcome> {
     const conn = this.conn;
     const sid = sessionId ?? this.sessionId;
     if (!conn?.alive || !sid) throw new AcpExited(`${this.label} is not running (${this.lastError})`);
@@ -1279,7 +1280,10 @@ export class GeminiSession {
     this.activeCancel = cancel;
     try {
       const request = conn.request<Json>("session/prompt", { sessionId: sid, prompt: [{ type: "text", text }] });
-      timeoutTimer = setTimeout(() => cancel(this.options.cancelGrace, true), timeoutMs);
+      timeoutTimer = setTimeout(() => {
+        onTimeout?.();
+        cancel(this.options.cancelGrace, true);
+      }, timeoutMs);
       const result = await Promise.race([
         // The agent's own answer means it took the prompt; an error answer does not, nor does "cancelled" without
         // any update for the prompt (an update already called accepted).
@@ -1473,7 +1477,7 @@ type ChatSource = "operator" | "coordinator";
 type Queued = { kind: ChatSource; text: string } | { kind: "answer"; text: string; sent: (ok: boolean) => void };
 /** A ticket session's ask_master bridge (Goal 12); its questions and answers are the worker's AskDesk's. */
 type Ask = { bridge: AskBridge; closed: boolean };
-type Job = { id: string; stop: boolean; stopping: boolean; started: boolean; sessionId?: string; chats: Queued[]; ended?: SessionEnd;
+type Job = { files?: TicketFilesSync; id: string; stop: boolean; stopping: boolean; started: boolean; sessionId?: string; chats: Queued[]; ended?: SessionEnd;
   deadline: number; lastReport?: string; ask?: Ask; continued?: "resumed" | "fresh"; continueNote?: string;
   /** The model ID the ticket's run selected (Goal 18), for its token records; modelNote: why it did not. */
   ticketModel?: string; modelNote?: string };
@@ -1544,6 +1548,22 @@ export class Worker {
       "X-Ticket-Client": CLIENT, "X-Ticket-Session": SESSION_ID };
   }
 
+  private async brokerRequest(path: string, init: RequestInit & { signal: AbortSignal; headers?: Record<string, string> }) {
+    const response = await fetch(new URL(path, this.options.broker), {
+      ...init, headers: { ...this.headers(this.options.key), ...init.headers }, redirect: "error", unix: this.options.socket,
+    });
+    return response;
+  }
+
+  private ticketFiles(id: string) {
+    return new TicketFilesSync({ ticketId: id, root: this.options.cwd,
+      toolCopyRoots: this.options.profile.name === "agy" ? [join(homedir(), ".gemini", "antigravity-cli", "brain")] : undefined, client: {
+      request: (path, { body, signal }) => this.brokerRequest(path, {
+        method: body ? "POST" : "GET", body, signal: AbortSignal.any([signal, this.signal]),
+      }),
+    } });
+  }
+
   /**
    * A broker tool call, retried on network and server errors. mode.once: one attempt (5 s); mode.refuse: the op's own
    * error for a refusal (its status and body), thrown as is and never retried (ask_master: askRefusal).
@@ -1558,9 +1578,9 @@ export class Worker {
       opSignal.throwIfAborted();
       if (this.ended) throw new RequestError(409, `Session ended (${this.ended}); not calling the broker`);
       try {
-        const response = await fetch(new URL("v1/tools/" + tool, this.options.broker), {
-          method: "POST", headers: { ...this.headers(this.options.key), "content-type": "application/json" },
-          body: JSON.stringify(payload), redirect: "error", unix: this.options.socket,
+        const response = await this.brokerRequest("v1/tools/" + tool, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
           signal: AbortSignal.any([opSignal, AbortSignal.timeout(mode.once ? 5000 : 15000)]),
         });
         if (!response.ok) {
@@ -1879,7 +1899,7 @@ export class Worker {
     const model = job.ticketModel ?? tokenModel(this.session.currentModel, this.session.currentEffort);
     let outcome: PromptOutcome;
     try {
-      outcome = await this.session.prompt(text, remaining, sessionId, onAccepted);
+      outcome = await this.session.prompt(text, remaining, sessionId, onAccepted, () => job.files?.stop());
     } catch (error) {
       if (error instanceof AcpExited) {
         return { status: "failed", result: `${error.message} while ticket ${job.id} ran. ${this.label} is restarted${this.options.reuseSession ? " and the session resumed when it can be" : ""}; inspect the workspace before retrying.` };
@@ -1962,8 +1982,17 @@ export class Worker {
         current = job;
         if (this.idleChatRun) await this.idleChatRun;
         let result: Result | undefined;
-        if (job.stopping || this.stopping) {
-          // Shutdown arrived while waiting for an idle chat prompt to finish.
+        let body = claim.body;
+        if (!job.stop && !job.stopping && !job.ended) {
+          const files = job.files = this.ticketFiles(id);
+          try { body = await files.prompt(body); }
+          catch (error) {
+            files.stop();
+            if (!job.stop && !job.stopping) result = { status: "failed", result: `Could not prepare ticket files: ${(error as Error).message}` };
+          }
+        }
+        if (result || job.stopping || this.stopping) {
+          // File preparation failed, or shutdown arrived before the prompt.
         } else if (!await this.session.whenReady(this.options.rpcTimeout)) {
           if (!job.stopping && !this.stopping) {
             result = { status: "failed", result: `${this.label} is not ready (${this.session.lastError}). The ticket was not started.` };
@@ -2025,7 +2054,8 @@ export class Worker {
             // A continued session gets new relay credentials during load, but replay is outside its new turn.
             if (cont && Date.now() < job.deadline) job.ask?.bridge.startJob({ ticketId: id, timeoutSeconds: this.options.timeout, startedAt });
             report(`Running ticket ${id} in ${this.label} session ${ticketSessionId}`);
-            result = await this.runPrompt(job, ticketSessionId, ticketPrompt(id, claim.body, cont, resumed), id);
+            job.files?.start();
+            result = await this.runPrompt(job, ticketSessionId, ticketPrompt(id, body, cont, resumed), id);
             // Control messages and master's late answers that came during the prompt: the next prompts of the
             // same session, while it can take them. The ticket's result is the last prompt's.
             while (result.usable && job.chats.length && !job.stop && !job.stopping && !job.ended && Date.now() < job.deadline) {
@@ -2051,6 +2081,7 @@ export class Worker {
           releaseTicketModel();
           releaseTicketModel = undefined;
         }
+        await job.files?.finish();
         this.job = undefined;
         const undelivered = job.chats.splice(0);
         // Late answers that could not be sent any more are attached (AskDesk reports them).
@@ -2092,6 +2123,8 @@ export class Worker {
         report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);
       } finally {
         clearTimeout(askTimer);
+        current?.files?.stop();
+        await current?.files?.finish();
         if (restoreTicketModel) await restoreTicketModel();
         if (releaseTicketModel) {
           this.sharedTicketModel = undefined;
@@ -2291,6 +2324,7 @@ export class Worker {
     }
     if (job.stop) return;
     job.stop = true;
+    job.files?.stop();
     job.ask?.bridge.endJob();
     if (job.started) this.session.cancelPrompt();
   }
@@ -2450,6 +2484,7 @@ export class Worker {
     if (job) {
       job.ended = kind;
       job.stop = true;
+      job.files?.stop();
       job.ask?.bridge.endJob();
       if (job.started && this.session.running) this.session.cancelPrompt(Math.min(SHUTDOWN_GRACE_MS, this.options.cancelGrace));
     }
@@ -2477,6 +2512,7 @@ export class Worker {
       const graceMs = Math.min(SHUTDOWN_GRACE_MS, this.options.cancelGrace);
       if (this.job) {
         this.job.stopping = true;
+        this.job.files?.stop();
         this.job.ask?.bridge.endJob();
       }
       if (this.session.running) this.session.cancelPrompt(graceMs);

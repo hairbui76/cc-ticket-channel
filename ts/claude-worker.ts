@@ -62,6 +62,7 @@ import { DEFAULT_QUOTA_TTL_MINUTES } from "./gemini-usage";
 import { ProcTree } from "./proc-tree";
 import { type Billing, TokenQueue } from "./token-queue";
 import { sanitizeResultText } from "./result-text";
+import { TicketFilesSync } from "./ticket-files-sync";
 
 export type Options = {
   actor: string;
@@ -168,7 +169,7 @@ type Ask = {
   ticket: string;
   closed: boolean;
 };
-type Job = { id: string; process?: ClaudeSession; stop: boolean; timedOut: boolean; ended?: SessionEnd; ask?: Ask;
+type Job = { files?: TicketFilesSync; id: string; process?: ClaudeSession; stop: boolean; timedOut: boolean; ended?: SessionEnd; ask?: Ask;
   /** A due warning waits for a pending resume or its fallback. */
   resuming?: boolean;
   warningDue?: boolean;
@@ -498,6 +499,21 @@ export class Worker {
       "X-Ticket-Client": CLIENT, "X-Ticket-Session": SESSION_ID, "X-Ticket-Capabilities": CAPABILITIES };
   }
 
+  private async brokerRequest(path: string, init: RequestInit & { signal: AbortSignal; headers?: Record<string, string> }) {
+    const response = await fetch(new URL(path, this.options.broker), {
+      ...init, headers: { ...this.headers(), ...init.headers }, redirect: "error", unix: this.options.socket,
+    });
+    return response;
+  }
+
+  private ticketFiles(id: string) {
+    return new TicketFilesSync({ ticketId: id, root: this.options.cwd, client: {
+      request: (path, { body, signal }) => this.brokerRequest(path, {
+        method: body ? "POST" : "GET", body, signal: AbortSignal.any([signal, this.signal]),
+      }),
+    } });
+  }
+
   /**
    * A broker tool call, retried on network and server errors until the worker is told to quit. refuse: the op's own
    * error for a refusal (its status and body), thrown as is and never retried (ask_master: askRefusal).
@@ -509,9 +525,9 @@ export class Worker {
       if (this.ended) throw new RequestError(409, `Session ended (${this.ended}); not calling the broker`);
       if (this.signal.aborted) throw new Error("worker exiting");
       try {
-        const response = await fetch(new URL("v1/tools/" + tool, this.options.broker), {
-          method: "POST", headers: { ...this.headers(), "content-type": "application/json" },
-          body: JSON.stringify(payload), redirect: "error", unix: this.options.socket,
+        const response = await this.brokerRequest("v1/tools/" + tool, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
           signal: AbortSignal.any([this.signal, AbortSignal.timeout(once ? 5000 : 15000)]),
         });
         if (!response.ok) {
@@ -885,10 +901,22 @@ export class Worker {
     }
     if (cont) report(`Ticket ${id} continues ticket ${cont.of}: ${cont.session !== null ? `resuming session ${cont.session}` : "fresh session"}`);
     const sessionId = randomUUID();
-    job.ask = await this.openAsk(id, sessionId, startedAt);
+    const files = job.files = this.ticketFiles(id);
+    try { body = await files.prompt(body); }
+    catch (error) {
+      files.stop();
+      if (!job.stop) {
+        await files.finish();
+        this.job = undefined;
+        await this.finish(id, "failed", `Could not prepare ticket files: ${(error as Error).message}`);
+        return;
+      }
+    }
+    if (!job.stop) job.ask = await this.openAsk(id, sessionId, startedAt);
     if (job.stop) {
       // Stopped (or the worker's session ended) while the ask bridge was set up: no session was started.
       await this.closeAsk(job);
+      await files.finish();
       this.job = undefined;
       if (job.ended) report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
       else if (this.stopping) await this.finish(id, "failed", STOPPED, undefined, cont && { how: "fresh", note: "Stopped before any session started." });
@@ -900,6 +928,7 @@ export class Worker {
     }
     const sandboxFailed = async (error: unknown, after?: Continued) => {
       await this.closeAsk(job);
+      await files.finish();
       this.job = undefined;
       const reason = error instanceof Error ? error.message : "error";
       report(`Ticket ${id}: cannot start the sandboxed session: ${reason}`);
@@ -929,9 +958,11 @@ export class Worker {
       onInit: () => { if (!job.stop && !job.timedOut) this.recordSession(id, resume, true); },
     }) : undefined;
     job.resuming = resumed !== undefined;
+    files.start();
     process.send(cont === undefined ? body : resume !== undefined ? resumedPrompt(id, cont, body) : freshContinuePrompt(cont, body));
     const timer = setTimeout(() => {
       job.timedOut = true;
+      files.stop();
       job.ask?.bridge.endJob();
       void job.process?.stop(this.options.grace);
     }, this.options.timeout * 1000);
@@ -997,6 +1028,7 @@ export class Worker {
       await process.drainResults();
     }
     clearTimeout(process.idleTimer);
+    await files.finish();
     this.job = undefined;
     const interruptionResults = () => failedResume ? [...failedResume.results, ...process.results] : process.results;
     // Goal 19: once the ticket's final success result is in, later results (the warning's turn, cancellation) never count.
@@ -1068,6 +1100,11 @@ export class Worker {
         if (this.signal.aborted) break;
         report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);
       } finally {
+        if (this.job?.id === id && this.job.files) {
+          this.job.files.stop();
+          await this.job.files.finish();
+          this.job = undefined;
+        }
         this.pending.delete(id);
       }
     }
@@ -1238,6 +1275,7 @@ export class Worker {
     if (job?.id !== ticket) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to stop.`, ticket);
     if (job.stop) return;
     job.stop = true;
+    job.files?.stop();
     job.ask?.bridge.endJob();
     report(`Stopping ticket ${ticket}`);
     await job.process?.stop(this.options.grace);
@@ -1359,6 +1397,7 @@ export class Worker {
     if (this.job) {
       this.job.ended = kind;
       this.job.stop = true;
+      this.job.files?.stop();
       this.job.ask?.bridge.endJob();
       void this.job.process?.stop(this.options.grace);
     }
@@ -1386,6 +1425,7 @@ export class Worker {
     this.queue.length = 0;
     if (this.job) {
       this.job.stop = true;
+      this.job.files?.stop();
       this.job.ask?.bridge.endJob();
       void this.job.process?.stop(this.options.grace);
     }

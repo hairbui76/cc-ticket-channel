@@ -1,0 +1,372 @@
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { appendFile, chmod, link, mkdir, mkdtemp, readFile, readdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cleanupToolCopies, TicketFilesSync, type BrokerClient } from "./ticket-files-sync";
+
+const cleanup: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const step of cleanup.splice(0).reverse()) await step();
+});
+
+async function scratch(parent = tmpdir()) {
+  const root = await mkdtemp(join(parent, "ticket-files-"));
+  cleanup.push(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+
+test("private-copy cleanup deletes only recent images inside real roots", async () => {
+  const parent = await scratch();
+  const root = join(parent, "images");
+  const outside = join(parent, "images-other");
+  const nested = join(root, "nested");
+  await mkdir(nested, { recursive: true });
+  await mkdir(join(outside, "nested"), { recursive: true });
+  const png = Buffer.from("89504e470d0a1a0a", "hex");
+  const files = {
+    png: join(root, "no-extension"),
+    jpeg: join(nested, "jpeg-with-wrong-extension.png"),
+    webp: join(nested, "webp"),
+    old: join(root, "old"),
+    state: join(root, "session.png"),
+    outside: join(outside, "nested", "outside.png"),
+  };
+  const since = 2000;
+  for (const [path, contents, timestamp] of [
+    [files.png, png, since],
+    [files.jpeg, Buffer.from("ffd8ff", "hex"), since + 1],
+    [files.webp, Buffer.from("RIFF0000WEBP"), since + 1],
+    [files.old, png, since - 1],
+    [files.state, '{"state":1}', since + 1],
+    [files.outside, png, since + 1],
+  ] as const) {
+    await writeFile(path, contents);
+    await utimes(path, timestamp, timestamp);
+  }
+  const dirLink = join(root, "dir-link");
+  const fileLink = join(root, "file-link");
+  const rootLink = join(parent, "root-link");
+  await symlink(outside, dirLink);
+  await symlink(files.outside, fileLink);
+  await symlink(outside, rootLink);
+
+  expect(await cleanupToolCopies([root, rootLink, join(rootLink, "nested")], since * 1000)).toBe(3);
+  expect(await readdir(nested)).toEqual([]);
+  expect((await readdir(root)).sort()).toEqual(["dir-link", "file-link", "nested", "old", "session.png"]);
+  expect(await readFile(files.old)).toEqual(png);
+  expect(await readFile(files.state, "utf8")).toBe('{"state":1}');
+  expect(await readFile(files.outside)).toEqual(png);
+});
+
+function fakeBroker(inputs: { id: number; name: string }[] = []) {
+  const requests: string[] = [];
+  const uploads: { name: string; content: string }[] = [];
+  let running = true;
+  const client: BrokerClient = { async request(path, { body }) {
+    requests.push(path);
+    if (path.endsWith("?direction=in")) return Response.json({ files: inputs });
+    if (body === undefined) return new Response('{"staged":true}');
+    if (!running) return new Response(null, { status: 409 });
+    const name = new URL(path, "http://broker/").searchParams.get("name")!;
+    uploads.push({ name, content: new TextDecoder().decode(body) });
+    return new Response(null, { status: 201 });
+  } };
+  return { client, requests, uploads, stop: () => { running = false; } };
+}
+
+/** Drive the real poll callback with virtual elapsed time, awaiting each scan's filesystem I/O. */
+function pollClock() {
+  let poll: () => unknown;
+  let interval: number;
+  let time = 0;
+  let next = 0;
+  const nativeInterval = globalThis.setInterval;
+  const timer = spyOn(globalThis, "setInterval").mockImplementation(((callback: () => unknown, ms: number) => {
+    poll = callback;
+    interval = ms;
+    next = time + interval;
+    return nativeInterval(() => {}, 2_147_483_647);
+  }) as typeof setInterval);
+  cleanup.push(() => timer.mockRestore());
+  return async (ms: number) => {
+    time += ms;
+    while (next <= time) {
+      next += interval;
+      await poll();
+    }
+  };
+}
+
+test("polls a two-chunk output and replaces a same-length rewrite", async () => {
+  const root = await scratch();
+  const broker = fakeBroker();
+  const sync = new TicketFilesSync({ ticketId: "chunks", root, client: broker.client });
+  const { outDir } = await sync.prepare();
+  const advance = pollClock();
+  cleanup.push(() => sync.finish());
+  sync.start();
+  const file = join(outDir, "image.png");
+  await writeFile(file, "first-");
+  await advance(1500);
+  expect(broker.uploads).toEqual([]);
+  await appendFile(file, "chunk");
+  await advance(500);
+  expect(broker.uploads).toEqual([]);
+  await advance(1000);
+  expect(broker.uploads).toEqual([{ name: "image.png", content: "first-chunk" }]);
+  await writeFile(file, "other-chunk");
+  // Force a distinct timestamp even on filesystems with coarse times.
+  await utimes(file, 1000, 1000);
+  await advance(1000);
+  expect(broker.uploads).toHaveLength(1);
+  await advance(2000);
+  expect(broker.uploads).toEqual([
+    { name: "image.png", content: "first-chunk" }, { name: "image.png", content: "other-chunk" },
+  ]);
+  expect(await sync.finish()).toEqual({ uploaded: ["image.png"] });
+  expect(broker.uploads).toHaveLength(2);
+});
+
+test("a terminal 409 preserves earlier uploads and prevents further sends, including at finish", async () => {
+  const root = await scratch();
+  const broker = fakeBroker();
+  const sync = new TicketFilesSync({ ticketId: "stopped", root, client: broker.client });
+  const { outDir } = await sync.prepare();
+  const advance = pollClock();
+  cleanup.push(() => sync.finish());
+  sync.start();
+  await writeFile(join(outDir, "accepted.json"), "{}");
+  await advance(2000);
+  broker.stop();
+  await Promise.all([writeFile(join(outDir, "later.json"), "{}"), writeFile(join(outDir, "manifest.json"), "{}")]);
+  await advance(2000);
+  await advance(2000);
+  expect(await sync.finish()).toEqual({ uploaded: ["accepted.json"] });
+  expect(broker.requests.filter(path => path.includes("?name="))).toEqual([
+    "v1/tickets/stopped/files?name=accepted.json",
+    expect.stringMatching(/^v1\/tickets\/stopped\/files\?name=(later|manifest)\.json$/),
+  ]);
+  expect(broker.uploads).toEqual([{ name: "accepted.json", content: "{}" }]);
+  expect(existsSync(join(root, ".ticket-files", "stopped"))).toBe(false);
+});
+
+test("skips traversal names and refuses links from the output directory", async () => {
+  const root = await scratch();
+  const broker = fakeBroker([
+    { id: 1, name: "../../escape.json" }, { id: 2, name: ".private.json" },
+    { id: 3, name: join(root, "absolute.json") }, { id: 4, name: "reference.json" },
+  ]);
+  const sync = new TicketFilesSync({ ticketId: "paths", root, client: broker.client });
+  cleanup.push(() => sync.finish());
+  const { inDir, outDir, inputs } = await sync.prepare();
+  expect(inputs).toEqual(["reference.json"]);
+  expect(await readFile(join(inDir, "reference.json"), "utf8")).toBe('{"staged":true}');
+  expect(broker.requests).toEqual(["v1/tickets/paths/files?direction=in", "v1/tickets/paths/files/4"]);
+  expect(existsSync(join(root, ".ticket-files", "escape.json"))).toBe(false);
+  const outside = join(root, "outside.json");
+  await writeFile(outside, '{"outside":true}');
+  await symlink(outside, join(outDir, "symlink.json"));
+  await link(outside, join(outDir, "hardlink.json"));
+  await writeFile(join(outDir, ".hidden.json"), "{}");
+  await writeFile(join(outDir, "bad name.json"), "{}");
+  await writeFile(join(outDir, "manifest.json"), "{}");
+  expect(await sync.finish()).toEqual({ uploaded: ["manifest.json"] });
+  expect(broker.uploads).toEqual([{ name: "manifest.json", content: "{}" }]);
+  expect(await readFile(outside, "utf8")).toBe('{"outside":true}');
+});
+
+test("refuses a symlink in place of the ticket files parent", async () => {
+  const root = await scratch();
+  const outside = await scratch();
+  await symlink(outside, join(root, ".ticket-files"));
+  const sync = new TicketFilesSync({ ticketId: "paths", root, client: fakeBroker().client });
+  await expect(sync.prepare()).rejects.toThrow();
+  await sync.finish();
+  expect(existsSync(join(outside, "paths"))).toBe(false);
+});
+
+test("the output marker creates ignored scratch space in a Git checkout", async () => {
+  const root = await scratch();
+  expect(Bun.spawnSync(["git", "init", "-q", root]).exitCode).toBe(0);
+  const sync = new TicketFilesSync({ ticketId: "marker", root, client: fakeBroker().client });
+  cleanup.push(() => sync.finish());
+  const plain = "Example: FILES: out";
+  expect(await sync.prompt(plain)).toBe(plain);
+  expect(existsSync(join(root, ".ticket-files"))).toBe(false);
+  const body = "Create a manifest.\r\nFILES: out\r\n";
+  expect(await sync.prompt(body)).toContain(JSON.stringify(join(root, ".ticket-files", "marker", "out")));
+  const { outDir } = await sync.prepare();
+  const name = ".ticket-files/marker/out/manifest.json";
+  await writeFile(join(outDir, "manifest.json"), "{}");
+  const ignored = Bun.spawnSync(["git", "-C", root, "check-ignore", "-v", name]);
+  expect(ignored.exitCode).toBe(0);
+  expect(ignored.stdout.toString()).toMatch(/info\/exclude:\d+:\.ticket-files\/\t\.ticket-files\/marker\/out\/manifest\.json/);
+});
+
+const project = join(import.meta.dir, "..");
+const fixtureRoot = join(project, ".test-sandbox");
+const staged = '{"reference":true}';
+const manifest = '{"reference":true,"generated":true}';
+
+const engines = [
+  { name: "Codex", worker: "codex", fixture: "codex", args: (agent: string, state: string) =>
+    ["--codex", agent, "--thread-file", join(state, "thread")] },
+  { name: "Gemini", worker: "gemini", fixture: "acp", args: (agent: string, state: string) =>
+    ["--profile", "gemini", "--gemini", agent, "--state-dir", state, "--session-file", join(state, "session")] },
+  { name: "agy", worker: "gemini", fixture: "acp", args: (agent: string, state: string) =>
+    ["--profile", "agy", "--gemini", agent, "--state-dir", state, "--session-file", join(state, "session")] },
+  { name: "Claude", worker: "claude", fixture: "claude", args: (agent: string, state: string) =>
+    ["--claude", agent, "--state-dir", state, "--claude-home", join(state, "agent-home")] },
+];
+
+async function fileWritingAgent(dir: string, cwd: string, fixture: string, name: string) {
+  const script = join(dir, "agent.ts");
+  const agent = join(dir, name);
+  // Add one filesystem operation to the existing protocol fixtures. It runs in the same sandbox
+  // as the fixture, immediately before the fake engine replies to the normal ticket prompt.
+  await writeFile(script, `
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+import { readFileSync, writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
+const fixture = spawn(process.execPath, [${JSON.stringify(join(import.meta.dir, "testing", `fake-${fixture}.ts`))}, ...process.argv.slice(2)],
+  { stdio: ["pipe", "inherit", "inherit"], env: { ...process.env,
+    FAKE_CODEX_LOG: ${JSON.stringify(join(cwd, "codex.log"))},
+    FAKE_ACP_LOG: ${JSON.stringify(join(cwd, "acp.log"))},
+  } });
+fixture.once("exit", code => process.exit(code ?? 1));
+const cwd = ${JSON.stringify(cwd)};
+for await (const line of createInterface({ input: process.stdin })) {
+  const message = JSON.parse(line);
+  const text = message.params?.input?.[0]?.text ?? message.params?.prompt?.[0]?.text ?? message.message?.content;
+  if (typeof text === "string" && text.includes("quick-plain")) {
+    writeFileSync(cwd + "/plain-prompt.txt", text);
+  }
+  if (typeof text === "string" && text.includes("quick-files")) {
+    if (message.method === "turn/start") {
+      assert.equal(message.params.sandboxPolicy.type, "workspaceWrite");
+      assert(message.params.sandboxPolicy.writableRoots.includes(cwd));
+    }
+    assert(text.includes(cwd + "/.ticket-files/assets/in"));
+    assert(text.includes(cwd + "/.ticket-files/assets/out"));
+    const input = readFileSync(cwd + "/.ticket-files/assets/in/reference.json", "utf8");
+    assert.equal(input, ${JSON.stringify(staged)});
+    writeFileSync(cwd + "/.ticket-files/assets/out/final.png", Uint8Array.of(255, 216, 255, 217));
+    writeFileSync(cwd + "/.ticket-files/assets/out/manifest.json",
+      JSON.stringify({ ...JSON.parse(input), generated: true }));
+  }
+  fixture.stdin.write(line + "\\n");
+}
+fixture.stdin.end();
+`);
+  await writeFile(agent, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`);
+  await chmod(agent, 0o700);
+  return agent;
+}
+
+type Finish = { status: string; result: string; uploads: { name: string; bytes: string }[]; scratchExists: boolean };
+
+test.each(engines)("$name sends last files before the result and preserves the plain prompt", async engine => {
+  await mkdir(fixtureRoot, { recursive: true });
+  const dir = await scratch(fixtureRoot);
+  const cwd = join(dir, "work");
+  const home = join(dir, "home");
+  const state = join(dir, "state");
+  await Promise.all([mkdir(cwd), mkdir(home), mkdir(state), writeFile(join(dir, "token"), "fake-worker-token\n")]);
+  const codexCopies = join(home, ".codex", "generated_images");
+  const agyCopies = join(home, ".gemini", "antigravity-cli", "brain");
+  const codexCopy = join(codexCopies, "codex.png");
+  const agyCopy = join(agyCopies, "agy.png");
+  for (const [directory, copy] of [[codexCopies, codexCopy], [agyCopies, agyCopy]]) {
+    await mkdir(directory, { recursive: true });
+    await writeFile(copy, Buffer.from("ffd8ff", "hex"));
+    // Newer than either ticket's prepare time, without waiting for the filesystem clock.
+    await utimes(copy, 4_102_444_800, 4_102_444_800);
+  }
+  expect(Bun.spawnSync(["git", "init", "-q", cwd]).exitCode).toBe(0);
+  const agent = await fileWritingAgent(dir, cwd, engine.fixture, engine.name === "agy" ? "agy" : "agent");
+  const connected = Promise.withResolvers<{ send: (text: string) => unknown }>();
+  const ticket = { id: "plain", body: "quick-plain", running: false, finished: Promise.withResolvers<Finish>() };
+  const uploads: Finish["uploads"] = [];
+  const broker = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    websocket: { open: socket => { setImmediate(() => connected.resolve(socket)); }, message() {} },
+    async fetch(request, server) {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/events" && server.upgrade(request)) return;
+      if (url.pathname === "/v1/me") return Response.json({ actor: "B", role: "worker", coordinator: "A" });
+      if (url.pathname === "/v1/tools/claim_task") {
+        const { id } = await request.json();
+        if (id !== ticket.id || ticket.running) return Response.json({ claimed_now: false });
+        ticket.running = true;
+        return Response.json({ claimed_now: true, body: ticket.body });
+      }
+      if (url.pathname.startsWith("/v1/tickets/") && (request.headers.get("authorization") !== "Bearer fake-worker-token"
+          || request.headers.get("x-ticket-actor") !== "B" || !request.headers.has("x-ticket-session"))) {
+        return new Response(null, { status: 403 });
+      }
+      if (url.pathname === "/v1/tickets/plain/files") {
+        return engine.worker === "codex" ? new Response(null, { status: 404 }) : Response.json({ files: [] });
+      }
+      if (url.pathname === "/v1/tickets/assets/files") {
+        if (request.method === "GET" && url.searchParams.get("direction") === "in") {
+          return Response.json({ files: [{ id: 17, name: "reference.json" }] });
+        }
+        if (request.method !== "POST") return new Response(null, { status: 405 });
+        if (!ticket.running) return new Response(null, { status: 409 });
+        uploads.push({ name: url.searchParams.get("name")!, bytes: Buffer.from(await request.arrayBuffer()).toString("hex") });
+        return Response.json({ id: 18 }, { status: 201 });
+      }
+      if (request.method === "GET" && url.pathname === "/v1/tickets/assets/files/17") return new Response(staged);
+      if (url.pathname === "/v1/tools/finish_task") {
+        const { id, status, result } = await request.json();
+        if (id !== ticket.id) return new Response(null, { status: 409 });
+        ticket.running = false;
+        ticket.finished.resolve({ status, result, uploads: [...uploads], scratchExists: existsSync(join(cwd, ".ticket-files", id)) });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+  cleanup.push(() => broker.stop(true));
+  const worker = Bun.spawn([process.execPath, `ts/${engine.worker}-worker.ts`, "--actor", "B", "--cwd", cwd,
+    "--broker", broker.url.href, "--token-file", join(dir, "token"), "--timeout", "15", ...engine.args(agent, state)], {
+    cwd: project, stdout: "ignore", stderr: "pipe",
+    env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: join(home, "codex-home"), TICKET_FABLE_PROBE_SECONDS: "0" },
+  });
+  const stderr = new Response(worker.stderr).text();
+  cleanup.push(async () => { worker.kill(); await worker.exited; });
+  const failure = worker.exited.then(async code => { throw new Error(`Worker exited (${code}): ${await stderr}`); });
+  void failure.catch(() => {});
+  const socket = await Promise.race([connected.promise, failure]);
+  const assign = async () => {
+    socket.send(JSON.stringify({ kind: "assigned", id: ticket.id, worker: "B", status: "queued" }));
+    return Promise.race([ticket.finished.promise, failure]);
+  };
+  expect(await assign()).toMatchObject({ status: "done", uploads: [], scratchExists: false });
+  expect(existsSync(codexCopy)).toBe(true);
+  expect(existsSync(agyCopy)).toBe(true);
+  expect(existsSync(join(cwd, ".ticket-files"))).toBe(false);
+  const plainPrompt = await readFile(join(cwd, "plain-prompt.txt"), "utf8");
+  if (engine.worker === "gemini") {
+    // Pin the full legacy ACP preamble without copying the shared worker policies into the test.
+    expect(createHash("sha256").update(plainPrompt).digest("hex"))
+      .toBe("10cc237f91e27afe350bb063f223143454cc2b1941df4d2c6568a8ba5c08459f");
+  } else {
+    expect(plainPrompt).toBe(engine.worker === "codex" ? "Ticket plain\n\nquick-plain" : "quick-plain");
+  }
+  ticket.id = "assets";
+  ticket.body = "quick-files";
+  ticket.finished = Promise.withResolvers<Finish>();
+  const result = await assign();
+  expect(existsSync(codexCopy)).toBe(engine.name !== "Codex");
+  expect(existsSync(agyCopy)).toBe(engine.name !== "agy");
+  expect(result).toMatchObject({
+    status: "done", scratchExists: false,
+  });
+  expect(result.uploads.sort((left, right) => left.name.localeCompare(right.name))).toEqual([
+    { name: "final.png", bytes: "ffd8ffd9" },
+    { name: "manifest.json", bytes: Buffer.from(manifest).toString("hex") },
+  ]);
+}, 20_000);
