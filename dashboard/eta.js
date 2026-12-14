@@ -117,8 +117,9 @@ export function appGoalRow(h, group, now, selected, select, expanded, toggle) {
   const finished = group.goals.length - running;
   const listId = `app-goals-${group.app}`;
   const text = `${running} round${running === 1 ? "" : "s"} running${finished ? `, ${finished} finished` : ""}`;
-  const done = group.goals.reduce((sum, goal) => sum + goal.done, 0);
+  // The goals' own (size-weighted, cancelled-excluded) progress, weighted by their ticket counts.
   const total = group.goals.reduce((sum, goal) => sum + goal.total, 0);
+  const done = group.goals.reduce((sum, goal) => sum + goal.progress * goal.total, 0);
   return h("li", { class: running ? "goal-app" : "goal-app finished" },
     h("div", { class: "goal-row" },
       h("button", {

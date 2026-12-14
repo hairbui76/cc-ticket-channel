@@ -1143,7 +1143,7 @@ function renderDetail() {
 const FILE_IMAGE = new Set(["image/png", "image/jpeg", "image/webp"]);
 function fileSize(bytes) {
   if (bytes < 1000) return `${bytes} B`;
-  if (bytes < 1_000_000) return `${(bytes / 1000).toFixed(bytes < 10_000 ? 1 : 0)} kB`;
+  if (bytes < 999_500) return `${(bytes / 1000).toFixed(bytes < 10_000 ? 1 : 0)} kB`;
   return `${(bytes / 1_000_000).toFixed(1)} MB`;
 }
 
@@ -1155,7 +1155,7 @@ function filesSection(id, files) {
     const image = FILE_IMAGE.has(file.mime);
     return h("li", { class: image ? "ticket-file image" : "ticket-file", dataset: { direction: file.direction } },
       h("a", { href, target: "_blank", rel: "noopener", title: `${file.name} (${meta})` },
-        image ? h("img", { src: href, alt: file.name, loading: "lazy", decoding: "async" }) : null,
+        image ? h("img", { src: href, alt: "", loading: "lazy", decoding: "async" }) : null,
         h("span", { class: "ticket-file-name", text: file.name })),
       h("span", { class: "ticket-file-meta muted small", text: meta }));
   };
@@ -1163,9 +1163,12 @@ function filesSection(id, files) {
     h("ul", { class: "ticket-file-list" }, files.map(item)));
 }
 
-// A file a worker just uploaded: reload the shown ticket's detail so it appears.
+// A file a worker just uploaded: reload the shown ticket's detail so it appears (once per burst of uploads).
+const reloadDetailSoon = debounce(id => {
+  if (state.view === "tickets" && state.tickets.selected === id) loadDetail(id).catch(fail);
+}, 500);
 function onTicketFile(data) {
-  if (state.view === "tickets" && state.tickets.selected === data?.ticket_id) loadDetail(data.ticket_id).catch(fail);
+  if (state.view === "tickets" && state.tickets.selected === data?.ticket_id) reloadDetailSoon(data.ticket_id);
 }
 
 function retryId(id) {
