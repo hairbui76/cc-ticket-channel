@@ -75,7 +75,7 @@ test("operator stages and binds once, then downloads the exact bytes as the stor
   expect((await assign("reuse-file", { files: [id] })).status).toBe(400);
   expect((await assign("different-ticket")).status).toBe(200);
   expect((await api(`/api/tickets/different-ticket/files/${id}`)).status).toBe(404);
-  expect(await sql`SELECT id FROM tickets WHERE id='reuse-file'`).toEqual([]);
+  expect(await sql<{ id: string }[]>`SELECT id FROM tickets WHERE id='reuse-file'`).toEqual([]);
 });
 
 test("a different staging actor and duplicate names cannot leave a ticket or a partial bind", async () => {
@@ -84,8 +84,8 @@ test("a different staging actor and duplicate names cannot leave a ticket or a p
   expect((await assign("duplicate-name", { files: [own, other] })).status).toBe(400);
   await sql`UPDATE ticket_files SET staged_by='A' WHERE id=${other}`;
   expect((await assign("foreign-file", { files: [own, other] })).status).toBe(400);
-  expect(await sql`SELECT id FROM tickets WHERE id IN ('duplicate-name', 'foreign-file')`).toEqual([]);
-  expect(await sql`SELECT ticket_id FROM ticket_files WHERE id IN (${own}, ${other})`)
+  expect(await sql<{ id: string }[]>`SELECT id FROM tickets WHERE id IN ('duplicate-name', 'foreign-file')`).toEqual([]);
+  expect(await sql<{ ticket_id: string | null }[]>`SELECT ticket_id FROM ticket_files WHERE id IN (${own}, ${other})`)
     .toEqual([{ ticket_id: null }, { ticket_id: null }]);
 });
 
@@ -132,7 +132,7 @@ test("the sweep expires only old unbound rows and preserves blobs with live refe
 
   await broker.sweepStagedFiles(now);
 
-  const rows = await sql`SELECT id FROM ticket_files
+  const rows = await sql<{ id: string }[]>`SELECT id FROM ticket_files
     WHERE id IN (${shared.id}, ${orphan.id}, ${fresh.id}, ${bound.id}) ORDER BY id`;
   expect(rows.map(row => Number(row.id))).toEqual([fresh.id, bound.id]);
   const blob = (hash: string) => Bun.file(join(filesDir, hash.slice(0, 2), hash));

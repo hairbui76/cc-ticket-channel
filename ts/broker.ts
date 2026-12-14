@@ -397,6 +397,7 @@ if (values.help || !command || command === "help" || command === "--help") {
 } else if (command === "serve") {
   if (values.db) throw new Error("--db was removed from serve; use --database-url-file (see migrate-sqlite)");
   const url = databaseUrl(values["database-url-file"]);
+  const dataDir = dirname(values["database-url-file"] ?? values.keys ?? "./keys");
   const auth = new Auth(values.keys, values["oauth-config"], coordinatorId(values.coordinator ?? process.env.TICKET_COORDINATOR));
   const port = Number(values.port);
   if (!/^\d+$/.test(values.port) || port < 0 || port > 65535) throw new Error("Invalid port");
@@ -413,7 +414,7 @@ if (values.help || !command || command === "help" || command === "--help") {
   const telegramPath = values["telegram-config"] ?? (process.env.TICKET_TELEGRAM_CONFIG?.trim() || undefined);
   const telegramFile = telegramPath ? readTelegramConfig(telegramPath) : null;
   await serve(auth, url, values.socket ? { unix: values.socket } : { hostname: values.host, port },
-    { filesDir: values["files-dir"] ?? defaultFilesDir(dirname(values["database-url-file"] ?? values.keys)),
+    { filesDir: values["files-dir"] ?? defaultFilesDir(dataDir),
       publicUrl, allowOrigins, coordinatorLabel: label, telegramFile, trustedProxies: trustedProxies(values["trusted-proxy"] ?? []) });
 } else if (command === "migrate-sqlite") {
   if (!values.db) throw new Error("Specify --db OLD.sqlite3");

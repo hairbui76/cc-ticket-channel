@@ -813,7 +813,7 @@ export class Broker {
   }
 
   private async bindFiles(db: Db, actor: string, ticket: string, ids: number[]) {
-    const files = await db`SELECT name, bytes FROM ticket_files
+    const files = await db<{ name: string; bytes: number }[]>`SELECT name, bytes FROM ticket_files
       WHERE id = ANY(${ids}::bigint[]) AND ticket_id IS NULL AND staged_by = ${actor} AND direction = 'in'
       FOR UPDATE`;
     if (files.length !== ids.length) throw new RequestError(400, "Invalid staged file ID");
@@ -827,14 +827,17 @@ export class Broker {
   }
 
   async listFiles(ticket: string) {
-    const rows = await this.sql`SELECT f.id, f.direction, f.name, f.mime, f.bytes, f.sha256, f.created_at
+    const rows = await this.sql<{
+      id: string | null; direction: "in" | "out"; name: string; mime: string; bytes: number;
+      sha256: string; created_at: Date;
+    }[]>`SELECT f.id, f.direction, f.name, f.mime, f.bytes, f.sha256, f.created_at
       FROM tickets t LEFT JOIN ticket_files f ON f.ticket_id = t.id
       WHERE t.id = ${ticket} ORDER BY f.id`;
     if (!rows.length) throw new RequestError(404, "Ticket not found");
-    return rows.filter(row => row.id !== null).map(row => ({
+    return rows.flatMap(row => row.id === null ? [] : [{
       id: Number(row.id), direction: row.direction, name: row.name, mime: row.mime,
       bytes: row.bytes, sha256: row.sha256, created_at: iso(row.created_at),
-    }));
+    }]);
   }
 
   async readFile(ticket: string, fileId: number) {
@@ -849,10 +852,10 @@ export class Broker {
   async sweepStagedFiles(now = Date.now()) {
     const cutoff = new Date(now - STAGED_FILE_AGE_MS);
     const expired = await this.queue.run("expire_staged_files", "broker", db =>
-      db`DELETE FROM ticket_files WHERE ticket_id IS NULL AND created_at <= ${cutoff} RETURNING sha256`);
+      db<{ sha256: string }[]>`DELETE FROM ticket_files WHERE ticket_id IS NULL AND created_at <= ${cutoff} RETURNING sha256`);
     // Reclaim only after deletion commits. Recheck references inside the write queue because
     // another upload may have published the same hash while the cleanup job was waiting.
-    for (const hash of new Set(expired.map(row => row.sha256 as string))) {
+    for (const hash of new Set(expired.map(row => row.sha256))) {
       await this.queue.run("reclaim_staged_blob", "broker", db => this.fileStore.removeIfUnreferenced(hash, db));
     }
   }
