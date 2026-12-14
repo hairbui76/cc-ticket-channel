@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, type Db } from "./db";
-import { Broker, pinAccessMcp, pinAccessV1, searchSnippet } from "./core";
+import { Broker, pinAccessMcp, pinAccessV1, searchSnippet, type Ctx } from "./core";
 import { Auth, RequestError } from "./auth";
 import { toolsFor } from "./mcp";
 import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
@@ -127,6 +127,34 @@ describe("search_tickets", () => {
     expect((await tool("A", "execute", { code: `ticket.call("search_tickets", {query: "needle"})` })).status).toBe(200);
   });
 
+  test("Code Mode runs the next call after PostgreSQL cancels a search", async () => {
+    class CancellingSearchBroker extends Broker {
+      override operate(ctx: Ctx, actor: string, op: string, args: unknown) {
+        if (op !== "search_tickets") return super.operate(ctx, actor, op, args);
+        const db = new Proxy(ctx.db, { get(target, key, receiver) {
+          if (key !== "unsafe") return Reflect.get(target, key, receiver);
+          return async (text: string, params: unknown[]) => {
+            // Raise the same SQLSTATE as a statement timeout without waiting for one.
+            await target`SELECT pg_cancel_backend(pg_backend_pid())`;
+            return target.unsafe(text, params);
+          };
+        } });
+        return super.operate({ ...ctx, db }, actor, op, args);
+      }
+    }
+
+    const sql = connect(dbUrl, 1);
+    try {
+      const core = new CancellingSearchBroker(sql, new Auth(keys));
+      const code = `try { ticket.call("search_tickets", {query: "needle"}); } catch (e) {}
+        ticket.call("get_task", {id: "td4-plain"})`;
+      expect(await core.dispatch({ actor: "A" }, "execute", { code })).toMatchObject({ results: [
+        { operation: "search_tickets", error: { status: 400, message: "search_tickets took over 1.5 s; use a longer, more specific query" } },
+        { operation: "get_task", result: { id: "td4-plain" } },
+      ] });
+    } finally { await sql.close(); }
+  });
+
   test("search statement timeout follows the explicit database context and preserves lower limits", async () => {
     const sql = connect(dbUrl, 1);
     const core = new Broker(sql, new Auth(keys));
@@ -149,9 +177,9 @@ describe("search_tickets", () => {
         await tx`SET LOCAL statement_timeout = '7s'`;
         expect(await core.operate(ctx, "A", "search_tickets", query)).toMatchObject({ tickets: [{ id: "td4-plain" }] });
         expect((await tx`SELECT current_setting('statement_timeout') AS t`)[0].t).toBe("7s");
-        await tx`SET LOCAL statement_timeout = '1500ms'`;
+        await tx`SET LOCAL statement_timeout = '1s'`;
         expect(await core.operate(ctx, "A", "search_tickets", query)).toMatchObject({ tickets: [{ id: "td4-plain" }] });
-        expect((await tx`SELECT current_setting('statement_timeout') AS t`)[0].t).toBe("1500ms");
+        expect((await tx`SELECT current_setting('statement_timeout') AS t`)[0].t).toBe("1s");
 
         await tx`SET LOCAL statement_timeout = '7s'`;
         cancel = true;
@@ -173,7 +201,7 @@ describe("search_tickets", () => {
       expect(await core.operate({ db: pool, pooled: true, out: [] }, "A", "search_tickets", query))
         .toMatchObject({ tickets: [{ id: "td4-plain" }] });
       expect((await sql`SELECT current_setting('statement_timeout') AS t`)[0].t).toBe("0");
-      expect(seen).toEqual(["2s", "1500ms", "2s", "2s"]);
+      expect(seen).toEqual(["1500ms", "1s", "1500ms", "1500ms"]);
     } finally { await sql.close(); }
   });
 });

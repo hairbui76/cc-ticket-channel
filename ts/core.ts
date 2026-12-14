@@ -381,7 +381,8 @@ async function ciStatus(db: Db, args: Record<string, unknown>) {
 
 export const SEARCH_SNIPPET_MAX = 200;
 /** th-1: the statement timeout of the search query alone, and the most search_tickets calls one Code Mode batch may make. */
-export const SEARCH_TIMEOUT_MS = 2000;
+// Leave time for Code Mode to roll back the search and continue within its 2 s wall budget.
+export const SEARCH_TIMEOUT_MS = 1500;
 export const SEARCH_BATCH_MAX = 3;
 /** th-1: a worker searches only finished tickets; the coordinator every ticket. */
 export const SEARCH_FINISHED = ["done", "failed", "cancelled"] as const;
