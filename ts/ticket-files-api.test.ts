@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth, provision } from "./auth";
@@ -140,7 +140,16 @@ test("the sweep expires only old unbound rows and preserves blobs with live refe
   expect((await assign("sweep-bound", { files: [bound.id] })).status).toBe(200);
   await sql`UPDATE ticket_files SET created_at=${old} WHERE id IN (${shared.id}, ${orphan.id}, ${bound.id})`;
 
+  // A put that lost its process an hour ago left its temporary file; a current put's stays.
+  const shard = join(filesDir, shared.sha256.slice(0, 2));
+  const staleTemp = join(shard, `.${crypto.randomUUID()}.tmp`);
+  const liveTemp = join(shard, `.${crypto.randomUUID()}.tmp`);
+  writeFileSync(staleTemp, jpeg);
+  writeFileSync(liveTemp, jpeg);
+  utimesSync(staleTemp, old, old);
+
   await broker.sweepStagedFiles(now);
+  expect([existsSync(staleTemp), existsSync(liveTemp)]).toEqual([false, true]);
 
   const rows = await sql<{ id: string }[]>`SELECT id FROM ticket_files
     WHERE id IN (${shared.id}, ${orphan.id}, ${fresh.id}, ${bound.id}) ORDER BY id`;

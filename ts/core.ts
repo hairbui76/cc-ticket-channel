@@ -2,7 +2,7 @@
 // watcher presence and the one-session-per-actor pin. Every state change runs in one transaction
 // that also writes its events row; WebSocket and SSE pushes happen only after the commit.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { open, readdir, type FileHandle } from "node:fs/promises";
+import { open, readdir, stat, unlink, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { Auth, Identity, RequestError, appActor, isObject, storableText, type AppCredential } from "./auth";
@@ -686,6 +686,7 @@ export function startWriteQueueMetrics(queue: WriteQueue, log: (line: string) =>
 
 const MAX_ASSIGN_FILES = 8;
 const STAGED_FILE_AGE_MS = 24 * 60 * 60 * 1000;
+const TEMP_FILE_AGE_MS = 60 * 60 * 1000;
 const STAGED_FILE_SWEEP_MS = 60 * 60 * 1000;
 
 const FILE_STREAM_CHUNK = 256 * 1024;
@@ -946,6 +947,14 @@ export class Broker {
       if (this.stopping) return;
       if (!shard.isDirectory() || !/^[0-9a-f]{2}$/.test(shard.name)) continue;
       const entries = await readdir(join(this.filesDir, shard.name), { withFileTypes: true });
+      // FileStore.put renames its temporary file at once; one left an hour later lost its process.
+      for (const entry of entries) {
+        if (!entry.isFile() || !/^\.[0-9a-f-]{36}\.tmp$/.test(entry.name)) continue;
+        const path = join(this.filesDir, shard.name, entry.name);
+        try {
+          if (now - (await stat(path)).mtimeMs > TEMP_FILE_AGE_MS) await unlink(path);
+        } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      }
       const hashes = entries.filter(entry => entry.isFile() && entry.name.startsWith(shard.name)
         && /^[0-9a-f]{64}$/.test(entry.name)).map(entry => entry.name);
       if (!hashes.length) continue;
