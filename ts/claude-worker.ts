@@ -289,9 +289,10 @@ export const askSessionName = (sessionId: string) => sessionId.replace(/-/g, "")
  * broker token, no TICKET_* setting of the worker.
  */
 export function askMcpConfig(options: Pick<Options, "bun" | "relay" | "sandbox">, bridge: { socketPath: string; nonce: string }): string {
-  // TICKET_ASK_CI=1: the relay also lists ci_status (Goal 21 #20), answered by this worker with its own token.
+  // TICKET_ASK_CI=1 / TICKET_ASK_SEARCH=1: the relay also lists ci_status (Goal 21 #20) and search_tickets (td-4),
+  // answered by this worker with its own token.
   const env = { TICKET_ASK_SOCKET: options.sandbox.enabled ? askSocketInside() : bridge.socketPath, TICKET_ASK_NONCE: bridge.nonce,
-    TICKET_ASK_CI: "1" };
+    TICKET_ASK_CI: "1", TICKET_ASK_SEARCH: "1" };
   return JSON.stringify({ mcpServers: { ticket: { type: "stdio", command: options.bun, args: [options.relay], env, timeout: RELAY_TIMEOUT_MS } } });
 }
 
@@ -1089,7 +1090,8 @@ export class Worker {
     this.desk.begin(ticket);
     try {
       bridge = new AskBridge({ stateDir: resolve(this.options.stateDir), session: askSessionName(sessionId), ...this.desk.callbacks,
-        ciStatus: args => this.operation("ci_status", args, true) });
+        ciStatus: args => this.operation("ci_status", args, true),
+        searchTickets: args => this.operation("search_tickets", args, true) });
       await bridge.listen();
       bridge.startJob({ ticketId: ticket, timeoutSeconds: this.options.timeout, startedAt });
       return { bridge, ticket, closed: false };

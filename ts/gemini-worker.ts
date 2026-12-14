@@ -127,11 +127,12 @@ export type McpServer = { name: string; command: string; args: string[]; env: { 
 
 /**
  * session/new's mcpServers for a ticket session: the ask-relay as "ticket", run by the worker's bun, with the
- * bridge's host socket path and nonce and nothing else (no broker token, no other TICKET_* setting).
+ * bridge's host socket path and nonce, and TICKET_ASK_SEARCH=1 (search_tickets, td-4); no broker token.
  */
 export function askMcpServers(options: Pick<Options, "bun" | "relay">, bridge: { socketPath: string; nonce: string }): McpServer[] {
   return [{ name: "ticket", command: options.bun, args: [options.relay],
-    env: [{ name: "TICKET_ASK_SOCKET", value: bridge.socketPath }, { name: "TICKET_ASK_NONCE", value: bridge.nonce }] }];
+    env: [{ name: "TICKET_ASK_SOCKET", value: bridge.socketPath }, { name: "TICKET_ASK_NONCE", value: bridge.nonce },
+      { name: "TICKET_ASK_SEARCH", value: "1" }] }];
 }
 const SHUTDOWN_GRACE_MS = 5000;
 /** The least time a ticket's model selection request gets; with less left it is skipped. */
@@ -2140,7 +2141,8 @@ export class Worker {
     let bridge: AskBridge | undefined;
     this.desk.begin(ticket);
     try {
-      bridge = new AskBridge({ stateDir: resolve(this.options.stateDir), session: randomBytes(8).toString("hex"), ...this.desk.callbacks });
+      bridge = new AskBridge({ stateDir: resolve(this.options.stateDir), session: randomBytes(8).toString("hex"), ...this.desk.callbacks,
+        searchTickets: args => this.operation("search_tickets", args, undefined, { once: true }) });
       await bridge.listen();
       if (startedAt !== undefined) bridge.startJob({ ticketId: ticket, timeoutSeconds: this.options.timeout, startedAt });
       return { bridge, closed: false };

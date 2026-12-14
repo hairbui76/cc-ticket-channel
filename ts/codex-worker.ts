@@ -29,8 +29,8 @@ import { parseArgs } from "node:util";
 import WebSocket from "ws";
 import { accountLabel, codexAccount } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
-import { AskBridge, AskCore, AskDesk, type AskDeskOptions, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askRefusal, toolRequest } from "./ask-bridge";
-import { TOOLS } from "./ask-relay";
+import { AskBridge, AskCore, AskDesk, type AskDeskOptions, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askRefusal, type SearchTicketsCall, toolRequest } from "./ask-bridge";
+import { SEARCH_TICKETS_TOOL, TOOLS } from "./ask-relay";
 import { AppServerExited, CodexSession, ContinuationActiveTurn, modelConfigText, ticketRunSelection, type McpServerConfig, type ModelCatalog, type ModelOption,
   type ModelSelection, type Outcome, type SessionTools, type SubagentModel } from "./codex-app-server";
 import { parseSandbox, SANDBOX_USAGE, sandboxOptions, type SandboxConfig } from "./codex-sandbox";
@@ -157,7 +157,7 @@ class AskHub {
   private job?: { ticketId: string; timeoutSeconds: number; startedAt: number; bridge?: AskBridge };
   readonly desk: AskDesk;
   /** Set by the worker: ask_master (no retry; a refusal is AskRefused), question_delivered and the late answer's steer. */
-  link?: Pick<AskDeskOptions, "askMaster" | "delivered" | "inject">;
+  link?: Pick<AskDeskOptions, "askMaster" | "delivered" | "inject"> & { searchTickets: SearchTicketsCall };
 
   constructor(private options: Pick<Options, "threadFile" | "bun" | "relay">) {
     const linked = () => {
@@ -166,13 +166,21 @@ class AskHub {
     };
     this.desk = new AskDesk({ log: report, askMaster: payload => linked().askMaster(payload),
       delivered: payload => linked().delivered(payload), inject: (ticket, text, signal) => linked().inject(ticket, text, signal) });
-    this.core = new AskCore(this.desk.callbacks);
+    this.core = new AskCore(this.search);
+  }
+
+  /** The desk's ask and check, and search_tickets (td-4) through the worker's link (its own token). */
+  private get search() {
+    return { ...this.desk.callbacks, searchTickets: (args: { query: string; limit?: number }) => {
+      if (!this.link) throw new Error("no ticket is running in this session");
+      return this.link.searchTickets(args);
+    } };
   }
 
   /** The App Server's tools: the relay's ask_master and check_answer, answered in process. */
   get tools(): SessionTools {
     return {
-      specs: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+      specs: [...TOOLS, SEARCH_TICKETS_TOOL].map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
       call: async (tool, args, { ticketId }) => {
         if (ticketId === null) return { success: false, text: "no ticket is running in this session" };
         if (ticketId !== this.job?.ticketId) return { success: false, text: "stale turn" };
@@ -187,14 +195,14 @@ class AskHub {
 
   /** The MCP fallback: an AskBridge socket under the thread file's directory, and the relay that reaches it. */
   private async openBridge() {
-    const bridge = new AskBridge({ ...this.desk.callbacks,
+    const bridge = new AskBridge({ ...this.search,
       stateDir: resolve(dirname(this.options.threadFile)), session: randomUUID().replace(/-/g, "").slice(0, 16) });
     await bridge.listen();
     return bridge;
   }
 
   private relayConfig(bridge: AskBridge): McpServerConfig {
-    return { command: this.options.bun, args: [this.options.relay], env: bridge.env(), tool_timeout_sec: RELAY_TIMEOUT_SECONDS };
+    return { command: this.options.bun, args: [this.options.relay], env: { ...bridge.env(), TICKET_ASK_SEARCH: "1" }, tool_timeout_sec: RELAY_TIMEOUT_SECONDS };
   }
 
   private async fallback(): Promise<McpServerConfig> {
@@ -432,7 +440,8 @@ class Worker {
   constructor(private options: Options, private session: CodexSession, external: AbortSignal,
               private coordinator: string | undefined, private ask?: AskHub) {
     if (ask) ask.link = { askMaster: payload => this.operation("ask_master", payload, true, askRefusal),
-      delivered: payload => this.operation("question_delivered", payload), inject: (ticket, text) => this.lateAnswer(ticket, text) };
+      delivered: payload => this.operation("question_delivered", payload), inject: (ticket, text) => this.lateAnswer(ticket, text),
+      searchTickets: args => this.operation("search_tickets", args, true) };
     this.tokens = new TokenQueue({
       broker: options.broker, socket: options.socket, billing: codexTokenBilling(), log: report,
       state: { path: options.threadFile, actor: options.actor, account: options.account },

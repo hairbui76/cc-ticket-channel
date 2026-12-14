@@ -90,7 +90,7 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
     const finished = await broker.call("finish_task");
     expect(finished.body.result).toBe("Tool said: Answer from master (question 7):\nUse Postgres");
     expect(requests("initialize")[0].params.capabilities).toEqual({ experimentalApi: true });
-    expect(requests("thread/start")[0].params.dynamicTools.map((tool: any) => tool.name)).toEqual(["ask_master", "check_answer"]);
+    expect(requests("thread/start")[0].params.dynamicTools.map((tool: any) => tool.name)).toEqual(["ask_master", "check_answer", "search_tickets"]);
     expect(toolResponses(requests)).toEqual([{ success: true,
       contentItems: [{ type: "inputText", text: "Answer from master (question 7):\nUse Postgres" }] }]);
     expect(readFileSync(log, "utf8")).not.toContain("test-token-B");
@@ -356,7 +356,8 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
     expect(started).toHaveLength(2);
     const server = started[1].params.config.mcp_servers.ticket;
     expect(server).toEqual({ command: process.execPath, args: [join(root, "ts", "ask-relay.ts")],
-      env: { TICKET_ASK_SOCKET: expect.stringMatching(/\/state\/ask\/[0-9a-f]{16}\/s$/), TICKET_ASK_NONCE: expect.stringMatching(/^[0-9a-f]{32}$/) },
+      env: { TICKET_ASK_SOCKET: expect.stringMatching(/\/state\/ask\/[0-9a-f]{16}\/s$/), TICKET_ASK_NONCE: expect.stringMatching(/^[0-9a-f]{32}$/),
+        TICKET_ASK_SEARCH: "1" },
       tool_timeout_sec: 960 });
     expect(started[1].params.dynamicTools).toBeUndefined();
     expect(readFileSync(log, "utf8")).not.toContain("test-token-B");
@@ -382,6 +383,20 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
     relay.kill();
     await relay.exited;
     expect(JSON.parse(text).result.content).toEqual([{ type: "text", text: "Answer from master (question 7):\nUse Postgres" }]);
+    // td-4b, wire: search_tickets through the same relay reaches the broker with the WORKER's token and {query, limit} only.
+    const ask = broker.handler;
+    broker.handler = async (tool, body) => tool === "search_tickets" ? { json: { tickets: [{ id: "old-1", snippet: "needle" }] } } : ask!(tool, body);
+    const search = Bun.spawn([server.command, ...server.args], { env: { PATH: process.env.PATH ?? "", ...server.env },
+      stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+    cleanup.push(() => search.kill());
+    search.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) + "\n"
+      + JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "search_tickets", arguments: { query: "needle", limit: 3 } } }) + "\n");
+    search.stdin.end();
+    const lines = (await new Response(search.stdout).text()).trim().split("\n").map(line => JSON.parse(line));
+    const searched = await broker.call("search_tickets");
+    expect([searched.body, searched.headers.authorization]).toEqual([{ query: "needle", limit: 3 }, "Bearer test-token-B"]);
+    expect(lines.find(line => line.id === 1).result.tools.map((tool: any) => tool.name)).toContain("search_tickets");
+    expect(lines.find(line => line.id === 2).result.content[0].text).toContain('"snippet": "needle"');
     broker.message("B", "finish now");
     await broker.call("finish_task");
     worker.kill("SIGTERM");

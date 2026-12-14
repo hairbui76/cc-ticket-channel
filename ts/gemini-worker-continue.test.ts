@@ -274,7 +274,8 @@ describe("continue_of (Goal 15): the worker side", () => {
       const loads = requests("session/load");
       expect(loads).toHaveLength(1);
       expect(loads[0].params).toEqual({ sessionId: session, cwd: work, mcpServers: [{ name: "ticket", command: process.execPath, args: [relayScript], env: [
-        { name: "TICKET_ASK_SOCKET", value: expect.stringMatching(/\/ask\/[0-9a-f]{16}\/s$/) }, { name: "TICKET_ASK_NONCE", value: expect.stringMatching(/^[0-9a-f]{32}$/) }] }] });
+        { name: "TICKET_ASK_SOCKET", value: expect.stringMatching(/\/ask\/[0-9a-f]{16}\/s$/) }, { name: "TICKET_ASK_NONCE", value: expect.stringMatching(/^[0-9a-f]{32}$/) },
+        { name: "TICKET_ASK_SEARCH", value: "1" }] }] });
       // The new sessions of the probe and of c1 only: the resumed ticket made none.
       expect(requests("session/new")).toHaveLength(2);
       expect(promptOf(requests, session)[1]).toStartWith("Follow-up ticket c2 (continues c1):\n\nTicket c2\n\naskmaster wait=1\n\n---\n");

@@ -169,7 +169,8 @@ describe("agy worker: ask_master (Goal 12)", () => {
     expect(askEnabled({ profile: PROFILES.agy, reuseSession: false })).toBe(true);
     expect(askMcpServers({ bun: "/home/u/.bun/bin/bun", relay: "/rt/ts/ask-relay.ts" }, { socketPath: "/s/ask/0123456789abcdef/s", nonce: "ab".repeat(16) }))
       .toEqual([{ name: "ticket", command: "/home/u/.bun/bin/bun", args: ["/rt/ts/ask-relay.ts"],
-        env: [{ name: "TICKET_ASK_SOCKET", value: "/s/ask/0123456789abcdef/s" }, { name: "TICKET_ASK_NONCE", value: "ab".repeat(16) }] }]);
+        env: [{ name: "TICKET_ASK_SOCKET", value: "/s/ask/0123456789abcdef/s" }, { name: "TICKET_ASK_NONCE", value: "ab".repeat(16) },
+          { name: "TICKET_ASK_SEARCH", value: "1" }] }]);
     // The real header, and a gemini worker's ticket session without any MCP server.
     const { broker, requests, start, finished } = setup();
     start(30, agy);
@@ -200,14 +201,14 @@ describe("agy worker: ask_master (Goal 12)", () => {
     const server = ticketServer(requests);
     expect(server).toEqual({ name: "ticket", command: process.execPath, args: [relayScript], env: [
       { name: "TICKET_ASK_SOCKET", value: expect.stringMatching(new RegExp(`^${join(dir, "state", "ask")}/[0-9a-f]{16}/s$`)) },
-      { name: "TICKET_ASK_NONCE", value: expect.stringMatching(/^[0-9a-f]{32}$/) }] });
+      { name: "TICKET_ASK_NONCE", value: expect.stringMatching(/^[0-9a-f]{32}$/) }, { name: "TICKET_ASK_SEARCH", value: "1" }] });
     const socket = socketOf(server);
     expect(lstatSync(socket).isSocket()).toBe(true);
     expect(statSync(join(socket, "..")).mode & 0o777).toBe(0o700);
     expect(statSync(join(dir, "state", "ask")).mode & 0o777).toBe(0o700);
     answer(broker, 7, "a1", "use main");
     expect((await finished("a1")).body).toMatchObject({ status: "done", result: "Done a1: Answer from master (question 7):\nuse main" });
-    // The relay ignored agy's toolSummary; its environment has the socket and nonce only (no token, no other TICKET_*).
+    // The relay ignored agy's toolSummary; its environment has the socket, nonce and TICKET_ASK_SEARCH only (no token).
     const relay = requests("relay")[0].params as RelayEntry;
     expect(relay.server).toEqual(server);
     // Goal 14: the agent, and the relay it started, ran in the containment wrapper's pid namespace; the relay reached the
@@ -215,7 +216,7 @@ describe("agy worker: ask_master (Goal 12)", () => {
     expect(requests("relay")[0].pidns).not.toBe(ownPidns);
     expect(relay.results).toEqual([{ content: [{ type: "text", text: "Answer from master (question 7):\nuse main" }] }] as any);
     expect(relay.environ.filter(entry => entry.startsWith("TICKET_")).map(entry => entry.split("=")[0]).sort())
-      .toEqual(["TICKET_ASK_NONCE", "TICKET_ASK_SOCKET"]);
+      .toEqual(["TICKET_ASK_NONCE", "TICKET_ASK_SEARCH", "TICKET_ASK_SOCKET"]);
     expect(relay.environ.some(entry => entry.includes("test-token-G"))).toBe(false);
     expect(readFileSync(log, "utf8")).not.toContain("test-token-G");
     const nonce = server.env[1].value;
@@ -228,6 +229,32 @@ describe("agy worker: ask_master (Goal 12)", () => {
     const text = await stderr();
     expect(text).not.toContain("test-token-G");
     expect(text).not.toContain(nonce);
+  }), 40000);
+
+  // td-4b, wire: the session's relay (as agy runs it, from session/new's env) lists search_tickets and forwards it through
+  // the bridge to the broker's search_tickets with the WORKER's token and {query, limit} only.
+  test("search_tickets: the session's relay -> bridge -> broker with the worker's token", withSetup(async setup => {
+    const { broker, requests, start, finished } = setup();
+    askOps(broker, 7);
+    const ask = broker.handler!;
+    broker.handler = (tool, body) => tool === "search_tickets" ? { json: { tickets: [{ id: "old-1", snippet: "needle" }] } } : ask(tool, body);
+    start(1200, agy);
+    await broker.connected();
+    broker.assign(ACTOR, "s1", "askmaster wait=60 which branch?");
+    await broker.call("ask_master");
+    const server = ticketServer(requests);
+    const relay = Bun.spawn([server.command, ...server.args], { env: { PATH: process.env.PATH ?? "",
+      ...Object.fromEntries(server.env.map(pair => [pair.name, pair.value])) }, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+    relay.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) + "\n"
+      + JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "search_tickets", arguments: { query: "needle", limit: 3 } } }) + "\n");
+    relay.stdin.end();
+    const lines = (await new Response(relay.stdout).text()).trim().split("\n").map(line => JSON.parse(line));
+    const searched = await broker.call("search_tickets");
+    expect([searched.body, searched.headers.authorization]).toEqual([{ query: "needle", limit: 3 }, "Bearer test-token-G"]);
+    expect(lines.find(line => line.id === 1).result.tools.map((tool: any) => tool.name)).toContain("search_tickets");
+    expect(lines.find(line => line.id === 2).result.content[0].text).toContain('"snippet": "needle"');
+    answer(broker, 7, "s1", "use main");
+    expect((await finished("s1")).body.status).toBe("done");
   }), 40000);
 
   test.concurrent("no answer within the wait gives the fixed text; the late answer is the next prompt of the same session (late); after the ticket: attached; a replay is ignored", withSetup(async setup => {
