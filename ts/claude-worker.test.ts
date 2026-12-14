@@ -9,9 +9,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeBroker } from "./testing/fake-broker";
 import { statSync } from "node:fs";
+import type { TokenEvent } from "./token-queue";
 import { ClaudeUsage, GENERATED_SETTINGS, type Totals, addTotals, agentsJson,
   claudeModels, classifyClaudeError, headlessArgs, validateClaudeExtraArgs,
-  prepareClaudeHome, rateLimitWindows, remainderEvents, subagentReport, tokenEventOf } from "./claude-headless";
+  prepareClaudeHome, rateLimitWindows, remainderEvents, subagentReport, tokenEventOf, CallTokens } from "./claude-headless";
 import { CANARY_PREFIX, DEFAULT_BWRAP, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, sandboxArgs, sessionEnvAllow } from "./claude-sandbox";
 import { CAPABILITIES, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askMcpConfig, askSessionName, sandboxReport, sessionCommand, sessionEnv,
   ticketSessionModel, SESSION_RECORD_WAIT_MS } from "./claude-worker";
@@ -192,13 +193,14 @@ describe("claude-headless (pure)", () => {
     expect(JSON.stringify(fixture)).not.toMatch(/\/home\/|\/tmp\/|@|[0-9a-f]{8}-(?!0000)[0-9a-f]{4}-/);
   });
 
-  test("token event mapping: finished messages only; cache reads, writes and the 1-hour part", () => {
+  test("token event mapping: cache reads, writes and the 1-hour part", () => {
     const message = (extra: Record<string, unknown> = {}) => ({ type: "assistant", timestamp: "2026-12-04T10:00:00.000Z",
       message: { id: "msg_1", model: "claude-opus-5-5", stop_reason: "end_turn", usage: { input_tokens: 5, output_tokens: 70,
         cache_read_input_tokens: 900, cache_creation_input_tokens: 40, cache_creation: { ephemeral_1h_input_tokens: 10 } }, ...extra } });
     expect(tokenEventOf(message(), "sess", "t1")).toEqual({ key: "sess:msg_1", at: "2026-12-04T10:00:00.000Z", model: "claude-opus-5-5",
       input: 5, cached_input: 900, cache_creation: 40, cache_creation_1h: 10, output: 70, reasoning: null, ticket_id: "t1" });
-    expect(tokenEventOf(message({ stop_reason: null }), "sess", null)).toBeNull();
+    // stream-json prints a message's content blocks before its stop_reason: the line still maps.
+    expect(tokenEventOf(message({ stop_reason: null }), "sess", null)?.key).toBe("sess:msg_1");
     expect(tokenEventOf(message({ usage: { input_tokens: 1, cache_creation_input_tokens: 5, cache_creation: { ephemeral_1h_input_tokens: 9 } } }),
       "sess", null)).not.toHaveProperty("cache_creation_1h");
     expect(tokenEventOf(message({ model: "<synthetic>" }), "sess", null)?.model).toBeNull();
@@ -253,6 +255,44 @@ describe("claude-headless (pure)", () => {
     // A modelUsage key that is an alias matches the reported model through canonicalModel.
     expect(remainderEvents({ opus: { ...usage["claude-opus-5-5"], canonicalModel: "claude-opus-5-5" } }, reported, "s", null)).toEqual([]);
     expect(remainderEvents(null, reported, "s", null)).toEqual([]);
+  });
+
+  test("stream-json per-call events: one per message id, partial output merged, session totals equal modelUsage", () => {
+    // As Claude Code prints them: one line per content block, stop_reason null, output_tokens partial.
+    const line = (id: string, output: number, extra: Record<string, unknown> = {}) => ({ type: "assistant", parent_tool_use_id: null,
+      timestamp: "2026-12-14T10:00:00.000Z", message: { id, model: "claude-opus-5-5", stop_reason: null,
+        usage: { input_tokens: 3, cache_read_input_tokens: 20000, cache_creation_input_tokens: 500,
+          cache_creation: { ephemeral_1h_input_tokens: 500 }, output_tokens: output } }, ...extra });
+    const sent: TokenEvent[] = [];
+    const reported = new Map<string, Totals>();
+    const calls = new CallTokens(event => { sent.push(event); addTotals(reported, event); });
+    calls.line(line("m1", 1), "s", "t1");
+    calls.line(line("m1", 1), "s", "t1");
+    calls.line(line("m1", 40), "s", "t1");
+    expect(sent).toEqual([]);
+    calls.line(line("m2", 2), "s", "t1");
+    calls.line({ type: "assistant", parent_tool_use_id: "toolu_1", message: { id: "sub", model: "claude-sonnet-5-5", stop_reason: null,
+      usage: { input_tokens: 700, output_tokens: 9 } } }, "s", "t1");
+    calls.line(line("m1", 99), "s", "t1"); // Already sent: never counted twice.
+    calls.flush();
+    calls.flush();
+    expect(sent.map(e => [e.key, e.input, e.cached_input, e.cache_creation, e.cache_creation_1h, e.output]))
+      .toEqual([["s:m1", 3, 20000, 500, 500, 40], ["s:m2", 3, 20000, 500, 500, 2]]);
+    // A line with a stop_reason sends its message at once.
+    const finished: TokenEvent[] = [];
+    const done = new CallTokens(event => finished.push(event));
+    done.line({ ...line("m4", 8), message: { ...line("m4", 8).message, stop_reason: "tool_use" } }, "s", null);
+    expect(finished.map(e => e.key)).toEqual(["s:m4"]);
+    // The result's modelUsage (true output 50 + 30, the subagent's 700/9): per-call rows plus the remainder equal it exactly.
+    const modelUsage = {
+      "claude-opus-5-5": { inputTokens: 6, outputTokens: 80, cacheReadInputTokens: 40000, cacheCreationInputTokens: 1000,
+        cacheCreationEphemeral1hInputTokens: 1000 },
+      "claude-sonnet-5-5": { inputTokens: 700, outputTokens: 9, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
+    };
+    const all = [...sent, ...remainderEvents(modelUsage, reported, "s", "t1")];
+    const sum = (field: "input" | "cached_input" | "cache_creation" | "output") => all.reduce((n, e) => n + (e[field] ?? 0), 0);
+    expect([sum("input"), sum("cached_input"), sum("cache_creation"), sum("output")]).toEqual([706, 40000, 1000, 89]);
+    expect(all.filter(e => e.key.includes(":rest:")).map(e => [e.key, e.output])).toEqual([["s:rest:claude-opus-5-5", 38], ["s:rest:claude-sonnet-5-5", 9]]);
   });
 
   test("the sessions' config directory: 0700, generated settings without plugins, hooks or status line, no credentials", () => {

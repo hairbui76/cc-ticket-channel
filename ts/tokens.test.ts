@@ -5,6 +5,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { RequestError } from "./auth";
 import { connect, migrate, migrations, type Sql } from "./db";
 import { createTestDatabase, dropTestDatabase } from "./testing";
+import { CallTokens, type Totals, addTotals, remainderEvents } from "./claude-headless";
+import type { TokenEvent } from "./token-queue";
 import {
   type PriceRow, COUNT_MAX, MODEL_ALIASES, insertTokens, matchPrice, parsePrices, parseStatsQuery, parseTokens, readPrices,
   ticketTokens, tokenStats, totalOf, writePrices,
@@ -570,6 +572,50 @@ describe("storage and statistics", () => {
       key: "worker1-claude", label: "worker1-claude", granularity: "call", per_call_note: null,
       api_calls: 5, avg_context_per_call: 30400, input_per_ticket: 50000, tickets: 3,
     });
+  });
+
+  test("Claude worker stream-json: per-call rows counted by group=context; totals and money as before (rest-only)", async () => {
+    await prices(seeded.prices);
+    const at = "2026-12-04T10:00:00.000Z";
+    // Two API calls as Claude Code prints them (a line per content block, stop_reason null, partial output), and a subagent's.
+    const line = (id: string, cached: number, output: number) => ({ type: "assistant", parent_tool_use_id: null, timestamp: at,
+      message: { id, model: "claude-opus-5-5", stop_reason: null, usage: { input_tokens: 2, cache_read_input_tokens: cached,
+        cache_creation_input_tokens: 1000, cache_creation: { ephemeral_1h_input_tokens: 1000 }, output_tokens: output } } });
+    const stream = [line("m1", 30000, 1), line("m1", 30000, 25), line("m2", 31000, 3),
+      { type: "assistant", parent_tool_use_id: "toolu_1", message: { id: "sub", model: "claude-sonnet-5-5", stop_reason: null,
+        usage: { input_tokens: 9000, output_tokens: 4 } } }];
+    const modelUsage = {
+      "claude-opus-5-5": { inputTokens: 4, outputTokens: 400, cacheReadInputTokens: 61000, cacheCreationInputTokens: 2000,
+        cacheCreationEphemeral1hInputTokens: 2000 },
+      "claude-sonnet-5-5": { inputTokens: 9000, outputTokens: 300, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
+    };
+    const session = (fixed: boolean) => {
+      const events: TokenEvent[] = [];
+      const reported = new Map<string, Totals>();
+      if (fixed) {
+        const calls = new CallTokens(event => { events.push(event); addTotals(reported, event); });
+        for (const entry of stream) calls.line(entry, "s1", null);
+        calls.flush();
+      } // Before the fix no line had a stop_reason, so no per-call event: the remainder held everything.
+      return [...events, ...remainderEvents(modelUsage, reported, "s1", null, at)];
+    };
+    await insert("worker-before", { events: session(false) });
+    await insert("worker-after", { events: session(true) });
+    const query = (group: string) => tokenStats(sql, parseStatsQuery(new URLSearchParams(`range=all&group=${group}`)), {},
+      Date.parse("2026-12-05T00:00:00Z"));
+    const totals = (await query("actor")).rows as any[];
+    const strip = ({ key, label, share, ...rest }: any) => rest;
+    const before = totals.find(r => r.key === "worker-before"), after = totals.find(r => r.key === "worker-after");
+    expect(after.total).toBe(9000 + 300 + 4 + 400 + 61000 + 2000);
+    // Every token sum and the money are identical; only the event count grows (two per-call rows).
+    expect({ ...strip(after), events: null }).toEqual({ ...strip(before), events: null });
+    expect([before.events, after.events]).toEqual([2, 4]);
+    expect(after.api_equivalent_usd).toBeGreaterThan(0);
+    const context = (await query("context")).rows as any[];
+    expect(context.find(r => r.key === "worker-before")).toMatchObject({ api_calls: 0, avg_context_per_call: null,
+      per_call_note: "No per-call rows in this range." });
+    expect(context.find(r => r.key === "worker-after")).toMatchObject({ granularity: "call", per_call_note: null, api_calls: 2,
+      avg_context_per_call: (2 + 30000 + 1000 + 2 + 31000 + 1000) / 2 });
   });
 
   test("an empty table: zero totals, no rows", async () => {

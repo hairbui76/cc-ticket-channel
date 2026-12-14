@@ -55,7 +55,7 @@ import { AskBridge, AskDesk, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, a
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { ClaudeProcess, ClaudeUsage, DEFAULT_AUTOCOMPACT_WINDOW, MAX_AUTOCOMPACT_WINDOW, MIN_AUTOCOMPACT_WINDOW, isStubReport, isWaitingResult, type Exit, type ModelOption, RESUME_INIT_MS, type Totals, type TurnResult, addTotals,
   claudeModels, continueOf, freshContinuePrompt, headlessArgs, prepareClaudeHome, remainderEvents, resumableSession, resumedPrompt,
-  subagentReport, tokenEventOf, validateClaudeExtraArgs, watchResume } from "./claude-headless";
+  subagentReport, CallTokens, validateClaudeExtraArgs, watchResume } from "./claude-headless";
 import { EXIT_SANDBOX_UNAVAILABLE, SANDBOX_USAGE, type SandboxPaths, type SandboxSwitch, askSocketInside, describeSandbox, preflight, sandboxArgs,
   sandboxEnabled, sandboxLayout, sandboxOptions, sessionEnvAllow, within } from "./claude-sandbox";
 import { DEFAULT_QUOTA_TTL_MINUTES } from "./gemini-usage";
@@ -253,13 +253,16 @@ function brokerError(text: string) {
 /**
  * The sessions' environment: the worker's own without the broker settings (TICKET_*), and with
  * CLAUDE_CONFIG_DIR set to the worker-owned config directory, so no session reads the user's
- * ~/.claude (its plugins, hooks, status line or stored login). CLAUDE_CODE_AUTO_COMPACT_WINDOW is dropped
- * too: it would override settings.json autoCompactWindow (TICKET_CLAUDE_AUTOCOMPACT_WINDOW).
+ * ~/.claude (its plugins, hooks, status line or stored login). The compaction overrides are dropped
+ * too: CLAUDE_CODE_AUTO_COMPACT_WINDOW would override settings.json autoCompactWindow
+ * (TICKET_CLAUDE_AUTOCOMPACT_WINDOW), and DISABLE_AUTO_COMPACT, DISABLE_COMPACT and
+ * CLAUDE_AUTOCOMPACT_PCT_OVERRIDE would disable or move it.
  */
+const COMPACT_ENV = new Set(["CLAUDE_CODE_AUTO_COMPACT_WINDOW", "DISABLE_AUTO_COMPACT", "DISABLE_COMPACT", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"]);
 export function sessionEnv(env: Record<string, string | undefined>, claudeHome: string): Record<string, string> {
   return { ...Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] =>
     entry[1] !== undefined && !entry[0].startsWith("TICKET_") && entry[0] !== "CLAUDECODE"
-    && entry[0] !== "CLAUDE_CODE_AUTO_COMPACT_WINDOW")), CLAUDE_CONFIG_DIR: claudeHome };
+    && !COMPACT_ENV.has(entry[0]))), CLAUDE_CONFIG_DIR: claudeHome };
 }
 
 /** How a session is spawned: the command, its argv and its environment (before ProcTree's marker). */
@@ -643,7 +646,13 @@ export class Worker {
     process.ignoreStaleFirstResult = resume !== undefined;
     // Per-message events by model, so that the session's remainder never counts them again.
     const reported = new Map<string, Totals>();
-    void process.exited.then(() => {
+    const calls = new CallTokens(event => {
+      addTotals(reported, event);
+      this.tokens.enqueue(event);
+    });
+    // Exit can come before stdout's last lines: drain them (bounded) before the last call and the remainder.
+    void process.exited.then(() => process.drainResults()).then(() => {
+      calls.flush();
       for (const event of remainderEvents(process.results.at(-1)?.modelUsage, reported, sessionId, ticket)) this.tokens.enqueue(event);
     });
     process.onLine = line => {
@@ -661,11 +670,7 @@ export class Worker {
           ? line.message.content.map(part => isObject(part) && typeof part.text === "string" ? part.text : "").join(" ") : "";
         if (this.usage.failed(line.error, message)) this.reportUsage(true);
       }
-      const event = tokenEventOf(line, sessionId, ticket);
-      if (event) {
-        addTotals(reported, event);
-        this.tokens.enqueue(event);
-      }
+      calls.line(line, sessionId, ticket);
     };
     process.onResult = result => {
       // The session is alive while it reports a turn: record its tree now, so what the turn left running
