@@ -883,7 +883,7 @@ export class Worker {
   }
 
   /** Runs one ticket in its own session and reports it; run is the claim answer's (Goal 12; absent from older brokers). */
-  private async runTicket(id: string, body: string, run?: unknown, claimFiles?: unknown) {
+  private async runTicket(id: string, body: string, run?: unknown, filesIn?: unknown) {
     const startedAt = Date.now();
     const job: Job = { id, stop: false, timedOut: false };
     this.job = job;
@@ -902,7 +902,7 @@ export class Worker {
     if (cont) report(`Ticket ${id} continues ticket ${cont.of}: ${cont.session !== null ? `resuming session ${cont.session}` : "fresh session"}`);
     const sessionId = randomUUID();
     const files = job.files = this.ticketFiles(id);
-    try { body = await files.prompt(body, claimFiles); }
+    try { body = await files.prompt(body, filesIn); }
     catch (error) {
       files.stop();
       if (!job.stop) {
@@ -1098,7 +1098,7 @@ export class Worker {
           await this.finish(id, "failed", STOPPED, undefined, continueOf(claim.run) && { how: "fresh", note: "Stopped before any session started." });
           break;
         }
-        await this.runTicket(id, claim.body, claim.run, claim.files);
+        await this.runTicket(id, claim.body, claim.run, claim.files_in);
       } catch (error) {
         if (this.signal.aborted) break;
         report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);

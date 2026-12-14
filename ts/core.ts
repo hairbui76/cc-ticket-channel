@@ -822,7 +822,8 @@ export class Broker {
     const files = await db<{ name: string; bytes: number }[]>`SELECT name, bytes FROM ticket_files
       WHERE id = ANY(${ids}::bigint[]) AND ticket_id IS NULL AND staged_by = ${actor} AND direction = 'in'
       FOR UPDATE`;
-    if (files.length !== ids.length) throw new RequestError(400, "Invalid staged file ID");
+    // Unknown, foreign and already bound IDs look the same to the caller.
+    if (files.length !== ids.length) throw new RequestError(404, "Staged file not found");
     if (new Set(files.map(file => file.name)).size !== files.length) {
       throw new RequestError(400, "Duplicate input file name");
     }
@@ -1576,7 +1577,9 @@ export class Broker {
       const answer = cont === null ? run : { ...(run ?? {}), continue: cont };
       // An explicit model the claim dropped (resolveRun) is logged on the claimed event.
       await this.event(ctx, "claimed", by, id, dropped ? { model_dropped: dropped.model, reason: dropped.reason } : {});
-      return { claimed_now: true, status: "running", body: claimed.body, run: answer };
+      // cs-m0: the input count lets an adapter fail the ticket when it cannot list those inputs.
+      const [inputs] = await db`SELECT count(*)::int AS n FROM ticket_files WHERE ticket_id=${id} AND direction='in'`;
+      return { claimed_now: true, status: "running", body: claimed.body, run: answer, files_in: inputs.n as number };
     }
     const { status } = args;
     if (status !== "done" && status !== "failed") throw new RequestError(400, "Expected done or failed");

@@ -221,7 +221,7 @@ describe("agy workers (gemini pin, Goal 18)", () => {
       sockets.H.data.capabilities = new Set(capabilities);
       const answer = await claim("H", id, capabilities);
       sockets.H.data.capabilities = new Set(["ticket-model"]);
-      expect({ fields, answer }).toEqual({ fields, answer: { claimed_now: true, status: "running", body: "x", run } });
+      expect({ fields, answer }).toEqual({ fields, answer: { claimed_now: true, status: "running", body: "x", run, files_in: 0 } });
       expect({ fields, stored: await stored(id) }).toMatchObject({ fields, stored: columns });
     }
   });
@@ -349,7 +349,7 @@ describe("claim: the run and the effective columns", () => {
       await assign({ id, worker, body: "x", ...fields });
       const answer = await claim(worker, id, capabilities);
       expect({ worker, fields, capabilities, answer }).toEqual({ worker, fields, capabilities,
-        answer: { claimed_now: true, status: "running", body: "x", run } });
+        answer: { claimed_now: true, status: "running", body: "x", run, files_in: 0 } });
       expect({ worker, fields, capabilities, columns: await stored(id) })
         .toMatchObject({ columns: { ...columns, tier: fields.tier ?? null } });
       const ticket = (await api("GET", `/api/tickets/${id}`)).body.ticket;

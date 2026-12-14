@@ -249,10 +249,13 @@ export class TicketFilesSync {
     })();
   }
 
-  /** Leave the old ticket prompt and the checkout untouched when files aren't requested. */
-  async prompt(body: string, claimFiles?: unknown): Promise<string> {
+  /**
+   * Leave the old ticket prompt and the checkout untouched when files aren't requested.
+   * filesIn is claim_task's files_in (the ticket's input count); brokers before cs-m0 omit it.
+   */
+  async prompt(body: string, filesIn?: unknown): Promise<string> {
     const expected = /(?:^|\n)FILES: out\r?(?:\n|$)/.test(body)
-      || (Array.isArray(claimFiles) ? claimFiles.length > 0 : Boolean(claimFiles));
+      || (typeof filesIn === "number" && filesIn > 0);
     let files: Input[];
     try { files = await this.inputFiles(); }
     catch (error) {

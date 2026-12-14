@@ -136,7 +136,7 @@ describe("ticket transitions", () => {
     expect((await tool("A", "assign_task", { id: "tr-1", worker: "B", body: "do it" })).seq).toBe(assigned.seq);
     await tool("A", "assign_task", { id: "tr-1", worker: "C", body: "do it" }, 409);
     await tool("A", "ack_result", { id: "tr-1" }, 409);
-    expect(await tool("B", "claim_task", { id: "tr-1" })).toEqual({ claimed_now: true, status: "running", body: "do it", run: null });
+    expect(await tool("B", "claim_task", { id: "tr-1" })).toEqual({ claimed_now: true, status: "running", body: "do it", run: null, files_in: 0 });
     expect(await tool("B", "claim_task", { id: "tr-1" })).toEqual({ claimed_now: false, status: "running", run: null });
     const finished = await tool("B", "finish_task", { id: "tr-1", status: "done", result: "ok" });
     expect(finished).toMatchObject({ status: "done", result: "ok", acknowledged: 0 });
