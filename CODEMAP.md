@@ -4,8 +4,8 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 
 ## Entry points
 
-- Broker: `bun run broker serve --keys KEYS` (with a configured database URL). `package.json` invokes `ts/broker.ts`. `Dockerfile` and `compose.yaml` provide container startup.
-- Workers: `deploy/systemd/ticket-*.service` invokes `deploy/bin/ticket-*`, which run the `claude-worker`, `codex-worker` and `gemini-worker` Bun scripts. In source, `gemini` is the launcher name for agy.
+- Broker: `bun run broker serve --keys KEYS --database-url-file FILE`. `package.json` invokes `ts/broker.ts`. `Dockerfile` and `compose.yaml` provide container startup.
+- Workers: `deploy/systemd/ticket-*.service` invokes `deploy/bin/ticket-*`, which run the `claude-worker`, `codex-worker` and `gemini-worker` Bun scripts. The `gemini-worker` adapter has Gemini and agy profiles.
 - Plugin: `.claude-plugin/marketplace.json` registers the plugin. `.claude-plugin/plugin.json` pins its `version` and declares the stdio server that starts `channel.py`.
 - DB migrations: append to the ordered `migrations` array in `ts/db.ts`. Broker startup runs `migrate` before listening.
 
@@ -21,10 +21,10 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 - `ts/mcp.ts`, `ts/code-mode.ts` — Remote MCP tools (`handleMcp`, `toolsFor`) and QuickJS execution (`CodeEngine`).
 - `ts/dashboard.ts` — Dashboard JSON, SSE, authentication and static files (`Dashboard`).
 - `ts/eta*.ts` — History and goal estimates (`EtaService`, `durationStats`, `ticketEstimate`, `simulate`, `goalRows`).
-- `ts/questions.ts`, `ts/ask-bridge.ts`, `ts/ask-relay.ts` — Broker question storage and limits, adapter handoff (`AskCore`, `AskBridge`, `AskDesk`) and stdio relay (`main`).
+- `ts/questions.ts`, `ts/ask-bridge.ts`, `ts/ask-relay.ts` — Broker question row shapes and limits (`questionRow`), adapter handoff (`AskCore`, `AskBridge`, `AskDesk`) and stdio relay (`main`).
 - `ts/claude-worker.ts`, `ts/claude-headless.ts`, `ts/claude-sandbox.ts` — Claude ticket loop (`Worker`), stream-json (`ClaudeProcess`, `ClaudeUsage`) and bubblewrap (`sandboxArgs`, `preflight`).
 - `ts/codex-worker.ts`, `ts/codex-app-server.ts`, `ts/codex-sandbox.ts`, `ts/codex-usage.ts` — Codex ticket loop, App Server transport (`CodexSession`), sandbox policy (`parseSandbox`, `threadSandbox`, `turnSandbox`) and usage (`codexTokenDelta`).
-- `ts/gemini-worker.ts`, `ts/acp-client.ts` — agy ticket loop and ACP JSON lines over stdio (`AcpConnection`).
+- `ts/gemini-worker.ts`, `ts/acp-client.ts` — Gemini/agy ticket loop (`PROFILES`) and ACP JSON lines over stdio (`AcpConnection`).
 - `ts/agy-usage.ts`, `ts/gemini-usage.ts` — agy usage/model parsing (`parseAgyUsage`, `parseModelList`) and ACP prompt usage and quota (`GeminiUsage`).
 - `ts/session-pidns.ts`, `ts/proc-tree.ts` — Codex/ACP PID namespace (`containedArgv`) and descendant cleanup (`ProcTree`, `becomeSubreaper`).
 - `ts/account.ts`, `ts/availability.ts`, `ts/usage.ts` — Account labels, assignment availability and plan/spend reports (`accountLabel`, `availability`, `parseUsage`, `readUsage`).
@@ -65,13 +65,15 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 - `scripts/ci-runner.ts` — Watches WIP refs, tests pushed heads in worktrees, reports status (`parseSummary`).
 - `deploy/bin/`, `deploy/systemd/`, `deploy/env.example` — Worker wrappers, service templates, rollout runbook and example environment.
 - `deploy/ci/` — CI runner installer, service and environment example.
-- `deploy/staging/` — Worker staging smoke and sandbox probes, schema rollback checks.
-- `docs/` — Changed-file gate, CI, leases and ask-master references, deployment report and design specs.
+- `deploy/staging/staging-check.sh`, `deploy/staging/staging-probe.ts`, `deploy/staging/README.md` — Adapter smoke checks with a scratch broker and database.
+- `deploy/staging/sandbox-check.ts` — Claude session sandbox preflight.
+- `deploy/staging/g*-rollback-check.sh` — Schema rollback checks on scratch databases.
+- `docs/` — Gate (`docs/check-changed.md`), CI (`docs/ci.md`), lease and ask-master references, deployment report and design specs.
 
 ## Tests and gate
 
-Bun tests live in `ts/*.test.ts` and `scripts/*.test.ts`. Run a file with `bun test ts/core.test.ts`, adding `-t NAME` to select a test. Export `TEST_DATABASE_URL` for PostgreSQL tests. `ts/testing.ts` holds test DB/process helpers and `ts/testing/` holds fakes and fixtures.
+Bun tests live in `ts/*.test.ts` and `scripts/*.test.ts`. Run a file with `bun test ts/core.test.ts`, adding `-t NAME` to select a test. Export `TEST_DATABASE_URL` for PostgreSQL tests. `ts/testing.ts` holds test DB/process helpers (`createTestDatabase`, `startBroker`, `waitFor`) and `ts/testing/` holds fakes and fixtures.
 
-Python tests live at the root (`channel_tokens_test.py`, `quota_probe_test.py`, `smoke_test.py`). Get the interpreter with `bun scripts/test-venv.ts`. With pytest available to that interpreter, run `-m pytest channel_tokens_test.py`. Set `TICKET_PYTHON` to reuse that interpreter in Bun tests.
+Python tests live at the root (`channel_tokens_test.py`, `quota_probe_test.py`, `smoke_test.py`). Set `TICKET_PYTHON="$(bun scripts/test-venv.ts)"` for Bun tests that launch Python. With pytest available to that interpreter, run `"$TICKET_PYTHON" -m pytest channel_tokens_test.py`.
 
 Run `bun run check:changed` once after the final edit, using `--base REF` when the ticket specifies a base. It runs `tsc --noEmit` and selects affected Bun and pytest files. CI runs `bun run test:full` on pushed WIP heads.
