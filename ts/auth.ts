@@ -69,10 +69,21 @@ export class RequestError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
+/** add-worker, add-ci and add-app run against an initialized keys directory. */
+function requireCoordinatorToken(keys: string, coordinator: string) {
+  const path = join(keys, coordinator + ".token");
+  try { readFileSync(path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    throw new Error(`No coordinator token at ${path}. Pass --coordinator ID (or set TICKET_COORDINATOR) `
+      + `to name the coordinator whose token exists; the default is ${DEFAULT_COORDINATOR}.`);
+  }
+}
+
 export function provision(keys: string, workers: string[], existing: boolean, coordinator = DEFAULT_COORDINATOR) {
   const seen = new Set<string>([coordinator.toLowerCase()]);
   if (existing) {
-    readFileSync(join(keys, coordinator + ".token"));
+    requireCoordinatorToken(keys, coordinator);
     for (const name of readdirSync(keys)) {
       if (name.endsWith(".token")) seen.add(name.slice(0, -6).toLowerCase());
     }
@@ -98,7 +109,7 @@ export function provision(keys: string, workers: string[], existing: boolean, co
  * directory must already hold the coordinator's token, and the ID must be new (case-folded).
  */
 export function provisionCi(keys: string, id: string, coordinator = DEFAULT_COORDINATOR) {
-  readFileSync(join(keys, coordinator + ".token"));
+  requireCoordinatorToken(keys, coordinator);
   const seen = new Set(readdirSync(keys).filter(name => name.endsWith(".token")).map(name => name.slice(0, -6).toLowerCase()));
   if (!actorId.test(id) || seen.has(id.toLowerCase()) || id.toLowerCase() === coordinator.toLowerCase()) {
     throw new Error("Invalid or duplicate CI actor ID");
@@ -108,7 +119,7 @@ export function provisionCi(keys: string, id: string, coordinator = DEFAULT_COOR
 
 /** App keys are loaded at startup. To revoke one, delete both files and restart the broker. */
 export function provisionApp(keys: string, name: string, workers: string[], coordinator = DEFAULT_COORDINATOR) {
-  readFileSync(join(keys, coordinator + ".token"));
+  requireCoordinatorToken(keys, coordinator);
   if (!appName.test(name) || readdirSync(keys).some(file => file.toLowerCase() === `${name}.token`)) {
     throw new Error("Invalid or duplicate app name");
   }
