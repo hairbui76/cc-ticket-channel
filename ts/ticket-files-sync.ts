@@ -365,6 +365,9 @@ export class TicketFilesSync {
       }
     };
     let names = await list(false);
+    // The final decision needs two samples taken after the turn ended. A periodic sample from
+    // just before the end could match a file whose writer is still finishing it.
+    if (final) this.observed = new Map();
     do {
       const sampledAt = this.options.now?.() ?? Date.now();
       const previous = this.observed;
