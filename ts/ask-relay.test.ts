@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AskCore, toolRequest } from "./ask-bridge";
 import { handleMessage } from "./ask-relay";
 
 const NONCE = "n".repeat(32);
@@ -75,5 +76,29 @@ describe("tool results carry the full text in content and no structuredContent",
   test("tools/list declares no outputSchema", async () => {
     const list: any = await handleMessage(null, { jsonrpc: "2.0", id: 1, method: "tools/list" });
     for (const tool of list.result.tools) expect(tool.outputSchema).toBeUndefined();
+  });
+});
+
+describe("search_tickets (token-diet td-4): relay -> bridge wire format", () => {
+  test("listed and callable only with the search option; forwarded as op search; the bridge asks with query and limit", async () => {
+    const list = async (search: boolean) => ((await handleMessage(null, { jsonrpc: "2.0", id: 1, method: "tools/list" }, { search })) as any)
+      .result.tools.map((t: any) => t.name);
+    expect(await list(false)).not.toContain("search_tickets");
+    expect(await list(true)).toContain("search_tickets");
+    const refused: any = await handleMessage(null, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search_tickets", arguments: {} } });
+    expect(refused.error.code).toBe(-32602);
+    expect(toolRequest("search_tickets", { query: "abc", limit: 3, toolSummary: "x" })).toEqual({ op: "search", query: "abc", limit: 3 });
+
+    const calls: unknown[] = [];
+    const core = new AskCore({ ask: async () => ({ question_id: 1, answer: null }), check: async () => ({ question_id: 1, answer: null }),
+      searchTickets: async args => { calls.push(args); return { tickets: [{ id: "t1", snippet: "found it" }] }; } });
+    expect(await core.handle({ op: "search", query: "abc" })).toEqual({ ok: false, error: "no ticket is running in this session" });
+    core.startJob({ ticketId: "t9", timeoutSeconds: 600 });
+    const reply = await core.handle({ op: "search", query: "abc", limit: 3 });
+    expect(calls).toEqual([{ query: "abc", limit: 3 }]);
+    expect(reply).toMatchObject({ ok: true });
+    expect((reply as any).text).toContain('"snippet": "found it"');
+    expect(await new AskCore({ ask: async () => ({ question_id: 1, answer: null }), check: async () => ({ question_id: 1, answer: null }) })
+      .handle({ op: "search", query: "abc" })).toEqual({ ok: false, error: "search_tickets is not available in this session" });
   });
 });

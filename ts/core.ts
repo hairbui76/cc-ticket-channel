@@ -253,18 +253,20 @@ export function usageRow(row: any): Usage {
 
 const allTools = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "claim_task", "finish_task", "ack_result",
   "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model", "answer_question", "ask_master", "question_delivered", "set_session",
-  "message_ticket", "ci_status"]);
+  "message_ticket", "ci_status", "search_tickets"]);
 export const aTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "ack_result",
-  "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model", "answer_question", "message_ticket", "ci_status"]);
+  "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model", "answer_question", "message_ticket", "ci_status",
+  "search_tickets"]);
 /** cancel_task's reason: 1..CANCEL_REASON_MAX characters. */
 export const CANCEL_REASON_MAX = 500;
 /** A worker's Code Mode operations. ask_master and question_delivered are not among them: they need the worker's /v1 session. */
-export const workerTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "claim_task", "finish_task", "reply", "set_session", "ci_status"]);
+export const workerTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "claim_task", "finish_task", "reply", "set_session", "ci_status",
+  "search_tickets"]);
 /**
  * The /v1 and MCP tools that only read. Called on their own they run outside the write queue, on the
  * pool (reads are concurrent); inside a Code Mode batch they run on the batch's transaction.
  */
-export const readTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "list_workers", "ci_status"]);
+export const readTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "list_workers", "ci_status", "search_tickets"]);
 
 /**
  * How a request may be pinned (Broker.pin): "read" for a pure read, which a lock-free cold check
@@ -373,6 +375,47 @@ async function ciStatus(db: Db, args: Record<string, unknown>) {
     ? await db`SELECT * FROM ci_runs WHERE branch=${branch} ORDER BY started_at DESC, updated_at DESC LIMIT 1`
     : await db`SELECT * FROM ci_runs WHERE branch=${branch} AND sha=${sha}`;
   return { run: row ? ciRunRow(row) : null };
+}
+
+// ---------- token-diet td-4: search_tickets (earlier tickets' findings, for the coordinator and workers) ----------
+
+export const SEARCH_SNIPPET_MAX = 200;
+/**
+ * At most SEARCH_SNIPPET_MAX characters of text (whitespace collapsed) around the first case-insensitive match of
+ * query, or its start when the match is not found in it (an ID match, or a case fold JS and Postgres disagree on).
+ */
+export function searchSnippet(text: string, query: string): string {
+  const chars = Array.from(text.replace(/\s+/g, " ").trim());
+  const needle = query.replace(/\s+/g, " ").trim().toLowerCase() || " ";
+  // Index in code points: lower-case each character alone, so the index stays the one of chars.
+  const lower = chars.map(ch => ch.toLowerCase().length === ch.length ? ch.toLowerCase() : ch).join("");
+  const at = Array.from(lower.slice(0, Math.max(0, lower.indexOf(needle)))).length;
+  const start = lower.includes(needle) ? Math.max(0, Math.min(at - 60, chars.length - SEARCH_SNIPPET_MAX)) : 0;
+  return chars.slice(start, start + SEARCH_SNIPPET_MAX).join("");
+}
+
+/**
+ * search_tickets {query, limit?}: a case-insensitive substring match over every ticket's id, body and result (ILIKE
+ * with % _ \\ escaped: the query is never a pattern), newest first. Each hit is {id, status, worker, goal,
+ * finished_at | updated_at, snippet}: the snippet (<= 200 characters around the first match, result before body)
+ * is all of a body or result it returns. Workers search every ticket, not only their own (the point is to reuse
+ * what earlier tickets found); get_task stays limited to their own.
+ */
+async function searchTickets(db: Db, args: Record<string, unknown>) {
+  const unknown = Object.keys(args).filter(key => key !== "query" && key !== "limit");
+  if (unknown.length) throw new RequestError(400, "search_tickets takes query and an optional limit");
+  const { query } = args;
+  const limit = args.limit === undefined ? 10 : args.limit;
+  if (typeof query !== "string" || query.length < 2 || query.length > 200 || !storableText(query)) throw new RequestError(400, "Expected query: 2..200 characters");
+  if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 10) throw new RequestError(400, "Expected limit 1..10");
+  const pattern = "%" + query.replace(/[\\%_]/g, ch => "\\" + ch) + "%";
+  const rows = await db.unsafe(`SELECT id, status, worker, goal, finished_at, COALESCE(claimed_at, created_at) AS updated_at,
+      CASE WHEN result ILIKE $1 THEN result WHEN body ILIKE $1 THEN body ELSE COALESCE(result, body) END AS text
+    FROM tickets WHERE id ILIKE $1 OR body ILIKE $1 OR result ILIKE $1 ORDER BY seq DESC LIMIT $2`, [pattern, limit]);
+  return { tickets: rows.map((row: any) => ({ id: row.id as string, status: row.status as string, worker: row.worker as string,
+    goal: (row.goal ?? null) as string | null,
+    ...(row.finished_at ? { finished_at: iso(row.finished_at)! } : { updated_at: iso(row.updated_at)! }),
+    snippet: searchSnippet(row.text as string, query) })) };
 }
 
 /**
@@ -1087,6 +1130,7 @@ export class Broker {
     if (!isObject(args)) throw new RequestError(400, "Expected a JSON object");
     if (!allTools.has(op)) throw new RequestError(404, "Unknown operation");
     if (op === "ci_status") return ciStatus(db, args);
+    if (op === "search_tickets") return searchTickets(db, args);
     if (op === "list_workers") {
       if (!lead) throw new RequestError(403, "Coordinator only");
       const now = Date.now();
