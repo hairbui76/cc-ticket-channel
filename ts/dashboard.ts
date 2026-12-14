@@ -25,6 +25,8 @@ const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
 const EXTEND_AFTER = 60 * 60 * 1000;
 const PING_MS = 25_000;
 const MAX_STREAMS = 64;
+/** Each app credential has its own SSE pool, so app clients cannot exhaust the operator's. */
+const MAX_APP_STREAMS = 16;
 /** Chunks an SSE consumer may leave unread before the stream is dropped as too slow. */
 const STREAM_BACKLOG = 512;
 const STATIC_CSP = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'";
@@ -125,7 +127,8 @@ export type DashboardOptions = {
 };
 
 export class Dashboard {
-  private streams = 0;
+  /** Open SSE streams per pool: "" for operator sessions, the app name for an app credential. */
+  private streams = new Map<string, number>();
   /** Open SSE streams by session digest, so signing out closes them at once. */
   private streamsBySession = new Map<string, Set<() => void>>();
   private readonly root: string | undefined;
@@ -807,13 +810,15 @@ export class Dashboard {
    * ping), and is dropped when the consumer leaves too many chunks unread.
    */
   private stream(request: Request, server: Server<unknown>, viewer: StreamViewer): Response {
-    if (this.streams >= MAX_STREAMS) throw new RequestError(429, "Too many open streams");
+    const pool = "creator" in viewer ? viewer.creator : "";
+    const open = this.streams.get(pool) ?? 0;
+    if (open >= (pool ? MAX_APP_STREAMS : MAX_STREAMS)) throw new RequestError(429, "Too many open streams");
     server.timeout(request, 0);
     const encoder = new TextEncoder();
     let cleanup = (_slow = false) => {};
     const body = new ReadableStream<Uint8Array>({
       start: controller => {
-        this.streams++;
+        this.streams.set(pool, (this.streams.get(pool) ?? 0) + 1);
         const write = (text: string) => {
           try {
             controller.enqueue(encoder.encode(text));
@@ -840,7 +845,8 @@ export class Dashboard {
         cleanup = (slow = false) => {
           if (done) return;
           done = true;
-          this.streams--;
+          const left = (this.streams.get(pool) ?? 1) - 1;
+          if (left > 0) this.streams.set(pool, left); else this.streams.delete(pool);
           clearInterval(ping);
           unsubscribe();
           if (sessionDigest !== undefined && owned) {

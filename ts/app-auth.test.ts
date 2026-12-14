@@ -296,6 +296,19 @@ test("notifier excludes app failures and long runs while keeping coordinator not
   expect(logs).toEqual([]);
 });
 
+test("an app's SSE streams have their own pool and cannot exhaust the operator's", async () => {
+  const abort = new AbortController();
+  const open = (credential: string | null) => fetch(`${server.base}/api/stream`, { signal: abort.signal,
+    headers: credential === null ? { cookie, "x-ticket-dashboard": "1" } : { authorization: `Bearer ${credential}` } });
+  try {
+    // The other app: no earlier test left a stream of its own closing.
+    const streams = await Promise.all(Array.from({ length: 16 }, () => open(other)));
+    expect(streams.map(response => response.status)).toEqual(Array(16).fill(200));
+    expect((await open(other)).status).toBe(429);
+    expect((await open(null)).status).toBe(200);
+  } finally { abort.abort(); }
+});
+
 test("creator goal counts and IDs are scoped while ETA includes the entire worker queue", async () => {
   const running = "studio-eta-running";
   const coordinator = "studio-eta-coordinator";
