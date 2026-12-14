@@ -236,7 +236,7 @@ type Push =
  * calling /v1 session (its pin already checked), absent for /mcp, the dashboard and Code Mode;
  * ask_master and question_delivered need it.
  */
-export type Ctx = { db: Db; out: Push[]; capabilities?: ReadonlySet<string>; session?: string };
+export type Ctx = { db: Db; pooled: boolean; out: Push[]; capabilities?: ReadonlySet<string>; session?: string };
 export type StreamKind = "event" | "message" | "presence" | "usage" | "tokens";
 export type StreamListener = (kind: StreamKind, data: unknown) => void;
 /** The SSE "tokens" event: the actors and tickets with new token events since the last one. */
@@ -414,7 +414,7 @@ export function searchSnippet(text: string, query: string, id = ""): string {
  * finished_at | updated_at, snippet}: the snippet (<= 200 characters around the first match, result before body)
  * is all of a body or result it returns. th-1: a worker (lead false) sees only finished tickets (SEARCH_FINISHED),
  * any worker's, not only its own (the point is to reuse what earlier tickets found); the coordinator sees every
- * ticket. The query runs with a SEARCH_TIMEOUT_MS statement timeout of its own: on the pool (pooled) in a short
+ * ticket. The query runs with a statement timeout of at most SEARCH_TIMEOUT_MS: on the pool (pooled) in a short
  * transaction of its own; inside a transaction (a Code Mode call, in its savepoint) set locally and set back to the
  * transaction's previous value right after, so it never reaches the batch's other calls (a timed-out query fails
  * the call, and the savepoint's rollback restores the setting).
@@ -434,15 +434,16 @@ export async function searchTickets(db: Db, args: Record<string, unknown>, lead:
       CASE WHEN result ILIKE $1 THEN result WHEN body ILIKE $1 THEN body ELSE COALESCE(result, body) END AS text
     FROM tickets WHERE (id ILIKE $1 OR body ILIKE $1 OR result ILIKE $1)${finished} ORDER BY seq DESC LIMIT $2`, [pattern, limit]);
   const timed = async (tx: Db) => {
-    const [{ previous }] = await tx`SELECT current_setting('statement_timeout') AS previous`;
-    await tx`SELECT set_config('statement_timeout', ${String(SEARCH_TIMEOUT_MS)}, true)`;
+    const [{ previous }] = await tx`SELECT setting::int AS previous FROM pg_settings WHERE name = 'statement_timeout'`;
+    const timeout = previous === 0 ? SEARCH_TIMEOUT_MS : Math.min(previous, SEARCH_TIMEOUT_MS);
+    if (previous !== timeout) await tx`SELECT set_config('statement_timeout', ${String(timeout)}, true)`;
     let rows;
     try { rows = await select(tx); }
     catch (error) {
-      if (sqlState(error) === "57014") throw new RequestError(400, `search_tickets took over ${SEARCH_TIMEOUT_MS / 1000} s; use a longer, more specific query`);
+      if (sqlState(error) === "57014") throw new RequestError(400, `search_tickets took over ${timeout / 1000} s; use a longer, more specific query`);
       throw error;
     }
-    await tx`SELECT set_config('statement_timeout', ${previous}, true)`;
+    if (previous !== timeout) await tx`SELECT set_config('statement_timeout', ${String(previous)}, true)`;
     return rows;
   };
   const rows = pooled ? await db.begin(tx => timed(tx as unknown as Db)) : await timed(db);
@@ -803,7 +804,8 @@ export class Broker {
     try {
       const result = await this.queue.run(label, caller, async (tx, job) => {
         const out: Push[] = [];
-        const value = await (parent ? fn({ db: tx, out }) : this.postCommit.run(own, () => fn({ db: tx, out })));
+        const ctx: Ctx = { db: tx, pooled: false, out };
+        const value = await (parent ? fn(ctx) : this.postCommit.run(own, () => fn(ctx)));
         job.afterCommit(() => { own.work.push(this.chainFlush(out)); });
         return value;
       });
@@ -1164,7 +1166,7 @@ export class Broker {
     if (!isObject(args)) throw new RequestError(400, "Expected a JSON object");
     if (!allTools.has(op)) throw new RequestError(404, "Unknown operation");
     if (op === "ci_status") return ciStatus(db, args);
-    if (op === "search_tickets") return searchTickets(db, args, lead, db === this.sql);
+    if (op === "search_tickets") return searchTickets(db, args, lead, ctx.pooled);
     if (op === "list_workers") {
       if (!lead) throw new RequestError(403, "Coordinator only");
       const now = Date.now();
@@ -2049,7 +2051,7 @@ export class Broker {
       const [pin] = await this.sql`SELECT actor FROM actor_sessions WHERE actor=${actor} AND session_id=${session}`;
       if (!pin) throw new RequestError(409, "session ended");
     }
-    return fn({ db: this.sql, out: [] });
+    return fn({ db: this.sql, pooled: true, out: [] });
   }
 
   /**

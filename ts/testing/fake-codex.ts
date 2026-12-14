@@ -27,7 +27,7 @@
 //                 check_answer for the question ID in the answer text. Each client response is logged as
 //                 "client/response". The turn then completes with "Tool said: <text>", or with "hold"
 //                 keeps running (turn/steer with "finish" ends it)
-//   toolcall:NAME - sends item/tool/call for the tool NAME and answers with its response
+//   toolcall:NAME - sends item/tool/call for NAME with optional JSON arguments in $FAKE_CODEX_TOOL_ARGS
 //   namespace[:null] - with ask or toolcall: the item/tool/call params also carry namespace "ticket" (or null),
 //                 as codex-cli 0.173.0's DynamicToolCallParams may
 //   approval    - sends the server request item/commandExecution/requestApproval and answers with its response
@@ -381,7 +381,8 @@ async function tools(body: string, turn: { id: string; ticket: string }) {
     const response = await serverRequest("item/commandExecution/requestApproval", { ...context, itemId: "item-1", command: "ls" });
     text = JSON.stringify(response.error ?? response.result);
   } else if (named) {
-    const response = await serverRequest("item/tool/call", { ...context, callId: "call-x", tool: named[1], arguments: {} });
+    const response = await serverRequest("item/tool/call", { ...context, callId: "call-x", tool: named[1],
+      arguments: JSON.parse(process.env.FAKE_CODEX_TOOL_ARGS ?? "{}") });
     text = response.result?.contentItems?.[0]?.text ?? JSON.stringify(response.error);
   } else if (ask) {
     const args: Record<string, unknown> = { question: "Which database?", unknown_argument: "ignored" };

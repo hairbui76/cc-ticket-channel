@@ -444,7 +444,8 @@ class Worker {
               private coordinator: string | undefined, private ask?: AskHub) {
     if (ask) ask.link = { askMaster: payload => this.operation("ask_master", payload, true, askRefusal),
       delivered: payload => this.operation("question_delivered", payload), inject: (ticket, text) => this.lateAnswer(ticket, text),
-      searchTickets: args => this.operation("search_tickets", args, true) };
+      searchTickets: args => this.operation("search_tickets", args, true,
+        (status, text) => status >= 400 && status < 500 ? new RequestError(status, brokerError(text)) : undefined) };
     this.tokens = new TokenQueue({
       broker: options.broker, socket: options.socket, billing: codexTokenBilling(), log: report,
       state: { path: options.threadFile, actor: options.actor, account: options.account },

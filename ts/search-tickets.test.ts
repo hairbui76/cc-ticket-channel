@@ -5,9 +5,9 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect } from "./db";
-import { pinAccessMcp, pinAccessV1, SEARCH_TIMEOUT_MS, searchSnippet, searchTickets } from "./core";
-import { RequestError } from "./auth";
+import { connect, type Db } from "./db";
+import { Broker, pinAccessMcp, pinAccessV1, searchSnippet } from "./core";
+import { Auth, RequestError } from "./auth";
 import { toolsFor } from "./mcp";
 import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
 
@@ -127,41 +127,53 @@ describe("search_tickets", () => {
     expect((await tool("A", "execute", { code: `ticket.call("search_tickets", {query: "needle"})` })).status).toBe(200);
   });
 
-  test("th-1: the 2 s statement timeout holds for the search query only and never leaks into the transaction", async () => {
+  test("search statement timeout follows the explicit database context and preserves lower limits", async () => {
     const sql = connect(dbUrl, 1);
+    const core = new Broker(sql, new Auth(keys));
+    const seen: string[] = [];
+    const query = { query: "needle" };
+    let cancel = false;
+    // Observe the setting on the connection that runs the ticket SELECT.
+    const observeSearch = (tx: Db) => new Proxy(tx, { get(target, key, receiver) {
+      if (key !== "unsafe") return Reflect.get(target, key, receiver);
+      return async (text: string, params: unknown[]) => {
+        seen.push((await target`SELECT current_setting('statement_timeout') AS t`)[0].t);
+        // Raise SQLSTATE 57014 on the connection without waiting for a timeout.
+        if (cancel) await target`SELECT pg_cancel_backend(pg_backend_pid())`;
+        return target.unsafe(text, params);
+      };
+    } });
     try {
       await sql.begin(async tx => {
+        const ctx = { db: observeSearch(tx as unknown as Db), pooled: false, out: [] };
         await tx`SET LOCAL statement_timeout = '7s'`;
-        // Observe the setting the search query itself runs under: wrap the transaction's unsafe().
-        const seen: string[] = [];
-        let cancel = false;
-        const spy = new Proxy(tx, { get(target: any, key) {
-          if (key !== "unsafe") return target[key];
-          return async (text: string, params: unknown[]) => {
-            seen.push((await target`SELECT current_setting('statement_timeout') AS t`)[0].t);
-            // A real query cancel (SQLSTATE 57014, what a timeout raises) without waiting: cancel our own statement.
-            if (cancel) await target`SELECT pg_cancel_backend(pg_backend_pid())`;
-            return target.unsafe(text, params);
-          };
-        } }) as any;
-        await tx`SAVEPOINT s1`;
-        expect((await searchTickets(spy, { query: "needle" }, true, false)).tickets.map((t: any) => t.id)).toEqual(["td4-plain"]);
-        await tx`RELEASE SAVEPOINT s1`;
-        expect(seen).toEqual([`${SEARCH_TIMEOUT_MS / 1000}s`]);
+        expect(await core.operate(ctx, "A", "search_tickets", query)).toMatchObject({ tickets: [{ id: "td4-plain" }] });
         expect((await tx`SELECT current_setting('statement_timeout') AS t`)[0].t).toBe("7s");
-        // A timed-out search is a 400 and the savepoint's rollback (as a Code Mode call's) restores the setting.
+        await tx`SET LOCAL statement_timeout = '1500ms'`;
+        expect(await core.operate(ctx, "A", "search_tickets", query)).toMatchObject({ tickets: [{ id: "td4-plain" }] });
+        expect((await tx`SELECT current_setting('statement_timeout') AS t`)[0].t).toBe("1500ms");
+
+        await tx`SET LOCAL statement_timeout = '7s'`;
         cancel = true;
-        await tx`SAVEPOINT s2`;
-        const failed = await searchTickets(spy, { query: "needle" }, true, false).then(() => null, error => error);
+        await tx`SAVEPOINT search_call`;
+        const failed = await core.operate(ctx, "A", "search_tickets", query).catch(error => error);
         expect(failed).toBeInstanceOf(RequestError);
-        expect((failed as RequestError).status).toBe(400);
-        await tx`ROLLBACK TO SAVEPOINT s2`;
+        expect(failed.status).toBe(400);
+        await tx`ROLLBACK TO SAVEPOINT search_call`;
         expect((await tx`SELECT current_setting('statement_timeout') AS t`)[0].t).toBe("7s");
       });
-      // On the pool the search runs in a short transaction of its own: the session setting is untouched.
-      const [{ t: before }] = await sql`SELECT current_setting('statement_timeout') AS t`;
-      expect((await searchTickets(sql, { query: "needle" }, true, true)).tickets).toHaveLength(1);
-      expect((await sql`SELECT current_setting('statement_timeout') AS t`)[0].t).toBe(before);
+
+      cancel = false;
+      // Give the pool a different object identity while observing the real transaction it opens.
+      const pool = new Proxy(sql, { get(target, key, receiver) {
+        if (key !== "begin") return Reflect.get(target, key, receiver);
+        return (fn: (tx: Db) => Promise<unknown>) => target.begin(tx => fn(observeSearch(tx as unknown as Db)));
+      } });
+      await sql`SET statement_timeout = 0`;
+      expect(await core.operate({ db: pool, pooled: true, out: [] }, "A", "search_tickets", query))
+        .toMatchObject({ tickets: [{ id: "td4-plain" }] });
+      expect((await sql`SELECT current_setting('statement_timeout') AS t`)[0].t).toBe("0");
+      expect(seen).toEqual(["2s", "1500ms", "2s", "2s"]);
     } finally { await sql.close(); }
   });
 });
