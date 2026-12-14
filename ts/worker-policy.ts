@@ -37,3 +37,9 @@ export const FILES_POLICY = "Never read ~/.codex, EXCEPT read-only access to ins
 export const CI_STATUS_POLICY = "On integration tickets, read CI results with the ci_status tool ({branch, sha}: the "
   + "newest run of a wip/ branch, or the run of one full 40-character commit on it) instead of running the full suite "
   + "yourself; report the run's status and failing tests.";
+
+/** token-diet td-1: explore cheaply; every worker preamble is re-read on every API call, so it stays one short paragraph. */
+export const EXPLORE_POLICY = "Explore cheaply: read CODEMAP.md at the repo root first if it exists. If the search_tickets "
+  + "tool is available, search earlier tickets before re-investigating. Hand a broad search to the cheapest configured "
+  + "subagent role (Claude: bulk; Codex: the medium sol role) and keep only its conclusions. Cap output: rg ... | head, "
+  + "sed -n ranges; never cat a whole file above ~200 lines.";

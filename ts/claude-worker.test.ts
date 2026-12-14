@@ -262,7 +262,11 @@ describe("claude-headless (pure)", () => {
     expect(statSync(dir).mode & 0o777).toBe(0o700);
     const settings = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
     expect(settings).toEqual(GENERATED_SETTINGS);
-    expect(settings).toEqual({ attribution: { commit: "", pr: "" } });
+    expect(settings).toEqual({ attribution: { commit: "", pr: "" }, autoCompactWindow: 150000 });
+    // td-1: the window override is written as given; out of Claude Code's range (>= 100000) it is refused, not ignored.
+    expect(prepareClaudeHome(dir, home, 400000)).toBe(dir);
+    expect(JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"))).toEqual({ attribution: { commit: "", pr: "" }, autoCompactWindow: 400000 });
+    for (const bad of [99999, 1000001, 150000.5, Number.NaN]) expect(() => prepareClaudeHome(dir, home, bad)).toThrow("100000..1000000 tokens");
     expect(statSync(join(dir, "settings.json")).mode & 0o777).toBe(0o600);
     expect(existsSync(join(dir, ".credentials.json"))).toBe(false);
     // Again is fine (the settings are rewritten); the user's own ~/.claude or home is refused.

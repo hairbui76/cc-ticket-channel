@@ -53,7 +53,7 @@ import WebSocket from "ws";
 import { accountLabel, fileAccount } from "./account";
 import { AskBridge, AskDesk, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askRefusal } from "./ask-bridge";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
-import { ClaudeProcess, ClaudeUsage, isStubReport, isWaitingResult, type Exit, type ModelOption, RESUME_INIT_MS, type Totals, type TurnResult, addTotals,
+import { ClaudeProcess, ClaudeUsage, DEFAULT_AUTOCOMPACT_WINDOW, MAX_AUTOCOMPACT_WINDOW, MIN_AUTOCOMPACT_WINDOW, isStubReport, isWaitingResult, type Exit, type ModelOption, RESUME_INIT_MS, type Totals, type TurnResult, addTotals,
   claudeModels, continueOf, freshContinuePrompt, headlessArgs, prepareClaudeHome, remainderEvents, resumableSession, resumedPrompt,
   subagentReport, tokenEventOf, validateClaudeExtraArgs, watchResume } from "./claude-headless";
 import { EXIT_SANDBOX_UNAVAILABLE, SANDBOX_USAGE, type SandboxPaths, type SandboxSwitch, askSocketInside, describeSandbox, preflight, sandboxArgs,
@@ -416,9 +416,14 @@ function config(): Options | undefined {
   }
   const ttl = Number(env.TICKET_CLAUDE_QUOTA_TTL_MINUTES ?? DEFAULT_QUOTA_TTL_MINUTES);
   if (!Number.isFinite(ttl) || ttl <= 0 || ttl > 7 * 1440) throw new Error("TICKET_CLAUDE_QUOTA_TTL_MINUTES must be 1..10080 minutes");
+  // token-diet td-1: the context size at which a session compacts (settings.json autoCompactWindow); empty or unset: 150000.
+  const compactWindow = Number(env.TICKET_CLAUDE_AUTOCOMPACT_WINDOW || DEFAULT_AUTOCOMPACT_WINDOW);
+  if (!Number.isInteger(compactWindow) || compactWindow < MIN_AUTOCOMPACT_WINDOW || compactWindow > MAX_AUTOCOMPACT_WINDOW) {
+    throw new Error(`TICKET_CLAUDE_AUTOCOMPACT_WINDOW must be an integer of ${MIN_AUTOCOMPACT_WINDOW}..${MAX_AUTOCOMPACT_WINDOW} tokens`);
+  }
   const stateDir = values["state-dir"] ?? join(homedir(), ".ticket-channel");
   const cwd = realpathSync(values.cwd);
-  const claudeHome = prepareClaudeHome(values["claude-home"] ?? join(stateDir, "claude-worker-home"));
+  const claudeHome = prepareClaudeHome(values["claude-home"] ?? join(stateDir, "claude-worker-home"), homedir(), compactWindow);
   return { actor, broker, socket: values.socket, cwd, timeout, claude, key, stateDir, claudeHome,
     sandbox, sandboxPaths: { home: homedir(), claudeHome, stateDir, tokenFile, cwd },
     account: env.TICKET_ACCOUNT ? accountLabel(env.TICKET_ACCOUNT) : fileAccount(env, actor, report),

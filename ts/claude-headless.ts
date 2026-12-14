@@ -31,7 +31,7 @@ import { isObject } from "./auth";
 import { cleanMessage } from "./codex-usage";
 import { DEFAULT_QUOTA_TTL_MINUTES, RATE_LIMIT_CLEARS_MS, type ReportedWindow } from "./gemini-usage";
 import { type TokenEvent, tokenCount } from "./token-queue";
-import { CI_STATUS_POLICY, FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
+import { CI_STATUS_POLICY, EXPLORE_POLICY, FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
 
 // ---------- models (the same catalog and aliases channel.py reports for Claude Code 2.1.336) ----------
 
@@ -109,7 +109,7 @@ export const TICKET_INPUT_POLICY = "Input that arrives during a ticket can come 
 
 export const SELF_REVIEW_POLICY = "When a ticket changes code, review your own diff adversarially. For S and M tickets, "
   + "use the bulk subagent in the background during the final test run, except for sandbox, containment, write queue, auth or migrations. "
-  + "It may overlap the run, but wait for it and for every background task to finish before your final message; your last message is always the full report. "
+  + "It may overlap the run (the wait rule above applies). "
   + "Use the hard subagent for L tickets and those areas only. If no subagent is available, review the diff in a separate pass. "
   + "Check races and lock order, process cleanup and pid reuse, escaping and injection of worker text, fail-open paths, "
   + "regressions versus production behaviour, unbounded waits, and tests only where the rule above allows. Fix findings within the "
@@ -130,7 +130,7 @@ export function headlessArgs(spec: SessionSpec): string[] {
     ...(spec.model ? ["--model", spec.model] : []), ...(spec.effort ? ["--effort", spec.effort] : []),
     "--dangerously-skip-permissions", "--agents", agentsJson(),
     // Pass the worker policies as one argv value. spawn() takes argv without a shell.
-    "--append-system-prompt", `${TICKET_INPUT_POLICY} ${TEST_BUDGET_POLICY} ${SELF_REVIEW_POLICY} ${FILES_POLICY}`
+    "--append-system-prompt", `${TICKET_INPUT_POLICY} ${TEST_BUDGET_POLICY} ${SELF_REVIEW_POLICY} ${FILES_POLICY} ${EXPLORE_POLICY}`
       // ci_status comes with the ask relay (Goal 21 #20): only a session that has it is told about it.
       + (spec.mcpConfig ? ` ${CI_STATUS_POLICY}` : ""),
     // Only MCP servers the launcher names: the user's own (the ticket-channel watcher among them)
@@ -441,17 +441,29 @@ export function addTotals(map: Map<string, Totals>, event: TokenEvent) {
  * The settings.json every session reads (CLAUDE_CONFIG_DIR/settings.json). Nothing is copied from
  * the user's settings: no enabledPlugins (no plugin is installed in this directory either), no
  * hooks, no statusLine, no permissions (--dangerously-skip-permissions) and no env (the worker's
- * environment is passed as is). The model and effort come from the flags. The only key is
- * attribution, empty, so commits and PRs made in a ticket carry no attribution lines.
+ * environment is passed as is). The model and effort come from the flags. attribution is empty, so
+ * commits and PRs made in a ticket carry no attribution lines. autoCompactWindow (tokens; Claude Code
+ * 2.1.336 takes an integer of at least 100000 or "auto", ignores an invalid value with a warning, and
+ * lets CLAUDE_CODE_AUTO_COMPACT_WINDOW override it) compacts a session's context at that size, so
+ * no session re-reads more than about that much on every call (token-diet td-1).
  */
-export const GENERATED_SETTINGS = { attribution: { commit: "", pr: "" } };
+export const DEFAULT_AUTOCOMPACT_WINDOW = 150_000;
+export const MIN_AUTOCOMPACT_WINDOW = 100_000;
+export const MAX_AUTOCOMPACT_WINDOW = 1_000_000;
+export function generatedSettings(autoCompactWindow = DEFAULT_AUTOCOMPACT_WINDOW) {
+  return { attribution: { commit: "", pr: "" }, autoCompactWindow };
+}
+export const GENERATED_SETTINGS = generatedSettings();
 
 /**
  * Create the sessions' CLAUDE_CONFIG_DIR (mode 0700) and write its settings.json (0600). It must not
  * be the user's own ~/.claude or the home directory. No credentials are written: Claude Code takes
  * CLAUDE_CODE_OAUTH_TOKEN from the environment before any stored login (verified in 2.1.336).
  */
-export function prepareClaudeHome(dir: string, home = homedir()): string {
+export function prepareClaudeHome(dir: string, home = homedir(), autoCompactWindow = DEFAULT_AUTOCOMPACT_WINDOW): string {
+  if (!Number.isInteger(autoCompactWindow) || autoCompactWindow < MIN_AUTOCOMPACT_WINDOW || autoCompactWindow > MAX_AUTOCOMPACT_WINDOW) {
+    throw new Error(`The auto-compact window must be an integer of ${MIN_AUTOCOMPACT_WINDOW}..${MAX_AUTOCOMPACT_WINDOW} tokens`);
+  }
   const target = resolve(dir);
   const forbidden = [join(home, ".claude"), home].map(path => existsSync(path) ? realpathSync(path) : resolve(path));
   mkdirSync(target, { recursive: true, mode: 0o700 });
@@ -460,7 +472,7 @@ export function prepareClaudeHome(dir: string, home = homedir()): string {
   chmodSync(real, 0o700);
   const settings = join(real, "settings.json");
   const temporary = `${settings}.${process.pid}.tmp`;
-  writeFileSync(temporary, JSON.stringify(GENERATED_SETTINGS, null, 2) + "\n", { mode: 0o600 });
+  writeFileSync(temporary, JSON.stringify(generatedSettings(autoCompactWindow), null, 2) + "\n", { mode: 0o600 });
   renameSync(temporary, settings);
   return real;
 }
