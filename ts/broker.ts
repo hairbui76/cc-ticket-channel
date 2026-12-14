@@ -37,13 +37,16 @@ const SHUTDOWN_TELEGRAM_MS = 3_000;
 /** Shutdown: how long the connect replays and post-commit pushes still running may take before the pool closes. */
 const SHUTDOWN_QUIESCE_MS = 5_000;
 
+const REPORT_BODY_MAX = MODEL_CONFIG_MAX_BYTES + 1024;
 const BODY_MAX = 128 * 1024;
 // 12,000 Unicode code points can occupy 144,000 bytes in escaped JSON.
 const LONG_TEXT_BODY_MAX = 192 * 1024;
 // 200 price rows, each with a 100-character model and an optional long-context tier.
 const PRICE_BODY_MAX = 384 * 1024;
 
-function requestBodyLimit(method: string, path: string): number {
+function requestBodyLimit(method: string, path: string): number | undefined {
+  // These route handlers read and limit their bodies after authentication.
+  if (method === "POST" && ["/api/files", "/v1/usage", "/v1/model-config", "/v1/tokens"].includes(path)) return;
   if (method === "PUT" && path === "/api/token-prices") return PRICE_BODY_MAX;
   if (method === "POST" && ["/mcp", "/api/messages", "/v1/tools/finish_task", "/v1/tools/reply",
     "/v1/tools/message_ticket"].includes(path)) {
@@ -52,10 +55,8 @@ function requestBodyLimit(method: string, path: string): number {
   return BODY_MAX;
 }
 
-/** The report readers enforce their own limits. Apply the other route limits to chunked bodies too. */
-async function limitedRequest(request: Request, path: string): Promise<Request> {
-  if (request.method === "POST" && ["/api/files", "/v1/usage", "/v1/model-config", "/v1/tokens"].includes(path)) return request;
-  const max = requestBodyLimit(request.method, path);
+/** Apply the route limit to chunked bodies too. */
+async function limitedRequest(request: Request, max: number): Promise<Request> {
   const declared = request.headers.get("content-length");
   if (declared !== null && Number(declared) > max) throw new RequestError(413, "Request body too large");
   if (declared !== null || !request.body) return request;
@@ -211,11 +212,8 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       // The client's address, for the public writes' per-address limits. Resolved before the body
       // may be rebuilt (limitedRequest): a rebuilt request has no socket, so no peer address.
       const ip = forwardedClient(clientAddress(server, request), request.headers.get("x-forwarded-for"), trusted);
-      if (!(request.method === "POST" && url.pathname === "/api/files")
-          && Number(request.headers.get("content-length")) > MODEL_CONFIG_MAX_BYTES + 1024) {
-        throw new RequestError(413, "Request body too large");
-      }
-      request = await limitedRequest(request, url.pathname);
+      const limit = requestBodyLimit(request.method, url.pathname);
+      if (limit !== undefined) request = await limitedRequest(request, limit);
       if (oauth) {
         const handled = await oauth.handle(request, url, ip);
         if (handled) return handled;
@@ -280,6 +278,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         broker.connected.delete(identity.actor);
         throw new RequestError(400, "Expected a WebSocket upgrade");
       }
+      if (usage || modelConfig || tokens) request = await limitedRequest(request, REPORT_BODY_MAX);
       if (usage) return Response.json(await broker.reportUsage(identity.actor, await readUsage(request), session));
       if (modelConfig) return Response.json(await broker.reportModelConfig(identity.actor, await readModelConfig(request), session));
       if (tokens) return Response.json(await broker.reportTokens(identity.actor, await readTokens(request), session));

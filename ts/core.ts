@@ -680,7 +680,7 @@ export function startWriteQueueMetrics(queue: WriteQueue, log: (line: string) =>
   return () => clearInterval(timer);
 }
 
-export const MAX_ASSIGN_FILES = 8;
+const MAX_ASSIGN_FILES = 8;
 const STAGED_FILE_AGE_MS = 24 * 60 * 60 * 1000;
 const STAGED_FILE_SWEEP_MS = 60 * 60 * 1000;
 

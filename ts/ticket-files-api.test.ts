@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { provision } from "./auth";
+import { Auth, provision } from "./auth";
+import { Broker } from "./core";
 import { connect, type Sql } from "./db";
 import { createTestDatabase, dropTestDatabase, startBroker } from "./testing";
 
@@ -72,6 +73,8 @@ test("operator stages and binds once, then downloads the exact bytes as the stor
   expect(new Uint8Array(await download.arrayBuffer())).toEqual(jpeg);
   expect((await api(`/api/tickets/with-file/files/${id}`, undefined, "")).status).toBe(401);
   expect((await assign("reuse-file", { files: [id] })).status).toBe(400);
+  expect((await assign("different-ticket")).status).toBe(200);
+  expect((await api(`/api/tickets/different-ticket/files/${id}`)).status).toBe(404);
   expect(await sql`SELECT id FROM tickets WHERE id='reuse-file'`).toEqual([]);
 });
 
@@ -113,4 +116,27 @@ test("raw uploads enforce the 15 MB limit while ordinary routes keep their body 
   await upload("large.jpg", allowed);
   expect((await api("/api/files?name=too-big.jpg", new Uint8Array(15_000_001))).status).toBe(413);
   expect((await api("/api/tickets", new Uint8Array(2 * 1024 * 1024 + 1025))).status).toBe(413);
+});
+
+test("the sweep expires only old unbound rows and preserves blobs with live references", async () => {
+  const filesDir = join(dir, "ticket-files");
+  const broker = new Broker(sql, new Auth(keys), undefined, { filesDir });
+  const now = Date.now();
+  const old = new Date(now - 25 * 60 * 60 * 1000);
+  const shared = await broker.stageFile("operator", "shared.jpg", jpeg);
+  const orphan = await broker.stageFile("operator", "orphan.jpg", Uint8Array.of(...jpeg, 1));
+  const fresh = await broker.stageFile("operator", "fresh.jpg", Uint8Array.of(...jpeg, 2));
+  const bound = await broker.stageFile("operator", "bound.jpg", jpeg);
+  expect((await assign("sweep-bound", { files: [bound.id] })).status).toBe(200);
+  await sql`UPDATE ticket_files SET created_at=${old} WHERE id IN (${shared.id}, ${orphan.id}, ${bound.id})`;
+
+  await broker.sweepStagedFiles(now);
+
+  const rows = await sql`SELECT id FROM ticket_files
+    WHERE id IN (${shared.id}, ${orphan.id}, ${fresh.id}, ${bound.id}) ORDER BY id`;
+  expect(rows.map(row => Number(row.id))).toEqual([fresh.id, bound.id]);
+  const blob = (hash: string) => Bun.file(join(filesDir, hash.slice(0, 2), hash));
+  expect(await blob(orphan.sha256).exists()).toBe(false);
+  expect(await blob(bound.sha256).exists()).toBe(true);
+  expect(await blob(fresh.sha256).exists()).toBe(true);
 });

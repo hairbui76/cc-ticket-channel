@@ -336,7 +336,7 @@ export class Dashboard {
           // Goal 15: the earlier ticket this one continues, checked by assign_task (400 malformed, self or unknown; 409 not finished).
           ...(body.continue_of === undefined ? {} : { continue_of: body.continue_of }),
           // Model tiers: optional tier ('S'|'M'|'L'), model and effort, as assign_task takes them;
-          // Goal 28: optional goal and size, passed through as well (assign_task checks them, 400).
+          // Pass goal, size and staged file IDs through for validation by assign_task.
           ...Object.fromEntries((["tier", "model", "effort", "goal", "size", "files"] as const).filter(key => body[key] !== undefined).map(key => [key, body[key]])) },
         "operator"),
         "assign_task", "operator");
