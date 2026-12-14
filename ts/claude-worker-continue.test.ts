@@ -337,7 +337,10 @@ describe("claude worker: continue_of (Goal 15)", () => {
     await broker.call("set_session", call => call.body.id === "u1");
     expect(broker.calls.filter(call => call.tool === "set_session").map(call => call.body)).toEqual([{ id: "u1", session }]);
     // No leaked session: the finish can come before bwrap's namespace (or the process) is fully torn down on a busy machine.
-    await until(() => !sessionAlive(failed) && !sessionAlive(fresh), "the failed and the fresh session to be gone");
+    // A sandboxed entry must carry its pid namespace; without it sessionAlive would test a host pid (inner pid 2 is kthreadd: always alive).
+    if (sandbox) expect([failed.pidns, fresh.pidns].map(ns => ns !== undefined && ns !== ownPidns)).toEqual([true, true]);
+    await until(() => !sessionAlive(failed) && !sessionAlive(fresh),
+      `the failed and the fresh session to be gone (members: ${JSON.stringify([failed, fresh].map(entry => entry.pidns ? pidnsMembers(entry.pidns) : [entry.pid]))})`, 30000);
     expect(sessionAlive(failed)).toBe(false);
     expect(sessionAlive(fresh)).toBe(false);
   }, 40000);
