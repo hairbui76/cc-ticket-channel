@@ -9,9 +9,9 @@ import { Dashboard, clientAddress, forwardedClient, trustedProxies } from "./das
 import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
 import { handleMcp } from "./mcp";
 import { migrateSqlite } from "./migrate-sqlite";
-import { readUsage } from "./usage";
+import { readUsage, USAGE_MAX_BYTES } from "./usage";
 import { MODEL_CONFIG_MAX_BYTES, readModelConfig } from "./model-config";
-import { readTokens } from "./tokens";
+import { readTokens, TOKENS_MAX_BYTES } from "./tokens";
 import { errorBody } from "./leases";
 import { OAuthServer, PublicWriteGate, SCOPE, validPublicUrl } from "./oauth";
 import { Notifier, normalizeNotifySettings } from "./notify";
@@ -37,7 +37,6 @@ const SHUTDOWN_TELEGRAM_MS = 3_000;
 /** Shutdown: how long the connect replays and post-commit pushes still running may take before the pool closes. */
 const SHUTDOWN_QUIESCE_MS = 5_000;
 
-const REPORT_BODY_MAX = MODEL_CONFIG_MAX_BYTES + 1024;
 const BODY_MAX = 128 * 1024;
 // 12,000 Unicode code points can occupy 144,000 bytes in escaped JSON.
 const LONG_TEXT_BODY_MAX = 192 * 1024;
@@ -59,9 +58,9 @@ function requestBodyLimit(method: string, path: string): number | undefined {
 }
 
 /** Apply the route limit to chunked bodies too. */
-async function limitedRequest(request: Request, max: number): Promise<Request> {
+async function limitedRequest(request: Request, max: number, message = "Request body too large"): Promise<Request> {
   const declared = request.headers.get("content-length");
-  if (declared !== null && Number(declared) > max) throw new RequestError(413, "Request body too large");
+  if (declared !== null && Number(declared) > max) throw new RequestError(413, message);
   if (declared !== null || !request.body) return request;
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -73,7 +72,7 @@ async function limitedRequest(request: Request, max: number): Promise<Request> {
       size += value.byteLength;
       if (size > max) {
         await reader.cancel().catch(() => {});
-        throw new RequestError(413, "Request body too large");
+        throw new RequestError(413, message);
       }
       chunks.push(value);
     }
@@ -204,7 +203,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     }
     await broker.checkFileUpload(actor, ticket);
     const name = validateFileName(url.searchParams.get("name") ?? "");
-    const body = await limitedRequest(request, MAX_FILE_BYTES);
+    const body = await limitedRequest(request, MAX_FILE_BYTES, "File exceeds 15 MB");
     const file = await broker.uploadFile(actor, ticket, name, new Uint8Array(await body.arrayBuffer()));
     return Response.json(file, { status: 201, headers });
   }
@@ -289,6 +288,10 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       const credentials = auth.identify(request.headers);
       const identity = credentials instanceof Promise ? await credentials : credentials;
       const session = v1Session(request.headers);
+      // Reject oversized reports before pinning: a rejected report must not claim the actor's session.
+      if (usage) request = await limitedRequest(request, USAGE_MAX_BYTES, "Usage report too large");
+      if (modelConfig) request = await limitedRequest(request, MODEL_CONFIG_MAX_BYTES, "Model config report too large");
+      if (tokens) request = await limitedRequest(request, TOKENS_MAX_BYTES, "Token report too large");
       if (release) return Response.json(await broker.releaseSession(identity.actor, session, parseReleaseBody(await request.text())));
       const client = clientKind(request.headers.get("x-ticket-client"));
       // Only a read tool whose body parses may be admitted by the cold pin check (the body is read
@@ -306,7 +309,6 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         broker.connected.delete(identity.actor);
         throw new RequestError(400, "Expected a WebSocket upgrade");
       }
-      if (usage || modelConfig || tokens) request = await limitedRequest(request, REPORT_BODY_MAX);
       if (usage) return Response.json(await broker.reportUsage(identity.actor, await readUsage(request), session));
       if (modelConfig) return Response.json(await broker.reportModelConfig(identity.actor, await readModelConfig(request), session));
       if (tokens) return Response.json(await broker.reportTokens(identity.actor, await readTokens(request), session));

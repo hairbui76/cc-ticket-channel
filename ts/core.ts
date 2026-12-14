@@ -2,6 +2,8 @@
 // watcher presence and the one-session-per-actor pin. Every state change runs in one transaction
 // that also writes its events row; WebSocket and SSE pushes happen only after the commit.
 import { AsyncLocalStorage } from "node:async_hooks";
+import { readdir } from "node:fs/promises";
+import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { Auth, Identity, RequestError, isObject, storableText } from "./auth";
 import { CodeEngine } from "./code-mode";
@@ -716,6 +718,7 @@ export class Broker {
   private mcpExpiry = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly mcpActiveMs: number;
   private readonly mcpTouchMs: number;
+  private readonly filesDir: string;
   private readonly fileStore: FileStore;
   private stagedFileTimer?: ReturnType<typeof setInterval>;
   private stagedFileSweep?: Promise<void>;
@@ -784,7 +787,8 @@ export class Broker {
                          usageRefreshWaitMs?: number; usageRefreshEveryMs?: number; tokensEventMs?: number;
                          heartbeatTimeoutMs?: number; queue?: WriteQueue; pinTouchMs?: number; criticalRetryMs?: number;
                          filesDir?: string } = {}) {
-    this.fileStore = new FileStore(options.filesDir ?? defaultFilesDir("."));
+    this.filesDir = options.filesDir ?? defaultFilesDir(".");
+    this.fileStore = new FileStore(this.filesDir);
     this.queue = options.queue ?? new WriteQueue(sql);
     this.pinTouchMs = options.pinTouchMs ?? PIN_TOUCH_MS;
     this.criticalRetryMs = options.criticalRetryMs ?? CRITICAL_RETRY_MS;
@@ -895,12 +899,31 @@ export class Broker {
 
   async sweepStagedFiles(now = Date.now()) {
     const cutoff = new Date(now - STAGED_FILE_AGE_MS);
-    const expired = await this.queue.run("expire_staged_files", "broker", db =>
-      db<{ sha256: string }[]>`DELETE FROM ticket_files WHERE ticket_id IS NULL AND created_at <= ${cutoff} RETURNING sha256`);
-    // Reclaim only after deletion commits. Recheck references inside the write queue because
-    // another upload may have published the same hash while the cleanup job was waiting.
-    for (const hash of new Set(expired.map(row => row.sha256))) {
-      await this.queue.run("reclaim_staged_blob", "broker", db => this.fileStore.removeIfUnreferenced(hash, db));
+    await this.queue.run("expire_staged_files", "broker", db =>
+      db`DELETE FROM ticket_files WHERE ticket_id IS NULL AND created_at <= ${cutoff}`);
+
+    // A previous process may have stopped after committing a deletion. The disk scan can find
+    // those blobs even when their reference rows are gone.
+    const shards = await readdir(this.filesDir, { withFileTypes: true }).catch(error => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    for (const shard of shards) {
+      if (this.stopping) return;
+      if (!shard.isDirectory() || !/^[0-9a-f]{2}$/.test(shard.name)) continue;
+      const entries = await readdir(join(this.filesDir, shard.name), { withFileTypes: true });
+      const hashes = entries.filter(entry => entry.isFile() && entry.name.startsWith(shard.name)
+        && /^[0-9a-f]{64}$/.test(entry.name)).map(entry => entry.name);
+      if (!hashes.length) continue;
+      const referenced = await this.sql<{ sha256: string }[]>
+        `SELECT DISTINCT sha256 FROM ticket_files WHERE sha256 = ANY(${hashes}::text[])`;
+      const live = new Set(referenced.map(row => row.sha256));
+      for (const hash of hashes) {
+        if (this.stopping) return;
+        if (live.has(hash)) continue;
+        // A queued upload may have published the hash since the scan. Recheck in the write queue.
+        await this.queue.run("reclaim_file_blob", "broker", db => this.fileStore.removeIfUnreferenced(hash, db));
+      }
     }
   }
 
@@ -993,7 +1016,8 @@ export class Broker {
   async quiesce(timeoutMs: number): Promise<boolean> {
     this.stopping = true;
     const deadline = performance.now() + timeoutMs;
-    const busy = () => [...this.replays, ...this.flushing, ...this.presenceChains.values()];
+    const busy = () => [...this.replays, ...this.flushing, ...this.presenceChains.values(),
+      ...(this.stagedFileSweep ? [this.stagedFileSweep] : [])];
     for (let running = busy(); running.length; running = busy()) {
       const left = deadline - performance.now();
       if (left <= 0) break;

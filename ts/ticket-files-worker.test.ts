@@ -65,6 +65,14 @@ afterAll(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("an oversized model-config report cannot pin a worker before its next session claims", async () => {
+  const id = "after-oversize-report";
+  await assign(id);
+  expect((await worker("/v1/model-config", "B", " ".repeat(2 * 1024 * 1024 + 1), crypto.randomUUID())).status).toBe(413);
+  await claim(id);
+  expect((await worker("/v1/tools/finish_task", "B", JSON.stringify({ id, status: "done", result: "ok" }), session)).status).toBe(200);
+});
+
 test("worker file routes scope listing, download and upload to the assigned worker", async () => {
   const staged = await api("/api/files?name=reference.png", jpeg);
   expect(staged.status).toBe(201);
@@ -118,14 +126,37 @@ test("worker outputs enforce validation, count limits and terminal state", async
   expect(count).toBe(24);
 });
 
+test("the 120 MB output limit counts a replacement at its new size", async () => {
+  const id = "output-bytes";
+  await assign(id);
+  await claim(id);
+  const maximum = new Uint8Array(15_000_000);
+  maximum.set(jpeg);
+  for (let i = 0; i < 8; i++) {
+    expect((await upload(id, `full-${i}.jpg`, maximum)).status).toBe(201);
+  }
+  expect((await upload(id, "extra.jpg")).status).toBe(413);
+  expect((await upload(id, "full-0.jpg", maximum)).status).toBe(201);
+  expect((await upload(id, "full-0.jpg")).status).toBe(201);
+  expect((await upload(id, "extra.jpg")).status).toBe(201);
+  expect((await worker("/v1/tools/finish_task", "B", JSON.stringify({ id, status: "done", result: "ok" }), session)).status).toBe(200);
+});
+
 test("an output replacement publishes its committed new id on SSE and reclaims the old blob", async () => {
   const id = "output-events";
   await assign(id);
   await claim(id);
+  // Reject an otherwise valid insert at commit, after the broker has built the event.
+  await sql.unsafe(`CREATE FUNCTION reject_output_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'test forced output rollback'; END;
+    $$`);
+  await sql.unsafe(`CREATE CONSTRAINT TRIGGER reject_output_commit AFTER INSERT ON ticket_files
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.name = 'rollback.jpg')
+    EXECUTE FUNCTION reject_output_commit()`);
   const sse = await api("/api/stream");
   expect(sse.status).toBe(200);
   const reader = sse.body!.getReader();
-  const seen: Array<{ event: string; data: any }> = [];
+  const seen: Array<{ event: string; data: { kind?: string } }> = [];
   const reading = (async () => {
     const decoder = new TextDecoder();
     let buffer = "";
@@ -171,8 +202,11 @@ test("an output replacement publishes its committed new id on SSE and reclaims t
     expect(new Uint8Array(await downloaded.arrayBuffer())).toEqual(newBytes);
     await waitFor(async () => !await Bun.file(oldBlob).exists(), "old blob reclamation");
 
+    expect((await upload(id, "rollback.jpg", newBytes)).status).toBe(500);
     expect((await worker("/v1/tools/finish_task", "B", JSON.stringify({ id, status: "done", result: "ok" }), session)).status).toBe(200);
     await waitFor(() => seen.some(frame => frame.event === "event" && frame.data.kind === "finished"), "regular event after file events");
+    expect(seen.filter(frame => frame.event === "ticket_file")).toHaveLength(2);
+    expect(await sql`SELECT id FROM ticket_files WHERE ticket_id=${id} AND name='rollback.jpg'`).toEqual([]);
   } finally {
     await reader.cancel();
     await reading;

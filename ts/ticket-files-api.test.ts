@@ -115,7 +115,7 @@ test("raw uploads enforce the 15 MB limit while ordinary routes keep their body 
   allowed.set(jpeg);
   await upload("large.jpg", allowed);
   expect((await api("/api/files?name=too-big.jpg", new Uint8Array(15_000_001))).status).toBe(413);
-  expect((await api("/api/tickets", new Uint8Array(2 * 1024 * 1024 + 1025))).status).toBe(413);
+  expect((await api("/api/tickets", new Uint8Array(128 * 1024 + 1))).status).toBe(413);
 });
 
 test("the sweep expires only old unbound rows and preserves blobs with live references", async () => {
@@ -125,6 +125,9 @@ test("the sweep expires only old unbound rows and preserves blobs with live refe
   const old = new Date(now - 25 * 60 * 60 * 1000);
   const shared = await broker.stageFile("operator", "shared.jpg", jpeg);
   const orphan = await broker.stageFile("operator", "orphan.jpg", Uint8Array.of(...jpeg, 1));
+  const interrupted = await broker.stageFile("operator", "interrupted.jpg", Uint8Array.of(...jpeg, 3));
+  // Simulate a process exit after the deletion committed but before disk reclamation.
+  await sql`DELETE FROM ticket_files WHERE id=${interrupted.id}`;
   const fresh = await broker.stageFile("operator", "fresh.jpg", Uint8Array.of(...jpeg, 2));
   const bound = await broker.stageFile("operator", "bound.jpg", jpeg);
   expect((await assign("sweep-bound", { files: [bound.id] })).status).toBe(200);
@@ -137,6 +140,7 @@ test("the sweep expires only old unbound rows and preserves blobs with live refe
   expect(rows.map(row => Number(row.id))).toEqual([fresh.id, bound.id]);
   const blob = (hash: string) => Bun.file(join(filesDir, hash.slice(0, 2), hash));
   expect(await blob(orphan.sha256).exists()).toBe(false);
+  expect(await blob(interrupted.sha256).exists()).toBe(false);
   expect(await blob(bound.sha256).exists()).toBe(true);
   expect(await blob(fresh.sha256).exists()).toBe(true);
 });
