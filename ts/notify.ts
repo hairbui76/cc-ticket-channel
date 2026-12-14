@@ -423,10 +423,10 @@ export class Notifier {
     if (this.timer) return;
     this.timer = setInterval(() => void this.tick(), this.intervalMs);
     this.timer.unref?.();
-    this.unsubscribe = this.broker.subscribe((kind, data) => {
-      const relevant = kind === "presence" || kind === "usage"
+    this.unsubscribe = this.broker.subscribe((kind, data, creator) => {
+      const relevant = creator == null && (kind === "presence" || kind === "usage"
         || (kind === "event" && ["finished", "assign_forced", "model_config_set", "question_asked"].includes((data as { kind?: string })?.kind ?? ""))
-        || (kind === "message" && (data as { sender?: string })?.sender === this.coordinator);
+        || (kind === "message" && (data as { sender?: string })?.sender === this.coordinator));
       if (relevant) this.wake(this.wakeMs);
     });
     await this.tick();
@@ -543,7 +543,7 @@ export class Notifier {
     const from = Math.max(this.eventFloor, this.eventCursor - LOOKBACK_IDS);
     const rows = await this.sql`SELECT e.id, e.kind, e.ticket_id, e.data, t.worker, t.result, t.finished_at, t.status
       FROM events e LEFT JOIN tickets t ON t.id = e.ticket_id
-      WHERE e.id > ${from} AND e.kind IN ('finished', 'assign_forced', 'model_config_set') ORDER BY e.id LIMIT 1000`;
+      WHERE e.id > ${from} AND t.creator IS NULL AND e.kind IN ('finished', 'assign_forced', 'model_config_set') ORDER BY e.id LIMIT 1000`;
     const [{ max }] = await this.sql`SELECT coalesce(max(id), 0) AS max FROM events`;
     const notices: Notice[] = [];
     for (const row of rows) {
@@ -578,8 +578,9 @@ export class Notifier {
   private async scanMessages(settings: NotifySettings): Promise<Notice[]> {
     const from = Math.max(this.messageFloor, this.messageCursor - LOOKBACK_IDS);
     // The coordinator's reply is stored in its own conversation: peer and sender are both its ID.
-    const rows = await this.sql`SELECT id, body FROM messages
-      WHERE id > ${from} AND sender = ${this.coordinator} AND peer = ${this.coordinator} ORDER BY id LIMIT 1000`;
+    const rows = await this.sql`SELECT m.id, m.body FROM messages m LEFT JOIN tickets t ON t.id = m.ticket_id
+      WHERE m.id > ${from} AND m.sender = ${this.coordinator} AND m.peer = ${this.coordinator} AND t.creator IS NULL
+      ORDER BY m.id LIMIT 1000`;
     const [{ max }] = await this.sql`SELECT coalesce(max(id), 0) AS max FROM messages`;
     const notices: Notice[] = [];
     for (const row of rows) {
@@ -600,7 +601,7 @@ export class Notifier {
     const workers = await this.broker.workerList(this.broker.workers, now);
     const counts = new Map<string, { queued: number; running: number }>();
     for (const row of await this.sql`SELECT worker, status, count(*)::int AS n FROM tickets
-        WHERE status IN ('queued', 'running') GROUP BY worker, status`) {
+        WHERE status IN ('queued', 'running') AND creator IS NULL GROUP BY worker, status`) {
       const entry = counts.get(row.worker) ?? { queued: 0, running: 0 };
       entry[row.status as "queued" | "running"] = row.n;
       counts.set(row.worker, entry);
@@ -707,7 +708,7 @@ export class Notifier {
       for (const row of await this.sql`SELECT t.worker, min(coalesce(a.at, t.created_at)) AS since
           FROM tickets t LEFT JOIN LATERAL (SELECT e.at FROM events e
             WHERE e.ticket_id = t.id AND e.kind IN ('assigned', 'ticket_reassigned') ORDER BY e.id DESC LIMIT 1) a ON true
-          WHERE t.status IN ('queued', 'running') AND t.worker = ANY(${unseen}) GROUP BY t.worker`) {
+          WHERE t.status IN ('queued', 'running') AND t.worker = ANY(${unseen}) AND t.creator IS NULL GROUP BY t.worker`) {
         const since = iso(row.since);
         if (since && !Number.isNaN(Date.parse(since))) this.assignedSince.set(row.worker, since);
       }
@@ -964,7 +965,7 @@ export class Notifier {
     if (long.enabled) {
       const before = new Date(now - long.minutes * this.minuteMs);
       for (const row of await this.sql`SELECT id, worker, claimed_at FROM tickets
-          WHERE status = 'running' AND claimed_at < ${before} ORDER BY seq`) {
+          WHERE status = 'running' AND claimed_at < ${before} AND creator IS NULL ORDER BY seq`) {
         const claimed = iso(row.claimed_at)!;
         const key = `long:${row.id}:${claimed}`;
         this.active.add(key);
@@ -979,7 +980,7 @@ export class Notifier {
     if (unacked.enabled) {
       const before = new Date(now - unacked.minutes * this.minuteMs);
       for (const row of await this.sql`SELECT id, status, finished_at FROM tickets
-          WHERE status IN ('done', 'failed') AND NOT acknowledged AND finished_at < ${before} ORDER BY seq`) {
+          WHERE status IN ('done', 'failed') AND NOT acknowledged AND finished_at < ${before} AND creator IS NULL ORDER BY seq`) {
         const finished = iso(row.finished_at)!;
         const key = `unacked:${row.id}:${finished}`;
         this.active.add(key);
@@ -1039,7 +1040,7 @@ export class Notifier {
     for (const row of await this.sql`SELECT q.id, q.ticket_id, q.worker, q.body, q.asked_at, e.data->>'master_state' AS master
         FROM ticket_questions q JOIN tickets t ON t.id = q.ticket_id
         LEFT JOIN events e ON e.kind = 'question_asked' AND e.ticket_id = q.ticket_id AND e.data->>'question_id' = q.id::text
-        WHERE q.status = 'open' AND t.status = 'running' AND q.notified_at IS NULL ORDER BY q.id`) {
+        WHERE q.status = 'open' AND t.status = 'running' AND q.notified_at IS NULL AND t.creator IS NULL ORDER BY q.id`) {
       const unreachable = row.master === "offline" || row.master === "incapable";
       if (!unreachable && !(new Date(row.asked_at) < before)) continue;
       const key = `question:${row.id}`;

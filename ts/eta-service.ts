@@ -2,13 +2,13 @@
 // the workers' kinds are cached (at most one history query per STATS_TTL_MS, dropped when a ticket
 // finishes); a request reads only its own tickets, or for /api/goals the open tickets and the
 // tickets of the goals shown.
-import type { Sql, Status } from "./db";
+import type { Sql } from "./db";
 import { iso } from "./db";
 import {
   type DoneDependencies, type EtaTicket, type Estimate, type GoalRow, type HistoryRow, type Stats,
   durationStats, goalRows, ticketEstimate,
 } from "./eta";
-import type { Kind, Tier } from "./model-tiers";
+import type { Kind } from "./model-tiers";
 import { tierKind } from "./ticket-model";
 
 /** History statistics are recomputed at most this often (and after a finish). */
@@ -26,19 +26,28 @@ export const GOAL_SQL = "coalesce(goal, CASE WHEN id LIKE 'g%-%' AND length(spli
   + " AND ltrim(substr(split_part(id, '-', 1), 2), '0123456789') = '' THEN split_part(id, '-', 1) END)";
 
 const OPEN = "('queued','blocked','running')";
-const ETA_COLUMNS = "seq,id,worker,status,tier,size,goal,created_at,claimed_at,finished_at,"
+const ETA_COLUMNS = "seq,id,worker,status,tier,size,goal,creator,created_at,claimed_at,finished_at,"
   + "(SELECT array_agg(d.depends_on) FROM ticket_dependencies d WHERE d.ticket_id = tickets.id) AS deps";
 
 type Snapshot = { stats: Stats; kinds: Map<string, Kind>; at: number };
 /** The ticket fields ticketEstimate needs (a dashboard ticket row has them all). */
 export type EstimateInput = Pick<EtaTicket, "id" | "worker" | "status" | "tier" | "size" | "claimed_at">;
 
-function etaTicket(row: any): EtaTicket {
+type EtaTicketRow = Pick<EtaTicket, "id" | "worker" | "status" | "tier" | "size" | "goal"> & {
+  seq: number | bigint;
+  created_at: Date | null;
+  claimed_at: Date | null;
+  finished_at: Date | null;
+  deps: string[] | null;
+  creator?: string | null;
+};
+
+function etaTicket(row: EtaTicketRow): EtaTicket {
   return {
-    id: row.id, worker: row.worker, status: row.status as Status, tier: (row.tier ?? null) as Tier | null,
-    size: (row.size ?? null) as Tier | null, goal: row.goal ?? null, seq: Number(row.seq),
+    id: row.id, worker: row.worker, status: row.status, tier: row.tier ?? null,
+    size: row.size ?? null, goal: row.goal ?? null, seq: Number(row.seq),
     created_at: iso(row.created_at), claimed_at: iso(row.claimed_at), finished_at: iso(row.finished_at),
-    depends_on: row.deps ?? [],
+    depends_on: row.deps ?? [], creator: row.creator ?? null,
   };
 }
 
@@ -110,7 +119,8 @@ export class EtaService {
   }
 
   /** GET /api/goals: goals with open tickets, and goals whose last ticket ended in the last 6 hours. */
-  goals(): Promise<{ now: number; goals: GoalRow[] }> {
+  goals(creator?: string): Promise<{ now: number; goals: GoalRow[] }> {
+    if (creator !== undefined) return this.computeGoals(creator);
     const now = this.clock();
     if (this.goalsCache && now - this.goalsCache.at < GOALS_TTL_MS) return this.goalsCache.value;
     const cache = { at: now, value: this.computeGoals() };
@@ -119,17 +129,21 @@ export class EtaService {
     return cache.value;
   }
 
-  private async computeGoals(): Promise<{ now: number; goals: GoalRow[] }> {
+  private async computeGoals(creator?: string): Promise<{ now: number; goals: GoalRow[] }> {
     const { stats, kinds } = await this.current();
     const now = this.clock();
     const since = new Date(now - FINISHED_GOAL_MS);
     // Every open ticket (each worker's queue holds tickets of every goal) and every ticket of a
     // goal that has an open ticket or one finished since `since`.
-    const rows = await this.sql.unsafe(`WITH shown AS (
-        SELECT DISTINCT ${GOAL_SQL} AS g FROM tickets WHERE status IN ${OPEN} OR finished_at >= $1)
+    const scope = creator === undefined ? "" : " AND creator = $2";
+    const rows = await this.sql.unsafe<EtaTicketRow[]>(`WITH shown AS (
+        SELECT DISTINCT ${GOAL_SQL} AS g FROM tickets WHERE (status IN ${OPEN} OR finished_at >= $1)${scope})
       SELECT ${ETA_COLUMNS} FROM tickets
-      WHERE status IN ${OPEN} OR ${GOAL_SQL} IN (SELECT g FROM shown WHERE g IS NOT NULL)`, [since]);
-    const tickets: EtaTicket[] = rows.map(etaTicket);
+      WHERE status IN ${OPEN} OR (${GOAL_SQL} IN (SELECT g FROM shown WHERE g IS NOT NULL)${scope})`,
+      creator === undefined ? [since] : [since, creator]);
+    // Other creators' open tickets still take up worker time. An empty label keeps them out of the
+    // app's groups and prevents goalOf from deriving a label from their IDs.
+    const tickets = rows.map(row => etaTicket(creator !== undefined && row.creator !== creator ? { ...row, goal: "" } : row));
     // Dependencies outside the snapshot: a done one's end bounds its dependent's start.
     const known = new Set(tickets.map(ticket => ticket.id));
     const outside = [...new Set(tickets.filter(t => t.status === "queued" || t.status === "blocked")
@@ -142,7 +156,8 @@ export class EtaService {
     }
     const kindOf = (worker: string) => kinds.get(worker) ?? null;
     const goals = goalRows(tickets, deps as DoneDependencies, stats, kindOf, now).filter(row =>
-      row.finished_at === null ? row.running + row.queued + row.blocked > 0 : Date.parse(row.finished_at) >= since.getTime());
+      (creator === undefined || row.goal !== "")
+      && (row.finished_at === null ? row.running + row.queued + row.blocked > 0 : Date.parse(row.finished_at) >= since.getTime()));
     goals.sort((a, b) => (a.first_created_at ?? "").localeCompare(b.first_created_at ?? "") || a.goal.localeCompare(b.goal));
     return { now, goals };
   }

@@ -18,6 +18,8 @@ export type EtaTicket = {
   claimed_at: string | null;
   finished_at: string | null;
   depends_on: readonly string[];
+  /** The app that created the ticket (null: the coordinator or an operator). */
+  creator?: string | null;
 };
 
 type OpenStatus = "running" | "queued" | "blocked";
@@ -58,6 +60,8 @@ export type GoalRow = {
   progress: number;
   first_created_at: string | null;
   finished_at: string | null;
+  /** The app that created every ticket of the goal; null for coordinator goals and mixed goals. */
+  creator: string | null;
 };
 
 const DEFAULTS: Record<Tier, Duration> = {
@@ -264,6 +268,7 @@ export function goalRows(
       progress: totalWeight === 0 ? 0 : doneWeight / totalWeight,
       first_created_at: Number.isFinite(firstCreated) ? new Date(firstCreated).toISOString() : null,
       finished_at: !hasOpen && Number.isFinite(lastFinished) ? new Date(lastFinished).toISOString() : null,
+      creator: group.every(ticket => ticket.creator && ticket.creator === group[0].creator) ? group[0].creator! : null,
     });
   }
   return rows;

@@ -94,3 +94,43 @@ export function goalRow(h, goal, now, selected, select) {
         text: `+${added} new ticket${added === 1 ? "" : "s"}` }) : null)),
     progress(h, `${goal.goal} progress`, goal.progress));
 }
+
+/**
+ * Goals grouped by the app that created them: [{app, goals}] in first-seen order, and the goals
+ * no app created (coordinator and mixed goals), which stay as single rows.
+ */
+export function groupGoals(goals) {
+  const apps = new Map();
+  const single = [];
+  for (const goal of goals) {
+    if (typeof goal.creator !== "string" || goal.creator === "") { single.push(goal); continue; }
+    const group = apps.get(goal.creator);
+    if (group) group.goals.push(goal);
+    else apps.set(goal.creator, { app: goal.creator, goals: [goal] });
+  }
+  return { apps: [...apps.values()], single };
+}
+
+/** One collapsed row for an app's goals (`<app>: N rounds running`), its goals listed when expanded. */
+export function appGoalRow(h, group, now, selected, select, expanded, toggle) {
+  const running = group.goals.filter(goal => goal.finished_at == null).length;
+  const finished = group.goals.length - running;
+  const listId = `app-goals-${group.app}`;
+  const text = `${running} round${running === 1 ? "" : "s"} running${finished ? `, ${finished} finished` : ""}`;
+  // The goals' own (size-weighted, cancelled-excluded) progress, weighted by their ticket counts.
+  const total = group.goals.reduce((sum, goal) => sum + goal.total, 0);
+  const done = group.goals.reduce((sum, goal) => sum + goal.progress * goal.total, 0);
+  return h("li", { class: running ? "goal-app" : "goal-app finished" },
+    h("div", { class: "goal-row" },
+      h("button", {
+        type: "button", class: "goal-button goal-app-button", dataset: { app: group.app },
+        "aria-expanded": String(expanded), "aria-controls": listId, onClick: () => toggle(group.app),
+      },
+      h("span", { class: "goal-line" },
+        h("span", { class: "goal-app-caret", "aria-hidden": "true", text: expanded ? "▾" : "▸" }),
+        h("strong", { text: `${group.app}:` }),
+        h("span", { class: "goal-estimate", text }))),
+      progress(h, `${group.app} progress`, total ? done / total : 0)),
+    h("ul", { class: "goal-list goal-app-list", id: listId, hidden: !expanded },
+      group.goals.map(goal => goalRow(h, goal, now, selected, select))));
+}
