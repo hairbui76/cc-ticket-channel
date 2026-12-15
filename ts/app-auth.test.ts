@@ -165,13 +165,72 @@ test("app credentials isolate tickets, goals, staged files and broker routes", a
   const workers = await api("/api/app/workers", app);
   expect(workers.status).toBe(200);
   expect(await workers.json()).toEqual([{ id: "B", online: false, available: true, reason: "ok",
-    available_at: null, queue_length: 3, queue_eta_ms: expect.any(Number) }]);
+    available_at: null, queue_length: 3, queue_eta_ms: expect.any(Number), usage: null }]);
 
   const cancelled = await api(`/api/tickets/${ownerId}/cancel`, app, JSON.stringify({ reason: "stop" }));
   expect(cancelled.status).toBe(200);
   expect(await cancelled.json()).toMatchObject({ id: ownerId, status: "cancelled", acknowledged: 1 });
   expect(await sql<{ id: string; status: Status }[]>`SELECT id, status FROM tickets WHERE id IN (${operatorId}, ${foreignId}) ORDER BY id`)
     .toEqual([{ id: foreignId, status: "queued" }, { id: operatorId, status: "queued" }]);
+});
+
+test("app workers carry only allowlisted quota windows of the app's own workers", async () => {
+  const observed = "2026-12-15T04:00:00.000Z";
+  const window = (id: string, label: string, used_percent: number, resets_at: string | null) =>
+    ({ id, label, used_percent, resets_at, window_minutes: 300, limiting: true });
+  const leaks = { plan: "leak-plan-max", spend: { used_usd: 4321.5, limit_usd: 9876.5, period: "month" },
+    tokens: { input: 111111111, output: 222222222, total: 333333333, period: "day" },
+    blocked: { reason: "quota", message: "leak-blocked-message", since: observed },
+    email: "leak-email@example.test", account: "leak-data-account" };
+  const store = (actor: string, data: object) => sql`INSERT INTO actor_usage(actor, account, data, observed_at)
+    VALUES (${actor}, 'leak-column-account', ${data}::jsonb, ${observed})
+    ON CONFLICT (actor) DO UPDATE SET account=EXCLUDED.account, data=EXCLUDED.data, observed_at=EXCLUDED.observed_at`;
+  const usage = async () => {
+    const response = await api("/api/app/workers", app);
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    const rows = JSON.parse(text) as { id: string; usage: unknown }[];
+    expect(rows.map(row => row.id)).toEqual(["B"]);
+    return { text, usage: rows[0].usage };
+  };
+  try {
+    await sql`DELETE FROM actor_usage WHERE actor IN ('B', 'C')`;
+    // The non-app worker C has a snapshot from the start; it must never show up.
+    await store("C", { source: "codex-app-server", plan: "leak-c-plan", spend: null, tokens: null, blocked: null,
+      windows: [window("primary", "leak-c-label", 77.25, "2026-12-15T09:00:00.000Z")] });
+    const none = await usage();
+    expect(none.usage).toBeNull();
+    expect(none.text).not.toContain("leak-c");
+
+    await store("B", { source: "codex-app-server", ...leaks, windows: [
+      window("primary", "5 hours", 12.5, "2026-12-15T08:00:00.000Z"), window("secondary", "7 days", 40, null)] });
+    const codex = await usage();
+    expect(codex.usage).toEqual({ updated_at: observed, windows: [
+      { id: "primary", label: "5 hours", used_percent: 12.5, resets_at: "2026-12-15T08:00:00.000Z" },
+      { id: "secondary", label: "7 days", used_percent: 40, resets_at: null }] });
+
+    await store("B", { source: "gemini", ...leaks, windows: [
+      window("gemini_five_hour", "Gemini 5h", 5, "2026-12-15T07:00:00.000Z"),
+      window("gemini_weekly", "Gemini weekly", 30, "2026-12-20T00:00:00.000Z"),
+      window("other_five_hour", "leak-other-5h", 90, null), window("other_weekly", "leak-other-weekly", 95, null),
+      window("mystery", "leak-mystery", 1, null)] });
+    const agy = await usage();
+    expect(agy.usage).toEqual({ updated_at: observed, windows: [
+      { id: "gemini_five_hour", label: "Gemini 5h", used_percent: 5, resets_at: "2026-12-15T07:00:00.000Z" },
+      { id: "gemini_weekly", label: "Gemini weekly", used_percent: 30, resets_at: "2026-12-20T00:00:00.000Z" }] });
+
+    for (const { text } of [codex, agy]) {
+      for (const key of ["account", "email", "plan", "spend", "tokens", "blocked", "source", "received_at",
+        "observed_at", "window_minutes", "limiting", "used_usd", "total"]) {
+        expect(text).not.toContain(`"${key}"`);
+      }
+      for (const value of ["leak-", "4321.5", "9876.5", "111111111", "222222222", "333333333", "example.test"]) {
+        expect(text).not.toContain(value);
+      }
+    }
+  } finally {
+    await sql`DELETE FROM actor_usage WHERE actor IN ('B', 'C')`;
+  }
 });
 
 test("app stream, running Stop, and completion stay scoped to the owning app", async () => {

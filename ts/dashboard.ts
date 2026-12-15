@@ -10,6 +10,7 @@ import { RequestError, SignInLimiter, actorId, appActor, digest, isObject, stora
 import { Broker, DEPENDS_ON_COLUMN, MESSAGE_MAX, RefreshLimited, requiredText, ticketId, withDependsOn } from "./core";
 import { TICKET_COLUMNS, type Ticket, eventRow, iso, messageRow, ticketRow } from "./db";
 import { usageRow } from "./core";
+import type { Usage } from "./usage";
 import { availability } from "./availability";
 import type { TelegramService } from "./telegram";
 import { parseStatsQuery, tokenStats, withTokens } from "./tokens";
@@ -100,6 +101,28 @@ function segment(value: string): string {
   try { decoded = decodeURIComponent(value); } catch { throw new RequestError(400, "Invalid path"); }
   if (!storableText(decoded)) throw new RequestError(400, "Invalid path");
   return decoded;
+}
+
+/**
+ * Quota windows an app may see (GET /api/app/workers): Codex primary/secondary, agy's Gemini
+ * windows and Claude's five_hour/seven_day. Other ids (agy's other_* Claude/GPT windows, unknown
+ * ones) are dropped.
+ */
+const APP_USAGE_WINDOWS = new Set(["primary", "secondary", "gemini_five_hour", "gemini_weekly", "five_hour", "seven_day"]);
+
+/**
+ * A worker's latest usage as an app sees it: the allowlisted windows with only id, label,
+ * used_percent and resets_at, and the snapshot's observed_at. Account, plan, spend, tokens,
+ * blocked and every other field stay in the broker.
+ */
+function appUsage(usage: Usage | null) {
+  if (!usage) return null;
+  const windows = (Array.isArray(usage.windows) ? usage.windows : [])
+    .filter(window => APP_USAGE_WINDOWS.has(window?.id) && typeof window.label === "string"
+      && typeof window.used_percent === "number" && Number.isFinite(window.used_percent))
+    .map(({ id, label, used_percent, resets_at }) =>
+      ({ id, label, used_percent, resets_at: typeof resets_at === "string" ? resets_at : null }));
+  return { windows, updated_at: usage.observed_at };
 }
 
 function validateQuery(params: URLSearchParams) {
@@ -363,8 +386,8 @@ export class Dashboard {
       totalsForWorker.queue_length++;
       totalsForWorker.queue_eta_ms += eta?.left_ms?.[0] ?? eta?.p50_ms ?? 0;
     }
-    return workers.map(({ id, online, available, reason, until }) =>
-      ({ id, online, available, reason, available_at: until, ...totals.get(id)! }));
+    return workers.map(({ id, online, available, reason, until, usage }) =>
+      ({ id, online, available, reason, available_at: until, ...totals.get(id)!, usage: appUsage(usage) }));
   }
 
   private async api(request: Request, url: URL, server: Server<unknown>, ip: string | undefined): Promise<Response> {
