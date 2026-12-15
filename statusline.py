@@ -80,7 +80,8 @@ def usage(data):
         if used is not None or cap is not None:
             period = limit.get("period")
             spend = {"used_usd": used, "limit_usd": cap, "period": period if period in SPEND_PERIODS else None}
-    if spend is None:
+    if spend is None and "ANTHROPIC_API_KEY" in os.environ:
+        # A session cost is real spend only on an API key; on a subscription it is a notional figure.
         cost = data.get("cost") if isinstance(data.get("cost"), dict) else {}
         used = number(cost.get("total_cost_usd"))
         if used is not None and used >= 0:

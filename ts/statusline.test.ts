@@ -14,7 +14,7 @@ function run(input: string, options: { env?: Record<string, string>; file?: stri
   const dir = mkdtempSync(join(tmpdir(), "statusline-"));
   dirs.push(dir);
   const file = options.file ?? join(dir, "state", "usage.json");
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_") && name !== "ANTHROPIC_API_KEY"));
   const started = performance.now();
   const result = Bun.spawnSync([python, "statusline.py"], { cwd: root, stdin: Buffer.from(input),
     env: { ...env, HOME: dir, TICKET_USAGE_FILE: file, ...options.env } });
@@ -49,7 +49,7 @@ describe("statusline.py", () => {
         { id: "five_hour", label: "5 hours", used_percent: 42.4, resets_at: "2027-01-15T08:00:00Z", window_minutes: 300 },
         { id: "seven_day", label: "7 days", used_percent: 18, resets_at: "2027-01-20T08:00:00Z", window_minutes: 10080 },
       ],
-      spend: { used_usd: 0.84, limit_usd: null, period: "session" },
+      spend: null,
       tokens: { input: 12000, output: 800, total: 12800, period: "session" },
     });
     expect(Math.abs(Date.parse(usage.observed_at) - Date.now())).toBeLessThan(60000);
@@ -84,9 +84,14 @@ describe("statusline.py", () => {
     expect(result.usage().spend).toEqual({ used_usd: 12.5, limit_usd: 50, period: "month" });
   });
 
-  test("an API-key session shows its session cost", () => {
-    const result = run(JSON.stringify({ model: { display_name: "Sonnet" }, cost: { total_cost_usd: 3.4171 },
-      context_window: { total_input_tokens: 900 } }));
+  test("the session cost is spend only with ANTHROPIC_API_KEY; a subscription keeps spend null", () => {
+    const input = JSON.stringify({ model: { display_name: "Sonnet" }, cost: { total_cost_usd: 3.4171 },
+      context_window: { total_input_tokens: 900 } });
+    const plain = run(input);
+    expect(plain.line).not.toContain("$");
+    expect(plain.line).not.toContain("session");
+    expect(plain.usage().spend).toBeNull();
+    const result = run(input, { env: { ANTHROPIC_API_KEY: "placeholder-not-a-key" } });
     expect(result.line).toBe("$3.42 session\n");
     expect(result.usage()).toEqual({ source: "claude-statusline", plan: null, observed_at: expect.any(String), windows: [],
       spend: { used_usd: 3.4171, limit_usd: null, period: "session" },
