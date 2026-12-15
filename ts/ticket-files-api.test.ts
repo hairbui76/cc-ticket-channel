@@ -77,6 +77,7 @@ test("operator stages and binds once, then downloads the exact bytes as the stor
   const download = await api(`/api/tickets/with-file/files/${id}`);
   expect(download.status).toBe(200);
   expect(download.headers.get("content-type")).toBe("image/jpeg");
+  expect(download.headers.get("content-disposition")).toBe('attachment; filename="reference.png"');
   expect(download.headers.get("x-content-type-options")).toBe("nosniff");
   expect(download.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
   expect(new Uint8Array(await download.arrayBuffer())).toEqual(jpeg);

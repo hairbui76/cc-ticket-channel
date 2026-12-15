@@ -69,7 +69,7 @@ export class FileStore {
     if (bytes.byteLength > MAX_FILE_BYTES) throw new RequestError(413, "File exceeds 15 MB");
     const content = Buffer.from(bytes);
     const mime = sniffMime(content);
-    if (direction === "out" && !isPreviewImage(mime) && mime !== "application/json") {
+    if (direction !== "in" && !isPreviewImage(mime) && mime !== "application/json") {
       throw new RequestError(415, "Unsupported file type");
     }
 

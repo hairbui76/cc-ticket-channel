@@ -1389,6 +1389,14 @@ touches stored files, and hidden from Claude worker sessions like the rest of `~
    `list_tasks`, `assign_task`, `cancel_task`). App tickets then look like ordinary tickets; the files dir
    (keep it and its backups) and `ticket_files` rows stay unused until a redeploy.
 
+## Creative Studio Canvas ticket inputs
+
+Roll out the broker before enabling arbitrary input uploads in Creative Studio. All three worker
+adapters already copy inputs as raw bytes. Schema 19 and the installed plugin version stay in place,
+and the existing file limits and PNG/JPEG/WebP/JSON output formats still apply. After rollout, stage
+a PDF and an SVG through the app and confirm the worker receives the original bytes. The app, dashboard
+and worker download routes serve non-image blobs as `application/octet-stream` attachments with `nosniff`.
+
 ## Claude session sandbox (Goal 11 b)
 
 From Goal 11 (b) on, the Claude worker (`ts/claude-worker.ts` with `ts/claude-sandbox.ts`) runs every

@@ -37,7 +37,9 @@ test("put accepts opaque inputs and keeps the output type and size restrictions"
     expect(await readFile(store.path(input.sha256))).toEqual(unknown);
     await expect(store.put(unknown, "out")).rejects.toHaveProperty("status", 415);
     await expect(store.put(Buffer.from("%PDF-1.7"), "out")).rejects.toHaveProperty("status", 415);
-    await expect(store.put(Buffer.from("GIF89a"), "out")).rejects.toHaveProperty("status", 415);
+    const gif = Buffer.from("GIF89a");
+    expect(await store.put(gif, "in")).toMatchObject({ mime: "image/gif" });
+    await expect(store.put(gif, "out")).rejects.toHaveProperty("status", 415);
     await expect(store.put(new Uint8Array(15_000_001), "in")).rejects.toHaveProperty("status", 413);
   } finally {
     await rm(dir, { recursive: true, force: true });

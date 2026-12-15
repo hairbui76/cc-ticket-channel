@@ -4,6 +4,8 @@ import { existsSync } from "node:fs";
 import { appendFile, chmod, link, mkdir, mkdtemp, readFile, readdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { provision, provisionApp } from "./auth";
+import { createTestDatabase, dropTestDatabase, startBroker, waitFor } from "./testing";
 import { cleanupToolCopies, TicketFilesSync, type BrokerClient } from "./ticket-files-sync";
 
 const cleanup: (() => unknown)[] = [];
@@ -302,10 +304,27 @@ const project = join(import.meta.dir, "..");
 const fixtureRoot = join(project, ".test-sandbox");
 const staged = '{"reference":true}';
 const manifest = '{"reference":true,"generated":true}';
+const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>');
+const inputAssets = [
+  { name: "reference.pdf", mime: "application/pdf", bytes: Buffer.from(
+    "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n" +
+    "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n" +
+    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] >>\nendobj\n" +
+    "xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n" +
+    "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n184\n%%EOF\n") },
+  { name: "reference.svg", mime: "application/octet-stream", bytes: svg },
+  // 1x1 RGB PSD with raw channel data, and an empty ZIP archive.
+  { name: "reference.psd", mime: "application/octet-stream", bytes: Buffer.from(
+    "384250530001000000000000000300000001000000010008000200000000000000000000000000000080ff", "hex") },
+  { name: "reference.zip", mime: "application/octet-stream", bytes: Buffer.from(
+    "504b0506000000000000000000000000000000000000", "hex") },
+];
+
+const codexEngine = { name: "Codex", worker: "codex", fixture: "codex", args: (agent: string, state: string) =>
+  ["--codex", agent, "--thread-file", join(state, "thread")] };
 
 const engines = [
-  { name: "Codex", worker: "codex", fixture: "codex", args: (agent: string, state: string) =>
-    ["--codex", agent, "--thread-file", join(state, "thread")] },
+  codexEngine,
   { name: "Gemini", worker: "gemini", fixture: "acp", args: (agent: string, state: string) =>
     ["--profile", "gemini", "--gemini", agent, "--state-dir", state, "--session-file", join(state, "session")] },
   { name: "agy", worker: "gemini", fixture: "acp", args: (agent: string, state: string) =>
@@ -314,7 +333,7 @@ const engines = [
     ["--claude", agent, "--state-dir", state, "--claude-home", join(state, "agent-home")] },
 ];
 
-async function fileWritingAgent(dir: string, cwd: string, fixture: string, name: string) {
+async function fileWritingAgent(dir: string, cwd: string, fixture: string, name: string, ticketId: string) {
   const script = join(dir, "agent.ts");
   const agent = join(dir, name);
   // Add one filesystem operation to the existing protocol fixtures. It runs in the same sandbox
@@ -338,7 +357,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     writeFileSync(cwd + "/plain-prompt.txt", text);
   }
   if (typeof text === "string" && text.includes("quick-files")) {
-    const filesRoot = cwd + "/.ticket-files/" + (text.includes("quick-files-failed") ? "assets-failed" : "assets");
+    const filesRoot = cwd + "/.ticket-files/" + ${JSON.stringify(ticketId)} + (text.includes("quick-files-failed") ? "-failed" : "");
     if (message.method === "turn/start") {
       assert.equal(message.params.sandboxPolicy.type, "workspaceWrite");
       assert(message.params.sandboxPolicy.writableRoots.includes(cwd));
@@ -347,6 +366,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     assert(text.includes(filesRoot + "/out"));
     const input = readFileSync(filesRoot + "/in/reference.json", "utf8");
     assert.equal(input, ${JSON.stringify(staged)});
+    for (const [name, hex] of ${JSON.stringify(inputAssets.map(({ name, bytes }) => [name, bytes.toString("hex")]))}) {
+      assert.equal(readFileSync(filesRoot + "/in/" + name).toString("hex"), hex, name);
+    }
     writeFileSync(filesRoot + "/out/final.png", Uint8Array.of(255, 216, 255, 217));
     writeFileSync(filesRoot + "/out/manifest.json",
       JSON.stringify({ ...JSON.parse(input), generated: true }));
@@ -360,28 +382,13 @@ fixture.stdin.end();
   return agent;
 }
 
-type Finish = { status: string; result: string; uploads: { name: string; bytes: string }[]; scratchExists: boolean };
-
-test.each(engines)("$name sends last files before the result and preserves the plain prompt", async engine => {
-  await mkdir(fixtureRoot, { recursive: true });
-  const dir = await scratch(fixtureRoot);
+async function startFileWorker(engine: typeof engines[number], dir: string, broker: string, token: string, ticketId: string) {
   const cwd = join(dir, "work");
   const home = join(dir, "home");
   const state = join(dir, "state");
-  await Promise.all([mkdir(cwd), mkdir(home), mkdir(state), writeFile(join(dir, "token"), "fake-worker-token\n")]);
-  const codexCopies = join(home, ".codex", "generated_images");
-  const agyCopies = join(home, ".gemini", "antigravity-cli", "brain");
-  const codexCopy = join(codexCopies, "codex.png");
-  const agyCopy = join(agyCopies, "agy.png");
-  for (const [directory, copy] of [[codexCopies, codexCopy], [agyCopies, agyCopy]]) {
-    await mkdir(directory, { recursive: true });
-    await writeFile(copy, Buffer.from("ffd8ff", "hex"));
-    // Newer than either ticket's prepare time, without waiting for the filesystem clock.
-    await utimes(copy, 4_102_444_800, 4_102_444_800);
-  }
+  await Promise.all([mkdir(cwd), mkdir(home), mkdir(state)]);
   // Keep the real adapter and HTTP transport, with virtual time and no retry delays.
   const preload = join(dir, "clock.js");
-  const exerciseOutage = engine.name === "agy";
   await writeFile(preload, `
     import { TicketFilesSync } from ${JSON.stringify(join(import.meta.dir, "ticket-files-sync.ts"))};
     const prompt = TicketFilesSync.prototype.prompt;
@@ -393,7 +400,28 @@ test.each(engines)("$name sends last files before the result and preserves the p
     };
   `);
   expect(Bun.spawnSync(["git", "init", "-q", cwd]).exitCode).toBe(0);
-  const agent = await fileWritingAgent(dir, cwd, engine.fixture, engine.name === "agy" ? "agy" : "agent");
+  const agent = await fileWritingAgent(dir, cwd, engine.fixture, engine.name === "agy" ? "agy" : "agent", ticketId);
+  const worker = Bun.spawn([process.execPath, "--preload", preload,
+    `ts/${engine.worker}-worker.ts`, "--actor", "B", "--cwd", cwd,
+    "--broker", broker, "--token-file", token, "--timeout", "15", ...engine.args(agent, state)], {
+    cwd: project, stdout: "ignore", stderr: "pipe",
+    env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: join(home, "codex-home"), TICKET_FABLE_PROBE_SECONDS: "0" },
+  });
+  const stderr = new Response(worker.stderr).text();
+  cleanup.push(async () => { worker.kill(); await worker.exited; });
+  const failure = worker.exited.then(async code => { throw new Error(`Worker exited (${code}): ${await stderr}`); });
+  void failure.catch(() => {});
+  return { cwd, home, failure };
+}
+
+type Finish = { status: string; result: string; uploads: { name: string; bytes: string }[]; scratchExists: boolean };
+
+test.each(engines)("$name sends last files before the result and preserves the plain prompt", async engine => {
+  await mkdir(fixtureRoot, { recursive: true });
+  const dir = await scratch(fixtureRoot);
+  const token = join(dir, "token");
+  await writeFile(token, "fake-worker-token\n");
+  const exerciseOutage = engine.name === "agy";
   const connected = Promise.withResolvers<{ send: (text: string) => unknown }>();
   const ticket = { id: "plain", body: "quick-plain", running: false, finished: Promise.withResolvers<Finish>() };
   const uploads: Finish["uploads"] = [];
@@ -423,7 +451,8 @@ test.each(engines)("$name sends last files before the result and preserves the p
       }
       if (url.pathname === `/v1/tickets/${ticket.id}/files`) {
         if (request.method === "GET" && url.searchParams.get("direction") === "in") {
-          return Response.json({ files: [{ id: 17, name: "reference.json" }] });
+          return Response.json({ files: [{ id: 17, name: "reference.json" },
+            ...inputAssets.map(({ name, mime }, index) => ({ id: 18 + index, name, mime }))] });
         }
         if (request.method !== "POST") return new Response(null, { status: 405 });
         if (!ticket.running) return new Response(null, { status: 409 });
@@ -437,6 +466,12 @@ test.each(engines)("$name sends last files before the result and preserves the p
         return Response.json({ id: 18 }, { status: 201 });
       }
       if (request.method === "GET" && url.pathname === `/v1/tickets/${ticket.id}/files/17`) return new Response(staged);
+      const inputPrefix = `/v1/tickets/${ticket.id}/files/`;
+      if (request.method === "GET" && url.pathname.startsWith(inputPrefix)) {
+        const asset = inputAssets[Number(url.pathname.slice(inputPrefix.length)) - 18];
+        if (asset) return new Response(asset.bytes, { headers: { "content-type": "application/octet-stream",
+          "content-disposition": `attachment; filename="${asset.name}"`, "x-content-type-options": "nosniff" } });
+      }
       if (url.pathname === "/v1/tools/finish_task") {
         const { id, status, result } = await request.json();
         if (id !== ticket.id) return new Response(null, { status: 409 });
@@ -447,16 +482,17 @@ test.each(engines)("$name sends last files before the result and preserves the p
     },
   });
   cleanup.push(() => broker.stop(true));
-  const worker = Bun.spawn([process.execPath, "--preload", preload,
-    `ts/${engine.worker}-worker.ts`, "--actor", "B", "--cwd", cwd,
-    "--broker", broker.url.href, "--token-file", join(dir, "token"), "--timeout", "15", ...engine.args(agent, state)], {
-    cwd: project, stdout: "ignore", stderr: "pipe",
-    env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: join(home, "codex-home"), TICKET_FABLE_PROBE_SECONDS: "0" },
-  });
-  const stderr = new Response(worker.stderr).text();
-  cleanup.push(async () => { worker.kill(); await worker.exited; });
-  const failure = worker.exited.then(async code => { throw new Error(`Worker exited (${code}): ${await stderr}`); });
-  void failure.catch(() => {});
+  const { cwd, home, failure } = await startFileWorker(engine, dir, broker.url.href, token, "assets");
+  const codexCopies = join(home, ".codex", "generated_images");
+  const agyCopies = join(home, ".gemini", "antigravity-cli", "brain");
+  const codexCopy = join(codexCopies, "codex.png");
+  const agyCopy = join(agyCopies, "agy.png");
+  for (const [directory, copy] of [[codexCopies, codexCopy], [agyCopies, agyCopy]]) {
+    await mkdir(directory, { recursive: true });
+    await writeFile(copy, Buffer.from("ffd8ff", "hex"));
+    // Newer than either ticket's prepare time, without waiting for the filesystem clock.
+    await utimes(copy, 4_102_444_800, 4_102_444_800);
+  }
   const socket = await Promise.race([connected.promise, failure]);
   const assign = async () => {
     socket.send(JSON.stringify({ kind: "assigned", id: ticket.id, worker: "B", status: "queued" }));
@@ -505,5 +541,76 @@ test.each(engines)("$name sends last files before the result and preserves the p
     expect(imageAttempts).toBe(3);
     expect((await readFile(join(cwd, ".ticket-files", ticket.id, "out", "final.png"))).toString("hex")).toBe("ffd8ffd9");
     expect(await readFile(agyCopy)).toEqual(privateCopy);
+  }
+}, 20_000);
+
+test("app PDF, SVG, PSD and ZIP inputs reach Codex byte-identical with safe downloads", async () => {
+  await mkdir(fixtureRoot, { recursive: true });
+  const dir = await scratch(fixtureRoot);
+  const keys = join(dir, "keys");
+  provision(keys, ["B"], false);
+  const app = provisionApp(keys, "studio", ["B"]);
+  const url = await createTestDatabase("arbitrary-inputs");
+  cleanup.push(() => dropTestDatabase(url));
+  const broker = await startBroker(keys, url, dir);
+  cleanup.push(broker.stop);
+  const appCall = (path: string, body?: BodyInit) => fetch(broker.base + path, {
+    method: body === undefined ? "GET" : "POST", body, headers: { authorization: `Bearer ${app}` },
+  });
+
+  const files = new Map<string, number>();
+  for (const { name, bytes, mime } of [...inputAssets,
+    { name: "reference.json", bytes: Buffer.from(staged), mime: "application/json" }]) {
+    const response = await appCall(`/api/files?name=${name}`, bytes);
+    expect(response.status).toBe(201);
+    const file = await response.json();
+    expect(file).toMatchObject({ name, mime, bytes: bytes.length });
+    files.set(name, file.id);
+  }
+
+  const id = "studio-assets";
+  const token = join(keys, "B.token");
+  const { failure } = await startFileWorker(codexEngine, dir, broker.base, token, id);
+  await Promise.race([failure, waitFor(async () => {
+    const response = await appCall("/api/app/workers");
+    expect(response.status).toBe(200);
+    const workers = await response.json() as { id: string; online: boolean; available: boolean }[];
+    return workers.find(worker => worker.id === "B" && worker.online && worker.available);
+  }, "Codex to connect")]);
+
+  const assigned = await appCall("/api/tickets", JSON.stringify({
+    id, worker: "B", goal: "studio-canvas", body: "quick-files", files: [...files.values()],
+  }));
+  expect(assigned.status).toBe(200);
+  await assigned.body?.cancel();
+  const ticket = await Promise.race([failure, waitFor(async () => {
+    const response = await appCall(`/api/tickets/${id}`);
+    expect(response.status).toBe(200);
+    const { ticket } = await response.json();
+    return ticket.status === "done" || ticket.status === "failed" ? ticket : undefined;
+  }, "Codex to read the input files and finish", { timeoutMs: 10_000 })]);
+  expect(ticket).toMatchObject({ status: "done" });
+
+  const svgId = files.get("reference.svg");
+  const path = `/api/tickets/${id}/files/${svgId}`;
+  const signIn = await fetch(broker.base + "/api/session", {
+    method: "POST", headers: { "x-ticket-dashboard": "1" },
+    body: JSON.stringify({ token: (await readFile(join(keys, "A.token"), "utf8")).trim() }),
+  });
+  expect(signIn.status).toBe(200);
+  const cookie = signIn.headers.get("set-cookie")!.split(";")[0];
+  await signIn.body?.cancel();
+  for (const response of [
+    await appCall(path),
+    await fetch(broker.base + path, { headers: { cookie } }),
+    await fetch(`${broker.base}/v1/tickets/${id}/files/${svgId}`, {
+      headers: { authorization: `Bearer ${(await readFile(token, "utf8")).trim()}` },
+    }),
+  ]) {
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/octet-stream");
+    expect(response.headers.get("content-disposition")).toBe('attachment; filename="reference.svg"');
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(Buffer.from(await response.arrayBuffer())).toEqual(svg);
   }
 }, 20_000);

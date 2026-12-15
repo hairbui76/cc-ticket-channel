@@ -97,6 +97,7 @@ test("worker file routes scope listing, download and upload to the assigned work
   const download = await worker(path + "/" + id);
   expect(download.status).toBe(200);
   expect(download.headers.get("content-type")).toBe("image/jpeg");
+  expect(download.headers.get("content-disposition")).toBe('attachment; filename="reference.png"');
   expect(download.headers.get("x-content-type-options")).toBe("nosniff");
   expect(new Uint8Array(await download.arrayBuffer())).toEqual(jpeg);
 });

@@ -18,8 +18,8 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 - `ts/write-queue.ts` — Serial transactional writes and after-commit work (`WriteQueue`).
 - `ts/leases.ts` — Path validation, overlap and lease writes (`parsePaths`, `globsOverlap`, `writeLease`).
 - `ts/auth.ts`, `ts/oauth.ts` — Actor/CI/app credentials (`Auth`, `appCredential`, `provisionApp`) and remote MCP grants (`OAuthServer`).
-- `ts/ticket-files.ts` — Content-addressed file store and limits (`FileStore`, `sniffMime`, `validateFileName`, `MAX_FILE_BYTES`, `defaultFilesDir`); the `Broker` file methods (`stageFile`, `uploadFile`, `listFiles`, `readFile`, `ticket_file` events, staged-file expiry) live in `ts/core.ts`.
-- `ts/ticket-files-sync.ts` — Adapter side: per-ticket `.ticket-files/<ticket>/{in,out}`, stable-output upload polls, transfer retries, final settle (failed ticket and retained scratch when an upload fails), cleanup and tools' private copies (`TicketFilesSync`, `cleanupToolCopies`).
+- `ts/ticket-files.ts` — Content-addressed inputs of any type, PNG/JPEG/WebP/JSON outputs, file limits and attachment headers (`FileStore`, `sniffMime`, `fileDownloadHeaders`, `validateFileName`); `ts/core.ts` owns staging, binding, scoped reads, `ticket_file` events and staged-file expiry.
+- `ts/ticket-files-sync.ts` — All three adapters fetch opaque input bytes into `.ticket-files/<ticket>/in`. The shared sync handles stable-output upload polls, transfer retries, final settle (failed ticket and retained scratch when an upload fails), cleanup and tools' private copies (`TicketFilesSync`, `cleanupToolCopies`).
 - `ts/mcp.ts`, `ts/code-mode.ts` — Remote MCP tools (`handleMcp`, `toolsFor`) and QuickJS execution (`CodeEngine`).
 - `ts/dashboard.ts` — Dashboard JSON, SSE, authentication and static files (`Dashboard`); `POST /api/files`, `/api/tickets/<id>/files[/<file>]`, and the app routes with creator scoping (`handleApp`; `GET /api/app/workers` quota windows: `appUsage` allowlist).
 - `ts/eta*.ts` — History and goal estimates (`EtaService`, `durationStats`, `ticketEstimate`, `simulate`, `goalRows`).
