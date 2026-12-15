@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { runCommand } from "./agy-usage";
 import { isObject, RequestError } from "./auth";
-import { MAX_FILE_BYTES, MAX_FILES, sniffMime, validateFileName } from "./ticket-files";
+import { isPreviewImage, MAX_FILE_BYTES, MAX_FILES, sniffMime, validateFileName } from "./ticket-files";
 import { FILES_IO_POLICY } from "./worker-policy";
 
 export interface BrokerClient {
@@ -70,8 +70,7 @@ async function removeToolImage(path: string, dir: FileHandle, expectedDir: strin
       if (bytesRead === 0) break;
       offset += bytesRead;
     }
-    const mime = sniffMime(head.subarray(0, offset));
-    if (mime !== "image/png" && mime !== "image/jpeg" && mime !== "image/webp") return false;
+    if (!isPreviewImage(sniffMime(head.subarray(0, offset)))) return false;
 
     // Keep the final containment and identity checks next to unlink without yielding.
     if (realpathSync(fdPath(dir)) !== expectedDir) return false;
@@ -322,6 +321,7 @@ export class TicketFilesSync {
             await response.body?.cancel();
             throw new RequestError(response.status, `Could not fetch ticket input ${name} (HTTP ${response.status})`);
           }
+          // Inputs are opaque bytes. The broker can serve them all as attachments, regardless of MIME.
           const bytes = await response.arrayBuffer();
           if (bytes.byteLength > MAX_FILE_BYTES) throw new Error(`Ticket input ${name} exceeds 15 MB`);
           await writeFile(join(fdPath(input), name), Buffer.from(bytes), { mode: 0o600, flag: "wx" });

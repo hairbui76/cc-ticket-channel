@@ -194,8 +194,8 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     const headers = { "cache-control": "no-store" };
     if (request.method === "GET") {
       if (fileId !== undefined) {
-        const { blob, mime } = await broker.readFile(ticket, Number(fileId), { worker: actor });
-        return new Response(blob, { headers: { ...headers, "content-type": mime, "x-content-type-options": "nosniff" } });
+        const { blob, headers: download } = await broker.readFile(ticket, Number(fileId), { worker: actor });
+        return new Response(blob, { headers: { ...headers, ...download } });
       }
       if (url.searchParams.get("direction") !== "in") throw new RequestError(404, "Unknown endpoint");
       return Response.json({ files: await broker.listFiles(ticket, { worker: actor }) }, { headers });

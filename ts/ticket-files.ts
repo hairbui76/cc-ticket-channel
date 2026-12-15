@@ -8,19 +8,30 @@ export const MAX_FILE_BYTES = 15_000_000;
 export const MAX_FILES = 24;
 export const MAX_TICKET_BYTES = 120_000_000;
 
-export type AllowedMime = "image/png" | "image/jpeg" | "image/webp" | "application/json";
+type PreviewMime = "image/png" | "image/jpeg" | "image/webp";
+type SniffedMime = PreviewMime | "application/json" | "application/pdf" | "image/gif";
+type FileMime = SniffedMime | "application/octet-stream";
 
 const png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const jpeg = [0xff, 0xd8, 0xff];
 const riff = [0x52, 0x49, 0x46, 0x46];
 const webp = [0x57, 0x45, 0x42, 0x50];
+const pdf = [0x25, 0x50, 0x44, 0x46, 0x2d]; // %PDF-
+const gif = [0x47, 0x49, 0x46, 0x38]; // GIF8
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
-export function sniffMime(head: Uint8Array): AllowedMime | null {
+export function isPreviewImage(mime: string | null): mime is PreviewMime {
+  return mime === "image/png" || mime === "image/jpeg" || mime === "image/webp";
+}
+
+export function sniffMime(head: Uint8Array): SniffedMime | null {
   if (png.every((byte, index) => head[index] === byte)) return "image/png";
   if (jpeg.every((byte, index) => head[index] === byte)) return "image/jpeg";
   if (riff.every((byte, index) => head[index] === byte)
       && webp.every((byte, index) => head[index + 8] === byte)) return "image/webp";
+  if (pdf.every((byte, index) => head[index] === byte)) return "application/pdf";
+  if (gif.every((byte, index) => head[index] === byte)
+      && (head[4] === 0x37 || head[4] === 0x39) && head[5] === 0x61) return "image/gif";
 
   const first = head.find(byte => byte !== 0x20 && byte !== 0x09 && byte !== 0x0a && byte !== 0x0d);
   if (first !== 0x7b && first !== 0x5b) return null;
@@ -39,6 +50,14 @@ export function validateFileName(name: string): string {
   return name;
 }
 
+export function fileDownloadHeaders(name: string, mime: string) {
+  return {
+    "content-type": isPreviewImage(mime) || mime === "image/gif" ? mime : "application/octet-stream",
+    "content-disposition": `attachment; filename="${validateFileName(name)}"`,
+    "x-content-type-options": "nosniff",
+  };
+}
+
 export function defaultFilesDir(dataDir: string): string {
   return join(dataDir, "ticket-files");
 }
@@ -46,11 +65,13 @@ export function defaultFilesDir(dataDir: string): string {
 export class FileStore {
   constructor(private readonly dir: string) {}
 
-  async put(bytes: Uint8Array): Promise<{ sha256: string; bytes: number; mime: AllowedMime }> {
+  async put(bytes: Uint8Array, direction: "in" | "out"): Promise<{ sha256: string; bytes: number; mime: FileMime }> {
     if (bytes.byteLength > MAX_FILE_BYTES) throw new RequestError(413, "File exceeds 15 MB");
     const content = Buffer.from(bytes);
     const mime = sniffMime(content);
-    if (mime === null) throw new RequestError(415, "Unsupported file type");
+    if (direction === "out" && !isPreviewImage(mime) && mime !== "application/json") {
+      throw new RequestError(415, "Unsupported file type");
+    }
 
     const sha256 = createHash("sha256").update(content).digest("hex");
     const destination = this.path(sha256);
@@ -69,7 +90,7 @@ export class FileStore {
       await rm(temporary, { force: true });
       throw error;
     }
-    return { sha256, bytes: content.byteLength, mime };
+    return { sha256, bytes: content.byteLength, mime: mime ?? "application/octet-stream" };
   }
 
   path(sha256: string): string {

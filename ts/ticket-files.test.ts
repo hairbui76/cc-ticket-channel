@@ -13,7 +13,7 @@ test("JPEG bytes named .png retain the detected MIME", async () => {
   try {
     expect(validateFileName("reference.png")).toBe("reference.png");
     expect(sniffMime(jpeg)).toBe("image/jpeg");
-    expect(await new FileStore(dir).put(jpeg)).toMatchObject({ mime: "image/jpeg", bytes: 4 });
+    expect(await new FileStore(dir).put(jpeg, "in")).toMatchObject({ mime: "image/jpeg", bytes: 4 });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -27,12 +27,21 @@ test("file names and hashes cannot address other paths", () => {
   expect(() => new FileStore("unused").path("../outside")).toThrow(expect.objectContaining({ status: 400 }));
 });
 
-test("put rejects text and files over 15 MB", async () => {
-  const store = new FileStore("unused");
-  await expect(store.put(new TextEncoder().encode("plain text"))).rejects.toHaveProperty("status", 415);
-  const oversized = new Uint8Array(15_000_001);
-  oversized.set(jpeg);
-  await expect(store.put(oversized)).rejects.toHaveProperty("status", 413);
+test("put accepts opaque inputs and keeps the output type and size restrictions", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ticket-files-"));
+  try {
+    const store = new FileStore(dir);
+    const unknown = Buffer.from("plain text");
+    const input = await store.put(unknown, "in");
+    expect(input.mime).toBe("application/octet-stream");
+    expect(await readFile(store.path(input.sha256))).toEqual(unknown);
+    await expect(store.put(unknown, "out")).rejects.toHaveProperty("status", 415);
+    await expect(store.put(Buffer.from("%PDF-1.7"), "out")).rejects.toHaveProperty("status", 415);
+    await expect(store.put(Buffer.from("GIF89a"), "out")).rejects.toHaveProperty("status", 415);
+    await expect(store.put(new Uint8Array(15_000_001), "in")).rejects.toHaveProperty("status", 413);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("JSON requires an object or array and a complete UTF-8 body", () => {
@@ -51,7 +60,7 @@ test("duplicate uploads share one blob until the last ticket reference is delete
   try {
     await migrate(sql);
     const store = new FileStore(dir);
-    const [first, second] = await Promise.all([store.put(jpeg), store.put(jpeg)]);
+    const [first, second] = await Promise.all([store.put(jpeg, "in"), store.put(jpeg, "in")]);
     expect(second.sha256).toBe(first.sha256);
     const shard = first.sha256.slice(0, 2);
     expect(await readdir(dir)).toEqual([shard]);

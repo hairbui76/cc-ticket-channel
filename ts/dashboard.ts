@@ -308,9 +308,9 @@ export class Dashboard {
     const ticket = creator === undefined ? segment(match[1]) : this.appTicketId(match[1]);
     const scope = creator === undefined ? undefined : { creator };
     if (match[2] === undefined) return { files: await this.broker.listFiles(ticket, scope) };
-    const { blob, mime } = await this.broker.readFile(ticket, Number(match[2]), scope);
+    const { blob, headers } = await this.broker.readFile(ticket, Number(match[2]), scope);
     return new Response(blob, { headers: {
-      "content-type": mime, "x-content-type-options": "nosniff",
+      ...headers,
       "cache-control": "private, max-age=31536000, immutable", vary: "Cookie, Authorization",
     } });
   }

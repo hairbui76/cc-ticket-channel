@@ -26,7 +26,7 @@ import {
   type Db, type Event, type Message, type Sql, type Status, type Ticket,
   TICKET_COLUMNS, eventRow, iso, messageRow, storedGoal, ticketRow,
 } from "./db";
-import { defaultFilesDir, FileStore, MAX_FILES, MAX_TICKET_BYTES, validateFileName } from "./ticket-files";
+import { defaultFilesDir, fileDownloadHeaders, FileStore, MAX_FILES, MAX_TICKET_BYTES, validateFileName } from "./ticket-files";
 import { WriteQueue, WriteQueueFull, WriteQueueTimeout, type WriteQueueStats, sqlState } from "./write-queue";
 import {
   ANSWER_BODY_MAX, ASK_MASTER, type AnswerEvent, type CloseReason, MASTER_UNAVAILABLE, type MasterState, QUESTIONS,
@@ -836,7 +836,7 @@ export class Broker {
     validateFileName(name);
     return this.queue.run("stage_file", actor, async db => {
       // Publish the blob and its reference under the same queue as reclamation.
-      const file = await this.fileStore.put(bytes);
+      const file = await this.fileStore.put(bytes, "in");
       const [row] = await db`INSERT INTO ticket_files(direction, name, mime, bytes, sha256, staged_by)
         VALUES ('in', ${name}, ${file.mime}, ${file.bytes}, ${file.sha256}, ${actor}) RETURNING id`;
       return { id: Number(row.id), name, mime: file.mime, bytes: file.bytes, sha256: file.sha256 };
@@ -881,7 +881,7 @@ export class Broker {
         throw new RequestError(413, "Ticket output files exceed the limit");
       }
 
-      const { sha256, mime, bytes: size } = await this.fileStore.put(bytes);
+      const { sha256, mime, bytes: size } = await this.fileStore.put(bytes, "out");
       if (previous) await db`DELETE FROM ticket_files WHERE id = ${previous.id}`;
       const [row] = await db`INSERT INTO ticket_files(ticket_id, direction, name, mime, bytes, sha256)
         VALUES (${ticket}, 'out', ${name}, ${mime}, ${size}, ${sha256}) RETURNING id`;
@@ -916,11 +916,12 @@ export class Broker {
     if (!Number.isSafeInteger(fileId) || fileId < 1) throw new RequestError(404, "File not found");
     const worker = scope && "worker" in scope ? scope.worker : null;
     const creator = scope && "creator" in scope ? scope.creator : null;
-    const [row] = await this.sql<{ mime: string; sha256: string }[]>`SELECT f.mime, f.sha256
+    const [row] = await this.sql<{ name: string; mime: string; sha256: string }[]>`SELECT f.name, f.mime, f.sha256
       FROM ticket_files f JOIN tickets t ON t.id = f.ticket_id
       WHERE t.id = ${ticket} AND f.id = ${fileId} AND (${worker}::text IS NULL OR t.worker = ${worker})
         AND (${creator}::text IS NULL OR t.creator = ${creator})`;
     if (!row) throw new RequestError(404, "File not found");
+    const headers = fileDownloadHeaders(row.name, row.mime);
     // Open before sending headers: a concurrent reclamation then yields either these bytes (the open
     // descriptor keeps the immutable blob) or a 404. The body streams from disk in bounded chunks.
     let handle: FileHandle;
@@ -929,7 +930,7 @@ export class Broker {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new RequestError(404, "File not found");
       throw error;
     }
-    return { blob: fileStream(handle), mime: row.mime };
+    return { blob: fileStream(handle), headers };
   }
 
   async sweepStagedFiles(now = Date.now()) {
