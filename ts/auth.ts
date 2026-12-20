@@ -308,9 +308,11 @@ export class Auth {
    * dropped. Returns the actors whose key disappeared or changed (to disconnect), sorted. Throws,
    * changing nothing, when a live identity's ID (case-folded) is a file, ci or app actor's, or its
    * digest is a file key's; a file actor whose file key is revoked may live on as a DB identity
-   * of the same ID (rotate).
+   * of the same ID (rotate). With skipClashes (the runtime reload, the CLI's revoke) such a row is
+   * left out instead (no key, no role; listed in skipped), so one bad row can never keep a revoked
+   * key loaded or block revoking it.
    */
-  applyIdentities(rows: IdentityRow[], revoked: Set<string>): { dropped: string[] } {
+  applyIdentities(rows: IdentityRow[], revoked: Set<string>, { skipClashes = false } = {}): { dropped: string[]; skipped: string[] } {
     const keys = new Map<string, Identity>();
     for (const [key, identity] of this.fileKeys) if (!revoked.has(key)) keys.set(key, identity);
     const fileIds = new Set([...this.fileActors].filter(actor =>
@@ -318,13 +320,19 @@ export class Auth {
     for (const id of [...this.ciActors, ...[...this.appKeys.values()].map(app => app.name)]) fileIds.add(id.toLowerCase());
     const admins = new Map<string, string>();
     const byId = new Map<string, IdentityRow>();
+    const skipped: string[] = [];
+    const clash = (row: IdentityRow, message: string) => {
+      if (!skipClashes) throw new Error(message);
+      skipped.push(row.id);
+    };
     for (const row of rows) {
       byId.set(row.id, row);
       if (row.revoked_at !== null || row.key_digest === null || revoked.has(row.key_digest)) continue;
-      if (fileIds.has(row.id.toLowerCase())) throw new Error(`Identity ${row.id} clashes with a file, ci or app actor`);
+      if (fileIds.has(row.id.toLowerCase())) { clash(row, `Identity ${row.id} clashes with a file, ci or app actor`); continue; }
       if (this.fileKeys.has(row.key_digest) || this.ciKeys.has(row.key_digest) || this.appKeys.has(row.key_digest)
           || keys.has(row.key_digest) || admins.has(row.key_digest)) {
-        throw new Error(`Identity ${row.id} has a duplicate key`);
+        clash(row, `Identity ${row.id} has a duplicate key`);
+        continue;
       }
       if (row.role === "admin") admins.set(row.key_digest, row.id);
       else keys.set(row.key_digest, { actor: row.id });
@@ -341,7 +349,7 @@ export class Auth {
     const dropped = [...before].filter(([actor, old]) => [...old].some(key => !after.get(actor)?.has(key)))
       .map(([actor]) => actor).sort();
     this.rebuild(keys, admins, byId);
-    return { dropped };
+    return { dropped, skipped };
   }
 
   /**

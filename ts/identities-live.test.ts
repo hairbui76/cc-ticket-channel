@@ -167,6 +167,28 @@ test("revoking a file-token actor survives a broker restart", async () => {
   expect((await sql`SELECT role, key_digest FROM identities WHERE id='C'`)[0]).toEqual({ role: "worker", key_digest: null });
 });
 
+test("a row that clashes with a file actor never keeps a revoked token working, and can itself be revoked", async () => {
+  const token = cli("add-coordinator", "c5");
+  await waitFor(async () => (await me(token)).status === 200, "the broker to load c5");
+  // A clashing row (as issued by a CLI that missed an --oauth-config actor): "b" is file worker B, case-folded.
+  const clashToken = randomBytes(32).toString("hex");
+  await sql.begin(async tx => {
+    await tx`INSERT INTO identities(id, role, key_digest, created_by) VALUES ('b', 'coordinator', ${digest(clashToken)}, 'test')`;
+    await tx`NOTIFY identities_changed`;
+  });
+  // A later revoke still takes effect on the live broker.
+  cli("revoke", "c5");
+  await waitFor(async () => (await me(token)).status === 401, "the broker to drop c5 despite the clashing row");
+  expect((await me(clashToken)).status).toBe(401);
+  expect((await me(fileToken("B"))).status).toBe(200);
+  // Issuing refuses while the clash exists; listing and revoking it work.
+  expect(cliFails("add-coordinator", "c6")).toMatch(/clashes/);
+  expect(cli("list-identities")).toContain("b\tcoordinator");
+  cli("revoke", "b");
+  expect((await sql`SELECT key_digest FROM identities WHERE id='b'`)[0].key_digest).toBeNull();
+  cli("add-coordinator", "c6");
+});
+
 test("the --coordinator file actor can be neither revoked nor rotated", async () => {
   expect(cliFails("revoke", "A")).toMatch(/coordinator/);
   expect(cliFails("rotate", "A")).toMatch(/coordinator/);

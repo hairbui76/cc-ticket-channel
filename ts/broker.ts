@@ -120,12 +120,15 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   });
   // Identity changes (CLI or dashboard) commit with NOTIFY identities_changed. Each one reloads the
   // DB identities into Auth and disconnects the actors whose key vanished or changed. Reloads run
-  // one at a time; a failed one (a clash) logs and keeps the identities loaded before.
+  // one at a time. A row that clashes with a file actor or key is left out (logged), never the
+  // whole reload: a revocation always takes effect. Only a failed read keeps the identities loaded before.
   let reloads = Promise.resolve();
   const reloadIdentities = () => {
     reloads = reloads.then(async () => {
       const { rows, revoked } = await loadIdentities(sql);
-      broker.disconnectActors(auth.applyIdentities(rows, revoked).dropped);
+      const { dropped, skipped } = auth.applyIdentities(rows, revoked, { skipClashes: true });
+      if (skipped.length) console.error(`identities: left out (clash with a file, ci, app or OAuth-config actor or key; revoke them): ${skipped.join(", ")}`);
+      broker.disconnectActors(dropped);
     }).catch(error => console.error(`identities: reload failed; the identities loaded before stay: ${describeError(error)}`));
   };
   // A dedicated connection. Bun's listen() reconnects after a drop and LISTENs again, calling its
@@ -513,7 +516,11 @@ if (values.help || !command || command === "help" || command === "--help") {
     // Migration 20 exists before any identity is written (and before a new broker starts on it).
     await migrate(sql);
     const { rows, revoked } = await loadIdentities(sql);
-    auth.applyIdentities(rows, revoked);
+    // revoke and list-identities go on past a clashing row (so it can be seen and revoked); issue
+    // and rotate refuse while one exists.
+    const lenient = command === "revoke" || command === "list-identities";
+    const { skipped } = auth.applyIdentities(rows, revoked, { skipClashes: lenient });
+    if (skipped.length) console.error(`warning: these identities clash with a file, ci, app or OAuth-config actor or key: ${skipped.join(", ")}`);
     const id = positionals[0];
     if (command === "add-admin") console.log(await issueIdentity(sql, auth, id, "admin", null, CLI_ACTOR));
     else if (command === "add-coordinator") console.log(await issueIdentity(sql, auth, id, "coordinator", values.label ?? null, CLI_ACTOR));
