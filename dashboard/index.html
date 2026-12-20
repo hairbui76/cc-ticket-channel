@@ -143,16 +143,19 @@
           <p id="accounts-refresh-error" class="form-error" role="status" hidden></p>
           <div id="accounts" class="accounts-card"></div>
         </section>
-        <section class="card" aria-labelledby="h-workers-short">
-          <h3 id="h-workers-short">Workers</h3>
-          <ul id="overview-workers" class="list"></ul>
-        </section>
-        <!-- g20 ci: newest CI run per wip branch (7 days), filled by app.js -->
-        <section class="card" aria-labelledby="h-ci">
-          <h3 id="h-ci">CI</h3>
-          <p class="muted small">Newest run per wip branch, last 7 days.</p>
-          <ul id="overview-ci" class="list"></ul>
-        </section>
+        <!-- Workers and CI side by side; each list scrolls inside its card (.scroll-card) -->
+        <div class="grid-2 even">
+          <section class="card scroll-card" aria-labelledby="h-workers-short">
+            <h3 id="h-workers-short">Workers</h3>
+            <ul id="overview-workers" class="list"></ul>
+          </section>
+          <!-- g20 ci: newest CI run per wip branch (7 days), filled by app.js -->
+          <section class="card scroll-card" aria-labelledby="h-ci">
+            <h3 id="h-ci">CI</h3>
+            <p class="muted small">Newest run per wip branch, last 7 days.</p>
+            <ul id="overview-ci" class="list"></ul>
+          </section>
+        </div>
       </section>
 
       <section id="view-tickets" class="view" aria-labelledby="h-tickets" hidden>
