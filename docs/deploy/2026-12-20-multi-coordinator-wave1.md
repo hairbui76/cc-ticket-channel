@@ -61,13 +61,23 @@ worker`.
 
 ## 1. Back up
 
-Take the backup as for every goal, before anything changes:
+Take the backup as for every goal, before anything changes. First set the two paths every later
+step uses, in the shell you deploy from (on another install: `serve`'s `--keys` and
+`--database-url-file`):
+
+```sh
+KEYS=/home/ubuntu/.ticket-channel
+DBURL=$KEYS/database.url
+```
+
+Identity commands below take `serve`'s flags. If `serve` has `--oauth-config`, add
+`--oauth-config <path>` to each of them (production has none); the commands show it as a comment.
 
 ```sh
 sudo /usr/local/bin/ticket-pg-backup          # production: pg_dump -Fc into Drive backups/ticket-channel/
 # generic:
 pg_dump --format=custom --file "tickets-$(date -u +%Y%m%dT%H%M%SZ).dump" "$(cat "$DBURL")"
-tar -C /home/ubuntu/.ticket-channel -czf "ticket-files-$(date -u +%F).tgz" ticket-files
+tar -C "$KEYS" -czf "ticket-files-$(date -u +%F).tgz" ticket-files
 ```
 
 Check that the dump exists and is not empty before going on.
@@ -100,12 +110,13 @@ broker keeps serving. It writes nothing to `$KEYS`; the token goes to stdout onc
 ```sh
 cd ~/cc-ticket-channel
 (umask 077; bun ts/broker.ts add-admin owner --keys "$KEYS" --coordinator master \
-   --database-url-file "$DBURL" > ~/owner.admin-token)
+   --database-url-file "$DBURL" > ~/owner.admin-token)    # [--oauth-config <path>] if serve has it
 ```
 
 - Move the token into the owner's password manager, then `shred -u ~/owner.admin-token`. Never
   paste it into a chat, ticket, tmux pane or log.
 - Check: `bun ts/broker.ts list-identities --keys "$KEYS" --coordinator master --database-url-file "$DBURL"`
+  (plus `--oauth-config <path>` if `serve` has it)
   lists `owner` as admin (and the file actors); `SELECT max(version) FROM schema_migrations`
   returns 20.
 - A second admin (a spare, kept offline) is cheap insurance: the last admin cannot be revoked,
@@ -172,7 +183,7 @@ dropped); everything else already works with the new broker.
 
 ```sh
 (umask 077; bun ts/broker.ts add-coordinator owner-web --label "Owner (claude.ai)" --keys "$KEYS" \
-   --coordinator master --database-url-file "$DBURL" > ~/owner-web.token)
+   --coordinator master --database-url-file "$DBURL" > ~/owner-web.token)    # [--oauth-config <path>] if serve has it
 ```
 
 The running broker loads it at once (no restart). In claude.ai, remove the Ticket Channel connector
@@ -213,7 +224,7 @@ still run (an app ticket's owner stays empty).
 ## Revoking a token
 
 `bun ts/broker.ts revoke <id> --keys "$KEYS" --coordinator master --database-url-file "$DBURL"`
-ends the identity at once on the running broker: its OAuth grants, dashboard sessions, pin and open
+(plus `--oauth-config <path>` if `serve` has it) ends the identity at once on the running broker: its OAuth grants, dashboard sessions, pin and open
 sockets. `rotate <id>` prints a new token for the same ID (its tickets stay). Neither works on
 `master` (the `--coordinator` actor), and the last admin cannot be revoked. A revoked coordinator's
 tickets keep running; the admin acks, cancels or reassigns them from the dashboard.
@@ -235,10 +246,26 @@ Prefer the code rollback; restore the database only if the data itself must go b
      `/v1/me`'s coordinator, as before) or go back to `PREV` with a restart;
    - plugin 0.21.0 also works with `PREV` (the old broker ignores `repo`); restore
      `channel.py.pre-mc1` and reconnect only if you want the old tool list back.
-2. **Database (only if needed).** Stop the broker, restore the step 1 dump (`pg_restore --clean
-   --if-exists -d "$(cat "$DBURL")" <dump>`) and the `ticket-files` archive together, start `PREV`.
-   This loses every ticket, message and identity since the backup. Dashboard sessions are gone
-   either way.
+2. **Database (only if needed).** Stop the broker, then restore the step 1 dump and drop the two
+   tables migration 20 created. The dump was taken at schema 19, and `pg_restore --clean` drops and
+   recreates only what is in it: `tickets`, `ticket_leases` and `dashboard_sessions` come back
+   without the new columns and index, `schema_migrations` goes back to 19, but `identities` and
+   `revoked_keys` (with its index `identities_id_folded`) stay. Left there, the next deploy's
+   `add-admin` re-runs migration 20 and fails with `relation "identities" already exists`.
 
-Deploying again after a code rollback needs no extra step: the new broker backfills the owner of any
-ticket the old one created, and the identities are still in the table.
+   ```sh
+   sudo systemctl stop ticket-broker
+   pg_restore --clean --if-exists -d "$(cat "$DBURL")" <step 1 dump>
+   psql "$(cat "$DBURL")" -c 'DROP TABLE IF EXISTS identities, revoked_keys'
+   psql -At "$(cat "$DBURL")" -c 'SELECT max(version) FROM schema_migrations'   # must print 19
+   tar -C "$KEYS" -xzf ticket-files-<date>.tgz                                   # the matching files
+   ```
+
+   Then start `PREV` (step 1 of the rollback). Restoring into a newly created, empty database
+   and pointing `database.url` at it avoids the leftovers too. Either way this loses every ticket,
+   message and identity since the backup, and dashboard sessions are gone.
+
+Deploying again after the **code** rollback (1 alone) needs no extra step: the new broker backfills
+the owner of any ticket the old one created, and the identities are still in the table. After a
+**database** restore, deploy as from the start (step 1 on): migration 20 runs again from `add-admin`,
+and the admin and coordinators must be issued again.

@@ -530,12 +530,17 @@ From migration 20 (plugin 0.21.0, "multi-coordinator wave 1") a token is an iden
 **Issue identities on the broker host.** The `--coordinator` file actor (`A` by default, `master` in production) stays a coordinator with its file token. Admins and further coordinators live in the `identities` table. The commands take `serve`'s `--keys`, `--oauth-config` and `--coordinator` (to check IDs against the file actors) and its database URL; each one runs the migrations first, writes nothing to `<keys>`, and prints a new token once. Running brokers apply every change at once (`LISTEN identities_changed`); no restart.
 
 ```bash
-K="--keys ~/.ticket-channel --coordinator master --database-url-file ~/.ticket-channel/database.url"
-(umask 077; bun ts/broker.ts add-admin owner $K > ~/owner.admin-token)              # an admin
-(umask 077; bun ts/broker.ts add-coordinator alice --label "Alice" $K > ~/alice.token) # a coordinator (label 1..40 chars)
-bun ts/broker.ts rotate alice $K > ~/alice.token   # a new token for the same ID; its tickets stay
-bun ts/broker.ts revoke alice $K                   # ends it at once
-bun ts/broker.ts list-identities $K
+# serve's own flags (add --oauth-config <path> to each command if serve has one); works in bash and zsh
+KEYS="$HOME/.ticket-channel"
+DBURL="$HOME/.ticket-channel/database.url"
+(umask 077; bun ts/broker.ts add-admin owner --keys "$KEYS" --coordinator master \
+   --database-url-file "$DBURL" > ~/owner.admin-token)                          # an admin
+(umask 077; bun ts/broker.ts add-coordinator alice --label "Alice" --keys "$KEYS" --coordinator master \
+   --database-url-file "$DBURL" > ~/alice.token)                                # a coordinator (label 1..40 chars)
+(umask 077; bun ts/broker.ts rotate alice --keys "$KEYS" --coordinator master \
+   --database-url-file "$DBURL" > ~/alice.token)                                # a new token for the same ID; its tickets stay
+bun ts/broker.ts revoke alice --keys "$KEYS" --coordinator master --database-url-file "$DBURL"            # ends it at once
+bun ts/broker.ts list-identities --keys "$KEYS" --coordinator master --database-url-file "$DBURL"
 ```
 
 `revoke` (and `rotate`, for the old token) ends the identity's OAuth grants, dashboard sessions and pin in one transaction and closes its open sockets. It also works on a file-token worker (the file is then ignored; delete it by hand). The `--coordinator` actor can be neither revoked nor rotated, and the last admin cannot be revoked. Never paste a token into a chat, ticket or log. A revoked coordinator's tickets keep their owner; queued and running ones go on, and the admin can ack, cancel or reassign them.

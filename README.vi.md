@@ -462,12 +462,17 @@ Từ migration 20 (plugin 0.21.0, "multi-coordinator đợt 1"), mỗi token là
 **Cấp identity trên máy chạy broker.** Actor file của `--coordinator` (mặc định `A`, trên production là `master`) vẫn là coordinator với file token của nó. Admin và các coordinator khác nằm trong bảng `identities`. Các lệnh nhận `--keys`, `--oauth-config` và `--coordinator` giống `serve` (để so ID với các actor file) cùng URL database; mỗi lệnh chạy migration trước, không ghi gì vào `<keys>`, và in token mới đúng một lần. Broker đang chạy áp dụng thay đổi ngay (`LISTEN identities_changed`), không cần khởi động lại.
 
 ```bash
-K="--keys ~/.ticket-channel --coordinator master --database-url-file ~/.ticket-channel/database.url"
-(umask 077; bun ts/broker.ts add-admin owner $K > ~/owner.admin-token)              # một admin
-(umask 077; bun ts/broker.ts add-coordinator alice --label "Alice" $K > ~/alice.token) # một coordinator (nhãn 1..40 ký tự)
-bun ts/broker.ts rotate alice $K > ~/alice.token   # token mới cho cùng ID; ticket giữ nguyên
-bun ts/broker.ts revoke alice $K                   # chấm dứt ngay
-bun ts/broker.ts list-identities $K
+# các cờ của serve (thêm --oauth-config <đường dẫn> vào mỗi lệnh nếu serve có cờ này); chạy được trong bash và zsh
+KEYS="$HOME/.ticket-channel"
+DBURL="$HOME/.ticket-channel/database.url"
+(umask 077; bun ts/broker.ts add-admin owner --keys "$KEYS" --coordinator master \
+   --database-url-file "$DBURL" > ~/owner.admin-token)                          # một admin
+(umask 077; bun ts/broker.ts add-coordinator alice --label "Alice" --keys "$KEYS" --coordinator master \
+   --database-url-file "$DBURL" > ~/alice.token)                                # một coordinator (nhãn 1..40 ký tự)
+(umask 077; bun ts/broker.ts rotate alice --keys "$KEYS" --coordinator master \
+   --database-url-file "$DBURL" > ~/alice.token)                                # token mới cho cùng ID; ticket giữ nguyên
+bun ts/broker.ts revoke alice --keys "$KEYS" --coordinator master --database-url-file "$DBURL"            # chấm dứt ngay
+bun ts/broker.ts list-identities --keys "$KEYS" --coordinator master --database-url-file "$DBURL"
 ```
 
 `revoke` (và `rotate`, với token cũ) chấm dứt grant OAuth, phiên dashboard và ghim của identity trong một transaction, rồi đóng các socket đang mở của nó. Lệnh này cũng dùng được cho worker có file token (file đó bị bỏ qua từ đó; tự xóa nó). Actor `--coordinator` không thu hồi hay đổi token được, và admin cuối cùng không thu hồi được. Không bao giờ dán token vào chat, ticket hay log. Ticket của coordinator bị thu hồi vẫn giữ chủ; ticket đang chờ và đang chạy vẫn tiếp tục, và admin có thể ack, hủy hoặc giao lại chúng.
