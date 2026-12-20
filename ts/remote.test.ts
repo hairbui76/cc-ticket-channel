@@ -712,9 +712,9 @@ describe("coordinator master (serve --coordinator master)", () => {
     expect(events.find(e => e.id === "m-1" && e.kind === "result")).toMatchObject({ worker: "B", status: "done" });
     ws.close();
     expect((await tool("master", "ack_result", { id: "m-1" })).data.acknowledged).toBe(1);
-    // Operator chat to a worker leaves a note in master's conversation.
-    const sent = await dashboard("/api/messages", { method: "POST", body: JSON.stringify({ peer: "B", body: "thanks" }) });
-    expect(sent.data.note).toMatchObject({ peer: "master", kind: "note", body: "Operator messaged B: thanks" });
+    // Operator chat to a worker about a ticket leaves a note in its owner's (master's) conversation.
+    const sent = await dashboard("/api/messages", { method: "POST", body: JSON.stringify({ peer: "B", body: "thanks", ticket_id: "m-1" }) });
+    expect(sent.data.note).toMatchObject({ peer: "master", kind: "note", body: "Operator messaged B on m-1: thanks" });
     const conversations = (await dashboard("/api/conversations")).data.map((c: any) => c.peer);
     expect(conversations).toEqual(["master", "B", "master-codex"]);
     expect((await dashboard("/api/overview")).data.workers.map((w: any) => w.id)).toEqual(["B", "master-codex"]);

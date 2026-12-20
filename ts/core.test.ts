@@ -364,8 +364,10 @@ describe("configured coordinator", () => {
     await broker.dispatch({ actor: "master-codex" }, "claim_task", { id });
     await broker.dispatch({ actor: "master-codex" }, "finish_task", { id, status: "done", result: "ok" });
     await until(() => ws.sent.some(e => e.id === id && e.kind === "result"), "result pushed to master");
-    const { note } = await broker.operatorMessage("master-codex", "hi", null);
+    // Operator chat to a worker about a ticket notes the ticket's owner; without a ticket, nobody.
+    const { note } = await broker.operatorMessage("master-codex", "hi", id);
     expect(note).toMatchObject({ peer: "master", kind: "note" });
+    expect((await broker.operatorMessage("master-codex", "hi", null)).note).toBeNull();
     expect((await broker.operatorMessage("master", "hello", null)).note).toBeNull();
     ws.close(1000);
     await broker.closed(ws as any);

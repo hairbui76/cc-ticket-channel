@@ -222,7 +222,8 @@ export function usageSummary(usage: Usage | null, now = Date.now()) {
 }
 
 type Push =
-  | { type: "ticket"; delivery: Delivery }
+  /** owner: a result's destination, the ticket's owner (null: an app ticket's, pushed to nobody); unused for the worker's deliveries. */
+  | { type: "ticket"; delivery: Delivery; owner?: string | null }
   | { type: "event"; event: Event; creator: string | null }
   | { type: "ticket_file"; ticket_id: string; file: { id: number; name: string; mime: string; bytes: number }; creator: string | null }
   | { type: "message"; message: Message }
@@ -232,7 +233,7 @@ type Push =
   | { type: "usage"; actor: string; account: string | null; usage: Usage }
   | { type: "model_config"; actor: string; event: ModelConfigEvent }
   | { type: "tokens"; actor: string; tickets: string[] }
-  | { type: "question"; event: QuestionEvent }
+  | { type: "question"; owner: string; event: QuestionEvent }
   | { type: "answer"; worker: string; event: AnswerEvent };
 type FileScope = { worker: string } | { creator: string };
 /**
@@ -490,6 +491,25 @@ const missing = () => new RequestError(404, "Ticket not found");
 const leaseLock = async (db: Db) => { await db`SELECT pg_advisory_xact_lock(${LEASE_LOCK})`; };
 /** reassign_task and cancel_task on a ticket that is no longer queued. */
 const notQueued = (id: string, status: string) => new RequestError(409, `ticket ${id} is ${status}; use Stop for a running ticket`);
+
+/**
+ * The coordinator a CI note about this branch goes to: for wip/<rest>, the owner of the first ticket
+ * that exists among <rest> and <rest> with its last "-segment" stripped, repeatedly (wip/c-4-fix
+ * tries c-4-fix, c-4, c). Null when none exists, for an app ticket (no owner) or another branch: the
+ * note then goes to the default coordinator.
+ */
+export async function ciNoteOwner(db: Db, branch: string): Promise<string | null> {
+  if (!branch.startsWith("wip/")) return null;
+  const candidates: string[] = [];
+  for (let rest = branch.slice("wip/".length); rest; rest = rest.slice(0, Math.max(0, rest.lastIndexOf("-")))) {
+    if (ticketId.test(rest)) candidates.push(rest);
+  }
+  if (!candidates.length) return null;
+  const rows = await db`SELECT id, owner FROM tickets WHERE id = ANY(${candidates})`;
+  const owners = new Map<string, string | null>(rows.map((row: any) => [row.id, row.owner ?? null]));
+  const first = candidates.find(candidate => owners.has(candidate));
+  return first === undefined ? null : owners.get(first) ?? null;
+}
 
 function delivery({ id, worker, status }: EventRow): Delivery {
   return { id, worker, status, kind: status === "queued" ? "assigned" : status === "running" ? "recover" : "result" };
@@ -1137,7 +1157,9 @@ export class Broker {
       try {
         if (push.type === "ticket") {
           const { delivery: event } = push;
-          const watcher = this.connected.get(event.kind === "result" ? this.auth.defaultCoordinator : event.worker);
+          // A result goes to the ticket's owner only; an assignment or recovery to its worker.
+          const target = event.kind === "result" ? push.owner : event.worker;
+          const watcher = target ? this.connected.get(target) : undefined;
           if (watcher) this.live(watcher, { type: "event", event, ticketKey: `${event.id}:${event.kind}` });
         } else if (push.type === "event") {
           this.stream("event", push.event, push.creator);
@@ -1172,8 +1194,8 @@ export class Broker {
           const watcher = this.connected.get(push.actor);
           if (watcher && this.capable(watcher)) this.live(watcher, { type: "event", event: push.event });
         } else if (push.type === "question") {
-          // Only to a coordinator session that takes questions (an older client would turn an unknown kind into noise).
-          const watcher = this.connected.get(this.auth.defaultCoordinator);
+          // Only to the owner's coordinator session, when it takes questions (an older client would turn an unknown kind into noise).
+          const watcher = this.connected.get(push.owner);
           if (watcher?.data.capabilities?.has(QUESTIONS)) {
             this.live(watcher, { type: "event", event: push.event, ticketKey: `question:${push.event.question_id}` });
           }
@@ -1279,11 +1301,18 @@ export class Broker {
     }
   }
 
-  /** Send one operator message to a watcher, once per socket. False when it was not sent now. */
+  /**
+   * Send one operator message to a watcher, once per socket. False when it was not sent now. from:
+   * "operator" for the operator and a live admin, else "coordinator" (adapters trust it instead of
+   * comparing the sender with one ID); sender_label: the sender's display name (labelOf).
+   */
   private sendMessage(ws: ServerWebSocket<Watcher>, message: Message): boolean {
     if (ws.data.sent.has(message.id)) return false;
+    // Anyone else, a sender revoked since included, is "coordinator": the lesser trust.
+    const from = message.sender === "operator" || this.auth.roleOf(message.sender) === "admin" ? "operator" : "coordinator";
     const sent = this.send(ws, {
-      kind: "message", message_id: message.id, peer: message.peer, sender: message.sender, body: message.body,
+      kind: "message", message_id: message.id, peer: message.peer, sender: message.sender, from,
+      sender_label: this.auth.labelOf(message.sender), body: message.body,
       ticket_id: message.ticket_id, note: message.kind === "note", at: message.at,
     });
     if (sent) ws.data.sent.add(message.id);
@@ -1478,7 +1507,7 @@ export class Broker {
     }
     if (op === "message_ticket") {
       if (!lead) throw new RequestError(403, "Coordinator only");
-      return this.messageTicket(ctx, args, scope);
+      return this.messageTicket(ctx, actor, args, scope);
     }
     const { id } = args;
     if (typeof id !== "string" || !ticketId.test(id)) throw new RequestError(400, "Expected a short ASCII ticket ID");
@@ -1692,14 +1721,14 @@ export class Broker {
         model=coalesce($5, model), effort=coalesce($6, effort), continued=$7, continue_note=$8,
         acknowledged=CASE WHEN creator IS NOT NULL THEN true ELSE acknowledged END,
         acked_at=CASE WHEN creator IS NOT NULL THEN now() ELSE acked_at END
-      WHERE id=$1 AND worker=$4 AND status='running' RETURNING ${TICKET_COLUMNS},creator`,
+      WHERE id=$1 AND worker=$4 AND status='running' RETURNING ${TICKET_COLUMNS},creator,owner`,
       [id, status, result, actor, ranModel, ranEffort, continued, note]);
     if (finished) {
       await this.event(ctx, "finished", by, id, { status, result, ...(continued !== null ? { continued } : {}),
         ...(note !== null ? { continue_note: note } : {}) });
       await this.closeQuestions(ctx, id, by, "finished");
       if (finished.creator === null) {
-        ctx.out.push({ type: "ticket", delivery: delivery({ id, worker: row.worker, status }) });
+        ctx.out.push({ type: "ticket", delivery: delivery({ id, worker: row.worker, status }), owner: finished.owner });
         await this.settleDependents(ctx, id, status, by);
       }
       return ticketRow(finished);
@@ -1735,10 +1764,16 @@ export class Broker {
     return { ...(viewer === null ? (await withTokens(db, [row]))[0] : row), questions };
   }
 
-  /** Whether master can take a question now: a connected coordinator watcher that declared QUESTIONS. */
-  private masterState(): MasterState {
-    const ws = this.connected.get(this.auth.defaultCoordinator);
-    return !ws ? "offline" : ws.data.capabilities?.has(QUESTIONS) ? "connected" : "incapable";
+  /**
+   * Whether a ticket's owner can take a question now: a connected watcher that declared QUESTIONS,
+   * or /mcp activity within the activity window (a connector-only coordinator reads it from its inbox).
+   */
+  private ownerState(owner: string): MasterState {
+    const ws = this.connected.get(owner);
+    if (ws?.data.capabilities?.has(QUESTIONS)) return "connected";
+    const seen = this.mcpSeen.get(owner);
+    if (seen && Date.now() - seen.at < this.mcpActiveMs) return "connected";
+    return !ws ? "offline" : "incapable";
   }
 
   /**
@@ -1747,8 +1782,9 @@ export class Broker {
    * question per ticket (409 naming it), QUESTIONS_PER_TICKET per ticket (409), and per worker
    * QUESTION_SPACING_SECONDS between questions and QUESTIONS_PER_HOUR per rolling hour (429 with
    * retry_after), all in database time. The question is stored and audited (question_asked, with
-   * data.master_state: whether master could take it) and pushed to master after commit. When master is
-   * offline or does not take questions, the answer says so at once (master "unavailable", note).
+   * data.master_state: whether the ticket's owner could take it, ownerState) and pushed to the owner
+   * after commit. When the owner is offline or does not take questions, the answer says so at once
+   * (master "unavailable", note).
    */
   private async askMaster(ctx: Ctx, actor: string, args: Record<string, unknown>) {
     const { db } = ctx;
@@ -1759,10 +1795,11 @@ export class Broker {
     if (!ctx.capabilities?.has(ASK_MASTER)) {
       throw new RequestError(400, `ask_master needs a session that declared the ${ASK_MASTER} capability (it receives the answer)`);
     }
-    const [row] = await db`SELECT worker, status, creator FROM tickets WHERE id=${ticket} FOR NO KEY UPDATE`;
+    const [row] = await db`SELECT worker, status, creator, owner FROM tickets WHERE id=${ticket} FOR NO KEY UPDATE`;
     if (!row || row.worker !== actor) throw missing();
     if (row.status !== "running") throw new RequestError(409, `ticket ${ticket} is ${row.status}; ask_master needs a running ticket`);
-    if (row.creator !== null) throw new RequestError(409, "App tickets cannot ask the coordinator");
+    if (row.creator !== null || row.owner === null) throw new RequestError(409, "App tickets cannot ask the coordinator");
+    const owner = row.owner as string;
     // The operator's Stop (a stop event; it closed any open question) holds until the worker ends the
     // ticket: no new question meanwhile. A ticket runs once, so any stop event on it is this run's.
     // Stop takes the same row lock, so the two are serialized.
@@ -1793,18 +1830,19 @@ export class Broker {
     const [inserted] = await db`INSERT INTO ticket_questions(ticket_id,worker,body,wait_until)
       VALUES (${ticket},${actor},${body},now() + make_interval(secs => ${wait})) RETURNING *`;
     const question = questionRow(inserted);
-    const master = this.masterState();
+    const master = this.ownerState(owner);
     await this.event(ctx, "question_asked", actor, ticket,
       { question_id: question.id, worker: actor, body, wait_until: question.wait_until, master_state: master });
-    // Pushed after commit to a coordinator session that takes questions (flush checks again then).
-    ctx.out.push({ type: "question", event: questionEvent(question) });
+    // Pushed after commit to the owner's session when it takes questions (flush checks again then).
+    ctx.out.push({ type: "question", owner, event: questionEvent(question) });
     return { question_id: question.id, ticket_id: ticket, wait_until: question.wait_until,
       ...(master === "connected" ? { master: "notified" as const } : { master: "unavailable" as const, note: MASTER_UNAVAILABLE }) };
   }
 
   /**
-   * answer_question {question_id, body}: the coordinator, or the operator from the dashboard (by
-   * "operator", which also leaves a note in the coordinator's thread). Only an open question (409
+   * answer_question {question_id, body}: the ticket's owner, or the admin or the operator from the
+   * dashboard (by "operator"); an answer by anyone but the owner also leaves a note in the owner's
+   * thread. Only an open question (409
    * otherwise). Audited as question_answered (late: after wait_until) and pushed after commit to the
    * worker's session when it declared ASK_MASTER; an answer not yet reported delivered replays when
    * the worker reconnects while the ticket runs.
@@ -1824,7 +1862,7 @@ export class Broker {
     const question = questionRow(row);
     await this.event(ctx, "question_answered", by, question.ticket_id,
       { question_id: id, worker: question.worker, by, late: row.late === true });
-    if (by !== this.auth.defaultCoordinator) {
+    if (by !== ticket.owner) {
       await this.note(ctx, `Operator answered ${question.worker}'s question ${id} on ${question.ticket_id}: ${body}`, question.ticket_id);
     }
     ctx.out.push({ type: "answer", worker: question.worker, event: answerEvent(question) });
@@ -1895,7 +1933,7 @@ export class Broker {
    * the lease lock, in the transaction that ended it). Done: every blocked dependent whose
    * dependencies are now all done becomes queued, oldest first, and its worker is told like a new
    * assignment. Failed or cancelled: its blocked dependents are cancelled, transitively, with their
-   * leases, and the coordinator gets one note naming the ticket and the cancelled IDs.
+   * leases, and their owner gets one note naming the ticket and the cancelled IDs.
    */
   private async settleDependents(ctx: Ctx, id: string, status: "done" | "failed" | "cancelled" | "missing", by: string) {
     const { db } = ctx;
@@ -1922,7 +1960,7 @@ export class Broker {
         UNION SELECT d.ticket_id FROM ticket_dependencies d JOIN down ON d.depends_on = down.id
           JOIN tickets t ON t.id = d.ticket_id WHERE t.status='blocked')
       UPDATE tickets SET status='cancelled', acknowledged=true, finished_at=now(), acked_at=now()
-      WHERE id IN (SELECT id FROM down) AND status='blocked' RETURNING id, worker, seq`, [id]);
+      WHERE id IN (SELECT id FROM down) AND status='blocked' RETURNING id, worker, seq, owner`, [id]);
     if (!cancelled.length) return;
     const rows = [...cancelled].sort((a: any, b: any) => Number(a.seq) - Number(b.seq));
     for (const row of rows) {
@@ -1931,9 +1969,14 @@ export class Broker {
         await this.event(ctx, "lease_released", by, row.id, { ticket: row.id, worker: row.worker, reason: "cancelled" });
       }
     }
-    const ids = rows.map((row: any) => row.id as string);
-    await this.note(ctx, `Dependency ${id} ${status}: cancelled ${ids.join(", ")}`, id,
-      { dependency: id, status, cancelled: ids });
+    // One note per owner of cancelled tickets (dependencies are the same owner's, so one in practice),
+    // in its thread: a missing dependency has no row to name its owner.
+    const owners = new Map<string | null, string[]>();
+    for (const row of rows) owners.set(row.owner ?? null, [...(owners.get(row.owner ?? null) ?? []), row.id as string]);
+    for (const [owner, ids] of owners) {
+      await this.note(ctx, `Dependency ${id} ${status}: cancelled ${ids.join(", ")}`, id,
+        { dependency: id, status, cancelled: ids }, owner ?? undefined);
+    }
   }
 
   /**
@@ -2149,8 +2192,9 @@ export class Broker {
   /**
    * Goal 20: POST /v1/ci/runs from a CI actor. Upsert by (branch, sha): a post replaces the stored
    * run when its started_at is later, or equal (the same run's next status) unless the status would
-   * go down (running < cancelled < passed, failed or error). A final status (passed, failed, error) sends the coordinator ONE
-   * note per (branch, sha) and status: a re-post with the status already stored (a retried request,
+   * go down (running < cancelled < passed, failed or error). A final status (passed, failed, error) sends ONE
+   * note per (branch, sha) and status, to the owner of the wip/<ticket-id> branch's ticket (ciNoteOwner)
+   * or else the default coordinator: a re-post with the status already stored (a retried request,
    * a re-run after a runner restart) sends none.
    * Rows not updated for 30 days are pruned here.
    */
@@ -2172,7 +2216,10 @@ export class Broker {
           skipped=EXCLUDED.skipped, failing=EXCLUDED.failing, wall_seconds=EXCLUDED.wall_seconds, started_at=EXCLUDED.started_at,
           finished_at=EXCLUDED.finished_at, note=EXCLUDED.note, updated_at=now()`;
       if (CI_FINAL.has(run.status) && old?.status !== run.status) {
-        await this.note(ctx, ciNoteText(run), null, { ci: { branch: run.branch, sha: run.sha, status: run.status }, by: actor });
+        // To the owner of the ticket the wip/ branch is named after, else the default coordinator.
+        const owner = await ciNoteOwner(db, run.branch);
+        await this.note(ctx, ciNoteText(run), null, { ci: { branch: run.branch, sha: run.sha, status: run.status }, by: actor },
+          owner ?? this.auth.defaultCoordinator);
       }
       return { ok: true as const, applied: true };
     }, "ci_run", actor);
@@ -2186,52 +2233,62 @@ export class Broker {
     return { runs: rows.map(ciRunRow) };
   }
 
-  /** A system note in A's thread, also pushed to A's watcher. */
-  private async note(ctx: Ctx, body: string, ticket: string | null, data: Record<string, unknown> = {}) {
-    if (ticket !== null && (await ctx.db`SELECT 1 FROM tickets WHERE id=${ticket} AND creator IS NOT NULL`).length) return null;
-    const note = await this.insertMessage(ctx, this.auth.defaultCoordinator, "operator", "note", body, ticket);
+  /**
+   * A system note in the thread of the ticket's owner (peer, when given: a ticket that no longer
+   * exists has no row to read it from), also pushed to its watcher. No ticket, or one without a row
+   * and no peer given: the default coordinator's thread (the admin sees it on the dashboard). An app
+   * ticket's note is not written.
+   */
+  private async note(ctx: Ctx, body: string, ticket: string | null, data: Record<string, unknown> = {}, peer?: string) {
+    const [row] = ticket === null ? [] : await ctx.db`SELECT creator, owner FROM tickets WHERE id=${ticket}`;
+    if (row && row.creator !== null) return null;
+    const to = peer ?? row?.owner ?? this.auth.defaultCoordinator;
+    const note = await this.insertMessage(ctx, to, "operator", "note", body, ticket);
     await this.event(ctx, "note", "operator", ticket, { message_id: note.id, ...data });
     return note;
   }
 
   /**
-   * message_ticket {ticket_id, body} (Goal 19): the coordinator steers a running ticket. The message
-   * takes operator chat's path (operatorMessage) to the ticket's worker, with the same body limits,
-   * but its sender is the coordinator. A note in the coordinator's own conversation (sender and peer
-   * the coordinator, so it is never pushed back to it) shows the operator what was sent.
+   * message_ticket {ticket_id, body} (Goal 19): the ticket's owner (or the admin) steers a running
+   * ticket. The message takes operator chat's path (operatorMessage) to the ticket's worker, with the
+   * same body limits, but its sender is the caller. A note in the owner's conversation shows what was
+   * sent: the owner's own (sender and peer the owner) is never pushed back to it; the admin's is.
    */
-  private async messageTicket(ctx: Ctx, args: Record<string, unknown>, scope: string | null) {
+  private async messageTicket(ctx: Ctx, caller: string, args: Record<string, unknown>, scope: string | null) {
     const { db } = ctx;
     const ticket = args.ticket_id;
     if (typeof ticket !== "string" || !ticketId.test(ticket)) throw new RequestError(400, "Expected a short ASCII ticket ID");
     const body = requiredText(args, "body", MESSAGE_MAX);
-    const coordinator = this.auth.defaultCoordinator;
     // The lease lock before the ticket's row (the coordinator's lock order); the row lock holds the
     // ticket running, on its worker, until the message is stored.
     await leaseLock(db);
     const [row] = await db`SELECT worker, status, creator, owner FROM tickets WHERE id=${ticket} FOR NO KEY UPDATE`;
     if (!row || !this.owns(row, scope)) throw missing();
     const worker = row.worker as string | null;
-    if (row.status !== "running" || !worker || worker === coordinator || !this.auth.actors.has(worker)) {
+    if (row.status !== "running" || !worker || !this.auth.isWorker(worker)) {
       throw new RequestError(409, `ticket ${ticket} is ${row.status}; message_ticket needs a running ticket assigned to a worker`);
     }
-    const message = await this.insertMessage(ctx, worker, coordinator, "chat", body, ticket);
-    await this.event(ctx, "message", coordinator, ticket, { message_id: message.id, peer: worker, sender: coordinator });
-    if (row.creator !== null) return { id: message.id, at: message.at, ticket_id: ticket, worker, note_id: null };
-    const note = await this.insertMessage(ctx, coordinator, coordinator, "note",
-      `${coordinator} messaged ${worker} on ${ticket}: ${body}`, ticket, true);
-    await this.event(ctx, "note", coordinator, ticket, { message_id: note.id });
+    const message = await this.insertMessage(ctx, worker, caller, "chat", body, ticket);
+    await this.event(ctx, "message", caller, ticket, { message_id: message.id, peer: worker, sender: caller });
+    if (row.creator !== null || row.owner === null) return { id: message.id, at: message.at, ticket_id: ticket, worker, note_id: null };
+    const owner = row.owner as string;
+    const note = await this.insertMessage(ctx, owner, caller, "note",
+      `${caller} messaged ${worker} on ${ticket}: ${body}`, ticket, caller === owner);
+    await this.event(ctx, "note", caller, ticket, { message_id: note.id });
     return { id: message.id, at: message.at, ticket_id: ticket, worker, note_id: note.id };
   }
 
-  /** Operator chat from the dashboard. A message to a worker also leaves a note for A. */
+  /**
+   * Operator chat from the dashboard. A message to a worker about a ticket also leaves a note for
+   * that ticket's owner; one without a ticket, or to a coordinator, notes nobody.
+   */
   async operatorMessage(peer: string, body: string, ticketValue: unknown) {
     return this.transaction(async ctx => {
       const ticket = await this.optionalTicket(ctx.db, ticketValue);
       const message = await this.insertMessage(ctx, peer, "operator", "chat", body, ticket);
       await this.event(ctx, "message", "operator", ticket, { message_id: message.id, peer, sender: "operator" });
-      const note = peer === this.auth.defaultCoordinator ? null
-        : await this.note(ctx, `Operator messaged ${peer}${ticket ? ` on ${ticket}` : ""}: ${body}`, ticket);
+      const note = ticket === null || this.auth.isCoordinator(peer) ? null
+        : await this.note(ctx, `Operator messaged ${peer} on ${ticket}: ${body}`, ticket);
       return { message, note };
     }, "operator_message", "operator");
   }
@@ -2503,13 +2560,13 @@ export class Broker {
     const rows = await ctx.db.unsafe(`UPDATE tickets SET status='failed', result=$2, finished_at=now(),
         acknowledged=CASE WHEN creator IS NOT NULL THEN true ELSE acknowledged END,
         acked_at=CASE WHEN creator IS NOT NULL THEN now() ELSE acked_at END
-      WHERE worker=$1 AND status='running' RETURNING id,seq,creator`, [actor, result]);
+      WHERE worker=$1 AND status='running' RETURNING id,seq,creator,owner`, [actor, result]);
     const tickets = [...rows].sort((a, b) => Number(a.seq) - Number(b.seq));
     for (const ticket of tickets) {
       await this.event(ctx, "finished", by, ticket.id, { status: "failed", result });
       await this.closeQuestions(ctx, ticket.id, by, reason);
       if (ticket.creator === null) {
-        ctx.out.push({ type: "ticket", delivery: delivery({ id: ticket.id, worker: actor, status: "failed" }) });
+        ctx.out.push({ type: "ticket", delivery: delivery({ id: ticket.id, worker: actor, status: "failed" }), owner: ticket.owner });
         await this.settleDependents(ctx, ticket.id, "failed", by);
       }
     }
@@ -3199,18 +3256,20 @@ export class Broker {
       // Ticket replays first, then pending operator (and coordinator) messages oldest first, then live pushes that
       // arrived meanwhile (minus any the replay already covered).
       const replayed = new Set<string>();
-      const rows: EventRow[] = actor === this.auth.defaultCoordinator
-        ? await this.sql`SELECT id,worker,status FROM tickets WHERE status IN ('done','failed') AND NOT acknowledged AND creator IS NULL ORDER BY seq`
+      // A coordinator gets the unacked results of the tickets it owns (an app ticket has no owner).
+      const lead = this.auth.isCoordinator(actor);
+      const rows: EventRow[] = lead
+        ? await this.sql`SELECT id,worker,status FROM tickets WHERE status IN ('done','failed') AND NOT acknowledged AND owner=${actor} ORDER BY seq`
         : await this.sql`SELECT id,worker,status FROM tickets WHERE worker=${actor} AND status IN ('queued','running') ORDER BY seq`;
       for (const row of rows) {
         const event = delivery(row);
         replayed.add(`${event.id}:${event.kind}`);
         if (!open() || !this.send(ws, event)) return;
       }
-      // Goal 19: the coordinator's message_ticket chat to a worker replays like operator chat.
-      const coordinator = this.auth.defaultCoordinator;
-      const pending = await this.sql`SELECT * FROM messages WHERE peer=${actor}
-        AND (sender='operator' OR (sender=${coordinator} AND peer<>${coordinator})) AND delivered_at IS NULL ORDER BY id`;
+      // Messages to this actor from someone else: operator chat and notes, and (Goal 19) a
+      // coordinator's message_ticket chat to a worker or the admin's note in an owner's thread.
+      const pending = await this.sql`SELECT * FROM messages WHERE peer=${actor} AND sender<>${actor}
+        AND delivered_at IS NULL ORDER BY id`;
       for (const row of pending) {
         if (!open()) return;
         const message = messageRow(row);
@@ -3234,23 +3293,22 @@ export class Broker {
           if (!open() || !this.send(ws, { kind: "model_config", model, effort, request_id } satisfies ModelConfigEvent)) return;
         }
       }
-      // ask_master: a coordinator session that takes questions gets the open ones on running
-      // tickets; a worker session that declared ask-master gets its answers not yet reported
+      // ask_master: a coordinator session that takes questions gets the open ones on the running
+      // tickets it owns; a worker session that declared ask-master gets its answers not yet reported
       // delivered on its running tickets. Oldest first; the backlog skips what this replay sent.
-      const questions = actor === this.auth.defaultCoordinator
+      const questions = lead
         ? ws.data.capabilities?.has(QUESTIONS)
           ? await this.sql`SELECT q.* FROM ticket_questions q JOIN tickets t ON t.id = q.ticket_id
-              WHERE q.status = 'open' AND t.status = 'running' ORDER BY q.id` : []
+              WHERE q.status = 'open' AND t.status = 'running' AND t.owner = ${actor} ORDER BY q.id` : []
         : ws.data.capabilities?.has(ASK_MASTER)
           ? await this.sql`SELECT q.* FROM ticket_questions q JOIN tickets t ON t.id = q.ticket_id
               WHERE q.worker = ${actor} AND t.worker = ${actor} AND q.status = 'answered' AND q.delivered_at IS NULL
                 AND t.status = 'running' ORDER BY q.id` : [];
       for (const row of questions) {
         const question = questionRow(row);
-        const coordinator = actor === this.auth.defaultCoordinator;
-        const key = `${coordinator ? "question" : "answer"}:${question.id}`;
+        const key = `${lead ? "question" : "answer"}:${question.id}`;
         replayed.add(key);
-        if (!open() || !this.sendOnce(ws, coordinator ? questionEvent(question) : answerEvent(question), key)) return;
+        if (!open() || !this.sendOnce(ws, lead ? questionEvent(question) : answerEvent(question), key)) return;
       }
       while (ws.data.backlog.length) {
         if (!open()) return;

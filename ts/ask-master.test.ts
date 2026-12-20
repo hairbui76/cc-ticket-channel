@@ -171,6 +171,14 @@ describe("migration 13", () => {
         delete row.goal; delete row.size;
         expect(row.creator).toBeNull();
         delete row.creator;
+        // Migration 20 adds owner, NULL here (serve's backfill gives old coordinator tickets their owner).
+        expect(row.owner).toBeNull();
+        delete row.owner;
+      }
+      // Migration 20 adds the lease's repo, NULL on old leases (a lease without a repo conflicts with every repo).
+      for (const row of after.ticket_leases) {
+        expect(row.repo).toBeNull();
+        delete row.repo;
       }
       // Migration 17 (Goal 18) seeds the agy tier rows; the claude and codex rows are unchanged.
       expect(after.model_tiers.filter((r: any) => r.kind === "agy").map((r: any) => `${r.tier} ${r.model} ${r.effort}`).sort())

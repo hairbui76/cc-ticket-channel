@@ -341,8 +341,8 @@ describe("operator chat", () => {
     expect(sent.note).toMatchObject({ peer: "A", sender: "operator", kind: "note", body: "Operator messaged C on msg-1: Please hurry" });
     let note = await a.next();
     while (note.kind !== "message") note = await a.next();
-    expect(note).toEqual({ kind: "message", message_id: sent.note.id, peer: "A", sender: "operator",
-      body: "Operator messaged C on msg-1: Please hurry", ticket_id: "msg-1", note: true, at: sent.note.at });
+    expect(note).toEqual({ kind: "message", message_id: sent.note.id, peer: "A", sender: "operator", from: "operator",
+      sender_label: "operator", body: "Operator messaged C on msg-1: Please hurry", ticket_id: "msg-1", note: true, at: sent.note.at });
     await until(async () => (await api("GET", "/api/messages?peer=A&limit=1")).messages[0].delivered_at);
     // C connects: ticket replays first, then the pending message.
     const c = await watch("C");
