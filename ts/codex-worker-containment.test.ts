@@ -147,7 +147,7 @@ describe.skipIf(!bwrapWorks)("Goal 14: Codex session containment", () => {
     expect(asked.body).toEqual({ ticket_id: "m1", body: "Which database?", wait_seconds: 30 });
     broker.push({ kind: "answer", question_id: 7, ticket_id: "m1", body: "Use Postgres" });
     const finished = await broker.call("finish_task");
-    expect(finished.body).toMatchObject({ id: "m1", status: "done", result: "Relay said: Answer from master (question 7):\nUse Postgres" });
+    expect(finished.body).toMatchObject({ id: "m1", status: "done", result: "Relay said: Answer from the coordinator that owns this ticket (question 7):\nUse Postgres" });
     expect(requests("thread/start")[1].params.config.mcp_servers.ticket.env.TICKET_ASK_SOCKET).toStartWith(join(dir, "state", "ask") + "/");
     worker.kill("SIGTERM");
     expect(await worker.exited).toBe(0);

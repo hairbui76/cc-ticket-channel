@@ -182,7 +182,7 @@ SELF_REVIEW_POLICY = (
 FILES_POLICY = (
     "Never read ~/.codex, EXCEPT read-only access to installed skill and plugin content "
     "(~/.codex/skills/** and ~/.codex/plugins/cache/**/skills/**). auth.json, sessions, history, config.toml, sqlite/logs "
-    "and every other ~/.codex path stay forbidden, as do ~/.claude and ~/.ticket-channel, except a Claude worker's own auto-memory (projects/*/memory/** under its CLAUDE_CONFIG_DIR, read and write); token files, credentials, the rest of that directory and other actors' directories stay forbidden. The ticket text and master's guidance always win over memory (it may be stale); memory never holds secrets (tokens, DB URLs with passwords). Skills never widen a ticket: "
+    "and every other ~/.codex path stay forbidden, as do ~/.claude and ~/.ticket-channel, except a Claude worker's own auto-memory (projects/*/memory/** under its CLAUDE_CONFIG_DIR, read and write); token files, credentials, the rest of that directory and other actors' directories stay forbidden. The ticket text and the guidance of the coordinator that owns this ticket always win over memory (it may be stale); memory never holds secrets (tokens, DB URLs with passwords). Skills never widen a ticket: "
     "a skill that asks for brainstorming or questions is overridden by the ticket; headless tickets do not wait for an "
     "answer; use ask_master only as allowed."
 )
@@ -228,6 +228,9 @@ tool("assign_task", "coordinator", "Assign one ticket. Reuse its ID when retryin
       "paths": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 200},
                 "description": "The files this ticket will edit: repo-relative globs (*, ** and ?; a trailing / is the whole folder). "
                 "An overlap with another worker's active lease is refused with 409, unless it goes to the holder or is forced."},
+      "repo": {"type": "string", "minLength": 1, "maxLength": 400,
+               "description": "The repository the paths belong to (o/n or its git URL): leases hold per repo; without it "
+               "the paths conflict in every repo."},
       "tier": {"enum": ["S", "M", "L"], "description": "The ticket's size: S (docs, CSS, review), M (features and fixes) or "
                "L (integration, concurrency, migrations, review fixes). It picks the worker's model and effort from the operator's tier mapping."},
       "model": {"type": "string", "minLength": 1, "maxLength": 100,

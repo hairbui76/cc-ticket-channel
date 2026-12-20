@@ -343,7 +343,7 @@ describe("claude worker: ask_master (Goal 12)", () => {
     expect(statSync(askDir).mode & 0o777).toBe(0o700);
     answer(broker, 7, "a1", "use main");
     expect(await finished("a1")).toMatchObject({ status: "done",
-      result: "Done: askmaster wait=60 which branch?\nAnswer from master (question 7):\nuse main" });
+      result: "Done: askmaster wait=60 which branch?\nAnswer from the coordinator that owns this ticket (question 7):\nuse main" });
     // The session's argv: the relay server "ticket" run by the worker's bun, with the socket and nonce only.
     const config = JSON.parse(entry.args![entry.args!.indexOf("--mcp-config") + 1]);
     expect(entry.args!.indexOf("--strict-mcp-config")).toBe(entry.args!.indexOf("--mcp-config") + 2);
@@ -379,7 +379,7 @@ describe("claude worker: ask_master (Goal 12)", () => {
     answer(broker, 9, "a2", "late body");
     expect(await finished("a2")).toMatchObject({ status: "done",
       result: `Done: askmaster wait=1 slow\n${timeoutText("9")}\n\n---\n\nDone: ${LATE_ANSWER_PREFIX} (question 9):\nlate body` });
-    expect(logged("message").map(entry => entry.text)).toEqual(["askmaster wait=1 slow", "Late answer from master (question 9):\nlate body"]);
+    expect(logged("message").map(entry => entry.text)).toEqual(["askmaster wait=1 slow", "Late answer from the coordinator that owns this ticket (question 9):\nlate body"]);
     // After the session ended: a replay, a new answer for that ticket, one for another ticket: none is injected;
     // the replay is not reported again, the other two are reported attached.
     answer(broker, 9, "a2", "late body");
@@ -409,7 +409,7 @@ describe("claude worker: ask_master (Goal 12)", () => {
     answer(broker, 12, "a3", "checked");
     expect((await finished("a3")).status).toBe("done");
     const relay = logged("relay")[0] as unknown as RelayEntry;
-    expect(relay.results.map(result => result.content[0].text)).toEqual([timeoutText("12"), "Answer from master (question 12):\nchecked"]);
+    expect(relay.results.map(result => result.content[0].text)).toEqual([timeoutText("12"), "Answer from the coordinator that owns this ticket (question 12):\nchecked"]);
     expect(deliveries(broker)).toEqual([[12, "live"]]);
     // Master cannot take questions: the question is stored, but the call does not wait (asked with 60 s).
     askOps(broker, 13, { note: "Master cannot receive questions right now; do not wait." });
@@ -420,12 +420,12 @@ describe("claude worker: ask_master (Goal 12)", () => {
     expect(logged("asked")[1].text).toBe(`${timeoutText("13")}\nMaster cannot receive questions right now; do not wait.`);
     // Refusals: the broker's message (429: and retry_after), called once each.
     const refusals: [number, unknown, string][] = [
-      [409, { error: "ticket a5 already has an open question", question_id: 13 }, "could not ask master: ticket a5 already has an open question"],
-      [403, { error: "Worker only" }, "could not ask master: Worker only"],
-      [404, { error: "Ticket not found" }, "could not ask master: Ticket not found"],
-      [429, { error: "ask_master: too many questions", retry_after: 17 }, "could not ask master: ask_master: too many questions (retry after 17 s)"],
+      [409, { error: "ticket a5 already has an open question", question_id: 13 }, "could not ask the coordinator that owns this ticket: ticket a5 already has an open question"],
+      [403, { error: "Worker only" }, "could not ask the coordinator that owns this ticket: Worker only"],
+      [404, { error: "Ticket not found" }, "could not ask the coordinator that owns this ticket: Ticket not found"],
+      [429, { error: "ask_master: too many questions", retry_after: 17 }, "could not ask the coordinator that owns this ticket: ask_master: too many questions (retry after 17 s)"],
       [429, { error: "ask_master: at most one question per 30 s; try again in 12 s", retry_after: 12 },
-        "could not ask master: ask_master: at most one question per 30 s; try again in 12 s"],
+        "could not ask the coordinator that owns this ticket: ask_master: at most one question per 30 s; try again in 12 s"],
     ];
     for (const [index, [status, json, expected]] of refusals.entries()) {
       askOps(broker, 0, { refuse: { status, json } });
@@ -469,7 +469,7 @@ describe("claude worker: ask_master (Goal 12)", () => {
     const askDir = askDirOf(dir, sessionOf(logged("start")[0]));
     expect(existsSync(join(askDir, "s"))).toBe(true);
     if (end === "stop") {
-      await until(() => partial().includes("Ticket c1: asked master (question 20)"), "the question to reach the ask desk", 5000);
+      await until(() => partial().includes("Ticket c1: asked the coordinator that owns it (question 20)"), "the question to reach the ask desk", 5000);
       broker.stopTicket("c1");
       expect(await finished("c1")).toMatchObject({ status: "failed", result: "Stopped by operator" });
     } else {

@@ -295,8 +295,23 @@ fi
     const prompts = requests("session/prompt");
     expect(prompts).toHaveLength(2);
     expect(prompts[1].params.sessionId).toBe(prompts[0].params.sessionId);
-    expect(prompts[1].params.prompt[0].text).toBe("Message from the coordinator about ticket c1:\n\nNarrow the scope");
+    expect(prompts[1].params.prompt[0].text).toBe('Message from coordinator "lead" about ticket c1:\n\nNarrow the scope');
     await until(() => partial().includes(`Coordinator message ${message} about ticket c1`), "coordinator message log");
+  }, 30000);
+
+  test("agy queues a message from any coordinator when the broker says from coordinator, named by its label", async () => {
+    const { broker, requests, start, finished, until } = setup();
+    broker.me = { json: { actor: ACTOR, coordinator: "master", role: "worker" } };
+    start(30, { program: false, env: { FAKE_ACP_SLOW_MS: "1500" } });
+    await broker.connected();
+    broker.assign(ACTOR, "c1", "slow");
+    await until(() => requests("session/prompt").length === 1, "the prompt");
+    broker.message(ACTOR, "Not from a coordinator", { sender: "master", from: "worker", ticket_id: "c1" });
+    broker.message(ACTOR, "Narrow the scope", { sender: "c2", from: "coordinator", sender_label: "Ops Lead", ticket_id: "c1" });
+    await finished("c1");
+    const prompts = requests("session/prompt");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1].params.prompt[0].text).toBe('Message from coordinator "Ops Lead" about ticket c1:\n\nNarrow the scope');
   }, 30000);
 
   test("agy re-reads the coordinator on reconnect: the new name is queued and the old one ignored", async () => {
@@ -313,7 +328,7 @@ fi
     await finished("c1");
     const prompts = requests("session/prompt");
     expect(prompts).toHaveLength(2);
-    expect(prompts[1].params.prompt[0].text).toBe("Message from the coordinator about ticket c1:\n\nNew coordinator");
+    expect(prompts[1].params.prompt[0].text).toBe('Message from coordinator "newlead" about ticket c1:\n\nNew coordinator');
   }, 30000);
 
   test("idle chat uses a fresh chat-only session, reuses it within the idle window, then starts a new one; tickets drop it", async () => {

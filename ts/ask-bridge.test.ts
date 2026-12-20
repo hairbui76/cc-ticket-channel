@@ -111,7 +111,7 @@ describe("ask bridge", () => {
       expect([...question]).toHaveLength(QUESTION_LIMIT);
       const frame = JSON.stringify({ nonce: bridge.nonce, op: "ask", question, wait_seconds: 900.5 }) + "\n";
       expect(Buffer.byteLength(frame)).toBeLessThanOrEqual(FRAME_LIMIT);
-      expect(await rawExchange(bridge.socketPath, frame)).toEqual({ ok: true, answered: true, question_id: "1", text: "Answer from master (question 1):\nyes" });
+      expect(await rawExchange(bridge.socketPath, frame)).toEqual({ ok: true, answered: true, question_id: "1", text: "Answer from the coordinator that owns this ticket (question 1):\nyes" });
     }
     // An encoder that writes every astral character as two escapes (12 bytes), as Python's json.dumps does.
     const ascii = `{"nonce":"${bridge.nonce}","op":"ask","question":"${"\\ud83d\\ude00".repeat(QUESTION_LIMIT)}","wait_seconds":900}\n`;
@@ -132,7 +132,7 @@ describe("ask bridge", () => {
     expect(await request(bridge, { op: "check", question_id: 7 })).toEqual({
       ok: false, error: "another ask_master or check_answer call is in flight; wait for it" });
     release({ question_id: 7, answer: "main" });
-    expect(await first).toEqual({ ok: true, answered: true, question_id: "7", text: "Answer from master (question 7):\nmain" });
+    expect(await first).toEqual({ ok: true, answered: true, question_id: "7", text: "Answer from the coordinator that owns this ticket (question 7):\nmain" });
     expect(calls).toHaveLength(1);
     // Free again afterwards.
     expect((await request(bridge, { op: "check", question_id: 7 })).ok).toBe(true);
@@ -201,7 +201,7 @@ describe("ask bridge", () => {
     bridge.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
     const response = await request(bridge, { op: "ask", question: "q?", wait_seconds: 0 });
     expect(response).toEqual({ ok: true, answered: false, question_id: "12", text: timeoutText("12") });
-    expect(timeoutText("12")).toBe("No answer from master yet (question 12). Proceed conservatively: take the "
+    expect(timeoutText("12")).toBe("No answer yet from the coordinator that owns this ticket (question 12). Proceed conservatively: take the "
       + "reversible, in-scope option, and report the question and your choice in your final result. A later "
       + "answer will arrive as a message.");
   });
@@ -273,8 +273,8 @@ describe("ask bridge", () => {
     bridge.startJob({ ticketId: "t-1", timeoutSeconds: 3600 });
     const response = await request(bridge, { op: "ask", question: "q?" });
     expect(response.ok).toBe(false);
-    expect(String(response.error)).toStartWith("could not reach master: broker said no");
-    expect(String(response.error).length).toBeLessThanOrEqual("could not reach master: ".length + 200);
+    expect(String(response.error)).toStartWith("could not reach the coordinator that owns this ticket: broker said no");
+    expect(String(response.error).length).toBeLessThanOrEqual("could not reach the coordinator that owns this ticket: ".length + 200);
   });
 
   test("invalid session names are refused", () => {
@@ -337,11 +337,11 @@ describe("ask relay", () => {
       expect(list.result.tools.map((tool: { name: string }) => tool.name)).toEqual(["ask_master", "check_answer"]);
       for (const tool of list.result.tools) expect(tool.inputSchema.properties.wait_seconds.type).toEqual(["integer", "null"]);
       expect(list.result.tools[0].description).toBe(ASK_MASTER_DESCRIPTION);
-      expect(ASK_MASTER_DESCRIPTION).toBe("Ask one specific blocking question about this ticket; not for status or permission outside scope.");
+      expect(ASK_MASTER_DESCRIPTION).toBe("Ask the coordinator that owns this ticket one specific blocking question about it; not for status or permission outside scope.");
 
       const call = await relay.rpc(3, "tools/call", { name: "ask_master", arguments: { question: "which branch?", wait_seconds: 60 } });
       expect(call.result.isError).toBeUndefined();
-      expect(call.result.content[0].text).toBe("Answer from master (question 31):\nuse main for which branch?");
+      expect(call.result.content[0].text).toBe("Answer from the coordinator that owns this ticket (question 31):\nuse main for which branch?");
       expect(call.result.structuredContent).toBeUndefined();
       expect(calls[0]).toMatchObject({ op: "ask", ticketId: "t-9", question: "which branch?", wait: 60 });
 
@@ -427,7 +427,7 @@ describe("AskCore (socket-less, for App Server dynamic tools)", () => {
       .toEqual({ ok: true, answered: false, question_id: "5", text: timeoutText("5") });
     expect(calls[0]).toMatchObject({ op: "ask", ticketId: "t-1", question: "q", wait: 600 });
     expect(await core.handle({ op: "check", question_id: 5 })).toEqual({ ok: true, answered: true, question_id: "5",
-      text: "Answer from master (question 5):\nYes" });
+      text: "Answer from the coordinator that owns this ticket (question 5):\nYes" });
     core.shut();
     expect(await core.handle({ op: "check", question_id: 5 })).toEqual({ ok: false, error: STOP_TEXT });
   });
@@ -517,7 +517,7 @@ describe("AskDesk: the broker contract (reply, answer pushes, question_delivered
     await waitFor(() => asked.length > 0, "the ask to reach the desk");
     expect(asked).toEqual([{ ticket_id: "t-1", body: "which branch?", wait_seconds: 30 }]);
     await push(desk, 42, "main");
-    expect(await pending).toEqual({ ok: true, answered: true, question_id: "42", text: "Answer from master (question 42):\nmain" });
+    expect(await pending).toEqual({ ok: true, answered: true, question_id: "42", text: "Answer from the coordinator that owns this ticket (question 42):\nmain" });
     await push(desk, 42, "main");
     expect(reported).toEqual([{ question_id: 42, how: "live" }]);
     expect(desk.deliveredHow("42")).toBe("live");
@@ -561,7 +561,7 @@ describe("AskDesk: the broker contract (reply, answer pushes, question_delivered
     await waitFor(() => held.asked.length > 0, "the held ask to reach the desk");
     await push(held.desk, 9, "early");
     release();
-    expect(await pending).toMatchObject({ ok: true, answered: true, text: "Answer from master (question 9):\nearly" });
+    expect(await pending).toMatchObject({ ok: true, answered: true, text: "Answer from the coordinator that owns this ticket (question 9):\nearly" });
     expect(held.reported).toEqual([{ question_id: 9, how: "live" }]);
     // Ended: nothing injected, attached; another ticket's answer: attached too.
     desk.end();
@@ -592,7 +592,7 @@ describe("AskDesk: the broker contract (reply, answer pushes, question_delivered
     expect(queue).toHaveLength(1);
     expect(reported).toEqual([]);
     expect(await core.handle({ op: "check", question_id: 42, wait_seconds: 0 }))
-      .toEqual({ ok: true, answered: true, question_id: "42", text: "Answer from master (question 42):\nuse main" });
+      .toEqual({ ok: true, answered: true, question_id: "42", text: "Answer from the coordinator that owns this ticket (question 42):\nuse main" });
     await pushed;
     expect(queue).toEqual([]);
     expect(reported).toEqual([{ question_id: 42, how: "live" }]);
@@ -643,15 +643,15 @@ describe("AskDesk: the broker contract (reply, answer pushes, question_delivered
     expect(reported.filter(entry => entry.question_id === 60)).toHaveLength(1);
   });
 
-  test("a refusal is 'could not ask master: <message>' and is not retried; 429 carries retry_after", async () => {
+  test("a refusal is 'could not ask the coordinator that owns this ticket: <message>' and is not retried; 429 carries retry_after", async () => {
     const refusals: [number, string, string][] = [
-      [409, JSON.stringify({ error: "ticket t-1 already has an open question", question_id: 3 }), "could not ask master: ticket t-1 already has an open question"],
-      [403, JSON.stringify({ error: "Worker only" }), "could not ask master: Worker only"],
-      [404, JSON.stringify({ error: "Ticket not found" }), "could not ask master: Ticket not found"],
+      [409, JSON.stringify({ error: "ticket t-1 already has an open question", question_id: 3 }), "could not ask the coordinator that owns this ticket: ticket t-1 already has an open question"],
+      [403, JSON.stringify({ error: "Worker only" }), "could not ask the coordinator that owns this ticket: Worker only"],
+      [404, JSON.stringify({ error: "Ticket not found" }), "could not ask the coordinator that owns this ticket: Ticket not found"],
       [429, JSON.stringify({ error: "ask_master: at most 12 questions per hour; try again in 99 s", retry_after: 99 }),
-        "could not ask master: ask_master: at most 12 questions per hour; try again in 99 s"],
-      [429, JSON.stringify({ error: "slow down", retry_after: 5 }), "could not ask master: slow down (retry after 5 s)"],
-      [409, "not json", "could not ask master: the broker answered HTTP 409"],
+        "could not ask the coordinator that owns this ticket: ask_master: at most 12 questions per hour; try again in 99 s"],
+      [429, JSON.stringify({ error: "slow down", retry_after: 5 }), "could not ask the coordinator that owns this ticket: slow down (retry after 5 s)"],
+      [409, "not json", "could not ask the coordinator that owns this ticket: the broker answered HTTP 409"],
     ];
     for (const [status, text, expected] of refusals) {
       const refusal = askRefusal(status, text)!;
@@ -667,7 +667,7 @@ describe("AskDesk: the broker contract (reply, answer pushes, question_delivered
     // Any other failure stays "could not reach master".
     const { core, start } = makeDesk({ reply: () => { throw new Error("Broker returned HTTP 502"); } });
     start();
-    expect(await core.handle({ op: "ask", question: "q" })).toEqual({ ok: false, error: "could not reach master: Broker returned HTTP 502" });
+    expect(await core.handle({ op: "ask", question: "q" })).toEqual({ ok: false, error: "could not reach the coordinator that owns this ticket: Broker returned HTTP 502" });
   });
 
   test("the question limit is the broker's 2000 characters (code points); a longer one is refused without a broker call", async () => {

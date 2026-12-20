@@ -147,7 +147,7 @@ describe("claude worker ask_master on the real broker", () => {
     expect(asked).toMatchObject({ kind: "question", worker: "CQ", body: "askmaster wait=60 which branch?" });
     await master.answer(asked.question_id, "use main");
     expect(await finished("q-live")).toMatchObject({ status: "done",
-      result: `Done: askmaster wait=60 which branch?\nAnswer from master (question ${asked.question_id}):\nuse main` });
+      result: `Done: askmaster wait=60 which branch?\nAnswer from the coordinator that owns this ticket (question ${asked.question_id}):\nuse main` });
     expect(await until(async () => (await question(asked.question_id)).delivered_how, "the live report")).toBe("live");
 
     // Late: the 1 s wait runs out; master's answer is injected into the still-running session; reported "late".
@@ -159,13 +159,13 @@ describe("claude worker ask_master on the real broker", () => {
     await master.answer(late.question_id, "late body");
     // g16-t4: both the original turn and the late-answer turn belong in the final report.
     expect(await finished("q-late")).toMatchObject({ status: "done",
-      result: `Done: askmaster wait=1 slow\n${timeoutText(String(late.question_id))}\n\n---\n\nDone: Late answer from master (question ${late.question_id}):\nlate body` });
+      result: `Done: askmaster wait=1 slow\n${timeoutText(String(late.question_id))}\n\n---\n\nDone: Late answer from the coordinator that owns this ticket (question ${late.question_id}):\nlate body` });
     expect((await question(late.question_id)).delivered_how).toBe("late");
 
     // A refusal: within 30 s of the last question the broker answers 429; the agent sees its message, nothing retries.
     await assign("q-429", "askmaster wait=5");
     expect((await finished("q-429")).status).toBe("done");
-    expect(logged("asked")[2].text).toMatch(/^could not ask master: ask_master: at most one question per 30 s; try again in \d+ s$/);
+    expect(logged("asked")[2].text).toMatch(/^could not ask the coordinator that owns this ticket: ask_master: at most one question per 30 s; try again in \d+ s$/);
     expect(await questionsOf("q-429")).toHaveLength(0);
 
     // Master unavailable: stored, but the call does not wait (asked with 60 s): the fixed text and the note at once.
@@ -182,7 +182,7 @@ describe("claude worker ask_master on the real broker", () => {
     child.kill("SIGTERM");
     expect(await child.exited).toBe(0);
     const text = await stderr();
-    expect(text).toContain(`asked master (question ${stored.id}; master is unavailable, not waiting)`);
+    expect(text).toContain(`asked the coordinator that owns it (question ${stored.id}; it is unavailable, not waiting)`);
     expect(text).not.toContain("Could not report question");
     // Each answered question was reported exactly once (the broker keeps the first; the worker sent no other).
     expect((await sql`SELECT id, delivered_how FROM ticket_questions WHERE worker='CQ' AND delivered_at IS NOT NULL ORDER BY id`)

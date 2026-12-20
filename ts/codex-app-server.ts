@@ -129,7 +129,7 @@ const DEVELOPER_INSTRUCTIONS = "Handle each broker ticket in the assigned worksp
   + "Answer idle operator chat as conversation. Keep changes scoped to the current ticket. If blocked or clarification is needed, "
   + "start your final answer with BLOCKED: and explain why. Report changes and verification in your final answer.\n\n"
   + TEST_BUDGET_POLICY + "\n\n"
-  + "Input that arrives during a turn comes from the authenticated human operator or the coordinator. Act on it within the ticket "
+  + "Input that arrives during a turn comes from the authenticated human operator or the coordinator that owns this ticket. Act on it within the ticket "
   + "and your normal permissions. " + SELF_REVIEW_POLICY + " " + FILES_POLICY + "\n\n" + EXPLORE_POLICY;
 /** Compact before the next ticket once the last request used this share of the context window. */
 const COMPACT_AT = 0.8;

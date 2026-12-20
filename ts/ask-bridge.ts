@@ -48,12 +48,12 @@ const SOCKET_PATH_LIMIT = 107;
 export const RELAY_MARGIN_SECONDS = 60;
 export const RELAY_TIMEOUT_MS = (MAX_WAIT_SECONDS + RELAY_MARGIN_SECONDS) * 1000;
 /** A late answer reaches the session (a user message, a steer) as a text that starts with this. */
-export const LATE_ANSWER_PREFIX = "Late answer from master";
+export const LATE_ANSWER_PREFIX = "Late answer from the coordinator that owns this ticket";
 export const lateAnswerText = (questionId: string, body: string) => `${LATE_ANSWER_PREFIX} (question ${questionId}):\n${body}`;
 
-/** The fixed answer when master has not answered within the wait. */
+/** The fixed answer when the coordinator that owns this ticket has not answered within the wait. */
 export function timeoutText(questionId: string): string {
-  return `No answer from master yet (question ${questionId}). Proceed conservatively: take the reversible, in-scope `
+  return `No answer yet from the coordinator that owns this ticket (question ${questionId}). Proceed conservatively: take the reversible, in-scope `
     + "option, and report the question and your choice in your final result. A later answer will arrive as a message.";
 }
 
@@ -214,20 +214,20 @@ export class AskCore {
       if (outcome === "expired") {
         controller.abort("expired");
         if (op === "check") return { ok: true, answered: false, question_id: questionId, text: timeoutText(questionId) };
-        return { ok: false, error: "master did not acknowledge the question in time. Proceed conservatively: take "
+        return { ok: false, error: "the coordinator that owns this ticket did not acknowledge the question in time. Proceed conservatively: take "
           + "the reversible, in-scope option, and report the question and your choice in your final result." };
       }
       const id = String(outcome.question_id);
       if (typeof outcome.answer === "string" && outcome.answer !== "") {
-        return { ok: true, answered: true, question_id: id, text: `Answer from master (question ${id}):\n${outcome.answer}` };
+        return { ok: true, answered: true, question_id: id, text: `Answer from the coordinator that owns this ticket (question ${id}):\n${outcome.answer}` };
       }
       const note = typeof outcome.note === "string" && outcome.note.trim() ? `\n${outcome.note.trim()}` : "";
       return { ok: true, answered: false, question_id: id, text: timeoutText(id) + note };
     } catch (error) {
       if (stopped) return { ok: false, error: stopped };
-      if (error instanceof AskRefused) return { ok: false, error: `could not ask master: ${error.message.slice(0, 300)}` };
+      if (error instanceof AskRefused) return { ok: false, error: `could not ask the coordinator that owns this ticket: ${error.message.slice(0, 300)}` };
       const detail = error instanceof Error ? error.message : String(error);
-      return { ok: false, error: `could not reach master: ${detail.slice(0, 200)}` };
+      return { ok: false, error: `could not reach the coordinator that owns this ticket: ${detail.slice(0, 200)}` };
     } finally {
       clearTimeout(timer);
       if (this.inFlight === entry) this.inFlight = null;
@@ -464,7 +464,7 @@ export type DeliveredHow = "live" | "late" | "attached";
 
 /**
  * ask_master refused by the broker (400, 403, 404, 409 with its message; 429 with retry_after). The agent sees
- * "could not ask master: <message>"; nothing retries it.
+ * "could not ask the coordinator that owns this ticket: <message>"; nothing retries it.
  */
 export class AskRefused extends Error {
   constructor(readonly status: number, message: string, readonly retryAfter?: number) { super(message); }
@@ -572,8 +572,8 @@ export class AskDesk {
     if (!id) throw new Error("the broker's ask_master reply has no question_id");
     const unavailable = reply.master === "unavailable";
     const note = !unavailable ? undefined
-      : typeof reply.note === "string" && reply.note.trim() ? reply.note.trim() : "Master cannot receive questions right now.";
-    this.options.log(`Ticket ${ticket}: asked master (question ${id}${unavailable ? "; master is unavailable, not waiting" : ""})`);
+      : typeof reply.note === "string" && reply.note.trim() ? reply.note.trim() : "The coordinator that owns this ticket cannot receive questions right now.";
+    this.options.log(`Ticket ${ticket}: asked the coordinator that owns it (question ${id}${unavailable ? "; it is unavailable, not waiting" : ""})`);
     if (state.closed) return { question_id: id, answer: null, ...(note ? { note } : {}) };
     state.questions.add(id);
     const until = typeof reply.wait_until === "string" ? Date.parse(reply.wait_until) : NaN;

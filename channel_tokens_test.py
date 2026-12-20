@@ -362,3 +362,17 @@ def test_goal19_message_ticket_and_owner_rules():
     steer = notification_params({**event, "sender": "master"}, "B", False)
     assert steer["content"] == 'Coordinator "master" message about ticket "t1": "trim it" \u2014 act on it within the ticket scope'
     assert steer["meta"]["sender"] == "master"
+
+
+def test_assign_task_schema_takes_repo_and_still_rejects_unknown_keys():
+    import jsonschema
+    from channel import TOOLS
+    schema = TOOLS["assign_task"][1].inputSchema
+    base = {"id": "t-1", "worker": "B", "body": "x"}
+    jsonschema.validate({**base, "paths": ["src/**"], "repo": "o/n"}, schema)
+    for bad in ({**base, "repo": ""}, {**base, "repo": "x" * 401}, {**base, "unknown": 1}):
+        try:
+            jsonschema.validate(bad, schema)
+        except jsonschema.ValidationError:
+            continue
+        raise AssertionError(f"accepted {sorted(bad)}")

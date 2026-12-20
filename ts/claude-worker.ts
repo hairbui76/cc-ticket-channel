@@ -31,7 +31,7 @@
 // broker op ask_master {ticket_id, body, wait_seconds} and waits for the broker's {kind: "answer"} push with the
 // returned question_id (or the wait; none when the reply says master "unavailable": the note comes back at once);
 // check waits for an answer to a question of this session. An answer that comes after its wait, while the session
-// still takes input, is sent to it as a user message ("Late answer from master (question N): ..."); once the session
+// still takes input, is sent to it as a user message ("Late answer from the coordinator that owns this ticket (question N): ..."); once the session
 // ends it is attached (not injected). Each delivery is reported once with question_delivered (live, late or
 // attached); a replay of a delivered answer is ignored. The questions and answers are the shared AskDesk's
 // (ts/ask-bridge.ts). The bridge's job ends when the ticket ends, stops or times out; chat sessions get no relay.
@@ -53,6 +53,7 @@ import WebSocket from "ws";
 import { accountLabel, fileAccount } from "./account";
 import { AskBridge, AskDesk, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askRefusal } from "./ask-bridge";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
+import { acceptsMessage, coordinatorSteer, workerRoleRefusal } from "./worker-policy";
 import { ClaudeProcess, ClaudeUsage, DEFAULT_AUTOCOMPACT_WINDOW, MAX_AUTOCOMPACT_WINDOW, MIN_AUTOCOMPACT_WINDOW, isStubReport, isWaitingResult, type Exit, type ModelOption, RESUME_INIT_MS, type Totals, type TurnResult, addTotals,
   claudeModels, continueOf, freshContinuePrompt, headlessArgs, prepareClaudeHome, remainderEvents, resumableSession, resumedPrompt,
   subagentReport, CallTokens, validateClaudeExtraArgs, watchResume } from "./claude-headless";
@@ -1309,12 +1310,13 @@ export class Worker {
       if (!messageId || this.seenMessages.has(messageId)) return;
       this.seenMessages.add(messageId);
       if (this.seenMessages.size > 1024) this.seenMessages.delete(this.seenMessages.values().next().value!);
-      const source = event.sender === "operator" ? "Operator"
-        : this.coordinator && event.sender === this.coordinator ? "Coordinator" : undefined;
+      // Any coordinator's message (the broker's from); without from (an older broker) only /v1/me's coordinator.
+      const from = acceptsMessage(event, this.coordinator);
+      const source = from === "operator" ? "Operator" : from === "coordinator" ? "Coordinator" : undefined;
       if (event.peer !== this.options.actor || !source || event.note === true || typeof event.body !== "string") return;
       const ticket = typeof event.ticket_id === "string" && ticketId.test(event.ticket_id) ? event.ticket_id : undefined;
       if (!ticket && (source === "Coordinator" || event.ticket_id != null)) return;
-      const body = source === "Coordinator" ? `Message from the coordinator about ticket ${ticket}:\n\n${event.body}` : event.body;
+      const body = source === "Coordinator" ? coordinatorSteer(event, ticket!, event.body) : event.body;
       report(`${source} message ${messageId}${ticket ? ` about ticket ${ticket}` : ""}`);
       this.serialize(() => this.onMessage(body, ticket, messageId, source));
       return;
@@ -1507,10 +1509,11 @@ export class Worker {
 
 class CoordinatorRoleError extends Error {}
 
-/** Refuse to run as the coordinator (GET /v1/me); start anyway when the broker cannot be asked. */
+/** Refuse to run as anything but a worker (GET /v1/me role "worker"); start anyway when the broker cannot be asked. */
 async function checkWorkerRole(options: Options, signal?: AbortSignal) {
   let coordinator: string | undefined;
-  let role: unknown;
+  // The /v1/me body; undefined for a broker from before /v1/me (404).
+  let me: Record<string, unknown> | undefined;
   const timeout = AbortSignal.timeout(15000);
   try {
     const response = await fetch(new URL("v1/me", options.broker), {
@@ -1519,10 +1522,9 @@ async function checkWorkerRole(options: Options, signal?: AbortSignal) {
     });
     if (response.ok) {
       const data: unknown = await response.json();
-      if (isObject(data)) {
-        role = data.role;
-        if (typeof data.coordinator === "string" && actorId.test(data.coordinator)) coordinator = data.coordinator;
-      }
+      me = isObject(data) ? data : {};
+      // Kept for the fallback of a message event without from (an older broker): see acceptsMessage.
+      if (typeof me.coordinator === "string" && actorId.test(me.coordinator)) coordinator = me.coordinator;
     } else {
       await response.body?.cancel();
       if (response.status !== 404) {
@@ -1536,9 +1538,8 @@ async function checkWorkerRole(options: Options, signal?: AbortSignal) {
     report("Could not reach the broker to check this worker's role; starting anyway.");
     return;
   }
-  if (role === "coordinator" || options.actor === (coordinator ?? DEFAULT_COORDINATOR)) {
-    throw new CoordinatorRoleError(`${options.actor} is the broker's coordinator; a Claude worker must run as a worker`);
-  }
+  const refusal = workerRoleRefusal(options.actor, me);
+  if (refusal) throw new CoordinatorRoleError(`${refusal}; a Claude worker must run as a worker`);
   return coordinator;
 }
 

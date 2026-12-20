@@ -150,7 +150,7 @@ describe("codex worker ask_master on the real broker", () => {
     expect(asked).toMatchObject({ kind: "question", worker: "XQ", body: "Which database?" });
     await master.answer(asked.question_id, "Use Postgres");
     expect(await finished("x-live")).toMatchObject({ status: "done",
-      result: `Tool said: Answer from master (question ${asked.question_id}):\nUse Postgres` });
+      result: `Tool said: Answer from the coordinator that owns this ticket (question ${asked.question_id}):\nUse Postgres` });
     expect(await until(async () => (await question(asked.question_id)).delivered_how, "the live report")).toBe("live");
 
     // Late: the 1 s wait runs out; the answer is steered into the running turn; reported "late".
@@ -161,7 +161,7 @@ describe("codex worker ask_master on the real broker", () => {
     expect(toolTexts()[1]).toBe(timeoutText(String(late.question_id)));
     await master.answer(late.question_id, "Use SQLite");
     await until(() => requests("turn/steer").length === 1, "the late answer's steer");
-    expect(requests("turn/steer")[0].params.input[0].text).toBe(`Late answer from master (question ${late.question_id}):\nUse SQLite`);
+    expect(requests("turn/steer")[0].params.input[0].text).toBe(`Late answer from the coordinator that owns this ticket (question ${late.question_id}):\nUse SQLite`);
     expect(await until(async () => (await question(late.question_id)).delivered_how, "the late report")).toBe("late");
     await api("POST", "/api/messages", { peer: "XQ", body: "finish now", ticket_id: "x-late" });
     expect((await finished("x-late")).status).toBe("done");
@@ -169,7 +169,7 @@ describe("codex worker ask_master on the real broker", () => {
     // A refusal: within 30 s of the last question the broker answers 429; the agent sees its message, nothing retries.
     await assign("x-429", "ask:5");
     expect(await finished("x-429")).toMatchObject({ status: "done",
-      result: expect.stringMatching(/^Tool said: could not ask master: ask_master: at most one question per 30 s; try again in \d+ s$/) });
+      result: expect.stringMatching(/^Tool said: could not ask the coordinator that owns this ticket: ask_master: at most one question per 30 s; try again in \d+ s$/) });
     expect(await questionsOf("x-429")).toHaveLength(0);
 
     // Master unavailable: stored, but the call does not wait (asked with 60 s): the fixed text and the note at once.
@@ -185,7 +185,7 @@ describe("codex worker ask_master on the real broker", () => {
     child.kill("SIGTERM");
     expect(await child.exited).toBe(0);
     const text = await stderr();
-    expect(text).toContain(`asked master (question ${stored.id}; master is unavailable, not waiting)`);
+    expect(text).toContain(`asked the coordinator that owns it (question ${stored.id}; it is unavailable, not waiting)`);
     expect(text).not.toContain("Could not report question");
     expect((await sql`SELECT id, delivered_how FROM ticket_questions WHERE worker='XQ' AND delivered_at IS NOT NULL ORDER BY id`)
       .map((row: any) => [Number(row.id), row.delivered_how])).toEqual([[asked.question_id, "live"], [late.question_id, "late"]]);

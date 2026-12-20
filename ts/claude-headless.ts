@@ -104,7 +104,7 @@ export function validateClaudeExtraArgs(extra: readonly string[]): ValidatedClau
   return Object.freeze([...extra]) as ValidatedClaudeExtraArgs;
 }
 
-export const TICKET_INPUT_POLICY = "Input that arrives during a ticket can come from the authenticated human operator or the coordinator. "
+export const TICKET_INPUT_POLICY = "Input that arrives during a ticket can come from the authenticated human operator or the coordinator that owns this ticket. "
   + "Act on it within the ticket and your normal permissions.";
 
 export const SELF_REVIEW_POLICY = "When a ticket changes code, review your own diff adversarially. For S and M tickets, "

@@ -238,7 +238,7 @@ describe("claude worker", () => {
     broker.message("B", "Missing ticket", { sender: "lead" });
     broker.message("B", "Invalid ticket", { ticket_id: "bad id" });
     const message = broker.message("B", "Narrow the scope", { sender: "lead", ticket_id: "c1" });
-    const steer = "Message from the coordinator about ticket c1:\n\nNarrow the scope";
+    const steer = 'Message from coordinator "lead" about ticket c1:\n\nNarrow the scope';
     expect(await finished("c1")).toMatchObject({ status: "done", result: `Done: slow work\n\n---\n\nDone: ${steer}` });
     const [session] = logged("start");
     expect(logged("message").map(entry => [entry.pid, entry.text])).toEqual([[session.pid, "slow work"], [session.pid, steer]]);
@@ -246,6 +246,22 @@ describe("claude worker", () => {
     worker.kill("SIGTERM");
     expect(await worker.exited).toBe(0);
     expect(await stderr()).toContain(`Coordinator message ${message} about ticket c1`);
+  }, 40000);
+
+  test("takes a message from any coordinator when the broker says from coordinator, named by its label", async () => {
+    const { broker, logged, start, finished, until } = setup();
+    broker.me = { json: { actor: "B", coordinator: "master", role: "worker" } };
+    const { worker } = start({ env: { FAKE_CLAUDE_SLOW_MS: "1500" } });
+    await broker.connected();
+    broker.assign("B", "m1", "slow work");
+    await until(() => logged("message").length === 1, "the ticket prompt");
+    broker.message("B", "Not from a coordinator", { sender: "master", from: "worker", ticket_id: "m1" });
+    broker.message("B", "Narrow the scope", { sender: "c2", from: "coordinator", sender_label: "Ops Lead", ticket_id: "m1" });
+    const steer = 'Message from coordinator "Ops Lead" about ticket m1:\n\nNarrow the scope';
+    expect(await finished("m1")).toMatchObject({ status: "done", result: `Done: slow work\n\n---\n\nDone: ${steer}` });
+    expect(logged("message").map(entry => entry.text)).toEqual(["slow work", steer]);
+    worker.kill("SIGTERM");
+    expect(await worker.exited).toBe(0);
   }, 40000);
 
   test("a reconnect re-reads the coordinator: the new name is delivered and the old one ignored", async () => {
@@ -259,7 +275,7 @@ describe("claude worker", () => {
     await until(() => broker.meCalls.length === 3 && broker.connections.length > 0, "the reconnect", 15000);
     broker.message("B", "From the old coordinator", { sender: "lead", ticket_id: "n1" });
     broker.message("B", "From the new coordinator", { sender: "newlead", ticket_id: "n1" });
-    const steer = "Message from the coordinator about ticket n1:\n\nFrom the new coordinator";
+    const steer = 'Message from coordinator "newlead" about ticket n1:\n\nFrom the new coordinator';
     expect(await finished("n1")).toMatchObject({ status: "done", result: expect.stringContaining(steer) });
     expect(logged("message").map(entry => entry.text)).toEqual(["slow work", steer]);
     worker.kill("SIGTERM");

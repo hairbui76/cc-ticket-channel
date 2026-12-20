@@ -22,7 +22,7 @@
 // toolSummary argument, which the relay ignores. The broker side is the shared AskDesk: ask_master, the {kind:
 // "answer"} pushes and question_delivered. ACP cannot add input to a running prompt, so an answer that comes after
 // its wait while the ticket still runs is queued like operator chat and sent as the next prompt of the same
-// session ("Late answer from master (question N): ...", reported late once the agent took that prompt: its first
+// session ("Late answer from the coordinator that owns this ticket (question N): ...", reported late once the agent took that prompt: its first
 // turn update or its answer, not a "cancelled" answer without an update); one that cannot be sent any more (the ticket ended, was stopped or timed out first) or
 // that the agent refused is attached, and one that check_answer returned first (live) is dropped from the queue.
 // The bridge's job ends when the ticket ends, stops or times out; its close drops any relay connection still open
@@ -45,7 +45,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import WebSocket from "ws";
-import { EXPLORE_POLICY_NO_SUBAGENTS, FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
+import { EXPLORE_POLICY_NO_SUBAGENTS, FILES_POLICY, TEST_BUDGET_POLICY, acceptsMessage, coordinatorSteer, workerRoleRefusal } from "./worker-policy";
 import { AskBridge, AskDesk, AskRefused, askRefusal } from "./ask-bridge";
 import { AcpConnection, AcpError, AcpExited, ACP_PROTOCOL_VERSION, METHOD_NOT_FOUND } from "./acp-client";
 import { accountLabel, fileAccount } from "./account";
@@ -151,7 +151,7 @@ const SELF_REVIEW_POLICY = "When a ticket changes code, review your own diff adv
 const INSTRUCTIONS = "This is a ticket from the broker; you run unattended in this workspace. Keep your changes "
   + "scoped to the ticket. If you are blocked or need clarification, start your final answer with BLOCKED: and "
   + "explain why. Report your changes and how you verified them in your final answer. Messages from the "
-  + "authenticated human operator or the coordinator may follow as later prompts about this ticket. "
+  + "authenticated human operator or the coordinator that owns this ticket may follow as later prompts about it. "
   + "You cannot wait for background tool calls here: do not start a background command or task and wait for it; run long "
   + "commands (clones, builds, tests) in the foreground. "
   + TEST_BUDGET_POLICY + "\n\n" + SELF_REVIEW_POLICY + " " + FILES_POLICY + "\n\n" + EXPLORE_POLICY_NO_SUBAGENTS;
@@ -1474,6 +1474,7 @@ export class GeminiSession {
  * the agent took it as a prompt, sent(false) when it did not or the ticket ended first; the first call counts).
  */
 type ChatSource = "operator" | "coordinator";
+/** A coordinator's text already carries its prefix (coordinatorSteer); an operator's gets one when it is sent. */
 type Queued = { kind: ChatSource; text: string } | { kind: "answer"; text: string; sent: (ok: boolean) => void };
 /** A ticket session's ask_master bridge (Goal 12); its questions and answers are the worker's AskDesk's. */
 type Ask = { bridge: AskBridge; closed: boolean };
@@ -2067,7 +2068,8 @@ export class Worker {
                 next.sent(false);
               } else {
                 report(`Sending the ${next.kind}'s message as the next prompt of ticket ${id}`);
-                result = await this.runPrompt(job, ticketSessionId, `Message from the ${next.kind} about ticket ${id}:\n\n${next.text}`, null);
+                const text = next.kind === "coordinator" ? next.text : `Message from the operator about ticket ${id}:\n\n${next.text}`;
+                result = await this.runPrompt(job, ticketSessionId, text, null);
               }
             }
           }
@@ -2345,13 +2347,14 @@ export class Worker {
       if (this.seenMessages.size > 1024) this.seenMessages.delete(this.seenMessages.values().next().value!);
     }
     if (event.kind === "message") {
-      const source = event.sender === "operator" ? "operator"
-        : this.coordinator && event.sender === this.coordinator ? "coordinator" : undefined;
+      // Any coordinator's message (the broker's from); without from (an older broker) only /v1/me's coordinator.
+      const source = acceptsMessage(event, this.coordinator) ?? undefined;
       if (event.peer !== this.options.actor || !source || event.note === true
           || typeof event.body !== "string" || !messageId) return;
       const ticket = typeof event.ticket_id === "string" && ticketId.test(event.ticket_id) ? event.ticket_id : undefined;
       if (!ticket && (source === "coordinator" || event.ticket_id != null)) return;
-      const body = event.body;
+      // A coordinator's message is queued with its prefix (it names the sender); the operator's gets one when it is sent.
+      const body = source === "coordinator" ? coordinatorSteer(event, ticket!, event.body) : event.body;
       report(`${source === "operator" ? "Operator" : "Coordinator"} message ${messageId}${ticket ? ` about ticket ${ticket}` : ""}`);
       this.serialize(() => this.onMessage(body, ticket, source));
     } else if (typeof event.ticket_id === "string" && ticketId.test(event.ticket_id)) {
@@ -2647,10 +2650,11 @@ function config(): Options | undefined {
     bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts"), containment, bwrap: values.bwrap };
 }
 
-/** Refuse to run as the coordinator (GET /v1/me; a broker without it answers 404 and its coordinator is A). */
+/** Refuse to run as anything but a worker (GET /v1/me role "worker"; a broker without it answers 404 and its coordinator is A). */
 async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "socket" | "key">, signal: AbortSignal) {
   let coordinator: string | undefined;
-  let role: unknown;
+  // The /v1/me body; undefined for a broker from before /v1/me (404).
+  let me: Record<string, unknown> | undefined;
   try {
     const response = await fetch(new URL("v1/me", options.broker), {
       headers: { Authorization: "Bearer " + options.key, "X-Ticket-Actor": options.actor }, redirect: "error",
@@ -2658,10 +2662,9 @@ async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "sock
     });
     if (response.ok) {
       const data: unknown = await response.json();
-      if (isObject(data)) {
-        role = data.role;
-        if (typeof data.coordinator === "string" && actorId.test(data.coordinator)) coordinator = data.coordinator;
-      }
+      me = isObject(data) ? data : {};
+      // Kept for the fallback of a message event without from (an older broker): see acceptsMessage.
+      if (typeof me.coordinator === "string" && actorId.test(me.coordinator)) coordinator = me.coordinator;
     } else {
       await response.body?.cancel();
       if (response.status !== 404) {
@@ -2675,9 +2678,8 @@ async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "sock
     report("Could not reach the broker to check this worker's role; starting anyway.");
     return;
   }
-  if (role === "coordinator" || options.actor === (coordinator ?? DEFAULT_COORDINATOR)) {
-    throw new Error(`${options.actor} is the broker's coordinator; an ACP agent worker must run as a worker`);
-  }
+  const refusal = workerRoleRefusal(options.actor, me);
+  if (refusal) throw new Error(`${refusal}; an ACP agent worker must run as a worker`);
   return coordinator;
 }
 

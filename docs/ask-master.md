@@ -156,7 +156,7 @@ running ticket, waits for the `answer` push and reports `question_delivered` (`l
   it really took. `ask_master` passes the granted value to the broker as `wait_seconds`.
 - **One call at a time.** While an `ask_master` or `check_answer` call is in flight in the session,
   another one is refused.
-- **What the agent gets.** An answer: `Answer from master (question N):` and the text. No answer
+- **What the agent gets.** An answer: `Answer from the coordinator that owns this ticket (question N):` and the text. No answer
   within the wait (or master `unavailable`, which does not wait): a fixed text that tells the agent
   to take the reversible, in-scope option and report the question and its choice in its result
   (plus the broker's `note`, if any). Every relay result (answer, no answer, error) is text
@@ -164,7 +164,7 @@ running ticket, waits for the `answer` push and reports `question_delivered` (`l
   result's `structuredContent` instead of its text when both are present, so a Claude session saw
   only `{question_id, answered}` and not the answer. The question id is in the text. If the broker call itself does not settle within the granted wait plus
   5 seconds, `ask_master` fails with a "did not acknowledge" error and `check_answer` returns the
-  no-answer text. A broker refusal comes back as an error, `could not ask master: ...`.
+  no-answer text. A broker refusal comes back as an error, `could not ask the coordinator that owns this ticket: ...`.
 - **The socket.** A request line to the per-session bridge socket is at most 32 KiB, enough for
   the longest question in any JSON encoding (12 bytes per code point at most); the 2000-character
   limit is checked on the decoded text. When the ticket ends, a waiting call gets the stop text,

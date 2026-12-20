@@ -209,10 +209,13 @@ export class FakeBroker {
     this.push({ kind: "assigned", id, worker, status: "queued" });
   }
 
-  message(peer: string, body: string, options: { ticket_id?: string; note?: boolean; sender?: string } = {}) {
+  /** from and sender_label are left out unless given, as an older broker sends the event. */
+  message(peer: string, body: string, options: { ticket_id?: string; note?: boolean; sender?: string; from?: string; sender_label?: string } = {}) {
     const message_id = this.nextMessage++;
     this.push({ kind: "message", message_id, peer, sender: options.sender ?? "operator", body,
-      ticket_id: options.ticket_id ?? null, note: options.note ?? false, at: new Date().toISOString() });
+      ticket_id: options.ticket_id ?? null, note: options.note ?? false, at: new Date().toISOString(),
+      ...options.from !== undefined ? { from: options.from } : {},
+      ...options.sender_label !== undefined ? { sender_label: options.sender_label } : {} });
     return message_id;
   }
 

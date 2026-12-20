@@ -162,7 +162,7 @@ describe("soft timeout: the Claude worker", () => {
     broker.message("B", "Verify the follow-up", { sender: "lead", ticket_id: "steered" });
     await broker.call("reply", call => call.body.body === "Message delivered to ticket steered's session.");
     expect(await finished("steered")).toMatchObject({ status: "done", result: expect.stringContaining(
-      "Done: Message from the coordinator about ticket steered:\n\nVerify the follow-up") });
+      'Done: Message from coordinator "lead" about ticket steered:\n\nVerify the follow-up') });
   }, 20000);
 
   test("sends a due warning only to the fresh session when the resume fails", async () => {

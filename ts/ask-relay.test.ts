@@ -42,8 +42,8 @@ async function callTool(socket: string | null, name: string, args: Record<string
 }
 
 describe("tool results carry the full text in content and no structuredContent", () => {
-  const answered = "Answer from master (question 3):\nok";
-  const noAnswer = "No answer from master yet (question 4). Proceed conservatively: take the reversible, in-scope option.";
+  const answered = "Answer from the coordinator that owns this ticket (question 3):\nok";
+  const noAnswer = "No answer yet from the coordinator that owns this ticket (question 4). Proceed conservatively: take the reversible, in-scope option.";
 
   test("ask_master answered", async () => {
     const socket = await standIn({ ok: true, answered: true, question_id: "3", text: answered });
@@ -63,9 +63,9 @@ describe("tool results carry the full text in content and no structuredContent",
   });
 
   test("errors: a bridge refusal, an unreachable bridge, no bridge", async () => {
-    const refused = await standIn({ ok: false, error: "could not ask master: the ticket is not running" });
+    const refused = await standIn({ ok: false, error: "could not ask the coordinator that owns this ticket: the ticket is not running" });
     expect(await callTool(refused, "ask_master", { question: "q" }))
-      .toEqual({ content: [{ type: "text", text: "could not ask master: the ticket is not running" }], isError: true });
+      .toEqual({ content: [{ type: "text", text: "could not ask the coordinator that owns this ticket: the ticket is not running" }], isError: true });
     const unreachable = await callTool(join(tmpdir(), "no-such-relay-socket"), "check_answer", { question_id: 1 });
     expect(unreachable.isError).toBe(true);
     expect(unreachable.structuredContent).toBeUndefined();

@@ -156,12 +156,28 @@ describe("codex worker", () => {
     const message = broker.message("B", "Narrow the scope", { sender: "lead", ticket_id: "t1" });
     await broker.call("reply", call => call.body.body === "Steer delivered to the running turn.");
     expect(requests("turn/steer").map(entry => entry.params.input[0].text))
-      .toEqual(["Message from the coordinator about ticket t1:\n\nNarrow the scope"]);
+      .toEqual(['Message from coordinator "lead" about ticket t1:\n\nNarrow the scope']);
     const guidance = requests("thread/start")[0].params.developerInstructions;
-    expect(guidance).toContain("Input that arrives during a turn comes from the authenticated human operator or the coordinator.");
+    expect(guidance).toContain("Input that arrives during a turn comes from the authenticated human operator or the coordinator that owns this ticket.");
     expect(guidance).toContain("For S and M tickets, use Sol medium in the background during the final test run");
     expect(guidance).toContain("Use Terra high (the hard subagent) for L tickets and those areas only.");
     await until(() => partial().includes(`Coordinator message ${message} about ticket t1`), "coordinator message log");
+    broker.message("B", "finish now");
+    await broker.call("finish_task");
+  }, 30000);
+
+  test("steers with a message from any coordinator when the broker says from coordinator, named by its label", async () => {
+    const { broker, requests, start, until } = setup();
+    broker.me = { json: { actor: "B", coordinator: "master", role: "worker" } };
+    start();
+    await broker.connected();
+    broker.assign("B", "t1", "hold");
+    await until(() => requests("turn/start").length === 1, "turn/start");
+    broker.message("B", "Not from a coordinator", { sender: "master", from: "worker", ticket_id: "t1" });
+    broker.message("B", "Narrow the scope", { sender: "c2", from: "coordinator", sender_label: "Ops Lead", ticket_id: "t1" });
+    await broker.call("reply", call => call.body.body === "Steer delivered to the running turn.");
+    expect(requests("turn/steer").map(entry => entry.params.input[0].text))
+      .toEqual(['Message from coordinator "Ops Lead" about ticket t1:\n\nNarrow the scope']);
     broker.message("B", "finish now");
     await broker.call("finish_task");
   }, 30000);
@@ -179,7 +195,7 @@ describe("codex worker", () => {
     broker.message("B", "New coordinator", { sender: "newlead", ticket_id: "t1" });
     await broker.call("reply", call => call.body.body === "Steer delivered to the running turn.");
     expect(requests("turn/steer").map(entry => entry.params.input[0].text))
-      .toEqual(["Message from the coordinator about ticket t1:\n\nNew coordinator"]);
+      .toEqual(['Message from coordinator "newlead" about ticket t1:\n\nNew coordinator']);
     broker.message("B", "finish now");
     await broker.call("finish_task");
   }, 30000);

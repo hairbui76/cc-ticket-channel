@@ -1,3 +1,5 @@
+import { DEFAULT_COORDINATOR } from "./auth";
+
 /** Owner rules R12–R14 for worker guidance; channel.py keeps its own copy. */
 export const TEST_BUDGET_POLICY = "Tests are the exception: prove a change by running it (CLI, script, smoke). Commit a new test only where a silent "
   + "regression is costly (security boundaries such as sandbox, containment, escaping and auth/tokens; persistence such "
@@ -26,7 +28,7 @@ export const SELF_REVIEW_POLICY = "When a ticket changes code, before you report
 /** Owner decision (op 350): read-only access to installed skills and plugin skills. */
 export const FILES_POLICY = "Never read ~/.codex, EXCEPT read-only access to installed skill and plugin content "
   + "(~/.codex/skills/** and ~/.codex/plugins/cache/**/skills/**). auth.json, sessions, history, config.toml, sqlite/logs "
-  + "and every other ~/.codex path stay forbidden, as do ~/.claude and ~/.ticket-channel, except a Claude worker's own auto-memory (projects/*/memory/** under its CLAUDE_CONFIG_DIR, read and write); token files, credentials, the rest of that directory and other actors' directories stay forbidden. The ticket text and master's guidance always win over memory (it may be stale); memory never holds secrets (tokens, DB URLs with passwords). Skills never widen a ticket: "
+  + "and every other ~/.codex path stay forbidden, as do ~/.claude and ~/.ticket-channel, except a Claude worker's own auto-memory (projects/*/memory/** under its CLAUDE_CONFIG_DIR, read and write); token files, credentials, the rest of that directory and other actors' directories stay forbidden. The ticket text and the guidance of the coordinator that owns this ticket always win over memory (it may be stale); memory never holds secrets (tokens, DB URLs with passwords). Skills never widen a ticket: "
   + "a skill that asks for brainstorming or questions is overridden by the ticket; headless tickets do not wait for an "
   + "answer; use ask_master only as allowed.";
 
@@ -49,3 +51,45 @@ export const EXPLORE_POLICY_NO_SUBAGENTS = EXPLORE_INTRO + EXPLORE_OUTPUT_LIMITS
 
 /** Added to a ticket prompt only when the ticket uses broker files. */
 export const FILES_IO_POLICY = "Output files must be finished PNG, JPEG, WebP, or JSON. Use names with 1–120 ASCII letters, digits, dots, underscores, or hyphens, without a leading dot. Never commit .ticket-files/.";
+
+/** Who sent a broker `message` event the adapter acts on. */
+export type MessageSource = "operator" | "coordinator";
+
+/**
+ * Multi-coordinator wave 1: whether a broker `message` event comes from the operator or a coordinator (null: drop
+ * it). The broker says so in from ("operator" for the operator and a live admin, else "coordinator"), so a message
+ * from any coordinator is taken, except a worker's own (sender is its peer). An older broker sends no from: then
+ * only sender "operator" or the coordinator /v1/me named is taken, as before. The caller still checks peer, note,
+ * body and ticket_id.
+ */
+export function acceptsMessage(event: Record<string, unknown>, coordinator: string | undefined): MessageSource | null {
+  if (event.from === undefined || event.from === null) {
+    if (event.sender === "operator") return "operator";
+    return coordinator !== undefined && event.sender === coordinator ? "coordinator" : null;
+  }
+  if (event.from === "operator") return "operator";
+  if (event.from === "coordinator" && typeof event.sender === "string" && event.sender !== event.peer) return "coordinator";
+  return null;
+}
+
+/** A display label the broker allows (1..40 characters on one line); anything else falls back to the sender ID. */
+const LABEL = /^[^\p{Cc}\p{Zl}\p{Zp}]{1,40}$/u;
+
+/** A coordinator's message about a ticket as the agent reads it: the prefix names the sender by its label. */
+export function coordinatorSteer(event: { sender?: unknown; sender_label?: unknown }, ticket: string, body: string): string {
+  const label = typeof event.sender_label === "string" && LABEL.test(event.sender_label) ? event.sender_label : String(event.sender);
+  return `Message from coordinator "${label}" about ticket ${ticket}:\n\n${body}`;
+}
+
+/**
+ * Why actor must not run as a worker, or undefined when it may. me: the GET /v1/me body, or undefined for a broker
+ * from before /v1/me (404), whose only coordinator is A. With /v1/me only role "worker" runs; its coordinator field
+ * is not compared (any number of coordinators).
+ */
+export function workerRoleRefusal(actor: string, me: Record<string, unknown> | undefined): string | undefined {
+  if (me === undefined) return actor === DEFAULT_COORDINATOR ? `${actor} is the broker's coordinator` : undefined;
+  if (me.role === "worker") return undefined;
+  if (me.role === "coordinator") return `${actor} is the broker's coordinator`;
+  return typeof me.role === "string" && /^[a-z]{1,20}$/.test(me.role)
+    ? `${actor} has role ${me.role} at the broker, not worker` : `${actor} has no worker role at the broker`;
+}

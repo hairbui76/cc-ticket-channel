@@ -207,14 +207,14 @@ describe("agy worker: ask_master (Goal 12)", () => {
     expect(statSync(join(socket, "..")).mode & 0o777).toBe(0o700);
     expect(statSync(join(dir, "state", "ask")).mode & 0o777).toBe(0o700);
     answer(broker, 7, "a1", "use main");
-    expect((await finished("a1")).body).toMatchObject({ status: "done", result: "Done a1: Answer from master (question 7):\nuse main" });
+    expect((await finished("a1")).body).toMatchObject({ status: "done", result: "Done a1: Answer from the coordinator that owns this ticket (question 7):\nuse main" });
     // The relay ignored agy's toolSummary; its environment has the socket, nonce and TICKET_ASK_SEARCH only (no token).
     const relay = requests("relay")[0].params as RelayEntry;
     expect(relay.server).toEqual(server);
     // Goal 14: the agent, and the relay it started, ran in the containment wrapper's pid namespace; the relay reached the
     // bridge's host socket path from there.
     expect(requests("relay")[0].pidns).not.toBe(ownPidns);
-    expect(relay.results).toEqual([{ content: [{ type: "text", text: "Answer from master (question 7):\nuse main" }] }] as any);
+    expect(relay.results).toEqual([{ content: [{ type: "text", text: "Answer from the coordinator that owns this ticket (question 7):\nuse main" }] }] as any);
     expect(relay.environ.filter(entry => entry.startsWith("TICKET_")).map(entry => entry.split("=")[0]).sort())
       .toEqual(["TICKET_ASK_NONCE", "TICKET_ASK_SEARCH", "TICKET_ASK_SOCKET"]);
     expect(relay.environ.some(entry => entry.includes("test-token-G"))).toBe(false);
@@ -352,8 +352,8 @@ describe("agy worker: ask_master (Goal 12)", () => {
     await until(() => requests("asked").length === 1, "the ask_master result");
     answer(broker, 12, "a7", "use main");
     expect((await finished("a7")).body).toMatchObject({ status: "done",
-      result: `Done a7: ${timeoutText("12")}\nAnswer from master (question 12):\nuse main` });
-    expect(requests("checked")[0].params.text).toBe("Answer from master (question 12):\nuse main");
+      result: `Done a7: ${timeoutText("12")}\nAnswer from the coordinator that owns this ticket (question 12):\nuse main` });
+    expect(requests("checked")[0].params.text).toBe("Answer from the coordinator that owns this ticket (question 12):\nuse main");
     await broker.until(() => deliveries(broker).length === 1, 5000, "the delivery report");
     worker.kill("SIGTERM");
     expect(await worker.exited).toBe(0);
@@ -371,7 +371,7 @@ describe("agy worker: ask_master (Goal 12)", () => {
     await broker.call("ask_master");
     const socket = socketOf(ticketServer(requests));
     await until(() => requests("heldSocket").some(entry => entry.params.ticket === "h1"), "the first held relay socket");
-    await until(() => partial().includes("Ticket h1: asked master (question 50)"), "the first question to reach the ask desk");
+    await until(() => partial().includes("Ticket h1: asked the coordinator that owns it (question 50)"), "the first question to reach the ask desk");
     broker.stopTicket("h1");
     const stopped = performance.now();
     expect((await finished("h1")).body).toMatchObject({ status: "failed", result: "Stopped by operator" });
@@ -383,7 +383,7 @@ describe("agy worker: ask_master (Goal 12)", () => {
     broker.assign(ACTOR, "h3", "askmaster wait=60 slow holdsocket");
     await broker.until(() => broker.calls.filter(call => call.tool === "ask_master").length === 2, 10000, "the second ask_master");
     await until(() => requests("heldSocket").some(entry => entry.params.ticket === "h3"), "the second held relay socket");
-    await until(() => partial().includes("Ticket h3: asked master (question 51)"), "the second question to reach the ask desk");
+    await until(() => partial().includes("Ticket h3: asked the coordinator that owns it (question 51)"), "the second question to reach the ask desk");
     const terminated = performance.now();
     worker.kill("SIGTERM");
     expect(await worker.exited).toBe(0);
@@ -426,7 +426,7 @@ describe("agy worker: ask_master (Goal 12)", () => {
     expect(existsSync(socket)).toBe(true);
     if (end === "stop") {
       // The call waits until the stop, which answers it with the stop text.
-      await until(() => partial().includes("Ticket c1: asked master (question 20)"), "the question to reach the ask desk", 5000);
+      await until(() => partial().includes("Ticket c1: asked the coordinator that owns it (question 20)"), "the question to reach the ask desk", 5000);
       broker.stopTicket("c1");
       expect((await finished("c1")).body).toMatchObject({ status: "failed", result: "Stopped by operator" });
       expect(requests("session/cancel")).toHaveLength(1);

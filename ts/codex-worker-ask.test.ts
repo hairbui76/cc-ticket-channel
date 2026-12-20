@@ -88,11 +88,11 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
     expect(asked.headers["x-ticket-capabilities"]).toContain("ask-master");
     broker.push({ kind: "answer", question_id: 7, ticket_id: "a1", body: "Use Postgres" });
     const finished = await broker.call("finish_task");
-    expect(finished.body.result).toBe("Tool said: Answer from master (question 7):\nUse Postgres");
+    expect(finished.body.result).toBe("Tool said: Answer from the coordinator that owns this ticket (question 7):\nUse Postgres");
     expect(requests("initialize")[0].params.capabilities).toEqual({ experimentalApi: true });
     expect(requests("thread/start")[0].params.dynamicTools.map((tool: any) => tool.name)).toEqual(["ask_master", "check_answer", "search_tickets"]);
     expect(toolResponses(requests)).toEqual([{ success: true,
-      contentItems: [{ type: "inputText", text: "Answer from master (question 7):\nUse Postgres" }] }]);
+      contentItems: [{ type: "inputText", text: "Answer from the coordinator that owns this ticket (question 7):\nUse Postgres" }] }]);
     expect(readFileSync(log, "utf8")).not.toContain("test-token-B");
     expect(deliveries(broker)).toEqual([[7, "live"]]);
   }, 30000);
@@ -180,7 +180,7 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
     broker.push({ kind: "answer", question_id: 7, ticket_id: "a1", body: "Use Postgres" });
     await until(() => requests("turn/steer").length === 1, "the late answer's steer");
     expect(requests("turn/steer")[0].params.input).toEqual([{ type: "text",
-      text: "Late answer from master (question 7):\nUse Postgres", text_elements: [] }]);
+      text: "Late answer from the coordinator that owns this ticket (question 7):\nUse Postgres", text_elements: [] }]);
     // A replay of the same answer is not steered again, and one for another ticket is not delivered (attached).
     broker.push({ kind: "answer", question_id: 7, ticket_id: "a1", body: "Use Postgres" });
     broker.push({ kind: "answer", question_id: 8, ticket_id: "other", body: "No" });
@@ -205,7 +205,7 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
     broker.assign("B", "u2", "ask:60");
     await until(() => toolResponses(requests).length === 2, "the refusal");
     expect(toolResponses(requests)[1]).toEqual({ success: false, contentItems: [{ type: "inputText",
-      text: "could not ask master: ask_master: at most one question per 30 s; try again in 12 s" }] });
+      text: "could not ask the coordinator that owns this ticket: ask_master: at most one question per 30 s; try again in 12 s" }] });
     await broker.call("finish_task", call => call.body.id === "u2");
     expect(broker.calls.filter(call => call.tool === "ask_master")).toHaveLength(2);
     expect(deliveries(broker)).toEqual([]);
@@ -396,7 +396,7 @@ describe("Goal 12: ask_master as App Server dynamic tools", () => {
     reader.releaseLock();
     relay.kill();
     await relay.exited;
-    expect(JSON.parse(text).result.content).toEqual([{ type: "text", text: "Answer from master (question 7):\nUse Postgres" }]);
+    expect(JSON.parse(text).result.content).toEqual([{ type: "text", text: "Answer from the coordinator that owns this ticket (question 7):\nUse Postgres" }]);
     // td-4b, wire: search_tickets through the same relay reaches the broker with the WORKER's token and {query, limit} only.
     const ask = broker.handler;
     broker.handler = async (tool, body) => tool === "search_tickets" ? { json: { tickets: [{ id: "old-1", snippet: "needle" }] } } : ask!(tool, body);

@@ -1186,7 +1186,7 @@ exec ${DEFAULT_BWRAP} "$@"`);
       const out = await new Response(relay.stdout).text();
       expect(await relay.exited).toBe(0);
       const responses = out.trim().split("\n").map(line => JSON.parse(line));
-      expect(responses.find(response => response.id === 2).result.content[0].text).toBe("Answer from master (question 41):\nanswer to which branch?");
+      expect(responses.find(response => response.id === 2).result.content[0].text).toBe("Answer from the coordinator that owns this ticket (question 41):\nanswer to which branch?");
       expect(questions).toEqual(["which branch?"]);
 
       // The session's view: only its own socket, read-only; the host paths of both ask dirs hidden.

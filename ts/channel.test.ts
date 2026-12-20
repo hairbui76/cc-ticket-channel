@@ -167,7 +167,7 @@ describe("channel.py", () => {
       }
       const tools = Object.fromEntries(((await rpc("tools/list")).tools as Json[]).map(entry => [entry.name, entry]));
       // tier, model and effort and answer_question's schema are the same as /mcp's; set_worker_model is admin only (no tool).
-      for (const field of ["tier", "model", "effort", "continue_of", "depends_on", "goal", "size"]) { // g15: continue_of; g28: goal, size
+      for (const field of ["tier", "model", "effort", "continue_of", "depends_on", "goal", "size", "repo"]) { // g15: continue_of; g28: goal, size; repo leases
         expect(tools.assign_task.inputSchema.properties[field]).toEqual(remote.assign_task.inputSchema.properties[field]);
       }
       expect(tools.set_worker_model).toBeUndefined();

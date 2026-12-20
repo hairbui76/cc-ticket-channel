@@ -29,6 +29,7 @@ import { parseArgs } from "node:util";
 import WebSocket from "ws";
 import { accountLabel, codexAccount } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
+import { acceptsMessage, coordinatorSteer, workerRoleRefusal } from "./worker-policy";
 import { AskBridge, AskCore, AskDesk, type AskDeskOptions, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askRefusal, type SearchTicketsCall, toolRequest } from "./ask-bridge";
 import { SEARCH_TICKETS_TOOL, TOOLS } from "./ask-relay";
 import { AppServerExited, CodexSession, ContinuationActiveTurn, modelConfigText, ticketRunSelection, type McpServerConfig, type ModelCatalog, type ModelOption,
@@ -1011,13 +1012,14 @@ class Worker {
       if (this.seenMessages.size > 1024) this.seenMessages.delete(this.seenMessages.values().next().value!);
     }
     if (event.kind === "message") {
-      const source = event.sender === "operator" ? "Operator"
-        : this.coordinator && event.sender === this.coordinator ? "Coordinator" : undefined;
+      // Any coordinator's message (the broker's from); without from (an older broker) only /v1/me's coordinator.
+      const from = acceptsMessage(event, this.coordinator);
+      const source = from === "operator" ? "Operator" : from === "coordinator" ? "Coordinator" : undefined;
       if (event.peer !== this.options.actor || !source || event.note === true
           || typeof event.body !== "string" || !messageId) return;
       const ticket = typeof event.ticket_id === "string" && ticketId.test(event.ticket_id) ? event.ticket_id : undefined;
       if (!ticket && (source === "Coordinator" || event.ticket_id != null)) return;
-      const body = source === "Coordinator" ? `Message from the coordinator about ticket ${ticket}:\n\n${event.body}` : event.body;
+      const body = source === "Coordinator" ? coordinatorSteer(event, ticket!, event.body) : event.body;
       report(`${source} message ${messageId}${ticket ? ` about ticket ${ticket}` : ""}`);
       this.serialize(() => this.onMessage(body, ticket));
     } else if (typeof event.ticket_id === "string" && ticketId.test(event.ticket_id)) {
@@ -1273,13 +1275,15 @@ class Worker {
 }
 
 /**
- * Refuse to run as the coordinator. GET /v1/me names the broker's coordinator and this key's role;
- * a broker from before /v1/me answers 404, and its coordinator is A. When the broker cannot be
- * asked, the worker starts anyway (the broker still keeps coordinator and worker tools apart).
+ * Refuse to run as anything but a worker. GET /v1/me names this key's role (only "worker" runs) and the broker's
+ * --coordinator, kept for message events without from; a broker from before /v1/me answers 404, and its
+ * coordinator is A. When the broker cannot be asked, the worker starts anyway (the broker still keeps coordinator
+ * and worker tools apart).
  */
 async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "socket" | "credential">, signal: AbortSignal) {
   let coordinator: string | undefined;
-  let role: unknown;
+  // The /v1/me body; undefined for a broker from before /v1/me (404).
+  let me: Record<string, unknown> | undefined;
   try {
     const key = await options.credential.get();
     signal.throwIfAborted();
@@ -1289,10 +1293,9 @@ async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "sock
     });
     if (response.ok) {
       const data: unknown = await response.json();
-      if (isObject(data)) {
-        role = data.role;
-        if (typeof data.coordinator === "string" && actorId.test(data.coordinator)) coordinator = data.coordinator;
-      }
+      me = isObject(data) ? data : {};
+      // Kept for the fallback of a message event without from (an older broker): see acceptsMessage.
+      if (typeof me.coordinator === "string" && actorId.test(me.coordinator)) coordinator = me.coordinator;
     } else {
       await response.body?.cancel();
       if (response.status !== 404) {
@@ -1306,9 +1309,8 @@ async function checkWorkerRole(options: Pick<Options, "actor" | "broker" | "sock
     report("Could not reach the broker to check this worker's role; starting anyway.");
     return;
   }
-  if (role === "coordinator" || options.actor === (coordinator ?? DEFAULT_COORDINATOR)) {
-    throw new Error(`${options.actor} is the broker's coordinator; a Codex worker must run as a worker`);
-  }
+  const refusal = workerRoleRefusal(options.actor, me);
+  if (refusal) throw new Error(`${refusal}; a Codex worker must run as a worker`);
   return coordinator;
 }
 
