@@ -11,13 +11,14 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 
 ## Broker and adapters
 
-- `ts/broker.ts` — CLI (`init`, `add-worker`, `add-ci`, `add-app NAME --workers a,b`, `serve [--files-dir PATH]`, `migrate-sqlite`, `rename-actor`), HTTP/WebSocket routing and shutdown; app Bearer requests go only to `Dashboard.handleApp`; worker file routes `/v1/tickets/<id>/files[/<file>]` (`workerFiles`).
+- `ts/broker.ts` — CLI (`init`, `add-worker`, `add-ci`, `add-app NAME --workers a,b`, `serve [--files-dir PATH]`, `migrate-sqlite`, `rename-actor`, and the identity commands `add-admin`, `add-coordinator [--label]`, `rotate`, `revoke`, `list-identities`: `IDENTITY_COMMANDS`, each runs `migrate` first), HTTP/WebSocket routing and shutdown; `LISTEN identities_changed` reloads DB identities into `Auth` and closes revoked actors' sockets; `/v1/me` gives `role` and `label`; app Bearer requests go only to `Dashboard.handleApp`; worker file routes `/v1/tickets/<id>/files[/<file>]` (`workerFiles`).
 - `ts/core.ts` — `Broker` owns ticket lifecycle and dependencies, events, chat, worker presence, session pins and CI runs; `operate` scopes a coordinator to the tickets it owns (`owns`, `requireOwned`: another owner's ticket is 404; `set_worker_model` admin only); results, questions, notes and chat go to the ticket's owner (`ownerState`: watcher or recent /mcp; `ciNoteOwner`: `wip/<ticket-id>` CI notes); `searchTickets` (coordinators: own tickets; workers: finished tickets only, `SEARCH_FINISHED`; statement timeout `SEARCH_TIMEOUT_MS`; `SEARCH_BATCH_MAX` per Code Mode batch).
 - `ts/db.ts` — PostgreSQL connection, row shapes and locks (`connect`, `holdBrokerLock`, `migrations`, `migrate`).
 - `ts/migrate-sqlite.ts`, `ts/rename-actor.ts` — Data import and actor maintenance (`migrateSqlite`, `renameActor`).
 - `ts/write-queue.ts` — Serial transactional writes and after-commit work (`WriteQueue`).
-- `ts/leases.ts` — Path validation, overlap and lease writes (`parsePaths`, `globsOverlap`, `writeLease`).
-- `ts/auth.ts`, `ts/oauth.ts` — Actor/CI/app credentials (`Auth`, `appCredential`, `provisionApp`) and remote MCP grants (`OAuthServer`).
+- `ts/leases.ts` — Path validation, overlap and lease writes (`parsePaths`, `globsOverlap`, `writeLease`); per-repository leases (`normalizeRepo`) and another owner's conflicts and leases as a coordinator sees them (`redactConflicts`, `leasesHeld`).
+- `ts/auth.ts`, `ts/oauth.ts` — Actor/CI/app credentials and roles (`Auth`: file tokens merged with DB identities by `applyIdentities`; `roleOf`, `coordinators`, `workers`, `labelOf`; `defaultCoordinator` is the `--coordinator` file actor; `appCredential`, `provisionApp`) and remote MCP grants (`OAuthServer`; consent takes coordinator and worker tokens only).
+- `ts/identities.ts` — DB identities (migration 20): issue, rotate and revoke in one transaction with `NOTIFY identities_changed` (`issueIdentity`, `rotateIdentity`, `revokeIdentity`), loading and listing (`loadIdentities`, `describeIdentities`) and the owner backfill at start (`backfillOwner`).
 - `ts/ticket-files.ts` — Content-addressed inputs of any type, PNG/JPEG/WebP/JSON outputs, file limits and attachment headers (`FileStore`, `sniffMime`, `fileDownloadHeaders`, `validateFileName`); `ts/core.ts` owns staging, binding, scoped reads, `ticket_file` events and staged-file expiry.
 - `ts/ticket-files-sync.ts` — All three adapters fetch opaque input bytes into `.ticket-files/<ticket>/in`. The shared sync handles stable-output upload polls, transfer retries, final settle (failed ticket and retained scratch when an upload fails), cleanup and tools' private copies (`TicketFilesSync`, `cleanupToolCopies`).
 - `ts/mcp.ts`, `ts/code-mode.ts` — Remote MCP tools and instructions by role (`handleMcp`, `toolsFor`, `instructions`; coordinator-only `inbox`, implemented by `Broker.inbox` in core.ts) and QuickJS execution (`CodeEngine`).
@@ -33,7 +34,7 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 - `ts/model-config.ts`, `ts/model-tiers.ts`, `ts/ticket-model.ts` — Worker defaults and overrides (`modelConfigStatus`), tier mapping (`effective`) and ticket model/effort fields (`parseTicketRequest`).
 - `ts/token-queue.ts`, `ts/tokens.ts` — Durable adapter batches (`TokenQueue`), broker storage, prices and aggregation (`insertTokens`, `tokenStats`).
 - `ts/notify.ts`, `ts/telegram.ts` — Notification policy and formatting (`Notifier`), Telegram pairing, delivery and logs (`TelegramService`).
-- `ts/describe-error.ts`, `ts/result-text.ts`, `ts/worker-policy.ts` — Error log formatting (`describeError`), result text cleanup (`sanitizeResultText`) and worker instructions (incl. `EXPLORE_POLICY`).
+- `ts/describe-error.ts`, `ts/result-text.ts`, `ts/worker-policy.ts` — Error log formatting (`describeError`), result text cleanup (`sanitizeResultText`) and worker instructions (incl. `EXPLORE_POLICY`; `acceptsMessage`, `coordinatorSteer`, `workerRoleRefusal`: chat from any coordinator).
 
 ## Dashboard
 
@@ -72,7 +73,7 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 - `deploy/staging/g*-rollback-check.sh` — Schema rollback checks on scratch databases.
 - `tools/tok.py`, `tools/README.md` — Claude session token audit (input by kind, peak context, date windows) and how to run it on a worker VM.
 - `tools/cs-staging.ts` — M0 staging check against a throwaway broker: app token, scripted fake worker uploads two images, `ticket_file` before finish, mime, 404 scoping, auto-ack, no coordinator push.
-- `docs/` — Gate (`docs/check-changed.md`), token-diet staging proof (`docs/token-diet-proof.md`), CI (`docs/ci.md`), lease and ask-master references, deployment report and design specs.
+- `docs/` — Gate (`docs/check-changed.md`), token-diet staging proof (`docs/token-diet-proof.md`), CI (`docs/ci.md`), lease and ask-master references, deployment report and design specs; `docs/deploy/` holds per-release deploy runbooks (multi-coordinator wave 1).
 
 ## Tests and gate
 

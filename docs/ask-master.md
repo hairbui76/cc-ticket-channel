@@ -4,6 +4,14 @@ A worker asks the coordinator ("master") a question about its running ticket and
 while for the answer. This page is the contract between the broker, the worker adapters and the
 coordinator's client. Code: `ts/questions.ts` (limits and shapes) and `ts/core.ts` (the broker).
 
+**Several coordinators (plugin 0.21.0).** "Master" below means **the coordinator that owns the
+ticket**. A question, its replay on connect and a late answer go to that owner only. The owner
+counts as reachable when it has a WebSocket that declared `questions`, **or** it used `/mcp` within
+the last 5 minutes; a coordinator that connects only through `/mcp` (a claude.ai connector) reads
+its questions with the `inbox` tool. Otherwise `ask_master` answers `master: "unavailable"` with
+the note "The coordinator that owns this ticket cannot receive questions right now ...". Only the
+owner or an admin can answer; for any other coordinator the question does not exist (404).
+
 ## Capabilities
 
 Sessions declare capabilities with `X-Ticket-Capabilities` (comma-separated) on their WebSocket

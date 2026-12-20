@@ -12,6 +12,23 @@ A lease is **active** while its ticket is queued, running, or done/failed and no
 4. **Force only on the operator's explicit instruction.** `force: true` assigns despite the conflict and writes the audit event `lease_forced`.
 5. **Release after merging.** Once a ticket's work is merged, call `release_lease` so its paths are free before the ticket is acknowledged.
 
+## Several coordinators (migration 20, plugin 0.21.0)
+
+Leases apply across every coordinator: the worker pool is shared, and so are the files.
+- **Repository.** `assign_task` takes an optional `repo`. The broker normalizes it: a git URL
+  (`git@github.com:o/n.git`, `https://github.com/o/n`, `github-ssh:o/n.git`) and `o/n` all become
+  `o/n`, lower-cased, `.git` stripped; anything else is kept as a lower-cased bare name. Two leases
+  conflict when they have the same repo **and** overlapping globs. A lease without a repo (an older
+  ticket, or a caller that sent none) conflicts with every repo, as before. Send `repo` so leases
+  in different repositories never block each other.
+- **Follow-up to the holder** (rule 2) applies only when the caller owns the leased ticket. Another
+  coordinator assigning overlapping paths to the holder gets the plain 409.
+- **`force`** overrides a conflict with the caller's **own** tickets only. A conflict with another
+  coordinator's lease is always 409, `force` or not; only an admin's `force` (the dashboard)
+  overrides it. `force` still overrides worker unavailability and quota as before.
+- **What a coordinator sees.** The 409 and `list_workers` name the holding worker, the repo, the
+  overlapping globs and the other owner's label, never the other ticket's ID or body.
+
 ## Paths and matching
 
 `paths` is a list of 1..50 repo-relative globs. Each glob is 1..200 printable characters.

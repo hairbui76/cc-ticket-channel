@@ -8,6 +8,13 @@ as the coordinator, stay where they are.
 Do the cutover on each worker VM as its existing `ubuntu` account, one VM at a time. Keep the
 existing credentials and logins: nothing here logs in or out.
 
+The goal sections below record each deploy as it was done. Since multi-coordinator wave 1
+([its runbook](../../docs/deploy/2026-12-20-multi-coordinator-wave1.md)), three things in them read
+differently today: the dashboard signs in with an **admin** token (`add-admin`), not the coordinator's;
+`set_worker_model` is **admin only** (coordinators choose per ticket with `tier`, `model`, `effort`),
+so a post-check that runs it "from master" is refused now (403, or no such tool); and an `ask_master` answer reaches the
+agent as `Answer from the coordinator that owns this ticket (question N):`.
+
 ## Goal 7 deploy order
 
 1. **Broker first.** Deploy the broker with migration 9 (pin kind `claude`, table
@@ -371,7 +378,7 @@ empty), so there is nothing to copy and no `daemon-reload`. Do the steps in this
    - **Claude sandbox:** each Claude worker's start line reads `Claude sandbox: bwrap, …` (on), and
      `cd ~/ctc-runtime && bun deploy/staging/sandbox-check.ts --cwd <the worker's project dir>`
      prints `PASS:` and leaves no canary behind;
-   - **set_worker_model:** from master, set one Claude or Codex worker to another allow-listed pair
+   - **set_worker_model:** from master (since multi-coordinator wave 1: an admin on the dashboard Workers card; master is refused), set one Claude or Codex worker to another allow-listed pair
      (for example `claude-opus-5-5 high`), check its card shows it in sync, then set it back to the
      previous pair. History shows both changes.
 5. **Rollback (tested on a copy of production-shaped data).** Goal 11 (e643b93) **runs on schema
@@ -447,7 +454,8 @@ unit (`ticket-claude-worker@`, `ticket-codex@`, `ticket-gemini@`) needs a restar
 4. **Post-checks.**
    - **ask_master shows the answer text:** from a **Claude** worker, a no-op ticket that asks master
      one short question (for example "Reply with the word ok") and quotes the answer it received. The
-     result must quote `Answer from master (question N):` and the text, not only a question id.
+     result must quote `Answer from the coordinator that owns this ticket (question N):` (before
+     multi-coordinator wave 1: `Answer from master (question N):`) and the text, not only a question id.
      Before the fix the agent saw just `{question_id, answered}`;
    - **A read during a full queue:** not on production (it needs a broker started with the tests-only
      `TICKET_WRITE_QUEUE_LIMIT`, 1..999). `ts/g13-read-pin.test.ts` and the hammer test T8 cover it;
@@ -1022,8 +1030,8 @@ stays at 17) and no coordinator text change (`channel.py` and the plugin stay at
    - Assign a Claude worker a tiny ticket that calls `ci_status` for `wip/g21-final` and returns its
      status. The result shows the run, not "ci_status is not available" or a 403.
    - On the dashboard, worker1-gemini's model choices show `gemini-4-neon` with low to xhigh (not
-     `gemini-4-neon-high` as a model). `set_worker_model` worker1-gemini `gemini-4-neon` `high` answers
-     200, and the next model report shows that model and effort.
+     `gemini-4-neon-high` as a model). `set_worker_model` worker1-gemini `gemini-4-neon` `high` (since
+     multi-coordinator wave 1 the admin's: the dashboard Workers card) answers 200, and the next model report shows that model and effort.
    - Acknowledge both tickets.
 7. **Rollback.** Restore the production checkout and every `~/ctc-runtime` to `e036f71`, run
    `bun install --frozen-lockfile`, and restart the broker and the same adapter units while idle. The
@@ -1388,6 +1396,15 @@ touches stored files, and hidden from Claude worker sessions like the rest of `~
    step 5, and reinstall plugin 0.19.1 + `/mcp` reconnect. Schema 19 is additive: `70e4cc0` runs on it unchanged (proved on staging: start,
    `list_tasks`, `assign_task`, `cancel_task`). App tickets then look like ordinary tickets; the files dir
    (keep it and its backups) and `ticket_files` rows stay unused until a redeploy.
+
+## Multi-coordinator wave 1 deploy
+
+Several coordinators and an admin role (README "Changes in 0.21.0", migration 20, plugin 0.21.0).
+The full runbook, with the backup, the `add-admin` step that must come before the broker restart,
+the adapter restarts, the smoke checks and the rollback, is
+[docs/deploy/2026-12-20-multi-coordinator-wave1.md](../../docs/deploy/2026-12-20-multi-coordinator-wave1.md).
+No unit file, launcher or env var changes; every adapter (`ticket-claude-worker@`, `ticket-codex@`,
+`ticket-gemini@`) restarts once, after the broker.
 
 ## Creative Studio Canvas ticket inputs
 
