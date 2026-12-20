@@ -1399,7 +1399,7 @@ touches stored files, and hidden from Claude worker sessions like the rest of `~
 
 ## Multi-coordinator wave 1 deploy
 
-Several coordinators and an admin role (README "Changes in 0.21.0", migration 20, plugin 0.21.0).
+Several coordinators and an admin role ([CHANGELOG.md](../../CHANGELOG.md) 0.21.0, migration 20, plugin 0.21.0).
 The full runbook, with the backup, the `add-admin` step that must come before the broker restart,
 the adapter restarts, the smoke checks and the rollback, is
 [docs/deploy/2026-12-20-multi-coordinator-wave1.md](../../docs/deploy/2026-12-20-multi-coordinator-wave1.md).

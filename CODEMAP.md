@@ -73,6 +73,7 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 - `deploy/staging/g*-rollback-check.sh` — Schema rollback checks on scratch databases.
 - `tools/tok.py`, `tools/README.md` — Claude session token audit (input by kind, peak context, date windows) and how to run it on a worker VM.
 - `tools/cs-staging.ts` — M0 staging check against a throwaway broker: app token, scripted fake worker uploads two images, `ticket_file` before finish, mime, 404 scoping, auto-ack, no coordinator push.
+- `CHANGELOG.md`, `CHANGELOG.vi.md` — Release notes per plugin/broker version (English and Vietnamese); the READMEs link to them.
 - `docs/` — Gate (`docs/check-changed.md`), token-diet staging proof (`docs/token-diet-proof.md`), CI (`docs/ci.md`), lease and ask-master references, deployment report and design specs; `docs/deploy/` holds per-release deploy runbooks (multi-coordinator wave 1).
 
 ## Tests and gate
