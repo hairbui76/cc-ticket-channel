@@ -58,6 +58,16 @@ worker`.
 - Pick a quiet window: every adapter restarts once (a ticket running at that moment is reported
   failed "worker stopped"), and the master session reconnects its watcher once.
 - Have the owner's password manager open: step 4 prints the admin token once.
+- Check that the broker's Bun has `SQL.listen` (the identity reloads depend on it). Run it **as the
+  broker unit's user** with the `bun` its unit starts (`systemctl cat ticket-broker` shows the path;
+  production: user `ubuntu`, Bun 1.4.5, which has it):
+
+  ```sh
+  bun -e 'import {SQL} from "bun"; const s=new SQL("postgres://x@127.0.0.1:1/x"); console.log(typeof s.listen)'
+  ```
+
+  It must print `function`. Anything else (`undefined`, an error) means that Bun is too old for this
+  release: upgrade it first, or the new broker fails at start.
 
 ## 1. Back up
 
@@ -70,13 +80,34 @@ KEYS=/home/ubuntu/.ticket-channel
 DBURL=$KEYS/database.url
 ```
 
+The `psql`, `pg_dump` and `pg_restore` commands below never take the database URL as an argument:
+an argument shows in `ps` to every user on the host, password included. Define `pgenv` once in that
+shell and run it; it exports libpq's `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE` (and
+`PGSSLMODE`) from `$DBURL`, which only your own user can read (works in bash and zsh):
+
+```sh
+pgenv() {
+  eval "$(DBURL="$DBURL" bun - <<'EOF'
+const url = new URL((await Bun.file(process.env.DBURL!).text()).trim());
+const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+const vars: Record<string, string> = { PGHOST: url.searchParams.get("host") ?? url.hostname.replace(/^\[|\]$/g, ""),
+  PGPORT: url.port || "5432", PGUSER: decodeURIComponent(url.username), PGPASSWORD: decodeURIComponent(url.password),
+  PGDATABASE: decodeURIComponent(url.pathname.slice(1)), PGSSLMODE: url.searchParams.get("sslmode") ?? "" };
+for (const [name, value] of Object.entries(vars)) if (value) console.log(`export ${name}=${quote(value)}`);
+EOF
+)"
+}
+pgenv
+psql -At -c 'SELECT 1'      # prints 1: the variables work
+```
+
 Identity commands below take `serve`'s flags. If `serve` has `--oauth-config`, add
 `--oauth-config <path>` to each of them (production has none); the commands show it as a comment.
 
 ```sh
 sudo /usr/local/bin/ticket-pg-backup          # production: pg_dump -Fc into Drive backups/ticket-channel/
 # generic:
-pg_dump --format=custom --file "tickets-$(date -u +%Y%m%dT%H%M%SZ).dump" "$(cat "$DBURL")"
+pg_dump --format=custom --file "tickets-$(date -u +%Y%m%dT%H%M%SZ).dump"     # connects through pgenv's variables
 tar -C "$KEYS" -czf "ticket-files-$(date -u +%F).tgz" ticket-files
 ```
 
@@ -85,7 +116,8 @@ Check that the dump exists and is not empty before going on.
 ## 2. Stop nothing yet
 
 The old broker, the master session and every adapter keep running through steps 3 and 4.
-Migration 20 is additive: two new tables, three nullable columns and an index. The old broker
+Migration 20 is additive: two new tables (`identities`, `revoked_keys`), four nullable columns
+(`tickets.owner`, `ticket_leases.repo`, `dashboard_sessions.actor` and `.role`) and an index. The old broker
 ignores them. It also empties `dashboard_sessions`, which signs everyone out of the old dashboard.
 
 ## 3. Fetch and check out the release on the broker host
@@ -117,8 +149,8 @@ cd ~/cc-ticket-channel
   paste it into a chat, ticket, tmux pane or log.
 - Check: `bun ts/broker.ts list-identities --keys "$KEYS" --coordinator master --database-url-file "$DBURL"`
   (plus `--oauth-config <path>` if `serve` has it)
-  lists `owner` as admin (and the file actors); `SELECT max(version) FROM schema_migrations`
-  returns 20.
+  lists `owner` as admin (and the file actors); `psql -At -c 'SELECT max(version) FROM schema_migrations'`
+  (after `pgenv`) prints 20.
 - A second admin (a spare, kept offline) is cheap insurance: the last admin cannot be revoked,
   but a lost token would mean another `add-admin` from the VM.
 
@@ -168,7 +200,10 @@ On every VM with adapters (worker1, worker2, and master for `master-codex`), upd
 checkout to the same commit and restart each unit **between tickets**:
 
 ```sh
-cd ~/ctc-runtime && git merge --ff-only <the release commit> && bun install --frozen-lockfile
+cd ~/ctc-runtime
+git fetch <remote> <release-branch>                       # the runtime checkout has not seen the release yet
+git merge --ff-only <the release commit>                  # the commit step 3 deployed (git -C ~/cc-ticket-channel rev-parse HEAD on master)
+bun install --frozen-lockfile
 systemctl --user list-units 'ticket-*@*'                  # the instances to restart
 systemctl --user restart ticket-codex@worker1-codex       # one at a time, each while idle
 journalctl --user -u ticket-codex@worker1-codex -n 20 --no-pager
@@ -221,6 +256,32 @@ The existing flow is the real check: master's next ordinary tickets assign, run,
 before, CI notes for `wip/<ticket-id>` branches reach `master`, and Creative Studio's app tickets
 still run (an app ticket's owner stays empty).
 
+## Resetting a coordinator's pin
+
+A DB coordinator (such as `owner-web`) that reconnects from a new client or session gets
+`<id> is pinned to another session; reset it from the dashboard`. Wave 1's dashboard has no card for
+it (only `master`'s Coordinator card and the Workers cards have **Reset session**; per-coordinator
+cards come in wave 2). Use either of these instead:
+
+- **The reset endpoint, from a signed-in admin dashboard session.** In the browser where the
+  dashboard is open as the admin, open the developer console on the dashboard page and run
+
+  ```js
+  await (await fetch("/api/actors/owner-web/reset-session", { method: "POST", headers: { "X-Ticket-Dashboard": "1" } })).json()
+  ```
+
+  It answers `{ok: true, actor: "owner-web", failed_tickets: []}` (a coordinator runs no tickets). With
+  a dashboard cookie kept by a helper script (step 6), the same request with curl:
+
+  ```sh
+  curl -s -X POST -H 'X-Ticket-Dashboard: 1' -b "$COOKIE_JAR" <public-url>/api/actors/owner-web/reset-session
+  ```
+
+  Without the header the broker answers 403, without an admin session 401. The next session that
+  calls pins.
+- **`rotate <id>`** (see below): it also ends the pin, but it issues a new token, which the client
+  must then be given.
+
 ## Revoking a token
 
 `bun ts/broker.ts revoke <id> --keys "$KEYS" --coordinator master --database-url-file "$DBURL"`
@@ -228,6 +289,22 @@ still run (an app ticket's owner stays empty).
 sockets. `rotate <id>` prints a new token for the same ID (its tickets stay). Neither works on
 `master` (the `--coordinator` actor), and the last admin cannot be revoked. A revoked coordinator's
 tickets keep running; the admin acks, cancels or reassigns them from the dashboard.
+
+**Revoking a worker.** Revoke does not end the worker's tickets, and once it is revoked the
+dashboard's **Stop** and **Reset session** refuse it (it is no live actor any more), while cancel and
+reassign take queued or blocked tickets only. A ticket it was running would stay `running` for good.
+So first:
+
+1. stop assigning to it, and let its running ticket finish, or **Stop** it on its Workers card;
+2. reassign or cancel its queued and blocked tickets (dashboard, Tickets);
+3. then `revoke` it.
+
+If it was revoked with a ticket still running: `rotate <id>` makes it live again (keep or discard the
+printed token), then press **Reset session** on its Workers card (or POST
+`/api/actors/<id>/reset-session` as above). That reports its running tickets failed ("reset") to
+their owners; reassign or cancel its queued ones, then `revoke <id>` again. To keep the worker
+instead, put the rotated token in its token file on the worker VM and restart its unit: it comes
+back online under the same ID.
 
 ## Rollback
 
@@ -240,6 +317,9 @@ Prefer the code rollback; restore the database only if the data itself must go b
    - admin tokens and DB coordinators stop working (they exist only in the database); the master
      token signs in to the dashboard again (the admin's sessions are refused: the old code binds a
      session to the master key);
+   - **a file-token worker revoked under the new code works again**: `PREV` does not know
+     `revoked_keys` and loads every `<keys>/*.token` file. Delete the token file of every worker
+     you revoked (`<keys>/<id>.token`, and stop its unit) before you restart on `PREV`;
    - every coordinator ticket is `master`'s again in effect, results of other coordinators' tickets
      go to master, and leases ignore `repo` (any overlap conflicts);
    - the adapters may stay on the new code (without the broker's `from` they accept chat from
@@ -255,10 +335,11 @@ Prefer the code rollback; restore the database only if the data itself must go b
 
    ```sh
    sudo systemctl stop ticket-broker
-   pg_restore --clean --if-exists -d "$(cat "$DBURL")" <step 1 dump>
-   psql "$(cat "$DBURL")" -c 'DROP TABLE IF EXISTS identities, revoked_keys'
-   psql -At "$(cat "$DBURL")" -c 'SELECT max(version) FROM schema_migrations'   # must print 19
-   tar -C "$KEYS" -xzf ticket-files-<date>.tgz                                   # the matching files
+   pgenv                                                                  # step 1's helper: no URL on the command line
+   pg_restore --clean --if-exists -d "$PGDATABASE" <step 1 dump>          # -d is required: without it pg_restore prints SQL
+   psql -c 'DROP TABLE IF EXISTS identities, revoked_keys'
+   psql -At -c 'SELECT max(version) FROM schema_migrations'               # must print 19
+   tar -C "$KEYS" -xzf ticket-files-<date>.tgz                            # the matching files
    ```
 
    Then start `PREV` (step 1 of the rollback). Restoring into a newly created, empty database

@@ -176,6 +176,48 @@ test("the admin's force passes another owner's lease; without force it is a 409 
   ws.close();
 });
 
+test("an admin session resets a DB coordinator's pin (the runbook's workaround: no dashboard card in wave 1)", async () => {
+  // c3 is pinned to its first session; a second one is refused with the 409 that points at the dashboard.
+  const first = crypto.randomUUID();
+  sessions.c3 = first;
+  expect((await toolAs("c3", "list_tasks", {})).status).toBe(200);
+  sessions.c3 = crypto.randomUUID();
+  const pinned = await toolAs("c3", "list_tasks", {});
+  expect([pinned.status, (await pinned.json()).error]).toEqual([409, "c3 is pinned to another session; reset it from the dashboard"]);
+  // Without the dashboard header the POST is refused; without a session it needs sign-in.
+  const bare = await fetch(base + "/api/actors/c3/reset-session", { method: "POST", headers: { cookie } });
+  expect(bare.status).toBe(403);
+  expect((await fetch(base + "/api/actors/c3/reset-session", { method: "POST", headers: { "x-ticket-dashboard": "1" } })).status)
+    .toBe(401);
+  const reset = await dashboardPost("/api/actors/c3/reset-session");
+  expect([reset.status, await reset.json()]).toEqual([200, { ok: true, actor: "c3", failed_tickets: [] }]);
+  expect((await sql`SELECT count(*)::int n FROM actor_sessions WHERE actor='c3'`)[0].n).toBe(0);
+  // The new session pins now.
+  expect((await toolAs("c3", "list_tasks", {})).status).toBe(200);
+  expect((await sql`SELECT session_id FROM actor_sessions WHERE actor='c3'`)[0].session_id).toBe(sessions.c3);
+});
+
+test("a worker revoked mid-ticket: Reset refuses it; after rotate, Reset fails its running ticket (the runbook's recovery)", async () => {
+  await assignAs("A", { id: "w-stuck", worker: "C", body: "x" });
+  expect((await (await toolAs("C", "claim_task", { id: "w-stuck" })).json()).claimed_now).toBe(true);
+  cli("revoke", "C");
+  await waitFor(async () => (await fetch(base + "/v1/me", { headers: { authorization: "Bearer " + tokens.C } })).status === 401,
+    "the broker to drop C");
+  // Revoked: the ticket stays running; reset (and Stop) refuse a non-live actor; cancel takes queued tickets only.
+  expect((await dashboardPost("/api/actors/C/reset-session")).status).toBe(404);
+  expect((await dashboardPost("/api/workers/C/stop", { ticket_id: "w-stuck" })).status).toBe(404);
+  expect((await dashboardPost("/api/tickets/w-stuck/cancel", { reason: "stuck" })).status).toBe(409);
+  expect((await sql`SELECT status FROM tickets WHERE id='w-stuck'`)[0].status).toBe("running");
+  // rotate makes C live again; its reset reports the running ticket failed.
+  tokens.C = cli("rotate", "C");
+  await waitFor(async () => (await fetch(base + "/v1/me", { headers: { authorization: "Bearer " + tokens.C } })).status === 200,
+    "the broker to load C's rotated key");
+  const reset = await dashboardPost("/api/actors/C/reset-session");
+  expect([reset.status, (await reset.json()).failed_tickets]).toEqual([200, ["w-stuck"]]);
+  expect((await sql`SELECT status FROM tickets WHERE id='w-stuck'`)[0].status).toBe("failed");
+  cli("revoke", "C");
+});
+
 test("a session row is live only while bound to its admin's current key", async () => {
   const stale = "s".repeat(43);
   await sql`INSERT INTO dashboard_sessions(session_digest, key_digest, expires_at, actor, role)
