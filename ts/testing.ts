@@ -5,6 +5,8 @@ import { SQL, type Subprocess } from "bun";
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { type Auth, digest } from "./auth";
+import { connect, migrate } from "./db";
 
 const PREFIX = "tc_test_";
 
@@ -46,6 +48,30 @@ export async function dropTestDatabase(url: string) {
     }, "autovacuum to release the test database", { timeoutMs: 10_000, intervalMs: 200 });
   }
   finally { await admin.close(); }
+}
+
+/** The dashboard's sign-in in tests: an admin identity (as add-admin issues it) with a fixed token. */
+export const TEST_ADMIN = "admin";
+export const TEST_ADMIN_TOKEN = "test-admin-token-".padEnd(48, "0");
+
+/**
+ * Issue the test admin in the database (migrated first), as add-admin does. Call it before
+ * startBroker: serve loads the identities when it starts. Idempotent.
+ */
+export async function provisionAdmin(databaseUrl: string, token = TEST_ADMIN_TOKEN, id = TEST_ADMIN): Promise<string> {
+  const sql = connect(databaseUrl, 1);
+  try {
+    await migrate(sql);
+    await sql`INSERT INTO identities(id, role, key_digest, created_by) VALUES (${id}, 'admin', ${digest(token)}, 'test')
+      ON CONFLICT DO NOTHING`;
+  } finally { await sql.close(); }
+  return token;
+}
+
+/** The test admin in process: Auth as serve loads it from the identities table (no row needed). */
+export function addAdmin(auth: Auth, token = TEST_ADMIN_TOKEN, id = TEST_ADMIN): string {
+  auth.applyIdentities([{ id, role: "admin", label: null, key_digest: digest(token), revoked_at: null }], new Set());
+  return token;
 }
 
 /** Wait for an observable fixture or application state, with a diagnostic on timeout. */

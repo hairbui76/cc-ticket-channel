@@ -12,7 +12,7 @@ import { Auth, SignInLimiter, provision } from "./auth";
 import { Broker } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, migrate } from "./db";
-import { createTestDatabase, dropTestDatabase, waitFor } from "./testing";
+import { addAdmin, createTestDatabase, dropTestDatabase, waitFor } from "./testing";
 
 const root = join(import.meta.dir, "..");
 const read = (file: string) => readFileSync(join(root, "dashboard", file), "utf8");
@@ -798,7 +798,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("the broker: GET /api/questions 
     broker = new Broker(sql, auth);
     dashboard = new Dashboard(broker, new SignInLimiter(), false);
     broker.subscribe((kind: string, data: any) => streamed.push([kind, data?.kind]));
-    const token = readFileSync(join(keys, "A.token"), "utf8").trim();
+    // The dashboard signs in with an admin token (an admin identity, as serve loads it).
+    const token = addAdmin(auth);
     const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token }),
       headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
     cookie = (await dashboard.handle(request, new URL(request.url), fakeServer))!.headers.get("set-cookie")!.split(";")[0];

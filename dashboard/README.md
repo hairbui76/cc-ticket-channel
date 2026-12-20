@@ -14,8 +14,10 @@ uses is specified in `docs/superpowers/specs/2026-12-04-postgres-chat-dashboard-
   Light is the default. The choice is kept in `localStorage` as `tc-theme`.
 - The dashboard reads the coordinator's actor ID and label from `/api/info` before sign-in and
   `/api/me` after sign-in. It displays the label and uses the actor ID in requests.
-- Only the coordinator token signs in. The page exchanges it for the `tc_session` cookie with
-  `POST /api/session`. Every non-GET call sends `X-Ticket-Dashboard: 1`.
+- Only an admin token (`bun run broker add-admin ID`) signs in. The page exchanges it for the
+  `tc_session` cookie with `POST /api/session`; rotating or revoking that admin ends the session.
+  The dashboard's writes act as the admin, on every coordinator's tickets. `/api/me` adds `admin`,
+  the signed-in admin's ID. Every non-GET call sends `X-Ticket-Dashboard: 1`.
 - The tabs show the live connection and the latest update time. Under **Overview → Accounts**,
   **Refresh** requests fresh usage reports. Use its menu to choose a refresh interval. The interval
   is off by default and pauses while the browser tab is hidden.

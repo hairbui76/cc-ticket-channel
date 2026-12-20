@@ -83,7 +83,7 @@ beforeAll(async () => {
   await migrate(sql);
   await issueIdentity(sql, auth, "c2", "coordinator", "Coord Two", "test");
   await issueIdentity(sql, auth, "c3", "coordinator", null, "test");
-  await issueIdentity(sql, auth, "adm", "admin", null, "test");
+  await issueIdentity(sql, auth, "adm", "admin", "Root", "test");
   const { rows, revoked } = await loadIdentities(sql);
   auth.applyIdentities(rows, revoked);
   broker = new Broker(sql, auth);
@@ -157,6 +157,9 @@ test("answer_question by someone other than the owner notes the owner's thread; 
   const [{ id: byAdmin }] = await sql`SELECT id::int FROM ticket_questions WHERE ticket_id='c-2'`;
   await toolAs("adm", "answer_question", { question_id: byAdmin, body: "src/a.ts" });
   expect(await notes("c-2")).toEqual([{ peer: "c2", sender: "operator" }]);
+  // The note names the admin by its label ("Operator" is the dashboard's answer, by "operator").
+  expect((await sql`SELECT body FROM messages WHERE kind='note' AND ticket_id='c-2'`)[0].body)
+    .toBe(`Root answered B's question ${byAdmin} on c-2: src/a.ts`);
   const [{ id: byOwner }] = await sql`SELECT id::int FROM ticket_questions WHERE ticket_id='c-3'`;
   await toolAs("c2", "answer_question", { question_id: byOwner, body: "ok" });
   expect(await notes("c-3")).toEqual([]);

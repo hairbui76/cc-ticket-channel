@@ -19,7 +19,7 @@ import { provision } from "./auth";
 import { agentSession } from "./core";
 import { connect } from "./db";
 import { workerCapabilities, agentProfile } from "./gemini-worker";
-import { createTestDatabase, dropTestDatabase, root, startBroker, waitFor } from "./testing";
+import { createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN_TOKEN, waitFor } from "./testing";
 
 type Json = Record<string, any>;
 type Kind = "claude" | "codex" | "agy";
@@ -84,10 +84,12 @@ beforeAll(async () => {
   provision(keys, workers, false);
   for (const actor of ["A", ...workers]) tokens[actor] = readFileSync(join(keys, actor + ".token"), "utf8").trim();
   dbUrl = await createTestDatabase("g15e2e");
+  // The dashboard signs in with an admin token: serve loads the admin identity at start.
+  await provisionAdmin(dbUrl);
   broker = await startBroker(keys, dbUrl, dir);
   base = broker.base;
   const r = await fetch(base + "/api/session", { method: "POST",
-    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.A }) });
+    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
   expect(r.status).toBe(200);
   cookie = r.headers.get("set-cookie")!.split(";")[0];
 }, 60_000);

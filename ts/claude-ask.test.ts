@@ -11,7 +11,7 @@ import WebSocket from "ws";
 import { timeoutText } from "./ask-bridge";
 import { connect } from "./db";
 import { MASTER_UNAVAILABLE } from "./questions";
-import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
+import { createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN_TOKEN } from "./testing";
 
 type Json = Record<string, any>;
 const dir = mkdtempSync(join(tmpdir(), "ticket-claude-ask-"));
@@ -31,10 +31,12 @@ beforeAll(async () => {
   expect(init.exitCode).toBe(0);
   tokens = Object.fromEntries(["A", "CQ"].map(actor => [actor, readFileSync(join(keys, actor + ".token"), "utf8").trim()]));
   dbUrl = await createTestDatabase("claude_ask");
+  // The dashboard signs in with an admin token: serve loads the admin identity at start.
+  await provisionAdmin(dbUrl);
   broker = await startBroker(keys, dbUrl, dir);
   sql = connect(dbUrl, 1);
   const response = await fetch(broker.base + "/api/session", { method: "POST",
-    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.A }) });
+    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
   expect(response.status).toBe(200);
   cookie = response.headers.get("set-cookie")!.split(";")[0];
 }, 60_000);

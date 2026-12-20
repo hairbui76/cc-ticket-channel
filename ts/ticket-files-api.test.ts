@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { Auth, provision } from "./auth";
 import { Broker } from "./core";
 import { connect, type Sql } from "./db";
-import { createTestDatabase, dropTestDatabase, startBroker } from "./testing";
+import { createTestDatabase, dropTestDatabase, provisionAdmin, startBroker, TEST_ADMIN_TOKEN } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-files-api-"));
 const keys = join(dir, "keys");
@@ -50,8 +50,10 @@ beforeAll(async () => {
   provision(keys, ["B"], false);
   url = await createTestDatabase("files-api");
   sql = connect(url);
+  // The dashboard signs in with an admin token: serve loads the admin identity at start.
+  await provisionAdmin(url);
   server = await startBroker(keys, url, dir);
-  const token = readFileSync(join(keys, "A.token"), "utf8").trim();
+  const token = TEST_ADMIN_TOKEN;
   const response = await api("/api/session", JSON.stringify({ token }), "");
   expect(response.status).toBe(200);
   cookie = response.headers.get("set-cookie")!.split(";")[0];

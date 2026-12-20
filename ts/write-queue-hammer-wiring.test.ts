@@ -13,7 +13,7 @@ import { Dashboard } from "./dashboard";
 import { connect, migrate, type Sql } from "./db";
 import { OAuthServer, PublicWriteGate } from "./oauth";
 import { TelegramService } from "./telegram";
-import { createTestDatabase, dropTestDatabase, startBroker, waitFor } from "./testing";
+import { addAdmin, createTestDatabase, dropTestDatabase, provisionAdmin, startBroker, waitFor } from "./testing";
 import { WriteQueue, WriteQueueFull, type WriteQueueStats } from "./write-queue";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-wq-wire-"));
@@ -23,11 +23,14 @@ let dbUrl = "";
 let sql: Sql;
 let auth: Auth;
 let tokenA = "";
+/** The dashboard signs in with an admin token (an admin identity, as serve loads it). */
+let adminToken = "";
 
 beforeAll(async () => {
   provision(keys, [...WORKERS], false);
   tokenA = readFileSync(join(keys, "A.token"), "utf8").trim();
   auth = new Auth(keys);
+  adminToken = addAdmin(auth);
   dbUrl = await createTestDatabase("wqwire");
   sql = connect(dbUrl, 10);
   await migrate(sql);
@@ -127,7 +130,7 @@ describe("afterCommit delivery", () => {
 
 describe("shutdown and stats", () => {
   async function signIn(dashboard: Dashboard) {
-    const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token: tokenA }),
+    const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token: adminToken }),
       headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
     const response = (await dashboard.handle(request, new URL(request.url), fakeServer))!;
     expect(response.status).toBe(200);
@@ -323,7 +326,7 @@ describe("wiring review round 1", () => {
     const held = new Promise<void>(resolve => { release = resolve; });
     const busy = range(8).map(() => gate.run("register", undefined, () => held));
     const signIn = () => {
-      const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token: tokenA }),
+      const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token: adminToken }),
         headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
       return dashboard.handle(request, new URL(request.url), fakeServer).then(r => r!.status);
     };
@@ -605,10 +608,11 @@ describe("wiring review round 2", () => {
     const botToken = `${100000 + Math.floor(Math.random() * 1e6)}:AA${crypto.randomUUID().replaceAll("-", "")}`;
     fake.addBot(botToken, 777101, "ShutdownTestBot");
     const db = await createTestDatabase("wqtg");
+    await provisionAdmin(db, adminToken);
     const broker = await startBroker(keys, db, dir, [], { TICKET_TELEGRAM_API: fake.base });
     try {
       const signIn = await fetch(`${broker.base}/api/session`, { method: "POST",
-        headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokenA }) });
+        headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: adminToken }) });
       const cookie = signIn.headers.get("set-cookie")!.split(";")[0];
       const api = async (method: string, path: string, body?: unknown) => {
         const r = await fetch(broker.base + path, { method, headers: { cookie, "x-ticket-dashboard": "1", "content-type": "application/json" },

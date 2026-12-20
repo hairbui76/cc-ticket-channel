@@ -346,9 +346,12 @@ describe("static UI", () => {
     for (const use of ['$("actor").textContent = name(me.actor)', "name(conversation.peer)", "`${name(peer)} (coordinator)`",
       'h("span", { class: "worker-name", text: name(id) })', 'h("td", { text: name(event.actor), title: name(event.actor) })', "by ${name(event.actor)}", "Note to ${name(state.me.actor)}",
       "name(message.sender)", "text: name(a)", "${name(state.me.actor)} also gets a note", "Talk to coordinator ${name(state.me.actor)}",
-      "coordinator ${state.me.label}", "setCoordinator(info?.coordinator)"]) {
+      "setCoordinator(info?.coordinator)"]) {
       expect(app.includes(use) ? use : `missing: ${use}`).toBe(use);
     }
+    // The sign-in names no coordinator: only an admin token signs in.
+    expect(app).toContain('"Sign in with an admin token (from "');
+    expect(app).toContain('"That token was not accepted. Only an admin token can sign in."');
     // No user-facing text names "A" literally any more.
     expect(app).not.toMatch(/"[^"]*\bA (also|got|gets)\b[^"]*"|coordinator A\b|A token|\(A\) token|"A \(coordinator\)"/);
   });

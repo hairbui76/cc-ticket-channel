@@ -1,6 +1,8 @@
 // Dashboard HTTP API (same origin, JSON), its SSE stream and the static UI at /dashboard/.
-// Only the holder of the coordinator's token (A.token by default) signs in. Sessions are cookie
-// based, stored as digests and bound to the coordinator's key digest, so rotating it ends them.
+// Only an admin identity's token signs in (add-admin; wave 1 of the multi-coordinator design).
+// Sessions are cookie based, stored as digests with the admin's ID and bound to its key digest, so
+// rotating or revoking the admin ends them. The dashboard's writes act as that admin (audited as
+// "operator"): the admin acts on every owner's ticket.
 import type { Server } from "bun";
 import { randomBytes } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
@@ -36,6 +38,8 @@ const ticketPath = /^\/api\/tickets\/([^/]+)$/;
 const ticketFilesPath = /^\/api\/tickets\/([^/]+)\/files(?:\/([0-9]+))?$/;
 const ticketCancelPath = /^\/api\/tickets\/([^/]+)\/cancel$/;
 type StreamViewer = { sessionDigest: string } | { creator: string };
+/** A live dashboard session: its digest, the signed-in admin, and a Set-Cookie value when extended. */
+type Session = { digest: string; actor: string; role: "admin"; setCookie?: string };
 
 type Query = { where: string[]; params: unknown[]; p: (value: unknown) => string };
 function query(): Query {
@@ -227,55 +231,67 @@ export class Dashboard {
   }
 
   /** Validate the session cookie, extend it on use, and return a Set-Cookie value when extended. */
-  private async session(request: Request): Promise<{ digest: string; setCookie?: string } | undefined> {
+  private async session(request: Request): Promise<Session | undefined> {
     const value = cookieValue(request, COOKIE);
     if (!value || !/^[A-Za-z0-9_-]{43}$/.test(value)) return;
     const sessionDigest = digest(value);
     const row = await this.liveSession(sessionDigest);
     if (!row) return;
-    const expires = (row.expires_at as Date).getTime();
-    if (expires - Date.now() > SESSION_TTL - EXTEND_AFTER) return { digest: sessionDigest };
+    const live = { digest: sessionDigest, actor: row.actor, role: row.role };
+    const expires = row.expires_at.getTime();
+    if (expires - Date.now() > SESSION_TTL - EXTEND_AFTER) return live;
     // A write-queue job, best effort: a busy or closing queue (503) must not fail the request; the
     // session is still valid and the next request extends it.
     const extended = await this.broker.queue.run("dashboard_session_extend", "operator",
       tx => tx`UPDATE dashboard_sessions SET expires_at=${new Date(Date.now() + SESSION_TTL)} WHERE session_digest=${sessionDigest}`)
       .then(() => true, () => false);
-    if (!extended) return { digest: sessionDigest };
-    return { digest: sessionDigest, setCookie: this.cookie(value, SESSION_TTL / 1000) };
+    if (!extended) return live;
+    return { ...live, setCookie: this.cookie(value, SESSION_TTL / 1000) };
   }
 
-  /** The session row while it is unexpired and bound to the coordinator's current key (rotating it ends it). */
-  private async liveSession(sessionDigest: string): Promise<{ expires_at: Date } | undefined> {
-    const [row] = await this.sql`SELECT key_digest, expires_at FROM dashboard_sessions
+  /**
+   * The session's admin while the row is unexpired and bound to that admin's current key (rotate
+   * and revoke end it). Wave 1 has admin sessions only: any other row is not live.
+   */
+  private async liveSession(sessionDigest: string): Promise<{ actor: string; role: "admin"; expires_at: Date } | undefined> {
+    const [row] = await this.sql`SELECT actor, role, key_digest, expires_at FROM dashboard_sessions
       WHERE session_digest=${sessionDigest} AND expires_at > now()`;
-    const current = this.broker.auth.keyDigestOf(this.broker.auth.defaultCoordinator);
-    if (!row || !current || row.key_digest !== current) return;
-    return row;
+    if (!row || row.role !== "admin" || typeof row.actor !== "string") return;
+    const current = this.broker.auth.roleOf(row.actor) === "admin" ? this.broker.auth.adminKeyDigestOf(row.actor) : undefined;
+    if (!current || row.key_digest !== current) return;
+    return { actor: row.actor, role: "admin", expires_at: row.expires_at as Date };
   }
 
   private async signIn(request: Request, ip: string | undefined): Promise<Response> {
     if (this.limiter.locked()) throw new RequestError(429, "Too many failed attempts. Wait a few minutes and try again.");
     const body = await this.json(request);
     const token = typeof body.token === "string" ? body.token.trim() : "";
-    const key = token.length >= 32 && token.length <= 512 ? this.broker.auth.staticKey(token) : undefined;
-    if (!key || key.actor !== this.broker.auth.defaultCoordinator) {
+    // Admin identities only (wave 1): a coordinator's, worker's, ci or app token is refused.
+    const key = token.length >= 32 && token.length <= 512 ? this.broker.auth.adminKey(token) : undefined;
+    if (!key) {
       this.limiter.fail();
       throw new RequestError(401, "That token was not accepted");
     }
     const value = randomBytes(32).toString("base64url");
     // A public write: bounded by the gate before it may queue (ts/oauth.ts, PublicWriteGate).
     await this.gate.run("sign_in", ip, () => this.broker.queue.run("dashboard_sign_in", "operator", async tx => {
-      await tx`INSERT INTO dashboard_sessions(session_digest,key_digest,expires_at)
-        VALUES (${digest(value)},${key.keyDigest},${new Date(Date.now() + SESSION_TTL)})`;
+      await tx`INSERT INTO dashboard_sessions(session_digest,key_digest,expires_at,actor,role)
+        VALUES (${digest(value)},${key.keyDigest},${new Date(Date.now() + SESSION_TTL)},${key.actor},'admin')`;
       await tx`DELETE FROM dashboard_sessions WHERE expires_at <= now()`;
     }));
-    return Response.json(this.me(), { headers: { "set-cookie": this.cookie(value, SESSION_TTL / 1000), "cache-control": "no-store" } });
+    return Response.json(this.me(key.actor), { headers: { "set-cookie": this.cookie(value, SESSION_TTL / 1000), "cache-control": "no-store" } });
   }
 
   /** Display name for the coordinator in the UI; the API keeps its actor ID in every other field. */
   private get label() { return this.configuredLabel ?? this.broker.auth.defaultCoordinator; }
 
-  private me() { return { actor: this.broker.auth.defaultCoordinator, label: this.label }; }
+  /**
+   * The Coordinator card's actor and label (still the default coordinator in wave 1), plus the
+   * signed-in admin when there is a session (not on the public /api/info).
+   */
+  private me(admin?: string) {
+    return { actor: this.broker.auth.defaultCoordinator, label: this.label, ...(admin === undefined ? {} : { admin }) };
+  }
 
   private async json(request: Request): Promise<Record<string, unknown>> {
     let body: unknown;
@@ -428,7 +444,7 @@ export class Dashboard {
     const session = await this.session(request);
     if (!session) throw new RequestError(401, "Sign in first");
     if (path === "/api/stream" && method === "GET") return this.stream(request, server, { sessionDigest: session.digest });
-    const result = await this.route(method, path, url.searchParams, request);
+    const result = await this.route(method, path, url.searchParams, request, session);
     if (result instanceof Response) {
       if (session.setCookie) result.headers.set("set-cookie", session.setCookie);
       return result;
@@ -438,9 +454,11 @@ export class Dashboard {
     return Response.json(result, { headers });
   }
 
-  private async route(method: string, path: string, params: URLSearchParams, request: Request): Promise<unknown> {
+  private async route(method: string, path: string, params: URLSearchParams, request: Request, session: Session): Promise<unknown> {
     const get = method === "GET", post = method === "POST";
-    if (path === "/api/me" && get) return this.me();
+    // Every ticket write acts as the signed-in admin (no owner predicate), audited as "operator".
+    const admin = session.actor;
+    if (path === "/api/me" && get) return this.me(admin);
     if (path === "/api/overview" && get) return this.overview();
     // The write queue's full stats (labels, the running job's caller): signed in only.
     if (path === "/api/write-queue" && get) return this.broker.queue.stats();
@@ -451,9 +469,11 @@ export class Dashboard {
     if (path === "/api/files" && post) return this.stageFile(request, params);
     if (path === "/api/tickets" && post) {
       const body = await this.json(request);
-      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.defaultCoordinator, "assign_task",
+      return this.broker.transaction(ctx => this.broker.operate(ctx, admin, "assign_task",
         { id: body.id, worker: body.worker, body: body.body, ...(body.force === undefined ? {} : { force: body.force }),
           ...(body.paths === undefined ? {} : { paths: body.paths }),
+          // The ticket's owner, a coordinator ID (assign_task: default the --coordinator one; a retry keeps the stored one).
+          ...(body.owner === undefined ? {} : { owner: body.owner }),
           // Goal 15: the earlier ticket this one continues, checked by assign_task (400 malformed, self or unknown; 409 not finished).
           ...(body.continue_of === undefined ? {} : { continue_of: body.continue_of }),
           // Model tiers: optional tier ('S'|'M'|'L'), model and effort, as assign_task takes them;
@@ -469,22 +489,22 @@ export class Dashboard {
     m = /^\/api\/tickets\/([^/]+)\/ack$/.exec(path);
     if (m && post) {
       const id = segment(m[1]);
-      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.defaultCoordinator, "ack_result", { id }, "operator"),
+      return this.broker.transaction(ctx => this.broker.operate(ctx, admin, "ack_result", { id }, "operator"),
         "ack_result", "operator");
     }
     // The operator frees a ticket's file lease, through the same path as the coordinator's release_lease.
     m = /^\/api\/tickets\/([^/]+)\/release-lease$/.exec(path);
     if (m && post) {
       const id = segment(m[1]);
-      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.defaultCoordinator, "release_lease", { id }, "operator"),
+      return this.broker.transaction(ctx => this.broker.operate(ctx, admin, "release_lease", { id }, "operator"),
         "release_lease", "operator");
     }
-    // The operator reassigns or cancels a queued ticket, through the coordinator's reassign_task and cancel_task.
+    // The operator reassigns or cancels a queued ticket, through reassign_task and cancel_task as the admin.
     m = /^\/api\/tickets\/([^/]+)\/reassign$/.exec(path);
     if (m && post) {
       const id = segment(m[1]);
       const body = await this.json(request);
-      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.defaultCoordinator, "reassign_task",
+      return this.broker.transaction(ctx => this.broker.operate(ctx, admin, "reassign_task",
         { id, worker: body.worker, ...(body.force === undefined ? {} : { force: body.force }) }, "operator"),
         "reassign_task", "operator");
     }
@@ -492,18 +512,18 @@ export class Dashboard {
     if (m && post) {
       const id = segment(m[1]);
       const body = await this.json(request);
-      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.defaultCoordinator, "cancel_task",
+      return this.broker.transaction(ctx => this.broker.operate(ctx, admin, "cancel_task",
         { id, reason: body.reason }, "operator"),
         "cancel_task", "operator");
     }
-    // ask_master: the operator answers a worker's open question, through the coordinator's
-    // answer_question with by "operator" (which leaves a note for the coordinator). {body} only.
+    // ask_master: the operator answers a worker's open question, through answer_question as the
+    // admin with by "operator" (which leaves a note for the ticket's owner). {body} only.
     if (path === "/api/questions" && get) return this.questions(params);
     m = /^\/api\/questions\/(\d{1,15})\/answer$/.exec(path);
     if (m && post) {
       const id = Number(m[1]);
       const body = await this.json(request);
-      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.defaultCoordinator, "answer_question",
+      return this.broker.transaction(ctx => this.broker.operate(ctx, admin, "answer_question",
         { question_id: id, body: body.body }, "operator"),
         "answer_question", "operator");
     }
@@ -837,7 +857,7 @@ export class Dashboard {
   // ---------- Server-Sent Events ----------
 
   /**
-   * The stream ends when the session is signed out, expires or loses the coordinator's key (checked on every
+   * The stream ends when the session is signed out, expires or loses its admin's key (checked on every
    * ping), and is dropped when the consumer leaves too many chunks unread.
    */
   private stream(request: Request, server: Server<unknown>, viewer: StreamViewer): Response {

@@ -3,7 +3,7 @@
 // set_worker_model and the sandbox_off notice. In process (Broker and Dashboard) on a throwaway
 // PostgreSQL database.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth, SignInLimiter, digest, provision } from "./auth";
@@ -94,13 +94,14 @@ beforeAll(async () => {
   provision(keys, ["B", "C", "G", "H", "D", "E", "F"], false);
   auth = new Auth(keys);
   // An admin identity (set_worker_model is admin only), as serve loads it from the identities table.
-  auth.applyIdentities([{ id: ADMIN, role: "admin", label: null, key_digest: digest("g12-admin-".repeat(4)), revoked_at: null }], new Set());
+  // The dashboard signs in with its token too.
+  const token = "g12-admin-".repeat(4);
+  auth.applyIdentities([{ id: ADMIN, role: "admin", label: null, key_digest: digest(token), revoked_at: null }], new Set());
   dbUrl = await createTestDatabase("g12tiers");
   sql = connect(dbUrl, 10);
   await migrate(sql);
   broker = new Broker(sql, auth);
   dashboard = new Dashboard(broker, new SignInLimiter(), false);
-  const token = readFileSync(join(keys, "A.token"), "utf8").trim();
   const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token }),
     headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
   const response = (await dashboard.handle(request, new URL(request.url), fakeServer))!;
@@ -643,7 +644,8 @@ describe("set_worker_model", () => {
       [{ worker: "C", model: "sol-latest", effort: "xhigh" }, "not allowed for a codex worker", 400],
       [{ worker: "C", model: "gpt-5.5-sol", effort: "high" }, "not allowed", 400],
       [{ worker: "C", model: "claude-opus-5-5", effort: "medium" }, "not allowed", 400],
-      [{ worker: "A", model: "claude-opus-5-5", effort: "medium" }, "cannot change the coordinator's own model", 400],
+      [{ worker: "A", model: "claude-opus-5-5", effort: "medium" }, "cannot change a coordinator's model", 400],
+      [{ worker: ADMIN, model: "claude-opus-5-5", effort: "medium" }, "Unknown worker ID", 400],
       [{ worker: "G", model: "claude-opus-5-5", effort: "medium" }, "not allowed for an agy worker", 400],
       [{ worker: "D", model: "claude-opus-5-5", effort: "medium" }, "D has no session", 409],
       [{ worker: "Z", model: "claude-opus-5-5", effort: "medium" }, "Unknown worker ID", 400],
@@ -663,8 +665,9 @@ describe("set_worker_model", () => {
     // Allowed: exactly like the operator's change, by the admin.
     sockets.B.sent.length = 0;
     sockets.B.data.capabilities = new Set(["model-config"]);
+    // The admin is the setter, in the answer and on the Worker's model_config.
     expect(await set({ worker: "B", model: "claude-sonnet-5-5", effort: "medium" }))
-      .toMatchObject({ worker: "B", model: "claude-sonnet-5-5", effort: "medium" });
+      .toEqual({ worker: "B", model: "claude-sonnet-5-5", effort: "medium", set_by: ADMIN });
     const event = await lastSet();
     expect({ actor: event.actor, data: event.data })
       .toEqual({ actor: ADMIN, data: { actor: "B", model: "claude-sonnet-5-5", effort: "medium", by: ADMIN } });
@@ -673,7 +676,7 @@ describe("set_worker_model", () => {
     expect(sockets.B.sent.find(e => e.kind === "model_config")).toMatchObject({ model: "claude-sonnet-5-5", effort: "medium" });
     const overview = (await api("GET", "/api/overview")).body;
     expect(overview.workers.find((w: any) => w.id === "B").model_config)
-      .toMatchObject({ desired: { model: "claude-sonnet-5-5", effort: "medium" }, status: "pending" });
+      .toMatchObject({ desired: { model: "claude-sonnet-5-5", effort: "medium" }, status: "pending", set_by: ADMIN });
     // Codex: the alias becomes the newest sol model it reports.
     expect(await set({ worker: "C", model: "sol-latest", effort: "high" }))
       .toMatchObject({ worker: "C", model: "gpt-5.5-sol", effort: "high" });

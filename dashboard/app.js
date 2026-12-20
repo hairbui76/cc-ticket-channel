@@ -346,10 +346,8 @@ function showSignin() {
   leaveNotificationSettings();
   closeStream();
   $("app").hidden = true;
-  const { actor, label } = state.me;
   document.querySelector("#signin-form p.muted").replaceChildren(
-    ...(actor ? ["Sign in with the token of coordinator ", h("strong", { class: "coordinator-name", text: label }),
-      " (", h("code", { text: `${actor}.token` }), ")."] : ["Sign in with the coordinator token."]),
+    "Sign in with an admin token (from ", h("code", { text: "add-admin" }), ").",
     " It is sent once and never stored in the browser.");
   $("signin").hidden = false;
   $("signin-token").focus();
@@ -361,7 +359,7 @@ $("signin-form").addEventListener("submit", async event => {
   const token = input.value.trim();
   const error = $("signin-error");
   if (!token) {
-    error.textContent = state.me.label ? `Paste the token of coordinator ${state.me.label}.` : "Paste the coordinator token.";
+    error.textContent = "Paste an admin token.";
     input.focus();
     return;
   }
@@ -373,7 +371,7 @@ $("signin-form").addEventListener("submit", async event => {
     input.value = "";
     await startApp(await api("/api/me"));
   } catch (caught) {
-    error.textContent = caught.status === 401 ? "That token was not accepted. Only the coordinator token can sign in."
+    error.textContent = caught.status === 401 ? "That token was not accepted. Only an admin token can sign in."
       : caught.status === 429 ? "Too many attempts. Wait a minute and try again." : caught.message;
     input.select();
   } finally {

@@ -2,7 +2,7 @@
 // same checks (400 malformed, self or unknown; 409 not finished; another worker allowed). In process
 // (Broker and Dashboard) on a throwaway PostgreSQL database.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth, SignInLimiter, provision } from "./auth";
@@ -10,7 +10,7 @@ import { Broker } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, migrate, type Sql } from "./db";
 import { TICKET_MODEL } from "./ticket-model";
-import { createTestDatabase, dropTestDatabase } from "./testing";
+import { addAdmin, createTestDatabase, dropTestDatabase } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-dash-cont-"));
 const keys = join(dir, "keys");
@@ -48,7 +48,8 @@ beforeAll(async () => {
   await migrate(sql);
   broker = new Broker(sql, auth);
   dashboard = new Dashboard(broker, new SignInLimiter(), false);
-  const token = readFileSync(join(keys, "A.token"), "utf8").trim();
+  // The dashboard signs in with an admin token (an admin identity, as serve loads it).
+  const token = addAdmin(broker.auth);
   const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token }),
     headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
   cookie = (await dashboard.handle(request, new URL(request.url), fakeServer))!.headers.get("set-cookie")!.split(";")[0];

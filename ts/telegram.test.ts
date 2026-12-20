@@ -11,7 +11,7 @@ import {
 } from "./telegram";
 import { DEFAULT_NOTIFY_SETTINGS, EVENT_SEVERITIES, normalizeNotifySettings } from "./notify";
 import { FakeTelegram, reply } from "./testing/fake-telegram";
-import { brokerEnv, createTestDatabase, dropTestDatabase, freePort, root, spawnListening } from "./testing";
+import { brokerEnv, createTestDatabase, dropTestDatabase, freePort, provisionAdmin, root, spawnListening, TEST_ADMIN_TOKEN } from "./testing";
 
 const token = () => `${100000 + Math.floor(Math.random() * 1e6)}:AA${randomBytes(24).toString("base64url")}`;
 const TOKEN = token();
@@ -625,6 +625,8 @@ describe("/api/notifications routes", () => {
     expect(Bun.spawnSync(["bun", "ts/broker.ts", "init", "--keys", keys, "--worker", "B"], { cwd: root }).exitCode).toBe(0);
     const urlFile = join(dir, "database-url");
     writeFileSync(urlFile, dbUrl + "\n", { mode: 0o600 });
+    // The dashboard signs in with an admin token: serve loads the admin identity at start.
+    await provisionAdmin(dbUrl);
     // --public-url needs the port before the spawn: freePort(), retried when taken in the gap.
     const server = await spawnListening(port => Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", keys,
       "--database-url-file", urlFile, "--port", String(port), "--public-url", `http://127.0.0.1:${port}`],
@@ -632,7 +634,7 @@ describe("/api/notifications routes", () => {
     ({ base, child } = server);
     output = server.output;
     const r = await fetch(base + "/api/session", { method: "POST", headers: { "content-type": "application/json", "x-ticket-dashboard": "1" },
-      body: JSON.stringify({ token: readFileSync(join(keys, "A.token"), "utf-8").trim() }) });
+      body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
     cookie = r.headers.get("set-cookie")!.split(";")[0];
   });
   afterAll(async () => { child?.kill(); await child?.exited; });
@@ -757,6 +759,7 @@ describe("notifications end to end", () => {
     e2eDb = await createTestDatabase("notify_e2e");
     const urlFile = join(e2eDir, "database-url");
     writeFileSync(urlFile, e2eDb + "\n", { mode: 0o600 });
+    await provisionAdmin(e2eDb);
     // --public-url needs the port before the spawn: freePort(), retried when taken in the gap.
     const server = await spawnListening(port => Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", e2eKeys,
       "--database-url-file", urlFile, "--port", String(port), "--public-url", `http://127.0.0.1:${port}`],
@@ -765,7 +768,7 @@ describe("notifications end to end", () => {
     ({ base, child } = server);
     output = server.output;
     const r = await fetch(base + "/api/session", { method: "POST", headers: { "content-type": "application/json", "x-ticket-dashboard": "1" },
-      body: JSON.stringify({ token: tokens.A }) });
+      body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
     cookie = r.headers.get("set-cookie")!.split(";")[0];
   });
   afterAll(async () => {

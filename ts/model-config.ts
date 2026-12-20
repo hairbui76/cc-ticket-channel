@@ -38,8 +38,11 @@ export type ModelConfigStatus = "in_sync" | "pending" | "restart" | "unsupported
 /** What list_workers and the dashboard's Worker carry. */
 export type ModelConfigSummary = {
   desired: ModelChoice | null; current: ModelChoice | null; status: ModelConfigStatus; subagents: SubagentConfig[];
-  /** Who made the last model_config_set for this actor: the coordinator ('master'), the operator, or nobody yet. */
-  set_by: "master" | "operator" | null;
+  /**
+   * Who made the last model_config_set for this actor: 'master' (the --coordinator actor, before
+   * set_worker_model became admin only), 'operator' (the dashboard), an admin's ID, or nobody yet.
+   */
+  set_by: string | null;
   /** The last report's sandbox fields (null when it sent none). */
   sandbox: "on" | "off" | null; sandbox_by: "flag" | "env" | null;
 };

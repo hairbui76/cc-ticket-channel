@@ -4,7 +4,7 @@
 // part of the idempotent retry match), and rows from before the migration reading NULL. In process
 // (Broker and Dashboard) on a throwaway PostgreSQL database.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth, SignInLimiter, provision } from "./auth";
@@ -12,7 +12,7 @@ import { Broker } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, migrate, migrations, type Sql } from "./db";
 import { backfillOwner } from "./identities";
-import { createTestDatabase, dropTestDatabase } from "./testing";
+import { addAdmin, createTestDatabase, dropTestDatabase } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-g28-"));
 const keys = join(dir, "keys");
@@ -56,7 +56,8 @@ beforeAll(async () => {
   await backfillOwner(sql, "A");
   broker = new Broker(sql, new Auth(keys));
   dashboard = new Dashboard(broker, new SignInLimiter(), false);
-  const token = readFileSync(join(keys, "A.token"), "utf8").trim();
+  // The dashboard signs in with an admin token (an admin identity, as serve loads it).
+  const token = addAdmin(broker.auth);
   const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token }),
     headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
   cookie = (await dashboard.handle(request, new URL(request.url), fakeServer))!.headers.get("set-cookie")!.split(";")[0];

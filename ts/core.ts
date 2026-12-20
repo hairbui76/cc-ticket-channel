@@ -203,8 +203,8 @@ type ModelConfigEvent = { kind: "model_config"; model: string | null; effort: st
 type ModelConfigs = {
   desired: Map<string, DesiredConfig & { request_id: string }>;
   reports: Map<string, { report: ModelConfigReport; received_at: string }>;
-  /** Per actor, who made its last model_config_set: the coordinator ('master') or the operator. */
-  setBy: Map<string, "master" | "operator">;
+  /** Per actor, who made its last model_config_set: 'master' (the --coordinator actor), 'operator' or an admin's ID. */
+  setBy: Map<string, string>;
 };
 
 function desiredRow(row: any): DesiredConfig & { request_id: string } {
@@ -1431,6 +1431,19 @@ export class Broker {
     return owner;
   }
 
+  /**
+   * The owner of the admin's assign_task: an existing coordinator ticket's stored owner when the
+   * admin names none or that same one (even a revoked coordinator), else the named live
+   * coordinator (default the --coordinator one), which lookup then compares with the stored row.
+   */
+  private async adminOwner(db: Db, id: string, named: unknown): Promise<string> {
+    const [stored] = await db`SELECT creator, owner FROM tickets WHERE id=${id}`;
+    if (stored && stored.creator === null && stored.owner !== null && (named === undefined || named === stored.owner)) {
+      return stored.owner as string;
+    }
+    return this.requireCoordinator(named ?? this.auth.defaultCoordinator);
+  }
+
   async assignApp(app: AppCredential, args: Record<string, unknown>) {
     const { id, worker, goal, body, tier, model, effort, size, files } = args;
     if (typeof worker !== "string" || !app.workers.has(worker)) throw new RequestError(400, "Worker is not allowed for this app");
@@ -1526,10 +1539,9 @@ export class Broker {
       if (!lead) throw new RequestError(403, "Coordinator only");
       const { worker } = args;
       if (typeof worker !== "string" || !this.auth.isWorker(worker)) throw new RequestError(400, "Unknown worker ID");
-      // The ticket's owner: the calling coordinator, or the coordinator the admin names (default: the
-      // --coordinator one). An app's ticket (creator set) has none.
-      const owner = creator !== null ? null
-        : role === "coordinator" ? actor : this.requireCoordinator(args.owner ?? this.auth.defaultCoordinator);
+      // The ticket's owner: the calling coordinator, or (the admin) the coordinator it names, decided
+      // under the lease lock below. An app's ticket (creator set) has none.
+      let owner: string | null | undefined = creator !== null ? null : role === "coordinator" ? actor : undefined;
       const body = requiredText(args, "body", 8000);
       if (args.force !== undefined && typeof args.force !== "boolean") throw new RequestError(400, "force must be a boolean");
       const paths = parsePaths(args.paths);
@@ -1550,6 +1562,10 @@ export class Broker {
       // The lease lock first, then the ticket's row (the order of every coordinator ticket write): a
       // retry reads the current assignee, not one that a concurrent reassignment is moving.
       await leaseLock(db);
+      // The admin's retry of an existing coordinator ticket keeps its stored owner (naming another
+      // owner is a different assignment, 409); a new ticket gets the named coordinator, by default
+      // the --coordinator one. The broker never changes an owner, so this read holds to the commit.
+      if (owner === undefined) owner = await this.adminOwner(db, id, args.owner);
       const existing = await this.lookup(db, id, true, { creator, owner });
       if (existing && (existing.worker !== worker || existing.body !== body || existing.continue_of !== continueOf
           || !sameGoalSize(existing, goalSize) || !await this.sameRequest(db, id, request) || !await this.sameDependencies(db, id, dependsOn))) {
@@ -1880,7 +1896,9 @@ export class Broker {
     await this.event(ctx, "question_answered", by, question.ticket_id,
       { question_id: id, worker: question.worker, by, late: row.late === true });
     if (by !== ticket.owner) {
-      await this.note(ctx, `Operator answered ${question.worker}'s question ${id} on ${question.ticket_id}: ${body}`, question.ticket_id);
+      // The dashboard's answer ("operator") says Operator; an admin's names the admin by label.
+      const who = by === "operator" ? "Operator" : this.auth.labelOf(by);
+      await this.note(ctx, `${who} answered ${question.worker}'s question ${id} on ${question.ticket_id}: ${body}`, question.ticket_id);
     }
     ctx.out.push({ type: "answer", worker: question.worker, event: answerEvent(question) });
     return question;
@@ -2053,19 +2071,19 @@ export class Broker {
   }
 
   /**
-   * set_worker_model {worker, model, effort}: the coordinator sets a worker's default model and
-   * effort, only from the owner's allow-list (COORDINATOR_SETTABLE), never its own and only on a
-   * Claude, Codex or agy (gemini pin) worker. It works exactly like the operator's dashboard
+   * set_worker_model {worker, model, effort}: the admin sets a worker's default model and
+   * effort, only from the owner's allow-list (COORDINATOR_SETTABLE), never a coordinator's and only
+   * on a Claude, Codex or agy (gemini pin) worker. It works exactly like the operator's dashboard
    * change (writeDesired: checked against the worker's last report, so a Gemini CLI worker that
    * does not list the model is refused; audited as model_config_set, pushed after commit) with
-   * by = the coordinator. A Codex alias (sol-latest) is stored as the newest model it names
-   * in the worker's report.
+   * by = the admin, who is set_by. A Codex alias (sol-latest) is stored as the newest model it
+   * names in the worker's report.
    */
   private async setWorkerModel(ctx: Ctx, args: Record<string, unknown>, by: string) {
     const { db } = ctx;
     const { worker, model, effort } = args;
-    if (typeof worker !== "string" || !this.auth.actors.has(worker)) throw new RequestError(400, "Unknown worker ID");
-    if (worker === this.auth.defaultCoordinator) throw new RequestError(400, "set_worker_model cannot change the coordinator's own model");
+    if (typeof worker === "string" && this.auth.isCoordinator(worker)) throw new RequestError(400, "set_worker_model cannot change a coordinator's model");
+    if (typeof worker !== "string" || !this.auth.isWorker(worker)) throw new RequestError(400, "Unknown worker ID");
     if (typeof model !== "string" || typeof effort !== "string") throw new RequestError(400, "Expected model and effort strings");
     const [pin] = await db`SELECT kind FROM actor_sessions WHERE actor=${worker}`;
     if (!pin) throw new RequestError(409, `${worker} has no session, so its kind is unknown; try again once it is connected`);
@@ -2080,7 +2098,7 @@ export class Broker {
     const resolved = report ? resolveAlias(model, report.models) : model;
     if (resolved === null) throw new RequestError(400, `${worker} reports no model that ${model} stands for`);
     await this.writeDesired(ctx, worker, resolved, effort, report, by);
-    return { worker, model: resolved, effort, set_by: "master" as const };
+    return { worker, model: resolved, effort, set_by: by };
   }
 
   /**
@@ -3054,8 +3072,10 @@ export class Broker {
     const setBy: ModelConfigs["setBy"] = new Map();
     for (const row of await db`SELECT DISTINCT ON (data->>'actor') data->>'actor' AS actor, data->>'by' AS by
         FROM events WHERE kind = 'model_config_set' ORDER BY data->>'actor', id DESC`) {
+      // "master" for the --coordinator actor (its set_worker_model before it became admin only),
+      // else whoever set it: "operator" (the dashboard) or the admin's ID.
       if (row.by === this.auth.defaultCoordinator) setBy.set(row.actor, "master");
-      else if (row.by === "operator") setBy.set(row.actor, "operator");
+      else if (typeof row.by === "string") setBy.set(row.actor, row.by);
     }
     return { desired, reports, setBy };
   }

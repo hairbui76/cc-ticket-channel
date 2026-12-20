@@ -24,12 +24,12 @@
 <body>
   <a class="skip" href="#main">Skip to content</a>
 
-  <!-- Sign-in: only the coordinator (A) token is accepted. -->
+  <!-- Sign-in: only an admin identity's token (add-admin) is accepted. -->
   <main id="signin" class="signin" hidden>
     <form id="signin-form" class="signin-card" novalidate>
       <h1>Ticket broker</h1>
-      <p class="muted">Sign in with the token of coordinator <strong class="coordinator-name">A</strong> (<code>A.token</code>). It is sent once and never stored in the browser.</p>
-      <label for="signin-token">Coordinator token</label>
+      <p class="muted">Sign in with an admin token (from <code>add-admin</code>). It is sent once and never stored in the browser.</p>
+      <label for="signin-token">Admin token</label>
       <input id="signin-token" name="token" type="password" autocomplete="current-password" spellcheck="false" required>
       <p id="signin-error" class="form-error" role="alert"></p>
       <button class="button primary" type="submit">Sign in</button>

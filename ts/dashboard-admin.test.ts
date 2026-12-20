@@ -1,0 +1,211 @@
+// The dashboard signed in by an admin, acting as admin (Task 7 of the multi-coordinator plan): only
+// an admin identity's token signs in; the session is bound to that admin's current key (rotate or
+// revoke ends it and its open streams); the dashboard's writes act as the admin, so they reach
+// every owner's ticket (a revoked coordinator's, an app's) and the admin's force passes any lease.
+// Real broker subprocess on a throwaway database (TEST_DATABASE_URL).
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { digest, provision } from "./auth";
+import { connect, type Sql } from "./db";
+import { brokerEnv, createTestDatabase, dropTestDatabase, root, startBroker, waitFor } from "./testing";
+
+const dir = mkdtempSync(join(tmpdir(), "ticket-dashboard-admin-"));
+const keys = join(dir, "keys");
+const urlFile = join(dir, "database-url");
+let url = "";
+let sql: Sql;
+let broker: Awaited<ReturnType<typeof startBroker>> | undefined;
+let base = "";
+let adminToken = "";
+let cookie = "";
+const tokens: Record<string, string> = {};
+const sessions: Record<string, string> = {};
+
+const fileToken = (actor: string) => readFileSync(join(keys, `${actor}.token`), "utf8").trim();
+function cli(...args: string[]): string {
+  const result = Bun.spawnSync(["bun", "ts/broker.ts", ...args, "--keys", keys, "--database-url-file", urlFile],
+    { cwd: root, env: brokerEnv(), stdout: "pipe", stderr: "pipe" });
+  if (result.exitCode !== 0) throw new Error(`${args.join(" ")} failed: ${result.stderr.toString()}`);
+  return result.stdout.toString().trim();
+}
+
+const signIn = (token: string) => fetch(base + "/api/session", { method: "POST", body: JSON.stringify({ token }),
+  headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
+const cookieOf = (response: Response) => response.headers.get("set-cookie")!.split(";")[0];
+const dashboardGet = (path: string, as = cookie) => fetch(base + path, { headers: { cookie: as } });
+const dashboardPost = (path: string, body: unknown = {}, as = cookie) => fetch(base + path, { method: "POST",
+  body: JSON.stringify(body), headers: { cookie: as, "content-type": "application/json", "x-ticket-dashboard": "1" } });
+
+const toolAs = (actor: string, op: string, args: unknown) => fetch(`${base}/v1/tools/${op}`, {
+  method: "POST", body: JSON.stringify(args),
+  headers: { authorization: "Bearer " + tokens[actor], "x-ticket-session": sessions[actor] ??= crypto.randomUUID(),
+    "content-type": "application/json" },
+});
+// The workers never connect here: force makes them assignable while offline.
+async function assignAs(actor: string, args: Record<string, unknown>) {
+  const response = await toolAs(actor, "assign_task", { force: true, ...args });
+  expect([response.status, await response.clone().text()]).toEqual([200, expect.anything()]);
+  return response.json();
+}
+async function claimAndFinish(worker: string, id: string) {
+  expect((await (await toolAs(worker, "claim_task", { id })).json()).claimed_now).toBe(true);
+  expect((await toolAs(worker, "finish_task", { id, status: "done", result: "r" })).status).toBe(200);
+}
+
+/** Open the dashboard's SSE stream; resolves once connected. ended() is true once the server ended it. */
+async function openStream(as: string) {
+  const response = await fetch(base + "/api/stream", { headers: { cookie: as } });
+  expect(response.status).toBe(200);
+  const reader = response.body!.getReader();
+  let ended = false;
+  const first = await reader.read();
+  expect(new TextDecoder().decode(first.value)).toContain(": connected");
+  (async () => { try { while (!(await reader.read()).done); } catch { /* errored counts as ended */ } ended = true; })();
+  return { ended: () => ended, cancel: () => reader.cancel().catch(() => {}) };
+}
+
+beforeAll(async () => {
+  provision(keys, ["B", "C"], false);
+  for (const actor of ["A", "B", "C"]) tokens[actor] = fileToken(actor);
+  url = await createTestDatabase("dashboard_admin");
+  sql = connect(url, 2);
+  writeFileSync(urlFile, url + "\n", { mode: 0o600 });
+  // add-admin migrates the database; the broker loads the admin when it starts.
+  adminToken = cli("add-admin", "admin1");
+  broker = await startBroker(keys, url, dir);
+  base = broker.base;
+  for (const id of ["c2", "c3", "c4"]) tokens[id] = cli("add-coordinator", id);
+  // The reloads run in order, so once c4 is loaded every identity issued before it is too.
+  await waitFor(async () => (await fetch(base + "/v1/me", { headers: { authorization: "Bearer " + tokens.c4 } })).status === 200,
+    "the broker to load c2, c3 and c4");
+});
+afterAll(async () => {
+  await broker?.stop();
+  await sql?.close();
+  if (url) await dropTestDatabase(url);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("only an admin token signs in; the master, a coordinator's and a worker's tokens are refused", async () => {
+  for (const token of [fileToken("A"), tokens.c2, fileToken("B")]) {
+    const refused = await signIn(token);
+    expect([refused.status, (await refused.json()).error]).toEqual([401, "That token was not accepted"]);
+  }
+  const response = await signIn(adminToken);
+  expect(response.status).toBe(200);
+  // The Coordinator card still means the default coordinator; admin names who signed in.
+  expect(await response.json()).toEqual({ actor: "A", label: "A", admin: "admin1" });
+  cookie = cookieOf(response);
+  expect(await (await dashboardGet("/api/me")).json()).toEqual({ actor: "A", label: "A", admin: "admin1" });
+  // The public info names the coordinator only.
+  expect(await (await fetch(base + "/api/info")).json()).toMatchObject({ coordinator: { actor: "A", label: "A" } });
+  const [row] = await sql`SELECT actor, role, key_digest FROM dashboard_sessions WHERE session_digest=${digest(cookie.split("=")[1])}`;
+  expect(row).toEqual({ actor: "admin1", role: "admin", key_digest: digest(adminToken) });
+});
+
+test("admin acts on any owner's ticket, including a revoked coordinator's", async () => {
+  await assignAs("c4", { id: "c-9", worker: "B", body: "x" });
+  await claimAndFinish("B", "c-9");
+  cli("revoke", "c4");
+  expect((await dashboardPost("/api/tickets/c-9/ack")).status).toBe(200);
+  const [row] = await sql`SELECT acknowledged, owner FROM tickets WHERE id='c-9'`;
+  expect(row).toEqual({ acknowledged: true, owner: "c4" });
+  // Its other tickets too: cancel one that is still queued.
+  await sql`INSERT INTO tickets(id, worker, body, owner) VALUES ('c-10', 'B', 'x', 'c4')`;
+  expect((await dashboardPost("/api/tickets/c-10/cancel", { reason: "owner gone" })).status).toBe(200);
+  expect((await sql`SELECT status FROM tickets WHERE id='c-10'`)[0].status).toBe("cancelled");
+});
+
+test("an app's tickets (no owner) can be reassigned, cancelled and messaged from the dashboard again", async () => {
+  await sql`INSERT INTO tickets(id, worker, body, creator) VALUES ('app-1', 'B', 'x', 'studio'), ('app-2', 'B', 'y', 'studio')`;
+  const moved = await dashboardPost("/api/tickets/app-1/reassign", { worker: "C", force: true });
+  expect([moved.status, (await moved.json()).worker]).toEqual([200, "C"]);
+  expect((await dashboardPost("/api/tickets/app-1/cancel", { reason: "not needed" })).status).toBe(200);
+  expect((await sql`SELECT status, owner FROM tickets WHERE id='app-1'`)[0]).toEqual({ status: "cancelled", owner: null });
+  expect((await dashboardPost("/api/messages", { peer: "B", body: "about app-2", ticket_id: "app-2" })).status).toBe(200);
+});
+
+test("POST /api/tickets assigns for a chosen owner (default: the --coordinator one)", async () => {
+  expect((await dashboardPost("/api/tickets", { id: "d-1", worker: "B", body: "x", owner: "c3", force: true })).status).toBe(200);
+  expect((await sql`SELECT owner FROM tickets WHERE id='d-1'`)[0].owner).toBe("c3");
+  expect((await dashboardPost("/api/tickets", { id: "d-2", worker: "B", body: "x", force: true })).status).toBe(200);
+  expect((await sql`SELECT owner FROM tickets WHERE id='d-2'`)[0].owner).toBe("A");
+  for (const owner of ["B", "admin1", "c4", "nobody"]) {
+    const refused = await dashboardPost("/api/tickets", { id: "d-3", worker: "B", body: "x", owner, force: true });
+    expect([owner, refused.status, (await refused.json()).error]).toEqual([owner, 400, "owner must be a coordinator ID"]);
+  }
+  // The audit stays "operator".
+  expect((await sql`SELECT actor FROM events WHERE kind='assigned' AND ticket_id='d-1'`)[0].actor).toBe("operator");
+});
+
+test("an admin retry of an existing ticket keeps its stored owner; naming another owner is a 409", async () => {
+  await assignAs("c2", { id: "c-r1", worker: "B", body: "x" });
+  const retry = await dashboardPost("/api/tickets", { id: "c-r1", worker: "B", body: "x", force: true });
+  expect([retry.status, (await retry.json()).id]).toEqual([200, "c-r1"]);
+  expect((await sql`SELECT owner FROM tickets WHERE id='c-r1'`)[0].owner).toBe("c2");
+  expect((await dashboardPost("/api/tickets", { id: "c-r1", worker: "B", body: "x", owner: "c2", force: true })).status).toBe(200);
+  const other = await dashboardPost("/api/tickets", { id: "c-r1", worker: "B", body: "x", owner: "c3", force: true });
+  expect([other.status, (await other.json()).error]).toEqual([409, "ID already belongs to a different assignment"]);
+  expect((await sql`SELECT owner FROM tickets WHERE id='c-r1'`)[0].owner).toBe("c2");
+});
+
+test("the admin's force passes another owner's lease; without force it is a 409 that names the holder's ticket", async () => {
+  await assignAs("c2", { id: "c-l1", worker: "B", body: "x", paths: ["lib/**"], repo: "o/one" });
+  // C online, so only the lease refuses the unforced assignment.
+  const ws = new WebSocket(base.replace("http", "ws") + "/v1/events", { headers: { authorization: "Bearer " + tokens.C,
+    "x-ticket-session": sessions.C ??= crypto.randomUUID(), "x-ticket-client": "claude-worker" } } as any);
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+  await waitFor(async () => (await (await dashboardGet("/api/overview")).json()).workers.find((w: any) => w.id === "C")?.online,
+    "C to be online");
+  const refused = await dashboardPost("/api/tickets", { id: "d-l1", worker: "C", body: "x", paths: ["lib/a.ts"] });
+  expect(refused.status).toBe(409);
+  // The admin sees every owner's leases, unredacted.
+  expect((await refused.json()).conflicts).toEqual([expect.objectContaining({ ticket: "c-l1", actor: "B" })]);
+  const forced = await dashboardPost("/api/tickets", { id: "d-l1", worker: "C", body: "x", paths: ["lib/a.ts"], force: true });
+  expect(forced.status).toBe(200);
+  const [audit] = await sql`SELECT actor, data FROM events WHERE kind='lease_forced' AND ticket_id='d-l1'`;
+  expect([audit.actor, audit.data.conflicts.map((c: any) => c.ticket)]).toEqual(["operator", ["c-l1"]]);
+  // Reassigning over it is forced the same way (a ticket of c3, on its overlapping paths).
+  expect((await dashboardPost("/api/tickets", { id: "c-l2", worker: "C", body: "x", paths: ["lib/b.ts"], owner: "c3", force: true }))
+    .status).toBe(200);
+  expect((await dashboardPost("/api/tickets/c-l2/reassign", { worker: "B", force: true })).status).toBe(200);
+  const [moved] = await sql`SELECT data FROM events WHERE kind='lease_forced' AND ticket_id='c-l2' ORDER BY id DESC LIMIT 1`;
+  expect(moved.data.conflicts.map((c: any) => c.ticket)).toEqual(["c-l1"]);
+  ws.close();
+});
+
+test("a session row is live only while bound to its admin's current key", async () => {
+  const stale = "s".repeat(43);
+  await sql`INSERT INTO dashboard_sessions(session_digest, key_digest, expires_at, actor, role)
+    VALUES (${digest(stale)}, ${digest("an old admin token")}, now() + interval '1 hour', 'admin1', 'admin')`;
+  expect((await dashboardGet("/api/overview", `tc_session=${stale}`)).status).toBe(401);
+  // A coordinator's session (sign-in for coordinators arrives in wave 2) is not live either.
+  const coordinator = "k".repeat(43);
+  await sql`INSERT INTO dashboard_sessions(session_digest, key_digest, expires_at, actor, role)
+    VALUES (${digest(coordinator)}, ${digest(tokens.c2)}, now() + interval '1 hour', 'c2', 'coordinator')`;
+  expect((await dashboardGet("/api/overview", `tc_session=${coordinator}`)).status).toBe(401);
+  expect((await dashboardGet("/api/overview")).status).toBe(200);
+});
+
+test("a revoked or rotated admin loses its dashboard session and its open streams", async () => {
+  cli("add-admin", "admin2");
+  const oldCookie = cookie;
+  const stream = await openStream(oldCookie);
+  const fresh = cli("rotate", "admin1");
+  expect((await dashboardGet("/api/overview", oldCookie)).status).toBe(401);
+  // The reload's disconnect hook ends the open stream at once (its next ping is 25 s away).
+  await waitFor(() => stream.ended(), "the rotated admin's stream to end");
+  expect((await signIn(adminToken)).status).toBe(401);
+  const again = await signIn(fresh);
+  expect(again.status).toBe(200);
+  cookie = cookieOf(again);
+  expect((await dashboardGet("/api/overview")).status).toBe(200);
+  // Revoke (admin2 is still there): the session and its stream end the same way.
+  const second = await openStream(cookie);
+  cli("revoke", "admin1");
+  expect((await dashboardGet("/api/overview")).status).toBe(401);
+  await waitFor(() => second.ended(), "the revoked admin's stream to end");
+  expect((await signIn(fresh)).status).toBe(401);
+});

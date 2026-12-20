@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth } from "./auth";
 import { connect } from "./db";
-import { createTestDatabase, dropTestDatabase, root, startBroker } from "./testing";
+import { createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN_TOKEN } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-g20-ci-"));
 const keys = join(dir, "keys");
@@ -24,6 +24,8 @@ beforeAll(async () => {
   expect(run(["add-ci", "--keys", keys]).exitCode).not.toBe(0);
   dbUrl = await createTestDatabase("g20ci");
   // With --public-url, /mcp also tries OAuth access tokens before the static keys.
+  // The dashboard signs in with an admin token: serve loads the admin identity at start.
+  await provisionAdmin(dbUrl);
   broker = await startBroker(keys, dbUrl, dir, ["--public-url", "{base}"]);
   tokens = Object.fromEntries(["A", "B", "ci"].map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
 });
@@ -138,7 +140,7 @@ describe("runs", () => {
     expect((await tool("A", "ci_status", { branch: "main" })).status).toBe(400);
     // The dashboard's CI card: the newest run per branch.
     const signIn = await fetch(`${broker.base}/api/session`, { method: "POST",
-      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.A }) });
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
     const cookie = signIn.headers.get("set-cookie")!.split(";")[0];
     const card = await (await fetch(`${broker.base}/api/ci`, { headers: { cookie } })).json() as any;
     expect(card.runs.filter((r: any) => r.branch === branch)).toEqual([expect.objectContaining({ sha: sha("2"), status: "running" })]);

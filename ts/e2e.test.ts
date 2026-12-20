@@ -8,7 +8,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { provision } from "./auth";
 import { connect } from "./db";
-import { createTestDatabase, dropTestDatabase, root, startBroker, waitFor } from "./testing";
+import { createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN_TOKEN, waitFor } from "./testing";
 
 type Json = Record<string, any>;
 const python = process.env.TICKET_PYTHON
@@ -50,10 +50,12 @@ beforeAll(async () => {
   tokens = Object.fromEntries(["A", "B", "C", "X", "M", "Y", "Q", "R", "S", "O", "K", "L", "G", "U", "V", "TC", "TX", "TG", "CL", "CX", "GM"]
     .map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
   dbUrl = await createTestDatabase("e2e");
+  // The dashboard signs in with an admin token: serve loads the admin identity at start.
+  await provisionAdmin(dbUrl);
   broker = await startBroker(keys, dbUrl, dir);
   base = broker.base;
   const r = await fetch(base + "/api/session", { method: "POST",
-    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.A }) });
+    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
   expect(r.status).toBe(200);
   cookie = r.headers.get("set-cookie")!.split(";")[0];
 }, 60_000);
@@ -541,11 +543,12 @@ describe("coordinator master end to end", () => {
     provision(mkeys, ["B", "master-codex"], false, "master");
     mdb = await createTestDatabase("e2emaster");
     saved = { base, tokens, cookie };
+    await provisionAdmin(mdb);
     master = await startBroker(mkeys, mdb, mdir, ["--coordinator", "master"]);
     base = master.base;
     tokens = Object.fromEntries(["master", "B", "master-codex"].map(a => [a, readFileSync(join(mkeys, a + ".token"), "utf-8").trim()]));
     const r = await fetch(base + "/api/session", { method: "POST",
-      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.master }) });
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
     expect(r.status).toBe(200);
     cookie = r.headers.get("set-cookie")!.split(";")[0];
   }, 60_000);

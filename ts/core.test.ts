@@ -3,7 +3,7 @@
 // audit throttling and /mcp presence. Runs against its own throwaway PostgreSQL database.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { SQL } from "bun";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth, SignInLimiter, provision } from "./auth";
@@ -11,7 +11,7 @@ import { CodeEngine, LIMITS } from "./code-mode";
 import { Broker, RefreshLimited, type Watcher, capabilitiesHeader } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, migrate, type Sql } from "./db";
-import { createTestDatabase, dropTestDatabase, waitFor } from "./testing";
+import { addAdmin, createTestDatabase, dropTestDatabase, waitFor } from "./testing";
 import { parseModelConfigReport } from "./model-config";
 import { Notifier, normalizeNotifySettings } from "./notify";
 
@@ -24,12 +24,13 @@ const keys = join(dir, "keys");
 let dbUrl = "";
 let sql: Sql;
 let auth: Auth;
-let tokenA = "";
+/** The dashboard signs in with an admin token (an admin identity, as serve loads it). */
+let adminToken = "";
 
 beforeAll(async () => {
   provision(keys, ["B", "C", "D", "E", "F"], false);
-  tokenA = readFileSync(join(keys, "A.token"), "utf8").trim();
   auth = new Auth(keys);
+  adminToken = addAdmin(auth);
   dbUrl = await createTestDatabase("inproc");
   sql = connect(dbUrl, 10);
   await migrate(sql);
@@ -62,7 +63,7 @@ async function until<T>(fn: () => Promise<T | undefined | null | false> | T | un
 }
 
 async function signIn(dashboard: Dashboard) {
-  const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token: tokenA }),
+  const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token: adminToken }),
     headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
   const response = (await dashboard.handle(request, new URL(request.url), fakeServer))!;
   expect(response.status).toBe(200);

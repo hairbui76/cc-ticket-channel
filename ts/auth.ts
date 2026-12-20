@@ -379,6 +379,11 @@ export class Auth {
     return actor === undefined ? undefined : { actor, keyDigest };
   }
 
+  /** The digest of the admin's currently loaded key (undefined once it is revoked or rotated away). */
+  adminKeyDigestOf(actor: string): string | undefined {
+    for (const [keyDigest, admin] of this.adminKeys) if (admin === actor) return keyDigest;
+  }
+
   /** An actor's display name: its identity label, --coordinator-label for the default coordinator, else the ID. */
   labelOf(actor: string): string {
     const label = this.identityRows.get(actor)?.label;

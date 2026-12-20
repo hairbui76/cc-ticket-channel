@@ -8,7 +8,7 @@ import { Broker } from "./core";
 import { connect, type Sql, type Status } from "./db";
 import { EtaService } from "./eta-service";
 import { Notifier, normalizeNotifySettings, type Notice } from "./notify";
-import { createTestDatabase, dropTestDatabase, startBroker, waitFor } from "./testing";
+import { createTestDatabase, dropTestDatabase, provisionAdmin, startBroker, TEST_ADMIN_TOKEN, waitFor } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-app-auth-"));
 const keys = join(dir, "keys");
@@ -91,9 +91,11 @@ beforeAll(async () => {
   operatorApp = provisionApp("operator");
   url = await createTestDatabase("app-creator");
   sql = connect(url);
+  // The dashboard signs in with an admin token: serve loads the admin identity at start.
+  await provisionAdmin(url);
   server = await startBroker(keys, url, dir);
   const response = await fetch(`${server.base}/api/session`, { method: "POST",
-    headers: { "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: token("A") }) });
+    headers: { "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
   expect(response.status).toBe(200);
   cookie = response.headers.get("set-cookie")!.split(";")[0];
 });

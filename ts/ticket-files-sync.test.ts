@@ -5,7 +5,7 @@ import { appendFile, chmod, link, mkdir, mkdtemp, readFile, readdir, rm, symlink
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { provision, provisionApp } from "./auth";
-import { createTestDatabase, dropTestDatabase, startBroker, waitFor } from "./testing";
+import { createTestDatabase, dropTestDatabase, provisionAdmin, startBroker, TEST_ADMIN_TOKEN, waitFor } from "./testing";
 import { cleanupToolCopies, TicketFilesSync, type BrokerClient } from "./ticket-files-sync";
 
 const cleanup: (() => unknown)[] = [];
@@ -552,6 +552,7 @@ test("app PDF, SVG, PSD and ZIP inputs reach Codex byte-identical with safe down
   const app = provisionApp(keys, "studio", ["B"]);
   const url = await createTestDatabase("arbitrary-inputs");
   cleanup.push(() => dropTestDatabase(url));
+  await provisionAdmin(url);
   const broker = await startBroker(keys, url, dir);
   cleanup.push(broker.stop);
   const appCall = (path: string, body?: BodyInit) => fetch(broker.base + path, {
@@ -595,7 +596,7 @@ test("app PDF, SVG, PSD and ZIP inputs reach Codex byte-identical with safe down
   const path = `/api/tickets/${id}/files/${svgId}`;
   const signIn = await fetch(broker.base + "/api/session", {
     method: "POST", headers: { "x-ticket-dashboard": "1" },
-    body: JSON.stringify({ token: (await readFile(join(keys, "A.token"), "utf8")).trim() }),
+    body: JSON.stringify({ token: TEST_ADMIN_TOKEN }),
   });
   expect(signIn.status).toBe(200);
   const cookie = signIn.headers.get("set-cookie")!.split(";")[0];
