@@ -830,7 +830,7 @@ export class Broker {
     this.rejectionAudit = new AuditThrottle(window, 1);
   }
 
-  get workers() { return [...this.auth.actors].filter(id => id !== this.auth.coordinator).sort(); }
+  get workers() { return [...this.auth.actors].filter(id => id !== this.auth.defaultCoordinator).sort(); }
 
   async stageFile(actor: string, name: string, bytes: Uint8Array) {
     validateFileName(name);
@@ -1127,7 +1127,7 @@ export class Broker {
       try {
         if (push.type === "ticket") {
           const { delivery: event } = push;
-          const watcher = this.connected.get(event.kind === "result" ? this.auth.coordinator : event.worker);
+          const watcher = this.connected.get(event.kind === "result" ? this.auth.defaultCoordinator : event.worker);
           if (watcher) this.live(watcher, { type: "event", event, ticketKey: `${event.id}:${event.kind}` });
         } else if (push.type === "event") {
           this.stream("event", push.event, push.creator);
@@ -1163,7 +1163,7 @@ export class Broker {
           if (watcher && this.capable(watcher)) this.live(watcher, { type: "event", event: push.event });
         } else if (push.type === "question") {
           // Only to a coordinator session that takes questions (an older client would turn an unknown kind into noise).
-          const watcher = this.connected.get(this.auth.coordinator);
+          const watcher = this.connected.get(this.auth.defaultCoordinator);
           if (watcher?.data.capabilities?.has(QUESTIONS)) {
             this.live(watcher, { type: "event", event: push.event, ticketKey: `question:${push.event.question_id}` });
           }
@@ -1374,7 +1374,7 @@ export class Broker {
       throw new RequestError(400, "App assignments cannot set force, paths, continue_of or depends_on");
     }
     const by = appActor(app.name);
-    return this.transaction(ctx => this.operate(ctx, this.auth.coordinator, "assign_task",
+    return this.transaction(ctx => this.operate(ctx, this.auth.defaultCoordinator, "assign_task",
       { id, worker, goal, body, tier, model, effort, size, files }, by, app.name), "assign_task", by);
   }
 
@@ -1384,7 +1384,7 @@ export class Broker {
    */
   async operate(ctx: Ctx, actor: string, op: string, args: unknown, by = actor, creator: string | null = null): Promise<unknown> {
     const { db } = ctx;
-    const lead = actor === this.auth.coordinator;
+    const lead = actor === this.auth.defaultCoordinator;
     if (!isObject(args)) throw new RequestError(400, "Expected a JSON object");
     if (!allTools.has(op)) throw new RequestError(404, "Unknown operation");
     if (op === "ci_status") return ciStatus(db, args);
@@ -1445,7 +1445,7 @@ export class Broker {
     if (op === "assign_task") {
       if (!lead) throw new RequestError(403, "Coordinator only");
       const { worker } = args;
-      if (typeof worker !== "string" || worker === this.auth.coordinator || !this.auth.actors.has(worker)) {
+      if (typeof worker !== "string" || worker === this.auth.defaultCoordinator || !this.auth.actors.has(worker)) {
         throw new RequestError(400, "Unknown worker ID");
       }
       const body = requiredText(args, "body", 8000);
@@ -1693,7 +1693,7 @@ export class Broker {
 
   /** Whether master can take a question now: a connected coordinator watcher that declared QUESTIONS. */
   private masterState(): MasterState {
-    const ws = this.connected.get(this.auth.coordinator);
+    const ws = this.connected.get(this.auth.defaultCoordinator);
     return !ws ? "offline" : ws.data.capabilities?.has(QUESTIONS) ? "connected" : "incapable";
   }
 
@@ -1778,7 +1778,7 @@ export class Broker {
     const question = questionRow(row);
     await this.event(ctx, "question_answered", by, question.ticket_id,
       { question_id: id, worker: question.worker, by, late: row.late === true });
-    if (by !== this.auth.coordinator) {
+    if (by !== this.auth.defaultCoordinator) {
       await this.note(ctx, `Operator answered ${question.worker}'s question ${id} on ${question.ticket_id}: ${body}`, question.ticket_id);
     }
     ctx.out.push({ type: "answer", worker: question.worker, event: answerEvent(question) });
@@ -1959,7 +1959,7 @@ export class Broker {
     const { db } = ctx;
     const { worker, model, effort } = args;
     if (typeof worker !== "string" || !this.auth.actors.has(worker)) throw new RequestError(400, "Unknown worker ID");
-    if (worker === this.auth.coordinator) throw new RequestError(400, "set_worker_model cannot change the coordinator's own model");
+    if (worker === this.auth.defaultCoordinator) throw new RequestError(400, "set_worker_model cannot change the coordinator's own model");
     if (typeof model !== "string" || typeof effort !== "string") throw new RequestError(400, "Expected model and effort strings");
     const [pin] = await db`SELECT kind FROM actor_sessions WHERE actor=${worker}`;
     if (!pin) throw new RequestError(409, `${worker} has no session, so its kind is unknown; try again once it is connected`);
@@ -2020,7 +2020,7 @@ export class Broker {
   private async reassign(ctx: Ctx, id: string, args: Record<string, unknown>, by: string): Promise<Ticket> {
     const { db } = ctx;
     const { worker } = args;
-    if (typeof worker !== "string" || worker === this.auth.coordinator || !this.auth.actors.has(worker)) {
+    if (typeof worker !== "string" || worker === this.auth.defaultCoordinator || !this.auth.actors.has(worker)) {
       throw new RequestError(400, "Unknown worker ID");
     }
     if (args.force !== undefined && typeof args.force !== "boolean") throw new RequestError(400, "force must be a boolean");
@@ -2144,7 +2144,7 @@ export class Broker {
   /** A system note in A's thread, also pushed to A's watcher. */
   private async note(ctx: Ctx, body: string, ticket: string | null, data: Record<string, unknown> = {}) {
     if (ticket !== null && (await ctx.db`SELECT 1 FROM tickets WHERE id=${ticket} AND creator IS NOT NULL`).length) return null;
-    const note = await this.insertMessage(ctx, this.auth.coordinator, "operator", "note", body, ticket);
+    const note = await this.insertMessage(ctx, this.auth.defaultCoordinator, "operator", "note", body, ticket);
     await this.event(ctx, "note", "operator", ticket, { message_id: note.id, ...data });
     return note;
   }
@@ -2160,7 +2160,7 @@ export class Broker {
     const ticket = args.ticket_id;
     if (typeof ticket !== "string" || !ticketId.test(ticket)) throw new RequestError(400, "Expected a short ASCII ticket ID");
     const body = requiredText(args, "body", MESSAGE_MAX);
-    const coordinator = this.auth.coordinator;
+    const coordinator = this.auth.defaultCoordinator;
     // The lease lock before the ticket's row (the coordinator's lock order); the row lock holds the
     // ticket running, on its worker, until the message is stored.
     await leaseLock(db);
@@ -2185,7 +2185,7 @@ export class Broker {
       const ticket = await this.optionalTicket(ctx.db, ticketValue);
       const message = await this.insertMessage(ctx, peer, "operator", "chat", body, ticket);
       await this.event(ctx, "message", "operator", ticket, { message_id: message.id, peer, sender: "operator" });
-      const note = peer === this.auth.coordinator ? null
+      const note = peer === this.auth.defaultCoordinator ? null
         : await this.note(ctx, `Operator messaged ${peer}${ticket ? ` on ${ticket}` : ""}: ${body}`, ticket);
       return { message, note };
     }, "operator_message", "operator");
@@ -2246,7 +2246,7 @@ export class Broker {
         allTools.has(op) ? op : "unknown_operation");
     }
     const source = CodeEngine.check(isObject(args) ? args.code : undefined);
-    const operations = identity.actor === this.auth.coordinator ? aTools : workerTools;
+    const operations = identity.actor === this.auth.defaultCoordinator ? aTools : workerTools;
     // The whole script runs in one transaction, one write-queue job: an uncaught failure rolls back
     // every call. Each call is a nested queue run (a savepoint, isolatedCalls): a refused call (4xx)
     // the script catches undoes only that call's writes and pushes. The engine queues the batch
@@ -2679,7 +2679,7 @@ export class Broker {
     this.lastUsageRefresh = now;
     const targets = new Map<string, ServerWebSocket<Watcher>>();
     for (const [actor, ws] of this.connected) {
-      if (ws && actor !== this.auth.coordinator && ws.data.capabilities.has(USAGE_REFRESH)) targets.set(actor, ws);
+      if (ws && actor !== this.auth.defaultCoordinator && ws.data.capabilities.has(USAGE_REFRESH)) targets.set(actor, ws);
     }
     const pending = new Set(targets.keys());
     let done = () => {};
@@ -2855,7 +2855,7 @@ export class Broker {
     const setBy: ModelConfigs["setBy"] = new Map();
     for (const row of await db`SELECT DISTINCT ON (data->>'actor') data->>'actor' AS actor, data->>'by' AS by
         FROM events WHERE kind = 'model_config_set' ORDER BY data->>'actor', id DESC`) {
-      if (row.by === this.auth.coordinator) setBy.set(row.actor, "master");
+      if (row.by === this.auth.defaultCoordinator) setBy.set(row.actor, "master");
       else if (row.by === "operator") setBy.set(row.actor, "operator");
     }
     return { desired, reports, setBy };
@@ -2872,7 +2872,7 @@ export class Broker {
   }
 
   /** GET /api/model-config: the coordinator and every worker. */
-  async modelConfigs(ids = [this.auth.coordinator, ...this.workers]): Promise<ModelConfigView[]> {
+  async modelConfigs(ids = [this.auth.defaultCoordinator, ...this.workers]): Promise<ModelConfigView[]> {
     const workers = await this.workerList(ids);
     const configs = await this.loadModelConfigs();
     return workers.map(worker => {
@@ -3132,7 +3132,7 @@ export class Broker {
       // Ticket replays first, then pending operator (and coordinator) messages oldest first, then live pushes that
       // arrived meanwhile (minus any the replay already covered).
       const replayed = new Set<string>();
-      const rows: EventRow[] = actor === this.auth.coordinator
+      const rows: EventRow[] = actor === this.auth.defaultCoordinator
         ? await this.sql`SELECT id,worker,status FROM tickets WHERE status IN ('done','failed') AND NOT acknowledged AND creator IS NULL ORDER BY seq`
         : await this.sql`SELECT id,worker,status FROM tickets WHERE worker=${actor} AND status IN ('queued','running') ORDER BY seq`;
       for (const row of rows) {
@@ -3141,7 +3141,7 @@ export class Broker {
         if (!open() || !this.send(ws, event)) return;
       }
       // Goal 19: the coordinator's message_ticket chat to a worker replays like operator chat.
-      const coordinator = this.auth.coordinator;
+      const coordinator = this.auth.defaultCoordinator;
       const pending = await this.sql`SELECT * FROM messages WHERE peer=${actor}
         AND (sender='operator' OR (sender=${coordinator} AND peer<>${coordinator})) AND delivered_at IS NULL ORDER BY id`;
       for (const row of pending) {
@@ -3170,7 +3170,7 @@ export class Broker {
       // ask_master: a coordinator session that takes questions gets the open ones on running
       // tickets; a worker session that declared ask-master gets its answers not yet reported
       // delivered on its running tickets. Oldest first; the backlog skips what this replay sent.
-      const questions = actor === this.auth.coordinator
+      const questions = actor === this.auth.defaultCoordinator
         ? ws.data.capabilities?.has(QUESTIONS)
           ? await this.sql`SELECT q.* FROM ticket_questions q JOIN tickets t ON t.id = q.ticket_id
               WHERE q.status = 'open' AND t.status = 'running' ORDER BY q.id` : []
@@ -3180,7 +3180,7 @@ export class Broker {
                 AND t.status = 'running' ORDER BY q.id` : [];
       for (const row of questions) {
         const question = questionRow(row);
-        const coordinator = actor === this.auth.coordinator;
+        const coordinator = actor === this.auth.defaultCoordinator;
         const key = `${coordinator ? "question" : "answer"}:${question.id}`;
         replayed.add(key);
         if (!open() || !this.sendOnce(ws, coordinator ? questionEvent(question) : answerEvent(question), key)) return;

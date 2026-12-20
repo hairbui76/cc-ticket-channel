@@ -324,9 +324,9 @@ describe("configured coordinator", () => {
     provision(masterKeys, ["B", "master-codex"], false, "master");
     expect(() => new Auth(masterKeys)).toThrow("Configure coordinator A and at least one worker with distinct IDs");
     const master = new Auth(masterKeys, undefined, "master");
-    expect(master.coordinator).toBe("master");
+    expect(master.defaultCoordinator).toBe("master");
     expect([master.roleOf("master"), master.roleOf("B"), master.roleOf("master-codex")]).toEqual(["coordinator", "worker", "worker"]);
-    expect(new Auth(keys).coordinator).toBe("A");
+    expect(new Auth(keys).defaultCoordinator).toBe("A");
     expect(() => new Auth(masterKeys, undefined, "nobody")).toThrow("Configure coordinator nobody");
     expect(() => coordinatorId("bad id")).toThrow("--coordinator expects an actor ID");
     expect(coordinatorId(undefined)).toBe("A");

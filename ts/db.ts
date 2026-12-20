@@ -463,6 +463,41 @@ CREATE INDEX ticket_files_ticket_id ON ticket_files(ticket_id);
 CREATE INDEX ticket_files_sha256 ON ticket_files(sha256);
 `,
   },
+  {
+    // Multiple coordinators (docs/superpowers/specs/2026-12-20-multi-coordinator-design.md).
+    // identities: DB-issued actors (admin, coordinator, worker) beside the file tokens; only the
+    // token's digest is stored, and key_digest is NULL once revoked. revoked_keys: digests of
+    // revoked tokens (file tokens too, so a revoked file is ignored on the next start).
+    // tickets.owner: the coordinator that owns a ticket. Existing coordinator tickets (creator IS
+    // NULL) get the --coordinator ID from backfillOwner (ts/identities.ts), which serve runs after
+    // migrate() on every start: the ID is a runtime flag, so the backfill cannot be SQL here.
+    // ticket_leases.repo: the repository a lease's paths belong to. dashboard_sessions get the
+    // signed-in actor and role; every old session is deleted, so each operator signs in again.
+    version: 20,
+    sql: `
+CREATE TABLE identities (
+  id         text PRIMARY KEY,
+  role       text NOT NULL CHECK (role IN ('admin','coordinator','worker')),
+  label      text,
+  key_digest text UNIQUE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  created_by text NOT NULL,
+  revoked_at timestamptz,
+  revoked_by text
+);
+CREATE UNIQUE INDEX identities_id_folded ON identities(lower(id));
+CREATE TABLE revoked_keys (
+  key_digest text PRIMARY KEY,
+  actor      text NOT NULL,
+  revoked_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE tickets ADD COLUMN owner text;
+CREATE INDEX tickets_owner_pending ON tickets(owner) WHERE status IN ('done','failed') AND NOT acknowledged;
+ALTER TABLE ticket_leases ADD COLUMN repo text;
+ALTER TABLE dashboard_sessions ADD COLUMN actor text, ADD COLUMN role text;
+DELETE FROM dashboard_sessions;
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */

@@ -33,6 +33,13 @@ export const ACTOR_COLUMNS: readonly { table: string; column: string }[] = [
   // ask_master (migration 13): the asking worker, and who answered (the coordinator's ID or the word "operator").
   { table: "ticket_questions", column: "worker" },
   { table: "ticket_questions", column: "answered_by" },
+  // Multiple coordinators (migration 20): a ticket's owner, the identity tables and the dashboard's signed-in actor.
+  { table: "tickets", column: "owner" },
+  { table: "identities", column: "id" },
+  { table: "identities", column: "created_by" },
+  { table: "identities", column: "revoked_by" },
+  { table: "revoked_keys", column: "actor" },
+  { table: "dashboard_sessions", column: "actor" },
 ];
 
 /**

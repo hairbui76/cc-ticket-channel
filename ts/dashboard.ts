@@ -240,7 +240,7 @@ export class Dashboard {
   private async liveSession(sessionDigest: string): Promise<{ expires_at: Date } | undefined> {
     const [row] = await this.sql`SELECT key_digest, expires_at FROM dashboard_sessions
       WHERE session_digest=${sessionDigest} AND expires_at > now()`;
-    const current = this.broker.auth.keyDigestOf(this.broker.auth.coordinator);
+    const current = this.broker.auth.keyDigestOf(this.broker.auth.defaultCoordinator);
     if (!row || !current || row.key_digest !== current) return;
     return row;
   }
@@ -250,7 +250,7 @@ export class Dashboard {
     const body = await this.json(request);
     const token = typeof body.token === "string" ? body.token.trim() : "";
     const key = token.length >= 32 && token.length <= 512 ? this.broker.auth.staticKey(token) : undefined;
-    if (!key || key.actor !== this.broker.auth.coordinator) {
+    if (!key || key.actor !== this.broker.auth.defaultCoordinator) {
       this.limiter.fail();
       throw new RequestError(401, "That token was not accepted");
     }
@@ -265,9 +265,9 @@ export class Dashboard {
   }
 
   /** Display name for the coordinator in the UI; the API keeps its actor ID in every other field. */
-  private get label() { return this.configuredLabel ?? this.broker.auth.coordinator; }
+  private get label() { return this.configuredLabel ?? this.broker.auth.defaultCoordinator; }
 
-  private me() { return { actor: this.broker.auth.coordinator, label: this.label }; }
+  private me() { return { actor: this.broker.auth.defaultCoordinator, label: this.label }; }
 
   private async json(request: Request): Promise<Record<string, unknown>> {
     let body: unknown;
@@ -443,7 +443,7 @@ export class Dashboard {
     if (path === "/api/files" && post) return this.stageFile(request, params);
     if (path === "/api/tickets" && post) {
       const body = await this.json(request);
-      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "assign_task",
+      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.defaultCoordinator, "assign_task",
         { id: body.id, worker: body.worker, body: body.body, ...(body.force === undefined ? {} : { force: body.force }),
           ...(body.paths === undefined ? {} : { paths: body.paths }),
           // Goal 15: the earlier ticket this one continues, checked by assign_task (400 malformed, self or unknown; 409 not finished).
@@ -461,14 +461,14 @@ export class Dashboard {
     m = /^\/api\/tickets\/([^/]+)\/ack$/.exec(path);
     if (m && post) {
       const id = segment(m[1]);
-      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "ack_result", { id }, "operator"),
+      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.defaultCoordinator, "ack_result", { id }, "operator"),
         "ack_result", "operator");
     }
     // The operator frees a ticket's file lease, through the same path as the coordinator's release_lease.
     m = /^\/api\/tickets\/([^/]+)\/release-lease$/.exec(path);
     if (m && post) {
       const id = segment(m[1]);
-      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "release_lease", { id }, "operator"),
+      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.defaultCoordinator, "release_lease", { id }, "operator"),
         "release_lease", "operator");
     }
     // The operator reassigns or cancels a queued ticket, through the coordinator's reassign_task and cancel_task.
@@ -476,7 +476,7 @@ export class Dashboard {
     if (m && post) {
       const id = segment(m[1]);
       const body = await this.json(request);
-      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "reassign_task",
+      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.defaultCoordinator, "reassign_task",
         { id, worker: body.worker, ...(body.force === undefined ? {} : { force: body.force }) }, "operator"),
         "reassign_task", "operator");
     }
@@ -484,7 +484,7 @@ export class Dashboard {
     if (m && post) {
       const id = segment(m[1]);
       const body = await this.json(request);
-      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "cancel_task",
+      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.defaultCoordinator, "cancel_task",
         { id, reason: body.reason }, "operator"),
         "cancel_task", "operator");
     }
@@ -495,7 +495,7 @@ export class Dashboard {
     if (m && post) {
       const id = Number(m[1]);
       const body = await this.json(request);
-      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.coordinator, "answer_question",
+      return this.broker.transaction(ctx => this.broker.operate(ctx, this.broker.auth.defaultCoordinator, "answer_question",
         { question_id: id, body: body.body }, "operator"),
         "answer_question", "operator");
     }
@@ -514,7 +514,7 @@ export class Dashboard {
     m = /^\/api\/workers\/([^/]+)\/stop$/.exec(path);
     if (m && post) {
       const worker = this.actor(segment(m[1]));
-      if (worker === this.broker.auth.coordinator) throw new RequestError(400, "Unknown worker ID");
+      if (worker === this.broker.auth.defaultCoordinator) throw new RequestError(400, "Unknown worker ID");
       const body = await this.json(request);
       if (typeof body.ticket_id !== "string" || !ticketId.test(body.ticket_id)) {
         throw new RequestError(400, "Expected a short ASCII ticket ID");
@@ -530,7 +530,7 @@ export class Dashboard {
     if (m && method === "PUT") return this.broker.setModelConfig(this.actor(segment(m[1])), await this.json(request), "operator");
     // Token usage (ts/tokens.ts): statistics, and the operator's list prices (no audit row: amendment 1).
     if (path === "/api/tokens" && get) {
-      const coordinator = this.broker.auth.coordinator;
+      const coordinator = this.broker.auth.defaultCoordinator;
       return tokenStats(this.sql, parseStatsQuery(params), { actor: id => id === coordinator ? this.label : id });
     }
     if (path === "/api/token-prices" && get) return this.broker.tokenPrices();
@@ -751,7 +751,7 @@ export class Dashboard {
   }
 
   private async conversations() {
-    const actors = await this.broker.workerList([this.broker.auth.coordinator, ...this.broker.workers]);
+    const actors = await this.broker.workerList([this.broker.auth.defaultCoordinator, ...this.broker.workers]);
     const result = [];
     for (const { id: peer, online, client, last_seen, account, usage } of actors) {
       const [last] = await this.sql`SELECT * FROM messages WHERE peer=${peer} ORDER BY id DESC LIMIT 1`;
@@ -767,7 +767,7 @@ export class Dashboard {
    */
   private async accounts() {
     const now = Date.now();
-    const actors = [this.broker.auth.coordinator, ...this.broker.workers];
+    const actors = [this.broker.auth.defaultCoordinator, ...this.broker.workers];
     const pins = new Map<string, string | null>((await this.sql`SELECT actor, account FROM actor_sessions`)
       .map((r: any) => [r.actor, r.account ?? null]));
     const reports = new Map<string, any>((await this.sql`SELECT * FROM actor_usage`).map((r: any) => [r.actor, r]));

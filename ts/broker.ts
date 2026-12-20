@@ -7,6 +7,7 @@ import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, pa
   sessionId, sessionKind, startWriteQueueMetrics, describeError, ticketId } from "./core";
 import { Dashboard, clientAddress, forwardedClient, trustedProxies } from "./dashboard";
 import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
+import { backfillOwner, loadIdentities } from "./identities";
 import { handleMcp } from "./mcp";
 import { migrateSqlite } from "./migrate-sqlite";
 import { readUsage, USAGE_MAX_BYTES } from "./usage";
@@ -92,6 +93,12 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
                      remote: RemoteOptions = { allowOrigins: [] }) {
   const sql = connect(url);
   await migrate(sql);
+  // Migration 20: coordinator tickets without an owner belong to the --coordinator actor (idempotent).
+  await backfillOwner(sql, auth.defaultCoordinator);
+  // DB identities join the file tokens; a clash with a file actor refuses to start.
+  const identities = await loadIdentities(sql);
+  auth.applyIdentities(identities.rows, identities.revoked);
+  auth.defaultCoordinatorLabel = remote.coordinatorLabel;
   // Held until exit: rename-actor refuses while any broker holds it (see BROKER_LOCK).
   const brokerLock = await holdBrokerLock(sql);
   // TICKET_USAGE_REFRESH_WAIT_MS shortens the refresh wait, for tests only (100..5000).
@@ -178,7 +185,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       const access = pinAccessMcp(await request.clone().json().catch(() => undefined));
       await broker.pin(identity.actor, identity.session!, "mcp", access);
       return await handleMcp(request, identity, dispatch, cors,
-        { coordinator: auth.coordinator, label: remote.coordinatorLabel ?? auth.coordinator });
+        { coordinator: auth.defaultCoordinator, label: remote.coordinatorLabel ?? auth.defaultCoordinator });
     } catch (error) {
       if (error instanceof RequestError && error.status === 401) return challenge(error.message, cors);
       if (error instanceof RequestError) return Response.json(errorBody(error), { status: error.status, headers: cors });
@@ -261,11 +268,11 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       if (url.pathname === "/v1/me") {
         if (request.method !== "GET") throw new RequestError(405, "Use GET");
         const ci = auth.ciActor(request.headers);
-        if (ci) return Response.json({ actor: ci, coordinator: auth.coordinator, label: remote.coordinatorLabel ?? auth.coordinator,
+        if (ci) return Response.json({ actor: ci, coordinator: auth.defaultCoordinator, label: remote.coordinatorLabel ?? auth.defaultCoordinator,
           role: "ci" }, { headers: { "cache-control": "no-store" } });
         const found = auth.identify(request.headers);
         const { actor } = found instanceof Promise ? await found : found;
-        return Response.json({ actor, coordinator: auth.coordinator, label: remote.coordinatorLabel ?? auth.coordinator,
+        return Response.json({ actor, coordinator: auth.defaultCoordinator, label: remote.coordinatorLabel ?? auth.defaultCoordinator,
           role: auth.roleOf(actor) }, { headers: { "cache-control": "no-store" } });
       }
       // Goal 20: the CI runner's posts (docs/ci.md). Only a ci token (add-ci) may post: a worker's or
@@ -459,7 +466,7 @@ if (values.help || !command || command === "help" || command === "--help") {
   const publicUrlValue = values["public-url"] ?? (process.env.TICKET_PUBLIC_URL?.trim() || undefined);
   const publicUrl = publicUrlValue ? validPublicUrl(publicUrlValue) : undefined;
   const label = coordinatorLabel(values["coordinator-label"] ?? process.env.TICKET_COORDINATOR_LABEL,
-    [...auth.actors, ...auth.ciActors], auth.coordinator);
+    [...auth.actors, ...auth.ciActors], auth.defaultCoordinator);
   const telegramPath = values["telegram-config"] ?? (process.env.TICKET_TELEGRAM_CONFIG?.trim() || undefined);
   const telegramFile = telegramPath ? readTelegramConfig(telegramPath) : null;
   await serve(auth, url, values.socket ? { unix: values.socket } : { hostname: values.host, port },

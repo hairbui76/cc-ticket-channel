@@ -411,7 +411,7 @@ export class Notifier {
     return Date.parse(iso(now)!);
   }
 
-  private get coordinator() { return this.broker.auth.coordinator; }
+  private get coordinator() { return this.broker.auth.defaultCoordinator; }
   private get coordinatorLabel() { return this.options.coordinatorLabel ?? this.coordinator; }
 
   private link(hash = ""): string | null {

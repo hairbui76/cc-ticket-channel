@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { IdentityRow, Role } from "./identities";
 
 /** The coordinator's actor ID unless `serve --coordinator` (TICKET_COORDINATOR) names another. */
 export const DEFAULT_COORDINATOR = "A";
@@ -187,12 +188,33 @@ function oauthConfig(path: string): OAuthConfig {
 }
 
 export class Auth {
+  /**
+   * Coordinator and worker actors: the file and OAuth-config actors (minus those whose file key was
+   * revoked) plus the live DB coordinator and worker identities. Rebuilt in place by applyIdentities.
+   */
   readonly actors = new Set<string>();
   /** Goal 20: CI actors (add-ci). Never in actors: no worker, no assign target, no chat, no tools. */
   readonly ciActors = new Set<string>();
-  /** The coordinator's actor ID (default A); every other actor is a worker. */
-  readonly coordinator: string;
+  /**
+   * The --coordinator file-token actor (default A): registered as a coordinator, the owner the
+   * backfill gives old coordinator tickets, and /v1/me's coordinator field.
+   */
+  readonly defaultCoordinator: string;
+  /** --coordinator-label: the default coordinator's display name (labelOf), set by serve. */
+  defaultCoordinatorLabel?: string;
   private keys = new Map<string, Identity>();
+  /** The static keys read from files at construction; applyIdentities filters and extends them into keys. */
+  private fileKeys = new Map<string, Identity>();
+  /** File and OAuth-config actors (the constructor's actors). */
+  private fileActors = new Set<string>();
+  /** Admin keys (DB identities only): kept out of keys, so identify and staticKey never return an admin. */
+  private adminKeys = new Map<string, string>();
+  /** Role of each live actor (file, OAuth-config and live DB identities). */
+  private roles = new Map<string, Role>();
+  /** Every DB identity row from the last applyIdentities, revoked ones included. */
+  private identityRows = new Map<string, IdentityRow>();
+  private coordinatorSet: ReadonlySet<string> = new Set();
+  private workerSet: ReadonlySet<string> = new Set();
   private ciKeys = new Map<string, string>();
   private appKeys = new Map<string, AppCredential>();
   private clientActors = new Map<string, string>();
@@ -200,7 +222,7 @@ export class Auth {
   private cache = new Map<string, { validUntil: number; identity: Identity }>();
 
   constructor(keys?: string, config?: string, coordinator = DEFAULT_COORDINATOR) {
-    this.coordinator = coordinatorId(coordinator);
+    this.defaultCoordinator = coordinatorId(coordinator);
     if (keys) {
       const names = new Set(readdirSync(keys));
       for (const name of names) {
@@ -218,7 +240,7 @@ export class Auth {
             throw new Error("Invalid app credential pair");
           }
           const value: unknown = JSON.parse(readFileSync(join(keys, appConfig), "utf-8"));
-          this.appKeys.set(key, { name: actor, workers: appWorkers(isObject(value) ? value.workers : undefined, this.coordinator) });
+          this.appKeys.set(key, { name: actor, workers: appWorkers(isObject(value) ? value.workers : undefined, this.defaultCoordinator) });
           continue;
         }
         // A ci.token made by hand (no ci_ prefix) would load as a full worker: refuse it loudly.
@@ -246,14 +268,121 @@ export class Auth {
     }
     const ids = [...this.actors, ...this.ciActors, ...[...this.appKeys.values()].map(app => app.name)];
     const folded = new Set(ids.map(actor => actor.toLowerCase()));
-    if (!this.actors.has(this.coordinator) || this.actors.size < 2 || folded.size !== ids.length) {
-      throw new Error(`Configure coordinator ${this.coordinator} and at least one worker with distinct IDs`);
+    if (!this.actors.has(this.defaultCoordinator) || this.actors.size < 2 || folded.size !== ids.length) {
+      throw new Error(`Configure coordinator ${this.defaultCoordinator} and at least one worker with distinct IDs`);
     }
+    this.fileKeys = new Map(this.keys);
+    this.fileActors = new Set(this.actors);
+    this.rebuild(this.keys, new Map(), new Map());
   }
 
-  /** The coordinator or worker role of an actor. */
-  roleOf(actor: string): "coordinator" | "worker" {
-    return actor === this.coordinator ? "coordinator" : "worker";
+  /** Install keys and DB rows, and derive roles, actors, coordinators and workers from them. */
+  private rebuild(keys: Map<string, Identity>, admins: Map<string, string>, rows: Map<string, IdentityRow>) {
+    const keyed = new Set([...keys.values()].map(identity => identity.actor));
+    const roles = new Map<string, Role>();
+    for (const actor of this.fileActors) {
+      // A file actor whose every file key was revoked is gone (OAuth-config actors have no file key).
+      const fileKeyed = [...this.fileKeys.values()].some(identity => identity.actor === actor);
+      if (fileKeyed && !keyed.has(actor)) continue;
+      roles.set(actor, actor === this.defaultCoordinator ? "coordinator" : "worker");
+    }
+    // A DB identity is live while its key is loaded (not revoked).
+    for (const row of rows.values()) {
+      if (row.key_digest !== null && (keys.get(row.key_digest)?.actor === row.id || admins.get(row.key_digest) === row.id)) {
+        roles.set(row.id, row.role);
+      }
+    }
+    this.keys = keys;
+    this.adminKeys = admins;
+    this.identityRows = rows;
+    this.roles = roles;
+    this.actors.clear();
+    for (const [actor, role] of roles) if (role !== "admin") this.actors.add(actor);
+    this.coordinatorSet = new Set([...roles].filter(([, role]) => role === "coordinator").map(([actor]) => actor));
+    this.workerSet = new Set([...roles].filter(([, role]) => role === "worker").map(([actor]) => actor));
+  }
+
+  /**
+   * Merge the DB identities (loadIdentities) with the file tokens: live coordinator and worker
+   * identities get keys, admins get admin keys, and a file key whose digest is in `revoked` is
+   * dropped. Returns the actors whose key disappeared or changed (to disconnect), sorted. Throws,
+   * changing nothing, when a live identity's ID (case-folded) is a file, ci or app actor's, or its
+   * digest is a file key's; a file actor whose file key is revoked may live on as a DB identity
+   * of the same ID (rotate).
+   */
+  applyIdentities(rows: IdentityRow[], revoked: Set<string>): { dropped: string[] } {
+    const keys = new Map<string, Identity>();
+    for (const [key, identity] of this.fileKeys) if (!revoked.has(key)) keys.set(key, identity);
+    const fileIds = new Set([...this.fileActors].filter(actor =>
+      ![...this.fileKeys].some(([key, identity]) => identity.actor === actor && revoked.has(key))).map(actor => actor.toLowerCase()));
+    for (const id of [...this.ciActors, ...[...this.appKeys.values()].map(app => app.name)]) fileIds.add(id.toLowerCase());
+    const admins = new Map<string, string>();
+    const byId = new Map<string, IdentityRow>();
+    for (const row of rows) {
+      byId.set(row.id, row);
+      if (row.revoked_at !== null || row.key_digest === null || revoked.has(row.key_digest)) continue;
+      if (fileIds.has(row.id.toLowerCase())) throw new Error(`Identity ${row.id} clashes with a file, ci or app actor`);
+      if (this.fileKeys.has(row.key_digest) || this.ciKeys.has(row.key_digest) || this.appKeys.has(row.key_digest)
+          || keys.has(row.key_digest) || admins.has(row.key_digest)) {
+        throw new Error(`Identity ${row.id} has a duplicate key`);
+      }
+      if (row.role === "admin") admins.set(row.key_digest, row.id);
+      else keys.set(row.key_digest, { actor: row.id });
+    }
+    const digests = (keyMap: Map<string, Identity>, adminMap: Map<string, string>) => {
+      const out = new Map<string, Set<string>>();
+      const add = (actor: string, key: string) => out.set(actor, (out.get(actor) ?? new Set()).add(key));
+      for (const [key, identity] of keyMap) add(identity.actor, key);
+      for (const [key, actor] of adminMap) add(actor, key);
+      return out;
+    };
+    const before = digests(this.keys, this.adminKeys);
+    const after = digests(keys, admins);
+    const dropped = [...before].filter(([actor, old]) => [...old].some(key => !after.get(actor)?.has(key)))
+      .map(([actor]) => actor).sort();
+    this.rebuild(keys, admins, byId);
+    return { dropped };
+  }
+
+  /**
+   * The role of an actor: admin, coordinator or worker for a live DB identity or file actor (the
+   * --coordinator file actor is a coordinator, every other file actor a worker), ci for a CI actor,
+   * app for an app's actor (app:NAME); undefined for anything else.
+   */
+  roleOf(actor: string): Role | "ci" | "app" | undefined {
+    const role = this.roles.get(actor);
+    if (role) return role;
+    if (this.ciActors.has(actor)) return "ci";
+    if (actor.startsWith("app:") && [...this.appKeys.values()].some(app => appActor(app.name) === actor)) return "app";
+    return undefined;
+  }
+
+  isCoordinator(actor: string): boolean { return this.roles.get(actor) === "coordinator"; }
+  isWorker(actor: string): boolean { return this.roles.get(actor) === "worker"; }
+  /** The live coordinators: the --coordinator file actor and every live DB coordinator. */
+  get coordinators(): ReadonlySet<string> { return this.coordinatorSet; }
+  /** The live workers: every other file actor and every live DB worker. */
+  get workers(): ReadonlySet<string> { return this.workerSet; }
+
+  /** The admin behind a token (DB admin identities only), with its key digest. */
+  adminKey(token: string): { actor: string; keyDigest: string } | undefined {
+    const keyDigest = digest(token);
+    const actor = this.adminKeys.get(keyDigest);
+    return actor === undefined ? undefined : { actor, keyDigest };
+  }
+
+  /** An actor's display name: its identity label, --coordinator-label for the default coordinator, else the ID. */
+  labelOf(actor: string): string {
+    const label = this.identityRows.get(actor)?.label;
+    if (label) return label;
+    if (actor === this.defaultCoordinator && this.defaultCoordinatorLabel) return this.defaultCoordinatorLabel;
+    return actor;
+  }
+
+  /** Every ID in use, case-folded: file, OAuth-config, ci and app actors and every DB identity (revoked too). */
+  allIds(): Set<string> {
+    return new Set([...this.fileActors, ...this.ciActors, ...[...this.appKeys.values()].map(app => app.name),
+      ...this.identityRows.keys()].map(id => id.toLowerCase()));
   }
 
   /** Look up a static actor token only (no introspection). Returns the actor and the key digest. */

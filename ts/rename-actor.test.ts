@@ -19,7 +19,7 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const TABLES = ["tickets", "events", "messages", "dashboard_sessions", "actor_sessions", "released_sessions", "actor_usage", "usage_samples",
   "oauth_clients", "oauth_codes", "oauth_tokens", "model_config_desired", "model_config_reports", "token_events", "token_prices",
-  "ticket_leases", "model_tiers", "ticket_questions", "schema_migrations"];
+  "ticket_leases", "model_tiers", "ticket_questions", "identities", "revoked_keys", "schema_migrations"];
 
 /**
  * A migrated throwaway database whose URL carries a password: the test role's own, or PASSWORD
@@ -88,7 +88,14 @@ async function seed(sql: SQL) {
   await sql`INSERT INTO messages(peer,sender,kind,body,ticket_id) VALUES
     ('A','operator','chat','Hello A','t-b'), ('A','A','chat','Hi','t-b'), ('A','operator','note','Operator messaged B: A','t-b'),
     ('master-codex','master-codex','chat','done',null), ('B','operator','chat','A',null)`;
-  await sql`INSERT INTO dashboard_sessions(session_digest,key_digest,expires_at) VALUES ('sd1','kdA', now() + interval '1 day')`;
+  await sql`INSERT INTO dashboard_sessions(session_digest,key_digest,expires_at,actor,role) VALUES ('sd1','kdA', now() + interval '1 day','A','admin')`;
+  // Multiple coordinators (migration 20): ticket owners, identities (A's file key revoked, a coordinator A
+  // issued, an admin) and the revoked digest.
+  await sql`UPDATE tickets SET owner='A'`;
+  await sql`INSERT INTO identities(id,role,label,key_digest,created_by,revoked_at,revoked_by) VALUES
+    ('A','coordinator','Old A',null,'operator',now(),'admin1'), ('phuong','coordinator','Phương','kdP','A',null,null),
+    ('admin1','admin','Admin','kdAdmin','bootstrap',null,null)`;
+  await sql`INSERT INTO revoked_keys(key_digest,actor) VALUES ('kdA-file','A')`;
   await sql`INSERT INTO actor_sessions(actor,session_id,kind,account) VALUES
     ('A','mcp:fam1','mcp','a@example.com'), ('B','uuid-b','channel',null), ('master-codex','uuid-mc','codex','codex@example.com'),
     ('worker1-gemini','uuid-g','gemini',null)`;
@@ -128,7 +135,8 @@ async function seed(sql: SQL) {
 type Snapshot = Record<string, Record<string, unknown>[]>;
 /** Tables keyed by actor sort by something the rename does not change. */
 const ORDER: Record<string, string> = { actor_sessions: "session_id", released_sessions: "session_id", actor_usage: "data->>'note'",
-  model_config_desired: "request_id", model_config_reports: "data->>'note'", token_events: "id", ticket_leases: "ticket_id", ticket_questions: "id" };
+  model_config_desired: "request_id", model_config_reports: "data->>'note'", token_events: "id", ticket_leases: "ticket_id", ticket_questions: "id",
+  identities: "label", revoked_keys: "key_digest" };
 async function snapshot(url: string): Promise<Snapshot> {
   return using_(url, async sql => {
     const out: Snapshot = {};
@@ -252,9 +260,11 @@ describe("rename-actor", () => {
       "actor_usage.actor": 1, "usage_samples.actor": 2, "oauth_codes.actor": 1, "oauth_tokens.actor": 2,
       "model_config_desired.actor": 1, "model_config_desired.updated_by": 1, "model_config_reports.actor": 1, "token_events.actor": 2,
       "ticket_leases.actor": 1, "ticket_leases.released_by": 1, "ticket_questions.worker": 1, "ticket_questions.answered_by": 1,
+      "tickets.owner": 3, "identities.id": 1, "identities.created_by": 1, "identities.revoked_by": 0, "revoked_keys.actor": 1,
+      "dashboard_sessions.actor": 1,
       "events.data.worker": 4, "events.data.peer": 2, "events.data.sender": 1, "events.data.actor": 2,
       "events.data.from": 1, "events.data.to": 1, "events.data.by": 4,
-      "events.data.conflicts.actor": 1, total: 53 });
+      "events.data.conflicts.actor": 1, total: 60 });
     expect(run.stdout.split("\n")[0]).toBe("Renamed A to master");
     // Spot checks on what must stay: master-codex, B, free text, digests and the dashboard session.
     expect(after.tickets.find(t => t.id === "t-mc")!.worker).toBe("master-codex");
@@ -285,7 +295,13 @@ describe("rename-actor", () => {
     expect(after.oauth_tokens.filter(t => t.actor === "master").map(t => [t.token_digest, t.key_digest, t.family]))
       .toEqual([["tk-a1", "kdA", "fam1"], ["tk-a2", "kdA", "fam1"]]);
     expect(after.oauth_clients).toEqual(before.oauth_clients);
-    expect(after.dashboard_sessions).toEqual(before.dashboard_sessions);
+    // The dashboard session's signed-in actor is renamed; its digests stay.
+    expect(after.dashboard_sessions.map(r => [r.session_digest, r.key_digest, r.actor, r.role])).toEqual([["sd1", "kdA", "master", "admin"]]);
+    // Migration 20: owners, identity IDs and their creators, and revoked digests' actors; labels and digests stay.
+    expect(after.tickets.map(t => t.owner)).toEqual(["master", "master", "master"]);
+    expect(after.identities.map(r => [r.id, r.label, r.key_digest, r.created_by, r.revoked_by])).toEqual([
+      ["admin1", "Admin", "kdAdmin", "bootstrap", null], ["master", "Old A", null, "operator", "admin1"], ["phuong", "Phương", "kdP", "master", null]]);
+    expect(after.revoked_keys.map(r => [r.key_digest, r.actor])).toEqual([["kdA-file", "master"]]);
     // ask_master: the asking worker and the coordinator as the answerer are renamed; "operator", B and the texts stay.
     expect(after.ticket_questions.map(r => [r.id, r.worker, r.body, r.answer, r.answered_by])).toEqual([
       ["1", "master-codex", "Which branch?", "A", "master"], ["2", "master", "A", null, null], ["3", "B", "Ask A?", "Yes", "operator"]]);
@@ -303,7 +319,7 @@ describe("rename-actor", () => {
     const once = await snapshot(db.url);
     const again = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
     expect(again).toMatchObject({ code: 0, stderr: "" });
-    expect(again.stdout.trim()).toBe("already renamed: no rows name A, 53 name master; nothing changed");
+    expect(again.stdout.trim()).toBe("already renamed: no rows name A, 60 name master; nothing changed");
     expect(await snapshot(db.url)).toEqual(once);
     // An empty database has nothing to rename.
     const empty = await database("empty");
@@ -318,13 +334,15 @@ describe("rename-actor", () => {
       ["event", (sql: SQL) => sql`INSERT INTO events(kind,actor,data) VALUES ('presence','operator',${{ worker: "master" }})`],
       ["message", (sql: SQL) => sql`INSERT INTO messages(peer,sender,kind,body) VALUES ('B','master','chat','x')`],
       ["model-config", (sql: SQL) => sql`INSERT INTO model_config_desired(actor,model,effort,request_id,updated_by) VALUES ('master','m',null,'r','operator')`],
+      ["identity", (sql: SQL) => sql`INSERT INTO identities(id,role,created_by) VALUES ('master','coordinator','admin1')`],
+      ["owner", (sql: SQL) => sql`INSERT INTO tickets(id,worker,body,owner) VALUES ('t-m','B','x','master')`],
     ] as const) {
       const db = await database(`refuse-${label}`);
       await using_(db.url, async sql => { await seed(sql); await plant(sql); });
       const before = await snapshot(db.url);
       const run = cli(["--database-url-file", db.file, "--from", "A", "--to", "master"]);
       expect({ label, code: run.code, stdout: run.stdout }).toEqual({ label, code: 1, stdout: "" });
-      expect(run.stderr).toMatch(/^rename-actor: refused, nothing changed: master already has rows \(.+ 1\) while A has 53; refusing to merge two actors\n$/);
+      expect(run.stderr).toMatch(/^rename-actor: refused, nothing changed: master already has rows \(.+ 1\) while A has 60; refusing to merge two actors\n$/);
       noSecret(run, db.url);
       expect(await snapshot(db.url)).toEqual(before);
     }
@@ -368,7 +386,7 @@ describe("rename-actor", () => {
     const run = cli(["--database-url-file", db.file, "--from", "A", "--to", "master", "--dry-run"]);
     expect(run.code).toBe(0);
     expect(run.stdout.split("\n")[0]).toBe("Dry run (rolled back): would rename A to master");
-    expect(run.stdout).toMatch(/total\s+53/);
+    expect(run.stdout).toMatch(/total\s+60/);
     expect(await snapshot(db.url)).toEqual(before);
   }, 60000);
 
