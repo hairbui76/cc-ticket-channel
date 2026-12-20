@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Auth, SignInLimiter, provision } from "./auth";
+import { Auth, SignInLimiter, digest, provision } from "./auth";
 import { Broker, type SessionKind, type Watcher } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, migrate, migrations, type Sql } from "./db";
@@ -73,6 +73,7 @@ async function connectWorker(actor: string, kind: SessionKind, client: Watcher["
 }
 
 const A = { actor: "A" };
+const ADMIN = "adm";
 const assign = (args: Record<string, unknown>) => broker.dispatch(A, "assign_task", args) as Promise<any>;
 const claim = (actor: string, id: string, capabilities: string[] = ["ticket-model"]) =>
   broker.dispatch({ actor }, "claim_task", { id }, sessions[actor], new Set(capabilities)) as Promise<any>;
@@ -92,6 +93,8 @@ async function api(method: string, path: string, body?: unknown) {
 beforeAll(async () => {
   provision(keys, ["B", "C", "G", "H", "D", "E", "F"], false);
   auth = new Auth(keys);
+  // An admin identity (set_worker_model is admin only), as serve loads it from the identities table.
+  auth.applyIdentities([{ id: ADMIN, role: "admin", label: null, key_digest: digest("g12-admin-".repeat(4)), revoked_at: null }], new Set());
   dbUrl = await createTestDatabase("g12tiers");
   sql = connect(dbUrl, 10);
   await migrate(sql);
@@ -618,10 +621,11 @@ describe("GET /api/tokens?group=tier", () => {
 });
 
 describe("set_worker_model", () => {
-  const set = (args: Record<string, unknown>, actor = "A") => broker.dispatch({ actor }, "set_worker_model", args) as Promise<any>;
-  const lastSet = async () => (await sql`SELECT actor, data FROM events WHERE kind='model_config_set' ORDER BY id DESC LIMIT 1`)[0];
+  // The admin's call (the admin never reaches /v1 or /mcp: in process here).
+  const set = (args: Record<string, unknown>, actor = ADMIN) => broker.dispatch({ actor }, "set_worker_model", args) as Promise<any>;
+  const lastSet = async () => (await sql`SELECT id, actor, data FROM events WHERE kind='model_config_set' ORDER BY id DESC LIMIT 1`)[0];
 
-  test("the allow-list, the refusals, the event, set_by, the push and the notice", async () => {
+  test("admin only; the allow-list, the refusals, the event, the push and no notice", async () => {
     const notices: Notice[] = [];
     const notifier = new Notifier({ sql, broker, publicUrl: null, startedAt: Date.now() - 600_000,
       settings: async () => normalizeNotifySettings({}),
@@ -644,7 +648,9 @@ describe("set_worker_model", () => {
       [{ worker: "D", model: "claude-opus-5-5", effort: "medium" }, "D has no session", 409],
       [{ worker: "Z", model: "claude-opus-5-5", effort: "medium" }, "Unknown worker ID", 400],
       [{ worker: "B", model: "claude-opus-5-5" }, "Expected model and effort", 400],
-      [{ worker: "B", model: "claude-opus-5-5", effort: "medium" }, "Coordinator only", 403, "B"],
+      [{ worker: "B", model: "claude-opus-5-5", effort: "medium" }, "Admin only", 403, "B"],
+      // A coordinator chooses per ticket (tier, model, effort); a worker's default is the shared pool's.
+      [{ worker: "B", model: "claude-opus-5-5", effort: "medium" }, "Admin only", 403, "A"],
     ];
     const events = (await sql`SELECT count(*)::int AS n FROM events WHERE kind='model_config_set'`)[0].n;
     for (const [args, message, status, actor] of refusals) {
@@ -654,63 +660,50 @@ describe("set_worker_model", () => {
     expect((await sql`SELECT count(*)::int AS n FROM events WHERE kind='model_config_set'`)[0].n).toBe(events);
     expect(await sql`SELECT * FROM model_config_desired`).toHaveLength(0);
 
-    // Allowed: exactly like the operator's change, by the coordinator.
+    // Allowed: exactly like the operator's change, by the admin.
     sockets.B.sent.length = 0;
     sockets.B.data.capabilities = new Set(["model-config"]);
     expect(await set({ worker: "B", model: "claude-sonnet-5-5", effort: "medium" }))
-      .toEqual({ worker: "B", model: "claude-sonnet-5-5", effort: "medium", set_by: "master" });
+      .toMatchObject({ worker: "B", model: "claude-sonnet-5-5", effort: "medium" });
     const event = await lastSet();
     expect({ actor: event.actor, data: event.data })
-      .toEqual({ actor: "A", data: { actor: "B", model: "claude-sonnet-5-5", effort: "medium", by: "A" } });
+      .toEqual({ actor: ADMIN, data: { actor: "B", model: "claude-sonnet-5-5", effort: "medium", by: ADMIN } });
     expect([...await sql`SELECT actor, model, effort, updated_by FROM model_config_desired`] as unknown[])
-      .toEqual([{ actor: "B", model: "claude-sonnet-5-5", effort: "medium", updated_by: "A" }]);
+      .toEqual([{ actor: "B", model: "claude-sonnet-5-5", effort: "medium", updated_by: ADMIN }]);
     expect(sockets.B.sent.find(e => e.kind === "model_config")).toMatchObject({ model: "claude-sonnet-5-5", effort: "medium" });
     const overview = (await api("GET", "/api/overview")).body;
     expect(overview.workers.find((w: any) => w.id === "B").model_config)
-      .toMatchObject({ set_by: "master", desired: { model: "claude-sonnet-5-5", effort: "medium" }, status: "pending" });
-    expect(overview.workers.find((w: any) => w.id === "C").model_config.set_by).toBeNull();
+      .toMatchObject({ desired: { model: "claude-sonnet-5-5", effort: "medium" }, status: "pending" });
     // Codex: the alias becomes the newest sol model it reports.
     expect(await set({ worker: "C", model: "sol-latest", effort: "high" }))
-      .toEqual({ worker: "C", model: "gpt-5.5-sol", effort: "high", set_by: "master" });
-    // list_workers shows set_by too.
-    const { workers } = await broker.dispatch(A, "list_workers", {}) as any;
-    expect(workers.find((w: any) => w.id === "C").model_config.set_by).toBe("master");
-
+      .toMatchObject({ worker: "C", model: "gpt-5.5-sol", effort: "high" });
+    // The worker_model_set notice covers the coordinator's changes only: none for the admin's.
     await notifier.tick();
-    expect(notices.map(n => ({ event: n.event, severity: n.severity, text: n.text }))).toEqual([
-      { event: "worker_model_set", severity: "info", text: "🔵 🎛️ A set B's default model to claude-sonnet-5-5 · medium" },
-      { event: "worker_model_set", severity: "info", text: "🔵 🎛️ A set C's default model to gpt-5.5-sol · high" }]);
+    expect(notices).toEqual([]);
     // The operator's own change: set_by operator, no notice.
     notices.length = 0;
     await api("PUT", "/api/workers/B/model-config", { model: null, effort: null });
     expect((await api("GET", "/api/overview")).body.workers.find((w: any) => w.id === "B").model_config.set_by).toBe("operator");
     await notifier.tick();
     expect(notices).toEqual([]);
-    // The rule can be switched off.
-    const quiet = new Notifier({ sql, broker, publicUrl: null, startedAt: Date.now() - 600_000,
-      settings: async () => normalizeNotifySettings({ events: { worker_model_set: { enabled: false } } }),
-      deliver: async notice => { if (OURS.has(notice.event)) notices.push(notice); return { sent: 1, failed: 0 }; } });
-    await quiet.tick();
-    await set({ worker: "B", model: "claude-opus-5-5", effort: "high" });
-    await quiet.tick();
-    expect(notices).toEqual([]);
     notifier.stop();
-    quiet.stop();
     await api("PUT", "/api/workers/B/model-config", { model: null, effort: null });
     await api("PUT", "/api/workers/C/model-config", { model: null, effort: null });
     sockets.B.data.capabilities = new Set();
   });
 
-  test("the coordinator's tool list has it with the one-line hint; workers' does not; Code Mode may call it", async () => {
+  test("the coordinator's tool list still has it with the one-line hint; workers' does not; Code Mode refuses it (admin only)", async () => {
     const tool = toolsFor("A").find(t => t.name === "set_worker_model")!;
     expect(tool.description).toContain("Prefer tiers; change a default only for a sustained same-tier run, and put it back.");
     expect(tool.inputSchema).toMatchObject({ required: ["worker", "model", "effort"] });
     expect(toolsFor("B").some(t => t.name === "set_worker_model")).toBe(false);
     expect((toolsFor("A").find(t => t.name === "assign_task")!.inputSchema as any).properties).toHaveProperty("tier");
     expect((toolsFor("B").find(t => t.name === "finish_task")!.inputSchema as any).properties).toHaveProperty("effort");
-    await broker.dispatch(A, "execute", { code: `ticket.call("set_worker_model", {worker: "B", model: "claude-opus-5-5", effort: "medium"})` });
-    expect((await lastSet()).data).toEqual({ actor: "B", model: "claude-opus-5-5", effort: "medium", by: "A" });
-    await api("PUT", "/api/workers/B/model-config", { model: null, effort: null });
+    const before = await lastSet();
+    const refused = await broker.dispatch(A, "execute", { code: `ticket.call("set_worker_model", {worker: "B", model: "claude-opus-5-5", effort: "medium"})` })
+      .catch((e: any) => e) as any;
+    expect({ status: refused.status, message: refused.message }).toEqual({ status: 403, message: "Admin only" });
+    expect((await lastSet()).id).toBe(before.id);
   });
 });
 

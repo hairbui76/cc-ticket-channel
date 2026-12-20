@@ -93,10 +93,11 @@ describe("migration 14", () => {
       expect((await db`SELECT max(version) AS v FROM schema_migrations`)[0].v).toBe(Math.max(...migrations.map(m => m.version)));
       const after = await db`SELECT * FROM tickets ORDER BY id`;
       for (const [i, row] of after.entries()) {
-        // Migration 18 (Goal 28) adds goal and size, NULL on old rows as well.
-        const { continue_of, agent_session, continued, continue_note, goal, size, creator, ...rest } = row;
+        // Migration 18 (Goal 28) adds goal and size, NULL on old rows as well; migration 20's owner
+        // stays NULL until serve's backfill (not run here).
+        const { continue_of, agent_session, continued, continue_note, goal, size, creator, owner, ...rest } = row;
         expect([continue_of, agent_session, continued, continue_note, goal, size]).toEqual([null, null, null, null, null, null]);
-        expect(creator).toBeNull();
+        expect([creator, owner]).toEqual([null, null]);
         expect(rest).toEqual({ ...before[i] });
       }
       // Idempotent: a second start applies nothing and changes nothing.
@@ -121,13 +122,14 @@ describe("migration 14", () => {
 });
 
 describe("assign_task continue_of", () => {
-  test("refuses a bad, self or unknown reference with 400 and an unfinished one with 409", async () => {
+  test("refuses a bad or self reference with 400, an unknown one with 404 and an unfinished one with 409", async () => {
     const id = nextId("bad");
     for (const value of [5, "", "has space", true, {}]) {
       expect((await refused(assign({ id, worker: "B", continue_of: value }))).status).toBe(400);
     }
     expect(await refused(assign({ id, worker: "B", continue_of: id }))).toMatchObject({ status: 400, message: expect.stringContaining("another ticket") });
-    expect(await refused(assign({ id, worker: "B", continue_of: "nope-404" }))).toMatchObject({ status: 400, message: expect.stringContaining("not found") });
+    // 404, the answer to another owner's ticket too (ts/owner-scope.test.ts).
+    expect(await refused(assign({ id, worker: "B", continue_of: "nope-404" }))).toMatchObject({ status: 404, message: expect.stringContaining("not found") });
     // Queued, running and cancelled tickets cannot be continued.
     const queued = nextId("q");
     await assign({ id: queued, worker: "C" });

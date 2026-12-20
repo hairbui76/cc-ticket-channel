@@ -107,8 +107,11 @@ test("add-coordinator works without a restart, prints the token once and writes 
   expect(readdirSync(keys).sort()).toEqual(before);
   await waitFor(async () => (await me(token)).status === 200, "the broker to load c2");
   expect(await (await me(token)).json()).toMatchObject({ actor: "c2", role: "coordinator" });
-  // Its token is accepted on the tools API. (Assigning as a second coordinator arrives with Task 3's role-based lead check.)
-  expect((await toolAs(token, crypto.randomUUID(), "list_tasks", {})).status).toBe(200);
+  // Its token is accepted on the tools API, and it assigns as a coordinator with no restart.
+  const session = crypto.randomUUID();
+  expect((await toolAs(token, session, "list_tasks", {})).status).toBe(200);
+  expect((await toolAs(token, session, "assign_task", { id: "c2-first", worker: "B", body: "x", force: true })).status).toBe(200);
+  expect((await sql`SELECT owner FROM tickets WHERE id='c2-first'`)[0].owner).toBe("c2");
   const [row] = await sql`SELECT role, label, key_digest, created_by FROM identities WHERE id='c2'`;
   expect(row).toMatchObject({ role: "coordinator", label: "Coord Two", key_digest: digest(token), created_by: "cli" });
   expect(cliFails("add-coordinator", "C")).toMatch(/already in use/);

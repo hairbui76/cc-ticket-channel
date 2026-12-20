@@ -27,15 +27,16 @@ beforeAll(async () => {
   const sql = connect(dbUrl, 1);
   try {
     const long = "x ".repeat(400);
-    await sql`INSERT INTO tickets (id, worker, body, status, result, finished_at) VALUES
-      ('td4-pct', 'C', ${"rate is 100% done\n\n  here"}, 'done', null, now()),
-      ('td4-plain', 'C', 'rate is 1000 done', 'done', ${long + "found the 100x NEEDLE in   ts/core.ts " + long}, now()),
-      ('td4-under', 'C', 'snake a_b case', 'queued', null, null),
-      ('td4-ab', 'C', 'snake axb case', 'queued', null, null),
-      ('th1-run', 'C', 'th1 scope probe', 'running', null, null),
-      ('th1-blk', 'C', 'th1 scope probe', 'blocked', null, null),
-      ('th1-fail', 'C', 'th1 scope probe', 'failed', 'th1 scope probe failed', now()),
-      ('th1-cxl', 'C', 'th1 scope probe', 'cancelled', null, now())`;
+    // Coordinator A's tickets (owner A, as assign_task writes them: A searches only its own).
+    await sql`INSERT INTO tickets (id, worker, body, status, result, finished_at, owner) VALUES
+      ('td4-pct', 'C', ${"rate is 100% done\n\n  here"}, 'done', null, now(), 'A'),
+      ('td4-plain', 'C', 'rate is 1000 done', 'done', ${long + "found the 100x NEEDLE in   ts/core.ts " + long}, now(), 'A'),
+      ('td4-under', 'C', 'snake a_b case', 'queued', null, null, 'A'),
+      ('td4-ab', 'C', 'snake axb case', 'queued', null, null, 'A'),
+      ('th1-run', 'C', 'th1 scope probe', 'running', null, null, 'A'),
+      ('th1-blk', 'C', 'th1 scope probe', 'blocked', null, null, 'A'),
+      ('th1-fail', 'C', 'th1 scope probe', 'failed', 'th1 scope probe failed', now(), 'A'),
+      ('th1-cxl', 'C', 'th1 scope probe', 'cancelled', null, now(), 'A')`;
   } finally { await sql.close(); }
 });
 afterAll(async () => {

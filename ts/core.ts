@@ -419,13 +419,14 @@ export function searchSnippet(text: string, query: string, id = ""): string {
  * with % _ \\ escaped: the query is never a pattern), newest first. Each hit is {id, status, worker, goal,
  * finished_at | updated_at, snippet}: the snippet (<= 200 characters around the first match, result before body)
  * is all of a body or result it returns. th-1: a worker (lead false) sees only finished tickets (SEARCH_FINISHED),
- * any worker's, not only its own (the point is to reuse what earlier tickets found); the coordinator sees every
- * ticket. The query runs with a statement timeout of at most SEARCH_TIMEOUT_MS: on the pool (pooled) in a short
+ * any worker's, not only its own (the point is to reuse what earlier tickets found); a coordinator (lead, scope
+ * its ID) sees every ticket it owns, the admin (lead, scope null) every ticket. The query runs with a statement
+ * timeout of at most SEARCH_TIMEOUT_MS: on the pool (pooled) in a short
  * transaction of its own; inside a transaction (a Code Mode call, in its savepoint) set locally and set back to the
  * transaction's previous value right after, so it never reaches the batch's other calls (a timed-out query fails
  * the call, and the savepoint's rollback restores the setting).
  */
-export async function searchTickets(db: Db, args: Record<string, unknown>, lead: boolean, pooled: boolean) {
+export async function searchTickets(db: Db, args: Record<string, unknown>, lead: boolean, pooled: boolean, scope: string | null = null) {
   const unknown = Object.keys(args).filter(key => key !== "query" && key !== "limit");
   if (unknown.length) throw new RequestError(400, "search_tickets takes query and an optional limit");
   const { query } = args;
@@ -436,9 +437,12 @@ export async function searchTickets(db: Db, args: Record<string, unknown>, lead:
   if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 10) throw new RequestError(400, "Expected limit 1..10");
   const pattern = "%" + query.replace(/[\\%_]/g, ch => "\\" + ch) + "%";
   const finished = lead ? "" : ` AND status IN (${SEARCH_FINISHED.map(status => `'${status}'`).join(", ")})`;
+  // A coordinator (lead with a scope) sees its own tickets only; the admin (no scope) sees all.
+  const owned = lead && scope !== null ? " AND owner = $3" : "";
   const select = (tx: Db) => tx.unsafe(`SELECT id, status, worker, goal, finished_at, COALESCE(claimed_at, created_at) AS updated_at,
       CASE WHEN result ILIKE $1 THEN result WHEN body ILIKE $1 THEN body ELSE COALESCE(result, body) END AS text
-    FROM tickets WHERE (id ILIKE $1 OR body ILIKE $1 OR result ILIKE $1)${finished} ORDER BY seq DESC LIMIT $2`, [pattern, limit]);
+    FROM tickets WHERE (id ILIKE $1 OR body ILIKE $1 OR result ILIKE $1)${finished}${owned} ORDER BY seq DESC LIMIT $2`,
+    owned ? [pattern, limit, scope] : [pattern, limit]);
   const timed = async (tx: Db) => {
     const [{ previous }] = await tx`SELECT setting::int AS previous FROM pg_settings WHERE name = 'statement_timeout'`;
     const timeout = previous === 0 ? SEARCH_TIMEOUT_MS : Math.min(previous, SEARCH_TIMEOUT_MS);
@@ -556,10 +560,13 @@ export type Dependency = { id: string; status: string };
 export const withDependsOn = <T extends object>(ticket: T, value: unknown): T | (T & { depends_on: Dependency[] }) =>
   Array.isArray(value) && value.length ? { ...ticket, depends_on: value as Dependency[] } : ticket;
 
-/** A new follow-up's earlier ticket must exist (400) and be done or failed (409). */
-async function checkContinuable(db: Db, of: string): Promise<void> {
-  const [row] = await db`SELECT status FROM tickets WHERE id=${of}`;
-  if (!row) throw new RequestError(400, `continue_of: ticket ${of} not found`);
+/**
+ * A new follow-up's earlier ticket must exist with the new ticket's owner (404 otherwise: another
+ * owner's ticket answers as one that does not exist) and be done or failed (409).
+ */
+async function checkContinuable(db: Db, of: string, owner: string | null): Promise<void> {
+  const [row] = await db`SELECT status, owner FROM tickets WHERE id=${of}`;
+  if (!row || row.owner !== owner) throw new RequestError(404, `continue_of: ticket ${of} not found`);
   if (row.status !== "done" && row.status !== "failed") {
     throw new RequestError(409, `continue_of: ticket ${of} is ${row.status}; only a done or failed ticket can be continued`);
   }
@@ -578,11 +585,11 @@ export type Continuation = { of: string; session: string | null; previous_status
 /**
  * At claim (inside the claim's transaction): the earlier ticket's status and capped result, and its
  * agent session only when it ran on the claiming worker. A ticket deleted since (or an ID reused by
- * a ticket that has not finished) is "missing", with no session and an empty result.
+ * a ticket that has not finished, or one of another owner) is "missing", with no session and an empty result.
  */
-async function continuation(db: Db, actor: string, of: string): Promise<Continuation> {
-  const [row] = await db`SELECT worker, status, result, agent_session FROM tickets WHERE id=${of}`;
-  if (!row || (row.status !== "done" && row.status !== "failed")) {
+async function continuation(db: Db, actor: string, of: string, owner: string | null): Promise<Continuation> {
+  const [row] = await db`SELECT worker, status, result, agent_session, owner FROM tickets WHERE id=${of}`;
+  if (!row || row.owner !== owner || (row.status !== "done" && row.status !== "failed")) {
     return { of, session: null, previous_status: "missing", previous_result: "" };
   }
   return { of, session: row.worker === actor ? row.agent_session ?? null : null, previous_status: row.status,
@@ -832,7 +839,8 @@ export class Broker {
     this.rejectionAudit = new AuditThrottle(window, 1);
   }
 
-  get workers() { return [...this.auth.actors].filter(id => id !== this.auth.defaultCoordinator).sort(); }
+  /** The live workers (file and DB): never a coordinator or the admin, so never listed or assignable as a worker. */
+  get workers() { return [...this.auth.workers].sort(); }
 
   async stageFile(actor: string, name: string, bytes: Uint8Array) {
     validateFileName(name);
@@ -1353,15 +1361,39 @@ export class Broker {
 
   // ---------- ticket operations ----------
 
-  private async lookup(db: Db, id: string, forUpdate = false, assignmentCreator?: string | null): Promise<Ticket | undefined> {
+  /**
+   * A ticket by ID. With assignment (assign_task's existing-ID check): an app's ID of another
+   * creator is 404; a coordinator's ID that is an app's or another owner's is a bare 409, which
+   * confirms nothing about that ticket.
+   */
+  private async lookup(db: Db, id: string, forUpdate = false,
+                       assignment?: { creator: string | null; owner: string | null }): Promise<Ticket | undefined> {
     // FOR NO KEY UPDATE, the lock an UPDATE of a ticket takes: it does not block foreign-key checks.
-    const columns = assignmentCreator === undefined ? TICKET_COLUMNS : `${TICKET_COLUMNS},creator`;
+    const columns = assignment === undefined ? TICKET_COLUMNS : `${TICKET_COLUMNS},creator,owner`;
     const [row] = await db.unsafe(`SELECT ${columns} FROM tickets WHERE id=$1${forUpdate ? " FOR NO KEY UPDATE" : ""}`, [id]);
-    if (row && assignmentCreator !== undefined && row.creator !== assignmentCreator) {
-      if (assignmentCreator !== null) throw missing();
+    if (row && assignment !== undefined && (row.creator !== assignment.creator || row.owner !== assignment.owner)) {
+      if (assignment.creator !== null) throw missing();
       throw new RequestError(409, "ID already belongs to a different assignment");
     }
     return row ? ticketRow(row) : undefined;
+  }
+
+  /** The owner predicate: scope null (the admin) owns every ticket, a coordinator only its own. */
+  private owns(row: { owner: string | null }, scope: string | null): boolean {
+    return scope === null || row.owner === scope;
+  }
+
+  /** A ticket-addressed coordinator operation: 404 unless the ticket exists and is in scope (owner is never changed by the broker). */
+  private async requireOwned(db: Db, id: string, scope: string | null): Promise<void> {
+    if (scope === null) return;
+    const [row] = await db`SELECT owner FROM tickets WHERE id=${id}`;
+    if (!row || !this.owns(row, scope)) throw missing();
+  }
+
+  /** The admin's assign_task owner: a live coordinator, else 400. */
+  private requireCoordinator(owner: unknown): string {
+    if (typeof owner !== "string" || !this.auth.isCoordinator(owner)) throw new RequestError(400, "owner must be a coordinator ID");
+    return owner;
   }
 
   async assignApp(app: AppCredential, args: Record<string, unknown>) {
@@ -1383,14 +1415,18 @@ export class Broker {
   /**
    * One broker operation inside an open transaction. actor decides permissions; by is the audit
    * actor written to events (the dashboard acts as A's permissions but records "operator").
+   * A coordinator (lead, scope its ID) acts on and reads only the tickets it owns: another owner's
+   * ticket answers 404 as if it did not exist. The admin (lead, scope null) sees and acts on all.
    */
   async operate(ctx: Ctx, actor: string, op: string, args: unknown, by = actor, creator: string | null = null): Promise<unknown> {
     const { db } = ctx;
-    const lead = actor === this.auth.defaultCoordinator;
+    const role = this.auth.roleOf(actor);
+    const lead = role === "coordinator" || role === "admin";
+    const scope: string | null = role === "coordinator" ? actor : null;
     if (!isObject(args)) throw new RequestError(400, "Expected a JSON object");
     if (!allTools.has(op)) throw new RequestError(404, "Unknown operation");
     if (op === "ci_status") return ciStatus(db, args);
-    if (op === "search_tickets") return searchTickets(db, args, lead, ctx.pooled);
+    if (op === "search_tickets") return searchTickets(db, args, lead, ctx.pooled, scope);
     if (op === "list_workers") {
       if (!lead) throw new RequestError(403, "Coordinator only");
       const now = Date.now();
@@ -1414,8 +1450,9 @@ export class Broker {
       const columns = "seq,id,worker,status,acknowledged,created_at,claimed_at,finished_at,acked_at,tier,model,effort,model_source,"
         + "continue_of,agent_session,continued,continue_note,goal,size,(SELECT l.paths FROM ticket_leases l WHERE l.ticket_id = tickets.id) AS paths,"
         + DEPENDS_ON_COLUMN;
-      const rows = lead
+      const rows = lead && scope === null
         ? await db.unsafe(`SELECT ${columns} FROM tickets ORDER BY seq DESC LIMIT $1 OFFSET $2`, [limit, offset])
+        : lead ? await db.unsafe(`SELECT ${columns} FROM tickets WHERE owner=$1 ORDER BY seq DESC LIMIT $2 OFFSET $3`, [scope, limit, offset])
         : await db.unsafe(`SELECT ${columns} FROM tickets WHERE worker=$1 ORDER BY seq DESC LIMIT $2 OFFSET $3`, [actor, limit, offset]);
       return { tasks: rows.map((row: any) => {
         const { body: _b, result: _r, ...rest } = ticketRow({ ...row, body: "", result: null });
@@ -1424,13 +1461,14 @@ export class Broker {
     }
     if (op === "reply") return this.reply(ctx, actor, args);
     if (op === "set_worker_model") {
-      if (!lead) throw new RequestError(403, "Coordinator only");
+      // A worker's default model is the shared pool's: only the admin changes it.
+      if (role !== "admin") throw new RequestError(403, "Admin only");
       return this.setWorkerModel(ctx, args, by);
     }
     // ask_master (ts/questions.ts): the worker asks, the coordinator (or the operator) answers.
     if (op === "answer_question") {
       if (!lead) throw new RequestError(403, "Coordinator only");
-      return this.answerQuestion(ctx, args, by);
+      return this.answerQuestion(ctx, args, by, scope);
     }
     if (op === "ask_master" || op === "question_delivered") {
       if (lead) throw new RequestError(403, "Worker only");
@@ -1440,16 +1478,18 @@ export class Broker {
     }
     if (op === "message_ticket") {
       if (!lead) throw new RequestError(403, "Coordinator only");
-      return this.messageTicket(ctx, args);
+      return this.messageTicket(ctx, args, scope);
     }
     const { id } = args;
     if (typeof id !== "string" || !ticketId.test(id)) throw new RequestError(400, "Expected a short ASCII ticket ID");
     if (op === "assign_task") {
       if (!lead) throw new RequestError(403, "Coordinator only");
       const { worker } = args;
-      if (typeof worker !== "string" || worker === this.auth.defaultCoordinator || !this.auth.actors.has(worker)) {
-        throw new RequestError(400, "Unknown worker ID");
-      }
+      if (typeof worker !== "string" || !this.auth.isWorker(worker)) throw new RequestError(400, "Unknown worker ID");
+      // The ticket's owner: the calling coordinator, or the coordinator the admin names (default: the
+      // --coordinator one). An app's ticket (creator set) has none.
+      const owner = creator !== null ? null
+        : role === "coordinator" ? actor : this.requireCoordinator(args.owner ?? this.auth.defaultCoordinator);
       const body = requiredText(args, "body", 8000);
       if (args.force !== undefined && typeof args.force !== "boolean") throw new RequestError(400, "force must be a boolean");
       const paths = parsePaths(args.paths);
@@ -1468,7 +1508,7 @@ export class Broker {
       // The lease lock first, then the ticket's row (the order of every coordinator ticket write): a
       // retry reads the current assignee, not one that a concurrent reassignment is moving.
       await leaseLock(db);
-      const existing = await this.lookup(db, id, true, creator);
+      const existing = await this.lookup(db, id, true, { creator, owner });
       if (existing && (existing.worker !== worker || existing.body !== body || existing.continue_of !== continueOf
           || !sameGoalSize(existing, goalSize) || !await this.sameRequest(db, id, request) || !await this.sameDependencies(db, id, dependsOn))) {
         throw new RequestError(409, "ID already belongs to a different assignment");
@@ -1484,13 +1524,14 @@ export class Broker {
         // cancelled as "missing", and a released one keeps its recorded dependency (a retry still matches).
         await db`DELETE FROM ticket_dependencies WHERE ticket_id=${id}`;
       }
-      // Each dependency must exist (tickets created earlier in the same batch count). Its status is
+      // Each dependency must exist with the same owner (tickets created earlier in the same batch count;
+      // another owner's ticket answers as one that does not exist). Its status is
       // read under the lease lock, which every transaction that ends a ticket takes first and holds
       // until it commits: from here to the insert of the edges nothing else can end a dependency, and
       // one that ends later finds the edges and cascades to this ticket as to any other dependent.
       let waiting = false;
       if (!existing && dependsOn !== null) {
-        const found = new Map((await db`SELECT id, status FROM tickets WHERE id = ANY(${dependsOn}) AND creator IS NULL`)
+        const found = new Map((await db`SELECT id, status FROM tickets WHERE id = ANY(${dependsOn}) AND creator IS NULL AND owner = ${owner}`)
           .map((row: { id: string; status: string }) => [row.id, row.status]));
         const unknown = dependsOn.find(dep => !found.has(dep));
         if (unknown !== undefined) throw new RequestError(404, `depends_on ticket ${unknown} not found`);
@@ -1515,7 +1556,7 @@ export class Broker {
           checkTicketRequest(worker, pin?.kind ?? null, request, report ? report.data as ModelConfigReport : null,
             (await readTierMapping(db)).mapping);
         }
-        if (continueOf !== null) await checkContinuable(db, continueOf);
+        if (continueOf !== null) await checkContinuable(db, continueOf, owner);
         forced = await this.checkAvailable(db, worker, args.force === true);
       }
       // Leases: paths overlapping another actor's active lease are refused, unless forced. The
@@ -1534,12 +1575,12 @@ export class Broker {
       }
       const status = waiting ? "blocked" : "queued";
       const [created] = await db.unsafe(
-        `INSERT INTO tickets(id,worker,body,tier,req_model,req_effort,continue_of,status,goal,size,creator) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+        `INSERT INTO tickets(id,worker,body,tier,req_model,req_effort,continue_of,status,goal,size,creator,owner) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
           ON CONFLICT (id) DO NOTHING RETURNING ${TICKET_COLUMNS}`,
-        [id, worker, body, request.tier, request.model, request.effort, continueOf, status, goalSize.goal, goalSize.size, creator]);
+        [id, worker, body, request.tier, request.model, request.effort, continueOf, status, goalSize.goal, goalSize.size, creator, owner]);
       if (!created) {
         // A concurrent assignment of the same ID won: answered like a retry.
-        const row = (await this.lookup(db, id, false, creator))!;
+        const row = (await this.lookup(db, id, false, { creator, owner }))!;
         if (row.worker !== worker || row.body !== body || row.continue_of !== continueOf || !sameGoalSize(row, goalSize)
             || !await this.sameRequest(db, id, request)
             || !await this.sameDependencies(db, id, dependsOn)) {
@@ -1571,15 +1612,16 @@ export class Broker {
     }
     if (op === "reassign_task" || op === "cancel_task") {
       if (!lead) throw new RequestError(403, "Coordinator only");
-      return op === "reassign_task" ? this.reassign(ctx, id, args, by) : this.cancel(ctx, id, args, by);
+      return op === "reassign_task" ? this.reassign(ctx, id, args, by, scope) : this.cancel(ctx, id, args, by, scope);
     }
-    if (op === "get_task") return this.getTask(db, id, lead ? null : actor);
+    if (op === "get_task") return this.getTask(db, id, lead ? null : actor, scope);
     if (op === "set_session") {
       if (lead) throw new RequestError(403, "Worker only");
       return this.setSession(ctx, actor, id, args);
     }
     // The coordinator's ticket writes take the lease lock before any ticket row (one lock order).
     if (lead && (op === "ack_result" || op === "release_lease")) await leaseLock(db);
+    if (lead) await this.requireOwned(db, id, scope);
     const row = await this.lookup(db, id);
     if (!row || (!lead && row.worker !== actor)) throw missing();
     if (op === "ack_result") {
@@ -1606,7 +1648,7 @@ export class Broker {
     if (op === "claim_task") {
       // The worker is part of the condition: a reassignment may commit between the lookup and this update.
       const [claimed] = await db`UPDATE tickets SET status='running', claimed_at=now()
-        WHERE id=${id} AND worker=${actor} AND status='queued' RETURNING body, tier, req_model, req_effort, continue_of`;
+        WHERE id=${id} AND worker=${actor} AND status='queued' RETURNING body, tier, req_model, req_effort, continue_of, owner`;
       if (!claimed) {
         const current = await this.lookup(db, id);
         if (!current || current.worker !== actor) throw missing();
@@ -1615,7 +1657,7 @@ export class Broker {
       const { run, dropped } = await this.claimRun(ctx, actor, id, claimed);
       // Goal 15: a follow-up's run carries what it continues, read in this same transaction. A
       // session without "ticket-model" (run null) gets a run with only that.
-      const cont = claimed.continue_of == null ? null : await continuation(db, actor, claimed.continue_of);
+      const cont = claimed.continue_of == null ? null : await continuation(db, actor, claimed.continue_of, claimed.owner ?? null);
       const answer = cont === null ? run : { ...(run ?? {}), continue: cont };
       // An explicit model the claim dropped (resolveRun) is logged on the claimed event.
       await this.event(ctx, "claimed", by, id, dropped ? { model_dropped: dropped.model, reason: dropped.reason } : {});
@@ -1679,15 +1721,15 @@ export class Broker {
   /**
    * get_task: the ticket with its questions, oldest first. One statement, so the ownership check and
    * the questions come from the same snapshot (a reassignment cannot commit between them). A worker
-   * (viewer: its ID) sees only its own questions; the coordinator (viewer null) sees all of them and
-   * the ticket's token usage (null when none was reported).
+   * (viewer: its ID) sees only its own questions; a coordinator (viewer null) sees all of them and
+   * the ticket's token usage (null when none was reported), on a ticket in its scope (owner predicate).
    */
-  private async getTask(db: Db, id: string, viewer: string | null) {
-    const [found] = await db.unsafe(`SELECT ${TICKET_COLUMNS}, (SELECT coalesce(json_agg(q ORDER BY q.id), '[]'::json)
+  private async getTask(db: Db, id: string, viewer: string | null, scope: string | null = null) {
+    const [found] = await db.unsafe(`SELECT ${TICKET_COLUMNS}, owner, (SELECT coalesce(json_agg(q ORDER BY q.id), '[]'::json)
         FROM ticket_questions q WHERE q.ticket_id = tickets.id AND ($2::text IS NULL OR q.worker = $2)) AS questions,
         ${DEPENDS_ON_COLUMN}
       FROM tickets WHERE id=$1`, [id, viewer]);
-    if (!found || (viewer !== null && found.worker !== viewer)) throw missing();
+    if (!found || (viewer !== null && found.worker !== viewer) || (viewer === null && !this.owns(found, scope))) throw missing();
     const row = withDependsOn(ticketRow(found), found.depends_on);
     const questions = (found.questions as unknown[]).map(questionRow);
     return { ...(viewer === null ? (await withTokens(db, [row]))[0] : row), questions };
@@ -1767,12 +1809,14 @@ export class Broker {
    * worker's session when it declared ASK_MASTER; an answer not yet reported delivered replays when
    * the worker reconnects while the ticket runs.
    */
-  private async answerQuestion(ctx: Ctx, args: Record<string, unknown>, by: string): Promise<Question> {
+  private async answerQuestion(ctx: Ctx, args: Record<string, unknown>, by: string, scope: string | null): Promise<Question> {
     const { db } = ctx;
     const id = questionId(args.question_id);
     const body = requiredText(args, "body", ANSWER_BODY_MAX);
     const [current] = await db`SELECT * FROM ticket_questions WHERE id=${id} FOR UPDATE`;
-    if (!current) throw new RequestError(404, "Question not found");
+    // A question about another owner's ticket answers as one that does not exist.
+    const [ticket] = current ? await db`SELECT owner FROM tickets WHERE id=${current.ticket_id}` : [];
+    if (!current || !ticket || !this.owns(ticket, scope)) throw new RequestError(404, "Question not found");
     if (current.status === "answered") throw new RequestError(409, `question ${id} is already answered (by ${current.answered_by})`);
     if (current.status !== "open") throw new RequestError(409, `question ${id} is ${current.status}: its ticket ${current.ticket_id} no longer waits for it`);
     const [row] = await db`UPDATE ticket_questions SET status='answered', answer=${body}, answered_by=${by}, answered_at=now()
@@ -2019,19 +2063,17 @@ export class Broker {
    * force overrides both (audited as assign_forced and lease_forced). The ticket's active lease
    * moves with it. The new worker is notified like a new assignment; the old one no longer sees it.
    */
-  private async reassign(ctx: Ctx, id: string, args: Record<string, unknown>, by: string): Promise<Ticket> {
+  private async reassign(ctx: Ctx, id: string, args: Record<string, unknown>, by: string, scope: string | null): Promise<Ticket> {
     const { db } = ctx;
     const { worker } = args;
-    if (typeof worker !== "string" || worker === this.auth.defaultCoordinator || !this.auth.actors.has(worker)) {
-      throw new RequestError(400, "Unknown worker ID");
-    }
+    if (typeof worker !== "string" || !this.auth.isWorker(worker)) throw new RequestError(400, "Unknown worker ID");
     if (args.force !== undefined && typeof args.force !== "boolean") throw new RequestError(400, "force must be a boolean");
     const force = args.force === true;
     // The lease lock first (the order assign_task takes), then the ticket's row: the status
     // decision, the lease check and the move are one atomic step.
     await leaseLock(db);
-    const [locked] = await db`SELECT worker, status FROM tickets WHERE id=${id} FOR NO KEY UPDATE`;
-    if (!locked) throw missing();
+    const [locked] = await db`SELECT worker, status, owner FROM tickets WHERE id=${id} FOR NO KEY UPDATE`;
+    if (!locked || !this.owns(locked, scope)) throw missing();
     if (locked.status !== "queued" && locked.status !== "blocked") throw notQueued(id, locked.status);
     const from = locked.worker as string;
     if (from === worker) throw new RequestError(409, `ticket ${id} is already assigned to ${worker}`);
@@ -2055,12 +2097,13 @@ export class Broker {
    * has no result (no finished event, nothing for the coordinator to ack). Its lease is released
    * with reason "cancelled".
    */
-  private async cancel(ctx: Ctx, id: string, args: Record<string, unknown>, by: string): Promise<Ticket> {
+  private async cancel(ctx: Ctx, id: string, args: Record<string, unknown>, by: string, scope: string | null): Promise<Ticket> {
     const { db } = ctx;
     const reason = requiredText(args, "reason", CANCEL_REASON_MAX);
     // The lease lock before the ticket's row, as reassign_task: a batch that cancels and then
     // reassigns cannot deadlock with a concurrent reassignment.
     await leaseLock(db);
+    await this.requireOwned(db, id, scope);
     const [cancelled] = await db.unsafe(`UPDATE tickets SET status='cancelled', acknowledged=true, finished_at=now(), acked_at=now()
       WHERE id=$1 AND status IN ('queued','blocked') RETURNING ${TICKET_COLUMNS},creator`, [id]);
     if (!cancelled) {
@@ -2157,7 +2200,7 @@ export class Broker {
    * but its sender is the coordinator. A note in the coordinator's own conversation (sender and peer
    * the coordinator, so it is never pushed back to it) shows the operator what was sent.
    */
-  private async messageTicket(ctx: Ctx, args: Record<string, unknown>) {
+  private async messageTicket(ctx: Ctx, args: Record<string, unknown>, scope: string | null) {
     const { db } = ctx;
     const ticket = args.ticket_id;
     if (typeof ticket !== "string" || !ticketId.test(ticket)) throw new RequestError(400, "Expected a short ASCII ticket ID");
@@ -2166,8 +2209,8 @@ export class Broker {
     // The lease lock before the ticket's row (the coordinator's lock order); the row lock holds the
     // ticket running, on its worker, until the message is stored.
     await leaseLock(db);
-    const [row] = await db`SELECT worker, status, creator FROM tickets WHERE id=${ticket} FOR NO KEY UPDATE`;
-    if (!row) throw missing();
+    const [row] = await db`SELECT worker, status, creator, owner FROM tickets WHERE id=${ticket} FOR NO KEY UPDATE`;
+    if (!row || !this.owns(row, scope)) throw missing();
     const worker = row.worker as string | null;
     if (row.status !== "running" || !worker || worker === coordinator || !this.auth.actors.has(worker)) {
       throw new RequestError(409, `ticket ${ticket} is ${row.status}; message_ticket needs a running ticket assigned to a worker`);
@@ -2210,7 +2253,7 @@ export class Broker {
       const [row] = await ctx.db`SELECT worker, status FROM tickets WHERE id=${id} AND creator=${creator} FOR NO KEY UPDATE`;
       if (!row) throw missing();
       if (row.status === "running") return this.stopTicket(ctx, row.worker, id, by);
-      return this.cancel(ctx, id, args, by);
+      return this.cancel(ctx, id, args, by, null);
     }, "cancel_task", by));
   }
 
@@ -2248,7 +2291,8 @@ export class Broker {
         allTools.has(op) ? op : "unknown_operation");
     }
     const source = CodeEngine.check(isObject(args) ? args.code : undefined);
-    const operations = identity.actor === this.auth.defaultCoordinator ? aTools : workerTools;
+    // By role: a coordinator's list or a worker's (the admin never reaches /v1 or /mcp).
+    const operations = this.auth.roleOf(identity.actor) === "coordinator" ? aTools : workerTools;
     // The whole script runs in one transaction, one write-queue job: an uncaught failure rolls back
     // every call. Each call is a nested queue run (a savepoint, isolatedCalls): a refused call (4xx)
     // the script catches undoes only that call's writes and pushes. The engine queues the batch

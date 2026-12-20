@@ -11,6 +11,7 @@ import { Auth, SignInLimiter, provision } from "./auth";
 import { Broker } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, migrate, migrations, type Sql } from "./db";
+import { backfillOwner } from "./identities";
 import { createTestDatabase, dropTestDatabase } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-g28-"));
@@ -51,6 +52,8 @@ beforeAll(async () => {
   });
   await sql`INSERT INTO tickets(id,worker,body,tier,status) VALUES ('g7-old','B','old','L','queued'), ('old-plain','B','old',NULL,'queued')`;
   await migrate(sql);
+  // As serve does at start: the old coordinator tickets belong to the --coordinator actor.
+  await backfillOwner(sql, "A");
   broker = new Broker(sql, new Auth(keys));
   dashboard = new Dashboard(broker, new SignInLimiter(), false);
   const token = readFileSync(join(keys, "A.token"), "utf8").trim();

@@ -12,7 +12,7 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 ## Broker and adapters
 
 - `ts/broker.ts` — CLI (`init`, `add-worker`, `add-ci`, `add-app NAME --workers a,b`, `serve [--files-dir PATH]`, `migrate-sqlite`, `rename-actor`), HTTP/WebSocket routing and shutdown; app Bearer requests go only to `Dashboard.handleApp`; worker file routes `/v1/tickets/<id>/files[/<file>]` (`workerFiles`).
-- `ts/core.ts` — `Broker` owns ticket lifecycle and dependencies, events, chat, worker presence, session pins and CI runs; `searchTickets` (workers: finished tickets only, `SEARCH_FINISHED`; statement timeout `SEARCH_TIMEOUT_MS`; `SEARCH_BATCH_MAX` per Code Mode batch).
+- `ts/core.ts` — `Broker` owns ticket lifecycle and dependencies, events, chat, worker presence, session pins and CI runs; `operate` scopes a coordinator to the tickets it owns (`owns`, `requireOwned`: another owner's ticket is 404; `set_worker_model` admin only); `searchTickets` (coordinators: own tickets; workers: finished tickets only, `SEARCH_FINISHED`; statement timeout `SEARCH_TIMEOUT_MS`; `SEARCH_BATCH_MAX` per Code Mode batch).
 - `ts/db.ts` — PostgreSQL connection, row shapes and locks (`connect`, `holdBrokerLock`, `migrations`, `migrate`).
 - `ts/migrate-sqlite.ts`, `ts/rename-actor.ts` — Data import and actor maintenance (`migrateSqlite`, `renameActor`).
 - `ts/write-queue.ts` — Serial transactional writes and after-commit work (`WriteQueue`).

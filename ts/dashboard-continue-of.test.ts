@@ -89,10 +89,10 @@ describe("POST /api/tickets continue_of", () => {
     expect((await post({ id: "dc-f2", worker: "B", continue_of: "dc-prev" })).status).toBe(409);
   });
 
-  test("refused: malformed 400, itself 400, unknown 400, not finished 409; nothing is created", async () => {
+  test("refused: malformed 400, itself 400, unknown 404, not finished 409; nothing is created", async () => {
     expect((await post({ id: "dc-live", worker: "B" })).status).toBe(200);
     for (const [id, continue_of, status] of [
-      ["dc-bad1", "-bad", 400], ["dc-bad2", 7, 400], ["dc-bad3", "dc-bad3", 400], ["dc-bad4", "dc-missing", 400], ["dc-bad5", "dc-live", 409],
+      ["dc-bad1", "-bad", 400], ["dc-bad2", 7, 400], ["dc-bad3", "dc-bad3", 400], ["dc-bad4", "dc-missing", 404], ["dc-bad5", "dc-live", 409],
     ] as const) {
       const response = await post({ id, worker: "B", continue_of });
       expect({ id, status: response.status, error: typeof response.body.error }).toEqual({ id, status, error: "string" });
