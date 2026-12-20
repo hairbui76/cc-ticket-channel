@@ -3,7 +3,8 @@
 # Same environment contract as ticket-codex and ticket-gemini (see deploy/systemd/README.md), plus
 # CLAUDE_CODE_OAUTH_TOKEN (or ANTHROPIC_API_KEY) from the private systemd EnvironmentFile (mode 0600).
 # The token is passed to the worker in the environment only: nothing here prints it, reads
-# ~/.bashrc or runs claude login.
+# ~/.bashrc or runs claude login. TICKET_CLAUDE_HOME (optional) gives this actor its own Claude config
+# directory (--claude-home); set it when several Claude workers share one machine.
 # TICKET_CLAUDE_SANDBOX (on by default, or off) is passed through to the worker, which runs every
 # session in a bubblewrap sandbox unless it is off (ts/claude-sandbox.ts); it exits 5 when the
 # sandbox is on but does not work.
@@ -49,5 +50,10 @@ fi
 set --
 if [ -n "${TICKET_TIMEOUT:-}" ]; then
     set -- --timeout "$TICKET_TIMEOUT"
+fi
+# Several Claude workers on one machine: each needs its own CLAUDE_CONFIG_DIR (--claude-home), else
+# they share <state-dir>/claude-worker-home (.claude.json, sessions, memory).
+if [ -n "${TICKET_CLAUDE_HOME:-}" ]; then
+    set -- "$@" --claude-home "$TICKET_CLAUDE_HOME"
 fi
 CDPATH= cd "$TICKET_RUNTIME" && exec bun run claude-worker --cwd "$DIR" "$@"
