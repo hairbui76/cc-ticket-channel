@@ -3,6 +3,7 @@
 import { randomBytes } from "node:crypto";
 import { type Auth, RequestError, actorId, digest, storableText } from "./auth";
 import { type Db, iso, type Sql } from "./db";
+import { describeError } from "./describe-error";
 
 export type Role = "admin" | "coordinator" | "worker";
 export const ROLES: readonly Role[] = ["admin", "coordinator", "worker"];
@@ -29,6 +30,84 @@ export async function loadIdentities(sql: Sql): Promise<{ rows: IdentityRow[]; r
       revoked_at: iso(row.revoked_at) })),
     revoked: new Set(revoked.map((row: { key_digest: string }) => row.key_digest)),
   };
+}
+
+export type LoadedIdentities = Awaited<ReturnType<typeof loadIdentities>>;
+
+/** The reload's first retry delay after a failed read, doubled per failure up to IDENTITY_RETRY_MAX_MS. */
+export const IDENTITY_RETRY_MIN_MS = 250;
+export const IDENTITY_RETRY_MAX_MS = 30_000;
+/** The full reload every running broker does on its own, whether or not a NOTIFY arrived. */
+export const IDENTITY_RELOAD_EVERY_MS = 60_000;
+
+/**
+ * The broker's identity reloads (serve, ts/broker.ts): one at a time, in request order. A failed
+ * read is retried with backoff until it succeeds (or stop), so one failed read never leaves a
+ * revoked key loaded until the next change; a request while one is waiting to start shares it.
+ * start() adds a full reload every periodicMs, the net under a lost NOTIFY. apply installs what was
+ * read (Auth.applyIdentities and the disconnects); an error it throws is logged, not retried.
+ */
+export class IdentityReloader {
+  private chain: Promise<void> = Promise.resolve();
+  private queued = false;
+  private stopped = false;
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private wake?: () => void;
+  private periodic?: ReturnType<typeof setInterval>;
+  private readonly retryMinMs: number;
+  private readonly retryMaxMs: number;
+  private readonly periodicMs: number;
+  private readonly log: (line: string) => void;
+
+  constructor(private readonly load: () => Promise<LoadedIdentities>, private readonly apply: (loaded: LoadedIdentities) => void,
+              options: { retryMinMs?: number; retryMaxMs?: number; periodicMs?: number; log?: (line: string) => void } = {}) {
+    this.retryMinMs = options.retryMinMs ?? IDENTITY_RETRY_MIN_MS;
+    this.retryMaxMs = options.retryMaxMs ?? IDENTITY_RETRY_MAX_MS;
+    this.periodicMs = options.periodicMs ?? IDENTITY_RELOAD_EVERY_MS;
+    this.log = options.log ?? (line => console.error(line));
+  }
+
+  /** Reload every periodicMs from now on (until stop). */
+  start() {
+    if (this.stopped || this.periodic) return;
+    this.periodic = setInterval(() => this.request(), this.periodicMs);
+    this.periodic.unref?.();
+  }
+
+  /** Queue a full reload (a NOTIFY, a LISTEN reconnect, the periodic net). */
+  request() {
+    if (this.stopped || this.queued) return;
+    this.queued = true;
+    this.chain = this.chain.then(() => this.run());
+  }
+
+  private async run() {
+    this.queued = false;
+    let delay = this.retryMinMs;
+    while (!this.stopped) {
+      let loaded: LoadedIdentities;
+      try { loaded = await this.load(); }
+      catch (error) {
+        this.log(`identities: reload failed; retrying in ${delay} ms (the identities loaded before stay until then): ${describeError(error)}`);
+        await new Promise<void>(resolve => { this.wake = resolve; this.retryTimer = setTimeout(resolve, delay); });
+        this.wake = undefined;
+        delay = Math.min(delay * 2, this.retryMaxMs);
+        continue;
+      }
+      try { this.apply(loaded); }
+      catch (error) { this.log(`identities: applying the reload failed: ${describeError(error)}`); }
+      return;
+    }
+  }
+
+  /** No more reloads: the periodic one and a retry waiting end; resolves once the running one is done. */
+  async stop() {
+    this.stopped = true;
+    clearInterval(this.periodic);
+    clearTimeout(this.retryTimer);
+    this.wake?.();
+    await this.chain;
+  }
 }
 
 /** A display label: 1 to 40 characters on one line (as --coordinator-label). */

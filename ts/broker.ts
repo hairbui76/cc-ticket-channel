@@ -7,7 +7,7 @@ import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, pa
   sessionId, sessionKind, startWriteQueueMetrics, describeError, ticketId } from "./core";
 import { Dashboard, clientAddress, forwardedClient, trustedProxies } from "./dashboard";
 import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
-import { CLI_ACTOR, backfillOwner, describeIdentities, issueIdentity, loadIdentities, revokeIdentity, rotateIdentity } from "./identities";
+import { CLI_ACTOR, IdentityReloader, backfillOwner, describeIdentities, issueIdentity, loadIdentities, revokeIdentity, rotateIdentity } from "./identities";
 import { handleMcp } from "./mcp";
 import { migrateSqlite } from "./migrate-sqlite";
 import { readUsage, USAGE_MAX_BYTES } from "./usage";
@@ -121,16 +121,15 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   // Identity changes (CLI or dashboard) commit with NOTIFY identities_changed. Each one reloads the
   // DB identities into Auth and disconnects the actors whose key vanished or changed. Reloads run
   // one at a time. A row that clashes with a file actor or key is left out (logged), never the
-  // whole reload: a revocation always takes effect. Only a failed read keeps the identities loaded before.
-  let reloads = Promise.resolve();
-  const reloadIdentities = () => {
-    reloads = reloads.then(async () => {
-      const { rows, revoked } = await loadIdentities(sql);
-      const { dropped, skipped } = auth.applyIdentities(rows, revoked, { skipClashes: true });
-      if (skipped.length) console.error(`identities: left out (clash with a file, ci, app or OAuth-config actor or key; revoke them): ${skipped.join(", ")}`);
-      broker.disconnectActors(dropped);
-    }).catch(error => console.error(`identities: reload failed; the identities loaded before stay: ${describeError(error)}`));
-  };
+  // whole reload: a revocation always takes effect. A failed read is retried with backoff until it
+  // succeeds (IdentityReloader), and a full reload also runs every minute (a lost NOTIFY).
+  const reloader = new IdentityReloader(() => loadIdentities(sql), ({ rows, revoked }) => {
+    const { dropped, skipped } = auth.applyIdentities(rows, revoked, { skipClashes: true });
+    if (skipped.length) console.error(`identities: left out (clash with a file, ci, app or OAuth-config actor or key; revoke them): ${skipped.join(", ")}`);
+    broker.disconnectActors(dropped);
+  });
+  const reloadIdentities = () => reloader.request();
+  reloader.start();
   // A dedicated connection. Bun's listen() reconnects after a drop and LISTENs again, calling its
   // third callback each time (the first time too): a full reload then also covers what changed
   // while the connection was down, and the first one what changed since the load above.
@@ -209,6 +208,10 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       // the actor's /mcp activity (mcpSeen), which makes an /mcp-only owner reachable for ask_master.
       const access = pinAccessMcp(await request.clone().json().catch(() => undefined));
       await broker.pin(identity.actor, identity.session!, "mcp", access);
+      // A revoke or rotate reloaded while the pin waited: refused, and the pin row it may have re-inserted removed.
+      if (!await broker.stillAuthorized(identity.actor, identity.session!, identity.keyDigest)) {
+        throw new RequestError(401, "Invalid bearer token");
+      }
       return await handleMcp(request, identity, dispatch, cors, { role, label: auth.labelOf(identity.actor) });
     } catch (error) {
       if (error instanceof RequestError && error.status === 401) return challenge(error.message, cors);
@@ -343,6 +346,11 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       const access = tool && pinAccessV1(tool[1]) === "read"
         && await request.clone().json().then(() => true, () => false) ? "read" : "write";
       await broker.pin(identity.actor, session, sessionKind(client), access);
+      // A revoke or rotate reloaded while the pin waited (disconnectActors found no socket yet):
+      // refused, and the pin row it may have re-inserted removed. Broker.opened checks once more.
+      if (!await broker.stillAuthorized(identity.actor, session, identity.keyDigest)) {
+        throw new RequestError(401, "Invalid bearer token");
+      }
       if (isSocket) {
         if (broker.connected.has(identity.actor)) throw new RequestError(409, "This identity already has a watcher");
         broker.connected.set(identity.actor, null);
@@ -417,7 +425,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     await broker.quiesce(SHUTDOWN_QUIESCE_MS);
     brokerLock.release();
     await listener.close();
-    await reloads;
+    await reloader.stop();
     await sql.close();
     // Telegram's call still in flight would keep the process alive until it times out.
     if (!telegramStopped) process.exit(0);

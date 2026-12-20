@@ -83,6 +83,21 @@ test("a CLI-issued coordinator assigns without a restart and owns what it assign
   expect((await (await toolAs("C", "list_tasks", {})).json()).tasks.map((t: any) => t.id)).toEqual(["c-1"]);
 });
 
+test("reply naming another owner's ticket is not found, like a missing one, and writes nothing", async () => {
+  const before = (await sql`SELECT count(*)::int n FROM messages WHERE ticket_id='a-1'`)[0].n;
+  const eventsBefore = (await sql`SELECT count(*)::int n FROM events WHERE ticket_id='a-1' AND kind='message'`)[0].n;
+  for (const ticket_id of ["a-1", "no-such-ticket"]) {
+    const r = await toolAs("c2", "reply", { ticket_id, body: "about it" });
+    expect([ticket_id, r.status, (await r.json()).error]).toEqual([ticket_id, 404, "Ticket not found"]);
+  }
+  expect((await sql`SELECT count(*)::int n FROM messages WHERE ticket_id='a-1'`)[0].n).toBe(before);
+  expect((await sql`SELECT count(*)::int n FROM events WHERE ticket_id='a-1' AND kind='message'`)[0].n).toBe(eventsBefore);
+  // Its own ticket, and no ticket at all, still work; the owner may name its ticket.
+  expect((await toolAs("c2", "reply", { ticket_id: "c-1", body: "about mine" })).status).toBe(200);
+  expect((await toolAs("c2", "reply", { body: "no ticket" })).status).toBe(200);
+  expect((await toolAs("A", "reply", { ticket_id: "a-1", body: "about mine" })).status).toBe(200);
+});
+
 test("depends_on and continue_of across owners are not found", async () => {
   const dep = await toolAs("c2", "assign_task", { id: "c-2", worker: "B", body: "y", depends_on: ["a-1"] });
   expect([dep.status, (await dep.json()).error]).toEqual([404, "depends_on ticket a-1 not found"]);

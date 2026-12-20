@@ -1508,7 +1508,7 @@ export class Broker {
         return withDependsOn(rest, row.depends_on);
       }) };
     }
-    if (op === "reply") return this.reply(ctx, actor, args);
+    if (op === "reply") return this.reply(ctx, actor, args, scope);
     if (op === "set_worker_model") {
       // A worker's default model is the shared pool's: only the admin changes it.
       if (role !== "admin") throw new RequestError(403, "Admin only");
@@ -2207,10 +2207,12 @@ export class Broker {
     return ticket;
   }
 
-  private async optionalTicket(db: Db, value: unknown): Promise<string | null> {
+  /** An optional ticket_id: null when absent; 404 unless it exists and (scope: a coordinator's ID) the scope owns it. */
+  private async optionalTicket(db: Db, value: unknown, scope: string | null = null): Promise<string | null> {
     if (value === undefined || value === null) return null;
     if (typeof value !== "string" || !ticketId.test(value)) throw new RequestError(400, "Expected a short ASCII ticket ID");
-    if (!await this.lookup(db, value)) throw missing();
+    if (scope !== null) await this.requireOwned(db, value, scope);
+    else if (!await this.lookup(db, value)) throw missing();
     return value;
   }
 
@@ -2263,10 +2265,13 @@ export class Broker {
     return { results, questions, messages, cursor };
   }
 
-  /** reply: an actor's answer in its own conversation with the operator. */
-  private async reply(ctx: Ctx, actor: string, args: Record<string, unknown>) {
+  /**
+   * reply: an actor's answer in its own conversation with the operator. A coordinator (scope its
+   * ID) may name only a ticket it owns: another owner's is 404, as for every other operation.
+   */
+  private async reply(ctx: Ctx, actor: string, args: Record<string, unknown>, scope: string | null) {
     const body = requiredText(args, "body", MESSAGE_MAX);
-    const ticket = await this.optionalTicket(ctx.db, args.ticket_id);
+    const ticket = await this.optionalTicket(ctx.db, args.ticket_id, scope);
     // The operator reads it from the dashboard, so it is delivered once stored.
     const message = await this.insertMessage(ctx, actor, actor, "chat", body, ticket, true);
     await this.event(ctx, "message", actor, ticket, { message_id: message.id, peer: actor, sender: actor });
@@ -2704,6 +2709,25 @@ export class Broker {
       this.connected.get(actor)?.close(4000, "Session ended: token revoked or rotated");
     }
     if (actors.length) for (const hook of this.disconnectHooks) hook(actors);
+  }
+
+  /**
+   * After an await that may have straddled an identities reload (the pin, a socket's upgrade until
+   * its open): true while the actor is still live with the key that authenticated (Auth.holdsKey).
+   * Otherwise the reload's disconnectActors found nothing to close, so this does its part: the
+   * actor's pin and /mcp activity are forgotten in memory and the pin row this session may have
+   * re-inserted after the revoking transaction removed it is deleted, then false (the caller
+   * refuses with 401 or closes the socket).
+   */
+  async stillAuthorized(actor: string, session: string, keyDigest: string | undefined): Promise<boolean> {
+    if (this.auth.holdsKey(actor, keyDigest)) return true;
+    this.forgetMcp(actor);
+    this.forgetPin(actor);
+    await this.queue.run("pin_revoked", actor, async db => {
+      await this.lockSession(db, actor);
+      await db`DELETE FROM actor_sessions WHERE actor=${actor} AND session_id=${session}`;
+    }).catch(error => console.error(`Ticket broker: removing a revoked actor's pin failed: ${describeError(error)}`));
+    return false;
   }
 
   /** Run hook with the actors disconnectActors disconnects; returns its removal. */
@@ -3325,6 +3349,15 @@ export class Broker {
   // ---------- WebSocket lifecycle ----------
 
   async opened(ws: ServerWebSocket<Watcher>) {
+    // A reload that revoked or rotated the actor between the upgrade's checks and this open found
+    // no socket to close (connected held null): refuse it here, before it is connected.
+    const { actor, session, keyDigest } = ws.data;
+    if (!this.auth.holdsKey(actor, keyDigest)) {
+      if (this.connected.get(actor) === null) this.connected.delete(actor);
+      ws.close(4000, "Session ended: token revoked or rotated");
+      await this.stillAuthorized(actor, session, keyDigest);
+      return;
+    }
     const run = this.connectReplay(ws);
     this.replays.add(run);
     try { await run; } finally { this.replays.delete(run); }

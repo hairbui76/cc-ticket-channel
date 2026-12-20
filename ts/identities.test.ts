@@ -4,9 +4,10 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Auth, digest, provision } from "./auth";
+import { Auth, type Identity, RequestError, digest, provision } from "./auth";
+import { Broker, type Watcher } from "./core";
 import { connect, migrate, type Sql } from "./db";
-import { backfillOwner, issueIdentity, loadIdentities } from "./identities";
+import { IdentityReloader, backfillOwner, issueIdentity, loadIdentities, revokeIdentity } from "./identities";
 import { createTestDatabase, dropTestDatabase, waitFor } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-identities-"));
@@ -122,4 +123,129 @@ test("Auth.applyIdentities refuses a live DB identity that clashes with a file a
   // Nothing was applied.
   expect(fresh.roleOf("C")).toBe("worker");
   expect(fresh.staticKey(fileToken("C"))?.actor).toBe("C");
+});
+
+/** A fresh Auth with the current DB identities applied (as serve's start), and its reload. */
+async function liveAuth() {
+  const live = new Auth(keys);
+  const reload = async () => {
+    const { rows, revoked } = await loadIdentities(sql);
+    return live.applyIdentities(rows, revoked, { skipClashes: true }).dropped;
+  };
+  await reload();
+  return { live, reload };
+}
+const bearer = (token: string) => new Headers({ authorization: "Bearer " + token });
+/** The status identify answers for a token: 200 when it authenticates, else the RequestError's. */
+function identifyStatus(auth: Auth, token: string): number {
+  try { auth.identify(bearer(token)); return 200; }
+  catch (error) { if (error instanceof RequestError) return error.status; throw error; }
+}
+
+test("IdentityReloader: a reload whose first read throws is retried, and the revoked token then gets 401", async () => {
+  const { live } = await liveAuth();
+  const token = await issueIdentity(sql, live, "retried", "coordinator", null, "test");
+  const fresh = await loadIdentities(sql);
+  live.applyIdentities(fresh.rows, fresh.revoked, { skipClashes: true });
+  expect(identifyStatus(live, token)).toBe(200);
+  // revoke commits; the broker's one reload read then fails once (a pool timeout).
+  await revokeIdentity(sql, "retried", "test", live);
+  let reads = 0;
+  const dropped: string[][] = [];
+  const logs: string[] = [];
+  const reloader = new IdentityReloader(async () => {
+    if (++reads === 1) throw new Error("connection pool timeout");
+    return loadIdentities(sql);
+  }, ({ rows, revoked }) => { dropped.push(live.applyIdentities(rows, revoked, { skipClashes: true }).dropped); },
+  { retryMinMs: 5, log: line => logs.push(line) });
+  try {
+    reloader.request();
+    await waitFor(() => dropped.length === 1, "the retried reload to apply");
+    expect(reads).toBe(2);
+    expect(dropped).toEqual([["retried"]]);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toContain("reload failed; retrying in 5 ms");
+    expect(identifyStatus(live, token)).toBe(401);
+  } finally {
+    await reloader.stop();
+  }
+});
+
+test("IdentityReloader: retries back off, stop ends them, and the periodic reload runs without any request", async () => {
+  let failing = 0;
+  const failed = new IdentityReloader(async () => { failing++; throw new Error("down"); }, () => {},
+    { retryMinMs: 1, retryMaxMs: 4, log: () => {} });
+  failed.request();
+  await waitFor(() => failing >= 4, "several retries");
+  await failed.stop();
+  const after = failing;
+  failed.request(); // ignored once stopped
+  expect(failing).toBe(after);
+
+  let applied = 0;
+  const periodic = new IdentityReloader(() => loadIdentities(sql), () => { applied++; }, { periodicMs: 5 });
+  periodic.start();
+  try { await waitFor(() => applied >= 2, "two periodic reloads"); }
+  finally { await periodic.stop(); }
+});
+
+test("a pin that straddles a revoke's reload is refused (401) and the pin row it re-inserted is removed", async () => {
+  const { live, reload } = await liveAuth();
+  const token = await issueIdentity(sql, live, "straddler", "coordinator", null, "test");
+  await reload();
+  const broker = new Broker(sql, live);
+  try {
+    // identify passes, with the key digest that authenticated.
+    const identity = live.identify(bearer(token)) as Identity;
+    expect(identity).toEqual({ actor: "straddler", keyDigest: digest(token) });
+    const session = crypto.randomUUID();
+    // The revoke commits first; the queued pin then re-inserts the row the revoke deleted.
+    await revokeIdentity(sql, "straddler", "test", live);
+    await broker.pin("straddler", session, "channel");
+    expect((await sql`SELECT count(*)::int n FROM actor_sessions WHERE actor='straddler'`)[0].n).toBe(1);
+    // The reload completes before the request goes on: no socket to close yet.
+    broker.disconnectActors(await reload());
+    expect(await broker.stillAuthorized("straddler", session, identity.keyDigest)).toBe(false);
+    expect((await sql`SELECT count(*)::int n FROM actor_sessions WHERE actor='straddler'`)[0].n).toBe(0);
+    // A live actor with its own key passes; a key that is not its own does not.
+    expect(await broker.stillAuthorized("C", crypto.randomUUID(), digest(fileToken("C")))).toBe(true);
+    expect(await broker.stillAuthorized("C", crypto.randomUUID(), digest(token))).toBe(false);
+  } finally {
+    await broker.settle();
+  }
+});
+
+test("a socket opened across a revoke is closed at open: never connected, no pin left", async () => {
+  const { live, reload } = await liveAuth();
+  const token = await issueIdentity(sql, live, "socketeer", "coordinator", null, "test");
+  await reload();
+  const broker = new Broker(sql, live);
+  try {
+    const identity = live.identify(bearer(token)) as Identity;
+    const session = crypto.randomUUID();
+    // The upgrade path in serve: pin, the check after it passes, the watcher slot is held (null) ...
+    await broker.pin("socketeer", session, "channel");
+    expect(await broker.stillAuthorized("socketeer", session, identity.keyDigest)).toBe(true);
+    broker.connected.set("socketeer", null);
+    // ... the upgrade is accepted, and before its open the revoke's reload completes (no socket to close).
+    await revokeIdentity(sql, "socketeer", "test", live);
+    broker.disconnectActors(await reload());
+    const ws = {
+      data: { ...identity, session, client: "claude-channel", account: null, capabilities: new Set<string>(),
+        sent: new Set<number>(), replaying: true, backlog: [] } as Watcher,
+      readyState: 1,
+      closedWith: undefined as number | undefined,
+      send() { return 0; },
+      close(code: number) { this.closedWith = code; this.readyState = 3; },
+    };
+    await broker.opened(ws as any);
+    expect(ws.closedWith).toBe(4000);
+    expect(broker.connected.has("socketeer")).toBe(false);
+    expect((await sql`SELECT count(*)::int n FROM actor_sessions WHERE actor='socketeer'`)[0].n).toBe(0);
+    // Its close is no watcher's: no presence write starts.
+    await broker.closed(ws as any);
+    expect(broker.presencePending("socketeer")).toBe(false);
+  } finally {
+    await broker.settle();
+  }
 });

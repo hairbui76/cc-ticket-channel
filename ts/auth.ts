@@ -164,7 +164,12 @@ export class SignInLimiter {
  * session: the pinned session id for this access. Set for /v1 (X-Ticket-Session) and /mcp
  * (mcp:<family> or mcp:static); the dashboard operator has none and is never pinned.
  */
-export type Identity = { actor: string; expires?: number; session?: string; family?: string };
+/**
+ * keyDigest: the digest of the static key that authenticated the request (identify), or the key an
+ * OAuth grant is bound to (verifyAccess); none for an introspected token. Auth.holdsKey checks it again
+ * after an await, so a revoke or rotate reloaded meanwhile is not missed.
+ */
+export type Identity = { actor: string; expires?: number; session?: string; family?: string; keyDigest?: string };
 type OAuthConfig = {
   introspection_url: string; client_id: string; client_secret: string;
   issuer: string; audience: string; scope: string;
@@ -415,6 +420,16 @@ export class Auth {
     for (const [keyDigest, identity] of this.keys) if (identity.actor === actor) return keyDigest;
   }
 
+  /**
+   * True while the actor is a live coordinator or worker and, given a key digest (Identity.keyDigest),
+   * that key is still loaded for it: false once an identities reload revoked or rotated it.
+   */
+  holdsKey(actor: string, keyDigest?: string): boolean {
+    const role = this.roles.get(actor);
+    if (role !== "coordinator" && role !== "worker") return false;
+    return keyDigest === undefined || this.keys.get(keyDigest)?.actor === actor;
+  }
+
   /** True while a static key with this digest is loaded. OAuth grants are bound to it. */
   hasKey(keyDigest: string) {
     return this.keys.has(keyDigest);
@@ -446,7 +461,7 @@ export class Auth {
     };
     if (this.ciKeys.has(key)) throw new RequestError(403, "The ci role may only post CI runs");
     const found = this.keys.get(key);
-    if (found || !this.oauth) return check(found);
+    if (found || !this.oauth) return check(found && { ...found, keyDigest: key });
     return this.introspect(this.oauth, token, key).then(check);
   }
 

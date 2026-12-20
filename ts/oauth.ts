@@ -241,7 +241,7 @@ export class OAuthServer {
     const row = await this.tokenRow(token);
     if (!row || row.kind !== "access" || row.revoked || row.expires_at <= Date.now()
         || row.resource !== this.resource || !this.auth.hasKey(row.key_digest)) return;
-    return { actor: row.actor, expires: row.expires_at, family: row.family };
+    return { actor: row.actor, expires: row.expires_at, family: row.family, keyDigest: row.key_digest };
   }
 
   /**
