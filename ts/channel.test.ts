@@ -133,7 +133,7 @@ describe("channel.py", () => {
     const tools = (await rpc("tools/list")).tools as Json[];
     expect(tools.map(entry => entry.name).sort()).toEqual([
       "ack_result", "answer_question", "assign_task", "cancel_task", "ci_status", "get_task", "list_tasks", "list_workers",
-      "message_ticket", "reassign_task", "release_lease", "reply", "search_tickets", "set_worker_model",
+      "message_ticket", "reassign_task", "release_lease", "reply", "search_tickets",
     ]);
     // File leases: assign_task takes paths, release_lease frees a lease, and the instructions state the policy.
     const assign = tools.find(entry => entry.name === "assign_task")!;
@@ -146,18 +146,18 @@ describe("channel.py", () => {
       "release_lease after merging"]) expect(init.instructions).toContain(phrase);
   }, 60000);
 
-  test("Goal 12 coordinator guidance and tool schemas match ts/mcp.ts (tiers, set_worker_model, ask_master)", async () => {
+  test("Goal 12 coordinator guidance and tool schemas match ts/mcp.ts (tiers, ask_master)", async () => {
     const mcp = await import("./mcp");
-    const remote = Object.fromEntries(mcp.toolsFor("A").map(entry => [entry.name, entry as Json]));
+    const remote = Object.fromEntries(mcp.toolsFor("coordinator").map(entry => [entry.name, entry as Json]));
     for (const codeMode of [false, true]) {
       const { init, rpc } = await launch("A", { codeMode });
       // The same guidance, word for word, as the /mcp instructions; every earlier instruction stays.
       for (const text of [mcp.TIER_POLICY, mcp.ASK_MASTER_POLICY, mcp.CONTINUE_POLICY, "assign_task paths", "release_lease after merging",
         "use reassign_task", "cancel_task with a reason", "A result event means get_task", "operator note",
         'Messages with sender "operator"']) expect(init.instructions).toContain(text);
-      expect(mcp.instructions("A")).toContain(mcp.TIER_POLICY);
-      expect(mcp.instructions("A")).toContain(mcp.ASK_MASTER_POLICY);
-      expect(mcp.instructions("A")).toContain(mcp.CONTINUE_POLICY);
+      expect(mcp.instructions("coordinator", { actor: "A", label: "A" })).toContain(mcp.TIER_POLICY);
+      expect(mcp.instructions("coordinator", { actor: "A", label: "A" })).toContain(mcp.ASK_MASTER_POLICY);
+      expect(mcp.instructions("coordinator", { actor: "A", label: "A" })).toContain(mcp.CONTINUE_POLICY);
       expect(init.instructions).not.toContain(mcp.SELF_REVIEW_POLICY);
       expect(init.instructions).not.toContain(mcp.FILES_POLICY);
       expect(init.instructions).not.toContain("read-only for you");
@@ -166,17 +166,14 @@ describe("channel.py", () => {
         continue;
       }
       const tools = Object.fromEntries(((await rpc("tools/list")).tools as Json[]).map(entry => [entry.name, entry]));
-      // tier, model and effort, set_worker_model's enums and answer_question's schema are the same as /mcp's.
+      // tier, model and effort and answer_question's schema are the same as /mcp's; set_worker_model is admin only (no tool).
       for (const field of ["tier", "model", "effort", "continue_of", "depends_on", "goal", "size"]) { // g15: continue_of; g28: goal, size
         expect(tools.assign_task.inputSchema.properties[field]).toEqual(remote.assign_task.inputSchema.properties[field]);
       }
-      for (const field of ["model", "effort"]) {
-        expect(tools.set_worker_model.inputSchema.properties[field]).toEqual(remote.set_worker_model.inputSchema.properties[field]);
-      }
-      expect(tools.set_worker_model.inputSchema.required).toEqual(["worker", "model", "effort"]);
+      expect(tools.set_worker_model).toBeUndefined();
+      expect(init.instructions).not.toContain("set_worker_model");
       expect(tools.answer_question.inputSchema).toEqual(remote.answer_question.inputSchema);
       expect(tools.message_ticket.inputSchema).toEqual(remote.message_ticket.inputSchema);
-      expect(tools.set_worker_model.description).toBe(remote.set_worker_model.description);
       expect(tools.assign_task.description).toContain("Give a tier on every assignment");
       expect(tools.answer_question.description).toContain("never a secret");
     }
@@ -189,9 +186,9 @@ describe("channel.py", () => {
     expect(mcp.SELF_REVIEW_POLICY).toBe(SELF_REVIEW_POLICY);
     expect(mcp.FILES_POLICY).toBe(FILES_POLICY);
     expect(worker.init.instructions).toContain(SELF_REVIEW_POLICY);
-    expect(mcp.instructions("B")).toContain(SELF_REVIEW_POLICY);
+    expect(mcp.instructions("worker", { actor: "B", label: "B" })).toContain(SELF_REVIEW_POLICY);
     expect(worker.init.instructions).toContain(FILES_POLICY);
-    expect(mcp.instructions("B")).toContain(FILES_POLICY);
+    expect(mcp.instructions("worker", { actor: "B", label: "B" })).toContain(FILES_POLICY);
     expect(worker.init.instructions).not.toContain(mcp.CONTINUE_POLICY);
     const codeWorker = await launch("B", { codeMode: true, identity: { actor: "B", coordinator: "A", label: "A", role: "worker" } });
     expect(codeWorker.init.instructions).toContain(SELF_REVIEW_POLICY);
@@ -217,7 +214,7 @@ describe("channel.py", () => {
     const reply = tools.find(entry => entry.name === "reply")!;
     expect(reply.inputSchema.required).toEqual(["body"]);
     // g15: finish_task's continued and continue_note are the same as /mcp's.
-    const remoteFinish = (await import("./mcp")).toolsFor(actor, "master").find(entry => entry.name === "finish_task")! as Json;
+    const remoteFinish = (await import("./mcp")).toolsFor("worker").find(entry => entry.name === "finish_task")! as Json;
     const finishTool = tools.find(entry => entry.name === "finish_task")!;
     for (const field of ["continued", "continue_note"]) {
       expect(finishTool.inputSchema.properties[field]).toEqual(remoteFinish.inputSchema.properties[field]);
@@ -273,7 +270,7 @@ describe("channel.py", () => {
     expect(note.meta).toEqual({ event: "message", message_id: String(id), ticket_id: "t1", sender: "operator", note: "true" });
     const names = ((await rpc("tools/list")).tools as Json[]).map(entry => entry.name).sort();
     expect(names).toEqual(["ack_result", "answer_question", "assign_task", "cancel_task", "ci_status", "get_task", "list_tasks", "list_workers",
-      "message_ticket", "reassign_task", "release_lease", "reply", "search_tickets", "set_worker_model"]);
+      "message_ticket", "reassign_task", "release_lease", "reply", "search_tickets"]);
   }, 60000);
 
   test("an unreachable /v1/me is capped: after the wait the role comes from TICKET_COORDINATOR, logged once", async () => {

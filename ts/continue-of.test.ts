@@ -253,8 +253,8 @@ describe("claim_task run.continue", () => {
 
 describe("set_session", () => {
   test("is a worker tool (MCP and Code Mode), never the coordinator's", async () => {
-    expect(toolsFor("B").map(t => t.name)).toContain("set_session");
-    expect(toolsFor("A").map(t => t.name)).not.toContain("set_session");
+    expect(toolsFor("worker").map(t => t.name)).toContain("set_session");
+    expect(toolsFor("coordinator").map(t => t.name)).not.toContain("set_session");
     expect(workerTools.has("set_session")).toBe(true);
     expect(aTools.has("set_session")).toBe(false);
     const id = nextId("coord");

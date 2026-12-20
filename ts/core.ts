@@ -7,6 +7,7 @@ import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { Auth, Identity, RequestError, appActor, isObject, storableText, type AppCredential } from "./auth";
 import { CodeEngine } from "./code-mode";
+import { INBOX_MESSAGES_MAX } from "./mcp";
 import { describeError } from "./describe-error";
 import { SAMPLE_EVERY_MS, type Usage, type UsageReport } from "./usage";
 import { type Conflict, LEASE_LOCK, LeaseConflict, conflictsWith, leaseOf, leasesHeld, normalizeRepo, parsePaths, queueDepths, redactConflicts,
@@ -227,6 +228,8 @@ type Push =
   | { type: "event"; event: Event; creator: string | null }
   | { type: "ticket_file"; ticket_id: string; file: { id: number; name: string; mime: string; bytes: number }; creator: string | null }
   | { type: "message"; message: Message }
+  /** A message an inbox call marked delivered: it only streams (SSE), as a recorded WebSocket delivery does. */
+  | { type: "delivered"; message: Message }
   | { type: "stop"; worker: string; ticket_id: string; message_id: number | null }
   | { type: "presence"; actor: string }
   | { type: "release"; actor: string; session: string }
@@ -259,9 +262,10 @@ export function usageRow(row: any): Usage {
 
 const allTools = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "claim_task", "finish_task", "ack_result",
   "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model", "answer_question", "ask_master", "question_delivered", "set_session",
-  "message_ticket", "ci_status", "search_tickets"]);
+  "message_ticket", "ci_status", "search_tickets", "inbox"]);
+/** A coordinator's Code Mode operations. set_worker_model is not among them: it is admin only. */
 export const aTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "ack_result",
-  "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model", "answer_question", "message_ticket", "ci_status",
+  "release_lease", "reassign_task", "cancel_task", "reply", "answer_question", "message_ticket", "inbox", "ci_status",
   "search_tickets"]);
 /** cancel_task's reason: 1..CANCEL_REASON_MAX characters. */
 export const CANCEL_REASON_MAX = 500;
@@ -1187,6 +1191,8 @@ export class Broker {
           // chain; such an SSE can arrive after a later commit's (the dashboard keeps the newest).
           if (recording) deliveries.push(this.track(recording));
           else this.stream("message", push.message);
+        } else if (push.type === "delivered") {
+          this.stream("message", push.message);
         } else if (push.type === "stop") {
           const watcher = this.connected.get(push.worker);
           if (watcher) this.live(watcher, { type: "event", event: { kind: "stop", ticket_id: push.ticket_id, message_id: push.message_id } });
@@ -1509,6 +1515,10 @@ export class Broker {
     if (op === "message_ticket") {
       if (!lead) throw new RequestError(403, "Coordinator only");
       return this.messageTicket(ctx, actor, args, scope);
+    }
+    if (op === "inbox") {
+      if (role !== "coordinator") throw new RequestError(403, "Coordinator only");
+      return this.inbox(ctx, actor, args);
     }
     const { id } = args;
     if (typeof id !== "string" || !ticketId.test(id)) throw new RequestError(400, "Expected a short ASCII ticket ID");
@@ -2184,6 +2194,55 @@ export class Broker {
     if (typeof value !== "string" || !ticketId.test(value)) throw new RequestError(400, "Expected a short ASCII ticket ID");
     if (!await this.lookup(db, value)) throw missing();
     return value;
+  }
+
+  /**
+   * inbox {after?} (coordinator only): what a coordinator without a WebSocket (the /mcp connector)
+   * reads instead of pushes. results: its tickets done or failed and not acknowledged (as the connect
+   * replay); questions: the open questions of its running tickets; messages: to it from someone else,
+   * with id > after (without after: the undelivered ones), oldest first, at most INBOX_MESSAGES_MAX.
+   * The returned messages are marked delivered with WebSocket delivery's update (markDelivered), in
+   * this call's transaction, and stream (SSE) after commit. cursor: the newest message id returned,
+   * else after, else (no after) the caller's newest message id, so a later after skips the history.
+   */
+  private async inbox(ctx: Ctx, actor: string, args: Record<string, unknown>) {
+    const { db } = ctx;
+    const { after } = args;
+    if (after !== undefined && (typeof after !== "number" || !Number.isSafeInteger(after) || after < 0)) {
+      throw new RequestError(400, "after must be a nonnegative safe integer");
+    }
+    const results = (await db`SELECT id, worker, status FROM tickets
+      WHERE status IN ('done','failed') AND NOT acknowledged AND owner=${actor} ORDER BY seq`)
+      .map((row: any) => ({ id: row.id as string, worker: row.worker as string, status: row.status as string }));
+    const questions = (await db`SELECT q.* FROM ticket_questions q JOIN tickets t ON t.id = q.ticket_id
+      WHERE t.owner=${actor} AND t.status='running' AND q.status='open' ORDER BY q.id`)
+      .map((row: any) => {
+        const q = questionRow(row);
+        return { question_id: q.id, ticket_id: q.ticket_id, worker: q.worker, body: q.body, wait_until: q.wait_until };
+      });
+    const rows = after === undefined
+      ? await db`SELECT * FROM messages WHERE peer=${actor} AND sender<>${actor} AND delivered_at IS NULL
+          ORDER BY id LIMIT ${INBOX_MESSAGES_MAX}`
+      : await db`SELECT * FROM messages WHERE peer=${actor} AND sender<>${actor} AND id > ${after}
+          ORDER BY id LIMIT ${INBOX_MESSAGES_MAX}`;
+    const messages: Message[] = rows.map(messageRow);
+    const pending = messages.filter(message => message.delivered_at === null);
+    if (pending.length) {
+      const marked = new Map<number, string | null>((await db`UPDATE messages SET delivered_at=now()
+          WHERE id = ANY(${pending.map(message => message.id)}::bigint[]) AND delivered_at IS NULL RETURNING id, delivered_at`)
+        .map((row: any) => [Number(row.id), iso(row.delivered_at)]));
+      for (const message of pending) {
+        if (!marked.has(message.id)) continue;
+        message.delivered_at = marked.get(message.id) ?? null;
+        ctx.out.push({ type: "delivered", message });
+      }
+    }
+    let cursor = messages.length ? messages[messages.length - 1].id : after as number | undefined;
+    if (cursor === undefined) {
+      const [row] = await db`SELECT coalesce(max(id), 0) AS id FROM messages WHERE peer=${actor}`;
+      cursor = Number(row.id);
+    }
+    return { results, questions, messages, cursor };
   }
 
   /** reply: an actor's answer in its own conversation with the operator. */

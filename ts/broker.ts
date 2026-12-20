@@ -201,12 +201,15 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         const found = credentials instanceof Promise ? await credentials : credentials;
         identity = { ...found, session: isStatic ? "mcp:static" : "mcp:external" };
       }
+      // Coordinators and workers only (the consent page grants no other role); by role, never by ID.
+      const role = auth.roleOf(identity.actor);
+      if (role !== "coordinator" && role !== "worker") throw new RequestError(403, "Only coordinators and workers use /mcp");
       // Only a pure read (initialize, tools/list, a read tool) may be admitted by the cold pin
-      // check; the body is read from a copy, handleMcp parses the same bytes.
+      // check; the body is read from a copy, handleMcp parses the same bytes. The pin also records
+      // the actor's /mcp activity (mcpSeen), which makes an /mcp-only owner reachable for ask_master.
       const access = pinAccessMcp(await request.clone().json().catch(() => undefined));
       await broker.pin(identity.actor, identity.session!, "mcp", access);
-      return await handleMcp(request, identity, dispatch, cors,
-        { coordinator: auth.defaultCoordinator, label: remote.coordinatorLabel ?? auth.defaultCoordinator });
+      return await handleMcp(request, identity, dispatch, cors, { role, label: auth.labelOf(identity.actor) });
     } catch (error) {
       if (error instanceof RequestError && error.status === 401) return challenge(error.message, cors);
       if (error instanceof RequestError) return Response.json(errorBody(error), { status: error.status, headers: cors });
@@ -293,7 +296,8 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
           role: "ci" }, { headers: { "cache-control": "no-store" } });
         const found = auth.identify(request.headers);
         const { actor } = found instanceof Promise ? await found : found;
-        return Response.json({ actor, coordinator: auth.defaultCoordinator, label: remote.coordinatorLabel ?? auth.defaultCoordinator,
+        // label: the caller's own display name (a coordinator's names it in its instructions).
+        return Response.json({ actor, coordinator: auth.defaultCoordinator, label: auth.labelOf(actor),
           role: auth.roleOf(actor) }, { headers: { "cache-control": "no-store" } });
       }
       // Goal 20: the CI runner's posts (docs/ci.md). Only a ci token (add-ci) may post: a worker's or

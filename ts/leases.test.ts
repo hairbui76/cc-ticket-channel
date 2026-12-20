@@ -148,14 +148,14 @@ describe("conflict body and suggestion", () => {
 describe("/mcp: the lease policy and a conflict's details", () => {
   test("tool descriptions and coordinator instructions carry the policy; a 409 tool error carries conflicts and suggestion", async () => {
     const { LEASE_POLICY, handleMcp, instructions, toolsFor } = await import("./mcp");
-    const tools = Object.fromEntries(toolsFor("A").map(t => [t.name, t]));
+    const tools = Object.fromEntries(toolsFor("coordinator").map(t => [t.name, t]));
     expect(tools.release_lease.inputSchema).toMatchObject({ required: ["id"] });
     expect((tools.assign_task.inputSchema as any).properties.paths).toEqual({ type: "array", minItems: 1, maxItems: 50,
       items: { type: "string", minLength: 1, maxLength: 200 } });
     expect(tools.assign_task.description).toContain(LEASE_POLICY);
-    expect(toolsFor("B").map(t => t.name)).not.toContain("release_lease");
-    expect(instructions("A")).toContain(LEASE_POLICY);
-    expect(instructions("B")).not.toContain("release_lease");
+    expect(toolsFor("worker").map(t => t.name)).not.toContain("release_lease");
+    expect(instructions("coordinator", { actor: "A", label: "A" })).toContain(LEASE_POLICY);
+    expect(instructions("worker", { actor: "B", label: "B" })).not.toContain("release_lease");
     // Goal 10: reassign_task and cancel_task, coordinator only.
     const { REASSIGN_POLICY, CANCEL_POLICY } = await import("./mcp");
     expect(tools.reassign_task.inputSchema).toEqual({ type: "object", additionalProperties: false, required: ["id", "worker"],
@@ -164,15 +164,15 @@ describe("/mcp: the lease policy and a conflict's details", () => {
       properties: { id: expect.any(Object), reason: { type: "string", minLength: 1, maxLength: 500 } } });
     expect(tools.reassign_task.description).toContain(REASSIGN_POLICY);
     expect(tools.cancel_task.description).toContain(CANCEL_POLICY);
-    for (const text of [instructions("A"), tools.execute.description]) {
+    for (const text of [instructions("coordinator", { actor: "A", label: "A" }), tools.execute.description]) {
       expect(text).toContain("reassign_task");
       expect(text).toContain("cancel_task");
     }
-    expect(instructions("A")).toContain(REASSIGN_POLICY);
-    expect(instructions("A")).toContain(CANCEL_POLICY);
-    expect(toolsFor("B").map(t => t.name)).not.toContain("reassign_task");
-    expect(toolsFor("B").map(t => t.name)).not.toContain("cancel_task");
-    expect(instructions("B")).not.toContain("cancel_task");
+    expect(instructions("coordinator", { actor: "A", label: "A" })).toContain(REASSIGN_POLICY);
+    expect(instructions("coordinator", { actor: "A", label: "A" })).toContain(CANCEL_POLICY);
+    expect(toolsFor("worker").map(t => t.name)).not.toContain("reassign_task");
+    expect(toolsFor("worker").map(t => t.name)).not.toContain("cancel_task");
+    expect(instructions("worker", { actor: "B", label: "B" })).not.toContain("cancel_task");
     for (const phrase of ["paths", "follow-up", "at most 1", "split the work by files", "wip branches plus a merge ticket",
       "force only on the operator's explicit instruction", "release_lease"]) expect(LEASE_POLICY).toContain(phrase);
     const conflicts = [{ actor: "B", ticket: "t1", paths: ["ts/**"], status: "running" as const, repo: null, owner: "A" }];

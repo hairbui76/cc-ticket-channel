@@ -339,13 +339,12 @@ describe("configured coordinator", () => {
     expect(() => provision(masterKeys, ["C"], true)).toThrow();
     provision(masterKeys, ["C"], true, "master");
     // Tool sets and instructions follow the configured coordinator; roles are never actor IDs.
-    expect(toolsFor("master", "master").map(t => t.name)).toContain("assign_task");
-    expect(toolsFor("A", "master").map(t => t.name)).not.toContain("assign_task");
-    expect(toolsFor("master-codex", "master").map(t => t.name)).toContain("claim_task");
-    expect(instructions("master", { coordinator: "master", label: "master" })).toStartWith("You are coordinator master of a ticket broker.");
-    expect(instructions("master", { coordinator: "master", label: "Boss" })).toStartWith("You are coordinator Boss (actor master) of a ticket broker.");
-    expect(instructions("A")).toStartWith("You are coordinator A of a ticket broker.");
-    expect(instructions("B", { coordinator: "master", label: "master" })).toStartWith("You are worker B");
+    expect(toolsFor(master.roleOf("master") as "coordinator").map(t => t.name)).toContain("assign_task");
+    expect(toolsFor(master.roleOf("master-codex") as "worker").map(t => t.name)).not.toContain("assign_task");
+    expect(toolsFor(master.roleOf("master-codex") as "worker").map(t => t.name)).toContain("claim_task");
+    expect(instructions("coordinator", { actor: "master", label: "master" })).toStartWith("You are coordinator master of a ticket broker.");
+    expect(instructions("coordinator", { actor: "master", label: "Boss" })).toStartWith("You are coordinator Boss (actor master) of a ticket broker.");
+    expect(instructions("worker", { actor: "B", label: "B" })).toStartWith("You are worker B");
   });
 
   test("the broker routes by the configured coordinator: workers list, results, notes, tools", async () => {

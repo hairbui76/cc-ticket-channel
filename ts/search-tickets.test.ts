@@ -55,8 +55,8 @@ const search = async (actor: string, args: Record<string, unknown>) => {
 };
 describe("search_tickets", () => {
   test("listed for the coordinator and for workers, with the same schema; a read (read pin)", async () => {
-    for (const actor of ["A", "B"]) {
-      const spec = toolsFor(actor).find(t => t.name === "search_tickets")!;
+    for (const role of ["coordinator", "worker"] as const) {
+      const spec = toolsFor(role).find(t => t.name === "search_tickets")!;
       expect(spec.inputSchema).toEqual({ type: "object", additionalProperties: false, required: ["query"], properties: {
         query: { type: "string", minLength: 2, maxLength: 200 },
         limit: { type: "integer", minimum: 1, maximum: 10, description: "Default 10." } } });

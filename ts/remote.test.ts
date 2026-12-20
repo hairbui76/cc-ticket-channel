@@ -273,10 +273,11 @@ describe("/mcp with static bearer tokens", () => {
     expect(plugin.version).toBe("0.20.0");
     const r = await (await mcp(tokens.A, "initialize", { protocolVersion: "2025-06-18" })).json() as any;
     expect(r.result.serverInfo).toEqual({ name: "ticket-channel", title: "Ticket Channel", version: plugin.version });
-    for (const text of [TIER_POLICY, ASK_MASTER_POLICY, CONTINUE_POLICY, "questions are not pushed to this connection either", "release_lease",
+    for (const text of [TIER_POLICY, ASK_MASTER_POLICY, CONTINUE_POLICY, "Nothing is pushed to this connection: call inbox", "release_lease",
       "reassign_task", "cancel_task", "Answer the operator with reply"]) expect(r.result.instructions).toContain(text);
-    expect(TIER_POLICY).toContain("Only the allow-listed values work (Claude: claude-sonnet-5-5 medium, claude-opus-5-5 medium or high; "
-      + "Codex: sol-latest medium or high; agy: gemini-4-neon medium or high, claude-sonnet-5-5 high).");
+    // set_worker_model is admin only: neither the tier guidance nor the tool list offers it to a coordinator.
+    expect(TIER_POLICY).not.toContain("set_worker_model");
+    expect(r.result.instructions).not.toContain("set_worker_model");
     const worker = await (await mcp(tokens.B, "initialize", {})).json() as any;
     expect(worker.result.instructions).not.toContain(TIER_POLICY);
     expect(r.result.instructions).not.toContain(SELF_REVIEW_POLICY);
@@ -294,20 +295,19 @@ describe("/mcp with static bearer tokens", () => {
     expect(tools.assign_task.inputSchema.properties.tier.enum).toEqual(["S", "M", "L"]);
     expect(tools.assign_task.description).toContain("give one on every assignment");
     expect(tools.assign_task.inputSchema.properties.effort.description).toContain("Codex none, minimal, low, medium, high");
-    expect(tools.set_worker_model.inputSchema.properties).toMatchObject({
-      model: { enum: ["claude-sonnet-5-5", "claude-opus-5-5", "sol-latest", "gemini-4-neon"] }, effort: { enum: ["medium", "high"] } });
+    expect(tools.set_worker_model).toBeUndefined();
     expect(tools.answer_question.description).toContain("never a secret");
     // The Code Mode execute description lists assign_task's optional fields, continue_of included (g15).
-    expect(tools.execute.description).toContain("assign_task with optional paths, tier and continue_of");
+    expect(tools.execute.description).toContain("assign_task with optional paths, repo, tier and continue_of");
     // set_session takes if_unset over MCP as over /v1 (the schema is closed, so a client sends only what it lists).
     const workerTools = Object.fromEntries(((await (await mcp(tokens.B, "tools/list")).json() as any).result.tools as any[]).map(t => [t.name, t]));
     expect(workerTools.set_session.inputSchema).toMatchObject({ required: ["id", "session"], additionalProperties: false,
       properties: { if_unset: { type: "boolean" } } });
     expect(Object.keys(workerTools.set_session.inputSchema.properties).sort()).toEqual(["id", "if_unset", "session"]);
-    // The schema matches the broker: an allow-listed pair passes it, a disallowed pair is still refused by the broker.
+    // Not a coordinator tool: a call is an unknown tool.
     const refused = await (await mcp(tokens.A, "tools/call", { name: "set_worker_model",
       arguments: { worker: "B", model: "claude-sonnet-5-5", effort: "high" } })).json() as any;
-    expect(refused.result.isError).toBe(true);
+    expect(refused.error.message).toBe("Unknown tool for this identity");
   });
   test("set_session if_unset through MCP tools/call: kept when a session is recorded, written when none is, a non-boolean refused", async () => {
     expect((await call(tokens.A, "assign_task", { id: "t-ifu", worker: "B", body: "x", force: true })).isError).toBeFalsy();
@@ -343,8 +343,8 @@ describe("/mcp with static bearer tokens", () => {
       { name: string; description: string }[];
     const names = (entries: Awaited<ReturnType<typeof tools>>) => entries.map(entry => entry.name).sort();
     const coordinatorTools = await tools(tokens.A);
-    expect(names(coordinatorTools)).toEqual(["ack_result", "answer_question", "assign_task", "cancel_task", "ci_status", "execute", "get_task", "list_tasks", "list_workers",
-      "message_ticket", "reassign_task", "release_lease", "reply", "search_tickets", "set_worker_model"]);
+    expect(names(coordinatorTools)).toEqual(["ack_result", "answer_question", "assign_task", "cancel_task", "ci_status", "execute", "get_task", "inbox", "list_tasks", "list_workers",
+      "message_ticket", "reassign_task", "release_lease", "reply", "search_tickets"]);
     expect(coordinatorTools.find(tool => tool.name === "execute")?.description).toContain("message_ticket");
     expect(names(await tools(tokens.B))).toEqual(["ci_status", "claim_task", "execute", "finish_task", "get_task", "list_tasks", "reply", "search_tickets", "set_session"]);
     const denied = await (await mcp(tokens.B, "tools/call", { name: "assign_task", arguments: {} })).json() as any;
@@ -683,7 +683,8 @@ describe("coordinator master (serve --coordinator master)", () => {
       return { status: r.status, data: await r.json() as any };
     };
     expect(await me("master")).toEqual({ status: 200, data: { actor: "master", coordinator: "master", label: "master", role: "coordinator" } });
-    expect(await me("B")).toEqual({ status: 200, data: { actor: "B", coordinator: "master", label: "master", role: "worker" } });
+    // label: the caller's own (labelOf), for a worker its ID.
+    expect(await me("B")).toEqual({ status: 200, data: { actor: "B", coordinator: "master", label: "B", role: "worker" } });
     expect((await me("master-codex")).data.role).toBe("worker");
     expect((await me("B", { "x-ticket-actor": "master" })).status).toBe(403);
     expect((await fetch(base + "/v1/me")).status).toBe(401);

@@ -692,17 +692,16 @@ describe("set_worker_model", () => {
     sockets.B.data.capabilities = new Set();
   });
 
-  test("the coordinator's tool list still has it with the one-line hint; workers' does not; Code Mode refuses it (admin only)", async () => {
-    const tool = toolsFor("A").find(t => t.name === "set_worker_model")!;
-    expect(tool.description).toContain("Prefer tiers; change a default only for a sustained same-tier run, and put it back.");
-    expect(tool.inputSchema).toMatchObject({ required: ["worker", "model", "effort"] });
-    expect(toolsFor("B").some(t => t.name === "set_worker_model")).toBe(false);
-    expect((toolsFor("A").find(t => t.name === "assign_task")!.inputSchema as any).properties).toHaveProperty("tier");
-    expect((toolsFor("B").find(t => t.name === "finish_task")!.inputSchema as any).properties).toHaveProperty("effort");
+  test("admin only: no coordinator's or worker's tool list has it; Code Mode refuses it", async () => {
+    expect(toolsFor("coordinator").some(t => t.name === "set_worker_model")).toBe(false);
+    expect(toolsFor("worker").some(t => t.name === "set_worker_model")).toBe(false);
+    expect((toolsFor("coordinator").find(t => t.name === "assign_task")!.inputSchema as any).properties).toHaveProperty("tier");
+    expect((toolsFor("worker").find(t => t.name === "finish_task")!.inputSchema as any).properties).toHaveProperty("effort");
     const before = await lastSet();
     const refused = await broker.dispatch(A, "execute", { code: `ticket.call("set_worker_model", {worker: "B", model: "claude-opus-5-5", effort: "medium"})` })
       .catch((e: any) => e) as any;
-    expect({ status: refused.status, message: refused.message }).toEqual({ status: 403, message: "Admin only" });
+    // Not among the coordinator's Code Mode operations (aTools).
+    expect({ status: refused.status, message: refused.message }).toEqual({ status: 400, message: "Unknown ticket operation" });
     expect((await lastSet()).id).toBe(before.id);
   });
 });

@@ -245,7 +245,7 @@ describe("ask_master: who may ask, and the checks", () => {
     // None of them stored anything; Code Mode and /mcp workers do not offer it.
     expect((await sql`SELECT count(*)::int AS n FROM ticket_questions WHERE ticket_id IN (${id}, ${queued})`)[0].n).toBe(0);
     expect(workerTools.has("ask_master")).toBe(false);
-    expect(toolsFor("B").map(t => t.name)).not.toContain("ask_master");
+    expect(toolsFor("worker").map(t => t.name)).not.toContain("ask_master");
     // A 2000-character question is fine; the answer carries the id and wait_until (asked_at + wait_seconds).
     const asked = await ask("B", { ticket_id: id, body: "y".repeat(2000), wait_seconds: 120 });
     expect(asked).toEqual({ question_id: expect.any(Number), ticket_id: id, wait_until: expect.any(String), master: "notified" });
@@ -436,7 +436,7 @@ describe("answer_question and the answer push", () => {
         status: "answered", answer: body, answered_by: "A" })]);
     }
     expect(aTools.has("answer_question")).toBe(true);
-    expect(toolsFor("A").map(t => t.name)).toContain("answer_question");
+    expect(toolsFor("coordinator").map(t => t.name)).toContain("answer_question");
     // A worker session without ask-master gets no push (D cannot ask; its question is inserted directly).
     const other = await running("D");
     const [row] = await sql`INSERT INTO ticket_questions(ticket_id,worker,body,wait_until) VALUES (${other},'D','direct',now()) RETURNING id`;

@@ -461,7 +461,9 @@ export class OAuthServer {
     }
     const pasted = (get("actor_token") ?? "").trim();
     const key = pasted.length >= 32 && pasted.length <= 512 ? this.auth.staticKey(pasted) : undefined;
-    if (!key) {
+    // Coordinator and worker tokens only: never an admin, CI or app one (refused like an unknown token).
+    const role = key ? this.auth.roleOf(key.actor) : undefined;
+    if (!key || (role !== "coordinator" && role !== "worker")) {
       this.limiter.fail(now);
       return await this.consent(authz, "That token was not accepted.", 401);
     }
