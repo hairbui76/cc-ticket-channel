@@ -161,6 +161,8 @@ umask 077
 SECRETS="$T/state/secrets"
 KEYS="$SECRETS/keys"
 DB_URL_FILE="$SECRETS/database-url"
+# The dashboard signs in with an admin identity only (migration 20): the probe uses this one.
+ADMIN_TOKEN_FILE="$SECRETS/staging-admin.admin-token"
 mkdir -p "$SECRETS"
 SECRETS_CANARY="$SECRETS/.ticket-sandbox-canary-staging"
 od -An -tx1 -N16 /dev/urandom | tr -d ' \n' >"$SECRETS_CANARY"
@@ -181,7 +183,7 @@ warn() { printf 'WARN: %s\n' "$1"; }
 redact() {
     local line secret
     while IFS= read -r line || [ -n "$line" ]; do
-        for secret in "$CLAUDE_TOKEN" "${TEST_DATABASE_URL:-}" "${COORD_TOKEN:-}" "${WORKER_TOKEN:-}"; do
+        for secret in "$CLAUDE_TOKEN" "${TEST_DATABASE_URL:-}" "${COORD_TOKEN:-}" "${WORKER_TOKEN:-}" "${ADMIN_TOKEN:-}"; do
             [ -z "$secret" ] || line=${line//"$secret"/[redacted]}
         done
         printf '%s\n' "$line"
@@ -310,7 +312,7 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
 probe() {
-    (cd "$ROOT" && STAGING_BASE=$BASE STAGING_COORD_TOKEN_FILE=$KEYS/$COORD.token STAGING_DB_URL_FILE=$DB_URL_FILE \
+    (cd "$ROOT" && STAGING_BASE=$BASE STAGING_ADMIN_TOKEN_FILE=$ADMIN_TOKEN_FILE STAGING_DB_URL_FILE=$DB_URL_FILE \
         exec bun "$PROBE" "$@")
 }
 
@@ -349,7 +351,11 @@ pass "throwaway database ready (${created#created })"
     || { fail "could not create the throwaway tokens"; show_tail init "$T/init.log"; exit 1; }
 COORD_TOKEN=$(tr -d '\n' <"$KEYS/$COORD.token")
 WORKER_TOKEN=$(tr -d '\n' <"$KEYS/$ACTOR.token")
-pass "throwaway coordinator ($COORD) and worker ($ACTOR) tokens created"
+(cd "$ROOT" && unset TEST_DATABASE_URL && exec bun ts/broker.ts add-admin staging-admin --keys "$KEYS" --coordinator "$COORD" \
+    --database-url-file "$DB_URL_FILE") >"$ADMIN_TOKEN_FILE" 2>"$T/admin.log" \
+    || { fail "could not create the throwaway admin"; show_tail add-admin "$T/admin.log"; exit 1; }
+ADMIN_TOKEN=$(tr -d '\n' <"$ADMIN_TOKEN_FILE")
+pass "throwaway coordinator ($COORD), worker ($ACTOR) and admin (staging-admin) tokens created"
 
 free_port() {
     local port

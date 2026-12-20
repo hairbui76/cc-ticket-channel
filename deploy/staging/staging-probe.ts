@@ -17,7 +17,7 @@
 //                             may be empty) that the model offers, and set both as the desired model
 //                             config on this throwaway broker; prints "ID<TAB>LABEL<TAB>EFFORT|-"
 //   current ACTOR             the model and effort ACTOR last reported running: "MODEL<TAB>EFFORT|-"
-// Environment: STAGING_BASE (http://127.0.0.1:PORT), STAGING_COORD_TOKEN_FILE, STAGING_DB_URL_FILE.
+// Environment: STAGING_BASE (http://127.0.0.1:PORT), STAGING_ADMIN_TOKEN_FILE (an admin identity: the dashboard signs in with admins only), STAGING_DB_URL_FILE.
 import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { connect } from "../../ts/db";
 import { createTestDatabase, dropTestDatabase } from "../../ts/testing";
@@ -55,10 +55,11 @@ async function until<T>(test: () => Promise<T | undefined | null | false>, milli
 let cookie = "";
 async function api(method: string, path: string, body?: unknown): Promise<Json> {
   if (!cookie) {
-    const token = readFileSync(need("STAGING_COORD_TOKEN_FILE"), "ascii").trim();
+    // The dashboard signs in with an admin token only (migration 20; staging-check.sh runs add-admin).
+    const token = readFileSync(need("STAGING_ADMIN_TOKEN_FILE"), "ascii").trim();
     const login = await fetch(need("STAGING_BASE") + "/api/session", { method: "POST",
       headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token }) });
-    if (login.status !== 200) throw new Error(`coordinator sign-in answered HTTP ${login.status}`);
+    if (login.status !== 200) throw new Error(`admin sign-in answered HTTP ${login.status}`);
     cookie = login.headers.get("set-cookie")!.split(";")[0];
   }
   const headers: Record<string, string> = { cookie };

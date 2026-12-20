@@ -101,13 +101,26 @@ test("migration 19 upgrades a populated schema 18 within one second and preserve
       }
       await tx`INSERT INTO tickets(id, worker, body) VALUES ('existing', 'worker', 'keep me')`;
     });
+    // Migration 19 alone, applied as migrate() applies each step, is what is timed: migrate() itself
+    // would also run every later migration.
+    const [nineteen] = migrations.filter(({ version }) => version === 19);
     const start = performance.now();
-    await migrate(sql);
+    await sql.begin(async tx => {
+      await tx.unsafe(nineteen!.sql);
+      await tx`INSERT INTO schema_migrations(version) VALUES (19)`;
+    });
     expect(performance.now() - start).toBeLessThan(1000);
     const [schema] = await sql<{ version: number }[]>`SELECT max(version) AS version FROM schema_migrations`;
     expect(schema?.version).toBe(19);
     const tickets = await sql<{ id: string; body: string; creator: string | null }[]>`SELECT id, body, creator FROM tickets`;
     expect([...tickets]).toEqual([
+      { id: "existing", body: "keep me", creator: null },
+    ]);
+    // migrate() then takes schema 19 to the latest version and keeps the ticket.
+    await migrate(sql);
+    const [latest] = await sql<{ version: number }[]>`SELECT max(version) AS version FROM schema_migrations`;
+    expect(latest?.version).toBe(Math.max(...migrations.map(({ version }) => version)));
+    expect([...await sql`SELECT id, body, creator FROM tickets`]).toEqual([
       { id: "existing", body: "keep me", creator: null },
     ]);
   } finally {
