@@ -236,6 +236,11 @@ label { font-weight: 550; font-size: 0.9rem; }
 .timeline, .signin-card, dialog form { grid-template-columns: minmax(0, 1fr); }
 .view > *, .card, .conversations, .thread, .list > li { min-width: 0; }
 .grid-2 { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); }
+/* Overview: "Needs attention" never grows taller than "Finished per hour" beside it; its list scrolls.
+   contain: size keeps the card's content out of the row height, so the chart card sets it. */
+.attention-card { contain: size; display: flex; flex-direction: column; min-height: 0; }
+.attention-card > h3 { flex: none; }
+.attention-card > .list { flex: 1 1 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .empty { color: var(--ink-2); padding: 18px; text-align: center; margin: 0; }
 
 /* KPI tiles */
@@ -656,6 +661,8 @@ dialog p { margin: 0; }
 @media (max-width: 1000px) {
   .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .grid-2 { grid-template-columns: minmax(0, 1fr); }
+  .attention-card { contain: none; }
+  .attention-card > .list { flex: none; max-height: 360px; }
   .account-row { grid-template-columns: minmax(0, 1fr); }
   .split.open { grid-template-columns: minmax(0, 1fr); }
   .detail { position: static; max-height: none; scroll-margin-top: 8px; }
