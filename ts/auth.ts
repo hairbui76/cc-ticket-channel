@@ -379,6 +379,11 @@ export class Auth {
     return actor;
   }
 
+  /** The digests of an actor's file keys, revoked ones too ([] for any other actor): revoke and rotate record them in revoked_keys. */
+  fileKeyDigests(actor: string): string[] {
+    return [...this.fileKeys].filter(([, identity]) => identity.actor === actor).map(([key]) => key);
+  }
+
   /** Every ID in use, case-folded: file, OAuth-config, ci and app actors and every DB identity (revoked too). */
   allIds(): Set<string> {
     return new Set([...this.fileActors, ...this.ciActors, ...[...this.appKeys.values()].map(app => app.name),

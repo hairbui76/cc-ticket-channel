@@ -2,16 +2,28 @@
 // digests, and the tickets.owner backfill. Auth (ts/auth.ts) merges what loadIdentities reads.
 import { randomBytes } from "node:crypto";
 import { type Auth, RequestError, actorId, digest, storableText } from "./auth";
-import { iso, type Sql } from "./db";
+import { type Db, iso, type Sql } from "./db";
 
 export type Role = "admin" | "coordinator" | "worker";
 export const ROLES: readonly Role[] = ["admin", "coordinator", "worker"];
+/** created_by / revoked_by of the identity CLI commands (they run with the database URL, as no actor). */
+export const CLI_ACTOR = "cli";
 export type IdentityRow = { id: string; role: Role; label: string | null; key_digest: string | null; revoked_at: string | null };
 
-/** Every identity row (revoked ones too) and every revoked token digest. */
+/**
+ * Serializes the identity writes that read before they write (revoke, rotate), so two concurrent
+ * revokes cannot both pass the last-admin check. (BROKER_LOCK is 7210364113, migrate's 7210364112.)
+ */
+const IDENTITY_LOCK = 7210364114;
+
+/** Every identity row (revoked ones too) and every revoked token digest, from one snapshot. */
 export async function loadIdentities(sql: Sql): Promise<{ rows: IdentityRow[]; revoked: Set<string> }> {
-  const rows = await sql`SELECT id, role, label, key_digest, revoked_at FROM identities ORDER BY id`;
-  const revoked = await sql`SELECT key_digest FROM revoked_keys`;
+  // One REPEATABLE READ snapshot: a rotate committing between the two reads cannot show its new
+  // key without its old key's revocation (or the reverse).
+  const { rows, revoked } = await sql.begin("isolation level repeatable read read only", async tx => ({
+    rows: await tx`SELECT id, role, label, key_digest, revoked_at FROM identities ORDER BY id`,
+    revoked: await tx`SELECT key_digest FROM revoked_keys`,
+  }));
   return {
     rows: rows.map((row: IdentityRow) => ({ id: row.id, role: row.role, label: row.label, key_digest: row.key_digest,
       revoked_at: iso(row.revoked_at) })),
@@ -48,6 +60,103 @@ export async function issueIdentity(sql: Sql, auth: Auth, id: string, role: Role
     throw error;
   }
   return token;
+}
+
+/**
+ * The --coordinator file actor (prod master) stays as it is in wave 1: the Auth invariant and the
+ * CI and no-ticket notes depend on it. To retire it, start the broker with another --coordinator.
+ */
+function refuseDefaultCoordinator(auth: Auth | undefined, id: string) {
+  if (auth && id.toLowerCase() === auth.defaultCoordinator.toLowerCase()) {
+    throw new RequestError(409, `${id} is the --coordinator actor: it can be neither revoked nor rotated`);
+  }
+}
+
+/**
+ * Inside a revoke or rotate: take IDENTITY_LOCK and return the target's identity row and the key
+ * digests it holds now (its DB key and its file keys). A file-token actor (a worker: the
+ * --coordinator one is refused) gets its identity row first, without a key. 404 for any other ID.
+ */
+async function lockTarget(tx: Db, auth: Auth | undefined, id: string, by: string) {
+  await tx`SELECT pg_advisory_xact_lock(${IDENTITY_LOCK})`;
+  const fileDigests = auth?.fileKeyDigests(id) ?? [];
+  if (fileDigests.length) {
+    await tx`INSERT INTO identities(id, role, created_by) VALUES (${id}, 'worker', ${by}) ON CONFLICT DO NOTHING`;
+  }
+  const [row] = await tx`SELECT id, role, key_digest, revoked_at FROM identities WHERE id = ${id}`;
+  if (!row) throw new RequestError(404, `No issued or file-token actor ${id}`);
+  const held: string[] = [...(row.key_digest === null ? [] : [row.key_digest as string]), ...fileDigests];
+  return { row: row as { role: Role; revoked_at: Date | null }, held };
+}
+
+/**
+ * The invalidation revoke and rotate share, in their transaction: the old digests go to
+ * revoked_keys (a revoked file token stays ignored after a restart), and the actor's OAuth tokens,
+ * unused codes, dashboard sessions and pin end. The commit's NOTIFY makes every broker reload and
+ * close the actor's sockets and streams.
+ */
+async function invalidate(tx: Db, id: string, held: string[]) {
+  for (const key of held) await tx`INSERT INTO revoked_keys(key_digest, actor) VALUES (${key}, ${id}) ON CONFLICT DO NOTHING`;
+  await tx`UPDATE oauth_tokens SET revoked = true WHERE actor = ${id}`;
+  await tx`DELETE FROM oauth_codes WHERE actor = ${id} AND NOT used`;
+  await tx`DELETE FROM dashboard_sessions WHERE actor = ${id}`;
+  // Sessions signed in with one of its keys (the sign-in before the dashboard tasks sets no actor).
+  for (const key of held) await tx`DELETE FROM dashboard_sessions WHERE key_digest = ${key}`;
+  await tx`DELETE FROM actor_sessions WHERE actor = ${id}`;
+  await tx`NOTIFY identities_changed`;
+}
+
+/**
+ * Revoke an issued identity, or a file-token worker (pass auth: its file keys are recorded as
+ * revoked, and its identity row keeps the ID taken). One transaction: the row gets revoked_at,
+ * revoked_by and key_digest NULL, then the full invalidation. 409 for the --coordinator actor, an
+ * identity already revoked, or the last un-revoked admin; 404 for an unknown ID.
+ */
+export async function revokeIdentity(sql: Sql, id: string, by: string, auth?: Auth): Promise<void> {
+  refuseDefaultCoordinator(auth, id);
+  await sql.begin(async tx => {
+    const { row, held } = await lockTarget(tx, auth, id, by);
+    if (row.revoked_at !== null) throw new RequestError(409, `${id} is already revoked`);
+    if (row.role === "admin") {
+      const [{ n }] = await tx`SELECT count(*)::int AS n FROM identities WHERE role = 'admin' AND revoked_at IS NULL AND id <> ${id}`;
+      if (n === 0) throw new RequestError(409, "The last admin cannot be revoked: add another admin first");
+    }
+    await tx`UPDATE identities SET revoked_at = now(), revoked_by = ${by}, key_digest = NULL WHERE id = ${id}`;
+    await invalidate(tx, id, held);
+  });
+}
+
+/**
+ * Give an identity (or a file-token worker) a new token and return it once: the ID, role, label
+ * and tickets stay, a revoked identity becomes live again, and the old keys get the same
+ * invalidation as revoke. 409 for the --coordinator actor; 404 for an unknown ID.
+ */
+export async function rotateIdentity(sql: Sql, auth: Auth, id: string, by: string): Promise<string> {
+  refuseDefaultCoordinator(auth, id);
+  const token = randomBytes(32).toString("hex");
+  await sql.begin(async tx => {
+    const { held } = await lockTarget(tx, auth, id, by);
+    await tx`UPDATE identities SET key_digest = ${digest(token)}, revoked_at = NULL, revoked_by = NULL WHERE id = ${id}`;
+    await invalidate(tx, id, held);
+  });
+  return token;
+}
+
+/**
+ * list-identities: one tab-separated line per actor (ID, role, source, state, label), never a
+ * token or digest. Source "file" is a file-token actor (or an OAuth-config one), "db" an issued one.
+ */
+export function describeIdentities(auth: Auth, rows: IdentityRow[]): string {
+  const lines = ["ID\tROLE\tSOURCE\tSTATE\tLABEL"];
+  const inDb = new Set(rows.map(row => row.id));
+  for (const actor of [...auth.coordinators, ...auth.workers].filter(actor => !inDb.has(actor)).sort()) {
+    lines.push([actor, auth.roleOf(actor), "file", "live", auth.labelOf(actor)].join("\t"));
+  }
+  for (const row of rows) {
+    lines.push([row.id, row.role, auth.fileKeyDigests(row.id).length ? "file" : "db",
+      row.revoked_at === null ? "live" : `revoked ${row.revoked_at}`, row.label ?? ""].join("\t"));
+  }
+  return lines.join("\n");
 }
 
 /**

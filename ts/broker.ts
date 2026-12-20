@@ -7,7 +7,7 @@ import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, pa
   sessionId, sessionKind, startWriteQueueMetrics, describeError, ticketId } from "./core";
 import { Dashboard, clientAddress, forwardedClient, trustedProxies } from "./dashboard";
 import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
-import { backfillOwner, loadIdentities } from "./identities";
+import { CLI_ACTOR, backfillOwner, describeIdentities, issueIdentity, loadIdentities, revokeIdentity, rotateIdentity } from "./identities";
 import { handleMcp } from "./mcp";
 import { migrateSqlite } from "./migrate-sqlite";
 import { readUsage, USAGE_MAX_BYTES } from "./usage";
@@ -93,14 +93,15 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
                      remote: RemoteOptions = { allowOrigins: [] }) {
   const sql = connect(url);
   await migrate(sql);
-  // Migration 20: coordinator tickets without an owner belong to the --coordinator actor (idempotent).
+  // Held until exit: rename-actor refuses while any broker holds it (see BROKER_LOCK).
+  const brokerLock = await holdBrokerLock(sql);
+  // Under the lock, so a rename-actor cannot run between them and the start: coordinator tickets
+  // without an owner belong to the --coordinator actor (migration 20, idempotent), and the DB
+  // identities join the file tokens (a clash with a file actor refuses to start).
   await backfillOwner(sql, auth.defaultCoordinator);
-  // DB identities join the file tokens; a clash with a file actor refuses to start.
   const identities = await loadIdentities(sql);
   auth.applyIdentities(identities.rows, identities.revoked);
   auth.defaultCoordinatorLabel = remote.coordinatorLabel;
-  // Held until exit: rename-actor refuses while any broker holds it (see BROKER_LOCK).
-  const brokerLock = await holdBrokerLock(sql);
   // TICKET_USAGE_REFRESH_WAIT_MS shortens the refresh wait, for tests only (100..5000).
   const refreshWait = Number(process.env.TICKET_USAGE_REFRESH_WAIT_MS);
   // TICKET_TOKENS_EVENT_MS shortens the SSE "tokens" debounce, for tests only (100..5000).
@@ -117,6 +118,23 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     ...(Number.isInteger(refreshWait) && refreshWait >= 100 && refreshWait <= 5000 ? { usageRefreshWaitMs: refreshWait } : {}),
     ...(Number.isInteger(tokensEvent) && tokensEvent >= 100 && tokensEvent <= 5000 ? { tokensEventMs: tokensEvent } : {}),
   });
+  // Identity changes (CLI or dashboard) commit with NOTIFY identities_changed. Each one reloads the
+  // DB identities into Auth and disconnects the actors whose key vanished or changed. Reloads run
+  // one at a time; a failed one (a clash) logs and keeps the identities loaded before.
+  let reloads = Promise.resolve();
+  const reloadIdentities = () => {
+    reloads = reloads.then(async () => {
+      const { rows, revoked } = await loadIdentities(sql);
+      broker.disconnectActors(auth.applyIdentities(rows, revoked).dropped);
+    }).catch(error => console.error(`identities: reload failed; the identities loaded before stay: ${describeError(error)}`));
+  };
+  // A dedicated connection. Bun's listen() reconnects after a drop and LISTENs again, calling its
+  // third callback each time (the first time too): a full reload then also covers what changed
+  // while the connection was down, and the first one what changed since the load above.
+  const listener = connect(url, 1);
+  // Bun's SQL has listen() at runtime, but its type declarations lack it.
+  await (listener as unknown as { listen(channel: string, onNotify: () => void, onListen: () => void): Promise<unknown> })
+    .listen("identities_changed", reloadIdentities, reloadIdentities);
   const limiter = new SignInLimiter();
   // The unauthenticated writes (OAuth, dashboard sign-in) pass one admission gate before the queue.
   const gate = new PublicWriteGate();
@@ -391,6 +409,8 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     // closes; what is cut off logs a "skipped: the broker is shutting down" line.
     await broker.quiesce(SHUTDOWN_QUIESCE_MS);
     brokerLock.release();
+    await listener.close();
+    await reloads;
     await sql.close();
     // Telegram's call still in flight would keep the process alive until it times out.
     if (!telegramStopped) process.exit(0);
@@ -404,14 +424,16 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
 const [command, ...args] = Bun.argv.slice(2);
 // rename-actor parses its own options and runs alone (ts/rename-actor.ts).
 if (command === "rename-actor") process.exit(await (await import("./rename-actor")).main(args));
-const { values, positionals } = parseArgs({ args, allowPositionals: command === "add-app", options: {
+/** The identity commands: DB writes the running brokers reload on NOTIFY (ts/identities.ts). */
+const IDENTITY_COMMANDS = new Set(["add-admin", "add-coordinator", "rotate", "revoke", "list-identities"]);
+const { values, positionals } = parseArgs({ args, allowPositionals: command === "add-app" || IDENTITY_COMMANDS.has(command), options: {
   keys: { type: "string" }, worker: { type: "string", multiple: true }, workers: { type: "string" }, id: { type: "string" },
   "files-dir": { type: "string" }, "oauth-config": { type: "string" }, "database-url-file": { type: "string" }, db: { type: "string" },
   host: { type: "string", default: "127.0.0.1" }, port: { type: "string", default: "8765" },
   socket: { type: "string" }, help: { type: "boolean" },
   "public-url": { type: "string" }, "mcp-allow-origin": { type: "string", multiple: true },
   "coordinator-label": { type: "string" }, coordinator: { type: "string" },
-  "telegram-config": { type: "string" }, "trusted-proxy": { type: "string", multiple: true },
+  "telegram-config": { type: "string" }, "trusted-proxy": { type: "string", multiple: true }, label: { type: "string" },
 } });
 if (values.help || !command || command === "help" || command === "--help") {
   console.log("Usage:\n"
@@ -422,6 +444,8 @@ if (values.help || !command || command === "help" || command === "--help") {
     + "                   [--oauth-config PATH] [--public-url URL] [--mcp-allow-origin ORIGIN]\n"
     + "                   [--coordinator ID] [--coordinator-label NAME] [--telegram-config PATH]\n"
     + "                   [--trusted-proxy IP ...]\n"
+    + "  ticket-broker-ts add-admin ID | add-coordinator ID [--label NAME] | rotate ID | revoke ID | list-identities\n"
+    + "                   --keys PATH [--database-url-file PATH] [--oauth-config PATH] [--coordinator ID]\n"
     + "  ticket-broker-ts migrate-sqlite --db OLD.sqlite3 [--database-url-file PATH]\n"
     + "  ticket-broker-ts rename-actor --from ID --to ID [--database-url-file PATH | --database-url URL]\n"
     + "                   [--dry-run] [--ignore-other-connections]   (stop the broker first; --help for details)\n"
@@ -438,7 +462,13 @@ if (values.help || !command || command === "help" || command === "--help") {
     + "\"chat_ids\": [123], \"settings\": {...}} whose token, chats and settings the dashboard cannot change.\n"
     + "--trusted-proxy IP (repeatable, default none) names a reverse proxy: only for a request from it does\n"
     + "the broker read X-Forwarded-For, and the client is its right-most entry that is no trusted proxy.\n"
-    + "That address keys the per-address limits of the public writes (OAuth, dashboard sign-in).");
+    + "That address keys the per-address limits of the public writes (OAuth, dashboard sign-in).\n"
+    + "Identities: add-admin and add-coordinator issue an identity in the database and print its token once\n"
+    + "(nothing is written to <keys>); rotate prints a new token for the same ID; revoke ends an identity or a\n"
+    + "file-token worker (its file is then ignored; delete it by hand) with its OAuth grants, dashboard sessions\n"
+    + "and pin. Running brokers apply each change at once, no restart. The --coordinator actor can be neither\n"
+    + "revoked nor rotated, nor can the last admin be revoked. They take serve's --keys, --oauth-config and\n"
+    + "--coordinator (to check IDs against the file actors) and its database URL, and migrate the database first.");
 } else if (command === "init" || command === "add-worker") {
   const workers = values.worker ?? (command === "init" ? ["B", "C"] : []);
   if (!values.keys || !workers.length) throw new Error("Specify --keys and at least one worker");
@@ -472,10 +502,35 @@ if (values.help || !command || command === "help" || command === "--help") {
   await serve(auth, url, values.socket ? { unix: values.socket } : { hostname: values.host, port },
     { filesDir: values["files-dir"] ?? defaultFilesDir(dataDir),
       publicUrl, allowOrigins, coordinatorLabel: label, telegramFile, trustedProxies: trustedProxies(values["trusted-proxy"] ?? []) });
+} else if (IDENTITY_COMMANDS.has(command)) {
+  if (!values.keys || positionals.length !== (command === "list-identities" ? 0 : 1)) {
+    throw new Error(command === "list-identities" ? "Specify --keys" : "Specify ID and --keys");
+  }
+  if (values.label !== undefined && command !== "add-coordinator") throw new Error("--label goes with add-coordinator only");
+  const auth = new Auth(values.keys, values["oauth-config"], coordinatorId(values.coordinator ?? process.env.TICKET_COORDINATOR));
+  const sql = connect(databaseUrl(values["database-url-file"]), 2);
+  try {
+    // Migration 20 exists before any identity is written (and before a new broker starts on it).
+    await migrate(sql);
+    const { rows, revoked } = await loadIdentities(sql);
+    auth.applyIdentities(rows, revoked);
+    const id = positionals[0];
+    if (command === "add-admin") console.log(await issueIdentity(sql, auth, id, "admin", null, CLI_ACTOR));
+    else if (command === "add-coordinator") console.log(await issueIdentity(sql, auth, id, "coordinator", values.label ?? null, CLI_ACTOR));
+    else if (command === "rotate") console.log(await rotateIdentity(sql, auth, id, CLI_ACTOR));
+    else if (command === "revoke") await revokeIdentity(sql, id, CLI_ACTOR, auth);
+    else console.log(describeIdentities(auth, rows));
+  } catch (error) {
+    if (!(error instanceof RequestError)) throw error;
+    console.error(`${command}: ${error.message}`);
+    process.exitCode = 1;
+  } finally {
+    await sql.close();
+  }
 } else if (command === "migrate-sqlite") {
   if (!values.db) throw new Error("Specify --db OLD.sqlite3");
   const summary = await migrateSqlite(values.db, databaseUrl(values["database-url-file"]));
   console.log(JSON.stringify(summary));
 } else {
-  throw new Error("Expected init, add-worker, add-ci, add-app, serve or migrate-sqlite");
+  throw new Error("Expected init, add-worker, add-ci, add-app, serve, migrate-sqlite, rename-actor or an identity command (see --help)");
 }

@@ -177,6 +177,14 @@ export class Dashboard {
     if (typeof broker?.onFinished === "function") broker.onFinished(() => this.etaService?.invalidate());
     // Any other ticket change (assign, claim, cancel, release) changes the goal rows: drop GET /api/goals' short cache.
     if (typeof broker?.onTicketEvent === "function") broker.onTicketEvent(() => this.etaService?.dropGoals());
+    // A revoked or rotated key: every open stream whose session is no longer live ends now, not at its next ping.
+    if (typeof broker?.onActorsDisconnected === "function") broker.onActorsDisconnected(() => this.endDeadStreams());
+  }
+
+  private endDeadStreams() {
+    for (const [sessionDigest, owned] of this.streamsBySession) {
+      this.liveSession(sessionDigest).then(live => { if (!live) for (const close of [...owned]) close(); }, () => {});
+    }
   }
 
   private get sql() { return this.broker.sql; }

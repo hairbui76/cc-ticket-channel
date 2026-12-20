@@ -730,6 +730,8 @@ export class Broker {
   /** Goal 28: called after a commit that finished a ticket (the dashboard's ETA cache), apart from the SSE listeners. */
   private finishHooks = new Set<() => void>();
   private ticketEventHooks = new Set<() => void>();
+  /** Called by disconnectActors (the dashboard ends the streams of sessions that died with a key). */
+  private disconnectHooks = new Set<(actors: string[]) => void>();
   /** Presence writes per actor run one after another, so online and offline rows keep their order. */
   private presenceChains = new Map<string, Promise<void>>();
   /** Per actor with a pending presence chain, since when it has been pending (performance.now()). */
@@ -2493,6 +2495,27 @@ export class Broker {
     this.forgetMcp(actor);
     this.forgetPin(actor);
     return { ok: true, actor, failed_tickets: failed };
+  }
+
+  /**
+   * The actors whose key was revoked or rotated (the identities reload in broker.ts serve): close
+   * each one's /v1/events socket with the pin-reset close code, forget its pin and /mcp activity in
+   * memory, and let the hooks (the dashboard) end its SSE streams. The revoking transaction already
+   * removed the database rows (pin, OAuth tokens, dashboard sessions).
+   */
+  disconnectActors(actors: string[]) {
+    for (const actor of actors) {
+      this.forgetMcp(actor);
+      this.forgetPin(actor);
+      this.connected.get(actor)?.close(4000, "Session ended: token revoked or rotated");
+    }
+    if (actors.length) for (const hook of this.disconnectHooks) hook(actors);
+  }
+
+  /** Run hook with the actors disconnectActors disconnects; returns its removal. */
+  onActorsDisconnected(hook: (actors: string[]) => void) {
+    this.disconnectHooks.add(hook);
+    return () => { this.disconnectHooks.delete(hook); };
   }
 
   /**
