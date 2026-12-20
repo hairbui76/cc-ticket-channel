@@ -1821,7 +1821,7 @@ describe("file leases", () => {
     const r = await raw({ id: "lz-c1", worker: "C", body: "x", paths: ["ts/leases.ts", "README.md"] });
     // B holds the paths, is available and has one ticket waiting: a follow-up for B.
     expect(r).toEqual({ status: 409, data: { error: "paths leased by B (lz-hold)",
-      conflicts: [{ actor: "B", ticket: "lz-hold", paths: ["ts/**"], status: "queued" }],
+      conflicts: [{ actor: "B", ticket: "lz-hold", paths: ["ts/**"], status: "queued", repo: null, owner: "A" }],
       suggestion: "assign to B as a follow-up (it has 1 waiting)" } });
     expect((await sql`SELECT count(*)::int AS n FROM tickets WHERE id='lz-c1'`)[0].n).toBe(0);
     // Paths that do not overlap, or no paths at all, are fine.
@@ -1861,7 +1861,7 @@ describe("file leases", () => {
     const [audit] = (await api("GET", "/api/events?kind=lease_forced&ticket_id=lz-f2")).events;
     // follow/y.ts overlaps lz-f0's follow/** only (not lz-f1's follow/x.ts).
     expect(audit).toMatchObject({ actor: "A", data: { ticket: "lz-f2", worker: "C", conflicts: [
-      { actor: "B", ticket: "lz-f0", paths: ["follow/**"], status: "queued" }] } });
+      { actor: "B", ticket: "lz-f0", paths: ["follow/**"], status: "queued", repo: null, owner: "A" }] } });
     // A retry of the same assignment keeps the lease, or refreshes its paths.
     expect((await assign("lz-f0", "B")).paths).toEqual(["follow/**"]);
     expect((await assign("lz-f0", "B", ["follow/x.ts", "more/**"])).paths).toEqual(["follow/x.ts", "more/**"]);
@@ -1905,7 +1905,7 @@ describe("file leases", () => {
       "content-type": "application/json" }, body: JSON.stringify({ id: "lz-d2", worker: "C", body: "x", paths: ["dash/app.js"] }) });
     expect(refused.status).toBe(409);
     expect(await refused.json()).toEqual({ error: "paths leased by B (lz-d1)",
-      conflicts: [{ actor: "B", ticket: "lz-d1", paths: ["dash/**"], status: "queued" }],
+      conflicts: [{ actor: "B", ticket: "lz-d1", paths: ["dash/**"], status: "queued", repo: null, owner: "A" }],
       suggestion: expect.stringMatching(/^(assign to B as a follow-up \(it has \d+ waiting\)|split the ticket by files, or use a wip branch and a merge ticket)$/) });
     await api("POST", "/api/tickets", { id: "lz-d2", worker: "C", body: "x", paths: ["/abs"] }, 400);
     // Forced from the dashboard: audited with the operator as the actor.
@@ -1915,8 +1915,8 @@ describe("file leases", () => {
     // GET /api/leases: the active leases, oldest ticket first; dashboard session only.
     const leases = (await api("GET", "/api/leases")).leases as any[];
     expect(leases.filter(l => l.ticket.startsWith("lz-d"))).toEqual([
-      { ticket: "lz-d1", actor: "B", paths: ["dash/**"], status: "queued", created_at: expect.any(String) },
-      { ticket: "lz-d3", actor: "C", paths: ["dash/app.js"], status: "queued", created_at: expect.any(String) }]);
+      { ticket: "lz-d1", actor: "B", paths: ["dash/**"], status: "queued", created_at: expect.any(String), repo: null, owner: "A" },
+      { ticket: "lz-d3", actor: "C", paths: ["dash/app.js"], status: "queued", created_at: expect.any(String), repo: null, owner: "A" }]);
     expect((await fetch(base + "/api/leases")).status).toBe(401);
     // Ticket detail: paths and the lease, active then released; null without paths.
     expect((await api("GET", "/api/tickets/lz-d1")).ticket).toMatchObject({ paths: ["dash/**"],
@@ -1937,7 +1937,7 @@ describe("file leases", () => {
     expect((await raw({ id: "lz-g1", worker: "C", body: "work on lz-g1", paths: ["retry/a"] })).status).toBe(409);
     expect((await assign("lz-g1", "C", ["retry/a"], { force: true })).paths).toEqual(["retry/a"]);
     expect((await api("GET", "/api/events?kind=lease_forced&ticket_id=lz-g1")).events).toEqual([expect.objectContaining({ actor: "A",
-      data: { ticket: "lz-g1", worker: "C", conflicts: [{ actor: "B", ticket: "lz-g0", paths: ["retry/**"], status: "queued" }] } })]);
+      data: { ticket: "lz-g1", worker: "C", conflicts: [{ actor: "B", ticket: "lz-g0", paths: ["retry/**"], status: "queued", repo: null, owner: "A" }] } })]);
     // Acknowledged tickets: a retry with paths that overlap an active lease is answered as before.
     await assign("lz-g4", "C", ["hot/**"]);
     await assign("lz-g2", "D", ["acked/**"]);
@@ -1967,7 +1967,7 @@ describe("file leases", () => {
       expect({ id, leases: worker.leases, queue_depth: worker.queue_depth })
         .toEqual({ id, leases: listed[id].leases, queue_depth: listed[id].queue_depth });
     }
-    expect(overview.workers.find((w: any) => w.id === "B").leases).toContainEqual({ ticket: "lz-u1", paths: ["ui/**"], status: "queued" });
+    expect(overview.workers.find((w: any) => w.id === "B").leases).toContainEqual({ ticket: "lz-u1", repo: null, paths: ["ui/**"], status: "queued" });
     // Release from the dashboard: session and CSRF header required.
     const post = (headers: Record<string, string>) => fetch(base + "/api/tickets/lz-u1/release-lease", { method: "POST", headers });
     expect((await post({ "x-ticket-dashboard": "1" })).status).toBe(401);
@@ -1988,7 +1988,7 @@ describe("file leases", () => {
     await api("POST", "/api/tickets", { id: "lz-u4", worker: "D", body: "x", paths: ["ui-other/a"], force: true });
     const [forcedEvent] = (await api("GET", "/api/events?kind=lease_forced&ticket_id=lz-u4")).events;
     expect(forcedEvent).toMatchObject({ kind: "lease_forced", actor: "operator", ticket_id: "lz-u4",
-      data: { ticket: "lz-u4", worker: "D", conflicts: [{ actor: "C", ticket: "lz-u2", paths: ["ui-other/**"], status: "queued" }] } });
+      data: { ticket: "lz-u4", worker: "D", conflicts: [{ actor: "C", ticket: "lz-u2", paths: ["ui-other/**"], status: "queued", repo: null, owner: "A" }] } });
     expect((await api("GET", "/api/tickets/lz-u4")).events.map((e: any) => e.kind)).toEqual(["assigned", "lease_forced"]);
   });
 
@@ -1996,7 +1996,7 @@ describe("file leases", () => {
     await present("B", "C", "D");
     await assign("lz-w1", "D", ["wl/**"]);
     const listed = await workers();
-    expect(listed.D.leases).toContainEqual({ ticket: "lz-w1", paths: ["wl/**"], status: "queued" });
+    expect(listed.D.leases).toContainEqual({ ticket: "lz-w1", repo: null, paths: ["wl/**"], status: "queued" });
     const [{ n }] = await sql`SELECT count(*)::int AS n FROM tickets WHERE worker='D' AND status='queued'`;
     expect(listed.D.queue_depth).toBe(n);
     expect(Array.isArray(listed.B.leases) && typeof listed.B.queue_depth === "number").toBe(true);
@@ -2051,7 +2051,7 @@ describe("reassign_task and cancel_task (Goal 10)", () => {
     expect(await drain(b)).toEqual([]);
     expect(await lease("g10-r1")).toEqual({ actor: "C", paths: ["g10/r1/**"], released_by: null, release_reason: null, active: true });
     expect((await tool("A", "list_workers")).workers.find((w: any) => w.id === "C").leases)
-      .toContainEqual({ ticket: "g10-r1", paths: ["g10/r1/**"], status: "queued" });
+      .toContainEqual({ ticket: "g10-r1", repo: null, paths: ["g10/r1/**"], status: "queued" });
     // The old worker: not listed, not readable, not claimable; nothing replays on reconnect.
     expect((await tool("B", "list_tasks")).tasks.some((t: any) => t.id === "g10-r1")).toBe(false);
     await tool("B", "get_task", { id: "g10-r1" }, 404);
@@ -2120,7 +2120,7 @@ describe("reassign_task and cancel_task (Goal 10)", () => {
     // Moving g10-l1 to D would overlap B's lease (g10-l0).
     const refused = await raw("A", "reassign_task", { id: "g10-l1", worker: "D" });
     expect(refused).toEqual({ status: 409, data: { error: "paths leased by B (g10-l0)",
-      conflicts: [{ actor: "B", ticket: "g10-l0", paths: ["g10/lease/**"], status: "queued" }],
+      conflicts: [{ actor: "B", ticket: "g10-l0", paths: ["g10/lease/**"], status: "queued", repo: null, owner: "A" }],
       suggestion: expect.stringMatching(/^(assign to B as a follow-up \(it has \d+ waiting\)|split the ticket by files, or use a wip branch and a merge ticket)$/) } });
     expect(await lease("g10-l1")).toMatchObject({ actor: "C", active: true });
     expect((await tool("A", "get_task", { id: "g10-l1" })).worker).toBe("C");
@@ -2130,13 +2130,13 @@ describe("reassign_task and cancel_task (Goal 10)", () => {
     expect((await eventsFor("g10-l1")).at(-1)).toMatchObject({ kind: "ticket_reassigned", data: { from: "C", to: "B", forced: false } });
     // Moving g10-l0 away from B now overlaps g10-l1 (B's too, so B may keep both); to D it needs force.
     expect((await raw("A", "reassign_task", { id: "g10-l0", worker: "D" })).data.conflicts)
-      .toEqual([{ actor: "B", ticket: "g10-l1", paths: ["g10/lease/a.ts"], status: "queued" }]);
+      .toEqual([{ actor: "B", ticket: "g10-l1", paths: ["g10/lease/a.ts"], status: "queued", repo: null, owner: "A" }]);
     expect(await tool("A", "reassign_task", { id: "g10-l0", worker: "D", force: true })).toMatchObject({ worker: "D" });
     expect(await lease("g10-l0")).toMatchObject({ actor: "D", active: true });
     const events = (await eventsFor("g10-l0")).slice(-2);
     expect(events.map(e => [e.kind, e.actor, e.data])).toEqual([
       ["ticket_reassigned", "A", { ticket: "g10-l0", from: "B", to: "D", forced: true }],
-      ["lease_forced", "A", { ticket: "g10-l0", worker: "D", conflicts: [{ actor: "B", ticket: "g10-l1", paths: ["g10/lease/a.ts"], status: "queued" }] }]]);
+      ["lease_forced", "A", { ticket: "g10-l0", worker: "D", conflicts: [{ actor: "B", ticket: "g10-l1", paths: ["g10/lease/a.ts"], status: "queued", repo: null, owner: "A" }] }]]);
     // A released lease does not move and is not checked.
     await tool("A", "release_lease", { id: "g10-l1" });
     await tool("A", "reassign_task", { id: "g10-l1", worker: "C" });
@@ -2285,7 +2285,7 @@ describe("reassign_task and cancel_task (Goal 10)", () => {
     await assign("g10-d3", "B", ["g10/dash/x"], { force: true });
     const conflict = await api("POST", "/api/tickets/g10-d3/reassign", { worker: "C" }, 409);
     expect(Object.keys(conflict).sort()).toEqual(["conflicts", "error", "suggestion"]);
-    expect(conflict.conflicts).toEqual([{ actor: "D", ticket: "g10-d1", paths: ["g10/dash/**"], status: "queued" }]);
+    expect(conflict.conflicts).toEqual([{ actor: "D", ticket: "g10-d1", paths: ["g10/dash/**"], status: "queued", repo: null, owner: "A" }]);
     await api("POST", "/api/tickets/g10-d2/reassign", {}, 400);
     await api("POST", "/api/tickets/g10-d2/reassign", { worker: "C", force: 1 }, 400);
     await api("POST", "/api/tickets/g10-nope/reassign", { worker: "C" }, 404);

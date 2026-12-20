@@ -128,9 +128,9 @@ describe("globsOverlap (conservative)", () => {
 });
 
 describe("conflict body and suggestion", () => {
-  const conflicts = [{ actor: "B", ticket: "t1", paths: ["ts/**"], status: "running" as const }];
+  const conflicts = [{ actor: "B", ticket: "t1", paths: ["ts/**"], status: "running" as const, repo: null, owner: "A" }];
   test("409 body: error, conflicts and the suggestion", () => {
-    const error = new LeaseConflict(conflicts, suggestion(conflicts, { available: true, queued: 1 }));
+    const error = new LeaseConflict(conflicts, suggestion(conflicts, { available: true, queued: 1 }, "A"));
     expect(error.status).toBe(409);
     expect(errorBody(error)).toEqual({ error: "paths leased by B (t1)", conflicts,
       suggestion: "assign to B as a follow-up (it has 1 waiting)" });
@@ -138,10 +138,10 @@ describe("conflict body and suggestion", () => {
   });
   test("follow-up only to a single available holder with at most 1 waiting", () => {
     const split = "split the ticket by files, or use a wip branch and a merge ticket";
-    expect(suggestion(conflicts, { available: true, queued: 0 })).toBe("assign to B as a follow-up (it has 0 waiting)");
-    expect(suggestion(conflicts, { available: true, queued: 2 })).toBe(split);
-    expect(suggestion(conflicts, { available: false, queued: 0 })).toBe(split);
-    expect(suggestion([...conflicts, { ...conflicts[0], actor: "C", ticket: "t2" }], null)).toBe(split);
+    expect(suggestion(conflicts, { available: true, queued: 0 }, "A")).toBe("assign to B as a follow-up (it has 0 waiting)");
+    expect(suggestion(conflicts, { available: true, queued: 2 }, "A")).toBe(split);
+    expect(suggestion(conflicts, { available: false, queued: 0 }, "A")).toBe(split);
+    expect(suggestion([...conflicts, { ...conflicts[0], actor: "C", ticket: "t2" }], null, "A")).toBe(split);
   });
 });
 
@@ -175,7 +175,7 @@ describe("/mcp: the lease policy and a conflict's details", () => {
     expect(instructions("B")).not.toContain("cancel_task");
     for (const phrase of ["paths", "follow-up", "at most 1", "split the work by files", "wip branches plus a merge ticket",
       "force only on the operator's explicit instruction", "release_lease"]) expect(LEASE_POLICY).toContain(phrase);
-    const conflicts = [{ actor: "B", ticket: "t1", paths: ["ts/**"], status: "running" as const }];
+    const conflicts = [{ actor: "B", ticket: "t1", paths: ["ts/**"], status: "running" as const, repo: null, owner: "A" }];
     const request = new Request("http://broker/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
       params: { name: "assign_task", arguments: { id: "t2", worker: "C", body: "x", paths: ["ts/a.ts"] } } }) });
     const response = await handleMcp(request, { actor: "A" } as any, async () => { throw new LeaseConflict(conflicts, "split"); }, {});
@@ -220,15 +220,15 @@ describe("lease queries", () => {
     expect((await sql`SELECT max(version)::int AS v FROM schema_migrations`)[0].v).toBeGreaterThanOrEqual(11);
     await ticket("c", "B", "cancelled", true);
     await expect(ticket("z", "B", "stopped")).rejects.toThrow();
-    await writeLease(sql, "c", "B", ["x/**"]);
+    await writeLease(sql, "c", "B", ["x/**"], null);
     expect(await releaseLease(sql, "c", "A", "cancelled")).toBe(true);
     expect(await leaseOf(sql, "c")).toMatchObject({ active: false, reason: "cancelled", released_by: "A" });
     await expect(sql`UPDATE ticket_leases SET release_reason='dropped' WHERE ticket_id='c'`).rejects.toThrow();
     // A cancelled ticket counts as acknowledged: an unreleased lease of one is not active either.
     await ticket("c2", "B", "cancelled", true);
-    await writeLease(sql, "c2", "B", ["y/**"]);
+    await writeLease(sql, "c2", "B", ["y/**"], null);
     expect((await leaseOf(sql, "c2"))!.active).toBe(false);
-    expect(await conflictsWith(sql, "new", "C", ["y/a"])).toEqual([]);
+    expect(await conflictsWith(sql, "new", "C", ["y/a"], [], null, null)).toEqual([]);
   });
 
   test("active while queued, running or unacknowledged; released by release or ack; refreshed by a retry", async () => {
@@ -237,29 +237,29 @@ describe("lease queries", () => {
     await ticket("d", "C", "done");
     await ticket("a", "C", "done", true);
     for (const [id, actor, paths] of [["q", "B", ["ts/core.ts"]], ["r", "B", ["dashboard/**"]], ["d", "C", ["ts/*.ts"]],
-      ["a", "C", ["**"]]] as const) await writeLease(sql, id, actor, paths);
+      ["a", "C", ["**"]]] as const) await writeLease(sql, id, actor, paths, null);
     // The acknowledged ticket's lease is not active, even before its release is recorded.
     expect((await activeLeases(sql)).map(l => [l.ticket, l.actor, l.status])).toEqual([["q", "B", "queued"], ["r", "B", "running"],
       ["d", "C", "done"]]);
     expect((await leaseOf(sql, "a"))!.active).toBe(false);
     // Another actor's overlapping lease conflicts; the same actor's never does.
-    expect((await conflictsWith(sql, "new", "C", ["ts/core.ts"])).map(c => [c.actor, c.ticket])).toEqual([["B", "q"]]);
-    expect((await conflictsWith(sql, "new", "B", ["ts/core.ts"])).map(c => [c.actor, c.ticket])).toEqual([["C", "d"]]);
-    expect(await conflictsWith(sql, "new", "D", ["README.md"])).toEqual([]);
+    expect((await conflictsWith(sql, "new", "C", ["ts/core.ts"], [], null, null)).map(c => [c.actor, c.ticket])).toEqual([["B", "q"]]);
+    expect((await conflictsWith(sql, "new", "B", ["ts/core.ts"], [], null, null)).map(c => [c.actor, c.ticket])).toEqual([["C", "d"]]);
+    expect(await conflictsWith(sql, "new", "D", ["README.md"], [], null, null)).toEqual([]);
     // A ticket never conflicts with its own lease (a retry), whoever asks.
-    expect(await conflictsWith(sql, "d", "D", ["ts/x.ts"])).toEqual([]);
-    expect((await conflictsWith(sql, "other", "D", ["ts/x.ts"])).map(c => c.ticket)).toEqual(["d"]);
-    expect((await leasesHeld(sql)).get("B")).toEqual([{ ticket: "q", paths: ["ts/core.ts"], status: "queued" },
-      { ticket: "r", paths: ["dashboard/**"], status: "running" }]);
+    expect(await conflictsWith(sql, "d", "D", ["ts/x.ts"], [], null, null)).toEqual([]);
+    expect((await conflictsWith(sql, "other", "D", ["ts/x.ts"], [], null, null)).map(c => c.ticket)).toEqual(["d"]);
+    expect((await leasesHeld(sql)).get("B")).toEqual([{ ticket: "q", repo: null, paths: ["ts/core.ts"], status: "queued" },
+      { ticket: "r", repo: null, paths: ["dashboard/**"], status: "running" }]);
     expect(Object.fromEntries(await queueDepths(sql))).toEqual({ B: 1 });
     // Release: once, with who and why; a released lease is not refreshed by a retry.
     expect(await releaseLease(sql, "q", "A", "released")).toBe(true);
     expect(await releaseLease(sql, "q", "A", "released")).toBe(false);
     expect(await leaseOf(sql, "q")).toMatchObject({ active: false, reason: "released", released_by: "A", released_at: expect.any(String) });
-    await writeLease(sql, "q", "B", ["other/**"]);
+    await writeLease(sql, "q", "B", ["other/**"], null);
     expect((await leaseOf(sql, "q"))!.paths).toEqual(["ts/core.ts"]);
     // An active lease is refreshed.
-    await writeLease(sql, "r", "B", ["dashboard/app.js"]);
+    await writeLease(sql, "r", "B", ["dashboard/app.js"], null);
     expect(await leaseOf(sql, "r")).toMatchObject({ active: true, paths: ["dashboard/app.js"], reason: null, released_at: null });
     expect(await leaseOf(sql, "nothing")).toBeNull();
     // Ticket rows carry the lease's paths (TICKET_COLUMNS), also in RETURNING.

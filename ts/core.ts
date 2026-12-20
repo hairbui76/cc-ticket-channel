@@ -9,8 +9,8 @@ import { Auth, Identity, RequestError, appActor, isObject, storableText, type Ap
 import { CodeEngine } from "./code-mode";
 import { describeError } from "./describe-error";
 import { SAMPLE_EVERY_MS, type Usage, type UsageReport } from "./usage";
-import { type Conflict, LEASE_LOCK, LeaseConflict, conflictsWith, leaseOf, leasesHeld, parsePaths, queueDepths, relatedTickets, releaseLease, suggestion,
-  writeLease } from "./leases";
+import { type Conflict, LEASE_LOCK, LeaseConflict, conflictsWith, leaseOf, leasesHeld, normalizeRepo, parsePaths, queueDepths, redactConflicts,
+  relatedTickets, releaseLease, suggestion, writeLease } from "./leases";
 import { type PriceRow, type TokenBatch, type TokensResult, insertTokens, parsePrices, readPrices, withTokens, writePrices } from "./tokens";
 import { type Availability, availability } from "./availability";
 import {
@@ -1460,8 +1460,9 @@ export class Broker {
       if (!lead) throw new RequestError(403, "Coordinator only");
       const now = Date.now();
       // Each worker's active leases and queued tickets, so follow-ups can go to the lease holder.
+      // A coordinator sees another owner's leases without their ticket, with the owner's label.
       // Every read uses ctx.db: inside a Code Mode batch that is the job's own transaction, never the pool.
-      const leases = await leasesHeld(db);
+      const leases = await leasesHeld(db, scope, actor => this.auth.labelOf(actor));
       const depths = await queueDepths(db);
       const blocked = await queueDepths(db, "blocked");
       return { workers: (await this.workerList(this.workers, now, db)).map(w => ({ id: w.id, online: w.online, state: w.state, stopped_at: w.stopped_at, account: w.account,
@@ -1522,6 +1523,8 @@ export class Broker {
       const body = requiredText(args, "body", 8000);
       if (args.force !== undefined && typeof args.force !== "boolean") throw new RequestError(400, "force must be a boolean");
       const paths = parsePaths(args.paths);
+      // The paths' repository (optional, normalized): a lease holds in its repo; none means every repo.
+      const repo = normalizeRepo(args.repo);
       const files = assignmentFileIds(args.files);
       // Model tiers (ts/ticket-model.ts): the tier and an explicit model and effort, part of the assignment.
       const request = parseTicketRequest(args);
@@ -1588,17 +1591,21 @@ export class Broker {
         if (continueOf !== null) await checkContinuable(db, continueOf, owner);
         forced = await this.checkAvailable(db, worker, args.force === true);
       }
-      // Leases: paths overlapping another actor's active lease are refused, unless forced. The
-      // holder itself may take them (a follow-up). Assignments take turns on the lease lock.
+      // Leases: paths overlapping another active lease in the same repo are refused, unless forced
+      // (a coordinator's force passes its own tickets' leases only). The holder itself may take
+      // them as a follow-up of the same owner. Assignments take turns on the lease lock.
       // A retry of an acknowledged ticket is answered as before: no check, no lease.
       const leases = paths !== null && !existing?.acknowledged;
       let leaseForced: Conflict[] | null = null;
-      if (leases) leaseForced = await this.checkLease(db, id, worker, paths, args.force === true, dependsOn ?? [], existing !== undefined);
+      if (leases) {
+        leaseForced = await this.checkLease(db, id, worker, paths, args.force === true, dependsOn ?? [], existing !== undefined,
+          repo, owner, role === "admin");
+      }
       if (existing) {
         if (files.length) throw new RequestError(400, "Files require a new ticket");
         // A retry keeps the lease, or refreshes its paths when they are sent again (audited when forced).
         if (!leases) return existing;
-        await writeLease(db, id, worker, paths!);
+        await writeLease(db, id, worker, paths!, repo);
         if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
         return (await this.lookup(db, id))!;
       }
@@ -1617,7 +1624,7 @@ export class Broker {
         }
         if (files.length) throw new RequestError(400, "Files require a new ticket");
         if (!leases) return row;
-        await writeLease(db, id, worker, paths!);
+        await writeLease(db, id, worker, paths!, repo);
         if (leaseForced) await this.event(ctx, "lease_forced", by, id, { ticket: id, worker, conflicts: leaseForced });
         return (await this.lookup(db, id))!;
       }
@@ -1625,7 +1632,7 @@ export class Broker {
       if (dependsOn !== null) {
         await db`INSERT INTO ticket_dependencies(ticket_id, depends_on) SELECT ${id}, unnest(${dependsOn}::text[])`;
       }
-      if (leases) await writeLease(db, id, worker, paths!);
+      if (leases) await writeLease(db, id, worker, paths!, repo);
       await this.event(ctx, "assigned", by, id, { worker, body, ...(paths ? { paths } : {}),
         ...(dependsOn !== null ? { depends_on: dependsOn, status } : {}),
         ...(request.tier ? { tier: request.tier } : {}), ...(request.model !== null ? { model: request.model } : {}),
@@ -2079,24 +2086,30 @@ export class Broker {
 
   /**
    * The lease check of assign_task and reassign_task (the caller holds LEASE_LOCK): paths that
-   * overlap another actor's active lease are a LeaseConflict (409 with conflicts and a suggestion)
-   * unless forced; the conflicts that force overrode are returned for lease_forced, else null.
+   * overlap another active lease in the same repo (see conflictsWith; `owner` is the ticket's) are
+   * a LeaseConflict (409 with conflicts and a suggestion) unless forced; the conflicts that force
+   * overrode are returned for lease_forced, else null. A coordinator's force overrides only the
+   * leases of `owner`'s tickets, the admin's every lease. The 409 lists the conflicts force did not
+   * override, another owner's redacted for a coordinator (redactConflicts).
    */
   private async checkLease(db: Db, ticket: string, worker: string, paths: readonly string[], force: boolean,
-                           dependsOn: readonly string[] = [], known = true): Promise<Conflict[] | null> {
+                           dependsOn: readonly string[], known: boolean, repo: string | null, owner: string | null,
+                           admin: boolean): Promise<Conflict[] | null> {
     // Goal 20: the ticket's own transitive dependencies and dependents are no conflict. A new
     // ticket without depends_on (known false) has neither, so nothing is looked up.
     const related = known || dependsOn.length ? await relatedTickets(db, ticket, dependsOn) : [];
-    const conflicts = await conflictsWith(db, ticket, worker, paths, related);
+    const conflicts = await conflictsWith(db, ticket, worker, paths, related, repo, owner);
     if (!conflicts.length) return null;
-    if (force) return conflicts;
-    const holders = new Set(conflicts.map(c => c.actor));
+    const blocking = force ? conflicts.filter(c => !admin && c.owner !== owner) : conflicts;
+    if (!blocking.length) return conflicts;
+    const holders = new Set(blocking.map(c => c.actor));
     let holder = null;
-    if (holders.size === 1) {
-      const [{ n }] = await db`SELECT count(*)::int AS n FROM tickets WHERE worker=${conflicts[0].actor} AND status='queued'`;
-      holder = { available: (await this.availabilityOf(db, conflicts[0].actor)).available, queued: n as number };
+    if (holders.size === 1 && blocking.every(c => c.owner === owner)) {
+      const [{ n }] = await db`SELECT count(*)::int AS n FROM tickets WHERE worker=${blocking[0].actor} AND status='queued'`;
+      holder = { available: (await this.availabilityOf(db, blocking[0].actor)).available, queued: n as number };
     }
-    throw new LeaseConflict(conflicts, suggestion(conflicts, holder));
+    throw new LeaseConflict(redactConflicts(blocking, paths, owner, admin, actor => this.auth.labelOf(actor)),
+      suggestion(blocking, holder, owner));
   }
 
   /**
@@ -2121,8 +2134,11 @@ export class Broker {
     const from = locked.worker as string;
     if (from === worker) throw new RequestError(409, `ticket ${id} is already assigned to ${worker}`);
     const unavailable = await this.checkAvailable(db, worker, force);
-    const [lease] = await db`SELECT paths FROM ticket_leases WHERE ticket_id=${id} AND released_at IS NULL`;
-    const leaseForced = lease ? await this.checkLease(db, id, worker, lease.paths, force) : null;
+    const [lease] = await db`SELECT paths, repo FROM ticket_leases WHERE ticket_id=${id} AND released_at IS NULL`;
+    // The ticket's own owner decides the follow-up exemption and which leases a coordinator's force passes.
+    const leaseForced = lease
+      ? await this.checkLease(db, id, worker, lease.paths, force, [], true, lease.repo ?? null, locked.owner ?? null, scope === null)
+      : null;
     const [moved] = await db.unsafe(`UPDATE tickets SET worker=$2 WHERE id=$1 AND status IN ('queued','blocked') RETURNING ${TICKET_COLUMNS}`,
       [id, worker]);
     if (!moved) throw notQueued(id, (await this.lookup(db, id))?.status ?? "missing");

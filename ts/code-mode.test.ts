@@ -52,7 +52,7 @@ describe("engine: isolated calls over write-queue savepoints", () => {
     if (name === "unavailable") throw new RequestError(503, "The broker is busy");
     if (name === "dberror") await db`SELECT 1/0`;
     // A lease conflict naming args.actor: its message is as long as that name.
-    if (name === "conflict") throw new LeaseConflict([{ actor: args.actor, ticket: "t-1", paths: ["ts/**"], status: "running" }], "split it");
+    if (name === "conflict") throw new LeaseConflict([{ actor: args.actor, ticket: "t-1", paths: ["ts/**"], status: "running", repo: null, owner: "A" }], "split it");
     // Drop the call's own savepoint (the batch's first call: write_queue_1), so undoing the call fails.
     if (name === "unsave") { await db.unsafe("RELEASE SAVEPOINT write_queue_1"); throw new RequestError(409, `refused ${args.k}`); }
     return { k: args.k };
@@ -149,7 +149,7 @@ describe("engine: isolated calls over write-queue savepoints", () => {
       expect(error).toBeInstanceOf(LeaseConflict);
       expect(error.status).toBe(409);
       expect(errorBody(error)).toEqual({ error: expect.stringMatching(/^paths leased by m+ \(t-1\)$/),
-        conflicts: [{ actor: expect.any(String), ticket: "t-1", paths: ["ts/**"], status: "running" }], suggestion: "split it" });
+        conflicts: [{ actor: expect.any(String), ticket: "t-1", paths: ["ts/**"], status: "running", repo: null, owner: "A" }], suggestion: "split it" });
     };
     // The accumulated results cross the limit only with the refusal; no catch.
     check(await run(`ticket.call("insert", {k: "x".repeat(${big})}); ticket.call("conflict", {actor: "m".repeat(${big})});`).catch(e => e));
@@ -211,7 +211,7 @@ describe("engine: isolated calls over write-queue savepoints", () => {
     expect(error).toBeInstanceOf(LeaseConflict);
     expect(error.status).toBe(409);
     expect(errorBody(error)).toEqual({ error: "paths leased by m (t-1)",
-      conflicts: [{ actor: "m", ticket: "t-1", paths: ["ts/**"], status: "running" }], suggestion: "split it" });
+      conflicts: [{ actor: "m", ticket: "t-1", paths: ["ts/**"], status: "running", repo: null, owner: "A" }], suggestion: "split it" });
     expect(await rows()).toEqual([]);
   });
 

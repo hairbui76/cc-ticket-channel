@@ -116,6 +116,9 @@ const CONTINUED = { enum: ["resumed", "fresh"], description: "For a ticket whose
 const CONTINUE_NOTE = { ...TEXT, maxLength: 300, description: "For a ticket whose claim carried run.continue: a short note, "
   + "for example why the resume failed." };
 const PATHS = { type: "array", minItems: 1, maxItems: 50, items: { type: "string", minLength: 1, maxLength: 200 } };
+/** assign_task's optional repo (ts/leases.ts normalizeRepo). */
+const REPO = { type: "string", minLength: 1, maxLength: 400,
+  description: "The repository the paths belong to (o/n or its git URL): leases hold per repo; without it the paths conflict in every repo." };
 /** Tool roles are "coordinator" or "worker", never actor IDs. */
 const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker" }> = {
   list_tasks: { roles: "all", name: "list_tasks", description: "List visible tickets, newest first.",
@@ -129,7 +132,7 @@ const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker"
   list_workers: { roles: "coordinator", name: "list_workers",
     description: "List workers with their connection, account, usage and availability. Check available and reason "
       + "before assigning: an unavailable worker (offline, out of credits or a quota window at 100%) is refused. "
-      + "leases lists each worker's active file leases [{ticket, paths, status}], queue_depth its queued tickets and blocked_depth its tickets waiting on dependencies. "
+      + "leases lists each worker's active file leases [{ticket, repo, paths, status}] (another coordinator's: ticket null and its owner_label), queue_depth its queued tickets and blocked_depth its tickets waiting on dependencies. "
       + "model_config shows each worker's desired and current model and effort and their status (in_sync, pending, "
       + "restart, unsupported, offline), and subagents lists the worker's reported {role, model, effort} choices. "
       + "The operator sets any desired model and effort from the dashboard; set_worker_model allows a few presets.",
@@ -143,7 +146,7 @@ const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker"
       + " tier (S, M or L) sizes the ticket: give one on every assignment (S or M by default, L only for integrations, "
       + "concurrency, migrations and review-fix rounds). model and effort override the tier for this ticket only, on a Claude, "
       + `Codex or agy worker (agy: ${AGY_MODEL_VALUES}): checked against the worker's reported models, and the effort against its kind (${EFFORT_VALUES}).`,
-    inputSchema: object({ id: ID, worker: WORKER, body: { ...TEXT, maxLength: 8000 }, force: { type: "boolean" }, paths: PATHS,
+    inputSchema: object({ id: ID, worker: WORKER, body: { ...TEXT, maxLength: 8000 }, force: { type: "boolean" }, paths: PATHS, repo: REPO,
       tier: TIER, model: TICKET_MODEL, effort: TICKET_EFFORT, continue_of: CONTINUE_OF, depends_on: DEPENDS_ON,
       goal: GOAL, size: SIZE,
       files: { type: "array", maxItems: 8, uniqueItems: true,

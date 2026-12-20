@@ -1,8 +1,12 @@
 // File leases (Goal 8): a ticket may declare the repository paths it will edit, as globs. While the
 // ticket's lease is active (the ticket is queued or running, or done/failed and not yet acknowledged),
 // the broker refuses another actor's assignment whose paths overlap it, unless the assignment goes to
-// the lease holder (a follow-up) or is forced. A lease ends on ack_result ("acked") or with
-// release_lease ("released", for example after a merge), or when a queued ticket is cancelled ("cancelled").
+// the lease holder (a follow-up) or is forced. Multi-coordinator: a lease holds in its repository
+// (an optional, normalized `repo`; a lease or an assignment without one conflicts with every repo),
+// the follow-up exemption and a coordinator's force apply to its own tickets' leases only (the
+// admin's force to all), and another owner's lease is shown without its ticket (redactConflicts).
+// A lease ends on ack_result ("acked") or with release_lease ("released", for example after a
+// merge), or when a queued ticket is cancelled ("cancelled").
 //
 // Glob syntax (repo-relative, "/"-separated): literal segments, `*` (any run of characters within one
 // segment), `?` (one character within a segment) and `**` (a whole segment: any number of segments,
@@ -51,6 +55,28 @@ export function normalizeGlob(raw: unknown, index = 0): string {
   const glob = segments.join("/");
   if ([...glob].length > PATH_MAX) throw bad(index, `longer than ${PATH_MAX} characters once normalized`);
   return glob;
+}
+
+/** A repo: 1..200 characters of [a-z0-9._/-], "/"-separated non-empty segments. */
+const REPO = /^[a-z0-9._-]+(\/[a-z0-9._-]+)*$/;
+const invalidRepo = () => new RequestError(400, "Invalid repo");
+
+/**
+ * assign_task's optional repo, trusted but normalized: null when absent; a git URL
+ * (git@host:o/n.git, ssh://user@host:port/o/n.git, https://host/o/n, <ssh alias>:o/n.git) or o/n
+ * becomes o/n, anything else the bare name; trimmed, a trailing "/" and ".git" dropped, lower-cased.
+ */
+export function normalizeRepo(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") throw invalidRepo();
+  let repo = raw.trim();
+  const url = /^[a-z][a-z0-9+.-]*:\/\/[^/]+\/(.*)$/i.exec(repo);
+  const scp = url ? null : /^(?:[^\s/@:]+@)?[^\s/@:]+:(.*)$/.exec(repo);
+  if (url) repo = url[1];
+  else if (scp) repo = scp[1];
+  repo = repo.replace(/\/+$/, "").replace(/\.git$/i, "").toLowerCase();
+  if (repo.length < 1 || repo.length > 200 || !REPO.test(repo)) throw invalidRepo();
+  return repo;
 }
 
 /** assign_task's optional paths: 1..50 globs, normalized, duplicates dropped; null when absent. */
@@ -107,16 +133,20 @@ export function overlappingPaths(wanted: readonly string[], held: readonly strin
 }
 
 export type LeaseStatus = "blocked" | "queued" | "running" | "done" | "failed";
-export type Conflict = { actor: string; ticket: string; paths: string[]; status: LeaseStatus };
+/** A conflicting lease: its holder worker, ticket, paths and status, repository and the ticket's owner. */
+export type Conflict = { actor: string; ticket: string; paths: string[]; status: LeaseStatus; repo: string | null; owner: string | null };
+/** Another owner's conflicting lease as a coordinator sees it: no ticket, the owner's label, the overlapping globs. */
+export type RedactedConflict = { actor: string; repo: string | null; paths: string[]; status: LeaseStatus; owner_label: string | null; ticket: null };
 export type LeaseView = { active: boolean; paths: string[]; created_at: string; released_at: string | null;
   released_by: string | null; reason: ReleaseReason | null };
 export type ReleaseReason = "acked" | "released" | "cancelled";
 
 /** A 409 with the conflicting leases and a suggestion in the JSON body (extra fields beside error). */
 export class LeaseConflict extends RequestError {
-  readonly extra: { conflicts: Conflict[]; suggestion: string };
-  constructor(conflicts: Conflict[], suggestion: string) {
-    super(409, `paths leased by ${conflicts[0].actor} (${conflicts[0].ticket})`);
+  readonly extra: { conflicts: (Conflict | RedactedConflict)[]; suggestion: string };
+  constructor(conflicts: (Conflict | RedactedConflict)[], suggestion: string) {
+    const first = conflicts[0];
+    super(409, `paths leased by ${first.actor} (${first.ticket ?? `held by ${("owner_label" in first ? first.owner_label : null) ?? "another coordinator"}`})`);
     this.extra = { conflicts, suggestion };
   }
 }
@@ -131,27 +161,46 @@ const iso = (value: unknown) => value instanceof Date ? value.toISOString() : va
 const ACTIVE = "l.released_at IS NULL AND NOT t.acknowledged";
 
 /**
- * Active leases of other actors' tickets (never `ticket` itself) whose paths overlap `paths`.
- * Goal 20: never the ticket's transitive dependencies or dependents either (`related`, see
- * relatedTickets): a dependent runs only after its dependencies, so their overlap is no conflict.
+ * Active leases (never `ticket`'s own) in the same repository whose paths overlap `paths`: a lease
+ * or a `repo` that is null conflicts with every repository. The lease holder `worker` may take them
+ * (a follow-up) only when the leased ticket's owner is `owner`, the new ticket's: another owner's
+ * lease conflicts whoever holds it. Goal 20: never the ticket's transitive dependencies or
+ * dependents either (`related`, see relatedTickets): a dependent runs only after its dependencies,
+ * so their overlap is no conflict.
  */
 export async function conflictsWith(db: Db, ticket: string, worker: string, paths: readonly string[],
-                                    related: readonly string[] = []): Promise<Conflict[]> {
-  const rows = await db.unsafe(`SELECT l.ticket_id, l.actor, l.paths, t.status FROM ticket_leases l JOIN tickets t ON t.id = l.ticket_id
-    WHERE ${ACTIVE} AND l.actor <> $1 AND l.ticket_id <> $2 AND NOT (l.ticket_id = ANY($3::text[])) ORDER BY t.seq`,
-    [worker, ticket, related as string[]]);
+                                    related: readonly string[], repo: string | null, owner: string | null): Promise<Conflict[]> {
+  const rows = await db.unsafe(`SELECT l.ticket_id, l.actor, l.paths, l.repo, t.status, t.owner FROM ticket_leases l JOIN tickets t ON t.id = l.ticket_id
+    WHERE ${ACTIVE} AND (l.actor <> $1 OR t.owner IS DISTINCT FROM $5::text) AND l.ticket_id <> $2 AND NOT (l.ticket_id = ANY($3::text[]))
+      AND (l.repo IS NULL OR $4::text IS NULL OR l.repo = $4::text) ORDER BY t.seq`,
+    [worker, ticket, related as string[], repo, owner]);
   const conflicts: Conflict[] = [];
   for (const row of rows as any[]) {
     const overlap = overlappingPaths(paths, row.paths);
-    if (overlap.length) conflicts.push({ actor: row.actor, ticket: row.ticket_id, paths: row.paths, status: row.status });
+    if (overlap.length) conflicts.push({ actor: row.actor, ticket: row.ticket_id, paths: row.paths, status: row.status,
+      repo: row.repo ?? null, owner: row.owner ?? null });
   }
   return conflicts;
 }
 
-/** Create the ticket's lease, or refresh its paths (a retry of the same assignment); a released lease stays released. */
-export async function writeLease(db: Db, ticket: string, worker: string, paths: readonly string[]) {
-  await db`INSERT INTO ticket_leases(ticket_id, actor, paths) VALUES (${ticket}, ${worker}, ${paths as string[]})
-    ON CONFLICT (ticket_id) DO UPDATE SET paths = EXCLUDED.paths WHERE ticket_leases.released_at IS NULL`;
+/**
+ * A 409's conflicts as the caller may see them: all of them for the admin; for a coordinator
+ * (`owner`, the new ticket's owner) its own leases in full and another owner's without the ticket,
+ * with that owner's label and only the globs that overlap `wanted`.
+ */
+export function redactConflicts(conflicts: readonly Conflict[], wanted: readonly string[], owner: string | null, admin: boolean,
+                                labelOf: (actor: string) => string): (Conflict | RedactedConflict)[] {
+  return conflicts.map(c => admin || c.owner === owner ? c : { actor: c.actor, repo: c.repo, paths: overlappingPaths(wanted, c.paths),
+    status: c.status, owner_label: c.owner == null ? null : labelOf(c.owner), ticket: null });
+}
+
+/**
+ * Create the ticket's lease, or refresh its paths and repo (a retry of the same assignment); a
+ * released lease stays released.
+ */
+export async function writeLease(db: Db, ticket: string, worker: string, paths: readonly string[], repo: string | null) {
+  await db`INSERT INTO ticket_leases(ticket_id, actor, paths, repo) VALUES (${ticket}, ${worker}, ${paths as string[]}, ${repo})
+    ON CONFLICT (ticket_id) DO UPDATE SET paths = EXCLUDED.paths, repo = EXCLUDED.repo WHERE ticket_leases.released_at IS NULL`;
 }
 
 /** End the ticket's lease; true when it was active. */
@@ -169,22 +218,32 @@ export async function leaseOf(db: Db, ticket: string): Promise<LeaseView | null>
     released_at: iso(row.released_at), released_by: row.released_by ?? null, reason: row.release_reason ?? null };
 }
 
-export type ActiveLease = { ticket: string; actor: string; paths: string[]; status: LeaseStatus; created_at: string };
+export type ActiveLease = { ticket: string; actor: string; paths: string[]; status: LeaseStatus; created_at: string;
+  repo: string | null; owner: string | null };
 
 /** Every active lease, oldest ticket first (GET /api/leases). */
 export async function activeLeases(db: Db): Promise<ActiveLease[]> {
-  const rows = await db.unsafe(`SELECT l.ticket_id, l.actor, l.paths, l.created_at, t.status FROM ticket_leases l
+  const rows = await db.unsafe(`SELECT l.ticket_id, l.actor, l.paths, l.repo, l.created_at, t.status, t.owner FROM ticket_leases l
     JOIN tickets t ON t.id = l.ticket_id WHERE ${ACTIVE} ORDER BY t.seq`);
   return (rows as any[]).map(row => ({ ticket: row.ticket_id, actor: row.actor, paths: row.paths, status: row.status,
-    created_at: iso(row.created_at)! }));
+    created_at: iso(row.created_at)!, repo: row.repo ?? null, owner: row.owner ?? null }));
 }
 
-/** Each actor's active leases, oldest ticket first (list_workers' leases). */
-export async function leasesHeld(db: Db): Promise<Map<string, { ticket: string; paths: string[]; status: LeaseStatus }[]>> {
-  const held = new Map<string, { ticket: string; paths: string[]; status: LeaseStatus }[]>();
+export type HeldLease = { ticket: string; repo: string | null; paths: string[]; status: LeaseStatus };
+export type RedactedLease = { ticket: null; owner_label: string | null; repo: string | null; paths: string[]; status: LeaseStatus };
+
+/**
+ * Each actor's active leases, oldest ticket first (list_workers' leases). With `scope` (a
+ * coordinator's ID), another owner's lease shows no ticket, only that owner's label (`labelOf`).
+ */
+export async function leasesHeld(db: Db, scope: string | null = null,
+                                 labelOf: (actor: string) => string = actor => actor): Promise<Map<string, (HeldLease | RedactedLease)[]>> {
+  const held = new Map<string, (HeldLease | RedactedLease)[]>();
   for (const lease of await activeLeases(db)) {
     const list = held.get(lease.actor) ?? [];
-    list.push({ ticket: lease.ticket, paths: lease.paths, status: lease.status });
+    list.push(scope === null || lease.owner === scope
+      ? { ticket: lease.ticket, repo: lease.repo, paths: lease.paths, status: lease.status }
+      : { ticket: null, owner_label: lease.owner === null ? null : labelOf(lease.owner), repo: lease.repo, paths: lease.paths, status: lease.status });
     held.set(lease.actor, list);
   }
   return held;
@@ -211,10 +270,14 @@ export async function relatedTickets(db: Db, ticket: string, dependsOn: readonly
   return (rows as any[]).map(row => row.id as string).filter(id => id !== ticket);
 }
 
-/** The suggestion of a 409: a follow-up to the single holder when it can take it soon, else split. */
-export function suggestion(conflicts: Conflict[], holder: { available: boolean; queued: number } | null): string {
+/**
+ * The suggestion of a 409: a follow-up to the single holder when it can take it soon and every
+ * conflicting lease is of `owner` (the new ticket's: only then is the holder exempt), else split.
+ */
+export function suggestion(conflicts: readonly Conflict[], holder: { available: boolean; queued: number } | null,
+                           owner: string | null): string {
   const actors = new Set(conflicts.map(c => c.actor));
-  if (actors.size === 1 && holder && holder.available && holder.queued <= 1) {
+  if (actors.size === 1 && conflicts.every(c => c.owner === owner) && holder && holder.available && holder.queued <= 1) {
     return `assign to ${conflicts[0].actor} as a follow-up (it has ${holder.queued} waiting)`;
   }
   return "split the ticket by files, or use a wip branch and a merge ticket";
