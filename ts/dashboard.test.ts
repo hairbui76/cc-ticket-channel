@@ -222,7 +222,7 @@ describe("static UI", () => {
     // Other containers scroll only on the axis they mean to: tables sideways, never vertically.
     expect(css).toMatch(/\.table-wrap \{[^}]*overflow-x: auto; overflow-y: hidden/);
     const vertical = [...css.matchAll(/([^{}]+)\{([^{}]*overflow(?:-y)?\s*:\s*auto[^{}]*)\}/g)].map(m => m[1].trim());
-    expect(vertical.sort()).toEqual(["#mobile-drawer[open]", ".box", ".detail", ".radio-menu", ".thread-scroll"]);
+    expect(vertical.sort()).toEqual(["#mobile-drawer[open]", ".attention-card > .list", ".box", ".detail", ".radio-menu", ".thread-scroll"]);
   });
 
   test("theme button controls one menu with three radio items and a visible check mark", () => {
