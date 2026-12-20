@@ -30,9 +30,10 @@ export const SEVERITY_PREFIX: Record<Severity, string> = { error: "🔴 ", warni
  * - worker_availability: error for credits or billing, warning for quota or rate_limit, info when available again;
  * - assign_forced, long_running, unacked_result: warning;
  * - worker_offline: error while it holds work, info when back online;
- * - worker_model_set (the coordinator changed a worker's default model with set_worker_model): info;
+ * - worker_model_set (the --coordinator actor changed a worker's default model with set_worker_model, before that
+ *   became admin only; an admin's own changes, like the dashboard's, give none): info;
  * - sandbox_off (a Claude worker session runs without its sandbox, once per session start): warning;
- * - worker_question (a worker's ask_master question that master cannot take, or still open after
+ * - worker_question (a worker's ask_master question that the ticket's coordinator cannot take, or still open after
  *   QUESTION_NOTICE_MINUTES while its ticket runs): info.
  * A summary takes the highest severity it contains; a test notice the one asked for (default info).
  */
@@ -413,6 +414,8 @@ export class Notifier {
 
   private get coordinator() { return this.broker.auth.defaultCoordinator; }
   private get coordinatorLabel() { return this.options.coordinatorLabel ?? this.coordinator; }
+  /** A ticket owner's display name: --coordinator-label for the --coordinator actor, else its identity label or ID. */
+  private ownerLabel(owner: string) { return owner === this.coordinator ? this.coordinatorLabel : this.broker.auth.labelOf(owner); }
 
   private link(hash = ""): string | null {
     return this.base ? this.base + hash : null;
@@ -1037,7 +1040,7 @@ export class Notifier {
     if (!settings.events.worker_question.enabled) return [];
     const before = new Date(now - QUESTION_NOTICE_MINUTES * this.minuteMs);
     const notices: Notice[] = [];
-    for (const row of await this.sql`SELECT q.id, q.ticket_id, q.worker, q.body, q.asked_at, e.data->>'master_state' AS master
+    for (const row of await this.sql`SELECT q.id, q.ticket_id, q.worker, q.body, q.asked_at, t.owner, e.data->>'master_state' AS master
         FROM ticket_questions q JOIN tickets t ON t.id = q.ticket_id
         LEFT JOIN events e ON e.kind = 'question_asked' AND e.ticket_id = q.ticket_id AND e.data->>'question_id' = q.id::text
         WHERE q.status = 'open' AND t.status = 'running' AND q.notified_at IS NULL AND t.creator IS NULL ORDER BY q.id`) {
@@ -1047,8 +1050,10 @@ export class Notifier {
       this.active.add(key);
       if (this.handled.has(key) || this.questionSent.has(key)) continue;
       this.handled.add(key);
-      const why = row.master === "offline" ? `${this.coordinatorLabel} is offline`
-        : row.master === "incapable" ? `${this.coordinatorLabel} cannot receive questions`
+      // master_state is the ticket owner's (the coordinator the question went to).
+      const owner = typeof row.owner === "string" ? this.ownerLabel(row.owner) : this.coordinatorLabel;
+      const why = row.master === "offline" ? `${owner} is offline`
+        : row.master === "incapable" ? `${owner} cannot receive questions`
         : `unanswered for ${Math.floor((now - Date.parse(iso(row.asked_at)!)) / this.minuteMs)} min`;
       notices.push({ key, event: "worker_question", severity: "info",
         text: compose("info", `❓ ${row.worker} asks about ${row.ticket_id} (question ${row.id}; ${why}): `

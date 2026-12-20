@@ -542,7 +542,7 @@ export class Dashboard {
     m = /^\/api\/workers\/([^/]+)\/stop$/.exec(path);
     if (m && post) {
       const worker = this.actor(segment(m[1]));
-      if (worker === this.broker.auth.defaultCoordinator) throw new RequestError(400, "Unknown worker ID");
+      if (!this.broker.auth.isWorker(worker)) throw new RequestError(400, "Unknown worker ID");
       const body = await this.json(request);
       if (typeof body.ticket_id !== "string" || !ticketId.test(body.ticket_id)) {
         throw new RequestError(400, "Expected a short ASCII ticket ID");

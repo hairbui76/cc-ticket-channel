@@ -2884,7 +2884,7 @@ export class Broker {
 
   /**
    * POST /api/usage/refresh: send {kind: "usage_refresh", request_id} to every connected worker
-   * whose watcher declared USAGE_REFRESH (never the coordinator; older clients would turn an
+   * whose watcher declared USAGE_REFRESH (never a coordinator; older clients would turn an
    * unknown kind into a get_task notification), then wait until each has stored a report, or
    * usageRefreshWaitMs. At most once per usageRefreshEveryMs overall, else RefreshLimited. It
    * waits in memory only (no transaction or lock is held) and writes no event.
@@ -2896,7 +2896,7 @@ export class Broker {
     this.lastUsageRefresh = now;
     const targets = new Map<string, ServerWebSocket<Watcher>>();
     for (const [actor, ws] of this.connected) {
-      if (ws && actor !== this.auth.defaultCoordinator && ws.data.capabilities.has(USAGE_REFRESH)) targets.set(actor, ws);
+      if (ws && this.auth.isWorker(actor) && ws.data.capabilities.has(USAGE_REFRESH)) targets.set(actor, ws);
     }
     const pending = new Set(targets.keys());
     let done = () => {};

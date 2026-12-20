@@ -1782,7 +1782,7 @@ function modelConfigControls(id) {
 }
 
 /** The model note in a few words ("Model: Opus 5.5 · high · next ticket"); the title keeps the sentence. */
-const shortModelNote = label => label.replace(" · effort ", " · ").replace(/ · from the next ticket or chat( · set by master)?$/, " · next ticket$1"); // g11 tiers
+const shortModelNote = label => label.replace(" · effort ", " · ").replace(/ · from the next ticket or chat( · set by .+)?$/, " · next ticket$1"); // g11 tiers
 
 function updateModelOptions(select, options, selected, disabled) {
   const value = selected ?? "";
@@ -1814,7 +1814,7 @@ function updateModelConfig(controls, note, id) {
   const text = status.querySelector("[data-model-text]");
   const error = modelConfigs.errors.get(id) || (!entry && modelConfigs.loadError);
   const kind = error ? "error" : saving ? "pending" : entry?.status ?? "";
-  const label = error || (saving ? "Saving model settings…" : modelConfigStatus(entry, state.overview?.workers?.find(worker => worker.id === id))); // g11 tiers: · set by master
+  const label = error || (saving ? "Saving model settings…" : modelConfigStatus(entry, state.overview?.workers?.find(worker => worker.id === id))); // g11 tiers: · set by <who>
   status.dataset.state = kind;
   status.title = label;
   status.querySelector(".model-config-icon").textContent = modelStatusIcons[kind] ?? "○";

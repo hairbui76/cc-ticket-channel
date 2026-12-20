@@ -328,7 +328,7 @@ describe("the New ticket form", () => {
   });
 });
 
-describe("worker card: set by master", () => {
+describe("worker card: set by master or an admin", () => {
   const app = read("app.js");
   const shortModelNote = new Function(`${app.match(/^const shortModelNote = .*$/m)![0]}\nreturn shortModelNote;`)();
   const entry = { status: "in_sync", reported: { current: { model: "opus", effort: "high" }, models: [{ id: "opus", label: "Opus", efforts: ["high"] }] } };
@@ -337,6 +337,8 @@ describe("worker card: set by master", () => {
     const master = { model_config: { set_by: "master" } };
     expect(setByNote(master)).toBe(" · set by master");
     expect(setByNote({ model_config: { set_by: "operator" } })).toBe("");
+    // set_worker_model is admin only now: the note names the admin.
+    expect(setByNote({ model_config: { set_by: "owner" } })).toBe(" · set by owner");
     expect(setByNote({ model_config: { set_by: null } })).toBe("");
     expect(setByNote({})).toBe("");
     expect(setByNote(null)).toBe("");
@@ -352,6 +354,7 @@ describe("worker card: set by master", () => {
   test("the short note keeps it after the next-ticket shortening", () => {
     const nextTurn = { ...entry, reported: { ...entry.reported, applies: "next_turn" } };
     expect(shortModelNote(logic.modelConfigStatus(nextTurn, { model_config: { set_by: "master" } }))).toBe("Model: Opus · high · next ticket · set by master");
+    expect(shortModelNote(logic.modelConfigStatus(nextTurn, { model_config: { set_by: "owner" } }))).toBe("Model: Opus · high · next ticket · set by owner");
     expect(shortModelNote(logic.modelConfigStatus(nextTurn))).toBe("Model: Opus · high · next ticket");
   });
 });

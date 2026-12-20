@@ -1470,7 +1470,7 @@ export class GeminiSession {
 // ---------------------------------------------------------------- the broker side
 
 /**
- * What waits for the next prompt of a ticket session: operator or coordinator chat, or master's late answer (sent(true) once
+ * What waits for the next prompt of a ticket session: operator or coordinator chat, or the late answer of the ticket's coordinator (sent(true) once
  * the agent took it as a prompt, sent(false) when it did not or the ticket ended first; the first call counts).
  */
 type ChatSource = "operator" | "coordinator";
@@ -2057,13 +2057,13 @@ export class Worker {
             report(`Running ticket ${id} in ${this.label} session ${ticketSessionId}`);
             job.files?.start();
             result = await this.runPrompt(job, ticketSessionId, ticketPrompt(id, body, cont, resumed), id);
-            // Control messages and master's late answers that came during the prompt: the next prompts of the
+            // Control messages and late answers from the ticket's coordinator that came during the prompt: the next prompts of the
             // same session, while it can take them. The ticket's result is the last prompt's.
             while (result.usable && job.chats.length && !job.stop && !job.stopping && !job.ended && Date.now() < job.deadline) {
               const next = job.chats.shift()!;
               if (next.kind === "answer") {
                 // Late once the agent took the prompt (its first turn update or its answer, unless that is "cancelled"); attached when it did not.
-                report(`Sending master's late answer as the next prompt of ticket ${id}`);
+                report(`Sending the coordinator's late answer as the next prompt of ticket ${id}`);
                 result = await this.runPrompt(job, ticketSessionId, next.text, id, () => next.sent(true));
                 next.sent(false);
               } else {

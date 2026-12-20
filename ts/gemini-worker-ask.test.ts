@@ -293,7 +293,7 @@ describe("agy worker: ask_master (Goal 12)", () => {
     expect(reports[0]).toEqual([9, "late"]);
     expect(reports.slice(1).sort((a, b) => Number(a[0]) - Number(b[0]))).toEqual([[10, "attached"], [11, "attached"]]);
     const text = await stderr();
-    expect(text).toContain("Sending master's late answer as the next prompt of ticket a2");
+    expect(text).toContain("Sending the coordinator's late answer as the next prompt of ticket a2");
     expect(text).toContain("Ticket a2: late answer to question 9 sent to its session");
     expect(text).toContain("Answer to question 10: ticket a2's session is not running here; attached, not injected.");
   }), 40000);

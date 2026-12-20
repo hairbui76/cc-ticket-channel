@@ -6,7 +6,8 @@
 // - GET /api/model-tiers answers {mapping: {claude: {S: {model, effort}, M, L}, codex: {...}, agy: {...}}};
 //   PUT /api/model-tiers takes the same body (400 {error, field}) and writes model_tiers_set.
 // - GET /api/tokens?group=tier groups by 'S', 'M', 'L', 'untiered', and 'chat/idle' (no ticket).
-// - /api/overview workers carry model_config.set_by ('master'|'operator'|null).
+// - /api/overview workers carry model_config.set_by: 'master' (the --coordinator actor's set_worker_model, before it
+//   became admin only), 'operator' (the dashboard), an admin's ID (set_worker_model), or null.
 // The constants and effective() are a copy of ts/model-tiers.ts (the browser loads no TypeScript and
 // the dashboard has no build step); ts/dashboard-tiers.test.ts checks that the copies agree.
 // app.js mounts this module through a few marked hooks ("g11 tiers"); everything else lives here.
@@ -276,8 +277,11 @@ export function continueFact(ticket) {
   return ["Continues", `${of}: ${how}${note ? ` (${note})` : ""}`];
 }
 
-/** The worker card's model-note suffix: " · set by master" when the coordinator made the last change. */
-export const setByNote = worker => (worker?.model_config?.set_by === "master" ? " · set by master" : "");
+/** The worker card's model-note suffix: " · set by <who>" when the coordinator or an admin (set_worker_model) made the last change, none for the dashboard's. */
+export const setByNote = worker => {
+  const by = worker?.model_config?.set_by;
+  return typeof by === "string" && by && by !== "operator" ? ` · set by ${by}` : "";
+};
 
 /** The Usage breakdown's row label for group=tier. */
 export function tierGroupLabel(row) {

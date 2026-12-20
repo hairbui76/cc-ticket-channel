@@ -90,7 +90,7 @@ export function deliveredHow(value: unknown): DeliveredHow {
   return value as DeliveredHow;
 }
 
-/** ask_master's answer when master cannot take the question now. */
-export const MASTER_UNAVAILABLE = "Master cannot receive questions right now (it is offline, or its client does not take "
-  + "them). The question is stored and the operator may answer it, but do not wait for an answer: continue with your "
-  + "best judgment and state your assumption in the result. An answer that still comes is pushed to you.";
+/** ask_master's answer when the ticket's coordinator cannot take the question now. */
+export const MASTER_UNAVAILABLE = "The coordinator that owns this ticket cannot receive questions right now (it is offline, "
+  + "or its client does not take them). The question is stored and an admin may answer it, but do not wait for an answer: "
+  + "continue with your best judgment and state your assumption in the result. An answer that still comes is pushed to you.";

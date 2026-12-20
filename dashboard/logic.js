@@ -397,7 +397,7 @@ export function subagentsText(subagents) {
   return `Subagents: ${subagents.map(({ role, model, effort }) => `${role} (${model}${effort ? `, ${effort}` : ""})`).join(" · ")}`;
 }
 
-/** worker: its /api/overview entry; " · set by master" ends the note when the coordinator made the last change (g11 tiers). */
+/** worker: its /api/overview entry; " · set by <who>" ends the note when the coordinator or an admin made the last change (g11 tiers). */
 export function modelConfigStatus(entry, worker = null) {
   const note = modelConfigNote(entry);
   return note && entry?.status !== "unsupported" && entry?.reported ? note + setByNote(worker) : note; // g11 tiers
@@ -484,10 +484,10 @@ export const NOTIFICATION_EVENTS = [
   { id: "unacked_result", label: "Unacknowledged result", description: "A finished result remains unacknowledged past the threshold.", minutes: 30 },
   { id: "worker_offline", label: "Worker offline", description: "A worker with queued or running tickets stays disconnected past the threshold, even while pinned; then a back-online notice.", minutes: 5 },
   // g12 tiers: the broker's two new rules (ts/notify.ts), both on by default.
-  { id: "worker_model_set", label: "Worker model set by master", description: "The coordinator changes a worker's default model and effort (set_worker_model)." },
+  { id: "worker_model_set", label: "Worker model set by coordinator", description: "The coordinator changed a worker's default model and effort (set_worker_model, before it became admin only). An admin's own changes send no notice." },
   { id: "sandbox_off", label: "Sandbox off", description: "A Claude worker session starts without its sandbox (--no-sandbox or the environment switch)." },
   // g12 ask_master (ts/notify.ts), on by default.
-  { id: "worker_question", label: "Worker question", description: "A worker asks master a question that master cannot take (offline), or that stays unanswered for 10 minutes while its ticket runs." },
+  { id: "worker_question", label: "Worker question", description: "A worker asks the ticket's coordinator a question that it cannot take (offline), or that stays unanswered for 10 minutes while its ticket runs." },
 ];
 export const NOTIFICATION_MINUTES = { min: 1, max: 10080 };
 export const NOTIFICATION_LIMITS = [

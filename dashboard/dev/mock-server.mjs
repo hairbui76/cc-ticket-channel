@@ -1295,10 +1295,10 @@ function sandboxView(actor) {
   return { sandbox: report?.sandbox ?? null, sandbox_by: report?.sandbox_by ?? null };
 }
 
-/** model_config.set_by: who made the worker's last model_config_set ('master' | 'operator'), else null. */
+/** model_config.set_by: who made the worker's last model_config_set ('master', 'operator' or an admin's ID), else null. */
 function modelConfigSetBy(actor) {
   const last = events.findLast(event => event.kind === "model_config_set" && event.data?.actor === actor);
-  return ["master", "operator"].includes(last?.data?.by) ? last.data.by : null;
+  return typeof last?.data?.by === "string" ? last.data.by : null;
 }
 
 // Fixtures: the first round predates tiers; later rounds and the open tickets carry one. pg-migrate
