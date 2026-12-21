@@ -11,7 +11,7 @@ import { EFFORTS, resolveAlias } from "./model-tiers";
 import { ProcTree } from "./proc-tree";
 import { containedArgv, DEFAULT_BWRAP, type ContainmentSwitch } from "./session-pidns";
 import { tokenModel, type TokenEvent } from "./token-queue";
-import { EXPLORE_POLICY, FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
+import { BRANCH_HYGIENE_POLICY, EXPLORE_POLICY, FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
 import { sanitizeResultText } from "./result-text";
 
 type Process = ChildProcessByStdio<Writable, Readable, null>;
@@ -130,7 +130,7 @@ const DEVELOPER_INSTRUCTIONS = "Handle each broker ticket in the assigned worksp
   + "start your final answer with BLOCKED: and explain why. Report changes and verification in your final answer.\n\n"
   + TEST_BUDGET_POLICY + "\n\n"
   + "Input that arrives during a turn comes from the authenticated human operator or the coordinator that owns this ticket. Act on it within the ticket "
-  + "and your normal permissions. " + SELF_REVIEW_POLICY + " " + FILES_POLICY + "\n\n" + EXPLORE_POLICY;
+  + "and your normal permissions. " + SELF_REVIEW_POLICY + " " + FILES_POLICY + " " + BRANCH_HYGIENE_POLICY + "\n\n" + EXPLORE_POLICY;
 /** Compact before the next ticket once the last request used this share of the context window. */
 const COMPACT_AT = 0.8;
 // The replay comes immediately after resume, but can arrive in a separate stdout read.

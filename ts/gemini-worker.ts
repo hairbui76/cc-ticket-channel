@@ -45,7 +45,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import WebSocket from "ws";
-import { EXPLORE_POLICY_NO_SUBAGENTS, FILES_POLICY, TEST_BUDGET_POLICY, acceptsMessage, coordinatorSteer, workerRoleRefusal } from "./worker-policy";
+import { BRANCH_HYGIENE_POLICY, EXPLORE_POLICY_NO_SUBAGENTS, FILES_POLICY, TEST_BUDGET_POLICY, acceptsMessage, coordinatorSteer, workerRoleRefusal } from "./worker-policy";
 import { AskBridge, AskDesk, AskRefused, askRefusal } from "./ask-bridge";
 import { AcpConnection, AcpError, AcpExited, ACP_PROTOCOL_VERSION, METHOD_NOT_FOUND } from "./acp-client";
 import { accountLabel, fileAccount } from "./account";
@@ -154,7 +154,7 @@ const INSTRUCTIONS = "This is a ticket from the broker; you run unattended in th
   + "authenticated human operator or the coordinator that owns this ticket may follow as later prompts about it. "
   + "You cannot wait for background tool calls here: do not start a background command or task and wait for it; run long "
   + "commands (clones, builds, tests) in the foreground. "
-  + TEST_BUDGET_POLICY + "\n\n" + SELF_REVIEW_POLICY + " " + FILES_POLICY + "\n\n" + EXPLORE_POLICY_NO_SUBAGENTS;
+  + TEST_BUDGET_POLICY + "\n\n" + SELF_REVIEW_POLICY + " " + FILES_POLICY + " " + BRANCH_HYGIENE_POLICY + "\n\n" + EXPLORE_POLICY_NO_SUBAGENTS;
 
 // ---- Goal 15 continue_of: what claim_task's run.continue says about the ticket this one continues ----
 /** The session id a broker records for a ticket (set_session); an agent's own session ids are a subset of it. */

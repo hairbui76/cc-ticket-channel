@@ -2,6 +2,12 @@
 
 Changes per release of the `ticket-channel` Claude Code plugin and the broker shipped with it, newest first. Install and update steps are in [README.md](README.md#install-the-claude-code-plugin).
 
+## 0.21.1 (branch hygiene)
+
+- **Branch hygiene (owner rule, 21/12).** Worker guidance (`/mcp`, `channel.py` and the Claude, Codex and Gemini/agy adapters) now says: at the start of each ticket run `git fetch --prune` and delete local branches whose upstream is gone, with their worktrees; a merge or integration ticket ends, after the merge is pushed, by deleting each merged wip branch on the remote and locally and removing its worktree. Never delete `main`, `master`, `production` or `runtime`, a branch or worktree with unmerged or unpushed commits, `~/ctc-runtime`, or any path a service uses; when unsure, list it in the report. Coordinator guidance (`/mcp` and `channel.py`) says every merge or integration ticket must end with that deletion (stated in its body), and a branch merged but not deleted goes into the next integration ticket.
+
+Reconnect the watcher once with `/mcp` after the update. Restart the worker units so the adapters take the new guidance.
+
 ## 0.21.0 (multi-coordinator wave 1)
 
 The broker serves several coordinators and an admin ([Several coordinators and the admin](README.md#several-coordinators-and-the-admin)); migration 20 adds the `identities` table, `tickets.owner` and `ticket_leases.repo`.

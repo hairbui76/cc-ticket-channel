@@ -158,6 +158,11 @@ describe("channel.py", () => {
       expect(mcp.instructions("coordinator", { actor: "A", label: "A" })).toContain(mcp.TIER_POLICY);
       expect(mcp.instructions("coordinator", { actor: "A", label: "A" })).toContain(mcp.ASK_MASTER_POLICY);
       expect(mcp.instructions("coordinator", { actor: "A", label: "A" })).toContain(mcp.CONTINUE_POLICY);
+      // Owner rule (21/12) branch hygiene: coordinators get the coordinator text only, word for word.
+      expect(init.instructions).toContain(mcp.COORDINATOR_BRANCH_POLICY);
+      expect(mcp.instructions("coordinator", { actor: "A", label: "A" })).toContain(mcp.COORDINATOR_BRANCH_POLICY);
+      expect(init.instructions).not.toContain(mcp.BRANCH_HYGIENE_POLICY);
+      expect(mcp.instructions("coordinator", { actor: "A", label: "A" })).not.toContain(mcp.BRANCH_HYGIENE_POLICY);
       expect(init.instructions).not.toContain(mcp.SELF_REVIEW_POLICY);
       expect(init.instructions).not.toContain(mcp.FILES_POLICY);
       expect(init.instructions).not.toContain("read-only for you");
@@ -182,9 +187,16 @@ describe("channel.py", () => {
     expect(worker.init.instructions).not.toContain("question event");
     // Goal 15: the worker self-review rule (owner rule R2), word for word as /mcp's worker instructions; no continue policy.
     // One source: ts/worker-policy.ts (mcp.ts re-exports it; the headless adapters use it too); channel.py's copy matches it.
-    const { FILES_POLICY, SELF_REVIEW_POLICY } = await import("./worker-policy");
+    const { BRANCH_HYGIENE_POLICY, COORDINATOR_BRANCH_POLICY, FILES_POLICY, SELF_REVIEW_POLICY } = await import("./worker-policy");
     expect(mcp.SELF_REVIEW_POLICY).toBe(SELF_REVIEW_POLICY);
     expect(mcp.FILES_POLICY).toBe(FILES_POLICY);
+    expect(mcp.BRANCH_HYGIENE_POLICY).toBe(BRANCH_HYGIENE_POLICY);
+    expect(mcp.COORDINATOR_BRANCH_POLICY).toBe(COORDINATOR_BRANCH_POLICY);
+    // Owner rule (21/12) branch hygiene: workers get the worker text, word for word, and never the coordinator one.
+    for (const text of [worker.init.instructions, mcp.instructions("worker", { actor: "B", label: "B" })]) {
+      expect(text).toContain(BRANCH_HYGIENE_POLICY);
+      expect(text).not.toContain(COORDINATOR_BRANCH_POLICY);
+    }
     expect(worker.init.instructions).toContain(SELF_REVIEW_POLICY);
     expect(mcp.instructions("worker", { actor: "B", label: "B" })).toContain(SELF_REVIEW_POLICY);
     expect(worker.init.instructions).toContain(FILES_POLICY);
@@ -193,6 +205,8 @@ describe("channel.py", () => {
     const codeWorker = await launch("B", { codeMode: true, identity: { actor: "B", coordinator: "A", label: "A", role: "worker" } });
     expect(codeWorker.init.instructions).toContain(SELF_REVIEW_POLICY);
     expect(codeWorker.init.instructions).toContain(FILES_POLICY);
+    expect(codeWorker.init.instructions).toContain(BRANCH_HYGIENE_POLICY);
+    expect(codeWorker.init.instructions).not.toContain(COORDINATOR_BRANCH_POLICY);
     expect(codeWorker.init.instructions).not.toContain(mcp.CONTINUE_POLICY);
   }, 60000);
 

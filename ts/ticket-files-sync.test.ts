@@ -506,9 +506,10 @@ test.each(engines)("$name sends last files before the result and preserves the p
   const plainPrompt = await readFile(join(cwd, "plain-prompt.txt"), "utf8");
   if (engine.worker === "gemini") {
     // Pin the full legacy ACP preamble without copying the shared worker policies into the test (multi-coordinator
-    // wave 1 reworded it: "the coordinator that owns this ticket" in the chat line and FILES_POLICY).
+    // wave 1 reworded it: "the coordinator that owns this ticket" in the chat line and FILES_POLICY; 0.21.1 added
+    // BRANCH_HYGIENE_POLICY after FILES_POLICY).
     expect(createHash("sha256").update(plainPrompt).digest("hex"))
-      .toBe("c589a11af3dc04596a6cc0a3988dc03ee62c9718fcb52bfe6d454d2000284397");
+      .toBe("e6b3190257eb79b63ce84d828a0d8c93ee783311bfef166cd59ef1467f71a7a1");
   } else {
     expect(plainPrompt).toBe(engine.worker === "codex" ? "Ticket plain\n\nquick-plain" : "quick-plain");
   }

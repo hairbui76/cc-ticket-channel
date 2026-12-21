@@ -15,6 +15,11 @@ export const TEST_BUDGET_POLICY = "Tests are the exception: prove a change by ru
   + "ticket's time box: push your wip branch at the first working state and before the final report; at 70% of the box "
   + "stop adding scope and report with a 'left for follow-up' list. Skip what the ticket says to skip.";
 
+/** Owner rule (21/12): branch hygiene. Workers get BRANCH_HYGIENE_POLICY, coordinators COORDINATOR_BRANCH_POLICY; channel.py keeps word-for-word copies. */
+export const BRANCH_HYGIENE_POLICY = "Branch hygiene: at the start of each ticket run `git fetch --prune` and delete local branches whose upstream is gone ([gone]) together with their worktrees. A ticket that merges branches (integration or merge) ends, after the merge is pushed, by deleting each merged wip branch on the remote (`git push origin --delete <branch>`) and locally and removing its worktree. Never delete main, master, production or runtime, a branch or worktree with unmerged or unpushed commits, ~/ctc-runtime, or any path a service uses; when unsure, list it in your report instead of deleting it.";
+
+export const COORDINATOR_BRANCH_POLICY = "Branch hygiene: every merge or integration ticket you assign must end by deleting the merged wip branches (remote and local) and their worktrees; say so in its body. When you ack a ticket whose branch was merged but not deleted, put the deletion in the next integration ticket.";
+
 /** Owner rule R2 (self-review): the worker guidance of /mcp and channel.py, which share the checklist with the headless adapters. */
 export const SELF_REVIEW_POLICY = "When a ticket changes code, before you report done run an adversarial review of your "
   + "own diff. For S and M tickets, use a cheap subagent during the gate run, except for sandbox, containment, write queue, "

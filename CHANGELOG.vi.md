@@ -2,6 +2,12 @@
 
 Các thay đổi theo từng phiên bản của plugin Claude Code `ticket-channel` và broker đi kèm, mới nhất ở trên. Cách cài và cập nhật xem [README.vi.md](README.vi.md).
 
+## 0.21.1 (dọn branch)
+
+- **Quy tắc dọn branch:** (quy tắc của chủ, 21/12) hướng dẫn cho worker (`/mcp`, `channel.py` và adapter Claude, Codex, Gemini/agy): đầu mỗi ticket chạy `git fetch --prune` rồi xoá các branch local có upstream đã mất cùng worktree của chúng; ticket merge hoặc integration, sau khi đã push merge, kết thúc bằng việc xoá từng branch wip đã merge trên remote và local và xoá worktree của nó. Không bao giờ xoá `main`, `master`, `production` hay `runtime`, branch hoặc worktree còn commit chưa merge hay chưa push, `~/ctc-runtime`, hay đường dẫn nào một service đang dùng; khi không chắc thì liệt kê trong báo cáo thay vì xoá. Hướng dẫn cho coordinator (`/mcp` và `channel.py`): mọi ticket merge hoặc integration phải kết thúc bằng việc xoá đó (ghi rõ trong nội dung ticket), và branch đã merge mà chưa xoá thì đưa vào ticket integration kế tiếp.
+
+Sau khi cập nhật, kết nối lại watcher một lần bằng `/mcp`. Khởi động lại các unit worker để adapter nhận hướng dẫn mới.
+
 ## 0.21.0 (multi-coordinator, đợt 1)
 
 Broker phục vụ nhiều coordinator và một admin ([Nhiều coordinator và admin](README.vi.md#nhiều-coordinator-và-admin)); migration 20 thêm bảng `identities`, cột `tickets.owner` và `ticket_leases.repo`.
