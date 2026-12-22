@@ -304,10 +304,13 @@ export class Auth {
         roles.set(row.id, row.role);
       }
     }
-    // A live identity with a password (a DB identity, or a file actor's password-only row) has a marker.
+    // A live identity with a password (a DB identity, or a file actor's password-only row) has a
+    // marker, only while its live role is the row's and no worker: a password-only row written for
+    // another --coordinator than this one's names a file worker here, and workers have no password.
     const markers = new Map<string, string>();
     for (const row of rows.values()) {
-      if (row.revoked_at === null && row.has_password && row.password_changed_at && roles.has(row.id)) {
+      if (row.revoked_at === null && row.has_password && row.password_changed_at
+          && row.role !== "worker" && roles.get(row.id) === row.role) {
         markers.set(row.id, passwordMarker(row.id, new Date(row.password_changed_at)));
       }
     }

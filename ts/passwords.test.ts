@@ -125,13 +125,30 @@ test("workers get no password; a file coordinator gets a password-only row and k
   expect((await sql`SELECT count(*)::int n FROM identities WHERE lower(id)='a'`)[0].n).toBe(1);
 });
 
+test("a password-only row written for another --coordinator gives a file worker no marker", async () => {
+  // A has a password-only coordinator row (set under the default --coordinator A, test above); a
+  // broker run with --coordinator B sees A as a file worker.
+  const [row] = await sql`SELECT role, password_hash IS NOT NULL AS has FROM identities WHERE id='A'`;
+  expect(row).toMatchObject({ role: "coordinator", has: true });
+  const other = new Auth(keys, undefined, "B");
+  const { rows, revoked } = await loadIdentities(sql);
+  other.applyIdentities(rows, revoked);
+  expect(other.roleOf("A")).toBe("worker");
+  const marker = auth.passwordMarkerOf("A");
+  expect(marker).toBeDefined(); // under the default --coordinator A it has one
+  expect(other.passwordMarkerOf("A")).toBeUndefined();
+  expect(other.credentialLive("A", marker!)).toBe(false);
+  expect(other.staticKey(fileToken("A"))?.actor).toBe("A");
+});
+
 test("Auth markers follow password changes and revokes", async () => {
   await reload();
   const before = auth.passwordMarkerOf("owner");
   expect(before).toBeDefined();
-  await setPassword(sql, auth, "owner", "rotated long password", "cli");
+  const { marker: set } = await setPassword(sql, auth, "owner", "rotated long password", "cli");
   expect(auth.passwordMarkerOf("owner")).toBe(before!); // until the reload
   await reload();
+  expect(auth.passwordMarkerOf("owner")).toBe(set); // the marker setPassword returned is the one Auth loads
   expect(auth.passwordMarkerOf("owner")).not.toBe(before!);
   expect(auth.credentialLive("owner", before!)).toBe(false);
   await issueIdentity(sql, auth, "phuong", "coordinator", null, "cli", "a coordinator password");
