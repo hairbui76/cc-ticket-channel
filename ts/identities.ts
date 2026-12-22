@@ -22,6 +22,23 @@ export type IdentityRow = {
 };
 
 /**
+ * Where an identity write runs its one transaction: a Sql (sql.begin: the CLI) or a caller's
+ * transaction runner (the dashboard's write queue). issue, rotate and revoke take either, so the CLI
+ * and the dashboard run the same code.
+ */
+export type Transact = <T>(work: (tx: Db) => Promise<T>) => Promise<T>;
+function transact(db: Sql | Transact): Transact {
+  if (typeof (db as Sql).begin !== "function") return db as Transact;
+  const sql = db as Sql;
+  return <T>(work: (tx: Db) => Promise<T>) => sql.begin(work) as Promise<T>;
+}
+
+/** An audit event of an identity write (identity_issued, identity_rotated, identity_revoked, password_set): never a secret. */
+async function audit(tx: Db, kind: string, by: string, data: Record<string, string>) {
+  await tx`INSERT INTO events(kind, actor, data) VALUES (${kind}, ${by}, ${{ ...data, by }})`;
+}
+
+/**
  * Serializes the identity writes that read before they write (revoke, rotate), so two concurrent
  * revokes cannot both pass the last-admin check. (BROKER_LOCK is 7210364113, migrate's 7210364112.)
  */
@@ -137,9 +154,10 @@ function validLabel(label: string): boolean {
  * Issue a new identity and return its token once; only the token's digest is stored. 400 for an
  * invalid ID, role or label; 409 when the ID (case-folded) is already a file, ci, app or DB actor,
  * revoked ones included (a revoked ID gets a new token only through rotate). An admin or coordinator
- * may get an initial password (stored as its argon2id hash); a worker with one is 400.
+ * may get an initial password (stored as its argon2id hash); a worker with one is 400. Audited as
+ * identity_issued {id, role, by}, plus password_set {id, by} with an initial password.
  */
-export async function issueIdentity(sql: Sql, auth: Auth, id: string, role: Role, label: string | null, by: string,
+export async function issueIdentity(sql: Sql | Transact, auth: Auth, id: string, role: Role, label: string | null, by: string,
                                     password?: string | null): Promise<string> {
   if (typeof id !== "string" || !actorId.test(id)) throw new RequestError(400, "Invalid actor ID");
   if (!ROLES.includes(role)) throw new RequestError(400, "Invalid role");
@@ -150,12 +168,14 @@ export async function issueIdentity(sql: Sql, auth: Auth, id: string, role: Role
   const hash = password == null ? null : await hashPassword(password);
   const token = randomBytes(32).toString("hex");
   try {
-    await sql.begin(async tx => {
+    await transact(sql)(async tx => {
       const [taken] = await tx`SELECT 1 FROM identities WHERE lower(id) = lower(${id})`;
       if (taken) throw new RequestError(409, "Actor ID already in use");
       await tx`INSERT INTO identities(id, role, label, key_digest, created_by, password_hash, password_changed_at)
         VALUES (${id}, ${role}, ${label}, ${digest(token)}, ${by}, ${hash},
           CASE WHEN ${hash}::text IS NULL THEN NULL ELSE date_trunc('milliseconds', now()) END)`;
+      await audit(tx, "identity_issued", by, { id, role });
+      if (hash !== null) await audit(tx, "password_set", by, { id });
       await tx`NOTIFY identities_changed`;
     });
   } catch (error) {
@@ -218,11 +238,12 @@ async function invalidate(tx: Db, id: string, held: string[], { keepPasswordSess
  * Revoke an issued identity, or a file-token worker (pass auth: its file keys are recorded as
  * revoked, and its identity row keeps the ID taken). One transaction: the row gets revoked_at,
  * revoked_by and key_digest NULL, then the full invalidation. 409 for the --coordinator actor, an
- * identity already revoked, or the last un-revoked admin; 404 for an unknown ID.
+ * identity already revoked, or the last un-revoked admin; 404 for an unknown ID. Audited as
+ * identity_revoked {id, by}.
  */
-export async function revokeIdentity(sql: Sql, id: string, by: string, auth?: Auth): Promise<void> {
+export async function revokeIdentity(sql: Sql | Transact, id: string, by: string, auth?: Auth): Promise<void> {
   refuseDefaultCoordinator(auth, id);
-  await sql.begin(async tx => {
+  await transact(sql)(async tx => {
     const { row, held } = await lockTarget(tx, auth, id, by);
     if (row.revoked_at !== null) throw new RequestError(409, `${id} is already revoked`);
     if (row.role === "admin") {
@@ -232,6 +253,7 @@ export async function revokeIdentity(sql: Sql, id: string, by: string, auth?: Au
     // The password goes too: a rotate that brings the identity back gives it no password until one is set again.
     await tx`UPDATE identities SET revoked_at = now(), revoked_by = ${by}, key_digest = NULL,
       password_hash = NULL, password_changed_at = NULL WHERE id = ${id}`;
+    await audit(tx, "identity_revoked", by, { id });
     await invalidate(tx, id, held);
   });
 }
@@ -239,31 +261,79 @@ export async function revokeIdentity(sql: Sql, id: string, by: string, auth?: Au
 /**
  * Give an identity (or a file-token worker) a new token and return it once: the ID, role, label
  * and tickets stay, a revoked identity becomes live again, and the old keys get the same
- * invalidation as revoke. 409 for the --coordinator actor; 404 for an unknown ID.
+ * invalidation as revoke. 409 for the --coordinator actor; 404 for an unknown ID. Audited as
+ * identity_rotated {id, by}.
  */
-export async function rotateIdentity(sql: Sql, auth: Auth, id: string, by: string): Promise<string> {
+export async function rotateIdentity(sql: Sql | Transact, auth: Auth, id: string, by: string): Promise<string> {
   refuseDefaultCoordinator(auth, id);
   const token = randomBytes(32).toString("hex");
-  await sql.begin(async tx => {
+  await transact(sql)(async tx => {
     const { held } = await lockTarget(tx, auth, id, by);
     await tx`UPDATE identities SET key_digest = ${digest(token)}, revoked_at = NULL, revoked_by = NULL WHERE id = ${id}`;
+    await audit(tx, "identity_rotated", by, { id });
     await invalidate(tx, id, held, { keepPasswordSessions: true });
   });
   return token;
 }
 
+/** One row of GET /api/identities: never a token, digest or hash. */
+export type IdentityListing = {
+  id: string; role: Role; label: string | null;
+  /** file: a token file (its password-only or revoke row too); oauth-config: --oauth-config; db: issued. */
+  source: "file" | "db" | "oauth-config";
+  state: "live" | "revoked"; revoked_at: string | null;
+  has_password: boolean; password_changed_at: string | null;
+  online: boolean; last_seen_at: string | null;
+  /** queued, running and blocked tickets it owns or works on. */
+  open_tickets: number;
+};
+export type PresenceOf = (actor: string) => { online: boolean; last_seen: string | null };
+
+/**
+ * Every identity for the dashboard's Identities tab: each file and OAuth-config actor and each DB
+ * row (revoked ones too), sorted by ID. Role, label, state and password come from the row when
+ * there is one (a file actor's password-only or revoke row), else from the configuration; presence
+ * is the broker's (online, last seen). The --coordinator actor's label is --coordinator-label.
+ */
+export async function listIdentities(sql: Sql, auth: Auth,
+                                     presence: PresenceOf = () => ({ online: false, last_seen: null })): Promise<IdentityListing[]> {
+  const { rows } = await loadIdentities(sql);
+  const counts = new Map<string, number>((await sql`SELECT actor, count(DISTINCT id)::int AS n FROM (
+      SELECT id, owner AS actor FROM tickets WHERE status IN ('queued','running','blocked')
+      UNION ALL SELECT id, worker FROM tickets WHERE status IN ('queued','running','blocked')) open
+    WHERE actor IS NOT NULL GROUP BY actor`).map((row: { actor: string; n: number }) => [row.actor, row.n]));
+  const byId = new Map(rows.map(row => [row.id, row]));
+  const ids = [...new Set([...auth.configuredActors, ...byId.keys()])].sort();
+  return ids.map(id => {
+    const row = byId.get(id);
+    const { online, last_seen } = presence(id);
+    return {
+      id,
+      role: row?.role ?? (id === auth.defaultCoordinator ? "coordinator" : "worker"),
+      label: row?.label ?? (id === auth.defaultCoordinator ? auth.defaultCoordinatorLabel ?? null : null),
+      source: auth.sourceOf(id) ?? "db",
+      state: row?.revoked_at ? "revoked" : "live",
+      revoked_at: row?.revoked_at ?? null,
+      has_password: row?.has_password === true,
+      password_changed_at: row?.password_changed_at ?? null,
+      online, last_seen_at: last_seen,
+      open_tickets: counts.get(id) ?? 0,
+    };
+  });
+}
+
 /**
  * list-identities: one tab-separated line per actor (ID, role, source, state, label), never a
- * token or digest. Source "file" is a file-token actor (or an OAuth-config one), "db" an issued one.
+ * token or digest. Source "file" is a file-token actor, "oauth-config" an --oauth-config one, "db" an issued one.
  */
 export function describeIdentities(auth: Auth, rows: IdentityRow[]): string {
   const lines = ["ID\tROLE\tSOURCE\tSTATE\tLABEL"];
   const inDb = new Set(rows.map(row => row.id));
   for (const actor of [...auth.coordinators, ...auth.workers].filter(actor => !inDb.has(actor)).sort()) {
-    lines.push([actor, auth.roleOf(actor), "file", "live", auth.labelOf(actor)].join("\t"));
+    lines.push([actor, auth.roleOf(actor), auth.sourceOf(actor) ?? "file", "live", auth.labelOf(actor)].join("\t"));
   }
   for (const row of rows) {
-    lines.push([row.id, row.role, auth.fileKeyDigests(row.id).length ? "file" : "db",
+    lines.push([row.id, row.role, auth.sourceOf(row.id) ?? "db",
       row.revoked_at === null ? "live" : `revoked ${row.revoked_at}`, row.label ?? ""].join("\t"));
   }
   return lines.join("\n");

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { Auth, type Identity, RequestError, digest, provision } from "./auth";
 import { Broker, type Watcher } from "./core";
 import { connect, migrate, type Sql } from "./db";
-import { IdentityReloader, backfillOwner, issueIdentity, loadIdentities, revokeIdentity } from "./identities";
+import { CLI_ACTOR, IdentityReloader, backfillOwner, issueIdentity, loadIdentities, revokeIdentity, rotateIdentity } from "./identities";
 import { createTestDatabase, dropTestDatabase, waitFor } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-identities-"));
@@ -248,4 +248,25 @@ test("a socket opened across a revoke is closed at open: never connected, no pin
   } finally {
     await broker.settle();
   }
+});
+
+test("issue, rotate and revoke from the CLI are audited with by cli, an initial password as password_set, never a secret", async () => {
+  const password = "audited long password";
+  const issued = await issueIdentity(sql, auth, "audited", "coordinator", null, CLI_ACTOR, password);
+  const plain = await issueIdentity(sql, auth, "audited2", "worker", null, CLI_ACTOR);
+  const rotated = await rotateIdentity(sql, auth, "audited", CLI_ACTOR);
+  await revokeIdentity(sql, "audited", CLI_ACTOR, auth);
+  const rows = await sql`SELECT kind, actor, data FROM events WHERE data->>'id' IN ('audited', 'audited2') ORDER BY id`;
+  expect(rows.map((row: { kind: string; actor: string; data: unknown }) => [row.kind, row.actor, row.data])).toEqual([
+    ["identity_issued", "cli", { id: "audited", role: "coordinator", by: "cli" }],
+    ["password_set", "cli", { id: "audited", by: "cli" }],
+    ["identity_issued", "cli", { id: "audited2", role: "worker", by: "cli" }],
+    ["identity_rotated", "cli", { id: "audited", by: "cli" }],
+    ["identity_revoked", "cli", { id: "audited", by: "cli" }],
+  ]);
+  for (const secret of [issued, plain, rotated, digest(issued), digest(rotated), password, "$argon2"]) {
+    expect(JSON.stringify(rows)).not.toContain(secret);
+  }
+  await sql`DELETE FROM identities WHERE id IN ('audited', 'audited2')`;
+  await sql`DELETE FROM revoked_keys WHERE actor IN ('audited', 'audited2')`;
 });

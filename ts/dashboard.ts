@@ -22,7 +22,7 @@ import { questionRow } from "./questions";
 import { EtaService, GOAL_SQL, type EstimateInput } from "./eta-service";
 import { GOAL_ID } from "./ticket-model";
 import { MAX_FILE_BYTES, validateFileName } from "./ticket-files";
-import { loadIdentities } from "./identities";
+import { type Role, type Transact, issueIdentity, listIdentities, loadIdentities, revokeIdentity, rotateIdentity } from "./identities";
 import { type PasswordLimiter, limitAddress } from "./password-limiter";
 import { hashPassword, storePassword, validatePassword, verifyRolePassword } from "./passwords";
 
@@ -41,6 +41,7 @@ const ticketPath = /^\/api\/tickets\/([^/]+)$/;
 const ticketFilesPath = /^\/api\/tickets\/([^/]+)\/files(?:\/([0-9]+))?$/;
 const ticketCancelPath = /^\/api\/tickets\/([^/]+)\/cancel$/;
 const identityPasswordPath = /^\/api\/identities\/([^/]+)\/password$/;
+const identityActionPath = /^\/api\/identities\/([^/]+)\/(rotate|revoke)$/;
 /** Every refused sign-in (unknown ID, wrong password, no password, revoked, not an admin) reads the same. */
 const SIGN_IN_REFUSED = "ID or password not accepted";
 /** 429 for a blocked (ID, address) pair: the refusal plus when to try again. */
@@ -393,6 +394,53 @@ export class Dashboard {
     return { ok: true };
   }
 
+  // ---------- identities (the CLI's issue, rotate and revoke, through the write queue) ----------
+
+  /** The write queue as the identity functions' transaction runner, labelled by the action. */
+  private identityTx(label: string): Transact {
+    return work => this.broker.queue.run(label, "operator", tx => work(tx));
+  }
+
+  /** GET /api/identities: every identity with its source, state, password, presence and open tickets; never a secret. */
+  private async identities() {
+    const pins = new Map((await this.broker.sessions()).map(pin => [pin.actor, pin]));
+    return { identities: await listIdentities(this.sql, this.broker.auth,
+      actor => this.broker.presenceOf(actor, pins.get(actor) ?? null)) };
+  }
+
+  /**
+   * POST /api/identities {id, role, label?, password?}: issue an identity (issueIdentity: 400 invalid,
+   * 409 taken). 201 with its token, shown this once (no-store).
+   */
+  private async issueIdentity(request: Request, admin: string) {
+    const body = await this.json(request);
+    const label = body.label ?? null;
+    if (label !== null && typeof label !== "string") throw new RequestError(400, "A label is 1 to 40 characters on one line");
+    const token = await issueIdentity(this.identityTx("identity_issue"), this.broker.auth, body.id as string, body.role as Role,
+      label, admin, (body.password ?? null) as string | null);
+    await this.reloadIdentities();
+    return Response.json({ id: body.id, token }, { status: 201, headers: { "cache-control": "no-store" } });
+  }
+
+  /** POST /api/identities/<id>/rotate: a new token, shown this once (rotateIdentity: 409 the --coordinator actor, 404 unknown). */
+  private async rotateIdentity(id: string, admin: string) {
+    const token = await rotateIdentity(this.identityTx("identity_rotate"), this.broker.auth, id, admin);
+    await this.reloadIdentities();
+    return { id, token };
+  }
+
+  /**
+   * POST /api/identities/<id>/revoke {confirm}: confirm must be the ID as typed (400 otherwise);
+   * revokeIdentity: 409 the --coordinator actor, the last admin or already revoked, 404 unknown.
+   */
+  private async revokeIdentity(request: Request, id: string, admin: string) {
+    const body = await this.json(request);
+    if (body.confirm !== id) throw new RequestError(400, "Type the identity's ID to confirm");
+    await revokeIdentity(this.identityTx("identity_revoke"), id, admin, this.broker.auth);
+    await this.reloadIdentities();
+    return { ok: true };
+  }
+
   /** Display name for the coordinator in the UI; the API keeps its actor ID in every other field. */
   private get label() { return this.configuredLabel ?? this.broker.auth.defaultCoordinator; }
 
@@ -528,7 +576,9 @@ export class Dashboard {
   private async api(request: Request, url: URL, server: Server<unknown>, ip: string | undefined): Promise<Response> {
     const { method } = request;
     const path = url.pathname;
-    if (method !== "GET" && method !== "HEAD" && request.headers.get("x-ticket-dashboard") !== "1") {
+    // The Identities API needs the header on reads too (its list is the admin's view of every credential).
+    const identities = path === "/api/identities" || path.startsWith("/api/identities/");
+    if ((identities || (method !== "GET" && method !== "HEAD")) && request.headers.get("x-ticket-dashboard") !== "1") {
       throw new RequestError(403, "Missing X-Ticket-Dashboard header");
     }
     validateQuery(url.searchParams);
@@ -574,6 +624,13 @@ export class Dashboard {
     if (path === "/api/me/password" && post) return this.changeOwnPassword(request, session, ip);
     const password = post && identityPasswordPath.exec(path);
     if (password) return this.resetPassword(request, segment(password[1]), admin);
+    if (path === "/api/identities" && get) return this.identities();
+    if (path === "/api/identities" && post) return this.issueIdentity(request, admin);
+    const action = post && identityActionPath.exec(path);
+    if (action) {
+      const id = segment(action[1]);
+      return action[2] === "rotate" ? this.rotateIdentity(id, admin) : this.revokeIdentity(request, id, admin);
+    }
     if (path === "/api/overview" && get) return this.overview();
     // The write queue's full stats (labels, the running job's caller): signed in only.
     if (path === "/api/write-queue" && get) return this.broker.queue.stats();

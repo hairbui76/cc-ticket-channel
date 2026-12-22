@@ -406,6 +406,15 @@ export class Auth {
     return this.keys.get(keyDigest)?.actor === actor || this.markers.get(actor) === keyDigest;
   }
 
+  /** The file and OAuth-config actors, as configured (those whose file key was revoked too). */
+  get configuredActors(): ReadonlySet<string> { return this.fileActors; }
+
+  /** Where a configured actor comes from: a token file, or --oauth-config; undefined for any other ID (a DB identity). */
+  sourceOf(actor: string): "file" | "oauth-config" | undefined {
+    if (this.fileKeyDigests(actor).length) return "file";
+    if (this.fileActors.has(actor)) return "oauth-config";
+  }
+
   /** The file or OAuth-config actor whose ID is id case-folded (as configured), if any. */
   fileActorId(id: string): string | undefined {
     for (const actor of this.fileActors) if (actor.toLowerCase() === id.toLowerCase()) return actor;
