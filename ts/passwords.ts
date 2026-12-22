@@ -8,6 +8,8 @@ import { IDENTITY_LOCK, type Role } from "./identities";
 
 export const PASSWORD_MIN = 12;
 export const PASSWORD_MAX = 256;
+/** storePassword's 409 when the password verified at the start of a change is no longer the stored one. */
+export const PASSWORD_CHANGED_MEANWHILE = "Your password was changed meanwhile; sign in again";
 
 /**
  * A password: a string of 12 to 256 characters (code points, counted after NFC), any characters,
@@ -107,9 +109,12 @@ export async function setPassword(sql: Sql, auth: Auth, id: string, pw: string, 
  * setPassword's transaction, for a caller that holds one (the dashboard's write queue): hash is
  * hashPassword(validatePassword(pw)), computed before. keepSession: the digest of a dashboard
  * session of the identity to keep, re-bound to the new marker (the caller of a password change).
+ * expectMarker: the marker of the password the caller verified (a change of one's own password);
+ * when the stored password is no longer that one (a reset committed meanwhile), 409 and nothing is
+ * written.
  */
 export async function storePassword(tx: Db, auth: Auth, id: string, hash: string, by: string,
-                                    keepSession?: string): Promise<{ marker: string; id: string }> {
+                                    keepSession?: string, expectMarker?: string): Promise<{ marker: string; id: string }> {
   await tx`SELECT pg_advisory_xact_lock(${IDENTITY_LOCK})`;
   let [row] = await tx`SELECT id, role, revoked_at, password_changed_at FROM identities WHERE lower(id) = lower(${id})`;
   if (!row) {
@@ -122,6 +127,10 @@ export async function storePassword(tx: Db, auth: Auth, id: string, hash: string
   if (row.revoked_at !== null) throw new RequestError(404, `No identity ${id}`);
   if (row.role === "worker") throw new RequestError(400, "Workers have no password");
   const target = row.id as string;
+  if (expectMarker !== undefined
+      && (row.password_changed_at === null || passwordMarker(target, row.password_changed_at) !== expectMarker)) {
+    throw new RequestError(409, PASSWORD_CHANGED_MEANWHILE);
+  }
   // Millisecond precision (what a JS Date holds, so the marker round-trips), and always later
   // than the previous one so the marker changes even within one millisecond.
   const [{ changed }] = await tx`UPDATE identities SET password_hash = ${hash},

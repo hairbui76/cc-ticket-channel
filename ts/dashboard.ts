@@ -357,7 +357,8 @@ export class Dashboard {
   /**
    * POST /api/me/password {old, new}: the signed-in admin changes its own password. old must verify
    * (401 otherwise; counted like a failed sign-in); this session stays, re-bound to the new marker in
-   * the same transaction; the admin's other sessions and password grants end (storePassword). Answers
+   * the same transaction; the admin's other sessions and password grants end (storePassword). 409
+   * when a reset replaced the verified password meanwhile (nothing is overwritten). Answers
    * once this broker's Auth has the new marker, so this session's next request is live.
    */
   private async changeOwnPassword(request: Request, session: Session, ip: string | undefined) {
@@ -374,7 +375,7 @@ export class Dashboard {
     }
     const hash = await hashPassword(next);
     await this.broker.queue.run("password_change", "operator",
-      tx => storePassword(tx, this.broker.auth, admin.actor, hash, admin.actor, session.digest));
+      tx => storePassword(tx, this.broker.auth, admin.actor, hash, admin.actor, session.digest, admin.marker));
     this.passwords.clear(admin.actor);
     await this.reloadIdentities();
     return { ok: true };

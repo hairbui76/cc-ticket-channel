@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { Auth, provision } from "./auth";
 import { connect, migrate, type Sql } from "./db";
 import { issueIdentity, loadIdentities, rotateIdentity } from "./identities";
-import { dummyVerifies, passwordMarker, readPasswordHash, setPassword, validatePassword, verifyPassword, verifyRolePassword } from "./passwords";
+import { dummyVerifies, passwordMarker, readPasswordHash, setPassword, validatePassword, hashPassword, storePassword, verifyPassword, verifyRolePassword } from "./passwords";
 import { brokerEnv, createTestDatabase, dropTestDatabase, root, waitFor } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-passwords-"));
@@ -264,4 +264,19 @@ test("passwords are NFC: a composed and a decomposed Vietnamese passphrase match
   const { hash } = await readPasswordHash(sql, "vi");
   expect(await verifyPassword(decomposed, hash)).toBe(true);
   expect(await verifyPassword(composed, hash)).toBe(true);
+});
+
+test("storePassword with the marker verified at the start refuses (409) when a reset changed it meanwhile", async () => {
+  const { marker: verified } = await setPassword(sql, auth, "owner", "the password verified first", "cli");
+  // The concurrent reset commits between the verify and the change's write.
+  await setPassword(sql, auth, "owner", "the admin's reset password", "cli");
+  const hash = await hashPassword("the change that came late");
+  await expect(sql.begin(tx => storePassword(tx, auth, "owner", hash, "owner", undefined, verified)))
+    .rejects.toMatchObject({ status: 409, message: "Your password was changed meanwhile; sign in again" });
+  const { hash: stored } = await readPasswordHash(sql, "owner");
+  expect(await verifyPassword("the admin's reset password", stored)).toBe(true);
+  // With the current marker the change goes through.
+  const [{ changed }] = await sql`SELECT password_changed_at AS changed FROM identities WHERE id='owner'`;
+  await sql.begin(tx => storePassword(tx, auth, "owner", hash, "owner", undefined, passwordMarker("owner", changed)));
+  expect(await verifyPassword("the change that came late", (await readPasswordHash(sql, "owner")).hash)).toBe(true);
 });
