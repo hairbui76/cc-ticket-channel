@@ -43,6 +43,7 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 - `dashboard/home.js`, `dashboard/home.css` — Overview usage chart and home links (`createHomeUI`).
 - `dashboard/eta.js`, `dashboard/eta.css` — Goal and ticket estimates (`goalRow`, `ticketEta`).
 - `dashboard/leases.js`, `dashboard/leases.css` — Lease list, assignment paths and conflicts (`createLeasesUI`).
+- `dashboard/identities.js`, `dashboard/identities.css` — Identities tab, token dialog, set/change password and revoke (`createIdentitiesUI`, `actionsFor`, `passwordError`).
 - `dashboard/questions.js`, `dashboard/questions.css` — Question status, answer form and event text (`createQuestionsUI`).
 - `dashboard/tickets-admin.js`, `dashboard/tickets-admin.css` — Reassign/cancel, stopped workers and related events (`createTicketsAdminUI`).
 - `dashboard/tiers.js`, `dashboard/tiers.css` — Tier settings and model/effort display (`createTiersUI`, `effective`).

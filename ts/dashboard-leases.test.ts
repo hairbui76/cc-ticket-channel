@@ -128,12 +128,12 @@ describe("hooks in the existing files", () => {
 });
 
 describe("mock server leases", () => {
-  const TOKEN = "lease-test-token";
+  const PASSWORD = "lease-test-password";
   let base = "";
   let cookie = "";
   let server: ReturnType<typeof Bun.spawn> | undefined;
   beforeAll(async () => {
-    server = Bun.spawn(["bun", "dashboard/dev/mock-server.mjs", "--port", "0", "--token", TOKEN, "--no-simulate"],
+    server = Bun.spawn(["bun", "dashboard/dev/mock-server.mjs", "--port", "0", "--admin", "owner", "--password", PASSWORD, "--no-simulate"],
       { cwd: root, env: { ...process.env, MOCK_COORDINATOR: "master", TICKET_COORDINATOR_LABEL: "", MOCK_TELEGRAM_FILE: "" }, stdout: "pipe", stderr: "inherit" });
     const reader = (server.stdout as ReadableStream<Uint8Array>).getReader();
     let text = "";
@@ -145,7 +145,7 @@ describe("mock server leases", () => {
     reader.releaseLock();
     base = text.match(/Listening on (http:\/\/[^/]+)\//)![1];
     const signIn = await fetch(base + "/api/session", { method: "POST", headers: { "content-type": "application/json", "X-Ticket-Dashboard": "1" },
-      body: JSON.stringify({ token: TOKEN }) });
+      body: JSON.stringify({ id: "owner", password: PASSWORD }) });
     cookie = signIn.headers.get("set-cookie")!.split(";")[0];
   });
   afterAll(async () => { server?.kill(); await server?.exited; });

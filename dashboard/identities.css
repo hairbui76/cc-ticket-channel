@@ -1,0 +1,82 @@
+/* Identities (dashboard/identities.js): the Identities tab, its dialogs and the account's
+   "Change password". Theme colours come from app.css's variables (light and dark). */
+
+.identities-card { display: grid; gap: 8px; min-width: 0; }
+.identities-title { display: grid; gap: 2px; min-width: 0; }
+.identities-title p { margin: 0; }
+.identities-intro { margin: 0; }
+
+/* A long list scrolls inside its card instead of lengthening the page. */
+.identities-list {
+  max-height: min(640px, 70vh); overflow-y: auto; overflow-x: auto; overscroll-behavior: contain;
+  border: 1px solid var(--line); border-radius: 8px; min-width: 0;
+}
+.identities-table thead th { position: sticky; top: 0; z-index: 1; background: var(--surface); }
+.identities-table td { vertical-align: middle; }
+.identities-table tr[data-state="revoked"] > td:not(.identity-cell-actions) { color: var(--ink-2); }
+.identities-table .num { text-align: right; }
+.identities-table th.identity-actions-head { text-align: right; }
+.identity-cell-source { white-space: nowrap; }
+
+.identity-cell-id { min-width: 0; max-width: 240px; }
+.identity-id { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; min-width: 0; }
+.identity-id strong { font-size: 0.95em; overflow-wrap: anywhere; }
+.identity-you {
+  font-size: 0.72rem; font-weight: 600; color: var(--ink-2); border: 1px solid var(--line); border-radius: 999px; padding: 0 6px;
+  white-space: nowrap;
+}
+.identity-you.mono { font-weight: 500; }
+.identity-stack { display: inline-grid; gap: 2px; justify-items: start; min-width: 0; }
+.identity-sub { display: inline-flex; align-items: center; gap: 5px; overflow-wrap: anywhere; }
+.identity-cell-id .identity-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.identity-role {
+  display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.8rem; font-weight: 600; white-space: nowrap;
+  background: var(--idle-soft); color: var(--idle);
+}
+.identity-role[data-role="admin"] { background: var(--accent-soft); color: var(--accent); }
+.identity-role[data-role="coordinator"] { background: var(--ok-soft); color: var(--ok); }
+
+.identity-cell-actions { text-align: right; }
+.identity-actions { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; max-width: 470px; }
+
+/* Dialogs */
+.identity-fieldset { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px 12px; margin: 4px 0 0; display: grid; gap: 8px; min-width: 0; }
+.identity-fieldset legend { font-weight: 550; font-size: 0.9rem; padding: 0 4px; }
+.identity-field { display: grid; gap: 8px; }
+.identity-token-body { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+.identity-token-warning {
+  padding: 8px 12px; border: 1px solid var(--warn); border-radius: 8px; background: var(--warn-soft); color: var(--warn); font-weight: 600;
+}
+.identity-token {
+  display: block; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface-2);
+  color: var(--ink); font-size: 0.92rem; line-height: 1.5; overflow-wrap: anywhere; word-break: break-all; user-select: all;
+}
+
+/* The account's Change password moves into the phone drawer with Sign out. */
+#mobile-drawer #change-password { inline-size: 100%; justify-content: flex-start; padding-inline: 8px; }
+#mobile-drawer #change-password .label-wide { display: inline; }
+
+/* Up to 1000 px each identity is a card: ID and role, four facts in two columns, then the actions. */
+@media (max-width: 1000px) {
+  .identities-list { border: 0; border-radius: 0; }
+  .identities-table thead { display: none; }
+  .identities-table, .identities-table tbody { display: block; width: 100%; }
+  .identities-table tr {
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px 12px; align-items: start;
+    grid-template-areas: "id role" "state password" "source tickets" "actions actions";
+    padding: 12px; border: 1px solid var(--line); border-radius: 8px; margin-top: 8px;
+  }
+  .identities-table tbody tr:first-child { margin-top: 0; }
+  .identities-table td { display: block; border: 0; padding: 0; min-width: 0; }
+  .identities-table td[data-label]::before { content: attr(data-label); display: block; font-size: 0.75rem; color: var(--ink-2); margin-bottom: 1px; }
+  .identity-cell-id { grid-area: id; max-width: none; }
+  .identity-cell-role { grid-area: role; justify-self: end; }
+  .identity-cell-state { grid-area: state; }
+  .identity-cell-password { grid-area: password; }
+  .identity-cell-source { grid-area: source; }
+  .identities-table .identity-cell-tickets { grid-area: tickets; text-align: left; }
+  .identity-cell-actions { grid-area: actions; text-align: left; }
+  .identity-cell-actions:has(> .muted) { display: none; }
+  .identity-actions { justify-content: flex-start; max-width: none; }
+}

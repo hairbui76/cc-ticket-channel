@@ -2,10 +2,12 @@
 // docs/superpowers/specs/2026-12-04-postgres-chat-dashboard-design.md (sections 4 and 7) with
 // in-memory fixtures and serves dashboard/ at /dashboard/. Runs on Bun or Node 18+:
 //
-//   [MOCK_COORDINATOR=master] bun dashboard/dev/mock-server.mjs [--port 8780] [--host 127.0.0.1] [--token mock-a-token] [--no-simulate]
-//                                     [--coordinator-label master]
+//   [MOCK_COORDINATOR=master] bun dashboard/dev/mock-server.mjs [--port 8780] [--host 127.0.0.1] [--admin owner]
+//                                     [--password mock-owner-password] [--no-simulate] [--coordinator-label master]
 //
-// Sign in with the token (default "mock-a-token"). With simulation on, workers answer chat
+// Sign in with the admin's ID and password (default "owner" / "mock-owner-password"); the admin
+// "ops" has no password and cannot sign in until one is set. The Identities tab lists in-memory
+// identities (admins, coordinators, the workers below, a revoked one). With simulation on, workers answer chat
 // messages and newly assigned tickets are claimed and finished after a few seconds. The coordinator
 // defaults to actor "A" and works through /mcp,
 // so it is "Active via MCP" while its pin was seen in the last 5 minutes; the simulation uses it
@@ -22,7 +24,8 @@ import { AGY_MODELS, DEFAULT_TIERS, EFFORTS, KINDS, TIERS, effective, effortFits
 const { values: options } = parseArgs({ options: {
   port: { type: "string", default: "8780" },
   host: { type: "string", default: "127.0.0.1" },
-  token: { type: "string", default: process.env.MOCK_A_TOKEN ?? "mock-a-token" },
+  admin: { type: "string", default: process.env.MOCK_ADMIN ?? "owner" },
+  password: { type: "string", default: process.env.MOCK_PASSWORD ?? "mock-owner-password" },
   "no-simulate": { type: "boolean", default: false },
   "coordinator-label": { type: "string", default: process.env.TICKET_COORDINATOR_LABEL ?? "" },
 } });
@@ -856,7 +859,13 @@ const RESET_RESULT = "Session reset by operator: the session that claimed this t
   + "Inspect the workspace before retrying.";
 
 function resetSession(actor) {
-  if (!actors[actor]) throw new HttpError(404, "Unknown actor");
+  if (!actors[actor]) {
+    // identities: a live coordinator or worker issued here has no fixture actor; it has no pin either.
+    const identity = identities.get(actor);
+    if (!identity || identity.role === "admin" || identity.revoked_at) throw new HttpError(404, "Unknown actor");
+    record("session_reset", "operator", null, { actor, session_id_short: null, failed_tickets: [] });
+    return { ok: true, actor, failed_tickets: [] };
+  }
   const pin = pins.get(actor);
   pins.delete(actor);
   // As the broker does: the replaced session's running tickets fail; queued ones wait.
@@ -1011,24 +1020,137 @@ function conversations() {
   });
 }
 
+// ---------------------------------------------------------------- identities (as the broker's Identities API)
+
+const ROLES = ["admin", "coordinator", "worker"];
+const SIGN_IN_REFUSED = "ID or password not accepted";
+const LIMIT_FAILURES = 10;
+const LIMIT_WINDOW = 15 * MINUTE;
+/**
+ * id -> {id, role, label, source, revoked_at, password (sha256 here; argon2id in the broker),
+ * password_changed_at, marker (changes with the password: sessions bound to an old one end)}.
+ */
+const identities = new Map();
+function addIdentity(id, role, { label = null, source = "db", password = null, changed = null, revoked = null } = {}) {
+  identities.set(id, { id, role, label, source, revoked_at: revoked, password: password === null ? null : digest(password),
+    password_changed_at: password === null ? null : changed ?? start, marker: 1 });
+}
+addIdentity(options.admin, "admin", { label: "Owner", password: options.password, changed: start - 12 * 24 * HOUR });
+addIdentity("ops", "admin", { label: "Operations on call" });
+addIdentity(coordinatorId, "coordinator", { label: coordinatorLabel === coordinatorId ? null : coordinatorLabel, source: "file" });
+addIdentity("owner-web", "coordinator", { label: "Owner on claude.ai", password: "mock-web-password", changed: start - 2 * 24 * HOUR });
+for (const id of workerIds) addIdentity(id, "worker", { source: "file" });
+addIdentity("old-runner", "worker", { label: "Retired build runner", revoked: start - 9 * 24 * HOUR });
+
+const findIdentity = id => [...identities.values()].find(row => row.id.toLowerCase() === String(id).toLowerCase());
+const liveAdmins = () => [...identities.values()].filter(row => row.role === "admin" && !row.revoked_at).length;
+function identityListing(row) {
+  const seen = actors[row.id] ? presence(row.id) : { online: false, last_seen: null };
+  const open = [...tickets.values()].filter(t => ["queued", "running", "blocked"].includes(t.status)
+    && (t.worker === row.id || (row.id === coordinatorId && t.worker !== coordinatorId))).length;
+  return { id: row.id, role: row.role, label: row.label, source: row.source, state: row.revoked_at ? "revoked" : "live",
+    revoked_at: iso(row.revoked_at), has_password: row.password !== null, password_changed_at: iso(row.password_changed_at),
+    online: seen.online, last_seen_at: seen.last_seen, open_tickets: open };
+}
+function validPassword(value) {
+  if (typeof value !== "string" || [...value].length < 12 || [...value].length > 256) throw new HttpError(400, "A password is 12 to 256 characters");
+  return value;
+}
+/** As the broker: 10 failures in 15 minutes for an ID (case-folded) block it for 15 minutes (429 with retry_after). */
+const passwordFailures = new Map();
+function passwordWait(id) {
+  const now = Date.now();
+  const list = (passwordFailures.get(id.toLowerCase()) ?? []).filter(at => at > now - LIMIT_WINDOW);
+  passwordFailures.set(id.toLowerCase(), list);
+  return list.length >= LIMIT_FAILURES ? Math.ceil((list[0] + LIMIT_WINDOW - now) / 1000) : null;
+}
+const passwordFailed = id => passwordFailures.set(id.toLowerCase(), [...passwordFailures.get(id.toLowerCase()) ?? [], Date.now()]);
+const tooMany = (error, wait) => new HttpError(429, error, { retry_after: wait });
+/** Ends an identity's dashboard sessions, except keep (a session digest). */
+function endSessions(id, keep = null) {
+  for (const [key, session] of sessions) if (session.actor === id && key !== keep) sessions.delete(key);
+}
+function setPassword(row, password, by, kind) {
+  row.password = digest(password);
+  row.password_changed_at = Date.now();
+  row.marker++;
+  passwordFailures.delete(row.id.toLowerCase());
+  record(kind, by, null, { id: row.id, by });
+}
+
+function issueMockIdentity(body, by) {
+  const { id, role } = body;
+  const label = body.label ?? null;
+  if (typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)) throw new HttpError(400, "An ID is 1 to 64 letters, digits, dots, dashes or underscores");
+  if (!ROLES.includes(role)) throw new HttpError(400, "role must be admin, coordinator or worker");
+  if (label !== null && (typeof label !== "string" || !label.trim() || [...label].length > 40 || /[\r\n]/.test(label))) {
+    throw new HttpError(400, "A label is 1 to 40 characters on one line");
+  }
+  if (findIdentity(id)) throw new HttpError(409, `${id} is already taken`);
+  const password = body.password ?? null;
+  if (password !== null && role === "worker") throw new HttpError(400, "Workers have no password: they use tokens only");
+  if (password !== null) validPassword(password);
+  const token = randomBytes(32).toString("hex");
+  addIdentity(id, role, { label, password });
+  record("identity_issued", by, null, { id, role, by });
+  return { id, token };
+}
+function identityTarget(id) {
+  const row = identities.get(id);
+  if (!row) throw new HttpError(404, "Unknown identity");
+  return row;
+}
+function refuseCoordinator(id) {
+  if (id === coordinatorId) throw new HttpError(409, `${id} is the --coordinator actor: its token is in the token file`);
+}
+function rotateMockIdentity(id, by) {
+  refuseCoordinator(id);
+  const row = identityTarget(id);
+  row.revoked_at = null; // as the broker: a rotate brings a revoked identity back (without a password)
+  record("identity_rotated", by, null, { id, by });
+  return { id, token: randomBytes(32).toString("hex") };
+}
+function revokeMockIdentity(id, body, by) {
+  if (body.confirm !== id) throw new HttpError(400, "Type the identity's ID to confirm");
+  refuseCoordinator(id);
+  const row = identityTarget(id);
+  if (row.revoked_at) throw new HttpError(409, `${id} is already revoked`);
+  if (row.role === "admin" && liveAdmins() <= 1) throw new HttpError(409, "The last admin cannot be revoked: add another admin first");
+  row.revoked_at = Date.now();
+  row.password = row.password_changed_at = null;
+  row.marker++;
+  endSessions(id);
+  record("identity_revoked", by, null, { id, by });
+  return { ok: true };
+}
+function setMockPassword(id, body, by) {
+  const row = identities.get(id);
+  if (!row || row.revoked_at) throw new HttpError(404, "Unknown identity");
+  if (row.role === "worker") throw new HttpError(400, "Workers have no password: they use tokens only");
+  setPassword(row, validPassword(body.new), by, "password_set");
+  endSessions(id); // its own sessions too when an admin targets itself (the dashboard uses /api/me/password then)
+  return { ok: true };
+}
+
 // ---------------------------------------------------------------- HTTP
 
-const sessions = new Map(); // digest -> expiry
-let failures = [];
-const keyDigest = digest(options.token);
+const sessions = new Map(); // digest -> {actor, marker, until}
 
 function cookies(request) {
   return Object.fromEntries((request.headers.cookie ?? "").split(";").map(part => part.trim().split("=")).filter(p => p.length === 2));
 }
+/** The live session of a signed-in admin, {key, actor}, else null (a changed password or a revoke ends it). */
 function signedIn(request) {
   const value = cookies(request).tc_session;
-  if (!value) return false;
+  if (!value) return null;
   const key = digest(value);
-  const expiry = sessions.get(key);
-  if (!expiry || expiry.until < Date.now() || expiry.key !== keyDigest) return false;
-  expiry.until = Date.now() + 30 * 24 * HOUR;
-  return true;
+  const session = sessions.get(key);
+  const row = session && identities.get(session.actor);
+  if (!session || session.until < Date.now() || !row || row.role !== "admin" || row.revoked_at || row.marker !== session.marker) return null;
+  session.until = Date.now() + 30 * 24 * HOUR;
+  return { key, actor: session.actor };
 }
+const meView = admin => ({ actor: coordinatorId, label: coordinatorLabel, ...(admin ? { admin } : {}) });
 
 async function readJson(request) {
   const chunks = [];
@@ -1646,29 +1768,64 @@ function saveMockTokenPrices(body) {
 async function api(request, response, url) {
   const { pathname: path, searchParams: query } = url;
   const method = request.method;
+  // As the broker: the Identities API needs the header on reads too.
+  const identityPath = path === "/api/identities" || path.startsWith("/api/identities/");
+  if ((identityPath || method !== "GET") && request.headers["x-ticket-dashboard"] !== "1") {
+    throw new HttpError(403, "Missing X-Ticket-Dashboard header");
+  }
   if (path === "/api/session" && method === "POST") {
-    const now = Date.now();
-    failures = failures.filter(at => at > now - MINUTE);
-    if (failures.length >= 10) throw new HttpError(429, "Too many sign-in attempts. Wait a minute.");
-    const { token } = await readJson(request);
-    if (typeof token !== "string" || digest(token.trim()) !== keyDigest) {
-      failures.push(now);
-      throw new HttpError(401, "That token was not accepted");
+    // As the broker: an admin's ID and password; every refusal is the same 401; a token body is a 400.
+    const body = await readJson(request);
+    if ("token" in body || typeof body.id !== "string" || typeof body.password !== "string") throw new HttpError(400, "Sign in with your ID and password");
+    const wait = passwordWait(body.id);
+    if (wait !== null) throw tooMany(SIGN_IN_REFUSED, wait);
+    const row = identities.get(body.id);
+    if (!row || row.role !== "admin" || row.revoked_at || row.password === null || row.password !== digest(body.password)) {
+      passwordFailed(body.id);
+      throw new HttpError(401, SIGN_IN_REFUSED);
     }
     const value = randomBytes(32).toString("base64url");
-    sessions.set(digest(value), { key: keyDigest, until: now + 30 * 24 * HOUR });
-    return send(response, 200, { actor: coordinatorId, label: coordinatorLabel },
+    sessions.set(digest(value), { actor: row.id, marker: row.marker, until: Date.now() + 30 * 24 * HOUR });
+    return send(response, 200, meView(row.id),
       { "set-cookie": `tc_session=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${30 * 24 * 3600}` });
   }
-  if (path === "/api/info" && method === "GET") return send(response, 200, { coordinator: { actor: coordinatorId, label: coordinatorLabel } });
-  if (!signedIn(request)) throw new HttpError(401, "Sign in first");
-  if (method !== "GET" && request.headers["x-ticket-dashboard"] !== "1") throw new HttpError(403, "Missing X-Ticket-Dashboard header");
+  if (path === "/api/info" && method === "GET") return send(response, 200, { coordinator: meView() });
+  const session = signedIn(request);
   if (path === "/api/session" && method === "DELETE") {
-    sessions.delete(digest(cookies(request).tc_session));
+    if (session) sessions.delete(session.key);
     return send(response, 200, { ok: true }, { "set-cookie": "tc_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" });
   }
+  if (!session) throw new HttpError(401, "Sign in first");
   if (path === "/api/notifications" || path.startsWith("/api/notifications/")) return notificationApi(request, response, url);
-  if (path === "/api/me" && method === "GET") return send(response, 200, { actor: coordinatorId, label: coordinatorLabel });
+  if (path === "/api/me" && method === "GET") return send(response, 200, meView(session.actor));
+  // identities: the signed-in admin's own password; this session stays, its other sessions end.
+  if (path === "/api/me/password" && method === "POST") {
+    const body = await readJson(request);
+    if (typeof body.old !== "string") throw new HttpError(400, "Give your current password (old) and the new one (new)");
+    const next = validPassword(body.new);
+    const wait = passwordWait(session.actor);
+    if (wait !== null) throw tooMany("Current password not accepted", wait);
+    const row = identities.get(session.actor);
+    if (row.password !== digest(body.old)) {
+      passwordFailed(session.actor);
+      throw new HttpError(401, "Current password not accepted");
+    }
+    setPassword(row, next, row.id, "password_changed");
+    endSessions(row.id, session.key);
+    sessions.get(session.key).marker = row.marker;
+    return send(response, 200, { ok: true });
+  }
+  if (path === "/api/identities" && method === "GET") {
+    return send(response, 200, { identities: [...identities.values()].sort((a, b) => (a.id < b.id ? -1 : 1)).map(identityListing) });
+  }
+  if (path === "/api/identities" && method === "POST") return send(response, 201, issueMockIdentity(await readJson(request), session.actor));
+  const identityMatch = path.match(/^\/api\/identities\/([^/]+)\/(rotate|revoke|password)$/);
+  if (identityMatch && method === "POST") {
+    const id = decodeURIComponent(identityMatch[1]);
+    if (identityMatch[2] === "rotate") return send(response, 200, rotateMockIdentity(id, session.actor));
+    if (identityMatch[2] === "revoke") return send(response, 200, revokeMockIdentity(id, await readJson(request), session.actor));
+    return send(response, 200, setMockPassword(id, await readJson(request), session.actor));
+  }
   if (path === "/api/model-config" && method === "GET") return send(response, 200, Object.keys(actors).map(modelConfigView));
   if (path === "/api/model-tiers" && method === "GET") return send(response, 200, { mapping: tierMapping }); // g11 tiers
   if (path === "/api/model-tiers" && method === "PUT") return send(response, 200, { mapping: saveTierMapping(await readJson(request)) }); // g11 tiers

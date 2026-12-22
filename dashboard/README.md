@@ -14,10 +14,13 @@ uses is specified in `docs/superpowers/specs/2026-12-04-postgres-chat-dashboard-
   Light is the default. The choice is kept in `localStorage` as `tc-theme`.
 - The dashboard reads the coordinator's actor ID and label from `/api/info` before sign-in and
   `/api/me` after sign-in. It displays the label and uses the actor ID in requests.
-- Only an admin token (`bun run broker add-admin ID`) signs in. The page exchanges it for the
-  `tc_session` cookie with `POST /api/session`; rotating or revoking that admin ends the session.
-  The dashboard's writes act as the admin, on every coordinator's tickets. `/api/me` adds `admin`,
-  the signed-in admin's ID. Every non-GET call sends `X-Ticket-Dashboard: 1`.
+- Only an admin signs in, with its ID and password (`bun run broker set-password ID`, or **Set
+  password** on the Identities tab). The page sends them once to `POST /api/session` for the
+  `tc_session` cookie; the fields use `autocomplete="username"` and `"current-password"` so password
+  managers can keep them. Changing or resetting the password, or revoking the admin, ends its
+  sessions. The dashboard's writes act as the admin, on every coordinator's tickets. `/api/me` adds
+  `admin`, the signed-in admin's ID. Every call sends `X-Ticket-Dashboard: 1` (the Identities API
+  needs it on reads too).
 - The tabs show the live connection and the latest update time. Under **Overview → Accounts**,
   **Refresh** requests fresh usage reports. Use its menu to choose a refresh interval. The interval
   is off by default and pauses while the browser tab is hidden.
@@ -142,6 +145,25 @@ A worker can ask master a question about its running ticket (Goal 12). The worke
 
 The code is in `questions.js` and `questions.css`; the hooks in `app.js` and `index.html` are marked `g12 questions`. The mock has questions on `dashboard-ui` (one answered, one open whose body contains markup), `ssl-renew` (open, past its wait), `pg-migrate` (answered by the operator) and `ws-presence` (closed). The claim on `ssl-renew` dropped its requested model. Like the broker, the mock closes a ticket's open question on finish, Stop and Reset. Tests are in `ts/dashboard-questions.test.ts`.
 
+## Identities
+
+The **Identities** tab (shown to the signed-in admin) lists every identity from `GET /api/identities`:
+admins, then coordinators, then workers, with source, state, presence, password and open tickets. It is
+a table on wide screens and one card per identity up to 1000 px; the list scrolls inside its card.
+
+- **New identity** issues an ID with a role, an optional label and, except for workers, an optional
+  password. **Rotate token** gives a new token. Both show the token once in a dialog with **Copy**;
+  closing the dialog removes the token from the page.
+- **Set password** sets or resets an admin's or coordinator's password (workers have none). On your own
+  row it is **Change password**, which also sits in the header (in the phone drawer: beside Sign out).
+  It asks for the current password and keeps you signed in; a wrong current password is a form error.
+- **Reset session** is the Workers tab's reset for a live coordinator or worker. **Revoke…** asks you
+  to type the ID. The `--coordinator` actor cannot be rotated or revoked, and the last live admin
+  cannot be revoked. A revoked identity has no actions.
+
+The code is in `identities.js` and `identities.css`; the hooks in `app.js` and `index.html` are marked
+`identities`. `ts/dashboard-identities-ui.test.ts` tests its helpers.
+
 ## Run it against the mock server
 
 `dev/mock-server.mjs` implements the dashboard API with in-memory fixtures and serves this folder.
@@ -152,7 +174,8 @@ bun dashboard/dev/mock-server.mjs            # or: node dashboard/dev/mock-serve
 # Listening on http://127.0.0.1:8780/dashboard/
 ```
 
-Open the printed URL and sign in with `mock-a-token`. The mock accepts the Telegram test token
+Open the printed URL and sign in as `owner` with the password `mock-owner-password`. The admin `ops`
+has no password until you set one on the Identities tab. The mock accepts the Telegram test token
 `123456:TEST`. Pairing adds a mock chat after about five seconds, and test notifications are
 recorded in memory. Accounts refresh updates the mock usage after 1.5 seconds, with a shared
 10-second limit between requests. The default coordinator ID and label are
@@ -167,7 +190,8 @@ MOCK_COORDINATOR=master bun dashboard/dev/mock-server.mjs
 | `MOCK_COORDINATOR` | `A` | Coordinator actor ID |
 | `--port N` | `8780` | Port; `0` picks a free one |
 | `--host H` | `127.0.0.1` | Listen address |
-| `--token T` | `mock-a-token` (or `$MOCK_A_TOKEN`) | The coordinator token the sign-in accepts |
+| `--admin ID` | `owner` (or `$MOCK_ADMIN`) | The admin that can sign in |
+| `--password P` | `mock-owner-password` (or `$MOCK_PASSWORD`) | That admin's password |
 | `--no-simulate` | off | Turn off simulated worker activity |
 | `MOCK_TELEGRAM_FILE=1` | off | Show a file-configured bot and group recipient |
 | `--coordinator-label NAME` | Coordinator ID (or `$TICKET_COORDINATOR_LABEL`) | Coordinator display name |

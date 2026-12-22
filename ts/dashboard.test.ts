@@ -8,13 +8,15 @@ import { waitFor } from "./testing";
 
 const root = join(import.meta.dir, "..");
 const dashboard = join(root, "dashboard");
-const TOKEN = "test-coordinator-token";
+// The mock's admin (identities: sign-in is an admin's ID and password).
+const ADMIN = "owner";
+const PASSWORD = "test-owner-password";
 let base = "";
 let cookie = "";
 let server: ReturnType<typeof Bun.spawn> | undefined;
 
 beforeAll(async () => {
-  server = Bun.spawn(["bun", "dashboard/dev/mock-server.mjs", "--port", "0", "--token", TOKEN, "--no-simulate"],
+  server = Bun.spawn(["bun", "dashboard/dev/mock-server.mjs", "--port", "0", "--admin", ADMIN, "--password", PASSWORD, "--no-simulate"],
     { cwd: root, env: { ...process.env, MOCK_COORDINATOR: "master", TICKET_COORDINATOR_LABEL: "", MOCK_TELEGRAM_FILE: "" }, stdout: "pipe", stderr: "inherit" });
   const reader = (server.stdout as ReadableStream<Uint8Array>).getReader();
   let text = "";
@@ -48,7 +50,7 @@ async function call(path: string, options: { method?: string; body?: unknown; cs
 }
 
 async function signIn() {
-  const response = await call("/api/session", { method: "POST", body: { token: TOKEN }, csrf: false, auth: false });
+  const response = await call("/api/session", { method: "POST", body: { id: ADMIN, password: PASSWORD }, auth: false });
   expect(response.status).toBe(200);
   cookie = response.headers.get("set-cookie")!.split(";")[0];
   return response;
@@ -123,12 +125,12 @@ describe("static UI", () => {
 
   test("index.html loads its assets from the same origin", async () => {
     const assets = [...index.matchAll(/(?:src|href)="([^"#][^"]*)"/g)].map(match => match[1]).filter(ref => ref !== "https://t.me/BotFather");
-    expect([...new Set(assets)].sort()).toEqual(["app.css", "app.js", "apple-touch-icon.png", "eta.css", "favicon-32.png", "favicon.svg", "home.css", "leases.css",
+    expect([...new Set(assets)].sort()).toEqual(["app.css", "app.js", "apple-touch-icon.png", "eta.css", "favicon-32.png", "favicon.svg", "home.css", "identities.css", "leases.css",
       "manifest.webmanifest", "questions.css", "theme.js", "tickets-admin.css", "tiers.css"]); // g12 questions: questions.css
     const types: Record<string, string> = { "app.css": "text/css", "app.js": "text/javascript", "eta.css": "text/css", "favicon.svg": "image/svg+xml",
       "leases.css": "text/css", "theme.js": "text/javascript", "home.css": "text/css", "favicon-32.png": "image/png",
       "apple-touch-icon.png": "image/png", "manifest.webmanifest": "application/manifest+json", "tickets-admin.css": "text/css",
-      "tiers.css": "text/css", "questions.css": "text/css" }; // g11 tiers, g12 questions
+      "tiers.css": "text/css", "questions.css": "text/css", "identities.css": "text/css" }; // g11 tiers, g12 questions, identities
     for (const asset of assets) {
       const response = await call(`/dashboard/${asset}`, { auth: false });
       expect(response.status).toBe(200);
@@ -136,7 +138,7 @@ describe("static UI", () => {
     }
     // Modules app.js imports are served from the same origin too.
     const imports = [...app.matchAll(/^import [^;]* from "\.\/([^"]+)";/gm)].map(match => match[1]);
-    expect(imports).toEqual(["logic.js", "leases.js", "home.js", "tickets-admin.js", "tiers.js", "questions.js", "eta.js"]); // g11 tiers, g12 questions
+    expect(imports).toEqual(["logic.js", "leases.js", "home.js", "tickets-admin.js", "tiers.js", "questions.js", "identities.js", "eta.js"]); // g11 tiers, g12 questions, identities
     for (const module of imports) {
       const response = await call(`/dashboard/${module}`, { auth: false });
       expect(response.status).toBe(200);
@@ -221,8 +223,10 @@ describe("static UI", () => {
     expect(css).not.toMatch(/\.theme-switch|\.theme-option/);
     // Other containers scroll only on the axis they mean to: tables sideways, never vertically.
     expect(css).toMatch(/\.table-wrap \{[^}]*overflow-x: auto; overflow-y: hidden/);
-    const vertical = [...css.matchAll(/([^{}]+)\{([^{}]*overflow(?:-y)?\s*:\s*auto[^{}]*)\}/g)].map(m => m[1].trim());
-    expect(vertical.sort()).toEqual(["#mobile-drawer[open]", ".attention-card > .list", ".box", ".detail", ".radio-menu", ".scroll-card > .list", ".thread-scroll"]);
+    // identities.css: the Identities list scrolls inside its card (a long table never lengthens the page).
+    const identitiesCss = readFileSync(join(dashboard, "identities.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const vertical = [...(css + identitiesCss).matchAll(/([^{}]+)\{([^{}]*overflow(?:-y)?\s*:\s*auto[^{}]*)\}/g)].map(m => m[1].trim());
+    expect(vertical.sort()).toEqual(["#mobile-drawer[open]", ".attention-card > .list", ".box", ".detail", ".identities-list", ".radio-menu", ".scroll-card > .list", ".thread-scroll"]);
   });
 
   test("theme button controls one menu with three radio items and a visible check mark", () => {
@@ -349,9 +353,8 @@ describe("static UI", () => {
       "setCoordinator(info?.coordinator)"]) {
       expect(app.includes(use) ? use : `missing: ${use}`).toBe(use);
     }
-    // The sign-in names no coordinator: only an admin token signs in.
-    expect(app).toContain('"Sign in with an admin token (from "');
-    expect(app).toContain('"That token was not accepted. Only an admin token can sign in."');
+    // The sign-in names no coordinator: an admin signs in with an ID and password.
+    expect(app).toContain('body: { id, password }');
     // No user-facing text names "A" literally any more.
     expect(app).not.toMatch(/"[^"]*\bA (also|got|gets)\b[^"]*"|coordinator A\b|A token|\(A\) token|"A \(coordinator\)"/);
   });
@@ -1281,7 +1284,7 @@ describe("static UI", () => {
 
   test("the UI only calls endpoints covered by these tests", () => {
     const paths = new Set([...app.matchAll(/[`"](\/api\/[a-z/-]*)/g)].map(match => match[1].replace(/\/$/, "")));
-    expect([...paths].sort()).toEqual(["/api/accounts", "/api/actors", "/api/ci", "/api/conversations", "/api/events", "/api/goals", "/api/info", "/api/me", "/api/messages", "/api/model-config",
+    expect([...paths].sort()).toEqual(["/api/accounts", "/api/actors", "/api/ci", "/api/conversations", "/api/events", "/api/goals", "/api/info", "/api/me", "/api/me/password", "/api/messages", "/api/model-config",
       "/api/notifications", "/api/notifications/log", "/api/notifications/pairing", "/api/notifications/recipients",
       "/api/notifications/settings", "/api/notifications/test", "/api/notifications/token", "/api/overview", "/api/session", "/api/sessions", "/api/stream", "/api/tickets", "/api/token-prices", "/api/tokens", "/api/usage/refresh", "/api/workers"]);
   });
@@ -1294,21 +1297,24 @@ describe("authentication", () => {
     expect(info.data).toEqual({ coordinator: { actor: "master", label: "master" } });
   });
 
-  test("rejects calls without a session and tokens other than the coordinator token", async () => {
+  test("rejects calls without a session, a wrong password, a non-admin and a token body", async () => {
     expect((await call("/api/me", { auth: false })).status).toBe(401);
     expect((await call("/api/overview", { auth: false })).data).toEqual({ error: expect.any(String) });
-    const wrong = await call("/api/session", { method: "POST", body: { token: "B-token" }, auth: false });
-    expect(wrong.status).toBe(401);
-    expect(wrong.data.error).toEqual(expect.any(String));
+    for (const body of [{ id: ADMIN, password: "not the password" }, { id: "owner-web", password: "mock-web-password" }, { id: "ops", password: "" }]) {
+      const wrong = await call("/api/session", { method: "POST", body, auth: false });
+      expect(wrong.status).toBe(401);
+      expect(wrong.data.error).toBe("ID or password not accepted");
+    }
+    expect((await call("/api/session", { method: "POST", body: { token: "B-token" }, auth: false })).status).toBe(400);
   });
 
-  test("signs in with the coordinator token and sets a strict HttpOnly cookie", async () => {
+  test("signs in with an admin's ID and password and sets a strict HttpOnly cookie", async () => {
     const response = await signIn();
-    expect(response.data).toEqual({ actor: "master", label: "master" });
+    expect(response.data).toEqual({ actor: "master", label: "master", admin: ADMIN });
     const set = response.headers.get("set-cookie")!;
     expect(set).toMatch(/^tc_session=[A-Za-z0-9_-]{40,};/);
     for (const flag of ["HttpOnly", "SameSite=Strict", "Path=/"]) expect(set).toContain(flag);
-    expect((await call("/api/me")).data).toEqual({ actor: "master", label: "master" });
+    expect((await call("/api/me")).data).toEqual({ actor: "master", label: "master", admin: ADMIN });
   });
 
   test("non-GET calls need the CSRF header", async () => {
@@ -1322,6 +1328,54 @@ describe("authentication", () => {
     expect((await call("/api/session", { method: "DELETE" })).status).toBe(200);
     expect((await call("/api/me")).status).toBe(401);
     await signIn();
+  });
+});
+
+// identities: the mock's Identities API and /api/me/password (the routes identities.js calls).
+describe("identities (mock)", () => {
+  beforeAll(signIn);
+
+  test("GET /api/identities needs the header and lists every identity without a secret", async () => {
+    expect((await call("/api/identities")).status).toBe(403);
+    const { status, data } = await call("/api/identities", { csrf: true });
+    expect(status).toBe(200);
+    for (const row of data.identities) {
+      expect(Object.keys(row).sort()).toEqual(["has_password", "id", "label", "last_seen_at", "online", "open_tickets", "password_changed_at",
+        "revoked_at", "role", "source", "state"]);
+    }
+    const byId = new Map(data.identities.map((row: Json) => [row.id, row]));
+    expect(byId.get(ADMIN)).toMatchObject({ role: "admin", state: "live", has_password: true });
+    expect(byId.get("master")).toMatchObject({ role: "coordinator", source: "file" });
+    expect(byId.get("old-runner")).toMatchObject({ role: "worker", state: "revoked" });
+  });
+
+  test("create, rotate, set a password, revoke; the refusals", async () => {
+    const created = await call("/api/identities", { method: "POST", body: { id: "mock-coord", role: "coordinator", label: "Mock" } });
+    expect(created.status).toBe(201);
+    expect(created.headers.get("cache-control")).toBe("no-store");
+    expect(created.data).toEqual({ id: "mock-coord", token: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect((await call("/api/identities", { method: "POST", body: { id: "MOCK-coord", role: "worker" } })).status).toBe(409);
+    expect((await call("/api/identities", { method: "POST", body: { id: "w-pass", role: "worker", password: "x".repeat(12) } })).status).toBe(400);
+    const rotated = await call("/api/identities/mock-coord/rotate", { method: "POST" });
+    expect(rotated.data.token).not.toBe(created.data.token);
+    expect((await call("/api/identities/master/rotate", { method: "POST" })).status).toBe(409);
+    expect((await call("/api/identities/mock-coord/password", { method: "POST", body: { new: "short" } })).status).toBe(400);
+    expect((await call("/api/identities/mock-coord/password", { method: "POST", body: { new: "a long enough password" } })).status).toBe(200);
+    expect((await call("/api/identities/worker1/password", { method: "POST", body: { new: "a long enough password" } })).status).toBe(400);
+    expect((await call("/api/identities/mock-coord/revoke", { method: "POST", body: { confirm: "MOCK-COORD" } })).status).toBe(400);
+    expect((await call("/api/identities/mock-coord/revoke", { method: "POST", body: { confirm: "mock-coord" } })).status).toBe(200);
+    expect((await call("/api/identities/master/revoke", { method: "POST", body: { confirm: "master" } })).status).toBe(409);
+    const row = (await call("/api/identities", { csrf: true })).data.identities.find((r: Json) => r.id === "mock-coord");
+    expect(row).toMatchObject({ state: "revoked", has_password: false });
+  });
+
+  test("POST /api/me/password: a wrong current password is a 401 that keeps the session; a change keeps it too", async () => {
+    const wrong = await call("/api/me/password", { method: "POST", body: { old: "not my password", new: "another long password" } });
+    expect(wrong.status).toBe(401);
+    expect((await call("/api/me")).status).toBe(200);
+    expect((await call("/api/me/password", { method: "POST", body: { old: PASSWORD, new: "another long password" } })).status).toBe(200);
+    expect((await call("/api/me")).status).toBe(200);
+    expect((await call("/api/me/password", { method: "POST", body: { old: "another long password", new: PASSWORD } })).status).toBe(200);
   });
 });
 

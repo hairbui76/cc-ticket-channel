@@ -1,0 +1,64 @@
+// The dashboard's Identities tab (dashboard/identities.js): its pure helpers only (R12: no UI copy
+// tests). The page itself is checked in Chromium against the mock server.
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+const root = join(import.meta.dir, "..");
+// A plain browser module without type declarations: loaded like ts/dashboard-leases.test.ts loads leases.js.
+const { actionsFor, identityRows, passwordError }: any = await import(join(root, "dashboard", "identities.js"));
+
+describe("identities.js helpers", () => {
+  test("identityRows: admins, then coordinators, then workers; by ID within a role; the input is not changed", () => {
+    const list = [
+      { id: "worker2", role: "worker" }, { id: "master", role: "coordinator" }, { id: "zed", role: "admin" },
+      { id: "B", role: "worker" }, { id: "owner", role: "admin" }, { id: "alpha", role: "coordinator" },
+    ];
+    const before = list.map(row => row.id);
+    expect(identityRows(list).map((row: any) => row.id)).toEqual(["owner", "zed", "alpha", "master", "B", "worker2"]);
+    expect(list.map(row => row.id)).toEqual(before);
+    expect(identityRows(undefined)).toEqual([]);
+  });
+
+  test("actionsFor: the --coordinator actor is never rotated or revoked", () => {
+    const actions = actionsFor({ id: "master", role: "coordinator", source: "file" }, { defaultCoordinator: "master", liveAdmins: 2 });
+    expect(actions).not.toContain("rotate");
+    expect(actions).not.toContain("revoke");
+    expect(actions).toEqual(["password", "reset"]);
+    // Another coordinator gets all four.
+    expect(actionsFor({ id: "owner-web", role: "coordinator", source: "db", state: "live" }, { defaultCoordinator: "master", liveAdmins: 2 }))
+      .toEqual(["rotate", "password", "reset", "revoke"]);
+  });
+
+  test("actionsFor: the last live admin cannot be revoked; with another live admin it can", () => {
+    expect(actionsFor({ id: "owner", role: "admin" }, { liveAdmins: 1 })).not.toContain("revoke");
+    expect(actionsFor({ id: "owner", role: "admin" }, { liveAdmins: 2 })).toContain("revoke");
+    // An admin has no worker session pin to reset.
+    expect(actionsFor({ id: "owner", role: "admin", state: "live" }, { defaultCoordinator: "master", liveAdmins: 2 }))
+      .toEqual(["rotate", "password", "revoke"]);
+  });
+
+  test("actionsFor: workers never get a password; revoked rows get nothing", () => {
+    const worker = actionsFor({ id: "worker1", role: "worker", source: "file", state: "live" }, { defaultCoordinator: "master", liveAdmins: 1 });
+    expect(worker).not.toContain("password");
+    expect(worker).toEqual(["rotate", "reset", "revoke"]);
+    for (const role of ["admin", "coordinator", "worker"]) {
+      expect(actionsFor({ id: "gone", role, source: "db", state: "revoked" }, { defaultCoordinator: "master", liveAdmins: 3 })).toEqual([]);
+    }
+  });
+
+  test("passwordError: 12 to 256 characters (code points, not trimmed), then the two must match", () => {
+    expect(passwordError("short", "short")).toBe("Use 12 to 256 characters");
+    expect(passwordError("x".repeat(11), "x".repeat(11))).toBe("Use 12 to 256 characters");
+    expect(passwordError("x".repeat(257), "x".repeat(257))).toBe("Use 12 to 256 characters");
+    expect(passwordError("", "")).toBe("Use 12 to 256 characters");
+    expect(passwordError("x".repeat(12), "x".repeat(12))).toBeNull();
+    expect(passwordError("x".repeat(256), "x".repeat(256))).toBeNull();
+    // Code points: 12 emoji are 24 UTF-16 units but 12 characters; 129 emoji are 258 units but fit.
+    expect(passwordError("🔑".repeat(12), "🔑".repeat(12))).toBeNull();
+    expect(passwordError("🔑".repeat(11), "🔑".repeat(11))).toBe("Use 12 to 256 characters");
+    expect(passwordError("🔑".repeat(256), "🔑".repeat(256))).toBeNull();
+    // Spaces count; nothing is trimmed.
+    expect(passwordError("  eleven ch ", "  eleven ch ")).toBeNull();
+    expect(passwordError("correct horse battery", "correct horse batterY")).toBe("The two passwords differ");
+    expect(passwordError("correct horse battery", "correct horse battery ")).toBe("The two passwords differ");
+  });
+});

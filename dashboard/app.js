@@ -17,6 +17,7 @@ import { createHomeUI } from "./home.js"; // g9 home
 import { createTicketsAdminUI, isFinished, needsAck } from "./tickets-admin.js"; // g10 admin
 import { createTiersUI } from "./tiers.js"; // g11 tiers
 import { createQuestionsUI } from "./questions.js"; // g12 questions
+import { createIdentitiesUI, retryText } from "./identities.js"; // identities
 
 import { appGoalRow, goalRow, groupGoals, ticketEta } from "./eta.js";
 
@@ -39,6 +40,8 @@ const REASONS = { failed: "Failed", awaiting_ack: "Awaiting ack", long_running: 
 const state = {
   /** The coordinator identity reported by the broker. */
   me: { actor: null, label: null },
+  /** identities: the signed-in admin's ID (/api/me's admin). */
+  admin: null,
   view: "overview",
   overview: null,
   /** g20 ci: GET /api/ci, the newest run per branch. */
@@ -284,8 +287,8 @@ class ApiError extends Error {
 }
 
 async function api(path, { method = "GET", body } = {}) {
-  const headers = { accept: "application/json" };
-  if (method !== "GET") headers["X-Ticket-Dashboard"] = "1";
+  // Every call sends it: writes need it, and so do the Identities API's reads.
+  const headers = { accept: "application/json", "X-Ticket-Dashboard": "1" };
   if (body !== undefined) headers["content-type"] = "application/json";
   let response;
   try {
@@ -297,7 +300,8 @@ async function api(path, { method = "GET", body } = {}) {
   }
   let data = null;
   try { data = await response.json(); } catch { /* not JSON */ }
-  if (response.status === 401 && path !== "/api/session") {
+  // A wrong current password on /api/me/password is a form error, not a sign-out (identities).
+  if (response.status === 401 && path !== "/api/session" && path !== "/api/me/password") {
     showSignin();
     throw new ApiError(401, "Signed out");
   }
@@ -334,6 +338,10 @@ const tiersUI = createTiersUI({ h, $, api, toast, fail, name, state,
 // g12 questions: ask_master questions (detail section and answer form, list chip, Overview row, event text) live in questions.js.
 const questionsUI = createQuestionsUI({ h, api, toast, name, timeElement,
   reloadDetail: id => loadDetail(id), rerender: ticket => questionsUI.refreshSection(ticket) });
+// identities: the Identities tab, its dialogs and the account's "Change password" live in identities.js.
+const identitiesUI = createIdentitiesUI(api, h, { $, toast, confirmDialog, fail, relative, absolute,
+  me: () => ({ admin: state.admin, coordinator: state.me.actor }), resetSession: actor => resetSession(actor),
+  visible: () => state.view === "identities" && !$("app").hidden });
 // g9 home: the Overview token usage card, home links and theme-color live in home.js.
 const homeUI = createHomeUI({ h, svg, $, api, hideTooltip, visible: () => state.view === "overview" && !$("app").hidden });
 
@@ -345,39 +353,42 @@ function showSignin() {
   accountsRefreshScheduler.setHidden(true);
   leaveNotificationSettings();
   closeStream();
+  identitiesUI.reset(); // identities: close its dialogs, drop the list
+  state.admin = null;
   $("app").hidden = true;
-  document.querySelector("#signin-form p.muted").replaceChildren(
-    "Sign in with an admin token (from ", h("code", { text: "add-admin" }), ").",
-    " It is sent once and never stored in the browser.");
   $("signin").hidden = false;
-  $("signin-token").focus();
+  ($("signin-id").value ? $("signin-password") : $("signin-id")).focus();
 }
 
 $("signin-form").addEventListener("submit", async event => {
   event.preventDefault();
-  const input = $("signin-token");
-  const token = input.value.trim();
+  const idInput = $("signin-id");
+  const input = $("signin-password");
+  const id = idInput.value.trim();
+  const password = input.value;
   const error = $("signin-error");
-  if (!token) {
-    error.textContent = "Paste an admin token.";
-    input.focus();
+  if (!id || !password) {
+    error.textContent = "Enter your ID and password.";
+    (id ? input : idInput).focus();
     return;
   }
   error.textContent = "";
   const button = event.submitter ?? event.target.querySelector("button");
   button.disabled = true;
   try {
-    await api("/api/session", { method: "POST", body: { token } });
+    await api("/api/session", { method: "POST", body: { id, password } });
     input.value = "";
     await startApp(await api("/api/me"));
   } catch (caught) {
-    error.textContent = caught.status === 401 ? "That token was not accepted. Only an admin token can sign in."
-      : caught.status === 429 ? "Too many attempts. Wait a minute and try again." : caught.message;
+    error.textContent = caught.status === 401 ? "ID or password not accepted"
+      : caught.status === 429 ? retryText(caught.data?.retry_after) : caught.message;
     input.select();
   } finally {
     button.disabled = false;
   }
 });
+
+$("change-password").addEventListener("click", () => { setMobileDrawer("close"); identitiesUI.changePassword(); }); // identities
 
 $("signout").addEventListener("click", async () => {
   try { await api("/api/session", { method: "DELETE" }); } catch { /* signed out anyway */ }
@@ -386,6 +397,8 @@ $("signout").addEventListener("click", async () => {
 
 async function startApp(me) {
   setCoordinator(me);
+  state.admin = typeof me?.admin === "string" ? me.admin : null; // identities
+  $("identities-tab").hidden = !state.admin;
   $("actor").textContent = name(me.actor);
   $("actor-chip").title = `Signed in as ${name(me.actor)}`;
   $("signin").hidden = true;
@@ -472,6 +485,7 @@ function onEvent(event) {
   }
   leasesUI.onEvent(event); // g8 leases
   tiersUI.onEvent(event); // g11 tiers
+  identitiesUI.onEvent(event); // identities
 }
 
 function onMessage(message) {
@@ -595,6 +609,7 @@ async function refreshAll() {
   if (state.tickets.selected) tasks.push(loadDetail(state.tickets.selected));
   if (state.view === "history") tasks.push(loadHistory(true));
   if (state.view === "usage") tasks.push(loadTokens());
+  if (state.view === "identities") tasks.push(identitiesUI.load()); // identities
   if (state.view === "settings" && !$("settings-prices").hidden) tasks.push(loadTokenPrices());
   else if (state.view === "settings" && !$("settings-tiers").hidden) tiersUI.showSettings(); // g11 tiers
   else if (state.view === "settings") {
@@ -658,6 +673,7 @@ function route() {
     loadNotifications();
     if ($("notification-log").open) loadNotificationLog();
   } else if (state.view === "leases") { leasesUI.show(); // g8 leases
+  } else if (state.view === "identities") { identitiesUI.show(); // identities
   } else if (state.view === "workers") {
     loadModelConfigs();
     loadRecent().then(renderWorkers).catch(fail);
@@ -681,6 +697,7 @@ function renderCurrent() {
   else if (state.view === "chat") renderChat();
   else if (state.view === "history") renderHistory();
   else if (state.view === "leases") leasesUI.render(); // g8 leases
+  else if (state.view === "identities") identitiesUI.render(); // identities: relative times
 }
 
 // ------------------------------------------------------------------ overview
@@ -3049,14 +3066,14 @@ function syncMobileNavigation() {
     if (!mobileBar.hidden) return;
     $("mobile-actions").append($("new-ticket"), $("refresh"));
     $("drawer-navigation").append(tabs);
-    $("drawer-settings").append(theme, $("actor-chip"), status, $("signout"));
+    $("drawer-settings").append(theme, $("actor-chip"), status, $("change-password"), $("signout")); // identities: change-password
     mobileBar.hidden = drawer.hidden = false;
     desktopBar.hidden = true;
     syncMobileStatus();
   } else if (!mobileBar.hidden) {
     const restoreTab = drawer.contains(document.activeElement);
     setMobileDrawer("desktop");
-    desktopActions.append($("refresh"), $("actor-chip"), $("signout"), $("new-ticket"), theme);
+    desktopActions.append($("refresh"), $("actor-chip"), $("change-password"), $("signout"), $("new-ticket"), theme); // identities: change-password
     desktopBar.after(tabs);
     tabs.append(status);
     mobileBar.hidden = drawer.hidden = true;

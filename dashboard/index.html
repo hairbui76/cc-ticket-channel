@@ -18,19 +18,22 @@
   <link rel="stylesheet" href="tiers.css"><!-- g11 tiers -->
   <link rel="stylesheet" href="questions.css"><!-- g12 questions -->
   <link rel="stylesheet" href="eta.css">
+  <link rel="stylesheet" href="identities.css"><!-- identities -->
   <script src="theme.js"></script>
   <script type="module" src="app.js"></script>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
 
-  <!-- Sign-in: only an admin identity's token (add-admin) is accepted. -->
+  <!-- Sign-in: an admin's ID and password (set-password, or the Identities tab). -->
   <main id="signin" class="signin" hidden>
-    <form id="signin-form" class="signin-card" novalidate>
+    <form id="signin-form" class="signin-card" method="post" novalidate>
       <h1>Ticket broker</h1>
-      <p class="muted">Sign in with an admin token (from <code>add-admin</code>). It is sent once and never stored in the browser.</p>
-      <label for="signin-token">Admin token</label>
-      <input id="signin-token" name="token" type="password" autocomplete="current-password" spellcheck="false" required>
+      <p class="muted">Sign in with your admin ID and password.</p>
+      <label for="signin-id">ID</label>
+      <input id="signin-id" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required>
+      <label for="signin-password">Password</label>
+      <input id="signin-password" name="password" type="password" autocomplete="current-password" spellcheck="false" maxlength="256" required>
       <p id="signin-error" class="form-error" role="alert"></p>
       <button class="button primary" type="submit">Sign in</button>
     </form>
@@ -56,6 +59,11 @@
           <span class="label-wide">Refresh</span>
         </button>
         <span id="actor-chip" class="actor-chip" title="Signed-in actor">Signed in as <strong id="actor">A</strong></span>
+        <!-- identities: the account's own password -->
+        <button id="change-password" class="button ghost" type="button" aria-label="Change password" title="Change password">
+          <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><circle cx="5" cy="10.5" r="3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="m7.2 8.3 6.3-6.3M11.5 4l1.8 1.8M9.8 5.7l1.4 1.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          <span class="label-wide">Change password</span>
+        </button>
         <button id="signout" class="button ghost" type="button">Sign out</button>
         <button id="new-ticket" class="button primary" type="button" aria-label="New ticket"><span class="new-ticket-label">New ticket</span><svg class="mobile-only" aria-hidden="true" viewBox="0 0 20 20" width="20" height="20"><path d="M10 4v12M4 10h12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
         <div class="theme-control">
@@ -88,6 +96,7 @@
       <a href="#history" data-tab="history">History</a>
       <a href="#usage" data-tab="usage">Usage</a>
       <a href="#settings" data-tab="settings">Settings</a>
+      <a id="identities-tab" href="#identities" data-tab="identities" hidden>Identities</a><!-- identities: admins only -->
       <div class="tabs-status">
         <span id="live" class="live" role="status" aria-live="polite"><span class="dot" aria-hidden="true"></span><span id="live-text">Connecting</span></span>
         <span id="updated" class="muted" hidden>Updated <time id="updated-time"></time></span>
@@ -243,6 +252,12 @@
       <section id="view-leases" class="view" aria-labelledby="h-leases" hidden>
         <h2 id="h-leases" class="sr-only">Leases</h2>
         <div id="leases-root"></div>
+      </section>
+
+      <!-- identities: the Identities view (admins), rendered by identities.js -->
+      <section id="view-identities" class="view" aria-labelledby="h-identities" hidden>
+        <h2 id="h-identities" class="sr-only">Identities</h2>
+        <div id="identities-root"></div>
       </section>
 
       <section id="view-history" class="view" aria-labelledby="h-history" hidden>
@@ -578,6 +593,83 @@
       <div class="dialog-actions">
         <button class="button ghost" type="button" id="cancel-close">Keep ticket</button>
         <button class="button danger" type="submit" id="cancel-submit">Cancel ticket</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- identities: create, token (shown once), set or change a password, revoke (identities.js) -->
+  <dialog id="identity-create-dialog" aria-labelledby="identity-create-title">
+    <form id="identity-create-form" method="dialog" novalidate>
+      <h2 id="identity-create-title">New identity</h2>
+      <label for="identity-id">ID</label>
+      <input id="identity-id" name="id" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="identity-id-help">
+      <p id="identity-id-help" class="muted small">Letters, digits, dot, dash or underscore; it cannot be changed later.</p>
+      <label for="identity-role">Role</label>
+      <select id="identity-role" name="role">
+        <option value="worker">Worker</option><option value="coordinator">Coordinator</option><option value="admin">Admin</option>
+      </select>
+      <label for="identity-label">Label <span class="muted small">(optional)</span></label>
+      <input id="identity-label" name="label" maxlength="40" autocomplete="off">
+      <fieldset id="identity-create-password" class="identity-fieldset">
+        <legend>Password <span class="muted small">(optional)</span></legend>
+        <p class="muted small">An admin needs one to sign in here; a coordinator to connect through OAuth. 12 to 256 characters.</p>
+        <label for="identity-new-password">Password</label>
+        <input id="identity-new-password" type="password" autocomplete="new-password" spellcheck="false" maxlength="256">
+        <label for="identity-new-password-again">Repeat password</label>
+        <input id="identity-new-password-again" type="password" autocomplete="new-password" spellcheck="false" maxlength="256">
+      </fieldset>
+      <p id="identity-create-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button class="button ghost" type="button" id="identity-create-cancel">Cancel</button>
+        <button class="button primary" type="submit" id="identity-create-submit">Create</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="identity-token-dialog" aria-labelledby="identity-token-title" aria-describedby="identity-token-warning">
+    <div class="identity-token-body">
+      <h2 id="identity-token-title">Token</h2>
+      <p id="identity-token-warning" class="identity-token-warning" role="note">Shown once — store it now. It cannot be shown again; rotate the token if it is lost.</p>
+      <code id="identity-token-value" class="mono identity-token" aria-label="Token"></code>
+      <div class="dialog-actions">
+        <button class="button" type="button" id="identity-token-copy">Copy</button>
+        <button class="button primary" type="button" id="identity-token-done">Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="identity-password-dialog" aria-labelledby="identity-password-title" aria-describedby="identity-password-note">
+    <form id="identity-password-form" method="dialog" novalidate>
+      <h2 id="identity-password-title">Change your password</h2>
+      <input id="identity-password-user" name="username" type="text" autocomplete="username" readonly hidden>
+      <div id="identity-password-old-field" class="identity-field">
+        <label for="identity-password-old">Current password</label>
+        <input id="identity-password-old" name="current-password" type="password" autocomplete="current-password" spellcheck="false" maxlength="256">
+      </div>
+      <label for="identity-password-new">New password</label>
+      <input id="identity-password-new" name="new-password" type="password" autocomplete="new-password" spellcheck="false" maxlength="256" aria-describedby="identity-password-help">
+      <p id="identity-password-help" class="muted small">12 to 256 characters.</p>
+      <label for="identity-password-again">Repeat new password</label>
+      <input id="identity-password-again" type="password" autocomplete="new-password" spellcheck="false" maxlength="256">
+      <p id="identity-password-note" class="muted small"></p>
+      <p id="identity-password-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button class="button ghost" type="button" id="identity-password-cancel">Cancel</button>
+        <button class="button primary" type="submit" id="identity-password-submit">Change password</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="identity-revoke-dialog" aria-labelledby="identity-revoke-title" aria-describedby="identity-revoke-text">
+    <form id="identity-revoke-form" method="dialog" novalidate>
+      <h2 id="identity-revoke-title">Revoke identity</h2>
+      <p id="identity-revoke-text"></p>
+      <label id="identity-revoke-label" for="identity-revoke-confirm">Type the ID to confirm</label>
+      <input id="identity-revoke-confirm" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64">
+      <p id="identity-revoke-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button class="button ghost" type="button" id="identity-revoke-cancel">Cancel</button>
+        <button class="button danger" type="submit" id="identity-revoke-submit" disabled>Revoke</button>
       </div>
     </form>
   </dialog>
