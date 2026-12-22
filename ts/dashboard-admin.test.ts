@@ -1,13 +1,14 @@
 // The dashboard signed in by an admin, acting as admin (Task 7 of the multi-coordinator plan): only
-// an admin identity's token signs in; the session is bound to that admin's current key (rotate or
-// revoke ends it and its open streams); the dashboard's writes act as the admin, so they reach
-// every owner's ticket (a revoked coordinator's, an app's) and the admin's force passes any lease.
+// an admin identity signs in, with its ID and password; the session is bound to that admin's
+// password marker (a password change or a revoke ends it and its open streams, a token rotation
+// does not); the dashboard's writes act as the admin, so they reach every owner's ticket (a revoked
+// coordinator's, an app's) and the admin's force passes any lease.
 // Real broker subprocess on a throwaway database (TEST_DATABASE_URL).
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { digest, provision } from "./auth";
+import { digest, passwordMarker, provision } from "./auth";
 import { connect, type Sql } from "./db";
 import { brokerEnv, createTestDatabase, dropTestDatabase, root, startBroker, waitFor } from "./testing";
 
@@ -19,19 +20,23 @@ let sql: Sql;
 let broker: Awaited<ReturnType<typeof startBroker>> | undefined;
 let base = "";
 let adminToken = "";
+const ADMIN_PW = "admin one password";
 let cookie = "";
 const tokens: Record<string, string> = {};
 const sessions: Record<string, string> = {};
 
 const fileToken = (actor: string) => readFileSync(join(keys, `${actor}.token`), "utf8").trim();
 function cli(...args: string[]): string {
+  // A password is read from stdin (--stdin): the argument after "--stdin=" (not passed on).
+  const stdin = args.find(arg => arg.startsWith("--stdin="))?.slice("--stdin=".length);
+  args = args.map(arg => arg.startsWith("--stdin=") ? "--stdin" : arg);
   const result = Bun.spawnSync(["bun", "ts/broker.ts", ...args, "--keys", keys, "--database-url-file", urlFile],
-    { cwd: root, env: brokerEnv(), stdout: "pipe", stderr: "pipe" });
+    { cwd: root, env: brokerEnv(), stdin: stdin === undefined ? "ignore" : Buffer.from(stdin + "\n"), stdout: "pipe", stderr: "pipe" });
   if (result.exitCode !== 0) throw new Error(`${args.join(" ")} failed: ${result.stderr.toString()}`);
   return result.stdout.toString().trim();
 }
 
-const signIn = (token: string) => fetch(base + "/api/session", { method: "POST", body: JSON.stringify({ token }),
+const signIn = (body: unknown) => fetch(base + "/api/session", { method: "POST", body: JSON.stringify(body),
   headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
 const cookieOf = (response: Response) => response.headers.get("set-cookie")!.split(";")[0];
 const dashboardGet = (path: string, as = cookie) => fetch(base + path, { headers: { cookie: as } });
@@ -73,7 +78,7 @@ beforeAll(async () => {
   sql = connect(url, 2);
   writeFileSync(urlFile, url + "\n", { mode: 0o600 });
   // add-admin migrates the database; the broker loads the admin when it starts.
-  adminToken = cli("add-admin", "admin1");
+  adminToken = cli("add-admin", "admin1", "--password", "--stdin=" + ADMIN_PW);
   broker = await startBroker(keys, url, dir);
   base = broker.base;
   for (const id of ["c2", "c3", "c4"]) tokens[id] = cli("add-coordinator", id);
@@ -88,12 +93,15 @@ afterAll(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("only an admin token signs in; the master, a coordinator's and a worker's tokens are refused", async () => {
-  for (const token of [fileToken("A"), tokens.c2, fileToken("B")]) {
-    const refused = await signIn(token);
-    expect([refused.status, (await refused.json()).error]).toEqual([401, "That token was not accepted"]);
+test("only an admin's ID and password sign in; the master, a coordinator, a worker and every token are refused", async () => {
+  for (const id of ["A", "c2", "B", "nobody"]) {
+    const refused = await signIn({ id, password: ADMIN_PW });
+    expect([refused.status, (await refused.json()).error]).toEqual([401, "ID or password not accepted"]);
   }
-  const response = await signIn(adminToken);
+  for (const token of [fileToken("A"), tokens.c2, fileToken("B"), adminToken]) {
+    expect((await signIn({ token })).status).toBe(400);
+  }
+  const response = await signIn({ id: "admin1", password: ADMIN_PW });
   expect(response.status).toBe(200);
   // The Coordinator card still means the default coordinator; admin names who signed in.
   expect(await response.json()).toEqual({ actor: "A", label: "A", admin: "admin1" });
@@ -102,7 +110,8 @@ test("only an admin token signs in; the master, a coordinator's and a worker's t
   // The public info names the coordinator only.
   expect(await (await fetch(base + "/api/info")).json()).toMatchObject({ coordinator: { actor: "A", label: "A" } });
   const [row] = await sql`SELECT actor, role, key_digest FROM dashboard_sessions WHERE session_digest=${digest(cookie.split("=")[1])}`;
-  expect(row).toEqual({ actor: "admin1", role: "admin", key_digest: digest(adminToken) });
+  const [admin] = await sql`SELECT password_changed_at FROM identities WHERE id='admin1'`;
+  expect(row).toEqual({ actor: "admin1", role: "admin", key_digest: passwordMarker("admin1", admin.password_changed_at) });
 });
 
 test("admin acts on any owner's ticket, including a revoked coordinator's", async () => {
@@ -218,11 +227,16 @@ test("a worker revoked mid-ticket: Reset refuses it; after rotate, Reset fails i
   cli("revoke", "C");
 });
 
-test("a session row is live only while bound to its admin's current key", async () => {
+test("a session row is live only while bound to its admin's current password marker", async () => {
   const stale = "s".repeat(43);
   await sql`INSERT INTO dashboard_sessions(session_digest, key_digest, expires_at, actor, role)
     VALUES (${digest(stale)}, ${digest("an old admin token")}, now() + interval '1 hour', 'admin1', 'admin')`;
   expect((await dashboardGet("/api/overview", `tc_session=${stale}`)).status).toBe(401);
+  // Its admin key is no password marker either.
+  const keyBound = "t".repeat(43);
+  await sql`INSERT INTO dashboard_sessions(session_digest, key_digest, expires_at, actor, role)
+    VALUES (${digest(keyBound)}, ${digest(adminToken)}, now() + interval '1 hour', 'admin1', 'admin')`;
+  expect((await dashboardGet("/api/overview", `tc_session=${keyBound}`)).status).toBe(401);
   // A coordinator's session (sign-in for coordinators arrives in wave 2) is not live either.
   const coordinator = "k".repeat(43);
   await sql`INSERT INTO dashboard_sessions(session_digest, key_digest, expires_at, actor, role)
@@ -231,16 +245,23 @@ test("a session row is live only while bound to its admin's current key", async 
   expect((await dashboardGet("/api/overview")).status).toBe(200);
 });
 
-test("a revoked or rotated admin loses its dashboard session and its open streams", async () => {
+test("a rotated admin keeps its password session; a password change or a revoke ends it and its open streams", async () => {
   cli("add-admin", "admin2");
-  const oldCookie = cookie;
-  const stream = await openStream(oldCookie);
-  const fresh = cli("rotate", "admin1");
-  expect((await dashboardGet("/api/overview", oldCookie)).status).toBe(401);
-  // The reload's disconnect hook ends the open stream at once (its next ping is 25 s away).
-  await waitFor(() => stream.ended(), "the rotated admin's stream to end");
-  expect((await signIn(adminToken)).status).toBe(401);
-  const again = await signIn(fresh);
+  const stream = await openStream(cookie);
+  adminToken = cli("rotate", "admin1");
+  // The rotation is loaded once a later change is (the reloads run in order).
+  const later = cli("add-coordinator", "c5");
+  await waitFor(async () => (await fetch(base + "/v1/me", { headers: { authorization: "Bearer " + later } })).status === 200,
+    "the broker to load c5");
+  expect((await dashboardGet("/api/overview")).status).toBe(200);
+  expect(stream.ended()).toBe(false);
+  // A password set from the CLI (another process): the session ends, and its open stream at once
+  // (the reload's password hook; its next ping is 25 s away).
+  cli("set-password", "admin1", "--stdin=admin one password 2");
+  await waitFor(async () => (await dashboardGet("/api/overview")).status === 401, "the old password's session to end");
+  await waitFor(() => stream.ended(), "the old password's stream to end");
+  expect((await signIn({ id: "admin1", password: ADMIN_PW })).status).toBe(401);
+  const again = await signIn({ id: "admin1", password: "admin one password 2" });
   expect(again.status).toBe(200);
   cookie = cookieOf(again);
   expect((await dashboardGet("/api/overview")).status).toBe(200);
@@ -249,5 +270,5 @@ test("a revoked or rotated admin loses its dashboard session and its open stream
   cli("revoke", "admin1");
   expect((await dashboardGet("/api/overview")).status).toBe(401);
   await waitFor(() => second.ended(), "the revoked admin's stream to end");
-  expect((await signIn(fresh)).status).toBe(401);
+  expect((await signIn({ id: "admin1", password: "admin one password 2" })).status).toBe(401);
 });

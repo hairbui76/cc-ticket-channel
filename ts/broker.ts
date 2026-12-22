@@ -10,7 +10,8 @@ import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
 import { CLI_ACTOR, IdentityReloader, backfillOwner, describeIdentities, issueIdentity, loadIdentities, revokeIdentity, rotateIdentity } from "./identities";
 import { handleMcp } from "./mcp";
 import { migrateSqlite } from "./migrate-sqlite";
-import { setPassword, validatePassword } from "./passwords";
+import { setPassword, validatePassword, warmDummyHash } from "./passwords";
+import { PasswordLimiter } from "./password-limiter";
 import { readUsage, USAGE_MAX_BYTES } from "./usage";
 import { MODEL_CONFIG_MAX_BYTES, readModelConfig } from "./model-config";
 import { readTokens, TOKENS_MAX_BYTES } from "./tokens";
@@ -102,6 +103,8 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   await backfillOwner(sql, auth.defaultCoordinator);
   const identities = await loadIdentities(sql);
   auth.applyIdentities(identities.rows, identities.revoked);
+  // The dummy argon2 hash of the refusals: built now, so the first unknown-ID refusal costs what later ones do.
+  await warmDummyHash();
   auth.defaultCoordinatorLabel = remote.coordinatorLabel;
   // TICKET_USAGE_REFRESH_WAIT_MS shortens the refresh wait, for tests only (100..5000).
   const refreshWait = Number(process.env.TICKET_USAGE_REFRESH_WAIT_MS);
@@ -124,10 +127,16 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   // one at a time. A row that clashes with a file actor or key is left out (logged), never the
   // whole reload: a revocation always takes effect. A failed read is retried with backoff until it
   // succeeds (IdentityReloader), and a full reload also runs every minute (a lost NOTIFY).
+  // A password set, changed or reset in any process (the CLI's set-password too) reaches this broker
+  // as a reload whose markers changed: that ID's failure limit is cleared (and, once the dashboard
+  // exists, the streams of the sessions it ended close).
+  const passwordLimiter = new PasswordLimiter();
+  let passwordsChanged = (actors: readonly string[]) => { for (const actor of actors) passwordLimiter.clear(actor); };
   const reloader = new IdentityReloader(() => loadIdentities(sql), ({ rows, revoked }) => {
-    const { dropped, skipped } = auth.applyIdentities(rows, revoked, { skipClashes: true });
+    const { dropped, skipped, passwords } = auth.applyIdentities(rows, revoked, { skipClashes: true });
     if (skipped.length) console.error(`identities: left out (clash with a file, ci, app or OAuth-config actor or key; revoke them): ${skipped.join(", ")}`);
     broker.disconnectActors(dropped);
+    passwordsChanged(passwords);
   });
   const reloadIdentities = () => reloader.request();
   reloader.start();
@@ -161,8 +170,9 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     settings: () => telegram.settings(), deliver: notice => telegram.sendNotice(notice),
     lastSent: await telegram.recentKeys(Date.now() - 7 * 24 * 3600e3), ...scaled });
   await notifier.start();
-  const dashboard = new Dashboard(broker, limiter, remote.publicUrl?.startsWith("https:") ?? false, undefined,
-    { coordinatorLabel: remote.coordinatorLabel, telegram, gate });
+  const dashboard = new Dashboard(broker, passwordLimiter, remote.publicUrl?.startsWith("https:") ?? false, undefined,
+    { coordinatorLabel: remote.coordinatorLabel, telegram, gate, reloadIdentities });
+  passwordsChanged = actors => dashboard.passwordsChanged(actors);
   const trusted = remote.trustedProxies ?? new Set<string>();
   const allowedOrigins = new Set([...(oauth ? [oauth.issuer] : []), ...remote.allowOrigins]);
   const dispatch = (identity: Identity, op: string, args: unknown) => broker.dispatch(identity, op, args);

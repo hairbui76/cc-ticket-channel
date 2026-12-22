@@ -6,11 +6,12 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Auth, SignInLimiter, digest, provision } from "./auth";
+import { Auth, provision } from "./auth";
+import { PasswordLimiter } from "./password-limiter";
 import { Broker, type SessionKind, type Watcher } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, migrate, migrations, type Sql } from "./db";
-import { createTestDatabase, dropTestDatabase } from "./testing";
+import { createTestDatabase, dropTestDatabase, signInDashboard } from "./testing";
 import { parseModelConfigReport } from "./model-config";
 import { DEFAULT_TIERS } from "./model-tiers";
 import { type Notice, Notifier, normalizeNotifySettings } from "./notify";
@@ -93,19 +94,14 @@ async function api(method: string, path: string, body?: unknown) {
 beforeAll(async () => {
   provision(keys, ["B", "C", "G", "H", "D", "E", "F"], false);
   auth = new Auth(keys);
-  // An admin identity (set_worker_model is admin only), as serve loads it from the identities table.
-  // The dashboard signs in with its token too.
-  const token = "g12-admin-".repeat(4);
-  auth.applyIdentities([{ id: ADMIN, role: "admin", label: null, key_digest: digest(token), revoked_at: null }], new Set());
   dbUrl = await createTestDatabase("g12tiers");
   sql = connect(dbUrl, 10);
   await migrate(sql);
   broker = new Broker(sql, auth);
-  dashboard = new Dashboard(broker, new SignInLimiter(), false);
-  const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token }),
-    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
-  const response = (await dashboard.handle(request, new URL(request.url), fakeServer))!;
-  cookie = response.headers.get("set-cookie")!.split(";")[0];
+  dashboard = new Dashboard(broker, new PasswordLimiter(), false);
+  // An admin identity (set_worker_model is admin only), as serve loads it from the identities table.
+  // The dashboard signs in as it with its ID and password.
+  cookie = await signInDashboard(dashboard, auth, sql, fakeServer, "g12-admin-".repeat(4), ADMIN);
   await connectWorker("B", "claude", "claude-worker");
   await connectWorker("C", "codex", "codex-worker");
   await connectWorker("G", "gemini", "gemini-worker");

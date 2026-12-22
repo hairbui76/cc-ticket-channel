@@ -6,7 +6,8 @@ import { SQL } from "bun";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Auth, SignInLimiter, provision } from "./auth";
+import { Auth, provision } from "./auth";
+import { PasswordLimiter } from "./password-limiter";
 import { CodeEngine, LIMITS } from "./code-mode";
 import { Broker, RefreshLimited, type Watcher, capabilitiesHeader } from "./core";
 import { Dashboard } from "./dashboard";
@@ -24,16 +25,16 @@ const keys = join(dir, "keys");
 let dbUrl = "";
 let sql: Sql;
 let auth: Auth;
-/** The dashboard signs in with an admin token (an admin identity, as serve loads it). */
-let adminToken = "";
+/** The dashboard signs in as an admin with its ID and password (an admin identity, as serve loads it). */
+let adminSignIn: { id: string; password: string };
 
 beforeAll(async () => {
   provision(keys, ["B", "C", "D", "E", "F"], false);
   auth = new Auth(keys);
-  adminToken = addAdmin(auth);
   dbUrl = await createTestDatabase("inproc");
   sql = connect(dbUrl, 10);
   await migrate(sql);
+  adminSignIn = await addAdmin(auth, sql);
 });
 afterAll(async () => {
   await sql?.close();
@@ -63,7 +64,7 @@ async function until<T>(fn: () => Promise<T | undefined | null | false> | T | un
 }
 
 async function signIn(dashboard: Dashboard) {
-  const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token: adminToken }),
+  const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify(adminSignIn),
     headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
   const response = (await dashboard.handle(request, new URL(request.url), fakeServer))!;
   expect(response.status).toBe(200);
@@ -97,7 +98,7 @@ async function drain(reader: ReadableStreamDefaultReader<Uint8Array>, ms = 3000)
 describe("SSE stream lifetime", () => {
   test("closes on the next ping once the session expires", async () => {
     const broker = new Broker(sql, auth);
-    const dashboard = new Dashboard(broker, new SignInLimiter(), false, undefined, { pingMs: 50 });
+    const dashboard = new Dashboard(broker, new PasswordLimiter(), false, undefined, { pingMs: 50 });
     const cookie = await signIn(dashboard);
     const reader = await openStream(dashboard, cookie);
     try {
@@ -117,7 +118,7 @@ describe("SSE stream lifetime", () => {
 
   test("drops a consumer that leaves too much unread", async () => {
     const broker = new Broker(sql, auth);
-    const dashboard = new Dashboard(broker, new SignInLimiter(), false, undefined, { backlog: 8 });
+    const dashboard = new Dashboard(broker, new PasswordLimiter(), false, undefined, { backlog: 8 });
     const cookie = await signIn(dashboard);
     const reader = await openStream(dashboard, cookie);
     for (let i = 0; i < 20; i++) (broker as any).stream("event", { id: i, payload: "x".repeat(100) });

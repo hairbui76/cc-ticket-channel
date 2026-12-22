@@ -6,11 +6,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SignInLimiter } from "./auth";
+import { PasswordLimiter } from "./password-limiter";
 import { Dashboard } from "./dashboard";
 import { connect, migrations, type Sql } from "./db";
 import { MODEL_CONFIG_MAX_BYTES } from "./model-config";
-import { createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN, TEST_ADMIN_TOKEN, waitFor } from "./testing";
+import { createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN, TEST_ADMIN_TOKEN, waitFor, TEST_ADMIN_SIGN_IN } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-core-"));
 const keys = join(dir, "keys");
@@ -54,9 +54,9 @@ beforeEach(async () => {
 
 // ---------- helpers ----------
 
-async function signIn(token = TEST_ADMIN_TOKEN) {
+async function signIn() {
   const r = await fetch(base + "/api/session", { method: "POST",
-    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token }) });
+    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
   expect(r.status).toBe(200);
   return r.headers.get("set-cookie")!.split(";")[0];
 }
@@ -657,18 +657,24 @@ describe("usage reports", () => {
 });
 
 describe("dashboard API", () => {
-  test("sign-in accepts only an admin token; cookie, CSRF, me and sign-out", async () => {
-    for (const token of [tokens.B, tokens.A]) {
+  test("sign-in accepts only an admin's ID and password; cookie, CSRF, me and sign-out", async () => {
+    for (const body of [{ id: "B", password: "worker password" }, { id: "A", password: "coordinator password" }]) {
+      const refused = await fetch(base + "/api/session", { method: "POST",
+        headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify(body) });
+      expect(refused.status).toBe(401);
+      expect(await refused.json()).toEqual({ error: "ID or password not accepted" });
+    }
+    // Tokens no longer sign in, the admin's included.
+    for (const token of [tokens.A, TEST_ADMIN_TOKEN]) {
       const refused = await fetch(base + "/api/session", { method: "POST",
         headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token }) });
-      expect(refused.status).toBe(401);
-      expect(await refused.json()).toEqual({ error: "That token was not accepted" });
+      expect([refused.status, await refused.json()]).toEqual([400, { error: "Sign in with your ID and password" }]);
     }
     const noCsrf = await fetch(base + "/api/session", { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
+      body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
     expect(noCsrf.status).toBe(403);
     const ok = await fetch(base + "/api/session", { method: "POST",
-      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
     expect(await ok.json()).toEqual({ actor: "A", label: "A", admin: TEST_ADMIN });
     const setCookie = ok.headers.get("set-cookie")!;
     expect(setCookie).toMatch(/^tc_session=[A-Za-z0-9_-]{43}; HttpOnly; SameSite=Strict; Path=\//);
@@ -706,7 +712,7 @@ describe("dashboard API", () => {
     expect(ended).toBe(true);
   });
 
-  test("a session is bound to its admin's current key, not to any loaded key", async () => {
+  test("a session is bound to its admin's current password marker, not to any loaded key", async () => {
     const own = await signIn();
     const sessionDigest = createHash("sha256").update(own.split("=")[1]).digest("hex");
     const workerKey = createHash("sha256").update(tokens.B).digest("hex");
@@ -743,7 +749,7 @@ describe("dashboard API", () => {
     const secure = await startBroker(keys, dbUrl, dir, ["--public-url", "https://tickets.example.test"]);
     try {
       const r = await fetch(secure.base + "/api/session", { method: "POST",
-        headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
+        headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
       expect(r.status).toBe(200);
       expect(r.headers.get("set-cookie")).toMatch(/^tc_session=[A-Za-z0-9_-]{43}; HttpOnly; SameSite=Strict; Path=\/; Max-Age=\d+; Secure$/);
     } finally { await secure.stop(); }
@@ -895,7 +901,7 @@ describe("static dashboard", () => {
     writeFileSync(join(site, "dev", "mock-server.mjs"), "x");
     writeFileSync(join(dir, "secret.txt"), "secret");
     symlinkSync(join(dir, "secret.txt"), join(site, "link.txt"));
-    const dashboard = new Dashboard(null as any, new SignInLimiter(), false, site);
+    const dashboard = new Dashboard(null as any, new PasswordLimiter(), false, site);
     const get = (path: string) => dashboard.handle(new Request("http://x" + path), new URL("http://x" + path), null as any);
     const index = (await get("/dashboard/"))!;
     expect(index.status).toBe(200);
@@ -911,7 +917,7 @@ describe("static dashboard", () => {
       const response = await get(bad);
       expect(response?.status ?? 404).toBe(404);
     }
-    const none = new Dashboard(null as any, new SignInLimiter(), false, join(dir, "no-such-folder"));
+    const none = new Dashboard(null as any, new PasswordLimiter(), false, join(dir, "no-such-folder"));
     expect((await none.handle(new Request("http://x/dashboard/"), new URL("http://x/dashboard/"), null as any))!.status).toBe(404);
   });
 });
@@ -1747,7 +1753,7 @@ test("body limits accept fully escaped long results and chat on MCP, /v1 and the
   expect(await chat.json()).toMatchObject({ message: { body: long } });
   const oversizedDefault = await fetch(base + "/api/session", { method: "POST",
     headers: { "x-ticket-dashboard": "1", "content-type": "application/json" },
-    body: JSON.stringify({ token: TEST_ADMIN_TOKEN, padding: " ".repeat(129 * 1024) }) });
+    body: JSON.stringify({ ...TEST_ADMIN_SIGN_IN, padding: " ".repeat(129 * 1024) }) });
   expect(oversizedDefault.status).toBe(413);
   const chunked = (body: string) => new ReadableStream<Uint8Array>({
     start(controller) {
@@ -1761,8 +1767,8 @@ test("body limits accept fully escaped long results and chat on MCP, /v1 and the
   const chunkedSignIn = (payload: unknown) => fetch(base + "/api/session", {
     method: "POST", headers: opaqueHeaders, body: chunked(JSON.stringify(payload)),
   });
-  expect((await chunkedSignIn({ token: TEST_ADMIN_TOKEN })).status).toBe(200);
-  expect((await chunkedSignIn({ token: TEST_ADMIN_TOKEN, padding: " ".repeat(129 * 1024) })).status).toBe(413);
+  expect((await chunkedSignIn(TEST_ADMIN_SIGN_IN)).status).toBe(200);
+  expect((await chunkedSignIn({ ...TEST_ADMIN_SIGN_IN, padding: " ".repeat(129 * 1024) })).status).toBe(413);
 });
 
 test("the price PUT accepts 200 maximum-length model rows with complete long-context tiers (with their cache reads)", async () => {

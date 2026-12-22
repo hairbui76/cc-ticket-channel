@@ -19,7 +19,7 @@ import { provision } from "./auth";
 import { agentSession } from "./core";
 import { connect } from "./db";
 import { workerCapabilities, agentProfile } from "./gemini-worker";
-import { createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN_TOKEN, waitFor } from "./testing";
+import { createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, waitFor, TEST_ADMIN_SIGN_IN } from "./testing";
 
 type Json = Record<string, any>;
 type Kind = "claude" | "codex" | "agy";
@@ -89,7 +89,7 @@ beforeAll(async () => {
   broker = await startBroker(keys, dbUrl, dir);
   base = broker.base;
   const r = await fetch(base + "/api/session", { method: "POST",
-    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
+    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
   expect(r.status).toBe(200);
   cookie = r.headers.get("set-cookie")!.split(";")[0];
 }, 60_000);

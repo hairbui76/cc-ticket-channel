@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth } from "./auth";
 import { connect } from "./db";
-import { createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN_TOKEN } from "./testing";
+import { createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN_SIGN_IN } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-g20-ci-"));
 const keys = join(dir, "keys");
@@ -69,10 +69,13 @@ describe("ci role boundary", () => {
     expect(mcp.status).toBe(403);
     const me = await fetch(`${broker.base}/v1/me`, { headers: { authorization: "Bearer " + tokens.ci } });
     expect(await me.json()).toMatchObject({ actor: "ci", role: "ci" });
-    // The dashboard sign-in takes the coordinator token only; a ci token is no actor token there.
+    // The dashboard signs in admins only, by ID and password: the ci actor is refused, its token too.
     const signIn = await fetch(`${broker.base}/api/session`, { method: "POST",
-      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.ci }) });
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ id: "ci", password: "a ci password" }) });
     expect(signIn.status).toBe(401);
+    const byToken = await fetch(`${broker.base}/api/session`, { method: "POST",
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: tokens.ci }) });
+    expect(byToken.status).toBe(400);
     // Invisible to agents: not a worker.
     const workers = (await (await tool("A", "list_workers")).json() as any).workers.map((w: any) => w.id);
     expect(workers).toEqual(["B"]);
@@ -140,7 +143,7 @@ describe("runs", () => {
     expect((await tool("A", "ci_status", { branch: "main" })).status).toBe(400);
     // The dashboard's CI card: the newest run per branch.
     const signIn = await fetch(`${broker.base}/api/session`, { method: "POST",
-      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
     const cookie = signIn.headers.get("set-cookie")!.split(";")[0];
     const card = await (await fetch(`${broker.base}/api/ci`, { headers: { cookie } })).json() as any;
     expect(card.runs.filter((r: any) => r.branch === branch)).toEqual([expect.objectContaining({ sha: sha("2"), status: "running" })]);

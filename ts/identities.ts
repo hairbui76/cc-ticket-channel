@@ -85,11 +85,18 @@ export class IdentityReloader {
     this.periodic.unref?.();
   }
 
-  /** Queue a full reload (a NOTIFY, a LISTEN reconnect, the periodic net). */
-  request() {
-    if (this.stopped || this.queued) return;
-    this.queued = true;
-    this.chain = this.chain.then(() => this.run());
+  /**
+   * Queue a full reload (a NOTIFY, a LISTEN reconnect, the periodic net). Resolves once a reload
+   * that reads the identities after this call has been applied (or the reloader stopped), so a
+   * caller that just committed an identity change can wait until Auth has it.
+   */
+  request(): Promise<void> {
+    if (this.stopped) return this.chain;
+    if (!this.queued) {
+      this.queued = true;
+      this.chain = this.chain.then(() => this.run());
+    }
+    return this.chain;
   }
 
   private async run() {
@@ -189,14 +196,15 @@ async function lockTarget(tx: Db, auth: Auth | undefined, id: string, by: string
 /**
  * The invalidation revoke and rotate share, in their transaction: the old digests go to
  * revoked_keys (a revoked file token stays ignored after a restart), and the actor's OAuth tokens,
- * unused codes, dashboard sessions and pin end. The commit's NOTIFY makes every broker reload and
- * close the actor's sockets and streams.
+ * unused codes, dashboard sessions and pin end. A rotate keeps the dashboard sessions signed in
+ * with the actor's password (they are bound to its password marker, not to a key). The commit's
+ * NOTIFY makes every broker reload and close the actor's sockets and streams.
  */
-async function invalidate(tx: Db, id: string, held: string[]) {
+async function invalidate(tx: Db, id: string, held: string[], { keepPasswordSessions = false } = {}) {
   for (const key of held) await tx`INSERT INTO revoked_keys(key_digest, actor) VALUES (${key}, ${id}) ON CONFLICT DO NOTHING`;
   await tx`UPDATE oauth_tokens SET revoked = true WHERE actor = ${id}`;
   await tx`DELETE FROM oauth_codes WHERE actor = ${id} AND NOT used`;
-  await tx`DELETE FROM dashboard_sessions WHERE actor = ${id}`;
+  if (!keepPasswordSessions) await tx`DELETE FROM dashboard_sessions WHERE actor = ${id}`;
   // Sessions signed in with one of its keys (the sign-in before the dashboard tasks sets no actor).
   for (const key of held) await tx`DELETE FROM dashboard_sessions WHERE key_digest = ${key}`;
   await tx`DELETE FROM actor_sessions WHERE actor = ${id}`;
@@ -234,7 +242,7 @@ export async function rotateIdentity(sql: Sql, auth: Auth, id: string, by: strin
   await sql.begin(async tx => {
     const { held } = await lockTarget(tx, auth, id, by);
     await tx`UPDATE identities SET key_digest = ${digest(token)}, revoked_at = NULL, revoked_by = NULL WHERE id = ${id}`;
-    await invalidate(tx, id, held);
+    await invalidate(tx, id, held, { keepPasswordSessions: true });
   });
   return token;
 }

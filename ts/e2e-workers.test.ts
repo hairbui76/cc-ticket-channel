@@ -9,7 +9,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { provision } from "./auth";
 import { connect } from "./db";
-import { createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN_TOKEN } from "./testing";
+import { createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN_SIGN_IN } from "./testing";
 
 type Json = Record<string, any>;
 const python = process.env.TICKET_PYTHON
@@ -56,7 +56,7 @@ beforeAll(async () => {
   broker = await startBroker(keys, dbUrl, dir);
   base = broker.base;
   const r = await fetch(base + "/api/session", { method: "POST",
-    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
+    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
   expect(r.status).toBe(200);
   cookie = r.headers.get("set-cookie")!.split(";")[0];
 }, 60_000);

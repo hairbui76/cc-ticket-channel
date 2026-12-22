@@ -11,7 +11,7 @@ import {
 } from "./telegram";
 import { DEFAULT_NOTIFY_SETTINGS, EVENT_SEVERITIES, normalizeNotifySettings } from "./notify";
 import { FakeTelegram, reply } from "./testing/fake-telegram";
-import { brokerEnv, createTestDatabase, dropTestDatabase, freePort, provisionAdmin, root, spawnListening, TEST_ADMIN_TOKEN } from "./testing";
+import { brokerEnv, createTestDatabase, dropTestDatabase, freePort, provisionAdmin, root, spawnListening, TEST_ADMIN_SIGN_IN } from "./testing";
 
 const token = () => `${100000 + Math.floor(Math.random() * 1e6)}:AA${randomBytes(24).toString("base64url")}`;
 const TOKEN = token();
@@ -634,7 +634,7 @@ describe("/api/notifications routes", () => {
     ({ base, child } = server);
     output = server.output;
     const r = await fetch(base + "/api/session", { method: "POST", headers: { "content-type": "application/json", "x-ticket-dashboard": "1" },
-      body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
+      body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
     cookie = r.headers.get("set-cookie")!.split(";")[0];
   });
   afterAll(async () => { child?.kill(); await child?.exited; });
@@ -768,7 +768,7 @@ describe("notifications end to end", () => {
     ({ base, child } = server);
     output = server.output;
     const r = await fetch(base + "/api/session", { method: "POST", headers: { "content-type": "application/json", "x-ticket-dashboard": "1" },
-      body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
+      body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
     cookie = r.headers.get("set-cookie")!.split(";")[0];
   });
   afterAll(async () => {

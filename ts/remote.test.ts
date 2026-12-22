@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { provision } from "./auth";
-import { createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN, TEST_ADMIN_TOKEN } from "./testing";
+import { createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN, TEST_ADMIN_SIGN_IN } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-remote-"));
 const keys = join(dir, "keys");
@@ -41,7 +41,7 @@ beforeAll(async () => {
   await provisionAdmin(dbUrl);
   await start();
   const signIn = await fetch(base + "/api/session", { method: "POST",
-    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
+    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
   expect(signIn.status).toBe(200);
   cookie = signIn.headers.get("set-cookie")!.split(";")[0];
 });
@@ -167,7 +167,7 @@ describe("coordinator label", () => {
         try {
           expect(await (await fetch(other.base + "/api/info")).json()).toEqual({ coordinator: { actor: "A", label: "master" }, write_queue: expect.any(Object) });
           const signIn = await fetch(other.base + "/api/session", { method: "POST",
-            headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
+            headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
           expect(await signIn.json()).toEqual({ actor: "A", label: "master", admin: TEST_ADMIN });
           const own = signIn.headers.get("set-cookie")!.split(";")[0];
           expect(await (await fetch(other.base + "/api/me", { headers: { cookie: own } })).json()).toEqual({ actor: "A", label: "master", admin: TEST_ADMIN });
@@ -197,7 +197,7 @@ describe("coordinator label", () => {
     } finally {
       await start();
       const signIn = await fetch(base + "/api/session", { method: "POST",
-        headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
+        headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
       cookie = signIn.headers.get("set-cookie")!.split(";")[0];
     }
   });
@@ -602,10 +602,11 @@ describe("OAuth", () => {
     expect(statuses[10]).toBe(429);
     form.set("actor_token", tokens.A);
     expect((await submit(form)).status).toBe(429);
-    // The dashboard sign-in shares the same global limiter.
+    // The dashboard's password sign-in is not under the global limiter (anyone could lock the owner
+    // out): its own limit counts per (ID, address).
     const dashboard = await fetch(base + "/api/session", { method: "POST",
-      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
-    expect(dashboard.status).toBe(429);
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
+    expect(dashboard.status).toBe(200);
   });
 });
 
@@ -637,7 +638,7 @@ describe("coordinator master (serve --coordinator master)", () => {
     base = master.base;
     tokens = Object.fromEntries(["master", "B", "master-codex"].map(a => [a, readFileSync(join(mkeys, a + ".token"), "utf-8").trim()]));
     const signIn = await fetch(base + "/api/session", { method: "POST",
-      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
     expect(signIn.status).toBe(200);
     cookie = signIn.headers.get("set-cookie")!.split(";")[0];
     actorsToReset = ["master", "B", "master-codex"];
@@ -745,14 +746,15 @@ describe("coordinator master (serve --coordinator master)", () => {
       .toStartWith("You are coordinator master of a ticket broker.");
   });
 
-  test("dashboard sign-in accepts only an admin's key, not master's; the Coordinator card is master", async () => {
-    for (const token of [tokens.B, tokens["master-codex"], tokens.master]) {
+  test("dashboard sign-in accepts only an admin's ID and password, not master; the Coordinator card is master", async () => {
+    for (const id of ["B", "master-codex", "master"]) {
       const r = await fetch(base + "/api/session", { method: "POST",
-        headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token }) });
+        headers: { "content-type": "application/json", "x-ticket-dashboard": "1" },
+        body: JSON.stringify({ id, password: TEST_ADMIN_SIGN_IN.password }) });
       expect(r.status).toBe(401);
     }
     const ok = await fetch(base + "/api/session", { method: "POST",
-      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
     expect(await ok.json()).toEqual({ actor: "master", label: "master", admin: TEST_ADMIN });
     expect((await dashboard("/api/me")).data).toEqual({ actor: "master", label: "master", admin: TEST_ADMIN });
   });

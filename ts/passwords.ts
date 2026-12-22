@@ -3,7 +3,7 @@
 // key_digest; Auth keeps each identity's current marker (applyIdentities), so a password change,
 // reset or revoke ends exactly those sessions and grants.
 import { type Auth, RequestError, passwordMarker } from "./auth";
-import type { Sql } from "./db";
+import type { Db, Sql } from "./db";
 import { IDENTITY_LOCK, type Role } from "./identities";
 
 export const PASSWORD_MIN = 12;
@@ -24,8 +24,11 @@ export function hashPassword(pw: string): Promise<string> {
 /** Verified when there is no hash, so a refusal takes as long for an unknown ID as for a wrong password. */
 let dummyHash: Promise<string> | undefined;
 let dummyCount = 0;
+const dummy = () => dummyHash ??= hashPassword("dummy password for constant-time refusals");
 /** How many verifyPassword calls ran against the dummy hash (tests). */
 export const dummyVerifies = () => dummyCount;
+/** Build the dummy hash now (serve, at start), so the first refusal costs what later ones do. */
+export async function warmDummyHash(): Promise<void> { await dummy(); }
 
 /**
  * True when pw matches hash. With no hash (unknown ID, no password) it still runs one verify against
@@ -33,9 +36,8 @@ export const dummyVerifies = () => dummyCount;
  */
 export async function verifyPassword(pw: string, hash: string | null): Promise<boolean> {
   if (hash === null) {
-    dummyHash ??= hashPassword("dummy password for constant-time refusals");
     dummyCount++;
-    try { await Bun.password.verify(pw, await dummyHash); } catch { /* the outcome is false either way */ }
+    try { await Bun.password.verify(pw, await dummy()); } catch { /* the outcome is false either way */ }
     return false;
   }
   try { return await Bun.password.verify(pw, hash); } catch { return false; }
@@ -45,13 +47,16 @@ export async function verifyPassword(pw: string, hash: string | null): Promise<b
 export { passwordMarker };
 
 /**
- * The password hash, role and liveness of an identity row (ID case-folded), plus its stored ID.
+ * The password hash, role and liveness of an identity row (ID case-folded), plus its stored ID and
+ * the marker of the password stored now (changedAt: compare with Auth's, which may lag a reload).
  * No row: { hash: null, role: null, live: false } (a file actor without a password has no row).
  */
-export async function readPasswordHash(sql: Sql, id: string): Promise<{ hash: string | null; role: Role | null; live: boolean; id?: string }> {
-  const [row] = await sql`SELECT id, role, password_hash, revoked_at FROM identities WHERE lower(id) = lower(${id})`;
+export async function readPasswordHash(sql: Sql, id: string):
+    Promise<{ hash: string | null; role: Role | null; live: boolean; id?: string; marker?: string }> {
+  const [row] = await sql`SELECT id, role, password_hash, password_changed_at, revoked_at FROM identities WHERE lower(id) = lower(${id})`;
   if (!row) return { hash: null, role: null, live: false };
-  return { hash: row.password_hash ?? null, role: row.role, live: row.revoked_at === null, id: row.id };
+  return { hash: row.password_hash ?? null, role: row.role, live: row.revoked_at === null, id: row.id,
+    ...(row.password_changed_at ? { marker: passwordMarker(row.id, row.password_changed_at) } : {}) };
 }
 
 /**
@@ -64,33 +69,46 @@ export async function readPasswordHash(sql: Sql, id: string): Promise<{ hash: st
  */
 export async function setPassword(sql: Sql, auth: Auth, id: string, pw: string, by: string): Promise<{ marker: string }> {
   const hash = await hashPassword(validatePassword(pw));
-  return await sql.begin(async tx => {
-    await tx`SELECT pg_advisory_xact_lock(${IDENTITY_LOCK})`;
-    let [row] = await tx`SELECT id, role, revoked_at, password_changed_at FROM identities WHERE lower(id) = lower(${id})`;
-    if (!row) {
-      const fileActor = auth.fileActorId(id);
-      if (fileActor === undefined) throw new RequestError(404, `No identity ${id}`);
-      if (fileActor !== auth.defaultCoordinator) throw new RequestError(400, "Workers have no password");
-      [row] = await tx`INSERT INTO identities(id, role, created_by) VALUES (${fileActor}, 'coordinator', ${by})
-        RETURNING id, role, revoked_at, password_changed_at`;
+  return await sql.begin(tx => storePassword(tx, auth, id, hash, by));
+}
+
+/**
+ * setPassword's transaction, for a caller that holds one (the dashboard's write queue): hash is
+ * hashPassword(validatePassword(pw)), computed before. keepSession: the digest of a dashboard
+ * session of the identity to keep, re-bound to the new marker (the caller of a password change).
+ */
+export async function storePassword(tx: Db, auth: Auth, id: string, hash: string, by: string,
+                                    keepSession?: string): Promise<{ marker: string; id: string }> {
+  await tx`SELECT pg_advisory_xact_lock(${IDENTITY_LOCK})`;
+  let [row] = await tx`SELECT id, role, revoked_at, password_changed_at FROM identities WHERE lower(id) = lower(${id})`;
+  if (!row) {
+    const fileActor = auth.fileActorId(id);
+    if (fileActor === undefined) throw new RequestError(404, `No identity ${id}`);
+    if (fileActor !== auth.defaultCoordinator) throw new RequestError(400, "Workers have no password");
+    [row] = await tx`INSERT INTO identities(id, role, created_by) VALUES (${fileActor}, 'coordinator', ${by})
+      RETURNING id, role, revoked_at, password_changed_at`;
+  }
+  if (row.revoked_at !== null) throw new RequestError(404, `No identity ${id}`);
+  if (row.role === "worker") throw new RequestError(400, "Workers have no password");
+  const target = row.id as string;
+  // Millisecond precision (what a JS Date holds, so the marker round-trips), and always later
+  // than the previous one so the marker changes even within one millisecond.
+  const [{ changed }] = await tx`UPDATE identities SET password_hash = ${hash},
+      password_changed_at = GREATEST(date_trunc('milliseconds', now()), password_changed_at + interval '1 millisecond')
+    WHERE id = ${target} RETURNING password_changed_at AS changed`;
+  const marker = passwordMarker(target, changed);
+  if (row.password_changed_at !== null) {
+    const previous = passwordMarker(target, row.password_changed_at);
+    if (keepSession !== undefined) {
+      await tx`UPDATE dashboard_sessions SET key_digest = ${marker}
+        WHERE session_digest = ${keepSession} AND actor = ${target} AND key_digest = ${previous}`;
     }
-    if (row.revoked_at !== null) throw new RequestError(404, `No identity ${id}`);
-    if (row.role === "worker") throw new RequestError(400, "Workers have no password");
-    const target = row.id as string;
-    // Millisecond precision (what a JS Date holds, so the marker round-trips), and always later
-    // than the previous one so the marker changes even within one millisecond.
-    const [{ changed }] = await tx`UPDATE identities SET password_hash = ${hash},
-        password_changed_at = GREATEST(date_trunc('milliseconds', now()), password_changed_at + interval '1 millisecond')
-      WHERE id = ${target} RETURNING password_changed_at AS changed`;
-    if (row.password_changed_at !== null) {
-      const previous = passwordMarker(target, row.password_changed_at);
-      await tx`DELETE FROM dashboard_sessions WHERE key_digest = ${previous}`;
-      await tx`UPDATE oauth_tokens SET revoked = true WHERE key_digest = ${previous}`;
-      await tx`DELETE FROM oauth_codes WHERE key_digest = ${previous} AND NOT used`;
-    }
-    await tx`INSERT INTO events(kind, actor, data) VALUES (${by === target ? "password_changed" : "password_set"}, ${by},
-      ${{ id: target, by }})`;
-    await tx`NOTIFY identities_changed`;
-    return { marker: passwordMarker(target, changed) };
-  });
+    await tx`DELETE FROM dashboard_sessions WHERE key_digest = ${previous}`;
+    await tx`UPDATE oauth_tokens SET revoked = true WHERE key_digest = ${previous}`;
+    await tx`DELETE FROM oauth_codes WHERE key_digest = ${previous} AND NOT used`;
+  }
+  await tx`INSERT INTO events(kind, actor, data) VALUES (${by === target ? "password_changed" : "password_set"}, ${by},
+    ${{ id: target, by }})`;
+  await tx`NOTIFY identities_changed`;
+  return { marker, id: target };
 }

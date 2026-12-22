@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, jest, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Server } from "bun";
-import type { SignInLimiter } from "./auth";
+import type { PasswordLimiter } from "./password-limiter";
 import type { Broker } from "./core";
 import { Dashboard } from "./dashboard";
 
@@ -533,7 +533,7 @@ describe("the usage card's live behaviour", () => {
 
 describe("the broker serves the new files", () => {
   // The static handler never touches the broker, the limiter or the server.
-  const ui = new Dashboard({} as Broker, {} as SignInLimiter, false);
+  const ui = new Dashboard({} as Broker, {} as PasswordLimiter, false);
   const get = (file: string) => {
     const url = new URL(`http://127.0.0.1/dashboard/${file}`);
     return ui.handle(new Request(url), url, {} as Server<unknown>);

@@ -1,14 +1,14 @@
 // Dashboard HTTP API (same origin, JSON), its SSE stream and the static UI at /dashboard/.
-// Only an admin identity's token signs in (add-admin; wave 1 of the multi-coordinator design).
-// Sessions are cookie based, stored as digests with the admin's ID and bound to its key digest, so
-// rotating or revoking the admin ends them. The dashboard's writes act as that admin (audited as
-// "operator"): the admin acts on every owner's ticket.
+// Only an admin identity signs in, with its ID and password (set-password, add-admin --password).
+// Sessions are cookie based, stored as digests with the admin's ID and bound to its password marker
+// (ts/passwords.ts), so a password change, reset or revoke ends them (a token rotation does not).
+// The dashboard's writes act as that admin (audited as "operator"): the admin acts on every owner's ticket.
 import type { Server } from "bun";
 import { randomBytes } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { isIP } from "node:net";
 import { join, sep } from "node:path";
-import { RequestError, SignInLimiter, actorId, appActor, digest, isObject, storableText, type AppCredential } from "./auth";
+import { RequestError, actorId, appActor, digest, isObject, storableText, type AppCredential } from "./auth";
 import { Broker, DEPENDS_ON_COLUMN, MESSAGE_MAX, RefreshLimited, requiredText, ticketId, withDependsOn } from "./core";
 import { TICKET_COLUMNS, type Ticket, eventRow, iso, messageRow, ticketRow } from "./db";
 import { usageRow } from "./core";
@@ -22,6 +22,9 @@ import { questionRow } from "./questions";
 import { EtaService, GOAL_SQL, type EstimateInput } from "./eta-service";
 import { GOAL_ID } from "./ticket-model";
 import { MAX_FILE_BYTES, validateFileName } from "./ticket-files";
+import { loadIdentities } from "./identities";
+import type { PasswordLimiter } from "./password-limiter";
+import { hashPassword, readPasswordHash, storePassword, validatePassword, verifyPassword } from "./passwords";
 
 const COOKIE = "tc_session";
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
@@ -37,6 +40,12 @@ const LONG_RUNNING_MS = 30 * 60 * 1000;
 const ticketPath = /^\/api\/tickets\/([^/]+)$/;
 const ticketFilesPath = /^\/api\/tickets\/([^/]+)\/files(?:\/([0-9]+))?$/;
 const ticketCancelPath = /^\/api\/tickets\/([^/]+)\/cancel$/;
+const identityPasswordPath = /^\/api\/identities\/([^/]+)\/password$/;
+/** Every refused sign-in (unknown ID, wrong password, no password, revoked, not an admin) reads the same. */
+const SIGN_IN_REFUSED = "ID or password not accepted";
+/** 429 for a blocked (ID, address) pair: the refusal plus when to try again. */
+const limited = (error: string, retryAfter: number) => Response.json({ error, retry_after: retryAfter },
+  { status: 429, headers: { "cache-control": "no-store", "retry-after": String(retryAfter) } });
 type StreamViewer = { sessionDigest: string } | { creator: string };
 /** A live dashboard session: its digest, the signed-in admin, and a Set-Cookie value when extended. */
 type Session = { digest: string; actor: string; role: "admin"; setCookie?: string };
@@ -151,6 +160,11 @@ export type DashboardOptions = {
   gate?: PublicWriteGate;
   /** Goal 28: progress and ETA (ts/eta-service.ts); one is made on the broker's database by default. */
   eta?: EtaService;
+  /**
+   * Reload the identities into Auth, resolving once a reload that reads them after the call is
+   * applied (serve: its IdentityReloader, which also calls passwordsChanged). By default a direct load.
+   */
+  reloadIdentities?: () => Promise<void>;
 };
 
 export class Dashboard {
@@ -166,8 +180,10 @@ export class Dashboard {
   private readonly telegram: TelegramService | undefined;
   private readonly gate: PublicWriteGate;
   private etaService: EtaService | undefined;
+  private readonly reloadIdentities: () => Promise<void>;
 
-  constructor(private broker: Broker, private limiter: SignInLimiter, private secure: boolean,
+  /** passwords: the per-(ID, address) limit on failed password sign-ins, shared with OAuth consent. */
+  constructor(private broker: Broker, private passwords: PasswordLimiter, private secure: boolean,
               root = join(import.meta.dir, "..", "dashboard"), options: DashboardOptions = {}) {
     this.root = existsSync(root) ? realpathSync(root) : undefined;
     this.pingMs = options.pingMs ?? PING_MS;
@@ -176,6 +192,12 @@ export class Dashboard {
     this.telegram = options.telegram;
     this.gate = options.gate ?? new PublicWriteGate();
     this.etaService = options.eta;
+    this.reloadIdentities = options.reloadIdentities ?? (async () => {
+      const { rows, revoked } = await loadIdentities(this.sql);
+      const { dropped, passwords } = this.broker.auth.applyIdentities(rows, revoked, { skipClashes: true });
+      this.broker.disconnectActors(dropped);
+      this.passwordsChanged(passwords);
+    });
     // A finished ticket changes the history: the next estimate recomputes the statistics (post-commit).
     // (Some tests construct the dashboard around a stub broker without one.)
     if (typeof broker?.onFinished === "function") broker.onFinished(() => this.etaService?.invalidate());
@@ -183,6 +205,17 @@ export class Dashboard {
     if (typeof broker?.onTicketEvent === "function") broker.onTicketEvent(() => this.etaService?.dropGoals());
     // A revoked or rotated key: every open stream whose session is no longer live ends now, not at its next ping.
     if (typeof broker?.onActorsDisconnected === "function") broker.onActorsDisconnected(() => this.endDeadStreams());
+  }
+
+  /**
+   * After an identities reload: these actors' passwords were set, changed or reset (in any process,
+   * the CLI's set-password too). Their failure limits are cleared, and the streams of the sessions
+   * that ended with the old password close now, not at their next ping.
+   */
+  passwordsChanged(actors: readonly string[]) {
+    if (!actors.length) return;
+    for (const actor of actors) this.passwords.clear(actor);
+    this.endDeadStreams();
   }
 
   private endDeadStreams() {
@@ -250,36 +283,113 @@ export class Dashboard {
   }
 
   /**
-   * The session's admin while the row is unexpired and bound to that admin's current key (rotate
-   * and revoke end it). Wave 1 has admin sessions only: any other row is not live.
+   * The session's admin while the row is unexpired, the actor is a live admin, and the row is bound
+   * to its current password marker (a password change, reset or revoke ends it). Admin sessions only.
    */
   private async liveSession(sessionDigest: string): Promise<{ actor: string; role: "admin"; expires_at: Date } | undefined> {
     const [row] = await this.sql`SELECT actor, role, key_digest, expires_at FROM dashboard_sessions
       WHERE session_digest=${sessionDigest} AND expires_at > now()`;
     if (!row || row.role !== "admin" || typeof row.actor !== "string") return;
-    const current = this.broker.auth.roleOf(row.actor) === "admin" ? this.broker.auth.adminKeyDigestOf(row.actor) : undefined;
+    const auth = this.broker.auth;
+    const current = auth.roleOf(row.actor) === "admin" ? auth.passwordMarkerOf(row.actor) : undefined;
     if (!current || row.key_digest !== current) return;
     return { actor: row.actor, role: "admin", expires_at: row.expires_at as Date };
   }
 
+  /**
+   * The live admin whose ID (case-folded) and password these are, with its current marker; else a
+   * refusal. One argon2 verify runs either way (against a dummy hash when there is nothing to
+   * verify), so the refusal takes as long for an unknown ID as for a wrong password. The role and
+   * the marker are Auth's (the live state); the stored password must be the one Auth's marker names
+   * (a reload still on its way refuses, as if the password were wrong). wrong: the password itself
+   * did not verify (what the failure limit counts).
+   */
+  private async verifyAdmin(id: string, password: string): Promise<{ actor: string; marker: string } | { wrong: boolean }> {
+    const stored = actorId.test(id) ? await readPasswordHash(this.sql, id) : { hash: null, id: undefined, marker: undefined };
+    const auth = this.broker.auth;
+    const actor = stored.id;
+    const marker = actor !== undefined && auth.roleOf(actor) === "admin" ? auth.passwordMarkerOf(actor) : undefined;
+    const ok = await verifyPassword(password, marker === undefined ? null : stored.hash);
+    if (!ok) return { wrong: true };
+    if (stored.marker !== marker) return { wrong: false };
+    return { actor: actor!, marker: marker! };
+  }
+
+  /**
+   * POST /api/session {id, password}: a live admin with a password gets a session bound to its
+   * password marker. Every refusal is the same 401; a (case-folded ID, address) pair with 10
+   * failures in 15 minutes gets 429 with retry_after for 15 minutes (PasswordLimiter). The global
+   * SignInLimiter does not apply. A token body is a 400: tokens no longer sign in here.
+   */
   private async signIn(request: Request, ip: string | undefined): Promise<Response> {
-    if (this.limiter.locked()) throw new RequestError(429, "Too many failed attempts. Wait a few minutes and try again.");
     const body = await this.json(request);
-    const token = typeof body.token === "string" ? body.token.trim() : "";
-    // Admin identities only (wave 1): a coordinator's, worker's, ci or app token is refused.
-    const key = token.length >= 32 && token.length <= 512 ? this.broker.auth.adminKey(token) : undefined;
-    if (!key) {
-      this.limiter.fail();
-      throw new RequestError(401, "That token was not accepted");
+    if ("token" in body || typeof body.id !== "string" || typeof body.password !== "string") {
+      throw new RequestError(400, "Sign in with your ID and password");
     }
+    const { id, password } = body;
+    const address = ip ?? "";
+    const wait = this.passwords.check(id, address);
+    if (wait !== null) return limited(SIGN_IN_REFUSED, wait);
     const value = randomBytes(32).toString("base64url");
-    // A public write: bounded by the gate before it may queue (ts/oauth.ts, PublicWriteGate).
-    await this.gate.run("sign_in", ip, () => this.broker.queue.run("dashboard_sign_in", "operator", async tx => {
-      await tx`INSERT INTO dashboard_sessions(session_digest,key_digest,expires_at,actor,role)
-        VALUES (${digest(value)},${key.keyDigest},${new Date(Date.now() + SESSION_TTL)},${key.actor},'admin')`;
-      await tx`DELETE FROM dashboard_sessions WHERE expires_at <= now()`;
-    }));
-    return Response.json(this.me(key.actor), { headers: { "set-cookie": this.cookie(value, SESSION_TTL / 1000), "cache-control": "no-store" } });
+    // A public request: bounded by the gate (in flight and per address, ts/oauth.ts PublicWriteGate)
+    // before the verify (argon2 is costly) and the write.
+    const actor = await this.gate.run("sign_in", ip, async () => {
+      const admin = await this.verifyAdmin(id, password);
+      if (!("actor" in admin)) {
+        // A malformed ID names no identity: no pair to count (the gate bounds it per address).
+        if (admin.wrong && actorId.test(id)) this.passwords.fail(id, address);
+        throw new RequestError(401, SIGN_IN_REFUSED);
+      }
+      await this.broker.queue.run("dashboard_sign_in", "operator", async tx => {
+        await tx`INSERT INTO dashboard_sessions(session_digest,key_digest,expires_at,actor,role)
+          VALUES (${digest(value)},${admin.marker},${new Date(Date.now() + SESSION_TTL)},${admin.actor},'admin')`;
+        await tx`DELETE FROM dashboard_sessions WHERE expires_at <= now()`;
+      });
+      return admin.actor;
+    });
+    return Response.json(this.me(actor), { headers: { "set-cookie": this.cookie(value, SESSION_TTL / 1000), "cache-control": "no-store" } });
+  }
+
+  /**
+   * POST /api/me/password {old, new}: the signed-in admin changes its own password. old must verify
+   * (401 otherwise; counted like a failed sign-in); this session stays, re-bound to the new marker in
+   * the same transaction; the admin's other sessions and password grants end (storePassword). Answers
+   * once this broker's Auth has the new marker, so this session's next request is live.
+   */
+  private async changeOwnPassword(request: Request, session: Session, ip: string | undefined) {
+    const body = await this.json(request);
+    if (typeof body.old !== "string") throw new RequestError(400, "Give your current password (old) and the new one (new)");
+    const next = validatePassword(body.new);
+    const address = ip ?? "";
+    const wait = this.passwords.check(session.actor, address);
+    if (wait !== null) return limited("Current password not accepted", wait);
+    const admin = await this.verifyAdmin(session.actor, body.old);
+    if (!("actor" in admin)) {
+      if (admin.wrong) this.passwords.fail(session.actor, address);
+      throw new RequestError(401, "Current password not accepted");
+    }
+    const hash = await hashPassword(next);
+    await this.broker.queue.run("password_change", "operator",
+      tx => storePassword(tx, this.broker.auth, admin.actor, hash, admin.actor, session.digest));
+    this.passwords.clear(admin.actor);
+    await this.reloadIdentities();
+    return { ok: true };
+  }
+
+  /**
+   * POST /api/identities/<id>/password {new}: an admin sets or resets an admin's or coordinator's
+   * password (404 unknown or revoked, 400 a worker or an invalid password). All the target's
+   * password sessions and grants end (its own too when an admin targets itself), and its failure
+   * limit is cleared.
+   */
+  private async resetPassword(request: Request, id: string, admin: string) {
+    const body = await this.json(request);
+    const hash = await hashPassword(validatePassword(body.new));
+    const { id: target } = await this.broker.queue.run("password_set", "operator",
+      tx => storePassword(tx, this.broker.auth, id, hash, admin));
+    this.passwords.clear(target);
+    await this.reloadIdentities();
+    return { ok: true };
   }
 
   /** Display name for the coordinator in the UI; the API keeps its actor ID in every other field. */
@@ -444,7 +554,7 @@ export class Dashboard {
     const session = await this.session(request);
     if (!session) throw new RequestError(401, "Sign in first");
     if (path === "/api/stream" && method === "GET") return this.stream(request, server, { sessionDigest: session.digest });
-    const result = await this.route(method, path, url.searchParams, request, session);
+    const result = await this.route(method, path, url.searchParams, request, session, ip);
     if (result instanceof Response) {
       if (session.setCookie) result.headers.set("set-cookie", session.setCookie);
       return result;
@@ -454,11 +564,15 @@ export class Dashboard {
     return Response.json(result, { headers });
   }
 
-  private async route(method: string, path: string, params: URLSearchParams, request: Request, session: Session): Promise<unknown> {
+  private async route(method: string, path: string, params: URLSearchParams, request: Request, session: Session,
+                      ip: string | undefined): Promise<unknown> {
     const get = method === "GET", post = method === "POST";
     // Every ticket write acts as the signed-in admin (no owner predicate), audited as "operator".
     const admin = session.actor;
     if (path === "/api/me" && get) return this.me(admin);
+    if (path === "/api/me/password" && post) return this.changeOwnPassword(request, session, ip);
+    const password = post && identityPasswordPath.exec(path);
+    if (password) return this.resetPassword(request, segment(password[1]), admin);
     if (path === "/api/overview" && get) return this.overview();
     // The write queue's full stats (labels, the running job's caller): signed in only.
     if (path === "/api/write-queue" && get) return this.broker.queue.stats();

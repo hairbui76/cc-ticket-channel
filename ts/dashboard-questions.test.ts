@@ -8,11 +8,12 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Auth, SignInLimiter, provision } from "./auth";
+import { Auth, provision } from "./auth";
+import { PasswordLimiter } from "./password-limiter";
 import { Broker } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, migrate } from "./db";
-import { addAdmin, createTestDatabase, dropTestDatabase, waitFor } from "./testing";
+import { signInDashboard, createTestDatabase, dropTestDatabase, waitFor } from "./testing";
 
 const root = join(import.meta.dir, "..");
 const read = (file: string) => readFileSync(join(root, "dashboard", file), "utf8");
@@ -796,13 +797,10 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("the broker: GET /api/questions 
     sql = connect(dbUrl, 10);
     await migrate(sql);
     broker = new Broker(sql, auth);
-    dashboard = new Dashboard(broker, new SignInLimiter(), false);
+    dashboard = new Dashboard(broker, new PasswordLimiter(), false);
     broker.subscribe((kind: string, data: any) => streamed.push([kind, data?.kind]));
-    // The dashboard signs in with an admin token (an admin identity, as serve loads it).
-    const token = addAdmin(auth);
-    const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token }),
-      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
-    cookie = (await dashboard.handle(request, new URL(request.url), fakeServer))!.headers.get("set-cookie")!.split(";")[0];
+    // The dashboard signs in as an admin with its ID and password (an admin identity, as serve loads it).
+    cookie = await signInDashboard(dashboard, auth, sql, fakeServer);
     await attach("A", "channel", "claude-channel", ["questions"]);
     await attach("B", "claude", "claude-worker", ["ask-master"]);
     await attach("C", "codex", "codex-worker", ["ask-master"]);

@@ -6,12 +6,13 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Auth, SignInLimiter, provision } from "./auth";
+import { Auth, provision } from "./auth";
+import { PasswordLimiter } from "./password-limiter";
 import { Broker } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, migrate, type Sql } from "./db";
 import { EtaService } from "./eta-service";
-import { addAdmin, createTestDatabase, dropTestDatabase } from "./testing";
+import { signInDashboard, createTestDatabase, dropTestDatabase } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-g28api-"));
 const keys = join(dir, "keys");
@@ -40,12 +41,9 @@ beforeAll(async () => {
   broker = new Broker(sql, new Auth(keys));
   clock = Date.now();
   eta = new EtaService(sql, 14, () => clock);
-  dashboard = new Dashboard(broker, new SignInLimiter(), false, undefined, { eta });
-  // The dashboard signs in with an admin token (an admin identity, as serve loads it).
-  const token = addAdmin(broker.auth);
-  const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token }),
-    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
-  cookie = (await dashboard.handle(request, new URL(request.url), fakeServer))!.headers.get("set-cookie")!.split(";")[0];
+  dashboard = new Dashboard(broker, new PasswordLimiter(), false, undefined, { eta });
+  // The dashboard signs in as an admin with its ID and password (an admin identity, as serve loads it).
+  cookie = await signInDashboard(dashboard, broker.auth, sql, fakeServer);
   // Goal 'alpha' (stored): one done, one running for 2 minutes, one queued; goal g91 (derived): one queued.
   const t0 = clock - 60 * MIN;
   await sql`INSERT INTO tickets(id,worker,body,status,goal,size,created_at,claimed_at,finished_at) VALUES

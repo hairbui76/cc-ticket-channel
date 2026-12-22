@@ -7,12 +7,13 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Auth, SignInLimiter, provision } from "./auth";
+import { Auth, provision } from "./auth";
+import { PasswordLimiter } from "./password-limiter";
 import { Broker } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, migrate, migrations, type Sql } from "./db";
 import { backfillOwner } from "./identities";
-import { addAdmin, createTestDatabase, dropTestDatabase } from "./testing";
+import { signInDashboard, createTestDatabase, dropTestDatabase } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-g28-"));
 const keys = join(dir, "keys");
@@ -55,12 +56,9 @@ beforeAll(async () => {
   // As serve does at start: the old coordinator tickets belong to the --coordinator actor.
   await backfillOwner(sql, "A");
   broker = new Broker(sql, new Auth(keys));
-  dashboard = new Dashboard(broker, new SignInLimiter(), false);
-  // The dashboard signs in with an admin token (an admin identity, as serve loads it).
-  const token = addAdmin(broker.auth);
-  const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token }),
-    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
-  cookie = (await dashboard.handle(request, new URL(request.url), fakeServer))!.headers.get("set-cookie")!.split(";")[0];
+  dashboard = new Dashboard(broker, new PasswordLimiter(), false);
+  // The dashboard signs in as an admin with its ID and password (an admin identity, as serve loads it).
+  cookie = await signInDashboard(dashboard, broker.auth, sql, fakeServer);
 });
 afterAll(async () => {
   await broker?.settle();

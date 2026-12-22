@@ -11,7 +11,7 @@ import WebSocket from "ws";
 import { timeoutText } from "./ask-bridge";
 import { connect } from "./db";
 import { MASTER_UNAVAILABLE } from "./questions";
-import { createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN_TOKEN } from "./testing";
+import { createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN_SIGN_IN } from "./testing";
 
 type Json = Record<string, any>;
 const dir = mkdtempSync(join(tmpdir(), "ticket-claude-ask-"));
@@ -36,7 +36,7 @@ beforeAll(async () => {
   broker = await startBroker(keys, dbUrl, dir);
   sql = connect(dbUrl, 1);
   const response = await fetch(broker.base + "/api/session", { method: "POST",
-    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: TEST_ADMIN_TOKEN }) });
+    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
   expect(response.status).toBe(200);
   cookie = response.headers.get("set-cookie")!.split(";")[0];
 }, 60_000);

@@ -1,12 +1,14 @@
 // Test support: throwaway PostgreSQL databases and a broker subprocess.
 // TEST_DATABASE_URL names a role that may CREATE DATABASE. Each test file gets its own database
 // named tc_test_*, and only databases with that prefix are ever dropped.
-import { SQL, type Subprocess } from "bun";
+import { SQL, type Server, type Subprocess } from "bun";
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Auth, digest } from "./auth";
-import { connect, migrate } from "./db";
+import type { Dashboard } from "./dashboard";
+import { connect, migrate, type Sql } from "./db";
+import { hashPassword } from "./passwords";
 
 const PREFIX = "tc_test_";
 
@@ -50,28 +52,70 @@ export async function dropTestDatabase(url: string) {
   finally { await admin.close(); }
 }
 
-/** The dashboard's sign-in in tests: an admin identity (as add-admin issues it) with a fixed token. */
+/** The dashboard's sign-in in tests: an admin identity (as add-admin issues it) with a fixed token and password. */
 export const TEST_ADMIN = "admin";
 export const TEST_ADMIN_TOKEN = "test-admin-token-".padEnd(48, "0");
+export const TEST_ADMIN_PASSWORD = "test admin password";
+/** The body of POST /api/session for the test admin. */
+export const TEST_ADMIN_SIGN_IN = { id: TEST_ADMIN, password: TEST_ADMIN_PASSWORD } as const;
+
+/** argon2id is slow on purpose: each test password is hashed once per process. */
+const testHashes = new Map<string, Promise<string>>();
+export const testPasswordHash = (password: string) => {
+  let hash = testHashes.get(password);
+  if (!hash) testHashes.set(password, hash = hashPassword(password));
+  return hash;
+};
+
+/** Insert an admin row with a key and a password (as add-admin --password does) unless the ID exists; its row back. */
+async function insertAdmin(sql: Sql, token: string, id: string, password: string) {
+  await sql`INSERT INTO identities(id, role, key_digest, created_by, password_hash, password_changed_at)
+    VALUES (${id}, 'admin', ${digest(token)}, 'test', ${await testPasswordHash(password)}, date_trunc('milliseconds', now()))
+    ON CONFLICT DO NOTHING`;
+  const [row] = await sql`SELECT password_changed_at FROM identities WHERE id = ${id}`;
+  return row as { password_changed_at: Date | null };
+}
 
 /**
- * Issue the test admin in the database (migrated first), as add-admin does. Call it before
- * startBroker: serve loads the identities when it starts. Idempotent.
+ * Issue the test admin in the database (migrated first), as add-admin --password does. Call it
+ * before startBroker: serve loads the identities when it starts. Idempotent. Sign in with
+ * TEST_ADMIN_SIGN_IN (or the id and password given).
  */
-export async function provisionAdmin(databaseUrl: string, token = TEST_ADMIN_TOKEN, id = TEST_ADMIN): Promise<string> {
+export async function provisionAdmin(databaseUrl: string, token = TEST_ADMIN_TOKEN, id = TEST_ADMIN,
+                                     password = TEST_ADMIN_PASSWORD): Promise<string> {
   const sql = connect(databaseUrl, 1);
   try {
     await migrate(sql);
-    await sql`INSERT INTO identities(id, role, key_digest, created_by) VALUES (${id}, 'admin', ${digest(token)}, 'test')
-      ON CONFLICT DO NOTHING`;
+    await insertAdmin(sql, token, id, password);
   } finally { await sql.close(); }
   return token;
 }
 
-/** The test admin in process: Auth as serve loads it from the identities table (no row needed). */
-export function addAdmin(auth: Auth, token = TEST_ADMIN_TOKEN, id = TEST_ADMIN): string {
-  auth.applyIdentities([{ id, role: "admin", label: null, key_digest: digest(token), revoked_at: null }], new Set());
-  return token;
+/**
+ * The test admin in process: its row in the (migrated) database, with a password, and in Auth as
+ * serve loads it. Returns the POST /api/session body that signs it in.
+ */
+export async function addAdmin(auth: Auth, sql: Sql, token = TEST_ADMIN_TOKEN, id = TEST_ADMIN,
+                               password = TEST_ADMIN_PASSWORD): Promise<{ id: string; password: string }> {
+  const row = await insertAdmin(sql, token, id, password);
+  auth.applyIdentities([{ id, role: "admin", label: null, key_digest: digest(token), revoked_at: null,
+    has_password: row.password_changed_at !== null, password_changed_at: row.password_changed_at?.toISOString() ?? null }], new Set());
+  return { id, password };
+}
+
+/**
+ * Sign the test admin in to an in-process Dashboard (addAdmin: its row and Auth) with its ID and
+ * password; returns the session cookie ("tc_session=..."). server: what the dashboard is handed as
+ * the Bun server; token and id: another admin than the test one.
+ */
+export async function signInDashboard(dashboard: Dashboard, auth: Auth, sql: Sql, server: unknown = null,
+                                      token = TEST_ADMIN_TOKEN, id = TEST_ADMIN): Promise<string> {
+  const body = await addAdmin(auth, sql, token, id);
+  const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify(body),
+    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
+  const response = (await dashboard.handle(request, new URL(request.url), server as Server<unknown>))!;
+  if (response.status !== 200) throw new Error(`Dashboard sign-in failed: ${response.status} ${await response.text()}`);
+  return response.headers.get("set-cookie")!.split(";")[0];
 }
 
 /** Wait for an observable fixture or application state, with a diagnostic on timeout. */

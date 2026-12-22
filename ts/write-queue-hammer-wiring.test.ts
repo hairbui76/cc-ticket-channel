@@ -7,6 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth, RequestError, SignInLimiter, provision } from "./auth";
+import { PasswordLimiter } from "./password-limiter";
 import { CodeEngine, LIMITS } from "./code-mode";
 import { Broker, MCP_TOUCH_MS, PIN_TOUCH_MS, type Watcher, writeQueueMetricsLine } from "./core";
 import { Dashboard } from "./dashboard";
@@ -23,17 +24,17 @@ let dbUrl = "";
 let sql: Sql;
 let auth: Auth;
 let tokenA = "";
-/** The dashboard signs in with an admin token (an admin identity, as serve loads it). */
-let adminToken = "";
+/** The dashboard signs in as an admin with its ID and password (an admin identity, as serve loads it). */
+let adminSignIn: { id: string; password: string };
 
 beforeAll(async () => {
   provision(keys, [...WORKERS], false);
   tokenA = readFileSync(join(keys, "A.token"), "utf8").trim();
   auth = new Auth(keys);
-  adminToken = addAdmin(auth);
   dbUrl = await createTestDatabase("wqwire");
   sql = connect(dbUrl, 10);
   await migrate(sql);
+  adminSignIn = await addAdmin(auth, sql);
 });
 afterAll(async () => {
   await sql?.close();
@@ -130,7 +131,7 @@ describe("afterCommit delivery", () => {
 
 describe("shutdown and stats", () => {
   async function signIn(dashboard: Dashboard) {
-    const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token: adminToken }),
+    const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify(adminSignIn),
       headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
     const response = (await dashboard.handle(request, new URL(request.url), fakeServer))!;
     expect(response.status).toBe(200);
@@ -143,7 +144,7 @@ describe("shutdown and stats", () => {
 
   test("drain() lets the accepted writes finish; a write after it gets 503, reads still work", async () => {
     const broker = new Broker(sql, auth);
-    const dashboard = new Dashboard(broker, new SignInLimiter(), false);
+    const dashboard = new Dashboard(broker, new PasswordLimiter(), false);
     const cookie = await signIn(dashboard);
     const ids = range(20).map(i => fresh(`dr${i}`));
     const pending = ids.map(t => broker.dispatch(A, "assign_task", { id: t, worker: "C", body: t, force: true }));
@@ -168,7 +169,7 @@ describe("shutdown and stats", () => {
 
   test("/api/info shows publicStats only; /api/write-queue and the overview's write_queue need sign-in", async () => {
     const broker = new Broker(sql, auth);
-    const dashboard = new Dashboard(broker, new SignInLimiter(), false);
+    const dashboard = new Dashboard(broker, new PasswordLimiter(), false);
     await broker.dispatch(A, "reply", { body: "hello" });
     const info = await (await get(dashboard, "/api/info")).json() as any;
     expect(Object.keys(info.write_queue).sort()).toEqual(
@@ -321,12 +322,12 @@ describe("wiring review round 1", () => {
     await sql`DELETE FROM oauth_clients`;
     // Dashboard sign-in shares the gate: with 8 public writes in flight it is refused at once.
     const broker = new Broker(sql, auth, undefined, { queue });
-    const dashboard = new Dashboard(broker, new SignInLimiter(), false, undefined, { gate });
+    const dashboard = new Dashboard(broker, new PasswordLimiter(), false, undefined, { gate });
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
     const busy = range(8).map(() => gate.run("register", undefined, () => held));
     const signIn = () => {
-      const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token: adminToken }),
+      const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify(adminSignIn),
         headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
       return dashboard.handle(request, new URL(request.url), fakeServer).then(r => r!.status);
     };
@@ -608,11 +609,11 @@ describe("wiring review round 2", () => {
     const botToken = `${100000 + Math.floor(Math.random() * 1e6)}:AA${crypto.randomUUID().replaceAll("-", "")}`;
     fake.addBot(botToken, 777101, "ShutdownTestBot");
     const db = await createTestDatabase("wqtg");
-    await provisionAdmin(db, adminToken);
+    await provisionAdmin(db);
     const broker = await startBroker(keys, db, dir, [], { TICKET_TELEGRAM_API: fake.base });
     try {
       const signIn = await fetch(`${broker.base}/api/session`, { method: "POST",
-        headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token: adminToken }) });
+        headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify(adminSignIn) });
       const cookie = signIn.headers.get("set-cookie")!.split(";")[0];
       const api = async (method: string, path: string, body?: unknown) => {
         const r = await fetch(broker.base + path, { method, headers: { cookie, "x-ticket-dashboard": "1", "content-type": "application/json" },

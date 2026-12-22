@@ -335,8 +335,10 @@ export class Auth {
    * is no clash: its file token keeps loading and the row adds its password marker. With
    * skipClashes (the runtime reload, the CLI's revoke) such a row is left out instead (no key, no
    * role; listed in skipped), so one bad row can never keep a revoked key loaded or block revoking it.
+   * passwords: the actors whose password marker changed (set, changed, reset, or gone), sorted.
    */
-  applyIdentities(rows: IdentityRow[], revoked: Set<string>, { skipClashes = false } = {}): { dropped: string[]; skipped: string[] } {
+  applyIdentities(rows: IdentityRow[], revoked: Set<string>, { skipClashes = false } = {}):
+      { dropped: string[]; skipped: string[]; passwords: string[] } {
     const keys = new Map<string, Identity>();
     for (const [key, identity] of this.fileKeys) if (!revoked.has(key)) keys.set(key, identity);
     const fileIds = new Set([...this.fileActors].filter(actor =>
@@ -372,8 +374,11 @@ export class Auth {
     const after = digests(keys, admins);
     const dropped = [...before].filter(([actor, old]) => [...old].some(key => !after.get(actor)?.has(key)))
       .map(([actor]) => actor).sort();
+    const markersBefore = this.markers;
     this.rebuild(keys, admins, byId);
-    return { dropped, skipped };
+    const passwords = [...new Set([...markersBefore.keys(), ...this.markers.keys()])]
+      .filter(actor => markersBefore.get(actor) !== this.markers.get(actor)).sort();
+    return { dropped, skipped, passwords };
   }
 
   /**
@@ -419,11 +424,6 @@ export class Auth {
   /** The file or OAuth-config actor whose ID is id case-folded (as configured), if any. */
   fileActorId(id: string): string | undefined {
     for (const actor of this.fileActors) if (actor.toLowerCase() === id.toLowerCase()) return actor;
-  }
-
-  /** The digest of the admin's currently loaded key (undefined once it is revoked or rotated away). */
-  adminKeyDigestOf(actor: string): string | undefined {
-    for (const [keyDigest, admin] of this.adminKeys) if (admin === actor) return keyDigest;
   }
 
   /** An actor's display name: its identity label, --coordinator-label for the default coordinator, else the ID. */

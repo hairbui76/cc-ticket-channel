@@ -8,14 +8,15 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Auth, SignInLimiter, provision } from "./auth";
+import { Auth, provision } from "./auth";
+import { PasswordLimiter } from "./password-limiter";
 import { Broker, type SessionKind, type Watcher, aTools, workerTools } from "./core";
 import { Dashboard } from "./dashboard";
 import { connect, migrate, migrations, type Sql } from "./db";
 import { toolsFor } from "./mcp";
 import { type Notice, Notifier, normalizeNotifySettings } from "./notify";
 import { MASTER_UNAVAILABLE, QuestionError, answerEvent, questionEvent, questionRow } from "./questions";
-import { addAdmin, createTestDatabase, dropTestDatabase } from "./testing";
+import { signInDashboard, createTestDatabase, dropTestDatabase } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-ask-"));
 const keys = join(dir, "keys");
@@ -110,13 +111,9 @@ beforeAll(async () => {
   sql = connect(dbUrl, 10);
   await migrate(sql);
   broker = new Broker(sql, auth);
-  dashboard = new Dashboard(broker, new SignInLimiter(), false);
-  // The dashboard signs in with an admin token (an admin identity, as serve loads it).
-  const token = addAdmin(broker.auth);
-  const request = new Request("http://x/api/session", { method: "POST", body: JSON.stringify({ token }),
-    headers: { "content-type": "application/json", "x-ticket-dashboard": "1" } });
-  const response = (await dashboard.handle(request, new URL(request.url), fakeServer))!;
-  cookie = response.headers.get("set-cookie")!.split(";")[0];
+  dashboard = new Dashboard(broker, new PasswordLimiter(), false);
+  // The dashboard signs in as an admin with its ID and password (an admin identity, as serve loads it).
+  cookie = await signInDashboard(dashboard, broker.auth, sql, fakeServer);
   await attach("A", "channel", "claude-channel", ["usage-refresh", "model-config", "questions"]);
   await attach("B", "claude", "claude-worker", ASK);
   await attach("C", "codex", "codex-worker", ASK);

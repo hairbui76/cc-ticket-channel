@@ -17,7 +17,7 @@
 //                             may be empty) that the model offers, and set both as the desired model
 //                             config on this throwaway broker; prints "ID<TAB>LABEL<TAB>EFFORT|-"
 //   current ACTOR             the model and effort ACTOR last reported running: "MODEL<TAB>EFFORT|-"
-// Environment: STAGING_BASE (http://127.0.0.1:PORT), STAGING_ADMIN_TOKEN_FILE (an admin identity: the dashboard signs in with admins only), STAGING_DB_URL_FILE.
+// Environment: STAGING_BASE (http://127.0.0.1:PORT), STAGING_ADMIN_PASSWORD_FILE (the password of the admin staging-admin: the dashboard signs in admins only, by ID and password), STAGING_DB_URL_FILE.
 import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { connect } from "../../ts/db";
 import { createTestDatabase, dropTestDatabase } from "../../ts/testing";
@@ -55,10 +55,10 @@ async function until<T>(test: () => Promise<T | undefined | null | false>, milli
 let cookie = "";
 async function api(method: string, path: string, body?: unknown): Promise<Json> {
   if (!cookie) {
-    // The dashboard signs in with an admin token only (migration 20; staging-check.sh runs add-admin).
-    const token = readFileSync(need("STAGING_ADMIN_TOKEN_FILE"), "ascii").trim();
+    // The dashboard signs in an admin by ID and password only (migration 21; staging-check.sh runs add-admin --password).
+    const password = readFileSync(need("STAGING_ADMIN_PASSWORD_FILE"), "utf8").replace(/\r?\n$/, "");
     const login = await fetch(need("STAGING_BASE") + "/api/session", { method: "POST",
-      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ token }) });
+      headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify({ id: "staging-admin", password }) });
     if (login.status !== 200) throw new Error(`admin sign-in answered HTTP ${login.status}`);
     cookie = login.headers.get("set-cookie")!.split(";")[0];
   }
