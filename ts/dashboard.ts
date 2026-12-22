@@ -23,8 +23,8 @@ import { EtaService, GOAL_SQL, type EstimateInput } from "./eta-service";
 import { GOAL_ID } from "./ticket-model";
 import { MAX_FILE_BYTES, validateFileName } from "./ticket-files";
 import { loadIdentities } from "./identities";
-import type { PasswordLimiter } from "./password-limiter";
-import { hashPassword, readPasswordHash, storePassword, validatePassword, verifyPassword } from "./passwords";
+import { type PasswordLimiter, limitAddress } from "./password-limiter";
+import { hashPassword, storePassword, validatePassword, verifyRolePassword } from "./passwords";
 
 const COOKIE = "tc_session";
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
@@ -200,8 +200,6 @@ export class Dashboard {
   private readonly gate: PublicWriteGate;
   private etaService: EtaService | undefined;
   private readonly reloadIdentities: () => Promise<void>;
-  /** The "no per-client limit" line is logged once. */
-  private warnedNoAddress = false;
 
   /** passwords: the per-(ID, address) limit on failed password sign-ins, shared with OAuth consent. */
   constructor(private broker: Broker, private passwords: PasswordLimiter, private secure: boolean,
@@ -318,46 +316,11 @@ export class Dashboard {
   }
 
   /**
-   * The live admin whose ID (case-folded) and password these are, with its current marker; else a
-   * refusal. One argon2 verify runs either way (against a dummy hash when there is nothing to
-   * verify), so the refusal takes as long for an unknown ID as for a wrong password. The role and
-   * the marker are Auth's (the live state); the stored password must be the one Auth's marker names
-   * (a reload still on its way refuses, as if the password were wrong). wrong: the password itself
-   * did not verify (what the failure limit counts).
-   */
-  private async verifyAdmin(id: string, password: string): Promise<{ actor: string; marker: string } | { wrong: boolean }> {
-    const stored = actorId.test(id) ? await readPasswordHash(this.sql, id) : { hash: null, id: undefined, marker: undefined, live: false };
-    const auth = this.broker.auth;
-    const actor = stored.id;
-    // stored.live too: a revoke committed but not yet reloaded refuses already.
-    const marker = actor !== undefined && stored.live && auth.roleOf(actor) === "admin" ? auth.passwordMarkerOf(actor) : undefined;
-    const ok = await verifyPassword(password, marker === undefined ? null : stored.hash);
-    if (!ok) return { wrong: true };
-    if (stored.marker !== marker) return { wrong: false };
-    return { actor: actor!, marker: marker! };
-  }
-
-  /**
-   * The client address the per-(ID, address) failure limit counts under. Without one (an
-   * in-process caller, a local client on the Unix socket) failures are not counted at all, never
-   * into one pair every such client shares (that would let anyone lock the ID out): only the
-   * per-address gate applies then. Logged once.
-   */
-  private limitAddress(ip: string | undefined): string | undefined {
-    if (ip !== undefined) return ip;
-    if (!this.warnedNoAddress) {
-      this.warnedNoAddress = true;
-      console.error("dashboard: password sign-in has no per-client failure limit without a resolvable client address "
-        + "(only the per-address gate applies); behind --socket the proxy must send CF-Connecting-IP or X-Forwarded-For");
-    }
-    return undefined;
-  }
-
-  /**
    * POST /api/session {id, password}: a live admin with a password gets a session bound to its
    * password marker. Every refusal is the same 401; a (case-folded ID, address) pair with 10
-   * failures in 15 minutes gets 429 with retry_after for 15 minutes (PasswordLimiter). The global
-   * SignInLimiter does not apply. A token body is a 400: tokens no longer sign in here.
+   * failures in 15 minutes gets 429 with retry_after for 15 minutes (PasswordLimiter, shared with
+   * OAuth consent); no global limit applies. The decision is verifyRolePassword's (ts/passwords.ts).
+   * A token body is a 400: tokens no longer sign in here.
    */
   private async signIn(request: Request, ip: string | undefined): Promise<Response> {
     const body = await this.json(request);
@@ -365,14 +328,14 @@ export class Dashboard {
       throw new RequestError(400, "Sign in with your ID and password");
     }
     const { id, password } = body;
-    const address = this.limitAddress(ip);
+    const address = limitAddress(ip, "dashboard");
     const wait = address === undefined ? null : this.passwords.check(id, address);
     if (wait !== null) return limited(SIGN_IN_REFUSED, wait);
     const value = randomBytes(32).toString("base64url");
     // A public request: bounded by the gate (in flight and per address, ts/oauth.ts PublicWriteGate)
     // before the verify (argon2 is costly) and the write.
     const actor = await this.gate.run("sign_in", ip, async () => {
-      const admin = await this.verifyAdmin(id, password);
+      const admin = await verifyRolePassword(this.sql, this.broker.auth, id, password, "admin");
       if (!("actor" in admin)) {
         // A malformed ID names no identity: no pair to count (the gate bounds it per address).
         if (admin.wrong && actorId.test(id) && address !== undefined) this.passwords.fail(id, address);
@@ -398,10 +361,10 @@ export class Dashboard {
     const body = await this.json(request);
     if (typeof body.old !== "string") throw new RequestError(400, "Give your current password (old) and the new one (new)");
     const next = validatePassword(body.new);
-    const address = this.limitAddress(ip);
+    const address = limitAddress(ip, "dashboard");
     const wait = address === undefined ? null : this.passwords.check(session.actor, address);
     if (wait !== null) return limited("Current password not accepted", wait);
-    const admin = await this.verifyAdmin(session.actor, body.old);
+    const admin = await verifyRolePassword(this.sql, this.broker.auth, session.actor, body.old, "admin");
     if (!("actor" in admin)) {
       if (admin.wrong && address !== undefined) this.passwords.fail(session.actor, address);
       throw new RequestError(401, "Current password not accepted");

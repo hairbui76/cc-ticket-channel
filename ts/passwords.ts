@@ -2,7 +2,7 @@
 // workers never. A password session or OAuth grant stores the identity's password marker in its
 // key_digest; Auth keeps each identity's current marker (applyIdentities), so a password change,
 // reset or revoke ends exactly those sessions and grants.
-import { type Auth, RequestError, passwordMarker } from "./auth";
+import { type Auth, RequestError, actorId, passwordMarker } from "./auth";
 import type { Db, Sql } from "./db";
 import { IDENTITY_LOCK, type Role } from "./identities";
 
@@ -41,6 +41,28 @@ export async function verifyPassword(pw: string, hash: string | null): Promise<b
     return false;
   }
   try { return await Bun.password.verify(pw, hash); } catch { return false; }
+}
+
+/**
+ * The password sign-in decision both pages share (the dashboard: role admin; OAuth consent: role
+ * coordinator): the live identity of that role whose ID (case-folded) and password these are, with
+ * its current marker; else a refusal. One argon2 verify runs on every path (against the dummy hash
+ * when there is nothing to verify: a malformed or unknown ID, no password, revoked, another role),
+ * so a refusal takes as long for an unknown ID as for a wrong password. The role and the marker are
+ * Auth's (the live state); readPasswordHash gives only the hash, the stored ID and the stored
+ * marker. A revoke committed but not yet reloaded refuses already (stored.live), and the stored
+ * password must be the one Auth's marker names: a reload still on its way refuses, as if the
+ * password were wrong. wrong: the password itself did not verify (what the failure limit counts).
+ */
+export async function verifyRolePassword(sql: Sql, auth: Auth, id: string, password: string, role: "admin" | "coordinator"):
+    Promise<{ actor: string; marker: string } | { wrong: boolean }> {
+  const stored = actorId.test(id) ? await readPasswordHash(sql, id) : { hash: null, id: undefined, marker: undefined, live: false };
+  const actor = stored.id;
+  const marker = actor !== undefined && stored.live && auth.roleOf(actor) === role ? auth.passwordMarkerOf(actor) : undefined;
+  const ok = await verifyPassword(password, marker === undefined ? null : stored.hash);
+  if (!ok) return { wrong: true };
+  if (stored.marker !== marker) return { wrong: false };
+  return { actor: actor!, marker: marker! };
 }
 
 /** passwordMarker(id, changedAt) = digest("pw\n" + id + "\n" + changedAt ISO): see ts/auth.ts. */

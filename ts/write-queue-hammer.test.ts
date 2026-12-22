@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Auth, RequestError, SignInLimiter, provision } from "./auth";
+import { Auth, RequestError, provision } from "./auth";
 import { CodeEngine, LIMITS } from "./code-mode";
 import { Broker, MCP_TOUCH_MS, PIN_TOUCH_MS, type Watcher, writeQueueMetricsLine } from "./core";
 import { Dashboard } from "./dashboard";

@@ -12,6 +12,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth, digest, passwordMarker, provision } from "./auth";
 import { connect, type Sql } from "./db";
+import { loadIdentities } from "./identities";
+import { OAuthServer } from "./oauth";
+import { PasswordLimiter } from "./password-limiter";
 import { setPassword } from "./passwords";
 import { brokerEnv, createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN_SIGN_IN, waitFor } from "./testing";
 
@@ -136,6 +139,8 @@ beforeAll(async () => {
   cliWithPassword(PW, "add-admin", "owner", "--password");
   coordToken = tokensOf["owner-web"] = cliWithPassword(COORD_PW, "add-coordinator", "owner-web", "--password");
   tokensOf["c-revoke"] = cliWithPassword(COORD_PW, "add-coordinator", "c-revoke", "--password");
+  cli("add-coordinator", "c-nopw");
+  cliWithPassword(COORD_PW, "add-coordinator", "c-lag", "--password");
   broker = await startBroker(keys, url, dir, ["--public-url", "{base}", "--trusted-proxy", "127.0.0.1"]);
   base = broker.base;
   const signIn = await dashboardSignIn(TEST_ADMIN_SIGN_IN.id, TEST_ADMIN_SIGN_IN.password, "192.0.2.200");
@@ -221,6 +226,53 @@ test("a password change ends the password grant; an old token grant survives unt
   expect((await mcpWith((await refreshed.json() as any).access_token)).status).toBe(200);
   await resetPin("owner-web");
 });
+
+test("a coordinator without a password is refused like a wrong password", async () => {
+  for (const password of [COORD_PW, "", "any password at all"]) {
+    const { response } = await submitConsent({ id: "c-nopw", password });
+    expect(response.status).toBe(401);
+    expect(await response.text()).toContain(REFUSED);
+  }
+});
+
+test("a password set that this broker has not reloaded yet is refused without counting a failure", async () => {
+  // An in-process consent server with its own Auth, reloaded only when the test says so.
+  const local = new Auth(keys);
+  const reload = async () => { const { rows, revoked } = await loadIdentities(sql); local.applyIdentities(rows, revoked, { skipClashes: true }); };
+  await reload();
+  const limiter = new PasswordLimiter();
+  const oauth = new OAuthServer(sql, local, "https://broker.example", limiter);
+  const call = async (path: string, init: RequestInit, ip?: string) => {
+    const request = new Request("https://broker.example" + path, init);
+    return (await oauth.handle(request, new URL(request.url), ip))!;
+  };
+  const consentHere = async (fields: Record<string, string>, ip: string) => {
+    const client = await (await call("/oauth/register", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ redirect_uris: ["https://client.example/cb"] }) })).json() as { client_id: string };
+    const query = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: "https://client.example/cb",
+      code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", code_challenge_method: "S256", scope: "tickets" });
+    const html = await (await call("/oauth/authorize?" + query, { method: "GET" })).text();
+    const form = new URLSearchParams();
+    for (const m of html.matchAll(/<input type="hidden" name="([a-z_]+)" value="([^"]*)">/g)) form.set(m[1], m[2].replace(/&amp;/g, "&"));
+    for (const [k, v] of Object.entries(fields)) form.set(k, v);
+    form.set("action", "approve");
+    return (await call("/oauth/authorize", { method: "POST", body: form,
+      headers: { "content-type": "application/x-www-form-urlencoded" } }, ip)).status;
+  };
+  expect(await consentHere({ id: "c-lag", password: COORD_PW }, "203.0.113.30")).toBe(302);
+  // Stored now: a new password (its marker); this Auth still names the old one.
+  await setPassword(sql, auth, "c-lag", "lagging password", "owner");
+  const lagging = "203.0.113.31";
+  for (let i = 0; i < 11; i++) expect(await consentHere({ id: "c-lag", password: "lagging password" }, lagging)).toBe(401);
+  expect(limiter.check("c-lag", lagging)).toBeNull();
+  // A password that does not verify is counted, in the same setup.
+  const wrong = "203.0.113.32";
+  for (let i = 0; i < 10; i++) expect(await consentHere({ id: "c-lag", password: COORD_PW }, wrong)).toBe(401);
+  expect(limiter.check("c-lag", wrong)).not.toBeNull();
+  // Once reloaded, the new password connects from the address that saw the lag.
+  await reload();
+  expect(await consentHere({ id: "c-lag", password: "lagging password" }, lagging)).toBe(302);
+}, 30_000);
 
 test("revoke ends the password grants too", async () => {
   const grant = await fullFlow({ id: "c-revoke", password: COORD_PW });

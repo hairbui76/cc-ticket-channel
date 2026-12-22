@@ -8,8 +8,8 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import { Auth, Identity, RequestError, actorId, digest, isObject, storableText } from "./auth";
 import type { Db, Sql } from "./db";
 import { describeError } from "./describe-error";
-import { PasswordLimiter } from "./password-limiter";
-import { readPasswordHash, verifyPassword } from "./passwords";
+import { PasswordLimiter, limitAddress } from "./password-limiter";
+import { verifyRolePassword } from "./passwords";
 import { WriteQueue } from "./write-queue";
 
 export const SCOPE = "tickets";
@@ -186,9 +186,6 @@ export class OAuthServer {
 
   /** Bounds the public writes before they reach the queue (shared with the dashboard's sign-in). */
   private readonly gate: PublicWriteGate;
-
-  /** The "no per-client limit" line is logged once. */
-  private warnedNoAddress = false;
 
   /**
    * passwords: the per-(ID, address) limit on failed password sign-ins, one per broker and shared
@@ -470,7 +467,7 @@ export class OAuthServer {
     }
     // ID and password only: a posted actor_token is ignored (an empty form is refused like any other).
     const id = get("id") ?? "", password = get("password") ?? "";
-    const address = this.limitAddress(ip);
+    const address = limitAddress(ip, "oauth consent");
     const wait = address === undefined ? null : this.passwords.check(id, address);
     if (wait !== null) {
       const minutes = Math.ceil(wait / 60);
@@ -482,7 +479,7 @@ export class OAuthServer {
       // A public request: bounded by the gate (in flight and per address) before the verify (argon2
       // is costly) and the write.
       const refused = await this.gate.run("authorize", ip, async () => {
-        const coordinator = await this.verifyCoordinator(id, password);
+        const coordinator = await verifyRolePassword(this.db, this.auth, id, password, "coordinator");
         if (!("actor" in coordinator)) {
           // A malformed ID names no identity: no pair to count (the gate bounds it per address).
           if (coordinator.wrong && actorId.test(id) && address !== undefined) this.passwords.fail(id, address);
@@ -503,42 +500,6 @@ export class OAuthServer {
       throw error;
     }
     return this.redirect(authz.redirect_uri, { code, state: authz.state });
-  }
-
-  /**
-   * The live coordinator whose ID (case-folded) and password these are, with its current password
-   * marker; else a refusal. As the dashboard's verifyAdmin: one argon2 verify runs either way
-   * (against a dummy hash when there is nothing to verify), the role and the marker are Auth's (the
-   * live state), and the stored password must be the one Auth's marker names (a reload still on its
-   * way refuses, as if the password were wrong). wrong: the password itself did not verify (what
-   * the failure limit counts).
-   */
-  private async verifyCoordinator(id: string, password: string): Promise<{ actor: string; marker: string } | { wrong: boolean }> {
-    const stored = actorId.test(id) ? await readPasswordHash(this.db, id) : { hash: null, id: undefined, marker: undefined, live: false };
-    const actor = stored.id;
-    // stored.live too: a revoke committed but not yet reloaded refuses already.
-    const marker = actor !== undefined && stored.live && this.auth.roleOf(actor) === "coordinator"
-      ? this.auth.passwordMarkerOf(actor) : undefined;
-    const ok = await verifyPassword(password, marker === undefined ? null : stored.hash);
-    if (!ok) return { wrong: true };
-    if (stored.marker !== marker) return { wrong: false };
-    return { actor: actor!, marker: marker! };
-  }
-
-  /**
-   * The client address the per-(ID, address) failure limit counts under. Without one (an
-   * in-process caller, a local client on the Unix socket) failures are not counted at all, never
-   * into one pair every such client shares (that would let anyone lock the ID out): only the
-   * per-address gate applies then. Logged once.
-   */
-  private limitAddress(ip: string | null | undefined): string | undefined {
-    if (ip) return ip;
-    if (!this.warnedNoAddress) {
-      this.warnedNoAddress = true;
-      console.error("oauth: consent has no per-client password failure limit without a resolvable client address "
-        + "(only the per-address gate applies); behind --socket the proxy must send CF-Connecting-IP or X-Forwarded-For");
-    }
-    return undefined;
   }
 
   private redirect(target: string, params: Record<string, string | null>) {

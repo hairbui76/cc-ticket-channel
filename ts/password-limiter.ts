@@ -10,6 +10,26 @@ export const PASSWORD_PAIRS_MAX = 10_000;
 
 type Pair = { failures: number[]; blockedUntil: number; at: number };
 
+/** The pages that logged their "no per-client limit" line (once per process each). */
+const warnedNoAddress = new Set<string>();
+
+/**
+ * The client address the per-(ID, address) failure limit counts under, for both sign-in pages
+ * (page names the one in the log line). Without one (an in-process caller, a local client on the
+ * Unix socket; null or "" alike) failures are not counted at all, never into one pair every such
+ * client shares (that would let anyone lock the ID out): only the per-address gate applies then.
+ * Logged once per page.
+ */
+export function limitAddress(ip: string | null | undefined, page: string): string | undefined {
+  if (ip) return ip;
+  if (!warnedNoAddress.has(page)) {
+    warnedNoAddress.add(page);
+    console.error(`${page}: password sign-in has no per-client failure limit without a resolvable client address `
+      + "(only the per-address gate applies); behind --socket the proxy must send CF-Connecting-IP or X-Forwarded-For");
+  }
+  return undefined;
+}
+
 export class PasswordLimiter {
   private pairs = new Map<string, Pair>();
 
