@@ -9,16 +9,25 @@ import { IDENTITY_LOCK, type Role } from "./identities";
 export const PASSWORD_MIN = 12;
 export const PASSWORD_MAX = 256;
 
-/** A password: a string of 12 to 256 characters (code points), any characters, not trimmed. */
+/**
+ * A password: a string of 12 to 256 characters (code points, counted after NFC), any characters,
+ * not trimmed. Returns it in NFC.
+ */
 export function validatePassword(pw: unknown): string {
   if (typeof pw !== "string") throw new RequestError(400, "Password must be 12 to 256 characters");
-  const length = [...pw].length;
+  const normal = pw.normalize("NFC");
+  const length = [...normal].length;
   if (length < PASSWORD_MIN || length > PASSWORD_MAX) throw new RequestError(400, "Password must be 12 to 256 characters");
-  return pw;
+  return normal;
 }
 
+/**
+ * Passwords are hashed and verified in NFC, so a passphrase typed composed (one code point per
+ * accented letter) matches the same one typed decomposed (letter plus combining marks), as Vietnamese
+ * keyboards and platforms differ.
+ */
 export function hashPassword(pw: string): Promise<string> {
-  return Bun.password.hash(pw, { algorithm: "argon2id" });
+  return Bun.password.hash(pw.normalize("NFC"), { algorithm: "argon2id" });
 }
 
 /** Verified when there is no hash, so a refusal takes as long for an unknown ID as for a wrong password. */
@@ -31,16 +40,16 @@ export const dummyVerifies = () => dummyCount;
 export async function warmDummyHash(): Promise<void> { await dummy(); }
 
 /**
- * True when pw matches hash. With no hash (unknown ID, no password) it still runs one verify against
+ * True when pw (in NFC) matches hash. With no hash (unknown ID, no password) it still runs one verify against
  * a fixed dummy hash and returns false. A malformed stored hash verifies false.
  */
 export async function verifyPassword(pw: string, hash: string | null): Promise<boolean> {
   if (hash === null) {
     dummyCount++;
-    try { await Bun.password.verify(pw, await dummy()); } catch { /* the outcome is false either way */ }
+    try { await Bun.password.verify(pw.normalize("NFC"), await dummy()); } catch { /* the outcome is false either way */ }
     return false;
   }
-  try { return await Bun.password.verify(pw, hash); } catch { return false; }
+  try { return await Bun.password.verify(pw.normalize("NFC"), hash); } catch { return false; }
 }
 
 /**

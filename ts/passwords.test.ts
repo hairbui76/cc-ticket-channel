@@ -245,3 +245,23 @@ test("rotate brings back an identity revoked by an older broker (hash kept) with
   await reload();
   expect(await verifyRolePassword(sql, auth, "revived", "a fresh coordinator pw", "coordinator")).toMatchObject({ actor: "revived" });
 });
+
+test("passwords are NFC: a composed and a decomposed Vietnamese passphrase match, and length counts after NFC", async () => {
+  const composed = "Mật khẩu của tôi đây".normalize("NFC");
+  const decomposed = composed.normalize("NFD");
+  expect(decomposed).not.toBe(composed);
+  expect(validatePassword(decomposed)).toBe(composed);
+  // 11 code points in NFC, 14 in NFD: too short.
+  const short = "ệệệaaaaaaaa";
+  expect([...short.normalize("NFD")].length).toBeGreaterThanOrEqual(12);
+  expect(() => validatePassword(short.normalize("NFD"))).toThrow(/12 to 256/);
+  await issueIdentity(sql, auth, "vi", "coordinator", null, "cli", decomposed);
+  await reload();
+  expect(await verifyRolePassword(sql, auth, "vi", composed, "coordinator")).toMatchObject({ actor: "vi" });
+  await setPassword(sql, auth, "vi", composed, "cli");
+  await reload();
+  expect(await verifyRolePassword(sql, auth, "vi", decomposed, "coordinator")).toMatchObject({ actor: "vi" });
+  const { hash } = await readPasswordHash(sql, "vi");
+  expect(await verifyPassword(decomposed, hash)).toBe(true);
+  expect(await verifyPassword(composed, hash)).toBe(true);
+});

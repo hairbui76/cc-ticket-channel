@@ -487,9 +487,10 @@ async function readNewPassword(fromStdin: boolean): Promise<string> {
   try {
     const first = await ask("New password (12 to 256 characters): ");
     if (first === undefined) throw new RequestError(400, "No password entered");
-    validatePassword(first);
-    if (await ask("Repeat it: ") !== first) throw new RequestError(400, "The passwords do not match");
-    return first;
+    const password = validatePassword(first);
+    const again = await ask("Repeat it: ");
+    if (again?.normalize("NFC") !== password) throw new RequestError(400, "The passwords do not match");
+    return password;
   } finally {
     process.off("SIGINT", restore);
     await lines.return?.();

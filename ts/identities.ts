@@ -163,7 +163,7 @@ export async function issueIdentity(sql: Sql | Transact, auth: Auth, id: string,
   if (!ROLES.includes(role)) throw new RequestError(400, "Invalid role");
   if (label !== null && !validLabel(label)) throw new RequestError(400, "A label is 1 to 40 characters on one line");
   if (password != null && role === "worker") throw new RequestError(400, "Workers have no password");
-  if (password != null) validatePassword(password);
+  if (password != null) password = validatePassword(password);
   if (auth.allIds().has(id.toLowerCase())) throw new RequestError(409, "Actor ID already in use");
   const hash = password == null ? null : await hashPassword(password);
   const token = randomBytes(32).toString("hex");
