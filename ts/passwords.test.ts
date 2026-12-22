@@ -192,3 +192,29 @@ test("CLI set-password --stdin sets the hash and prints nothing containing it", 
   expect(refused.exitCode).not.toBe(0);
   expect(refused.stderr.toString()).toContain("Workers have no password");
 });
+
+test("CLI set-password at a terminal exits once the password is set (stdin released)", async () => {
+  const password = "typed at a pty 1234";
+  const command = ["bun", "ts/broker.ts", "set-password", "owner", "--keys", keys, "--database-url-file", urlFile]
+    .map(arg => `'${arg.replaceAll("'", `'\\''`)}'`).join(" ");
+  // script(1) gives the broker a pty; its own stdin stays open (no Ctrl-D), as at a real terminal.
+  const child = Bun.spawn(["script", "-qec", command, "/dev/null"],
+    { cwd: root, env: brokerEnv(), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  let output = "";
+  void (async () => { for await (const chunk of child.stdout) output += new TextDecoder().decode(chunk); })();
+  try {
+    await waitFor(() => output.includes("New password"), "the first prompt", { timeoutMs: 15000 });
+    child.stdin.write(password + "\n");
+    await waitFor(() => output.includes("Repeat it"), "the second prompt", { timeoutMs: 15000 });
+    child.stdin.write(password + "\n");
+    child.stdin.flush();
+    await waitFor(() => output.includes("password set for owner"), "the confirmation", { timeoutMs: 15000 });
+    const code = await Promise.race([child.exited, new Promise<"hung">(resolve => setTimeout(() => resolve("hung"), 10000))]);
+    expect(code).toBe(0);
+    const [row] = await sql`SELECT password_hash FROM identities WHERE id='owner'`;
+    expect(await verifyPassword(password, row.password_hash)).toBe(true);
+  } finally {
+    child.stdin.end();
+    child.kill();
+  }
+}, 60000);

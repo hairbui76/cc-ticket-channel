@@ -473,7 +473,8 @@ async function readNewPassword(fromStdin: boolean): Promise<string> {
   }
   if (!process.stdin.isTTY) throw new RequestError(400, "No terminal to read the password from: pass --stdin");
   const { createInterface } = await import("node:readline");
-  const lines = createInterface({ input: process.stdin, terminal: false })[Symbol.asyncIterator]();
+  const reader = createInterface({ input: process.stdin, terminal: false });
+  const lines = reader[Symbol.asyncIterator]();
   const echo = (on: boolean) => Bun.spawnSync(["stty", on ? "echo" : "-echo"], { stdin: "inherit" });
   const restore = () => { echo(true); process.exit(130); };
   process.once("SIGINT", restore);
@@ -492,6 +493,10 @@ async function readNewPassword(fromStdin: boolean): Promise<string> {
   } finally {
     process.off("SIGINT", restore);
     await lines.return?.();
+    // Release the terminal: a stdin still read from keeps the process alive after the command ends.
+    reader.close();
+    process.stdin.pause();
+    process.stdin.destroy();
   }
 }
 const { values, positionals } = parseArgs({ args, allowPositionals: command === "add-app" || IDENTITY_COMMANDS.has(command), options: {
