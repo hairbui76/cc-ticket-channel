@@ -177,6 +177,11 @@ test("consent with a coordinator's ID and password issues a grant; admin, worker
   expect(await consent({ id: "OWNER-WEB", password: COORD_PW, actor_token: "x".repeat(64) })).toBe(302);
 });
 
+test("consent trims whitespace around the posted ID, never around the password", async () => {
+  expect(await consent({ id: "  owner-web\t", password: COORD_PW })).toBe(302);
+  expect(await consentText({ id: " owner-web ", password: ` ${COORD_PW} ` })).toContain(REFUSED);
+});
+
 test("the grant is bound to the password marker and acts as the coordinator", async () => {
   const grant = await fullFlow({ id: "Owner-Web", password: COORD_PW });
   const [row] = await sql`SELECT actor, key_digest FROM oauth_tokens WHERE token_digest = ${digest(grant.access)}`;

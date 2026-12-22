@@ -466,7 +466,8 @@ export class OAuthServer {
       return this.redirect(authz.redirect_uri, { error: "access_denied", error_description: "The user denied access", state: authz.state });
     }
     // ID and password only: a posted actor_token is ignored (an empty form is refused like any other).
-    const id = get("id") ?? "", password = get("password") ?? "";
+    // The ID is trimmed (as the dashboard's sign-in trims it); the password never is.
+    const id = (get("id") ?? "").trim(), password = get("password") ?? "";
     const address = limitAddress(ip, "oauth consent");
     const wait = address === undefined ? null : this.passwords.check(id, address);
     if (wait !== null) {
