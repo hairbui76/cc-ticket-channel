@@ -44,8 +44,10 @@ worker`.
 - **Trade-off, accepted:** the argon2 verify runs inside the public writes' gate (8 at once
   broker-wide, plus a per-address rate). A flood of sign-in attempts from many addresses can make
   sign-ins wait or answer 429 ("Too many sign-ins at once" on the consent page, "Too many requests" on
-  the dashboard) while it lasts. It cannot lock anyone out, and the broker's own writes are not
-  delayed beyond those 8 jobs.
+  the dashboard) while it lasts. The same in-flight cap also covers `/oauth/token`, so while a flood
+  lasts a connector's token exchange or refresh can be refused with 429 too (the client retries; an
+  access token already issued keeps working). It cannot lock anyone out, and the broker's own writes
+  are not delayed beyond those 8 jobs.
 - **Unchanged:** `/v1/*`, the static bearer on `/mcp`, worker, CI and app tokens, `master`'s token,
   pin and watcher, the adapters, `channel.py`, the unit files and launchers (no `daemon-reload`),
   the lockfile (`bun install --frozen-lockfile` installs nothing new).
@@ -56,8 +58,10 @@ worker`.
   `227967f` (plugin 0.21.1), the rollback target, called `PREV` below.
 - Choose the two passwords (12 to 256 characters, any characters) in the owner's password manager:
   one for `owner`, one for `owner-web`. Never paste one into a chat, ticket, tmux scrollback or log.
-- Pick a moment when nobody needs the dashboard for a few minutes: steps 4 and 5 run back to back,
-  and in between the old broker serves the new sign-in page, which it cannot answer.
+- Pick a moment when nobody needs the dashboard for a few minutes. Step 4 sets the passwords from a
+  separate worktree of the release while the production checkout still holds the old code, so the
+  old broker keeps serving its own (token) sign-in page; only the few seconds between the
+  fast-forward and the restart at the start of step 5 serve the new sign-in page from the old broker.
 - If a helper script keeps a dashboard cookie (for example `ctc-deploy.sh`), it signs in with a
   token today. After step 5 it must post `{"id": "owner", "password": "..."}` to `/api/session`
   instead (read from a file only its user can read); until it does, its pin resets fail with 401.
@@ -102,42 +106,55 @@ The old broker, the master session and every adapter keep running. Migration 21 
 nullable columns on `identities` (`password_hash`, `password_changed_at`), which the old broker
 ignores. It also empties `dashboard_sessions`, which signs everyone out of the old dashboard.
 
-## 3. Fetch and check out the release on the broker host
+## 3. Fetch the release into a separate worktree on the broker host
+
+Do **not** fast-forward the production checkout yet: the old broker serves the dashboard files from
+that checkout's disk, and the new sign-in page (ID and password) is one it cannot answer. Check the
+release out in a second worktree, run `set-password` from there (step 4), and fast-forward only right
+before the restart (step 5).
 
 ```sh
 cd ~/cc-ticket-channel
 git fetch <remote> <release-branch>           # the reviewed head of feat/passwords-identities (or main once merged)
-git log --format='%h %s' HEAD..FETCH_HEAD     # the passwords commits; no attribution trailers
-git diff --stat HEAD FETCH_HEAD -- channel.py 'ts/*-worker.ts' ts/worker-policy.ts deploy/bin deploy/systemd bun.lock
+REL=$(git rev-parse FETCH_HEAD); echo "$REL"  # note it: step 5 fast-forwards to exactly this commit
+git log --format='%h %s' HEAD.."$REL"         # the passwords commits; no attribution trailers
+git diff --stat HEAD "$REL" -- channel.py 'ts/*-worker.ts' ts/worker-policy.ts deploy/bin deploy/systemd bun.lock
                                               # expected: empty (see steps 7 and 8)
-git merge --ff-only FETCH_HEAD                # production branch fast-forwards
+git worktree add --detach ~/cc-ticket-channel-release "$REL"
+cd ~/cc-ticket-channel-release
 bun install --frozen-lockfile
 bun run typecheck
 ```
 
-From here until step 5 the old broker serves the **new** dashboard files from disk (the ID and
-password form, which the old broker refuses); do steps 4 and 5 back to back.
-
-## 4. Set the passwords, before the new broker starts
+## 4. Set the passwords from the release worktree, before the new broker starts
 
 Every identity command runs `migrate()` first, so **the first `set-password` applies migration 21**
-(and ends every dashboard session) while the old broker keeps serving. `set-password` reads the
-password twice from the terminal without echo and prints nothing secret.
+(and ends every dashboard session) while the old broker keeps serving. Run it from the release
+worktree of step 3: the production checkout still holds the old dashboard files, so anyone signed out
+by the migration signs in again with a token on the old page meanwhile. `set-password` reads the
+password twice from the terminal without echo, refuses two different entries, prints nothing secret
+and exits.
 
 ```sh
-cd ~/cc-ticket-channel
+cd ~/cc-ticket-channel-release
 bun ts/broker.ts set-password owner --keys "$KEYS" --coordinator master --database-url-file "$DBURL"
 bun ts/broker.ts set-password owner-web --keys "$KEYS" --coordinator master --database-url-file "$DBURL"
                                               # [--oauth-config <path>] on each if serve has it
 ```
 
 Each prints `set-password: password set for <id>`. Without a terminal (a script), read the password
-into a shell variable and pipe it with `--stdin`; `printf` is a shell builtin, so the password never
-appears in `ps`:
+twice into shell variables, compare them, and pipe it with `--stdin`; `printf` is a shell builtin, so
+the password never appears in `ps` (bash and zsh):
 
 ```sh
-IFS= read -rs PW && printf '%s\n' "$PW" | bun ts/broker.ts set-password owner --stdin \
-  --keys "$KEYS" --coordinator master --database-url-file "$DBURL"; unset PW
+printf 'New password for owner: ' >&2; IFS= read -rs PW; printf '\nRepeat it: ' >&2; IFS= read -rs PW2; printf '\n' >&2
+if [ "$PW" = "$PW2" ]; then
+  printf '%s\n' "$PW" | bun ts/broker.ts set-password owner --stdin \
+    --keys "$KEYS" --coordinator master --database-url-file "$DBURL"
+else
+  echo 'The passwords do not match: nothing was set' >&2
+fi
+unset PW PW2
 ```
 
 Checks (after `pgenv`):
@@ -154,11 +171,30 @@ psql -At -c "SELECT kind, data->>'id', data->>'by' FROM events
 `master` gets no password here: it signs in nowhere with one (its watcher uses its token). A spare
 admin with a password, kept offline, is cheap insurance: `add-admin <id> --password`.
 
-## 5. Restart the broker
+## 5. Fast-forward and restart the broker
+
+First check that the unit names the reverse proxy (production: `10.19.46.1`):
 
 ```sh
+systemctl cat ticket-broker | grep -- --trusted-proxy   # must print the ExecStart line with --trusted-proxy <proxy IP>
+```
+
+Without `--trusted-proxy` the broker keys its per-client limits on the TCP peer, which behind
+ingress-nginx is the proxy for **every** external client: they all share one address, so ten wrong
+passwords from anyone (a stranger guessing `owner`) block `owner`'s sign-in for everyone for 15
+minutes, and the per-address rate is shared too. If the line is missing, add the flag to the unit
+(`sudo systemctl edit --full ticket-broker`, then `sudo systemctl daemon-reload`) before restarting.
+
+Then fast-forward the production checkout to the commit `set-password` ran from, restart right away,
+and remove the release worktree:
+
+```sh
+cd ~/cc-ticket-channel
+git merge --ff-only "$REL"                    # production branch fast-forwards to step 3's commit
+bun install --frozen-lockfile
 sudo systemctl restart ticket-broker
 journalctl -u ticket-broker -n 50 --no-pager     # listener up; no "identities: left out" line
+git worktree remove ~/cc-ticket-channel-release
 ```
 
 Checks:
@@ -224,14 +260,19 @@ Today the claude.ai connector holds `master`'s pin (it was signed in with the `m
    session** on `master`'s row of the Identities tab (or its Coordinator card), then in tmux
    `master-claude` reconnect `plugin:ticket-channel:watcher` with `/mcp`. The dashboard shows master
    online again.
-4. Optional, to end the old connector's grant now rather than at its expiry (refresh tokens last 30
-   days): `master` cannot be rotated, so revoke its OAuth tokens in the database. The master watcher
-   uses its static token, not OAuth; check first that nothing else connects as `master` by OAuth:
+4. **Required: end the old connector's grant as `master`.** Removing the connector in claude.ai does
+   not revoke anything on the broker: the grant made by pasting `master`'s token stays bound to that
+   token, and its refresh token keeps minting `master` access tokens for up to 30 days. `master`
+   cannot be rotated, so this is the only way to end it short of its expiry. The master watcher uses
+   its static token, not OAuth, so this does not touch it. Check first what is there (expected: the
+   old connector's client only), then revoke the tokens and drop the unused codes, in one transaction:
 
    ```sh
    pgenv
    psql -At -c "SELECT client_id, kind, count(*) FROM oauth_tokens WHERE actor = 'master' AND NOT revoked GROUP BY 1, 2"
-   psql -c "UPDATE oauth_tokens SET revoked = true WHERE actor = 'master' AND NOT revoked"
+   psql -v ON_ERROR_STOP=1 -1 -c "UPDATE oauth_tokens SET revoked = true WHERE actor = 'master' AND NOT revoked" \
+                              -c "DELETE FROM oauth_codes WHERE actor = 'master' AND NOT used"
+   psql -At -c "SELECT count(*) FROM oauth_tokens WHERE actor = 'master' AND NOT revoked"   # prints 0
    ```
 
    Access tokens are checked against the table on every request, so this takes effect at once.
@@ -276,7 +317,16 @@ Prefer the code rollback; restore the database only if the data itself must go b
    - the adapters and `channel.py` did not change: nothing to do there.
 
    Deploying again after the code rollback needs no extra step: the passwords are still in the table.
-   Run step 5 on (restart on the release, sign in with the password).
+   Run step 5 on (restart on the release, sign in with the password). What a redeploy brings back:
+   - **password sessions opened before the rollback are live again** (dashboard sessions and OAuth
+     grants bound to a password marker stay in the tables; `PREV` refuses them but does not delete
+     them), until they expire. If the rollback was over a suspected leak, run `set-password` for each
+     person after the redeploy: it ends them;
+   - **a password grant that a client refreshed under `PREV` has its family revoked** (`PREV` finds no
+     key for its marker): that connector must be connected again with the password;
+   - **an identity revoked under `PREV`** keeps its password hash (`PREV`'s revoke does not know the
+     columns), but stays refused while revoked; a later `rotate` that brings it back clears the
+     password, so it needs `set-password` again, as after any revoke.
 2. **Database (only if needed).** Stop the broker, then restore the step 1 dump. It was taken at
    schema 20, and `pg_restore --clean` drops and recreates `identities` from the dump, so the two
    columns go with it and `schema_migrations` goes back to 20:
