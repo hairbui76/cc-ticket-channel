@@ -260,7 +260,8 @@ export async function revokeIdentity(sql: Sql | Transact, id: string, by: string
 
 /**
  * Give an identity (or a file-token worker) a new token and return it once: the ID, role, label
- * and tickets stay, a revoked identity becomes live again, and the old keys get the same
+ * and tickets stay, a revoked identity becomes live again (without a password, and with none of
+ * its old sessions or grants), and the old keys get the same
  * invalidation as revoke. 409 for the --coordinator actor; 404 for an unknown ID. Audited as
  * identity_rotated {id, by}.
  */
@@ -268,10 +269,14 @@ export async function rotateIdentity(sql: Sql | Transact, auth: Auth, id: string
   refuseDefaultCoordinator(auth, id);
   const token = randomBytes(32).toString("hex");
   await transact(sql)(async tx => {
-    const { held } = await lockTarget(tx, auth, id, by);
+    const { row, held } = await lockTarget(tx, auth, id, by);
+    const revived = row.revoked_at !== null;
     await tx`UPDATE identities SET key_digest = ${digest(token)}, revoked_at = NULL, revoked_by = NULL WHERE id = ${id}`;
+    // A revived identity comes back without a password. Revoke clears it already, but a row revoked
+    // by an older broker (before migration 21's columns were known to revoke) may still hold one.
+    if (revived) await tx`UPDATE identities SET password_hash = NULL, password_changed_at = NULL WHERE id = ${id}`;
     await audit(tx, "identity_rotated", by, { id });
-    await invalidate(tx, id, held, { keepPasswordSessions: true });
+    await invalidate(tx, id, held, { keepPasswordSessions: !revived });
   });
   return token;
 }

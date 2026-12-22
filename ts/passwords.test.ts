@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Auth, provision } from "./auth";
 import { connect, migrate, type Sql } from "./db";
-import { issueIdentity, loadIdentities } from "./identities";
-import { dummyVerifies, passwordMarker, readPasswordHash, setPassword, validatePassword, verifyPassword } from "./passwords";
+import { issueIdentity, loadIdentities, rotateIdentity } from "./identities";
+import { dummyVerifies, passwordMarker, readPasswordHash, setPassword, validatePassword, verifyPassword, verifyRolePassword } from "./passwords";
 import { brokerEnv, createTestDatabase, dropTestDatabase, root, waitFor } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-passwords-"));
@@ -218,3 +218,30 @@ test("CLI set-password at a terminal exits once the password is set (stdin relea
     child.kill();
   }
 }, 60000);
+
+test("rotate brings back an identity revoked by an older broker (hash kept) without its old password", async () => {
+  const password = "the pre-rollback password";
+  await issueIdentity(sql, auth, "revived", "coordinator", null, "cli", password);
+  await reload();
+  const old = auth.passwordMarkerOf("revived")!;
+  await sql`INSERT INTO dashboard_sessions(session_digest,key_digest,expires_at,actor,role)
+    VALUES ('s-revived',${old},now()+interval '1 day','revived','coordinator')`;
+  await sql`INSERT INTO oauth_tokens(token_digest,kind,family,client_id,actor,key_digest,resource,scope,expires_at)
+    VALUES ('t-revived','refresh','f-revived','c','revived',${old},'r','s',${Date.now() + 60_000})`;
+  // The previous release's revoke: it knows nothing of the password columns.
+  await sql`UPDATE identities SET revoked_at = now(), revoked_by = 'cli', key_digest = NULL WHERE id = 'revived'`;
+  await reload();
+  await rotateIdentity(sql, auth, "revived", "cli");
+  await reload();
+  const [row] = await sql`SELECT password_hash, password_changed_at, revoked_at FROM identities WHERE id='revived'`;
+  expect(row).toEqual({ password_hash: null, password_changed_at: null, revoked_at: null });
+  expect(auth.passwordMarkerOf("revived")).toBeUndefined();
+  expect(await verifyRolePassword(sql, auth, "revived", password, "coordinator")).toEqual({ wrong: true });
+  expect((await sql`SELECT count(*)::int n FROM dashboard_sessions WHERE session_digest='s-revived'`)[0].n).toBe(0);
+  expect((await sql`SELECT revoked FROM oauth_tokens WHERE token_digest='t-revived'`)[0].revoked).toBe(true);
+  // A rotate of a live identity still keeps its password.
+  await setPassword(sql, auth, "revived", "a fresh coordinator pw", "cli");
+  await rotateIdentity(sql, auth, "revived", "cli");
+  await reload();
+  expect(await verifyRolePassword(sql, auth, "revived", "a fresh coordinator pw", "coordinator")).toMatchObject({ actor: "revived" });
+});
