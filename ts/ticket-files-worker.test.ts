@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { provision } from "./auth";
 import { connect, type Sql } from "./db";
-import { createTestDatabase, dropTestDatabase, provisionAdmin, startBroker, TEST_ADMIN_TOKEN, waitFor } from "./testing";
+import { createTestDatabase, dropTestDatabase, provisionAdmin, startBroker, TEST_ADMIN_SIGN_IN, waitFor } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-files-worker-"));
 const keys = join(dir, "keys");
@@ -51,11 +51,10 @@ beforeAll(async () => {
   provision(keys, ["B", "C"], false);
   url = await createTestDatabase("files-worker");
   sql = connect(url);
-  // The dashboard signs in with an admin token: serve loads the admin identity at start.
+  // The dashboard signs in with the admin's ID and password: serve loads the admin identity at start.
   await provisionAdmin(url);
   server = await startBroker(keys, url, dir, ["--files-dir", filesDir]);
-  const token = TEST_ADMIN_TOKEN;
-  const response = await api("/api/session", JSON.stringify({ token }), "");
+  const response = await api("/api/session", JSON.stringify(TEST_ADMIN_SIGN_IN), "");
   expect(response.status).toBe(200);
   cookie = response.headers.get("set-cookie")!.split(";")[0];
 });
