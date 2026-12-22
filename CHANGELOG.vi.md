@@ -2,6 +2,13 @@
 
 Các thay đổi theo từng phiên bản của plugin Claude Code `ticket-channel` và broker đi kèm, mới nhất ở trên. Cách cài và cập nhật xem [README.vi.md](README.vi.md).
 
+## 0.22.1 (xoá identity đã thu hồi)
+
+- **Xoá identity đã thu hồi mà chưa có lịch sử.** Một identity được cấp trong DB, đã bị thu hồi và không có ticket nào (là chủ hay worker), tin nhắn, sự kiện hay bản ghi usage thì xoá hẳn được, và ID của nó được giải phóng: có thể cấp lại. Trên tab Identities, dòng đã thu hồi có nút **Delete…** (xác nhận bằng cách gõ ID); khi không xoá được, nút bị vô hiệu và lý do hiện ngay bên dưới. Từ CLI: `delete-identity <id>`, cùng quy tắc. Actor dùng file token hay OAuth config bị từ chối (hãy xoá file token hoặc OAuth config), identity còn sống phải thu hồi trước, và identity có lịch sử nhận 409 nêu lý do đầu tiên ("has 3 tickets", "has events", ...). Lệnh xoá bỏ identity cùng các khoá đã thu hồi, token và code OAuth, các phiên và dòng model-config của nó trong một transaction, rồi ghi sự kiện `identity_deleted` nêu admin thực hiện (`cli` với CLI); các sự kiện về identity đó vẫn giữ. Mỗi dòng của `GET /api/identities` có thêm `deletable` và `delete_blocker`.
+- **File token đã thu hồi vẫn bị thu hồi trong broker đang chạy.** Khi broker đã thấy khoá của một file token bị thu hồi, nó tiếp tục từ chối khoá đó cho tới khi khởi động lại, kể cả sau khi `delete-identity` xoá dòng thu hồi của khoá.
+
+Không có migration. Tương thích: không đổi, ngoài route và trường mới. `channel.py` và các adapter không đổi: không cần kết nối lại watcher, không cần khởi động lại adapter.
+
 ## 0.22.0 (mật khẩu và tab Identities)
 
 Người dùng đăng nhập bằng ID và mật khẩu; token chỉ còn cho máy ([Đăng nhập, mật khẩu và tab Identities](README.vi.md#đăng-nhập-mật-khẩu-và-tab-identities)). Migration 21 thêm `identities.password_hash` và `identities.password_changed_at`.

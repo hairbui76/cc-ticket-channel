@@ -2,6 +2,13 @@
 
 Changes per release of the `ticket-channel` Claude Code plugin and the broker shipped with it, newest first. Install and update steps are in [README.md](README.md#install-the-claude-code-plugin).
 
+## 0.22.1 (delete a revoked identity)
+
+- **Delete a revoked identity without history.** An issued identity that is revoked and has no tickets (as owner or worker), messages, events or usage records can be deleted for good, which frees its ID: it can be issued again. On the Identities tab a revoked row offers **Delete…** (confirmed by typing the ID); when it cannot be deleted the button is disabled and the reason is shown under it. From the CLI: `delete-identity <id>`, with the same rules. File-token and OAuth-config actors are refused (remove the token file or the OAuth config instead), a live identity must be revoked first, and an identity with history answers 409 naming the first reason ("has 3 tickets", "has events", ...). The delete removes the identity with its revoked keys, OAuth tokens and codes, sessions and model-config rows in one transaction, and writes an `identity_deleted` event naming the admin (`cli` for the CLI); the events about the identity stay. `GET /api/identities` rows gain `deletable` and `delete_blocker`.
+- **A revoked file token stays revoked in a running broker.** Once a broker has seen a token file's key revoked, it keeps refusing that key until it restarts, even after `delete-identity` removes the key's revocation row.
+
+No migration. Wire compatibility: unchanged apart from the new route and fields. `channel.py` and the adapters did not change: no watcher reconnect and no adapter restart are needed.
+
 ## 0.22.0 (passwords and the Identities tab)
 
 People sign in with an ID and a password; tokens stay for machines ([Sign-in, passwords and the Identities tab](README.md#sign-in-passwords-and-the-identities-tab)). Migration 21 adds `identities.password_hash` and `identities.password_changed_at`.
