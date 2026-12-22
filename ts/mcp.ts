@@ -11,7 +11,7 @@ export type McpRole = "coordinator" | "worker";
 /** Who is calling /mcp: its role and display label (Auth.roleOf and labelOf). */
 export type McpCaller = { role: McpRole; label: string };
 
-export const SERVER_VERSION = "0.21.1";
+export const SERVER_VERSION = "0.22.0";
 export const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
 const ID = { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$" };
