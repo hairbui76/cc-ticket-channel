@@ -176,3 +176,23 @@ These call the same functions as the CLI (`issueIdentity`, `rotateIdentity`, `re
 - Table layout, dialogs and confirm wording within the dashboard's existing style.
 - Whether `GET /api/identities` joins tickets/pins in one query or several.
 - The dummy-hash mechanism for constant-time refusals.
+
+## Addendum (22/12): deleting a revoked identity
+
+Owner decision (option B): a **revoked DB identity with no history** can be deleted for good, which
+frees its ID. "Hiding" deleted rows (option A) was rejected.
+
+- Allowed only when all hold: source `db` (file-token and OAuth-config actors are refused — remove
+  their token file or config instead); state revoked; no ticket with `owner` or `worker` = the ID; no
+  message with `peer` or `sender` = the ID; no event with `actor` = the ID; no `actor_usage` /
+  `usage_samples` row for it. Otherwise 409 naming the first reason (e.g. "has 3 tickets").
+- Effect, in one transaction under the identity lock: delete the `identities` row, its
+  `revoked_keys` rows, its `oauth_tokens` / `oauth_codes`, `dashboard_sessions`, `actor_sessions`,
+  `released_sessions` and model-config rows; write an `identity_deleted` event `{id, by}` (actor = the
+  admin); `NOTIFY identities_changed`. Events written by admins about the ID (`identity_issued`,
+  `identity_revoked`, …) stay.
+- API: `POST /api/identities/<id>/delete {confirm: <id>}` (admin, `X-Ticket-Dashboard: 1`); CLI
+  `delete-identity <id>` (same rules). `GET /api/identities` adds `deletable: boolean` and
+  `delete_blocker: string | null` per row.
+- UI: revoked rows get a **Delete…** action; disabled with the blocker as its hint when not deletable;
+  the dialog requires typing the ID.
