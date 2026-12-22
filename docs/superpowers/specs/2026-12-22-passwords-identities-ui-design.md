@@ -28,7 +28,8 @@ clients that send a fixed `Authorization: Bearer` header (Claude Code, Codex).
 
 1. **Passwords.** Admin and coordinator identities can hold a password. Stored as an argon2id hash
    (`Bun.password.hash`, default parameters), never in clear, never logged. Length 12..256 characters
-   (any characters, no composition rules; trimmed of nothing). An identity without a password cannot
+   (any characters, no composition rules; trimmed of nothing; normalized to Unicode NFC before
+   counting, hashing and verifying). An identity without a password cannot
    sign in on the two pages. Workers never hold passwords.
 2. **Sign-in by password.** The dashboard sign-in page and the OAuth consent page ask for **ID** and
    **password**. On the dashboard only admins are accepted (unchanged in this release); on the consent
