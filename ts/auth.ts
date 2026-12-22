@@ -206,6 +206,12 @@ export class Auth {
   private adminKeys = new Map<string, string>();
   /** Role of each live actor (file, OAuth-config and live DB identities). */
   private roles = new Map<string, Role>();
+  /**
+   * File keys this process has seen revoked: they stay dropped when a later reload no longer lists
+   * their digest (delete-identity removes an identity's revoked_keys rows), so a token file removed
+   * by hand after this broker loaded it cannot come back to life before the restart.
+   */
+  private revokedFileKeys = new Set<string>();
   /** Every DB identity row from the last applyIdentities, revoked ones included. */
   private identityRows = new Map<string, IdentityRow>();
   /** Each live identity's current password marker (ts/passwords.ts), for those with a password. */
@@ -312,7 +318,7 @@ export class Auth {
 
   /**
    * Merge the DB identities (loadIdentities) with the file tokens: live coordinator and worker
-   * identities get keys, admins get admin keys, and a file key whose digest is in `revoked` is
+   * identities get keys, admins get admin keys, and a file key whose digest is in `revoked` (or was, in this process) is
    * dropped. Returns the actors whose key disappeared or changed (to disconnect), sorted. Throws,
    * changing nothing, when a live identity's ID (case-folded) is a file, ci or app actor's, or its
    * digest is a file key's; a file actor whose file key is revoked may live on as a DB identity
@@ -325,9 +331,10 @@ export class Auth {
   applyIdentities(rows: IdentityRow[], revoked: Set<string>, { skipClashes = false } = {}):
       { dropped: string[]; skipped: string[]; passwords: string[] } {
     const keys = new Map<string, Identity>();
-    for (const [key, identity] of this.fileKeys) if (!revoked.has(key)) keys.set(key, identity);
+    const fileKeyRevoked = (key: string) => revoked.has(key) || this.revokedFileKeys.has(key);
+    for (const [key, identity] of this.fileKeys) if (!fileKeyRevoked(key)) keys.set(key, identity);
     const fileIds = new Set([...this.fileActors].filter(actor =>
-      ![...this.fileKeys].some(([key, identity]) => identity.actor === actor && revoked.has(key))).map(actor => actor.toLowerCase()));
+      ![...this.fileKeys].some(([key, identity]) => identity.actor === actor && fileKeyRevoked(key))).map(actor => actor.toLowerCase()));
     for (const id of [...this.ciActors, ...[...this.appKeys.values()].map(app => app.name)]) fileIds.add(id.toLowerCase());
     const admins = new Map<string, string>();
     const byId = new Map<string, IdentityRow>();
@@ -360,6 +367,7 @@ export class Auth {
     const dropped = [...before].filter(([actor, old]) => [...old].some(key => !after.get(actor)?.has(key)))
       .map(([actor]) => actor).sort();
     const markersBefore = this.markers;
+    for (const key of this.fileKeys.keys()) if (revoked.has(key)) this.revokedFileKeys.add(key);
     this.rebuild(keys, admins, byId);
     const passwords = [...new Set([...markersBefore.keys(), ...this.markers.keys()])]
       .filter(actor => markersBefore.get(actor) !== this.markers.get(actor)).sort();

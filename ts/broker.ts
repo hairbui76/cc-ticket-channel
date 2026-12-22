@@ -7,7 +7,7 @@ import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, pa
   sessionId, sessionKind, startWriteQueueMetrics, describeError, ticketId } from "./core";
 import { Dashboard, clientAddress, forwardedClient, socketClient, trustedProxies } from "./dashboard";
 import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
-import { CLI_ACTOR, IdentityReloader, backfillOwner, describeIdentities, issueIdentity, loadIdentities, revokeIdentity, rotateIdentity } from "./identities";
+import { CLI_ACTOR, IdentityReloader, backfillOwner, deleteIdentity, describeIdentities, issueIdentity, loadIdentities, revokeIdentity, rotateIdentity } from "./identities";
 import { handleMcp } from "./mcp";
 import { migrateSqlite } from "./migrate-sqlite";
 import { setPassword, validatePassword, warmDummyHash } from "./passwords";
@@ -458,7 +458,7 @@ const [command, ...args] = Bun.argv.slice(2);
 // rename-actor parses its own options and runs alone (ts/rename-actor.ts).
 if (command === "rename-actor") process.exit(await (await import("./rename-actor")).main(args));
 /** The identity commands: DB writes the running brokers reload on NOTIFY (ts/identities.ts). */
-const IDENTITY_COMMANDS = new Set(["add-admin", "add-coordinator", "rotate", "revoke", "list-identities", "set-password"]);
+const IDENTITY_COMMANDS = new Set(["add-admin", "add-coordinator", "rotate", "revoke", "delete-identity", "list-identities", "set-password"]);
 
 /**
  * The password for set-password and add-admin/add-coordinator --password: with --stdin the first line
@@ -520,7 +520,7 @@ if (values.help || !command || command === "help" || command === "--help") {
     + "                   [--coordinator ID] [--coordinator-label NAME] [--telegram-config PATH]\n"
     + "                   [--trusted-proxy IP ...]\n"
     + "  ticket-broker-ts add-admin ID [--password] | add-coordinator ID [--label NAME] [--password] | rotate ID | revoke ID\n"
-    + "                   | list-identities | set-password ID [--stdin]\n"
+    + "                   | delete-identity ID | list-identities | set-password ID [--stdin]\n"
     + "                   --keys PATH [--database-url-file PATH] [--oauth-config PATH] [--coordinator ID]\n"
     + "  ticket-broker-ts migrate-sqlite --db OLD.sqlite3 [--database-url-file PATH]\n"
     + "  ticket-broker-ts rename-actor --from ID --to ID [--database-url-file PATH | --database-url URL]\n"
@@ -543,7 +543,8 @@ if (values.help || !command || command === "help" || command === "--help") {
     + "(nothing is written to <keys>); rotate prints a new token for the same ID; revoke ends an identity or a\n"
     + "file-token worker (its file is then ignored; delete it by hand) with its OAuth grants, dashboard sessions\n"
     + "and pin. Running brokers apply each change at once, no restart. The --coordinator actor can be neither\n"
-    + "revoked nor rotated, nor can the last admin be revoked. They take serve's --keys, --oauth-config and\n"
+    + "revoked nor rotated, nor can the last admin be revoked. delete-identity deletes a revoked issued identity\n"
+    + "that has no tickets, messages, events or usage, which frees its ID. They take serve's --keys, --oauth-config and\n"
     + "--coordinator (to check IDs against the file actors) and its database URL, and migrate the database first.\n"
     + "set-password sets or resets an admin's or coordinator's password (workers have none; the --coordinator\n"
     + "actor may have one) and ends the dashboard sessions and OAuth grants opened with the old one. It reads\n"
@@ -597,10 +598,10 @@ if (values.help || !command || command === "help" || command === "--help") {
     // Migrations 20 and 21 exist before any identity is written (and before a new broker starts on them).
     await migrate(sql);
     const { rows, revoked } = await loadIdentities(sql);
-    // revoke and list-identities go on past a clashing row (so it can be seen and revoked); issue
+    // revoke, delete-identity and list-identities go on past a clashing row (so it can be seen and revoked); issue
     // and rotate refuse while one exists.
     // set-password too: it is how a locked-out admin recovers.
-    const lenient = command === "revoke" || command === "list-identities" || command === "set-password";
+    const lenient = command === "revoke" || command === "delete-identity" || command === "list-identities" || command === "set-password";
     const { skipped } = auth.applyIdentities(rows, revoked, { skipClashes: lenient });
     if (skipped.length) console.error(`warning: these identities clash with a file, ci, app or OAuth-config actor or key: ${skipped.join(", ")}`);
     const id = positionals[0];
@@ -612,6 +613,10 @@ if (values.help || !command || command === "help" || command === "--help") {
     }
     else if (command === "rotate") console.log(await rotateIdentity(sql, auth, id, CLI_ACTOR));
     else if (command === "revoke") await revokeIdentity(sql, id, CLI_ACTOR, auth);
+    else if (command === "delete-identity") {
+      await deleteIdentity(sql, auth, id, CLI_ACTOR);
+      console.error(`delete-identity: ${id} deleted`);
+    }
     else console.log(describeIdentities(auth, rows));
   } catch (error) {
     if (!(error instanceof RequestError)) throw error;

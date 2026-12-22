@@ -1,5 +1,5 @@
 // The dashboard's Identities API (admin session + X-Ticket-Dashboard: 1): list, create (token once),
-// rotate, revoke with the typed ID, and the audit events, through the CLI's functions. Real broker
+// rotate, revoke and delete with the typed ID, and the audit events, through the CLI's functions. Real broker
 // subprocess with --coordinator master on a throwaway database (TEST_DATABASE_URL).
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -31,7 +31,8 @@ function call(method: string, path: string, { cookie = adminCookie, header = tru
 const post = (path: string, body: unknown) => call("POST", path, { body });
 const get = (path: string) => call("GET", path);
 type Listed = { id: string; role: string; label: string | null; source: string; state: string; revoked_at: string | null;
-  has_password: boolean; password_changed_at: string | null; online: boolean; last_seen_at: string | null; open_tickets: number };
+  has_password: boolean; password_changed_at: string | null; online: boolean; last_seen_at: string | null; open_tickets: number;
+  deletable: boolean; delete_blocker: string | null };
 const listed = async () => (await (await get("/api/identities")).json()).identities as Listed[];
 const one = async (id: string) => (await listed()).find(identity => identity.id === id);
 const me = (token: string) => fetch(base + "/v1/me", { headers: { authorization: `Bearer ${token}` } });
@@ -42,6 +43,7 @@ const routes: [string, string][] = [
   ["POST", "/api/identities/phuong/rotate"],
   ["POST", "/api/identities/phuong/revoke"],
   ["POST", "/api/identities/phuong/password"],
+  ["POST", "/api/identities/phuong/delete"],
   ["POST", "/api/actors/phuong/reset-session"],
 ];
 
@@ -185,4 +187,117 @@ test("revoke needs the typed ID; master and the last admin are refused; events a
     ["password_set", "admin", { id: "boss", by: "admin" }],
     ["identity_revoked", "admin", { id: "boss", by: "admin" }],
   ]);
+});
+
+// ---------- delete a revoked identity without history (spec addendum 22/12) ----------
+
+const del = (id: string, confirm: unknown = id) => post(`/api/identities/${encodeURIComponent(id)}/delete`, { confirm });
+const errorOf = async (response: Response) => (await response.json()).error as string;
+const count = async (table: string, column: string, id: string) =>
+  (await sql.unsafe(`SELECT count(*)::int AS n FROM ${table} WHERE ${column} = $1`, [id]))[0].n as number;
+
+test("delete is refused for a live, a file-token and an unknown identity, and needs the typed ID", async () => {
+  const live = await del("w2");
+  expect(live.status).toBe(409);
+  expect(await errorOf(live)).toContain("Revoke it first");
+  for (const id of ["B", "master"]) {
+    const file = await del(id);
+    expect(file.status).toBe(409);
+    expect(await errorOf(file)).toContain("Remove its token file (or OAuth config) instead");
+  }
+  expect((await del("nobody")).status).toBe(404);
+  // boss: a revoked admin without history, so only the confirmation stops it.
+  expect((await del("boss", "BOSS")).status).toBe(400);
+  expect((await post("/api/identities/boss/delete", {})).status).toBe(400);
+  expect(await one("boss")).toMatchObject({ state: "revoked", deletable: true, delete_blocker: null });
+  const list = await listed();
+  expect(list.find(identity => identity.id === "w2")).toMatchObject({ deletable: false, delete_blocker: "Revoke it first" });
+  expect(list.find(identity => identity.id === "B")).toMatchObject({ deletable: false,
+    delete_blocker: "Remove its token file (or OAuth config) instead" });
+  expect(list.find(identity => identity.id === "master")).toMatchObject({ deletable: false });
+  expect(await count("identities", "id", "w2")).toBe(1);
+});
+
+test("history blocks the delete: tickets, messages, events and usage, named in the list and the 409", async () => {
+  expect((await post("/api/identities", { id: "h1", role: "worker" })).status).toBe(201);
+  expect((await del("h1")).status).toBe(409); // live
+  expect((await post("/api/identities/h1/revoke", { confirm: "h1" })).status).toBe(200);
+  expect(await one("h1")).toMatchObject({ deletable: true, delete_blocker: null });
+  const refusedWith = async (blocker: string) => {
+    expect(await one("h1")).toMatchObject({ deletable: false, delete_blocker: blocker });
+    const response = await del("h1");
+    expect(response.status).toBe(409);
+    expect(await errorOf(response)).toBe(`Cannot delete h1: ${blocker}`);
+  };
+  // Tickets it works on or owns (owner and worker both count, each ticket once).
+  await sql`INSERT INTO tickets(id, worker, body, status) VALUES ('h1-t1', 'h1', 'x', 'done')`;
+  await refusedWith("has 1 ticket");
+  await sql`INSERT INTO tickets(id, worker, body, owner, status) VALUES ('h1-t2', 'B', 'x', 'h1', 'done'), ('h1-t3', 'h1', 'x', 'h1', 'done')`;
+  await refusedWith("has 3 tickets");
+  await sql`DELETE FROM tickets WHERE id LIKE 'h1-%'`;
+  // Messages to or from it.
+  await sql`INSERT INTO messages(peer, sender, kind, body) VALUES ('h1', 'master', 'chat', 'hi'), ('master', 'h1', 'chat', 'hello')`;
+  await refusedWith("has 2 messages");
+  await sql`DELETE FROM messages WHERE peer = 'h1' OR sender = 'h1'`;
+  // Events it wrote, or that name it in their data (an assignment to it).
+  await sql`INSERT INTO events(kind, actor, data) VALUES ('presence', 'h1', '{}')`;
+  await refusedWith("has events");
+  await sql`DELETE FROM events WHERE actor = 'h1'`;
+  await sql`INSERT INTO events(kind, actor, data) VALUES ('assigned', 'master', ${{ worker: "h1", body: "x" }})`;
+  await refusedWith("has events");
+  await sql`DELETE FROM events WHERE kind = 'assigned' AND data->>'worker' = 'h1'`;
+  // Usage reports.
+  await sql`INSERT INTO usage_samples(actor, observed_at, data) VALUES ('h1', now(), '{}')`;
+  await refusedWith("has usage records");
+  await sql`DELETE FROM usage_samples WHERE actor = 'h1'`;
+  await sql`INSERT INTO actor_usage(actor, observed_at, data) VALUES ('h1', now(), '{}')`;
+  await refusedWith("has usage records");
+  await sql`DELETE FROM actor_usage WHERE actor = 'h1'`;
+  // Rows the delete removes itself are no history.
+  await sql`INSERT INTO released_sessions(actor, session_id) VALUES ('h1', 'old-session')`;
+  await sql`INSERT INTO model_config_reports(actor, data) VALUES ('h1', '{}')`;
+  expect(await one("h1")).toMatchObject({ deletable: true, delete_blocker: null });
+  expect(await count("identities", "id", "h1")).toBe(1);
+});
+
+test("delete removes the row with its revoked keys, OAuth rows and sessions, audits without secrets, and frees the ID", async () => {
+  const issued = await post("/api/identities", { id: "d1", role: "coordinator", label: "Gone soon", password: PW3 });
+  expect(issued.status).toBe(201);
+  const { token } = await issued.json();
+  // A grant made before the revoke: revoke marks the token revoked and keeps the rows.
+  await sql`INSERT INTO oauth_tokens(token_digest, kind, family, client_id, actor, key_digest, resource, scope, expires_at)
+    VALUES ('d1-token', 'access', 'd1-family', 'client', 'd1', 'd1-key', 'r', 's', 0)`;
+  await sql`INSERT INTO oauth_codes(code_digest, client_id, redirect_uri, code_challenge, actor, key_digest, resource, scope, family, expires_at, used)
+    VALUES ('d1-code', 'client', 'http://x', 'c', 'd1', 'd1-key', 'r', 's', 'd1-family', 0, true)`;
+  expect((await post("/api/identities/d1/revoke", { confirm: "d1" })).status).toBe(200);
+  expect(await count("revoked_keys", "actor", "d1")).toBe(1);
+  expect(await count("oauth_tokens", "actor", "d1")).toBe(1);
+  expect(await count("oauth_codes", "actor", "d1")).toBe(1);
+  await sql`INSERT INTO model_config_desired(actor, request_id, updated_by) VALUES ('d1', 'req-1', 'admin')`;
+
+  for (const id of ["d1", "h1"]) expect((await del(id)).status).toBe(200);
+  expect((await listed()).map(identity => identity.id)).not.toContain("d1");
+  expect(await one("h1")).toBeUndefined();
+  for (const [table, column] of [["identities", "id"], ["revoked_keys", "actor"], ["oauth_tokens", "actor"], ["oauth_codes", "actor"],
+    ["model_config_desired", "actor"], ["released_sessions", "actor"], ["model_config_reports", "actor"]]) {
+    expect(await count(table, column, "d1") + await count(table, column, "h1")).toBe(0);
+  }
+  expect((await del("d1")).status).toBe(404);
+
+  const deleted = await sql`SELECT actor, data FROM events WHERE kind = 'identity_deleted' ORDER BY id`;
+  expect(deleted.map((row: { actor: string; data: unknown }) => [row.actor, row.data])).toEqual([
+    ["admin", { id: "d1", by: "admin" }], ["admin", { id: "h1", by: "admin" }]]);
+  // The events admins wrote about it stay.
+  expect((await sql`SELECT count(*)::int AS n FROM events WHERE kind = 'identity_issued' AND data->>'id' = 'd1'`)[0].n).toBe(1);
+  const all = JSON.stringify(await sql`SELECT data FROM events WHERE kind LIKE 'identity_%'`);
+  expect(all).not.toMatch(/[a-f0-9]{64}|\$argon2/);
+  expect(all).not.toContain(PW3);
+
+  // The ID is free again: a new identity of another role, with a new token; the old one stays dead.
+  const again = await post("/api/identities", { id: "d1", role: "worker" });
+  expect(again.status).toBe(201);
+  const fresh = (await again.json()).token as string;
+  expect((await me(fresh)).status).toBe(200);
+  expect((await me(token)).status).toBe(401);
+  expect(await one("d1")).toMatchObject({ role: "worker", label: null, state: "live", has_password: false, deletable: false });
 });

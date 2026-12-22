@@ -22,7 +22,7 @@ import { questionRow } from "./questions";
 import { EtaService, GOAL_SQL, type EstimateInput } from "./eta-service";
 import { GOAL_ID } from "./ticket-model";
 import { MAX_FILE_BYTES, validateFileName } from "./ticket-files";
-import { type Role, type Transact, issueIdentity, listIdentities, loadIdentities, revokeIdentity, rotateIdentity } from "./identities";
+import { type Role, type Transact, deleteIdentity, issueIdentity, listIdentities, loadIdentities, revokeIdentity, rotateIdentity } from "./identities";
 import { type PasswordLimiter, limitAddress } from "./password-limiter";
 import { hashPassword, storePassword, validatePassword, verifyRolePassword } from "./passwords";
 
@@ -41,7 +41,7 @@ const ticketPath = /^\/api\/tickets\/([^/]+)$/;
 const ticketFilesPath = /^\/api\/tickets\/([^/]+)\/files(?:\/([0-9]+))?$/;
 const ticketCancelPath = /^\/api\/tickets\/([^/]+)\/cancel$/;
 const identityPasswordPath = /^\/api\/identities\/([^/]+)\/password$/;
-const identityActionPath = /^\/api\/identities\/([^/]+)\/(rotate|revoke)$/;
+const identityActionPath = /^\/api\/identities\/([^/]+)\/(rotate|revoke|delete)$/;
 /** Every refused sign-in (unknown ID, wrong password, no password, revoked, not an admin) reads the same. */
 const SIGN_IN_REFUSED = "ID or password not accepted";
 /** 429 for a blocked (ID, address) pair: the refusal plus when to try again. */
@@ -444,6 +444,18 @@ export class Dashboard {
     return { ok: true };
   }
 
+  /**
+   * POST /api/identities/<id>/delete {confirm}: confirm must be the ID as typed (400 otherwise);
+   * deleteIdentity: 404 unknown, 409 a file or OAuth-config actor, a live identity or one with history.
+   */
+  private async deleteIdentity(request: Request, id: string, admin: string) {
+    const body = await this.json(request);
+    if (body.confirm !== id) throw new RequestError(400, "Type the identity's ID to confirm");
+    await deleteIdentity(this.identityTx("identity_delete"), this.broker.auth, id, admin);
+    await this.reloadIdentities();
+    return { ok: true };
+  }
+
   /** Display name for the coordinator in the UI; the API keeps its actor ID in every other field. */
   private get label() { return this.configuredLabel ?? this.broker.auth.defaultCoordinator; }
 
@@ -632,7 +644,8 @@ export class Dashboard {
     const action = post && identityActionPath.exec(path);
     if (action) {
       const id = segment(action[1]);
-      return action[2] === "rotate" ? this.rotateIdentity(id, admin) : this.revokeIdentity(request, id, admin);
+      if (action[2] === "rotate") return this.rotateIdentity(id, admin);
+      return action[2] === "revoke" ? this.revokeIdentity(request, id, admin) : this.deleteIdentity(request, id, admin);
     }
     if (path === "/api/overview" && get) return this.overview();
     // The write queue's full stats (labels, the running job's caller): signed in only.

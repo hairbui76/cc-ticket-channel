@@ -7,7 +7,9 @@ import { join } from "node:path";
 import { Auth, type Identity, RequestError, digest, provision } from "./auth";
 import { Broker, type Watcher } from "./core";
 import { connect, migrate, type Sql } from "./db";
-import { CLI_ACTOR, IdentityReloader, backfillOwner, issueIdentity, loadIdentities, revokeIdentity, rotateIdentity } from "./identities";
+import { CLI_ACTOR, DELETED_WITH_IDENTITY, DELETE_HISTORY, IdentityReloader, backfillOwner, deleteBlockers, deleteIdentity, issueIdentity,
+  loadIdentities, revokeIdentity, rotateIdentity } from "./identities";
+import { ACTOR_COLUMNS } from "./rename-actor";
 import { createTestDatabase, dropTestDatabase, waitFor } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-identities-"));
@@ -269,4 +271,55 @@ test("issue, rotate and revoke from the CLI are audited with by cli, an initial 
   }
   await sql`DELETE FROM identities WHERE id IN ('audited', 'audited2')`;
   await sql`DELETE FROM revoked_keys WHERE actor IN ('audited', 'audited2')`;
+});
+
+test("delete history: every actor column of rename-actor that the delete does not clean, tickets, messages and events first", () => {
+  const history = DELETE_HISTORY.flatMap(({ table, columns }) => columns.map(column => `${table}.${column}`));
+  const cleaned = DELETED_WITH_IDENTITY.map(({ table, column }) => `${table}.${column}`);
+  expect([...history, ...cleaned].sort()).toEqual(ACTOR_COLUMNS.map(({ table, column }) => `${table}.${column}`).sort());
+  expect(history).toContain("tickets.owner");
+  expect(history).toContain("token_events.actor");
+  expect(history).toContain("identities.created_by");
+  expect(DELETE_HISTORY.slice(0, 3).map(({ table }) => table)).toEqual(["tickets", "messages", "events"]);
+});
+
+test("deleteBlockers: rows the delete removes are no history, other identities' created_by and a worker's model setter are", async () => {
+  await issueIdentity(sql, auth, "z1", "admin", null, CLI_ACTOR);
+  const blocker = async (id = "z1") => (await deleteBlockers(sql, auth, [id])).get(id);
+  expect(await blocker()).toEqual({ status: 409, reason: "Revoke it first" });
+  await revokeIdentity(sql, "z1", CLI_ACTOR, auth);
+  expect(await blocker()).toBeNull();
+  // Its own row's revoked_by naming it is no history (the row goes).
+  await sql`UPDATE identities SET revoked_by = 'z1' WHERE id = 'z1'`;
+  expect(await blocker()).toBeNull();
+  expect(await blocker("C")).toEqual({ status: 409, reason: "Remove its token file (or OAuth config) instead" });
+  expect(await blocker("no-such")).toEqual({ status: 404, reason: "No issued identity no-such" });
+  await sql`INSERT INTO identities(id, role, created_by) VALUES ('z2', 'worker', 'z1')`;
+  expect(await blocker()).toEqual({ status: 409, reason: "issued or revoked other identities" });
+  await sql`DELETE FROM identities WHERE id = 'z2'`;
+  await sql`INSERT INTO model_config_desired(actor, request_id, updated_by) VALUES ('z1', 'r1', 'z1')`;
+  expect(await blocker()).toBeNull();
+  await sql`INSERT INTO model_config_desired(actor, request_id, updated_by) VALUES ('C', 'r2', 'z1')`;
+  expect(await blocker()).toEqual({ status: 409, reason: "set a worker's model" });
+  await expect(deleteIdentity(sql, auth, "z1", CLI_ACTOR)).rejects.toThrow("Cannot delete z1: set a worker's model");
+  await sql`DELETE FROM model_config_desired WHERE actor = 'C'`;
+  await deleteIdentity(sql, auth, "z1", CLI_ACTOR);
+  expect((await sql`SELECT count(*)::int AS n FROM identities WHERE id = 'z1'`)[0].n).toBe(0);
+  expect((await sql`SELECT count(*)::int AS n FROM model_config_desired WHERE actor = 'z1'`)[0].n).toBe(0);
+  await expect(deleteIdentity(sql, auth, "z1", CLI_ACTOR)).rejects.toMatchObject({ status: 404 });
+});
+
+test("a file key once revoked stays dropped in this process when its revoked_keys row goes", () => {
+  const fresh = new Auth(keys);
+  const tokenOfC = fileToken("C");
+  fresh.applyIdentities([], new Set([digest(tokenOfC)]));
+  expect(fresh.staticKey(tokenOfC)).toBeUndefined();
+  // delete-identity removed the row (its file was deleted by hand, but this broker loaded it before).
+  fresh.applyIdentities([], new Set());
+  expect(fresh.staticKey(tokenOfC)).toBeUndefined();
+  expect(fresh.isWorker("C")).toBe(false);
+  // A process that starts without the revocation loads the file as usual.
+  const other = new Auth(keys);
+  other.applyIdentities([], new Set());
+  expect(other.staticKey(tokenOfC)?.actor).toBe("C");
 });

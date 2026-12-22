@@ -5,6 +5,7 @@ import { type Auth, RequestError, actorId, digest, passwordMarker, storableText 
 import { type Db, iso, type Sql } from "./db";
 import { describeError } from "./describe-error";
 import { hashPassword, validatePassword } from "./passwords";
+import { ACTOR_COLUMNS, EVENT_DATA_KEYS } from "./rename-actor";
 
 export type Role = "admin" | "coordinator" | "worker";
 export const ROLES: readonly Role[] = ["admin", "coordinator", "worker"];
@@ -33,7 +34,7 @@ function transact(db: Sql | Transact): Transact {
   return <T>(work: (tx: Db) => Promise<T>) => sql.begin(work) as Promise<T>;
 }
 
-/** An audit event of an identity write (identity_issued, identity_rotated, identity_revoked, password_set): never a secret. */
+/** An audit event of an identity write (identity_issued, identity_rotated, identity_revoked, identity_deleted, password_set): never a secret. */
 async function audit(tx: Db, kind: string, by: string, data: Record<string, string>) {
   await tx`INSERT INTO events(kind, actor, data) VALUES (${kind}, ${by}, ${{ ...data, by }})`;
 }
@@ -281,6 +282,141 @@ export async function rotateIdentity(sql: Sql | Transact, auth: Auth, id: string
   return token;
 }
 
+// ---------- deleting a revoked identity without history (spec addendum 22/12) ----------
+
+/**
+ * What deleteIdentity removes with an identity, by the column that names it: its auth, session and
+ * model-config rows, then the identity row itself. Every other column of ACTOR_COLUMNS
+ * (ts/rename-actor.ts) that names the ID is history and blocks the delete, so a column added there
+ * later blocks it too.
+ */
+export const DELETED_WITH_IDENTITY: readonly { table: string; column: string }[] = [
+  { table: "revoked_keys", column: "actor" },
+  { table: "oauth_tokens", column: "actor" },
+  { table: "oauth_codes", column: "actor" },
+  { table: "dashboard_sessions", column: "actor" },
+  { table: "actor_sessions", column: "actor" },
+  { table: "released_sessions", column: "actor" },
+  { table: "model_config_desired", column: "actor" },
+  { table: "model_config_reports", column: "actor" },
+  { table: "identities", column: "id" },
+];
+const deletedBy = new Map(DELETED_WITH_IDENTITY.map(({ table, column }) => [table, column]));
+
+/**
+ * The history checks, one per table, tickets, messages and events first: the columns that name an
+ * actor, minus the ones whose rows the delete removes. In a table the delete cleans (identities'
+ * created_by and revoked_by, model_config_desired's updated_by) only rows that stay count.
+ */
+export const DELETE_HISTORY: readonly { table: string; columns: string[] }[] = (() => {
+  const byTable = new Map<string, string[]>();
+  for (const { table, column } of ACTOR_COLUMNS) {
+    if (deletedBy.get(table) === column) continue;
+    byTable.set(table, [...byTable.get(table) ?? [], column]);
+  }
+  const first = ["tickets", "messages", "events"];
+  return [...byTable].sort(([a], [b]) => (first.indexOf(a) + 1 || 99) - (first.indexOf(b) + 1 || 99))
+    .map(([table, columns]) => ({ table, columns }));
+})();
+
+const plural = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+/** A history blocker in plain words, as delete_blocker and the 409 show it. */
+function historyWords(table: string, n: number): string {
+  switch (table) {
+    case "tickets": return `has ${plural(n, "ticket")}`;
+    case "messages": return `has ${plural(n, "message")}`;
+    case "events": return "has events";
+    case "actor_usage": case "usage_samples": case "token_events": return "has usage records";
+    case "ticket_leases": return "has file leases";
+    case "ticket_questions": return "has worker questions";
+    case "identities": return "issued or revoked other identities";
+    case "model_config_desired": return "set a worker's model";
+    default: return `is named in ${table}`;
+  }
+}
+
+const quoteName = (name: string) => `"${name.replaceAll('"', '""')}"`;
+
+/** The first history blocker of each ID that has one (ids: revoked DB identities). */
+async function historyOf(db: Db, ids: string[]): Promise<Map<string, string>> {
+  const found = new Map<string, string>();
+  for (const { table, columns } of DELETE_HISTORY) {
+    const pending = ids.filter(id => !found.has(id));
+    if (!pending.length) break;
+    const params: unknown[] = [pending];
+    const terms = columns.map(column => `t.${quoteName(column)} = ids.id`);
+    if (table === "events") {
+      // The actor IDs in event data, as rename-actor renames them.
+      for (const { key, kinds } of EVENT_DATA_KEYS) {
+        params.push(key);
+        let term = `t.data->>$${params.length} = ids.id`;
+        if (kinds) { params.push(kinds); term += ` AND t.kind = ANY($${params.length}::text[])`; }
+        terms.push(`(${term})`);
+      }
+      terms.push(`(jsonb_typeof(t.data->'conflicts') = 'array'
+        AND EXISTS (SELECT 1 FROM jsonb_array_elements(t.data->'conflicts') c WHERE c->>'actor' = ids.id))`);
+    }
+    const cleaned = deletedBy.get(table);
+    const rows = await db.unsafe(`SELECT ids.id, count(*)::int AS n FROM ${quoteName(table)} t
+      JOIN unnest($1::text[]) AS ids(id) ON (${terms.join(" OR ")})${cleaned ? ` AND t.${quoteName(cleaned)} IS DISTINCT FROM ids.id` : ""}
+      GROUP BY ids.id`, params);
+    for (const row of rows as { id: string; n: number }[]) found.set(row.id, historyWords(table, row.n));
+  }
+  return found;
+}
+
+export const DELETE_CONFIGURED = "Remove its token file (or OAuth config) instead";
+export const DELETE_LIVE = "Revoke it first";
+/** Why an identity cannot be deleted: 404 no such identity, 409 with the reason in plain words. */
+export type DeleteBlocker = { status: 404 | 409; reason: string };
+
+/**
+ * Whether each ID can be deleted (null) or why not, the first reason only: a file or OAuth-config
+ * actor (by Auth.sourceOf, as the list's source), no identity row (404), a live identity, then the
+ * history (tickets, messages, events, usage, ... by ACTOR_COLUMNS). deleteIdentity and the list's
+ * deletable / delete_blocker both use it.
+ */
+export async function deleteBlockers(db: Db, auth: Auth, ids: readonly string[]): Promise<Map<string, DeleteBlocker | null>> {
+  const result = new Map<string, DeleteBlocker | null>();
+  const unique = [...new Set(ids)];
+  const rows = unique.length ? await db`SELECT id, revoked_at FROM identities WHERE id IN ${db(unique)}` : [];
+  const revoked = new Map(rows.map((row: { id: string; revoked_at: Date | null }) => [row.id, row.revoked_at !== null]));
+  const candidates: string[] = [];
+  for (const id of unique) {
+    if (auth.sourceOf(id)) result.set(id, { status: 409, reason: DELETE_CONFIGURED });
+    else if (!revoked.has(id)) result.set(id, { status: 404, reason: `No issued identity ${id}` });
+    else if (!revoked.get(id)) result.set(id, { status: 409, reason: DELETE_LIVE });
+    else candidates.push(id);
+  }
+  const history = candidates.length ? await historyOf(db, candidates) : new Map<string, string>();
+  for (const id of candidates) {
+    const reason = history.get(id);
+    result.set(id, reason === undefined ? null : { status: 409, reason });
+  }
+  return result;
+}
+
+/**
+ * Delete a revoked DB identity that has no history, which frees its ID (it can be issued again).
+ * One transaction under IDENTITY_LOCK: the deleteBlockers check (404 unknown, 409 with the first
+ * reason), then its revoked_keys, OAuth tokens and codes, dashboard and actor sessions, released
+ * sessions, model-config rows and the identity row go. Audited as identity_deleted {id, by}; the
+ * events admins wrote about it (identity_issued, identity_revoked, ...) stay.
+ */
+export async function deleteIdentity(sql: Sql | Transact, auth: Auth, id: string, by: string): Promise<void> {
+  if (typeof id !== "string" || !actorId.test(id)) throw new RequestError(404, "No issued identity with that ID");
+  await transact(sql)(async tx => {
+    await tx`SELECT pg_advisory_xact_lock(${IDENTITY_LOCK})`;
+    const blocker = (await deleteBlockers(tx, auth, [id])).get(id);
+    if (blocker) throw new RequestError(blocker.status, blocker.status === 404 ? blocker.reason : `Cannot delete ${id}: ${blocker.reason}`);
+    for (const { table, column } of DELETED_WITH_IDENTITY) {
+      await tx.unsafe(`DELETE FROM ${quoteName(table)} WHERE ${quoteName(column)} = $1`, [id]);
+    }
+    await audit(tx, "identity_deleted", by, { id });
+    await tx`NOTIFY identities_changed`;
+  });
+}
+
 /** One row of GET /api/identities: never a token, digest or hash. */
 export type IdentityListing = {
   id: string; role: Role; label: string | null;
@@ -291,6 +427,8 @@ export type IdentityListing = {
   online: boolean; last_seen_at: string | null;
   /** queued, running and blocked tickets it owns or works on. */
   open_tickets: number;
+  /** Whether delete-identity would delete it now, else the first reason in plain words (deleteBlockers). */
+  deletable: boolean; delete_blocker: string | null;
 };
 export type PresenceOf = (actor: string) => { online: boolean; last_seen: string | null };
 
@@ -309,6 +447,7 @@ export async function listIdentities(sql: Sql, auth: Auth,
     WHERE actor IS NOT NULL GROUP BY actor`).map((row: { actor: string; n: number }) => [row.actor, row.n]));
   const byId = new Map(rows.map(row => [row.id, row]));
   const ids = [...new Set([...auth.configuredActors, ...byId.keys()])].sort();
+  const blockers = await deleteBlockers(sql, auth, ids);
   return ids.map(id => {
     const row = byId.get(id);
     const { online, last_seen } = presence(id);
@@ -323,6 +462,8 @@ export async function listIdentities(sql: Sql, auth: Auth,
       password_changed_at: row?.password_changed_at ?? null,
       online, last_seen_at: last_seen,
       open_tickets: counts.get(id) ?? 0,
+      deletable: blockers.get(id) === null,
+      delete_blocker: blockers.get(id)?.reason ?? null,
     };
   });
 }

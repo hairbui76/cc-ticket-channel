@@ -213,6 +213,29 @@ test("the last admin cannot be revoked", async () => {
   expect((await me(admin1)).status).toBe(401);
 });
 
+test("delete-identity deletes a revoked identity without history and frees its ID; it refuses the rest", async () => {
+  const old = cli("add-coordinator", "d7");
+  expect(cliFails("delete-identity", "d7")).toContain("delete-identity: Cannot delete d7: Revoke it first");
+  expect(cliFails("delete-identity", "A")).toContain("Remove its token file (or OAuth config) instead");
+  expect(cliFails("delete-identity", "nobody")).toMatch(/No issued identity nobody/);
+  cli("revoke", "d7");
+  await sql`INSERT INTO messages(peer, sender, kind, body) VALUES ('B', 'd7', 'chat', 'hello')`;
+  expect(cliFails("delete-identity", "d7")).toContain("Cannot delete d7: has 1 message");
+  await sql`DELETE FROM messages WHERE sender = 'd7'`;
+  const deleted = run("delete-identity", "d7");
+  expect(deleted.exitCode).toBe(0);
+  expect(deleted.stdout.toString()).toBe("");
+  expect(deleted.stderr.toString()).toContain("delete-identity: d7 deleted");
+  expect((await sql`SELECT count(*)::int n FROM identities WHERE id = 'd7'`)[0].n).toBe(0);
+  expect((await sql`SELECT count(*)::int n FROM revoked_keys WHERE actor = 'd7'`)[0].n).toBe(0);
+  const [event] = await sql`SELECT actor, data FROM events WHERE kind = 'identity_deleted' AND data->>'id' = 'd7'`;
+  expect([event.actor, event.data]).toEqual(["cli", { id: "d7", by: "cli" }]);
+  // The running broker reloads on the NOTIFY: the ID can be issued again, and only the new token works.
+  const fresh = cli("add-coordinator", "d7");
+  await waitFor(async () => (await me(fresh)).status === 200, "the broker to load the re-issued d7");
+  expect((await me(old)).status).toBe(401);
+});
+
 test("after its LISTEN connection drops, the broker reloads every identity", async () => {
   // A change written without NOTIFY (as one missed while the connection was down) ...
   const token = randomBytes(32).toString("hex");
