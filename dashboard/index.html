@@ -33,7 +33,7 @@
       <label for="signin-id">ID</label>
       <input id="signin-id" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required>
       <label for="signin-password">Password</label>
-      <input id="signin-password" name="password" type="password" autocomplete="current-password" spellcheck="false" maxlength="256" required>
+      <input id="signin-password" name="password" type="password" autocomplete="current-password" spellcheck="false" required>
       <p id="signin-error" class="form-error" role="alert"></p>
       <button class="button primary" type="submit">Sign in</button>
     </form>
@@ -614,9 +614,9 @@
         <legend>Password <span class="muted small">(optional)</span></legend>
         <p class="muted small">An admin needs one to sign in here; a coordinator to connect through OAuth. 12 to 256 characters.</p>
         <label for="identity-new-password">Password</label>
-        <input id="identity-new-password" type="password" autocomplete="new-password" spellcheck="false" maxlength="256">
+        <input id="identity-new-password" type="password" autocomplete="new-password" spellcheck="false">
         <label for="identity-new-password-again">Repeat password</label>
-        <input id="identity-new-password-again" type="password" autocomplete="new-password" spellcheck="false" maxlength="256">
+        <input id="identity-new-password-again" type="password" autocomplete="new-password" spellcheck="false">
       </fieldset>
       <p id="identity-create-error" class="form-error" role="alert"></p>
       <div class="dialog-actions">
@@ -644,13 +644,13 @@
       <input id="identity-password-user" name="username" type="text" autocomplete="username" readonly hidden>
       <div id="identity-password-old-field" class="identity-field">
         <label for="identity-password-old">Current password</label>
-        <input id="identity-password-old" name="current-password" type="password" autocomplete="current-password" spellcheck="false" maxlength="256">
+        <input id="identity-password-old" name="current-password" type="password" autocomplete="current-password" spellcheck="false">
       </div>
       <label for="identity-password-new">New password</label>
-      <input id="identity-password-new" name="new-password" type="password" autocomplete="new-password" spellcheck="false" maxlength="256" aria-describedby="identity-password-help">
+      <input id="identity-password-new" name="new-password" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="identity-password-help">
       <p id="identity-password-help" class="muted small">12 to 256 characters.</p>
       <label for="identity-password-again">Repeat new password</label>
-      <input id="identity-password-again" type="password" autocomplete="new-password" spellcheck="false" maxlength="256">
+      <input id="identity-password-again" type="password" autocomplete="new-password" spellcheck="false">
       <p id="identity-password-note" class="muted small"></p>
       <p id="identity-password-error" class="form-error" role="alert"></p>
       <div class="dialog-actions">

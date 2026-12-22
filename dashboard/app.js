@@ -399,8 +399,10 @@ async function startApp(me) {
   setCoordinator(me);
   state.admin = typeof me?.admin === "string" ? me.admin : null; // identities
   $("identities-tab").hidden = !state.admin;
-  $("actor").textContent = name(me.actor);
-  $("actor-chip").title = `Signed in as ${name(me.actor)}`;
+  // The chip names who is signed in: the admin (a broker without /api/me's admin: the coordinator).
+  const who = state.admin ?? name(me.actor);
+  $("actor").textContent = who;
+  $("actor-chip").title = `Signed in as ${who}`;
   $("signin").hidden = true;
   $("app").hidden = false;
   await refreshAll();

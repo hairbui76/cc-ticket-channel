@@ -347,7 +347,9 @@ describe("static UI", () => {
 
   test("the coordinator is shown by its label everywhere in the UI", () => {
     expect(app).toContain("const name = id => displayName(id, state.me.actor, state.me.label);");
-    for (const use of ['$("actor").textContent = name(me.actor)', "name(conversation.peer)", "`${name(peer)} (coordinator)`",
+    // The header chip names the signed-in admin (the coordinator only for a broker without /api/me's admin).
+    expect(app).toContain("const who = state.admin ?? name(me.actor);");
+    for (const use of ['$("actor").textContent = who', "name(conversation.peer)", "`${name(peer)} (coordinator)`",
       'h("span", { class: "worker-name", text: name(id) })', 'h("td", { text: name(event.actor), title: name(event.actor) })', "by ${name(event.actor)}", "Note to ${name(state.me.actor)}",
       "name(message.sender)", "text: name(a)", "${name(state.me.actor)} also gets a note", "Talk to coordinator ${name(state.me.actor)}",
       "setCoordinator(info?.coordinator)"]) {
@@ -1283,8 +1285,9 @@ describe("static UI", () => {
   });
 
   test("the UI only calls endpoints covered by these tests", () => {
-    const paths = new Set([...app.matchAll(/[`"](\/api\/[a-z/-]*)/g)].map(match => match[1].replace(/\/$/, "")));
-    expect([...paths].sort()).toEqual(["/api/accounts", "/api/actors", "/api/ci", "/api/conversations", "/api/events", "/api/goals", "/api/info", "/api/me", "/api/me/password", "/api/messages", "/api/model-config",
+    const identitiesJs = readFileSync(join(dashboard, "identities.js"), "utf8"); // identities: its calls count too
+    const paths = new Set([...(app + identitiesJs).matchAll(/[`"](\/api\/[a-z/-]*)/g)].map(match => match[1].replace(/\/$/, "")));
+    expect([...paths].sort()).toEqual(["/api/accounts", "/api/actors", "/api/ci", "/api/conversations", "/api/events", "/api/goals", "/api/identities", "/api/info", "/api/me", "/api/me/password", "/api/messages", "/api/model-config",
       "/api/notifications", "/api/notifications/log", "/api/notifications/pairing", "/api/notifications/recipients",
       "/api/notifications/settings", "/api/notifications/test", "/api/notifications/token", "/api/overview", "/api/session", "/api/sessions", "/api/stream", "/api/tickets", "/api/token-prices", "/api/tokens", "/api/usage/refresh", "/api/workers"]);
   });
@@ -1373,9 +1376,14 @@ describe("identities (mock)", () => {
     const wrong = await call("/api/me/password", { method: "POST", body: { old: "not my password", new: "another long password" } });
     expect(wrong.status).toBe(401);
     expect((await call("/api/me")).status).toBe(200);
-    expect((await call("/api/me/password", { method: "POST", body: { old: PASSWORD, new: "another long password" } })).status).toBe(200);
-    expect((await call("/api/me")).status).toBe(200);
-    expect((await call("/api/me/password", { method: "POST", body: { old: "another long password", new: PASSWORD } })).status).toBe(200);
+    try {
+      expect((await call("/api/me/password", { method: "POST", body: { old: PASSWORD, new: "another long password" } })).status).toBe(200);
+      expect((await call("/api/me")).status).toBe(200);
+    } finally {
+      // Later tests sign in with PASSWORD: restore it whatever happened above (a no-op 401 if it never changed).
+      await call("/api/me/password", { method: "POST", body: { old: "another long password", new: PASSWORD } });
+    }
+    expect((await call("/api/session", { method: "POST", body: { id: ADMIN.toUpperCase(), password: PASSWORD }, auth: false })).status).toBe(200);
   });
 });
 

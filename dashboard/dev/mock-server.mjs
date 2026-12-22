@@ -1779,7 +1779,7 @@ async function api(request, response, url) {
     if ("token" in body || typeof body.id !== "string" || typeof body.password !== "string") throw new HttpError(400, "Sign in with your ID and password");
     const wait = passwordWait(body.id);
     if (wait !== null) throw tooMany(SIGN_IN_REFUSED, wait);
-    const row = identities.get(body.id);
+    const row = findIdentity(body.id); // as the broker: the ID is looked up case-folded
     if (!row || row.role !== "admin" || row.revoked_at || row.password === null || row.password !== digest(body.password)) {
       passwordFailed(body.id);
       throw new HttpError(401, SIGN_IN_REFUSED);

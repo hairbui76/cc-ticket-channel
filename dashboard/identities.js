@@ -276,7 +276,7 @@ export function createIdentitiesUI(api, h, ctx) {
     const id = own ? me().admin ?? "" : mode.target.id;
     $("identity-password-form").reset();
     $("identity-password-error").textContent = "";
-    $("identity-password-title").textContent = own ? "Change your password" : `Set a password for ${id}`;
+    $("identity-password-title").textContent = own ? `Change your password (${id})` : `Set a password for ${id}`;
     $("identity-password-user").value = id;
     $("identity-password-old-field").hidden = !own;
     $("identity-password-old").required = own;
@@ -337,7 +337,8 @@ export function createIdentitiesUI(api, h, ctx) {
     $("identity-revoke-error").textContent = "";
     $("identity-revoke-title").textContent = `Revoke ${row.id}?`;
     $("identity-revoke-text").textContent = `${row.id}'s token and password stop working now, and its sessions and connections end. `
-      + `Its tickets and history stay. ${row.role === "worker" ? "Any ticket it is running fails when its session ends." : ""}`.trim();
+      + `Its tickets and history stay. ${row.role === "worker" ? "Any ticket it is running fails when its session ends." : ""}`.trim()
+      + (row.id === me().admin ? " This is you: you are signed out of the dashboard at once." : "");
     $("identity-revoke-label").textContent = `Type ${row.id} to confirm`;
     syncRevoke();
     $("identity-revoke-dialog").showModal();
