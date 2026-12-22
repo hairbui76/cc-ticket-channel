@@ -72,6 +72,25 @@ function canonicalIp(value: string): string | null {
   return mapped && isIP(mapped[1]) === 4 ? mapped[1] : lower;
 }
 
+/**
+ * The client's address for a request that came in on the Unix socket (serve --socket). Only local
+ * processes (the reverse proxy: cloudflared) can reach that socket, so the proxy's headers are
+ * trusted: CF-Connecting-IP when it is a plain IP address, else X-Forwarded-For's right-most entry
+ * that is not a --trusted-proxy (parsed as forwardedClient does: any malformed entry, none).
+ * Undefined when neither names one (a local client, such as a watcher with TICKET_SOCKET).
+ */
+export function socketClient(headers: Headers, trusted: ReadonlySet<string>): string | undefined {
+  const cf = headers.get("cf-connecting-ip");
+  const connecting = cf === null ? null : canonicalIp(cf);
+  if (connecting) return connecting;
+  const forwarded = headers.get("x-forwarded-for");
+  if (forwarded === null) return undefined;
+  const chain = forwarded.split(",").map(canonicalIp);
+  if (!chain.length || chain.some(ip => ip === null)) return undefined;
+  for (let i = chain.length - 1; i >= 0; i--) if (!trusted.has(chain[i]!)) return chain[i]!;
+  return chain[0]!;
+}
+
 /** The --trusted-proxy addresses (plain IPs, no ranges), canonical. */
 export function trustedProxies(values: readonly string[]): ReadonlySet<string> {
   return new Set(values.map(value => {
@@ -181,6 +200,8 @@ export class Dashboard {
   private readonly gate: PublicWriteGate;
   private etaService: EtaService | undefined;
   private readonly reloadIdentities: () => Promise<void>;
+  /** The "no per-client limit" line is logged once. */
+  private warnedNoAddress = false;
 
   /** passwords: the per-(ID, address) limit on failed password sign-ins, shared with OAuth consent. */
   constructor(private broker: Broker, private passwords: PasswordLimiter, private secure: boolean,
@@ -305,14 +326,31 @@ export class Dashboard {
    * did not verify (what the failure limit counts).
    */
   private async verifyAdmin(id: string, password: string): Promise<{ actor: string; marker: string } | { wrong: boolean }> {
-    const stored = actorId.test(id) ? await readPasswordHash(this.sql, id) : { hash: null, id: undefined, marker: undefined };
+    const stored = actorId.test(id) ? await readPasswordHash(this.sql, id) : { hash: null, id: undefined, marker: undefined, live: false };
     const auth = this.broker.auth;
     const actor = stored.id;
-    const marker = actor !== undefined && auth.roleOf(actor) === "admin" ? auth.passwordMarkerOf(actor) : undefined;
+    // stored.live too: a revoke committed but not yet reloaded refuses already.
+    const marker = actor !== undefined && stored.live && auth.roleOf(actor) === "admin" ? auth.passwordMarkerOf(actor) : undefined;
     const ok = await verifyPassword(password, marker === undefined ? null : stored.hash);
     if (!ok) return { wrong: true };
     if (stored.marker !== marker) return { wrong: false };
     return { actor: actor!, marker: marker! };
+  }
+
+  /**
+   * The client address the per-(ID, address) failure limit counts under. Without one (an
+   * in-process caller, a local client on the Unix socket) failures are not counted at all, never
+   * into one pair every such client shares (that would let anyone lock the ID out): only the
+   * per-address gate applies then. Logged once.
+   */
+  private limitAddress(ip: string | undefined): string | undefined {
+    if (ip !== undefined) return ip;
+    if (!this.warnedNoAddress) {
+      this.warnedNoAddress = true;
+      console.error("dashboard: password sign-in has no per-client failure limit without a resolvable client address "
+        + "(only the per-address gate applies); behind --socket the proxy must send CF-Connecting-IP or X-Forwarded-For");
+    }
+    return undefined;
   }
 
   /**
@@ -327,8 +365,8 @@ export class Dashboard {
       throw new RequestError(400, "Sign in with your ID and password");
     }
     const { id, password } = body;
-    const address = ip ?? "";
-    const wait = this.passwords.check(id, address);
+    const address = this.limitAddress(ip);
+    const wait = address === undefined ? null : this.passwords.check(id, address);
     if (wait !== null) return limited(SIGN_IN_REFUSED, wait);
     const value = randomBytes(32).toString("base64url");
     // A public request: bounded by the gate (in flight and per address, ts/oauth.ts PublicWriteGate)
@@ -337,7 +375,7 @@ export class Dashboard {
       const admin = await this.verifyAdmin(id, password);
       if (!("actor" in admin)) {
         // A malformed ID names no identity: no pair to count (the gate bounds it per address).
-        if (admin.wrong && actorId.test(id)) this.passwords.fail(id, address);
+        if (admin.wrong && actorId.test(id) && address !== undefined) this.passwords.fail(id, address);
         throw new RequestError(401, SIGN_IN_REFUSED);
       }
       await this.broker.queue.run("dashboard_sign_in", "operator", async tx => {
@@ -360,12 +398,12 @@ export class Dashboard {
     const body = await this.json(request);
     if (typeof body.old !== "string") throw new RequestError(400, "Give your current password (old) and the new one (new)");
     const next = validatePassword(body.new);
-    const address = ip ?? "";
-    const wait = this.passwords.check(session.actor, address);
+    const address = this.limitAddress(ip);
+    const wait = address === undefined ? null : this.passwords.check(session.actor, address);
     if (wait !== null) return limited("Current password not accepted", wait);
     const admin = await this.verifyAdmin(session.actor, body.old);
     if (!("actor" in admin)) {
-      if (admin.wrong) this.passwords.fail(session.actor, address);
+      if (admin.wrong && address !== undefined) this.passwords.fail(session.actor, address);
       throw new RequestError(401, "Current password not accepted");
     }
     const hash = await hashPassword(next);

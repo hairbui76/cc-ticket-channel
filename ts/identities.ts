@@ -226,7 +226,9 @@ export async function revokeIdentity(sql: Sql, id: string, by: string, auth?: Au
       const [{ n }] = await tx`SELECT count(*)::int AS n FROM identities WHERE role = 'admin' AND revoked_at IS NULL AND id <> ${id}`;
       if (n === 0) throw new RequestError(409, "The last admin cannot be revoked: add another admin first");
     }
-    await tx`UPDATE identities SET revoked_at = now(), revoked_by = ${by}, key_digest = NULL WHERE id = ${id}`;
+    // The password goes too: a rotate that brings the identity back gives it no password until one is set again.
+    await tx`UPDATE identities SET revoked_at = now(), revoked_by = ${by}, key_digest = NULL,
+      password_hash = NULL, password_changed_at = NULL WHERE id = ${id}`;
     await invalidate(tx, id, held);
   });
 }

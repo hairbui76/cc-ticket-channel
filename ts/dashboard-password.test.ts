@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { digest, passwordMarker, provision } from "./auth";
 import { connect, type Sql } from "./db";
+import { socketClient, trustedProxies } from "./dashboard";
 import { PasswordLimiter } from "./password-limiter";
 import { dummyVerifies, warmDummyHash } from "./passwords";
 import { brokerEnv, createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN_SIGN_IN, TEST_ADMIN_TOKEN,
@@ -210,4 +211,75 @@ test("a token rotation keeps the admin's password sessions; a revoke ends them",
   cli(["revoke", "owner2"]);
   await waitFor(async () => (await get("/api/overview", session)).status === 401, "owner2's session to end");
   expect((await signIn({ id: "owner2", password: PW2 })).status).toBe(401);
+});
+
+test("a revoke ends the password too: an identity rotated back to life has none until one is set again", async () => {
+  // owner2 was revoked above: its password is gone with it.
+  expect((await sql`SELECT password_hash, password_changed_at FROM identities WHERE id='owner2'`)[0])
+    .toEqual({ password_hash: null, password_changed_at: null });
+  cli(["rotate", "owner2"]);
+  const later = cli(["add-coordinator", "c10"]);
+  await waitFor(async () => (await fetch(base + "/v1/me", { headers: { authorization: "Bearer " + later } })).status === 200,
+    "the broker to load c10 (and owner2's rotation before it)");
+  expect((await signIn({ id: "owner2", password: PW2 })).status).toBe(401);
+  expect((await post("/api/identities/owner2/password", { new: PW3 }, adminCookie)).status).toBe(200);
+  expect((await signIn({ id: "owner2", password: PW3 })).status).toBe(200);
+});
+
+test("a revoke committed but not yet reloaded refuses sign-in already", async () => {
+  cli(["add-admin", "owner4", "--password", "--stdin"], PW);
+  await waitFor(async () => (await signIn({ id: "owner4", password: PW })).status === 200, "owner4 to load");
+  // No NOTIFY: this broker's Auth still has owner4 live with its marker.
+  await sql`UPDATE identities SET revoked_at = now() WHERE id = 'owner4'`;
+  expect(await (await signIn({ id: "owner4", password: PW })).json()).toEqual(REFUSED);
+});
+
+test("socketClient: CF-Connecting-IP, else the right-most X-Forwarded-For entry that is no trusted proxy; else none", () => {
+  const trusted = trustedProxies(["10.19.46.1"]);
+  const h = (values: Record<string, string>) => new Headers(values);
+  expect(socketClient(h({ "cf-connecting-ip": "203.0.113.7", "x-forwarded-for": "198.51.100.1" }), trusted)).toBe("203.0.113.7");
+  expect(socketClient(h({ "cf-connecting-ip": "2001:DB8::1" }), trusted)).toBe("2001:db8::1");
+  expect(socketClient(h({ "cf-connecting-ip": "not an ip", "x-forwarded-for": "198.51.100.1, 203.0.113.9" }), trusted)).toBe("203.0.113.9");
+  expect(socketClient(h({ "x-forwarded-for": "198.51.100.1, 203.0.113.9, 10.19.46.1" }), trusted)).toBe("203.0.113.9");
+  expect(socketClient(h({ "x-forwarded-for": "198.51.100.1, nope" }), trusted)).toBeUndefined();
+  expect(socketClient(h({}), trusted)).toBeUndefined();
+});
+
+describe("serve --socket (behind cloudflared)", () => {
+  const socket = join(dir, "broker.sock");
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  const PW5 = "socket admin password";
+  const viaSocket = (body: unknown, extra: Record<string, string> = {}) => fetch("http://localhost/api/session",
+    { unix: socket, method: "POST", body: JSON.stringify(body), headers: { ...headers(), ...extra } } as RequestInit);
+  beforeAll(async () => {
+    cli(["add-admin", "sockadm", "--password", "--stdin"], PW5);
+    child = Bun.spawn(["bun", "ts/broker.ts", "serve", "--keys", keys, "--database-url-file", urlFile, "--socket", socket],
+      { cwd: root, env: brokerEnv(), stdout: "pipe", stderr: "pipe" });
+    let out = "";
+    const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
+    await waitFor(async () => {
+      const { value, done } = await reader.read();
+      if (done) throw new Error("socket broker exited: " + out);
+      out += new TextDecoder().decode(value);
+      return out.includes("Listening on Unix socket");
+    }, "the socket broker to listen", { timeoutMs: 30_000 });
+    reader.releaseLock();
+  });
+  afterAll(async () => { child?.kill(); await child?.exited; });
+
+  test("two CF-Connecting-IP clients get separate failure limits", async () => {
+    for (let i = 0; i < 10; i++) {
+      expect((await viaSocket({ id: "sockadm", password: "bad password xx" }, { "cf-connecting-ip": "203.0.113.40" })).status).toBe(401);
+    }
+    expect((await viaSocket({ id: "sockadm", password: PW5 }, { "cf-connecting-ip": "203.0.113.40" })).status).toBe(429);
+    expect((await viaSocket({ id: "sockadm", password: PW5 }, { "cf-connecting-ip": "203.0.113.41" })).status).toBe(200);
+    // X-Forwarded-For when there is no CF-Connecting-IP: its own pair.
+    expect((await viaSocket({ id: "sockadm", password: PW5 }, { "x-forwarded-for": "203.0.113.42" })).status).toBe(200);
+  });
+
+  test("a request with no resolvable address never blocks the ID for another client", async () => {
+    for (let i = 0; i < 12; i++) expect((await viaSocket({ id: "sockadm", password: "bad password xx" })).status).toBe(401);
+    expect((await viaSocket({ id: "sockadm", password: PW5 })).status).toBe(200);
+    expect((await viaSocket({ id: "sockadm", password: PW5 }, { "cf-connecting-ip": "203.0.113.43" })).status).toBe(200);
+  });
 });

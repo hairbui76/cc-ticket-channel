@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision, provisionApp, provisionCi } from "./auth";
 import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, parseReleaseBody, pinAccessMcp, pinAccessV1,
   sessionId, sessionKind, startWriteQueueMetrics, describeError, ticketId } from "./core";
-import { Dashboard, clientAddress, forwardedClient, trustedProxies } from "./dashboard";
+import { Dashboard, clientAddress, forwardedClient, socketClient, trustedProxies } from "./dashboard";
 import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
 import { CLI_ACTOR, IdentityReloader, backfillOwner, describeIdentities, issueIdentity, loadIdentities, revokeIdentity, rotateIdentity } from "./identities";
 import { handleMcp } from "./mcp";
@@ -174,6 +174,11 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     { coordinatorLabel: remote.coordinatorLabel, telegram, gate, reloadIdentities });
   passwordsChanged = actors => dashboard.passwordsChanged(actors);
   const trusted = remote.trustedProxies ?? new Set<string>();
+  const onSocket = "unix" in address;
+  if (onSocket) {
+    console.error("Unix socket: the client address of the sign-in and OAuth limits is the proxy's CF-Connecting-IP or "
+      + "X-Forwarded-For; a request with neither (a local client) has no per-client password limit");
+  }
   const allowedOrigins = new Set([...(oauth ? [oauth.issuer] : []), ...remote.allowOrigins]);
   const dispatch = (identity: Identity, op: string, args: unknown) => broker.dispatch(identity, op, args);
 
@@ -288,8 +293,10 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
         }
       }
       // The client's address, for the public writes' per-address limits. Resolved before the body
-      // may be rebuilt (limitedRequest): a rebuilt request has no socket, so no peer address.
-      const ip = forwardedClient(clientAddress(server, request), request.headers.get("x-forwarded-for"), trusted);
+      // may be rebuilt (limitedRequest): a rebuilt request has no socket, so no peer address. On the
+      // Unix socket only local processes connect (the proxy): its CF-Connecting-IP or X-Forwarded-For.
+      const ip = onSocket ? socketClient(request.headers, trusted)
+        : forwardedClient(clientAddress(server, request), request.headers.get("x-forwarded-for"), trusted);
       const files = workerFilesPath.exec(url.pathname);
       const workerUpload = request.method === "POST" && files !== null && files[2] === undefined;
       const limit = workerUpload ? undefined : requestBodyLimit(request.method, url.pathname);
