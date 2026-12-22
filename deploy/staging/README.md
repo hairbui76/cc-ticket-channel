@@ -147,7 +147,7 @@ It prints paths and variable names only: never a file's contents or an environme
 no canary behind; the placeholders of missing startup files stay on the host as empty files or
 directories (see deploy/systemd/README.md), and on the first run it creates `sandbox-empty` in the
 state dir. It refuses (exit 1) while `~/.bash_profile` is missing but `~/.profile` or `~/.bash_login`
-exists: create `~/.bash_profile` first. Review the layout: a private path that is not hidden there
+exists: create `~/.bash_profile` first (the worker itself creates it at start). Review the layout: a private path that is not hidden there
 (a database URL outside `~/.config/ticket-test`, a key outside `~/.ssh`) is visible to every
 session; add it with `--hide`. Exit
 status: 0 when the sandbox works, 1 when it does not, 2 on a usage error.

@@ -90,13 +90,12 @@ The worker passes the token to its sessions and never reads, prints or changes i
 
 ### Sandbox
 
-Every session runs inside bubblewrap (`/usr/bin/bwrap`, `ts/claude-sandbox.ts`): it keeps the host filesystem and the project, but the other agents' logins and the worker's tokens (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.ticket-channel`, `~/.config/ticket-channel`, `~/.claude.json*`, every `~/.ssh` key but the GitHub push key, ...) are hidden; the shell startup files, git hooks and configs that run outside the sandbox are read-only; it gets its own PID namespace, an empty `/tmp` and an allow-listed environment. At start the worker proves the layout with canary files (a preflight) and exits 5 when the sandbox does not work; the unit does not retry exit 5. `TICKET_CLAUDE_SANDBOX=off` in the actor's env file (or `--no-sandbox`) is the emergency switch: sessions then see the whole home directory, and the worker warns in its log and on the dashboard chat. On Ubuntu 24.04 bwrap needs the AppArmor profile `/etc/apparmor.d/bwrap`, and `~/.bash_profile` must exist when `~/.profile` does.
+Every session runs inside bubblewrap (`/usr/bin/bwrap`, `ts/claude-sandbox.ts`): it keeps the host filesystem and the project, but the other agents' logins and the worker's tokens (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.ticket-channel`, `~/.config/ticket-channel`, `~/.claude.json*`, every `~/.ssh` key but the GitHub push key, ...) are hidden; the shell startup files, git hooks and configs that run outside the sandbox are read-only; it gets its own PID namespace, an empty `/tmp` and an allow-listed environment. At start the worker proves the layout with canary files (a preflight) and exits 5 when the sandbox does not work; the unit does not retry exit 5. `TICKET_CLAUDE_SANDBOX=off` in the actor's env file (or `--no-sandbox`) is the emergency switch: sessions then see the whole home directory, and the worker warns in its log and on the dashboard chat. On Ubuntu 24.04 bwrap needs the AppArmor profile `/etc/apparmor.d/bwrap`. When the home has `~/.profile` or `~/.bash_login` but no `~/.bash_profile`, the worker creates a `~/.bash_profile` that loads that file, so login shells keep working as before.
 
 If the worker exits with code 5 at start, its log says what is missing. The usual fixes on Ubuntu:
 
 - `sudo apt-get install bubblewrap`
 - the AppArmor profile for bwrap ([how](../../deploy/systemd/README.md#claude-session-sandbox-goal-11-b), "Prerequisite")
-- `printf '%s\n' '[ -f ~/.profile ] && . ~/.profile' > ~/.bash_profile`
 - a project folder that is not under `/tmp`, which is empty inside the sandbox
 
 Details, everything that is hidden or read-only, and the remaining risks: [deploy/systemd/README.md](../../deploy/systemd/README.md#claude-session-sandbox-goal-11-b).

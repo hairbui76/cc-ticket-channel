@@ -2,6 +2,12 @@
 
 Các thay đổi theo từng phiên bản của plugin Claude Code `ticket-channel` và broker đi kèm, mới nhất ở trên. Cách cài và cập nhật: xem hướng dẫn cho [broker](docs/guide/install.vi.md#nâng-cấp) và [plugin](docs/guide/coordinators.vi.md#plugin-claude-code).
 
+## 0.22.2 (worker Claude trên Ubuntu mới cài)
+
+- **Không còn thoát với mã 5 vì thiếu `~/.bash_profile`.** Home của Ubuntu mới cài có `~/.profile` nhưng không có `~/.bash_profile`, nên worker Claude từ chối khởi động. Giờ worker tự tạo `~/.bash_profile` khi khởi động, nạp lại đúng file bash vẫn đọc (`~/.bash_login` hoặc `~/.profile`), nên login shell chạy như cũ; log của worker có ghi việc này. File hay link đã có sẵn thì không bị đụng tới. Tắt sandbox thì không tạo gì.
+
+Không có migration, giao thức không đổi. Khởi động lại worker Claude để nhận bản mới; máy đã có sẵn file này thì không thấy gì khác.
+
 ## 0.22.1 (xoá identity đã thu hồi)
 
 - **Xoá identity đã thu hồi mà chưa có lịch sử.** Một identity được cấp trong DB, đã bị thu hồi và không có ticket nào (là chủ hay worker), tin nhắn, sự kiện hay bản ghi usage thì xoá hẳn được, và ID của nó được giải phóng: có thể cấp lại. Trên tab Identities, dòng đã thu hồi có nút **Delete…** (xác nhận bằng cách gõ ID); khi không xoá được, nút bị vô hiệu và lý do hiện ngay bên dưới. Từ CLI: `delete-identity <id>`, cùng quy tắc. Actor dùng file token hay OAuth config bị từ chối (hãy xoá file token hoặc OAuth config rồi khởi động lại broker), identity còn sống phải thu hồi trước, và identity có lịch sử nhận 409 nêu lý do đầu tiên ("has 3 tickets", "has events", ...). Lệnh xoá bỏ identity cùng token và code OAuth, các phiên và dòng model-config của nó trong một transaction, rồi ghi sự kiện `identity_deleted` nêu admin thực hiện (`cli` với CLI); các sự kiện về identity đó vẫn giữ. Mỗi dòng của `GET /api/identities` có thêm `deletable` và `delete_blocker`.

@@ -57,7 +57,7 @@ import { acceptsMessage, coordinatorSteer, workerRoleRefusal } from "./worker-po
 import { ClaudeProcess, ClaudeUsage, DEFAULT_AUTOCOMPACT_WINDOW, MAX_AUTOCOMPACT_WINDOW, MIN_AUTOCOMPACT_WINDOW, isStubReport, isWaitingResult, type Exit, type ModelOption, RESUME_INIT_MS, type Totals, type TurnResult, addTotals,
   claudeModels, continueOf, freshContinuePrompt, headlessArgs, prepareClaudeHome, remainderEvents, resumableSession, resumedPrompt,
   subagentReport, CallTokens, validateClaudeExtraArgs, watchResume } from "./claude-headless";
-import { EXIT_SANDBOX_UNAVAILABLE, SANDBOX_USAGE, type SandboxPaths, type SandboxSwitch, askSocketInside, describeSandbox, preflight, sandboxArgs,
+import { EXIT_SANDBOX_UNAVAILABLE, SANDBOX_USAGE, type SandboxPaths, type SandboxSwitch, askSocketInside, describeSandbox, ensureBashProfile, preflight, sandboxArgs,
   sandboxEnabled, sandboxLayout, sandboxOptions, sessionEnvAllow, within } from "./claude-sandbox";
 import { DEFAULT_QUOTA_TTL_MINUTES } from "./gemini-usage";
 import { ProcTree } from "./proc-tree";
@@ -1550,6 +1550,9 @@ if (import.meta.main) {
     let unavailable: string | undefined;
     if (options) {
       try {
+        // Before describeSandbox: it computes the layout, which refuses a home without the file.
+        const created = options.sandbox.enabled ? ensureBashProfile(options.sandboxPaths.home) : undefined;
+        if (created) report(`Created ${created}: it loads the login file bash read before; without it the sandbox would hide that file`);
         report(describeSandbox(options.sandbox, options.sandbox.enabled ? options.sandboxPaths : undefined));
         unavailable = sandboxPreflight(options);
       } catch (error) {

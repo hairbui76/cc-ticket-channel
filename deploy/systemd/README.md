@@ -250,7 +250,8 @@ may retry a busy broker for 30 s), and the Claude unit keeps `RestartPreventExit
 0. **Both worker VMs, before the cutover:** bash reads only the first of `~/.bash_profile`,
    `~/.bash_login` and `~/.profile`, and the sandbox would put an empty placeholder at a missing
    `~/.bash_profile`, so the Claude worker fails closed (exit 5) when `~/.bash_profile` is missing and
-   `~/.profile` exists. Create it once, as `ubuntu`:
+   `~/.profile` exists. Since 0.22.2 the worker creates it itself; on older versions create it once, as
+   `ubuntu`:
 
    ```sh
    [ ! -e ~/.bash_profile ] && [ -e ~/.profile ] && printf '%s\n' '[ -f ~/.profile ] && . ~/.profile' > ~/.bash_profile
@@ -1453,11 +1454,11 @@ runs **outside** the sandbox (at a login, in a unit, in another agent's git):
   and from then on it is bound read-only like the others. An empty file there changes nothing for
   these programs, with one exception: bash reads only the first of `~/.bash_profile`, `~/.bash_login`
   and `~/.profile` that exists and is readable, so an empty `~/.bash_profile` would hide the other two
-  from login shells. The worker therefore **refuses to start** (exit 5) when `~/.bash_profile` is
-  missing but `~/.bash_login` or `~/.profile` is readable, and also when `~/.bash_profile` exists but
+  from login shells. When `~/.bash_profile` is missing but `~/.bash_login` or `~/.profile` is readable,
+  the worker therefore **creates `~/.bash_profile` at start**, loading the file bash read before (same
+  behaviour for bash; its log says so). It **refuses to start** (exit 5) when `~/.bash_profile` exists but
   is not readable while `~/.bash_login` is missing and `~/.profile` is readable (the empty
-  `~/.bash_login` placeholder would hide `~/.profile`). Create it once before enabling the sandbox:
-  `printf '%s\n' '[ -f ~/.profile ] && . ~/.profile' > ~/.bash_profile` (same behaviour for bash).
+  `~/.bash_login` placeholder would hide `~/.profile`): make it readable.
 - **Git, read-only:** in the working directory, in `HOME`, and in every directory directly below
   either of them that holds a `.git` directory (names and lstat only): the common git dir's `hooks/`,
   `info/`, `config` and `config.worktree` (placeholders when missing), each existing

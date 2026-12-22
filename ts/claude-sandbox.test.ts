@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ASK_CANARY_PREFIX, CANARY_PREFIX, DEFAULT_BWRAP, DEFAULT_SETPRIV, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, SESSION_GIT_CONFIG, STARTUP_DIRS, STARTUP_FILES, describeSandbox,
-  askMountDir, githubSshFiles, listeningUnixSockets, preflight, procStartTicks, removeStaleAskCanaries, removeStaleCanaries, STALE_CANARY_AGE_MS, sandboxArgs, sandboxEnabled, sandboxLayout, selfCheck, sessionEnvAllow, type SandboxPaths,
+  askMountDir, ensureBashProfile, githubSshFiles, listeningUnixSockets, preflight, procStartTicks, removeStaleAskCanaries, removeStaleCanaries, STALE_CANARY_AGE_MS, sandboxArgs, sandboxEnabled, sandboxLayout, selfCheck, sessionEnvAllow, type SandboxPaths,
 } from "./claude-sandbox";
 import { AskBridge } from "./ask-bridge";
 import { ProcTree } from "./proc-tree";
@@ -339,6 +339,68 @@ Host alias
     rmSync(join(home, ".bash_login"));
     rmSync(join(home, ".profile"));
     expect(sandboxLayout(paths).placeholderFiles).toEqual(expect.arrayContaining([".bash_profile", ".bash_login", ".profile"].map(name => join(home, name))));
+  });
+
+  test("ensureBashProfile: a fresh Ubuntu home gets a ~/.bash_profile that loads what bash loaded before; nothing existing is touched", () => {
+    const { home, paths } = fakeHome("bash-create");
+    const target = join(home, ".bash_profile");
+    // The fixture has one: kept as it is.
+    const before = readFileSync(target, "utf8");
+    expect(ensureBashProfile(home)).toBeUndefined();
+    expect(readFileSync(target, "utf8")).toBe(before);
+
+    const login = () => spawnSync("bash", ["--login", "-c", 'printf %s "$FROM"'], { env: { HOME: home, PATH: process.env.PATH }, encoding: "utf8" }).stdout;
+    writeFileSync(join(home, ".profile"), "FROM=profile\n");
+    rmSync(target);
+    expect(login()).toBe("profile");
+    expect(ensureBashProfile(home)).toBe(target);
+    expect(login()).toBe("profile");
+    expect(lstatSync(target).mode & 0o600).toBe(0o600);
+    expect(lstatSync(target).nlink).toBe(1); // no second name: a session could write through it
+    expect(sandboxLayout(paths).readOnly).toContain(target);
+
+    // ~/.bash_login comes before ~/.profile.
+    rmSync(target);
+    writeFileSync(join(home, ".bash_login"), "FROM=login\n");
+    expect(ensureBashProfile(home)).toBe(target);
+    expect(login()).toBe("login");
+
+    // Neither exists: nothing to load, nothing created. A dangling link is no missing file.
+    for (const name of [".bash_profile", ".bash_login", ".profile"]) rmSync(join(home, name));
+    expect(ensureBashProfile(home)).toBeUndefined();
+    expect(existsSync(target)).toBe(false);
+    writeFileSync(join(home, ".profile"), "FROM=profile\n");
+    symlinkSync(join(home, "elsewhere"), target);
+    expect(ensureBashProfile(home)).toBeUndefined();
+    expect(existsSync(join(home, "elsewhere"))).toBe(false);
+  });
+
+  test("ensureBashProfile: a ~/.profile that sources ~/.bash_profile back does not loop", () => {
+    const { home } = fakeHome("bash-loop");
+    rmSync(join(home, ".bash_profile"));
+    writeFileSync(join(home, ".profile"), "FROM=profile\nCOUNT=x$COUNT\n[ -f ~/.bash_profile ] && . ~/.bash_profile\n");
+    expect(ensureBashProfile(home)).toBeDefined();
+    const login = spawnSync("bash", ["--login", "-c", 'printf "%s %s" "$FROM" "$COUNT"; bash --login -c "printf \' %s\' \\$FROM"'],
+      { env: { HOME: home, PATH: process.env.PATH }, encoding: "utf8", timeout: 10000 });
+    // Loaded once, and a login shell started inside this one loads it again.
+    expect({ status: login.status, stdout: login.stdout }).toEqual({ status: 0, stdout: "profile x profile" });
+  });
+
+  test("ensureBashProfile: a write that fails half way leaves no ~/.bash_profile and no temporary file", () => {
+    const { home } = fakeHome("bash-full-disk");
+    rmSync(join(home, ".bash_profile"));
+    const before = readdirSync(home).sort();
+    const open = fs.openSync, close = fs.closeSync;
+    const full = spyOn(fs, "writeFileSync").mockImplementationOnce((path: any) => {
+      close(open(path, "wx"));
+      throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+    });
+    try { expect(() => ensureBashProfile(home)).toThrow(`The sandbox cannot create ${join(home, ".bash_profile")}: ENOSPC`); }
+    finally { full.mockRestore(); }
+    expect(readdirSync(home).sort()).toEqual(before);
+    // The next start tries again.
+    expect(ensureBashProfile(home)).toBe(join(home, ".bash_profile"));
+    expect(readdirSync(home).sort()).toEqual([...before, ".bash_profile"].sort());
   });
 
   test.skipIf(process.getuid?.() === 0)("an unreadable ~/.bash_profile fails closed like a missing one: bash skips it, and the ~/.bash_login placeholder would hide ~/.profile", () => {

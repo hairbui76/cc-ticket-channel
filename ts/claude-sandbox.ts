@@ -40,7 +40,7 @@
 // file it reads is ~/.ssh/config, for the github.com IdentityFile.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, type Stats, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, type Stats, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /** The worker exits with this status when the sandbox is required but does not work (not retried by systemd). */
@@ -239,6 +239,43 @@ function protectable(base: string, path: string): Stats | undefined {
     if (stat.isSymbolicLink()) throw new Error(`The sandbox cannot protect ${path}: ${component} is a symbolic link`);
   }
   return lstatOrMissing(path);
+}
+
+/**
+ * A home with ~/.profile or ~/.bash_login but no ~/.bash_profile (a stock Ubuntu) would get an empty
+ * ~/.bash_profile from bwrap, on the host too, and bash login shells would stop reading the other file
+ * (sandboxLayout refuses that). Create it first, loading the file bash reads today: login shells behave
+ * as before. Never touches an existing entry, not even a dangling link. Returns the path it
+ * created, or undefined when there was nothing to do.
+ */
+export function ensureBashProfile(home: string): string | undefined {
+  const [first, ...rest] = BASH_LOGIN_CHAIN;
+  const path = join(home, first);
+  if (lstatOrMissing(path)) return undefined;
+  const current = rest.find(name => readable(join(home, name)));
+  if (!current) return undefined;
+  // The guard (not exported: a login shell inside this one loads the file again) stops a ~/.profile that
+  // sources ~/.bash_profile, harmless while that was missing, from looping.
+  const text = `# Created by the Ticket Channel Claude worker. bash reads only the first of ${BASH_LOGIN_CHAIN.map(name => `~/${name}`).join(", ")}.
+if [ -z "\${_ticket_bash_profile-}" ]; then
+  _ticket_bash_profile=1
+  if [ -f ~/${current} ]; then . ~/${current}; fi
+  unset _ticket_bash_profile
+fi
+`;
+  // Written aside, then renamed: a failed write must not leave the empty file this avoids. Not a hard link:
+  // a worker killed before it removed the second name would leave sessions a writable way to this file.
+  const temporary = `${path}.ticket-${process.pid}-${randomBytes(4).toString("hex")}`;
+  try {
+    writeFileSync(temporary, text, { flag: "wx", mode: 0o644 });
+    if (lstatOrMissing(path)) return undefined; // another worker of this user was faster
+    renameSync(temporary, path);
+  } catch (error) {
+    throw new Error(`The sandbox cannot create ${path}: ${codeOf(error)}`);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+  return path;
 }
 
 /**

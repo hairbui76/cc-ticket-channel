@@ -2,6 +2,12 @@
 
 Changes per release of the `ticket-channel` Claude Code plugin and the broker shipped with it, newest first. To install or update, see the guides for the [broker](docs/guide/install.md#upgrade) and the [plugin](docs/guide/coordinators.md#claude-code-plugin).
 
+## 0.22.2 (Claude worker on a fresh Ubuntu)
+
+- **No more exit 5 for a missing `~/.bash_profile`.** A stock Ubuntu home has `~/.profile` but no `~/.bash_profile`, and the Claude worker refused to start there. It now creates `~/.bash_profile` at start, loading the file bash read before (`~/.bash_login` or `~/.profile`), so login shells behave as they did; its log says so. An existing file, or a link, is never touched. With the sandbox off nothing is created.
+
+No migration and no wire change. Restart Claude workers to pick it up; machines that already have the file see no difference.
+
 ## 0.22.1 (delete a revoked identity)
 
 - **Delete a revoked identity without history.** An issued identity that is revoked and has no tickets (as owner or worker), messages, events or usage records can be deleted for good, which frees its ID: it can be issued again. On the Identities tab a revoked row offers **Delete…** (confirmed by typing the ID); when it cannot be deleted the button is disabled and the reason is shown under it. From the CLI: `delete-identity <id>`, with the same rules. File-token and OAuth-config actors are refused (remove the token file or the OAuth config and restart the broker), a live identity must be revoked first, and an identity with history answers 409 naming the first reason ("has 3 tickets", "has events", ...). The delete removes the identity with its OAuth tokens and codes, sessions and model-config rows in one transaction, and writes an `identity_deleted` event naming the admin (`cli` for the CLI); the events about the identity stay. `GET /api/identities` rows gain `deletable` and `delete_blocker`.

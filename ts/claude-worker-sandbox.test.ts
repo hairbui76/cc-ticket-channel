@@ -332,6 +332,23 @@ describe("claude worker sandbox (Goal 11 b)", () => {
     nothingReached(broker);
   }, 20000);
 
+  test("a fresh Ubuntu home (~/.profile, no ~/.bash_profile): the worker creates ~/.bash_profile and says so instead of stopping there", async () => {
+    const { dir, claude, workerEnv, writeClaude, start } = setup();
+    writeClaude(workerEnv());
+    rmSync(join(dir, ".bash_profile"), { force: true });
+    writeFileSync(join(dir, ".profile"), "# fixture\n");
+    // A hidden CLI ends the run right after the real preflight, which the missing file used to fail first.
+    mkdirSync(join(dir, "state"), { recursive: true });
+    const hidden = join(dir, "state", "fake-claude");
+    writeFileSync(hidden, readFileSync(claude), { mode: 0o700 });
+    const { worker, stderr } = start({ claude: hidden });
+    expect(await worker.exited).toBe(EXIT_SANDBOX_UNAVAILABLE);
+    const log = await stderr();
+    expect(log).toContain(`the Claude CLI ${hidden} lies inside the hidden path`);
+    expect(log).toContain(`Created ${join(dir, ".bash_profile")}`);
+    expect(readFileSync(join(dir, ".bash_profile"), "utf8")).toContain(". ~/.profile");
+  }, 20000);
+
   test("fail closed: a Claude CLI inside a hidden path -> exit 5 after a real preflight, no canary left, nothing sent", async () => {
     const { dir, broker, claude, workerEnv, writeClaude, start } = setup();
     writeClaude(workerEnv());

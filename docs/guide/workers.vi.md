@@ -89,13 +89,12 @@ Worker chuyển token cho các phiên của nó và không bao giờ đọc, in 
 
 ### Sandbox
 
-Mọi phiên chạy trong bubblewrap (`/usr/bin/bwrap`, `ts/claude-sandbox.ts`): vẫn thấy hệ thống file của máy và project, nhưng thông tin đăng nhập của các agent khác và token của worker (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.ticket-channel`, `~/.config/ticket-channel`, `~/.claude.json*`, mọi khóa trong `~/.ssh` trừ khóa push GitHub, ...) bị ẩn; các file khởi động shell, hook và config git chạy bên ngoài sandbox chỉ đọc được; phiên có PID namespace riêng, `/tmp` trống và biến môi trường theo danh sách cho phép. Khi khởi động, worker kiểm tra bố cục bằng file canary (preflight) và thoát mã 5 nếu sandbox không hoạt động; unit không thử lại mã 5. `TICKET_CLAUDE_SANDBOX=off` trong file env của actor (hoặc `--no-sandbox`) là công tắc khẩn cấp: khi đó phiên thấy toàn bộ thư mục home, và worker cảnh báo trong log và trong chat trên dashboard. Trên Ubuntu 24.04, bwrap cần profile AppArmor `/etc/apparmor.d/bwrap`, và phải có `~/.bash_profile` khi đã có `~/.profile`.
+Mọi phiên chạy trong bubblewrap (`/usr/bin/bwrap`, `ts/claude-sandbox.ts`): vẫn thấy hệ thống file của máy và project, nhưng thông tin đăng nhập của các agent khác và token của worker (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.ticket-channel`, `~/.config/ticket-channel`, `~/.claude.json*`, mọi khóa trong `~/.ssh` trừ khóa push GitHub, ...) bị ẩn; các file khởi động shell, hook và config git chạy bên ngoài sandbox chỉ đọc được; phiên có PID namespace riêng, `/tmp` trống và biến môi trường theo danh sách cho phép. Khi khởi động, worker kiểm tra bố cục bằng file canary (preflight) và thoát mã 5 nếu sandbox không hoạt động; unit không thử lại mã 5. `TICKET_CLAUDE_SANDBOX=off` trong file env của actor (hoặc `--no-sandbox`) là công tắc khẩn cấp: khi đó phiên thấy toàn bộ thư mục home, và worker cảnh báo trong log và trong chat trên dashboard. Trên Ubuntu 24.04, bwrap cần profile AppArmor `/etc/apparmor.d/bwrap`. Nếu home có `~/.profile` hoặc `~/.bash_login` mà chưa có `~/.bash_profile`, worker tự tạo `~/.bash_profile` để nạp lại file đó, nên login shell vẫn chạy như trước.
 
 Nếu worker thoát với mã 5 khi khởi động, log ghi rõ thiếu gì. Cách sửa thường gặp trên Ubuntu:
 
 - `sudo apt-get install bubblewrap`
 - thêm profile AppArmor cho bwrap ([cách làm](../../deploy/systemd/README.md#claude-session-sandbox-goal-11-b), mục "Prerequisite", tiếng Anh)
-- `printf '%s\n' '[ -f ~/.profile ] && . ~/.profile' > ~/.bash_profile`
 - dùng thư mục dự án không nằm dưới `/tmp`, vì `/tmp` trong sandbox là trống
 
 Chi tiết, danh sách đầy đủ những gì bị ẩn hoặc chỉ đọc, và các rủi ro còn lại: [deploy/systemd/README.md](../../deploy/systemd/README.md#claude-session-sandbox-goal-11-b) (tiếng Anh).
