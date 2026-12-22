@@ -4,30 +4,41 @@ import { randomBytes } from "node:crypto";
 import { type Auth, RequestError, actorId, digest, storableText } from "./auth";
 import { type Db, iso, type Sql } from "./db";
 import { describeError } from "./describe-error";
+import { hashPassword, validatePassword } from "./passwords";
 
 export type Role = "admin" | "coordinator" | "worker";
 export const ROLES: readonly Role[] = ["admin", "coordinator", "worker"];
 /** created_by / revoked_by of the identity CLI commands (they run with the database URL, as no actor). */
 export const CLI_ACTOR = "cli";
-export type IdentityRow = { id: string; role: Role; label: string | null; key_digest: string | null; revoked_at: string | null };
+/**
+ * has_password and password_changed_at (migration 21): Auth derives the identity's password marker
+ * from them. A row with key_digest NULL and revoked_at NULL is a file actor's password-only row
+ * (the --coordinator actor with a password): its token stays the file's.
+ */
+export type IdentityRow = {
+  id: string; role: Role; label: string | null; key_digest: string | null; revoked_at: string | null;
+  /** Always set by loadIdentities; absent (a row built by hand) means no password. */
+  has_password?: boolean; password_changed_at?: string | null;
+};
 
 /**
  * Serializes the identity writes that read before they write (revoke, rotate), so two concurrent
  * revokes cannot both pass the last-admin check. (BROKER_LOCK is 7210364113, migrate's 7210364112.)
  */
-const IDENTITY_LOCK = 7210364114;
+export const IDENTITY_LOCK = 7210364114;
 
 /** Every identity row (revoked ones too) and every revoked token digest, from one snapshot. */
 export async function loadIdentities(sql: Sql): Promise<{ rows: IdentityRow[]; revoked: Set<string> }> {
   // One REPEATABLE READ snapshot: a rotate committing between the two reads cannot show its new
   // key without its old key's revocation (or the reverse).
   const { rows, revoked } = await sql.begin("isolation level repeatable read read only", async tx => ({
-    rows: await tx`SELECT id, role, label, key_digest, revoked_at FROM identities ORDER BY id`,
+    rows: await tx`SELECT id, role, label, key_digest, revoked_at, password_hash IS NOT NULL AS has_password,
+      password_changed_at FROM identities ORDER BY id`,
     revoked: await tx`SELECT key_digest FROM revoked_keys`,
   }));
   return {
     rows: rows.map((row: IdentityRow) => ({ id: row.id, role: row.role, label: row.label, key_digest: row.key_digest,
-      revoked_at: iso(row.revoked_at) })),
+      revoked_at: iso(row.revoked_at), has_password: row.has_password, password_changed_at: iso(row.password_changed_at) })),
     revoked: new Set(revoked.map((row: { key_digest: string }) => row.key_digest)),
   };
 }
@@ -118,19 +129,26 @@ function validLabel(label: string): boolean {
 /**
  * Issue a new identity and return its token once; only the token's digest is stored. 400 for an
  * invalid ID, role or label; 409 when the ID (case-folded) is already a file, ci, app or DB actor,
- * revoked ones included (a revoked ID gets a new token only through rotate).
+ * revoked ones included (a revoked ID gets a new token only through rotate). An admin or coordinator
+ * may get an initial password (stored as its argon2id hash); a worker with one is 400.
  */
-export async function issueIdentity(sql: Sql, auth: Auth, id: string, role: Role, label: string | null, by: string): Promise<string> {
+export async function issueIdentity(sql: Sql, auth: Auth, id: string, role: Role, label: string | null, by: string,
+                                    password?: string | null): Promise<string> {
   if (typeof id !== "string" || !actorId.test(id)) throw new RequestError(400, "Invalid actor ID");
   if (!ROLES.includes(role)) throw new RequestError(400, "Invalid role");
   if (label !== null && !validLabel(label)) throw new RequestError(400, "A label is 1 to 40 characters on one line");
+  if (password != null && role === "worker") throw new RequestError(400, "Workers have no password");
+  if (password != null) validatePassword(password);
   if (auth.allIds().has(id.toLowerCase())) throw new RequestError(409, "Actor ID already in use");
+  const hash = password == null ? null : await hashPassword(password);
   const token = randomBytes(32).toString("hex");
   try {
     await sql.begin(async tx => {
       const [taken] = await tx`SELECT 1 FROM identities WHERE lower(id) = lower(${id})`;
       if (taken) throw new RequestError(409, "Actor ID already in use");
-      await tx`INSERT INTO identities(id, role, label, key_digest, created_by) VALUES (${id}, ${role}, ${label}, ${digest(token)}, ${by})`;
+      await tx`INSERT INTO identities(id, role, label, key_digest, created_by, password_hash, password_changed_at)
+        VALUES (${id}, ${role}, ${label}, ${digest(token)}, ${by}, ${hash},
+          CASE WHEN ${hash}::text IS NULL THEN NULL ELSE date_trunc('milliseconds', now()) END)`;
       await tx`NOTIFY identities_changed`;
     });
   } catch (error) {

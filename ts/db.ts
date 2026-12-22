@@ -498,6 +498,18 @@ ALTER TABLE dashboard_sessions ADD COLUMN actor text, ADD COLUMN role text;
 DELETE FROM dashboard_sessions;
 `,
   },
+  {
+    // Passwords for people (docs/superpowers/specs/2026-12-22-passwords-identities-ui-design.md):
+    // an argon2id hash (NULL = no password) and when it was last set, on the identity row (a
+    // file-token coordinator gets a row with key_digest NULL for it). Password sessions and grants
+    // keep the password marker (ts/passwords.ts) in their key_digest. Every old dashboard session
+    // (opened with a pasted token) is deleted: after the deploy people sign in with a password.
+    version: 21,
+    sql: `
+ALTER TABLE identities ADD COLUMN password_hash text, ADD COLUMN password_changed_at timestamptz;
+DELETE FROM dashboard_sessions;
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */

@@ -10,6 +10,7 @@ import { connect, databaseUrl, holdBrokerLock, migrate } from "./db";
 import { CLI_ACTOR, IdentityReloader, backfillOwner, describeIdentities, issueIdentity, loadIdentities, revokeIdentity, rotateIdentity } from "./identities";
 import { handleMcp } from "./mcp";
 import { migrateSqlite } from "./migrate-sqlite";
+import { setPassword, validatePassword } from "./passwords";
 import { readUsage, USAGE_MAX_BYTES } from "./usage";
 import { MODEL_CONFIG_MAX_BYTES, readModelConfig } from "./model-config";
 import { readTokens, TOKENS_MAX_BYTES } from "./tokens";
@@ -440,7 +441,42 @@ const [command, ...args] = Bun.argv.slice(2);
 // rename-actor parses its own options and runs alone (ts/rename-actor.ts).
 if (command === "rename-actor") process.exit(await (await import("./rename-actor")).main(args));
 /** The identity commands: DB writes the running brokers reload on NOTIFY (ts/identities.ts). */
-const IDENTITY_COMMANDS = new Set(["add-admin", "add-coordinator", "rotate", "revoke", "list-identities"]);
+const IDENTITY_COMMANDS = new Set(["add-admin", "add-coordinator", "rotate", "revoke", "list-identities", "set-password"]);
+
+/**
+ * The password for set-password and add-admin/add-coordinator --password: with --stdin the first line
+ * of standard input (its line ending removed, nothing trimmed), else typed twice at the terminal
+ * without echo. Prompts go to stderr; the password is never printed.
+ */
+async function readNewPassword(fromStdin: boolean): Promise<string> {
+  if (fromStdin) {
+    const text = await Bun.stdin.text();
+    const end = text.indexOf("\n");
+    return validatePassword((end === -1 ? text : text.slice(0, end)).replace(/\r$/, ""));
+  }
+  if (!process.stdin.isTTY) throw new RequestError(400, "No terminal to read the password from: pass --stdin");
+  const { createInterface } = await import("node:readline");
+  const lines = createInterface({ input: process.stdin, terminal: false })[Symbol.asyncIterator]();
+  const echo = (on: boolean) => Bun.spawnSync(["stty", on ? "echo" : "-echo"], { stdin: "inherit" });
+  const restore = () => { echo(true); process.exit(130); };
+  process.once("SIGINT", restore);
+  const ask = async (prompt: string) => {
+    process.stderr.write(prompt);
+    echo(false);
+    try { return (await lines.next()).value as string | undefined; }
+    finally { echo(true); process.stderr.write("\n"); }
+  };
+  try {
+    const first = await ask("New password (12 to 256 characters): ");
+    if (first === undefined) throw new RequestError(400, "No password entered");
+    validatePassword(first);
+    if (await ask("Repeat it: ") !== first) throw new RequestError(400, "The passwords do not match");
+    return first;
+  } finally {
+    process.off("SIGINT", restore);
+    await lines.return?.();
+  }
+}
 const { values, positionals } = parseArgs({ args, allowPositionals: command === "add-app" || IDENTITY_COMMANDS.has(command), options: {
   keys: { type: "string" }, worker: { type: "string", multiple: true }, workers: { type: "string" }, id: { type: "string" },
   "files-dir": { type: "string" }, "oauth-config": { type: "string" }, "database-url-file": { type: "string" }, db: { type: "string" },
@@ -449,6 +485,7 @@ const { values, positionals } = parseArgs({ args, allowPositionals: command === 
   "public-url": { type: "string" }, "mcp-allow-origin": { type: "string", multiple: true },
   "coordinator-label": { type: "string" }, coordinator: { type: "string" },
   "telegram-config": { type: "string" }, "trusted-proxy": { type: "string", multiple: true }, label: { type: "string" },
+  password: { type: "boolean" }, stdin: { type: "boolean" },
 } });
 if (values.help || !command || command === "help" || command === "--help") {
   console.log("Usage:\n"
@@ -459,7 +496,8 @@ if (values.help || !command || command === "help" || command === "--help") {
     + "                   [--oauth-config PATH] [--public-url URL] [--mcp-allow-origin ORIGIN]\n"
     + "                   [--coordinator ID] [--coordinator-label NAME] [--telegram-config PATH]\n"
     + "                   [--trusted-proxy IP ...]\n"
-    + "  ticket-broker-ts add-admin ID | add-coordinator ID [--label NAME] | rotate ID | revoke ID | list-identities\n"
+    + "  ticket-broker-ts add-admin ID [--password] | add-coordinator ID [--label NAME] [--password] | rotate ID | revoke ID\n"
+    + "                   | list-identities | set-password ID [--stdin]\n"
     + "                   --keys PATH [--database-url-file PATH] [--oauth-config PATH] [--coordinator ID]\n"
     + "  ticket-broker-ts migrate-sqlite --db OLD.sqlite3 [--database-url-file PATH]\n"
     + "  ticket-broker-ts rename-actor --from ID --to ID [--database-url-file PATH | --database-url URL]\n"
@@ -483,7 +521,11 @@ if (values.help || !command || command === "help" || command === "--help") {
     + "file-token worker (its file is then ignored; delete it by hand) with its OAuth grants, dashboard sessions\n"
     + "and pin. Running brokers apply each change at once, no restart. The --coordinator actor can be neither\n"
     + "revoked nor rotated, nor can the last admin be revoked. They take serve's --keys, --oauth-config and\n"
-    + "--coordinator (to check IDs against the file actors) and its database URL, and migrate the database first.");
+    + "--coordinator (to check IDs against the file actors) and its database URL, and migrate the database first.\n"
+    + "set-password sets or resets an admin's or coordinator's password (workers have none; the --coordinator\n"
+    + "actor may have one) and ends the dashboard sessions and OAuth grants opened with the old one. It reads\n"
+    + "the password twice from the terminal without echo, or its first line from stdin with --stdin;\n"
+    + "add-admin and add-coordinator --password set an initial one the same way. Passwords are 12 to 256 characters.");
 } else if (command === "init" || command === "add-worker") {
   const workers = values.worker ?? (command === "init" ? ["B", "C"] : []);
   if (!values.keys || !workers.length) throw new Error("Specify --keys and at least one worker");
@@ -522,20 +564,29 @@ if (values.help || !command || command === "help" || command === "--help") {
     throw new Error(command === "list-identities" ? "Specify --keys" : "Specify ID and --keys");
   }
   if (values.label !== undefined && command !== "add-coordinator") throw new Error("--label goes with add-coordinator only");
+  if (values.password && command !== "add-admin" && command !== "add-coordinator") throw new Error("--password goes with add-admin and add-coordinator only");
+  if (values.stdin && command !== "set-password" && !values.password) throw new Error("--stdin goes with set-password or --password only");
   const auth = new Auth(values.keys, values["oauth-config"], coordinatorId(values.coordinator ?? process.env.TICKET_COORDINATOR));
   const sql = connect(databaseUrl(values["database-url-file"]), 2);
   try {
-    // Migration 20 exists before any identity is written (and before a new broker starts on it).
+    // Read before any database work, so a refused password changes nothing.
+    const password = command === "set-password" || values.password ? await readNewPassword(values.stdin === true) : null;
+    // Migrations 20 and 21 exist before any identity is written (and before a new broker starts on them).
     await migrate(sql);
     const { rows, revoked } = await loadIdentities(sql);
     // revoke and list-identities go on past a clashing row (so it can be seen and revoked); issue
     // and rotate refuse while one exists.
-    const lenient = command === "revoke" || command === "list-identities";
+    // set-password too: it is how a locked-out admin recovers.
+    const lenient = command === "revoke" || command === "list-identities" || command === "set-password";
     const { skipped } = auth.applyIdentities(rows, revoked, { skipClashes: lenient });
     if (skipped.length) console.error(`warning: these identities clash with a file, ci, app or OAuth-config actor or key: ${skipped.join(", ")}`);
     const id = positionals[0];
-    if (command === "add-admin") console.log(await issueIdentity(sql, auth, id, "admin", null, CLI_ACTOR));
-    else if (command === "add-coordinator") console.log(await issueIdentity(sql, auth, id, "coordinator", values.label ?? null, CLI_ACTOR));
+    if (command === "add-admin") console.log(await issueIdentity(sql, auth, id, "admin", null, CLI_ACTOR, password));
+    else if (command === "add-coordinator") console.log(await issueIdentity(sql, auth, id, "coordinator", values.label ?? null, CLI_ACTOR, password));
+    else if (command === "set-password") {
+      await setPassword(sql, auth, id, password!, CLI_ACTOR);
+      console.error(`set-password: password set for ${id}`);
+    }
     else if (command === "rotate") console.log(await rotateIdentity(sql, auth, id, CLI_ACTOR));
     else if (command === "revoke") await revokeIdentity(sql, id, CLI_ACTOR, auth);
     else console.log(describeIdentities(auth, rows));

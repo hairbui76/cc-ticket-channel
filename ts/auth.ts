@@ -7,6 +7,11 @@ import type { IdentityRow, Role } from "./identities";
 export const DEFAULT_COORDINATOR = "A";
 export const actorId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const digest = (token: string) => createHash("sha256").update(token).digest("hex");
+/**
+ * What a password session or OAuth grant is bound to (its key_digest): changes with every password
+ * set, change or reset. Re-exported by ts/passwords.ts; defined here so Auth needs no import of it.
+ */
+export const passwordMarker = (id: string, changedAt: Date) => digest("pw\n" + id + "\n" + changedAt.toISOString());
 
 export function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -218,6 +223,8 @@ export class Auth {
   private roles = new Map<string, Role>();
   /** Every DB identity row from the last applyIdentities, revoked ones included. */
   private identityRows = new Map<string, IdentityRow>();
+  /** Each live identity's current password marker (ts/passwords.ts), for those with a password. */
+  private markers = new Map<string, string>();
   private coordinatorSet: ReadonlySet<string> = new Set();
   private workerSet: ReadonlySet<string> = new Set();
   private ciKeys = new Map<string, string>();
@@ -297,10 +304,18 @@ export class Auth {
         roles.set(row.id, row.role);
       }
     }
+    // A live identity with a password (a DB identity, or a file actor's password-only row) has a marker.
+    const markers = new Map<string, string>();
+    for (const row of rows.values()) {
+      if (row.revoked_at === null && row.has_password && row.password_changed_at && roles.has(row.id)) {
+        markers.set(row.id, passwordMarker(row.id, new Date(row.password_changed_at)));
+      }
+    }
     this.keys = keys;
     this.adminKeys = admins;
     this.identityRows = rows;
     this.roles = roles;
+    this.markers = markers;
     this.actors.clear();
     for (const [actor, role] of roles) if (role !== "admin") this.actors.add(actor);
     this.coordinatorSet = new Set([...roles].filter(([, role]) => role === "coordinator").map(([actor]) => actor));
@@ -313,9 +328,10 @@ export class Auth {
    * dropped. Returns the actors whose key disappeared or changed (to disconnect), sorted. Throws,
    * changing nothing, when a live identity's ID (case-folded) is a file, ci or app actor's, or its
    * digest is a file key's; a file actor whose file key is revoked may live on as a DB identity
-   * of the same ID (rotate). With skipClashes (the runtime reload, the CLI's revoke) such a row is
-   * left out instead (no key, no role; listed in skipped), so one bad row can never keep a revoked
-   * key loaded or block revoking it.
+   * of the same ID (rotate), and a file actor's row without a key (its password, ts/passwords.ts)
+   * is no clash: its file token keeps loading and the row adds its password marker. With
+   * skipClashes (the runtime reload, the CLI's revoke) such a row is left out instead (no key, no
+   * role; listed in skipped), so one bad row can never keep a revoked key loaded or block revoking it.
    */
   applyIdentities(rows: IdentityRow[], revoked: Set<string>, { skipClashes = false } = {}): { dropped: string[]; skipped: string[] } {
     const keys = new Map<string, Identity>();
@@ -382,6 +398,24 @@ export class Auth {
     const keyDigest = digest(token);
     const actor = this.adminKeys.get(keyDigest);
     return actor === undefined ? undefined : { actor, keyDigest };
+  }
+
+  /** The actor's current password marker: undefined without a password, or once it is revoked. */
+  passwordMarkerOf(actor: string): string | undefined {
+    return this.markers.get(actor);
+  }
+
+  /**
+   * True while keyDigest (a session's or OAuth grant's key_digest) is still a live credential of the
+   * actor: one of its loaded static keys, or its current password marker.
+   */
+  credentialLive(actor: string, keyDigest: string): boolean {
+    return this.keys.get(keyDigest)?.actor === actor || this.markers.get(actor) === keyDigest;
+  }
+
+  /** The file or OAuth-config actor whose ID is id case-folded (as configured), if any. */
+  fileActorId(id: string): string | undefined {
+    for (const actor of this.fileActors) if (actor.toLowerCase() === id.toLowerCase()) return actor;
   }
 
   /** The digest of the admin's currently loaded key (undefined once it is revoked or rotated away). */
