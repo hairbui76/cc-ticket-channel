@@ -47,11 +47,14 @@ test("migration 21 adds the password columns", async () => {
 });
 
 test("validatePassword bounds", () => {
-  expect(() => validatePassword("short")).toThrow(/12 to 256/);
-  expect(validatePassword("a".repeat(12))).toBe("a".repeat(12));
-  expect(() => validatePassword("a".repeat(257))).toThrow(/12 to 256/);
+  expect(() => validatePassword("short")).toThrow(/8 to 256/);
+  expect(() => validatePassword("a".repeat(7))).toThrow(/8 to 256/);
+  expect(validatePassword("a".repeat(8))).toBe("a".repeat(8));
+  expect(validatePassword("a".repeat(256))).toBe("a".repeat(256));
+  expect(() => validatePassword("a".repeat(257))).toThrow(/8 to 256/);
   expect(validatePassword("😀".repeat(256))).toBe("😀".repeat(256)); // code points, not UTF-16 units
-  expect(() => validatePassword(12345678901234)).toThrow(/12 to 256/);
+  expect(() => validatePassword("😀".repeat(7))).toThrow(/8 to 256/); // 14 UTF-16 units, 7 characters
+  expect(() => validatePassword(12345678901234)).toThrow(/8 to 256/);
   expect(validatePassword("  spaced out  ")).toBe("  spaced out  "); // not trimmed
 });
 
@@ -251,10 +254,10 @@ test("passwords are NFC: a composed and a decomposed Vietnamese passphrase match
   const decomposed = composed.normalize("NFD");
   expect(decomposed).not.toBe(composed);
   expect(validatePassword(decomposed)).toBe(composed);
-  // 11 code points in NFC, 14 in NFD: too short.
-  const short = "ệệệaaaaaaaa";
-  expect([...short.normalize("NFD")].length).toBeGreaterThanOrEqual(12);
-  expect(() => validatePassword(short.normalize("NFD"))).toThrow(/12 to 256/);
+  // 7 code points in NFC, 13 in NFD: too short.
+  const short = "ệệệaaaa";
+  expect([...short.normalize("NFD")].length).toBeGreaterThanOrEqual(8);
+  expect(() => validatePassword(short.normalize("NFD"))).toThrow(/8 to 256/);
   await issueIdentity(sql, auth, "vi", "coordinator", null, "cli", decomposed);
   await reload();
   expect(await verifyRolePassword(sql, auth, "vi", composed, "coordinator")).toMatchObject({ actor: "vi" });

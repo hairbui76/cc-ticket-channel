@@ -23,11 +23,13 @@ clients that send a fixed `Authorization: Bearer` header (Claude Code, Codex).
 - The dashboard gets an **Identities** tab for the admin: list identities, create them, rotate tokens,
   revoke, set or reset passwords.
 - Machine access keeps tokens: static `Bearer` on `/v1` and `/mcp`, worker/CI/app tokens, file tokens.
+- Passwords are at least 8 characters (at most 256, counted after NFC, not trimmed). (Owner, 22/12:
+  minimum 8, not 12.)
 
 ## Goals
 
 1. **Passwords.** Admin and coordinator identities can hold a password. Stored as an argon2id hash
-   (`Bun.password.hash`, default parameters), never in clear, never logged. Length 12..256 characters
+   (`Bun.password.hash`, default parameters), never in clear, never logged. Length 8..256 characters
    (any characters, no composition rules; trimmed of nothing; normalized to Unicode NFC before
    counting, hashing and verifying). An identity without a password cannot
    sign in on the two pages. Workers never hold passwords.

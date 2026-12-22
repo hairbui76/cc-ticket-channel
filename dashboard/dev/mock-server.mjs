@@ -1053,7 +1053,7 @@ function identityListing(row) {
     online: seen.online, last_seen_at: seen.last_seen, open_tickets: open };
 }
 function validPassword(value) {
-  if (typeof value !== "string" || [...value].length < 12 || [...value].length > 256) throw new HttpError(400, "A password is 12 to 256 characters");
+  if (typeof value !== "string" || [...value].length < 8 || [...value].length > 256) throw new HttpError(400, "A password is 8 to 256 characters");
   return value;
 }
 /** As the broker: 10 failures in 15 minutes for an ID (case-folded) block it for 15 minutes (429 with retry_after). */

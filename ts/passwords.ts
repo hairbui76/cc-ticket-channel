@@ -6,20 +6,20 @@ import { type Auth, RequestError, actorId, passwordMarker } from "./auth";
 import type { Db, Sql } from "./db";
 import { IDENTITY_LOCK, type Role } from "./identities";
 
-export const PASSWORD_MIN = 12;
+export const PASSWORD_MIN = 8;
 export const PASSWORD_MAX = 256;
 /** storePassword's 409 when the password verified at the start of a change is no longer the stored one. */
 export const PASSWORD_CHANGED_MEANWHILE = "Your password was changed meanwhile; sign in again";
 
 /**
- * A password: a string of 12 to 256 characters (code points, counted after NFC), any characters,
+ * A password: a string of 8 to 256 characters (code points, counted after NFC), any characters,
  * not trimmed. Returns it in NFC.
  */
 export function validatePassword(pw: unknown): string {
-  if (typeof pw !== "string") throw new RequestError(400, "Password must be 12 to 256 characters");
+  if (typeof pw !== "string") throw new RequestError(400, "Password must be 8 to 256 characters");
   const normal = pw.normalize("NFC");
   const length = [...normal].length;
-  if (length < PASSWORD_MIN || length > PASSWORD_MAX) throw new RequestError(400, "Password must be 12 to 256 characters");
+  if (length < PASSWORD_MIN || length > PASSWORD_MAX) throw new RequestError(400, "Password must be 8 to 256 characters");
   return normal;
 }
 

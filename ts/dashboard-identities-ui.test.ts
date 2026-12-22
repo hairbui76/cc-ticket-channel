@@ -45,19 +45,20 @@ describe("identities.js helpers", () => {
     }
   });
 
-  test("passwordError: 12 to 256 characters (code points, not trimmed), then the two must match", () => {
-    expect(passwordError("short", "short")).toBe("Use 12 to 256 characters");
-    expect(passwordError("x".repeat(11), "x".repeat(11))).toBe("Use 12 to 256 characters");
-    expect(passwordError("x".repeat(257), "x".repeat(257))).toBe("Use 12 to 256 characters");
-    expect(passwordError("", "")).toBe("Use 12 to 256 characters");
-    expect(passwordError("x".repeat(12), "x".repeat(12))).toBeNull();
+  test("passwordError: 8 to 256 characters (code points, not trimmed), then the two must match", () => {
+    expect(passwordError("short", "short")).toBe("Use 8 to 256 characters");
+    expect(passwordError("x".repeat(7), "x".repeat(7))).toBe("Use 8 to 256 characters");
+    expect(passwordError("x".repeat(257), "x".repeat(257))).toBe("Use 8 to 256 characters");
+    expect(passwordError("", "")).toBe("Use 8 to 256 characters");
+    expect(passwordError("x".repeat(8), "x".repeat(8))).toBeNull();
     expect(passwordError("x".repeat(256), "x".repeat(256))).toBeNull();
-    // Code points: 12 emoji are 24 UTF-16 units but 12 characters; 129 emoji are 258 units but fit.
-    expect(passwordError("🔑".repeat(12), "🔑".repeat(12))).toBeNull();
-    expect(passwordError("🔑".repeat(11), "🔑".repeat(11))).toBe("Use 12 to 256 characters");
+    // Code points: 8 emoji are 16 UTF-16 units but 8 characters; 129 emoji are 258 units but fit.
+    expect(passwordError("🔑".repeat(8), "🔑".repeat(8))).toBeNull();
+    expect(passwordError("🔑".repeat(7), "🔑".repeat(7))).toBe("Use 8 to 256 characters");
     expect(passwordError("🔑".repeat(256), "🔑".repeat(256))).toBeNull();
     // Spaces count; nothing is trimmed.
-    expect(passwordError("  eleven ch ", "  eleven ch ")).toBeNull();
+    expect(passwordError("  eight ", "  eight ")).toBeNull();
+    expect(passwordError("  sev  ", "  sev  ")).toBe("Use 8 to 256 characters");
     expect(passwordError("correct horse battery", "correct horse batterY")).toBe("The two passwords differ");
     expect(passwordError("correct horse battery", "correct horse battery ")).toBe("The two passwords differ");
   });

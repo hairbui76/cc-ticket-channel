@@ -7,7 +7,7 @@
 // ------------------------------------------------------------------ pure helpers (tested)
 
 const ROLE_ORDER = { admin: 0, coordinator: 1, worker: 2 };
-export const PASSWORD_MIN = 12;
+export const PASSWORD_MIN = 8;
 export const PASSWORD_MAX = 256;
 
 /** The list as shown: admins, then coordinators, then workers; by ID within a role. A new array. */
@@ -34,10 +34,10 @@ export function actionsFor(identity, { defaultCoordinator, liveAdmins } = {}) {
   return actions;
 }
 
-/** A new password and its repeat: 12 to 256 characters (code points, not trimmed), then equal. */
+/** A new password and its repeat: 8 to 256 characters (code points, not trimmed), then equal. */
 export function passwordError(pw, again) {
   const length = [...String(pw ?? "")].length;
-  if (length < PASSWORD_MIN || length > PASSWORD_MAX) return "Use 12 to 256 characters";
+  if (length < PASSWORD_MIN || length > PASSWORD_MAX) return "Use 8 to 256 characters";
   if (pw !== again) return "The two passwords differ";
   return null;
 }

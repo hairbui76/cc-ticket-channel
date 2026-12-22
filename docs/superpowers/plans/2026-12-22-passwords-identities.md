@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - One new migration: **version 21** in `ts/db.ts`: `ALTER TABLE identities ADD COLUMN password_hash text, ADD COLUMN password_changed_at timestamptz; DELETE FROM dashboard_sessions;`.
-- Password length **12..256** characters (JS string length of code points), no other rules, not trimmed. Hash: `Bun.password.hash(pw, { algorithm: "argon2id" })`.
+- Password length **8..256** characters (JS string length of code points), no other rules, not trimmed. Hash: `Bun.password.hash(pw, { algorithm: "argon2id" })`.
 - Sign-in refusal text on both pages: **"ID or password not accepted"** (identical for unknown ID, wrong password, no password, revoked, wrong role).
 - Limit: **10 failures in 15 minutes per (case-folded ID, client address) → 15-minute refusal** for that pair, with a retry hint; in memory; cleared for an ID by `set-password`/reset. The global `SignInLimiter` no longer counts password sign-ins.
 - Dashboard sign-in accepts **admins** only; OAuth consent accepts **coordinators** only.
@@ -44,7 +44,7 @@
 
 **Interfaces:**
 - Produces (`ts/passwords.ts`):
-  - `validatePassword(pw: unknown): string` — throws `RequestError(400, "Password must be 12 to 256 characters")`.
+  - `validatePassword(pw: unknown): string` — throws `RequestError(400, "Password must be 8 to 256 characters")`.
   - `hashPassword(pw: string): Promise<string>`; `verifyPassword(pw: string, hash: string | null): Promise<boolean>` (null → verifies against a fixed dummy hash and returns false; exposes `dummyVerifies()` counter for tests).
   - `passwordMarker(id: string, changedAt: Date): string` = `digest("pw\n" + id + "\n" + changedAt.toISOString())`.
   - `setPassword(sql: Sql, auth: Auth, id: string, pw: string, by: string): Promise<{ marker: string }>` — one transaction under the identity lock: refuses unknown/revoked IDs (404) and workers (400 "Workers have no password"); for a file coordinator/admin without a row inserts `{id, role, key_digest: NULL}`; sets hash and `password_changed_at = now()`; deletes `dashboard_sessions` and revokes `oauth_tokens`/unused `oauth_codes` whose `key_digest` equals the previous marker; writes event `password_set` (or `password_changed` when `by === id`); `NOTIFY identities_changed`; returns the new marker.
@@ -56,9 +56,9 @@
 
 ```ts
 test("validatePassword bounds", () => {
-  expect(() => validatePassword("short")).toThrow(/12 to 256/);
-  expect(validatePassword("a".repeat(12))).toBe("a".repeat(12));
-  expect(() => validatePassword("a".repeat(257))).toThrow(/12 to 256/);
+  expect(() => validatePassword("short")).toThrow(/8 to 256/);
+  expect(validatePassword("a".repeat(8))).toBe("a".repeat(8));
+  expect(() => validatePassword("a".repeat(257))).toThrow(/8 to 256/);
 });
 test("setPassword stores argon2id, bumps the marker and ends sessions bound to the old marker", async () => {
   const first = await setPassword(sql, auth, "owner", "correct horse battery", "cli");
@@ -237,7 +237,7 @@ test("revoke needs the typed ID; master and the last admin are refused; events a
 
 **Interfaces:**
 - Consumes: Task 2 and Task 4 routes.
-- Produces `createIdentitiesUI(api, h)` with pure helpers exported for tests: `identityRows(list)` (sort: admins, coordinators, workers; then ID), `actionsFor(identity, { defaultCoordinator, liveAdmins })` returning a subset of `["rotate","password","reset","revoke"]` (`reset` = the existing reset-session endpoint, for live identities; no rotate/revoke for `master`; no revoke for the last live admin; no password for workers; nothing for revoked rows), `passwordError(pw, again)` ("Use 12 to 256 characters" / "The two passwords differ" / null).
+- Produces `createIdentitiesUI(api, h)` with pure helpers exported for tests: `identityRows(list)` (sort: admins, coordinators, workers; then ID), `actionsFor(identity, { defaultCoordinator, liveAdmins })` returning a subset of `["rotate","password","reset","revoke"]` (`reset` = the existing reset-session endpoint, for live identities; no rotate/revoke for `master`; no revoke for the last live admin; no password for workers; nothing for revoked rows), `passwordError(pw, again)` ("Use 8 to 256 characters" / "The two passwords differ" / null).
 - UI rules: table on desktop, cards ≤ 1000px; token dialog with monospace token, Copy button, "Shown once — store it now", closing clears it from the DOM; revoke dialog requires typing the ID; no horizontal page scroll at 390px.
 
 - [ ] **Step 1: Write failing tests** for the three helpers (assert the exact rules above, e.g. `actionsFor({id:"master",role:"coordinator",source:"file"}, {defaultCoordinator:"master", liveAdmins:2})` excludes `rotate` and `revoke`; `actionsFor({id:"owner",role:"admin"},{liveAdmins:1})` excludes `revoke`; workers exclude `password`).

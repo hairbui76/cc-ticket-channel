@@ -1358,7 +1358,7 @@ describe("identities (mock)", () => {
     expect(created.headers.get("cache-control")).toBe("no-store");
     expect(created.data).toEqual({ id: "mock-coord", token: expect.stringMatching(/^[0-9a-f]{64}$/) });
     expect((await call("/api/identities", { method: "POST", body: { id: "MOCK-coord", role: "worker" } })).status).toBe(409);
-    expect((await call("/api/identities", { method: "POST", body: { id: "w-pass", role: "worker", password: "x".repeat(12) } })).status).toBe(400);
+    expect((await call("/api/identities", { method: "POST", body: { id: "w-pass", role: "worker", password: "x".repeat(8) } })).status).toBe(400);
     const rotated = await call("/api/identities/mock-coord/rotate", { method: "POST" });
     expect(rotated.data.token).not.toBe(created.data.token);
     expect((await call("/api/identities/master/rotate", { method: "POST" })).status).toBe(409);

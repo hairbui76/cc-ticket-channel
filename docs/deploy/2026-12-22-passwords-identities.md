@@ -56,7 +56,7 @@ worker`.
 
 - Note the commit production runs: `git -C ~/cc-ticket-channel log --oneline -1`. It should be
   `227967f` (plugin 0.21.1), the rollback target, called `PREV` below.
-- Choose the two passwords (12 to 256 characters, any characters) in the owner's password manager:
+- Choose the two passwords (8 to 256 characters, any characters) in the owner's password manager:
   one for `owner`, one for `owner-web`. Never paste one into a chat, ticket, tmux scrollback or log.
 - Pick a moment when nobody needs the dashboard for a few minutes. Step 4 sets the passwords from a
   separate worktree of the release while the production checkout still holds the old code, so the

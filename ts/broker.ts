@@ -485,7 +485,7 @@ async function readNewPassword(fromStdin: boolean): Promise<string> {
     finally { echo(true); process.stderr.write("\n"); }
   };
   try {
-    const first = await ask("New password (12 to 256 characters): ");
+    const first = await ask("New password (8 to 256 characters): ");
     if (first === undefined) throw new RequestError(400, "No password entered");
     const password = validatePassword(first);
     const again = await ask("Repeat it: ");
@@ -548,7 +548,7 @@ if (values.help || !command || command === "help" || command === "--help") {
     + "set-password sets or resets an admin's or coordinator's password (workers have none; the --coordinator\n"
     + "actor may have one) and ends the dashboard sessions and OAuth grants opened with the old one. It reads\n"
     + "the password twice from the terminal without echo, or its first line from stdin with --stdin;\n"
-    + "add-admin and add-coordinator --password set an initial one the same way. Passwords are 12 to 256 characters.");
+    + "add-admin and add-coordinator --password set an initial one the same way. Passwords are 8 to 256 characters.");
 } else if (command === "init" || command === "add-worker") {
   const workers = values.worker ?? (command === "init" ? ["B", "C"] : []);
   if (!values.keys || !workers.length) throw new Error("Specify --keys and at least one worker");
