@@ -7,7 +7,7 @@
 //
 // Sign in with the admin's ID and password (default "owner" / "mock-owner-password"); the admin
 // "ops" has no password and cannot sign in until one is set. The Identities tab lists in-memory
-// identities (admins, coordinators, the workers below, a revoked one). With simulation on, workers answer chat
+// identities (admins, coordinators, the workers below, two revoked ones: one without history that can be deleted, one with). With simulation on, workers answer chat
 // messages and newly assigned tickets are claimed and finished after a few seconds. The coordinator
 // defaults to actor "A" and works through /mcp,
 // so it is "Active via MCP" while its pin was seen in the last 5 minutes; the simulation uses it
@@ -1041,16 +1041,44 @@ addIdentity(coordinatorId, "coordinator", { label: coordinatorLabel === coordina
 addIdentity("owner-web", "coordinator", { label: "Owner on claude.ai", password: "mock-web-password", changed: start - 2 * 24 * HOUR });
 for (const id of workerIds) addIdentity(id, "worker", { source: "file" });
 addIdentity("old-runner", "worker", { label: "Retired build runner", revoked: start - 9 * 24 * HOUR });
+addIdentity("ex-coord", "coordinator", { label: "Former laptop coordinator", revoked: start - 6 * 24 * HOUR });
+// ex-coord's history (it was pinned once): it can be revoked but never deleted.
+addEvent("session_released", "ex-coord", null, { actor: "ex-coord", session_id: "mcp-ex-coord" }, start - 20 * 24 * HOUR);
 
 const findIdentity = id => [...identities.values()].find(row => row.id.toLowerCase() === String(id).toLowerCase());
 const liveAdmins = () => [...identities.values()].filter(row => row.role === "admin" && !row.revoked_at).length;
+/** As deleteBlockers in ts/identities.ts: the first reason an identity cannot be deleted, or null. */
+function mockDeleteBlocker(row) {
+  if (row.source !== "db") return { status: 409, reason: "Remove its token file (or OAuth config) instead" };
+  if (!row.revoked_at) return { status: 409, reason: "Revoke it first" };
+  const plural = (n, noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+  const owned = [...tickets.values()].filter(t => t.worker === row.id || t.owner === row.id).length;
+  if (owned) return { status: 409, reason: `has ${plural(owned, "ticket")}` };
+  const chats = messages.filter(m => m.peer === row.id || m.sender === row.id).length;
+  if (chats) return { status: 409, reason: `has ${plural(chats, "message")}` };
+  const named = event => event.actor === row.id || ["worker", "peer", "sender", "actor"].some(key => event.data?.[key] === row.id);
+  if (events.some(named)) return { status: 409, reason: "has events" };
+  if (usage[row.id]) return { status: 409, reason: "has usage records" };
+  return null;
+}
+function deleteMockIdentity(id, body, by) {
+  if (body.confirm !== id) throw new HttpError(400, "Type the identity's ID to confirm");
+  const row = identityTarget(id);
+  const blocker = mockDeleteBlocker(row);
+  if (blocker) throw new HttpError(blocker.status, `Cannot delete ${id}: ${blocker.reason}`);
+  identities.delete(id);
+  endSessions(id);
+  record("identity_deleted", by, null, { id, by });
+  return { ok: true };
+}
 function identityListing(row) {
   const seen = actors[row.id] ? presence(row.id) : { online: false, last_seen: null };
   const open = [...tickets.values()].filter(t => ["queued", "running", "blocked"].includes(t.status)
     && (t.worker === row.id || (row.id === coordinatorId && t.worker !== coordinatorId))).length;
   return { id: row.id, role: row.role, label: row.label, source: row.source, state: row.revoked_at ? "revoked" : "live",
     revoked_at: iso(row.revoked_at), has_password: row.password !== null, password_changed_at: iso(row.password_changed_at),
-    online: seen.online, last_seen_at: seen.last_seen, open_tickets: open };
+    online: seen.online, last_seen_at: seen.last_seen, open_tickets: open,
+    deletable: mockDeleteBlocker(row) === null, delete_blocker: mockDeleteBlocker(row)?.reason ?? null };
 }
 function validPassword(value) {
   if (typeof value !== "string" || [...value].length < 8 || [...value].length > 256) throw new HttpError(400, "A password is 8 to 256 characters");
@@ -1819,11 +1847,12 @@ async function api(request, response, url) {
     return send(response, 200, { identities: [...identities.values()].sort((a, b) => (a.id < b.id ? -1 : 1)).map(identityListing) });
   }
   if (path === "/api/identities" && method === "POST") return send(response, 201, issueMockIdentity(await readJson(request), session.actor));
-  const identityMatch = path.match(/^\/api\/identities\/([^/]+)\/(rotate|revoke|password)$/);
+  const identityMatch = path.match(/^\/api\/identities\/([^/]+)\/(rotate|revoke|delete|password)$/);
   if (identityMatch && method === "POST") {
     const id = decodeURIComponent(identityMatch[1]);
     if (identityMatch[2] === "rotate") return send(response, 200, rotateMockIdentity(id, session.actor));
     if (identityMatch[2] === "revoke") return send(response, 200, revokeMockIdentity(id, await readJson(request), session.actor));
+    if (identityMatch[2] === "delete") return send(response, 200, deleteMockIdentity(id, await readJson(request), session.actor));
     return send(response, 200, setMockPassword(id, await readJson(request), session.actor));
   }
   if (path === "/api/model-config" && method === "GET") return send(response, 200, Object.keys(actors).map(modelConfigView));

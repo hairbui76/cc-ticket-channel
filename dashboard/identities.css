@@ -39,6 +39,8 @@
 
 .identity-cell-actions { text-align: right; }
 .identity-actions { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; max-width: 470px; }
+/* Why a revoked identity cannot be deleted: on its own line under the disabled Delete… button. */
+.identity-delete-hint { flex-basis: 100%; text-align: right; overflow-wrap: anywhere; }
 
 /* Dialogs */
 .identity-fieldset { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px 12px; margin: 4px 0 0; display: grid; gap: 8px; min-width: 0; }
@@ -79,4 +81,5 @@
   .identity-cell-actions { grid-area: actions; text-align: left; }
   .identity-cell-actions:has(> .muted) { display: none; }
   .identity-actions { justify-content: flex-start; max-width: none; }
+  .identity-delete-hint { text-align: left; }
 }

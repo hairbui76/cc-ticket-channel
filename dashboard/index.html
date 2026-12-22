@@ -674,6 +674,20 @@
     </form>
   </dialog>
 
+  <dialog id="identity-delete-dialog" aria-labelledby="identity-delete-title" aria-describedby="identity-delete-text">
+    <form id="identity-delete-form" method="dialog" novalidate>
+      <h2 id="identity-delete-title">Delete identity</h2>
+      <p id="identity-delete-text"></p>
+      <label id="identity-delete-label" for="identity-delete-confirm">Type the ID to confirm</label>
+      <input id="identity-delete-confirm" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64">
+      <p id="identity-delete-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button class="button ghost" type="button" id="identity-delete-cancel">Cancel</button>
+        <button class="button danger" type="submit" id="identity-delete-submit" disabled>Delete</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-text">
     <form method="dialog">
       <h2 id="confirm-title">Confirm</h2>

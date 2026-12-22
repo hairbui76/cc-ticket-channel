@@ -159,7 +159,10 @@ a table on wide screens and one card per identity up to 1000 px; the list scroll
   It asks for the current password and keeps you signed in; a wrong current password is a form error.
 - **Reset session** is the Workers tab's reset for a live coordinator or worker. **Revoke…** asks you
   to type the ID. The `--coordinator` actor cannot be rotated or revoked, and the last live admin
-  cannot be revoked. A revoked identity has no actions.
+  cannot be revoked. A revoked identity offers **Delete…** only: enabled when it is an issued identity
+  without history (the list's `deletable`), else disabled with the reason (`delete_blocker`) under it.
+  It asks you to type the ID; the row then disappears and the ID can be issued again. The mock has
+  `old-runner` (deletable) and `ex-coord` (has events).
 
 The code is in `identities.js` and `identities.css`; the hooks in `app.js` and `index.html` are marked
 `identities`. `ts/dashboard-identities-ui.test.ts` tests its helpers.

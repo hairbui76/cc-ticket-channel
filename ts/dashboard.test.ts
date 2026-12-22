@@ -1343,13 +1343,25 @@ describe("identities (mock)", () => {
     const { status, data } = await call("/api/identities", { csrf: true });
     expect(status).toBe(200);
     for (const row of data.identities) {
-      expect(Object.keys(row).sort()).toEqual(["has_password", "id", "label", "last_seen_at", "online", "open_tickets", "password_changed_at",
-        "revoked_at", "role", "source", "state"]);
+      expect(Object.keys(row).sort()).toEqual(["deletable", "delete_blocker", "has_password", "id", "label", "last_seen_at", "online",
+        "open_tickets", "password_changed_at", "revoked_at", "role", "source", "state"]);
     }
     const byId = new Map(data.identities.map((row: Json) => [row.id, row]));
-    expect(byId.get(ADMIN)).toMatchObject({ role: "admin", state: "live", has_password: true });
-    expect(byId.get("master")).toMatchObject({ role: "coordinator", source: "file" });
-    expect(byId.get("old-runner")).toMatchObject({ role: "worker", state: "revoked" });
+    expect(byId.get(ADMIN)).toMatchObject({ role: "admin", state: "live", has_password: true, deletable: false, delete_blocker: "Revoke it first" });
+    expect(byId.get("master")).toMatchObject({ role: "coordinator", source: "file", deletable: false });
+    expect(byId.get("old-runner")).toMatchObject({ role: "worker", state: "revoked", deletable: true, delete_blocker: null });
+    expect(byId.get("ex-coord")).toMatchObject({ state: "revoked", deletable: false, delete_blocker: "has events" });
+  });
+
+  test("delete: a revoked identity without history goes with the typed ID; the rest are refused as by the broker", async () => {
+    const del = (id: string, confirm: unknown) => call(`/api/identities/${id}/delete`, { method: "POST", body: { confirm } });
+    expect((await del("ex-coord", "ex-coord")).status).toBe(409);
+    expect((await del("master", "master")).status).toBe(409);
+    expect((await del("nobody", "nobody")).status).toBe(404);
+    expect((await del("old-runner", "OLD-RUNNER")).status).toBe(400);
+    expect((await del("old-runner", "old-runner")).status).toBe(200);
+    const { data } = await call("/api/identities", { csrf: true });
+    expect(data.identities.map((row: Json) => row.id)).not.toContain("old-runner");
   });
 
   test("create, rotate, set a password, revoke; the refusals", async () => {

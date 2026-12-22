@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 const root = join(import.meta.dir, "..");
 // A plain browser module without type declarations: loaded like ts/dashboard-leases.test.ts loads leases.js.
-const { actionsFor, identityRows, passwordError }: any = await import(join(root, "dashboard", "identities.js"));
+const { actionsFor, deleteAction, identityRows, passwordError }: any = await import(join(root, "dashboard", "identities.js"));
 
 describe("identities.js helpers", () => {
   test("identityRows: admins, then coordinators, then workers; by ID within a role; the input is not changed", () => {
@@ -36,13 +36,30 @@ describe("identities.js helpers", () => {
       .toEqual(["rotate", "password", "revoke"]);
   });
 
-  test("actionsFor: workers never get a password; revoked rows get nothing", () => {
+  test("actionsFor: workers never get a password; revoked rows get delete only, live rows never", () => {
     const worker = actionsFor({ id: "worker1", role: "worker", source: "file", state: "live" }, { defaultCoordinator: "master", liveAdmins: 1 });
     expect(worker).not.toContain("password");
     expect(worker).toEqual(["rotate", "reset", "revoke"]);
     for (const role of ["admin", "coordinator", "worker"]) {
-      expect(actionsFor({ id: "gone", role, source: "db", state: "revoked" }, { defaultCoordinator: "master", liveAdmins: 3 })).toEqual([]);
+      expect(actionsFor({ id: "gone", role, source: "db", state: "revoked" }, { defaultCoordinator: "master", liveAdmins: 3 })).toEqual(["delete"]);
+      expect(actionsFor({ id: "here", role, source: "db", state: "live", deletable: true }, { defaultCoordinator: "master", liveAdmins: 3 }))
+        .not.toContain("delete");
     }
+    // A revoked file-token worker shows Delete… too (disabled by deleteAction, with the reason).
+    expect(actionsFor({ id: "B", role: "worker", source: "file", state: "revoked" }, { defaultCoordinator: "master", liveAdmins: 1 })).toEqual(["delete"]);
+    expect(actionsFor(null)).toEqual([]);
+  });
+
+  test("deleteAction: enabled only when the broker says deletable; otherwise disabled with its blocker as the hint", () => {
+    expect(deleteAction({ id: "gone", state: "revoked", deletable: true, delete_blocker: null })).toEqual({ disabled: false, hint: "" });
+    expect(deleteAction({ id: "gone", state: "revoked", deletable: false, delete_blocker: "has 3 tickets" }))
+      .toEqual({ disabled: true, hint: "Cannot delete: has 3 tickets" });
+    expect(deleteAction({ id: "B", state: "revoked", deletable: false, delete_blocker: "Remove its token file (or OAuth config) instead" }))
+      .toEqual({ disabled: true, hint: "Cannot delete: remove its token file (or OAuth config) instead" });
+    expect(deleteAction({ id: "w", state: "revoked", deletable: false, delete_blocker: "Revoke it first" }).hint).toBe("Cannot delete: revoke it first");
+    // An older broker without the fields: never enabled.
+    expect(deleteAction({ id: "gone", state: "revoked" })).toEqual({ disabled: true, hint: "Cannot delete: not allowed" });
+    expect(deleteAction({ id: "gone", state: "revoked", deletable: "yes" }).disabled).toBe(true);
   });
 
   test("passwordError: 8 to 256 characters (code points, not trimmed), then the two must match", () => {

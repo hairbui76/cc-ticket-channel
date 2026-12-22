@@ -1,5 +1,5 @@
 // Identities in the dashboard: the admin-only Identities tab (list, create, rotate, set password,
-// reset session, revoke), the token dialog that shows a new token once, and the account's
+// reset session, revoke, delete a revoked one), the token dialog that shows a new token once, and the account's
 // "Change password". The API is in docs/superpowers/specs/2026-12-22-passwords-identities-ui-design.md.
 // app.js mounts this module through hooks marked "identities". Every broker value is text: the DOM
 // is built with textContent only, and a token leaves the DOM when its dialog closes.
@@ -20,11 +20,12 @@ export function identityRows(list) {
 /**
  * What a row offers, in this order: rotate (a new token), password (set or reset; never a worker),
  * reset (the reset-session endpoint: a live coordinator's or worker's session pin; admins have
- * none) and revoke. The --coordinator actor is never rotated or revoked, the last live admin is
- * never revoked, and a revoked row offers nothing.
+ * none) and revoke. The --coordinator actor is never rotated or revoked, and the last live admin is
+ * never revoked. A revoked row offers delete only (deleteAction: enabled or why not).
  */
 export function actionsFor(identity, { defaultCoordinator, liveAdmins } = {}) {
-  if (!identity || identity.state === "revoked") return [];
+  if (!identity) return [];
+  if (identity.state === "revoked") return ["delete"];
   const master = identity.id === defaultCoordinator;
   const actions = [];
   if (!master) actions.push("rotate");
@@ -32,6 +33,16 @@ export function actionsFor(identity, { defaultCoordinator, liveAdmins } = {}) {
   if (identity.role !== "admin") actions.push("reset");
   if (!master && !(identity.role === "admin" && !(liveAdmins > 1))) actions.push("revoke");
   return actions;
+}
+
+/**
+ * The Delete… button of a revoked row, from the list's deletable and delete_blocker (the broker's
+ * check): enabled, or disabled with the reason as its hint.
+ */
+export function deleteAction(identity) {
+  if (identity?.deletable === true) return { disabled: false, hint: "" };
+  const reason = String(identity?.delete_blocker || "not allowed");
+  return { disabled: true, hint: `Cannot delete: ${reason.charAt(0).toLowerCase()}${reason.slice(1)}` };
 }
 
 /** A new password and its repeat: 8 to 256 characters (code points, not trimmed), then equal. */
@@ -47,7 +58,7 @@ export const liveAdminCount = list => (Array.isArray(list) ? list : []).filter(r
 
 const ROLE_LABELS = { admin: "Admin", coordinator: "Coordinator", worker: "Worker" };
 const SOURCE_LABELS = { file: "Token file", db: "Issued", "oauth-config": "OAuth config" };
-const ACTION_LABELS = { rotate: "Rotate token", password: "Set password", reset: "Reset session", revoke: "Revoke…" };
+const ACTION_LABELS = { rotate: "Rotate token", password: "Set password", reset: "Reset session", revoke: "Revoke…", delete: "Delete…" };
 
 /** The 429 text: when to try again, from retry_after (seconds). */
 export function retryText(seconds) {
@@ -104,11 +115,20 @@ export function createIdentitiesUI(api, h, ctx) {
   }
 
   function actionButtons(row, actions, self) {
-    return actions.map(action => {
+    return actions.flatMap(action => {
       const label = action === "password" && self ? "Change password" : ACTION_LABELS[action];
-      return h("button", { class: action === "revoke" ? "button small danger" : "button small", type: "button", text: label,
+      const danger = action === "revoke" || action === "delete";
+      if (action === "delete") {
+        const { disabled, hint } = deleteAction(row);
+        const hintId = `identity-delete-hint-${row.id}`;
+        return [h("button", { class: "button small danger", type: "button", text: label, disabled, title: hint || undefined,
+          "aria-label": `${label.replace("…", "")}: ${row.id}`, "aria-describedby": disabled ? hintId : undefined,
+          dataset: { action, id: row.id }, onClick: () => act(action, row) }),
+        disabled ? h("span", { class: "muted small identity-delete-hint", id: hintId, text: hint }) : null];
+      }
+      return [h("button", { class: danger ? "button small danger" : "button small", type: "button", text: label,
         "aria-label": `${label.replace("…", "")}: ${row.id}`, dataset: { action, id: row.id },
-        onClick: () => act(action, row) });
+        onClick: () => act(action, row) })];
     });
   }
 
@@ -165,6 +185,7 @@ export function createIdentitiesUI(api, h, ctx) {
     if (action === "password") return row.id === me().admin ? openPassword({ own: true }) : openPassword({ target: row });
     if (action === "reset") return Promise.resolve(resetSession(row.id)).then(() => (visible() ? load() : null));
     if (action === "revoke") return openRevoke(row);
+    if (action === "delete" && !deleteAction(row).disabled) return openDelete(row);
   }
 
   async function rotate(row) {
@@ -365,6 +386,48 @@ export function createIdentitiesUI(api, h, ctx) {
     }
   }
 
+  // ---------------------------------------------------------------- delete (a revoked identity without history)
+
+  let deleting = null;
+
+  function syncDelete() {
+    $("identity-delete-submit").disabled = !deleting || $("identity-delete-confirm").value !== deleting.id;
+  }
+
+  function openDelete(row) {
+    deleting = row;
+    $("identity-delete-form").reset();
+    $("identity-delete-error").textContent = "";
+    $("identity-delete-title").textContent = `Delete ${row.id}?`;
+    $("identity-delete-text").textContent = `${row.id} is removed for good, with its revoked keys and ended sessions, `
+      + "and its ID can be issued again. The events about it stay. This cannot be undone.";
+    $("identity-delete-label").textContent = `Type ${row.id} to confirm`;
+    syncDelete();
+    $("identity-delete-dialog").showModal();
+    $("identity-delete-confirm").focus();
+  }
+
+  async function submitDelete(event) {
+    event.preventDefault();
+    if (!deleting) return;
+    const typed = $("identity-delete-confirm").value;
+    if (typed !== deleting.id) { syncDelete(); return; }
+    const id = deleting.id;
+    $("identity-delete-submit").disabled = true;
+    try {
+      await api(`/api/identities/${encodeURIComponent(id)}/delete`, { method: "POST", body: { confirm: typed } });
+      $("identity-delete-dialog").close();
+      view.list = view.list.filter(row => row.id !== id);
+      render();
+      toast(`Deleted ${id}`);
+      load();
+    } catch (caught) {
+      if (caught?.status === 401) return;
+      $("identity-delete-error").textContent = caught.message;
+      syncDelete();
+    }
+  }
+
   // ---------------------------------------------------------------- wiring (the dialogs are in index.html)
 
   $("identity-token-copy").addEventListener("click", copyToken);
@@ -387,8 +450,12 @@ export function createIdentitiesUI(api, h, ctx) {
   $("identity-revoke-form").addEventListener("submit", submitRevoke);
   $("identity-revoke-cancel").addEventListener("click", () => $("identity-revoke-dialog").close());
   $("identity-revoke-dialog").addEventListener("close", () => { revoking = null; });
+  $("identity-delete-confirm").addEventListener("input", syncDelete);
+  $("identity-delete-form").addEventListener("submit", submitDelete);
+  $("identity-delete-cancel").addEventListener("click", () => $("identity-delete-dialog").close());
+  $("identity-delete-dialog").addEventListener("close", () => { deleting = null; });
 
-  const RELOAD_KINDS = new Set(["identity_issued", "identity_rotated", "identity_revoked", "password_set", "password_changed",
+  const RELOAD_KINDS = new Set(["identity_issued", "identity_rotated", "identity_revoked", "identity_deleted", "password_set", "password_changed",
     "presence", "session_reset", "session_released"]);
   let reloadTimer;
 
@@ -408,7 +475,8 @@ export function createIdentitiesUI(api, h, ctx) {
     /** Sign-out: forget the list and close any dialog (a token never outlives the session). */
     reset() {
       view.list = []; view.loaded = false; view.error = ""; view.request++;
-      for (const id of ["identity-token-dialog", "identity-create-dialog", "identity-password-dialog", "identity-revoke-dialog"]) {
+      for (const id of ["identity-token-dialog", "identity-create-dialog", "identity-password-dialog", "identity-revoke-dialog",
+        "identity-delete-dialog"]) {
         if ($(id).open) $(id).close();
       }
       clearToken();
