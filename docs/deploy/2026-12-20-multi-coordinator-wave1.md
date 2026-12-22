@@ -4,7 +4,7 @@ Date: 2026-12-20 · Release: branch `feat/multi-coordinator` (migration 20, plug
 [docs/superpowers/specs/2026-12-20-multi-coordinator-design.md](../superpowers/specs/2026-12-20-multi-coordinator-design.md)
 
 This release lets several coordinators drive one worker pool, each with its own token, and adds an
-admin role above them ([README: Several coordinators and the admin](../../README.md#several-coordinators-and-the-admin)).
+admin role above them ([Identities and sign-in: Roles](../guide/identities.md#roles)).
 The runbook is written for the production setup and works for any install that runs the broker
 from a checkout:
 

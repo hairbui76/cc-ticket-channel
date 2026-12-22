@@ -239,7 +239,7 @@ announced again, and its back-online notice still comes when the worker returns 
 
 ## Goal 11 deploy order
 
-Goal 11 brings the broker's single write queue ([README](../../README.md#broker-concurrency-model)),
+Goal 11 brings the broker's single write queue ([concurrency model](../../docs/guide/development.md#concurrency-model)),
 the notifier hardening above, `--trusted-proxy`, the Claude session sandbox
 ([below](#claude-session-sandbox-goal-11-b)) and the child-subreaper process tree in all three
 adapters. It has **no migration** (`SELECT max(version) FROM schema_migrations` stays 11) and **no
@@ -480,8 +480,8 @@ unit (`ticket-claude-worker@`, `ticket-codex@`, `ticket-gemini@`) needs a restar
 ## Goal 14 deploy order (session containment)
 
 Goal 14 runs the Codex App Server and the agy/Gemini ACP agent in a bubblewrap pid namespace
-(`ts/session-pidns.ts`, [design](../../docs/design/g13-session-containment.md), README
-[Session containment](../../README.md#session-containment-goal-14)):
+(`ts/session-pidns.ts`, [design](../../docs/design/g13-session-containment.md), workers guide
+[Session containment](../../docs/guide/workers.md#session-containment)):
 `setpriv --pdeathsig KILL -- /usr/bin/bwrap --die-with-parent --unshare-pid --dev-bind / / --proc /proc -- <agent>`.
 A process a ticket detaches (`setsid`, `nohup`, a double fork) stays in the namespace, so **Stop** and a
 ticket **timeout** kill it, and it dies with the agent or the worker. **Deploy Goal 13 first** (the
@@ -1324,8 +1324,8 @@ No unit, launcher, `deploy/ci/`, `requirements.txt` or lockfile change.
 
 ## Goal 34 cs-m0 deploy order
 
-Goal 34 M0 (cs-m0) adds ticket files and app credentials for the creative studio (README "Changes in
-0.20.0"). Production runs `70e4cc0` (Goal 33b, plugin 0.19.1, schema 18) before it. It brings
+Goal 34 M0 (cs-m0) adds ticket files and app credentials for the creative studio ([CHANGELOG](../../CHANGELOG.md),
+0.20.0). Production runs `70e4cc0` (Goal 33b, plugin 0.19.1, schema 18) before it. It brings
 **migration 19** (additive: nullable `tickets.creator`, new table `ticket_files`, no table rewrite),
 **`serve --files-dir`** (default `ticket-files` next to the `--database-url-file`), **`add-app`**,
 **plugin 0.20.0** (`files` on `assign_task` in `channel.py` and `/mcp`) and adapter file sync in all three

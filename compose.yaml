@@ -1,5 +1,5 @@
 # Broker plus PostgreSQL 16. Before the first start, create the database password and URL files
-# (see README "Start the broker with Docker"). Nothing here is published beyond host loopback.
+# (README "Quick start"; details in docs/guide/install.md). Nothing here is published beyond host loopback.
 services:
   db:
     image: postgres:16

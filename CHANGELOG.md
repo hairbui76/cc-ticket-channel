@@ -1,6 +1,6 @@
 # Changelog
 
-Changes per release of the `ticket-channel` Claude Code plugin and the broker shipped with it, newest first. Install and update steps are in [README.md](README.md#install-the-claude-code-plugin).
+Changes per release of the `ticket-channel` Claude Code plugin and the broker shipped with it, newest first. To install or update, see the guides for the [broker](docs/guide/install.md#upgrade) and the [plugin](docs/guide/coordinators.md#claude-code-plugin).
 
 ## 0.22.1 (delete a revoked identity)
 
@@ -11,7 +11,7 @@ No migration. Wire compatibility: unchanged apart from the new route and fields.
 
 ## 0.22.0 (passwords and the Identities tab)
 
-People sign in with an ID and a password; tokens stay for machines ([Sign-in, passwords and the Identities tab](README.md#sign-in-passwords-and-the-identities-tab)). Migration 21 adds `identities.password_hash` and `identities.password_changed_at`.
+People sign in with an ID and a password; tokens stay for machines ([Sign-in, passwords and the Identities tab](docs/guide/identities.md#passwords)). Migration 21 adds `identities.password_hash` and `identities.password_changed_at`.
 
 - **Password sign-in.** The dashboard sign-in page and the OAuth consent page (what the claude.ai or Claude Desktop connector opens) ask for an ID and a password and no longer accept a pasted token. The dashboard admits admins, the consent page coordinators. Every refusal reads "ID or password not accepted". Passwords are 8 to 256 characters of any kind (counted and compared in Unicode NFC, so composed and decomposed accents match), stored as argon2id hashes, never logged. The consent page trims spaces around the ID, never the password. 10 failures in 15 minutes for one (ID, client address) pair block that pair for 15 minutes (429 with a retry hint), so a stranger guessing an ID locks only their own address; the global sign-in limit that any 10 failures could trip is gone. A signed-in admin changes its own password from the account menu, which ends its other dashboard sessions and password-based OAuth grants.
 - **Identities tab** (admins): every identity with its role, label, source, state, password (set or not, and when), whether it is online and its open tickets. Actions: new identity (the token is shown once), rotate token, set or reset password, reset session, revoke (confirmed by typing the ID). The `--coordinator` actor cannot be revoked or rotated, and the last admin cannot be revoked, as in the CLI. Every action is an event (`identity_issued`, `identity_rotated`, `identity_revoked`, `password_set`, `password_changed`) naming the acting admin, never a secret.
@@ -31,7 +31,7 @@ Reconnect the watcher once with `/mcp` after the update. Restart the worker unit
 
 ## 0.21.0 (multi-coordinator wave 1)
 
-The broker serves several coordinators and an admin ([Several coordinators and the admin](README.md#several-coordinators-and-the-admin)); migration 20 adds the `identities` table, `tickets.owner` and `ticket_leases.repo`.
+The broker serves several coordinators and an admin ([Several coordinators and the admin](docs/guide/identities.md#roles)); migration 20 adds the `identities` table, `tickets.owner` and `ticket_leases.repo`.
 - **`channel.py`:** `assign_task` takes an optional `repo` (`o/n` or its git URL), and the coordinator instructions ask for it whenever `paths` are given: leases hold per repository. `set_worker_model` is gone from the coordinator's tools (admin only); per ticket use `tier`, `model` and `effort`. Texts say "the coordinator that owns this ticket" where they said "master".
 - **Broker:** every coordinator sees and controls only its own tickets (another owner's ticket answers 404); results, questions and notes go to the ticket's owner; the remote `/mcp` gives coordinators an `inbox` tool; the dashboard signs in with an admin token only.
 - **Adapters:** the Claude, Codex and Gemini/agy workers take chat from any coordinator, and the steer names the sender.
@@ -59,7 +59,7 @@ Reconnect the watcher once with `/mcp` after the update. The search changes take
 ## 0.19.0 (token-diet)
 
 Workers re-read their whole context on every API call, so sessions are kept shorter:
-- **Compact window.** Claude ticket sessions compact at 150000 tokens: the worker writes `autoCompactWindow` into its own `settings.json` (`TICKET_CLAUDE_AUTOCOMPACT_WINDOW`, 100000..1000000) and drops `CLAUDE_CODE_AUTO_COMPACT_WINDOW` from the session environment, since it would override the setting. Codex threads get `model_auto_compact_token_limit` (`TICKET_CODEX_AUTOCOMPACT`, same default and range) in their thread config. agy/Gemini sessions are unchanged. See [Context size](README.md#context-size-token-diet).
+- **Compact window.** Claude ticket sessions compact at 150000 tokens: the worker writes `autoCompactWindow` into its own `settings.json` (`TICKET_CLAUDE_AUTOCOMPACT_WINDOW`, 100000..1000000) and drops `CLAUDE_CODE_AUTO_COMPACT_WINDOW` from the session environment, since it would override the setting. Codex threads get `model_auto_compact_token_limit` (`TICKET_CODEX_AUTOCOMPACT`, same default and range) in their thread config. agy/Gemini sessions are unchanged. See [Context size](docs/guide/workers.md#context-size).
 - **EXPLORE preamble.** Claude, Codex and agy workers get the same exploration rule (`EXPLORE_POLICY` in `ts/worker-policy.ts`): read `CODEMAP.md` first when the repo has one, search earlier tickets before exploring, cap command output, and hand broad searches to a cheap subagent that returns conclusions only. `CODEMAP.md` is the repository's code map.
 - **search_tickets** `{query, limit?}` (coordinator: `/mcp`, Code Mode and `channel.py`; workers: through their ask relay or bridge, a Codex dynamic tool) finds earlier tickets by a case-insensitive substring of their id, body or result and returns up to `limit` (1..10, default 10) hits, newest first, each with a snippet of at most 200 characters. Workers search every ticket, not only their own (0.19.1: finished tickets only).
 - **Usage context metrics.** The dashboard's Usage tab adds a "Context per call & per ticket" card per actor: API calls, average context per call (input + cache read + cache write) and input tokens per ticket.
@@ -97,11 +97,11 @@ The worker instructions of `/mcp` and `channel.py` add the file-access rule (`FI
 
 ## 0.14.0
 
-Ticket continuation (Goal 15): `assign_task` takes `continue_of` (see [Continue a ticket](README.md#continue-a-ticket-goal-15)), the coordinator guidance says to send a review-fix or integration-fix round to the same worker with `continue_of`, and the worker instructions of `/mcp` and `channel.py` ask for an adversarial self-review of a code change before reporting done (owner rule R2; the headless adapters get the same rule separately). Reconnect the watcher once with `/mcp` after the update.
+Ticket continuation (Goal 15): `assign_task` takes `continue_of` (see [Continue a ticket](docs/guide/coordinators.md#continue-a-ticket)), the coordinator guidance says to send a review-fix or integration-fix round to the same worker with `continue_of`, and the worker instructions of `/mcp` and `channel.py` ask for an adversarial self-review of a code change before reporting done (owner rule R2; the headless adapters get the same rule separately). Reconnect the watcher once with `/mcp` after the update.
 
 ## 0.13.0
 
-Code Mode refusals are catchable: in `execute`, a call the broker refuses (4xx) throws an Error with `status` and `message` that the script may catch, and only that call is undone; an uncaught error still rolls back the batch (the `execute` description says so, see [Code Mode](README.md#code-mode)). Released with the broker's read pin (a pure read from a session the broker has not cached answers while the write queue is full) and text-only `ask_master` relay results (a worker's agent now reads master's answer text, not only a question id).
+Code Mode refusals are catchable: in `execute`, a call the broker refuses (4xx) throws an Error with `status` and `message` that the script may catch, and only that call is undone; an uncaught error still rolls back the batch (the `execute` description says so, see [Code Mode](docs/guide/coordinators.md#code-mode)). Released with the broker's read pin (a pure read from a session the broker has not cached answers while the write queue is full) and text-only `ask_master` relay results (a worker's agent now reads master's answer text, not only a question id).
 
 ## 0.12.0
 

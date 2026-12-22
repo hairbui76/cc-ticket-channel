@@ -5,7 +5,7 @@ Date: 2026-12-22 · Release: branch `feat/passwords-identities` (migration 21, p
 
 People now sign in with an ID and a password, on the dashboard (admins) and on the OAuth consent page
 that the claude.ai connector opens (coordinators). Tokens stay for machines. The dashboard gets an
-Identities tab ([README: Sign-in, passwords and the Identities tab](../../README.md#sign-in-passwords-and-the-identities-tab)).
+Identities tab ([Identities and sign-in: Passwords](../guide/identities.md#passwords)).
 The production mapping is the one of the [wave 1 runbook](2026-12-20-multi-coordinator-wave1.md):
 
 | Production | Generic |

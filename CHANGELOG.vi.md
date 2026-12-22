@@ -1,6 +1,6 @@
 # Nhật ký thay đổi
 
-Các thay đổi theo từng phiên bản của plugin Claude Code `ticket-channel` và broker đi kèm, mới nhất ở trên. Cách cài và cập nhật xem [README.vi.md](README.vi.md).
+Các thay đổi theo từng phiên bản của plugin Claude Code `ticket-channel` và broker đi kèm, mới nhất ở trên. Cách cài và cập nhật: xem hướng dẫn cho [broker](docs/guide/install.vi.md#nâng-cấp) và [plugin](docs/guide/coordinators.vi.md#plugin-claude-code).
 
 ## 0.22.1 (xoá identity đã thu hồi)
 
@@ -11,7 +11,7 @@ Không có migration. Tương thích: không đổi, ngoài route và trường 
 
 ## 0.22.0 (mật khẩu và tab Identities)
 
-Người dùng đăng nhập bằng ID và mật khẩu; token chỉ còn cho máy ([Đăng nhập, mật khẩu và tab Identities](README.vi.md#đăng-nhập-mật-khẩu-và-tab-identities)). Migration 21 thêm `identities.password_hash` và `identities.password_changed_at`.
+Người dùng đăng nhập bằng ID và mật khẩu; token chỉ còn cho máy ([Đăng nhập, mật khẩu và tab Identities](docs/guide/identities.vi.md#mật-khẩu)). Migration 21 thêm `identities.password_hash` và `identities.password_changed_at`.
 
 - **Đăng nhập bằng mật khẩu.** Trang đăng nhập dashboard và trang đồng ý OAuth (trang mà connector của claude.ai hoặc Claude Desktop mở ra) hỏi ID và mật khẩu, không còn nhận token dán vào. Dashboard nhận admin, trang đồng ý nhận coordinator. Mọi lần từ chối đều ghi "ID or password not accepted". Mật khẩu dài 8 đến 256 ký tự bất kỳ (đếm và so sánh ở dạng Unicode NFC, nên dấu dựng sẵn và dấu tổ hợp khớp nhau), lưu dạng hash argon2id, không bao giờ ghi log. Trang đồng ý cắt khoảng trắng quanh ID, không bao giờ cắt mật khẩu. 10 lần sai trong 15 phút cho một cặp (ID, địa chỉ client) thì cặp đó bị chặn 15 phút (429 kèm gợi ý thời gian thử lại), nên người lạ đoán một ID chỉ khoá chính địa chỉ của họ; giới hạn toàn cục mà 10 lần sai bất kỳ có thể kích hoạt đã bỏ. Admin đã đăng nhập đổi mật khẩu của mình từ menu tài khoản; việc này kết thúc các phiên dashboard khác và các grant OAuth tạo bằng mật khẩu của nó.
 - **Tab Identities** (admin): mọi identity với role, nhãn, nguồn, trạng thái, mật khẩu (đã đặt hay chưa, và khi nào), có đang online không và các ticket đang mở. Thao tác: identity mới (token chỉ hiện một lần), rotate token, đặt hoặc đặt lại mật khẩu, reset session, revoke (xác nhận bằng cách gõ ID). Actor `--coordinator` không revoke hay rotate được, và admin cuối cùng không revoke được, như ở CLI. Mỗi thao tác là một sự kiện (`identity_issued`, `identity_rotated`, `identity_revoked`, `password_set`, `password_changed`) ghi admin thực hiện, không bao giờ ghi bí mật.
@@ -31,7 +31,7 @@ Sau khi cập nhật, kết nối lại watcher một lần bằng `/mcp`. Khở
 
 ## 0.21.0 (multi-coordinator, đợt 1)
 
-Broker phục vụ nhiều coordinator và một admin ([Nhiều coordinator và admin](README.vi.md#nhiều-coordinator-và-admin)); migration 20 thêm bảng `identities`, cột `tickets.owner` và `ticket_leases.repo`.
+Broker phục vụ nhiều coordinator và một admin ([Nhiều coordinator và admin](docs/guide/identities.vi.md#các-vai)); migration 20 thêm bảng `identities`, cột `tickets.owner` và `ticket_leases.repo`.
 - **`channel.py`:** `assign_task` nhận thêm `repo` tùy chọn (`o/n` hoặc URL git của nó), và hướng dẫn cho coordinator yêu cầu gửi nó mỗi khi có `paths`: lease tính theo từng repository. `set_worker_model` không còn trong bộ tool của coordinator (chỉ admin); với từng ticket thì dùng `tier`, `model` và `effort`. Các văn bản nói "coordinator sở hữu ticket này" thay cho "master".
 - **Broker:** mỗi coordinator chỉ thấy và điều khiển ticket của chính mình (ticket của chủ khác trả 404); kết quả, câu hỏi và ghi chú đi tới chủ của ticket; `/mcp` từ xa cho coordinator tool `inbox`; dashboard chỉ đăng nhập bằng token admin.
 - **Adapter:** worker Claude, Codex và Gemini/agy nhận chat từ mọi coordinator, và lời nhắn steer ghi rõ người gửi.
@@ -59,7 +59,7 @@ Kết nối lại watcher một lần bằng `/mcp` sau khi cập nhật. Thay �
 ## 0.19.0 (token-diet)
 
 Worker đọc lại toàn bộ context ở mỗi lần gọi API, nên phiên được giữ ngắn hơn:
-- **Ngưỡng compact.** Phiên ticket Claude compact ở 150000 token: worker ghi `autoCompactWindow` vào `settings.json` của chính nó (`TICKET_CLAUDE_AUTOCOMPACT_WINDOW`, 100000..1000000) và bỏ `CLAUDE_CODE_AUTO_COMPACT_WINDOW` khỏi môi trường của phiên, vì biến này ghi đè cài đặt. Thread Codex nhận `model_auto_compact_token_limit` (`TICKET_CODEX_AUTOCOMPACT`, cùng mặc định và khoảng) trong cấu hình thread. Phiên agy/Gemini không đổi. Xem [Kích thước context](README.vi.md#kích-thước-context-token-diet).
+- **Ngưỡng compact.** Phiên ticket Claude compact ở 150000 token: worker ghi `autoCompactWindow` vào `settings.json` của chính nó (`TICKET_CLAUDE_AUTOCOMPACT_WINDOW`, 100000..1000000) và bỏ `CLAUDE_CODE_AUTO_COMPACT_WINDOW` khỏi môi trường của phiên, vì biến này ghi đè cài đặt. Thread Codex nhận `model_auto_compact_token_limit` (`TICKET_CODEX_AUTOCOMPACT`, cùng mặc định và khoảng) trong cấu hình thread. Phiên agy/Gemini không đổi. Xem [Kích thước context](docs/guide/workers.vi.md#kích-thước-context).
 - **Lời dặn EXPLORE.** Worker Claude, Codex và agy nhận cùng một quy tắc khám phá (`EXPLORE_POLICY` trong `ts/worker-policy.ts`): đọc `CODEMAP.md` trước nếu repo có, tìm trong các ticket cũ trước khi khám phá, giới hạn output của lệnh, và giao tìm kiếm rộng cho một subagent rẻ chỉ trả về kết luận. `CODEMAP.md` là bản đồ mã của repo.
 - **search_tickets** `{query, limit?}` (coordinator: `/mcp`, Code Mode và `channel.py`; worker: qua ask relay hoặc bridge của nó, với Codex là dynamic tool) tìm ticket cũ theo chuỗi con không phân biệt hoa thường trong id, nội dung hoặc kết quả, trả tối đa `limit` (1..10, mặc định 10) kết quả, mới nhất trước, mỗi kết quả có đoạn trích tối đa 200 ký tự. Worker tìm trên mọi ticket, không chỉ ticket của mình (0.19.1: chỉ ticket đã kết thúc).
 - **Số liệu context trên Usage.** Tab Usage của dashboard có thêm thẻ "Context per call & per ticket" theo từng actor: số lần gọi API, context trung bình mỗi lần gọi (input + cache read + cache write) và token input mỗi ticket.
@@ -97,11 +97,11 @@ Hướng dẫn cho worker của `/mcp` và `channel.py` thêm quy tắc truy c�
 
 ## 0.14.0
 
-Tiếp tục ticket (Goal 15): `assign_task` nhận `continue_of` (xem [Tiếp tục ticket (Goal 15)](README.vi.md#tiếp-tục-ticket-goal-15)), hướng dẫn cho coordinator yêu cầu giao vòng sửa sau review hoặc sau tích hợp cho cùng worker với `continue_of`, và hướng dẫn cho worker của `/mcp` và `channel.py` yêu cầu tự review đối kháng diff của mình trước khi báo done khi ticket thay đổi code (quy tắc R2 của chủ sở hữu; các adapter headless nhận cùng quy tắc riêng). Sau khi cập nhật, kết nối lại watcher một lần bằng `/mcp`.
+Tiếp tục ticket (Goal 15): `assign_task` nhận `continue_of` (xem [Tiếp tục ticket (Goal 15)](docs/guide/coordinators.vi.md#tiếp-tục-một-ticket)), hướng dẫn cho coordinator yêu cầu giao vòng sửa sau review hoặc sau tích hợp cho cùng worker với `continue_of`, và hướng dẫn cho worker của `/mcp` và `channel.py` yêu cầu tự review đối kháng diff của mình trước khi báo done khi ticket thay đổi code (quy tắc R2 của chủ sở hữu; các adapter headless nhận cùng quy tắc riêng). Sau khi cập nhật, kết nối lại watcher một lần bằng `/mcp`.
 
 ## 0.13.0
 
-Lỗi từ chối trong Code Mode bắt được: trong `execute`, một lần gọi bị broker từ chối (4xx) ném ra một Error có `status` và `message` mà script có thể bắt, và chỉ lần gọi đó bị hoàn tác; lỗi không được bắt vẫn hoàn tác toàn bộ batch (mô tả của `execute` ghi rõ điều này, xem [Code Mode](README.vi.md#code-mode)). Phát hành cùng read pin của broker (một thao tác đọc thuần từ session broker chưa ghi nhớ vẫn được trả lời khi hàng đợi ghi đầy) và kết quả relay `ask_master` chỉ còn văn bản (agent của worker giờ đọc được nội dung câu trả lời của master, không chỉ mã câu hỏi).
+Lỗi từ chối trong Code Mode bắt được: trong `execute`, một lần gọi bị broker từ chối (4xx) ném ra một Error có `status` và `message` mà script có thể bắt, và chỉ lần gọi đó bị hoàn tác; lỗi không được bắt vẫn hoàn tác toàn bộ batch (mô tả của `execute` ghi rõ điều này, xem [Code Mode](docs/guide/coordinators.vi.md#code-mode)). Phát hành cùng read pin của broker (một thao tác đọc thuần từ session broker chưa ghi nhớ vẫn được trả lời khi hàng đợi ghi đầy) và kết quả relay `ask_master` chỉ còn văn bản (agent của worker giờ đọc được nội dung câu trả lời của master, không chỉ mã câu hỏi).
 
 ## 0.12.0
 
