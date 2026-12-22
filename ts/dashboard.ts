@@ -76,9 +76,11 @@ function canonicalIp(value: string): string | null {
 /**
  * The client's address for a request that came in on the Unix socket (serve --socket). Only local
  * processes (the reverse proxy: cloudflared) can reach that socket, so the proxy's headers are
- * trusted: CF-Connecting-IP when it is a plain IP address, else X-Forwarded-For's right-most entry
- * that is not a --trusted-proxy (parsed as forwardedClient does: any malformed entry, none).
- * Undefined when neither names one (a local client, such as a watcher with TICKET_SOCKET).
+ * trusted: CF-Connecting-IP when it is a plain IP address, else X-Forwarded-For's right-most valid
+ * entry that is not a --trusted-proxy (with every valid entry trusted, the left-most valid one).
+ * Malformed entries are skipped: one of them must not read as "no address", which would turn the
+ * per-(ID, address) failure limit off. Undefined when neither header names a valid address (a local
+ * client, such as a watcher with TICKET_SOCKET).
  */
 export function socketClient(headers: Headers, trusted: ReadonlySet<string>): string | undefined {
   const cf = headers.get("cf-connecting-ip");
@@ -86,10 +88,10 @@ export function socketClient(headers: Headers, trusted: ReadonlySet<string>): st
   if (connecting) return connecting;
   const forwarded = headers.get("x-forwarded-for");
   if (forwarded === null) return undefined;
-  const chain = forwarded.split(",").map(canonicalIp);
-  if (!chain.length || chain.some(ip => ip === null)) return undefined;
-  for (let i = chain.length - 1; i >= 0; i--) if (!trusted.has(chain[i]!)) return chain[i]!;
-  return chain[0]!;
+  const chain = forwarded.split(",").map(canonicalIp).filter((ip): ip is string => ip !== null);
+  if (!chain.length) return undefined;
+  for (let i = chain.length - 1; i >= 0; i--) if (!trusted.has(chain[i])) return chain[i];
+  return chain[0];
 }
 
 /** The --trusted-proxy addresses (plain IPs, no ranges), canonical. */

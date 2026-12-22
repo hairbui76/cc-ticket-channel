@@ -234,14 +234,21 @@ test("a revoke committed but not yet reloaded refuses sign-in already", async ()
   expect(await (await signIn({ id: "owner4", password: PW })).json()).toEqual(REFUSED);
 });
 
-test("socketClient: CF-Connecting-IP, else the right-most X-Forwarded-For entry that is no trusted proxy; else none", () => {
+test("socketClient: CF-Connecting-IP, else the right-most valid X-Forwarded-For entry that is no trusted proxy; else none", () => {
   const trusted = trustedProxies(["10.19.46.1"]);
   const h = (values: Record<string, string>) => new Headers(values);
   expect(socketClient(h({ "cf-connecting-ip": "203.0.113.7", "x-forwarded-for": "198.51.100.1" }), trusted)).toBe("203.0.113.7");
   expect(socketClient(h({ "cf-connecting-ip": "2001:DB8::1" }), trusted)).toBe("2001:db8::1");
   expect(socketClient(h({ "cf-connecting-ip": "not an ip", "x-forwarded-for": "198.51.100.1, 203.0.113.9" }), trusted)).toBe("203.0.113.9");
   expect(socketClient(h({ "x-forwarded-for": "198.51.100.1, 203.0.113.9, 10.19.46.1" }), trusted)).toBe("203.0.113.9");
-  expect(socketClient(h({ "x-forwarded-for": "198.51.100.1, nope" }), trusted)).toBeUndefined();
+  // A malformed entry is skipped, never taken for "no address" (that would turn the failure limit off).
+  expect(socketClient(h({ "x-forwarded-for": "198.51.100.1, nope" }), trusted)).toBe("198.51.100.1");
+  expect(socketClient(h({ "x-forwarded-for": "nope, 203.0.113.9, 10.19.46.1" }), trusted)).toBe("203.0.113.9");
+  expect(socketClient(h({ "x-forwarded-for": "203.0.113.9, , 10.19.46.1" }), trusted)).toBe("203.0.113.9");
+  // Every valid entry a trusted proxy: the left-most valid one.
+  expect(socketClient(h({ "x-forwarded-for": "junk, 10.19.46.1" }), trusted)).toBe("10.19.46.1");
+  expect(socketClient(h({ "x-forwarded-for": "nope, also nope" }), trusted)).toBeUndefined();
+  expect(socketClient(h({ "x-forwarded-for": "" }), trusted)).toBeUndefined();
   expect(socketClient(h({}), trusted)).toBeUndefined();
 });
 
