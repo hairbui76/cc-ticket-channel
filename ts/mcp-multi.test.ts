@@ -2,8 +2,8 @@
 // instructions and Code Mode operations follow the caller's role, a coordinator's instructions name
 // its own label, the coordinator-only `inbox` tool returns the caller's own results, questions and
 // messages (marking the messages delivered), an owner active on /mcp counts as reachable for
-// ask_master, and the OAuth consent page takes coordinator and worker tokens only. Real broker
-// subprocess on a throwaway database (TEST_DATABASE_URL).
+// ask_master, and the OAuth consent page takes a coordinator's ID and password only (no token, no
+// admin, no worker). Real broker subprocess on a throwaway database (TEST_DATABASE_URL).
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,12 +25,16 @@ let adminToken = "";
 let ciToken = "";
 
 const fileToken = (actor: string) => readFileSync(join(keys, `${actor}.token`), "utf8").trim();
-function cli(...args: string[]): string {
+const C2_PASSWORD = "coordinator two password";
+const ADMIN_PASSWORD = "admin adm password";
+/** Run an identity command; stdin: the password it reads with --stdin. */
+function cliIn(stdin: string | undefined, ...args: string[]): string {
   const result = Bun.spawnSync(["bun", "ts/broker.ts", ...args, "--keys", keys, "--database-url-file", urlFile],
-    { cwd: root, env: brokerEnv(), stdout: "pipe", stderr: "pipe" });
+    { cwd: root, env: brokerEnv(), stdin: stdin === undefined ? "ignore" : Buffer.from(stdin + "\n"), stdout: "pipe", stderr: "pipe" });
   if (result.exitCode !== 0) throw new Error(`${args.join(" ")} failed: ${result.stderr.toString()}`);
   return result.stdout.toString().trim();
 }
+const cli = (...args: string[]) => cliIn(undefined, ...args);
 const me = (token: string) => fetch(base + "/v1/me", { headers: { authorization: "Bearer " + token } });
 
 let rpcId = 0;
@@ -68,8 +72,8 @@ async function claim(worker: string, id: string) {
   expect((await response.json() as any).claimed_now).toBe(true);
 }
 
-/** Submit the OAuth consent form with a token: "302" when accepted, else the page text. */
-async function consent(actorToken: string): Promise<string> {
+/** Submit the OAuth consent form with these fields: "302" when accepted, else the status and page text. */
+async function consent(fields: Record<string, string>): Promise<string> {
   const redirectUri = "http://127.0.0.1:33418/callback";
   const client = await (await fetch(base + "/oauth/register", { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ redirect_uris: [redirectUri], client_name: "Multi test" }) })).json() as { client_id: string };
@@ -80,7 +84,8 @@ async function consent(actorToken: string): Promise<string> {
   const html = await (await fetch(authorize, { redirect: "manual" })).text();
   const form = new URLSearchParams();
   for (const m of html.matchAll(/<input type="hidden" name="([a-z_]+)" value="([^"]*)">/g)) form.set(m[1], m[2].replace(/&amp;/g, "&"));
-  form.set("actor_token", actorToken); form.set("action", "approve");
+  for (const [k, v] of Object.entries(fields)) form.set(k, v);
+  form.set("action", "approve");
   const response = await fetch(base + "/oauth/authorize", { method: "POST", redirect: "manual",
     headers: { "content-type": "application/x-www-form-urlencoded" }, body: form });
   return response.status === 302 ? "302" : `${response.status} ${await response.text()}`;
@@ -96,9 +101,9 @@ beforeAll(async () => {
   sql = connect(url, 2);
   broker = await startBroker(keys, url, dir, ["--public-url", "{base}"]);
   base = broker.base;
-  c2Token = cli("add-coordinator", "c2", "--label", "Coord Two");
+  c2Token = cliIn(C2_PASSWORD, "add-coordinator", "c2", "--label", "Coord Two", "--password", "--stdin");
   c3Token = cli("add-coordinator", "c3");
-  adminToken = cli("add-admin", "adm");
+  adminToken = cliIn(ADMIN_PASSWORD, "add-admin", "adm", "--password", "--stdin");
   ciToken = fileToken("ci");
   for (const token of [c2Token, c3Token]) await waitFor(async () => (await me(token)).status === 200, "the broker to load the coordinators");
   a = mcpSession(fileToken("A"));
@@ -213,9 +218,11 @@ test("an MCP-only owner seen in the last 5 minutes is notified, not unavailable"
   expect((await c.call("inbox")).questions.map((q: any) => q.ticket_id)).toEqual(["c-2", "c-3"]);
 });
 
-test("OAuth consent refuses admin and CI tokens", async () => {
-  expect(await consent(adminToken)).toMatch(/That token was not accepted/);
-  expect(await consent(ciToken)).toMatch(/That token was not accepted/);
-  expect(await consent(c2Token)).toBe("302");
-  expect(await consent(fileToken("B"))).toBe("302");
+test("OAuth consent takes a coordinator's ID and password: never a token, an admin or a worker", async () => {
+  for (const token of [adminToken, ciToken, c2Token, fileToken("B")]) {
+    expect(await consent({ actor_token: token })).toMatch(/^401 [^]*ID or password not accepted/);
+  }
+  expect(await consent({ id: "adm", password: ADMIN_PASSWORD })).toMatch(/^401 [^]*ID or password not accepted/);
+  expect(await consent({ id: "B", password: C2_PASSWORD })).toMatch(/^401 [^]*ID or password not accepted/);
+  expect(await consent({ id: "c2", password: C2_PASSWORD })).toBe("302");
 });

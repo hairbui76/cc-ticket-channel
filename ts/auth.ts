@@ -170,9 +170,10 @@ export class SignInLimiter {
  * (mcp:<family> or mcp:static); the dashboard operator has none and is never pinned.
  */
 /**
- * keyDigest: the digest of the static key that authenticated the request (identify), or the key an
- * OAuth grant is bound to (verifyAccess); none for an introspected token. Auth.holdsKey checks it again
- * after an await, so a revoke or rotate reloaded meanwhile is not missed.
+ * keyDigest: the digest of the static key that authenticated the request (identify), or what an
+ * OAuth grant is bound to (verifyAccess: a static key's digest, or the coordinator's password marker);
+ * none for an introspected token. Auth.holdsKey checks it again after an await, so a revoke, rotate
+ * or password change reloaded meanwhile is not missed.
  */
 export type Identity = { actor: string; expires?: number; session?: string; family?: string; keyDigest?: string };
 type OAuthConfig = {
@@ -459,17 +460,14 @@ export class Auth {
 
   /**
    * True while the actor is a live coordinator or worker and, given a key digest (Identity.keyDigest),
-   * that key is still loaded for it: false once an identities reload revoked or rotated it.
+   * that is still a live credential of it (credentialLive: a loaded key, or for a password OAuth
+   * grant its current password marker): false once an identities reload revoked or rotated the key,
+   * or changed the password.
    */
   holdsKey(actor: string, keyDigest?: string): boolean {
     const role = this.roles.get(actor);
     if (role !== "coordinator" && role !== "worker") return false;
-    return keyDigest === undefined || this.keys.get(keyDigest)?.actor === actor;
-  }
-
-  /** True while a static key with this digest is loaded. OAuth grants are bound to it. */
-  hasKey(keyDigest: string) {
-    return this.keys.has(keyDigest);
+    return keyDigest === undefined || this.credentialLive(actor, keyDigest);
   }
 
   appCredential(headers: Headers): AppCredential | undefined {

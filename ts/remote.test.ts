@@ -5,7 +5,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { provision } from "./auth";
+import { Auth, digest, provision } from "./auth";
+import { connect } from "./db";
+import { setPassword } from "./passwords";
 import { createTestDatabase, dropTestDatabase, provisionAdmin, root, startBroker, TEST_ADMIN, TEST_ADMIN_SIGN_IN } from "./testing";
 
 const dir = mkdtempSync(join(tmpdir(), "ticket-remote-"));
@@ -15,9 +17,24 @@ let base = "";
 let broker: Awaited<ReturnType<typeof startBroker>> | undefined;
 let tokens: Record<string, string> = {};
 let cookie = "";
+/** The coordinators' passwords (the consent page takes a coordinator's ID and password). */
+const A_PASSWORD = "coordinator A password";
+const MASTER_PASSWORD = "coordinator master password";
+const signInA = { id: "A", password: A_PASSWORD };
+
+/** Give a coordinator a password in the (migrated) database before its broker starts. */
+async function givePassword(databaseUrl: string, keysDir: string, id: string, password: string, coordinator?: string) {
+  const sql = connect(databaseUrl, 1);
+  try { await setPassword(sql, new Auth(keysDir, undefined, coordinator), id, password, "test"); }
+  finally { await sql.close(); }
+}
 
 async function start() {
-  broker = await startBroker(keys, dbUrl, dir, ["--public-url", "{base}", "--mcp-allow-origin", "http://localhost:6274"]);
+  // Behind --trusted-proxy 127.0.0.1 a request names its client address in X-Forwarded-For (without
+  // one the peer is the client, as before): each consent from its own address, so the per-address
+  // gate and the per-(ID, address) password limit never interfere between tests.
+  broker = await startBroker(keys, dbUrl, dir, ["--public-url", "{base}", "--mcp-allow-origin", "http://localhost:6274",
+    "--trusted-proxy", "127.0.0.1"]);
   base = broker.base;
   tokens = Object.fromEntries(["A", "B", "C"].map(a => [a, readFileSync(join(keys, a + ".token"), "utf-8").trim()]));
 }
@@ -37,8 +54,9 @@ beforeAll(async () => {
   const init = Bun.spawnSync(["bun", "ts/broker.ts", "init", "--keys", keys, "--worker", "B", "--worker", "C"], { cwd: root });
   expect(init.exitCode).toBe(0);
   dbUrl = await createTestDatabase("remote");
-  // The dashboard signs in with an admin token: serve loads the admin identity at start.
+  // The dashboard signs in with an admin's password: serve loads the admin identity at start.
   await provisionAdmin(dbUrl);
+  await givePassword(dbUrl, keys, "A", A_PASSWORD);
   await start();
   const signIn = await fetch(base + "/api/session", { method: "POST",
     headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
@@ -74,8 +92,10 @@ const pkce = () => {
   return { verifier, challenge: createHash("sha256").update(verifier).digest("base64url") };
 };
 const redirectUri = "http://127.0.0.1:33418/callback";
+let addresses = 0;
+const nextAddress = () => `198.18.${Math.floor(++addresses / 250)}.${addresses % 250 + 1}`;
 async function register(body: Record<string, unknown> = {}) {
-  return fetch(base + "/oauth/register", { method: "POST", headers: { "content-type": "application/json" },
+  return fetch(base + "/oauth/register", { method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": nextAddress() },
     body: JSON.stringify({ redirect_uris: [redirectUri], client_name: "Test <Client>", ...body }) });
 }
 function authorizeUrl(clientId: string, challenge: string, extra: Record<string, string> = {}) {
@@ -96,20 +116,24 @@ async function consentForm(url: URL) {
   }
   return { html, form };
 }
-async function submit(form: URLSearchParams) {
+async function submit(form: URLSearchParams, address = nextAddress()) {
   return fetch(base + "/oauth/authorize", { method: "POST", redirect: "manual",
-    headers: { "content-type": "application/x-www-form-urlencoded" }, body: form });
+    headers: { "content-type": "application/x-www-form-urlencoded", "x-forwarded-for": address }, body: form });
+}
+/** Fill in the consent form's ID and password and approve. */
+function approve(form: URLSearchParams, signIn: { id: string; password: string }) {
+  form.set("id", signIn.id); form.set("password", signIn.password); form.set("action", "approve");
 }
 async function token(params: Record<string, string>, headers: Record<string, string> = {}) {
   return fetch(base + "/oauth/token", { method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded", ...headers }, body: new URLSearchParams(params) });
 }
-/** Full happy path: register, consent with an actor token, exchange the code. */
-async function grant(actorToken: string) {
+/** Full happy path: register, consent with a coordinator's ID and password, exchange the code. */
+async function grant(signIn: { id: string; password: string } = signInA) {
   const client = await (await register()).json() as any;
   const { verifier, challenge } = pkce();
   const { form } = await consentForm(authorizeUrl(client.client_id, challenge));
-  form.set("actor_token", actorToken); form.set("action", "approve");
+  approve(form, signIn);
   const redirect = await submit(form);
   expect(redirect.status).toBe(302);
   const code = new URL(redirect.headers.get("location")!).searchParams.get("code")!;
@@ -117,6 +141,22 @@ async function grant(actorToken: string) {
     client_id: client.client_id, redirect_uri: redirectUri });
   expect(response.status).toBe(200);
   return { client, code, verifier, ...(await response.json() as any) };
+}
+/**
+ * A grant made by pasting an actor's static token, as the consent page did before passwords: bound
+ * to the key's digest, it keeps working until that key is rotated. Inserted as that page stored it.
+ */
+async function legacyGrant(actor: string, databaseUrl = dbUrl) {
+  const client = await (await register()).json() as any;
+  const access_token = randomBytes(32).toString("base64url"), refresh_token = randomBytes(32).toString("base64url");
+  const family = randomBytes(16).toString("base64url"), expires = Date.now() + 3600e3;
+  const sql = connect(databaseUrl, 1);
+  try {
+    await sql`INSERT INTO oauth_tokens(token_digest,kind,family,client_id,actor,key_digest,resource,scope,expires_at) VALUES
+      (${digest(access_token)},'access',${family},${client.client_id},${actor},${digest(tokens[actor])},${base + "/mcp"},'tickets',${expires}),
+      (${digest(refresh_token)},'refresh',${family},${client.client_id},${actor},${digest(tokens[actor])},${base + "/mcp"},'tickets',${expires})`;
+  } finally { await sql.close(); }
+  return { client, access_token, refresh_token };
 }
 
 describe("metadata", () => {
@@ -433,13 +473,20 @@ describe("OAuth", () => {
     expect(page.headers.get("content-security-policy")).toContain("http://127.0.0.1:33418");
     expect(await page.text()).toContain("Test &lt;Client&gt;");
   });
-  test("consent: wrong token, tampered CSRF, deny", async () => {
+  test("consent: wrong password, a pasted token, a worker, tampered CSRF, deny", async () => {
     const client = await (await register()).json() as any;
     const { challenge } = pkce();
     const { form } = await consentForm(authorizeUrl(client.client_id, challenge));
-    const wrong = new URLSearchParams(form); wrong.set("actor_token", "x".repeat(64)); wrong.set("action", "approve");
-    expect((await submit(wrong)).status).toBe(401);
-    const tampered = new URLSearchParams(form); tampered.set("csrf", "abc.def"); tampered.set("actor_token", tokens.A);
+    const wrong = new URLSearchParams(form); approve(wrong, { id: "A", password: "not the password" });
+    const refused = await submit(wrong);
+    expect(refused.status).toBe(401);
+    expect(await refused.text()).toContain("ID or password not accepted");
+    // Tokens no longer sign in here, a coordinator's or a worker's; workers have no password.
+    const pasted = new URLSearchParams(form); pasted.set("actor_token", tokens.A); pasted.set("action", "approve");
+    expect((await submit(pasted)).status).toBe(401);
+    const worker = new URLSearchParams(form); approve(worker, { id: "B", password: A_PASSWORD });
+    expect((await submit(worker)).status).toBe(401);
+    const tampered = new URLSearchParams(form); tampered.set("csrf", "abc.def"); approve(tampered, signInA);
     expect((await submit(tampered)).status).toBe(400);
     const deny = new URLSearchParams(form); deny.set("action", "deny");
     const r = await submit(deny);
@@ -453,13 +500,13 @@ describe("OAuth", () => {
     const client = await (await register()).json() as any;
     const { verifier, challenge } = pkce();
     const { form } = await consentForm(authorizeUrl(client.client_id, challenge));
-    form.set("actor_token", tokens.A); form.set("action", "approve");
+    approve(form, signInA);
     const code = new URL((await submit(form)).headers.get("location")!).searchParams.get("code")!;
     const badVerifier = await token({ grant_type: "authorization_code", code, code_verifier: pkce().verifier, client_id: client.client_id, redirect_uri: redirectUri });
     expect(badVerifier.status).toBe(400);
     expect(((await badVerifier.json()) as any).error).toBe("invalid_grant");
     // The code was consumed by the failed attempt; a fresh grant works and its replay revokes the family.
-    const g = await grant(tokens.A);
+    const g = await grant();
     expect(g.token_type).toBe("Bearer");
     expect((await mcp(g.access_token, "ping")).status).toBe(200);
     const replay = await token({ grant_type: "authorization_code", code: g.code, code_verifier: g.verifier, client_id: g.client.client_id, redirect_uri: redirectUri });
@@ -467,16 +514,16 @@ describe("OAuth", () => {
     expect((await mcp(g.access_token, "ping")).status).toBe(401);
     void verifier;
   });
-  test("OAuth access token works on /mcp only, as the pasted actor", async () => {
-    const g = await grant(tokens.B);
+  test("OAuth access token works on /mcp only, as the signed-in coordinator", async () => {
+    const g = await grant();
     const names = ((await (await mcp(g.access_token, "tools/list")).json()) as any).result.tools.map((t: any) => t.name);
-    expect(names).toContain("claim_task");
+    expect(names).toContain("assign_task");
     const v1 = await fetch(base + "/v1/tools/list_tasks", { method: "POST",
       headers: { authorization: "Bearer " + g.access_token, "x-ticket-session": crypto.randomUUID() }, body: "{}" });
     expect(v1.status).toBe(401);
   });
   test("refresh rotation and reuse detection", async () => {
-    const g = await grant(tokens.A);
+    const g = await grant();
     const r1 = await token({ grant_type: "refresh_token", refresh_token: g.refresh_token, client_id: g.client.client_id });
     expect(r1.status).toBe(200);
     const fresh = await r1.json() as any;
@@ -489,7 +536,7 @@ describe("OAuth", () => {
     expect(stolen.status).toBe(400);
   });
   test("revocation", async () => {
-    const g = await grant(tokens.A);
+    const g = await grant();
     const r = await fetch(base + "/oauth/revoke", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ token: g.access_token, client_id: g.client.client_id }) });
     expect(r.status).toBe(200);
@@ -500,15 +547,15 @@ describe("OAuth", () => {
     expect(client.client_secret).toBeString();
     const { verifier, challenge } = pkce();
     const { form } = await consentForm(authorizeUrl(client.client_id, challenge));
-    form.set("actor_token", tokens.A); form.set("action", "approve");
+    approve(form, signInA);
     const code = new URL((await submit(form)).headers.get("location")!).searchParams.get("code")!;
     const params = { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: redirectUri };
     expect((await token({ ...params, client_id: client.client_id })).status).toBe(401);
     const basic = "Basic " + Buffer.from(`${encodeURIComponent(client.client_id)}:${encodeURIComponent(client.client_secret)}`).toString("base64");
     expect((await token(params, { authorization: basic })).status).toBe(200);
   });
-  test("rotating an actor's static key revokes its OAuth grants", async () => {
-    const g = await grant(tokens.C);
+  test("rotating an actor's static key revokes the OAuth grants made by pasting it", async () => {
+    const g = await legacyGrant("C");
     expect((await mcp(g.access_token, "ping")).status).toBe(200);
     await stop();
     writeFileSync(join(keys, "C.token"), randomBytes(32).toString("hex") + "\n", { mode: 0o600 });
@@ -518,7 +565,7 @@ describe("OAuth", () => {
     expect(refresh.status).toBe(400);
   });
   test("clients that never sign in are pruned after a day", async () => {
-    const used = await grant(tokens.A);
+    const used = await grant();
     const idle = await (await register()).json() as any;
     const { connect } = await import("./db");
     const { OAuthServer } = await import("./oauth");
@@ -533,7 +580,7 @@ describe("OAuth", () => {
   });
   test("/mcp pins one session per actor: static bearer, OAuth family, refresh keeps the family", async () => {
     expect((await mcp(tokens.A, "ping")).status).toBe(200);
-    const g = await grant(tokens.A);
+    const g = await grant();
     const rejected = await mcp(g.access_token, "ping");
     expect(rejected.status).toBe(409);
     expect(((await rejected.json()) as any).error).toBe("A is pinned to another session; reset it from the dashboard");
@@ -543,7 +590,7 @@ describe("OAuth", () => {
     const fresh = await (await token({ grant_type: "refresh_token", refresh_token: g.refresh_token, client_id: g.client.client_id })).json() as any;
     expect((await mcp(fresh.access_token, "ping")).status).toBe(200);
     // Signing in again creates a new family, which is rejected while pinned.
-    const again = await grant(tokens.A);
+    const again = await grant();
     expect((await mcp(again.access_token, "ping")).status).toBe(409);
     expect((await mcp(tokens.A, "ping")).status).toBe(409);
     const sessions = await (await fetch(base + "/api/sessions", { headers: { cookie } })).json() as any[];
@@ -566,7 +613,7 @@ describe("OAuth", () => {
   // Reuse detection must also cover the pair the winning request just issued.
   test("concurrent refresh with one token: one wins, and the reuse revokes the winner's new pair", async () => {
     for (let round = 0; round < 5; round++) {
-      const g = await grant(tokens.A);
+      const g = await grant();
       const responses = await Promise.all([1, 2].map(() =>
         token({ grant_type: "refresh_token", refresh_token: g.refresh_token, client_id: g.client.client_id })));
       expect(responses.map(r => r.status).sort()).toEqual([200, 400]);
@@ -582,7 +629,7 @@ describe("OAuth", () => {
       const client = await (await register()).json() as any;
       const { verifier, challenge } = pkce();
       const { form } = await consentForm(authorizeUrl(client.client_id, challenge));
-      form.set("actor_token", tokens.A); form.set("action", "approve");
+      approve(form, signInA);
       const code = new URL((await submit(form)).headers.get("location")!).searchParams.get("code")!;
       const responses = await Promise.all([1, 2].map(() => token({ grant_type: "authorization_code", code,
         code_verifier: verifier, client_id: client.client_id, redirect_uri: redirectUri })));
@@ -592,18 +639,22 @@ describe("OAuth", () => {
     }
   });
 
-  test("too many failed sign-ins lock the form", async () => {
+  test("too many failed sign-ins lock the form for that (ID, address) pair only", async () => {
     const client = await (await register()).json() as any;
     const { form } = await consentForm(authorizeUrl(client.client_id, pkce().challenge));
-    form.set("actor_token", "y".repeat(64)); form.set("action", "approve");
+    approve(form, { id: "A", password: "y".repeat(16) });
+    const here = "203.0.113.70";
     const statuses: number[] = [];
-    for (let i = 0; i < 11; i++) statuses.push((await submit(form)).status);
+    for (let i = 0; i < 11; i++) statuses.push((await submit(form, here)).status);
     expect(statuses.slice(0, 10).every(s => s === 401)).toBe(true);
     expect(statuses[10]).toBe(429);
-    form.set("actor_token", tokens.A);
-    expect((await submit(form)).status).toBe(429);
-    // The dashboard's password sign-in is not under the global limiter (anyone could lock the owner
-    // out): its own limit counts per (ID, address).
+    approve(form, signInA);
+    const blocked = await submit(form, here);
+    expect(blocked.status).toBe(429);
+    expect(await blocked.text()).toContain("ID or password not accepted");
+    // No global lock (anyone could lock the owner out): another address still connects.
+    expect((await submit(form, "203.0.113.71")).status).toBe(302);
+    // The dashboard's password sign-in counts per (ID, address) too.
     const dashboard = await fetch(base + "/api/session", { method: "POST",
       headers: { "content-type": "application/json", "x-ticket-dashboard": "1" }, body: JSON.stringify(TEST_ADMIN_SIGN_IN) });
     expect(dashboard.status).toBe(200);
@@ -634,6 +685,7 @@ describe("coordinator master (serve --coordinator master)", () => {
     mdb = await createTestDatabase("master");
     saved = { base, tokens, cookie };
     await provisionAdmin(mdb);
+    await givePassword(mdb, mkeys, "master", MASTER_PASSWORD, "master");
     master = await startBroker(mkeys, mdb, mdir, ["--public-url", "{base}", "--coordinator", "master"]);
     base = master.base;
     tokens = Object.fromEntries(["master", "B", "master-codex"].map(a => [a, readFileSync(join(mkeys, a + ".token"), "utf-8").trim()]));
@@ -761,16 +813,21 @@ describe("coordinator master (serve --coordinator master)", () => {
 
   test("the /mcp OAuth flow works for master and keeps master-codex a worker", async () => {
     const client = await (await register()).json() as any;
-    const { html } = await consentForm(authorizeUrl(client.client_id, pkce().challenge));
-    expect(html).toContain("<code>master.token</code>");
-    const g = await grant(tokens.master);
+    const { html, form } = await consentForm(authorizeUrl(client.client_id, pkce().challenge));
+    expect(html).toContain('autocomplete="username"');
+    expect(html).not.toContain(".token");
+    // master-codex is a worker: never a password, so it cannot connect here.
+    approve(form, { id: "master-codex", password: MASTER_PASSWORD });
+    expect((await submit(form)).status).toBe(401);
+    const g = await grant({ id: "master", password: MASTER_PASSWORD });
     const listed = await (await mcp(g.access_token, "tools/list")).json() as any;
     expect(listed.result.tools.map((t: any) => t.name)).toContain("assign_task");
     const workers = await call(g.access_token, "list_workers");
     expect(workers.structuredContent.workers.map((w: any) => w.id)).toEqual(["B", "master-codex"]);
     const pin = (await dashboard("/api/sessions")).data.find((s: any) => s.actor === "master");
     expect(pin.kind).toBe("mcp");
-    const codex = await grant(tokens["master-codex"]);
+    // A grant master-codex made by pasting its token before passwords keeps its worker tools.
+    const codex = await legacyGrant("master-codex", mdb);
     const codexTools = await (await mcp(codex.access_token, "tools/list")).json() as any;
     expect(codexTools.result.tools.map((t: any) => t.name)).toContain("claim_task");
     expect(codexTools.result.tools.map((t: any) => t.name)).not.toContain("assign_task");

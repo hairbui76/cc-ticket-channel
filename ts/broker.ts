@@ -2,7 +2,7 @@ import type { Server } from "bun";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { dirname } from "node:path";
 import { parseArgs } from "node:util";
-import { Auth, Identity, RequestError, SignInLimiter, coordinatorId, coordinatorLabel, provision, provisionApp, provisionCi } from "./auth";
+import { Auth, Identity, RequestError, coordinatorId, coordinatorLabel, provision, provisionApp, provisionCi } from "./auth";
 import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, parseReleaseBody, pinAccessMcp, pinAccessV1,
   sessionId, sessionKind, startWriteQueueMetrics, describeError, ticketId } from "./core";
 import { Dashboard, clientAddress, forwardedClient, socketClient, trustedProxies } from "./dashboard";
@@ -147,10 +147,10 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   // Bun's SQL has listen() at runtime, but its type declarations lack it.
   await (listener as unknown as { listen(channel: string, onNotify: () => void, onListen: () => void): Promise<unknown> })
     .listen("identities_changed", reloadIdentities, reloadIdentities);
-  const limiter = new SignInLimiter();
   // The unauthenticated writes (OAuth, dashboard sign-in) pass one admission gate before the queue.
+  // Password failures on the consent page and the dashboard's sign-in count in one limit.
   const gate = new PublicWriteGate();
-  const oauth = remote.publicUrl ? new OAuthServer(sql, auth, remote.publicUrl, limiter, queue, gate) : undefined;
+  const oauth = remote.publicUrl ? new OAuthServer(sql, auth, remote.publicUrl, passwordLimiter, queue, gate) : undefined;
   if (oauth) {
     await oauth.purge();
     setInterval(() => oauth.purge().catch(() => console.error("OAuth purge failed")), 60 * 60 * 1000).unref();

@@ -1,11 +1,15 @@
 // Built-in OAuth 2.1 authorization server for the remote MCP endpoint.
-// A person signs in by pasting an actor's static token; grants are bound to that key's digest,
-// so rotating or deleting the .token file (and restarting) revokes every grant made with it.
+// A person connects with a live coordinator's ID and password; codes and tokens are bound to the
+// coordinator's password marker (ts/passwords.ts), so a password change, reset or revoke ends them
+// and a token rotate does not. Grants made by pasting a static token before passwords keep working
+// until that token is rotated or revoked (they are bound to its key digest): Auth.credentialLive.
 // Only SHA-256 digests of codes, tokens and client secrets are stored.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { Auth, Identity, RequestError, SignInLimiter, digest, isObject, storableText } from "./auth";
+import { Auth, Identity, RequestError, actorId, digest, isObject, storableText } from "./auth";
 import type { Db, Sql } from "./db";
 import { describeError } from "./describe-error";
+import { PasswordLimiter } from "./password-limiter";
+import { readPasswordHash, verifyPassword } from "./passwords";
 import { WriteQueue } from "./write-queue";
 
 export const SCOPE = "tickets";
@@ -22,6 +26,8 @@ const AUTH_METHODS = ["none", "client_secret_post", "client_secret_basic"];
 const GRANT_TYPES = ["authorization_code", "refresh_token"];
 const NO_STORE = { "cache-control": "no-store", pragma: "no-cache" };
 const CORS = { "access-control-allow-origin": "*" };
+/** Every refused consent (unknown ID, wrong password, no password, revoked, not a coordinator, a token) reads the same. */
+const CONSENT_REFUSED = "ID or password not accepted";
 
 
 type Client = {
@@ -181,7 +187,14 @@ export class OAuthServer {
   /** Bounds the public writes before they reach the queue (shared with the dashboard's sign-in). */
   private readonly gate: PublicWriteGate;
 
-  constructor(private db: Sql, private auth: Auth, publicUrl: string, private limiter = new SignInLimiter(), queue?: WriteQueue,
+  /** The "no per-client limit" line is logged once. */
+  private warnedNoAddress = false;
+
+  /**
+   * passwords: the per-(ID, address) limit on failed password sign-ins, one per broker and shared
+   * with the dashboard's sign-in (guesses on either page count together; a password set clears it).
+   */
+  constructor(private db: Sql, private auth: Auth, publicUrl: string, private passwords = new PasswordLimiter(), queue?: WriteQueue,
               gate?: PublicWriteGate) {
     this.queue = queue ?? new WriteQueue(db);
     this.gate = gate ?? new PublicWriteGate();
@@ -240,7 +253,7 @@ export class OAuthServer {
   async verifyAccess(token: string): Promise<Identity | undefined> {
     const row = await this.tokenRow(token);
     if (!row || row.kind !== "access" || row.revoked || row.expires_at <= Date.now()
-        || row.resource !== this.resource || !this.auth.hasKey(row.key_digest)) return;
+        || row.resource !== this.resource || !this.auth.credentialLive(row.actor, row.key_digest)) return;
     return { actor: row.actor, expires: row.expires_at, family: row.family, keyDigest: row.key_digest };
   }
 
@@ -455,31 +468,77 @@ export class OAuthServer {
     if (get("action") === "deny") {
       return this.redirect(authz.redirect_uri, { error: "access_denied", error_description: "The user denied access", state: authz.state });
     }
-    const now = Date.now();
-    if (this.limiter.locked(now)) {
-      return await this.consent(authz, "Too many failed attempts. Wait a few minutes and try again.", 429);
-    }
-    const pasted = (get("actor_token") ?? "").trim();
-    const key = pasted.length >= 32 && pasted.length <= 512 ? this.auth.staticKey(pasted) : undefined;
-    // Coordinator and worker tokens only: never an admin, CI or app one (refused like an unknown token).
-    const role = key ? this.auth.roleOf(key.actor) : undefined;
-    if (!key || (role !== "coordinator" && role !== "worker")) {
-      this.limiter.fail(now);
-      return await this.consent(authz, "That token was not accepted.", 401);
+    // ID and password only: a posted actor_token is ignored (an empty form is refused like any other).
+    const id = get("id") ?? "", password = get("password") ?? "";
+    const address = this.limitAddress(ip);
+    const wait = address === undefined ? null : this.passwords.check(id, address);
+    if (wait !== null) {
+      const minutes = Math.ceil(wait / 60);
+      return await this.consent(authz, `${CONSENT_REFUSED}. Too many attempts: try again in ${minutes} minute${minutes === 1 ? "" : "s"}.`,
+        429, { "retry-after": String(wait) });
     }
     const code = newSecret();
     try {
-      await this.gate.run("authorize", ip, () => this.queue.run("oauth_authorize", key.actor, async tx => {
-        await tx`INSERT INTO oauth_codes(code_digest,client_id,redirect_uri,code_challenge,actor,key_digest,resource,scope,family,expires_at)
-          VALUES (${digest(code)},${authz.client_id},${authz.redirect_uri},${authz.code_challenge},${key.actor},
-                  ${key.keyDigest},${authz.resource},${authz.scope},${newSecret()},${now + CODE_TTL})`;
-        await tx`UPDATE oauth_clients SET last_used_at=${now} WHERE client_id=${authz.client_id}`;
-      }));
+      // A public request: bounded by the gate (in flight and per address) before the verify (argon2
+      // is costly) and the write.
+      const refused = await this.gate.run("authorize", ip, async () => {
+        const coordinator = await this.verifyCoordinator(id, password);
+        if (!("actor" in coordinator)) {
+          // A malformed ID names no identity: no pair to count (the gate bounds it per address).
+          if (coordinator.wrong && actorId.test(id) && address !== undefined) this.passwords.fail(id, address);
+          return true;
+        }
+        const now = Date.now();
+        await this.queue.run("oauth_authorize", coordinator.actor, async tx => {
+          await tx`INSERT INTO oauth_codes(code_digest,client_id,redirect_uri,code_challenge,actor,key_digest,resource,scope,family,expires_at)
+            VALUES (${digest(code)},${authz.client_id},${authz.redirect_uri},${authz.code_challenge},${coordinator.actor},
+                    ${coordinator.marker},${authz.resource},${authz.scope},${newSecret()},${now + CODE_TTL})`;
+          await tx`UPDATE oauth_clients SET last_used_at=${now} WHERE client_id=${authz.client_id}`;
+        });
+        return false;
+      });
+      if (refused) return await this.consent(authz, CONSENT_REFUSED, 401);
     } catch (error) {
       if (error instanceof PublicWriteLimited) return await this.consent(authz, "Too many sign-ins at once. Wait a moment and try again.", 429);
       throw error;
     }
     return this.redirect(authz.redirect_uri, { code, state: authz.state });
+  }
+
+  /**
+   * The live coordinator whose ID (case-folded) and password these are, with its current password
+   * marker; else a refusal. As the dashboard's verifyAdmin: one argon2 verify runs either way
+   * (against a dummy hash when there is nothing to verify), the role and the marker are Auth's (the
+   * live state), and the stored password must be the one Auth's marker names (a reload still on its
+   * way refuses, as if the password were wrong). wrong: the password itself did not verify (what
+   * the failure limit counts).
+   */
+  private async verifyCoordinator(id: string, password: string): Promise<{ actor: string; marker: string } | { wrong: boolean }> {
+    const stored = actorId.test(id) ? await readPasswordHash(this.db, id) : { hash: null, id: undefined, marker: undefined, live: false };
+    const actor = stored.id;
+    // stored.live too: a revoke committed but not yet reloaded refuses already.
+    const marker = actor !== undefined && stored.live && this.auth.roleOf(actor) === "coordinator"
+      ? this.auth.passwordMarkerOf(actor) : undefined;
+    const ok = await verifyPassword(password, marker === undefined ? null : stored.hash);
+    if (!ok) return { wrong: true };
+    if (stored.marker !== marker) return { wrong: false };
+    return { actor: actor!, marker: marker! };
+  }
+
+  /**
+   * The client address the per-(ID, address) failure limit counts under. Without one (an
+   * in-process caller, a local client on the Unix socket) failures are not counted at all, never
+   * into one pair every such client shares (that would let anyone lock the ID out): only the
+   * per-address gate applies then. Logged once.
+   */
+  private limitAddress(ip: string | null | undefined): string | undefined {
+    if (ip) return ip;
+    if (!this.warnedNoAddress) {
+      this.warnedNoAddress = true;
+      console.error("oauth: consent has no per-client password failure limit without a resolvable client address "
+        + "(only the per-address gate applies); behind --socket the proxy must send CF-Connecting-IP or X-Forwarded-For");
+    }
+    return undefined;
   }
 
   private redirect(target: string, params: Record<string, string | null>) {
@@ -511,7 +570,7 @@ export class OAuthServer {
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
 main{max-width:440px;margin:8vh auto;padding:0 16px}.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:28px}
 h1{font-size:1.3rem;margin:0 0 8px}p{margin:0 0 16px;color:var(--muted)}strong{color:var(--fg)}
-label{display:block;font-weight:600;margin:0 0 6px}input[type=password]{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--fg);font:inherit}
+label{display:block;font-weight:600;margin:0 0 6px}label+input{margin-bottom:14px}input[type=text],input[type=password]{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--fg);font:inherit}
 .row{display:flex;gap:12px;margin-top:20px}button{flex:1;min-height:44px;border-radius:8px;border:1px solid var(--line);font:inherit;font-weight:600;cursor:pointer;background:transparent;color:var(--fg)}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}@media (prefers-color-scheme:dark){button.primary{color:#0d1b30}}
 .error{color:var(--err);font-weight:600}.small{font-size:.85rem}
@@ -523,7 +582,7 @@ button.primary{background:var(--accent);border-color:var(--accent);color:#fff}@m
       { status, headers: this.headers() });
   }
 
-  private async consent(authz: Authz, error?: string, status = 200) {
+  private async consent(authz: Authz, error?: string, status = 200, extraHeaders: Record<string, string> = {}) {
     const client = (await this.client(authz.client_id))!;
     const name = client.client_name || "An MCP client";
     const host = new URL(authz.redirect_uri).host;
@@ -531,18 +590,20 @@ button.primary{background:var(--accent);border-color:var(--accent);color:#fff}@m
       value === null ? "" : `<input type="hidden" name="${name}" value="${escapeHtml(value)}">`;
     const inner = `<h1>Connect to Ticket Channel</h1>
 <p><strong>${escapeHtml(name)}</strong> wants to use this ticket broker. It will return to <strong>${escapeHtml(host)}</strong>.</p>
-<p class="small">Paste the actor token you want it to act as (for example the contents of <code>${escapeHtml(this.auth.defaultCoordinator)}.token</code>). The token is checked here and is not shared with the application.</p>
+<p class="small">Sign in with a coordinator's ID and password. They are checked here and are not shared with the application.</p>
 ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
 <form method="post" action="/oauth/authorize">
 ${hidden("client_id", authz.client_id)}${hidden("redirect_uri", authz.redirect_uri)}${hidden("state", authz.state)}
 ${hidden("response_type", "code")}${hidden("code_challenge", authz.code_challenge)}${hidden("code_challenge_method", "S256")}
 ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("csrf", this.formToken(authz))}
-<label for="actor_token">Actor token</label>
-<input id="actor_token" name="actor_token" type="password" autocomplete="off" spellcheck="false" autofocus>
+<label for="id">ID</label>
+<input id="id" name="id" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" autofocus>
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password">
 <div class="row"><button type="submit" name="action" value="deny">Deny</button>
 <button type="submit" name="action" value="approve" class="primary">Approve</button></div>
 </form>`;
-    return new Response(this.shell("Connect", inner), { status, headers: this.headers(authz.redirect_uri) });
+    return new Response(this.shell("Connect", inner), { status, headers: { ...this.headers(authz.redirect_uri), ...extraHeaders } });
   }
 
   // ---- token endpoint ----
@@ -629,7 +690,7 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
         if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || !sameDigest(expected, row.code_challenge)) {
           return grantError("PKCE verification failed");
         }
-        if (!this.auth.hasKey(row.key_digest)) return grantError("The actor token was rotated");
+        if (!this.auth.credentialLive(row.actor, row.key_digest)) return grantError("The sign-in that issued this code has ended");
         return await this.issue(row, tx);
       })));
     }
@@ -653,9 +714,9 @@ ${hidden("scope", authz.scope)}${hidden("resource", authz.resource)}${hidden("cs
           return grantError("Refresh token already used");
         }
         await tx`UPDATE oauth_tokens SET used=true WHERE token_digest=${row.token_digest}`;
-        if (!this.auth.hasKey(row.key_digest)) {
+        if (!this.auth.credentialLive(row.actor, row.key_digest)) {
           await this.revokeFamily(row.family, tx);
-          return grantError("The actor token was rotated");
+          return grantError("The password or token this grant was made with has changed");
         }
         return await this.issue(row, tx);
       })));

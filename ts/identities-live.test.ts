@@ -26,9 +26,11 @@ const start = async () => {
 };
 const restartBroker = async () => { await broker?.stop(); await start(); };
 
-function run(...args: string[]) {
+function run(...args: string[]) { return runIn(undefined, ...args); }
+/** stdin: the password the command reads with --stdin. */
+function runIn(stdin: string | undefined, ...args: string[]) {
   return Bun.spawnSync(["bun", "ts/broker.ts", ...args, "--keys", keys, "--database-url-file", urlFile],
-    { cwd: root, env: brokerEnv(), stdout: "pipe", stderr: "pipe" });
+    { cwd: root, env: brokerEnv(), stdin: stdin === undefined ? "ignore" : Buffer.from(stdin + "\n"), stdout: "pipe", stderr: "pipe" });
 }
 /** Run an identity command that must succeed; its stdout (the token for issue and rotate). */
 function cli(...args: string[]): string {
@@ -52,8 +54,8 @@ const mcpCall = (token: string, name: string) => fetch(base + "/mcp", { method: 
   headers: { authorization: "Bearer " + token, "content-type": "application/json", accept: "application/json, text/event-stream" },
   body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: {} } }) });
 
-/** An OAuth access token for actorToken through the consent flow (as ts/remote.test.ts). */
-async function grant(actorToken: string): Promise<string> {
+/** An OAuth access token for a coordinator's ID and password through the consent flow (as ts/remote.test.ts). */
+async function grant(id: string, password: string): Promise<string> {
   const redirectUri = "http://127.0.0.1:33418/callback";
   const client = await (await fetch(base + "/oauth/register", { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ redirect_uris: [redirectUri], client_name: "Live test" }) })).json() as { client_id: string };
@@ -65,7 +67,7 @@ async function grant(actorToken: string): Promise<string> {
   const html = await (await fetch(authorize, { redirect: "manual" })).text();
   const form = new URLSearchParams();
   for (const m of html.matchAll(/<input type="hidden" name="([a-z_]+)" value="([^"]*)">/g)) form.set(m[1], m[2].replace(/&amp;/g, "&"));
-  form.set("actor_token", actorToken); form.set("action", "approve");
+  form.set("id", id); form.set("password", password); form.set("action", "approve");
   const redirect = await fetch(base + "/oauth/authorize", { method: "POST", redirect: "manual",
     headers: { "content-type": "application/x-www-form-urlencoded" }, body: form });
   expect(redirect.status).toBe(302);
@@ -137,9 +139,11 @@ test("rotate keeps the ID and its tickets: the old token stops, the new one work
 });
 
 test("revoke ends WS, OAuth access, dashboard session and pin in one step", async () => {
-  const token = cli("add-coordinator", "c4");
+  const result = runIn("c4 coordinator password", "add-coordinator", "c4", "--password", "--stdin");
+  expect(result.exitCode).toBe(0);
+  const token = result.stdout.toString().trim();
   await waitFor(async () => (await me(token)).status === 200, "the broker to load c4");
-  const accessToken = await grant(token);
+  const accessToken = await grant("c4", "c4 coordinator password");
   const events = await openEvents(token, crypto.randomUUID());
   expect((await sql`SELECT count(*)::int n FROM actor_sessions WHERE actor='c4'`)[0].n).toBe(1);
   // A dashboard session of c4 (sign-in for coordinators arrives with the dashboard tasks; the row shape is migration 20's).

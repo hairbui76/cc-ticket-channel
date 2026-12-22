@@ -1,7 +1,7 @@
 // DB identities (migration 20): actors issued at runtime beside the file tokens, revoked token
 // digests, and the tickets.owner backfill. Auth (ts/auth.ts) merges what loadIdentities reads.
 import { randomBytes } from "node:crypto";
-import { type Auth, RequestError, actorId, digest, storableText } from "./auth";
+import { type Auth, RequestError, actorId, digest, passwordMarker, storableText } from "./auth";
 import { type Db, iso, type Sql } from "./db";
 import { describeError } from "./describe-error";
 import { hashPassword, validatePassword } from "./passwords";
@@ -196,14 +196,17 @@ async function lockTarget(tx: Db, auth: Auth | undefined, id: string, by: string
 /**
  * The invalidation revoke and rotate share, in their transaction: the old digests go to
  * revoked_keys (a revoked file token stays ignored after a restart), and the actor's OAuth tokens,
- * unused codes, dashboard sessions and pin end. A rotate keeps the dashboard sessions signed in
- * with the actor's password (they are bound to its password marker, not to a key). The commit's
- * NOTIFY makes every broker reload and close the actor's sockets and streams.
+ * unused codes, dashboard sessions and pin end. A rotate keeps what was signed in with the actor's
+ * current password: its dashboard sessions and the OAuth tokens and codes bound to its password
+ * marker (only the token-based grants end). The commit's NOTIFY makes every broker reload and
+ * close the actor's sockets and streams.
  */
 async function invalidate(tx: Db, id: string, held: string[], { keepPasswordSessions = false } = {}) {
   for (const key of held) await tx`INSERT INTO revoked_keys(key_digest, actor) VALUES (${key}, ${id}) ON CONFLICT DO NOTHING`;
-  await tx`UPDATE oauth_tokens SET revoked = true WHERE actor = ${id}`;
-  await tx`DELETE FROM oauth_codes WHERE actor = ${id} AND NOT used`;
+  const [row] = keepPasswordSessions ? await tx`SELECT password_changed_at FROM identities WHERE id = ${id}` : [];
+  const marker: string | null = row?.password_changed_at ? passwordMarker(id, row.password_changed_at) : null;
+  await tx`UPDATE oauth_tokens SET revoked = true WHERE actor = ${id} AND key_digest IS DISTINCT FROM ${marker}`;
+  await tx`DELETE FROM oauth_codes WHERE actor = ${id} AND NOT used AND key_digest IS DISTINCT FROM ${marker}`;
   if (!keepPasswordSessions) await tx`DELETE FROM dashboard_sessions WHERE actor = ${id}`;
   // Sessions signed in with one of its keys (the sign-in before the dashboard tasks sets no actor).
   for (const key of held) await tx`DELETE FROM dashboard_sessions WHERE key_digest = ${key}`;

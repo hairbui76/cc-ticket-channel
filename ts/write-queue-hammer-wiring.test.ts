@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Auth, RequestError, SignInLimiter, provision } from "./auth";
+import { Auth, RequestError, provision } from "./auth";
 import { PasswordLimiter } from "./password-limiter";
 import { CodeEngine, LIMITS } from "./code-mode";
 import { Broker, MCP_TOUCH_MS, PIN_TOUCH_MS, type Watcher, writeQueueMetricsLine } from "./core";
@@ -206,7 +206,7 @@ describe("shutdown and stats", () => {
     const telegram = new TelegramService(sql, { queue });
     await telegram.putSettings({});
     await telegram.prune();
-    const oauth = new OAuthServer(sql, auth, "https://broker.example", new SignInLimiter(), queue);
+    const oauth = new OAuthServer(sql, auth, "https://broker.example", new PasswordLimiter(), queue);
     await oauth.purge();
     const labels = queue.stats().labels;
     expect([labels.telegram_settings?.count, labels.telegram_prune?.count, labels.oauth_purge?.count]).toEqual([1, 1, 1]);
@@ -263,7 +263,7 @@ describe("wiring review round 1", () => {
     await sql`DELETE FROM oauth_clients`;
     const queue = new WriteQueue(sql, { limit: 100 });
     const broker = new Broker(sql, auth, undefined, { queue });
-    const oauth = new OAuthServer(sql, auth, "https://broker.example", new SignInLimiter(), queue);
+    const oauth = new OAuthServer(sql, auth, "https://broker.example", new PasswordLimiter(), queue);
     const session = crypto.randomUUID();
     await sql`DELETE FROM actor_sessions WHERE actor='E'`;
     await broker.pin("E", session, "channel");
@@ -298,7 +298,7 @@ describe("wiring review round 1", () => {
     await sql`DELETE FROM oauth_clients`;
     const queue = new WriteQueue(sql);
     const gate = new PublicWriteGate();
-    const oauth = new OAuthServer(sql, auth, "https://broker.example", new SignInLimiter(), queue, gate);
+    const oauth = new OAuthServer(sql, auth, "https://broker.example", new PasswordLimiter(), queue, gate);
     const register = (ip: string) => {
       const request = new Request("https://broker.example/oauth/register", { method: "POST",
         headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: ["https://client.example/cb"] }) });
@@ -521,7 +521,7 @@ describe("wiring review round 2", () => {
   test("item 2: a full table of stale unused clients still admits a new registration (purged first, at most once a minute)", async () => {
     await sql`DELETE FROM oauth_clients`;
     const queue = new WriteQueue(sql);
-    const oauth = new OAuthServer(sql, auth, "https://broker.example", new SignInLimiter(), queue, new PublicWriteGate());
+    const oauth = new OAuthServer(sql, auth, "https://broker.example", new PasswordLimiter(), queue, new PublicWriteGate());
     const register = (ip: string) => {
       const request = new Request("https://broker.example/oauth/register", { method: "POST",
         headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: ["https://client.example/cb"] }) });
