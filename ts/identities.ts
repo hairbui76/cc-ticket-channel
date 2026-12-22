@@ -20,6 +20,8 @@ export type IdentityRow = {
   id: string; role: Role; label: string | null; key_digest: string | null; revoked_at: string | null;
   /** Always set by loadIdentities; absent (a row built by hand) means no password. */
   has_password?: boolean; password_changed_at?: string | null;
+  /** Set by loadIdentities: tells a re-issued ID from the deleted identity it had before. */
+  created_at?: string | null;
 };
 
 /**
@@ -51,12 +53,13 @@ export async function loadIdentities(sql: Sql): Promise<{ rows: IdentityRow[]; r
   // key without its old key's revocation (or the reverse).
   const { rows, revoked } = await sql.begin("isolation level repeatable read read only", async tx => ({
     rows: await tx`SELECT id, role, label, key_digest, revoked_at, password_hash IS NOT NULL AS has_password,
-      password_changed_at FROM identities ORDER BY id`,
+      password_changed_at, created_at FROM identities ORDER BY id`,
     revoked: await tx`SELECT key_digest FROM revoked_keys`,
   }));
   return {
     rows: rows.map((row: IdentityRow) => ({ id: row.id, role: row.role, label: row.label, key_digest: row.key_digest,
-      revoked_at: iso(row.revoked_at), has_password: row.has_password, password_changed_at: iso(row.password_changed_at) })),
+      revoked_at: iso(row.revoked_at), has_password: row.has_password, password_changed_at: iso(row.password_changed_at),
+      created_at: iso(row.created_at) })),
     revoked: new Set(revoked.map((row: { key_digest: string }) => row.key_digest)),
   };
 }
@@ -200,12 +203,15 @@ function refuseDefaultCoordinator(auth: Auth | undefined, id: string) {
 /**
  * Inside a revoke or rotate: take IDENTITY_LOCK and return the target's identity row and the key
  * digests it holds now (its DB key and its file keys). A file-token actor (a worker: the
- * --coordinator one is refused) gets its identity row first, without a key. 404 for any other ID.
+ * --coordinator one is refused) gets its identity row first, without a key, unless its file key is
+ * revoked: then the row was deleted (deleteIdentity) and only the file is left, in this process or on
+ * disk, so a revoke or rotate must not bring the ID back. 404 for any other ID.
  */
 async function lockTarget(tx: Db, auth: Auth | undefined, id: string, by: string) {
   await tx`SELECT pg_advisory_xact_lock(${IDENTITY_LOCK})`;
   const fileDigests = auth?.fileKeyDigests(id) ?? [];
-  if (fileDigests.length) {
+  const [dead] = fileDigests.length ? await tx`SELECT 1 FROM revoked_keys WHERE key_digest IN ${tx(fileDigests)} LIMIT 1` : [];
+  if (fileDigests.length && !dead) {
     await tx`INSERT INTO identities(id, role, created_by) VALUES (${id}, 'worker', ${by}) ON CONFLICT DO NOTHING`;
   }
   const [row] = await tx`SELECT id, role, key_digest, revoked_at FROM identities WHERE id = ${id}`;
@@ -287,11 +293,10 @@ export async function rotateIdentity(sql: Sql | Transact, auth: Auth, id: string
 /**
  * What deleteIdentity removes with an identity, by the column that names it: its auth, session and
  * model-config rows, then the identity row itself. Every other column of ACTOR_COLUMNS
- * (ts/rename-actor.ts) that names the ID is history and blocks the delete, so a column added there
- * later blocks it too.
+ * (ts/rename-actor.ts) that names the ID, revoked_keys apart (KEPT), is history and blocks the
+ * delete, so a column added there later blocks it too.
  */
 export const DELETED_WITH_IDENTITY: readonly { table: string; column: string }[] = [
-  { table: "revoked_keys", column: "actor" },
   { table: "oauth_tokens", column: "actor" },
   { table: "oauth_codes", column: "actor" },
   { table: "dashboard_sessions", column: "actor" },
@@ -301,6 +306,12 @@ export const DELETED_WITH_IDENTITY: readonly { table: string; column: string }[]
   { table: "model_config_reports", column: "actor" },
   { table: "identities", column: "id" },
 ];
+/**
+ * Neither history nor deleted: revoked_keys holds only digests, and a re-issued ID gets a new random
+ * token, so it inherits nothing. Without them a token file still loaded by a broker, or restored
+ * later, would be accepted again.
+ */
+const KEPT = "revoked_keys";
 const deletedBy = new Map(DELETED_WITH_IDENTITY.map(({ table, column }) => [table, column]));
 
 /**
@@ -311,7 +322,7 @@ const deletedBy = new Map(DELETED_WITH_IDENTITY.map(({ table, column }) => [tabl
 export const DELETE_HISTORY: readonly { table: string; columns: string[] }[] = (() => {
   const byTable = new Map<string, string[]>();
   for (const { table, column } of ACTOR_COLUMNS) {
-    if (deletedBy.get(table) === column) continue;
+    if (table === KEPT || deletedBy.get(table) === column) continue;
     byTable.set(table, [...byTable.get(table) ?? [], column]);
   }
   const first = ["tickets", "messages", "events"];
@@ -365,7 +376,7 @@ async function historyOf(db: Db, ids: string[]): Promise<Map<string, string>> {
   return found;
 }
 
-export const DELETE_CONFIGURED = "Remove its token file (or OAuth config) instead";
+export const DELETE_CONFIGURED = "Remove its token file (or OAuth config) and restart the broker";
 export const DELETE_LIVE = "Revoke it first";
 /** Why an identity cannot be deleted: 404 no such identity, 409 with the reason in plain words. */
 export type DeleteBlocker = { status: 404 | 409; reason: string };
@@ -399,8 +410,8 @@ export async function deleteBlockers(db: Db, auth: Auth, ids: readonly string[])
 /**
  * Delete a revoked DB identity that has no history, which frees its ID (it can be issued again).
  * One transaction under IDENTITY_LOCK: the deleteBlockers check (404 unknown, 409 with the first
- * reason), then its revoked_keys, OAuth tokens and codes, dashboard and actor sessions, released
- * sessions, model-config rows and the identity row go. Audited as identity_deleted {id, by}; the
+ * reason), then its OAuth tokens and codes, dashboard and actor sessions, released sessions,
+ * model-config rows and the identity row go; its revoked_keys digests stay (KEPT). Audited as identity_deleted {id, by}; the
  * events admins wrote about it (identity_issued, identity_revoked, ...) stay.
  */
 export async function deleteIdentity(sql: Sql | Transact, auth: Auth, id: string, by: string): Promise<void> {
@@ -436,7 +447,8 @@ export type PresenceOf = (actor: string) => { online: boolean; last_seen: string
  * Every identity for the dashboard's Identities tab: each file and OAuth-config actor and each DB
  * row (revoked ones too), sorted by ID. Role, label, state and password come from the row when
  * there is one (a file actor's password-only or revoke row), else from the configuration; presence
- * is the broker's (online, last seen). The --coordinator actor's label is --coordinator-label.
+ * is the broker's (online, last seen). A configured actor without a row is live only while it has a
+ * live role: a file worker deleted while this broker still has its file loaded is not. The --coordinator actor's label is --coordinator-label.
  */
 export async function listIdentities(sql: Sql, auth: Auth,
                                      presence: PresenceOf = () => ({ online: false, last_seen: null })): Promise<IdentityListing[]> {
@@ -456,7 +468,7 @@ export async function listIdentities(sql: Sql, auth: Auth,
       role: row?.role ?? (id === auth.defaultCoordinator ? "coordinator" : "worker"),
       label: row?.label ?? (id === auth.defaultCoordinator ? auth.defaultCoordinatorLabel ?? null : null),
       source: auth.sourceOf(id) ?? "db",
-      state: row?.revoked_at ? "revoked" : "live",
+      state: (row ? row.revoked_at === null : auth.roleOf(id) !== undefined) ? "live" : "revoked",
       revoked_at: row?.revoked_at ?? null,
       has_password: row?.has_password === true,
       password_changed_at: row?.password_changed_at ?? null,

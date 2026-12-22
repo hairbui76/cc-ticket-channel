@@ -1049,7 +1049,7 @@ const findIdentity = id => [...identities.values()].find(row => row.id.toLowerCa
 const liveAdmins = () => [...identities.values()].filter(row => row.role === "admin" && !row.revoked_at).length;
 /** As deleteBlockers in ts/identities.ts: the first reason an identity cannot be deleted, or null. */
 function mockDeleteBlocker(row) {
-  if (row.source !== "db") return { status: 409, reason: "Remove its token file (or OAuth config) instead" };
+  if (row.source !== "db") return { status: 409, reason: "Remove its token file (or OAuth config) and restart the broker" };
   if (!row.revoked_at) return { status: 409, reason: "Revoke it first" };
   const plural = (n, noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
   const owned = [...tickets.values()].filter(t => t.worker === row.id || t.owner === row.id).length;

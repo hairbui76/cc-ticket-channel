@@ -133,9 +133,10 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   const passwordLimiter = new PasswordLimiter();
   let passwordsChanged = (actors: readonly string[]) => { for (const actor of actors) passwordLimiter.clear(actor); };
   const reloader = new IdentityReloader(() => loadIdentities(sql), ({ rows, revoked }) => {
-    const { dropped, skipped, passwords } = auth.applyIdentities(rows, revoked, { skipClashes: true });
+    const { dropped, skipped, passwords, removed } = auth.applyIdentities(rows, revoked, { skipClashes: true });
     if (skipped.length) console.error(`identities: left out (clash with a file, ci, app or OAuth-config actor or key; revoke them): ${skipped.join(", ")}`);
     broker.disconnectActors(dropped);
+    broker.forgetActors(removed);
     passwordsChanged(passwords);
   });
   const reloadIdentities = () => reloader.request();

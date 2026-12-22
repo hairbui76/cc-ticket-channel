@@ -2712,6 +2712,19 @@ export class Broker {
   }
 
   /**
+   * The identities deleted since the last reload (Auth.applyIdentities' removed): forget when they
+   * were last seen, so the same ID issued again starts as never seen.
+   */
+  forgetActors(actors: string[]) {
+    for (const actor of actors) {
+      this.forgetMcp(actor);
+      this.forgetPin(actor);
+      this.presence.delete(actor);
+      this.seenBeforeMap?.delete(actor);
+    }
+  }
+
+  /**
    * After an await that may have straddled an identities reload (the pin, a socket's upgrade until
    * its open): true while the actor is still live with the key that authenticated (Auth.holdsKey).
    * Otherwise the reload's disconnectActors found nothing to close, so this does its part: the

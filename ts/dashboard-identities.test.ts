@@ -203,7 +203,7 @@ test("delete is refused for a live, a file-token and an unknown identity, and ne
   for (const id of ["B", "master"]) {
     const file = await del(id);
     expect(file.status).toBe(409);
-    expect(await errorOf(file)).toContain("Remove its token file (or OAuth config) instead");
+    expect(await errorOf(file)).toContain("Remove its token file (or OAuth config) and restart the broker");
   }
   expect((await del("nobody")).status).toBe(404);
   // boss: a revoked admin without history, so only the confirmation stops it.
@@ -213,7 +213,7 @@ test("delete is refused for a live, a file-token and an unknown identity, and ne
   const list = await listed();
   expect(list.find(identity => identity.id === "w2")).toMatchObject({ deletable: false, delete_blocker: "Revoke it first" });
   expect(list.find(identity => identity.id === "B")).toMatchObject({ deletable: false,
-    delete_blocker: "Remove its token file (or OAuth config) instead" });
+    delete_blocker: "Remove its token file (or OAuth config) and restart the broker" });
   expect(list.find(identity => identity.id === "master")).toMatchObject({ deletable: false });
   expect(await count("identities", "id", "w2")).toBe(1);
 });
@@ -260,7 +260,7 @@ test("history blocks the delete: tickets, messages, events and usage, named in t
   expect(await count("identities", "id", "h1")).toBe(1);
 });
 
-test("delete removes the row with its revoked keys, OAuth rows and sessions, audits without secrets, and frees the ID", async () => {
+test("delete removes the row with its OAuth rows and sessions, keeps its revoked digest, audits without secrets, and frees the ID", async () => {
   const issued = await post("/api/identities", { id: "d1", role: "coordinator", label: "Gone soon", password: PW3 });
   expect(issued.status).toBe(201);
   const { token } = await issued.json();
@@ -278,10 +278,12 @@ test("delete removes the row with its revoked keys, OAuth rows and sessions, aud
   for (const id of ["d1", "h1"]) expect((await del(id)).status).toBe(200);
   expect((await listed()).map(identity => identity.id)).not.toContain("d1");
   expect(await one("h1")).toBeUndefined();
-  for (const [table, column] of [["identities", "id"], ["revoked_keys", "actor"], ["oauth_tokens", "actor"], ["oauth_codes", "actor"],
+  for (const [table, column] of [["identities", "id"], ["oauth_tokens", "actor"], ["oauth_codes", "actor"],
     ["model_config_desired", "actor"], ["released_sessions", "actor"], ["model_config_reports", "actor"]]) {
     expect(await count(table, column, "d1") + await count(table, column, "h1")).toBe(0);
   }
+  // The digest stays, so the old token can never come back.
+  expect(await count("revoked_keys", "actor", "d1")).toBe(1);
   expect((await del("d1")).status).toBe(404);
 
   const deleted = await sql`SELECT actor, data FROM events WHERE kind = 'identity_deleted' ORDER BY id`;
@@ -300,4 +302,17 @@ test("delete removes the row with its revoked keys, OAuth rows and sessions, aud
   expect((await me(fresh)).status).toBe(200);
   expect((await me(token)).status).toBe(401);
   expect(await one("d1")).toMatchObject({ role: "worker", label: null, state: "live", has_password: false, deletable: false });
+});
+
+test("a re-issued ID does not show the deleted identity's last seen", async () => {
+  const { token } = await (await post("/api/identities", { id: "p1", role: "coordinator" })).json();
+  const used = await fetch(base + "/v1/tools/list_tasks", { method: "POST", body: "{}",
+    headers: { authorization: `Bearer ${token}`, "x-ticket-session": crypto.randomUUID(), "content-type": "application/json" } });
+  expect(used.status).toBe(200);
+  expect((await one("p1"))!.last_seen_at).not.toBeNull();
+  expect((await post("/api/identities/p1/revoke", { confirm: "p1" })).status).toBe(200);
+  expect((await one("p1"))!.last_seen_at).not.toBeNull(); // a revoked one still shows it
+  expect((await del("p1")).status).toBe(200);
+  expect((await post("/api/identities", { id: "p1", role: "coordinator" })).status).toBe(201);
+  expect(await one("p1")).toMatchObject({ state: "live", online: false, last_seen_at: null });
 });

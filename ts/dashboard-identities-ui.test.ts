@@ -54,8 +54,8 @@ describe("identities.js helpers", () => {
     expect(deleteAction({ id: "gone", state: "revoked", deletable: true, delete_blocker: null })).toEqual({ disabled: false, hint: "" });
     expect(deleteAction({ id: "gone", state: "revoked", deletable: false, delete_blocker: "has 3 tickets" }))
       .toEqual({ disabled: true, hint: "Cannot delete: has 3 tickets" });
-    expect(deleteAction({ id: "B", state: "revoked", deletable: false, delete_blocker: "Remove its token file (or OAuth config) instead" }))
-      .toEqual({ disabled: true, hint: "Cannot delete: remove its token file (or OAuth config) instead" });
+    expect(deleteAction({ id: "B", state: "revoked", deletable: false, delete_blocker: "Remove its token file (or OAuth config) and restart the broker" }))
+      .toEqual({ disabled: true, hint: "Cannot delete: remove its token file (or OAuth config) and restart the broker" });
     expect(deleteAction({ id: "w", state: "revoked", deletable: false, delete_blocker: "Revoke it first" }).hint).toBe("Cannot delete: revoke it first");
     // An older broker without the fields: never enabled.
     expect(deleteAction({ id: "gone", state: "revoked" })).toEqual({ disabled: true, hint: "Cannot delete: not allowed" });

@@ -8,7 +8,7 @@ import { Auth, type Identity, RequestError, digest, provision } from "./auth";
 import { Broker, type Watcher } from "./core";
 import { connect, migrate, type Sql } from "./db";
 import { CLI_ACTOR, DELETED_WITH_IDENTITY, DELETE_HISTORY, IdentityReloader, backfillOwner, deleteBlockers, deleteIdentity, issueIdentity,
-  loadIdentities, revokeIdentity, rotateIdentity } from "./identities";
+  listIdentities, loadIdentities, revokeIdentity, rotateIdentity } from "./identities";
 import { ACTOR_COLUMNS } from "./rename-actor";
 import { createTestDatabase, dropTestDatabase, waitFor } from "./testing";
 
@@ -273,10 +273,11 @@ test("issue, rotate and revoke from the CLI are audited with by cli, an initial 
   await sql`DELETE FROM revoked_keys WHERE actor IN ('audited', 'audited2')`;
 });
 
-test("delete history: every actor column of rename-actor that the delete does not clean, tickets, messages and events first", () => {
+test("delete history: every actor column of rename-actor that the delete neither cleans nor keeps, tickets, messages and events first", () => {
   const history = DELETE_HISTORY.flatMap(({ table, columns }) => columns.map(column => `${table}.${column}`));
   const cleaned = DELETED_WITH_IDENTITY.map(({ table, column }) => `${table}.${column}`);
-  expect([...history, ...cleaned].sort()).toEqual(ACTOR_COLUMNS.map(({ table, column }) => `${table}.${column}`).sort());
+  // revoked_keys stays (only digests): it neither blocks nor goes.
+  expect([...history, ...cleaned, "revoked_keys.actor"].sort()).toEqual(ACTOR_COLUMNS.map(({ table, column }) => `${table}.${column}`).sort());
   expect(history).toContain("tickets.owner");
   expect(history).toContain("token_events.actor");
   expect(history).toContain("identities.created_by");
@@ -292,7 +293,7 @@ test("deleteBlockers: rows the delete removes are no history, other identities' 
   // Its own row's revoked_by naming it is no history (the row goes).
   await sql`UPDATE identities SET revoked_by = 'z1' WHERE id = 'z1'`;
   expect(await blocker()).toBeNull();
-  expect(await blocker("C")).toEqual({ status: 409, reason: "Remove its token file (or OAuth config) instead" });
+  expect(await blocker("C")).toEqual({ status: 409, reason: "Remove its token file (or OAuth config) and restart the broker" });
   expect(await blocker("no-such")).toEqual({ status: 404, reason: "No issued identity no-such" });
   await sql`INSERT INTO identities(id, role, created_by) VALUES ('z2', 'worker', 'z1')`;
   expect(await blocker()).toEqual({ status: 409, reason: "issued or revoked other identities" });
@@ -309,17 +310,40 @@ test("deleteBlockers: rows the delete removes are no history, other identities' 
   await expect(deleteIdentity(sql, auth, "z1", CLI_ACTOR)).rejects.toMatchObject({ status: 404 });
 });
 
-test("a file key once revoked stays dropped in this process when its revoked_keys row goes", () => {
+test("a deleted file worker's old token stays dead in a broker that missed every reload, and its re-issued ID is no clash", async () => {
+  const own = join(dir, "keys-file-worker");
+  provision(own, ["F1", "F2"], false);
+  const old = readFileSync(join(own, "F1.token"), "utf8").trim();
+  const running = new Auth(own); // the broker: it loaded F1's file and reloads only below
+  const identityOf = (list: Awaited<ReturnType<typeof listIdentities>>) => list.find(identity => identity.id === "F1");
+  expect(identityOf(await listIdentities(sql, running))).toMatchObject({ source: "file", state: "live" });
+  await revokeIdentity(sql, "F1", CLI_ACTOR, new Auth(own));
+  rmSync(join(own, "F1.token"));
+  await deleteIdentity(sql, new Auth(own), "F1", CLI_ACTOR);
+  expect((await sql`SELECT count(*)::int AS n FROM revoked_keys WHERE key_digest = ${digest(old)}`)[0].n).toBe(1);
+
+  // Only now does the broker reload: the digest is still revoked, so the loaded file key goes.
+  const reload = async () => { const { rows, revoked } = await loadIdentities(sql); return running.applyIdentities(rows, revoked, { skipClashes: true }); };
+  expect((await reload()).dropped).toContain("F1");
+  expect(running.staticKey(old)).toBeUndefined();
+  // The configured but deleted actor is not live, and nothing brings it back.
+  expect(identityOf(await listIdentities(sql, running))).toMatchObject({ source: "file", state: "revoked", revoked_at: null, deletable: false,
+    delete_blocker: "Remove its token file (or OAuth config) and restart the broker" });
+  await expect(rotateIdentity(sql, running, "F1", CLI_ACTOR)).rejects.toMatchObject({ status: 404 });
+  await expect(revokeIdentity(sql, "F1", CLI_ACTOR, running)).rejects.toMatchObject({ status: 404 });
+  expect((await sql`SELECT count(*)::int AS n FROM identities WHERE id = 'F1'`)[0].n).toBe(0);
+
+  const fresh = await issueIdentity(sql, new Auth(own), "F1", "worker", null, CLI_ACTOR);
+  expect((await reload()).skipped).not.toContain("F1");
+  expect(running.staticKey(fresh)?.actor).toBe("F1");
+  expect(running.staticKey(old)).toBeUndefined();
+});
+
+test("applyIdentities reports the identities whose row is gone, or was deleted and issued again between two reloads", () => {
   const fresh = new Auth(keys);
-  const tokenOfC = fileToken("C");
-  fresh.applyIdentities([], new Set([digest(tokenOfC)]));
-  expect(fresh.staticKey(tokenOfC)).toBeUndefined();
-  // delete-identity removed the row (its file was deleted by hand, but this broker loaded it before).
-  fresh.applyIdentities([], new Set());
-  expect(fresh.staticKey(tokenOfC)).toBeUndefined();
-  expect(fresh.isWorker("C")).toBe(false);
-  // A process that starts without the revocation loads the file as usual.
-  const other = new Auth(keys);
-  other.applyIdentities([], new Set());
-  expect(other.staticKey(tokenOfC)?.actor).toBe("C");
+  const row = (id: string, created_at: string) => ({ id, role: "coordinator" as const, label: null, key_digest: digest(id + created_at),
+    revoked_at: null, created_at });
+  const first = [row("r1", "2026-12-22T00:00:00.000Z"), row("r2", "2026-12-22T00:00:00.000Z"), row("r3", "2026-12-22T00:00:00.000Z")];
+  expect(fresh.applyIdentities(first, new Set()).removed).toEqual([]);
+  expect(fresh.applyIdentities([first[0], row("r2", "2026-12-22T01:00:00.000Z")], new Set()).removed).toEqual(["r2", "r3"]);
 });

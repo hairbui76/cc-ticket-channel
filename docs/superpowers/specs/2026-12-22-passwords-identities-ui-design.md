@@ -183,14 +183,18 @@ Owner decision (option B): a **revoked DB identity with no history** can be dele
 frees its ID. "Hiding" deleted rows (option A) was rejected.
 
 - Allowed only when all hold: source `db` (file-token and OAuth-config actors are refused — remove
-  their token file or config instead); state revoked; no ticket with `owner` or `worker` = the ID; no
+  their token file or config and restart the broker); state revoked; no ticket with `owner` or `worker` = the ID; no
   message with `peer` or `sender` = the ID; no event with `actor` = the ID; no `actor_usage` /
   `usage_samples` row for it. Otherwise 409 naming the first reason (e.g. "has 3 tickets").
 - Effect, in one transaction under the identity lock: delete the `identities` row, its
-  `revoked_keys` rows, its `oauth_tokens` / `oauth_codes`, `dashboard_sessions`, `actor_sessions`,
+  `oauth_tokens` / `oauth_codes`, `dashboard_sessions`, `actor_sessions`,
   `released_sessions` and model-config rows; write an `identity_deleted` event `{id, by}` (actor = the
   admin); `NOTIFY identities_changed`. Events written by admins about the ID (`identity_issued`,
   `identity_revoked`, …) stay.
+- Its `revoked_keys` rows are **kept** (ruling after review): they hold only digests and a re-issued ID
+  gets a new random token, while deleting them would let a leftover or restored token file in again.
+  A leftover file whose digest is in `revoked_keys` is no clash with a DB identity of the same ID, at
+  the strict start as on a reload.
 - API: `POST /api/identities/<id>/delete {confirm: <id>}` (admin, `X-Ticket-Dashboard: 1`); CLI
   `delete-identity <id>` (same rules). `GET /api/identities` adds `deletable: boolean` and
   `delete_blocker: string | null` per row.

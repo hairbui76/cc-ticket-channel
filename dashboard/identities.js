@@ -399,8 +399,8 @@ export function createIdentitiesUI(api, h, ctx) {
     $("identity-delete-form").reset();
     $("identity-delete-error").textContent = "";
     $("identity-delete-title").textContent = `Delete ${row.id}?`;
-    $("identity-delete-text").textContent = `${row.id} is removed for good, with its revoked keys and ended sessions, `
-      + "and its ID can be issued again. The events about it stay. This cannot be undone.";
+    $("identity-delete-text").textContent = `${row.id} is removed for good, with its ended sessions and connections, `
+      + "and its ID can be issued again. Its old tokens stay refused and the events about it stay. This cannot be undone.";
     $("identity-delete-label").textContent = `Type ${row.id} to confirm`;
     syncDelete();
     $("identity-delete-dialog").showModal();

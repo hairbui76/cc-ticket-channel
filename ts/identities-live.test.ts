@@ -4,7 +4,7 @@
 // whose key was revoked or rotated. Real broker subprocess on a throwaway database (TEST_DATABASE_URL).
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { digest, provision } from "./auth";
@@ -216,7 +216,7 @@ test("the last admin cannot be revoked", async () => {
 test("delete-identity deletes a revoked identity without history and frees its ID; it refuses the rest", async () => {
   const old = cli("add-coordinator", "d7");
   expect(cliFails("delete-identity", "d7")).toContain("delete-identity: Cannot delete d7: Revoke it first");
-  expect(cliFails("delete-identity", "A")).toContain("Remove its token file (or OAuth config) instead");
+  expect(cliFails("delete-identity", "A")).toContain("Remove its token file (or OAuth config) and restart the broker");
   expect(cliFails("delete-identity", "nobody")).toMatch(/No issued identity nobody/);
   cli("revoke", "d7");
   await sql`INSERT INTO messages(peer, sender, kind, body) VALUES ('B', 'd7', 'chat', 'hello')`;
@@ -227,7 +227,8 @@ test("delete-identity deletes a revoked identity without history and frees its I
   expect(deleted.stdout.toString()).toBe("");
   expect(deleted.stderr.toString()).toContain("delete-identity: d7 deleted");
   expect((await sql`SELECT count(*)::int n FROM identities WHERE id = 'd7'`)[0].n).toBe(0);
-  expect((await sql`SELECT count(*)::int n FROM revoked_keys WHERE actor = 'd7'`)[0].n).toBe(0);
+  // Its revoked digest stays: the old token can never come back.
+  expect((await sql`SELECT count(*)::int n FROM revoked_keys WHERE key_digest = ${digest(old)}`)[0].n).toBe(1);
   const [event] = await sql`SELECT actor, data FROM events WHERE kind = 'identity_deleted' AND data->>'id' = 'd7'`;
   expect([event.actor, event.data]).toEqual(["cli", { id: "d7", by: "cli" }]);
   // The running broker reloads on the NOTIFY: the ID can be issued again, and only the new token works.
@@ -246,4 +247,30 @@ test("after its LISTEN connection drops, the broker reloads every identity", asy
     WHERE datname = current_database() AND query LIKE 'LISTEN%' AND pid <> pg_backend_pid()`;
   expect(killed.length).toBe(1);
   await waitFor(async () => (await me(token)).status === 200, "the broker to reload after reconnecting");
+});
+
+test("a restored token file of a deleted worker stays dead across a real restart, also once its ID is issued again", async () => {
+  provision(keys, ["F9"], true);
+  await restartBroker();
+  const old = fileToken("F9");
+  expect((await me(old)).status).toBe(200);
+  cli("revoke", "F9");
+  rmSync(join(keys, "F9.token"));
+  cli("delete-identity", "F9");
+  // The file comes back (a restored backup): the broker starts, and the token is still refused.
+  const restore = () => writeFileSync(join(keys, "F9.token"), old + "\n", { mode: 0o600 });
+  restore();
+  await restartBroker();
+  expect((await me(old)).status).toBe(401);
+  // Issued again while the file is away, then the file is back: no clash at the strict start or on a reload.
+  rmSync(join(keys, "F9.token"));
+  const fresh = cli("add-coordinator", "F9");
+  restore();
+  await restartBroker();
+  expect(await (await me(fresh)).json()).toMatchObject({ actor: "F9", role: "coordinator" });
+  expect((await me(old)).status).toBe(401);
+  const other = cli("add-coordinator", "after-f9");
+  await waitFor(async () => (await me(other)).status === 200, "the broker to reload");
+  expect((await me(fresh)).status).toBe(200);
+  expect((await me(old)).status).toBe(401);
 });

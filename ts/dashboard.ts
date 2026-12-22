@@ -216,8 +216,9 @@ export class Dashboard {
     this.etaService = options.eta;
     this.reloadIdentities = options.reloadIdentities ?? (async () => {
       const { rows, revoked } = await loadIdentities(this.sql);
-      const { dropped, passwords } = this.broker.auth.applyIdentities(rows, revoked, { skipClashes: true });
+      const { dropped, passwords, removed } = this.broker.auth.applyIdentities(rows, revoked, { skipClashes: true });
       this.broker.disconnectActors(dropped);
+      this.broker.forgetActors(removed);
       this.passwordsChanged(passwords);
     });
     // A finished ticket changes the history: the next estimate recomputes the statistics (post-commit).
