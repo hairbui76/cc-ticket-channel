@@ -109,14 +109,14 @@ CLAUDE_LEGACY_EFFORT = {
 }
 
 
-# The efforts per worker kind (ts/model-tiers.ts EFFORTS). ts/channel.test.ts checks that these texts match ts/mcp.ts.
-EFFORT_VALUES = ("Claude low, medium, high, xhigh, max; Codex none, minimal, low, medium, high; "
+# The efforts per worker kind (ts/mcp.ts EFFORT_VALUES). ts/channel.test.ts checks that these texts match ts/mcp.ts.
+EFFORT_VALUES = ("Claude low, medium, high, xhigh, max; Codex whatever the model offers, xhigh and max included; "
                  "agy low, medium, high, xhigh (xhigh only for gemini-4-*)")
 AGY_MODEL_VALUES = "gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, claude-opus-5-5, claude-sonnet-5-5"
 # The guidance shared with ts/mcp.ts, word for word.
 TIER_POLICY = (
     "Tag every assign_task with a tier: S or M by default, L only for integrations, concurrency, "
-    "migrations and review-fix rounds. Use an explicit model or effort only when the tier mapping does not fit the ticket. "
+    "migrations and review-fix rounds. Use an explicit model or effort when the operator names one or the tier mapping does not fit the ticket: it holds for that ticket only, so never ask the operator to change a worker's default on the dashboard first. "
     "Always pass goal (the goal id, for example 'g28' or 'bds-gop') and size (S, M or L) when known: the dashboard's progress and ETA use them. "
     "A worker's default model and effort are the operator's; choose per ticket with tier, model and effort."
 )

@@ -105,7 +105,7 @@ Gọi `list_workers` trước và xem `available` cùng `reason`: ticket mới c
 | `files` | Tối đa 8 file đầu vào đã tải lên trước đó |
 | `force` | Vẫn giao dù worker không sẵn sàng hoặc có xung đột lease. Được ghi audit; chỉ dùng khi người vận hành yêu cầu rõ ràng. |
 
-**Mức model (Model tiers).** Coordinator gắn `tier` cho mọi `assign_task`: mặc định là `S` hoặc `M`, chỉ dùng `L` cho việc tích hợp, xử lý đồng thời, migration và các vòng sửa theo review. Tier chọn model và effort của worker theo bảng tier của người vận hành ([Model và effort của từng worker](workers.vi.md#model-và-effort)). Chỉ đặt `model` hoặc `effort` cụ thể khi bảng tier không hợp với ticket. Model và effort mặc định của worker do admin đặt ([Model và effort](workers.vi.md#model-và-effort)).
+**Mức model (Model tiers).** Coordinator gắn `tier` cho mọi `assign_task`: mặc định là `S` hoặc `M`, chỉ dùng `L` cho việc tích hợp, xử lý đồng thời, migration và các vòng sửa theo review. Tier chọn model và effort của worker theo bảng tier của người vận hành ([Model và effort của từng worker](workers.vi.md#model-và-effort)). Đặt `model` hoặc `effort` cụ thể khi bạn muốn đúng model đó (ví dụ `gpt-6.3-astra` mức `xhigh`) hoặc khi bảng tier không hợp với ticket. Lựa chọn này chỉ áp dụng cho ticket đó, không ai phải đổi mặc định của worker trước. Worker phải có model đó, và model phải có mức effort đó. Model và effort mặc định của worker do admin đặt ([Model và effort](workers.vi.md#model-và-effort)).
 
 Dashboard có cùng biểu mẫu này (**New ticket**). Nếu nhiều worker sửa cùng repo, giao phạm vi file riêng hoặc cho mỗi worker một Git worktree.
 

@@ -11,7 +11,7 @@ export type McpRole = "coordinator" | "worker";
 /** Who is calling /mcp: its role and display label (Auth.roleOf and labelOf). */
 export type McpCaller = { role: McpRole; label: string };
 
-export const SERVER_VERSION = "0.22.2";
+export const SERVER_VERSION = "0.23.0";
 export const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
 const ID = { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$" };
@@ -42,8 +42,8 @@ const MODEL = { type: "string", minLength: 1, maxLength: 100 };
 /** Goal 28: assign_task's goal and size (ts/ticket-model.ts parseGoalSize). */
 const GOAL = { type: "string", pattern: "^[A-Za-z0-9._-]{1,64}$", description: "The goal this ticket belongs to (1..64 of A-Z, a-z, 0-9, '.', '_', '-'), for example g28 or bds-gop: groups its progress and ETA on the dashboard." };
 const SIZE = { enum: ["S", "M", "L"], description: "The ticket's expected size for progress and ETA estimates: S, M or L (independent of tier, which picks the model)." };
-/** The efforts per worker kind (EFFORTS), as assign_task's effort description lists them. */
-export const EFFORT_VALUES = `Claude ${EFFORTS.claude.join(", ")}; Codex ${EFFORTS.codex.join(", ")}; `
+/** The efforts per worker kind , as assign_task's effort description lists them. */
+export const EFFORT_VALUES = `Claude ${EFFORTS.claude.join(", ")}; Codex whatever the model offers, xhigh and max included; `
   + `agy ${EFFORTS.agy.join(", ")} (xhigh only for gemini-4-*)`;
 /** The models an agy worker takes for a ticket (AGY_MODELS). */
 export const AGY_MODEL_VALUES = Object.keys(AGY_MODELS).join(", ");
@@ -60,7 +60,7 @@ export const SEARCH_POLICY = "Before investigating, search_tickets {query} for e
  * worker's default model is the admin's (set_worker_model is admin only): coordinators choose per ticket.
  */
 export const TIER_POLICY = "Tag every assign_task with a tier: S or M by default, L only for integrations, concurrency, "
-  + "migrations and review-fix rounds. Use an explicit model or effort only when the tier mapping does not fit the ticket. "
+  + "migrations and review-fix rounds. Use an explicit model or effort when the operator names one or the tier mapping does not fit the ticket: it holds for that ticket only, so never ask the operator to change a worker's default on the dashboard first. "
   + "Always pass goal (the goal id, for example 'g28' or 'bds-gop') and size (S, M or L) when known: the dashboard's progress and ETA use them. "
   + "A worker's default model and effort are the operator's; choose per ticket with tier, model and effort.";
 /** Leases per repository: assign_task's paths always come with repo (ts/leases.ts normalizeRepo). */

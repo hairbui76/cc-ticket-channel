@@ -419,11 +419,11 @@ describe("Goal 12: per-ticket model tiers", () => {
     expect(broker.calls.find(call => call.tool === "claim_task")!.headers["x-ticket-capabilities"].split(", "))
       .toEqual(["usage-refresh", "model-config", "ticket-model", "ask-master"]);
 
-    // Codex never runs xhigh or max: the model's default effort instead.
+    // The ticket asks for xhigh and its model offers it: it runs at xhigh.
     broker.assign("B", "t2", "quick", { model: "sol-latest", effort: "xhigh", tier: null, source: "explicit" });
     const second = await broker.call("finish_task", call => call.body.id === "t2");
-    expect(second.body).toMatchObject({ model: "gpt-5.10-sol", effort: "medium" });
-    expect(choice(requests("turn/start")[1])).toEqual({ model: "gpt-5.10-sol", effort: "medium" });
+    expect(second.body).toMatchObject({ model: "gpt-5.10-sol", effort: "xhigh" });
+    expect(choice(requests("turn/start")[1])).toEqual({ model: "gpt-5.10-sol", effort: "xhigh" });
 
     // Chat turns keep the worker default; so does an older broker's claim without a run.
     broker.message("B", "quick chat");

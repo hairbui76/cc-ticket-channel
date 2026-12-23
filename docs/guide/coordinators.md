@@ -105,7 +105,7 @@ Call `list_workers` first and check `available` and `reason`: a new ticket for a
 | `files` | Up to 8 input files uploaded before |
 | `force` | Assign despite an unavailable worker or a lease conflict. Audited; only on the operator's explicit instruction. |
 
-**Model tiers.** The coordinator tags every `assign_task` with a `tier`: `S` or `M` by default, `L` only for integrations, concurrency, migrations and review-fix rounds. The tier picks the worker's model and effort from the operator's tier mapping ([Model and effort per worker](workers.md#model-and-effort)). An explicit `model` or `effort` is only for a ticket the mapping does not fit. A worker's default model and effort are the admin's to set ([Model and effort](workers.md#model-and-effort)).
+**Model tiers.** The coordinator tags every `assign_task` with a `tier`: `S` or `M` by default, `L` only for integrations, concurrency, migrations and review-fix rounds. The tier picks the worker's model and effort from the operator's tier mapping ([Model and effort per worker](workers.md#model-and-effort)). Give an explicit `model` or `effort` when you want a particular one (for example `gpt-6.3-astra` at `xhigh`) or the mapping does not fit. It holds for that ticket only: nobody has to change the worker's default first. The worker must offer the model, and the model the effort. A worker's default model and effort are the admin's to set ([Model and effort](workers.md#model-and-effort)).
 
 The same form is on the dashboard (**New ticket**). For several workers on one repository, give each its own files or its own Git worktree.
 

@@ -2,6 +2,14 @@
 
 Changes per release of the `ticket-channel` Claude Code plugin and the broker shipped with it, newest first. To install or update, see the guides for the [broker](docs/guide/install.md#upgrade) and the [plugin](docs/guide/coordinators.md#claude-code-plugin).
 
+## 0.23.0 (a ticket may ask Codex for any effort)
+
+- **Assign with any effort the model has.** `assign_task` and the dashboard's New ticket form now take every effort a Codex model offers (`xhigh`, `max`, `ultra`, ...), for example `model: "gpt-6.3-astra", effort: "xhigh"`. Before, the broker refused anything above `high` ("codex has no xhigh effort") and the only way was to change the worker's default on the dashboard. The model still has to offer the effort, and the choice holds for that ticket only.
+- **Tier mappings are unchanged:** a Codex tier stays at `high` or below, and nothing raises an effort that the ticket did not ask for.
+- **Coordinator guidance:** use an explicit model or effort when the operator names one, without asking for a change of the worker's default first.
+
+No migration. Restart the Codex workers with the broker: an older Codex adapter runs an effort above `high` at the model's default effort.
+
 ## 0.22.2 (Claude worker on a fresh Ubuntu)
 
 - **No more exit 5 for a missing `~/.bash_profile`.** A stock Ubuntu home has `~/.profile` but no `~/.bash_profile`, and the Claude worker refused to start there. It now creates `~/.bash_profile` at start, loading the file bash read before (`~/.bash_login` or `~/.profile`), so login shells behave as they did; its log says so. An existing file, or a link, is never touched. With the sandbox off nothing is created.

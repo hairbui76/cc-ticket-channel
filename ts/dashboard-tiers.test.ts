@@ -115,20 +115,17 @@ describe("the request body", () => {
 });
 
 describe("codex effort filtering", () => {
-  test("the Effort select offers the chosen model's efforts; codex never xhigh or max", () => {
-    expect(effortChoices("codex", codexReport, "gpt-5.5-sol")).toEqual(["minimal", "low", "medium", "high"]);
+  test("the Effort select offers the chosen model's efforts, codex xhigh included", () => {
+    expect(effortChoices("codex", codexReport, "gpt-5.5-sol")).toEqual(["minimal", "low", "medium", "high", "xhigh"]);
     expect(effortChoices("codex", codexReport, "gpt-5.4")).toEqual(["low", "medium"]);
     // A model the report does not list (an alias, no report): the kind's efforts.
     expect(effortChoices("codex", null, "sol-latest")).toEqual(EFFORTS.codex);
     expect(effortChoices("codex", codexReport, null)).toEqual(EFFORTS.codex);
-    for (const efforts of [effortChoices("codex", codexReport, "gpt-5.5-sol"), effortChoices("codex", null, null)]) {
-      expect(efforts).not.toContain("xhigh");
-      expect(efforts).not.toContain("max");
-    }
     expect(effortChoices("claude", claudeReport, "claude-sonnet-5-5")).toEqual(["low", "medium", "high", "xhigh", "max"]);
     expect(effortChoices("claude", claudeReport, "haiku")).toEqual(["low"]);
     expect(effortChoices(null, claudeReport, "haiku")).toEqual([]);
-    expect(allowedEfforts("codex", ["max", "high", "xhigh", 3])).toEqual(["high"]);
+    expect(allowedEfforts("codex", ["ultra", "max", "high", 3])).toEqual(["ultra", "max", "high"]);
+    expect(allowedEfforts("agy", ["max", "high"])).toEqual(["high"]);
     expect(allowedEfforts("claude", ["max", "high"])).toEqual(["max", "high"]);
   });
 
@@ -275,7 +272,7 @@ describe("the New ticket form", () => {
     return { ui, element, fire, options };
   }
 
-  test("a codex worker: the preview, the efforts without xhigh, and the body", () => {
+  test("a codex worker: the preview, the efforts its model offers, and the body", () => {
     const { ui, element, fire, options } = fakeForm();
     element("ticket-assignee").value = "B";
     ui.resetAssign({ tier: "L" });
@@ -283,7 +280,7 @@ describe("the New ticket form", () => {
     expect(element("ticket-tier-preview").textContent).toBe("→ gpt-5.5-sol · high (tier L)");
     expect(element("ticket-tier-hint").textContent).toBe("Large: integration, concurrency, migrations, review fixes.");
     expect(options("ticket-model")).toEqual(["", "gpt-5.5-sol", "gpt-5.4"]);
-    expect(options("ticket-effort")).toEqual(["", "minimal", "low", "medium", "high"]);
+    expect(options("ticket-effort")).toEqual(["", "minimal", "low", "medium", "high", "xhigh"]);
     expect(ui.assignBody()).toEqual({ tier: "L" });
     element("ticket-model").value = "gpt-5.4";
     fire("ticket-model");

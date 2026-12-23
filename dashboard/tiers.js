@@ -160,10 +160,10 @@ export const workerKind = (tag, session = null) => {
 /** The Settings grid's efforts for one cell: agy's follow the model (claude-* via agy: no xhigh). */
 export const gridEfforts = (kind, model) => (kind === "agy" && isAgyModel(model) ? [...AGY_MODELS[model]] : [...(EFFORTS[kind] ?? [])]);
 
-/** The efforts a kind may run: codex never offers xhigh or max, agy never max. */
+/** The efforts a ticket may ask a kind for: agy only its own; Claude and Codex whatever the model offers. */
 export function allowedEfforts(kind, efforts) {
   const list = Array.isArray(efforts) ? efforts.filter(effort => typeof effort === "string") : [];
-  return kind === "codex" || kind === "agy" ? list.filter(effort => EFFORTS[kind].includes(effort)) : list;
+  return kind === "agy" ? list.filter(effort => EFFORTS[kind].includes(effort)) : list;
 }
 
 /** The Advanced Model select from the worker's model_config report: [{value, label}] (no default entry; agy: AGY_MODELS only). */
@@ -176,7 +176,7 @@ export function modelChoices(report, kind = null) {
 /**
  * The Advanced Effort select: the efforts of the chosen model only (the explicit model, else the
  * model the tier picks), from the report. When the report does not list that model the kind's
- * efforts stand in; codex never offers xhigh or max; other kinds get none. [effort].
+ * efforts stand in (codex: up to high, which every model has); other kinds get none. [effort].
  */
 export function effortChoices(kind, report, model) {
   if (!isKind(kind)) return [];

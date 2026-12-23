@@ -1,6 +1,6 @@
 // Goal 12 (per-ticket model tiers): the worker declares the "ticket-model" capability; a claim answer's run
 // {model, effort, tier, source} gives that ticket's turn its model and effort (ticketRunSelection: sol-latest is
-// the newest gpt-N-sol in the App Server's model list; never xhigh or max). Chat turns and the worker's default
+// the newest gpt-N-sol in the App Server's model list; xhigh or max only when the ticket asks for it). Chat turns and the worker's default
 // (its model override) are unchanged. finish_task reports the model and effort the turn ran with.
 // Goal 12 ask_master: the worker also declares "ask-master". The App Server is initialized with
 // capabilities.experimentalApi and every thread offers the dynamic tools ask_master and check_answer; their

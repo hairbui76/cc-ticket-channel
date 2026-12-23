@@ -112,7 +112,8 @@ let models = [baseModel, alternateModel, { id: "plain", model: "plain-model", di
   isDefault: false, supportedReasoningEfforts: [], defaultReasoningEffort: "none" }];
 const subagentFixtures = process.env.FAKE_CODEX_SUBAGENTS?.split(",") ?? [];
 function familyModel(id: string) {
-  return { ...alternateModel, id, model: id, displayName: id };
+  return { ...alternateModel, id, model: id, displayName: id,
+    supportedReasoningEfforts: ["medium", "high", "xhigh"].map(reasoningEffort => ({ reasoningEffort, description: "" })) };
 }
 models.push(...subagentFixtures.map(familyModel));
 let rateReads = 0;

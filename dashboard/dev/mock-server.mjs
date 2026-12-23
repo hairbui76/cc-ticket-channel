@@ -1392,10 +1392,10 @@ function tierRequest(worker, { tier, model, effort }) {
     throw new HttpError(400, `unknown model ${model} for ${worker}`);
   }
   if (kind && effort != null) {
-    if (kind === "codex" && (effort === "xhigh" || effort === "max")) throw new HttpError(400, `codex has no ${effort} effort`);
-    if (!EFFORTS[kind].includes(effort)) throw new HttpError(400, `unknown effort ${effort} for ${kind}`);
-    const offered = model != null ? report?.models.find(entry => entry.id === resolved) : null;
-    if (offered && !offered.efforts.includes(effort)) throw new HttpError(400, `${model} has no ${effort} effort`);
+    if (kind !== "codex" && !EFFORTS[kind].includes(effort)) throw new HttpError(400, `unknown effort ${effort} for ${kind}`);
+    const target = model != null ? resolved : tier ? resolveAlias(tierMapping[kind][tier].model, report?.models ?? []) : report?.current?.model;
+    const offered = report?.models.find(entry => entry.id === target);
+    if (offered && !offered.efforts.includes(effort)) throw new HttpError(400, `unknown effort for ${target}: ${effort}`);
   }
   return { tier: tier ?? null, req_model: model ?? null, req_effort: effort ?? null, model: null, effort: null, model_source: null };
 }

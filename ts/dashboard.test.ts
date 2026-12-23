@@ -1567,13 +1567,13 @@ describe("API", () => {
     expectTicket(tiered.data);
     expect(tiered.data).toMatchObject({ tier: "S", model: null, effort: null, model_source: null });
     expect((await post({ id: "tier-explicit", worker: "B", tier: "L", model: "gpt-5.4", effort: "low" })).status).toBe(200);
-    // 400 {error}: a bad tier, an unknown model or effort, codex xhigh or max.
+    // 400 {error}: a bad tier, an unknown model or effort, an effort the model lacks.
     for (const [body, error] of [
       [{ worker: "C", tier: "XL" }, "tier must be S, M or L"],
       [{ worker: "C", model: "claude-nope" }, "unknown model claude-nope for C"],
       [{ worker: "C", effort: "turbo" }, "unknown effort turbo for claude"],
-      [{ worker: "B", effort: "xhigh" }, "codex has no xhigh effort"],
-      [{ worker: "B", tier: "S", effort: "max" }, "codex has no max effort"],
+      [{ worker: "B", effort: "xhigh" }, "unknown effort for gpt-5.4: xhigh"],
+      [{ worker: "B", tier: "S", effort: "max" }, "unknown effort for gpt-5.5-sol: max"],
     ] as const) {
       const response = await post({ id: "tier-bad", ...body });
       expect(response.status).toBe(400);

@@ -2,6 +2,14 @@
 
 Các thay đổi theo từng phiên bản của plugin Claude Code `ticket-channel` và broker đi kèm, mới nhất ở trên. Cách cài và cập nhật: xem hướng dẫn cho [broker](docs/guide/install.vi.md#nâng-cấp) và [plugin](docs/guide/coordinators.vi.md#plugin-claude-code).
 
+## 0.23.0 (ticket được yêu cầu Codex chạy mọi mức effort)
+
+- **Giao việc với mọi mức effort mà model có.** `assign_task` và form New ticket trên dashboard giờ nhận mọi mức effort mà model Codex có (`xhigh`, `max`, `ultra`...), ví dụ `model: "gpt-6.3-astra", effort: "xhigh"`. Trước đây broker từ chối mọi mức trên `high` ("codex has no xhigh effort") và chỉ còn cách đổi mặc định của worker trên dashboard. Model vẫn phải có mức effort đó, và lựa chọn chỉ áp dụng cho ticket đó.
+- **Bảng tier không đổi:** tier của Codex vẫn tối đa là `high`, và không có gì tự nâng effort khi ticket không yêu cầu.
+- **Hướng dẫn cho coordinator:** đặt model hoặc effort cụ thể khi người vận hành nêu tên, không yêu cầu đổi mặc định của worker trước.
+
+Không có migration. Khởi động lại worker Codex cùng với broker: adapter Codex cũ chạy các mức trên `high` ở mức effort mặc định của model.
+
 ## 0.22.2 (worker Claude trên Ubuntu mới cài)
 
 - **Không còn thoát với mã 5 vì thiếu `~/.bash_profile`.** Home của Ubuntu mới cài có `~/.profile` nhưng không có `~/.bash_profile`, nên worker Claude từ chối khởi động. Giờ worker tự tạo `~/.bash_profile` khi khởi động, nạp lại đúng file bash vẫn đọc (`~/.bash_login` hoặc `~/.profile`), nên login shell chạy như cũ; log của worker có ghi việc này. File hay link đã có sẵn thì không bị đụng tới. Tắt sandbox thì không tạo gì.

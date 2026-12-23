@@ -43,15 +43,16 @@ function newestForRole(models: CatalogEntry[], role: SubagentModel["role"]): Cat
 }
 
 const runText = (value: unknown) => typeof value === "string" && /^[A-Za-z0-9][\x20-\x7e]{0,99}$/.test(value) ? value : null;
-/** Efforts a ticket's run may give a Codex turn: the tier mapping's Codex efforts (never xhigh or max). */
+/** Efforts a ticket falls back to on its own: never above high, which only the run itself may name. */
 const RUN_EFFORTS: readonly string[] = EFFORTS.codex;
 
 /**
  * A ticket's model selection from the claim answer's run (Goal 12) and the worker's default (its model
  * override; it never changes). A missing or null run (an older broker, or nothing to change) and a null field
  * keep the default. run.model goes through resolveAlias (sol-latest: the newest gpt-N-sol in the catalog) and
- * must be a catalog model, else it is ignored. The effort must be one the chosen model offers and never xhigh
- * or max; otherwise it is clamped to the model's default_effort. `ignored` names the fields not used as given;
+ * must be a catalog model, else it is ignored. The run's effort must be one the chosen model offers (above
+ * high too: the broker sends that only when the ticket asked for it); otherwise it is clamped to the model's
+ * default_effort. `ignored` names the fields not used as given;
  * `override` says a run field was applied.
  */
 export function ticketRunSelection(run: unknown, catalog: ModelCatalog | undefined, defaults: ModelSelection)
@@ -71,12 +72,13 @@ export function ticketRunSelection(run: unknown, catalog: ModelCatalog | undefin
   }
   // The chosen model's catalog entry: the run's, else the worker default's (or the catalog default).
   const entry = find(model) ?? (model === null ? models.find(item => item.isDefault) : undefined);
-  const allowed = (effort: string | null) => effort !== null && RUN_EFFORTS.includes(effort) && !!entry?.option.efforts.includes(effort);
+  const offers = (effort: string | null) => effort !== null && !!entry?.option.efforts.includes(effort);
+  const allowed = (effort: string | null) => offers(effort) && RUN_EFFORTS.includes(effort!);
   const fallback = entry?.option.default_effort && RUN_EFFORTS.includes(entry.option.default_effort) ? entry.option.default_effort : null;
   let effort = defaults.effort;
   if (run.effort != null) {
     const text = runText(run.effort);
-    if (allowed(text)) [effort, override] = [text, true];
+    if (offers(text)) [effort, override] = [text, true];
     else {
       ignored.push("effort");
       if (entry) [effort, override] = [fallback, true];

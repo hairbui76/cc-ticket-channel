@@ -255,7 +255,7 @@ describe("assign_task: tier, model and effort", () => {
     expect((await sql`SELECT data FROM events WHERE kind='assigned' AND ticket_id=${plain}`)[0].data).toEqual({ worker: "B", body: "x" });
   });
 
-  test("400s: a bad tier, an unknown model or effort, Codex xhigh or max, a model or effort for a Gemini worker", async () => {
+  test("400s: a bad tier, an unknown model or effort, xhigh for a model that lacks it, a model or effort for a Gemini worker", async () => {
     const cases: [Record<string, unknown>, string][] = [
       [{ worker: "B", tier: "XL" }, "tier must be S, M or L"],
       [{ worker: "B", tier: "s" }, "tier must be S, M or L"],
@@ -264,8 +264,10 @@ describe("assign_task: tier, model and effort", () => {
       [{ worker: "B", effort: "turbo" }, "unknown effort for claude"],
       [{ worker: "B", model: "claude-nonexistent" }, "unknown model: claude-nonexistent"],
       [{ worker: "B", model: "claude-haiku-5-5", effort: "xhigh" }, "unknown effort for claude-haiku-5-5"],
-      [{ worker: "C", effort: "xhigh" }, "codex has no xhigh effort"],
-      [{ worker: "C", effort: "max", tier: "L" }, "codex has no max effort"],
+      [{ worker: "C", effort: "turbo" }, "unknown effort"],
+      // C's models offer neither: the model decides, not the kind.
+      [{ worker: "C", effort: "xhigh" }, "unknown effort"],
+      [{ worker: "C", effort: "max", tier: "L" }, "unknown effort"],
       [{ worker: "C", model: "claude-opus-5-5" }, "unknown model: claude-opus-5-5"],
       [{ worker: "A", tier: "S" }, "Unknown worker ID"],
     ];
@@ -277,7 +279,7 @@ describe("assign_task: tier, model and effort", () => {
     }
     // The same through the dashboard: 400 {error}.
     const response = await api("POST", "/api/tickets", { id: nextId("bad"), worker: "C", body: "x", effort: "xhigh" });
-    expect(response).toEqual({ status: 400, body: { error: "codex has no xhigh effort" } });
+    expect(response).toMatchObject({ status: 400, body: { error: expect.stringContaining("unknown effort") } });
   });
 
   test("accepted: a tier on a Gemini worker, an alias for Codex, a model for a worker that never reported", async () => {
@@ -464,7 +466,7 @@ describe("claim: the run and the effective columns", () => {
   });
 
   test("the effort is checked against the chosen (or current) model and the kind, falling back to the tier's, then default_effort, then null", async () => {
-    // F: Codex whose report (wrongly) offers xhigh, also as the default effort.
+    // F: Codex whose models offer xhigh, also as the default effort.
     await connectWorker("F", "codex", "codex-worker");
     await broker.reportModelConfig("F", report([
       { id: "gpt-5.5-sol", label: "GPT-5.5 Sol", efforts: ["high", "xhigh"], default_effort: "xhigh" },
@@ -476,19 +478,28 @@ describe("claim: the run and the effective columns", () => {
       await broker.dispatch(A, "reassign_task", { id, worker: "F" });
       return { run: (await claim("F", id)).run, columns: await stored(id) };
     };
-    // Tier S's medium is not offered by gpt-5.5-sol; its default xhigh is no Codex effort: null.
+    // Tier S's medium is not offered by gpt-5.5-sol; its default xhigh was not asked for: null.
     expect((await moved({ tier: "S" })).run).toEqual({ model: "gpt-5.5-sol", effort: null, tier: "S", source: "tier" });
     // An explicit max (Claude's) falls back to the tier's high, which the model offers.
     expect((await moved({ tier: "L", effort: "max" })).run).toEqual({ model: "gpt-5.5-sol", effort: "high", tier: "L", source: "tier" });
-    // An explicit model whose offered efforts lack the tier's: its default_effort when the kind has it.
-    expect((await moved({ tier: "L", model: "gpt-5.3-codex", effort: "xhigh" }, "D")).run)
+    // An explicit model whose offered efforts lack the asked one and the tier's: its default_effort.
+    expect((await moved({ tier: "L", model: "gpt-5.3-codex", effort: "max" }, "D")).run)
       .toEqual({ model: "gpt-5.3-codex", effort: "low", tier: "L", source: "explicit" });
+    // xhigh asked for by the ticket runs when its model offers it, with an explicit model, a tier or neither.
+    expect((await moved({ model: "gpt-5.3-codex", effort: "xhigh" }, "D")).run)
+      .toEqual({ model: "gpt-5.3-codex", effort: "xhigh", tier: null, source: "explicit" });
+    expect((await moved({ tier: "L", effort: "xhigh" })).run).toEqual({ model: "gpt-5.5-sol", effort: "xhigh", tier: "L", source: "explicit" });
+    expect((await moved({ effort: "xhigh" })).run).toEqual({ model: null, effort: "xhigh", tier: null, source: "explicit" });
+    // Assigned straight to F, the owner's case: no change of F's default first.
+    const direct = nextId("effort");
+    await assign({ id: direct, worker: "F", body: "x", model: "gpt-5.3-codex", effort: "xhigh" });
+    expect((await claim("F", direct)).run).toMatchObject({ model: "gpt-5.3-codex", effort: "xhigh", source: "explicit" });
     // Effort only: checked against the model F runs now (gpt-5.5-sol offers no low): null.
     expect((await moved({ effort: "low" })).run).toEqual({ model: null, effort: null, tier: null, source: "default" });
     // ... and kept when that model offers it.
     expect((await moved({ effort: "high" })).run).toEqual({ model: null, effort: "high", tier: null, source: "explicit" });
-    // Nothing asked: F's own default, never a forwarded xhigh.
-    for (const fields of [{ tier: "S" }, { tier: "M" }, { tier: "L", effort: "xhigh" }, { effort: "xhigh" }, {}]) {
+    // Not asked for: never a forwarded xhigh.
+    for (const fields of [{ tier: "S" }, { tier: "M" }, { tier: "L" }, {}]) {
       const { run } = await moved(fields);
       expect({ fields, effort: run.effort }).not.toEqual({ fields, effort: "xhigh" });
     }

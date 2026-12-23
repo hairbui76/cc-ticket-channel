@@ -46,6 +46,14 @@ export function effortFits(kind: Kind, effort: string, model: string | null): bo
   return isAgyModel(model) ? AGY_MODELS[model].includes(effort) : effort !== "xhigh";
 }
 
+/**
+ * effortFits for an effort the ticket itself asks for (assign_task's effort). For Codex the model
+ * alone decides, from the worker's report (xhigh, max and whatever a new model brings): a mapping's
+ * ceiling is no reason to refuse a direct request (owner, 23/12).
+ */
+export const requestEffortFits = (kind: Kind, effort: string, model: string | null): boolean =>
+  kind === "codex" || effortFits(kind, effort, model);
+
 export const DEFAULT_TIERS: TierMapping = {
   claude: {
     S: { model: "claude-sonnet-5-5", effort: "medium" },

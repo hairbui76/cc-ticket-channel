@@ -45,9 +45,9 @@ describe("ticketRunSelection", () => {
     expect(ticketRunSelection({ model: "gpt-6-terra", effort: null }, catalog, none).selection).toEqual({ model: "gpt-6-terra", effort: null });
   });
 
-  test("never xhigh or max: clamped to the model's default effort", () => {
+  test("xhigh and max run when the ticket asks for them and its model offers them, else the model's default effort", () => {
     expect(ticketRunSelection({ model: "sol-latest", effort: "xhigh" }, catalog, none))
-      .toEqual({ selection: { model: "gpt-5.10-sol", effort: "medium" }, ignored: ["effort"], override: true });
+      .toEqual({ selection: { model: "gpt-5.10-sol", effort: "xhigh" }, ignored: [], override: true });
     expect(ticketRunSelection({ model: null, effort: "max" }, catalog, none))
       .toEqual({ selection: { model: null, effort: "medium" }, ignored: ["effort"], override: true });
     // The worker default's xhigh does not carry over to a ticket's own model either.
