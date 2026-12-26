@@ -3,14 +3,14 @@
 // (GetAccountRateLimitsResponse, AccountRateLimitsUpdatedNotification, GetAccountResponse,
 // GetAccountTokenUsageResponse).
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { codexHome } from "./account";
 import { isObject } from "./auth";
 import { tokenCount, type Billing, type TokenCounts } from "./token-queue";
 
 export function codexTokenBilling(env: Record<string, string | undefined> = process.env): Billing {
   try {
-    const auth: unknown = JSON.parse(readFileSync(join(env.CODEX_HOME || join(homedir(), ".codex"), "auth.json"), "utf8"));
+    const auth: unknown = JSON.parse(readFileSync(join(codexHome(env), "auth.json"), "utf8"));
     if (isObject(auth) && (auth.auth_mode === "apikey"
       || (auth.auth_mode === undefined && !isObject(auth.tokens) && (auth.OPENAI_API_KEY || env.OPENAI_API_KEY)))) return "api_key";
   } catch { /* no readable auth mode */ }

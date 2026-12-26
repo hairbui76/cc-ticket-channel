@@ -124,6 +124,7 @@ function codexWorker() {
   writeFileSync(tokenFile, tokens.XQ + "\n", { mode: 0o600 });
   const work = join(dir, "work");
   mkdirSync(work, { recursive: true });
+  mkdirSync(join(dir, "codex-home"), { recursive: true });
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     !name.startsWith("TICKET_") && !["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"].includes(name)));
   let stderr = "";

@@ -307,6 +307,7 @@ const ADAPTERS: Record<Kind, Adapter> = {
   codex: {
     log: actor => join(dir, `${actor}.codex.log`),
     start(actor) {
+      mkdirSync(join(dir, `${actor}-codex-home`), { recursive: true });
       return spawnWorker(["bun", "ts/codex-worker.ts", "--actor", actor, "--broker", base, "--token-file", tokenFile(actor),
         "--cwd", workDir(actor), "--codex", wrapper("fake-codex", "codex"), "--timeout", "60",
         "--thread-file", join(dir, `${actor}.thread`)],

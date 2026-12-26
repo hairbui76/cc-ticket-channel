@@ -342,6 +342,7 @@ async function fileWritingAgent(dir: string, cwd: string, fixture: string, name:
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 const fixture = spawn(process.execPath, [${JSON.stringify(join(import.meta.dir, "testing", `fake-${fixture}.ts`))}, ...process.argv.slice(2)],
   { stdio: ["pipe", "inherit", "inherit"], env: { ...process.env,
@@ -359,6 +360,9 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (typeof text === "string" && text.includes("quick-files")) {
     const filesRoot = cwd + "/.ticket-files/" + ${JSON.stringify(ticketId)} + (text.includes("quick-files-failed") ? "-failed" : "");
     if (message.method === "turn/start") {
+      if (${JSON.stringify(ticketId)} === "assets") {
+        assert.equal(readFileSync(join(process.env.CODEX_HOME, "generated_images", "codex.png")).toString("hex"), "ffd8ff");
+      }
       assert.equal(message.params.sandboxPolicy.type, "workspaceWrite");
       assert(message.params.sandboxPolicy.writableRoots.includes(cwd));
     }
@@ -387,6 +391,8 @@ async function startFileWorker(engine: typeof engines[number], dir: string, brok
   const home = join(dir, "home");
   const state = join(dir, "state");
   await Promise.all([mkdir(cwd), mkdir(home), mkdir(state)]);
+  const codexHome = join(home, ".ticket-channel", "codex-home-B");
+  await mkdir(codexHome, { recursive: true });
   // Keep the real adapter and HTTP transport, with virtual time and no retry delays.
   const preload = join(dir, "clock.js");
   await writeFile(preload, `
@@ -405,13 +411,13 @@ async function startFileWorker(engine: typeof engines[number], dir: string, brok
     `ts/${engine.worker}-worker.ts`, "--actor", "B", "--cwd", cwd,
     "--broker", broker, "--token-file", token, "--timeout", "15", ...engine.args(agent, state)], {
     cwd: project, stdout: "ignore", stderr: "pipe",
-    env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: join(home, "codex-home"), TICKET_FABLE_PROBE_SECONDS: "0" },
+    env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: codexHome, TICKET_FABLE_PROBE_SECONDS: "0" },
   });
   const stderr = new Response(worker.stderr).text();
   cleanup.push(async () => { worker.kill(); await worker.exited; });
   const failure = worker.exited.then(async code => { throw new Error(`Worker exited (${code}): ${await stderr}`); });
   void failure.catch(() => {});
-  return { cwd, home, failure };
+  return { cwd, home, codexHome, failure };
 }
 
 type Finish = { status: string; result: string; uploads: { name: string; bytes: string }[]; scratchExists: boolean };
@@ -482,12 +488,14 @@ test.each(engines)("$name sends last files before the result and preserves the p
     },
   });
   cleanup.push(() => broker.stop(true));
-  const { cwd, home, failure } = await startFileWorker(engine, dir, broker.url.href, token, "assets");
-  const codexCopies = join(home, ".codex", "generated_images");
+  const { cwd, home, codexHome, failure } = await startFileWorker(engine, dir, broker.url.href, token, "assets");
+  const codexCopies = join(codexHome, "generated_images");
+  const defaultCopies = join(home, ".codex", "generated_images");
+  const defaultCopy = join(defaultCopies, "default.png");
   const agyCopies = join(home, ".gemini", "antigravity-cli", "brain");
   const codexCopy = join(codexCopies, "codex.png");
   const agyCopy = join(agyCopies, "agy.png");
-  for (const [directory, copy] of [[codexCopies, codexCopy], [agyCopies, agyCopy]]) {
+  for (const [directory, copy] of [[codexCopies, codexCopy], [defaultCopies, defaultCopy], [agyCopies, agyCopy]]) {
     await mkdir(directory, { recursive: true });
     await writeFile(copy, Buffer.from("ffd8ff", "hex"));
     // Newer than either ticket's prepare time, without waiting for the filesystem clock.
@@ -518,6 +526,7 @@ test.each(engines)("$name sends last files before the result and preserves the p
   ticket.finished = Promise.withResolvers<Finish>();
   const result = await assign();
   expect(existsSync(codexCopy)).toBe(engine.name !== "Codex");
+  expect(existsSync(defaultCopy)).toBe(true);
   expect(existsSync(agyCopy)).toBe(engine.name !== "agy");
   expect(result).toMatchObject({
     status: "done", scratchExists: false,

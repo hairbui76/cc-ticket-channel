@@ -180,6 +180,7 @@ function codexWorker(actor: string, env: Record<string, string> = {}) {
     writeFileSync(fake, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "testing", "fake-codex.ts")}" "$@"\n`);
     chmodSync(fake, 0o700);
   }
+  mkdirSync(join(dir, "codex-home"), { recursive: true });
   const tokenFile = join(dir, `${actor}.codex.token`);
   writeFileSync(tokenFile, tokens[actor] + "\n", { mode: 0o600 });
   const child = Bun.spawn(["bun", "ts/codex-worker.ts", "--actor", actor, "--broker", base, "--token-file", tokenFile,

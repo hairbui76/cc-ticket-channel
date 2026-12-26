@@ -2,6 +2,12 @@
 
 Changes per release of the `ticket-channel` Claude Code plugin and the broker shipped with it, newest first. To install or update, see the guides for the [broker](docs/guide/install.md#upgrade) and the [plugin](docs/guide/coordinators.md#claude-code-plugin).
 
+## 0.23.1 (two Codex accounts on one machine)
+
+- **A Codex worker can have its own login directory.** Set `CODEX_HOME` in the worker's env file and sign in there once: two Codex accounts then run on one machine, each with its own login, sessions and quota ([Two Codex accounts on one machine](docs/guide/workers.md#two-codex-accounts-on-one-machine)). The adapter now also cleans up generated images in that directory, and tells Codex that it may read the skills there.
+
+No migration and no wire change. Only Codex workers that set `CODEX_HOME` need a restart.
+
 ## 0.23.0 (a ticket may ask Codex for any effort)
 
 - **Assign with any effort the model has.** `assign_task` and the dashboard's New ticket form now take every effort a Codex model offers (`xhigh`, `max`, `ultra`, ...), for example `model: "gpt-6.3-astra", effort: "xhigh"`. Before, the broker refused anything above `high` ("codex has no xhigh effort") and the only way was to change the worker's default on the dashboard. The model still has to offer the effort, and the choice holds for that ticket only.

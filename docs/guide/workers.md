@@ -135,6 +135,19 @@ Leave this command running. For OAuth, set `TICKET_OAUTH_CONFIG` in place of `TI
 
 **Chat and Stop.** An operator message sent while a ticket runs is added to the running turn (`turn/steer`). A message that arrives while the ticket is being claimed or the thread is being compacted is held and steered once the turn starts. A message about a different ticket is not steered. When no ticket runs, the adapter replies that there is nothing to steer. A stop request interrupts the turn, or skips it if it has not started, and reports the ticket as failed with "Stopped by operator".
 
+### Two Codex accounts on one machine
+
+Codex keeps its login, sessions and settings in one directory, `~/.codex` by default. Give every further account its own directory, inside `~/.ticket-channel` so that Claude sessions cannot see it:
+
+```bash
+install -d -m 700 ~/.ticket-channel/codex-home-review2
+CODEX_HOME=~/.ticket-channel/codex-home-review2 codex login --device-auth
+```
+
+Then add `CODEX_HOME=/home/you/.ticket-channel/codex-home-review2` (an absolute path) to the env file of that worker, `~/.config/ticket-channel/review2.env`, and start its [service](#run-as-a-service).
+
+The directory must already exist and be readable and searchable by the service user. Leave `CODEX_HOME` unset for workers that use `~/.codex`. If you copy settings from another account, keep storage overrides such as `sqlite_home` and `CODEX_SQLITE_HOME` unset or point them at account-specific paths. The Codex PID namespace shares the host filesystem. Use different Unix users if you need filesystem isolation between accounts.
+
 [Codex App Server protocol](https://developers.openai.com/codex/app-server)
 
 ## Antigravity or Gemini worker

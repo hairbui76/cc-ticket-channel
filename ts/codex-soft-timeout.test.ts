@@ -172,7 +172,7 @@ test("reports the timeout if an operator stop arrives during interrupt cleanup",
   writeFileSync(token, "test-token-B\n");
   const worker = Bun.spawn([process.execPath, join(import.meta.dir, "codex-worker.ts"), "--actor", "B",
     "--broker", broker.url, "--token-file", token, "--cwd", dir, "--codex", command, "--timeout", "0.3",
-    "--no-containment"], { env: { ...process.env, HOME: dir, CODEX_HOME: join(dir, "codex-home") },
+    "--no-containment"], { env: { ...process.env, HOME: dir, CODEX_HOME: dir },
     stdout: "ignore", stderr: "inherit" });
   try {
     await broker.connected();

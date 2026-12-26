@@ -134,6 +134,19 @@ Giữ lệnh này chạy. Muốn dùng OAuth, đặt `TICKET_OAUTH_CONFIG` thay 
 
 **Chat và Stop.** Tin nhắn của người vận hành gửi lúc ticket đang chạy được thêm vào turn đang chạy (`turn/steer`). Tin nhắn đến trong lúc adapter đang nhận ticket hoặc đang nén thread sẽ được giữ lại và chuyển vào turn ngay khi turn bắt đầu. Tin nhắn về một ticket khác không được chuyển vào turn. Khi không có ticket nào chạy, adapter trả lời rằng không có gì để điều hướng. Yêu cầu dừng sẽ ngắt turn, hoặc bỏ qua turn nếu nó chưa bắt đầu, rồi báo ticket thất bại với "Stopped by operator".
 
+### Hai tài khoản Codex trên một máy
+
+Codex giữ đăng nhập, phiên và cài đặt trong một thư mục, mặc định là `~/.codex`. Mỗi tài khoản thêm cần một thư mục riêng, đặt trong `~/.ticket-channel` để phiên Claude không nhìn thấy:
+
+```bash
+install -d -m 700 ~/.ticket-channel/codex-home-review2
+CODEX_HOME=~/.ticket-channel/codex-home-review2 codex login --device-auth
+```
+
+Sau đó thêm `CODEX_HOME=/home/you/.ticket-channel/codex-home-review2` (đường dẫn tuyệt đối) vào file env của worker đó, `~/.config/ticket-channel/review2.env`, rồi khởi động [service](#chạy-như-một-service) của nó.
+
+Thư mục phải tồn tại và tài khoản Unix chạy service phải có quyền đọc và truy cập thư mục. Không đặt `CODEX_HOME` cho worker dùng `~/.codex`. Nếu sao chép cấu hình từ tài khoản khác, hãy bỏ các thiết lập vị trí lưu trữ như `sqlite_home` và `CODEX_SQLITE_HOME` hoặc đặt chúng thành đường dẫn riêng cho từng tài khoản. Namespace PID của Codex dùng chung hệ thống tệp với máy chủ. Dùng các tài khoản Unix khác nhau nếu cần cách ly hệ thống tệp giữa các tài khoản Codex.
+
 [Giao thức Codex App Server](https://developers.openai.com/codex/app-server) (tiếng Anh)
 
 ## Worker Antigravity hoặc Gemini

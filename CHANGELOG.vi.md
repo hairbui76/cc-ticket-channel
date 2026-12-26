@@ -2,6 +2,12 @@
 
 Các thay đổi theo từng phiên bản của plugin Claude Code `ticket-channel` và broker đi kèm, mới nhất ở trên. Cách cài và cập nhật: xem hướng dẫn cho [broker](docs/guide/install.vi.md#nâng-cấp) và [plugin](docs/guide/coordinators.vi.md#plugin-claude-code).
 
+## 0.23.1 (hai tài khoản Codex trên một máy)
+
+- **Worker Codex có thể có thư mục đăng nhập riêng.** Đặt `CODEX_HOME` trong file env của worker và đăng nhập một lần ở đó: hai tài khoản Codex chạy được trên cùng một máy, mỗi tài khoản có đăng nhập, phiên và quota riêng ([Hai tài khoản Codex trên một máy](docs/guide/workers.vi.md#hai-tài-khoản-codex-trên-một-máy)). Adapter giờ cũng dọn ảnh đã tạo trong thư mục đó, và báo cho Codex biết được đọc các skill ở đó.
+
+Không có migration, giao thức không đổi. Chỉ worker Codex có đặt `CODEX_HOME` mới cần khởi động lại.
+
 ## 0.23.0 (ticket được yêu cầu Codex chạy mọi mức effort)
 
 - **Giao việc với mọi mức effort mà model có.** `assign_task` và form New ticket trên dashboard giờ nhận mọi mức effort mà model Codex có (`xhigh`, `max`, `ultra`...), ví dụ `model: "gpt-6.3-astra", effort: "xhigh"`. Trước đây broker từ chối mọi mức trên `high` ("codex has no xhigh effort") và chỉ còn cách đổi mặc định của worker trên dashboard. Model vẫn phải có mức effort đó, và lựa chọn chỉ áp dụng cho ticket đó.

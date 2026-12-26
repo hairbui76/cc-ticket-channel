@@ -43,11 +43,11 @@ function setup(finalAnswer?: string) {
     ? completeLines(readFileSync(log, "utf8")).map(line => JSON.parse(line)).filter(entry => !method || entry.method === method)
     : [];
   function start(timeout = 30, extra: { args?: string[]; env?: Record<string, string> } = {}) {
-    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_") && name !== "CODEX_HOME"));
     const worker = Bun.spawn(["bun", "ts/codex-worker.ts", "--actor", "B", "--broker", broker.url,
       "--token-file", join(dir, "B.token"), "--cwd", dir, "--codex", codex, "--timeout", String(timeout),
       "--thread-file", join(dir, "state", "B.thread"), ...extra.args ?? []],
-      { cwd: root, env: { ...env, HOME: dir, CODEX_HOME: join(dir, "codex-home"),
+      { cwd: root, env: { ...env, HOME: dir,
         TICKET_FABLE_PROBE_SECONDS: "0", FAKE_CODEX_LOG: log, ...extra.env }, stdout: "inherit", stderr: "pipe" });
     let stderr = "";
     const collected = (async () => {

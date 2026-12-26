@@ -33,6 +33,9 @@ export function fileAccount(env: Record<string, string | undefined>, actor: stri
   return label;
 }
 
+/** The Codex login and state directory this worker uses: $CODEX_HOME, which two accounts on one machine must set. */
+export const codexHome = (env: Record<string, string | undefined> = process.env): string => env.CODEX_HOME ?? join(homedir(), ".codex");
+
 /**
  * The Codex worker's account: TICKET_ACCOUNT, else the account file (see fileAccount), else
  * $CODEX_HOME/auth.json (default ~/.codex):
@@ -45,7 +48,7 @@ export function codexAccount(actor: string, env: Record<string, string | undefin
   const fromFile = fileAccount(env, actor, warn);
   if (fromFile) return fromFile;
   try {
-    const auth: unknown = JSON.parse(readFileSync(join(env.CODEX_HOME || join(homedir(), ".codex"), "auth.json"), "utf8"));
+    const auth: unknown = JSON.parse(readFileSync(join(codexHome(env), "auth.json"), "utf8"));
     if (!isObject(auth)) return;
     const tokens = isObject(auth.tokens) ? auth.tokens : undefined;
     if (auth.auth_mode === "apikey" || (!tokens && (auth.OPENAI_API_KEY || env.OPENAI_API_KEY))) return "API key";

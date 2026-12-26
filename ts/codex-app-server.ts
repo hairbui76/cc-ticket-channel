@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { isObject, storableText } from "./auth";
+import { codexHome } from "./account";
 import { DEFAULT_SANDBOX, describeSandbox, threadSandbox, turnSandbox, type SandboxConfig } from "./codex-sandbox";
 import { codexTokenDelta, codexTokenTotals, ZERO_CODEX_TOKENS, type CodexTokenTotals } from "./codex-usage";
 import { EFFORTS, resolveAlias } from "./model-tiers";
@@ -133,6 +134,13 @@ const DEVELOPER_INSTRUCTIONS = "Handle each broker ticket in the assigned worksp
   + TEST_BUDGET_POLICY + "\n\n"
   + "Input that arrives during a turn comes from the authenticated human operator or the coordinator that owns this ticket. Act on it within the ticket "
   + "and your normal permissions. " + SELF_REVIEW_POLICY + " " + FILES_POLICY + " " + BRANCH_HYGIENE_POLICY + "\n\n" + EXPLORE_POLICY;
+/** A worker with its own CODEX_HOME may read the skills there, on the same terms as ~/.codex. */
+function developerInstructions(): string {
+  const home = codexHome();
+  if (home === codexHome({})) return DEVELOPER_INSTRUCTIONS;
+  return DEVELOPER_INSTRUCTIONS + `\n\nYour own CODEX_HOME is ${JSON.stringify(home)}. Inside this directory, including when it is under ~/.ticket-channel, you may have `
+    + "read-only access to its skills/** and plugins/cache/**/skills/** and to the images you generate in generated_images/**; everything else in it stays forbidden.";
+}
 /** Compact before the next ticket once the last request used this share of the context window. */
 const COMPACT_AT = 0.8;
 // The replay comes immediately after resume, but can arrive in a separate stdout read.
@@ -475,7 +483,7 @@ export class CodexSession {
     return { cwd: this.options.cwd, ...threadSandbox(this.sandbox),
       config: { features: { multi_agent_v2: true }, agents,
         model_auto_compact_token_limit: this.options.autoCompactLimit ?? DEFAULT_CODEX_AUTOCOMPACT, ...(mcpServer ? { mcp_servers: { ticket: mcpServer } } : {}) },
-      developerInstructions: DEVELOPER_INSTRUCTIONS };
+      developerInstructions: developerInstructions() };
   }
 
   private async openThread(ticket = false, mcpServer?: McpServerConfig) {

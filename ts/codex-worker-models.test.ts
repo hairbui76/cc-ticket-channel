@@ -18,6 +18,7 @@ afterEach(async () => {
 
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), "ticket-codex-"));
+  mkdirSync(join(dir, "codex-home"));
   const broker = new FakeBroker();
   const codex = join(dir, "fake-codex");
   const appServer = join(import.meta.dir, "testing", "fake-codex.ts");

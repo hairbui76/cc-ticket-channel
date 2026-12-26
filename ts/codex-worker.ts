@@ -20,14 +20,14 @@
 // when it fails; it never falls back to an uncontained App Server. Only --no-containment or
 // TICKET_SESSION_CONTAINMENT=off run it uncontained: the start log and one chat reply per start warn.
 import { randomUUID } from "node:crypto";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import WebSocket from "ws";
-import { accountLabel, codexAccount } from "./account";
+import { accountLabel, codexAccount, codexHome } from "./account";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { acceptsMessage, coordinatorSteer, workerRoleRefusal } from "./worker-policy";
 import { AskBridge, AskCore, AskDesk, type AskDeskOptions, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askRefusal, type SearchTicketsCall, toolRequest } from "./ask-bridge";
@@ -362,6 +362,19 @@ function config(): Options | undefined {
       !Number.isFinite(timeout) || timeout <= 0 || timeout > 2_147_483) {
     throw new Error("Provide an existing --cwd, a valid timeout and an installed Codex CLI");
   }
+  if (process.env.CODEX_HOME !== undefined) {
+    const home = process.env.CODEX_HOME;
+    if (!isAbsolute(home)) throw new Error("CODEX_HOME must be an absolute path");
+    try {
+      const path = realpathSync(home);
+      if (!statSync(path).isDirectory()) throw new Error("not a directory");
+      accessSync(path, constants.R_OK | constants.X_OK);
+      // Codex canonicalizes this path too. Use the same directory for metadata, policy and file cleanup.
+      process.env.CODEX_HOME = path;
+    } catch {
+      throw new Error("CODEX_HOME must name an existing readable and searchable directory");
+    }
+  }
   if (values["oauth-config"] && values["token-file"]) {
     throw new Error("Choose either --oauth-config or --token-file");
   }
@@ -484,7 +497,7 @@ class Worker {
 
   private ticketFiles(id: string) {
     return new TicketFilesSync({ ticketId: id, root: this.options.cwd,
-      toolCopyRoots: [join(homedir(), ".codex", "generated_images")], client: {
+      toolCopyRoots: [join(codexHome(), "generated_images")], client: {
       request: async (path, { body, signal }) => {
         const credential = this.options.credential;
         const init = { method: body ? "POST" : "GET", body, signal: AbortSignal.any([signal, this.signal]) };

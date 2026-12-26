@@ -1,6 +1,6 @@
 // Codex worker against a fake broker and App Server: ticket and chat threads, steering and shutdown.
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { waitFor } from "./testing";
@@ -56,6 +56,7 @@ function alive(pid: number, started: number): boolean {
 
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), "ticket-codex-"));
+  mkdirSync(join(dir, "codex-home"));
   const broker = new FakeBroker();
   const codex = join(dir, "fake-codex");
   const appServer = join(import.meta.dir, "testing", "fake-codex.ts");

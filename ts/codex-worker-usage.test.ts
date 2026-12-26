@@ -1,6 +1,6 @@
 // Codex worker against a fake broker and App Server: ticket and chat threads, steering and shutdown.
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { waitFor } from "./testing";
@@ -46,6 +46,7 @@ function withSetup(run: (setup: Setup) => Promise<void>) {
 function setup(cleanup: (() => unknown)[], disposed: () => boolean) {
   if (disposed()) throw new Error("Worker test fixture already disposed");
   const dir = mkdtempSync(join(tmpdir(), "ticket-codex-"));
+  mkdirSync(join(dir, "codex-home"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const broker = new FakeBroker();
   cleanup.push(() => broker.stop());
