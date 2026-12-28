@@ -56,7 +56,8 @@ TICKET_ID = re.compile(ID["pattern"])
 CAPABILITIES = "usage-refresh,model-config"
 COORDINATOR_CAPABILITIES = CAPABILITIES + ",questions"
 
-# Claude Code 2.1.336 native bundle: baked catalog aliases, capabilities and default effort.
+# Claude Code 2.1.336 native bundle: baked catalog aliases, capabilities and default effort;
+# Opus 5.6, Sonnet 5.6 and the opus and sonnet aliases as Claude Code 2.1.358 resolves them.
 # The persisted schema (hmt) excludes max even for models whose runtime supports it.
 PERSISTED_EFFORTS = ("low", "medium", "high", "xhigh")
 CLAUDE_MODEL_CATALOG = {
@@ -66,10 +67,12 @@ CLAUDE_MODEL_CATALOG = {
     "claude-opus-4-8": ("Opus 4.8", 4, "high"),
     "claude-opus-5": ("Opus 5", 4, "high"),
     "claude-opus-5-5": ("Opus 5.5", 4, "medium"),
+    "claude-opus-5-6": ("Opus 5.6", 4, "medium"),
     "claude-sonnet-4-5": ("Sonnet 4.5", 0, None),
     "claude-sonnet-4-6": ("Sonnet 4.6", 3, "high"),
     "claude-sonnet-5": ("Sonnet 5", 4, "high"),
     "claude-sonnet-5-5": ("Sonnet 5.5", 4, "medium"),
+    "claude-sonnet-5-6": ("Sonnet 5.6", 4, "medium"),
     "claude-haiku-4-5": ("Haiku 4.5", 0, None),
     "claude-haiku-5-5": ("Haiku 5.5", 4, "medium"),
     "claude-fable-5": ("Fable 5", 4, "high"),
@@ -88,7 +91,7 @@ CLAUDE_MODEL_ALIASES = {
     "opusplan": ("Opus Plan", "sonnet"),
     "opusplan[1m]": ("Opus Plan (1M context)", "sonnet"),
 }
-CLAUDE_ALIAS_DEFAULTS = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5",
+CLAUDE_ALIAS_DEFAULTS = {"opus": "claude-opus-5-6", "sonnet": "claude-sonnet-5-6",
                          "haiku": "claude-haiku-5-5", "fable": "claude-fable-5-2"}
 # Only the differing baked alias targets, in the bundle's provider-flag precedence order.
 CLAUDE_PROVIDER_ALIASES = {

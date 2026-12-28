@@ -510,6 +510,17 @@ ALTER TABLE identities ADD COLUMN password_hash text, ADD COLUMN password_change
 DELETE FROM dashboard_sessions;
 `,
   },
+  {
+    // List prices of Opus 5.6 and Sonnet 5.6 (https://platform.claude.com/docs/en/about-claude/pricing
+    // as read on 2026-12-28); a price the operator already set stays.
+    version: 22,
+    sql: `
+INSERT INTO token_prices(model,input,output,cache_read) VALUES
+  ('claude-opus-5-6', 4, 20, 0.20),
+  ('claude-sonnet-5-6', 2, 10, 0.10)
+ON CONFLICT (model) DO NOTHING;
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */

@@ -170,7 +170,7 @@ describe("Settings → Model tiers", () => {
     expect(settingsModelChoices("codex", "sol-latest", rows).map((c: any) => c.value)).toEqual(["sol-latest", "terra-latest", "gpt-5.5-sol", "gpt-5.4"]);
     expect(settingsModelChoices("codex", "sol-latest", rows)[0].label).toBe("sol-latest (newest gpt-N-sol)");
     expect(settingsModelChoices("claude", "custom-model", rows).map((c: any) => c.value))
-      .toEqual(["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2", "haiku", "custom-model"]);
+      .toEqual(["claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6", "claude-fable-5-2", "claude-sonnet-5-5", "haiku", "custom-model"]);
   });
 });
 

@@ -329,7 +329,7 @@ describe("claude-headless (pure)", () => {
     const models = claudeModels();
     expect(models.find(m => m.id === "opus")).toEqual({ id: "opus", label: "Opus", efforts: ["low", "medium", "high", "xhigh"], default_effort: "medium" });
     expect(models.find(m => m.id === "claude-haiku-4-5")).toEqual({ id: "claude-haiku-4-5", label: "Haiku 4.5", efforts: [], default_effort: null });
-    expect(models.length).toBe(25);
+    expect(models.length).toBe(27);
   });
 });
 
@@ -542,7 +542,7 @@ while :; do sleep 1; done
     const first = broker.modelConfigs[0].body;
     expect(first).toMatchObject({ applies: "next_turn", applied_request_id: null, current: { model: null, effort: null },
       subagents: [{ role: "hard", model: "opus", effort: "high" }, { role: "bulk", model: "sonnet", effort: "high" }] });
-    expect((first.models as unknown[]).length).toBe(25);
+    expect((first.models as unknown[]).length).toBe(27);
     const request_id = crypto.randomUUID();
     broker.push({ kind: "model_config", model: "sonnet", effort: "high", request_id });
     await broker.until(() => broker.modelConfigs.some(r => r.body.applied_request_id === request_id));

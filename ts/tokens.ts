@@ -194,8 +194,8 @@ const ROW_FIELDS = new Set(["model", "input", "output", ...OPTIONAL_RATES, "long
  * "[1m]" or in an effort suffix (agy: "gemini-4-neon-xhigh") also matches its base id.
  */
 export const MODEL_ALIASES: Readonly<Record<string, string>> = {
-  "opus": "claude-opus-5-5", "opus[1m]": "claude-opus-5-5",
-  "sonnet": "claude-sonnet-5-5", "sonnet[1m]": "claude-sonnet-5-5",
+  "opus": "claude-opus-5-6", "opus[1m]": "claude-opus-5-6",
+  "sonnet": "claude-sonnet-5-6", "sonnet[1m]": "claude-sonnet-5-6",
   "haiku": "claude-haiku-5-5",
   "fable": "claude-fable-5-2", "fable[1m]": "claude-fable-5-2",
 };

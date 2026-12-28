@@ -33,7 +33,7 @@ import { DEFAULT_QUOTA_TTL_MINUTES, RATE_LIMIT_CLEARS_MS, type ReportedWindow } 
 import { type TokenEvent, tokenCount } from "./token-queue";
 import { BRANCH_HYGIENE_POLICY, CI_STATUS_POLICY, EXPLORE_POLICY, FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
 
-// ---------- models (the same catalog and aliases channel.py reports for Claude Code 2.1.336) ----------
+// ---------- models (the same catalog and aliases channel.py reports for Claude Code 2.1.358) ----------
 
 const PERSISTED_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
 /** id: [label, number of effort levels, default effort]. */
@@ -41,8 +41,10 @@ const CATALOG: Record<string, [string, number, string | null]> = {
   "claude-opus-4-5": ["Opus 4.5", 0, null], "claude-opus-4-6": ["Opus 4.6", 3, "high"],
   "claude-opus-4-7": ["Opus 4.7", 4, "xhigh"], "claude-opus-4-8": ["Opus 4.8", 4, "high"],
   "claude-opus-5": ["Opus 5", 4, "high"], "claude-opus-5-5": ["Opus 5.5", 4, "medium"],
+  "claude-opus-5-6": ["Opus 5.6", 4, "medium"],
   "claude-sonnet-4-5": ["Sonnet 4.5", 0, null], "claude-sonnet-4-6": ["Sonnet 4.6", 3, "high"],
   "claude-sonnet-5": ["Sonnet 5", 4, "high"], "claude-sonnet-5-5": ["Sonnet 5.5", 4, "medium"],
+  "claude-sonnet-5-6": ["Sonnet 5.6", 4, "medium"],
   "claude-haiku-4-5": ["Haiku 4.5", 0, null], "claude-haiku-5-5": ["Haiku 5.5", 4, "medium"],
   "claude-fable-5": ["Fable 5", 4, "high"], "claude-fable-5-1": ["Fable 5.1", 4, "high"],
   "claude-fable-5-2": ["Fable 5.2", 4, "medium"],
@@ -53,7 +55,7 @@ const ALIASES: Record<string, [string, string]> = {
   "best": ["Best", "opus"], "sonnet[1m]": ["Sonnet (1M context)", "sonnet"], "opus[1m]": ["Opus (1M context)", "opus"],
   "fable[1m]": ["Fable (1M context)", "fable"], "opusplan": ["Opus Plan", "sonnet"], "opusplan[1m]": ["Opus Plan (1M context)", "sonnet"],
 };
-const FAMILY_TARGETS: Record<string, string> = { opus: "claude-opus-5-5", sonnet: "claude-sonnet-5-5", haiku: "claude-haiku-5-5",
+const FAMILY_TARGETS: Record<string, string> = { opus: "claude-opus-5-6", sonnet: "claude-sonnet-5-6", haiku: "claude-haiku-5-5",
   fable: "claude-fable-5-2" };
 
 export type ModelOption = { id: string; label: string; efforts: string[]; default_effort: string | null };

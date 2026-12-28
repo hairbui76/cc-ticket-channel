@@ -126,8 +126,8 @@ async function launch(actor: string, options: Options = {}) {
 describe("Claude model configuration", () => {
   const original = '{"theme":"dark","model":"sonnet","effortLevel":"low","permissions":{"allow":["Read"]},' +
     '"maxEffortLevel":"high","modelSettings":{"opus":{"effortLevel":"low"},' +
-    '"claude-opus-5-5":{"effortLevel":"medium","maxEffortLevel":"xhigh","other":true},' +
-    '"claude-sonnet-5-5":{"effortLevel":"medium"}}}\n';
+    '"claude-opus-5-6":{"effortLevel":"medium","maxEffortLevel":"xhigh","other":true},' +
+    '"claude-sonnet-5-6":{"effortLevel":"medium"}}}\n';
   function settings(initial = original, reportGate?: Promise<void>) {
     const file = fakeClaudeSettings(initial, reportGate);
     cleanup.push(() => rmSync(file.dir, { recursive: true, force: true }));
@@ -200,7 +200,7 @@ describe("Claude model configuration", () => {
     const previous = JSON.parse(original);
     expect(saved).toEqual({ ...previous, model: "opus", modelSettings: {
       ...previous.modelSettings,
-      "claude-opus-5-5": { ...previous.modelSettings["claude-opus-5-5"], effortLevel: "high" },
+      "claude-opus-5-6": { ...previous.modelSettings["claude-opus-5-6"], effortLevel: "high" },
     } });
     expect(Object.keys(saved)).toEqual(Object.keys(JSON.parse(original)));
     expect(statSync(file.path).ino).not.toBe(inode);
@@ -260,7 +260,7 @@ describe("Claude model configuration", () => {
     request = push(broker, null, "high");
     expect((await file.report(3)).body).toMatchObject({ current: { model: "opus", effort: "high" }, applied_request_id: request });
     expect(JSON.parse(readFileSync(file.path, "utf8"))).toMatchObject({ model: "opus", effortLevel: "low",
-      modelSettings: { "claude-opus-5-5": { effortLevel: "high" } } });
+      modelSettings: { "claude-opus-5-6": { effortLevel: "high" } } });
   }, 15000);
 
   test("re-reads a concurrent file replacement before applying the push", async () => {
@@ -270,7 +270,7 @@ describe("Claude model configuration", () => {
     const request = push(broker, "opus", "high");
     expect((await file.report(1)).body.applied_request_id).toBe(request);
     expect(JSON.parse(readFileSync(file.path, "utf8"))).toEqual({ model: "opus", effortLevel: "medium", external: 1,
-      modelSettings: { "claude-opus-5-5": { effortLevel: "high" } } });
+      modelSettings: { "claude-opus-5-6": { effortLevel: "high" } } });
     expect(file.backups()).toHaveLength(1);
     expect(JSON.parse(readFileSync(join(file.dir, file.backups()[0]), "utf8"))).toEqual({
       model: "sonnet", effortLevel: "medium", external: 1,
@@ -292,7 +292,7 @@ describe("Claude model configuration", () => {
 
   test("resolves saved effort by canonical key, then aliases, with the model's cap", async () => {
     const file = settings(JSON.stringify({ model: "opus[1m]", effortLevel: "high", maxEffortLevel: "low",
-      modelSettings: { "opus": { effortLevel: "low" }, "claude-opus-5-5": { effortLevel: "xhigh", maxEffortLevel: "high" } } }));
+      modelSettings: { "opus": { effortLevel: "low" }, "claude-opus-5-6": { effortLevel: "xhigh", maxEffortLevel: "high" } } }));
     await launch("B", { prepare: file.prepare, env: file.env });
     expect((await file.report(0)).body.current).toEqual({ model: "opus[1m]", effort: "high" });
     // In the absence of a canonical row, the first alias spelling that normalizes to it wins.

@@ -1620,7 +1620,7 @@ describe("token usage", () => {
   test("prices: seeded; operator session plus CSRF only; validated; no audit row; spent and API-equivalent never added", async () => {
     expect(seeded.prices.find((p: any) => p.model === "claude-opus-5-5")).toEqual({ model: "claude-opus-5-5", input: 4, output: 20,
       cache_read: 0.2, cache_write: null, cache_write_1h: null, long_context: null });
-    expect(seeded.prices.length).toBe(16);
+    expect(seeded.prices.length).toBe(18);
     const body = { prices: [{ model: "gpt-5*", input: 1.25, output: 10, cache_read: 0.125 }] };
     const stored = [{ ...body.prices[0], cache_write: null, cache_write_1h: null, long_context: null }];
     const raw = (headers: Record<string, string>) => fetch(base + "/api/token-prices", { method: "PUT", body: JSON.stringify(body),

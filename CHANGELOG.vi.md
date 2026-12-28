@@ -2,6 +2,13 @@
 
 Các thay đổi theo từng phiên bản của plugin Claude Code `ticket-channel` và broker đi kèm, mới nhất ở trên. Cách cài và cập nhật: xem hướng dẫn cho [broker](docs/guide/install.vi.md#nâng-cấp) và [plugin](docs/guide/coordinators.vi.md#plugin-claude-code).
 
+## 0.23.2 (Opus 5.6 và Sonnet 5.6)
+
+- **Model Claude mới.** Worker Claude nhận `claude-opus-5-6` và `claude-sonnet-5-6` cho ticket, tier và mặc định của worker; tên ngắn `opus` và `sonnet` giờ trỏ tới hai model này. Máy worker cần Claude Code 2.1.354 trở lên (`claude update`).
+- **Mặc định của tier không đổi:** đổi ở tab Settings trên dashboard.
+
+Migration 22 thêm giá niêm yết của hai model. Khởi động lại worker Claude cùng với broker.
+
 ## 0.23.1 (hai tài khoản Codex trên một máy)
 
 - **Worker Codex có thể có thư mục đăng nhập riêng.** Đặt `CODEX_HOME` trong file env của worker và đăng nhập một lần ở đó: hai tài khoản Codex chạy được trên cùng một máy, mỗi tài khoản có đăng nhập, phiên và quota riêng ([Hai tài khoản Codex trên một máy](docs/guide/workers.vi.md#hai-tài-khoản-codex-trên-một-máy)). Adapter giờ cũng dọn ảnh đã tạo trong thư mục đó, và báo cho Codex biết được đọc các skill ở đó.

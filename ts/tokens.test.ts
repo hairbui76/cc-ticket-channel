@@ -143,7 +143,7 @@ describe("parsePrices and parseStatsQuery", () => {
   });
 
   test("matchPrice: aliases, [1m] and effort suffixes, exact before the longest prefix", () => {
-    const rows = [full("claude-opus-5-5"), full("claude-sonnet-5-5"), full("claude-haiku-5-5"), full("claude-fable-5-2"),
+    const rows = [full("claude-opus-5-6"), full("claude-sonnet-5-6"), full("claude-opus-5-5"), full("claude-sonnet-5-5"), full("claude-haiku-5-5"), full("claude-fable-5-2"),
       full("gemini-4-neon"), full("gemini-*"), full("gemini-4-*"), full("gpt-6.1-sol"), full("gpt-6.1-sol-high")];
     const id = (model: string | null) => matchPrice(model, rows)?.model ?? null;
     for (const [alias, target] of Object.entries(MODEL_ALIASES)) expect({ alias, id: id(alias) }).toEqual({ alias, id: target });
@@ -274,7 +274,7 @@ describe("storage and statistics", () => {
     expect(byModel["gpt-6.1-sol"]).toEqual(full("gpt-6.1-sol", { input: 2, output: 10, cache_read: 0.1,
       long_context: { threshold_tokens: 272000, input: 4, output: 15 } }));
     expect(byModel["gemini-4-neon"]).toEqual(full("gemini-4-neon", { input: 3, output: 15, cache_read: 0.15 }));
-    expect(seeded.prices.map(p => p.model)).toEqual(["claude-fable-5-2", "claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5",
+    expect(seeded.prices.map(p => p.model)).toEqual(["claude-fable-5-2", "claude-haiku-5-5", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5", "claude-sonnet-5-6",
       "gemini-3.1-pro-preview", "gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon",
       "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol"]);
     // No cache write price is seeded: the 1.25x and 2x defaults apply.

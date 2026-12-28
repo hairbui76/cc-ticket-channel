@@ -305,7 +305,7 @@ export function tiersEventText(event, name = id => id) {
 
 /** Suggested models per kind in the Settings grid (the reported and current ones are added). */
 export const MODEL_SUGGESTIONS = {
-  claude: ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"],
+  claude: ["claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6", "claude-fable-5-2"],
   codex: ["sol-latest", "terra-latest"],
   agy: Object.keys(AGY_MODELS),
 };

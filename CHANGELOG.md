@@ -2,6 +2,13 @@
 
 Changes per release of the `ticket-channel` Claude Code plugin and the broker shipped with it, newest first. To install or update, see the guides for the [broker](docs/guide/install.md#upgrade) and the [plugin](docs/guide/coordinators.md#claude-code-plugin).
 
+## 0.23.2 (Opus 5.6 and Sonnet 5.6)
+
+- **New Claude models.** Claude workers offer `claude-opus-5-6` and `claude-sonnet-5-6` for tickets, tiers and worker defaults, and the short names `opus` and `sonnet` now mean them. The worker machine needs Claude Code 2.1.354 or later (`claude update`).
+- **Tier defaults are unchanged:** change them on the dashboard's Settings tab.
+
+Migration 22 adds the list prices of the two models. Restart the Claude workers with the broker.
+
 ## 0.23.1 (two Codex accounts on one machine)
 
 - **A Codex worker can have its own login directory.** Set `CODEX_HOME` in the worker's env file and sign in there once: two Codex accounts then run on one machine, each with its own login, sessions and quota ([Two Codex accounts on one machine](docs/guide/workers.md#two-codex-accounts-on-one-machine)). The adapter now also cleans up generated images in that directory, and tells Codex that it may read the skills there.

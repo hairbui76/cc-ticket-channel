@@ -200,7 +200,8 @@ export function effective(request: Request, kind: string, mapping: TierMapping =
 
 /** The owner's allow-list for set_worker_model: what the coordinator may set on a worker. */
 export const COORDINATOR_SETTABLE: Readonly<Record<Kind, Readonly<Record<string, readonly string[]>>>> = {
-  claude: { "claude-sonnet-5-5": ["medium"], "claude-opus-5-5": ["medium", "high"] },
+  claude: { "claude-sonnet-5-5": ["medium"], "claude-opus-5-5": ["medium", "high"],
+    "claude-sonnet-5-6": ["medium"], "claude-opus-5-6": ["medium", "high"] },
   codex: { "sol-latest": ["medium", "high"] },
   agy: { "gemini-4-neon": ["medium", "high"], "claude-sonnet-5-5": ["high"] },
 };
