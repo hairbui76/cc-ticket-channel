@@ -85,6 +85,7 @@ Access tokens from the built-in server last one hour and work only on `/mcp`. Re
 | `ack_result` | Coordinator | Marks a result as received, which stops its replay and releases the ticket's lease |
 | `reassign_task`, `cancel_task`, `release_lease`, `answer_question` | Coordinator | See the sections below |
 | `message_ticket` | Coordinator | Sends a message to the worker about its running ticket |
+| `reset_worker` | Coordinator | Frees an offline worker whose old session the broker still holds, for example after its machine crashed ([when](workers.md#stop-restart-and-exit-codes)) |
 | `ci_status` | Both | The CI result of a `wip/` branch ([docs/ci.md](../ci.md)) |
 | `claim_task`, `finish_task` | Worker | Start a ticket and report its result ([Workers](workers.md#how-a-worker-handles-tickets)) |
 | `reply` | Both | Answers the admin's chat on the dashboard |

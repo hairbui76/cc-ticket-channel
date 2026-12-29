@@ -309,10 +309,10 @@ describe("/mcp with static bearer tokens", () => {
     const latest = await (await mcp(tokens.A, "initialize", { protocolVersion: "1999-01-01" })).json() as any;
     expect(latest.result.protocolVersion).toBe("2025-11-25");
   });
-  test("plugin 0.23.2: serverInfo, the tiers, ask_master, continue and worker guidance, and the tool schemas", async () => {
+  test("plugin 0.24.0: serverInfo, the tiers, ask_master, continue and worker guidance, and the tool schemas", async () => {
     const { ASK_MASTER_POLICY, CONTINUE_POLICY, FILES_POLICY, SELF_REVIEW_POLICY, TIER_POLICY } = await import("./mcp");
     const plugin = JSON.parse(readFileSync(join(root, ".claude-plugin/plugin.json"), "utf8"));
-    expect(plugin.version).toBe("0.23.2");
+    expect(plugin.version).toBe("0.24.0");
     const r = await (await mcp(tokens.A, "initialize", { protocolVersion: "2025-06-18" })).json() as any;
     expect(r.result.serverInfo).toEqual({ name: "ticket-channel", title: "Ticket Channel", version: plugin.version });
     for (const text of [TIER_POLICY, ASK_MASTER_POLICY, CONTINUE_POLICY, "Nothing is pushed to this connection: call inbox", "release_lease",
@@ -386,7 +386,7 @@ describe("/mcp with static bearer tokens", () => {
     const names = (entries: Awaited<ReturnType<typeof tools>>) => entries.map(entry => entry.name).sort();
     const coordinatorTools = await tools(tokens.A);
     expect(names(coordinatorTools)).toEqual(["ack_result", "answer_question", "assign_task", "cancel_task", "ci_status", "execute", "get_task", "inbox", "list_tasks", "list_workers",
-      "message_ticket", "reassign_task", "release_lease", "reply", "search_tickets"]);
+      "message_ticket", "reassign_task", "release_lease", "reply", "reset_worker", "search_tickets"]);
     expect(coordinatorTools.find(tool => tool.name === "execute")?.description).toContain("message_ticket");
     expect(names(await tools(tokens.B))).toEqual(["ci_status", "claim_task", "execute", "finish_task", "get_task", "list_tasks", "reply", "search_tickets", "set_session"]);
     const denied = await (await mcp(tokens.B, "tools/call", { name: "assign_task", arguments: {} })).json() as any;

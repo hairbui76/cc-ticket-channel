@@ -85,6 +85,7 @@ Access token do máy chủ tích hợp cấp có hạn một giờ và chỉ dù
 | `ack_result` | Coordinator | Đánh dấu đã nhận kết quả: broker ngừng gửi lại và giải phóng lease của ticket |
 | `reassign_task`, `cancel_task`, `release_lease`, `answer_question` | Coordinator | Xem các mục bên dưới |
 | `message_ticket` | Coordinator | Gửi tin nhắn cho worker về ticket đang chạy |
+| `reset_worker` | Coordinator | Giải phóng một worker đang offline mà broker vẫn giữ phiên cũ, ví dụ sau khi máy của nó bị sập ([khi nào dùng](workers.vi.md#dừng-khởi-động-lại-và-mã-thoát)) |
 | `ci_status` | Cả hai | Kết quả CI của một nhánh `wip/` ([docs/ci.md](../ci.md), tiếng Anh) |
 | `claim_task`, `finish_task` | Worker | Bắt đầu một ticket và báo kết quả ([Worker](workers.vi.md#worker-xử-lý-ticket-thế-nào)) |
 | `reply` | Cả hai | Trả lời chat của admin trên dashboard |

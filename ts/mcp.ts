@@ -11,7 +11,7 @@ export type McpRole = "coordinator" | "worker";
 /** Who is calling /mcp: its role and display label (Auth.roleOf and labelOf). */
 export type McpCaller = { role: McpRole; label: string };
 
-export const SERVER_VERSION = "0.23.2";
+export const SERVER_VERSION = "0.24.0";
 export const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
 const ID = { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$" };
@@ -172,6 +172,13 @@ const TOOLS: Record<string, ToolSpec & { roles: "all" | "coordinator" | "worker"
   cancel_task: { roles: "coordinator", name: "cancel_task",
     description: "Cancel a queued ticket: " + CANCEL_POLICY + " Returns the ticket.",
     inputSchema: object({ id: ID, reason: { ...TEXT, maxLength: 500 } }, ["id", "reason"]) },
+  reset_worker: { roles: "coordinator", name: "reset_worker",
+    description: "Free a worker that crashed or whose machine restarted: the broker still holds its old session, so its "
+      + "new process is refused (\"pinned to another session\") and it stays offline. Only for an offline worker away for at "
+      + "least 2 minutes; an online one is refused with 409. Your ticket still running on it is marked failed (continue it "
+      + "with continue_of); another owner's running ticket refuses the reset. Afterwards the worker's service has to start "
+      + "again (by itself where a retry timer is installed). Returns {ok, worker, failed_tickets}.",
+    inputSchema: object({ worker: WORKER }, ["worker"]) },
   inbox: { roles: "coordinator", name: "inbox",
     description: "What a connection without pushes reads: for your own tickets, results {id, worker, status} (done or "
       + "failed, not yet acknowledged: read each with get_task, report it, then ack_result), open questions "

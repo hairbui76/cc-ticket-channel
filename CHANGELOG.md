@@ -2,6 +2,13 @@
 
 Changes per release of the `ticket-channel` Claude Code plugin and the broker shipped with it, newest first. To install or update, see the guides for the [broker](docs/guide/install.md#upgrade) and the [plugin](docs/guide/coordinators.md#claude-code-plugin).
 
+## 0.24.0 (coordinators can reset a crashed worker)
+
+- **`reset_worker`.** After a crash or a power cut the broker still holds a worker's old session and refuses its new one, and until now only an admin could press **Reset session**. A coordinator can now free such a worker with `reset_worker`. It works only for a worker that is offline and has been away for at least 2 minutes, and never touches another owner's running ticket; the coordinator's own ticket on it is marked failed. The audit event names the coordinator.
+- **Admins are unchanged:** the dashboard button still resets any worker, live ones included.
+
+No migration. Adapters did not change. Claude Code coordinators on the plugin get the tool after `/mcp` reconnect.
+
 ## 0.23.2 (Opus 5.6 and Sonnet 5.6)
 
 - **New Claude models.** Claude workers offer `claude-opus-5-6` and `claude-sonnet-5-6` for tickets, tiers and worker defaults, and the short names `opus` and `sonnet` now mean them. The worker machine needs Claude Code 2.1.354 or later (`claude update`).

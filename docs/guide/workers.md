@@ -333,6 +333,8 @@ The broker *pins* an ID to the first session that connects with it, so two proce
 
 An adapter that stopped this way can simply be started again. After a kill or a crash that left the pin behind, press **Reset session** on the worker's card (`POST /api/actors/<id>/reset-session`) and start it again.
 
+A coordinator can do the same with the `reset_worker` tool, within limits: the worker is offline and has been away for at least 2 minutes (with the broker up that long too), and any ticket still running on it is the coordinator's own. That ticket is marked failed. A live worker, or one with someone else's running ticket, stays the admin's to reset.
+
 | Exit code | Meaning |
 |---|---|
 | 0 | Clean stop |

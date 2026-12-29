@@ -339,6 +339,8 @@ Phía broker:
 
 Adapter dừng theo cách này thì chỉ cần chạy lại. Nếu nó bị kill hoặc sập và để lại ghim, bấm **Reset session** trên thẻ của worker (`POST /api/actors/<id>/reset-session`) rồi chạy lại.
 
+Coordinator cũng làm được việc này bằng tool `reset_worker`, trong giới hạn: worker đang offline và đã vắng ít nhất 2 phút (broker cũng phải chạy được chừng đó), và ticket còn đang chạy trên worker (nếu có) là của chính coordinator đó. Ticket ấy bị đánh dấu thất bại. Worker đang online, hoặc đang giữ ticket của người khác, thì chỉ admin reset được.
+
 | Mã thoát | Ý nghĩa |
 |---|---|
 | 0 | Dừng sạch |

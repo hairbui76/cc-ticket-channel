@@ -2,6 +2,13 @@
 
 Các thay đổi theo từng phiên bản của plugin Claude Code `ticket-channel` và broker đi kèm, mới nhất ở trên. Cách cài và cập nhật: xem hướng dẫn cho [broker](docs/guide/install.vi.md#nâng-cấp) và [plugin](docs/guide/coordinators.vi.md#plugin-claude-code).
 
+## 0.24.0 (coordinator reset được worker bị sập)
+
+- **`reset_worker`.** Sau khi worker bị sập hoặc mất điện, broker vẫn giữ phiên cũ và từ chối phiên mới; trước đây chỉ admin bấm được **Reset session**. Giờ coordinator giải phóng được worker đó bằng `reset_worker`. Tool chỉ dùng được khi worker đang offline và đã vắng ít nhất 2 phút, và không bao giờ đụng tới ticket đang chạy của người khác; ticket của chính coordinator trên worker đó bị đánh dấu thất bại. Nhật ký ghi rõ coordinator nào đã reset.
+- **Admin không đổi:** nút trên dashboard vẫn reset được mọi worker, kể cả worker đang chạy.
+
+Không có migration. Adapter không đổi. Coordinator dùng plugin Claude Code có tool này sau khi `/mcp` reconnect.
+
 ## 0.23.2 (Opus 5.6 và Sonnet 5.6)
 
 - **Model Claude mới.** Worker Claude nhận `claude-opus-5-6` và `claude-sonnet-5-6` cho ticket, tier và mặc định của worker; tên ngắn `opus` và `sonnet` giờ trỏ tới hai model này. Máy worker cần Claude Code 2.1.354 trở lên (`claude update`).

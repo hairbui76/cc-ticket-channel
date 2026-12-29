@@ -59,8 +59,10 @@ const DELIVERY_RETRY_MAX = 10_000;
 const DELIVERY_RETRY_MIN_MS = 100;
 const DELIVERY_RETRY_MAX_MS = 5_000;
 
-export const RESET_RESULT = "Session reset by operator: the session that claimed this ticket was replaced. "
+const resetResult = (by: string) => `Session reset by ${by}: the session that claimed this ticket was replaced. `
   + "Inspect the workspace before retrying.";
+/** reset_worker: how long a worker must have been away (and the broker up) before a coordinator may take its session. */
+export const RESET_AWAY_MS = 2 * 60 * 1000;
 const RELEASE_RESULT = "worker stopped (session released)";
 
 // The shared error line (ts/describe-error.ts); re-exported for ts/broker.ts and the tests.
@@ -233,6 +235,7 @@ type Push =
   | { type: "stop"; worker: string; ticket_id: string; message_id: number | null }
   | { type: "presence"; actor: string }
   | { type: "release"; actor: string; session: string }
+  | { type: "reset"; actor: string; lastSeen: string | null }
   | { type: "usage"; actor: string; account: string | null; usage: Usage }
   | { type: "model_config"; actor: string; event: ModelConfigEvent }
   | { type: "tokens"; actor: string; tickets: string[] }
@@ -262,8 +265,8 @@ export function usageRow(row: any): Usage {
 
 const allTools = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "claim_task", "finish_task", "ack_result",
   "release_lease", "reassign_task", "cancel_task", "reply", "set_worker_model", "answer_question", "ask_master", "question_delivered", "set_session",
-  "message_ticket", "ci_status", "search_tickets", "inbox"]);
-/** A coordinator's Code Mode operations. set_worker_model is not among them: it is admin only. */
+  "message_ticket", "ci_status", "search_tickets", "inbox", "reset_worker"]);
+/** A coordinator's Code Mode operations. set_worker_model (admin only) and reset_worker (one call each) are not among them. */
 export const aTools: ReadonlySet<string> = new Set(["list_tasks", "get_task", "list_workers", "assign_task", "ack_result",
   "release_lease", "reassign_task", "cancel_task", "reply", "answer_question", "message_ticket", "inbox", "ci_status",
   "search_tickets"]);
@@ -826,6 +829,8 @@ export class Broker {
   private pinnedSessions = new Map<string, string>();
   /** Per actor, when its last best-effort last_seen touch was started (performance.now()). */
   private pinTouched = new Map<string, number>();
+  /** When this broker started (performance.now()), for reset_worker; a test moves it. */
+  startedAt = performance.now();
   private readonly pinTouchMs: number;
   /** The queued pins started by pure reads (readPin), by actor + session, while in flight. */
   private backgroundPins = new Map<string, Promise<boolean>>();
@@ -1214,6 +1219,11 @@ export class Broker {
           this.stream("usage", { actor: push.actor, account: push.account, usage: push.usage });
         } else if (push.type === "tokens") {
           this.tokensChanged(push.actor, push.tickets);
+        } else if (push.type === "reset") {
+          if (push.lastSeen) this.touch(push.actor, push.lastSeen);
+          this.forgetMcp(push.actor);
+          this.forgetPin(push.actor);
+          this.stream("presence", await this.worker(push.actor));
         } else if (push.type === "release") {
           // Not awaited: the offline write that follows writes an audit row (a transaction), whose
           // fan-out runs on this chain after this one.
@@ -1528,6 +1538,10 @@ export class Broker {
     if (op === "message_ticket") {
       if (!lead) throw new RequestError(403, "Coordinator only");
       return this.messageTicket(ctx, actor, args, scope);
+    }
+    if (op === "reset_worker") {
+      if (role !== "coordinator") throw new RequestError(403, "Coordinator only");
+      return this.resetWorker(ctx, actor, args);
     }
     if (op === "inbox") {
       if (role !== "coordinator") throw new RequestError(403, "Coordinator only");
@@ -2678,15 +2692,7 @@ export class Broker {
     this.forgetPin(actor);
     const { ids: failed, lastSeen } = await this.critical(() => this.transaction(async ctx => {
       await this.lockSession(ctx.db, actor);
-      const [removed] = await ctx.db`DELETE FROM actor_sessions WHERE actor=${actor} RETURNING session_id, last_seen_at`;
-      const ids = await this.failRunningTickets(ctx, actor, "operator", RESET_RESULT, "reset");
-      // The removed pin's last_seen_at is kept in the event: after a restart it is still when the
-      // actor was last seen, so an outage's clock does not start again (loadSeenBefore).
-      const lastSeen = removed ? iso(removed.last_seen_at) : null;
-      await this.event(ctx, "session_reset", "operator", null,
-        { actor, session_id_short: removed ? shortSession(removed.session_id) : null, failed_tickets: ids,
-          ...(lastSeen ? { last_seen_at: lastSeen } : {}) });
-      return { ids, lastSeen };
+      return this.removePin(ctx, actor, "operator");
     }, "reset_session", "operator"));
     // In memory only once committed.
     if (lastSeen) this.touch(actor, lastSeen);
@@ -2694,6 +2700,48 @@ export class Broker {
     this.forgetMcp(actor);
     this.forgetPin(actor);
     return { ok: true, actor, failed_tickets: failed };
+  }
+
+  /** Delete the actor's pin, fail its running tickets and write the audit row. The caller holds lockSession. */
+  private async removePin(ctx: Ctx, actor: string, by: string) {
+    const [removed] = await ctx.db`DELETE FROM actor_sessions WHERE actor=${actor} RETURNING session_id, last_seen_at`;
+    const ids = await this.failRunningTickets(ctx, actor, by, resetResult(by), "reset");
+    // The removed pin's last_seen_at is kept in the event: after a restart it is still when the
+    // actor was last seen, so an outage's clock does not start again (loadSeenBefore).
+    const lastSeen = removed ? iso(removed.last_seen_at) : null;
+    await this.event(ctx, "session_reset", by, null,
+      { actor, session_id_short: removed ? shortSession(removed.session_id) : null, failed_tickets: ids,
+        ...(lastSeen ? { last_seen_at: lastSeen } : {}) });
+    return { ids, lastSeen };
+  }
+
+  /**
+   * reset_worker {worker}: a coordinator removes the pin a crashed worker or VM left behind, so the
+   * worker's next process can connect. Never a live session: the worker must be offline, away for
+   * RESET_AWAY_MS with the broker up as long (after a broker restart workers still reconnect), and
+   * any ticket still running on it must be the caller's. Everything else is the admin's reset.
+   */
+  private async resetWorker(ctx: Ctx, by: string, args: Record<string, unknown>) {
+    const { worker } = args;
+    if (typeof worker !== "string" || !this.auth.isWorker(worker)) throw new RequestError(400, "Unknown worker ID");
+    await this.lockSession(ctx.db, worker);
+    const [pin] = await ctx.db`SELECT last_seen_at FROM actor_sessions WHERE actor=${worker}`;
+    if (!pin) throw new RequestError(409, `${worker} has no session to reset: it can connect as it is`);
+    if (this.connected.get(worker)) {
+      throw new RequestError(409, `${worker} is online: a reset would stop it; only an admin resets a live worker`);
+    }
+    const away = Math.min(Date.now() - (pin.last_seen_at as Date).getTime(), performance.now() - this.startedAt);
+    if (away < RESET_AWAY_MS) {
+      throw new RequestError(409, `${worker} may still be reconnecting; try again in ${Math.ceil((RESET_AWAY_MS - away) / 1000)} s`);
+    }
+    // The lease lock before any ticket row (failRunningTickets takes it again).
+    await leaseLock(ctx.db);
+    const [other] = await ctx.db`SELECT 1 FROM tickets WHERE worker=${worker} AND status='running'
+      AND (creator IS NOT NULL OR owner IS DISTINCT FROM ${by}) LIMIT 1`;
+    if (other) throw new RequestError(409, `${worker} has a running ticket that is not yours; ask its owner or an admin`);
+    const { ids, lastSeen } = await this.removePin(ctx, worker, by);
+    ctx.out.push({ type: "reset", actor: worker, lastSeen });
+    return { ok: true, worker, failed_tickets: ids };
   }
 
   /**
