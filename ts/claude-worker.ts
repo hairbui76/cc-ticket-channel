@@ -59,6 +59,7 @@ import { ClaudeProcess, ClaudeUsage, DEFAULT_AUTOCOMPACT_WINDOW, MAX_AUTOCOMPACT
   subagentReport, CallTokens, validateClaudeExtraArgs, watchResume } from "./claude-headless";
 import { EXIT_SANDBOX_UNAVAILABLE, SANDBOX_USAGE, type SandboxPaths, type SandboxSwitch, askSocketInside, describeSandbox, ensureBashProfile, preflight, sandboxArgs,
   sandboxEnabled, sandboxLayout, sandboxOptions, sessionEnvAllow, within } from "./claude-sandbox";
+import { probeClaudeQuota, type ProbeOptions, probeOptions } from "./claude-quota-probe";
 import { DEFAULT_QUOTA_TTL_MINUTES } from "./gemini-usage";
 import { ProcTree } from "./proc-tree";
 import { type Billing, TokenQueue } from "./token-queue";
@@ -84,6 +85,8 @@ export type Options = {
   grace: number;
   usageHeartbeat: number;
   quotaTtl: number;
+  /** The plan usage probe, when the worker runs on a subscription token (probeOptions). */
+  probe?: ProbeOptions;
   /** Extra arguments for every session (--claude-arg, repeatable). */
   extra: ReturnType<typeof validateClaudeExtraArgs>;
   /** Whether sessions run in the bubblewrap sandbox (sandboxEnabled), and its paths. */
@@ -437,9 +440,12 @@ function config(): Options | undefined {
     sandbox, sandboxPaths: { home: homedir(), claudeHome, stateDir, tokenFile, cwd },
     account: env.TICKET_ACCOUNT ? accountLabel(env.TICKET_ACCOUNT) : fileAccount(env, actor, report),
     chatIdle: seconds("chat-idle", values["chat-idle"], 86400), grace: seconds("stop-grace", values["stop-grace"], 60),
-    usageHeartbeat: seconds("usage-heartbeat", values["usage-heartbeat"], 86400), quotaTtl: ttl * 60_000,
+    usageHeartbeat: seconds("usage-heartbeat", values["usage-heartbeat"], 86400), quotaTtl: ttl * 60_000, probe: probeOptions(env),
     extra, bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts"), resumeInit, backgroundIdle };
 }
+
+/** The least time between two usage probes (Refresh, quota errors). */
+const PROBE_GAP_MS = 20_000;
 
 export class Worker {
   private queue: string[] = [];
@@ -465,6 +471,9 @@ export class Worker {
   private released = false;
   private resetDuringRelease = false;
   exitCode = 0;
+  private probing = false;
+  private probedAt = 0;
+  private probeError: string | undefined;
   private abort = new AbortController();
   private signal = this.abort.signal;
   private readonly tokens: TokenQueue;
@@ -601,6 +610,33 @@ export class Worker {
     this.post("usage", body).catch(() => { this.usageSent = undefined; });
   }
 
+  /**
+   * Ask the API for the account's usage (ts/claude-quota-probe.ts) and report it: at start, every
+   * options.probe.intervalMs, on the dashboard's Refresh, and after a quota error (is it the account's
+   * limit or only one model's?). At most one at a time, PROBE_GAP_MS apart. A failure keeps the last figures.
+   */
+  private async probeUsage(): Promise<void> {
+    const { probe } = this.options;
+    if (!probe || this.probing || this.signal.aborted || Date.now() - this.probedAt < PROBE_GAP_MS) return;
+    this.probing = true;
+    this.probedAt = Date.now();
+    try {
+      this.usage.probed(await probeClaudeQuota(probe, this.signal));
+      this.probeError = undefined;
+      this.reportUsage(true);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!this.signal.aborted && message !== this.probeError) report(`Could not read the plan usage: ${message}`);
+      this.probeError = message;
+    } finally {
+      this.probing = false;
+    }
+  }
+
+  private probeWhenDue() {
+    if (this.options.probe && Date.now() - this.probedAt >= this.options.probe.intervalMs) void this.probeUsage();
+  }
+
   /** The model-config report: what the next session starts with, the models, and the subagents. */
   modelReport() {
     return { current: { model: this.desired.model ?? this.lastModel, effort: this.desired.effort },
@@ -685,7 +721,9 @@ export class Worker {
       if (line.type === "assistant" && line.error) {
         const message = isObject(line.message) && Array.isArray(line.message.content)
           ? line.message.content.map(part => isObject(part) && typeof part.text === "string" ? part.text : "").join(" ") : "";
-        if (this.usage.failed(line.error, message)) this.reportUsage(true);
+        const reason = this.usage.failed(line.error, message);
+        if (reason) this.reportUsage(true);
+        if (reason === "quota") void this.probeUsage();
       }
       calls.line(line, sessionId, ticket);
     };
@@ -1295,7 +1333,10 @@ export class Worker {
     let event: unknown;
     try { event = JSON.parse(data.toString()); } catch { return; }
     if (!isObject(event) || this.ended) return;
-    if (event.kind === "usage_refresh") return this.reportUsage(true);
+    if (event.kind === "usage_refresh") {
+      this.reportUsage(true);
+      return void this.probeUsage();
+    }
     if (event.kind === "model_config") return this.applyModelPush(event);
     if (event.kind === "answer") return void this.desk.answer(event).catch(() => {});
     if (event.kind === "stop" && typeof event.ticket_id === "string" && ticketId.test(event.ticket_id)) {
@@ -1357,6 +1398,7 @@ export class Worker {
         this.tokens.start();
         this.reportModels();
         this.reportUsage(true);
+        this.probeWhenDue();
         this.noticeSandboxOff();
         ping = setInterval(() => {
           if (ws.readyState !== WebSocket.OPEN) return;
@@ -1475,6 +1517,7 @@ export class Worker {
     this.heartbeat = setInterval(() => {
       if (this.usage.expire()) this.reportUsage(true);
       else this.reportUsage();
+      if (this.ws?.readyState === WebSocket.OPEN) this.probeWhenDue();
     }, Math.min(this.options.usageHeartbeat, 60_000));
     let delay = 1000;
     try {

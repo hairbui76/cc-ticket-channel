@@ -29,6 +29,7 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { isObject } from "./auth";
 import { cleanMessage } from "./codex-usage";
+import { FABLE_WINDOW, type ProbeResult } from "./claude-quota-probe";
 import { DEFAULT_QUOTA_TTL_MINUTES, RATE_LIMIT_CLEARS_MS, type ReportedWindow } from "./gemini-usage";
 import { type TokenEvent, tokenCount } from "./token-queue";
 import { BRANCH_HYGIENE_POLICY, CI_STATUS_POLICY, EXPLORE_POLICY, FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
@@ -315,15 +316,18 @@ function merge(before: TokenEvent, after: TokenEvent): TokenEvent {
   return event;
 }
 
-const WINDOWS: Record<string, [string, number]> = { five_hour: ["5 hours", 300], seven_day: ["7 days", 10080],
-  seven_day_overage_included: ["7 days (incl. overage)", 10080] };
+/** stream window: [reported id, label, minutes]. seven_day_overage_included (claim 7d_oi) is the weekly Fable window. */
+const WINDOWS: Record<string, [string, string, number]> = { five_hour: ["five_hour", "5 hours", 300], seven_day: ["seven_day", "7 days", 10080],
+  seven_day_overage_included: [FABLE_WINDOW.id, FABLE_WINDOW.label, FABLE_WINDOW.window_minutes] };
+
+const WINDOW_ORDER = Object.values(WINDOWS).map(([id]) => id);
 
 /** Usage windows from a rate_limit_event's unifiedWindows (utilization 0..1 becomes a percentage). */
 export function rateLimitWindows(info: unknown): ReportedWindow[] {
   if (!isObject(info) || !isObject(info.unifiedWindows)) return [];
   const windows: ReportedWindow[] = [];
-  for (const [id, [label, minutes]] of Object.entries(WINDOWS)) {
-    const window = info.unifiedWindows[id];
+  for (const [name, [id, label, minutes]] of Object.entries(WINDOWS)) {
+    const window = info.unifiedWindows[name];
     if (!isObject(window) || typeof window.utilization !== "number" || !Number.isFinite(window.utilization)) continue;
     const resets = typeof window.resetsAt === "number" && Number.isFinite(window.resetsAt) ? new Date(window.resetsAt * 1000).toISOString() : null;
     windows.push({ id, label, used_percent: Math.min(100, Math.max(0, Math.round(window.utilization * 10000) / 100)),
@@ -343,7 +347,8 @@ export function classifyClaudeError(error: unknown, rejectedWindow: boolean): Bl
 }
 
 /**
- * The worker's usage report: windows from the latest rate_limit_event, and a blocked state set by a
+ * The worker's usage report: windows from the quota probe and the rate_limit_events since (an event
+ * names only the windows its model counts against, so the others stay), and a blocked state set by a
  * rate-limit, quota or billing error (or a rejected window). A quota or rate limit clears by itself
  * at the window's reset time, else after the quota TTL (quota) or RATE_LIMIT_CLEARS_MS; billing
  * clears only after a turn that worked.
@@ -365,7 +370,11 @@ export class ClaudeUsage {
     if (!isObject(info)) return false;
     const before = this.key();
     const windows = rateLimitWindows(info);
-    if (windows.length) this.windows = windows;
+    if (windows.length) {
+      this.windows = [...this.windows.filter(old => !windows.some(w => w.id === old.id)), ...windows]
+        .sort((a, b) => WINDOW_ORDER.indexOf(a.id) - WINDOW_ORDER.indexOf(b.id));
+      this.observedAt = new Date(this.now());
+    }
     const resets = typeof info.resetsAt === "number" ? info.resetsAt * 1000 : undefined;
     if (info.status === "rejected") {
       this.rejectedUntil = resets ?? this.now() + this.quotaTtlMs;
@@ -377,6 +386,19 @@ export class ClaudeUsage {
     }
     if (this.key() !== before) this.observedAt = new Date(this.now());
     return this.key() !== before;
+  }
+
+  /**
+   * A probe's answer replaces every window. When it shows the account works, a quota block ends: the
+   * limit was one model's (Fable credits, for example), or it was lifted early.
+   */
+  probed({ windows, usable }: ProbeResult) {
+    this.windows = windows;
+    this.observedAt = new Date(this.now());
+    if (usable && this.blocked?.reason === "quota") {
+      this.rejectedUntil = undefined;
+      this.clear();
+    }
   }
 
   /** An assistant message with an error; returns the block reason, if it blocks. */

@@ -2,6 +2,15 @@
 
 Các thay đổi theo từng phiên bản của plugin Claude Code `ticket-channel` và broker đi kèm, mới nhất ở trên. Cách cài và cập nhật: xem hướng dẫn cho [broker](docs/guide/install.vi.md#nâng-cấp) và [plugin](docs/guide/coordinators.vi.md#plugin-claude-code).
 
+## 0.24.1 (quota của worker Claude hiện đúng)
+
+- **Worker Claude đang rảnh vẫn báo đúng quota.** Trước đây worker chỉ biết quota khi đang chạy phiên, nên dashboard có thể hiện 100% nhiều giờ sau khi quota đã reset. Giờ mỗi worker tự hỏi API lúc kết nối, 10 phút một lần và khi bấm **Refresh** (một yêu cầu rất nhỏ; [chi tiết](docs/guide/workers.vi.md#worker-claude)).
+- **Hiện quota tuần của Fable** ("Fable · 7 days"), là 100% khi tài khoản hết credits Fable. Quota này chỉ cảnh báo, không làm worker bị coi là không sẵn sàng. Trước đây nó mang tên "7 days (incl. overage)" và biến mất ngay khi model khác chạy.
+- **Hết credits Fable không còn chặn worker** chạy các model khác.
+- **Dashboard:** cửa sổ quota đã qua giờ reset được tính là 0% và ghi "has reset".
+
+Không có migration. Khởi động lại các worker Claude. Đặt `TICKET_FABLE_PROBE_SECONDS=0` trong file env của worker để tắt.
+
 ## 0.24.0 (coordinator reset được worker bị sập)
 
 - **`reset_worker`.** Sau khi worker bị sập hoặc mất điện, broker vẫn giữ phiên cũ và từ chối phiên mới; trước đây chỉ admin bấm được **Reset session**. Giờ coordinator giải phóng được worker đó bằng `reset_worker`. Tool chỉ dùng được khi worker đang offline và đã vắng ít nhất 2 phút, và không bao giờ đụng tới ticket đang chạy của người khác; ticket của chính coordinator trên worker đó bị đánh dấu thất bại. Nhật ký ghi rõ coordinator nào đã reset.

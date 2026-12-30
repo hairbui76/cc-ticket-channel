@@ -2,6 +2,15 @@
 
 Changes per release of the `ticket-channel` Claude Code plugin and the broker shipped with it, newest first. To install or update, see the guides for the [broker](docs/guide/install.md#upgrade) and the [plugin](docs/guide/coordinators.md#claude-code-plugin).
 
+## 0.24.1 (correct plan usage for Claude workers)
+
+- **Idle Claude workers report their real usage.** They learned it only from a running session, so the dashboard could show a window at 100% for hours after it had reset. Each worker now asks the API when it connects, every 10 minutes and on **Refresh** (one small request; [details](docs/guide/workers.md#usage-quota-and-tokens)).
+- **The weekly Fable window is shown** ("Fable · 7 days"), at 100% when the account has no Fable credits. It warns and never makes the worker unavailable. Before, it was named "7 days (incl. overage)" and disappeared as soon as another model ran.
+- **Running out of Fable credits no longer blocks the worker** for other models.
+- **Dashboard:** a window whose reset time has passed counts as 0% and reads "has reset".
+
+No migration. Restart the Claude workers. `TICKET_FABLE_PROBE_SECONDS=0` in a worker's env file turns the request off.
+
 ## 0.24.0 (coordinators can reset a crashed worker)
 
 - **`reset_worker`.** After a crash or a power cut the broker still holds a worker's old session and refuses its new one, and until now only an admin could press **Reset session**. A coordinator can now free such a worker with `reset_worker`. It works only for a worker that is offline and has been away for at least 2 minutes, and never touches another owner's running ticket; the coordinator's own ticket on it is marked failed. The audit event names the coordinator.

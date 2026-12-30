@@ -487,10 +487,13 @@ describe("static UI", () => {
     const windows = [{ id: "five_hour", label: "5 hours", used_percent: 42, resets_at: "2026-12-04T14:20:00.000Z", window_minutes: 300 },
       { id: "seven_day", label: "7 days", used_percent: 93, resets_at: null, window_minutes: 10080 }];
     const spend = { used_usd: 12.4, limit_usd: 50, period: "month" };
-    const meters = logic.usageMeters({ windows, spend, tokens: null });
+    const meters = logic.usageMeters({ windows, spend, tokens: null }, 4, Date.parse("2026-12-04T12:00:00Z"));
     expect(meters.map((m: Json) => [m.key, m.kind, m.label, m.percent, m.caption, m.period])).toEqual([
       ["five_hour", "window", "5 hours", 42, null, null], ["seven_day", "window", "7 days", 93, null, null],
       ["spend", "spend", "API spend", 24.8, "$12.40 of $50", "this month"]]);
+    // A window past its reset time starts again at 0, whatever the old report said.
+    const past = logic.usageMeters({ windows, spend: null }, 4, Date.parse("2026-12-04T14:30:00Z"));
+    expect(past.map((m: Json) => m.percent)).toEqual([0, 93]);
     expect(logic.usageMeters({ windows, spend }, 2)).toHaveLength(2);
     // The Fable window from the watcher's probe: a third ring, labelled "Fable · 7 days".
     const fable = { id: "seven_day_fable", label: "7 days · Fable", used_percent: 1, resets_at: null, window_minutes: 10080 };
@@ -515,6 +518,7 @@ describe("static UI", () => {
     expect(logic.resetText("2026-12-04T14:20:00Z", now, time, day)).toBe("resets 14:20");
     expect(logic.resetText("2026-12-07T09:00:00Z", now, time, day)).toBe("resets Mon");
     expect(logic.resetText(null, now, time, day)).toBe("");
+    expect(logic.resetText("2026-12-04T11:00:00Z", now, time, day)).toBe("has reset");
     expect(logic.meterLabel(meters[0], time, day, now)).toBe("5-hour limit, 42% used, resets at 14:20");
     expect(logic.meterLabel(meters[1], time, day, now)).toBe("7-day limit, 93% used, near limit");
     expect(logic.meterLabel({ ...meters[0], percent: 75, resets_at: "2026-12-07T09:00:00Z" }, time, day, now))

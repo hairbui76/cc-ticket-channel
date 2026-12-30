@@ -230,13 +230,16 @@ const PERIODS = { session: "this session", day: "today", month: "this month" };
 /** Display labels by window id, where the reported label reads better another way under a ring. */
 const WINDOW_LABELS = { seven_day_fable: "Fable · 7 days" };
 
+/** A window whose reset time has passed since the report starts again at 0 (as the broker's availability counts it). */
+const windowUsed = (w, now) => (w.resets_at && Date.parse(w.resets_at) <= now ? 0 : w.used_percent);
+
 /**
  * The ring meters a usage report shows: one per window, then API spend against its limit. Each is
  * {key, kind, label, percent, resets_at, window_minutes, caption, period}.
  */
-export function usageMeters(usage, max = 4) {
+export function usageMeters(usage, max = 4, now = Date.now()) {
   if (!usage) return [];
-  const meters = (usage.windows ?? []).map(w => ({ key: w.id, kind: "window", label: WINDOW_LABELS[w.id] ?? w.label, percent: w.used_percent,
+  const meters = (usage.windows ?? []).map(w => ({ key: w.id, kind: "window", label: WINDOW_LABELS[w.id] ?? w.label, percent: windowUsed(w, now),
     resets_at: w.resets_at, window_minutes: w.window_minutes, caption: null, period: null,
     ...(w.limiting === false ? { limiting: false } : {}) }));
   const spend = usage.spend;
@@ -268,6 +271,7 @@ export const isStale = (observedAt, now = Date.now()) => !observedAt || now - Da
 export function resetText(resetsAt, now, formatTime, formatDay) {
   if (!resetsAt) return "";
   const at = new Date(resetsAt);
+  if (at.getTime() <= now) return "has reset";
   return at.getTime() - now < 24 * 3600 * 1000 ? `resets ${formatTime(at)}` : `resets ${formatDay(at)}`;
 }
 
@@ -285,7 +289,7 @@ export function meterLabel(meter, formatTime, formatDay, now = Date.now()) {
   if (meter.caption) parts.push(meter.caption + (meter.period ? ` ${meter.period}` : ""));
   if (meter.resets_at) {
     const at = new Date(meter.resets_at);
-    parts.push(at.getTime() - now < 24 * 3600 * 1000 ? `resets at ${formatTime(at)}` : `resets ${formatDay(at)} at ${formatTime(at)}`);
+    parts.push(at.getTime() <= now ? "has reset" : at.getTime() - now < 24 * 3600 * 1000 ? `resets at ${formatTime(at)}` : `resets ${formatDay(at)} at ${formatTime(at)}`);
   }
   const word = SEVERITY_WORDS[severity(meter.percent)];
   if (word) parts.push(word.toLowerCase());
@@ -322,7 +326,7 @@ export function actorTag(id, worker, session) {
  */
 export function quotaOf(usage) {
   const windows = usage?.windows ?? [];
-  if (windows.length) return Math.max(...windows.map(w => w.used_percent));
+  if (windows.length) return Math.max(...windows.map(w => windowUsed(w, Date.now())));
   const spend = usage?.spend;
   if (spend?.limit_usd) return Math.min(100, ((spend.used_usd ?? 0) / spend.limit_usd) * 100);
   return null;
